@@ -14,7 +14,7 @@ use crate::jobs::{
     HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool,
     format_job_start_ack, format_jobs_context_block,
 };
-use crate::llm::{HubBotLlmClient, LlmMessage};
+use crate::llm::{HubBotLlmClient, LlmError, LlmMessage};
 use crate::skills::render_active_skills_section;
 use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines, action_summary,
@@ -122,6 +122,17 @@ impl HubBotTurnResponse {
             detached,
         }
     }
+
+    fn fallback() -> Self {
+        Self {
+            ok: false,
+            text: String::new(),
+            staged: false,
+            action_id: None,
+            job_id: None,
+            detached: false,
+        }
+    }
 }
 
 /// Report intake payload sent whenever another bot reports back to HubBot.
@@ -142,7 +153,34 @@ struct TurnExecutionOutput {
     job_id: Option<i64>,
 }
 
-type TurnExecutionResult = Result<TurnExecutionOutput, String>;
+#[derive(Debug)]
+enum TurnExecutionError {
+    Cancelled,
+    Engine(EngineError),
+    Message(String),
+}
+
+impl TurnExecutionError {
+    fn display_message(&self) -> String {
+        match self {
+            Self::Cancelled => "cancelled".to_owned(),
+            Self::Engine(EngineError::Llm(error)) => error.to_string(),
+            Self::Engine(error) => error.to_string(),
+            Self::Message(message) => message.clone(),
+        }
+    }
+
+    fn should_fallback_to_bun(&self) -> bool {
+        matches!(
+            self,
+            Self::Engine(EngineError::Llm(
+                LlmError::UnsupportedProvider(_) | LlmError::InvalidConfig(_)
+            ))
+        )
+    }
+}
+
+type TurnExecutionResult = Result<TurnExecutionOutput, TurnExecutionError>;
 
 struct ForegroundSlot {
     turn_id: u64,
@@ -365,6 +403,7 @@ pub struct HubBotEngine {
     turn_counter: Arc<AtomicU64>,
     batch_counter: Arc<AtomicU64>,
     decision_stats: Arc<Mutex<DecisionTelemetry>>,
+    last_auth_config: Arc<Mutex<Option<HubBotConfig>>>,
 }
 
 impl HubBotEngine {
@@ -401,7 +440,36 @@ impl HubBotEngine {
             turn_counter: Arc::new(AtomicU64::new(1)),
             batch_counter: Arc::new(AtomicU64::new(1)),
             decision_stats: Arc::new(Mutex::new(DecisionTelemetry::default())),
+            last_auth_config: Arc::new(Mutex::new(None)),
         }
+    }
+
+    fn record_turn_config(&self, cfg: &HubBotConfig) {
+        let mut guard = lock_mutex(&self.last_auth_config);
+        let provider = cfg.canonical_provider();
+        if provider == "none" {
+            *guard = None;
+            return;
+        }
+        let has_credentials = !cfg.api_key.trim().is_empty()
+            || !cfg.oauth_token.trim().is_empty()
+            || !cfg.decision_api_key.trim().is_empty();
+        if has_credentials {
+            *guard = Some(cfg.clone());
+        } else if guard
+            .as_ref()
+            .is_some_and(|cached| cached.canonical_provider() != provider)
+        {
+            *guard = None;
+        }
+    }
+
+    fn clear_cached_auth_config(&self) {
+        *lock_mutex(&self.last_auth_config) = None;
+    }
+
+    fn cached_auth_config(&self) -> Option<HubBotConfig> {
+        lock_mutex(&self.last_auth_config).clone()
     }
 
     /// The durable background work-session pool.
@@ -437,7 +505,12 @@ impl HubBotEngine {
         &self,
         input: HubBotJobInput,
     ) -> Result<HubBotJobRecord, EngineError> {
-        let context = self.broker.fetch_context().await.unwrap_or_default();
+        let mut context = self.broker.fetch_context().await.unwrap_or_default();
+        if context.config.canonical_provider() == "none" {
+            self.clear_cached_auth_config();
+        } else if let Some(cached) = self.cached_auth_config() {
+            context.config = context.config.overlay_cached_credentials(&cached);
+        }
         self.spawn_background_job_with_config(input, context.config)
     }
 
@@ -466,6 +539,11 @@ impl HubBotEngine {
             return HubBotTurnResponse::text("보내실 내용을 입력해 주세요.");
         }
 
+        self.record_turn_config(&request.config);
+        if request.mode.trim().eq_ignore_ascii_case("builtin_stage1") {
+            return HubBotTurnResponse::fallback();
+        }
+
         self.detach_or_cancel_previous(&request);
 
         let turn_id = self.turn_counter.fetch_add(1, Ordering::Relaxed);
@@ -490,7 +568,7 @@ impl HubBotEngine {
                 } else {
                     clip_chars(&output.text, 3000)
                 }),
-                Err(error) => Err(error.clone()),
+                Err(error) => Err(error.display_message()),
             };
             let _ = result_tx.send(outcome);
             job_outcome
@@ -516,16 +594,14 @@ impl HubBotEngine {
                 job_id: output.job_id,
                 detached: false,
             },
-            Ok(Err(error)) => {
-                if error == "cancelled" {
-                    HubBotTurnResponse::accepted_without_text(true)
-                } else {
-                    HubBotTurnResponse::text(format!(
-                        "⚠️ 요청 처리 중 오류가 발생했습니다: {}",
-                        clip_chars(&error, 500)
-                    ))
-                }
-            }
+            Ok(Err(error)) => match error {
+                TurnExecutionError::Cancelled => HubBotTurnResponse::accepted_without_text(true),
+                other if other.should_fallback_to_bun() => HubBotTurnResponse::fallback(),
+                other => HubBotTurnResponse::text(format!(
+                    "⚠️ 요청 처리 중 오류가 발생했습니다: {}",
+                    clip_chars(&other.display_message(), 500)
+                )),
+            },
             Err(_) => HubBotTurnResponse::accepted_without_text(true),
         };
 
@@ -626,7 +702,9 @@ impl HubBotEngine {
             .await
             {
                 Ok(result) => result,
-                Err(_) => Err("voice turn exceeded the 30 second budget".to_owned()),
+                Err(_) => Err(TurnExecutionError::Message(
+                    "voice turn exceeded the 30 second budget".to_owned(),
+                )),
             }
         } else {
             self.execute_turn_inner(request.clone(), cancellation, entered_work_phase)
@@ -655,7 +733,7 @@ impl HubBotEngine {
         entered_work_phase: Arc<AtomicBool>,
     ) -> TurnExecutionResult {
         if cancellation.is_cancelled() {
-            return Err("cancelled".to_owned());
+            return Err(TurnExecutionError::Cancelled);
         }
 
         if is_cancel_text(&request.text) {
@@ -697,12 +775,15 @@ impl HubBotEngine {
     }
 
     async fn load_context(&self, request: &HubBotTurnRequest) -> BrokerContext {
+        self.record_turn_config(&request.config);
         match self.broker.fetch_context().await {
             Ok(mut context) => {
-                if context.config.canonical_provider() == "none"
-                    && request.config.canonical_provider() != "none"
+                if request.config.canonical_provider() == "none"
+                    && context.config.canonical_provider() == "none"
                 {
-                    context.config = request.config.clone();
+                    self.clear_cached_auth_config();
+                } else {
+                    context.config = context.config.merge_authenticated(&request.config);
                 }
                 if context.mode.trim().is_empty() {
                     context.mode = request.mode.clone();
@@ -865,7 +946,9 @@ impl HubBotEngine {
         is_unattended_routine: bool,
     ) -> TurnExecutionResult {
         let peers = parse_peer_infos(&context.peers);
-        let llm = self.build_llm_client(&context.config, request.voice_call)?;
+        let llm = self
+            .build_llm_client(&context.config, request.voice_call)
+            .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
         let tools = hubbot_tool_definitions();
         let system_prompt = self.build_prompt(context, &peers, request.voice_call);
         let mut messages = vec![LlmMessage::system(system_prompt)];
@@ -880,12 +963,15 @@ impl HubBotEngine {
 
         for round in 0..MAX_TOOL_ROUNDS {
             if cancellation.is_cancelled() {
-                return Err("cancelled".to_owned());
+                return Err(TurnExecutionError::Cancelled);
             }
             let response = llm
                 .complete(&messages, &tools, Some(1_800), cancellation.clone())
                 .await
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| match error {
+                    LlmError::Cancelled => TurnExecutionError::Cancelled,
+                    other => TurnExecutionError::Engine(EngineError::Llm(other)),
+                })?;
             if !response.text.trim().is_empty() {
                 last_text = response.text.clone();
             }
@@ -1013,8 +1099,8 @@ impl HubBotEngine {
         &self,
         config: &HubBotConfig,
         voice_call: bool,
-    ) -> Result<HubBotLlmClient, String> {
-        let client = HubBotLlmClient::from_config(config).map_err(|error| error.to_string())?;
+    ) -> Result<HubBotLlmClient, LlmError> {
+        let client = HubBotLlmClient::from_config(config)?;
         if voice_call {
             Ok(client.with_timeout(Duration::from_millis(
                 config.voice_call_timeout_ms.clamp(1, VOICE_BUDGET_MS),
@@ -1149,14 +1235,14 @@ impl HubBotEngine {
         request: &HubBotTurnRequest,
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
-    ) -> Result<Option<TurnExecutionOutput>, String> {
+    ) -> Result<Option<TurnExecutionOutput>, TurnExecutionError> {
         self.prune_expired_batches();
         let Some(batch) = lock_mutex(&self.pending_batches).remove(&request.sender_id) else {
             return Ok(None);
         };
         entered_work_phase.store(true, Ordering::SeqCst);
         if cancellation.is_cancelled() {
-            return Err("cancelled".to_owned());
+            return Err(TurnExecutionError::Cancelled);
         }
         let context = self.load_context(request).await;
         let peers = parse_peer_infos(&context.peers);
@@ -1178,7 +1264,7 @@ impl HubBotEngine {
         let mut last_job_id = None;
         for (index, action) in batch.actions.iter().enumerate() {
             if cancellation.is_cancelled() {
-                return Err("cancelled".to_owned());
+                return Err(TurnExecutionError::Cancelled);
             }
             let decision = evaluate_action(
                 action,
@@ -1249,16 +1335,18 @@ async fn run_background_job(
     if cancellation.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let mut context = match runtime.broker.fetch_context().await {
-        Ok(context) => context,
+    let context = match runtime.broker.fetch_context().await {
+        Ok(mut context) => {
+            if context.config.canonical_provider() != "none" {
+                context.config = context.config.overlay_cached_credentials(&runtime.config);
+            }
+            context
+        }
         Err(_) => BrokerContext {
             config: runtime.config.clone(),
             ..BrokerContext::default()
         },
     };
-    if context.config.canonical_provider() == "none" {
-        context.config = runtime.config.clone();
-    }
     let peers = parse_peer_infos(&context.peers);
     let llm = match HubBotLlmClient::from_config(&context.config) {
         Ok(client) => client,
@@ -1774,11 +1862,23 @@ mod tests {
             .await
         };
         let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
         let broker = MockHttpServer::start(move |request| {
             if request.path == "/api/hubbot/internal/context" {
                 (
                     200,
-                    json!({"config":{},"mode":"chat","peers":[],"recent_messages":[]}),
+                    json!({
+                        "config":{
+                            "provider":"openai",
+                            "auth_type":"api_key",
+                            "model":"test-model",
+                            "base_url":broker_llm_url,
+                            "api_key":""
+                        },
+                        "mode":"chat",
+                        "peers":[],
+                        "recent_messages":[]
+                    }),
                 )
             } else if request.path == "/api/hubbot/internal/post" {
                 (200, json!({"ok":true,"message_id":99}))
@@ -1840,5 +1940,229 @@ mod tests {
         assert!(response.text.contains("핵심만 말합니다"));
         assert!(!response.text.contains("hubbot-card"));
         assert!(!response.text.contains("[선택지]"));
+    }
+
+    #[tokio::test]
+    async fn redacted_broker_context_preserves_turn_credentials() {
+        let llm = MockHttpServer::start(|request| {
+            if request.headers.get("authorization").map(String::as_str)
+                == Some("Bearer real-secret")
+            {
+                (200, openai_response_text("인증된 zai 응답"))
+            } else {
+                (401, json!({"error": {"message": "unauthorized"}}))
+            }
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "zai",
+                            "auth_type": "api_key",
+                            "model": "glm-5.3",
+                            "base_url": broker_llm_url,
+                            "api_key": "",
+                            "system_prompt_extra": "broker extra"
+                        },
+                        "mode": "autonomous",
+                        "peers": [],
+                        "tasks": [],
+                        "rooms": [],
+                        "memories": [],
+                        "skills": [],
+                        "routines": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let turn_cfg = HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            base_url: llm_url,
+            api_key: "real-secret".to_owned(),
+            decision_mode: "off".to_owned(),
+            ..HubBotConfig::default()
+        };
+
+        let response = engine
+            .handle_turn(turn_request("상태 알려줘", turn_cfg))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.text.contains("인증된 zai 응답"));
+        assert!(llm.requests().iter().any(|request| {
+            request.headers.get("authorization").map(String::as_str) == Some("Bearer real-secret")
+        }));
+    }
+
+    #[tokio::test]
+    async fn background_job_inherits_cached_credentials_until_provider_cleared() {
+        let llm = MockHttpServer::start(|request| {
+            if request.headers.get("authorization").map(String::as_str)
+                != Some("Bearer real-secret")
+            {
+                return (401, json!({"error": {"message": "unauthorized"}}));
+            }
+            if request.body.contains("캐시 검증 작업") {
+                (200, openai_response_text("캐시 백그라운드 완료"))
+            } else {
+                (200, openai_response_text("워밍업 완료"))
+            }
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "zai",
+                            "auth_type": "api_key",
+                            "model": "glm-5.3",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "mode": "autonomous",
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let zai_cfg = HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            base_url: llm_url,
+            api_key: "real-secret".to_owned(),
+            decision_mode: "off".to_owned(),
+            ..HubBotConfig::default()
+        };
+
+        let warm = engine.handle_turn(turn_request("워밍업", zai_cfg)).await;
+        assert!(warm.ok, "unexpected warmup response: {warm:?}");
+        assert!(engine.cached_auth_config().is_some());
+
+        let job1 = engine
+            .spawn_background_job(HubBotJobInput::background("cached job", "캐시 검증 작업"))
+            .await
+            .expect("spawn job 1");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(record) = engine.pool().get_job(job1.id).expect("job1 lookup")
+                    && record.is_terminal()
+                {
+                    assert_eq!(record.status, HubBotJobStatus::Completed);
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("job 1 completion");
+        assert!(llm.requests().iter().any(|request| {
+            request.body.contains("캐시 검증 작업")
+                && request.headers.get("authorization").map(String::as_str)
+                    == Some("Bearer real-secret")
+        }));
+
+        // Clearing config with a provider="none" turn invalidates the in-memory cache.
+        let cleared_turn = engine
+            .handle_turn(turn_request("설정 초기화 확인", HubBotConfig::default()))
+            .await;
+        assert!(!cleared_turn.ok);
+        assert!(engine.cached_auth_config().is_none());
+
+        let job2 = engine
+            .spawn_background_job(HubBotJobInput::background(
+                "after clear",
+                "초기화 이후 작업",
+            ))
+            .await
+            .expect("spawn job 2");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(record) = engine.pool().get_job(job2.id).expect("job2 lookup")
+                    && record.is_terminal()
+                {
+                    assert_eq!(record.status, HubBotJobStatus::Failed);
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("job 2 failure");
+        assert!(
+            !llm.requests()
+                .iter()
+                .any(|request| request.body.contains("초기화 이후 작업")),
+            "cleared credentials must not be resurrected for subsequent background jobs"
+        );
+    }
+
+    #[tokio::test]
+    async fn builtin_stage1_and_none_provider_return_fallback_ok_false() {
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {"provider": "none"},
+                        "mode": "builtin_stage1",
+                        "peers": []
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+        let mut stage1_req = turn_request("안녕", HubBotConfig::default());
+        stage1_req.mode = "builtin_stage1".to_owned();
+        let stage1_resp = engine.handle_turn(stage1_req).await;
+        assert!(!stage1_resp.ok);
+        assert!(stage1_resp.text.is_empty());
+        assert!(!stage1_resp.staged);
+        assert!(!stage1_resp.detached);
+
+        let mut none_req = turn_request("안녕", HubBotConfig::default());
+        none_req.mode = "autonomous".to_owned();
+        let none_resp = engine.handle_turn(none_req).await;
+        assert!(!none_resp.ok);
+        assert!(none_resp.text.is_empty());
+
+        let mut missing_key_req = turn_request(
+            "안녕",
+            HubBotConfig {
+                provider: "zai".to_owned(),
+                auth_type: "api_key".to_owned(),
+                model: "glm-5.3".to_owned(),
+                api_key: String::new(),
+                ..HubBotConfig::default()
+            },
+        );
+        missing_key_req.mode = "autonomous".to_owned();
+        let missing_key_resp = engine.handle_turn(missing_key_req).await;
+        assert!(!missing_key_resp.ok);
+        assert!(missing_key_resp.text.is_empty());
     }
 }

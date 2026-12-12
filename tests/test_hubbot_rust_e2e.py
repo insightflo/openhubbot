@@ -27,6 +27,7 @@ from typing import Any, Callable
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 TOKEN = "test-hubbot-rust-e2e-token"
+E2E_API_KEY = "sk-test-e2e-secret"
 FALLBACK_MARKER = "[hubbot-rust] fallback to bun"
 
 MOCK_CLI_STATUS_JSON = json.dumps(
@@ -218,7 +219,8 @@ def _responses_tools(calls: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
 class ContentRoutedMockOpenAILLM:
     """OpenAI-compatible loopback server with deterministic content routing."""
 
-    def __init__(self) -> None:
+    def __init__(self, expected_bearer: str | None = E2E_API_KEY) -> None:
+        self.expected_bearer = expected_bearer
         self.requests: list[dict[str, Any]] = []
         self.lock = threading.Lock()
         outer = self
@@ -243,16 +245,26 @@ class ContentRoutedMockOpenAILLM:
                 except json.JSONDecodeError:
                     body = {}
                 path = urllib.parse.urlsplit(self.path).path
+                headers = {key.lower(): value for key, value in self.headers.items()}
                 with outer.lock:
                     outer.requests.append(
                         {
                             "path": path,
-                            "headers": {key.lower(): value for key, value in self.headers.items()},
+                            "headers": headers,
                             "body": body,
                         }
                     )
                 if path not in {"/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses"}:
                     self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+                    return
+                if (
+                    outer.expected_bearer is not None
+                    and headers.get("authorization") != f"Bearer {outer.expected_bearer}"
+                ):
+                    self._json(
+                        401,
+                        {"error": {"message": "invalid api key", "type": "authentication_error"}},
+                    )
                     return
                 self._json(200, outer.route(path, body))
 
@@ -298,15 +310,25 @@ class ContentRoutedMockOpenAILLM:
         else:
             reply = "mock llm reply"
 
+        model = str(body.get("model") or "glm-5.3")
         responses_api = path.endswith("/responses")
         if tool_calls is not None:
-            return _responses_tools(tool_calls) if responses_api else _openai_tools(tool_calls)
-        return _responses_text(reply) if responses_api else _openai_text(reply)
+            return _responses_tools(tool_calls) if responses_api else _openai_tools(tool_calls, model=model)
+        return _responses_text(reply) if responses_api else _openai_text(reply, model=model)
 
     def saw_text(self, text: str) -> bool:
         with self.lock:
             return any(
                 text in json.dumps(request["body"], ensure_ascii=False)
+                for request in self.requests
+            )
+
+    def saw_authorized_request(self, text: str, expected_bearer: str = E2E_API_KEY) -> bool:
+        expected_header = f"Bearer {expected_bearer}"
+        with self.lock:
+            return any(
+                text in json.dumps(request["body"], ensure_ascii=False)
+                and request["headers"].get("authorization") == expected_header
                 for request in self.requests
             )
 
@@ -457,11 +479,11 @@ class HubBotRustE2ETestCase(unittest.TestCase):
             "PUT",
             "/api/hubbot/config",
             {
-                "provider": "ocx-proxy",
-                "auth_type": "subscription",
+                "provider": "zai",
+                "auth_type": "api_key",
                 "base_url": f"{self.llm.base_url}/v1",
-                "api_key": "sk-test-e2e-secret",
-                "model": "gpt-4o-mini",
+                "api_key": E2E_API_KEY,
+                "model": "glm-5.3",
                 "confirm_before_action": True,
             },
         )
@@ -610,6 +632,13 @@ class HubBotRustE2ETestCase(unittest.TestCase):
     def assert_no_rust_fallback(self) -> None:
         self.assertNotIn(FALLBACK_MARKER, self.broker_stderr_text())
 
+    def assert_internal_context_redacts_api_key(self) -> None:
+        status, payload = self.broker_request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, payload)
+        config = payload.get("config") or {}
+        self.assertEqual(config.get("provider"), "zai", payload)
+        self.assertFalse(config.get("api_key"), f"expected redacted api_key in internal context: {config}")
+
     def test_runtime_health_and_bearer_auth(self) -> None:
         status, runtime = self.broker_request("GET", "/hubbot/runtime")
         self.assertEqual(status, 200, runtime)
@@ -629,6 +658,7 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertEqual(status, 401, payload)
 
     def test_multi_action_batch_confirmation_creates_two_routines(self) -> None:
+        self.assert_internal_context_redacts_api_key()
         human = self.create_human()
 
         first_message_id = self.send_to_hubbot(human, "루틴 두 개 만들어줘")
@@ -642,6 +672,7 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertIn("아침 브리핑", text)
         self.assertIn("저녁 마감 점검", text)
         self.assertTrue(self.llm.saw_text("루틴 두 개 만들어줘"))
+        self.assertTrue(self.llm.saw_authorized_request("루틴 두 개 만들어줘", E2E_API_KEY))
 
         titles = self.routine_titles()
         self.assertNotIn("아침 브리핑", titles)
@@ -664,6 +695,14 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assert_no_rust_fallback()
 
     def test_background_job_lifecycle_and_async_report_delivery(self) -> None:
+        self.assert_internal_context_redacts_api_key()
+        human = self.create_human()
+        warmup_message_id = self.send_to_hubbot(human, "백그라운드 자격증명 워밍업")
+        warmup_reply = self.wait_hub_reply(warmup_message_id)
+        self.assertIn("mock llm reply", warmup_reply["text"])
+        self.assertTrue(self.llm.saw_authorized_request("백그라운드 자격증명 워밍업", E2E_API_KEY))
+        self.assert_no_rust_fallback()
+
         status, created = self.broker_request(
             "POST",
             "/api/hubbot/jobs",
@@ -683,6 +722,7 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         completed = _wait_for(completed_job, timeout=20.0, description=f"job {job_id} completion")
         self.assertEqual(completed["title"], "전수 점검")
         self.assertTrue(self.llm.saw_text("백그라운드 전수 점검"))
+        self.assertTrue(self.llm.saw_authorized_request("백그라운드 전수 점검", E2E_API_KEY))
 
         def completion_report() -> dict[str, Any] | None:
             for message in self.direct_hubbot_messages():
@@ -717,6 +757,7 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         reply = self.wait_hub_reply(message_id, timeout=20.0)
         self.assertIn("bun fallback alive", reply["text"])
         self.assertTrue(self.llm.saw_text("폴백 상태 확인"))
+        self.assertTrue(self.llm.saw_authorized_request("폴백 상태 확인", E2E_API_KEY))
         _wait_for(
             lambda: FALLBACK_MARKER in self.broker_stderr_text(),
             timeout=5.0,
