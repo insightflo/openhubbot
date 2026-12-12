@@ -83,6 +83,7 @@ import {
   normalizeHubBotDueAt,
   peerLabel,
   resolvePeerLabel,
+  sanitizeHubBotVoiceReply,
   type HubBotFleetHealthAudit,
   type HubBotHost,
   type HubBotMessageSearchHit,
@@ -3619,6 +3620,213 @@ function resolveHubBotOutreach(botId: string, replyToId: number | null): { id: n
   ).get(HUBBOT_ID, botId, directRoom, cutoff) as { id: number; sent_at: string } | null;
 }
 
+type HubBotRuntimeKind = "bun" | "rust";
+type RustHubBotCallResult<T> = { ok: true; status: number; data: T } | { ok: false; status: number; error: string };
+
+const HUBBOT_RUST_DEFAULT_URL = "http://127.0.0.1:7898";
+
+function hubBotRuntime(): HubBotRuntimeKind {
+  return (process.env.HUBBOT_RUNTIME ?? "").trim().toLowerCase() === "rust" ? "rust" : "bun";
+}
+
+function hubBotRustBaseUrl(): string {
+  const raw = (process.env.HUBBOT_RUST_URL ?? "").trim();
+  if (!raw) return HUBBOT_RUST_DEFAULT_URL;
+  try {
+    const parsed = new URL(raw.replace(/\/+$/, ""));
+    const hostname = parsed.hostname.trim().toLowerCase().replace(/^\[/, "").replace(/\]$/, "");
+    const loopback = hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1";
+    if (parsed.protocol !== "http:" || !loopback || parsed.username || parsed.password || parsed.search || parsed.hash) {
+      return HUBBOT_RUST_DEFAULT_URL;
+    }
+    const basePath = parsed.pathname.replace(/\/+$/, "");
+    return `${parsed.origin}${basePath === "/" ? "" : basePath}`;
+  } catch {
+    return HUBBOT_RUST_DEFAULT_URL;
+  }
+}
+
+function clampHubBotRustTimeoutMs(value: number): number {
+  return Math.min(180_000, Math.max(2_000, Math.round(value)));
+}
+
+function hubBotRustTimeoutMs(defaultMs: number): number {
+  const raw = (process.env.HUBBOT_RUST_TIMEOUT_MS ?? "").trim();
+  const configured = raw ? Number(raw) : NaN;
+  return clampHubBotRustTimeoutMs(Number.isFinite(configured) ? configured : defaultMs);
+}
+
+function hubBotRustSecretValues(): string[] {
+  const secrets = [HUB_TOKEN];
+  try {
+    const config = loadHubBotConfig(hubBotSettingStore);
+    secrets.push(config.api_key, config.oauth_token, config.oauth_refresh_token, config.decision_api_key);
+  } catch { }
+  return secrets;
+}
+
+function redactHubBotRustError(input: unknown): string {
+  return redactSecrets(input, hubBotRustSecretValues()).slice(0, 240);
+}
+
+async function callRustHubBot<T>(method: string, path: string, body?: unknown, opts?: { timeoutMs?: number; signal?: AbortSignal }): Promise<RustHubBotCallResult<T>> {
+  const timeoutMs = Math.max(1, Math.round(opts?.timeoutMs ?? 5_000));
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  timer.unref?.();
+  const externalSignal = opts?.signal;
+  const abortFromExternal = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", abortFromExternal, { once: true });
+  }
+  let encodedBody: string | undefined;
+  try {
+    encodedBody = body === undefined ? undefined : JSON.stringify(body);
+  } catch {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
+    return { ok: false, status: 0, error: "json_encode_failed" };
+  }
+  try {
+    const response = await fetch(`${hubBotRustBaseUrl()}${path.startsWith("/") ? path : `/${path}`}`, {
+      method: method.toUpperCase(),
+      headers: {
+        ...(HUB_TOKEN ? { Authorization: `Bearer ${HUB_TOKEN}` } : {}),
+        "Content-Type": "application/json",
+      },
+      body: encodedBody,
+      signal: controller.signal,
+    });
+    const raw = await response.text();
+    if (!raw.trim()) return { ok: false, status: response.status, error: "empty_json_response" };
+    let data: unknown;
+    try {
+      data = JSON.parse(raw);
+    } catch {
+      return { ok: false, status: response.status, error: "invalid_json_response" };
+    }
+    return { ok: true, status: response.status, data: data as T };
+  } catch (error) {
+    const message = timedOut
+      ? `timeout after ${timeoutMs}ms`
+      : redactHubBotRustError(error instanceof Error ? error.message : String(error));
+    return { ok: false, status: 0, error: message };
+  } finally {
+    clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener("abort", abortFromExternal);
+  }
+}
+
+function recentHubBotHistory(limit = 16): Array<{ role: "assistant" | "user"; content: string }> {
+  const safeLimit = Math.min(100, Math.max(1, Math.round(limit)));
+  return [...hubBotHostObject.loadHistory(safeLimit)]
+    .sort((a, b) => a.id - b.id)
+    .filter((row) => (row.text ?? "").trim())
+    .slice(-safeLimit)
+    .map((row) => ({
+      role: row.from_id === HUBBOT_ID ? "assistant" as const : "user" as const,
+      content: row.text.slice(0, 2000),
+    }));
+}
+
+async function handleHubBotRuntimeRoute(): Promise<Response> {
+  const runtime = hubBotRuntime();
+  let rustHealthy = false;
+  let rustHealth: unknown;
+  if (runtime === "rust") {
+    const probe = await callRustHubBot<unknown>("GET", "/health", undefined, { timeoutMs: 1_500 });
+    rustHealthy = probe.ok && probe.status >= 200 && probe.status < 300;
+    if (rustHealthy) rustHealth = probe.data;
+  }
+  return Response.json({
+    ok: true,
+    runtime,
+    rust_url: hubBotRustBaseUrl(),
+    rust_healthy: rustHealthy,
+    ...(rustHealthy ? { rust_health: rustHealth } : {}),
+  }, { headers: { "Cache-Control": "no-store" } });
+}
+
+function rustRuntimeUnavailableResponse(): Response {
+  return Response.json({ ok: false, error: "rust_runtime_unavailable" }, { status: 503 });
+}
+
+function hubBotJobsQuery(url: URL): string {
+  const params = new URLSearchParams();
+  for (const key of ["status", "limit"]) {
+    const value = url.searchParams.get(key);
+    if (value !== null && value.trim()) params.set(key, value);
+  }
+  const query = params.toString();
+  return query ? `?${query}` : "";
+}
+
+async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
+  const runtime = hubBotRuntime();
+  const timeoutMs = hubBotRustTimeoutMs(5_000);
+  if (sub === "/jobs" && method === "GET") {
+    if (runtime !== "rust") {
+      return Response.json({ ok: true, jobs: [], runtime: "bun" }, { headers: { "Cache-Control": "no-store" } });
+    }
+    const result = await callRustHubBot<unknown>("GET", `/internal/jobs${hubBotJobsQuery(url)}`, undefined, { timeoutMs });
+    if (!result.ok || result.status >= 500) {
+      return Response.json({ ok: true, jobs: [], runtime: "rust" }, { headers: { "Cache-Control": "no-store" } });
+    }
+    return Response.json(result.data, { status: result.status, headers: { "Cache-Control": "no-store" } });
+  }
+  const jobAction = /^\/jobs\/([^/]+)\/(message|cancel)$/.exec(sub);
+  const isCreate = sub === "/jobs" && method === "POST";
+  if (!isCreate && !(method === "POST" && jobAction)) {
+    return Response.json({ error: "not_found" }, { status: 404 });
+  }
+  if (runtime !== "rust") return rustRuntimeUnavailableResponse();
+  const body = await readJsonObject(req, { allowEmpty: true });
+  const path = isCreate
+    ? "/internal/jobs"
+    : `/internal/jobs/${jobAction![1]}/${jobAction![2]}`;
+  const result = await callRustHubBot<unknown>("POST", path, body, { timeoutMs });
+  if (!result.ok || result.status >= 500) return rustRuntimeUnavailableResponse();
+  return Response.json(result.data, { status: result.status, headers: { "Cache-Control": "no-store" } });
+}
+
+function buildHubBotInternalContext(): Record<string, unknown> {
+  const config = loadHubBotConfig(hubBotSettingStore);
+  return {
+    config: publicHubBotConfig(hubBotSettingStore),
+    mode: deriveHubBotMode(config),
+    peers: hubBotHostObject.listPeers(),
+    tasks: listTasks(500),
+    rooms: listChatRooms(),
+    memories: hubBotOps.listMemories(false),
+    skills: hubBotSkills.listSkills(),
+    routines: hubBotRoutines.listRoutines({ includeRuns: true, runsLimit: HUBBOT_ROUTINE_KEEP_RUNS }),
+    briefing: hubBotOps.computeBriefing(),
+    recent_messages: recentMessages(100),
+  };
+}
+
+function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; message_id: number } {
+  const text = typeof body.text === "string" ? body.text.trim() : "";
+  if (!text) throw new RequestValidationError("text must not be empty");
+  const roomId = normalizeRoomId(body.room_id) ?? HUBBOT_ROOM_ID;
+  const replyToId = normalizeReplyToId(body.reply_to_id);
+  let toId = typeof body.to_id === "string" ? body.to_id.trim() : "";
+  if (!toId) {
+    const directTarget = roomId.startsWith("direct:") ? roomId.slice("direct:".length).trim() : "";
+    toId = directTarget && directTarget !== HUBBOT_ID ? directTarget : resolvePrimaryHumanRecipient().id;
+  }
+  const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId);
+  db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [id]);
+  broadcastDashboardMessage(id);
+  broadcastSnapshot();
+  return { ok: true, message_id: id };
+}
+
 /**
  * Zero-loop bot report relay: HubBot NEVER answers the bot. It only posts a
  * concise, fact-preserving CEO update in `direct:hubbot` (which also becomes
@@ -3633,6 +3841,14 @@ function processHubBotBotReport(input: {
   try {
     const report = (input.text ?? "").trim();
     if (!report) return;
+    if (hubBotRuntime() === "rust") {
+      void callRustHubBot("POST", "/internal/bot-report", {
+        bot_id: input.botId,
+        bot_name: input.botName,
+        text: report,
+        report_message_id: input.reportMessageId,
+      }, { timeoutMs: hubBotRustTimeoutMs(5_000) }).catch(() => { });
+    }
     const recipient = resolvePrimaryHumanRecipient();
     if (recipient.id === input.botId) return;
     const name = (input.botName || hubBotPeerLabel(input.botId) || input.botId).trim();
@@ -3654,6 +3870,53 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     const mode = deriveHubBotMode(config);
+    if (hubBotRuntime() === "rust") {
+      const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown }>("POST", "/internal/turn", {
+        sender_id: input.senderId,
+        text: input.text,
+        message_id: input.userMessageId,
+        voice_call: voiceCall,
+        config,
+        mode,
+        history: recentHubBotHistory(16),
+      }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
+      if (turn.superseded()) return;
+      let fallbackReason = "";
+      if (rustResult.ok && rustResult.status >= 200 && rustResult.status < 300) {
+        const data = rustResult.data;
+        const text = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
+        if (text) {
+          const sanitized = voiceCall ? sanitizeHubBotVoiceReply(text) : text;
+          const replyText = (sanitized ?? "").trim() || text;
+          const replyId = insertMessageRow(
+            HUBBOT_ID,
+            input.senderId,
+            replyText,
+            HUBBOT_NAME,
+            "peer",
+            [],
+            HUBBOT_ROOM_ID,
+            input.userMessageId,
+          );
+          db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [replyId]);
+          broadcastDashboardMessage(replyId);
+          return;
+        }
+        const acceptedWithoutImmediateText = Boolean(data && data.ok === true && (
+          data.detached === true ||
+          data.staged === true ||
+          (typeof data.action_id === "string" && data.action_id.trim()) ||
+          (typeof data.job_id === "number" && Number.isFinite(data.job_id) && data.job_id > 0)
+        ));
+        if (acceptedWithoutImmediateText) return;
+        fallbackReason = data && data.ok === true ? "empty_response" : "invalid_response";
+      } else if (!rustResult.ok) {
+        fallbackReason = rustResult.error;
+      } else {
+        fallbackReason = `http_${rustResult.status}`;
+      }
+      console.warn("[hubbot-rust] fallback to bun:", redactHubBotRustError(fallbackReason));
+    }
     const result = await hubBotEngine.handleMessage({
       sender_id: input.senderId,
       text: input.text,
@@ -4076,6 +4339,19 @@ async function handleHubBotRoute(req: Request, url: URL, path: string, method: s
 
 async function handleHubBotRouteInner(req: Request, url: URL, path: string, method: string): Promise<Response> {
   const sub = path.slice("/api/hubbot".length);
+  if (method === "GET" && sub === "/runtime") {
+    return await handleHubBotRuntimeRoute();
+  }
+  if (sub === "/jobs" || sub.startsWith("/jobs/")) {
+    return await handleHubBotJobsRoute(req, url, sub, method);
+  }
+  if (method === "GET" && sub === "/internal/context") {
+    return Response.json(buildHubBotInternalContext(), { headers: { "Cache-Control": "no-store" } });
+  }
+  if (method === "POST" && sub === "/internal/post") {
+    const body = await readJsonObject(req, { allowEmpty: true });
+    return Response.json(postHubBotInternalMessage(body));
+  }
   if (method === "GET" && sub === "/config") {
     const forceRefresh = (url.searchParams.get("refresh") ?? "") === "1";
     return Response.json(await hubBotConfigResponse(forceRefresh), { headers: { "Cache-Control": "no-store" } });
@@ -15574,6 +15850,11 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/ack-messages") ||
     (method === "POST" && path === "/messages/clear-unanswered") ||
     ((method === "GET" || method === "PUT" || method === "DELETE") && path === "/hubbot/config") ||
+    (method === "GET" && path === "/hubbot/runtime") ||
+    ((method === "GET" || method === "POST") && path === "/hubbot/jobs") ||
+    (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
+    (method === "GET" && path === "/hubbot/internal/context") ||
+    (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "GET" && path === "/hubbot/auth/status") ||
     (method === "GET" && path === "/hubbot/briefing") ||
     (method === "POST" && path === "/hubbot/watchdog/scan") ||
@@ -15682,7 +15963,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
   const isHubBotOptionalBodyPost = method === "POST" &&
-    /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|missions(?:\/\d+\/(?:launch|cancel))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install)$/.test(path);
+    /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|missions(?:\/\d+\/(?:launch|cancel))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
   if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&

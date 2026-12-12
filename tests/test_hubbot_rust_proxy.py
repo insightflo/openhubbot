@@ -1,0 +1,674 @@
+"""Offline end-to-end tests for the Rust HubBot sidecar proxy layer.
+
+A real Bun broker subprocess is paired with a local Python mock of the Rust
+sidecar. The tests cover the opt-in `HUBBOT_RUNTIME=rust` turn path, seamless
+fallback to the Bun engine, jobs proxying/auth, and the internal context/post
+helper endpoints without using any external network access.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
+TOKEN = "test-hubbot-rust-proxy-token"
+
+MOCK_CLI_STATUS_JSON = json.dumps(
+    {
+        "codex": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+        "claude": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+        "grok": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+    }
+)
+
+# Contract with tests/test_hubbot_ops.py: the Rust proxy must not widen the
+# public `snapshot().hubbot` object.
+SNAPSHOT_HUBBOT_KEYS = {
+    "id",
+    "name",
+    "display_name",
+    "kind",
+    "is_builtin",
+    "status",
+    "online",
+    "room_id",
+    "activity",
+    "activity_detail",
+    "summary",
+    "mode",
+    "provider",
+    "auth_type",
+    "model",
+    "configured",
+    "confirm_before_action",
+    "auto_welcome",
+    "avatar_id",
+    "avatar_color",
+    "pending_action",
+    "last_message",
+    "proactive_watchdog",
+    "stall_threshold_minutes",
+    "needs_you_count",
+    "active_memories_count",
+    "running_missions_count",
+}
+
+INTERNAL_CONTEXT_KEYS = {
+    "config",
+    "mode",
+    "peers",
+    "tasks",
+    "rooms",
+    "memories",
+    "skills",
+    "routines",
+    "briefing",
+    "recent_messages",
+}
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for(predicate: Callable[[], Any], timeout: float = 10.0, interval: float = 0.05, description: str = "condition"):
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            result = predicate()
+            if result:
+                return result
+        except Exception as exc:  # noqa: BLE001 - retry loop
+            last_error = exc
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {description}: {last_error}")
+
+
+def _openai_text(text: str) -> dict[str, Any]:
+    return {"choices": [{"message": {"role": "assistant", "content": text}}]}
+
+
+class MockLLMServer:
+    """Tiny OpenAI-compatible server used to prove the Bun fallback completed."""
+
+    def __init__(self, responses: list[dict[str, Any]] | None = None) -> None:
+        self.responses = list(responses or [])
+        self.requests: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    body = {}
+                with outer.lock:
+                    outer.requests.append(
+                        {
+                            "path": urllib.parse.urlsplit(self.path).path,
+                            "headers": {k.lower(): v for k, v in self.headers.items()},
+                            "body": body,
+                        }
+                    )
+                    payload = outer.responses.pop(0) if outer.responses else _openai_text("bun fallback reply")
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.httpd.server_address[:2]
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.closed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
+class MockRustHubBotServer:
+    """Loopback mock implementing the Rust sidecar endpoints used by the broker."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.jobs: dict[str, dict[str, Any]] = {}
+        self.job_seq = 0
+        self.turn_status = 200
+        self.turn_payload: dict[str, Any] = {"ok": True, "text": "rust sidecar reply"}
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def _record(self, method: str, body: dict[str, Any] | None = None) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                with outer.lock:
+                    outer.requests.append(
+                        {
+                            "method": method,
+                            "path": parsed.path,
+                            "query": parsed.query,
+                            "headers": {k.lower(): v for k, v in self.headers.items()},
+                            "body": body or {},
+                        }
+                    )
+
+            def _json(self, status: int, payload: dict[str, Any]) -> None:
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/health":
+                    self._record("GET")
+                    self._json(200, {"ok": True, "runtime": "rust", "healthy": True})
+                    return
+                if parsed.path == "/internal/jobs":
+                    self._record("GET")
+                    with outer.lock:
+                        jobs = list(outer.jobs.values())
+                    self._json(200, {"ok": True, "jobs": jobs, "runtime": "rust", "query": parsed.query})
+                    return
+                self._record("GET")
+                self._json(404, {"ok": False, "error": "not_found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    body = {}
+                parsed = urllib.parse.urlsplit(self.path)
+                self._record("POST", body)
+
+                if parsed.path == "/internal/turn":
+                    with outer.lock:
+                        status = outer.turn_status
+                        payload = dict(outer.turn_payload)
+                    if status >= 500:
+                        payload = {"ok": False, "error": "forced rust failure"}
+                    self._json(status, payload)
+                    return
+
+                if parsed.path == "/internal/bot-report":
+                    self._json(200, {"ok": True})
+                    return
+
+                if parsed.path == "/internal/jobs":
+                    with outer.lock:
+                        outer.job_seq += 1
+                        job_id = f"job-{outer.job_seq}"
+                        job = {"id": job_id, "status": "queued", "input": body}
+                        outer.jobs[job_id] = job
+                    self._json(200, {"ok": True, "job": job})
+                    return
+
+                action_match = re.match(r"^/internal/jobs/([^/]+)/(message|cancel)$", parsed.path)
+                if action_match:
+                    job_id, action = action_match.groups()
+                    self._json(200, {"ok": True, "job_id": job_id, "action": action, "echo": body})
+                    return
+
+                self._json(404, {"ok": False, "error": "not_found"})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.httpd.server_address[:2]
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.closed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+    def received(self, method: str, path: str) -> list[dict[str, Any]]:
+        with self.lock:
+            return [request for request in self.requests if request["method"] == method and request["path"] == path]
+
+
+class HubBotRustProxyTestCase(unittest.TestCase):
+    env_overrides: dict[str, str] = {}
+    use_rust_mock = True
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.db_path = self.root / "peers.db"
+        self.port = _free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.rust = MockRustHubBotServer() if self.use_rust_mock else None
+        self.env = os.environ.copy()
+        self.env.update(
+            {
+                "CLAUDE_PEERS_PORT": str(self.port),
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_DB": str(self.db_path),
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "PEERS_UNANSWERED_THRESHOLD_MS": "1",
+                "HUBBOT_CLI_PROBE_MOCK": MOCK_CLI_STATUS_JSON,
+                "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
+                "HUBBOT_ROUTINE_INTERVAL_MS": "0",
+            }
+        )
+        for key in (
+            "HUBBOT_PROVIDER",
+            "HUBBOT_AUTH_TYPE",
+            "HUBBOT_MODEL",
+            "HUBBOT_BASE_URL",
+            "HUBBOT_API_KEY",
+            "HUBBOT_RUNTIME",
+            "HUBBOT_RUST_URL",
+            "HUBBOT_RUST_TIMEOUT_MS",
+        ):
+            self.env.pop(key, None)
+        if self.rust is not None:
+            self.env.update(
+                {
+                    "HUBBOT_RUNTIME": "rust",
+                    "HUBBOT_RUST_URL": self.rust.base_url,
+                    "HUBBOT_RUST_TIMEOUT_MS": "3000",
+                }
+            )
+        self.env.update(self.env_overrides)
+        self.broker = subprocess.Popen(
+            ["bun", str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=self.env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.mock_servers: list[MockLLMServer] = []
+        try:
+            _wait_for(self._health_ok, timeout=10.0, description="broker health")
+        except Exception:
+            self._stop_broker()
+            raise
+
+    def tearDown(self) -> None:
+        self._stop_broker()
+        for server in self.mock_servers:
+            server.close()
+        if self.rust is not None:
+            self.rust.close()
+        self.tmp.cleanup()
+
+    def _stop_broker(self) -> None:
+        if getattr(self, "broker", None) is not None and self.broker.poll() is None:
+            self.broker.terminate()
+            try:
+                self.broker.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                self.broker.kill()
+                self.broker.wait(timeout=2)
+
+    def _health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.base}/health", timeout=0.4) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: str | None = TOKEN,
+    ) -> tuple[int, dict[str, Any]]:
+        headers: dict[str, str] = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            status = exc.code
+            exc.close()
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return status, payload
+
+    def sqlite_exec(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def sqlite_one(self, sql: str, params: tuple[Any, ...] = ()) -> Any:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            return conn.execute(sql, params).fetchone()
+        finally:
+            conn.close()
+
+    def create_peer(self, alias: str, role: str = "bot", **extra: Any) -> str:
+        status, payload = self.request(
+            "POST",
+            "/api/peers",
+            {"alias": alias, "kind": "peer", "role": role, "summary": f"{alias} test peer", **extra},
+        )
+        self.assertEqual(status, 201, payload)
+        peer_id = str(payload["id"])
+        if role != "human":
+            self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id = ?", (peer_id,))
+        return peer_id
+
+    def messages(self, room_id: str = "direct:hubbot") -> list[dict[str, Any]]:
+        status, payload = self.request(
+            "GET",
+            f"/api/messages?room_id={urllib.parse.quote(room_id)}&limit=200",
+        )
+        self.assertEqual(status, 200, payload)
+        return list(payload.get("messages") or [])
+
+    def send_to_hubbot(self, human_id: str, text: str) -> int:
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": human_id, "to_id": "hubbot", "room_id": "direct:hubbot", "text": text},
+        )
+        self.assertEqual(status, 201, payload)
+        return int(payload["id"])
+
+    def wait_hub_reply(self, user_message_id: int, timeout: float = 15.0) -> dict[str, Any]:
+        def find() -> dict[str, Any] | None:
+            for message in self.messages():
+                if message.get("from_id") == "hubbot" and message.get("reply_to_id") == user_message_id:
+                    return message
+            return None
+
+        return _wait_for(find, timeout=timeout, description=f"HubBot reply to message {user_message_id}")
+
+    def ask_hubbot(self, human_id: str, text: str, timeout: float = 15.0) -> dict[str, Any]:
+        message_id = self.send_to_hubbot(human_id, text)
+        return self.wait_hub_reply(message_id, timeout=timeout)
+
+    def put_config(self, payload: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return self.request("PUT", "/api/hubbot/config", payload)
+
+    def use_mock_llm(self, mock: MockLLMServer) -> None:
+        self.mock_servers.append(mock)
+        status, payload = self.put_config(
+            {
+                "provider": "openai-compat",
+                "base_url": f"{mock.base_url}/v1",
+                "model": "mock-model",
+                "api_key": "sk-local-rust-proxy-test",
+                "confirm_before_action": False,
+            }
+        )
+        self.assertEqual(status, 200, payload)
+
+
+class RustTurnProxyTests(HubBotRustProxyTestCase):
+    def test_rust_turn_forwarding_runtime_status_and_direct_reply(self) -> None:
+        human = self.create_peer("Owner", "human")
+
+        for path in ("/hubbot/runtime", "/api/hubbot/runtime"):
+            status, runtime = self.request("GET", path)
+            self.assertEqual(status, 200, runtime)
+            self.assertTrue(runtime["ok"])
+            self.assertEqual(runtime["runtime"], "rust")
+            self.assertEqual(runtime["rust_url"], self.rust.base_url)
+            self.assertTrue(runtime["rust_healthy"])
+            self.assertEqual(runtime["rust_health"]["runtime"], "rust")
+
+        text = "러스트 사이드카가 이 대화를 처리해줘"
+        message_id = self.send_to_hubbot(human, text)
+        reply = self.wait_hub_reply(message_id)
+        self.assertEqual(reply["text"], "rust sidecar reply")
+        self.assertEqual(reply["from_id"], "hubbot")
+        self.assertEqual(reply["to_id"], human)
+        self.assertEqual(reply["reply_to_id"], message_id)
+        row = self.sqlite_one("SELECT room_id, delivered, from_alias FROM messages WHERE id = ?", (reply["id"],))
+        self.assertEqual(row[0], "direct:hubbot")
+        self.assertEqual(row[1], 1)
+        self.assertEqual(row[2], "허브봇")
+
+        turns = self.rust.received("POST", "/internal/turn")
+        self.assertEqual(len(turns), 1, turns)
+        turn = turns[0]
+        self.assertEqual(turn["headers"].get("authorization"), f"Bearer {TOKEN}")
+        body = turn["body"]
+        self.assertEqual(body["sender_id"], human)
+        self.assertEqual(body["text"], text)
+        self.assertEqual(body["message_id"], message_id)
+        self.assertIs(body["voice_call"], False)
+        self.assertIsInstance(body["config"], dict)
+        self.assertIsInstance(body["mode"], str)
+        self.assertIsInstance(body["history"], list)
+
+        health_checks = self.rust.received("GET", "/health")
+        self.assertTrue(health_checks, "runtime probe never reached the Rust sidecar")
+        self.assertEqual(health_checks[0]["headers"].get("authorization"), f"Bearer {TOKEN}")
+
+
+class RustFallbackTests(HubBotRustProxyTestCase):
+    def test_sidecar_500_automatically_falls_back_to_bun_engine(self) -> None:
+        human = self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("bun fallback reply")])
+        self.use_mock_llm(mock)
+        self.rust.turn_status = 500
+
+        message_id = self.send_to_hubbot(human, "사이드카가 실패하면 Bun으로 처리해줘")
+        reply = self.wait_hub_reply(message_id)
+        self.assertIn("bun fallback reply", reply["text"])
+        self.assertEqual(reply["from_id"], "hubbot")
+        self.assertEqual(reply["reply_to_id"], message_id)
+
+        turns = self.rust.received("POST", "/internal/turn")
+        self.assertEqual(len(turns), 1, turns)
+        self.assertTrue(mock.requests, "Bun fallback never called the configured LLM")
+
+    def test_detached_rust_turn_is_accepted_without_bun_fallback(self) -> None:
+        human = self.create_peer("Owner", "human")
+        mock = MockLLMServer()
+        self.use_mock_llm(mock)
+        self.rust.turn_payload = {"ok": True, "text": "", "detached": True, "job_id": 42}
+
+        message_id = self.send_to_hubbot(human, "오래 걸리는 작업을 백그라운드로 시작해줘")
+        _wait_for(
+            lambda: self.rust.received("POST", "/internal/turn"),
+            timeout=5.0,
+            description="detached Rust turn",
+        )
+        time.sleep(0.75)
+
+        self.assertFalse(mock.requests, "detached Rust turn duplicated into the Bun engine")
+        self.assertFalse(
+            any(
+                message.get("from_id") == "hubbot" and message.get("reply_to_id") == message_id
+                for message in self.messages()
+            ),
+            "detached Rust turn produced an unexpected immediate reply",
+        )
+
+
+class RustJobsProxyTests(HubBotRustProxyTestCase):
+    def test_jobs_aliases_require_bearer_and_proxy_list_create_message_cancel(self) -> None:
+        for method, path, body in (
+            ("GET", "/hubbot/jobs", None),
+            ("GET", "/api/hubbot/jobs", None),
+            ("POST", "/hubbot/jobs", {"title": "unauth"}),
+            ("POST", "/api/hubbot/jobs/job-1/message", {"text": "unauth"}),
+            ("POST", "/hubbot/jobs/job-1/cancel", None),
+        ):
+            with self.subTest(method=method, path=path):
+                status, payload = self.request(method, path, body, token=None)
+                self.assertEqual(status, 401, payload)
+
+        status, hub_list = self.request("GET", "/hubbot/jobs?status=running&limit=7")
+        self.assertEqual(status, 200, hub_list)
+        self.assertTrue(hub_list["ok"])
+        self.assertEqual(hub_list["runtime"], "rust")
+        self.assertEqual(hub_list["jobs"], [])
+        self.assertEqual(hub_list["query"], "status=running&limit=7")
+
+        status, api_list = self.request("GET", "/api/hubbot/jobs?limit=3&status=done")
+        self.assertEqual(status, 200, api_list)
+        self.assertEqual(api_list["query"], "status=done&limit=3")
+
+        status, created = self.request("POST", "/hubbot/jobs", {"title": "write release notes", "input": "draft"})
+        self.assertEqual(status, 200, created)
+        self.assertTrue(created["ok"])
+        job_id = created["job"]["id"]
+        self.assertEqual(created["job"]["input"]["title"], "write release notes")
+
+        status, created_via_api = self.request("POST", "/api/hubbot/jobs", {})
+        self.assertEqual(status, 200, created_via_api)
+        self.assertTrue(created_via_api["ok"])
+
+        status, messaged = self.request("POST", f"/hubbot/jobs/{job_id}/message", {"text": "continue"})
+        self.assertEqual(status, 200, messaged)
+        self.assertEqual(messaged["job_id"], job_id)
+        self.assertEqual(messaged["action"], "message")
+        self.assertEqual(messaged["echo"]["text"], "continue")
+
+        # Cloudflare-style bodyless POSTs must also proxy cleanly.
+        status, cancelled = self.request("POST", f"/api/hubbot/jobs/{job_id}/cancel")
+        self.assertEqual(status, 200, cancelled)
+        self.assertEqual(cancelled["job_id"], job_id)
+        self.assertEqual(cancelled["action"], "cancel")
+
+        proxied_paths = [(request["method"], request["path"]) for request in self.rust.requests]
+        self.assertIn(("GET", "/internal/jobs"), proxied_paths)
+        self.assertIn(("POST", "/internal/jobs"), proxied_paths)
+        self.assertIn(("POST", f"/internal/jobs/{job_id}/message"), proxied_paths)
+        self.assertIn(("POST", f"/internal/jobs/{job_id}/cancel"), proxied_paths)
+        for request in self.rust.requests:
+            self.assertEqual(request["headers"].get("authorization"), f"Bearer {TOKEN}")
+
+
+class BunRuntimeJobsTests(HubBotRustProxyTestCase):
+    use_rust_mock = False
+    env_overrides = {"HUBBOT_RUNTIME": "bun"}
+
+    def test_bun_runtime_returns_clean_empty_job_list_and_never_proxies(self) -> None:
+        for path in ("/hubbot/jobs", "/api/hubbot/jobs"):
+            status, payload = self.request("GET", path)
+            self.assertEqual(status, 200, payload)
+            self.assertEqual(payload, {"ok": True, "jobs": [], "runtime": "bun"})
+
+        for path in ("/hubbot/jobs", "/api/hubbot/jobs"):
+            status, payload = self.request("POST", path, {"title": "not in bun"})
+            self.assertEqual(status, 503, payload)
+            self.assertEqual(payload["error"], "rust_runtime_unavailable")
+
+        status, payload = self.request("POST", "/hubbot/jobs/job-1/cancel")
+        self.assertEqual(status, 503, payload)
+        self.assertEqual(payload["error"], "rust_runtime_unavailable")
+
+
+class RustInternalEndpointTests(HubBotRustProxyTestCase):
+    def test_internal_context_post_and_snapshot_hubbot_contract(self) -> None:
+        human = self.create_peer("Owner", "human")
+
+        status, payload = self.request("GET", "/hubbot/internal/context", token=None)
+        self.assertEqual(status, 401, payload)
+        status, payload = self.request("POST", "/hubbot/internal/post", {"text": "unauth"}, token=None)
+        self.assertEqual(status, 401, payload)
+
+        status, context = self.request("GET", "/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        self.assertEqual(set(context.keys()), INTERNAL_CONTEXT_KEYS)
+        self.assertIsInstance(context["config"], dict)
+        self.assertIsInstance(context["mode"], str)
+        self.assertTrue(any(peer.get("id") == human for peer in context["peers"]))
+
+        status, api_context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, api_context)
+        self.assertEqual(set(api_context.keys()), INTERNAL_CONTEXT_KEYS)
+
+        status, posted = self.request(
+            "POST",
+            "/hubbot/internal/post",
+            {"text": "Rust job completion feedback", "room_id": "direct:hubbot"},
+        )
+        self.assertEqual(status, 200, posted)
+        self.assertTrue(posted["ok"])
+        message_id = int(posted["message_id"])
+        row = self.sqlite_one(
+            "SELECT from_id, to_id, text, room_id, delivered, from_alias FROM messages WHERE id = ?",
+            (message_id,),
+        )
+        self.assertEqual(row[0], "hubbot")
+        self.assertEqual(row[1], human)
+        self.assertEqual(row[2], "Rust job completion feedback")
+        self.assertEqual(row[3], "direct:hubbot")
+        self.assertEqual(row[4], 1)
+        self.assertEqual(row[5], "허브봇")
+
+        status, api_posted = self.request(
+            "POST",
+            "/api/hubbot/internal/post",
+            {"text": "API alias feedback", "room_id": "direct:hubbot"},
+        )
+        self.assertEqual(status, 200, api_posted)
+        self.assertTrue(api_posted["ok"])
+
+        status, snapshot = self.request("GET", "/api/snapshot")
+        self.assertEqual(status, 200, snapshot)
+        self.assertEqual(set(snapshot["hubbot"].keys()), SNAPSHOT_HUBBOT_KEYS)
+
+
+if __name__ == "__main__":
+    unittest.main()
