@@ -8,7 +8,7 @@
 
 use crate::broker_client::{BrokerClient, BrokerContext};
 use crate::config::HubBotConfig;
-use crate::decision::{DecisionEngine, DecisionTelemetry, Tier0Intent};
+use crate::decision::{DecisionEngine, DecisionMode, DecisionTelemetry, Tier0Intent};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
 use crate::jobs::{
     HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool,
@@ -806,19 +806,19 @@ impl HubBotEngine {
     }
 
     async fn try_decision_fast_path(&self, input: &str, context: &BrokerContext) -> Option<String> {
-        if !context
-            .config
-            .decision_mode
-            .trim()
-            .eq_ignore_ascii_case("on")
-        {
+        let engine = DecisionEngine::from_config(&context.config);
+        let mode = engine.mode();
+        if mode == DecisionMode::Off {
             return None;
         }
-        let engine =
-            DecisionEngine::from_config(&context.config).with_timeout(Duration::from_millis(250));
+        let timeout = engine.recommended_fast_path_timeout();
+        let engine = engine.with_timeout(timeout);
         let outcome = engine.evaluate(input).await;
         self.merge_decision_stats(&engine.telemetry_snapshot());
-        if !outcome.apply || outcome.confidence < 0.95 {
+        if mode != DecisionMode::On
+            || !outcome.apply
+            || outcome.confidence < context.config.effective_decision_threshold().max(0.85)
+        {
             return None;
         }
         match outcome.intent? {
@@ -2164,5 +2164,226 @@ mod tests {
         let missing_key_resp = engine.handle_turn(missing_key_req).await;
         assert!(!missing_key_resp.ok);
         assert!(missing_key_resp.text.is_empty());
+    }
+
+    struct DelayedSystemOneServer {
+        base_url: String,
+        requests: Arc<AtomicUsize>,
+        task: JoinHandle<()>,
+    }
+
+    impl DelayedSystemOneServer {
+        async fn start(delay: Duration, response_json: Value) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind delayed systemone listener");
+            let addr = listener.local_addr().expect("delayed systemone addr");
+            let requests = Arc::new(AtomicUsize::new(0));
+            let seen = Arc::clone(&requests);
+            let body = serde_json::to_string(&response_json).expect("serialize response");
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let seen = Arc::clone(&seen);
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let mut raw = Vec::new();
+                        let mut header_end = None;
+                        for _ in 0..64 {
+                            let Ok(read) = socket.read(&mut buf).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..read]);
+                            if header_end.is_none() {
+                                header_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                            }
+                            if let Some(end) = header_end {
+                                let head = String::from_utf8_lossy(&raw[..end]);
+                                let content_len = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if raw.len() >= end + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        if header_end.is_none() {
+                            return;
+                        }
+                        seen.fetch_add(1, Ordering::SeqCst);
+                        sleep(delay).await;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                task,
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for DelayedSystemOneServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_systemone_350ms_latency_succeeds_in_on_mode() {
+        let systemone = DelayedSystemOneServer::start(
+            Duration::from_millis(350),
+            json!({
+                "model": "jev-test",
+                "answers": {
+                    "route": {
+                        "type": "choice",
+                        "choice": "task_ops",
+                        "confidence": 0.92,
+                        "probabilities": {
+                            "fast_status": 0.01,
+                            "task_ops": 0.92,
+                            "room_intel": 0.02,
+                            "fleet_infra": 0.02,
+                            "routine_ops": 0.01,
+                            "full_agent": 0.02
+                        }
+                    }
+                },
+                "usage": {"input_tokens": 10, "output_tokens": 0}
+            }),
+        )
+        .await;
+        let llm =
+            MockHttpServer::start(|_| (200, openai_response_text("메인 에이전트 응답"))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut config = test_config(&llm.url("/v1"));
+        config.decision_mode = "on".to_owned();
+        config.decision_provider = "jev-typesafe".to_owned();
+        config.decision_model = "jev-test".to_owned();
+        config.decision_base_url = systemone.base_url.clone();
+        config.decision_api_key = "ts-test-key".to_owned();
+
+        let response = engine
+            .handle_turn(turn_request("배포 일정과 담당자를 정리해줘", config))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.text.contains("메인 에이전트 응답"));
+        assert_eq!(systemone.request_count(), 1);
+        let stats = engine.decision_stats();
+        assert_eq!(stats.errors, 0, "350ms remote System-1 must not time out");
+        assert!(stats.tier1_calls >= 1);
+        assert_eq!(stats.on_calls, 1);
+    }
+
+    #[tokio::test]
+    async fn shadow_mode_records_telemetry_and_falls_through_to_foreground_loop() {
+        let systemone = MockHttpServer::start(|_| {
+            (
+                200,
+                json!({
+                    "model": "jev-test",
+                    "answers": {
+                        "route": {
+                            "type": "choice",
+                            "choice": "fast_status",
+                            "confidence": 0.99,
+                            "probabilities": {
+                                "fast_status": 0.99,
+                                "task_ops": 0.0,
+                                "room_intel": 0.0,
+                                "fleet_infra": 0.0,
+                                "routine_ops": 0.0,
+                                "full_agent": 0.01
+                            }
+                        }
+                    },
+                    "usage": {"input_tokens": 8, "output_tokens": 0}
+                }),
+            )
+        })
+        .await;
+        let llm =
+            MockHttpServer::start(|_| (200, openai_response_text("포그라운드 LLM 응답"))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [{"id": "bot-1", "alias": "헌터", "status": "online"}]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut config = test_config(&llm.url("/v1"));
+        config.decision_mode = "shadow".to_owned();
+        config.decision_provider = "jev-typesafe".to_owned();
+        config.decision_model = "jev-test".to_owned();
+        config.decision_base_url = systemone.base_url.clone();
+        config.decision_api_key = "ts-test-key".to_owned();
+
+        // Tier-1 input in shadow mode records shadow + tier1 telemetry and falls through.
+        let tier1_resp = engine
+            .handle_turn(turn_request(
+                "이번 주 배포 현황을 종합 분석해줘",
+                config.clone(),
+            ))
+            .await;
+        assert!(tier1_resp.ok, "unexpected response: {tier1_resp:?}");
+        assert!(tier1_resp.text.contains("포그라운드 LLM 응답"));
+        assert_eq!(systemone.requests().len(), 1);
+        let stats_after_tier1 = engine.decision_stats();
+        assert!(stats_after_tier1.shadow_calls >= 1);
+        assert_eq!(stats_after_tier1.tier1_calls, 1);
+        assert_eq!(stats_after_tier1.errors, 0);
+
+        // Even a deterministic Tier-0 input must never short-circuit in shadow mode.
+        let tier0_resp = engine
+            .handle_turn(turn_request("봇 상태 알려줘", config))
+            .await;
+        assert!(tier0_resp.ok, "unexpected response: {tier0_resp:?}");
+        assert!(tier0_resp.text.contains("포그라운드 LLM 응답"));
+        let stats_after_tier0 = engine.decision_stats();
+        assert_eq!(stats_after_tier0.shadow_calls, 2);
+        assert_eq!(stats_after_tier0.tier0_skips, 1);
+        assert_eq!(stats_after_tier0.errors, 0);
+        assert_eq!(llm.requests().len(), 2);
     }
 }
