@@ -1081,6 +1081,35 @@ body.board-mode #workspace,body.board-mode #instrumentsBar,body.board-mode #view
 .hubbot-routine-empty-title{margin:0 0 4px;font-size:12px;font-weight:700;color:var(--text)}
 .hubbot-routine-empty-body{margin:0 0 8px}
 @media(prefers-reduced-motion:reduce){.hubbot-needs-bar{transition:none}}
+/* --- HubBot background jobs panel --- */
+#hubbotTabJobs{display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.hubbot-tab-count{display:inline-flex;align-items:center;justify-content:center;min-width:18px;height:18px;padding:0 5px;border-radius:var(--r-pill);border:1px solid var(--work-stroke);background:var(--work-bg);color:var(--work-text);font-size:10px;font-weight:700;line-height:1;font-variant-numeric:tabular-nums}
+.hubbot-jobs-head{display:grid;gap:8px;padding:10px;border:1px solid var(--border);border-radius:var(--r-md);background:var(--input-bg)}
+.hubbot-jobs-status-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.hubbot-job-runtime-pill{display:inline-flex;align-items:center;gap:5px;padding:2px 9px;border:1px solid var(--border);border-radius:var(--r-pill);background:var(--panel-card-head);color:var(--soft);font-size:10.5px;font-weight:700;white-space:nowrap}
+.hubbot-job-runtime-pill.is-healthy{border-color:var(--ok-border);color:var(--success-text)}
+.hubbot-job-runtime-pill.is-fallback{border-color:var(--warn-border);background:var(--notice-bg);color:var(--notice-text)}
+.hubbot-job-runtime-pill.is-bun{border-color:var(--border);color:var(--soft)}
+.hubbot-jobs-counters{flex:1 1 auto;font-size:11.5px;font-weight:600;color:var(--text);font-variant-numeric:tabular-nums}
+.hubbot-jobs-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.hubbot-job-filter{min-height:28px;padding:4px 10px;border:1px solid var(--border);border-radius:var(--r-pill);background:transparent;color:var(--soft);font-size:11px;font-weight:600;cursor:pointer;font-variant-numeric:tabular-nums}
+.hubbot-job-filter[aria-pressed="true"]{border-color:var(--cyan);background:var(--panel-card-head);color:var(--text);font-weight:700}
+.hubbot-job-filter:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.hubbot-ops-badge.st-queued{border-color:var(--warn-border);color:var(--notice-text)}
+.hubbot-ops-badge.st-completed{border-color:var(--ok-border);color:var(--success-text)}
+.hubbot-ops-badge.st-failed{border-color:var(--danger-border);color:var(--error-text)}
+.hubbot-job-meta{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;line-height:1.45;color:var(--soft);font-variant-numeric:tabular-nums}
+.hubbot-job-batch{font-variant-numeric:tabular-nums}
+.hubbot-job-detail{margin:0;font-size:11.5px;line-height:1.5;color:var(--text);text-wrap:pretty;overflow-wrap:anywhere;white-space:pre-wrap}
+.hubbot-job-error{margin:0;padding:6px 8px;border:1px solid var(--danger-border);border-radius:var(--r-sm);background:var(--panel-card-head);color:var(--error-text);font-size:11px;line-height:1.45;text-wrap:pretty;overflow-wrap:anywhere}
+.hubbot-job-notes{margin:0;font-size:11px;line-height:1.45;color:var(--soft);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.hubbot-job-steer{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:2px}
+.hubbot-job-steer-input{flex:1 1 170px;min-width:0;min-height:32px;padding:5px 9px;border:1px solid var(--border);border-radius:var(--r-sm);background:var(--panel-card-head);color:var(--text);font-size:12px}
+.hubbot-job-steer-input:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
+.hubbot-job-steer-input[aria-invalid="true"]{border-color:var(--danger-border)}
+.hubbot-job-inline-err{margin:2px 0 0;font-size:11px;line-height:1.45;color:var(--error-text);text-wrap:pretty;overflow-wrap:anywhere}
+.hubbot-jobs-empty-title{margin:0 0 4px;font-size:12px;font-weight:700;color:var(--text);text-wrap:balance}
+.hubbot-jobs-empty-body{margin:0 0 8px;text-wrap:pretty}
 
 /* --- Chat document cards: full-width bot documents, structured HubBot report cards, 1-line alert strip & clean working bar --- */
 :root{--msg-doc-bg:#111a26;--msg-doc-card:#16202e;--msg-doc-ink:#e8eef8;--msg-doc-muted:#9fb0c8;--msg-doc-quote:#4c9bff;--msg-doc-hairline:#25344a;--msg-user-bg:#1b3a5c;--msg-user-ink:#eaf3ff;--hrc-amber-bg:#2a2113;--hrc-amber-border:#6b5225;--hrc-amber-ink:#f6c87c;--hrc-primary-bg:#1B73E8;--hrc-primary-ink:#ffffff;--kt-right-bg:#1b3a5c;--kt-right-text:#eaf3ff}
@@ -3615,6 +3644,7 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
   <button type="button" id="hubbotTabMemories" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMemories">공유 규칙</button>
   <button type="button" id="hubbotTabMissions" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelMissions">미션</button>
   <button type="button" id="hubbotTabRoutines" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelRoutines">루틴</button>
+  <button type="button" id="hubbotTabJobs" class="hubbot-tab hubbot-tab-extra" role="tab" aria-selected="false" tabindex="-1" aria-controls="hubbotPanelJobs"><span class="hubbot-tab-lbl">작업</span><span id="hubbotTabJobsCount" class="hubbot-tab-count" hidden>0</span></button>
  </div>
  <form id="hubbotSettingsForm" class="form" novalidate>
   <div id="hubbotPanelSub" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabSub" tabindex="0">
@@ -3870,6 +3900,24 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
    </div>
    <div id="hubbotRoutineList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
   </div>
+  <section id="hubbotPanelJobs" class="hubbot-panel" role="tabpanel" aria-labelledby="hubbotTabJobs" tabindex="0" hidden>
+   <p class="hubbot-card-note" id="hubbotJobsIntro">허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.</p>
+   <div id="hubbotJobsHeader" class="hubbot-jobs-head" aria-live="polite">
+    <div class="hubbot-jobs-status-row">
+     <span id="hubbotJobsRuntimePill" class="hubbot-job-runtime-pill is-bun">Bun 기본 모드</span>
+     <span id="hubbotJobsCounters" class="hubbot-jobs-counters">실행 중 0 · 대기 0 · 전체 0</span>
+     <button type="button" id="hubbotJobsRefreshBtn" aria-label="백그라운드 작업 새로고침"><span class="kub-ico-slot" data-kub-ico="refresh" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">새로고침</span></button>
+    </div>
+    <div id="hubbotJobsFilters" class="hubbot-jobs-filters" role="group" aria-label="작업 상태 필터">
+     <button type="button" id="hubbotJobFilterAll" class="hubbot-job-filter" data-job-filter="all" aria-pressed="true">전체</button>
+     <button type="button" id="hubbotJobFilterActive" class="hubbot-job-filter" data-job-filter="active" aria-pressed="false">진행 중</button>
+     <button type="button" id="hubbotJobFilterCompleted" class="hubbot-job-filter" data-job-filter="completed" aria-pressed="false">완료</button>
+     <button type="button" id="hubbotJobFilterFailed" class="hubbot-job-filter" data-job-filter="failed_cancelled" aria-pressed="false">실패/취소</button>
+    </div>
+   </div>
+   <div id="hubbotJobsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
+   <div id="hubbotJobList" class="hubbot-ops-list" role="list" aria-live="polite"></div>
+  </section>
   <div id="hubbotSettingsStatus" class="inline-status" role="status" aria-live="polite" hidden></div>
   <div class="svc-guide-foot">
    <button type="button" id="hubbotTestBtn"><span class="kub-ico-slot" data-kub-ico="plug" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">연결 테스트</span></button>
@@ -4059,6 +4107,7 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
     <button type="button" id="hubbotNeedsYouMemBtn" class="hubbot-needs-pill"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">공유 규칙 (0)</span></button>
     <button type="button" id="hubbotNeedsYouMissionBtn" class="hubbot-needs-pill"><span class="kub-ico-slot" data-kub-ico="rocket" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">미션 (0)</span></button>
     <button type="button" id="hubbotNeedsYouRoutineBtn" class="hubbot-needs-pill"><span class="kub-ico-slot" data-kub-ico="clock" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">루틴 (0)</span></button>
+    <button type="button" id="hubbotNeedsYouJobsBtn" class="hubbot-needs-pill" hidden><span class="kub-ico-slot" data-kub-ico="bolt" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">작업 (0)</span></button>
    </div>
   </div>
   <div class="ktm-log-wrap">
@@ -14797,10 +14846,12 @@ function applyStaticLang() {
  setTxt('#hubbotTabMemories', '공유 규칙', 'Shared Rules');
  setTxt('#hubbotTabMissions', '미션', 'Missions');
  setTxt('#hubbotTabRoutines', '루틴', 'Routines');
+ setTxt('#hubbotTabJobs .hubbot-tab-lbl', '작업', 'Jobs');
  setTxt('#hubbotNeedsYouScanBtn .kub-lbl', '지금 점검', 'Scan now');
  setTxt('#hubbotNeedsYouMemBtn .kub-lbl', '공유 규칙 (0)', 'Rules (0)');
  setTxt('#hubbotNeedsYouMissionBtn .kub-lbl', '미션 (0)', 'Missions (0)');
  setTxt('#hubbotNeedsYouRoutineBtn .kub-lbl', '루틴 (0)', 'Routines (0)');
+ setTxt('#hubbotNeedsYouJobsBtn .kub-lbl', '작업 (0)', 'Jobs (0)');
  setTxt('#hubbotNeedsYouBadge', '확인 필요 0건', '0 need you');
  setTxt('#hubbotNeedsYouSummary', '모든 봇 정상', 'All bots healthy');
  setTxt('#hubbotProactiveWatchdogLabel', '능동 멈춤·장애 감지', 'Proactive stall & failure watchdog');
@@ -14854,6 +14905,14 @@ function applyStaticLang() {
  setTxt('#hubbotRoutineNotify option[value="changes_only"]', '변경·막힘 시만', 'Changes & blockers only');
  setTxt('#hubbotRoutineNotify option[value="always"]', '항상 보고', 'Always report');
  setTxt('#hubbotRoutineNotify option[value="on_blocker"]', '막힘 시만', 'Blockers only');
+ setTxt('#hubbotJobsIntro', '허브봇이 백그라운드에서 실행 중인 작업을 확인하고, 진행 중에 중간 지시를 보내거나 취소할 수 있습니다.', 'Inspect HubBot background jobs, send mid-flight steering instructions, or cancel active work.');
+ setTxt('#hubbotJobsRefreshBtn .kub-lbl', '새로고침', 'Refresh');
+ if ($('hubbotJobsRefreshBtn')) $('hubbotJobsRefreshBtn').setAttribute('aria-label', t('백그라운드 작업 새로고침', 'Refresh background jobs'));
+ if ($('hubbotJobsFilters')) $('hubbotJobsFilters').setAttribute('aria-label', t('작업 상태 필터', 'Job status filter'));
+ setTxt('#hubbotJobFilterAll', '전체', 'All');
+ setTxt('#hubbotJobFilterActive', '진행 중', 'Active');
+ setTxt('#hubbotJobFilterCompleted', '완료', 'Completed');
+ setTxt('#hubbotJobFilterFailed', '실패/취소', 'Failed/Cancelled');
  setTxt('#hubbotEvolutionsTitle', 'RRSI 자기진화 제안', 'RRSI self-evolution proposals');
  setTxt('#hubbotEvolutionsHint', '제안을 승인하면 기억에 반영되고, 거절하거나 정리하면 목록에서 상태가 바뀝니다.', 'Approving writes the proposal into memory; rejecting or pruning updates its status.');
  if ($('hubbotNeedsYouBar')) $('hubbotNeedsYouBar').setAttribute('aria-label', t('허브봇 확인 필요 요약', 'HubBot needs-you summary'));
@@ -15149,6 +15208,7 @@ function applyStaticLang() {
  if (typeof syncR5StaticLang === 'function') syncR5StaticLang();
  if (typeof renderKtmOutboxBar === 'function') renderKtmOutboxBar();
  if (typeof renderHubBotRoutines === 'function') renderHubBotRoutines();
+ if (typeof renderHubBotJobs === 'function') renderHubBotJobs();
  if (typeof syncHubBotRoutineKindUi === 'function') syncHubBotRoutineKindUi();
  if (typeof renderKtmUnansweredJumpBar === 'function') renderKtmUnansweredJumpBar();
  if (typeof syncDensityBtnUi === 'function') syncDensityBtnUi();
@@ -30646,8 +30706,10 @@ let hubBotSettingsReturnFocus = null;
 let hubBotWelcomeAttempted = false;
 const HUBBOT_TAB_IDS = ['hubbotTabSub', 'hubbotTabKey', 'hubbotTabOps', 'hubbotTabMemories', 'hubbotTabMissions'];
 HUBBOT_TAB_IDS.push('hubbotTabRoutines');
+HUBBOT_TAB_IDS.push('hubbotTabJobs');
 const HUBBOT_PANEL_IDS = ['hubbotPanelSub', 'hubbotPanelKey', 'hubbotPanelOps', 'hubbotPanelMemories', 'hubbotPanelMissions'];
 HUBBOT_PANEL_IDS.push('hubbotPanelRoutines');
+HUBBOT_PANEL_IDS.push('hubbotPanelJobs');
 
 function hubBotSnapshot() {
  const fromDisplayed = displayed && displayed.hubbot ? displayed.hubbot : null;
@@ -30822,6 +30884,7 @@ function activateHubBotTab(tabId, moveFocus = false) {
  if (target === 'hubbotTabOps') void loadHubBotSkills();
  if (target === 'hubbotTabMemories') { void loadHubBotDreamHistory(); void loadHubBotEvolutions(); }
  if (target === 'hubbotTabRoutines') void loadHubBotRoutines();
+ if (target === 'hubbotTabJobs') void loadHubBotJobs(true);
 }
 async function loadHubBotConfig(force = false) {
  if (hubBotConfigCache && !force) return hubBotConfigCache;
@@ -30867,6 +30930,7 @@ function syncHubBotDialog() {
  renderHubBotMemories();
  renderHubBotMissions();
  renderHubBotRoutines();
+ renderHubBotJobs();
 }
 function renderHubBotSubCards() {
  const host = $('hubbotSubCards');
@@ -30955,6 +31019,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
  renderHubBotMemories();
  renderHubBotMissions();
  renderHubBotRoutines();
+ renderHubBotJobs();
  try {
   await loadHubBotConfig(true);
   syncHubBotDialog();
@@ -30967,6 +31032,7 @@ async function openHubBotSettingsDialog(trigger = null, tabId = 'hubbotTabSub') 
  void loadHubBotSkills(true);
  void loadHubBotDreamHistory(true);
  void loadHubBotEvolutions(true);
+ if (tabId !== 'hubbotTabJobs') void loadHubBotJobs(false);
 }
 function closeHubBotSettingsDialog() {
  const dlg = $('hubbotSettingsDialog');
@@ -31461,6 +31527,12 @@ function renderHubBotNeedsYouBar() {
  setKubBtnLabel('hubbotNeedsYouMemBtn', t('공유 규칙 (' + memCount + ')', 'Rules (' + memCount + ')'));
  setKubBtnLabel('hubbotNeedsYouMissionBtn', t('미션 (' + missionCount + ')', 'Missions (' + missionCount + ')'));
  setKubBtnLabel('hubbotNeedsYouRoutineBtn', t('루틴 (' + hubBotRoutinesCache.length + ')', 'Routines (' + hubBotRoutinesCache.length + ')'));
+ const activeJobCount = typeof hubBotActiveJobCount === 'function' ? hubBotActiveJobCount() : 0;
+ const jobsNeedBtn = $('hubbotNeedsYouJobsBtn');
+ if (jobsNeedBtn) {
+  jobsNeedBtn.hidden = activeJobCount === 0;
+  setKubBtnLabel('hubbotNeedsYouJobsBtn', t('작업 (' + activeJobCount + ')', 'Jobs (' + activeJobCount + ')'));
+ }
  const toggle = $('hubbotNeedsYouToggle');
  if (toggle) {
   const expanded = !bar.classList.contains('is-collapsed');
@@ -32488,6 +32560,523 @@ function renderHubBotRoutines() {
  }
 }
 // --- HubBot routines (end) ---
+/* HUBBOT_JOBS_START */
+const HUBBOT_JOB_STATUSES = ['queued', 'running', 'completed', 'failed', 'cancelled'];
+const HUBBOT_JOB_KINDS = ['background', 'subagent', 'detached_turn', 'routine'];
+const HUBBOT_JOB_FILTERS = ['all', 'active', 'completed', 'failed_cancelled'];
+let hubBotJobsCache = [];
+let hubBotRuntimeCache = null;
+let hubBotJobsAvailable = true;
+let hubBotJobsLoading = false;
+let hubBotJobFilter = 'all';
+let hubBotJobErrors = {};
+let hubBotJobSteerDrafts = {};
+function parseHubBotSteeringNotes(raw) {
+ if (Array.isArray(raw)) {
+  return raw.map(entry => {
+   if (typeof entry === 'string') return entry.trim();
+   const obj = hubBotPlainObject(entry);
+   return obj ? text(obj.message || obj.text || obj.note).trim() : '';
+  }).filter(Boolean);
+ }
+ const str = text(raw).trim();
+ if (!str) return [];
+ try {
+  const parsed = JSON.parse(str);
+  return Array.isArray(parsed) ? parseHubBotSteeringNotes(parsed) : [];
+ } catch {
+  return [];
+ }
+}
+function normalizeHubBotJobStatus(value) {
+ const raw = text(value).trim().toLowerCase();
+ if (raw === 'pending' || raw === 'waiting') return 'queued';
+ if (raw === 'in_progress' || raw === 'active') return 'running';
+ if (raw === 'done' || raw === 'succeeded' || raw === 'ok' || raw === 'success') return 'completed';
+ if (raw === 'error' || raw === 'failure') return 'failed';
+ if (raw === 'canceled') return 'cancelled';
+ return HUBBOT_JOB_STATUSES.indexOf(raw) >= 0 ? raw : 'queued';
+}
+function normalizeHubBotJob(raw, fallbackId = '') {
+ const src = hubBotPlainObject(raw) || {};
+ const rawId = src.id != null ? src.id : (src.job_id != null ? src.job_id : fallbackId);
+ const id = text(rawId).trim();
+ const kindRaw = text(src.kind || src.job_kind).trim().toLowerCase();
+ const kind = HUBBOT_JOB_KINDS.indexOf(kindRaw) >= 0 ? kindRaw : 'background';
+ const statusVal = normalizeHubBotJobStatus(src.status || src.state);
+ const notesRaw = Array.isArray(src.steering_notes) ? src.steering_notes : src.steering_notes_json;
+ const notes = parseHubBotSteeringNotes(notesRaw);
+ const notesJson = typeof src.steering_notes_json === 'string' && src.steering_notes_json.trim()
+  ? src.steering_notes_json.trim()
+  : JSON.stringify(notes);
+ return {
+  id,
+  kind,
+  status: statusVal,
+  title: text(src.title || src.name).trim(),
+  prompt: text(src.prompt || src.request || src.instruction).trim(),
+  room_id: text(src.room_id || src.source_room_id).trim(),
+  batch_id: text(src.batch_id).trim(),
+  progress_detail: text(src.progress_detail || src.progress).trim(),
+  result_summary: text(src.result_summary || src.summary || src.output).trim(),
+  error: text(src.error || src.last_error).trim(),
+  steering_notes_json: notesJson,
+  steering_notes: notes,
+  requested_by: text(src.requested_by).trim(),
+  allow_safe_outreach: src.allow_safe_outreach === true,
+  created_at: text(src.created_at || src.createdAt).trim(),
+  started_at: text(src.started_at || src.startedAt).trim(),
+  finished_at: text(src.finished_at || src.finishedAt).trim(),
+ };
+}
+function hubBotJobList(res) {
+ const src = hubBotPlainObject(res);
+ const list = Array.isArray(res) ? res : (src ? (Array.isArray(src.jobs) ? src.jobs : (Array.isArray(src.items) ? src.items : (Array.isArray(src.data) ? src.data : []))) : []);
+ const jobs = [];
+ for (let i = 0; i < list.length; i += 1) {
+  const raw = hubBotPlainObject(list[i]);
+  if (!raw) continue;
+  const hasExplicitId = raw.id != null && text(raw.id).trim() !== '' || (raw.job_id != null && text(raw.job_id).trim() !== '');
+  const job = normalizeHubBotJob(raw, '');
+  if (!hasExplicitId && !job.title && !job.prompt) continue;
+  if (!job.id) continue;
+  jobs.push(job);
+ }
+ return jobs;
+}
+function hubBotJobFromResponse(res) {
+ const src = hubBotPlainObject(res) || {};
+ const nested = hubBotPlainObject(src.job);
+ return nested ? normalizeHubBotJob(nested) : null;
+}
+function normalizeHubBotRuntime(runtimeRes, jobsRes = null) {
+ const rSrc = hubBotPlainObject(runtimeRes);
+ const jSrc = hubBotPlainObject(jobsRes);
+ const rawRuntime = text((rSrc && rSrc.runtime) || (jSrc && jSrc.runtime)).trim().toLowerCase();
+ const isRust = rawRuntime === 'rust' || rawRuntime === 'rust-rig';
+ let rustHealthy = false;
+ if (rSrc && typeof rSrc.rust_healthy === 'boolean') {
+  rustHealthy = rSrc.rust_healthy;
+ } else if (rawRuntime === 'rust-rig') {
+  rustHealthy = true;
+ }
+ const rustHealth = rSrc ? hubBotPlainObject(rSrc.rust_health) : null;
+ return {
+  runtime: isRust ? 'rust' : (rawRuntime || 'bun'),
+  raw_runtime: rawRuntime || 'bun',
+  rust_healthy: isRust && rustHealthy,
+  rust_url: rSrc ? text(rSrc.rust_url).trim() : '',
+  rust_health: rustHealth,
+  available: Boolean(rSrc || jSrc),
+ };
+}
+function hubBotRuntimeBadgeInfo(rt) {
+ const info = rt && typeof rt === 'object' ? rt : null;
+ const raw = info ? text(info.runtime || info.raw_runtime).trim().toLowerCase() : '';
+ const isRust = raw === 'rust' || raw === 'rust-rig';
+ if (isRust && info.rust_healthy === true) {
+  return { state: 'healthy', className: 'is-healthy', label: t('Rust 엔진 정상', 'Rust engine healthy') };
+ }
+ if (isRust) {
+  return { state: 'fallback', className: 'is-fallback', label: t('Bun 폴백 대기', 'Bun fallback standby') };
+ }
+ return { state: 'bun', className: 'is-bun', label: t('Bun 기본 모드', 'Bun default mode') };
+}
+function isHubBotJobActive(job) {
+ return Boolean(job && (job.status === 'queued' || job.status === 'running'));
+}
+function hubBotJobCounts(jobs) {
+ const list = Array.isArray(jobs) ? jobs : [];
+ let running = 0;
+ let queued = 0;
+ let completed = 0;
+ let failed = 0;
+ let cancelled = 0;
+ for (const job of list) {
+  if (!job) continue;
+  if (job.status === 'running') running += 1;
+  else if (job.status === 'queued') queued += 1;
+  else if (job.status === 'completed') completed += 1;
+  else if (job.status === 'failed') failed += 1;
+  else if (job.status === 'cancelled') cancelled += 1;
+ }
+ return { running, queued, active: running + queued, completed, failed, cancelled, total: list.length };
+}
+function hubBotActiveJobCount() {
+ const fromList = hubBotJobCounts(hubBotJobsCache).active;
+ if (fromList > 0) return fromList;
+ if (hubBotRuntimeCache && hubBotRuntimeCache.rust_health) {
+  return hubBotCount(hubBotRuntimeCache.rust_health.active_jobs);
+ }
+ return 0;
+}
+function hubBotJobCountersText(counts) {
+ const c = counts || hubBotJobCounts([]);
+ return t(
+  '실행 중 ' + c.running + ' · 대기 ' + c.queued + ' · 전체 ' + c.total,
+  'Running ' + c.running + ' · Queued ' + c.queued + ' · Total ' + c.total
+ );
+}
+function hubBotJobStatusLabel(statusKey) {
+ const key = normalizeHubBotJobStatus(statusKey);
+ if (key === 'running') return t('실행 중', 'Running');
+ if (key === 'completed') return t('완료', 'Completed');
+ if (key === 'failed') return t('실패', 'Failed');
+ if (key === 'cancelled') return t('취소됨', 'Cancelled');
+ return t('대기 중', 'Queued');
+}
+function hubBotJobKindLabel(kind) {
+ const key = text(kind).trim().toLowerCase();
+ if (key === 'subagent') return t('서브에이전트', 'Subagent');
+ if (key === 'detached_turn') return t('분리 실행', 'Detached turn');
+ if (key === 'routine') return t('루틴', 'Routine');
+ return t('백그라운드', 'Background');
+}
+function filterHubBotJobs(jobs, filter = hubBotJobFilter) {
+ const list = Array.isArray(jobs) ? jobs : [];
+ const mode = HUBBOT_JOB_FILTERS.indexOf(filter) >= 0 ? filter : 'all';
+ if (mode === 'active') return list.filter(isHubBotJobActive);
+ if (mode === 'completed') return list.filter(job => job && job.status === 'completed');
+ if (mode === 'failed_cancelled') return list.filter(job => job && (job.status === 'failed' || job.status === 'cancelled'));
+ return list;
+}
+function hubBotJobDateTimeText(value) {
+ const ms = Date.parse(text(value).trim());
+ if (!Number.isFinite(ms)) return '';
+ const at = new Date(ms);
+ const pad = n => String(n).padStart(2, '0');
+ return (at.getMonth() + 1) + '/' + at.getDate() + ' ' + pad(at.getHours()) + ':' + pad(at.getMinutes());
+}
+function hubBotJobDurationText(job, nowMs = Date.now()) {
+ const j = job || {};
+ const startMs = Date.parse(text(j.started_at || j.created_at).trim());
+ if (!Number.isFinite(startMs)) return '';
+ const endMs = j.finished_at ? Date.parse(text(j.finished_at).trim()) : (isHubBotJobActive(j) ? nowMs : NaN);
+ if (!Number.isFinite(endMs) || endMs < startMs) return '';
+ const totalSec = Math.max(0, Math.floor((endMs - startMs) / 1000));
+ const hours = Math.floor(totalSec / 3600);
+ const mins = Math.floor((totalSec % 3600) / 60);
+ const secs = totalSec % 60;
+ if (hours > 0) return hours + 'h ' + String(mins).padStart(2, '0') + 'm';
+ if (mins > 0) return mins + 'm ' + String(secs).padStart(2, '0') + 's';
+ return secs + 's';
+}
+function hubBotJobTimeLine(job, nowMs = Date.now()) {
+ const j = job || {};
+ const stamp = hubBotJobDateTimeText(j.started_at || j.created_at);
+ const dur = hubBotJobDurationText(j, nowMs);
+ if (stamp && dur) return stamp + ' · ' + dur;
+ return stamp || dur || '';
+}
+function hubBotJobErrorMessage(error, fallbackKo, fallbackEn) {
+ const code = typeof hubBotApiStatus === 'function' ? hubBotApiStatus(error) : (error && Number.isFinite(Number(error.status)) ? Number(error.status) : 0);
+ const errCode = error && typeof error === 'object' ? text(error.code).trim() : '';
+ const errMsg = error && typeof error === 'object' ? text(error.message).trim() : '';
+ if (code === 503 || errCode === 'rust_runtime_unavailable' || /rust_runtime_unavailable/i.test(errMsg)) {
+  return t('Rust 백그라운드 엔진을 사용할 수 없습니다 (503). 잠시 후 다시 시도하거나 런타임 상태를 확인해 주세요.', 'Rust background engine is unavailable (503). Try again shortly or check runtime status.');
+ }
+ if (typeof isHubBotEndpointMissing === 'function' && isHubBotEndpointMissing(error)) {
+  return t('이 허브는 백그라운드 작업 API를 지원하지 않습니다.', 'This hub does not support the background jobs API.');
+ }
+ return errMsg || t(fallbackKo, fallbackEn);
+}
+function setHubBotJobFilter(nextFilter) {
+ hubBotJobFilter = HUBBOT_JOB_FILTERS.indexOf(nextFilter) >= 0 ? nextFilter : 'all';
+ renderHubBotJobs();
+}
+function mergeHubBotJobIntoCache(updated) {
+ if (!updated || !updated.id) return;
+ const idx = hubBotJobsCache.findIndex(j => j.id === updated.id);
+ if (idx >= 0) hubBotJobsCache[idx] = { ...hubBotJobsCache[idx], ...updated };
+ else hubBotJobsCache = [updated].concat(hubBotJobsCache);
+}
+async function loadHubBotJobs(force = false) {
+ if (typeof hubBotSnapshot === 'function' && !hubBotSnapshot()) return;
+ if (hubBotJobsLoading) return;
+ if (!force && hubBotRuntimeCache && hubBotJobsCache.length) { renderHubBotJobs(); return; }
+ hubBotJobsLoading = true;
+ const refreshBtn = typeof $ === 'function' ? $('hubbotJobsRefreshBtn') : null;
+ if (refreshBtn) { refreshBtn.disabled = true; refreshBtn.setAttribute('aria-busy', 'true'); }
+ try {
+  const results = await Promise.all([
+   hubBotOptionalGet('/api/hubbot/runtime').catch(error => {
+    if (typeof isHubBotEndpointMissing === 'function' && isHubBotEndpointMissing(error)) return null;
+    return null;
+   }),
+   hubBotOptionalGet('/api/hubbot/jobs?limit=50'),
+  ]);
+  const runtimeRes = results[0];
+  const jobsRes = results[1];
+  if (runtimeRes == null && jobsRes == null) {
+   hubBotJobsAvailable = false;
+   hubBotRuntimeCache = normalizeHubBotRuntime(null, null);
+   hubBotJobsCache = [];
+  } else {
+   hubBotJobsAvailable = true;
+   hubBotRuntimeCache = normalizeHubBotRuntime(runtimeRes, jobsRes);
+   if (jobsRes != null) hubBotJobsCache = hubBotJobList(jobsRes);
+  }
+  if (typeof status === 'function') status('hubbotJobsStatus', '', 'success');
+ } catch (error) {
+  if (typeof isHubBotEndpointMissing === 'function' && isHubBotEndpointMissing(error)) {
+   hubBotJobsAvailable = false;
+   hubBotJobsCache = [];
+  } else if (typeof status === 'function') {
+   status('hubbotJobsStatus', hubBotJobErrorMessage(error, '백그라운드 작업 목록을 불러오지 못했습니다.', 'Could not load background jobs.'), 'error');
+  }
+ } finally {
+  hubBotJobsLoading = false;
+  if (refreshBtn) { refreshBtn.disabled = false; refreshBtn.removeAttribute('aria-busy'); }
+ }
+ renderHubBotJobs();
+ if (typeof renderHubBotNeedsYouBar === 'function') renderHubBotNeedsYouBar();
+}
+async function steerHubBotJob(job, messageText, controls = {}) {
+ if (!job || !job.id) return false;
+ const trimmed = text(messageText).trim();
+ const errNode = controls.errorNode || null;
+ const inputNode = controls.inputNode || null;
+ const btnNode = controls.buttonNode || null;
+ if (!trimmed) {
+  const msg = t('전달할 중간 지시 내용을 입력해 주세요.', 'Enter a steering instruction to send.');
+  hubBotJobErrors[job.id] = msg;
+  if (errNode) { errNode.textContent = msg; errNode.hidden = false; }
+  if (inputNode) {
+   inputNode.setAttribute('aria-invalid', 'true');
+   if (typeof inputNode.focus === 'function') inputNode.focus();
+  }
+  return false;
+ }
+ delete hubBotJobErrors[job.id];
+ if (errNode) { errNode.textContent = ''; errNode.hidden = true; }
+ if (inputNode) inputNode.removeAttribute('aria-invalid');
+ if (btnNode) { btnNode.disabled = true; btnNode.setAttribute('aria-busy', 'true'); }
+ try {
+  const res = await api('/api/hubbot/jobs/' + encodeURIComponent(job.id) + '/message', {
+   method: 'POST',
+   body: JSON.stringify({ message: trimmed }),
+  });
+  delete hubBotJobSteerDrafts[job.id];
+  const updated = hubBotJobFromResponse(res);
+  if (updated) {
+   mergeHubBotJobIntoCache(updated);
+  } else {
+   const nextNotes = (Array.isArray(job.steering_notes) ? job.steering_notes : []).concat([trimmed]);
+   mergeHubBotJobIntoCache({ ...job, steering_notes: nextNotes, steering_notes_json: JSON.stringify(nextNotes) });
+  }
+  if (inputNode) inputNode.value = '';
+  renderHubBotJobs();
+  if (typeof status === 'function') status('hubbotJobsStatus', t('중간 지시를 전달했습니다.', 'Steering instruction sent.'), 'success');
+  return true;
+ } catch (error) {
+  const msg = hubBotJobErrorMessage(error, '중간 지시를 보내지 못했습니다.', 'Could not send the steering instruction.');
+  hubBotJobErrors[job.id] = msg;
+  if (errNode) { errNode.textContent = msg; errNode.hidden = false; }
+  if (inputNode) inputNode.setAttribute('aria-invalid', 'true');
+  if (btnNode) { btnNode.disabled = false; btnNode.removeAttribute('aria-busy'); }
+  return false;
+ }
+}
+async function cancelHubBotJob(job, controls = {}) {
+ if (!job || !job.id) return false;
+ const label = job.title || ('#' + job.id);
+ const confirmed = window.confirm(t(
+  '"' + label + '" 백그라운드 작업을 취소할까요? 진행 중인 작업은 중단되며 되돌릴 수 없습니다.',
+  'Cancel background job "' + label + '"? In-progress work will stop and cannot be undone.'
+ ));
+ if (!confirmed) return false;
+ const errNode = controls.errorNode || null;
+ const btnNode = controls.buttonNode || null;
+ delete hubBotJobErrors[job.id];
+ if (errNode) { errNode.textContent = ''; errNode.hidden = true; }
+ if (btnNode) { btnNode.disabled = true; btnNode.setAttribute('aria-busy', 'true'); }
+ try {
+  const res = await api('/api/hubbot/jobs/' + encodeURIComponent(job.id) + '/cancel', {
+   method: 'POST',
+   body: JSON.stringify({}),
+  });
+  delete hubBotJobSteerDrafts[job.id];
+  const updated = hubBotJobFromResponse(res);
+  if (updated) mergeHubBotJobIntoCache(updated);
+  else mergeHubBotJobIntoCache({ ...job, status: 'cancelled' });
+  renderHubBotJobs();
+  if (typeof renderHubBotNeedsYouBar === 'function') renderHubBotNeedsYouBar();
+  if (typeof status === 'function') status('hubbotJobsStatus', t('백그라운드 작업을 취소했습니다.', 'Background job cancelled.'), 'success');
+  return true;
+ } catch (error) {
+  const msg = hubBotJobErrorMessage(error, '작업을 취소하지 못했습니다.', 'Could not cancel the job.');
+  hubBotJobErrors[job.id] = msg;
+  if (errNode) { errNode.textContent = msg; errNode.hidden = false; }
+  if (btnNode) { btnNode.disabled = false; btnNode.removeAttribute('aria-busy'); }
+  return false;
+ }
+}
+function renderHubBotJobs() {
+ const counts = hubBotJobCounts(hubBotJobsCache);
+ const tabCount = typeof $ === 'function' ? $('hubbotTabJobsCount') : null;
+ if (tabCount) {
+  const activeCount = hubBotActiveJobCount();
+  tabCount.textContent = String(activeCount);
+  tabCount.hidden = activeCount === 0;
+ }
+ const pill = typeof $ === 'function' ? $('hubbotJobsRuntimePill') : null;
+ if (pill) {
+  const badgeInfo = hubBotRuntimeBadgeInfo(hubBotRuntimeCache);
+  pill.className = 'hubbot-job-runtime-pill ' + badgeInfo.className;
+  pill.textContent = badgeInfo.label;
+ }
+ const countersEl = typeof $ === 'function' ? $('hubbotJobsCounters') : null;
+ if (countersEl) countersEl.textContent = hubBotJobCountersText(counts);
+ const filterHost = typeof $ === 'function' ? $('hubbotJobsFilters') : null;
+ if (filterHost && typeof filterHost.querySelectorAll === 'function') {
+  for (const btn of filterHost.querySelectorAll('button[data-job-filter]')) {
+   btn.setAttribute('aria-pressed', String(btn.dataset.jobFilter === hubBotJobFilter));
+  }
+ }
+ const host = typeof $ === 'function' ? $('hubbotJobList') : null;
+ if (!host) return;
+ host.replaceChildren();
+ const buildRefreshCta = (ariaKo, ariaEn) => {
+  const cta = el('button', 'primary');
+  cta.type = 'button';
+  cta.setAttribute('aria-label', t(ariaKo, ariaEn));
+  cta.append(createKubaiIcon('refresh', { size: 'sm' }), el('span', 'kub-lbl', t('새로고침', 'Refresh')));
+  cta.addEventListener('click', () => { void loadHubBotJobs(true); });
+  return cta;
+ };
+ if (!hubBotJobsAvailable) {
+  const empty = el('div', 'hubbot-ops-empty');
+  empty.append(el('p', 'hubbot-jobs-empty-title', t('백그라운드 작업을 지원하지 않는 허브입니다.', 'Background jobs are not supported on this hub.')));
+  empty.append(el('p', 'hubbot-jobs-empty-body', t('연결된 허브를 최신 버전으로 업데이트하면 백그라운드 작업 목록과 중간 지시 기능을 사용할 수 있습니다.', 'Update the connected hub to view background jobs and send mid-flight steering instructions.')));
+  empty.append(buildRefreshCta('백그라운드 작업 다시 확인', 'Retry loading background jobs'));
+  host.append(empty);
+  return;
+ }
+ const runtimeMode = hubBotRuntimeCache ? hubBotRuntimeCache.runtime : 'bun';
+ if (runtimeMode !== 'rust' && !hubBotJobsCache.length) {
+  const empty = el('div', 'hubbot-ops-empty');
+  empty.append(el('p', 'hubbot-jobs-empty-title', t('현재 Bun 기본 모드로 실행 중입니다.', 'Running in Bun default mode.')));
+  empty.append(el('p', 'hubbot-jobs-empty-body', t('Rust 사이드카 런타임(HUBBOT_RUNTIME=rust)이 활성화되지 않아 백그라운드 작업 풀이 대기 상태입니다.', 'The background job pool is inactive until the Rust sidecar runtime (HUBBOT_RUNTIME=rust) is enabled.')));
+  empty.append(buildRefreshCta('런타임 및 작업 상태 새로고침', 'Refresh runtime and job status'));
+  host.append(empty);
+  return;
+ }
+ if (!hubBotJobsCache.length) {
+  const empty = el('div', 'hubbot-ops-empty');
+  empty.append(el('p', 'hubbot-jobs-empty-title', t('진행 중인 백그라운드 작업이 없어요.', 'No background jobs yet.')));
+  empty.append(el('p', 'hubbot-jobs-empty-body', t('허브봇 채팅에서 긴 작업을 맡기면 여기에 실시간으로 표시됩니다.', 'Assign a long-running task in HubBot chat and it will appear here in real time.')));
+  empty.append(buildRefreshCta('백그라운드 작업 새로고침', 'Refresh background jobs'));
+  host.append(empty);
+  return;
+ }
+ const visibleJobs = filterHubBotJobs(hubBotJobsCache, hubBotJobFilter);
+ if (!visibleJobs.length) {
+  const empty = el('div', 'hubbot-ops-empty');
+  empty.append(el('p', 'hubbot-jobs-empty-title', t('선택한 상태의 작업이 없습니다.', 'No jobs match this filter.')));
+  empty.append(el('p', 'hubbot-jobs-empty-body', t('전체 필터로 돌아가면 모든 백그라운드 작업을 확인할 수 있습니다.', 'Switch back to All to inspect every recorded background job.')));
+  const resetBtn = el('button', 'primary');
+  resetBtn.type = 'button';
+  resetBtn.setAttribute('aria-label', t('전체 작업 보기', 'Show all jobs'));
+  resetBtn.textContent = t('전체 보기', 'Show all');
+  resetBtn.addEventListener('click', () => setHubBotJobFilter('all'));
+  empty.append(resetBtn);
+  host.append(empty);
+  return;
+ }
+ for (const job of visibleJobs) {
+  const active = isHubBotJobActive(job);
+  const item = el('div', 'hubbot-ops-item' + (active ? '' : ' is-inactive'));
+  item.setAttribute('role', 'listitem');
+  const head = el('div', 'hubbot-ops-head');
+  head.append(el('span', 'hubbot-ops-name', job.title || clipText(job.prompt, 48) || ('#' + job.id)));
+  const badges = el('div', 'hubbot-ops-badges');
+  badges.append(el('span', 'hubbot-ops-badge st-' + job.status, hubBotJobStatusLabel(job.status)));
+  badges.append(el('span', 'hubbot-ops-badge is-muted', hubBotJobKindLabel(job.kind)));
+  if (job.batch_id) badges.append(el('span', 'hubbot-ops-badge hubbot-job-batch', t('배치 ' + job.batch_id, 'Batch ' + job.batch_id)));
+  head.append(badges);
+  item.append(head);
+  const meta = el('div', 'hubbot-job-meta');
+  meta.append(el('span', '', '#' + job.id));
+  const timeText = hubBotJobTimeLine(job);
+  if (timeText) meta.append(el('span', 'hubbot-job-time', timeText));
+  if (job.room_id) meta.append(el('span', '', job.room_id));
+  item.append(meta);
+  if (job.status === 'running' && job.progress_detail) {
+   item.append(el('p', 'hubbot-job-detail', job.progress_detail));
+  } else if (job.status === 'completed' && job.result_summary) {
+   item.append(el('p', 'hubbot-job-detail', job.result_summary));
+  } else if (job.prompt) {
+   item.append(el('p', 'hubbot-ops-rule', clipText(job.prompt, 180)));
+  }
+  if (job.error) item.append(el('p', 'hubbot-job-error', job.error));
+  if (Array.isArray(job.steering_notes) && job.steering_notes.length) {
+   const latestNote = job.steering_notes[job.steering_notes.length - 1];
+   item.append(el('p', 'hubbot-job-notes', t(
+    '중간 지시 ' + job.steering_notes.length + '건 · 최근: ' + clipText(latestNote, 100),
+    job.steering_notes.length + ' steering note(s) · Latest: ' + clipText(latestNote, 100)
+   )));
+  }
+  if (active) {
+   const safeKey = String(job.id).replace(/[^A-Za-z0-9_-]/g, '_');
+   const inputId = 'hubbotJobSteer_' + safeKey;
+   const errId = 'hubbotJobErr_' + safeKey;
+   const existingErr = text(hubBotJobErrors[job.id]).trim();
+   const steerRow = el('div', 'hubbot-job-steer');
+   const steerLabel = document.createElement('label');
+   steerLabel.className = 'sr-only';
+   steerLabel.htmlFor = inputId;
+   steerLabel.textContent = t((job.title || '#' + job.id) + ' 중간 지시 입력', 'Steering instruction for ' + (job.title || '#' + job.id));
+   const steerInput = document.createElement('input');
+   steerInput.type = 'text';
+   steerInput.id = inputId;
+   steerInput.className = 'hubbot-job-steer-input';
+   steerInput.autocomplete = 'off';
+   steerInput.maxLength = 500;
+   steerInput.value = text(hubBotJobSteerDrafts[job.id]);
+   steerInput.placeholder = t('진행 중인 작업에 중간 지시 입력…', 'Send a mid-flight steering note…');
+   steerInput.setAttribute('aria-label', t((job.title || '#' + job.id) + ' 중간 지시', 'Steer ' + (job.title || '#' + job.id)));
+   steerInput.setAttribute('aria-describedby', errId);
+   if (existingErr) steerInput.setAttribute('aria-invalid', 'true');
+   const steerBtn = el('button', 'primary');
+   steerBtn.type = 'button';
+   steerBtn.setAttribute('aria-label', t((job.title || '#' + job.id) + ' 중간 지시 전송', 'Send steer to ' + (job.title || '#' + job.id)));
+   steerBtn.append(createKubaiIcon('reply', { size: 'sm' }), el('span', 'kub-lbl', t('지시 전송', 'Send steer')));
+   const cancelBtn = el('button', 'danger');
+   cancelBtn.type = 'button';
+   cancelBtn.setAttribute('aria-label', t((job.title || '#' + job.id) + ' 작업 취소', 'Cancel job ' + (job.title || '#' + job.id)));
+   cancelBtn.append(createKubaiIcon('stop', { size: 'sm' }), el('span', 'kub-lbl', t('취소', 'Cancel')));
+   const errNode = el('p', 'hubbot-job-inline-err', existingErr);
+   errNode.id = errId;
+   errNode.setAttribute('role', 'alert');
+   errNode.setAttribute('aria-live', 'polite');
+   errNode.hidden = !existingErr;
+   steerInput.addEventListener('input', () => {
+    hubBotJobSteerDrafts[job.id] = steerInput.value;
+    if (hubBotJobErrors[job.id]) {
+     delete hubBotJobErrors[job.id];
+     errNode.textContent = '';
+     errNode.hidden = true;
+     steerInput.removeAttribute('aria-invalid');
+    }
+   });
+   steerInput.addEventListener('keydown', event => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    void steerHubBotJob(job, steerInput.value, { inputNode: steerInput, buttonNode: steerBtn, errorNode: errNode });
+   });
+   steerBtn.addEventListener('click', () => {
+    void steerHubBotJob(job, steerInput.value, { inputNode: steerInput, buttonNode: steerBtn, errorNode: errNode });
+   });
+   cancelBtn.addEventListener('click', () => {
+    void cancelHubBotJob(job, { buttonNode: cancelBtn, errorNode: errNode });
+   });
+   steerRow.append(steerLabel, steerInput, steerBtn, cancelBtn);
+   item.append(steerRow, errNode);
+  }
+  host.append(item);
+ }
+}
+/* HUBBOT_JOBS_END */
 function renderHubBotApiProviderOptions() {
  const sel = $('hubbotApiProvider');
  if (!sel) return;
@@ -32614,6 +33203,13 @@ if ($('hubbotRoutineTitle')) $('hubbotRoutineTitle').addEventListener('keydown',
  void createHubBotRoutine();
 });
 if ($('hubbotNeedsYouRoutineBtn')) $('hubbotNeedsYouRoutineBtn').addEventListener('click', () => { if (typeof cqtOpenHubBotTab === 'function') cqtOpenHubBotTab('hubbotTabRoutines'); });
+if ($('hubbotNeedsYouJobsBtn')) $('hubbotNeedsYouJobsBtn').addEventListener('click', () => { if (typeof cqtOpenHubBotTab === 'function') cqtOpenHubBotTab('hubbotTabJobs'); });
+if ($('hubbotJobsRefreshBtn')) $('hubbotJobsRefreshBtn').addEventListener('click', () => { void loadHubBotJobs(true); });
+if ($('hubbotJobsFilters')) {
+ for (const btn of $('hubbotJobsFilters').querySelectorAll('button[data-job-filter]')) {
+  btn.addEventListener('click', () => setHubBotJobFilter(btn.dataset.jobFilter));
+ }
+}
 syncHubBotRoutineKindUi();
 if ($('hubbotStallMinutes')) $('hubbotStallMinutes').addEventListener('change', () => {
  const input = $('hubbotStallMinutes');
