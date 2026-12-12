@@ -3950,6 +3950,348 @@ List<String> _routineActions(dynamic raw) {
   return List<String>.unmodifiable(out);
 }
 
+/// Runtime status returned by `GET /hubbot/runtime`.
+///
+/// Indicates whether the hub is currently dispatching HubBot turns and
+/// background jobs through the Rust `peers-hubbot` sidecar or falling back to
+/// the in-process Bun runtime.
+class HubBotRuntimeStatus {
+  const HubBotRuntimeStatus({
+    this.runtime = 'bun',
+    this.rustUrl = '',
+    this.rustHealthy = false,
+    this.activeJobs = 0,
+    this.queuedJobs = 0,
+    this.runningJobs = 0,
+    this.totalJobs = 0,
+  });
+
+  final String runtime;
+  final String rustUrl;
+  final bool rustHealthy;
+  final int activeJobs;
+  final int queuedJobs;
+  final int runningJobs;
+  final int totalJobs;
+
+  String get normalizedRuntime => runtime.trim().toLowerCase();
+
+  bool get isRustConfigured =>
+      normalizedRuntime == 'rust' || normalizedRuntime == 'rust-rig';
+
+  bool get isRustActive => isRustConfigured && rustHealthy;
+
+  String statusLabel({bool en = false}) {
+    if (isRustActive) {
+      return en ? 'Rust active' : 'Rust 활성';
+    }
+    if (isRustConfigured && !rustHealthy) {
+      return en ? 'Rust offline (Bun fallback)' : 'Rust 연결 끊김 (Bun 폴백)';
+    }
+    return en ? 'Bun mode' : 'Bun 모드';
+  }
+
+  HubBotRuntimeStatus copyWith({
+    String? runtime,
+    String? rustUrl,
+    bool? rustHealthy,
+    int? activeJobs,
+    int? queuedJobs,
+    int? runningJobs,
+    int? totalJobs,
+  }) {
+    return HubBotRuntimeStatus(
+      runtime: runtime ?? this.runtime,
+      rustUrl: rustUrl ?? this.rustUrl,
+      rustHealthy: rustHealthy ?? this.rustHealthy,
+      activeJobs: activeJobs ?? this.activeJobs,
+      queuedJobs: queuedJobs ?? this.queuedJobs,
+      runningJobs: runningJobs ?? this.runningJobs,
+      totalJobs: totalJobs ?? this.totalJobs,
+    );
+  }
+
+  factory HubBotRuntimeStatus.fromJson(Map<String, dynamic> json) {
+    final rawHealth = json['rust_health'] ?? json['rustHealth'];
+    final health = rawHealth is Map
+        ? Map<String, dynamic>.from(rawHealth)
+        : const <String, dynamic>{};
+    final queued = _intOr(
+      health['queued_jobs'] ??
+          health['queuedJobs'] ??
+          json['queued_jobs'] ??
+          json['queuedJobs'],
+      0,
+    );
+    final running = _intOr(
+      health['running_jobs'] ??
+          health['runningJobs'] ??
+          json['running_jobs'] ??
+          json['runningJobs'],
+      0,
+    );
+    final hasExplicitActive =
+        health.containsKey('active_jobs') ||
+        health.containsKey('activeJobs') ||
+        json.containsKey('active_jobs') ||
+        json.containsKey('activeJobs');
+    final active = hasExplicitActive
+        ? _intOr(
+            health['active_jobs'] ??
+                health['activeJobs'] ??
+                json['active_jobs'] ??
+                json['activeJobs'],
+            queued + running,
+          )
+        : queued + running;
+    final total = _intOr(
+      health['total_jobs'] ??
+          health['totalJobs'] ??
+          json['total_jobs'] ??
+          json['totalJobs'],
+      active,
+    );
+    return HubBotRuntimeStatus(
+      runtime: _stringOrNull(json['runtime']) ?? 'bun',
+      rustUrl: _stringOrNull(json['rust_url'] ?? json['rustUrl']) ?? '',
+      rustHealthy: _boolOr(json['rust_healthy'] ?? json['rustHealthy'], false),
+      activeJobs: active < 0 ? 0 : active,
+      queuedJobs: queued < 0 ? 0 : queued,
+      runningJobs: running < 0 ? 0 : running,
+      totalJobs: total < 0 ? 0 : total,
+    );
+  }
+}
+
+/// One durable HubBot background work session (`GET /hubbot/jobs`).
+///
+/// Mirrors the shared SQLite/Rust sidecar contract (`queued | running |
+/// completed | failed | cancelled`) with mid-flight steering notes and batch
+/// coalescing metadata.
+class HubBotJob {
+  const HubBotJob({
+    this.id = 0,
+    this.kind = 'background',
+    this.status = 'queued',
+    this.title = '',
+    this.prompt = '',
+    this.roomId = '',
+    this.batchId = '',
+    this.progressDetail = '',
+    this.resultSummary = '',
+    this.error = '',
+    this.steeringNotes = const <String>[],
+    this.createdAt = 0,
+    this.startedAt = 0,
+    this.finishedAt = 0,
+  });
+
+  final int id;
+
+  /// `'background' | 'subagent' | 'detached_turn' | 'routine'`.
+  final String kind;
+
+  /// `'queued' | 'running' | 'completed' | 'failed' | 'cancelled'`.
+  final String status;
+  final String title;
+  final String prompt;
+  final String roomId;
+  final String batchId;
+  final String progressDetail;
+  final String resultSummary;
+  final String error;
+  final List<String> steeringNotes;
+
+  /// Epoch millis (`0` when unset); accepts both ISO-8601 and epoch millis.
+  final int createdAt;
+  final int startedAt;
+  final int finishedAt;
+
+  String get label => labelFor();
+
+  String labelFor({bool en = false}) =>
+      title.trim().isNotEmpty ? title.trim() : (en ? 'Job #$id' : '작업 #$id');
+
+  String get normalizedKind => kind.trim().toLowerCase();
+
+  String get normalizedStatus => status.trim().toLowerCase();
+
+  bool get isQueued => normalizedStatus == 'queued';
+
+  bool get isRunning => normalizedStatus == 'running';
+
+  bool get isActive => isQueued || isRunning;
+
+  bool get isCompleted => normalizedStatus == 'completed';
+
+  bool get isFailed => normalizedStatus == 'failed';
+
+  bool get isCancelled => normalizedStatus == 'cancelled';
+
+  bool get isTerminal => isCompleted || isFailed || isCancelled;
+
+  bool get hasBatch => batchId.trim().isNotEmpty;
+
+  String statusLabel({bool en = false}) {
+    return switch (normalizedStatus) {
+      'queued' => en ? 'Queued' : '대기 중',
+      'running' => en ? 'Running' : '진행 중',
+      'completed' => en ? 'Completed' : '완료',
+      'failed' => en ? 'Failed' : '실패',
+      'cancelled' => en ? 'Cancelled' : '취소됨',
+      _ => status.trim().isEmpty ? '-' : status.trim(),
+    };
+  }
+
+  String kindLabel({bool en = false}) {
+    return switch (normalizedKind) {
+      'subagent' => en ? 'Subagent' : '서브에이전트',
+      'detached_turn' => en ? 'Detached turn' : '백그라운드 전환',
+      'routine' => en ? 'Routine' : '루틴',
+      'background' => en ? 'Background' : '백그라운드',
+      _ => kind.trim().isEmpty
+          ? (en ? 'Background' : '백그라운드')
+          : kind.trim(),
+    };
+  }
+
+  HubBotJob copyWith({
+    String? kind,
+    String? status,
+    String? title,
+    String? prompt,
+    String? roomId,
+    String? batchId,
+    String? progressDetail,
+    String? resultSummary,
+    String? error,
+    List<String>? steeringNotes,
+    int? createdAt,
+    int? startedAt,
+    int? finishedAt,
+  }) {
+    return HubBotJob(
+      id: id,
+      kind: kind ?? this.kind,
+      status: status ?? this.status,
+      title: title ?? this.title,
+      prompt: prompt ?? this.prompt,
+      roomId: roomId ?? this.roomId,
+      batchId: batchId ?? this.batchId,
+      progressDetail: progressDetail ?? this.progressDetail,
+      resultSummary: resultSummary ?? this.resultSummary,
+      error: error ?? this.error,
+      steeringNotes: steeringNotes ?? this.steeringNotes,
+      createdAt: createdAt ?? this.createdAt,
+      startedAt: startedAt ?? this.startedAt,
+      finishedAt: finishedAt ?? this.finishedAt,
+    );
+  }
+
+  factory HubBotJob.fromJson(Map<String, dynamic> json) {
+    return HubBotJob(
+      id: _intOr(json['id'], 0),
+      kind: _stringOrNull(json['kind']) ?? 'background',
+      status: _stringOrNull(json['status']) ?? 'queued',
+      title: _stringOrNull(json['title']) ?? '',
+      prompt: _stringOrNull(json['prompt']) ?? '',
+      roomId:
+          _stringOrNull(
+            json['room_id'] ?? json['source_room_id'] ?? json['roomId'],
+          ) ??
+          '',
+      batchId: _stringOrNull(json['batch_id'] ?? json['batchId']) ?? '',
+      progressDetail:
+          _stringOrNull(json['progress_detail'] ?? json['progressDetail']) ??
+          '',
+      resultSummary:
+          _stringOrNull(json['result_summary'] ?? json['resultSummary']) ?? '',
+      error: _stringOrNull(json['error']) ?? '',
+      steeringNotes: _parseSteeringNotes(
+        json['steering_notes'] ??
+            json['steering_notes_json'] ??
+            json['steeringNotes'],
+      ),
+      createdAt: _epochOrNull(json['created_at'] ?? json['createdAt']) ?? 0,
+      startedAt: _epochOrNull(json['started_at'] ?? json['startedAt']) ?? 0,
+      finishedAt: _epochOrNull(json['finished_at'] ?? json['finishedAt']) ?? 0,
+    );
+  }
+
+  static List<HubBotJob> parseAll(dynamic raw) {
+    final out = <HubBotJob>[];
+    if (raw is List) {
+      for (final item in raw) {
+        if (item is Map) {
+          out.add(HubBotJob.fromJson(Map<String, dynamic>.from(item)));
+        }
+      }
+    }
+    return List<HubBotJob>.unmodifiable(out);
+  }
+}
+
+/// Response wrapper for `GET /hubbot/jobs` carrying both job rows and the
+/// hub's reported runtime string (`'rust'` / `'rust-rig'` / `'bun'`).
+class HubBotJobsResult {
+  const HubBotJobsResult({
+    this.jobs = const <HubBotJob>[],
+    this.runtime = 'bun',
+  });
+
+  final List<HubBotJob> jobs;
+  final String runtime;
+
+  factory HubBotJobsResult.fromJson(Map<String, dynamic> json) {
+    return HubBotJobsResult(
+      jobs: HubBotJob.parseAll(json['jobs'] ?? json['items']),
+      runtime: _stringOrNull(json['runtime']) ?? 'bun',
+    );
+  }
+}
+
+/// Parses `steering_notes_json` (JSON array string) or a direct list of notes.
+List<String> _parseSteeringNotes(dynamic raw) {
+  if (raw == null) return const <String>[];
+  dynamic source = raw;
+  if (raw is String) {
+    final text = raw.trim();
+    if (text.isEmpty) return const <String>[];
+    if (text.startsWith('[') || text.startsWith('{')) {
+      try {
+        source = jsonDecode(text);
+      } catch (_) {
+        return const <String>[];
+      }
+    } else {
+      return List<String>.unmodifiable([text]);
+    }
+  }
+  final out = <String>[];
+  void addItem(dynamic item) {
+    if (item == null) return;
+    if (item is Map) {
+      final text =
+          _stringOrNull(item['message']) ??
+          _stringOrNull(item['text']) ??
+          _stringOrNull(item['note']);
+      if (text != null) out.add(text);
+      return;
+    }
+    final text = item.toString().trim();
+    if (text.isNotEmpty) out.add(text);
+  }
+
+  if (source is List) {
+    for (final item in source) {
+      addItem(item);
+    }
+  } else {
+    addItem(source);
+  }
+  return List<String>.unmodifiable(out);
+}
+
 class HubSnapshot {
   const HubSnapshot({
     required this.peers,

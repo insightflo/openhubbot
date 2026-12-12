@@ -177,6 +177,7 @@ class DemoHubApiClient extends HubApiClient {
   final List<HubBotMemory> _hubBotMemories = <HubBotMemory>[];
   final List<HubBotMission> _hubBotMissions = <HubBotMission>[];
   final List<HubBotRoutine> _hubBotRoutines = <HubBotRoutine>[];
+  final List<HubBotJob> _hubBotJobs = <HubBotJob>[];
   final List<HubBotSkill> _hubBotSkills = <HubBotSkill>[];
   final List<HubBotEvolution> _hubBotEvolutions = <HubBotEvolution>[];
   HubBotDreamResult? _lastHubBotDream;
@@ -185,6 +186,9 @@ class DemoHubApiClient extends HubApiClient {
   int _nextMissionId = 1;
   int _nextRoutineId = 1;
   int _nextRoutineRunId = 1;
+  int _nextJobId = 1;
+  final String _hubBotRuntimeMode = 'rust';
+  final bool _hubBotRustHealthy = true;
   String? _telephonySecret;
   int _telephonySecretSeq = 0;
   int _telephonyTestSeq = 0;
@@ -611,6 +615,48 @@ class DemoHubApiClient extends HubApiClient {
         updatedAt: now,
       ),
     );
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    _hubBotJobs.addAll([
+      HubBotJob(
+        id: _nextJobId++,
+        kind: 'background',
+        status: 'running',
+        title: _t('주간 배포 체크리스트 정리', 'Compile weekly release checklist'),
+        prompt: _t(
+          '이번 주 변경 사항과 테스트 결과를 취합해 배포 체크리스트를 작성해 줘.',
+          'Gather this week’s changes and test results into a release checklist.',
+        ),
+        roomId: 'direct:hubbot',
+        batchId: 'batch-demo-1',
+        progressDetail: _t(
+          'PR 4건의 변경 내역을 분석하고 있습니다…',
+          'Analyzing diffs across 4 pull requests…',
+        ),
+        steeringNotes: List<String>.unmodifiable([
+          _t('보안 체크 항목을 맨 위에 올려 줘.', 'Put security checks at the top.'),
+        ]),
+        createdAt: nowMs - 180000,
+        startedAt: nowMs - 150000,
+      ),
+      HubBotJob(
+        id: _nextJobId++,
+        kind: 'detached_turn',
+        status: 'completed',
+        title: _t('봇 응답 지연 원인 요약', 'Summarize bot latency spikes'),
+        prompt: _t(
+          '최근 24시간 봇 지연 로그를 요약해 줘.',
+          'Summarize bot latency logs from the last 24 hours.',
+        ),
+        roomId: 'direct:hubbot',
+        resultSummary: _t(
+          '평균 응답 1.2초로 정상이며, 어제 22시 일시적 타임아웃 1건만 확인되었습니다.',
+          'Average latency is healthy at 1.2s; only 1 transient timeout occurred yesterday at 22:00.',
+        ),
+        createdAt: nowMs - 3600000,
+        startedAt: nowMs - 3595000,
+        finishedAt: nowMs - 3540000,
+      ),
+    ]);
 
     _peers.addAll([
       PeerInfo(
@@ -2576,6 +2622,103 @@ class DemoHubApiClient extends HubApiClient {
       _ => Duration(minutes: minutes),
     };
     return nowMs + delta.inMilliseconds;
+  }
+
+  // ---- HubBot runtime & background jobs (in-memory demo parity) ----
+
+  @override
+  Future<HubBotRuntimeStatus?> fetchHubBotRuntime() async {
+    final queued = _hubBotJobs.where((j) => j.isQueued).length;
+    final running = _hubBotJobs.where((j) => j.isRunning).length;
+    return HubBotRuntimeStatus(
+      runtime: _hubBotRuntimeMode,
+      rustUrl: 'http://127.0.0.1:7898',
+      rustHealthy: _hubBotRuntimeMode == 'rust' && _hubBotRustHealthy,
+      activeJobs: queued + running,
+      queuedJobs: queued,
+      runningJobs: running,
+      totalJobs: _hubBotJobs.length,
+    );
+  }
+
+  @override
+  Future<HubBotJobsResult> fetchHubBotJobs({
+    String? status,
+    int limit = 50,
+  }) async {
+    final cleanStatus = status?.trim().toLowerCase() ?? '';
+    final maxCount = limit.clamp(1, 500);
+    final filtered = cleanStatus.isEmpty
+        ? _hubBotJobs.take(maxCount).toList()
+        : _hubBotJobs
+            .where((j) => j.normalizedStatus == cleanStatus)
+            .take(maxCount)
+            .toList();
+    return HubBotJobsResult(
+      jobs: List<HubBotJob>.unmodifiable(filtered),
+      runtime: _hubBotRuntimeMode == 'rust' ? 'rust-rig' : 'bun',
+    );
+  }
+
+  @override
+  Future<HubBotJob> messageHubBotJob(int jobId, String message) async {
+    final clean = message.trim();
+    if (clean.isEmpty) {
+      throw HubApiException(
+        _t('중간 지시 내용을 입력해 주세요.', 'Steering message must not be empty.'),
+        statusCode: 400,
+      );
+    }
+    final index = _hubBotJobs.indexWhere((j) => j.id == jobId);
+    if (index < 0) {
+      throw HubApiException(
+        _t('작업을 찾을 수 없습니다.', 'Job not found.'),
+        statusCode: 404,
+      );
+    }
+    final current = _hubBotJobs[index];
+    if (!current.isActive) {
+      throw HubApiException(
+        _t('진행 중인 작업에만 중간 지시를 보낼 수 있습니다.', 'Job is not active.'),
+        statusCode: 400,
+      );
+    }
+    final updated = current.copyWith(
+      steeringNotes: List<String>.unmodifiable([
+        ...current.steeringNotes,
+        clean,
+      ]),
+    );
+    _hubBotJobs[index] = updated;
+    _emitSnapshot();
+    return updated;
+  }
+
+  @override
+  Future<HubBotJob> cancelHubBotJob(int jobId, {String? reason}) async {
+    final index = _hubBotJobs.indexWhere((j) => j.id == jobId);
+    if (index < 0) {
+      throw HubApiException(
+        _t('작업을 찾을 수 없습니다.', 'Job not found.'),
+        statusCode: 404,
+      );
+    }
+    final current = _hubBotJobs[index];
+    if (current.isTerminal) {
+      return current;
+    }
+    final nowMs = DateTime.now().toUtc().millisecondsSinceEpoch;
+    final cleanReason = reason?.trim() ?? '';
+    final updated = current.copyWith(
+      status: 'cancelled',
+      error: cleanReason.isNotEmpty
+          ? cleanReason
+          : _t('운영자가 취소함', 'Cancelled by operator'),
+      finishedAt: nowMs,
+    );
+    _hubBotJobs[index] = updated;
+    _emitSnapshot();
+    return updated;
   }
 
   Set<String> _completedTaskRoomIds() => <String>{
