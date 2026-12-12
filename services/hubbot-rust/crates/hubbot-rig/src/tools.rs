@@ -1,0 +1,2756 @@
+//! HubBot COO tool schemas, policy-aware action parsing, previews, and broker execution.
+//!
+//! Safety policy is deliberately not reimplemented here. Target eligibility and
+//! interaction/routine gates are delegated to `hubbot-policy-core`; this module
+//! only supplies typed actions, input validation, peer classification, and the
+//! broker transport needed to execute an already approved action.
+
+use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
+use crate::llm::LlmToolDef;
+use chrono::{DateTime, Utc};
+use hubbot_policy_core::{
+    ACTION_APPROVAL, ACTION_PEER_INFRA, ACTION_READ, ACTION_ROOM_OR_ROUTINE, ACTION_SAFE_OUTREACH,
+    ACTION_TASK_MUTATION, DECISION_ALLOW, DECISION_DENY, TARGET_AGENT_BOT, TARGET_HOST,
+    TARGET_HUBBOT, TARGET_HUMAN, TARGET_UNKNOWN, evaluate_action_gate, is_assignable_agent,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json};
+use std::collections::{HashMap, HashSet};
+
+/// Built-in HubBot peer id. HubBot is never a valid action target.
+pub const HUBBOT_ID: &str = "hubbot";
+/// HubBot's fixed 1:1 operations room.
+pub const HUBBOT_ROOM_ID: &str = "direct:hubbot";
+
+/// Clean, typed view of one broker peer row.
+///
+/// Broker rows stay JSON at the context boundary; this struct is parsed from
+/// those rows locally so tool policy and summaries never depend on loosely
+/// indexed stringly typed fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PeerInfo {
+    pub id: String,
+    pub alias: Option<String>,
+    pub display_name: Option<String>,
+    pub agent_name: Option<String>,
+    pub name: Option<String>,
+    pub kind: Option<String>,
+    pub role: Option<String>,
+    pub peer_category: Option<String>,
+    pub host_id: Option<String>,
+    pub host_name: Option<String>,
+    pub status: Option<String>,
+    pub activity: Option<String>,
+    pub activity_detail: Option<String>,
+    pub backend_status: Option<String>,
+    pub backend_error: Option<String>,
+    pub last_seen: Option<String>,
+    pub activity_updated_at: Option<String>,
+    pub client_version: Option<String>,
+    pub summary: Option<String>,
+    pub active_tasks: i64,
+    pub unanswered_count: i64,
+    pub agents: Vec<Value>,
+}
+
+impl PeerInfo {
+    /// Parse one broker peer JSON row. Malformed rows become an empty peer and
+    /// therefore classify as unknown rather than accidentally becoming agents.
+    pub fn from_json(value: &Value) -> Self {
+        serde_json::from_value(value.clone()).unwrap_or_default()
+    }
+
+    fn identity_values(&self) -> Vec<&str> {
+        [
+            Some(self.id.as_str()),
+            self.alias.as_deref(),
+            self.display_name.as_deref(),
+            self.agent_name.as_deref(),
+            self.name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|value| !value.trim().is_empty())
+        .collect()
+    }
+
+    /// Whether this row exactly matches an id, alias, display name, or agent name.
+    pub fn matches_target(&self, target: &str) -> bool {
+        let needle = target.trim();
+        if needle.is_empty() {
+            return false;
+        }
+        self.identity_values()
+            .into_iter()
+            .any(|value| value.eq_ignore_ascii_case(needle))
+    }
+
+    /// User-facing label. Internal identifiers are only a last-resort fallback.
+    pub fn display_label(&self) -> String {
+        for value in [
+            self.display_name.as_deref(),
+            self.agent_name.as_deref(),
+            self.alias.as_deref(),
+            self.name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() && !looks_like_internal_peer_code(trimmed) {
+                if let Some(host_name) = self
+                    .host_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|host| !host.is_empty())
+                    && self.host_id.is_some()
+                {
+                    return format!("{trimmed} ({host_name})");
+                }
+                return trimmed.to_owned();
+            }
+        }
+        if !self.id.trim().is_empty() {
+            self.id.trim().to_owned()
+        } else {
+            "unknown".to_owned()
+        }
+    }
+}
+
+/// Parse broker context peers into typed peer views.
+pub fn parse_peer_infos(rows: &[Value]) -> Vec<PeerInfo> {
+    rows.iter().map(PeerInfo::from_json).collect()
+}
+
+fn looks_like_internal_peer_code(value: &str) -> bool {
+    let lower = value.to_ascii_lowercase();
+    lower.contains("-agent-")
+        || lower
+            .chars()
+            .filter(|ch| ch.is_ascii_hexdigit() || *ch == '-')
+            .count()
+            >= 32
+            && lower.chars().filter(|ch| ch.is_ascii_hexdigit()).count() >= 24
+}
+
+/// Resolve one exact peer target by id, alias, display name, or agent name.
+pub fn resolve_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
+    peers.iter().find(|peer| peer.matches_target(target))
+}
+
+fn classify_peer_info(peer: &PeerInfo) -> u8 {
+    let id = peer.id.trim().to_ascii_lowercase();
+    let kind = peer
+        .kind
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let role = peer
+        .role
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let category = peer
+        .peer_category
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+
+    if id == HUBBOT_ID || kind == HUBBOT_ID || category == HUBBOT_ID {
+        return TARGET_HUBBOT;
+    }
+    if id == "human" || role == "human" || category == "human" {
+        return TARGET_HUMAN;
+    }
+    if kind == "openbot-host" || kind == "host" || category == "host" {
+        return TARGET_HOST;
+    }
+    if category == "agent_bot" || role == "bot" || role == "agent" || !peer.id.trim().is_empty() {
+        return TARGET_AGENT_BOT;
+    }
+    TARGET_UNKNOWN
+}
+
+/// Classify a user/model supplied peer target using the exact policy constants.
+///
+/// Matching is deliberately exact across id, alias, display name, and agent
+/// name. Unknown or empty targets never fall through to an assignable class.
+pub fn classify_target_peer(target: &str, peers: &[PeerInfo]) -> u8 {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return TARGET_UNKNOWN;
+    }
+    let lower = needle.to_ascii_lowercase();
+    if lower == HUBBOT_ID || lower == HUBBOT_ROOM_ID {
+        return TARGET_HUBBOT;
+    }
+    if lower == "human" || lower == "dashboard" {
+        return TARGET_HUMAN;
+    }
+    peers
+        .iter()
+        .find(|peer| peer.matches_target(needle))
+        .map(classify_peer_info)
+        .unwrap_or(TARGET_UNKNOWN)
+}
+
+/// Typed form of every HubBot COO tool action.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HubBotAction {
+    ListPeers,
+    ListRooms {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q: Option<String>,
+    },
+    ReadRoomMessages {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    SearchMessages {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    FleetHealthAudit,
+    ListTasks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    ListRoutines,
+    ListMemories,
+    ListBackgroundJobs {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    StartBackgroundJob {
+        title: String,
+        prompt: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_safe_outreach: Option<bool>,
+    },
+    MessageBackgroundJob {
+        job_id: i64,
+        message: String,
+    },
+    CancelBackgroundJob {
+        job_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    CreateDecisionCard {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        peer_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+    },
+    SendMessageToBot {
+        bot_id: String,
+        text: String,
+    },
+    BroadcastMessage {
+        text: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bot_ids: Vec<String>,
+    },
+    CreateAndAssignTask {
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        bot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<String>,
+    },
+    UpdateTask {
+        task_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        due_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest_update: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignees: Option<Vec<String>>,
+    },
+    ReassignTask {
+        task_id: i64,
+        bot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_bot_id: Option<String>,
+    },
+    HideTaskRoom {
+        task_id: i64,
+    },
+    HideDoneTaskRooms,
+    UpdatePeer {
+        peer_id: String,
+    },
+    InterruptPeer {
+        peer_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
+    ReconnectBot {
+        bot_id: String,
+        mode: String,
+    },
+    CreateRoom {
+        name: String,
+        members: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        #[serde(default)]
+        bot_relay: bool,
+    },
+    CreateRoutine {
+        title: String,
+        prompt: String,
+        schedule_kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_of_day: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days_of_week: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify_policy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_bot_outreach: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_hours_start: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_hours_end: Option<String>,
+    },
+    UpdateRoutine {
+        routine_id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prompt: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule_kind: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interval_minutes: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_of_day: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        days_of_week: Option<Vec<u8>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timezone: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        notify_policy: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        allow_bot_outreach: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_hours_start: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet_hours_end: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+    DeleteRoutine {
+        routine_id: i64,
+    },
+    RunRoutineNow {
+        routine_id: i64,
+    },
+    CancelMission {
+        mission_id: i64,
+    },
+    SaveSharedMemory {
+        title: String,
+        rule: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tags: Vec<String>,
+    },
+    DecideApproval {
+        approval_id: i64,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        note: Option<String>,
+    },
+}
+
+impl HubBotAction {
+    /// Stable snake_case tool name used on the LLM wire.
+    pub fn tool_name(&self) -> &'static str {
+        match self {
+            Self::ListPeers => "list_peers",
+            Self::ListRooms { .. } => "list_rooms",
+            Self::ReadRoomMessages { .. } => "read_room_messages",
+            Self::SearchMessages { .. } => "search_messages",
+            Self::FleetHealthAudit => "fleet_health_audit",
+            Self::ListTasks { .. } => "list_tasks",
+            Self::ListRoutines => "list_routines",
+            Self::ListMemories => "list_memories",
+            Self::ListBackgroundJobs { .. } => "list_background_jobs",
+            Self::StartBackgroundJob { .. } => "start_background_job",
+            Self::MessageBackgroundJob { .. } => "message_background_job",
+            Self::CancelBackgroundJob { .. } => "cancel_background_job",
+            Self::CreateDecisionCard { .. } => "create_decision_card",
+            Self::SendMessageToBot { .. } => "send_message_to_bot",
+            Self::BroadcastMessage { .. } => "broadcast_message",
+            Self::CreateAndAssignTask { .. } => "create_and_assign_task",
+            Self::UpdateTask { .. } => "update_task",
+            Self::ReassignTask { .. } => "reassign_task",
+            Self::HideTaskRoom { .. } => "hide_task_room",
+            Self::HideDoneTaskRooms => "hide_done_task_rooms",
+            Self::UpdatePeer { .. } => "update_peer",
+            Self::InterruptPeer { .. } => "interrupt_peer",
+            Self::ReconnectBot { .. } => "reconnect_bot",
+            Self::CreateRoom { .. } => "create_room",
+            Self::CreateRoutine { .. } => "create_routine",
+            Self::UpdateRoutine { .. } => "update_routine",
+            Self::DeleteRoutine { .. } => "delete_routine",
+            Self::RunRoutineNow { .. } => "run_routine_now",
+            Self::CancelMission { .. } => "cancel_mission",
+            Self::SaveSharedMemory { .. } => "save_shared_memory",
+            Self::DecideApproval { .. } => "decide_approval",
+        }
+    }
+
+    /// Policy action kind delegated to `hubbot-policy-core`.
+    pub fn action_kind(&self) -> u8 {
+        match self {
+            Self::ListPeers
+            | Self::ListRooms { .. }
+            | Self::ReadRoomMessages { .. }
+            | Self::SearchMessages { .. }
+            | Self::FleetHealthAudit
+            | Self::ListTasks { .. }
+            | Self::ListRoutines
+            | Self::ListMemories
+            | Self::ListBackgroundJobs { .. }
+            | Self::StartBackgroundJob { .. }
+            | Self::MessageBackgroundJob { .. }
+            | Self::CancelBackgroundJob { .. }
+            | Self::CreateDecisionCard { .. } => ACTION_READ,
+            Self::SendMessageToBot { .. } | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
+            Self::CreateAndAssignTask { .. }
+            | Self::UpdateTask { .. }
+            | Self::ReassignTask { .. }
+            | Self::HideTaskRoom { .. }
+            | Self::HideDoneTaskRooms => ACTION_TASK_MUTATION,
+            Self::UpdatePeer { .. } | Self::InterruptPeer { .. } | Self::ReconnectBot { .. } => {
+                ACTION_PEER_INFRA
+            }
+            Self::CreateRoom { .. }
+            | Self::CreateRoutine { .. }
+            | Self::UpdateRoutine { .. }
+            | Self::DeleteRoutine { .. }
+            | Self::RunRoutineNow { .. }
+            | Self::CancelMission { .. }
+            | Self::SaveSharedMemory { .. } => ACTION_ROOM_OR_ROUTINE,
+            Self::DecideApproval { .. } => ACTION_APPROVAL,
+        }
+    }
+
+    fn primary_target(&self) -> Option<&str> {
+        match self {
+            Self::SendMessageToBot { bot_id, .. }
+            | Self::CreateAndAssignTask { bot_id, .. }
+            | Self::ReassignTask { bot_id, .. }
+            | Self::ReconnectBot { bot_id, .. } => Some(bot_id),
+            Self::UpdatePeer { peer_id } | Self::InterruptPeer { peer_id, .. } => Some(peer_id),
+            _ => None,
+        }
+    }
+}
+
+fn schema_object(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn str_schema(description: &str) -> Value {
+    json!({"type": "string", "description": description})
+}
+
+fn opt_str_schema(description: &str) -> Value {
+    json!({"type": ["string", "null"], "description": description})
+}
+
+fn int_schema(description: &str) -> Value {
+    json!({"type": "integer", "description": description})
+}
+
+fn bool_schema(description: &str) -> Value {
+    json!({"type": "boolean", "description": description})
+}
+
+fn str_array_schema(description: &str) -> Value {
+    json!({"type": "array", "items": {"type": "string"}, "description": description})
+}
+
+fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
+    LlmToolDef {
+        name: name.to_owned(),
+        description: description.to_owned(),
+        parameters,
+    }
+}
+
+/// LLM tool definitions for the complete COO tool surface.
+pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
+    vec![
+        tool_def(
+            "list_peers",
+            "연결된 피어(에이전트 봇/호스트/사람) 상태를 조회합니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "list_rooms",
+            "현재 채팅방 목록을 조회합니다. 진행 흔적을 찾을 때 업무 목록보다 먼저 사용하세요.",
+            schema_object(
+                json!({
+                    "kind": opt_str_schema("방 종류 필터(예: task, grp, direct)"),
+                    "q": opt_str_schema("방 이름 검색어"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "read_room_messages",
+            "특정 방 또는 봇 1:1방의 최근 메시지를 읽습니다.",
+            schema_object(
+                json!({
+                    "room_id": opt_str_schema("방 ID(grp:*, task:*, direct:*, peer:*, all)"),
+                    "peer": opt_str_schema("봇 id/표시 이름. room_id 대신 1:1방을 읽을 때 사용"),
+                    "limit": int_schema("읽을 메시지 수(1-40, 기본 15)"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "search_messages",
+            "최근 메시지에서 텍스트를 검색합니다.",
+            schema_object(
+                json!({
+                    "query": str_schema("검색할 텍스트"),
+                    "room_id": opt_str_schema("검색 범위를 제한할 방 ID"),
+                    "limit": int_schema("최대 결과 수(1-40, 기본 15)"),
+                }),
+                &["query"],
+            ),
+        ),
+        tool_def(
+            "fleet_health_audit",
+            "구버전·오프라인·API degraded·정체 봇과 미등록 호스트 에이전트를 감사합니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "list_tasks",
+            "업무 목록과 상태별 개수를 조회합니다.",
+            schema_object(
+                json!({
+                    "bot_id": opt_str_schema("특정 담당 봇 id/표시 이름"),
+                    "status": opt_str_schema("queued, in_progress, review, done, all 중 하나"),
+                    "limit": int_schema("최대 업무 수(1-500, 기본 200)"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "list_routines",
+            "예약된 허브봇 루틴 목록을 조회합니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "list_memories",
+            "공유 운영 메모리 목록을 조회합니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "list_background_jobs",
+            "백그라운드 작업 목록과 상태를 조회합니다.",
+            schema_object(
+                json!({
+                    "status": opt_str_schema("queued, running, completed, failed, cancelled 중 하나"),
+                    "limit": int_schema("최대 작업 수(기본 20)"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "start_background_job",
+            "다단계 조사·장시간 검증·여러 봇 조율 작업을 백그라운드 작업으로 시작합니다.",
+            schema_object(
+                json!({
+                    "title": str_schema("사용자에게 보여줄 짧은 작업 제목"),
+                    "prompt": str_schema("백그라운드 작업이 수행할 완전한 지시"),
+                    "allow_safe_outreach": bool_schema("봇에게 안전한 확인 메시지를 보낼 수 있는지 여부"),
+                }),
+                &["title", "prompt"],
+            ),
+        ),
+        tool_def(
+            "message_background_job",
+            "실행 중인 백그라운드 작업에 후속 지시를 전달합니다.",
+            schema_object(
+                json!({
+                    "job_id": int_schema("백그라운드 작업 ID"),
+                    "message": str_schema("작업에 전달할 후속 지시"),
+                }),
+                &["job_id", "message"],
+            ),
+        ),
+        tool_def(
+            "cancel_background_job",
+            "대기 중이거나 실행 중인 백그라운드 작업을 취소합니다.",
+            schema_object(
+                json!({
+                    "job_id": int_schema("백그라운드 작업 ID"),
+                    "reason": opt_str_schema("취소 사유"),
+                }),
+                &["job_id"],
+            ),
+        ),
+        tool_def(
+            "create_decision_card",
+            "사람 승인이 필요한 결정 카드를 만들어 대상 방에 올립니다.",
+            schema_object(
+                json!({
+                    "title": str_schema("결정 카드 제목"),
+                    "summary": opt_str_schema("결정에 필요한 요약"),
+                    "peer_id": opt_str_schema("카드를 요청한 봇(없으면 허브봇)"),
+                    "room_id": opt_str_schema("카드를 올릴 방 ID"),
+                }),
+                &["title"],
+            ),
+        ),
+        tool_def(
+            "send_message_to_bot",
+            "지정한 실제 에이전트 봇에게만 메시지를 보냅니다. 호스트·사람·허브봇은 불가합니다.",
+            schema_object(
+                json!({
+                    "bot_id": str_schema("실제 에이전트 봇 id/표시 이름"),
+                    "text": str_schema("보낼 메시지"),
+                }),
+                &["bot_id", "text"],
+            ),
+        ),
+        tool_def(
+            "broadcast_message",
+            "여러 실제 에이전트 봇에게 같은 메시지를 보냅니다. 호스트·사람은 자동 제외됩니다.",
+            schema_object(
+                json!({
+                    "text": str_schema("전체/복수 봇에게 보낼 메시지"),
+                    "target": str_schema("online_bots, all_bots, room_all 중 하나(기본 online_bots)"),
+                    "bot_ids": str_array_schema("명시적 수신 봇 id/표시 이름 목록(있으면 target보다 우선)"),
+                }),
+                &["text"],
+            ),
+        ),
+        tool_def(
+            "create_and_assign_task",
+            "업무를 만들고 실제 에이전트 봇 한 명에게 배정합니다.",
+            schema_object(
+                json!({
+                    "title": str_schema("업무 제목"),
+                    "description": opt_str_schema("업무 설명과 완료 기준"),
+                    "bot_id": str_schema("배정할 실제 에이전트 봇 id/표시 이름"),
+                    "due_at": opt_str_schema("ISO/RFC3339 마감 시각"),
+                }),
+                &["title", "bot_id"],
+            ),
+        ),
+        tool_def(
+            "update_task",
+            "업무 제목·상태·우선순위·마감·최신 진행 내용·담당자를 수정합니다.",
+            schema_object(
+                json!({
+                    "task_id": int_schema("업무 ID"),
+                    "title": opt_str_schema("새 업무 제목"),
+                    "status": opt_str_schema("queued, in_progress, review, done, cancelled 중 하나"),
+                    "priority": opt_str_schema("low, normal, high, urgent 중 하나"),
+                    "due_at": opt_str_schema("새 마감 시각. 빈 문자열은 마감 해제"),
+                    "latest_update": opt_str_schema("최신 진행 메모"),
+                    "assignees": str_array_schema("새 담당 에이전트 봇 목록"),
+                }),
+                &["task_id"],
+            ),
+        ),
+        tool_def(
+            "reassign_task",
+            "기존 업무를 다른 실제 에이전트 봇에게 재배정합니다.",
+            schema_object(
+                json!({
+                    "task_id": int_schema("업무 ID"),
+                    "bot_id": str_schema("새 담당 실제 에이전트 봇 id/표시 이름"),
+                    "from_bot_id": opt_str_schema("기존 담당 봇 id/표시 이름(선택)"),
+                }),
+                &["task_id", "bot_id"],
+            ),
+        ),
+        tool_def(
+            "hide_task_room",
+            "완료된 업무방 하나를 목록에서 숨깁니다.",
+            schema_object(
+                json!({"task_id": int_schema("완료된 업무 ID")}),
+                &["task_id"],
+            ),
+        ),
+        tool_def(
+            "hide_done_task_rooms",
+            "완료된 업무방을 모두 숨깁니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "update_peer",
+            "호스트 또는 실제 에이전트 봇에 원격 업데이트를 요청합니다.",
+            schema_object(
+                json!({"peer_id": str_schema("업데이트할 호스트/봇 id 또는 표시 이름")}),
+                &["peer_id"],
+            ),
+        ),
+        tool_def(
+            "interrupt_peer",
+            "폭주하거나 멈춘 호스트/봇의 현재 실행을 중단시킵니다.",
+            schema_object(
+                json!({
+                    "peer_id": str_schema("중단할 호스트/봇 id 또는 표시 이름"),
+                    "reason": opt_str_schema("중단 사유"),
+                }),
+                &["peer_id"],
+            ),
+        ),
+        tool_def(
+            "reconnect_bot",
+            "봇 연결을 재시작하거나 프로브합니다. 호스트도 인프라 대상으로 허용됩니다.",
+            schema_object(
+                json!({
+                    "bot_id": str_schema("재연결할 호스트/봇 id 또는 표시 이름"),
+                    "mode": str_schema("restart 또는 probe(기본 restart)"),
+                }),
+                &["bot_id"],
+            ),
+        ),
+        tool_def(
+            "create_room",
+            "봇들과 사람이 함께 보는 새 그룹방을 만듭니다.",
+            schema_object(
+                json!({
+                    "name": str_schema("방 이름"),
+                    "members": str_array_schema("초기 참여자 id/표시 이름 목록"),
+                    "id": opt_str_schema("명시적 방 ID(선택)"),
+                    "bot_relay": bool_schema("봇 릴레이 허용 여부"),
+                }),
+                &["name", "members"],
+            ),
+        ),
+        tool_def(
+            "create_routine",
+            "정기 감시·반복 보고를 실제 예약 루틴으로 등록합니다.",
+            schema_object(
+                json!({
+                    "title": str_schema("루틴 제목"),
+                    "prompt": str_schema("실행 시 허브봇에게 전달할 완전한 지시"),
+                    "schedule_kind": str_schema("interval, daily, weekly 중 하나"),
+                    "interval_minutes": int_schema("interval 루틴 간격(분)"),
+                    "time_of_day": opt_str_schema("daily/weekly 실행 시각 HH:MM"),
+                    "days_of_week": str_array_schema("weekly 실행 요일(mon-sun, 0-6, 일-토)"),
+                    "timezone": opt_str_schema("IANA 시간대"),
+                    "notify_policy": opt_str_schema("always, changes, errors 중 하나"),
+                    "allow_bot_outreach": bool_schema("루틴이 봇에게 안전한 확인 메시지를 보낼 수 있는지"),
+                    "quiet_hours_start": opt_str_schema("조용 시간 시작 HH:MM"),
+                    "quiet_hours_end": opt_str_schema("조용 시간 종료 HH:MM"),
+                }),
+                &["title", "prompt", "schedule_kind"],
+            ),
+        ),
+        tool_def(
+            "update_routine",
+            "기존 예약 루틴의 일정·지시·알림 정책·활성 상태를 수정합니다.",
+            schema_object(
+                json!({
+                    "routine_id": int_schema("루틴 ID"),
+                    "title": opt_str_schema("새 제목"),
+                    "prompt": opt_str_schema("새 지시"),
+                    "schedule_kind": opt_str_schema("interval, daily, weekly 중 하나"),
+                    "interval_minutes": int_schema("새 간격(분)"),
+                    "time_of_day": opt_str_schema("새 실행 시각 HH:MM"),
+                    "days_of_week": str_array_schema("새 실행 요일"),
+                    "timezone": opt_str_schema("새 시간대"),
+                    "notify_policy": opt_str_schema("always, changes, errors 중 하나"),
+                    "allow_bot_outreach": bool_schema("봇 안전 outreach 허용 여부"),
+                    "quiet_hours_start": opt_str_schema("조용 시간 시작 HH:MM"),
+                    "quiet_hours_end": opt_str_schema("조용 시간 종료 HH:MM"),
+                    "enabled": bool_schema("활성 여부"),
+                }),
+                &["routine_id"],
+            ),
+        ),
+        tool_def(
+            "delete_routine",
+            "예약 루틴을 삭제합니다.",
+            schema_object(
+                json!({"routine_id": int_schema("삭제할 루틴 ID")}),
+                &["routine_id"],
+            ),
+        ),
+        tool_def(
+            "run_routine_now",
+            "예약 루틴을 즉시 한 번 실행합니다.",
+            schema_object(
+                json!({"routine_id": int_schema("즉시 실행할 루틴 ID")}),
+                &["routine_id"],
+            ),
+        ),
+        tool_def(
+            "cancel_mission",
+            "진행 중인 미션과 남은 단계를 취소합니다.",
+            schema_object(
+                json!({"mission_id": int_schema("취소할 미션 ID")}),
+                &["mission_id"],
+            ),
+        ),
+        tool_def(
+            "save_shared_memory",
+            "검증된 운영 규칙을 공유 메모리에 저장합니다.",
+            schema_object(
+                json!({
+                    "title": str_schema("메모리 제목"),
+                    "rule": str_schema("재사용할 규칙 본문"),
+                    "scope": opt_str_schema("적용 범위(기본 global)"),
+                    "tags": str_array_schema("검색 태그"),
+                }),
+                &["title", "rule"],
+            ),
+        ),
+        tool_def(
+            "decide_approval",
+            "대기 중인 사람 승인 카드를 승인·거절·수정 지시로 결정합니다.",
+            schema_object(
+                json!({
+                    "approval_id": int_schema("승인 카드 ID"),
+                    "decision": str_schema("approve, reject, revise 중 하나"),
+                    "note": opt_str_schema("결정 메모. revise에는 필수"),
+                }),
+                &["approval_id", "decision"],
+            ),
+        ),
+    ]
+}
+
+fn value_to_trimmed_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(flag) => Some(flag.to_string()),
+        _ => None,
+    }
+}
+
+fn opt_string(args: &Value, key: &str) -> Option<String> {
+    args.get(key).and_then(value_to_trimmed_string)
+}
+
+fn opt_string_any(args: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter().find_map(|key| opt_string(args, key))
+}
+
+fn req_string(args: &Value, key: &str, tool: &str) -> Result<String, String> {
+    opt_string(args, key).ok_or_else(|| format!("{tool}: missing or empty `{key}`"))
+}
+
+fn value_to_i64(value: &Value) -> Option<i64> {
+    match value {
+        Value::Number(number) => number.as_i64(),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn opt_i64(args: &Value, key: &str) -> Option<i64> {
+    args.get(key).and_then(value_to_i64)
+}
+
+fn req_i64(args: &Value, key: &str, tool: &str) -> Result<i64, String> {
+    opt_i64(args, key).ok_or_else(|| format!("{tool}: missing or invalid `{key}`"))
+}
+
+fn opt_u32(args: &Value, key: &str) -> Option<u32> {
+    opt_i64(args, key).and_then(|value| u32::try_from(value).ok())
+}
+
+fn opt_bool(args: &Value, key: &str) -> Option<bool> {
+    match args.get(key) {
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(Value::String(text)) => match text.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "1" => Some(true),
+            "false" | "no" | "0" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn string_list_value(value: Option<&Value>) -> Vec<String> {
+    match value {
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(value_to_trimmed_string)
+            .collect::<Vec<_>>(),
+        Some(single) => value_to_trimmed_string(single).into_iter().collect(),
+        None => Vec::new(),
+    }
+}
+
+fn opt_string_list(args: &Value, key: &str) -> Option<Vec<String>> {
+    args.get(key).map(|_| string_list_value(args.get(key)))
+}
+
+fn normalize_broadcast_target(raw: Option<String>) -> String {
+    match raw.as_deref().map(str::trim).unwrap_or_default() {
+        "all_bots" | "room_all" | "online_bots" => raw.unwrap_or_default(),
+        "" => "online_bots".to_owned(),
+        _ => "online_bots".to_owned(),
+    }
+}
+
+fn normalize_reconnect_mode(raw: Option<String>) -> String {
+    match raw.as_deref().map(str::trim).unwrap_or_default() {
+        "probe" => "probe".to_owned(),
+        _ => "restart".to_owned(),
+    }
+}
+
+fn normalize_decision(raw: String) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "approve" | "approved" => "approve".to_owned(),
+        "reject" | "rejected" => "reject".to_owned(),
+        "revise" | "revised" => "revise".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn parse_day(value: &Value) -> Option<u8> {
+    match value {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|day| u8::try_from(day).ok())
+            .filter(|day| *day <= 6),
+        Value::String(text) => match text.trim().to_ascii_lowercase().as_str() {
+            "sun" | "sunday" | "일" | "일요일" | "0" => Some(0),
+            "mon" | "monday" | "월" | "월요일" | "1" => Some(1),
+            "tue" | "tuesday" | "화" | "화요일" | "2" => Some(2),
+            "wed" | "wednesday" | "수" | "수요일" | "3" => Some(3),
+            "thu" | "thursday" | "목" | "목요일" | "4" => Some(4),
+            "fri" | "friday" | "금" | "금요일" | "5" => Some(5),
+            "sat" | "saturday" | "토" | "토요일" | "6" => Some(6),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_days(args: &Value, key: &str) -> Option<Vec<u8>> {
+    args.get(key).and_then(|value| match value {
+        Value::Array(items) => {
+            let mut days = items.iter().filter_map(parse_day).collect::<Vec<_>>();
+            days.sort_unstable();
+            days.dedup();
+            Some(days)
+        }
+        single => parse_day(single).map(|day| vec![day]),
+    })
+}
+
+/// Parse one LLM tool call into a typed action. Unknown tools and missing
+/// required fields fail closed with a plain validation error.
+pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String> {
+    if !args.is_object() {
+        return Err(format!("{name}: arguments must be a JSON object"));
+    }
+    match name {
+        "list_peers" => Ok(HubBotAction::ListPeers),
+        "list_rooms" => Ok(HubBotAction::ListRooms {
+            kind: opt_string(args, "kind"),
+            q: opt_string(args, "q"),
+        }),
+        "read_room_messages" => Ok(HubBotAction::ReadRoomMessages {
+            room_id: opt_string(args, "room_id"),
+            peer: opt_string_any(args, &["peer", "bot_id", "peer_id"]),
+            limit: opt_u32(args, "limit"),
+        }),
+        "search_messages" => Ok(HubBotAction::SearchMessages {
+            query: req_string(args, "query", name)?,
+            room_id: opt_string(args, "room_id"),
+            limit: opt_u32(args, "limit"),
+        }),
+        "fleet_health_audit" => Ok(HubBotAction::FleetHealthAudit),
+        "list_tasks" => Ok(HubBotAction::ListTasks {
+            bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
+            status: opt_string(args, "status"),
+            limit: opt_u32(args, "limit"),
+        }),
+        "list_routines" => Ok(HubBotAction::ListRoutines),
+        "list_memories" => Ok(HubBotAction::ListMemories),
+        "list_background_jobs" => Ok(HubBotAction::ListBackgroundJobs {
+            status: opt_string(args, "status"),
+            limit: opt_u32(args, "limit"),
+        }),
+        "start_background_job" => Ok(HubBotAction::StartBackgroundJob {
+            title: req_string(args, "title", name)?,
+            prompt: req_string(args, "prompt", name)?,
+            allow_safe_outreach: opt_bool(args, "allow_safe_outreach"),
+        }),
+        "message_background_job" => Ok(HubBotAction::MessageBackgroundJob {
+            job_id: req_i64(args, "job_id", name)?,
+            message: opt_string_any(args, &["message", "text"])
+                .ok_or_else(|| format!("{name}: missing or empty `message`"))?,
+        }),
+        "cancel_background_job" => Ok(HubBotAction::CancelBackgroundJob {
+            job_id: req_i64(args, "job_id", name)?,
+            reason: opt_string(args, "reason"),
+        }),
+        "create_decision_card" => Ok(HubBotAction::CreateDecisionCard {
+            title: req_string(args, "title", name)?,
+            summary: opt_string(args, "summary"),
+            peer_id: opt_string_any(args, &["peer_id", "bot_id"]),
+            room_id: opt_string(args, "room_id"),
+        }),
+        "send_message_to_bot" => Ok(HubBotAction::SendMessageToBot {
+            bot_id: req_string(args, "bot_id", name)?,
+            text: req_string(args, "text", name)?,
+        }),
+        "broadcast_message" => Ok(HubBotAction::BroadcastMessage {
+            text: req_string(args, "text", name)?,
+            target: normalize_broadcast_target(opt_string(args, "target")),
+            bot_ids: string_list_value(args.get("bot_ids")),
+        }),
+        "create_and_assign_task" => Ok(HubBotAction::CreateAndAssignTask {
+            title: req_string(args, "title", name)?,
+            description: opt_string_any(args, &["description", "details"]),
+            bot_id: req_string(args, "bot_id", name)?,
+            due_at: opt_string(args, "due_at"),
+        }),
+        "update_task" => Ok(HubBotAction::UpdateTask {
+            task_id: req_i64(args, "task_id", name)?,
+            title: opt_string(args, "title"),
+            status: opt_string(args, "status").map(|status| status.to_ascii_lowercase()),
+            priority: opt_string(args, "priority").map(|priority| priority.to_ascii_lowercase()),
+            due_at: opt_string(args, "due_at"),
+            latest_update: opt_string(args, "latest_update"),
+            assignees: opt_string_list(args, "assignees"),
+        }),
+        "reassign_task" => Ok(HubBotAction::ReassignTask {
+            task_id: req_i64(args, "task_id", name)?,
+            bot_id: req_string(args, "bot_id", name)?,
+            from_bot_id: opt_string(args, "from_bot_id"),
+        }),
+        "hide_task_room" => Ok(HubBotAction::HideTaskRoom {
+            task_id: req_i64(args, "task_id", name)?,
+        }),
+        "hide_done_task_rooms" => Ok(HubBotAction::HideDoneTaskRooms),
+        "update_peer" => Ok(HubBotAction::UpdatePeer {
+            peer_id: opt_string_any(args, &["peer_id", "bot_id"])
+                .ok_or_else(|| format!("{name}: missing or empty `peer_id`"))?,
+        }),
+        "interrupt_peer" => Ok(HubBotAction::InterruptPeer {
+            peer_id: opt_string_any(args, &["peer_id", "bot_id"])
+                .ok_or_else(|| format!("{name}: missing or empty `peer_id`"))?,
+            reason: opt_string(args, "reason"),
+        }),
+        "reconnect_bot" => Ok(HubBotAction::ReconnectBot {
+            bot_id: opt_string_any(args, &["bot_id", "peer_id"])
+                .ok_or_else(|| format!("{name}: missing or empty `bot_id`"))?,
+            mode: normalize_reconnect_mode(opt_string(args, "mode")),
+        }),
+        "create_room" => Ok(HubBotAction::CreateRoom {
+            name: req_string(args, "name", name)?,
+            members: string_list_value(args.get("members")),
+            id: opt_string(args, "id"),
+            bot_relay: opt_bool(args, "bot_relay").unwrap_or(false),
+        }),
+        "create_routine" => Ok(HubBotAction::CreateRoutine {
+            title: req_string(args, "title", name)?,
+            prompt: req_string(args, "prompt", name)?,
+            schedule_kind: opt_string(args, "schedule_kind")
+                .unwrap_or_else(|| "interval".to_owned())
+                .to_ascii_lowercase(),
+            interval_minutes: opt_u32(args, "interval_minutes"),
+            time_of_day: opt_string(args, "time_of_day"),
+            days_of_week: parse_days(args, "days_of_week"),
+            timezone: opt_string(args, "timezone"),
+            notify_policy: opt_string(args, "notify_policy")
+                .map(|value| value.to_ascii_lowercase()),
+            allow_bot_outreach: opt_bool(args, "allow_bot_outreach"),
+            quiet_hours_start: opt_string(args, "quiet_hours_start"),
+            quiet_hours_end: opt_string(args, "quiet_hours_end"),
+        }),
+        "update_routine" => Ok(HubBotAction::UpdateRoutine {
+            routine_id: req_i64(args, "routine_id", name)?,
+            title: opt_string(args, "title"),
+            prompt: opt_string(args, "prompt"),
+            schedule_kind: opt_string(args, "schedule_kind")
+                .map(|value| value.to_ascii_lowercase()),
+            interval_minutes: opt_u32(args, "interval_minutes"),
+            time_of_day: opt_string(args, "time_of_day"),
+            days_of_week: parse_days(args, "days_of_week"),
+            timezone: opt_string(args, "timezone"),
+            notify_policy: opt_string(args, "notify_policy")
+                .map(|value| value.to_ascii_lowercase()),
+            allow_bot_outreach: opt_bool(args, "allow_bot_outreach"),
+            quiet_hours_start: opt_string(args, "quiet_hours_start"),
+            quiet_hours_end: opt_string(args, "quiet_hours_end"),
+            enabled: opt_bool(args, "enabled"),
+        }),
+        "delete_routine" => Ok(HubBotAction::DeleteRoutine {
+            routine_id: req_i64(args, "routine_id", name)?,
+        }),
+        "run_routine_now" => Ok(HubBotAction::RunRoutineNow {
+            routine_id: req_i64(args, "routine_id", name)?,
+        }),
+        "cancel_mission" => Ok(HubBotAction::CancelMission {
+            mission_id: req_i64(args, "mission_id", name)?,
+        }),
+        "save_shared_memory" => Ok(HubBotAction::SaveSharedMemory {
+            title: req_string(args, "title", name)?,
+            rule: req_string(args, "rule", name)?,
+            scope: opt_string(args, "scope"),
+            tags: string_list_value(args.get("tags")),
+        }),
+        "decide_approval" => Ok(HubBotAction::DecideApproval {
+            approval_id: req_i64(args, "approval_id", name)?,
+            decision: normalize_decision(req_string(args, "decision", name)?),
+            note: opt_string(args, "note"),
+        }),
+        _ => Err(format!("unknown HubBot tool: {name}")),
+    }
+}
+
+fn valid_task_status(status: &str) -> bool {
+    matches!(
+        status,
+        "queued" | "in_progress" | "review" | "done" | "cancelled" | "all"
+    )
+}
+
+fn valid_task_priority(priority: &str) -> bool {
+    matches!(priority, "low" | "normal" | "high" | "urgent")
+}
+
+fn valid_schedule_kind(kind: &str) -> bool {
+    matches!(kind, "interval" | "daily" | "weekly")
+}
+
+fn valid_notify_policy(policy: &str) -> bool {
+    matches!(policy, "always" | "changes" | "errors")
+}
+
+fn valid_time_of_day(value: &str) -> bool {
+    let Some((hour, minute)) = value.split_once(':') else {
+        return false;
+    };
+    hour.len() == 2
+        && minute.len() == 2
+        && hour.bytes().all(|byte| byte.is_ascii_digit())
+        && minute.bytes().all(|byte| byte.is_ascii_digit())
+        && hour.parse::<u8>().is_ok_and(|hour| hour < 24)
+        && minute.parse::<u8>().is_ok_and(|minute| minute < 60)
+}
+
+fn valid_due_at(value: Option<&String>) -> bool {
+    let Some(value) = value else {
+        return true;
+    };
+    let trimmed = value.trim();
+    trimmed.is_empty() || DateTime::parse_from_rfc3339(trimmed).is_ok()
+}
+
+fn positive_id(value: i64) -> bool {
+    value > 0
+}
+
+fn nonblank(value: &str) -> bool {
+    !value.trim().is_empty()
+}
+
+fn valid_routine_shape(
+    schedule_kind: &str,
+    time_of_day: Option<&String>,
+    quiet_start: Option<&String>,
+    quiet_end: Option<&String>,
+    notify_policy: Option<&String>,
+) -> bool {
+    valid_schedule_kind(schedule_kind)
+        && time_of_day.is_none_or(|value| valid_time_of_day(value))
+        && quiet_start.is_none_or(|value| valid_time_of_day(value))
+        && quiet_end.is_none_or(|value| valid_time_of_day(value))
+        && notify_policy.is_none_or(|value| valid_notify_policy(value))
+}
+
+fn action_shape_valid(action: &HubBotAction) -> bool {
+    match action {
+        HubBotAction::SearchMessages { query, .. } => nonblank(query),
+        HubBotAction::StartBackgroundJob { title, prompt, .. } => {
+            nonblank(title) && nonblank(prompt)
+        }
+        HubBotAction::MessageBackgroundJob { job_id, message } => {
+            positive_id(*job_id) && nonblank(message)
+        }
+        HubBotAction::CancelBackgroundJob { job_id, .. } => positive_id(*job_id),
+        HubBotAction::CreateDecisionCard { title, .. } => nonblank(title),
+        HubBotAction::SendMessageToBot { bot_id, text } => nonblank(bot_id) && nonblank(text),
+        HubBotAction::BroadcastMessage { text, .. } => nonblank(text),
+        HubBotAction::CreateAndAssignTask {
+            title,
+            bot_id,
+            due_at,
+            ..
+        } => nonblank(title) && nonblank(bot_id) && valid_due_at(due_at.as_ref()),
+        HubBotAction::UpdateTask {
+            task_id,
+            status,
+            priority,
+            due_at,
+            ..
+        } => {
+            positive_id(*task_id)
+                && status.as_deref().is_none_or(valid_task_status)
+                && priority.as_deref().is_none_or(valid_task_priority)
+                && valid_due_at(due_at.as_ref())
+        }
+        HubBotAction::ReassignTask {
+            task_id, bot_id, ..
+        } => positive_id(*task_id) && nonblank(bot_id),
+        HubBotAction::HideTaskRoom { task_id } => positive_id(*task_id),
+        HubBotAction::UpdatePeer { peer_id } | HubBotAction::InterruptPeer { peer_id, .. } => {
+            nonblank(peer_id)
+        }
+        HubBotAction::ReconnectBot { bot_id, mode } => {
+            nonblank(bot_id) && matches!(mode.as_str(), "restart" | "probe")
+        }
+        HubBotAction::CreateRoom { name, members, .. } => {
+            nonblank(name) && members.iter().any(|member| nonblank(member))
+        }
+        HubBotAction::CreateRoutine {
+            title,
+            prompt,
+            schedule_kind,
+            time_of_day,
+            notify_policy,
+            quiet_hours_start,
+            quiet_hours_end,
+            ..
+        } => {
+            nonblank(title)
+                && nonblank(prompt)
+                && valid_routine_shape(
+                    schedule_kind,
+                    time_of_day.as_ref(),
+                    quiet_hours_start.as_ref(),
+                    quiet_hours_end.as_ref(),
+                    notify_policy.as_ref(),
+                )
+        }
+        HubBotAction::UpdateRoutine {
+            routine_id,
+            schedule_kind,
+            time_of_day,
+            notify_policy,
+            quiet_hours_start,
+            quiet_hours_end,
+            ..
+        } => {
+            positive_id(*routine_id)
+                && schedule_kind.as_deref().is_none_or(valid_schedule_kind)
+                && valid_routine_shape(
+                    schedule_kind.as_deref().unwrap_or("interval"),
+                    time_of_day.as_ref(),
+                    quiet_hours_start.as_ref(),
+                    quiet_hours_end.as_ref(),
+                    notify_policy.as_ref(),
+                )
+        }
+        HubBotAction::DeleteRoutine { routine_id } | HubBotAction::RunRoutineNow { routine_id } => {
+            positive_id(*routine_id)
+        }
+        HubBotAction::CancelMission { mission_id } => positive_id(*mission_id),
+        HubBotAction::SaveSharedMemory { title, rule, .. } => nonblank(title) && nonblank(rule),
+        HubBotAction::DecideApproval {
+            approval_id,
+            decision,
+            note,
+        } => {
+            positive_id(*approval_id)
+                && matches!(decision.as_str(), "approve" | "reject" | "revise")
+                && (decision != "revise"
+                    || note.as_deref().is_some_and(|note| !note.trim().is_empty()))
+        }
+        _ => true,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct GateFlags {
+    confirm_before_action: bool,
+    is_confirmed: bool,
+    is_unattended_routine: bool,
+    allow_safe_outreach: bool,
+}
+
+fn evaluate_with_gate(action: &HubBotAction, target_class: u8, gate: GateFlags) -> u8 {
+    evaluate_action_gate(
+        action.action_kind(),
+        target_class,
+        gate.confirm_before_action,
+        gate.is_confirmed,
+        gate.is_unattended_routine,
+        gate.allow_safe_outreach,
+    )
+}
+
+fn evaluate_broadcast(
+    text: &str,
+    target: &str,
+    bot_ids: &[String],
+    peers: &[PeerInfo],
+    gate: GateFlags,
+) -> u8 {
+    if text.trim().is_empty() {
+        return DECISION_DENY;
+    }
+    let dummy = HubBotAction::BroadcastMessage {
+        text: text.to_owned(),
+        target: target.to_owned(),
+        bot_ids: bot_ids.to_vec(),
+    };
+    if !bot_ids.is_empty() {
+        let mut saw_valid_agent = false;
+        for target_id in bot_ids {
+            let target_class = classify_target_peer(target_id, peers);
+            let decision = evaluate_with_gate(&dummy, target_class, gate);
+            if decision == DECISION_DENY {
+                return DECISION_DENY;
+            }
+            saw_valid_agent |= is_assignable_agent(target_class);
+        }
+        if !saw_valid_agent {
+            return DECISION_DENY;
+        }
+        return evaluate_with_gate(&dummy, TARGET_AGENT_BOT, gate);
+    }
+    if target != "room_all" {
+        let online_only = target == "online_bots";
+        let any_agent = peers.iter().any(|peer| {
+            is_assignable_agent(classify_peer_info(peer))
+                && (!online_only
+                    || peer
+                        .status
+                        .as_deref()
+                        .unwrap_or("online")
+                        .eq_ignore_ascii_case("online"))
+        });
+        if !any_agent {
+            return DECISION_DENY;
+        }
+    }
+    evaluate_with_gate(&dummy, TARGET_AGENT_BOT, gate)
+}
+
+/// Evaluate one action through the shared policy gate.
+///
+/// The only local checks are input-shape validation and resolution of the
+/// typed peer target. Eligibility, confirmation, and unattended-routine policy
+/// all come directly from `hubbot_policy_core::evaluate_action_gate`.
+pub fn evaluate_action(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    confirm_before_action: bool,
+    is_confirmed: bool,
+    is_unattended_routine: bool,
+    allow_safe_outreach: bool,
+) -> u8 {
+    if !action_shape_valid(action) {
+        return DECISION_DENY;
+    }
+    let gate = GateFlags {
+        confirm_before_action,
+        is_confirmed,
+        is_unattended_routine,
+        allow_safe_outreach,
+    };
+    if let HubBotAction::BroadcastMessage {
+        text,
+        target,
+        bot_ids,
+    } = action
+    {
+        return evaluate_broadcast(text, target, bot_ids, peers, gate);
+    }
+    if let HubBotAction::UpdateTask {
+        assignees: Some(assignees),
+        ..
+    } = action
+        && !assignees.is_empty()
+    {
+        for assignee in assignees {
+            let target_class = classify_target_peer(assignee, peers);
+            let decision = evaluate_with_gate(action, target_class, gate);
+            if decision != DECISION_ALLOW {
+                return decision;
+            }
+        }
+    }
+    let target_class = action
+        .primary_target()
+        .map(|target| classify_target_peer(target, peers))
+        .unwrap_or(TARGET_AGENT_BOT);
+    evaluate_with_gate(action, target_class, gate)
+}
+
+/// Coalesce identical bot-directed messages into one broadcast action.
+///
+/// The first occurrence of a repeated exact text becomes the single broadcast;
+/// recipient ids are deduplicated in first-seen order. Different texts and all
+/// non-message actions preserve their original positions.
+pub fn coalesce_actions(actions: Vec<HubBotAction>) -> Vec<HubBotAction> {
+    let mut ids_by_text: HashMap<String, Vec<String>> = HashMap::new();
+    let mut repeated_texts = HashSet::new();
+    for action in &actions {
+        if let HubBotAction::SendMessageToBot { bot_id, text } = action {
+            let normalized = text.trim().to_owned();
+            if normalized.is_empty() || bot_id.trim().is_empty() {
+                continue;
+            }
+            let recipients = ids_by_text.entry(normalized.clone()).or_default();
+            if !recipients
+                .iter()
+                .any(|recipient| recipient.eq_ignore_ascii_case(bot_id.trim()))
+            {
+                recipients.push(bot_id.trim().to_owned());
+            }
+            if recipients.len() >= 2 {
+                repeated_texts.insert(normalized);
+            }
+        }
+    }
+
+    let mut emitted_texts = HashSet::new();
+    let mut output = Vec::new();
+    for action in actions {
+        if let HubBotAction::SendMessageToBot { bot_id: _, text } = &action {
+            let normalized = text.trim().to_owned();
+            if repeated_texts.contains(&normalized) {
+                if emitted_texts.insert(normalized.clone()) {
+                    output.push(HubBotAction::BroadcastMessage {
+                        text: normalized.clone(),
+                        target: "online_bots".to_owned(),
+                        bot_ids: ids_by_text.get(&normalized).cloned().unwrap_or_default(),
+                    });
+                }
+                continue;
+            }
+        }
+        output.push(action);
+    }
+    output
+}
+
+fn clip_chars(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.chars().count() <= max_chars {
+        return normalized;
+    }
+    let mut clipped = normalized
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect::<String>();
+    clipped.push('…');
+    clipped
+}
+
+fn peer_label_for(target: &str, peers: &[PeerInfo]) -> String {
+    resolve_peer(target, peers)
+        .map(PeerInfo::display_label)
+        .unwrap_or_else(|| target.trim().to_owned())
+}
+
+fn joined_labels(targets: &[String], peers: &[PeerInfo]) -> String {
+    targets
+        .iter()
+        .map(|target| peer_label_for(target, peers))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Human-readable one-line summary for a staged action.
+pub fn action_summary(action: &HubBotAction, peers: &[PeerInfo]) -> String {
+    match action {
+        HubBotAction::ListPeers => "피어 상태를 조회합니다".to_owned(),
+        HubBotAction::ListRooms { .. } => "채팅방 목록을 조회합니다".to_owned(),
+        HubBotAction::ReadRoomMessages { room_id, peer, .. } => {
+            let target = room_id.as_deref().or(peer.as_deref()).unwrap_or("현재 방");
+            format!("{}의 최근 메시지를 읽습니다", peer_label_for(target, peers))
+        }
+        HubBotAction::SearchMessages { query, .. } => {
+            format!("메시지에서 '{}'을(를) 검색합니다", clip_chars(query, 40))
+        }
+        HubBotAction::FleetHealthAudit => "호스트·봇 인프라 건강을 감사합니다".to_owned(),
+        HubBotAction::ListTasks { .. } => "업무 목록을 조회합니다".to_owned(),
+        HubBotAction::ListRoutines => "예약 루틴 목록을 조회합니다".to_owned(),
+        HubBotAction::ListMemories => "공유 운영 메모리를 조회합니다".to_owned(),
+        HubBotAction::ListBackgroundJobs { .. } => "백그라운드 작업 목록을 조회합니다".to_owned(),
+        HubBotAction::StartBackgroundJob { title, .. } => {
+            format!(
+                "백그라운드 작업 '{}'을(를) 시작합니다",
+                clip_chars(title, 60)
+            )
+        }
+        HubBotAction::MessageBackgroundJob { job_id, .. } => {
+            format!("백그라운드 작업 #{job_id}에 후속 지시를 보냅니다")
+        }
+        HubBotAction::CancelBackgroundJob { job_id, .. } => {
+            format!("백그라운드 작업 #{job_id}을(를) 취소합니다")
+        }
+        HubBotAction::CreateDecisionCard { title, .. } => {
+            format!("결정 카드 '{}'을(를) 올립니다", clip_chars(title, 60))
+        }
+        HubBotAction::SendMessageToBot { bot_id, text } => format!(
+            "{}에게 메시지를 보냅니다: {}",
+            peer_label_for(bot_id, peers),
+            clip_chars(text, 80)
+        ),
+        HubBotAction::BroadcastMessage {
+            text,
+            target,
+            bot_ids,
+        } => {
+            let audience = if bot_ids.is_empty() {
+                match target.as_str() {
+                    "room_all" => "전체 공용방".to_owned(),
+                    "all_bots" => "전체 에이전트 봇".to_owned(),
+                    _ => "온라인 에이전트 봇".to_owned(),
+                }
+            } else {
+                format!("{}명의 에이전트 봇", bot_ids.len())
+            };
+            format!(
+                "{audience}에게 같은 메시지를 보냅니다: {}",
+                clip_chars(text, 80)
+            )
+        }
+        HubBotAction::CreateAndAssignTask {
+            title,
+            bot_id,
+            due_at,
+            ..
+        } => {
+            let mut summary = format!(
+                "업무 '{}'을(를) {}에게 배정합니다",
+                clip_chars(title, 60),
+                peer_label_for(bot_id, peers)
+            );
+            if let Some(due_at) = due_at.as_deref().filter(|value| !value.trim().is_empty()) {
+                summary.push_str(&format!(" (마감 {due_at})"));
+            }
+            summary
+        }
+        HubBotAction::UpdateTask { task_id, .. } => format!("업무 #{task_id}을(를) 수정합니다"),
+        HubBotAction::ReassignTask {
+            task_id, bot_id, ..
+        } => format!(
+            "업무 #{task_id}을(를) {}에게 재배정합니다",
+            peer_label_for(bot_id, peers)
+        ),
+        HubBotAction::HideTaskRoom { task_id } => {
+            format!("완료된 업무방 #{task_id}을(를) 숨깁니다")
+        }
+        HubBotAction::HideDoneTaskRooms => "완료된 업무방을 모두 숨깁니다".to_owned(),
+        HubBotAction::UpdatePeer { peer_id } => format!(
+            "{}의 원격 업데이트를 요청합니다",
+            peer_label_for(peer_id, peers)
+        ),
+        HubBotAction::InterruptPeer { peer_id, .. } => format!(
+            "{}의 현재 실행을 중단합니다",
+            peer_label_for(peer_id, peers)
+        ),
+        HubBotAction::ReconnectBot { bot_id, mode } => format!(
+            "{}의 연결을 {}합니다",
+            peer_label_for(bot_id, peers),
+            if mode == "probe" {
+                "점검"
+            } else {
+                "재시작"
+            }
+        ),
+        HubBotAction::CreateRoom { name, members, .. } => format!(
+            "그룹방 '{}'을(를) 만들고 {}명을 초대합니다",
+            clip_chars(name, 50),
+            members.len()
+        ),
+        HubBotAction::CreateRoutine {
+            title,
+            schedule_kind,
+            ..
+        } => {
+            format!(
+                "{} 루틴 '{}'을(를) 예약합니다",
+                schedule_kind,
+                clip_chars(title, 60)
+            )
+        }
+        HubBotAction::UpdateRoutine { routine_id, .. } => {
+            format!("루틴 #{routine_id}을(를) 수정합니다")
+        }
+        HubBotAction::DeleteRoutine { routine_id } => {
+            format!("루틴 #{routine_id}을(를) 삭제합니다")
+        }
+        HubBotAction::RunRoutineNow { routine_id } => {
+            format!("루틴 #{routine_id}을(를) 즉시 실행합니다")
+        }
+        HubBotAction::CancelMission { mission_id } => {
+            format!("미션 #{mission_id}을(를) 취소합니다")
+        }
+        HubBotAction::SaveSharedMemory { title, .. } => {
+            format!(
+                "공유 운영 규칙 '{}'을(를) 저장합니다",
+                clip_chars(title, 60)
+            )
+        }
+        HubBotAction::DecideApproval {
+            approval_id,
+            decision,
+            ..
+        } => format!("승인 카드 #{approval_id}을(를) {decision} 결정합니다"),
+    }
+}
+
+/// Detailed confirmation preview lines for one action.
+pub fn action_preview_lines(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<String> {
+    let mut lines = vec![action_summary(action, peers)];
+    match action {
+        HubBotAction::SendMessageToBot { bot_id, .. } => {
+            lines.push(format!("대상: {}", peer_label_for(bot_id, peers)));
+        }
+        HubBotAction::BroadcastMessage { bot_ids, .. } if !bot_ids.is_empty() => {
+            lines.push(format!("수신 봇: {}", joined_labels(bot_ids, peers)));
+        }
+        HubBotAction::CreateAndAssignTask {
+            bot_id,
+            description,
+            ..
+        } => {
+            lines.push(format!("담당: {}", peer_label_for(bot_id, peers)));
+            if let Some(description) = description
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                lines.push(format!("완료 기준: {}", clip_chars(description, 120)));
+            }
+        }
+        HubBotAction::UpdateTask {
+            status,
+            priority,
+            due_at,
+            assignees,
+            ..
+        } => {
+            if let Some(status) = status {
+                lines.push(format!("상태: {status}"));
+            }
+            if let Some(priority) = priority {
+                lines.push(format!("우선순위: {priority}"));
+            }
+            if let Some(due_at) = due_at {
+                lines.push(format!(
+                    "마감: {}",
+                    if due_at.trim().is_empty() {
+                        "해제"
+                    } else {
+                        due_at
+                    }
+                ));
+            }
+            if let Some(assignees) = assignees {
+                lines.push(format!("담당: {}", joined_labels(assignees, peers)));
+            }
+        }
+        HubBotAction::ReassignTask { bot_id, .. } => {
+            lines.push(format!("새 담당: {}", peer_label_for(bot_id, peers)));
+        }
+        HubBotAction::CreateRoutine {
+            prompt,
+            schedule_kind,
+            interval_minutes,
+            time_of_day,
+            ..
+        } => {
+            lines.push(format!("주기: {schedule_kind}"));
+            if let Some(interval) = interval_minutes {
+                lines.push(format!("간격: {interval}분"));
+            }
+            if let Some(time) = time_of_day {
+                lines.push(format!("시각: {time}"));
+            }
+            lines.push(format!("지시: {}", clip_chars(prompt, 120)));
+        }
+        HubBotAction::DecideApproval { decision, note, .. } => {
+            lines.push(format!("결정: {decision}"));
+            if let Some(note) = note.as_deref().filter(|value| !value.trim().is_empty()) {
+                lines.push(format!("메모: {}", clip_chars(note, 120)));
+            }
+        }
+        _ => {}
+    }
+    lines
+}
+
+fn host_children_labels(host: &PeerInfo, peers: &[PeerInfo]) -> Vec<String> {
+    peers
+        .iter()
+        .filter(|peer| {
+            peer.host_id
+                .as_deref()
+                .is_some_and(|host_id| host_id == host.id)
+                && is_assignable_agent(classify_peer_info(peer))
+        })
+        .map(PeerInfo::display_label)
+        .collect()
+}
+
+/// Explain a policy denial without exposing internal identifiers.
+pub fn denial_message(action: &HubBotAction, peers: &[PeerInfo]) -> String {
+    if let Some(target) = action.primary_target() {
+        let target_class = classify_target_peer(target, peers);
+        let label = peer_label_for(target, peers);
+        if target_class == TARGET_HOST
+            && matches!(
+                action,
+                HubBotAction::SendMessageToBot { .. }
+                    | HubBotAction::CreateAndAssignTask { .. }
+                    | HubBotAction::ReassignTask { .. }
+            )
+        {
+            let children = resolve_peer(target, peers)
+                .map(|host| host_children_labels(host, peers))
+                .unwrap_or_default();
+            let child_hint = if children.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " 대신 아래 에이전트 봇을 사용하세요: {}.",
+                    children.join(", ")
+                )
+            };
+            return format!(
+                "⛔ {label}은(는) 서버·실행 환경 호스트라 업무 배정·대화 대상이 아닙니다.{child_hint}"
+            );
+        }
+        if target_class == TARGET_HUMAN {
+            return format!("⛔ {label}은(는) 사람 계정이라 자동 제어 대상이 아닙니다.");
+        }
+        if target_class == TARGET_HUBBOT {
+            return "⛔ 허브봇 자신은 작업 대상이 아닙니다.".to_owned();
+        }
+        if target_class == TARGET_UNKNOWN {
+            return format!("⛔ 대상({target})을(를) 찾을 수 없습니다.");
+        }
+    }
+    if let HubBotAction::BroadcastMessage { .. } = action {
+        return "⛔ 메시지를 받을 수 있는 실제 에이전트 봇이 없습니다.".to_owned();
+    }
+    if let HubBotAction::DecideApproval { decision, note, .. } = action
+        && decision == "revise"
+        && note.as_deref().unwrap_or_default().trim().is_empty()
+    {
+        return "⛔ 수정 지시(revise)에는 어떤 점을 고칠지 메모(note)가 필요합니다.".to_owned();
+    }
+    "⛔ 이 작업은 현재 운영 정책상 허용되지 않습니다.".to_owned()
+}
+
+/// Structured result returned by every broker/job execution.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ActionExecutionResult {
+    pub ok: bool,
+    pub message: String,
+    pub data: Value,
+}
+
+impl ActionExecutionResult {
+    fn success(message: impl Into<String>, data: Value) -> Self {
+        Self {
+            ok: true,
+            message: message.into(),
+            data,
+        }
+    }
+
+    fn failure(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+            data: Value::Null,
+        }
+    }
+
+    fn failure_with_data(message: impl Into<String>, data: Value) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+            data,
+        }
+    }
+}
+
+/// Future engine integration seam for background-job actions.
+///
+/// `WorkSessionPool` is synchronous and durable, so this trait is intentionally
+/// object-safe and synchronous. `engine.rs` can adapt the pool without changing
+/// this module or its public execution function.
+pub trait JobActionHandler: Send + Sync {
+    fn list_background_jobs(&self, status: Option<&str>, limit: usize) -> Result<Value, String>;
+    fn start_background_job(
+        &self,
+        title: &str,
+        prompt: &str,
+        allow_safe_outreach: bool,
+    ) -> Result<Value, String>;
+    fn message_background_job(&self, job_id: i64, message: &str) -> Result<Value, String>;
+    fn cancel_background_job(&self, job_id: i64, reason: Option<&str>) -> Result<Value, String>;
+}
+
+fn broker_error(action: &str, error: BrokerError) -> ActionExecutionResult {
+    ActionExecutionResult::failure(format!("{action} 실행 실패: {error}"))
+}
+
+fn unavailable(action: &str) -> ActionExecutionResult {
+    ActionExecutionResult::failure(format!(
+        "{action}은(는) 현재 Rust 브로커 클라이언트 표면에 아직 연결되지 않았습니다."
+    ))
+}
+
+fn clamp_limit(value: Option<u32>, default: u32, max: u32) -> u32 {
+    value.unwrap_or(default).clamp(1, max)
+}
+
+fn put_opt_string(map: &mut Map<String, Value>, key: &str, value: Option<&String>) {
+    if let Some(value) = value {
+        map.insert(key.to_owned(), Value::String(value.clone()));
+    }
+}
+
+fn put_opt_u32(map: &mut Map<String, Value>, key: &str, value: Option<u32>) {
+    if let Some(value) = value {
+        map.insert(key.to_owned(), json!(value));
+    }
+}
+
+fn put_opt_bool(map: &mut Map<String, Value>, key: &str, value: Option<bool>) {
+    if let Some(value) = value {
+        map.insert(key.to_owned(), Value::Bool(value));
+    }
+}
+
+fn put_string_list(map: &mut Map<String, Value>, key: &str, values: &[String]) {
+    map.insert(
+        key.to_owned(),
+        Value::Array(values.iter().cloned().map(Value::String).collect()),
+    );
+}
+
+fn message_id_from_response(response: &Value) -> Value {
+    response
+        .get("message_id")
+        .or_else(|| response.get("id"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn resolve_room_target(
+    room_id: Option<&String>,
+    peer: Option<&String>,
+    peers: &[PeerInfo],
+) -> Option<String> {
+    if let Some(room_id) = room_id
+        .map(|value| value.trim())
+        .filter(|value| !value.is_empty())
+    {
+        return Some(room_id.to_owned());
+    }
+    let target = peer?.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let lower = target.to_ascii_lowercase();
+    if lower == "all"
+        || lower.starts_with("grp:")
+        || lower.starts_with("task:")
+        || lower.starts_with("direct:")
+        || lower.starts_with("peer:")
+    {
+        return Some(target.to_owned());
+    }
+    if lower == HUBBOT_ID || lower == HUBBOT_ROOM_ID {
+        return Some(HUBBOT_ROOM_ID.to_owned());
+    }
+    resolve_peer(target, peers).map(|peer| format!("direct:{}", peer.id))
+}
+
+fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
+    resolve_peer(target, peers)
+        .map(|peer| peer.id.clone())
+        .unwrap_or_else(|| target.trim().to_owned())
+}
+
+fn message_hit(message: &Value, peers: &[PeerInfo]) -> Value {
+    let from_id = message
+        .get("from_id")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let from_name = resolve_peer(from_id, peers)
+        .map(PeerInfo::display_label)
+        .or_else(|| {
+            message
+                .get("from_alias")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| from_id.to_owned());
+    json!({
+        "id": message.get("id").and_then(Value::as_i64).unwrap_or_default(),
+        "room_id": message.get("room_id").cloned().unwrap_or(Value::Null),
+        "from_id": from_id,
+        "from_name": from_name,
+        "text": message.get("text").and_then(Value::as_str).unwrap_or_default(),
+        "sent_at": message.get("sent_at").and_then(Value::as_str).unwrap_or_default(),
+    })
+}
+
+fn search_messages_in_context(
+    query: &str,
+    room_id: Option<&str>,
+    limit: u32,
+    ctx: &BrokerContext,
+) -> Vec<Value> {
+    let needle = query.trim().to_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let peers = parse_peer_infos(&ctx.peers);
+    ctx.recent_messages
+        .iter()
+        .filter(|message| {
+            room_id.is_none_or(|room| {
+                message
+                    .get("room_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value == room)
+            })
+        })
+        .filter(|message| {
+            message
+                .get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text.to_lowercase().contains(&needle))
+        })
+        .take(limit as usize)
+        .map(|message| message_hit(message, &peers))
+        .collect()
+}
+
+fn compare_semver(left: &str, right: &str) -> i32 {
+    fn parts(value: &str) -> Vec<u64> {
+        value
+            .trim()
+            .trim_start_matches('v')
+            .split('+')
+            .next()
+            .unwrap_or_default()
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .split('.')
+            .map(|part| part.parse::<u64>().unwrap_or(0))
+            .collect()
+    }
+    let left_parts = parts(left);
+    let right_parts = parts(right);
+    for index in 0..3 {
+        let left = left_parts.get(index).copied().unwrap_or(0);
+        let right = right_parts.get(index).copied().unwrap_or(0);
+        if left > right {
+            return 1;
+        }
+        if left < right {
+            return -1;
+        }
+    }
+    0
+}
+
+fn parse_time(value: Option<&str>) -> Option<DateTime<Utc>> {
+    value
+        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
+        .map(|time| time.with_timezone(&Utc))
+}
+
+fn fleet_health_audit_from_context(ctx: &BrokerContext) -> Value {
+    let peers = parse_peer_infos(&ctx.peers);
+    let hub_version = ctx
+        .briefing
+        .get("hub_version")
+        .or_else(|| ctx.briefing.get("version"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut outdated = Vec::new();
+    let mut offline = Vec::new();
+    let mut degraded = Vec::new();
+    let mut stale_working = Vec::new();
+    let now = Utc::now();
+    let stall_minutes = i64::from(ctx.config.stall_threshold_minutes.max(1));
+    for peer in &peers {
+        let class = classify_peer_info(peer);
+        if peer.id.is_empty()
+            || class == TARGET_HUBBOT
+            || class == TARGET_HUMAN
+            || peer.id == "dashboard"
+        {
+            continue;
+        }
+        let label = peer.display_label();
+        if let Some(version) = peer
+            .client_version
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            && !hub_version.is_empty()
+            && compare_semver(&hub_version, version) > 0
+        {
+            outdated.push(json!({
+                "id": peer.id,
+                "name": label,
+                "client_version": version,
+                "category": if class == TARGET_HOST { "host" } else { "agent_bot" },
+            }));
+        }
+        if peer.status.as_deref().unwrap_or("online") == "offline" {
+            offline.push(json!({
+                "id": peer.id,
+                "name": label,
+                "last_seen": peer.last_seen,
+            }));
+            continue;
+        }
+        if peer
+            .backend_status
+            .as_deref()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case("degraded")
+        {
+            degraded.push(json!({
+                "id": peer.id,
+                "name": label,
+                "backend_error": peer.backend_error,
+            }));
+        }
+        let activity = peer
+            .activity
+            .as_deref()
+            .unwrap_or("idle")
+            .to_ascii_lowercase();
+        if matches!(activity.as_str(), "working" | "waiting") {
+            let stamp = parse_time(peer.activity_updated_at.as_deref())
+                .or_else(|| parse_time(peer.last_seen.as_deref()));
+            if let Some(stamp) = stamp {
+                let stale_minutes = (now - stamp).num_minutes();
+                if stale_minutes > stall_minutes {
+                    stale_working.push(json!({
+                        "id": peer.id,
+                        "name": label,
+                        "activity_detail": peer.activity_detail,
+                        "stale_minutes": stale_minutes,
+                    }));
+                }
+            }
+        }
+    }
+    let unregistered_hosts = Vec::<Value>::new();
+    json!({
+        "hub_version": hub_version,
+        "outdated_peers": outdated,
+        "offline_bots": offline,
+        "degraded_bots": degraded,
+        "stale_working_peers": stale_working,
+        "unregistered_host_agents": unregistered_hosts,
+    })
+}
+
+fn primary_human_id(peers: &[PeerInfo]) -> String {
+    peers
+        .iter()
+        .find(|peer| classify_peer_info(peer) == TARGET_HUMAN && !peer.id.is_empty())
+        .map(|peer| peer.id.clone())
+        .unwrap_or_else(|| "dashboard".to_owned())
+}
+
+fn resolve_broadcast_recipients(
+    target: &str,
+    bot_ids: &[String],
+    peers: &[PeerInfo],
+) -> Vec<String> {
+    let mut recipients = Vec::new();
+    let mut push_unique = |id: String| {
+        if !id.is_empty() && !recipients.iter().any(|existing| existing == &id) {
+            recipients.push(id);
+        }
+    };
+    if !bot_ids.is_empty() {
+        for target_id in bot_ids {
+            if let Some(peer) = resolve_peer(target_id, peers)
+                && is_assignable_agent(classify_peer_info(peer))
+            {
+                push_unique(peer.id.clone());
+            }
+        }
+        return recipients;
+    }
+    let online_only = target != "all_bots";
+    for peer in peers {
+        if !is_assignable_agent(classify_peer_info(peer)) {
+            continue;
+        }
+        if online_only && peer.status.as_deref().unwrap_or("online") != "online" {
+            continue;
+        }
+        push_unique(peer.id.clone());
+    }
+    recipients
+}
+
+struct RoutinePayloadFields<'a> {
+    title: Option<&'a String>,
+    prompt: Option<&'a String>,
+    schedule_kind: Option<&'a String>,
+    interval_minutes: Option<u32>,
+    time_of_day: Option<&'a String>,
+    days_of_week: Option<&'a [u8]>,
+    timezone: Option<&'a String>,
+    notify_policy: Option<&'a String>,
+    allow_bot_outreach: Option<bool>,
+    quiet_hours_start: Option<&'a String>,
+    quiet_hours_end: Option<&'a String>,
+    enabled: Option<bool>,
+}
+
+fn routine_payload(fields: RoutinePayloadFields<'_>) -> Value {
+    let mut map = Map::new();
+    put_opt_string(&mut map, "title", fields.title);
+    put_opt_string(&mut map, "prompt", fields.prompt);
+    put_opt_string(&mut map, "schedule_kind", fields.schedule_kind);
+    put_opt_u32(&mut map, "interval_minutes", fields.interval_minutes);
+    put_opt_string(&mut map, "time_of_day", fields.time_of_day);
+    if let Some(days) = fields.days_of_week {
+        map.insert(
+            "days_of_week".to_owned(),
+            Value::Array(days.iter().map(|day| json!(day)).collect()),
+        );
+    }
+    put_opt_string(&mut map, "timezone", fields.timezone);
+    put_opt_string(&mut map, "notify_policy", fields.notify_policy);
+    put_opt_bool(&mut map, "allow_bot_outreach", fields.allow_bot_outreach);
+    put_opt_string(&mut map, "quiet_hours_start", fields.quiet_hours_start);
+    put_opt_string(&mut map, "quiet_hours_end", fields.quiet_hours_end);
+    put_opt_bool(&mut map, "enabled", fields.enabled);
+    Value::Object(map)
+}
+
+/// Execute an already approved broker-backed action without a job handler.
+pub async fn execute_broker_action(
+    action: &HubBotAction,
+    broker: &BrokerClient,
+    ctx: &BrokerContext,
+) -> ActionExecutionResult {
+    execute_broker_action_with_jobs(action, broker, ctx, None).await
+}
+
+/// Execute an already approved broker-backed action.
+///
+/// This function assumes policy evaluation and human confirmation happened in
+/// the caller. It never asks the model to execute hidden policy itself.
+pub async fn execute_broker_action_with_jobs(
+    action: &HubBotAction,
+    broker: &BrokerClient,
+    ctx: &BrokerContext,
+    job_handler: Option<&dyn JobActionHandler>,
+) -> ActionExecutionResult {
+    let peers = parse_peer_infos(&ctx.peers);
+    match action {
+        HubBotAction::ListPeers => ActionExecutionResult::success(
+            format!("연결된 피어 {}개를 확인했습니다.", peers.len()),
+            json!({"peers": ctx.peers.clone(), "count": peers.len()}),
+        ),
+        HubBotAction::ListRooms { kind, q } => {
+            match broker.list_rooms(kind.as_deref(), q.as_deref()).await {
+                Ok(rooms) => ActionExecutionResult::success(
+                    format!("채팅방 {}개를 찾았습니다.", rooms.len()),
+                    json!({"rooms": rooms, "count": rooms.len()}),
+                ),
+                Err(error) => broker_error("채팅방 조회", error),
+            }
+        }
+        HubBotAction::ReadRoomMessages {
+            room_id,
+            peer,
+            limit,
+        } => {
+            let Some(room) = resolve_room_target(room_id.as_ref(), peer.as_ref(), &peers) else {
+                return ActionExecutionResult::failure("읽을 방 또는 봇을 찾을 수 없습니다.");
+            };
+            let safe_limit = clamp_limit(*limit, 15, 40);
+            match broker.read_room_messages(&room, Some(safe_limit)).await {
+                Ok(page) => ActionExecutionResult::success(
+                    format!("{}의 메시지 {}건을 읽었습니다.", room, page.messages.len()),
+                    json!({
+                        "room_id": room,
+                        "messages": page.messages,
+                        "has_more": page.has_more,
+                        "next_before_id": page.next_before_id,
+                    }),
+                ),
+                Err(error) => broker_error("방 메시지 조회", error),
+            }
+        }
+        HubBotAction::SearchMessages {
+            query,
+            room_id,
+            limit,
+        } => {
+            let hits = search_messages_in_context(
+                query,
+                room_id.as_deref(),
+                clamp_limit(*limit, 15, 40),
+                ctx,
+            );
+            ActionExecutionResult::success(
+                format!("메시지 검색 결과 {}건을 찾았습니다.", hits.len()),
+                json!({"hits": hits, "count": hits.len()}),
+            )
+        }
+        HubBotAction::FleetHealthAudit => {
+            let audit = fleet_health_audit_from_context(ctx);
+            let counts = [
+                audit["outdated_peers"].as_array().map_or(0, Vec::len),
+                audit["offline_bots"].as_array().map_or(0, Vec::len),
+                audit["degraded_bots"].as_array().map_or(0, Vec::len),
+                audit["stale_working_peers"].as_array().map_or(0, Vec::len),
+            ];
+            ActionExecutionResult::success(
+                format!(
+                    "인프라 감사 완료: 구버전 {}·오프라인 {}·degraded {}·정체 {}",
+                    counts[0], counts[1], counts[2], counts[3]
+                ),
+                json!({"audit": audit}),
+            )
+        }
+        HubBotAction::ListTasks {
+            bot_id,
+            status,
+            limit,
+        } => {
+            match broker
+                .list_tasks(
+                    Some(clamp_limit(*limit, 200, 500)),
+                    status.as_deref(),
+                    bot_id.as_deref(),
+                )
+                .await
+            {
+                Ok(list) => ActionExecutionResult::success(
+                    format!("업무 {}건을 확인했습니다.", list.tasks.len()),
+                    json!({
+                        "tasks": list.tasks,
+                        "counts": list.counts,
+                        "auto_task_enabled": list.auto_task_enabled,
+                    }),
+                ),
+                Err(error) => broker_error("업무 조회", error),
+            }
+        }
+        HubBotAction::ListRoutines => match broker.list_routines().await {
+            Ok(routines) => ActionExecutionResult::success(
+                format!("예약 루틴 {}개를 확인했습니다.", routines.len()),
+                json!({"routines": routines, "count": routines.len()}),
+            ),
+            Err(error) => broker_error("루틴 조회", error),
+        },
+        HubBotAction::ListMemories => match broker.list_memories().await {
+            Ok(memories) => ActionExecutionResult::success(
+                format!("공유 메모리 {}개를 확인했습니다.", memories.len()),
+                json!({"memories": memories, "count": memories.len()}),
+            ),
+            Err(error) => broker_error("메모리 조회", error),
+        },
+        HubBotAction::ListBackgroundJobs { status, limit } => {
+            let Some(handler) = job_handler else {
+                return ActionExecutionResult::failure(
+                    "백그라운드 작업 실행기가 아직 연결되지 않았습니다.",
+                );
+            };
+            match handler
+                .list_background_jobs(status.as_deref(), clamp_limit(*limit, 20, 100) as usize)
+            {
+                Ok(data) => ActionExecutionResult::success("백그라운드 작업을 확인했습니다.", data),
+                Err(message) => ActionExecutionResult::failure(message),
+            }
+        }
+        HubBotAction::StartBackgroundJob {
+            title,
+            prompt,
+            allow_safe_outreach,
+        } => {
+            let Some(handler) = job_handler else {
+                return ActionExecutionResult::failure(
+                    "백그라운드 작업 실행기가 아직 연결되지 않았습니다.",
+                );
+            };
+            match handler.start_background_job(title, prompt, allow_safe_outreach.unwrap_or(false))
+            {
+                Ok(data) => ActionExecutionResult::success(
+                    format!(
+                        "백그라운드 작업 '{}'을(를) 시작했습니다.",
+                        clip_chars(title, 60)
+                    ),
+                    data,
+                ),
+                Err(message) => ActionExecutionResult::failure(message),
+            }
+        }
+        HubBotAction::MessageBackgroundJob { job_id, message } => {
+            let Some(handler) = job_handler else {
+                return ActionExecutionResult::failure(
+                    "백그라운드 작업 실행기가 아직 연결되지 않았습니다.",
+                );
+            };
+            match handler.message_background_job(*job_id, message) {
+                Ok(data) => ActionExecutionResult::success(
+                    format!("백그라운드 작업 #{job_id}에 후속 지시를 전달했습니다."),
+                    data,
+                ),
+                Err(message) => ActionExecutionResult::failure(message),
+            }
+        }
+        HubBotAction::CancelBackgroundJob { job_id, reason } => {
+            let Some(handler) = job_handler else {
+                return ActionExecutionResult::failure(
+                    "백그라운드 작업 실행기가 아직 연결되지 않았습니다.",
+                );
+            };
+            match handler.cancel_background_job(*job_id, reason.as_deref()) {
+                Ok(data) => ActionExecutionResult::success(
+                    format!("백그라운드 작업 #{job_id}을(를) 취소했습니다."),
+                    data,
+                ),
+                Err(message) => ActionExecutionResult::failure(message),
+            }
+        }
+        HubBotAction::CreateDecisionCard {
+            title,
+            summary,
+            peer_id,
+            room_id,
+        } => {
+            let requester = peer_id
+                .as_deref()
+                .map(|target| resolve_peer_id(target, &peers))
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| HUBBOT_ID.to_owned());
+            let mut payload = Map::new();
+            payload.insert("requester_id".to_owned(), json!(requester));
+            payload.insert(
+                "target_human_id".to_owned(),
+                json!(primary_human_id(&peers)),
+            );
+            payload.insert("title".to_owned(), json!(title));
+            put_opt_string(&mut payload, "summary", summary.as_ref());
+            put_opt_string(&mut payload, "source_room_id", room_id.as_ref());
+            match broker.create_approval(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("결정 카드 '{}'을(를) 올렸습니다.", clip_chars(title, 60)),
+                    value,
+                ),
+                Err(error) => broker_error("결정 카드 생성", error),
+            }
+        }
+        HubBotAction::SendMessageToBot { bot_id, text } => {
+            let target = resolve_peer_id(bot_id, &peers);
+            match broker.send_message(&target, text, None).await {
+                Ok(response) => {
+                    let message_id = message_id_from_response(&response);
+                    ActionExecutionResult::success(
+                        format!(
+                            "{}에게 메시지를 보냈습니다.",
+                            peer_label_for(bot_id, &peers)
+                        ),
+                        json!({"message_id": message_id, "to_id": target, "response": response}),
+                    )
+                }
+                Err(error) => broker_error("봇 메시지 전송", error),
+            }
+        }
+        HubBotAction::BroadcastMessage {
+            text,
+            target,
+            bot_ids,
+        } => {
+            if target == "room_all" && bot_ids.is_empty() {
+                return match broker.send_message("all", text, Some("all")).await {
+                    Ok(response) => {
+                        let message_id = message_id_from_response(&response);
+                        ActionExecutionResult::success(
+                            "전체 공용방에 메시지를 보냈습니다.",
+                            json!({"message_id": message_id, "target": "room_all", "response": response}),
+                        )
+                    }
+                    Err(error) => broker_error("전체 공용방 메시지 전송", error),
+                };
+            }
+            let recipients = resolve_broadcast_recipients(target, bot_ids, &peers);
+            if recipients.is_empty() {
+                return ActionExecutionResult::failure(
+                    "메시지를 받을 수 있는 실제 에이전트 봇이 없습니다.",
+                );
+            }
+            let mut deliveries = Vec::new();
+            let mut failures = Vec::new();
+            for recipient in &recipients {
+                match broker.send_message(recipient, text, None).await {
+                    Ok(response) => deliveries.push(json!({
+                        "to_id": recipient,
+                        "message_id": message_id_from_response(&response),
+                    })),
+                    Err(error) => failures.push(json!({
+                        "to_id": recipient,
+                        "error": error.to_string(),
+                    })),
+                }
+            }
+            if failures.is_empty() {
+                ActionExecutionResult::success(
+                    format!(
+                        "{}명의 에이전트 봇에게 메시지를 보냈습니다.",
+                        deliveries.len()
+                    ),
+                    json!({"deliveries": deliveries, "count": deliveries.len()}),
+                )
+            } else {
+                ActionExecutionResult::failure_with_data(
+                    format!(
+                        "{}명 전송 성공, {}명 전송 실패",
+                        deliveries.len(),
+                        failures.len()
+                    ),
+                    json!({"deliveries": deliveries, "failures": failures}),
+                )
+            }
+        }
+        HubBotAction::CreateAndAssignTask {
+            title,
+            description,
+            bot_id,
+            due_at,
+        } => {
+            let assignee = resolve_peer_id(bot_id, &peers);
+            let mut payload = Map::new();
+            payload.insert("title".to_owned(), json!(title));
+            put_opt_string(&mut payload, "description", description.as_ref());
+            payload.insert("assignees".to_owned(), json!([assignee]));
+            payload.insert("created_by".to_owned(), json!(HUBBOT_ID));
+            put_opt_string(&mut payload, "due_at", due_at.as_ref());
+            match broker.create_task(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "업무 '{}'을(를) 생성하고 배정했습니다.",
+                        clip_chars(title, 60)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("업무 생성", error),
+            }
+        }
+        HubBotAction::UpdateTask {
+            task_id,
+            title,
+            status,
+            priority,
+            due_at,
+            latest_update,
+            assignees,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("by".to_owned(), json!(HUBBOT_ID));
+            put_opt_string(&mut payload, "title", title.as_ref());
+            put_opt_string(&mut payload, "status", status.as_ref());
+            put_opt_string(&mut payload, "priority", priority.as_ref());
+            put_opt_string(&mut payload, "due_at", due_at.as_ref());
+            put_opt_string(&mut payload, "latest_update", latest_update.as_ref());
+            if let Some(assignees) = assignees {
+                let resolved = assignees
+                    .iter()
+                    .map(|target| resolve_peer_id(target, &peers))
+                    .collect::<Vec<_>>();
+                put_string_list(&mut payload, "assignees", &resolved);
+            }
+            match broker.update_task(*task_id, &Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("업무 #{task_id}을(를) 수정했습니다."),
+                    value,
+                ),
+                Err(error) => broker_error("업무 수정", error),
+            }
+        }
+        HubBotAction::ReassignTask {
+            task_id,
+            bot_id,
+            from_bot_id,
+        } => {
+            let assignee = resolve_peer_id(bot_id, &peers);
+            let mut payload = Map::new();
+            payload.insert("by".to_owned(), json!(HUBBOT_ID));
+            payload.insert("assignees".to_owned(), json!([assignee]));
+            if let Some(from) = from_bot_id {
+                payload.insert(
+                    "from_bot_id".to_owned(),
+                    json!(resolve_peer_id(from, &peers)),
+                );
+            }
+            match broker.update_task(*task_id, &Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("업무 #{task_id}을(를) 재배정했습니다."),
+                    value,
+                ),
+                Err(error) => broker_error("업무 재배정", error),
+            }
+        }
+        HubBotAction::HideTaskRoom { .. } | HubBotAction::HideDoneTaskRooms => {
+            unavailable("업무방 숨기기")
+        }
+        HubBotAction::UpdatePeer { peer_id } => {
+            let target = resolve_peer_id(peer_id, &peers);
+            match broker.update_peer(&target).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "{}의 원격 업데이트를 요청했습니다.",
+                        peer_label_for(peer_id, &peers)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("피어 업데이트", error),
+            }
+        }
+        HubBotAction::InterruptPeer { peer_id, reason } => {
+            let target = resolve_peer_id(peer_id, &peers);
+            match broker.interrupt_peer(&target, reason.as_deref()).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "{}의 실행 중단을 요청했습니다.",
+                        peer_label_for(peer_id, &peers)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("피어 중단", error),
+            }
+        }
+        HubBotAction::ReconnectBot { .. } => unavailable("봇 재연결"),
+        HubBotAction::CreateRoom {
+            name,
+            members,
+            id,
+            bot_relay,
+        } => {
+            let resolved_members = members
+                .iter()
+                .map(|target| resolve_peer_id(target, &peers))
+                .collect::<Vec<_>>();
+            let mut payload = Map::new();
+            payload.insert("name".to_owned(), json!(name));
+            put_string_list(&mut payload, "members", &resolved_members);
+            put_opt_string(&mut payload, "id", id.as_ref());
+            payload.insert("bot_relay".to_owned(), json!(bot_relay));
+            match broker.create_room(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("그룹방 '{}'을(를) 만들었습니다.", clip_chars(name, 50)),
+                    value,
+                ),
+                Err(error) => broker_error("방 생성", error),
+            }
+        }
+        HubBotAction::CreateRoutine {
+            title,
+            prompt,
+            schedule_kind,
+            interval_minutes,
+            time_of_day,
+            days_of_week,
+            timezone,
+            notify_policy,
+            allow_bot_outreach,
+            quiet_hours_start,
+            quiet_hours_end,
+        } => {
+            let payload = routine_payload(RoutinePayloadFields {
+                title: Some(title),
+                prompt: Some(prompt),
+                schedule_kind: Some(schedule_kind),
+                interval_minutes: *interval_minutes,
+                time_of_day: time_of_day.as_ref(),
+                days_of_week: days_of_week.as_deref(),
+                timezone: timezone.as_ref(),
+                notify_policy: notify_policy.as_ref(),
+                allow_bot_outreach: *allow_bot_outreach,
+                quiet_hours_start: quiet_hours_start.as_ref(),
+                quiet_hours_end: quiet_hours_end.as_ref(),
+                enabled: None,
+            });
+            match broker.create_routine(&payload).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("루틴 '{}'을(를) 등록했습니다.", clip_chars(title, 60)),
+                    value,
+                ),
+                Err(error) => broker_error("루틴 생성", error),
+            }
+        }
+        HubBotAction::UpdateRoutine {
+            routine_id,
+            title,
+            prompt,
+            schedule_kind,
+            interval_minutes,
+            time_of_day,
+            days_of_week,
+            timezone,
+            notify_policy,
+            allow_bot_outreach,
+            quiet_hours_start,
+            quiet_hours_end,
+            enabled,
+        } => {
+            let payload = routine_payload(RoutinePayloadFields {
+                title: title.as_ref(),
+                prompt: prompt.as_ref(),
+                schedule_kind: schedule_kind.as_ref(),
+                interval_minutes: *interval_minutes,
+                time_of_day: time_of_day.as_ref(),
+                days_of_week: days_of_week.as_deref(),
+                timezone: timezone.as_ref(),
+                notify_policy: notify_policy.as_ref(),
+                allow_bot_outreach: *allow_bot_outreach,
+                quiet_hours_start: quiet_hours_start.as_ref(),
+                quiet_hours_end: quiet_hours_end.as_ref(),
+                enabled: *enabled,
+            });
+            match broker.update_routine(*routine_id, &payload).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("루틴 #{routine_id}을(를) 수정했습니다."),
+                    value,
+                ),
+                Err(error) => broker_error("루틴 수정", error),
+            }
+        }
+        HubBotAction::DeleteRoutine { routine_id } => {
+            match broker.delete_routine(*routine_id).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("루틴 #{routine_id}을(를) 삭제했습니다."),
+                    value,
+                ),
+                Err(error) => broker_error("루틴 삭제", error),
+            }
+        }
+        HubBotAction::RunRoutineNow { routine_id } => {
+            match broker.run_routine_now(*routine_id).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("루틴 #{routine_id}을(를) 즉시 실행했습니다."),
+                    value,
+                ),
+                Err(error) => broker_error("루틴 즉시 실행", error),
+            }
+        }
+        HubBotAction::CancelMission { .. } => unavailable("미션 취소"),
+        HubBotAction::SaveSharedMemory {
+            title,
+            rule,
+            scope,
+            tags,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("title".to_owned(), json!(title));
+            payload.insert("rule".to_owned(), json!(rule));
+            payload.insert(
+                "scope".to_owned(),
+                json!(scope.as_deref().unwrap_or("global")),
+            );
+            put_string_list(&mut payload, "tags", tags);
+            match broker.save_memory(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "공유 운영 규칙 '{}'을(를) 저장했습니다.",
+                        clip_chars(title, 60)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("공유 메모리 저장", error),
+            }
+        }
+        HubBotAction::DecideApproval {
+            approval_id,
+            decision,
+            note,
+        } => {
+            let broker_decision = match decision.as_str() {
+                "approve" => "approved",
+                "reject" => "rejected",
+                _ => "revised",
+            };
+            match broker
+                .decide_approval(*approval_id, broker_decision, note.as_deref())
+                .await
+            {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("승인 카드 #{approval_id} 결정을 기록했습니다."),
+                    value,
+                ),
+                Err(error) => broker_error("승인 결정", error),
+            }
+        }
+    }
+}

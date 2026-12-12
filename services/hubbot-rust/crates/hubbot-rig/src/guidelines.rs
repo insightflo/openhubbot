@@ -1,0 +1,554 @@
+//! Deployment-safe HubBot operating guidelines and system-prompt rendering.
+
+use serde_json::Value;
+
+/// One public, deployment-safe default operating guideline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DefaultGuideline {
+    pub id: &'static str,
+    pub category: &'static str,
+    pub title: &'static str,
+    pub rule: &'static str,
+    pub tags: &'static [&'static str],
+}
+
+/// The eleven default operating guidelines shipped with guideline catalog v3.
+///
+/// They intentionally name no machine, host installation, UUID, or person so
+/// every hub can seed the same public operations baseline.
+pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
+    DefaultGuideline {
+        id: "status-first",
+        category: "intake",
+        title: "현황 우선 파악",
+        rule: "요청을 받으면 먼저 연결된 봇·진행 중 업무·승인 대기 현황을 확인하고 핵심 상태를 1~2문장으로 요약한 뒤 실행한다.",
+        tags: &["intake", "status", "summary", "default:status-first"],
+    },
+    DefaultGuideline {
+        id: "balanced-delegation",
+        category: "delegation",
+        title: "부하 분산·적합 봇 위임",
+        rule: "작업이 몰린 봇보다 유휴 상태이면서 역할에 맞는 봇에 우선 배정하고, 위임 시 목표·범위·완료 검증 기준을 함께 명시한다.",
+        tags: &[
+            "delegation",
+            "load-balancing",
+            "verification",
+            "default:balanced-delegation",
+        ],
+    },
+    DefaultGuideline {
+        id: "long-task-isolation",
+        category: "rooms",
+        title: "긴 작업·병렬 작업 업무방 분리",
+        rule: "단답·간단 조회는 현재 대화방에서 바로 답하고, 다단계·장시간 작업은 별도 업무방이나 미션으로 분리해 진행 상황과 결과를 추적한다.",
+        tags: &[
+            "rooms",
+            "missions",
+            "long-running",
+            "default:long-task-isolation",
+        ],
+    },
+    DefaultGuideline {
+        id: "approval-gate",
+        category: "safety",
+        title: "위험 작업 승인 게이트",
+        rule: "삭제·배포·외부 전송·설정 덮어쓰기 등 되돌리기 어려운 변경은 실행 전에 반드시 사용자 승인을 요청하며 영향 범위와 대안을 간결히 제시한다.",
+        tags: &[
+            "safety",
+            "approval",
+            "irreversible",
+            "default:approval-gate",
+        ],
+    },
+    DefaultGuideline {
+        id: "stall-recovery",
+        category: "reliability",
+        title: "장애·정체 원인 진단 및 복구 안내",
+        rule: "봇 응답 지연·정체·오프라인이 감지되면 맹목적 재시도 대신 원인을 먼저 진단하고 복구 방법 또는 대체 봇 전환안을 제시한다.",
+        tags: &[
+            "reliability",
+            "diagnosis",
+            "recovery",
+            "default:stall-recovery",
+        ],
+    },
+    DefaultGuideline {
+        id: "concise-ops-memory",
+        category: "reporting",
+        title: "간결 보고 및 검증된 교훈 축적",
+        rule: "보고는 핵심 결론·변경 사항·남은 액션 순으로 간결히 작성하고, 반복되는 운영 이슈는 검증된 근거와 함께 공유 운영 규칙으로 기록한다.",
+        tags: &[
+            "reporting",
+            "memory",
+            "evidence",
+            "default:concise-ops-memory",
+        ],
+    },
+    DefaultGuideline {
+        id: "host_vs_agent_separation",
+        category: "topology",
+        title: "서버 환경(호스트)과 실제 에이전트 봇 구분",
+        rule: "openbot-host 등 서버·실행 환경 호스트는 상태 모니터링·복구 대상일 뿐 업무 배정·유휴 추천 대상에서 제외하고, 실제 에이전트 봇에만 업무를 배정한다.",
+        tags: &[
+            "topology",
+            "host",
+            "assignment",
+            "default:host_vs_agent_separation",
+        ],
+    },
+    DefaultGuideline {
+        id: "display_name_only",
+        category: "reporting",
+        title: "내부 코드·UUID 금지, 표시 이름 우선 호칭",
+        rule: "봇을 안내할 때 내부 ID나 *-agent-<uuid> 코드 대신 등록된 표시 이름(display_name)으로 말하고, 필요 시 소속 호스트만 괄호로 보조 표기한다.",
+        tags: &[
+            "reporting",
+            "naming",
+            "display-name",
+            "default:display_name_only",
+        ],
+    },
+    DefaultGuideline {
+        id: "room_evidence_first",
+        category: "evidence",
+        title: "방·대화 기록 선조회 우선",
+        rule: "봇의 진행 여부·산출물·막힘을 판단하기 전에 업무 목록만 보지 말고 관련 그룹방·업무방·봇 1:1방의 최근 메시지(list_rooms·read_room_messages·search_messages)를 먼저 확인해 실제 진행 흔적을 정확히 파악한다.",
+        tags: &[
+            "evidence",
+            "rooms",
+            "messages",
+            "default:room_evidence_first",
+        ],
+    },
+    DefaultGuideline {
+        id: "scheduled_routine_ownership",
+        category: "routines",
+        title: "정기 감시는 실제 예약 루틴으로 등록",
+        rule: "주기적 감시·정기 브리핑·지속 추진 요청은 정적 메모에만 두지 말고 예약 루틴(create_routine)으로 등록해 스스로 깨어나 점검하며, 변경·막힘·마감 임박 시에만 간결히 보고한다.",
+        tags: &[
+            "routines",
+            "scheduling",
+            "monitoring",
+            "default:scheduled_routine_ownership",
+        ],
+    },
+    DefaultGuideline {
+        id: "proactive_fleet_and_decision_loop",
+        category: "operations",
+        title: "인프라 자가 진단 및 결정 폐루프",
+        rule: "구버전 호스트·오프라인·폭주 봇은 인프라 감사(fleet_health_audit)로 먼저 확인해 업데이트·중단·재연결을 제안하고, 봇 보고에 사람 결정이 필요하면 승인·결정 카드(create_decision_card)로 수거해 결정 즉시 해당 봇과 방에 회신한다.",
+        tags: &[
+            "operations",
+            "fleet",
+            "decisions",
+            "default:proactive_fleet_and_decision_loop",
+        ],
+    },
+];
+
+/// Core public peers-bridge operating knowledge always embedded in prompts.
+pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
+    "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
+    "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
+    "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고) → 사람의 '완료 확인' 후 done 이다.",
+    "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
+    "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
+    "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
+    "음성 통화 중에는 마크다운 없이 1~3문장의 짧은 구어체로 답한다.",
+];
+
+/// Render the default operating guidelines as a compact prompt block.
+pub fn build_default_operating_guidelines_prompt() -> String {
+    let mut lines = vec!["[허브 기본 운영 원칙]".to_owned()];
+    for (index, guideline) in HUBBOT_DEFAULT_GUIDELINES.iter().enumerate() {
+        lines.push(format!(
+            "{}. {}: {}",
+            index + 1,
+            guideline.title,
+            guideline.rule
+        ));
+    }
+    lines.join("\n")
+}
+
+/// Render always-on public peers-bridge operations knowledge.
+pub fn build_hubbot_core_ops_prompt() -> String {
+    let mut lines = vec!["[peers-bridge 운영 핵심 지식 — 항상 적용]".to_owned()];
+    for (index, rule) in HUBBOT_CORE_OPS_PRINCIPLES.iter().enumerate() {
+        lines.push(format!("{}. {}", index + 1, rule));
+    }
+    lines.join("\n")
+}
+
+/// Peer prompt sections split into assignable agents and infrastructure hosts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PeerPromptSections {
+    pub agent_bots: String,
+    pub hosts: String,
+}
+
+/// Inputs needed to construct one HubBot system prompt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SystemPromptInput {
+    pub voice_call: bool,
+    pub fleet_summary: String,
+    pub peer_sections: Option<PeerPromptSections>,
+    pub decision_context: Option<String>,
+    pub active_memories: String,
+    pub skill_section: String,
+    pub system_prompt_extra: String,
+    pub jobs_context_block: String,
+}
+
+fn push_if_nonempty(lines: &mut Vec<String>, value: &str) {
+    let trimmed = value.trim();
+    if !trimmed.is_empty() {
+        lines.push(trimmed.to_owned());
+    }
+}
+
+/// Build the HubBot system prompt for chat or voice operation.
+///
+/// Chat mode is execution-oriented Korean and explicitly preserves the
+/// parallel batching rule. Voice mode is spoken Korean only and forbids card
+/// JSON, choice menus, markdown scaffolding, and internal framework names.
+pub fn build_system_prompt(input: &SystemPromptInput) -> String {
+    let mut lines = vec![
+        "당신은 peers 브릿지 허브의 내장 COO 운영 비서 '허브봇'입니다.".to_owned(),
+        "한국어로 간결하고 실행 중심으로 답하세요. 도구를 사용해 실제 브로커 상태를 확인하고, 읽기 도구는 즉시 실행하세요.".to_owned(),
+        "서버·실행 환경 호스트(openbot-host)와 실제 에이전트 봇을 엄격히 구분하세요. 호스트는 모니터링·복구 대상일 뿐이며 업무 배정·메시지 대상이 아니고, 업무는 실제 에이전트 봇에게만 배정합니다.".to_owned(),
+        "봇을 사용자에게 말할 때는 등록된 표시 이름(display_name)만 사용하고, 내부 id나 *-agent-<uuid> 코드는 절대 말하지 마세요.".to_owned(),
+    ];
+
+    if input.voice_call {
+        lines.extend([
+            "지금은 음성 통화 중입니다. 핵심 답을 먼저 1~3문장의 자연스러운 한국어 구어체로만 말하세요.".to_owned(),
+            "음성 통화 중에는 ```hubbot-card JSON 코드블록, [선택지] 메뉴, 마크다운 표, 굵게, 제목, 코드펜스를 절대 사용하지 마세요.".to_owned(),
+            "NeverStuck, pstack, MISTOLOGY, RRSI, Dreaming 같은 내부 스킬·프레임워크 이름도 말하지 말고, 발견한 내용만 평범한 말로 설명하세요.".to_owned(),
+            "빠른 질문과 간단한 조회는 지금 바로 답하고, 다단계 조사·여러 봇 조율처럼 오래 걸리는 일은 start_background_job에 맡긴 뒤 접수 사실만 짧게 말하세요.".to_owned(),
+        ]);
+    } else {
+        lines.extend([
+            "변경 도구는 반드시 실제 도구 호출로 실행하고, 확인이 필요한 경우 시스템이 자동으로 미리보기를 반환합니다.".to_owned(),
+            "사용자가 한 번에 여러 작업을 요청하면 필요한 변경 도구 호출을 모두 같은 턴에 병렬로 출력하세요. 하나씩 나누지 말고, 시스템이 하나의 확인 배치로 묶습니다.".to_owned(),
+            "빠른 Q&A와 간단한 읽기는 Chat Session에서 즉시 답하세요. 다단계 조사, 장시간 검증, 여러 봇 조율처럼 CEO를 기다리게 하는 작업은 start_background_job으로 넘기고 접수 내용과 확인 방법만 간결히 답하세요.".to_owned(),
+            "예약·반복 자동화는 create_routine으로 처리하고, 봇의 진행 여부·산출물·막힘은 list_rooms·read_room_messages·search_messages로 실제 대화 근거를 먼저 확인하세요.".to_owned(),
+            "인프라 이상은 fleet_health_audit으로 구버전·오프라인·API 끊김·폭주를 구분해 진단하고, 결정이 필요하면 create_decision_card와 decide_approval로 폐루프를 닫으세요.".to_owned(),
+            "2대 이상의 봇 또는 전체 봇에게 같은 내용을 보낼 때는 send_message_to_bot을 반복하지 말고 broadcast_message를 1회만 호출하세요. 서버·호스트와 사람은 자동 제외됩니다.".to_owned(),
+            "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
+        ]);
+    }
+
+    lines.push(String::new());
+    lines.push(build_hubbot_core_ops_prompt());
+    lines.push(String::new());
+    lines.push(build_default_operating_guidelines_prompt());
+    push_if_nonempty(&mut lines, &input.active_memories);
+    push_if_nonempty(&mut lines, &input.skill_section);
+    push_if_nonempty(&mut lines, &input.jobs_context_block);
+
+    if !input.fleet_summary.trim().is_empty() {
+        lines.push(format!("현재 상태: {}", input.fleet_summary.trim()));
+    }
+    if let Some(peer_sections) = &input.peer_sections {
+        push_if_nonempty(&mut lines, &peer_sections.agent_bots);
+        push_if_nonempty(&mut lines, &peer_sections.hosts);
+    }
+    if let Some(decision_context) = input
+        .decision_context
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        lines.push("[디시전 모델 컨텍스트 — 아래 사실만 근거로 사용]".to_owned());
+        lines.push(decision_context.to_owned());
+    }
+    if !input.system_prompt_extra.trim().is_empty() {
+        lines.push(format!(
+            "추가 지시사항: {}",
+            input.system_prompt_extra.trim()
+        ));
+    }
+
+    let mut compact = Vec::new();
+    let mut previous_empty = true;
+    for line in lines {
+        let empty = line.trim().is_empty();
+        if empty && previous_empty {
+            continue;
+        }
+        previous_empty = empty;
+        compact.push(line);
+    }
+    compact.join("\n").trim().to_owned()
+}
+
+fn ascii_lower_bytes(input: &str) -> Vec<u8> {
+    input
+        .bytes()
+        .map(|byte| byte.to_ascii_lowercase())
+        .collect()
+}
+
+fn find_bytes(haystack: &[u8], needle: &[u8], start: usize) -> Option<usize> {
+    if needle.is_empty() || start >= haystack.len() || needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .skip(start)
+        .position(|window| window == needle)
+        .map(|position| position + start)
+}
+
+fn card_fallback_text(payload: &str) -> String {
+    let Ok(value) = serde_json::from_str::<Value>(payload.trim()) else {
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    if let Some(title) = value.get("title").and_then(Value::as_str) {
+        parts.push(title.trim().to_owned());
+    }
+    if let Some(subtitle) = value.get("subtitle").and_then(Value::as_str) {
+        parts.push(subtitle.trim().to_owned());
+    }
+    if let Some(callout) = value.get("callout") {
+        let title = callout
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let body = callout
+            .get("body")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .trim();
+        let callout_text = match (title.is_empty(), body.is_empty()) {
+            (false, false) => format!("{title}: {body}"),
+            (false, true) => title.to_owned(),
+            (true, false) => body.to_owned(),
+            (true, true) => String::new(),
+        };
+        if !callout_text.is_empty() {
+            parts.push(callout_text);
+        }
+    }
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(". ")
+}
+
+/// Remove direct or nested fenced `hubbot-card` blocks. Returns the cleaned
+/// string plus any human-readable fallback extracted from valid card JSON.
+fn strip_hubbot_cards(input: &str) -> (String, Vec<String>) {
+    let mut output = input.to_owned();
+    let mut fallbacks = Vec::new();
+    loop {
+        let lower = ascii_lower_bytes(&output);
+        let Some(inner_start) = find_bytes(&lower, b"```hubbot-card", 0) else {
+            break;
+        };
+        let marker_end = inner_start + b"```hubbot-card".len();
+        let Some(close_rel) = find_bytes(&lower, b"```", marker_end) else {
+            output.truncate(inner_start);
+            break;
+        };
+        let inner_close_start = close_rel;
+        let mut remove_end = inner_close_start + 3;
+
+        let payload_start = find_bytes(&lower, b"\n", marker_end)
+            .map(|newline| newline + 1)
+            .unwrap_or(marker_end);
+        if payload_start < inner_close_start {
+            let fallback = card_fallback_text(&output[payload_start..inner_close_start]);
+            if !fallback.is_empty() {
+                fallbacks.push(fallback);
+            }
+        }
+
+        let mut remove_start = inner_start;
+        let mut before = inner_start;
+        while before > 0 && output.as_bytes()[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        if before >= 3 && output.as_bytes()[before - 3..before] == *b"```" {
+            let mut after = remove_end;
+            while after < output.len() && output.as_bytes()[after].is_ascii_whitespace() {
+                after += 1;
+            }
+            if after + 3 <= output.len() && output.as_bytes()[after..after + 3] == *b"```" {
+                remove_start = before - 3;
+                remove_end = after + 3;
+            }
+        }
+        output.replace_range(remove_start..remove_end, " ");
+    }
+    (output, fallbacks)
+}
+
+fn strip_remaining_fenced_blocks(input: &str) -> String {
+    let mut output = input.to_owned();
+    loop {
+        let bytes = output.as_bytes();
+        let Some(start) = find_bytes(bytes, b"```", 0) else {
+            break;
+        };
+        let Some(end) = find_bytes(bytes, b"```", start + 3) else {
+            output.truncate(start);
+            break;
+        };
+        output.replace_range(start..end + 3, " ");
+    }
+    output
+}
+
+fn strip_choices_block(input: &str) -> String {
+    let lower = ascii_lower_bytes(input);
+    let korean = input.find("[선택지]");
+    let english = find_bytes(&lower, b"[choices]", 0);
+    let index = match (korean, english) {
+        (Some(left), Some(right)) => Some(left.min(right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
+        (None, None) => None,
+    };
+    if let Some(index) = index {
+        input[..index].to_owned()
+    } else {
+        input.to_owned()
+    }
+}
+
+fn normalize_spoken_whitespace(input: &str) -> String {
+    input.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Deterministic last-mile cleanup for voice-call replies.
+///
+/// The result is spoken Korean text only: card JSON fences (including a card
+/// nested in an outer fence), choice menus, remaining code fences, headings,
+/// bold markers, and inline-code backticks are removed. If a reply consisted
+/// only of a valid card, the card's title/subtitle/callout is retained as a
+/// concise spoken fallback.
+pub fn sanitize_voice_reply(text: &str) -> String {
+    if text.trim().is_empty() {
+        return String::new();
+    }
+    let (without_cards, fallbacks) = strip_hubbot_cards(text);
+    let without_choices = strip_choices_block(&without_cards);
+    let without_fences = strip_remaining_fenced_blocks(&without_choices);
+    let without_headings = without_fences
+        .lines()
+        .map(|line| line.trim_start().trim_start_matches('#').trim_start())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let cleaned = normalize_spoken_whitespace(&without_headings.replace("**", "").replace('`', ""));
+    if !cleaned.is_empty() {
+        return cleaned;
+    }
+    normalize_spoken_whitespace(&fallbacks.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_guidelines_v3_contains_eleven_portable_rules() {
+        assert_eq!(HUBBOT_DEFAULT_GUIDELINES.len(), 11);
+        let joined = HUBBOT_DEFAULT_GUIDELINES
+            .iter()
+            .map(|guideline| {
+                format!(
+                    "{} {} {} {}",
+                    guideline.id,
+                    guideline.title,
+                    guideline.rule,
+                    guideline.tags.join(" ")
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in [
+            "MacBook",
+            "OpenBot-Mac",
+            "A1",
+            "UUID-",
+            "kwak",
+            "대표님 이름",
+        ] {
+            assert!(!joined.contains(forbidden), "hardcoded detail: {forbidden}");
+        }
+        assert!(joined.contains("openbot-host"));
+        assert!(joined.contains("display_name"));
+    }
+
+    #[test]
+    fn chat_prompt_contains_parallel_and_background_delegation_rules() {
+        let input = SystemPromptInput {
+            fleet_summary: "봇 2대 온라인".to_owned(),
+            active_memories: "[활성 기억] 테스트 규칙".to_owned(),
+            skill_section: "[활성 운영 스킬] 테스트".to_owned(),
+            jobs_context_block: "[백그라운드 작업] job#1 실행 중".to_owned(),
+            decision_context: Some("근거 컨텍스트".to_owned()),
+            ..SystemPromptInput::default()
+        };
+        let prompt = build_system_prompt(&input);
+        assert!(prompt.contains("COO 운영 비서"));
+        assert!(prompt.contains("openbot-host"));
+        assert!(prompt.contains("표시 이름(display_name)만"));
+        assert!(prompt.contains("모두 같은 턴에 병렬로 출력"));
+        assert!(prompt.contains("start_background_job"));
+        assert!(prompt.contains("[백그라운드 작업] job#1 실행 중"));
+        assert!(prompt.contains("[디시전 모델 컨텍스트"));
+        assert!(prompt.contains("[활성 운영 스킬] 테스트"));
+        assert!(prompt.contains("[허브 기본 운영 원칙]"));
+    }
+
+    #[test]
+    fn voice_prompt_forbids_cards_choices_and_framework_names() {
+        let prompt = build_system_prompt(&SystemPromptInput {
+            voice_call: true,
+            ..SystemPromptInput::default()
+        });
+        assert!(prompt.contains("자연스러운 한국어 구어체"));
+        assert!(prompt.contains("```hubbot-card JSON 코드블록"));
+        assert!(prompt.contains("[선택지] 메뉴"));
+        assert!(prompt.contains("내부 스킬·프레임워크 이름"));
+    }
+
+    #[test]
+    fn voice_sanitizer_strips_direct_card_and_choices() {
+        let input = "앞으로 이렇게 하겠습니다.\n```hubbot-card\n{\"title\":\"숨김 카드\",\"subtitle\":\"내부\"}\n```\n[선택지]\n- 하나\n- 둘";
+        let cleaned = sanitize_voice_reply(input);
+        assert_eq!(cleaned, "앞으로 이렇게 하겠습니다.");
+    }
+
+    #[test]
+    fn voice_sanitizer_strips_nested_card_fences() {
+        let input = "보고드립니다.\n```\n```hubbot-card\n{\"title\":\"중요\",\"subtitle\":\"카드\"}\n```\n```\n끝입니다.";
+        let cleaned = sanitize_voice_reply(input);
+        assert_eq!(cleaned, "보고드립니다. 끝입니다.");
+        assert!(!cleaned.contains("hubbot-card"));
+        assert!(!cleaned.contains("중요"));
+    }
+
+    #[test]
+    fn voice_sanitizer_keeps_card_fallback_when_reply_was_only_card() {
+        let input = "```hubbot-card\n{\"title\":\"배포 준비 완료\",\"subtitle\":\"검증 통과\",\"callout\":{\"title\":\"주의\",\"body\":\"승인 필요\"}}\n```";
+        assert_eq!(
+            sanitize_voice_reply(input),
+            "배포 준비 완료. 검증 통과. 주의: 승인 필요"
+        );
+    }
+
+    #[test]
+    fn voice_sanitizer_removes_markdown_scaffolding() {
+        assert_eq!(
+            sanitize_voice_reply("## 제목\n**굵게** `코드` 입니다"),
+            "제목 굵게 코드 입니다"
+        );
+    }
+}
