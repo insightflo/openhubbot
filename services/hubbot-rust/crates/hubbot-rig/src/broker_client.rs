@@ -1,0 +1,728 @@
+use crate::config::HubBotConfig;
+use crate::redact::SecretRedactor;
+use reqwest::{Method, RequestBuilder};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+
+const DEFAULT_BROKER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Typed context bundle exposed by the Bun broker for HubBot's internal use.
+///
+/// Resource rows intentionally remain JSON values: the Bun broker is the
+/// authoritative schema owner and evolves those row shapes independently.
+/// The top-level contract itself is fixed and typed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrokerContext {
+    #[serde(default)]
+    pub config: HubBotConfig,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub peers: Vec<Value>,
+    #[serde(default)]
+    pub tasks: Vec<Value>,
+    #[serde(default)]
+    pub rooms: Vec<Value>,
+    #[serde(default)]
+    pub memories: Vec<Value>,
+    #[serde(default)]
+    pub skills: Vec<Value>,
+    #[serde(default)]
+    pub routines: Vec<Value>,
+    #[serde(default)]
+    pub briefing: Value,
+    #[serde(default)]
+    pub recent_messages: Vec<Value>,
+}
+
+impl Default for BrokerContext {
+    fn default() -> Self {
+        Self {
+            config: HubBotConfig::default(),
+            mode: String::new(),
+            peers: Vec::new(),
+            tasks: Vec::new(),
+            rooms: Vec::new(),
+            memories: Vec::new(),
+            skills: Vec::new(),
+            routines: Vec::new(),
+            briefing: Value::Null,
+            recent_messages: Vec::new(),
+        }
+    }
+}
+
+/// Result of posting a HubBot-authored message through the broker.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrokerPostMessageResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub message_id: i64,
+}
+
+/// Paginated room-message response shared by the broker's room APIs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrokerRoomMessagesPage {
+    #[serde(default)]
+    pub messages: Vec<Value>,
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_before_id: Option<i64>,
+}
+
+/// Broker task list plus queue metadata.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BrokerTaskList {
+    #[serde(default)]
+    pub tasks: Vec<Value>,
+    #[serde(default)]
+    pub counts: Value,
+    #[serde(default)]
+    pub auto_task_enabled: bool,
+}
+
+/// Broker transport, HTTP-status, and JSON decoding failures.
+///
+/// All text stored in this error type has already passed through the client's
+/// [`SecretRedactor`]. API keys and bearer tokens are never wrapped directly.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum BrokerError {
+    #[error("broker base URL is invalid: {0}")]
+    InvalidBaseUrl(String),
+    #[error("broker base URL must resolve to a loopback host")]
+    NonLoopbackBaseUrl,
+    #[error("broker request failed: {0}")]
+    Transport(String),
+    #[error("broker returned HTTP {status}: {body}")]
+    Status { status: u16, body: String },
+    #[error("broker response decode failed: {0}")]
+    Decode(String),
+    #[error("broker request body encode failed: {0}")]
+    Encode(String),
+}
+
+/// Async typed client for the local Bun peers broker.
+///
+/// The client intentionally accepts only loopback base URLs because every
+/// request carries the hub bearer token.
+pub struct BrokerClient {
+    http: reqwest::Client,
+    base_url: String,
+    token: String,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl BrokerClient {
+    /// Build a client with a default ten-second request timeout.
+    pub fn new(base_url: impl AsRef<str>, token: impl Into<String>) -> Result<Self, BrokerError> {
+        let token = token.into();
+        let http = reqwest::Client::builder()
+            .timeout(DEFAULT_BROKER_TIMEOUT)
+            .build()
+            .map_err(|error| BrokerError::Transport(error.to_string()))?;
+        Self::with_client(base_url, token, http)
+    }
+
+    /// Build a client from a caller-configured `reqwest::Client`.
+    pub fn with_client(
+        base_url: impl AsRef<str>,
+        token: impl Into<String>,
+        http: reqwest::Client,
+    ) -> Result<Self, BrokerError> {
+        let token = token.into();
+        let base_url = base_url.as_ref().trim().trim_end_matches('/').to_owned();
+        validate_loopback_base_url(&base_url)?;
+        let redactor = Arc::new(SecretRedactor::new([token.clone()]));
+        Ok(Self {
+            http,
+            base_url,
+            token,
+            redactor,
+        })
+    }
+
+    /// The configured loopback broker base URL.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// Fetch the full internal HubBot context bundle.
+    pub async fn fetch_context(&self) -> Result<BrokerContext, BrokerError> {
+        self.send_json::<BrokerContext>(self.request(Method::GET, "/api/hubbot/internal/context"))
+            .await
+    }
+
+    /// Post a HubBot-authored user-facing message.
+    pub async fn post_hubbot_message(
+        &self,
+        text: &str,
+        room_id: Option<&str>,
+        to_id: Option<&str>,
+        reply_to_id: Option<i64>,
+    ) -> Result<BrokerPostMessageResponse, BrokerError> {
+        let mut body = serde_json::Map::new();
+        body.insert("text".to_owned(), Value::String(text.to_owned()));
+        if let Some(room_id) = room_id.filter(|value| !value.trim().is_empty()) {
+            body.insert("room_id".to_owned(), Value::String(room_id.to_owned()));
+        }
+        if let Some(to_id) = to_id.filter(|value| !value.trim().is_empty()) {
+            body.insert("to_id".to_owned(), Value::String(to_id.to_owned()));
+        }
+        if let Some(reply_to_id) = reply_to_id {
+            body.insert(
+                "reply_to_id".to_owned(),
+                Value::Number(serde_json::Number::from(reply_to_id)),
+            );
+        }
+        self.send_json::<BrokerPostMessageResponse>(
+            self.request(Method::POST, "/api/hubbot/internal/post")
+                .json(&Value::Object(body)),
+        )
+        .await
+    }
+
+    /// List chat rooms, optionally filtering by room kind and search text.
+    pub async fn list_rooms(
+        &self,
+        kind: Option<&str>,
+        q: Option<&str>,
+    ) -> Result<Vec<Value>, BrokerError> {
+        let mut query = Vec::new();
+        if let Some(kind) = kind.filter(|value| !value.trim().is_empty()) {
+            query.push(("kind", kind));
+        }
+        if let Some(q) = q.filter(|value| !value.trim().is_empty()) {
+            query.push(("q", q));
+        }
+        #[derive(Deserialize)]
+        struct RoomsEnvelope {
+            #[serde(default)]
+            rooms: Vec<Value>,
+        }
+        let envelope: RoomsEnvelope = self
+            .send_json(self.request(Method::GET, "/api/rooms").query(&query))
+            .await?;
+        Ok(envelope.rooms)
+    }
+
+    /// Create or upsert a chat room. `input` follows the Bun broker's room
+    /// creation JSON contract (`name`, `members`, optional `id`, `bot_relay`).
+    pub async fn create_room(&self, input: impl Serialize) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/rooms", &input).await
+    }
+
+    /// Read one page of room messages.
+    pub async fn read_room_messages(
+        &self,
+        room_id: &str,
+        limit: Option<u32>,
+    ) -> Result<BrokerRoomMessagesPage, BrokerError> {
+        let encoded = percent_encode_path_segment(room_id);
+        let limit = limit.unwrap_or(40).clamp(1, 1000);
+        self.send_json::<BrokerRoomMessagesPage>(
+            self.request(Method::GET, &format!("/api/rooms/{encoded}/messages"))
+                .query(&[("limit", limit)]),
+        )
+        .await
+    }
+
+    /// Send a HubBot-authored message to any peer using the broker's general
+    /// message endpoint. Unlike [`Self::post_hubbot_message`], this is for
+    /// bot-to-bot work traffic rather than user-facing HubBot replies.
+    pub async fn send_message(
+        &self,
+        to_id: &str,
+        text: &str,
+        room_id: Option<&str>,
+    ) -> Result<Value, BrokerError> {
+        let mut body = serde_json::json!({
+            "from_id": "hubbot",
+            "to_id": to_id,
+            "text": text,
+        });
+        if let Some(room_id) = room_id.filter(|value| !value.trim().is_empty()) {
+            body["room_id"] = Value::String(room_id.to_owned());
+        }
+        self.post_serialized("/api/messages", &body).await
+    }
+
+    /// Create a broker task from the broker's task JSON contract.
+    pub async fn create_task(&self, input: impl Serialize) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/tasks", &input).await
+    }
+
+    /// Patch one broker task by numeric id.
+    pub async fn update_task(
+        &self,
+        task_id: i64,
+        patch: impl Serialize,
+    ) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::PATCH, &format!("/api/tasks/{task_id}"))
+                .json(&self.body_value(&patch)?),
+        )
+        .await
+    }
+
+    /// List tasks with optional limit, status, and assignee filters.
+    pub async fn list_tasks(
+        &self,
+        limit: Option<u32>,
+        status: Option<&str>,
+        assignee: Option<&str>,
+    ) -> Result<BrokerTaskList, BrokerError> {
+        let mut query = Vec::new();
+        if let Some(limit) = limit {
+            query.push(("limit", limit.to_string()));
+        }
+        if let Some(status) = status.filter(|value| !value.trim().is_empty()) {
+            query.push(("status", status.to_owned()));
+        }
+        if let Some(assignee) = assignee.filter(|value| !value.trim().is_empty()) {
+            query.push(("assignee", assignee.to_owned()));
+        }
+        self.send_json::<BrokerTaskList>(self.request(Method::GET, "/api/tasks").query(&query))
+            .await
+    }
+
+    /// Ask the broker to update/reconnect one peer installation.
+    pub async fn update_peer(&self, peer_id: &str) -> Result<Value, BrokerError> {
+        self.post_empty(&format!(
+            "/api/peers/{}/update",
+            percent_encode_path_segment(peer_id)
+        ))
+        .await
+    }
+
+    /// Ask the broker to interrupt a peer, optionally with operator-visible
+    /// reason text.
+    pub async fn interrupt_peer(
+        &self,
+        peer_id: &str,
+        reason: Option<&str>,
+    ) -> Result<Value, BrokerError> {
+        let body = serde_json::json!({ "reason": reason.unwrap_or("") });
+        self.send_json(
+            self.request(
+                Method::POST,
+                &format!(
+                    "/api/peers/{}/interrupt",
+                    percent_encode_path_segment(peer_id)
+                ),
+            )
+            .json(&body),
+        )
+        .await
+    }
+
+    /// Create a human approval card.
+    pub async fn create_approval(&self, input: impl Serialize) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/approvals", &input).await
+    }
+
+    /// Record an approval decision (`approve`/`deny` as defined by the broker).
+    pub async fn decide_approval(
+        &self,
+        approval_id: i64,
+        decision: &str,
+        note: Option<&str>,
+    ) -> Result<Value, BrokerError> {
+        let body = serde_json::json!({
+            "decision": decision,
+            "note": note.unwrap_or(""),
+        });
+        self.send_json(
+            self.request(
+                Method::POST,
+                &format!("/api/approvals/{approval_id}/decide"),
+            )
+            .json(&body),
+        )
+        .await
+    }
+
+    /// List HubBot routines including recent runs.
+    pub async fn list_routines(&self) -> Result<Vec<Value>, BrokerError> {
+        #[derive(Deserialize)]
+        struct RoutinesEnvelope {
+            #[serde(default)]
+            routines: Vec<Value>,
+        }
+        let envelope: RoutinesEnvelope = self
+            .send_json(self.request(Method::GET, "/api/hubbot/routines"))
+            .await?;
+        Ok(envelope.routines)
+    }
+
+    /// Create a routine using the broker's routine JSON contract.
+    pub async fn create_routine(&self, input: impl Serialize) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/hubbot/routines", &input).await
+    }
+
+    /// Patch one routine by numeric id.
+    pub async fn update_routine(
+        &self,
+        routine_id: i64,
+        patch: impl Serialize,
+    ) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::PATCH, &format!("/api/hubbot/routines/{routine_id}"))
+                .json(&self.body_value(&patch)?),
+        )
+        .await
+    }
+
+    /// Delete one routine by numeric id.
+    pub async fn delete_routine(&self, routine_id: i64) -> Result<Value, BrokerError> {
+        self.send_json(self.request(
+            Method::DELETE,
+            &format!("/api/hubbot/routines/{routine_id}"),
+        ))
+        .await
+    }
+
+    /// Execute one routine immediately.
+    pub async fn run_routine_now(&self, routine_id: i64) -> Result<Value, BrokerError> {
+        self.post_empty(&format!("/api/hubbot/routines/{routine_id}/run"))
+            .await
+    }
+
+    /// Save one shared memory/guideline card.
+    pub async fn save_memory(&self, input: impl Serialize) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/hubbot/memories", &input).await
+    }
+
+    /// List shared memories/guideline cards.
+    pub async fn list_memories(&self) -> Result<Vec<Value>, BrokerError> {
+        #[derive(Deserialize)]
+        struct MemoriesEnvelope {
+            #[serde(default)]
+            memories: Vec<Value>,
+        }
+        let envelope: MemoriesEnvelope = self
+            .send_json(self.request(Method::GET, "/api/hubbot/memories"))
+            .await?;
+        Ok(envelope.memories)
+    }
+
+    async fn post_empty(&self, path: &str) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::POST, path)
+                .json(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    async fn post_serialized(
+        &self,
+        path: &str,
+        input: &impl Serialize,
+    ) -> Result<Value, BrokerError> {
+        let body = self.body_value(input)?;
+        self.send_json(self.request(Method::POST, path).json(&body))
+            .await
+    }
+
+    fn body_value(&self, input: &impl Serialize) -> Result<Value, BrokerError> {
+        serde_json::to_value(input)
+            .map_err(|error| BrokerError::Encode(self.redact(&error.to_string())))
+    }
+
+    fn request(&self, method: Method, path: &str) -> RequestBuilder {
+        let url = format!("{}/{}", self.base_url, path.trim_start_matches('/'));
+        let builder = self.http.request(method, url);
+        if self.token.is_empty() {
+            builder
+        } else {
+            builder.bearer_auth(&self.token)
+        }
+    }
+
+    async fn send_json<T: DeserializeOwned>(
+        &self,
+        builder: RequestBuilder,
+    ) -> Result<T, BrokerError> {
+        let response = builder
+            .send()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        let status = response.status();
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|error| BrokerError::Transport(self.redact(&error.to_string())))?;
+        if !status.is_success() {
+            let body = String::from_utf8_lossy(&bytes);
+            return Err(BrokerError::Status {
+                status: status.as_u16(),
+                body: self.redact(&body),
+            });
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|error| BrokerError::Decode(self.redact(&error.to_string())))
+    }
+
+    fn redact(&self, input: &str) -> String {
+        self.redactor.redact(input)
+    }
+}
+
+fn validate_loopback_base_url(raw: &str) -> Result<(), BrokerError> {
+    let url =
+        reqwest::Url::parse(raw).map_err(|error| BrokerError::InvalidBaseUrl(error.to_string()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(BrokerError::InvalidBaseUrl(
+            "URL scheme must be http or https".to_owned(),
+        ));
+    }
+    let host = url.host_str().unwrap_or_default();
+    let loopback = host == "localhost"
+        || host.ends_with(".localhost")
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback {
+        Ok(())
+    } else {
+        Err(BrokerError::NonLoopbackBaseUrl)
+    }
+}
+
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut encoded = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MockHttpServer;
+    use serde_json::json;
+
+    const TOKEN: &str = "hub-test-secret-token";
+
+    async fn client_and_server<F>(handler: F) -> (BrokerClient, MockHttpServer)
+    where
+        F: Fn(&crate::test_support::RecordedRequest) -> (u16, Value) + Send + Sync + 'static,
+    {
+        let server = MockHttpServer::start(handler).await;
+        let client = BrokerClient::new(&server.base_url, TOKEN).expect("client");
+        (client, server)
+    }
+
+    #[tokio::test]
+    async fn fetch_context_sends_bearer_and_decodes_typed_context() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/api/hubbot/internal/context");
+            (
+                200,
+                json!({
+                    "config": {"provider":"z.ai","model":"glm-5.3"},
+                    "mode":"autonomous",
+                    "peers":[{"id":"bot-1"}],
+                    "tasks":[{"id":1}],
+                    "rooms":[{"id":"all"}],
+                    "memories":[{"id":2}],
+                    "skills":[{"id":"skill"}],
+                    "routines":[{"id":3}],
+                    "briefing":{"summary":"ok"},
+                    "recent_messages":[{"id":9}]
+                }),
+            )
+        })
+        .await;
+
+        let context = client.fetch_context().await.expect("context");
+        assert_eq!(context.mode, "autonomous");
+        assert_eq!(context.config.canonical_provider(), "zai");
+        assert_eq!(context.peers.len(), 1);
+        assert_eq!(context.briefing["summary"], "ok");
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn post_hubbot_message_serializes_optional_fields() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/internal/post");
+            (200, json!({"ok": true, "message_id": 42}))
+        })
+        .await;
+
+        let response = client
+            .post_hubbot_message(
+                "완료했습니다",
+                Some("direct:hubbot"),
+                Some("human"),
+                Some(7),
+            )
+            .await
+            .expect("post");
+        assert!(response.ok);
+        assert_eq!(response.message_id, 42);
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("json body");
+        assert_eq!(body["text"], "완료했습니다");
+        assert_eq!(body["room_id"], "direct:hubbot");
+        assert_eq!(body["to_id"], "human");
+        assert_eq!(body["reply_to_id"], 7);
+    }
+
+    #[tokio::test]
+    async fn room_task_peer_routine_and_memory_methods_use_expected_routes() {
+        let (client, server) = client_and_server(|request| {
+            let response = match (request.method.as_str(), request.path.as_str()) {
+                ("GET", path) if path.starts_with("/api/rooms?") => json!({"rooms":[{"id":"all"}]}),
+                ("GET", path) if path.starts_with("/api/rooms/task%3A1/messages") => {
+                    json!({"messages":[{"id":1}],"has_more":false,"next_before_id":null})
+                }
+                ("GET", path) if path.starts_with("/api/tasks?") => {
+                    json!({"tasks":[{"id":1}],"counts":{"queued":1},"auto_task_enabled":true})
+                }
+                ("POST", "/api/peers/bot-1/update") => json!({"ok":true}),
+                ("POST", "/api/peers/bot-1/interrupt") => json!({"ok":true}),
+                ("GET", "/api/hubbot/routines") => json!({"routines":[{"id":4}]}),
+                ("POST", "/api/hubbot/routines/4/run") => json!({"ok":true}),
+                ("GET", "/api/hubbot/memories") => json!({"memories":[{"id":5}]}),
+                _ => json!({"ok":true}),
+            };
+            (200, response)
+        })
+        .await;
+
+        assert_eq!(
+            client
+                .list_rooms(Some("group"), Some("ops"))
+                .await
+                .expect("rooms")
+                .len(),
+            1
+        );
+        let page = client
+            .read_room_messages("task:1", Some(10))
+            .await
+            .expect("messages");
+        assert_eq!(page.messages.len(), 1);
+        let tasks = client
+            .list_tasks(Some(5), Some("queued"), Some("bot-1"))
+            .await
+            .expect("tasks");
+        assert_eq!(tasks.tasks.len(), 1);
+        assert!(tasks.auto_task_enabled);
+        client.update_peer("bot-1").await.expect("update peer");
+        client
+            .interrupt_peer("bot-1", Some("stop"))
+            .await
+            .expect("interrupt");
+        assert_eq!(client.list_routines().await.expect("routines").len(), 1);
+        client.run_routine_now(4).await.expect("run routine");
+        assert_eq!(client.list_memories().await.expect("memories").len(), 1);
+
+        let requests = server.requests();
+        let paths = requests
+            .iter()
+            .map(|request| request.path.as_str())
+            .collect::<Vec<_>>();
+        assert!(paths.iter().any(|path| path.contains("kind=group")));
+        assert!(paths.iter().any(|path| path.contains("status=queued")));
+        let interrupt = server
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/api/peers/bot-1/interrupt")
+            .expect("interrupt request");
+        let body: Value = serde_json::from_str(&interrupt.body).expect("interrupt body");
+        assert_eq!(body["reason"], "stop");
+    }
+
+    #[tokio::test]
+    async fn mutation_methods_post_json_bodies() {
+        let (client, server) = client_and_server(|_| (201, json!({"ok":true}))).await;
+        client
+            .create_room(json!({"name":"ops","members":["bot-1"]}))
+            .await
+            .expect("room");
+        client
+            .create_task(json!({"title":"task","assignees":["bot-1"]}))
+            .await
+            .expect("task");
+        client
+            .update_task(3, json!({"status":"done"}))
+            .await
+            .expect("update task");
+        client
+            .create_approval(json!({"title":"approve"}))
+            .await
+            .expect("approval");
+        client
+            .decide_approval(2, "approve", Some("go"))
+            .await
+            .expect("decide");
+        client
+            .create_routine(json!({"name":"routine"}))
+            .await
+            .expect("routine");
+        client
+            .update_routine(4, json!({"enabled":false}))
+            .await
+            .expect("update routine");
+        client.delete_routine(4).await.expect("delete routine");
+        client
+            .save_memory(json!({"title":"memory","rule":"rule"}))
+            .await
+            .expect("memory");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 9);
+        assert!(
+            requests
+                .iter()
+                .all(|request| !request.body.is_empty() || request.method == "DELETE")
+        );
+        assert_eq!(requests[2].method, "PATCH");
+        assert_eq!(requests[2].path, "/api/tasks/3");
+        assert_eq!(requests[7].method, "DELETE");
+        assert_eq!(requests[7].path, "/api/hubbot/routines/4");
+    }
+
+    #[tokio::test]
+    async fn status_errors_are_redacted() {
+        let secret = TOKEN;
+        let (client, _server) = client_and_server(move |_| {
+            (
+                500,
+                json!({"error": format!("broker rejected Bearer {secret}")}),
+            )
+        })
+        .await;
+        let error = client.fetch_context().await.expect_err("status error");
+        let rendered = error.to_string();
+        assert!(!rendered.contains(secret));
+        assert!(rendered.contains("‹SECRET_1›"));
+    }
+
+    #[test]
+    fn rejects_non_loopback_base_urls() {
+        assert!(matches!(
+            BrokerClient::new("https://example.com", TOKEN),
+            Err(BrokerError::NonLoopbackBaseUrl)
+        ));
+    }
+}
