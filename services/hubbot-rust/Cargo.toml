@@ -1,0 +1,9 @@
+[workspace]
+resolver = "3"
+members = ["crates/hubbot-policy-core"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.97.1"
+version = "0.1.0"
+license = "MIT"
