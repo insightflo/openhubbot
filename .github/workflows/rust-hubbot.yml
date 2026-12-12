@@ -1,0 +1,66 @@
+name: Rust HubBot CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "services/hubbot-rust/**"
+      - ".github/workflows/rust-hubbot.yml"
+  pull_request:
+    paths:
+      - "services/hubbot-rust/**"
+      - ".github/workflows/rust-hubbot.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: services/hubbot-rust
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+          components: rustfmt, clippy
+
+      - name: Cache Rust artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/hubbot-rust -> target
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run workspace tests
+        run: cargo test --workspace --all-targets
+
+      - name: Run Clippy
+        run: RUSTFLAGS="-D warnings" cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Check no_std policy core
+        run: cargo check -p hubbot-policy-core --lib
+
+      - name: Verify policy core dependency boundary
+        run: |
+          output="$(cargo tree -p hubbot-policy-core --depth 1)"
+          printf '%s\n' "$output"
+          lines="$(printf '%s\n' "$output" | wc -l | tr -d ' ')"
+          if [ "$lines" -ne 1 ]; then
+            echo "hubbot-policy-core must have zero external dependencies" >&2
+            exit 1
+          fi
