@@ -143,6 +143,11 @@ class HubBotCooToolsTestCase(HubBotOpsTestCase):
         self.assertEqual(status, 201, body)
         return body["routine"]
 
+    def list_routines(self) -> list[dict[str, Any]]:
+        status, body = self.request("GET", "/api/hubbot/routines")
+        self.assertEqual(status, 200, body)
+        return list(body.get("routines") or [])
+
     def run_routine(self, routine_id: int) -> tuple[int, dict[str, Any]]:
         return self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
 
@@ -665,6 +670,281 @@ class RoutineCooIntegrationTests(HubBotCooToolsTestCase):
         self.assertIn("결정 카드", reports[0]["text"])
         room_texts = [message["text"] for message in self.messages("grp:hackathon-final")]
         self.assertTrue(any("[승인요청 #" in text for text in room_texts), room_texts)
+
+
+class MultiActionBatchTests(HubBotCooToolsTestCase):
+    def test_parallel_create_routine_calls_stage_one_batch_and_confirm_creates_both(self) -> None:
+        human = self.create_peer("Owner", "human")
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_calls(
+                    [
+                        (
+                            "call_routine_lunch",
+                            "create_routine",
+                            {
+                                "title": "점심 진행 점검",
+                                "prompt": "점심 시간에 진행 상황을 확인해줘",
+                                "schedule_kind": "daily",
+                                "time_of_day": "12:00",
+                                "timezone": "Asia/Seoul",
+                            },
+                        ),
+                        (
+                            "call_routine_dinner",
+                            "create_routine",
+                            {
+                                "title": "저녁 진행 점검",
+                                "prompt": "저녁 시간에 진행 상황을 확인해줘",
+                                "schedule_kind": "daily",
+                                "time_of_day": "18:00",
+                                "timezone": "Asia/Seoul",
+                            },
+                        ),
+                    ]
+                )
+            ]
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+
+        preview = self.ask_hubbot(human, "점심과 저녁 진행 점검 루틴을 함께 만들어줘", timeout=15.0)
+        preview_text = preview["text"]
+        self.assertIn("실행 전 확인이 필요합니다. (총 2건 일괄 실행)", preview_text)
+        self.assertIn("1. **루틴 생성: \"점심 진행 점검\"**", preview_text)
+        self.assertIn("2. **루틴 생성: \"저녁 진행 점검\"**", preview_text)
+        self.assertLess(preview_text.index("점심 진행 점검"), preview_text.index("저녁 진행 점검"), preview_text)
+        self.assertIn("위 2건의 작업을 한 번에 실행할까요?", preview_text)
+        self.assertEqual(preview_text.count("[선택지]"), 1, preview_text)
+        self.assertEqual(self.list_routines(), [])
+
+        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
+        confirmed_text = confirmed["text"]
+        self.assertIn("✅ 총 2건 모두 실행했습니다.", confirmed_text)
+        self.assertIn("1. ✅", confirmed_text)
+        self.assertIn("2. ✅", confirmed_text)
+        self.assertLess(confirmed_text.index("1. ✅"), confirmed_text.index("2. ✅"), confirmed_text)
+        self.assertIn("점심 진행 점검", confirmed_text)
+        self.assertIn("저녁 진행 점검", confirmed_text)
+        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
+        self.assertIn("루틴 목록", confirmed_text)
+
+        routines = self.list_routines()
+        self.assertEqual(len(routines), 2, routines)
+        by_title = {routine["title"]: routine for routine in routines}
+        self.assertEqual(set(by_title), {"점심 진행 점검", "저녁 진행 점검"})
+        self.assertEqual(by_title["점심 진행 점검"]["time_of_day"], "12:00")
+        self.assertEqual(by_title["저녁 진행 점검"]["time_of_day"], "18:00")
+        self.assertEqual(len(mock.requests), 1, mock.requests)
+
+    def test_mixed_turn_executes_allow_actions_and_stages_distinct_mutations_together(self) -> None:
+        human = self.create_peer("Owner", "human")
+        worker = self.create_peer("MixedWorker")
+        existing = self.create_task("기존 혼합 업무", [worker], status="queued", priority="normal")
+        self.create_room("grp:mixed-batch", "Mixed Batch", [human, worker])
+
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_calls(
+                    [
+                        ("call_list_rooms", "list_rooms", {"kind": "grp", "q": "mixed"}),
+                        (
+                            "call_card",
+                            "create_decision_card",
+                            {
+                                "peer_id": worker,
+                                "title": "혼합 배치 증거",
+                                "summary": "읽기/허용 도구가 변경 배치 전에 실행됐는지 확인합니다",
+                            },
+                        ),
+                        (
+                            "call_create_task",
+                            "create_and_assign_task",
+                            {
+                                "title": "혼합 배치 신규 업무",
+                                "description": "한 번의 확인으로 생성되는 업무",
+                                "bot_id": worker,
+                            },
+                        ),
+                        (
+                            "call_update_task",
+                            "update_task",
+                            {
+                                "task_id": existing["id"],
+                                "status": "in_progress",
+                                "priority": "high",
+                                "latest_update": "혼합 배치에서 함께 갱신",
+                            },
+                        ),
+                    ]
+                )
+            ]
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+
+        preview = self.ask_hubbot(human, "방을 보고 신규 업무 생성과 기존 업무 갱신을 함께 해줘", timeout=15.0)
+        preview_text = preview["text"]
+        self.assertIn("총 2건 일괄 실행", preview_text)
+        self.assertIn("업무 배정: \"혼합 배치 신규 업무\"", preview_text)
+        self.assertIn(f"업무 #{existing['id']} 수정", preview_text)
+        self.assertNotIn("결정 카드:", preview_text)
+        status, approvals = self.request("GET", "/api/approvals?status=all&limit=20")
+        self.assertEqual(status, 200, approvals)
+        self.assertTrue(any(row["title"] == "혼합 배치 증거" and row["status"] == "pending" for row in approvals["approvals"]), approvals)
+        tasks_before = self.tasks_by_id()
+        self.assertNotIn("혼합 배치 신규 업무", {task["title"] for task in tasks_before.values()})
+        self.assertEqual(tasks_before[existing["id"]]["status"], "queued")
+        self.assertEqual(tasks_before[existing["id"]]["priority"], "normal")
+
+        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
+        confirmed_text = confirmed["text"]
+        self.assertIn("✅ 총 2건 모두 실행했습니다.", confirmed_text)
+        self.assertIn("1. ✅", confirmed_text)
+        self.assertIn("2. ✅", confirmed_text)
+        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
+
+        tasks_after = self.tasks_by_id()
+        created = next((task for task in tasks_after.values() if task["title"] == "혼합 배치 신규 업무"), None)
+        self.assertIsNotNone(created, tasks_after)
+        self.assertEqual(created["assignees"], [worker])
+        updated = tasks_after[existing["id"]]
+        self.assertEqual(updated["status"], "in_progress")
+        self.assertEqual(updated["priority"], "high")
+        self.assertIn("혼합 배치에서 함께 갱신", updated.get("latest_update") or "")
+        self.assertEqual(len(mock.requests), 1, mock.requests)
+
+    def test_batch_confirmation_denied_item_does_not_block_independent_success(self) -> None:
+        human = self.create_peer("Owner", "human")
+        worker = self.create_peer("PartialWorker")
+        doomed = self.create_task("확인 전 삭제될 업무", [worker], status="queued")
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_calls(
+                    [
+                        (
+                            "call_update_missing",
+                            "update_task",
+                            {"task_id": doomed["id"], "status": "done", "latest_update": "삭제 전 완료 처리"},
+                        ),
+                        (
+                            "call_create_independent",
+                            "create_routine",
+                            {"title": "독립 성공 루틴", "prompt": "다른 항목 실패와 무관하게 생성돼야 합니다"},
+                        ),
+                    ]
+                )
+            ]
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+
+        preview = self.ask_hubbot(human, "기존 업무를 닫고 독립 루틴을 만들어줘", timeout=15.0)
+        self.assertIn("총 2건 일괄 실행", preview["text"])
+        status, deleted = self.request("DELETE", f"/api/tasks/{doomed['id']}")
+        self.assertEqual(status, 200, deleted)
+
+        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
+        confirmed_text = confirmed["text"]
+        self.assertIn("⚠️ 총 2건 중 1건 실행, 1건 실패했습니다.", confirmed_text)
+        self.assertIn("1. ⚠️", confirmed_text)
+        self.assertIn("2. ✅", confirmed_text)
+        self.assertIn(f"업무 #{doomed['id']}을(를) 찾을 수 없습니다", confirmed_text)
+        self.assertIn("독립 성공 루틴", confirmed_text)
+        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
+        self.assertNotIn(doomed["id"], self.tasks_by_id())
+        self.assertIn("독립 성공 루틴", {routine["title"] for routine in self.list_routines()})
+
+    def test_initially_denied_item_is_excluded_from_preview_but_valid_action_still_runs(self) -> None:
+        human = self.create_peer("Owner", "human")
+        worker = self.create_peer("DeniedWorker")
+        existing = self.create_task("잘못된 마감 수정 대상", [worker], status="queued")
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_calls(
+                    [
+                        (
+                            "call_valid_routine",
+                            "create_routine",
+                            {"title": "유효한 단일 루틴", "prompt": "유효한 항목은 남겨둡니다"},
+                        ),
+                        (
+                            "call_invalid_update",
+                            "update_task",
+                            {"task_id": existing["id"], "due_at": "tomorrow"},
+                        ),
+                    ]
+                )
+            ]
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+
+        preview = self.ask_hubbot(human, "유효한 루틴을 만들고 업무 마감을 잘못된 값으로 바꿔줘", timeout=15.0)
+        preview_text = preview["text"]
+        self.assertIn("🔎 실행 전 확인이 필요합니다.\n\n1. **루틴 생성: \"유효한 단일 루틴\"**", preview_text)
+        self.assertNotIn("2. **", preview_text)
+        self.assertIn("⚠️ 제외된 항목:", preview_text)
+        self.assertIn("마감기한(due_at) 형식이 올바르지 않습니다", preview_text)
+        self.assertIn("위 1건의 작업을 한 번에 실행할까요?", preview_text)
+        self.assertEqual(self.list_routines(), [])
+        self.assertIsNone(self.tasks_by_id()[existing["id"]]["due_at"])
+
+        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
+        self.assertIn("✅ 실행했습니다.", confirmed["text"])
+        self.assertIn("유효한 단일 루틴", confirmed["text"])
+        routines = self.list_routines()
+        self.assertEqual([routine["title"] for routine in routines], ["유효한 단일 루틴"])
+        self.assertIsNone(self.tasks_by_id()[existing["id"]]["due_at"])
+
+    def test_batch_cancel_clears_entire_batch_without_creating_anything(self) -> None:
+        human = self.create_peer("Owner", "human")
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_calls(
+                    [
+                        ("call_cancel_one", "create_routine", {"title": "취소 루틴 하나", "prompt": "취소돼야 합니다"}),
+                        ("call_cancel_two", "create_routine", {"title": "취소 루틴 둘", "prompt": "취소돼야 합니다"}),
+                    ]
+                )
+            ]
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+
+        preview = self.ask_hubbot(human, "취소할 루틴 두 개를 만들어줘", timeout=15.0)
+        self.assertIn("총 2건 일괄 실행", preview["text"])
+        cancelled = self.ask_hubbot(human, "❌ 취소", timeout=15.0)
+        self.assertIn("❌ 취소했습니다. 대기 중이던 작업 2건(", cancelled["text"])
+        self.assertIn("총 2건 일괄 실행:", cancelled["text"])
+        self.assertEqual(self.list_routines(), [])
+        self.assertIsNone(self.snapshot()["hubbot"].get("pending_action"))
+        self.assertEqual(len(mock.requests), 1, mock.requests)
+
+    def test_batch_cap_stages_ten_actions_and_reports_overflow(self) -> None:
+        human = self.create_peer("Owner", "human")
+        calls = [
+            (
+                f"call_cap_{index}",
+                "create_routine",
+                {"title": f"상한 루틴 {index:02d}", "prompt": f"상한 검증 {index:02d}"},
+            )
+            for index in range(1, 12)
+        ]
+        mock = MockLLMServer(responses=[_openai_tool_calls(calls)])
+        self.use_mock_llm(mock, confirm_before_action=True)
+
+        preview = self.ask_hubbot(human, "상한 검증 루틴 11개를 한 번에 만들어줘", timeout=15.0)
+        preview_text = preview["text"]
+        self.assertIn("실행 전 확인이 필요합니다. (총 10건 일괄 실행)", preview_text)
+        self.assertIn("나머지 1건은 1회 일괄 상한(10건) 초과로 제외되었습니다.", preview_text)
+        self.assertIn("상한 루틴 10", preview_text)
+        self.assertNotIn("상한 루틴 11", preview_text)
+        self.assertEqual(self.list_routines(), [])
+
+        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=20.0)
+        confirmed_text = confirmed["text"]
+        self.assertIn("✅ 총 10건 모두 실행했습니다.", confirmed_text)
+        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
+        titles = {routine["title"] for routine in self.list_routines()}
+        self.assertEqual(len(titles), 10, titles)
+        self.assertEqual(titles, {f"상한 루틴 {index:02d}" for index in range(1, 11)})
+        self.assertNotIn("상한 루틴 11", titles)
 
 
 class GuidelinesV3CooTests(HubBotCooToolsTestCase):

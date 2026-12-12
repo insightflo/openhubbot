@@ -61,6 +61,7 @@ export const HUBBOT_SUMMARY = "온보딩·봇 현황·업무 배분·장애 복�
 export const HUBBOT_AVATAR_ID = "spark";
 export const HUBBOT_AVATAR_COLOR = "teal";
 export const HUBBOT_PENDING_TTL_MS = 10 * 60_000;
+export const HUBBOT_MAX_STAGED_BATCH = 10;
 export const HUBBOT_CONFIRM_CHOICE = "✅ 확인 · 바로 실행";
 export const HUBBOT_CANCEL_CHOICE = "❌ 취소";
 
@@ -855,6 +856,7 @@ export interface PendingHubBotAction {
   id: string;
   sender_id: string;
   action: HubBotAction;
+  actions: HubBotAction[];
   summary: string;
   preview: string;
   created_at: number;
@@ -1088,6 +1090,7 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
     "한국어로 간결하고 실행 중심으로 답하세요. 이모지를 적절히 사용하세요.",
     "도구를 사용해 실제 브로커 상태를 확인하고, 업무 배정/재배치/재연결/미응답 정리를 실행할 수 있습니다.",
     "읽기 도구는 즉시 실행하세요. 변경 도구는 반드시 실제 도구 호출로 실행하고, 확인이 필요한 경우 시스템이 자동으로 미리보기를 반환합니다.",
+    "사용자가 한 번에 여러 작업을 요청하면(루틴 2개 이상 생성, 여러 업무 배정·수정, 여러 봇 업데이트 등) 필요한 변경 도구 호출을 모두 같은 턴에 병렬로 출력하세요. 하나씩 나누지 말고, 시스템이 하나의 확인 배치로 묶습니다.",
     "예약·반복 자동화는 내장 **루틴 스케줄러**로 처리합니다. 사용자가 '매일 오전 9시에 브리핑해줘', '2시간마다 배포 상태 확인해줘', '루틴으로 해커톤 진행 상황 감시해줘'처럼 주기적/예약 실행을 요청하면 반드시 create_routine 도구를 사용하고, 절대 save_shared_memory로 대신하지 마세요.",
     "루틴은 브로커가 정해진 시각에 스스로 깨어나 실행합니다. '저는 예약된 백그라운드 작업을 할 수 없습니다'라고 답하지 말고 create_routine을 호출하세요.",
     "루틴 관리 도구: list_routines(목록·다음 실행 시각), update_routine(일시중지/재개/주기·시각·프롬프트·알림 변경), delete_routine(삭제), run_routine_now(이미 승인된 루틴을 지금 즉시 1회 실행).",
@@ -1163,6 +1166,13 @@ export function hoursUntilDue(dueAt: string | null | undefined, now = Date.now()
 
 function choicesBlock(choices: string[]): string {
   return `[선택지]\n${choices.filter(Boolean).join("\n")}`;
+}
+
+function stripTrailingChoicesBlock(message: string): string {
+  const text = (message ?? "").trimEnd();
+  const match = /(?:^|\n)\[선택지\]\n[\s\S]*$/.exec(text);
+  if (!match) return text;
+  return text.slice(0, match.index).trimEnd();
 }
 
 function deriveTaskTitle(text: string): string {
@@ -3278,12 +3288,8 @@ export class HubBotEngine {
     ].join("\n");
   }
 
-  private pendingPreview(action: HubBotAction, summary: string): string {
-    const lines = [
-      "🔎 실행 전 확인이 필요합니다.",
-      "",
-      `**${summary}**`,
-    ];
+  private actionPreviewLines(action: HubBotAction): string[] {
+    const lines: string[] = [];
     if (action.type === "create_and_assign_task") {
       lines.push(`• 업무: ${clip(action.title, 100)}`);
       lines.push(`• 담당: ${this.labelForId(action.bot_id)}`);
@@ -3385,19 +3391,83 @@ export class HubBotEngine {
       if (action.note) lines.push(`• 메모: ${clip(action.note, 160)}`);
       lines.push("• 결정은 요청 봇과 원래 대화방에 바로 회신됩니다.");
     }
+    return lines;
+  }
+
+  private pendingPreview(action: HubBotAction, summary: string): string {
+    const lines = [
+      "🔎 실행 전 확인이 필요합니다.",
+      "",
+      `**${summary}**`,
+      ...this.actionPreviewLines(action),
+    ];
     lines.push("", "이 작업을 지금 실행할까요?", "", choicesBlock([HUBBOT_CONFIRM_CHOICE, HUBBOT_CANCEL_CHOICE]));
     return lines.join("\n");
   }
 
+  private pendingBatchPreview(
+    actions: HubBotAction[],
+    opts: { deniedNotes?: string[]; overflowCount?: number } = {},
+  ): string {
+    const deniedNotes = opts.deniedNotes ?? [];
+    const overflowCount = Math.max(0, opts.overflowCount ?? 0);
+    const lines = [
+      actions.length === 1
+        ? "🔎 실행 전 확인이 필요합니다."
+        : `🔎 실행 전 확인이 필요합니다. (총 ${actions.length}건 일괄 실행)`,
+      "",
+    ];
+    actions.forEach((action, index) => {
+      lines.push(`${index + 1}. **${this.summaryForAction(action)}**`);
+      lines.push(...this.actionPreviewLines(action));
+      if (index < actions.length - 1) lines.push("");
+    });
+    if (deniedNotes.length) {
+      lines.push("", "⚠️ 제외된 항목:");
+      deniedNotes.slice(0, 5).forEach((note) => lines.push(`• ${clip(note, 160)}`));
+      if (deniedNotes.length > 5) lines.push(`• 외 ${deniedNotes.length - 5}건`);
+    }
+    if (overflowCount > 0) {
+      lines.push("", `⚠️ 나머지 ${overflowCount}건은 1회 일괄 상한(${HUBBOT_MAX_STAGED_BATCH}건) 초과로 제외되었습니다.`);
+    }
+    lines.push("", `위 ${actions.length}건의 작업을 한 번에 실행할까요?`, "", choicesBlock([HUBBOT_CONFIRM_CHOICE, HUBBOT_CANCEL_CHOICE]));
+    return lines.join("\n");
+  }
+
   private stageAction(senderId: string, action: HubBotAction, summary: string): PendingHubBotAction {
+    const pending = this.stageActions(senderId, [action]);
+    if (summary !== pending.summary) {
+      pending.summary = summary;
+      pending.preview = this.pendingPreview(action, summary);
+    }
+    return pending;
+  }
+
+  private stageActions(
+    senderId: string,
+    actions: HubBotAction[],
+    opts: { deniedNotes?: string[]; overflowCount?: number } = {},
+  ): PendingHubBotAction {
+    const stagedActions = actions.slice(0, HUBBOT_MAX_STAGED_BATCH);
+    if (!stagedActions.length) throw new Error("no HubBot actions to stage");
+    const deniedNotes = opts.deniedNotes ?? [];
+    const overflowCount = opts.overflowCount ?? Math.max(0, actions.length - stagedActions.length);
+    const firstSummary = this.summaryForAction(stagedActions[0]);
+    const summary = stagedActions.length === 1
+      ? firstSummary
+      : `총 ${stagedActions.length}건 일괄 실행: ${firstSummary} 외 ${stagedActions.length - 1}건`;
+    const preview = stagedActions.length === 1 && !deniedNotes.length && overflowCount === 0
+      ? this.pendingPreview(stagedActions[0], summary)
+      : this.pendingBatchPreview(stagedActions, { deniedNotes, overflowCount });
     this.pendingSeq += 1;
     const now = Date.now();
     const pending: PendingHubBotAction = {
       id: `hubbot-pending-${now}-${this.pendingSeq}`,
       sender_id: senderId,
-      action,
+      action: stagedActions[0],
+      actions: stagedActions,
       summary,
-      preview: this.pendingPreview(action, summary),
+      preview,
       created_at: now,
       expires_at: now + HUBBOT_PENDING_TTL_MS,
     };
@@ -3774,25 +3844,81 @@ export class HubBotEngine {
     return { text: result.message };
   }
 
+  private formatBatchExecutionReport(
+    actions: HubBotAction[],
+    items: Array<{ ok: boolean; summary: string; message: string }>,
+  ): string {
+    const okCount = items.filter((item) => item.ok).length;
+    const failCount = items.length - okCount;
+    const lines = [
+      failCount === 0
+        ? `✅ 총 ${actions.length}건 모두 실행했습니다.`
+        : `⚠️ 총 ${actions.length}건 중 ${okCount}건 실행, ${failCount}건 실패했습니다.`,
+      "",
+    ];
+    items.forEach((item, index) => {
+      lines.push(`${index + 1}. ${item.ok ? "✅" : "⚠️"} **${item.summary}**`);
+      const message = stripTrailingChoicesBlock(item.message);
+      if (message) {
+        message.split("\n").forEach((line) => lines.push(`   ${line}`));
+      }
+      if (index < items.length - 1) lines.push("");
+    });
+    lines.push("", choicesBlock(["루틴 목록", "업무 목록", "봇 현황 보여줘"]));
+    return lines.join("\n");
+  }
+
   private async handlePending(senderId: string, text: string, config: HubBotConfig): Promise<HubBotTurnResult | null> {
     const pending = this.getPendingAction(senderId);
     if (!pending) return null;
+    const actions = Array.isArray(pending.actions) && pending.actions.length ? pending.actions : [pending.action];
     if (isHubBotConfirmText(text)) {
       this.pending.delete(senderId);
-      const decision = evaluateHubBotAction(pending.action, config.confirm_before_action, true, this.host);
-      if (decision === "deny") {
-        return { text: `⛔ 대기 중이던 작업을 실행할 수 없습니다.\n\n${this.denialMessage(pending.action)}` };
+      if (actions.length === 1) {
+        const decision = evaluateHubBotAction(pending.action, config.confirm_before_action, true, this.host);
+        if (decision === "deny") {
+          return { text: `⛔ 대기 중이던 작업을 실행할 수 없습니다.\n\n${this.denialMessage(pending.action)}` };
+        }
+        const result = await this.executeAction(pending.action);
+        return {
+          text: result.ok
+            ? `✅ 실행했습니다.\n\n${result.message}`
+            : `⚠️ 실행에 실패했습니다.\n\n${result.message}`,
+        };
       }
-      const result = await this.executeAction(pending.action);
-      return {
-        text: result.ok
-          ? `✅ 실행했습니다.\n\n${result.message}`
-          : `⚠️ 실행에 실패했습니다.\n\n${result.message}`,
-      };
+      const items: Array<{ ok: boolean; summary: string; message: string }> = [];
+      for (const action of actions) {
+        const summary = this.summaryForAction(action);
+        try {
+          const decision = evaluateHubBotAction(action, config.confirm_before_action, true, this.host);
+          if (decision !== "allow") {
+            items.push({
+              ok: false,
+              summary,
+              message: decision === "deny"
+                ? this.denialMessage(action)
+                : "⛔ 이 작업은 확인 상태를 다시 검증하지 못해 실행할 수 없습니다.",
+            });
+            continue;
+          }
+          const result = await this.executeAction(action);
+          items.push({ ok: result.ok, summary, message: result.message });
+        } catch (error) {
+          items.push({
+            ok: false,
+            summary,
+            message: redactSecrets(error instanceof Error ? error.message : String(error)),
+          });
+        }
+      }
+      return { text: this.formatBatchExecutionReport(actions, items) };
     }
     if (isHubBotCancelText(text)) {
       this.pending.delete(senderId);
-      return { text: `❌ 취소했습니다. 대기 중이던 작업(${pending.summary})을 실행하지 않았습니다.` };
+      if (actions.length === 1) {
+        return { text: `❌ 취소했습니다. 대기 중이던 작업(${pending.summary})을 실행하지 않았습니다.` };
+      }
+      return { text: `❌ 취소했습니다. 대기 중이던 작업 ${actions.length}건(${pending.summary})을 실행하지 않았습니다.` };
     }
     return null;
   }
@@ -4179,6 +4305,9 @@ export class HubBotEngine {
           content: result.content,
           tool_calls: result.tool_calls,
         });
+        const stagedActions: HubBotAction[] = [];
+        const deniedNotes: string[] = [];
+        let overflowCount = 0;
         for (const planned of this.planToolCalls(result.tool_calls)) {
           const action = planned.action;
           input.onProgress?.(hubBotToolProgressLabel(planned.calls[0]?.name ?? ""));
@@ -4195,20 +4324,25 @@ export class HubBotEngine {
           }
           const decision = evaluateHubBotAction(action, input.config.confirm_before_action, false, this.host);
           if (decision === "deny") {
+            const denial = this.denialMessage(action);
+            deniedNotes.push(denial);
             for (const call of planned.calls) {
               messages.push({
                 role: "tool",
                 tool_call_id: call.id,
                 name: call.name,
-                content: JSON.stringify({ ok: false, error: this.denialMessage(action) }),
+                content: JSON.stringify({ ok: false, error: denial }),
               });
             }
             continue;
           }
           if (decision === "require_confirmation") {
-            const summary = this.summaryForAction(action);
-            const pending = this.stageAction(input.sender_id, action, summary);
-            return { text: pending.preview, staged: true, action_id: pending.id };
+            if (stagedActions.length < HUBBOT_MAX_STAGED_BATCH) {
+              stagedActions.push(action);
+            } else {
+              overflowCount += 1;
+            }
+            continue;
           }
           const execution = await this.executeAction(action);
           for (const call of planned.calls) {
@@ -4219,6 +4353,10 @@ export class HubBotEngine {
               content: JSON.stringify({ ok: execution.ok, message: execution.message, data: execution.data ?? {} }),
             });
           }
+        }
+        if (stagedActions.length > 0) {
+          const pending = this.stageActions(input.sender_id, stagedActions, { deniedNotes, overflowCount });
+          return { text: pending.preview, staged: true, action_id: pending.id };
         }
         continue;
       }
