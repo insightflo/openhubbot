@@ -7,6 +7,7 @@
 pub mod broker_client;
 pub mod config;
 pub mod decision;
+pub mod engine;
 pub mod guidelines;
 pub mod jobs;
 pub mod llm;
@@ -17,12 +18,16 @@ pub mod tools;
 pub use broker_client::{BrokerClient, BrokerContext, BrokerError};
 pub use config::{HubBotConfig, HubBotRuntimeEnv};
 pub use decision::{DecisionEngine, DecisionOutcome, SystemOneRoute, Tier0Intent};
+pub use engine::{
+    BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
+    is_cancel_text, is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
+};
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
     SystemPromptInput, build_default_operating_guidelines_prompt, build_hubbot_core_ops_prompt,
     build_system_prompt, sanitize_voice_reply,
 };
-pub use jobs::{HubBotJobInput, HubBotJobRecord, WorkSessionPool};
+pub use jobs::{HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool};
 pub use llm::{HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse};
 pub use redact::SecretRedactor;
 pub use skills::{

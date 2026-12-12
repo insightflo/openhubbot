@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/hubbot-policy-core", "crates/hubbot-rig"]
+members = ["crates/hubbot-policy-core", "crates/hubbot-rig", "crates/peers-hubbot"]
 
 [workspace.package]
 edition = "2024"
@@ -23,3 +23,5 @@ chrono-tz = "0.10"
 sha2 = "0.10"
 thiserror = "2"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+axum = "0.8"
