@@ -7,16 +7,34 @@
 pub mod broker_client;
 pub mod config;
 pub mod decision;
+pub mod guidelines;
 pub mod jobs;
 pub mod llm;
 pub mod redact;
+pub mod skills;
+pub mod tools;
 
 pub use broker_client::{BrokerClient, BrokerContext, BrokerError};
 pub use config::{HubBotConfig, HubBotRuntimeEnv};
 pub use decision::{DecisionEngine, DecisionOutcome, SystemOneRoute, Tier0Intent};
+pub use guidelines::{
+    DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
+    SystemPromptInput, build_default_operating_guidelines_prompt, build_hubbot_core_ops_prompt,
+    build_system_prompt, sanitize_voice_reply,
+};
 pub use jobs::{HubBotJobInput, HubBotJobRecord, WorkSessionPool};
 pub use llm::{HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse};
 pub use redact::SecretRedactor;
+pub use skills::{
+    HUBBOT_BUILTIN_SKILLS, HubBotBuiltinSkill, PROMPT_SECTION_MAX_CHARS,
+    render_active_skills_section,
+};
+pub use tools::{
+    ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
+    action_preview_lines, action_summary, classify_target_peer, coalesce_actions, denial_message,
+    evaluate_action, execute_broker_action, execute_broker_action_with_jobs,
+    hubbot_tool_definitions, parse_peer_infos, parse_tool_call, resolve_peer,
+};
 
 #[cfg(test)]
 pub(crate) mod test_support {
