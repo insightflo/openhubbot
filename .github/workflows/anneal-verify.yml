@@ -1,0 +1,116 @@
+name: Anneal Formal Verification
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'services/hubbot-rust/crates/hubbot-policy-core/**'
+      - 'services/hubbot-rust/proofs/hubbot-policy-invariants/**'
+      - '.github/workflows/anneal-verify.yml'
+  pull_request:
+    paths:
+      - 'services/hubbot-rust/crates/hubbot-policy-core/**'
+      - 'services/hubbot-rust/proofs/hubbot-policy-invariants/**'
+      - '.github/workflows/anneal-verify.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ANNEAL_VERSION: 0.2.0-alpha.17
+
+jobs:
+  verify:
+    name: Verify hubbot-policy-invariants (Receipt v3)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Run unit tests on hubbot-policy-invariants kernel
+        run: cargo test --manifest-path services/hubbot-rust/proofs/hubbot-policy-invariants/Cargo.toml
+
+      - name: Cache cargo-anneal binary
+        id: cache-cargo-anneal
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-anneal
+          key: cargo-anneal-${{ runner.os }}-x86_64-${{ env.ANNEAL_VERSION }}
+
+      - name: Install cargo-anneal
+        if: steps.cache-cargo-anneal.outputs.cache-hit != 'true'
+        run: cargo install cargo-anneal --version "${ANNEAL_VERSION}" --locked
+
+      - name: Cache Anneal omnibus toolchain and olean cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/anneal
+            ~/.cache/anneal-olean
+          key: anneal-toolchain-${{ runner.os }}-x86_64-${{ env.ANNEAL_VERSION }}-${{ hashFiles('services/hubbot-rust/proofs/hubbot-policy-invariants/request.json', 'services/hubbot-rust/proofs/hubbot-policy-invariants/Spec.lean') }}
+          restore-keys: |
+            anneal-toolchain-${{ runner.os }}-x86_64-${{ env.ANNEAL_VERSION }}-
+
+      - name: Provision Anneal toolchain
+        run: cargo anneal setup </dev/null
+
+      - name: Run cargo anneal verify (untainted Receipt v3)
+        run: |
+          mkdir -p "$HOME/.cache/anneal-olean"
+          export ANNEAL_OLEAN_CACHE_DIR="$HOME/.cache/anneal-olean"
+          cargo anneal verify \
+            --request services/hubbot-rust/proofs/hubbot-policy-invariants/request.json \
+            --receipt-out /tmp/hubbot-policy-invariants-receipt.json
+
+      - name: Capture Anneal diagnostics on failure
+        if: failure()
+        run: |
+          rm -rf /tmp/anneal-diag
+          mkdir -p "$HOME/.cache/anneal-olean"
+          export ANNEAL_OLEAN_CACHE_DIR="$HOME/.cache/anneal-olean"
+          cargo anneal verify -v \
+            --request services/hubbot-rust/proofs/hubbot-policy-invariants/request.json \
+            --artifacts /tmp/anneal-diag || true
+          echo "=== /tmp/anneal-diag files ==="
+          find /tmp/anneal-diag -maxdepth 3 -type f 2>/dev/null || true
+          for f in /tmp/anneal-diag/generated/Expected.lean /tmp/anneal-diag/capture/Captured.lean; do
+            if [ -f "$f" ]; then
+              echo "=== $f ==="
+              head -n 300 "$f"
+            fi
+          done
+
+      - name: Upload Anneal diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hubbot-policy-invariants-anneal-diagnostics
+          path: /tmp/anneal-diag
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Inspect and assert untainted Receipt v3
+        run: |
+          cargo anneal inspect \
+            --require-untainted \
+            --require-crate-scope \
+            --require-containment \
+            --require-kernel-replay 1 \
+            --allowed-axioms propext \
+            --allow-anneal-unstable=capture_alpha,mir_ast,mir_semantics \
+            /tmp/hubbot-policy-invariants-receipt.json
+
+      - name: Upload Receipt v3 artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hubbot-policy-invariants-receipt-v3
+          path: /tmp/hubbot-policy-invariants-receipt.json
+          retention-days: 14
+          if-no-files-found: warn
