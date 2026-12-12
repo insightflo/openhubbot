@@ -14,6 +14,12 @@ const OLLAYA_SYSTEMONE_ENDPOINT: &str = "http://127.0.0.1:11435/v1/systemone";
 const OLLAYA_MODEL: &str = "laya:multilingual";
 const LOCAL_SYSTEMONE_PLACEHOLDER_TOKEN: &str = "local-systemone";
 const DEFAULT_DECISION_TIMEOUT: Duration = Duration::from_secs(8);
+/// Default foreground fast-path timeout for remote System-One providers
+/// (`jev-typesafe`, `gemini-decision`, etc.), sized for TLS + round-trip + inference.
+pub const DEFAULT_REMOTE_FAST_PATH_TIMEOUT: Duration = Duration::from_millis(1_200);
+/// Default foreground fast-path timeout for local loopback System-One providers
+/// (`local-ollaya`, `local-ollama`).
+pub const DEFAULT_LOCAL_FAST_PATH_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 /// High-level route selected by the typed System-One decision model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -139,15 +145,17 @@ pub struct DecisionTelemetry {
     pub last_input_hash: Option<String>,
 }
 
+/// Canonical decision engine operating mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum DecisionMode {
+pub enum DecisionMode {
     Off,
     Shadow,
     On,
 }
 
 impl DecisionMode {
-    fn parse(value: &str) -> Self {
+    /// Parse a decision mode configuration string into its canonical variant.
+    pub fn parse(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
             "shadow" => Self::Shadow,
             "on" | "auto" | "enabled" => Self::On,
@@ -160,6 +168,7 @@ impl DecisionMode {
 /// typed `rig-typesafeai` System-One choice evaluation.
 pub struct DecisionEngine {
     mode: DecisionMode,
+    local_provider: bool,
     endpoint: String,
     model: String,
     token: String,
@@ -185,9 +194,12 @@ impl DecisionEngine {
         } else {
             token
         };
+        let endpoint = endpoint.into();
+        let local_provider = is_loopback_endpoint(&endpoint);
         Self {
             mode: DecisionMode::parse(mode.as_ref()),
-            endpoint: endpoint.into(),
+            local_provider,
+            endpoint,
             model: model.into(),
             token: effective_token.clone(),
             threshold: clamp_decision_threshold(threshold),
@@ -239,13 +251,32 @@ impl DecisionEngine {
         } else {
             "off"
         };
-        Self::new(
+        let mut engine = Self::new(
             effective_mode,
             endpoint,
             model,
             config.decision_api_key.clone(),
             config.effective_decision_threshold(),
-        )
+        );
+        engine.local_provider = local;
+        engine
+    }
+
+    /// Effective canonical decision mode after provider configuration checks.
+    pub fn mode(&self) -> DecisionMode {
+        self.mode
+    }
+
+    /// Recommended foreground fast-path timeout for this engine's provider:
+    /// `DEFAULT_LOCAL_FAST_PATH_TIMEOUT` (1,500ms) for local providers
+    /// (`local-ollaya`, `local-ollama`), and `DEFAULT_REMOTE_FAST_PATH_TIMEOUT`
+    /// (1,200ms) for remote providers (`jev-typesafe`, `gemini-decision`, etc.).
+    pub fn recommended_fast_path_timeout(&self) -> Duration {
+        if self.local_provider {
+            DEFAULT_LOCAL_FAST_PATH_TIMEOUT
+        } else {
+            DEFAULT_REMOTE_FAST_PATH_TIMEOUT
+        }
     }
 
     /// Override the per-call timeout (primarily for tests and local runtimes).
@@ -403,6 +434,21 @@ fn systemone_endpoint(base: &str) -> String {
     } else {
         format!("{trimmed}/v1/systemone")
     }
+}
+
+fn is_loopback_endpoint(endpoint: &str) -> bool {
+    reqwest::Url::parse(endpoint)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| {
+            host == "localhost"
+                || host.ends_with(".localhost")
+                || host == "::1"
+                || host == "[::1]"
+                || host
+                    .parse::<std::net::Ipv4Addr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+        })
 }
 
 fn sha256_hex(input: &str) -> String {
@@ -691,5 +737,220 @@ mod tests {
             serde_json::to_string(&engine.telemetry_snapshot()).expect("telemetry json");
         assert!(!serialized.contains(secretish_input));
         assert!(serialized.contains(&outcome.input_hash));
+    }
+
+    struct DelayedSystemOneServer {
+        base_url: String,
+        requests: Arc<std::sync::atomic::AtomicUsize>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl DelayedSystemOneServer {
+        async fn start(delay: Duration, response_json: serde_json::Value) -> Self {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind delayed mock listener");
+            let addr = listener.local_addr().expect("delayed mock addr");
+            let requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen = Arc::clone(&requests);
+            let body = serde_json::to_string(&response_json).expect("serialize response");
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let seen = Arc::clone(&seen);
+                    let body = body.clone();
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let mut raw = Vec::new();
+                        let mut header_end = None;
+                        for _ in 0..64 {
+                            let Ok(read) = socket.read(&mut buf).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..read]);
+                            if header_end.is_none() {
+                                header_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                            }
+                            if let Some(end) = header_end {
+                                let head = String::from_utf8_lossy(&raw[..end]);
+                                let content_len = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if raw.len() >= end + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        if header_end.is_none() {
+                            return;
+                        }
+                        seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        tokio::time::sleep(delay).await;
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                task,
+            }
+        }
+
+        fn request_count(&self) -> usize {
+            self.requests.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for DelayedSystemOneServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[test]
+    fn recommended_fast_path_timeout_matches_provider_and_mode_parsing() {
+        assert_eq!(DecisionMode::parse("on"), DecisionMode::On);
+        assert_eq!(DecisionMode::parse("AUTO"), DecisionMode::On);
+        assert_eq!(DecisionMode::parse(" enabled "), DecisionMode::On);
+        assert_eq!(DecisionMode::parse("shadow"), DecisionMode::Shadow);
+        assert_eq!(DecisionMode::parse("off"), DecisionMode::Off);
+        assert_eq!(DecisionMode::parse(""), DecisionMode::Off);
+
+        let remote_cfg = HubBotConfig {
+            decision_mode: "auto".to_owned(),
+            decision_provider: "jev-typesafe".to_owned(),
+            decision_api_key: "ts-key".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let remote_engine = DecisionEngine::from_config(&remote_cfg);
+        assert_eq!(remote_engine.mode(), DecisionMode::On);
+        assert_eq!(
+            remote_engine.recommended_fast_path_timeout(),
+            DEFAULT_REMOTE_FAST_PATH_TIMEOUT
+        );
+        assert_eq!(
+            remote_engine.recommended_fast_path_timeout(),
+            Duration::from_millis(1_200)
+        );
+
+        let gemini_cfg = HubBotConfig {
+            decision_mode: "shadow".to_owned(),
+            decision_provider: "gemini-decision".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let gemini_engine = DecisionEngine::from_config(&gemini_cfg);
+        assert_eq!(gemini_engine.mode(), DecisionMode::Shadow);
+        assert_eq!(
+            gemini_engine.recommended_fast_path_timeout(),
+            DEFAULT_REMOTE_FAST_PATH_TIMEOUT
+        );
+
+        for local_provider in ["local-ollaya", "local-ollama", "ollaya", "ollama"] {
+            let local_cfg = HubBotConfig {
+                decision_mode: "on".to_owned(),
+                decision_provider: local_provider.to_owned(),
+                ..HubBotConfig::default()
+            };
+            let local_engine = DecisionEngine::from_config(&local_cfg);
+            assert_eq!(local_engine.mode(), DecisionMode::On, "{local_provider}");
+            assert_eq!(
+                local_engine.recommended_fast_path_timeout(),
+                DEFAULT_LOCAL_FAST_PATH_TIMEOUT,
+                "{local_provider}"
+            );
+            assert_eq!(
+                local_engine.recommended_fast_path_timeout(),
+                Duration::from_millis(1_500),
+                "{local_provider}"
+            );
+        }
+
+        let unconfigured_remote = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_provider: "jev-typesafe".to_owned(),
+            decision_api_key: String::new(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(
+            DecisionEngine::from_config(&unconfigured_remote).mode(),
+            DecisionMode::Off
+        );
+    }
+
+    #[tokio::test]
+    async fn delayed_remote_systemone_response_succeeds_within_recommended_timeout() {
+        let server = DelayedSystemOneServer::start(
+            Duration::from_millis(350),
+            json!({
+                "model": "jev-test",
+                "answers": {
+                    "route": {
+                        "type": "choice",
+                        "choice": "task_ops",
+                        "confidence": 0.91,
+                        "probabilities": {
+                            "fast_status": 0.02,
+                            "task_ops": 0.91,
+                            "room_intel": 0.02,
+                            "fleet_infra": 0.02,
+                            "routine_ops": 0.01,
+                            "full_agent": 0.02
+                        }
+                    }
+                },
+                "usage": {"input_tokens": 12, "output_tokens": 0}
+            }),
+        )
+        .await;
+        let cfg = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_provider: "jev-typesafe".to_owned(),
+            decision_model: "jev-test".to_owned(),
+            decision_base_url: server.base_url.clone(),
+            decision_api_key: "secret-decision-token".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let engine = DecisionEngine::from_config(&cfg);
+        assert_eq!(engine.mode(), DecisionMode::On);
+        assert_eq!(
+            engine.recommended_fast_path_timeout(),
+            DEFAULT_REMOTE_FAST_PATH_TIMEOUT
+        );
+        let timeout = engine.recommended_fast_path_timeout();
+        let engine = engine.with_timeout(timeout);
+        let outcome = engine
+            .evaluate("이 업무를 정리해서 담당 봇에게 맡겨줘")
+            .await;
+        assert_eq!(outcome.tier, DecisionTier::Tier1);
+        assert_eq!(outcome.route, SystemOneRoute::TaskOps);
+        assert!(outcome.apply);
+        assert!(
+            outcome.error.is_none(),
+            "unexpected error: {:?}",
+            outcome.error
+        );
+        let telemetry = engine.telemetry_snapshot();
+        assert_eq!(telemetry.tier1_calls, 1);
+        assert_eq!(telemetry.errors, 0);
+        assert_eq!(server.request_count(), 1);
     }
 }
