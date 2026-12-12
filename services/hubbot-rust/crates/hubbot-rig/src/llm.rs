@@ -1,0 +1,616 @@
+use crate::config::{HubBotConfig, canonical_provider_id};
+use crate::redact::SecretRedactor;
+use rig_core::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
+use rig_core::error::ProviderError;
+use rig_core::message::{AssistantContent, Message, ToolName};
+use rig_core::providers::anthropic::AnthropicConfig;
+use rig_core::providers::gemini::GeminiConfig;
+use rig_core::providers::ollama::OllamaConfig;
+use rig_core::providers::openai::wire::{OPENAI, OpenAIConfig, ZAI_CODING};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::Arc;
+use std::time::Duration;
+use thiserror::Error;
+use tokio_util::sync::CancellationToken;
+
+const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
+const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
+
+/// Role of one simple text chat message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LlmRole {
+    System,
+    User,
+    Assistant,
+}
+
+/// Provider-independent text message passed into one completion turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmMessage {
+    pub role: LlmRole,
+    pub content: String,
+}
+
+impl LlmMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: LlmRole::System,
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: LlmRole::User,
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: LlmRole::Assistant,
+            content: content.into(),
+        }
+    }
+
+    fn to_rig(&self) -> Message {
+        match self.role {
+            LlmRole::System => Message::system(self.content.clone()),
+            LlmRole::User => Message::user(self.content.clone()),
+            LlmRole::Assistant => Message::assistant(self.content.clone()),
+        }
+    }
+}
+
+/// Host-side tool schema offered to the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LlmToolDef {
+    pub name: String,
+    pub description: String,
+    pub parameters: Value,
+}
+
+/// One normalized tool call requested by the model.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LlmToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+}
+
+/// Normalized completion response. `tool_calls` preserves every parallel
+/// call in provider order rather than collapsing the turn to one call.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LlmTurnResponse {
+    pub text: String,
+    pub tool_calls: Vec<LlmToolCall>,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub provider: String,
+    pub model: String,
+    pub raw: Value,
+}
+
+/// LLM construction, timeout, cancellation, transport, and decoding errors.
+/// Provider/error text stored here is secret-redacted before it is exposed.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum LlmError {
+    #[error("unsupported HubBot LLM provider: {0}")]
+    UnsupportedProvider(String),
+    #[error("invalid HubBot LLM configuration: {0}")]
+    InvalidConfig(String),
+    #[error("at least one chat message is required")]
+    EmptyMessages,
+    #[error("LLM turn timed out after {milliseconds}ms")]
+    Timeout { milliseconds: u64 },
+    #[error("LLM turn was cancelled")]
+    Cancelled,
+    #[error("LLM provider error: {0}")]
+    Provider(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderKind {
+    OpenAiCompatible,
+    Anthropic,
+    Gemini,
+    Ollama,
+}
+
+/// Unified HubBot completion client backed by `rig-core` provider wires.
+///
+/// The credential is kept private, is never included in `Debug` output (this
+/// type intentionally does not implement `Debug`), and is registered with a
+/// [`SecretRedactor`] before any provider error is exposed.
+pub struct HubBotLlmClient {
+    provider: String,
+    kind: ProviderKind,
+    model: String,
+    base_url: String,
+    credential: String,
+    timeout: Duration,
+    redactor: Arc<SecretRedactor>,
+}
+
+impl HubBotLlmClient {
+    /// Construct a client from explicit provider settings.
+    pub fn new(
+        provider: impl AsRef<str>,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+        credential: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self, LlmError> {
+        let provider = canonical_provider_id(provider.as_ref());
+        let kind = match provider.as_str() {
+            "openai" | "zai" | "ocx-proxy" | "codex-oauth" | "oauth-bearer" => {
+                ProviderKind::OpenAiCompatible
+            }
+            "anthropic" | "anthropic-compat" => ProviderKind::Anthropic,
+            "gemini" => ProviderKind::Gemini,
+            "ollama" => ProviderKind::Ollama,
+            "" | "none" => return Err(LlmError::UnsupportedProvider("none".to_owned())),
+            _ => return Err(LlmError::UnsupportedProvider(provider)),
+        };
+        let model = model.into();
+        if model.trim().is_empty() {
+            return Err(LlmError::InvalidConfig(
+                "model must not be empty".to_owned(),
+            ));
+        }
+        let mut base_url = base_url.into().trim().trim_end_matches('/').to_owned();
+        if base_url.is_empty() && provider == "ocx-proxy" {
+            base_url = OCX_PROXY_DEFAULT_BASE_URL.to_owned();
+        }
+        if base_url.is_empty() && provider == "ollama" {
+            base_url = OLLAMA_DEFAULT_BASE_URL.to_owned();
+        }
+        let credential = credential.into();
+        let requires_credential = matches!(
+            provider.as_str(),
+            "openai" | "zai" | "anthropic" | "gemini" | "codex-oauth" | "oauth-bearer"
+        ) || (provider == "anthropic-compat"
+            && !credential.trim().is_empty());
+        if requires_credential && credential.trim().is_empty() {
+            return Err(LlmError::InvalidConfig(format!(
+                "{provider} requires a nonempty API key or OAuth token"
+            )));
+        }
+        if provider == "codex-oauth" && base_url.is_empty() {
+            return Err(LlmError::InvalidConfig(
+                "codex-oauth requires an explicit custom base_url".to_owned(),
+            ));
+        }
+        let redactor = Arc::new(SecretRedactor::new([credential.clone()]));
+        Ok(Self {
+            provider,
+            kind,
+            model,
+            base_url,
+            credential,
+            timeout,
+            redactor,
+        })
+    }
+
+    /// Construct from Bun-compatible HubBot configuration.
+    pub fn from_config(config: &HubBotConfig) -> Result<Self, LlmError> {
+        let credential = if config.auth_type.eq_ignore_ascii_case("oauth")
+            || config.auth_type.eq_ignore_ascii_case("subscription")
+        {
+            config.oauth_token.clone()
+        } else {
+            config.api_key.clone()
+        };
+        let credential = if credential.trim().is_empty() {
+            if config.api_key.trim().is_empty() {
+                config.oauth_token.clone()
+            } else {
+                config.api_key.clone()
+            }
+        } else {
+            credential
+        };
+        Self::new(
+            config.canonical_provider(),
+            config.model.clone(),
+            config.base_url.clone(),
+            credential,
+            DEFAULT_TURN_TIMEOUT,
+        )
+    }
+
+    /// Override the per-turn timeout.
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
+    /// The canonical provider id.
+    pub fn provider(&self) -> &str {
+        &self.provider
+    }
+
+    /// The configured model identifier.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    /// Run one non-streaming completion turn. Dropping the provider future on
+    /// cancellation aborts the underlying HTTP request; each call takes its
+    /// own [`CancellationToken`], so independent work sessions never share a
+    /// cancellation lifecycle accidentally.
+    pub async fn complete(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+        max_tokens: Option<u64>,
+        cancellation: CancellationToken,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        if cancellation.is_cancelled() {
+            return Err(LlmError::Cancelled);
+        }
+        let request = self.build_request(messages, tools, max_tokens)?;
+        let call = self.call_provider(request);
+        let result = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(LlmError::Cancelled),
+            outcome = tokio::time::timeout(self.timeout, call) => {
+                match outcome {
+                    Err(_) => Err(LlmError::Timeout { milliseconds: self.timeout.as_millis() as u64 }),
+                    Ok(Err(error)) => Err(self.provider_error(error)),
+                    Ok(Ok(response)) => Ok(self.convert_response(response)),
+                }
+            }
+        };
+        result
+    }
+
+    fn build_request(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+        max_tokens: Option<u64>,
+    ) -> Result<CompletionRequest, LlmError> {
+        if messages.is_empty() {
+            return Err(LlmError::EmptyMessages);
+        }
+        let mut converted = messages.iter().map(LlmMessage::to_rig).collect::<Vec<_>>();
+        let prompt = converted.pop().expect("nonempty messages");
+        let mut request = CompletionRequest::new(prompt);
+        if !converted.is_empty() {
+            request = request.messages(converted);
+        }
+        if !tools.is_empty() {
+            let definitions = tools
+                .iter()
+                .map(|tool| {
+                    let name = ToolName::new(tool.name.clone()).map_err(|_| {
+                        LlmError::InvalidConfig("tool names must not be empty".to_owned())
+                    })?;
+                    Ok(ToolDefinition::new(
+                        name,
+                        tool.description.clone(),
+                        tool.parameters.clone(),
+                    ))
+                })
+                .collect::<Result<Vec<_>, LlmError>>()?;
+            request = request.tools(definitions);
+        }
+        request = request.max_tokens(max_tokens);
+        Ok(request)
+    }
+
+    async fn call_provider(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionResponse, ProviderError> {
+        match self.kind {
+            ProviderKind::OpenAiCompatible => {
+                let dialect = if self.provider == "zai" {
+                    &ZAI_CODING
+                } else {
+                    &OPENAI
+                };
+                let mut config = OpenAIConfig::with_key(dialect, self.credential.clone());
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(self.base_url.clone());
+                }
+                config.client().chat(self.model.clone()).call(request).await
+            }
+            ProviderKind::Anthropic => {
+                let mut config = AnthropicConfig::new(self.credential.clone());
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(&self.base_url);
+                }
+                config
+                    .client()
+                    .completion(self.model.clone())
+                    .call(request)
+                    .await
+            }
+            ProviderKind::Gemini => {
+                let mut config = GeminiConfig::new(self.credential.clone());
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(self.base_url.clone());
+                }
+                config
+                    .client()
+                    .completion(self.model.clone())
+                    .call(request)
+                    .await
+            }
+            ProviderKind::Ollama => {
+                let mut config = OllamaConfig::new();
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(ollama_root_url(&self.base_url));
+                }
+                if !self.credential.trim().is_empty() {
+                    config = config.with_api_key(self.credential.clone());
+                }
+                config
+                    .client()
+                    .completion(self.model.clone())
+                    .call(request)
+                    .await
+            }
+        }
+    }
+
+    fn convert_response(&self, response: CompletionResponse) -> LlmTurnResponse {
+        let mut text = String::new();
+        let mut tool_calls = Vec::new();
+        for part in &response.choice {
+            match part {
+                AssistantContent::Text(block) => text.push_str(&block.text),
+                AssistantContent::ToolCall(call) => tool_calls.push(LlmToolCall {
+                    id: call.id.to_string(),
+                    name: call.function.name.to_string(),
+                    arguments: call.function.arguments_value(),
+                }),
+                _ => {}
+            }
+        }
+        LlmTurnResponse {
+            text,
+            tool_calls,
+            input_tokens: response.usage.input_tokens,
+            output_tokens: response.usage.output_tokens,
+            total_tokens: response.usage.total_tokens,
+            provider: self.provider.clone(),
+            model: response.model().unwrap_or(&self.model).to_owned(),
+            raw: response.raw,
+        }
+    }
+
+    fn provider_error(&self, error: ProviderError) -> LlmError {
+        LlmError::Provider(self.redactor.redact(&error.to_string()))
+    }
+}
+
+fn ollama_root_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::MockHttpServer;
+    use serde_json::json;
+    use tokio::io::AsyncReadExt;
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+
+    const API_SECRET: &str = "sk-testsecretvalue123456789";
+
+    fn openai_tool_response() -> Value {
+        json!({
+            "id":"chatcmpl-test",
+            "object":"chat.completion",
+            "created":0,
+            "model":"glm-5.3",
+            "choices":[{
+                "index":0,
+                "message":{
+                    "role":"assistant",
+                    "content":"",
+                    "tool_calls":[
+                        {"id":"call_list","type":"function","function":{"name":"list_tasks","arguments":"{\"limit\":5}"}},
+                        {"id":"call_status","type":"function","function":{"name":"bot_status","arguments":"{\"verbose\":true}"}}
+                    ]
+                },
+                "finish_reason":"tool_calls"
+            }],
+            "usage":{"prompt_tokens":11,"completion_tokens":7,"total_tokens":18}
+        })
+    }
+
+    fn test_tools() -> Vec<LlmToolDef> {
+        vec![
+            LlmToolDef {
+                name: "list_tasks".to_owned(),
+                description: "List tasks".to_owned(),
+                parameters: json!({"type":"object","properties":{"limit":{"type":"integer"}}}),
+            },
+            LlmToolDef {
+                name: "bot_status".to_owned(),
+                description: "Read bot status".to_owned(),
+                parameters: json!({"type":"object","properties":{"verbose":{"type":"boolean"}}}),
+            },
+        ]
+    }
+
+    fn openai_client(base_url: String, timeout: Duration) -> HubBotLlmClient {
+        HubBotLlmClient::new("openai", "glm-5.3", base_url, API_SECRET, timeout).expect("client")
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_parallel_tool_calls_decode_in_order() {
+        let server = MockHttpServer::start(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/v1/chat/completions");
+            (200, openai_tool_response())
+        })
+        .await;
+        let client = openai_client(server.url("/v1"), Duration::from_secs(2));
+        let response = client
+            .complete(
+                &[
+                    LlmMessage::system("Use tools."),
+                    LlmMessage::user("Check tasks and bots"),
+                ],
+                &test_tools(),
+                Some(512),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("completion");
+
+        assert_eq!(response.tool_calls.len(), 2);
+        assert_eq!(response.tool_calls[0].id, "call_list");
+        assert_eq!(response.tool_calls[0].name, "list_tasks");
+        assert_eq!(response.tool_calls[0].arguments["limit"], 5);
+        assert_eq!(response.tool_calls[1].id, "call_status");
+        assert_eq!(response.tool_calls[1].arguments["verbose"], true);
+        assert_eq!(response.input_tokens, Some(11));
+        assert_eq!(response.output_tokens, Some(7));
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {API_SECRET}").as_str())
+        );
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        assert_eq!(body["model"], "glm-5.3");
+        assert_eq!(body["tools"].as_array().expect("tools").len(), 2);
+        assert_eq!(body["max_tokens"], 512);
+    }
+
+    async fn start_hanging_server() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 1024];
+                    // Read what the client sends, then intentionally never write a response.
+                    let _ = socket.read(&mut buf).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), task)
+    }
+
+    #[tokio::test]
+    async fn per_turn_timeout_aborts_waiting_call() {
+        let (base_url, server_task) = start_hanging_server().await;
+        let client = openai_client(base_url, Duration::from_millis(25));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("wait")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("timeout");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancellation_token_aborts_waiting_call_independently() {
+        let (base_url, server_task) = start_hanging_server().await;
+        let client = openai_client(base_url, Duration::from_secs(30));
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            cancel.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(&[LlmMessage::user("cancel me")], &[], None, token)
+            .await
+            .expect_err("cancelled");
+        assert_eq!(error, LlmError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn provider_errors_are_secret_redacted() {
+        let secret = API_SECRET;
+        let server = MockHttpServer::start(move |_| {
+            (
+                401,
+                json!({"error":{"message":format!("invalid Bearer {secret}"),"type":"auth"}}),
+            )
+        })
+        .await;
+        let client = openai_client(server.url("/v1"), Duration::from_secs(2));
+        let error = client
+            .complete(
+                &[LlmMessage::user("hello")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("provider error");
+        let rendered = error.to_string();
+        assert!(!rendered.contains(secret));
+        assert!(rendered.contains("‹SECRET_1›"));
+    }
+
+    #[test]
+    fn config_construction_selects_api_key_or_oauth_token() {
+        let mut config = HubBotConfig {
+            provider: "z.ai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            api_key: "api-key".to_owned(),
+            base_url: "https://api.z.ai/api/coding/paas/v4".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let client = HubBotLlmClient::from_config(&config).expect("api key client");
+        assert_eq!(client.provider(), "zai");
+        assert_eq!(client.model(), "glm-5.3");
+
+        config.provider = "codex-oauth".to_owned();
+        config.auth_type = "subscription".to_owned();
+        config.api_key.clear();
+        config.oauth_token = "oauth-token".to_owned();
+        config.base_url = "http://127.0.0.1:8080/v1".to_owned();
+        let client = HubBotLlmClient::from_config(&config).expect("oauth client");
+        assert_eq!(client.provider(), "codex-oauth");
+    }
+
+    #[test]
+    fn unsupported_provider_and_empty_messages_are_errors() {
+        assert!(matches!(
+            HubBotLlmClient::new("unknown-provider", "m", "", "key", Duration::from_secs(1)),
+            Err(LlmError::UnsupportedProvider(_))
+        ));
+        let client = openai_client("http://127.0.0.1:1/v1".to_owned(), Duration::from_secs(1));
+        let token = CancellationToken::new();
+        let result = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(client.complete(&[], &[], None, token));
+        assert_eq!(result.expect_err("empty"), LlmError::EmptyMessages);
+    }
+}
