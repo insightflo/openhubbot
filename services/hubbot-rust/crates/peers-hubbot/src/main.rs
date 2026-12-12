@@ -1,0 +1,1103 @@
+#![forbid(unsafe_code)]
+//! Localhost Axum sidecar exposing the Rust two-session HubBot engine.
+
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use hubbot_rig::{
+    BotReportInput, BrokerClient, HubBotEngine, HubBotJobInput, HubBotJobRecord, HubBotRuntimeEnv,
+    HubBotTurnRequest, parse_job_status,
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::net::SocketAddr;
+use std::sync::Arc;
+use tracing_subscriber::EnvFilter;
+
+/// Shared application state for the sidecar router.
+#[derive(Clone)]
+pub struct AppState {
+    engine: Arc<HubBotEngine>,
+    hub_token: Arc<str>,
+}
+
+impl AppState {
+    pub fn new(engine: Arc<HubBotEngine>, hub_token: impl Into<String>) -> Self {
+        Self {
+            engine,
+            hub_token: Arc::from(hub_token.into()),
+        }
+    }
+}
+
+/// Build the complete HTTP router. Integration tests bind this router to an
+/// ephemeral loopback listener rather than spawning a separate process.
+pub fn build_router(state: AppState) -> Router {
+    let internal = Router::new()
+        .route("/turn", post(handle_turn))
+        .route("/bot-report", post(handle_bot_report))
+        .route("/jobs", get(list_jobs).post(create_job))
+        .route("/jobs/{id}/message", post(message_job))
+        .route("/jobs/{id}/cancel", post(cancel_job))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_bearer_auth,
+        ));
+
+    Router::new()
+        .route("/health", get(health))
+        .nest("/internal", internal)
+        .with_state(state)
+}
+
+async fn require_bearer_auth(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if state.hub_token.is_empty() {
+        return next.run(request).await;
+    }
+    let valid = request
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| bearer_token_matches(value, &state.hub_token));
+    if valid {
+        next.run(request).await
+    } else {
+        error_response(StatusCode::UNAUTHORIZED, "unauthorized")
+    }
+}
+
+fn bearer_token_matches(header_value: &str, expected: &str) -> bool {
+    let Some((scheme, provided)) = header_value.split_once(' ') else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") || provided.trim().is_empty() {
+        return false;
+    }
+    constant_time_bytes_eq(&sha256(provided.trim()), &sha256(expected))
+}
+
+fn sha256(value: &str) -> [u8; 32] {
+    let digest = Sha256::digest(value.as_bytes());
+    let mut out = [0_u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn constant_time_bytes_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
+    let mut diff = 0_u8;
+    for index in 0..32 {
+        diff |= left[index] ^ right[index];
+    }
+    diff == 0
+}
+
+fn error_response(status: StatusCode, message: &str) -> Response {
+    (status, Json(json!({"ok": false, "error": message}))).into_response()
+}
+
+async fn health(State(state): State<AppState>) -> Json<Value> {
+    let jobs = state
+        .engine
+        .pool()
+        .list_jobs(None, 1_000_000)
+        .unwrap_or_default();
+    let active = jobs.iter().filter(|job| !job.is_terminal()).count();
+    Json(json!({
+        "ok": true,
+        "runtime": "rust-rig",
+        "version": env!("CARGO_PKG_VERSION"),
+        "active_jobs": active,
+        "queued_jobs": state.engine.pool().queued_len(),
+        "running_jobs": state.engine.pool().running_len(),
+        "total_jobs": jobs.len(),
+        "decision_stats": state.engine.decision_stats(),
+    }))
+}
+
+async fn handle_turn(
+    State(state): State<AppState>,
+    Json(request): Json<HubBotTurnRequest>,
+) -> Json<hubbot_rig::HubBotTurnResponse> {
+    Json(state.engine.handle_turn(request).await)
+}
+
+async fn handle_bot_report(
+    State(state): State<AppState>,
+    Json(report): Json<BotReportInput>,
+) -> Json<Value> {
+    let accepted = state.engine.handle_bot_report(report);
+    Json(json!({"ok": true, "accepted": accepted}))
+}
+
+#[derive(Debug, Deserialize)]
+struct JobsQuery {
+    status: Option<String>,
+    limit: Option<usize>,
+}
+
+async fn list_jobs(
+    State(state): State<AppState>,
+    Query(query): Query<JobsQuery>,
+) -> Result<Json<Value>, Response> {
+    let status = query
+        .status
+        .as_deref()
+        .map(|value| {
+            parse_job_status(value)
+                .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid job status"))
+        })
+        .transpose()?;
+    let limit = query.limit.unwrap_or(100).clamp(1, 500);
+    let jobs = state
+        .engine
+        .pool()
+        .list_jobs(status, limit)
+        .map_err(|error| {
+            tracing::error!(error = %error, "failed to list HubBot jobs");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "job_list_failed")
+        })?;
+    Ok(Json(json!({
+        "ok": true,
+        "jobs": jobs,
+        "runtime": "rust-rig",
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateJobRequest {
+    title: String,
+    prompt: String,
+    batch_id: Option<String>,
+    source_room_id: Option<String>,
+    requested_by: Option<String>,
+    #[serde(default)]
+    allow_safe_outreach: bool,
+}
+
+async fn create_job(
+    State(state): State<AppState>,
+    Json(request): Json<CreateJobRequest>,
+) -> Result<Json<Value>, Response> {
+    if request.title.trim().is_empty() || request.prompt.trim().is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "title and prompt are required",
+        ));
+    }
+    let mut input = HubBotJobInput::background(request.title, request.prompt)
+        .allowing_safe_outreach(request.allow_safe_outreach);
+    if let Some(batch_id) = request.batch_id.filter(|value| !value.trim().is_empty()) {
+        input = input.in_batch(batch_id);
+    }
+    if let Some(room_id) = request
+        .source_room_id
+        .filter(|value| !value.trim().is_empty())
+    {
+        input = input.from_room(room_id);
+    }
+    if let Some(actor) = request
+        .requested_by
+        .filter(|value| !value.trim().is_empty())
+    {
+        input = input.requested_by(actor);
+    }
+    let job = state
+        .engine
+        .spawn_background_job(input)
+        .await
+        .map_err(|error| {
+            tracing::error!(error = %error, "failed to create HubBot job");
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "job_create_failed")
+        })?;
+    Ok(Json(json!({"ok": true, "job": job})))
+}
+
+#[derive(Debug, Deserialize)]
+struct MessageJobRequest {
+    message: Option<String>,
+    text: Option<String>,
+}
+
+async fn message_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(request): Json<MessageJobRequest>,
+) -> Result<Json<Value>, Response> {
+    let id = parse_job_id(&id)?;
+    let message = request
+        .message
+        .or(request.text)
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if message.is_empty() {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "message is required",
+        ));
+    }
+    state
+        .engine
+        .pool()
+        .steer_job(id, &message)
+        .map_err(|error| job_error_response(error, "job_message_failed"))?;
+    let job = get_job_or_error(&state, id)?;
+    Ok(Json(json!({"ok": true, "job": job})))
+}
+
+async fn cancel_job(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<Value>, Response> {
+    let id = parse_job_id(&id)?;
+    let reason = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice::<Value>(&body)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+    };
+    let job = state
+        .engine
+        .pool()
+        .cancel_job(id, reason.as_deref())
+        .map_err(|error| job_error_response(error, "job_cancel_failed"))?;
+    Ok(Json(json!({"ok": true, "job": job})))
+}
+
+fn parse_job_id(raw: &str) -> Result<i64, Response> {
+    raw.parse::<i64>()
+        .ok()
+        .filter(|id| *id > 0)
+        .ok_or_else(|| error_response(StatusCode::BAD_REQUEST, "invalid job id"))
+}
+
+fn get_job_or_error(state: &AppState, id: i64) -> Result<HubBotJobRecord, Response> {
+    state
+        .engine
+        .pool()
+        .get_job(id)
+        .map_err(|error| job_error_response(error, "job_lookup_failed"))?
+        .ok_or_else(|| error_response(StatusCode::NOT_FOUND, "job_not_found"))
+}
+
+fn job_error_response(error: hubbot_rig::JobsError, fallback: &'static str) -> Response {
+    let text = error.to_string();
+    if text.contains("not found") {
+        error_response(StatusCode::NOT_FOUND, "job_not_found")
+    } else if text.contains("not active") || text.contains("must not be empty") {
+        error_response(StatusCode::BAD_REQUEST, &text)
+    } else {
+        tracing::error!(error = %error, fallback);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, fallback)
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| EnvFilter::new("peers_hubbot=info,hubbot_rig=info")),
+        )
+        .init();
+
+    let env = HubBotRuntimeEnv::from_env()?;
+    let broker = Arc::new(BrokerClient::new(&env.broker_url, &env.hub_token)?);
+    let engine = Arc::new(HubBotEngine::open(
+        broker,
+        &env.db_path,
+        env.max_concurrent_jobs,
+    )?);
+    let recovered = engine.pool().recover_interrupted_jobs()?;
+    if recovered > 0 {
+        tracing::warn!(recovered, "recovered interrupted HubBot jobs");
+    }
+
+    let bind_addr: SocketAddr = env.bind_addr;
+    let state = AppState::new(engine, env.hub_token);
+    let listener = tokio::net::TcpListener::bind(bind_addr).await?;
+    tracing::info!(addr = %bind_addr, "peers-hubbot rust sidecar listening");
+    axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(shutdown_signal())
+        .await?;
+    tracing::info!("peers-hubbot rust sidecar stopped");
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+                Ok(signal) => signal,
+                Err(error) => {
+                    tracing::error!(error = %error, "failed to install SIGTERM handler");
+                    return;
+                }
+            };
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => {
+                if let Err(error) = result {
+                    tracing::error!(error = %error, "failed to listen for SIGINT");
+                }
+            }
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %error, "failed to listen for SIGINT");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::task::JoinHandle;
+    use tokio::time::{sleep, timeout};
+
+    const HUB_TOKEN: &str = "router-test-secret";
+    const LLM_SECRET: &str = "llm-router-test-secret";
+
+    #[derive(Clone, Debug)]
+    struct RecordedRequest {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    #[derive(Clone, Debug)]
+    struct MockResponse {
+        status: u16,
+        body: Value,
+        delay: Duration,
+    }
+
+    impl MockResponse {
+        fn json(body: Value) -> Self {
+            Self {
+                status: 200,
+                body,
+                delay: Duration::ZERO,
+            }
+        }
+
+        fn delayed(body: Value, delay: Duration) -> Self {
+            Self {
+                status: 200,
+                body,
+                delay,
+            }
+        }
+    }
+
+    struct MockHttpServer {
+        base_url: String,
+        requests: Arc<Mutex<Vec<RecordedRequest>>>,
+        task: JoinHandle<()>,
+    }
+
+    impl MockHttpServer {
+        async fn start<F>(handler: F) -> Self
+        where
+            F: Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+            let addr = listener.local_addr().expect("mock addr");
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let seen = Arc::clone(&requests);
+            let handler = Arc::new(handler);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let seen = Arc::clone(&seen);
+                    let handler = Arc::clone(&handler);
+                    tokio::spawn(async move {
+                        let mut buf = vec![0_u8; 16_384];
+                        let mut raw = Vec::new();
+                        let mut header_end = None;
+                        for _ in 0..128 {
+                            let read = socket.read(&mut buf).await.expect("read mock request");
+                            if read == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..read]);
+                            header_end = raw.windows(4).position(|window| window == b"\r\n\r\n");
+                            if let Some(end) = header_end {
+                                let headers = String::from_utf8_lossy(&raw[..end]);
+                                if raw.len() >= end + 4 + content_length(&headers) {
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(end) = header_end else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                        let mut lines = head.lines();
+                        let request_line = lines.next().unwrap_or_default();
+                        let mut parts = request_line.split_whitespace();
+                        let method = parts.next().unwrap_or_default().to_string();
+                        let path = parts.next().unwrap_or_default().to_string();
+                        let mut headers = HashMap::new();
+                        for line in lines {
+                            if let Some((name, value)) = line.split_once(':') {
+                                headers.insert(
+                                    name.trim().to_ascii_lowercase(),
+                                    value.trim().to_owned(),
+                                );
+                            }
+                        }
+                        let len = content_length(&head);
+                        let body_start = end + 4;
+                        let body = if raw.len() >= body_start + len {
+                            String::from_utf8_lossy(&raw[body_start..body_start + len]).to_string()
+                        } else {
+                            String::new()
+                        };
+                        let recorded = RecordedRequest {
+                            method,
+                            path,
+                            headers,
+                            body,
+                        };
+                        seen.lock().expect("requests").push(recorded.clone());
+                        let response = handler(&recorded);
+                        if !response.delay.is_zero() {
+                            sleep(response.delay).await;
+                        }
+                        let body = serde_json::to_string(&response.body).expect("json body");
+                        let reason = match response.status {
+                            200 => "OK",
+                            201 => "Created",
+                            400 => "Bad Request",
+                            401 => "Unauthorized",
+                            404 => "Not Found",
+                            500 => "Internal Server Error",
+                            _ => "Response",
+                        };
+                        let raw_response = format!(
+                            "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            response.status,
+                            reason,
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(raw_response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                requests,
+                task,
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!(
+                "{}/{}",
+                self.base_url.trim_end_matches('/'),
+                path.trim_start_matches('/')
+            )
+        }
+
+        fn requests(&self) -> Vec<RecordedRequest> {
+            self.requests.lock().expect("requests").clone()
+        }
+    }
+
+    impl Drop for MockHttpServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn content_length(headers: &str) -> usize {
+        headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0)
+    }
+
+    struct TestTempDir {
+        path: std::path::PathBuf,
+    }
+
+    impl TestTempDir {
+        fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(1);
+            let unique = format!(
+                "peers-hubbot-test-{}-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            let path = std::env::temp_dir().join(unique);
+            std::fs::create_dir_all(&path).expect("create test tempdir");
+            Self { path }
+        }
+    }
+
+    impl Drop for TestTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn openai_text(text: &str) -> Value {
+        json!({
+            "id":"chatcmpl-test",
+            "object":"chat.completion",
+            "created":0,
+            "model":"router-model",
+            "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        })
+    }
+
+    fn openai_tools(calls: &[(&str, Value)]) -> Value {
+        let tool_calls = calls
+            .iter()
+            .enumerate()
+            .map(|(index, (name, args))| {
+                json!({
+                    "id": format!("call_{index}"),
+                    "type":"function",
+                    "function":{"name":name,"arguments":args.to_string()}
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "id":"chatcmpl-test",
+            "object":"chat.completion",
+            "created":0,
+            "model":"router-model",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":tool_calls},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        })
+    }
+
+    fn config_json(llm_url: &str) -> Value {
+        json!({
+            "provider":"openai",
+            "auth_type":"api_key",
+            "model":"router-model",
+            "base_url":llm_url,
+            "api_key":LLM_SECRET,
+            "decision_mode":"off",
+            "voice_call_timeout_ms":30000
+        })
+    }
+
+    fn broker_context(llm_url: &str) -> Value {
+        json!({
+            "config": config_json(llm_url),
+            "mode":"chat",
+            "peers":[],
+            "tasks":[],
+            "rooms":[],
+            "memories":[],
+            "skills":[],
+            "routines":[],
+            "recent_messages":[]
+        })
+    }
+
+    fn turn_payload(text: &str, llm_url: &str) -> Value {
+        json!({
+            "sender_id":"human",
+            "text":text,
+            "message_id":1,
+            "voice_call":false,
+            "config":config_json(llm_url),
+            "mode":"chat",
+            "history":[]
+        })
+    }
+
+    async fn test_state(broker_url: String, db_path: std::path::PathBuf) -> AppState {
+        let broker = Arc::new(BrokerClient::new(broker_url, HUB_TOKEN).expect("broker"));
+        let engine = Arc::new(HubBotEngine::open(broker, db_path, 3).expect("engine"));
+        AppState::new(engine, HUB_TOKEN)
+    }
+
+    async fn start_app(state: AppState) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind app");
+        let addr = listener.local_addr().expect("app addr");
+        let task = tokio::spawn(async move {
+            axum::serve(listener, build_router(state))
+                .await
+                .expect("serve app");
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    fn client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest")
+    }
+
+    async fn wait_for<F>(mut condition: F, message: &str)
+    where
+        F: FnMut() -> bool,
+    {
+        timeout(Duration::from_secs(4), async move {
+            loop {
+                if condition() {
+                    break;
+                }
+                sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {message}"));
+    }
+
+    #[tokio::test]
+    async fn bearer_auth_protects_internal_routes_and_health_is_open() {
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                MockResponse::json(json!({"config":{},"peers":[]}))
+            } else {
+                MockResponse::json(json!({"ok":true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        let health = http
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .expect("health");
+        assert_eq!(health.status(), 200);
+        let body: Value = health.json().await.expect("health json");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["runtime"], "rust-rig");
+
+        for auth in [None, Some("wrong")] {
+            let mut request = http.get(format!("{base}/internal/jobs"));
+            if let Some(auth) = auth {
+                request = request.bearer_auth(auth);
+            }
+            let response = request.send().await.expect("internal jobs");
+            assert_eq!(response.status(), 401);
+        }
+        let authorized = http
+            .get(format!("{base}/internal/jobs"))
+            .bearer_auth(HUB_TOKEN)
+            .send()
+            .await
+            .expect("authorized jobs");
+        assert_eq!(authorized.status(), 200);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn router_multi_routine_batch_confirmation_creates_both_routines() {
+        let llm = MockHttpServer::start(|_| {
+            MockResponse::json(openai_tools(&[
+                (
+                    "create_routine",
+                    json!({"title":"아침 점검","prompt":"상태 점검","schedule_kind":"interval","interval_minutes":60}),
+                ),
+                (
+                    "create_routine",
+                    json!({"title":"저녁 점검","prompt":"결과 점검","schedule_kind":"interval","interval_minutes":120}),
+                ),
+            ]))
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    MockResponse::json(broker_context(&llm_url))
+                } else if request.method == "POST" && request.path == "/api/hubbot/routines" {
+                    MockResponse::json(json!({"ok":true,"id":1}))
+                } else {
+                    MockResponse::json(json!({"ok":true}))
+                }
+            })
+            .await
+        };
+        let dir = TestTempDir::new();
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        let first = http
+            .post(format!("{base}/internal/turn"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&turn_payload("루틴 두 개를 만들어줘", &llm_url))
+            .send()
+            .await
+            .expect("first turn");
+        assert_eq!(first.status(), 200);
+        let first_body: Value = first.json().await.expect("first json");
+        assert_eq!(first_body["staged"], true);
+        assert!(
+            first_body["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("총 2건 일괄 실행")
+        );
+
+        let confirm = http
+            .post(format!("{base}/internal/turn"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&turn_payload("✅ 확인 · 바로 실행", &llm_url))
+            .send()
+            .await
+            .expect("confirm turn");
+        assert_eq!(confirm.status(), 200);
+        let confirm_body: Value = confirm.json().await.expect("confirm json");
+        assert!(
+            confirm_body["text"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("모두 실행했습니다")
+        );
+        let requests = broker.requests();
+        let routine_posts = requests
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == "/api/hubbot/routines")
+            .count();
+        assert_eq!(routine_posts, 2);
+        let context_request = requests
+            .iter()
+            .find(|request| request.path == "/api/hubbot/internal/context")
+            .expect("context request recorded");
+        assert_eq!(
+            context_request.headers.get("authorization"),
+            Some(&format!("Bearer {HUB_TOKEN}"))
+        );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn router_background_job_posts_completion_report() {
+        let llm = MockHttpServer::start(|request| {
+            if request.body.contains("UNIQUE_BACKGROUND_PROMPT") {
+                MockResponse::delayed(openai_text("조사 완료 결과"), Duration::from_millis(150))
+            } else if request.body.contains("도구 실행 결과") {
+                MockResponse::json(openai_text("백그라운드에 맡겼습니다"))
+            } else {
+                MockResponse::json(openai_tools(&[(
+                    "start_background_job",
+                    json!({"title":"백그라운드 조사","prompt":"UNIQUE_BACKGROUND_PROMPT"}),
+                )]))
+            }
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    MockResponse::json(broker_context(&llm_url))
+                } else if request.path == "/api/hubbot/internal/post" {
+                    MockResponse::json(json!({"ok":true,"message_id":42}))
+                } else {
+                    MockResponse::json(json!({"ok":true}))
+                }
+            })
+            .await
+        };
+        let dir = TestTempDir::new();
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+        let started = Instant::now();
+        let response = http
+            .post(format!("{base}/internal/turn"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&turn_payload(
+                "오래 걸리는 조사를 백그라운드로 해줘",
+                &llm_url,
+            ))
+            .send()
+            .await
+            .expect("turn response");
+        assert_eq!(response.status(), 200);
+        assert!(started.elapsed() < Duration::from_millis(900));
+        let body: Value = response.json().await.expect("turn json");
+        assert!(body["job_id"].as_i64().unwrap_or_default() > 0);
+
+        wait_for(
+            || {
+                broker.requests().iter().any(|request| {
+                    request.method == "POST"
+                        && request.path == "/api/hubbot/internal/post"
+                        && request.body.contains("조사 완료 결과")
+                })
+            },
+            "background completion report",
+        )
+        .await;
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn router_batch_report_steering_and_cancel_job() {
+        let llm = MockHttpServer::start(|request| {
+            if request.body.contains("cancel me") {
+                return MockResponse::delayed(
+                    openai_text("절대 늦게 끝남"),
+                    Duration::from_secs(5),
+                );
+            }
+            if request.body.contains("steerable work") {
+                if request.body.contains("작업 중 추가 지시")
+                    && request.body.contains("도구 실행 결과")
+                {
+                    return MockResponse::json(openai_text("조향 반영 완료"));
+                }
+                return MockResponse::delayed(
+                    openai_tools(&[("list_background_jobs", json!({"limit":5}))]),
+                    Duration::from_millis(120),
+                );
+            }
+            if request.body.contains("batch one") {
+                return MockResponse::json(openai_text("batch one done"));
+            }
+            if request.body.contains("batch two") {
+                return MockResponse::json(openai_text("batch two done"));
+            }
+            MockResponse::json(openai_text("done"))
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    MockResponse::json(broker_context(&llm_url))
+                } else if request.path == "/api/hubbot/internal/post" {
+                    MockResponse::json(json!({"ok":true,"message_id":77}))
+                } else {
+                    MockResponse::json(json!({"ok":true}))
+                }
+            })
+            .await
+        };
+        let dir = TestTempDir::new();
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        for prompt in ["batch one", "batch two"] {
+            let response = http
+                .post(format!("{base}/internal/jobs"))
+                .bearer_auth(HUB_TOKEN)
+                .json(&json!({"title":prompt,"prompt":prompt,"batch_id":"batch-it"}))
+                .send()
+                .await
+                .expect("create batch job");
+            assert_eq!(response.status(), 200);
+        }
+        wait_for(
+            || {
+                broker
+                    .requests()
+                    .iter()
+                    .filter(|request| {
+                        request.method == "POST"
+                            && request.path == "/api/hubbot/internal/post"
+                            && request.body.contains("배치 작업 보고")
+                    })
+                    .count()
+                    == 1
+            },
+            "coalesced batch report",
+        )
+        .await;
+
+        let steer = http
+            .post(format!("{base}/internal/jobs"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({"title":"steerable","prompt":"steerable work"}))
+            .send()
+            .await
+            .expect("create steer job");
+        let steer_body: Value = steer.json().await.expect("steer job json");
+        let steer_id = steer_body["job"]["id"].as_i64().expect("steer id");
+        let message = http
+            .post(format!("{base}/internal/jobs/{steer_id}/message"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({"message":"방향을 바꿔주세요"}))
+            .send()
+            .await
+            .expect("steer response");
+        assert_eq!(message.status(), 200);
+        wait_for(
+            || {
+                llm.requests().iter().any(|request| {
+                    request.body.contains("작업 중 추가 지시")
+                        && request.body.contains("방향을 바꿔주세요")
+                })
+            },
+            "steering injection",
+        )
+        .await;
+
+        let cancel_create = http
+            .post(format!("{base}/internal/jobs"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({"title":"cancel","prompt":"cancel me"}))
+            .send()
+            .await
+            .expect("create cancel job");
+        let cancel_body: Value = cancel_create.json().await.expect("cancel job json");
+        let cancel_id = cancel_body["job"]["id"].as_i64().expect("cancel id");
+        let cancel = http
+            .post(format!("{base}/internal/jobs/{cancel_id}/cancel"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&json!({"reason":"test cancel"}))
+            .send()
+            .await
+            .expect("cancel response");
+        assert_eq!(cancel.status(), 200);
+        let cancel_json: Value = cancel.json().await.expect("cancel json");
+        assert_eq!(cancel_json["job"]["status"], "cancelled");
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn router_auto_detaches_running_work_and_answers_new_message() {
+        let llm = MockHttpServer::start(|request| {
+            if request.body.contains("두 번째 질문") {
+                MockResponse::json(openai_text("두 번째 즉시 답변"))
+            } else if request.body.contains("첫 느린 작업")
+                && request.body.contains("도구 실행 결과")
+            {
+                MockResponse::json(openai_text("첫 작업 완료"))
+            } else if request.body.contains("첫 느린 작업") {
+                MockResponse::json(openai_tools(&[("list_tasks", json!({"limit":5}))]))
+            } else {
+                MockResponse::json(openai_text("기본 응답"))
+            }
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    MockResponse::json(broker_context(&llm_url))
+                } else if request.method == "GET"
+                    && request.path.split('?').next() == Some("/api/tasks")
+                {
+                    MockResponse::delayed(
+                        json!({"tasks":[],"counts":{},"auto_task_enabled":false}),
+                        Duration::from_millis(700),
+                    )
+                } else if request.path == "/api/hubbot/internal/post" {
+                    MockResponse::json(json!({"ok":true,"message_id":88}))
+                } else {
+                    MockResponse::json(json!({"ok":true}))
+                }
+            })
+            .await
+        };
+        let dir = TestTempDir::new();
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        let first_http = http.clone();
+        let first_base = base.clone();
+        let first_llm_url = llm_url.clone();
+        let first_task = tokio::spawn(async move {
+            first_http
+                .post(format!("{first_base}/internal/turn"))
+                .bearer_auth(HUB_TOKEN)
+                .json(&turn_payload("첫 느린 작업", &first_llm_url))
+                .send()
+                .await
+        });
+
+        wait_for(
+            || {
+                broker.requests().iter().any(|request| {
+                    request.method == "GET" && request.path.split('?').next() == Some("/api/tasks")
+                })
+            },
+            "first turn to enter tool execution",
+        )
+        .await;
+
+        let started = Instant::now();
+        let second = http
+            .post(format!("{base}/internal/turn"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&turn_payload("두 번째 질문", &llm_url))
+            .send()
+            .await
+            .expect("second response");
+        let elapsed = started.elapsed();
+        assert_eq!(second.status(), 200);
+        let second_body: Value = second.json().await.expect("second json");
+        assert_eq!(second_body["text"], "두 번째 즉시 답변");
+        assert!(
+            elapsed < Duration::from_millis(650),
+            "second turn blocked for {elapsed:?}"
+        );
+
+        wait_for(
+            || {
+                broker.requests().iter().any(|request| {
+                    request.method == "POST"
+                        && request.path == "/api/hubbot/internal/post"
+                        && request.body.contains("첫 작업 완료")
+                })
+            },
+            "detached background completion report",
+        )
+        .await;
+        let _ = first_task.await;
+        task.abort();
+    }
+}
