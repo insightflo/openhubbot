@@ -115,6 +115,79 @@ impl HubBotConfig {
     pub fn effective_watchdog_enabled(&self) -> bool {
         self.watchdog_enabled && self.proactive_watchdog
     }
+
+    /// Merge an authenticated turn configuration onto this (potentially
+    /// broker-redacted) configuration with strict clear and provider-match
+    /// semantics so stale credentials are never resurrected or mixed across
+    /// providers.
+    pub fn merge_authenticated(&self, auth: &HubBotConfig) -> HubBotConfig {
+        let auth_provider = auth.canonical_provider();
+        if auth_provider == "none" {
+            return self.clone();
+        }
+        let self_provider = self.canonical_provider();
+        if self_provider == "none" || self_provider != auth_provider {
+            return auth.clone();
+        }
+
+        let mut merged = auth.clone();
+        if merged.model.trim().is_empty() && !self.model.trim().is_empty() {
+            merged.model = self.model.clone();
+        }
+        if merged.base_url.trim().is_empty() && !self.base_url.trim().is_empty() {
+            merged.base_url = self.base_url.clone();
+        }
+        if merged.system_prompt_extra.trim().is_empty()
+            && !self.system_prompt_extra.trim().is_empty()
+        {
+            merged.system_prompt_extra = self.system_prompt_extra.clone();
+        }
+        let merged_decision_provider = canonical_provider_id(&merged.decision_provider);
+        let self_decision_provider = canonical_provider_id(&self.decision_provider);
+        if merged_decision_provider == "none" && self_decision_provider != "none" {
+            merged.decision_provider = self.decision_provider.clone();
+        }
+        if merged.decision_model.trim().is_empty() && !self.decision_model.trim().is_empty() {
+            merged.decision_model = self.decision_model.clone();
+        }
+        if merged.decision_base_url.trim().is_empty() && !self.decision_base_url.trim().is_empty() {
+            merged.decision_base_url = self.decision_base_url.clone();
+        }
+        merged
+    }
+
+    /// Overlay cached credentials onto a freshly fetched (redacted) broker
+    /// configuration for background jobs without resurrecting cleared configs
+    /// or leaking credentials across providers.
+    pub fn overlay_cached_credentials(&self, cached: &HubBotConfig) -> HubBotConfig {
+        let self_provider = self.canonical_provider();
+        if self_provider == "none" || self_provider != cached.canonical_provider() {
+            return self.clone();
+        }
+
+        let mut merged = self.clone();
+        if merged.api_key.trim().is_empty() && !cached.api_key.trim().is_empty() {
+            merged.api_key = cached.api_key.clone();
+        }
+        if merged.oauth_token.trim().is_empty() && !cached.oauth_token.trim().is_empty() {
+            merged.oauth_token = cached.oauth_token.clone();
+        }
+        if merged.oauth_refresh_token.trim().is_empty()
+            && !cached.oauth_refresh_token.trim().is_empty()
+        {
+            merged.oauth_refresh_token = cached.oauth_refresh_token.clone();
+        }
+        let self_decision_provider = canonical_provider_id(&self.decision_provider);
+        let cached_decision_provider = canonical_provider_id(&cached.decision_provider);
+        if merged.decision_api_key.trim().is_empty()
+            && !cached.decision_api_key.trim().is_empty()
+            && self_decision_provider != "none"
+            && self_decision_provider == cached_decision_provider
+        {
+            merged.decision_api_key = cached.decision_api_key.clone();
+        }
+        merged
+    }
 }
 
 /// Canonical provider-id normalization shared by config, decision routing,
@@ -354,6 +427,149 @@ mod tests {
                 (name == "HUBBOT_BROKER_URL").then(|| "http://localhost:7899".to_owned())
             })
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn merge_authenticated_preserves_same_provider_credentials_and_backfills_blank_fields() {
+        let redacted = HubBotConfig {
+            provider: "z.ai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            base_url: "https://api.z.ai/api/coding/paas/v4".to_owned(),
+            api_key: String::new(),
+            oauth_token: String::new(),
+            oauth_refresh_token: String::new(),
+            system_prompt_extra: "broker prompt extra".to_owned(),
+            decision_provider: "openai".to_owned(),
+            decision_model: "gpt-4o-mini".to_owned(),
+            decision_base_url: "https://api.openai.com/v1".to_owned(),
+            decision_api_key: String::new(),
+            ..HubBotConfig::default()
+        };
+        let auth = HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: String::new(),
+            base_url: String::new(),
+            api_key: "zai-real-key".to_owned(),
+            oauth_token: "zai-oauth".to_owned(),
+            oauth_refresh_token: "zai-refresh".to_owned(),
+            system_prompt_extra: String::new(),
+            decision_provider: "none".to_owned(),
+            decision_model: String::new(),
+            decision_base_url: String::new(),
+            decision_api_key: "decision-real-key".to_owned(),
+            ..HubBotConfig::default()
+        };
+
+        let merged = redacted.merge_authenticated(&auth);
+        assert_eq!(merged.canonical_provider(), "zai");
+        assert_eq!(merged.api_key, "zai-real-key");
+        assert_eq!(merged.oauth_token, "zai-oauth");
+        assert_eq!(merged.oauth_refresh_token, "zai-refresh");
+        assert_eq!(merged.decision_api_key, "decision-real-key");
+        assert_eq!(merged.model, "glm-5.3");
+        assert_eq!(merged.base_url, "https://api.z.ai/api/coding/paas/v4");
+        assert_eq!(merged.system_prompt_extra, "broker prompt extra");
+        assert_eq!(merged.decision_provider, "openai");
+        assert_eq!(merged.decision_model, "gpt-4o-mini");
+        assert_eq!(merged.decision_base_url, "https://api.openai.com/v1");
+
+        // When auth is cleared ("none"), merge_authenticated never backfills from auth.
+        let cleared_auth = HubBotConfig {
+            provider: "none".to_owned(),
+            api_key: "must-not-copy".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(redacted.merge_authenticated(&cleared_auth), redacted);
+
+        // When providers differ, prefer the live authenticated turn config without mixing.
+        let different_context = HubBotConfig {
+            provider: "openai".to_owned(),
+            model: "gpt-4o".to_owned(),
+            base_url: "https://api.openai.com/v1".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert_eq!(different_context.merge_authenticated(&auth), auth);
+    }
+
+    #[test]
+    fn overlay_cached_credentials_does_not_resurrect_cleared_none_config() {
+        let cleared = HubBotConfig::default();
+        let cached = HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            api_key: "cached-zai-secret".to_owned(),
+            oauth_token: "cached-oauth".to_owned(),
+            oauth_refresh_token: "cached-refresh".to_owned(),
+            decision_provider: "openai".to_owned(),
+            decision_api_key: "cached-decision-secret".to_owned(),
+            ..HubBotConfig::default()
+        };
+
+        let overlaid = cleared.overlay_cached_credentials(&cached);
+        assert_eq!(overlaid.canonical_provider(), "none");
+        assert!(overlaid.api_key.is_empty());
+        assert!(overlaid.oauth_token.is_empty());
+        assert!(overlaid.oauth_refresh_token.is_empty());
+        assert!(overlaid.decision_api_key.is_empty());
+    }
+
+    #[test]
+    fn overlay_cached_credentials_does_not_leak_across_switched_providers() {
+        let cached = HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            api_key: "cached-zai-secret".to_owned(),
+            oauth_token: "cached-oauth".to_owned(),
+            oauth_refresh_token: "cached-refresh".to_owned(),
+            decision_provider: "openai".to_owned(),
+            decision_api_key: "cached-decision-secret".to_owned(),
+            ..HubBotConfig::default()
+        };
+
+        let switched = HubBotConfig {
+            provider: "openai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "gpt-4o-mini".to_owned(),
+            decision_provider: "openai".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let overlaid_switched = switched.overlay_cached_credentials(&cached);
+        assert_eq!(overlaid_switched, switched);
+        assert!(overlaid_switched.api_key.is_empty());
+        assert!(overlaid_switched.oauth_token.is_empty());
+        assert!(overlaid_switched.oauth_refresh_token.is_empty());
+        assert!(overlaid_switched.decision_api_key.is_empty());
+
+        // Same provider overlays main credentials, and overlays decision_api_key only
+        // when decision_provider matches and is neither blank nor "none".
+        let same_different_decision = HubBotConfig {
+            provider: "zai".to_owned(),
+            model: "glm-5.3".to_owned(),
+            decision_provider: "anthropic".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let overlaid_diff_dec = same_different_decision.overlay_cached_credentials(&cached);
+        assert_eq!(overlaid_diff_dec.api_key, "cached-zai-secret");
+        assert_eq!(overlaid_diff_dec.oauth_token, "cached-oauth");
+        assert_eq!(overlaid_diff_dec.oauth_refresh_token, "cached-refresh");
+        assert!(overlaid_diff_dec.decision_api_key.is_empty());
+
+        let same_matching_decision = HubBotConfig {
+            provider: "z.ai".to_owned(),
+            model: "glm-5.3".to_owned(),
+            decision_provider: "openai".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let overlaid_match_dec = same_matching_decision.overlay_cached_credentials(&cached);
+        assert_eq!(overlaid_match_dec.api_key, "cached-zai-secret");
+        assert_eq!(
+            overlaid_match_dec.decision_api_key,
+            "cached-decision-secret"
         );
     }
 }
