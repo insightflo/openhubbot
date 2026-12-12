@@ -1,0 +1,729 @@
+"""End-to-end tests for the real Bun broker and Rust HubBot sidecar.
+
+These tests spawn the real broker, the real `peers-hubbot` binary, and a
+loopback OpenAI-compatible LLM. The LLM is deterministic and routes on request
+content so each scenario exercises the production wire path without external
+network access.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Callable
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
+TOKEN = "test-hubbot-rust-e2e-token"
+FALLBACK_MARKER = "[hubbot-rust] fallback to bun"
+
+MOCK_CLI_STATUS_JSON = json.dumps(
+    {
+        "codex": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+        "claude": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+        "grok": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
+    }
+)
+
+
+def _executable(path: Path) -> Path | None:
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _resolve_hubbot_bin() -> Path | None:
+    configured = os.environ.get("PEERS_HUBBOT_BIN")
+    if configured:
+        resolved = _executable(Path(configured).expanduser())
+        if resolved is not None:
+            return resolved
+    for candidate in (
+        REPO_ROOT / "services/hubbot-rust/target/release/peers-hubbot",
+        REPO_ROOT / "services/hubbot-rust/target/debug/peers-hubbot",
+    ):
+        resolved = _executable(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+HUBBOT_BIN = _resolve_hubbot_bin()
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for(
+    predicate: Callable[[], Any],
+    timeout: float = 10.0,
+    interval: float = 0.05,
+    description: str = "condition",
+) -> Any:
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            result = predicate()
+            if result:
+                return result
+        except Exception as exc:  # noqa: BLE001 - retry loop
+            last_error = exc
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {description}: {last_error}")
+
+
+def _content_text(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                value = item.get("text") or item.get("input_text") or item.get("content")
+                if isinstance(value, str):
+                    parts.append(value)
+        return "\n".join(parts)
+    if isinstance(content, dict):
+        value = content.get("text") or content.get("input_text") or content.get("content")
+        return value if isinstance(value, str) else ""
+    return ""
+
+
+def _request_text(body: dict[str, Any]) -> str:
+    parts: list[str] = []
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if not isinstance(message, dict):
+                continue
+            role = str(message.get("role") or "")
+            if role in {"user", "tool", "function", ""}:
+                parts.append(_content_text(message.get("content")))
+    responses_input = body.get("input")
+    if isinstance(responses_input, str):
+        parts.append(responses_input)
+    elif isinstance(responses_input, list):
+        for item in responses_input:
+            if isinstance(item, dict):
+                parts.append(_content_text(item.get("content")))
+                if isinstance(item.get("text"), str):
+                    parts.append(item["text"])
+            elif isinstance(item, str):
+                parts.append(item)
+    text = "\n".join(part for part in parts if part)
+    if text:
+        return text
+    return json.dumps(body, ensure_ascii=False)
+
+
+def _openai_text(text: str, model: str = "gpt-4o-mini") -> dict[str, Any]:
+    return {
+        "id": "chatcmpl-e2e-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": text},
+                "finish_reason": "stop",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _openai_tools(calls: list[tuple[str, dict[str, Any]]], model: str = "gpt-4o-mini") -> dict[str, Any]:
+    tool_calls = [
+        {
+            "id": f"call_{index}",
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(arguments, ensure_ascii=False),
+            },
+        }
+        for index, (name, arguments) in enumerate(calls)
+    ]
+    return {
+        "id": "chatcmpl-e2e-test",
+        "object": "chat.completion",
+        "created": 0,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "message": {"role": "assistant", "content": "", "tool_calls": tool_calls},
+                "finish_reason": "tool_calls",
+            }
+        ],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _responses_text(text: str) -> dict[str, Any]:
+    return {
+        "id": "resp-e2e-test",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "output": [
+            {
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_text", "text": text}],
+            }
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+
+def _responses_tools(calls: list[tuple[str, dict[str, Any]]]) -> dict[str, Any]:
+    return {
+        "id": "resp-e2e-test",
+        "object": "response",
+        "created_at": 0,
+        "status": "completed",
+        "output": [
+            {
+                "type": "function_call",
+                "id": f"fc_{index}",
+                "call_id": f"call_{index}",
+                "name": name,
+                "arguments": json.dumps(arguments, ensure_ascii=False),
+                "status": "completed",
+            }
+            for index, (name, arguments) in enumerate(calls)
+        ],
+        "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+    }
+
+
+class ContentRoutedMockOpenAILLM:
+    """OpenAI-compatible loopback server with deterministic content routing."""
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def _json(self, status: int, payload: dict[str, Any]) -> None:
+                encoded = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    body = {}
+                path = urllib.parse.urlsplit(self.path).path
+                with outer.lock:
+                    outer.requests.append(
+                        {
+                            "path": path,
+                            "headers": {key.lower(): value for key, value in self.headers.items()},
+                            "body": body,
+                        }
+                    )
+                if path not in {"/v1/chat/completions", "/chat/completions", "/v1/responses", "/responses"}:
+                    self._json(404, {"error": {"message": "not found", "type": "not_found"}})
+                    return
+                self._json(200, outer.route(path, body))
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.httpd.server_address[:2]
+        self.port = int(port)
+        self.base_url = f"http://127.0.0.1:{self.port}"
+        self.closed = False
+
+    def route(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+        text = _request_text(body)
+        tool_calls: list[tuple[str, dict[str, Any]]] | None = None
+        if "루틴 두 개 만들어줘" in text and "도구 실행 결과" not in text:
+            tool_calls = [
+                (
+                    "create_routine",
+                    {
+                        "title": "아침 브리핑",
+                        "prompt": "아침 브리핑을 준비해줘",
+                        "schedule_kind": "interval",
+                        "interval_minutes": 60,
+                    },
+                ),
+                (
+                    "create_routine",
+                    {
+                        "title": "저녁 마감 점검",
+                        "prompt": "저녁 마감 상태를 점검해줘",
+                        "schedule_kind": "interval",
+                        "interval_minutes": 120,
+                    },
+                ),
+            ]
+            reply = ""
+        elif "백그라운드 전수 점검" in text:
+            reply = "백그라운드 전수 점검 완료: 이상 없음"
+        elif "폴백 상태 확인" in text:
+            reply = "bun fallback alive"
+        elif "도구 실행 결과" in text:
+            reply = "도구 실행 결과를 확인했습니다."
+        else:
+            reply = "mock llm reply"
+
+        responses_api = path.endswith("/responses")
+        if tool_calls is not None:
+            return _responses_tools(tool_calls) if responses_api else _openai_tools(tool_calls)
+        return _responses_text(reply) if responses_api else _openai_text(reply)
+
+    def saw_text(self, text: str) -> bool:
+        with self.lock:
+            return any(
+                text in json.dumps(request["body"], ensure_ascii=False)
+                for request in self.requests
+            )
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
+@unittest.skipUnless(HUBBOT_BIN is not None, "peers-hubbot binary not built")
+class HubBotRustE2ETestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self._cleaned = False
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.db_path = self.root / "peers.db"
+        self.broker_port = _free_port()
+        self.rust_port = _free_port()
+        self.base = f"http://127.0.0.1:{self.broker_port}"
+        self.rust_base = f"http://127.0.0.1:{self.rust_port}"
+        self.llm = ContentRoutedMockOpenAILLM()
+
+        self.broker_stderr_path = self.root / "broker_stderr.log"
+        self.broker_stderr_handle = self.broker_stderr_path.open("wb")
+        self.rust_log_path = self.root / "peers-hubbot.log"
+        self.rust_log_handle = self.rust_log_path.open("wb")
+
+        broker_env = os.environ.copy()
+        for key in list(broker_env):
+            if key.startswith("HUBBOT_"):
+                broker_env.pop(key, None)
+        broker_env.update(
+            {
+                "CLAUDE_PEERS_PORT": str(self.broker_port),
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_DB": str(self.db_path),
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "PEERS_UNANSWERED_THRESHOLD_MS": "1",
+                "HUBBOT_CLI_PROBE_MOCK": MOCK_CLI_STATUS_JSON,
+                "HUBBOT_RUNTIME": "rust",
+                "HUBBOT_RUST_URL": self.rust_base,
+                "HUBBOT_RUST_TIMEOUT_MS": "15000",
+                "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
+                "HUBBOT_ROUTINE_INTERVAL_MS": "0",
+            }
+        )
+        self.broker = subprocess.Popen(
+            ["bun", str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=broker_env,
+            stdout=subprocess.DEVNULL,
+            stderr=self.broker_stderr_handle,
+        )
+
+        rust_env = os.environ.copy()
+        for key in list(rust_env):
+            if key.startswith("HUBBOT_"):
+                rust_env.pop(key, None)
+        rust_env.update(
+            {
+                "HUBBOT_BIND_ADDR": f"127.0.0.1:{self.rust_port}",
+                "HUBBOT_BROKER_URL": self.base,
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_DB_PATH": str(self.root / "hubbot-rust.db"),
+                "HUBBOT_MAX_CONCURRENT_JOBS": "3",
+            }
+        )
+        self.rust_process = subprocess.Popen(
+            [str(HUBBOT_BIN)],
+            cwd=REPO_ROOT,
+            env=rust_env,
+            stdout=self.rust_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+
+        try:
+            _wait_for(self._broker_health_ok, timeout=15.0, description="broker health")
+            _wait_for(self._rust_health_ok, timeout=15.0, description="rust health")
+            self._configure_hubbot()
+        except Exception as exc:
+            broker_tail = self._tail(self.broker_stderr_path)
+            rust_tail = self._tail(self.rust_log_path)
+            self._cleanup_resources()
+            raise AssertionError(
+                f"E2E process startup failed: {exc}\n"
+                f"--- broker stderr tail ---\n{broker_tail}\n"
+                f"--- rust log tail ---\n{rust_tail}"
+            ) from exc
+
+    def tearDown(self) -> None:
+        self._cleanup_resources()
+
+    def _cleanup_resources(self) -> None:
+        if getattr(self, "_cleaned", True):
+            return
+        self._cleaned = True
+        self._stop_broker()
+        self._stop_rust()
+        if getattr(self, "llm", None) is not None:
+            self.llm.close()
+        for handle_name in ("broker_stderr_handle", "rust_log_handle"):
+            handle = getattr(self, handle_name, None)
+            if handle is not None and not handle.closed:
+                handle.close()
+        if getattr(self, "tmp", None) is not None:
+            self.tmp.cleanup()
+
+    def _stop_broker(self) -> None:
+        process = getattr(self, "broker", None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+    def _stop_rust(self) -> None:
+        process = getattr(self, "rust_process", None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+    @staticmethod
+    def _tail(path: Path, max_chars: int = 4000) -> str:
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")[-max_chars:]
+        except FileNotFoundError:
+            return ""
+
+    def _broker_health_ok(self) -> bool:
+        status, _payload = self.broker_request("GET", "/health", token=None, timeout=0.5)
+        return status == 200
+
+    def _rust_health_ok(self) -> bool:
+        status, payload = self.rust_request("GET", "/health", token=None, timeout=0.5)
+        return status == 200 and payload.get("ok") is True
+
+    def _configure_hubbot(self) -> None:
+        status, payload = self.broker_request(
+            "PUT",
+            "/api/hubbot/config",
+            {
+                "provider": "ocx-proxy",
+                "auth_type": "subscription",
+                "base_url": f"{self.llm.base_url}/v1",
+                "api_key": "sk-test-e2e-secret",
+                "model": "gpt-4o-mini",
+                "confirm_before_action": True,
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("ok"), payload)
+
+    def _request(
+        self,
+        base: str,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: str | None = TOKEN,
+        timeout: float = 20.0,
+    ) -> tuple[int, dict[str, Any]]:
+        headers: dict[str, str] = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        request = urllib.request.Request(f"{base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read().decode("utf-8", errors="replace")
+                status = response.status
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            status = exc.code
+            exc.close()
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return status, payload
+
+    def broker_request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: str | None = TOKEN,
+        timeout: float = 20.0,
+    ) -> tuple[int, dict[str, Any]]:
+        return self._request(self.base, method, path, body, token=token, timeout=timeout)
+
+    def rust_request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: str | None = TOKEN,
+        timeout: float = 20.0,
+    ) -> tuple[int, dict[str, Any]]:
+        return self._request(self.rust_base, method, path, body, token=token, timeout=timeout)
+
+    def sqlite_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[sqlite3.Row]:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            return list(conn.execute(sql, params).fetchall())
+        finally:
+            conn.close()
+
+    def sqlite_exec(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def create_human(self, alias: str = "Owner") -> str:
+        status, payload = self.broker_request(
+            "POST",
+            "/api/peers",
+            {"alias": alias, "kind": "peer", "role": "human", "summary": f"{alias} e2e human"},
+        )
+        self.assertEqual(status, 201, payload)
+        peer_id = str(payload["id"])
+        self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id = ?", (peer_id,))
+        return peer_id
+
+    def send_to_hubbot(self, human_id: str, text: str) -> int:
+        status, payload = self.broker_request(
+            "POST",
+            "/send-message",
+            {"from_id": human_id, "to_id": "hubbot", "room_id": "direct:hubbot", "text": text},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload.get("ok"), payload)
+        return int(payload["message_id"])
+
+    def hubbot_replies(self, user_message_id: int) -> list[dict[str, Any]]:
+        rows = self.sqlite_all(
+            """
+            SELECT id, from_id, to_id, text, room_id, reply_to_id, delivered, from_alias
+            FROM messages
+            WHERE reply_to_id = ? AND from_id = 'hubbot'
+            ORDER BY id
+            """,
+            (user_message_id,),
+        )
+        return [dict(row) for row in rows]
+
+    def wait_hub_reply(self, user_message_id: int, timeout: float = 15.0) -> dict[str, Any]:
+        def find() -> dict[str, Any] | None:
+            replies = self.hubbot_replies(user_message_id)
+            return replies[0] if replies else None
+
+        return _wait_for(find, timeout=timeout, description=f"HubBot reply to message {user_message_id}")
+
+    def direct_hubbot_messages(self) -> list[dict[str, Any]]:
+        rows = self.sqlite_all(
+            """
+            SELECT id, from_id, to_id, text, room_id, reply_to_id, delivered, from_alias
+            FROM messages
+            WHERE room_id = 'direct:hubbot'
+            ORDER BY id
+            """
+        )
+        return [dict(row) for row in rows]
+
+    def routine_titles(self) -> list[str]:
+        status, payload = self.broker_request("GET", "/api/hubbot/routines")
+        self.assertEqual(status, 200, payload)
+        return [str(routine.get("title") or "") for routine in payload.get("routines") or []]
+
+    def jobs(self) -> list[dict[str, Any]]:
+        status, payload = self.broker_request("GET", "/api/hubbot/jobs?limit=100")
+        self.assertEqual(status, 200, payload)
+        return list(payload.get("jobs") or [])
+
+    def broker_stderr_text(self) -> str:
+        try:
+            return self.broker_stderr_path.read_text(encoding="utf-8", errors="replace")
+        except FileNotFoundError:
+            return ""
+
+    def assert_no_rust_fallback(self) -> None:
+        self.assertNotIn(FALLBACK_MARKER, self.broker_stderr_text())
+
+    def test_runtime_health_and_bearer_auth(self) -> None:
+        status, runtime = self.broker_request("GET", "/hubbot/runtime")
+        self.assertEqual(status, 200, runtime)
+        self.assertTrue(runtime["ok"])
+        self.assertEqual(runtime["runtime"], "rust")
+        self.assertTrue(runtime["rust_healthy"])
+        self.assertEqual(runtime["rust_health"]["runtime"], "rust-rig")
+
+        status, health = self.rust_request("GET", "/health", token=None)
+        self.assertEqual(status, 200, health)
+        self.assertTrue(health["ok"])
+        self.assertEqual(health["runtime"], "rust-rig")
+
+        status, payload = self.rust_request("POST", "/internal/turn", {}, token=None)
+        self.assertEqual(status, 401, payload)
+        status, payload = self.rust_request("POST", "/internal/turn", {}, token="wrong-token")
+        self.assertEqual(status, 401, payload)
+
+    def test_multi_action_batch_confirmation_creates_two_routines(self) -> None:
+        human = self.create_human()
+
+        first_message_id = self.send_to_hubbot(human, "루틴 두 개 만들어줘")
+        confirmation = self.wait_hub_reply(first_message_id)
+        replies = self.hubbot_replies(first_message_id)
+        self.assertEqual(len(replies), 1, replies)
+        text = confirmation["text"]
+        self.assertIn("총 2건 일괄 실행", text)
+        self.assertIn("1.", text)
+        self.assertIn("2.", text)
+        self.assertIn("아침 브리핑", text)
+        self.assertIn("저녁 마감 점검", text)
+        self.assertTrue(self.llm.saw_text("루틴 두 개 만들어줘"))
+
+        titles = self.routine_titles()
+        self.assertNotIn("아침 브리핑", titles)
+        self.assertNotIn("저녁 마감 점검", titles)
+        self.assert_no_rust_fallback()
+
+        confirm_message_id = self.send_to_hubbot(human, "✅ 확인 · 바로 실행")
+        execution = self.wait_hub_reply(confirm_message_id)
+        self.assertIn("모두 실행했습니다", execution["text"])
+
+        def routines_created() -> list[str] | None:
+            titles = self.routine_titles()
+            if "아침 브리핑" in titles and "저녁 마감 점검" in titles:
+                return titles
+            return None
+
+        titles = _wait_for(routines_created, timeout=10.0, description="both confirmed routines")
+        self.assertIn("아침 브리핑", titles)
+        self.assertIn("저녁 마감 점검", titles)
+        self.assert_no_rust_fallback()
+
+    def test_background_job_lifecycle_and_async_report_delivery(self) -> None:
+        status, created = self.broker_request(
+            "POST",
+            "/api/hubbot/jobs",
+            {"title": "전수 점검", "prompt": "백그라운드 전수 점검 실행"},
+        )
+        self.assertEqual(status, 200, created)
+        self.assertTrue(created.get("ok"), created)
+        job = created["job"]
+        job_id = int(job["id"])
+
+        def completed_job() -> dict[str, Any] | None:
+            for candidate in self.jobs():
+                if int(candidate.get("id") or 0) == job_id and candidate.get("status") == "completed":
+                    return candidate
+            return None
+
+        completed = _wait_for(completed_job, timeout=20.0, description=f"job {job_id} completion")
+        self.assertEqual(completed["title"], "전수 점검")
+        self.assertTrue(self.llm.saw_text("백그라운드 전수 점검"))
+
+        def completion_report() -> dict[str, Any] | None:
+            for message in self.direct_hubbot_messages():
+                if message.get("from_id") != "hubbot":
+                    continue
+                text = str(message.get("text") or "")
+                if "백그라운드 전수 점검 완료" in text or "전수 점검" in text:
+                    return message
+            return None
+
+        report = _wait_for(completion_report, timeout=10.0, description="background completion report")
+        self.assertEqual(report["room_id"], "direct:hubbot")
+        self.assertIn("백그라운드 전수 점검 완료", report["text"])
+        self.assert_no_rust_fallback()
+
+    def test_graceful_fallback_to_bun_when_rust_sidecar_stops(self) -> None:
+        human = self.create_human()
+        self._stop_rust()
+        self.assertIsNotNone(self.rust_process.poll(), "rust sidecar did not exit")
+
+        def rust_unhealthy() -> dict[str, Any] | None:
+            status, runtime = self.broker_request("GET", "/hubbot/runtime", timeout=2.0)
+            if status == 200 and runtime.get("runtime") == "rust" and runtime.get("rust_healthy") is False:
+                return runtime
+            return None
+
+        runtime = _wait_for(rust_unhealthy, timeout=10.0, description="rust unhealthy runtime status")
+        self.assertEqual(runtime["runtime"], "rust")
+        self.assertIs(runtime["rust_healthy"], False)
+
+        message_id = self.send_to_hubbot(human, "폴백 상태 확인")
+        reply = self.wait_hub_reply(message_id, timeout=20.0)
+        self.assertIn("bun fallback alive", reply["text"])
+        self.assertTrue(self.llm.saw_text("폴백 상태 확인"))
+        _wait_for(
+            lambda: FALLBACK_MARKER in self.broker_stderr_text(),
+            timeout=5.0,
+            description="Bun fallback marker in broker stderr",
+        )
+        self.assertIn(FALLBACK_MARKER, self.broker_stderr_text())
+
+
+if __name__ == "__main__":
+    unittest.main()
