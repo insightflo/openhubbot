@@ -3923,7 +3923,7 @@ pub async fn action_live_preflight_error(
         && (!ctx.mode.is_empty() || !ctx.hub_settings.is_null() || !ctx.briefing.is_null())
     {
         return Some(format!(
-            "⛔ 현재 대기 중인 승인 카드가 없어 승인 카드 #{approval_id}을(를) 처리할 수 없습니다."
+            "⛔ 현재 대기 중인 승인 카드가 없어 승인 카드 #{approval_id}을(를) 처리할 수 없습니다. 추가 조회 없이 지금 바로 사용자에게 실행 불가 사유를 간결하게 안내해 주세요."
         ));
     }
     let host_target = match action {
@@ -4371,6 +4371,11 @@ pub async fn execute_broker_action_with_jobs(
             payload.insert("assignees".to_owned(), json!([assignee]));
             payload.insert("created_by".to_owned(), json!(HUBBOT_ID));
             put_opt_string(&mut payload, "due_at", due_at.as_ref());
+            // Legacy Bun host object parity (broker.remote-hub.ts ~L2327):
+            // dispatching on task creation inserts the kickoff message into
+            // `task:<id>` and wakes the assigned bot via notifyMessage.
+            payload.insert("dispatch".to_owned(), json!(true));
+            payload.insert("from_id".to_owned(), json!(HUBBOT_ID));
             match broker.create_task(&Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
                     format!(
@@ -6151,6 +6156,34 @@ mod tests {
         assert_eq!(body["due_at"], "2026-01-01T00:00:00Z");
         assert_eq!(body["latest_update"], "테스트 통과");
         assert_eq!(body["assignees"], json!(["bot-1", "bot-2"]));
+    }
+
+    #[tokio::test]
+    async fn executes_create_and_assign_task_with_dispatch_parity() {
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "task": {"id": 77}}))).await;
+        let action = HubBotAction::CreateAndAssignTask {
+            title: "배포 준비".to_owned(),
+            description: Some("릴리스 노트 작성".to_owned()),
+            bot_id: "Hunter".to_owned(),
+            due_at: None,
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data["task"]["id"], 77);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/tasks");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
+        assert_eq!(body["title"], "배포 준비");
+        assert_eq!(body["description"], "릴리스 노트 작성");
+        assert_eq!(body["assignees"], json!(["bot-1"]));
+        assert_eq!(body["created_by"], "hubbot");
+        // Legacy Bun parity: dispatching on creation wakes the assigned bot.
+        assert_eq!(body["dispatch"], true);
+        assert_eq!(body["from_id"], "hubbot");
     }
 
     #[test]
