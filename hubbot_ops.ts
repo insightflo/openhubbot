@@ -326,6 +326,16 @@ function clip(value: string, max: number): string {
   return clean.length > max ? `${clean.slice(0, Math.max(1, max - 1))}…` : clean;
 }
 
+function formatUnansweredRoomLabel(roomId: string): string {
+  const trimmed = (roomId ?? "").trim();
+  if (!trimmed || trimmed.startsWith("direct:")) return "1:1 대화";
+  if (trimmed.startsWith("task:")) return `업무 #${trimmed.slice("task:".length)}`;
+  if (trimmed.startsWith("grp:")) return `그룹방 ${trimmed.slice("grp:".length)}`;
+  if (trimmed.startsWith("room:")) return `채팅방 ${trimmed.slice("room:".length)}`;
+  if (trimmed.startsWith("peer:")) return "봇 1:1 대화";
+  return trimmed;
+}
+
 function parseStringArray(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const out: string[] = [];
@@ -929,9 +939,10 @@ export class HubBotOps {
       });
     }
     for (const room of briefing.unanswered_rooms) {
+      const roomLabel = formatUnansweredRoomLabel(room.room_id);
       alerts.push({
         key: `unanswered:${room.peer_id}:${room.room_id}`,
-        line: `• 미응답 ${room.peer_name} · ${room.room_id} ${room.count}건 (${room.oldest_minutes}분 경과)`,
+        line: `• 미응답 ${room.peer_name} · ${roomLabel} ${room.count}건 (${room.oldest_minutes}분 경과)`,
       });
     }
     return alerts;

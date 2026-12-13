@@ -2938,5 +2938,98 @@ console.log(JSON.stringify({
         self.assertIn("확인 필요", out["voiceCardOnly"])
 
 
+class AutonomousWatchdogScanRouteTests(HubBotOpsTestCase):
+    """POST /api/hubbot/watchdog/scan must never post mechanical alerts in autonomous mode
+    and unanswered alert lines must render human-readable room labels instead of direct:<peerId>.
+    """
+
+    MECHANICAL_TEMPLATE = "🐝 확인이 필요한 항목"
+
+    def _create_unanswered_direct_fixture(self, bot_name: str = "QuietBot") -> dict[str, str]:
+        human = self.create_peer("Owner", "human")
+        bot = self.create_peer(bot_name)
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": human, "to_id": bot, "room_id": f"direct:{bot}", "text": "확인 부탁해요"},
+        )
+        self.assertEqual(status, 201, payload)
+        message_id = int(payload["id"])
+        self.sqlite_exec(
+            "UPDATE messages SET delivered = 1, from_kind = 'peer', sent_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+            (message_id,),
+        )
+        return {"human": human, "bot": bot}
+
+    def test_autonomous_scan_blocks_mechanical_template_and_delegates_to_background(self) -> None:
+        note = "QuietBot 1:1 대화에 미응답이 있어 확인이 필요합니다."
+        mock = MockLLMServer(responses=[_openai_text(note)])
+        self.mock_servers.append(mock)
+        status, cfg_payload = self.put_config(
+            {
+                "provider": "openai",
+                "api_key": "sk-test-autonomous-watchdog-scan-123456",
+                "base_url": mock.base_url,
+                "model": "gpt-test",
+                "confirm_before_action": False,
+            }
+        )
+        self.assertEqual(status, 200, cfg_payload)
+        self.assertEqual(cfg_payload["config"]["mode"], "autonomous")
+
+        ids = self._create_unanswered_direct_fixture("QuietBot")
+        bot = ids["bot"]
+
+        status, scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True, "force": True},
+        )
+        self.assertEqual(status, 200, scan)
+        self.assertFalse(scan["posted"])
+        self.assertTrue(scan["delegated_to_background"])
+        self.assertIsNone(scan["message"])
+        self.assertEqual(len(scan["fresh_alerts"]), 1, scan["fresh_alerts"])
+        alert_line = scan["fresh_alerts"][0]["line"]
+        self.assertIn("1:1 대화", alert_line)
+        self.assertNotIn(f"direct:{bot}", alert_line)
+        self.assertEqual(scan["briefing"]["unanswered_rooms"][0]["room_id"], f"direct:{bot}")
+
+        _wait_for(lambda: mock.requests, timeout=10.0, description="autonomous scan background triage LLM call")
+        posted = _wait_for(
+            lambda: next((m for m in self.messages() if m["from_id"] == "hubbot"), None),
+            timeout=10.0,
+            description="autonomous background triage message",
+        )
+        self.assertEqual(posted["text"], note)
+        all_msgs = self.messages()
+        self.assertEqual(len(all_msgs), 1, all_msgs)
+        for msg in all_msgs:
+            self.assertNotIn(self.MECHANICAL_TEMPLATE, msg["text"])
+            self.assertNotIn(f"direct:{bot}", msg["text"])
+
+        # Cooldown must be stamped so immediate follow-up non-forced scan has no duplicate alerts.
+        status2, scan2 = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": False},
+        )
+        self.assertEqual(status2, 200, scan2)
+        self.assertEqual(scan2["fresh_alerts"], [])
+
+    def test_stage1_unanswered_alert_line_uses_human_readable_label(self) -> None:
+        ids = self._create_unanswered_direct_fixture("Stage1QuietBot")
+        bot = ids["bot"]
+        result = self.scan({"post_to_chat": True, "force": True})
+        self.assertTrue(result["posted"])
+        self.assertIsNotNone(result["message"])
+        self.assertEqual(result["briefing"]["unanswered_rooms"][0]["room_id"], f"direct:{bot}")
+        alert_line = result["fresh_alerts"][0]["line"]
+        self.assertIn("1:1 대화", alert_line)
+        self.assertNotIn(f"direct:{bot}", alert_line)
+        self.assertIn("1:1 대화", result["message"]["text"])
+        self.assertNotIn(f"direct:{bot}", result["message"]["text"])
+
+
 if __name__ == "__main__":
     unittest.main()

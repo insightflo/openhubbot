@@ -14,19 +14,19 @@ use crate::jobs::{
     HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool,
     format_job_start_ack, format_jobs_context_block,
 };
-use crate::llm::{HubBotLlmClient, LlmError, LlmMessage};
+use crate::llm::{HubBotLlmClient, LlmError, LlmMessage, LlmToolCall, LlmToolResult};
 use crate::skills::render_active_skills_section;
 use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines, action_summary,
-    coalesce_actions, denial_message, evaluate_action, execute_broker_action_with_jobs,
-    hubbot_tool_definitions, parse_peer_infos, parse_tool_call,
+    denial_message, evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions,
+    parse_peer_infos, parse_tool_call,
 };
 use hubbot_policy_core::{
     DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, clamp_staged_batch,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
+use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -37,6 +37,9 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: usize = 5;
+const FOREGROUND_MAX_TOKENS: u64 = 4_096;
+const VOICE_MAX_TOKENS: u64 = 1_500;
+const BACKGROUND_MAX_TOKENS: u64 = 4_096;
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 const MAX_BOT_REPORTS: usize = 20;
 const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
@@ -156,6 +159,7 @@ struct TurnExecutionOutput {
 #[derive(Debug)]
 enum TurnExecutionError {
     Cancelled,
+    EmptyModelReply,
     Engine(EngineError),
     Message(String),
 }
@@ -164,6 +168,7 @@ impl TurnExecutionError {
     fn display_message(&self) -> String {
         match self {
             Self::Cancelled => "cancelled".to_owned(),
+            Self::EmptyModelReply => "empty model reply".to_owned(),
             Self::Engine(EngineError::Llm(error)) => error.to_string(),
             Self::Engine(error) => error.to_string(),
             Self::Message(message) => message.clone(),
@@ -173,9 +178,10 @@ impl TurnExecutionError {
     fn should_fallback_to_bun(&self) -> bool {
         matches!(
             self,
-            Self::Engine(EngineError::Llm(
-                LlmError::UnsupportedProvider(_) | LlmError::InvalidConfig(_)
-            ))
+            Self::EmptyModelReply
+                | Self::Engine(EngineError::Llm(
+                    LlmError::UnsupportedProvider(_) | LlmError::InvalidConfig(_)
+                ))
         )
     }
 }
@@ -295,6 +301,169 @@ pub fn strip_trailing_choice_blocks(text: &str) -> String {
 
 fn action_identity(action: &HubBotAction) -> String {
     serde_json::to_string(action).unwrap_or_else(|_| action.tool_name().to_owned())
+}
+
+fn is_read_only_action(action: &HubBotAction) -> bool {
+    matches!(
+        action,
+        HubBotAction::ListPeers
+            | HubBotAction::ListRooms { .. }
+            | HubBotAction::ReadRoomMessages { .. }
+            | HubBotAction::SearchMessages { .. }
+            | HubBotAction::FleetHealthAudit
+            | HubBotAction::ListTasks { .. }
+            | HubBotAction::ListRoutines
+            | HubBotAction::ListMemories
+            | HubBotAction::ListBackgroundJobs { .. }
+    )
+}
+
+fn canonicalize_json(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map
+                .iter()
+                .map(|(key, val)| (key.clone(), canonicalize_json(val)))
+                .collect();
+            let mut out = Map::with_capacity(sorted.len());
+            for (key, val) in sorted {
+                out.insert(key, val);
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonicalize_json).collect()),
+        other => other.clone(),
+    }
+}
+
+fn read_call_cache_key(action: &HubBotAction, raw_args: &Value) -> String {
+    let canonical_args = serde_json::to_value(action)
+        .map(|value| canonicalize_json(&value))
+        .unwrap_or_else(|_| canonicalize_json(raw_args));
+    let serialized = serde_json::to_string(&canonical_args).unwrap_or_default();
+    format!("{}:{serialized}", action.tool_name())
+}
+
+fn normalize_round_tool_calls(calls: &[LlmToolCall], round: usize) -> Vec<LlmToolCall> {
+    calls
+        .iter()
+        .enumerate()
+        .map(|(index, call)| LlmToolCall {
+            id: if call.id.trim().is_empty() {
+                format!("call_r{}_{index}", round + 1)
+            } else {
+                call.id.clone()
+            },
+            name: call.name.clone(),
+            arguments: call.arguments.clone(),
+        })
+        .collect()
+}
+
+/// Group parsed tool calls with the same broadcast-coalescing behavior as
+/// `tools::coalesce_actions`, while retaining every original `(index, call)` so
+/// every tool call id gets a matching `LlmToolResult`.
+fn coalesce_parsed_calls(
+    parsed: Vec<(usize, LlmToolCall, HubBotAction)>,
+) -> Vec<(Vec<(usize, LlmToolCall)>, HubBotAction)> {
+    let mut ids_by_text: HashMap<String, Vec<String>> = HashMap::new();
+    let mut calls_by_text: HashMap<String, Vec<(usize, LlmToolCall)>> = HashMap::new();
+    let mut repeated_texts = HashSet::new();
+
+    for (index, call, action) in &parsed {
+        if let HubBotAction::SendMessageToBot { bot_id, text } = action {
+            let normalized = text.trim().to_owned();
+            if normalized.is_empty() || bot_id.trim().is_empty() {
+                continue;
+            }
+            let recipients = ids_by_text.entry(normalized.clone()).or_default();
+            if !recipients
+                .iter()
+                .any(|recipient| recipient.eq_ignore_ascii_case(bot_id.trim()))
+            {
+                recipients.push(bot_id.trim().to_owned());
+            }
+            calls_by_text
+                .entry(normalized.clone())
+                .or_default()
+                .push((*index, call.clone()));
+            if recipients.len() >= 2 {
+                repeated_texts.insert(normalized);
+            }
+        }
+    }
+
+    let mut emitted_texts = HashSet::new();
+    let mut output = Vec::new();
+    for (index, call, action) in parsed {
+        if let HubBotAction::SendMessageToBot { bot_id: _, text } = &action {
+            let normalized = text.trim().to_owned();
+            if repeated_texts.contains(&normalized) {
+                if emitted_texts.insert(normalized.clone()) {
+                    let group_calls = calls_by_text.remove(&normalized).unwrap_or_default();
+                    output.push((
+                        group_calls,
+                        HubBotAction::BroadcastMessage {
+                            text: normalized.clone(),
+                            target: "online_bots".to_owned(),
+                            bot_ids: ids_by_text.get(&normalized).cloned().unwrap_or_default(),
+                        },
+                    ));
+                }
+                continue;
+            }
+        }
+        output.push((vec![(index, call)], action));
+    }
+    output
+}
+
+fn format_tool_result_for_llm(
+    tool_name: &str,
+    result: &crate::tools::ActionExecutionResult,
+) -> String {
+    let has_data = match &result.data {
+        Value::Null => false,
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => true,
+    };
+    if !has_data {
+        return format!("[{tool_name}]\n{}", result.message);
+    }
+    let data_json = serde_json::to_string(&result.data).unwrap_or_default();
+    format!(
+        "[{tool_name}]\n{}\n{}",
+        result.message,
+        clip_chars(&data_json, 6_000)
+    )
+}
+
+fn build_synthesis_messages(
+    base_messages: &[LlmMessage],
+    executed_tool_details: &[String],
+) -> Vec<LlmMessage> {
+    let mut messages = base_messages.to_vec();
+    messages.push(LlmMessage::user(format!(
+        "[도구 실행 결과]\n{}\n\n위 도구 실행 결과를 바탕으로 사용자 요청에 간결하고 사실에 근거한 한국어 답변을 작성해 주세요. 도구를 추가로 호출하지 말고 확인된 내용만 바로 정리해 답변하세요.",
+        executed_tool_details.join("\n\n")
+    )));
+    messages
+}
+
+fn format_tool_summary_fallback(summaries: &[String]) -> String {
+    let cleaned = summaries
+        .iter()
+        .map(|item| strip_trailing_choice_blocks(item).trim().to_owned())
+        .filter(|item| !item.is_empty())
+        .collect::<Vec<_>>();
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    clip_chars(
+        &format!("조회한 결과를 정리해 드립니다.\n\n{}", cleaned.join("\n\n")),
+        2_400,
+    )
 }
 
 fn extract_job_id(data: &Value) -> Option<i64> {
@@ -788,7 +957,7 @@ impl HubBotEngine {
                 if context.mode.trim().is_empty() {
                     context.mode = request.mode.clone();
                 }
-                if context.recent_messages.is_empty() {
+                if !request.history.is_empty() {
                     context.recent_messages = request.history.clone();
                 }
                 context
@@ -951,22 +1120,32 @@ impl HubBotEngine {
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
         let tools = hubbot_tool_definitions();
         let system_prompt = self.build_prompt(context, &peers, request.voice_call);
-        let mut messages = vec![LlmMessage::system(system_prompt)];
-        messages.extend(history_messages(&context.recent_messages));
-        messages.push(LlmMessage::user(request.text.clone()));
+        let max_tokens = if request.voice_call {
+            VOICE_MAX_TOKENS
+        } else {
+            FOREGROUND_MAX_TOKENS
+        };
+        let mut base_messages = vec![LlmMessage::system(system_prompt)];
+        base_messages.extend(history_messages(&context.recent_messages));
+        base_messages.push(LlmMessage::user(request.text.clone()));
+        let mut messages = base_messages.clone();
 
         let mut pending_confirmation = Vec::<HubBotAction>::new();
         let mut denied_count = 0_usize;
         let mut overflow_count = 0_usize;
         let mut last_text = String::new();
         let mut last_job_id = None;
+        let mut seen_read_calls: HashSet<String> = HashSet::new();
+        let mut seen_read_results: HashMap<String, String> = HashMap::new();
+        let mut executed_tool_details: Vec<String> = Vec::new();
+        let mut executed_tool_summaries: Vec<String> = Vec::new();
 
         for round in 0..MAX_TOOL_ROUNDS {
             if cancellation.is_cancelled() {
                 return Err(TurnExecutionError::Cancelled);
             }
             let response = llm
-                .complete(&messages, &tools, Some(1_800), cancellation.clone())
+                .complete(&messages, &tools, Some(max_tokens), cancellation.clone())
                 .await
                 .map_err(|error| match error {
                     LlmError::Cancelled => TurnExecutionError::Cancelled,
@@ -980,18 +1159,28 @@ impl HubBotEngine {
             }
 
             entered_work_phase.store(true, Ordering::SeqCst);
+            let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
+            let mut results_by_index: Vec<Option<LlmToolResult>> = vec![None; round_calls.len()];
             let mut parsed = Vec::new();
-            let mut parse_errors = Vec::new();
-            for call in &response.tool_calls {
+            let mut parse_error_count = 0_usize;
+            for (index, call) in round_calls.iter().enumerate() {
                 match parse_tool_call(&call.name, &call.arguments) {
-                    Ok(action) => parsed.push(action),
-                    Err(error) => parse_errors.push(error),
+                    Ok(action) => parsed.push((index, call.clone(), action)),
+                    Err(error) => {
+                        parse_error_count = parse_error_count.saturating_add(1);
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: format!("도구 인자 오류: {error}"),
+                            is_error: true,
+                        });
+                    }
                 }
             }
-            let actions = coalesce_actions(parsed);
-            let start_job_count = actions
+            let grouped_actions = coalesce_parsed_calls(parsed);
+            let start_job_count = grouped_actions
                 .iter()
-                .filter(|action| matches!(action, HubBotAction::StartBackgroundJob { .. }))
+                .filter(|(_, action)| matches!(action, HubBotAction::StartBackgroundJob { .. }))
                 .count();
             let batch_id = (start_job_count >= 2).then(|| self.next_batch_id("jobs"));
             let handler = EngineJobActionHandler {
@@ -1005,11 +1194,11 @@ impl HubBotEngine {
                 requested_by: Some(request.sender_id.clone()),
             };
 
-            let mut result_blocks = parse_errors
-                .into_iter()
-                .map(|error| format!("도구 인자 오류: {error}"))
-                .collect::<Vec<_>>();
-            for action in actions {
+            let mut duplicate_read_count = 0_usize;
+            let mut non_duplicate_non_confirm_count = parse_error_count;
+            let mut round_new_read_keys: Vec<(String, String)> = Vec::new();
+
+            for (group_calls, action) in grouped_actions {
                 let decision = evaluate_action(
                     &action,
                     &peers,
@@ -1020,6 +1209,35 @@ impl HubBotEngine {
                 );
                 match decision {
                     DECISION_ALLOW => {
+                        let read_key = is_read_only_action(&action).then(|| {
+                            let sample_args = group_calls
+                                .first()
+                                .map(|(_, call)| &call.arguments)
+                                .unwrap_or(&Value::Null);
+                            read_call_cache_key(&action, sample_args)
+                        });
+                        if let Some(key) = &read_key
+                            && seen_read_calls.contains(key)
+                        {
+                            duplicate_read_count = duplicate_read_count.saturating_add(1);
+                            let cached = seen_read_results.get(key).cloned().unwrap_or_else(|| {
+                                format!(
+                                    "[{}]\n이미 동일한 조건으로 조회했습니다. 이전 결과를 사용해 답변하세요.",
+                                    action.tool_name()
+                                )
+                            });
+                            for (index, call) in group_calls {
+                                results_by_index[index] = Some(LlmToolResult {
+                                    call_id: call.id,
+                                    tool_name: call.name,
+                                    content: cached.clone(),
+                                    is_error: false,
+                                });
+                            }
+                            continue;
+                        }
+                        non_duplicate_non_confirm_count =
+                            non_duplicate_non_confirm_count.saturating_add(1);
                         let result = execute_broker_action_with_jobs(
                             &action,
                             &self.broker,
@@ -1030,7 +1248,22 @@ impl HubBotEngine {
                         if let HubBotAction::StartBackgroundJob { .. } = action {
                             last_job_id = extract_job_id(&result.data).or(last_job_id);
                         }
-                        result_blocks.push(format!("[{}]\n{}", action.tool_name(), result.message));
+                        let summary_line = format!("[{}]\n{}", action.tool_name(), result.message);
+                        let rendered_for_llm =
+                            format_tool_result_for_llm(action.tool_name(), &result);
+                        executed_tool_summaries.push(summary_line);
+                        executed_tool_details.push(rendered_for_llm.clone());
+                        if let Some(key) = read_key {
+                            round_new_read_keys.push((key, rendered_for_llm.clone()));
+                        }
+                        for (index, call) in group_calls {
+                            results_by_index[index] = Some(LlmToolResult {
+                                call_id: call.id,
+                                tool_name: call.name,
+                                content: rendered_for_llm.clone(),
+                                is_error: !result.ok,
+                            });
+                        }
                     }
                     DECISION_REQUIRE_CONFIRMATION => {
                         if !pending_confirmation
@@ -1041,30 +1274,66 @@ impl HubBotEngine {
                         }
                     }
                     DECISION_DENY => {
+                        non_duplicate_non_confirm_count =
+                            non_duplicate_non_confirm_count.saturating_add(1);
                         denied_count = denied_count.saturating_add(1);
-                        result_blocks.push(denial_message(&action, &peers));
+                        let denied = denial_message(&action, &peers);
+                        executed_tool_summaries.push(denied.clone());
+                        executed_tool_details.push(denied.clone());
+                        for (index, call) in group_calls {
+                            results_by_index[index] = Some(LlmToolResult {
+                                call_id: call.id,
+                                tool_name: call.name,
+                                content: denied.clone(),
+                                is_error: true,
+                            });
+                        }
                     }
                     _ => {
+                        non_duplicate_non_confirm_count =
+                            non_duplicate_non_confirm_count.saturating_add(1);
                         denied_count = denied_count.saturating_add(1);
-                        result_blocks
-                            .push("⛔ 알 수 없는 정책 판정이라 실행을 중단했습니다.".to_owned());
+                        let denied = "⛔ 알 수 없는 정책 판정이라 실행을 중단했습니다.".to_owned();
+                        executed_tool_summaries.push(denied.clone());
+                        executed_tool_details.push(denied.clone());
+                        for (index, call) in group_calls {
+                            results_by_index[index] = Some(LlmToolResult {
+                                call_id: call.id,
+                                tool_name: call.name,
+                                content: denied.clone(),
+                                is_error: true,
+                            });
+                        }
                     }
                 }
             }
 
-            if result_blocks.is_empty() {
+            for (key, rendered) in round_new_read_keys {
+                seen_read_calls.insert(key.clone());
+                seen_read_results.insert(key, rendered);
+            }
+
+            if !pending_confirmation.is_empty() {
                 break;
             }
-            messages.push(LlmMessage::assistant(if response.text.trim().is_empty() {
-                "도구 실행을 요청했습니다.".to_owned()
-            } else {
-                response.text.clone()
-            }));
-            messages.push(LlmMessage::user(format!(
-                "[도구 실행 결과 — round {}]\n{}",
-                round + 1,
-                result_blocks.join("\n\n")
-            )));
+            if duplicate_read_count > 0 && non_duplicate_non_confirm_count == 0 {
+                tracing::debug!(
+                    round = round + 1,
+                    duplicate_read_count,
+                    "breaking foreground tool loop after duplicate read-only round"
+                );
+                break;
+            }
+
+            let tool_results = results_by_index.into_iter().flatten().collect::<Vec<_>>();
+            if tool_results.is_empty() {
+                break;
+            }
+            messages.push(LlmMessage::assistant_tool_calls(
+                response.text.clone(),
+                round_calls,
+            ));
+            messages.push(LlmMessage::tool_results(tool_results));
         }
 
         if !pending_confirmation.is_empty() {
@@ -1083,11 +1352,43 @@ impl HubBotEngine {
             return Ok(output);
         }
 
-        let text = if last_text.trim().is_empty() {
-            "요청을 처리했습니다.".to_owned()
-        } else {
-            strip_trailing_choice_blocks(&last_text)
-        };
+        let mut text = strip_trailing_choice_blocks(&last_text);
+        if text.trim().is_empty() {
+            if executed_tool_summaries.is_empty() {
+                return Err(TurnExecutionError::EmptyModelReply);
+            }
+            if cancellation.is_cancelled() {
+                return Err(TurnExecutionError::Cancelled);
+            }
+            let synthesis_messages =
+                build_synthesis_messages(&base_messages, &executed_tool_details);
+            match llm
+                .complete(
+                    &synthesis_messages,
+                    &[],
+                    Some(max_tokens),
+                    cancellation.clone(),
+                )
+                .await
+            {
+                Ok(synth) => {
+                    text = strip_trailing_choice_blocks(&synth.text);
+                }
+                Err(LlmError::Cancelled) => return Err(TurnExecutionError::Cancelled),
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "foreground tool-free synthesis turn failed; falling back to tool summary"
+                    );
+                }
+            }
+            if text.trim().is_empty() {
+                text = format_tool_summary_fallback(&executed_tool_summaries);
+            }
+            if text.trim().is_empty() {
+                return Err(TurnExecutionError::EmptyModelReply);
+            }
+        }
         Ok(TurnExecutionOutput {
             text,
             job_id: last_job_id,
@@ -1369,15 +1670,20 @@ async fn run_background_job(
     };
     let prompt_engine = HubBotEngine::new(runtime.broker.clone(), runtime.pool.clone());
     let system_prompt = prompt_engine.build_prompt(&prompt_context, &peers, false);
-    let mut messages = vec![
+    let mut base_messages = vec![
         LlmMessage::system(system_prompt),
         LlmMessage::user(format!(
             "백그라운드 작업 #{}\n제목: {}\n\n{}",
             job.id, job.title, job.prompt
         )),
     ];
+    let mut messages = base_messages.clone();
     let tools = hubbot_tool_definitions();
     let mut final_text = String::new();
+    let mut seen_read_calls: HashSet<String> = HashSet::new();
+    let mut seen_read_results: HashMap<String, String> = HashMap::new();
+    let mut executed_tool_details: Vec<String> = Vec::new();
+    let mut executed_tool_summaries: Vec<String> = Vec::new();
 
     for round in 0..MAX_TOOL_ROUNDS {
         if cancellation.is_cancelled() {
@@ -1390,14 +1696,21 @@ async fn run_background_job(
             }
         }
         if !steering_notes.is_empty() {
-            messages.push(LlmMessage::user(format!(
+            let steering_message = LlmMessage::user(format!(
                 "[작업 중 추가 지시]\n{}",
                 steering_notes.join("\n")
-            )));
+            ));
+            base_messages.push(steering_message.clone());
+            messages.push(steering_message);
         }
 
         let response = match llm
-            .complete(&messages, &tools, Some(1_800), cancellation.clone())
+            .complete(
+                &messages,
+                &tools,
+                Some(BACKGROUND_MAX_TOKENS),
+                cancellation.clone(),
+            )
             .await
         {
             Ok(response) => response,
@@ -1410,23 +1723,37 @@ async fn run_background_job(
             break;
         }
 
+        let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
+        let mut results_by_index: Vec<Option<LlmToolResult>> = vec![None; round_calls.len()];
         let mut parsed = Vec::new();
-        let mut errors = Vec::new();
-        for call in &response.tool_calls {
+        let mut parse_error_count = 0_usize;
+        for (index, call) in round_calls.iter().enumerate() {
             match parse_tool_call(&call.name, &call.arguments) {
-                Ok(action) => parsed.push(action),
-                Err(error) => errors.push(format!("도구 인자 오류: {error}")),
+                Ok(action) => parsed.push((index, call.clone(), action)),
+                Err(error) => {
+                    parse_error_count = parse_error_count.saturating_add(1);
+                    results_by_index[index] = Some(LlmToolResult {
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: format!("도구 인자 오류: {error}"),
+                        is_error: true,
+                    });
+                }
             }
         }
-        let actions = coalesce_actions(parsed);
+        let grouped_actions = coalesce_parsed_calls(parsed);
         let handler = EngineJobActionHandler {
             runtime: runtime.clone(),
             batch_id: job.batch_id.clone(),
             source_room_id: job.source_room_id.clone(),
             requested_by: job.requested_by.clone(),
         };
-        let mut result_blocks = errors;
-        for action in actions {
+
+        let mut duplicate_read_count = 0_usize;
+        let mut non_duplicate_count = parse_error_count;
+        let mut round_new_read_keys: Vec<(String, String)> = Vec::new();
+
+        for (group_calls, action) in grouped_actions {
             let decision = evaluate_action(
                 &action,
                 &peers,
@@ -1436,6 +1763,34 @@ async fn run_background_job(
                 job.allow_safe_outreach,
             );
             if decision == DECISION_ALLOW {
+                let read_key = is_read_only_action(&action).then(|| {
+                    let sample_args = group_calls
+                        .first()
+                        .map(|(_, call)| &call.arguments)
+                        .unwrap_or(&Value::Null);
+                    read_call_cache_key(&action, sample_args)
+                });
+                if let Some(key) = &read_key
+                    && seen_read_calls.contains(key)
+                {
+                    duplicate_read_count = duplicate_read_count.saturating_add(1);
+                    let cached = seen_read_results.get(key).cloned().unwrap_or_else(|| {
+                        format!(
+                            "[{}]\n이미 동일한 조건으로 조회했습니다. 이전 결과를 사용해 답변하세요.",
+                            action.tool_name()
+                        )
+                    });
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: cached.clone(),
+                            is_error: false,
+                        });
+                    }
+                    continue;
+                }
+                non_duplicate_count = non_duplicate_count.saturating_add(1);
                 let result = execute_broker_action_with_jobs(
                     &action,
                     &runtime.broker,
@@ -1443,27 +1798,94 @@ async fn run_background_job(
                     Some(&handler),
                 )
                 .await;
-                result_blocks.push(format!("[{}]\n{}", action.tool_name(), result.message));
+                let summary_line = format!("[{}]\n{}", action.tool_name(), result.message);
+                let rendered_for_llm = format_tool_result_for_llm(action.tool_name(), &result);
+                executed_tool_summaries.push(summary_line);
+                executed_tool_details.push(rendered_for_llm.clone());
+                if let Some(key) = read_key {
+                    round_new_read_keys.push((key, rendered_for_llm.clone()));
+                }
+                for (index, call) in group_calls {
+                    results_by_index[index] = Some(LlmToolResult {
+                        call_id: call.id,
+                        tool_name: call.name,
+                        content: rendered_for_llm.clone(),
+                        is_error: !result.ok,
+                    });
+                }
             } else {
-                result_blocks.push(denial_message(&action, &peers));
+                non_duplicate_count = non_duplicate_count.saturating_add(1);
+                let denied = denial_message(&action, &peers);
+                executed_tool_summaries.push(denied.clone());
+                executed_tool_details.push(denied.clone());
+                for (index, call) in group_calls {
+                    results_by_index[index] = Some(LlmToolResult {
+                        call_id: call.id,
+                        tool_name: call.name,
+                        content: denied.clone(),
+                        is_error: true,
+                    });
+                }
             }
         }
-        if result_blocks.is_empty() {
+
+        for (key, rendered) in round_new_read_keys {
+            seen_read_calls.insert(key.clone());
+            seen_read_results.insert(key, rendered);
+        }
+
+        if duplicate_read_count > 0 && non_duplicate_count == 0 {
+            tracing::debug!(
+                round = round + 1,
+                job_id = job.id,
+                duplicate_read_count,
+                "breaking background tool loop after duplicate read-only round"
+            );
             break;
         }
-        messages.push(LlmMessage::assistant(if response.text.trim().is_empty() {
-            "백그라운드 작업 도구를 실행했습니다.".to_owned()
-        } else {
-            response.text.clone()
-        }));
-        messages.push(LlmMessage::user(format!(
-            "[도구 실행 결과 — background round {}]\n{}",
-            round + 1,
-            result_blocks.join("\n\n")
-        )));
+
+        let tool_results = results_by_index.into_iter().flatten().collect::<Vec<_>>();
+        if tool_results.is_empty() {
+            break;
+        }
+        messages.push(LlmMessage::assistant_tool_calls(
+            response.text.clone(),
+            round_calls,
+        ));
+        messages.push(LlmMessage::tool_results(tool_results));
     }
 
-    let final_text = strip_trailing_choice_blocks(&final_text);
+    let mut final_text = strip_trailing_choice_blocks(&final_text);
+    if final_text.trim().is_empty() && !executed_tool_summaries.is_empty() {
+        if cancellation.is_cancelled() {
+            return Err("cancelled".to_owned());
+        }
+        let synthesis_messages = build_synthesis_messages(&base_messages, &executed_tool_details);
+        match llm
+            .complete(
+                &synthesis_messages,
+                &[],
+                Some(BACKGROUND_MAX_TOKENS),
+                cancellation.clone(),
+            )
+            .await
+        {
+            Ok(synth) => {
+                final_text = strip_trailing_choice_blocks(&synth.text);
+            }
+            Err(LlmError::Cancelled) => return Err("cancelled".to_owned()),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    job_id = job.id,
+                    "background tool-free synthesis turn failed; falling back to tool summary"
+                );
+            }
+        }
+        if final_text.trim().is_empty() {
+            final_text = format_tool_summary_fallback(&executed_tool_summaries);
+        }
+    }
     if final_text.trim().is_empty() {
         Ok(format!(
             "백그라운드 작업 '{}'이(가) 완료되었습니다.",
@@ -1595,12 +2017,41 @@ fn peer_prompt_lines(peers: &[PeerInfo]) -> (String, String) {
     (agent_text, host_text)
 }
 
+fn is_hubbot_history_row(row: &Value) -> bool {
+    match row.get("room_id").and_then(Value::as_str).map(str::trim) {
+        None | Some("") => true,
+        Some(room_id) => room_id == HUBBOT_ROOM_ID,
+    }
+}
+
+fn row_numeric_id(row: &Value) -> Option<i64> {
+    row.get("id").and_then(Value::as_i64)
+}
+
+fn history_row_is_assistant(row: &Value) -> bool {
+    if let Some(role) = row.get("role").and_then(Value::as_str).map(str::trim) {
+        if role.eq_ignore_ascii_case("assistant") {
+            return true;
+        }
+        if role.eq_ignore_ascii_case("user") {
+            return false;
+        }
+    }
+    let from = row
+        .get("from_id")
+        .or_else(|| row.get("sender_id"))
+        .or_else(|| row.get("author_id"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    from == crate::tools::HUBBOT_ID
+}
+
 fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
-    rows.iter()
-        .rev()
-        .take(16)
-        .rev()
-        .filter_map(|row| {
+    let mut filtered: Vec<(usize, Option<i64>, String, bool)> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| is_hubbot_history_row(row))
+        .filter_map(|(idx, row)| {
             let text = row
                 .get("text")
                 .or_else(|| row.get("body"))
@@ -1611,16 +2062,26 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
             if text.is_empty() {
                 return None;
             }
-            let from = row
-                .get("from_id")
-                .or_else(|| row.get("sender_id"))
-                .or_else(|| row.get("author_id"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if from == crate::tools::HUBBOT_ID {
-                Some(LlmMessage::assistant(clip_chars(&text, 1_500)))
+            Some((
+                idx,
+                row_numeric_id(row),
+                text,
+                history_row_is_assistant(row),
+            ))
+        })
+        .collect();
+    if filtered.iter().any(|(_, id, _, _)| id.is_some()) {
+        filtered.sort_by_key(|(idx, id, _, _)| (id.is_some(), id.unwrap_or(0), *idx));
+    }
+    let start = filtered.len().saturating_sub(16);
+    filtered[start..]
+        .iter()
+        .map(|(_, _, text, is_assistant)| {
+            let clipped = clip_chars(text, 1_500);
+            if *is_assistant {
+                LlmMessage::assistant(clipped)
             } else {
-                Some(LlmMessage::user(clip_chars(&text, 1_500)))
+                LlmMessage::user(clipped)
             }
         })
         .collect()
@@ -2385,5 +2846,231 @@ mod tests {
         assert_eq!(stats_after_tier0.tier0_skips, 1);
         assert_eq!(stats_after_tier0.errors, 0);
         assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn history_messages_filters_other_rooms_sorts_desc_and_prefers_request_history() {
+        let mut desc_rows = vec![
+            json!({"id": 999, "room_id": "peer:bot1:bot2", "from_id": "bot1", "text": "봇끼리 DM 누수"}),
+            json!({"id": 998, "room_id": "grp:ops", "from_id": "human", "text": "그룹방 누수"}),
+            json!({"id": 997, "room_id": "task:42", "from_id": "bot2", "text": "업무방 누수"}),
+        ];
+        for id in (1..=20).rev() {
+            desc_rows.push(json!({
+                "id": id,
+                "room_id": HUBBOT_ROOM_ID,
+                "from_id": if id % 2 == 0 { crate::tools::HUBBOT_ID } else { "human" },
+                "text": format!("hubbot-msg-{id}")
+            }));
+        }
+        let parsed = history_messages(&desc_rows);
+        assert_eq!(parsed.len(), 16);
+        assert_eq!(parsed[0].content, "hubbot-msg-5");
+        assert_eq!(parsed[0].role, crate::llm::LlmRole::User);
+        assert_eq!(parsed[1].content, "hubbot-msg-6");
+        assert_eq!(parsed[1].role, crate::llm::LlmRole::Assistant);
+        assert_eq!(parsed[15].content, "hubbot-msg-20");
+        assert!(parsed.iter().all(|msg| !msg.content.contains("누수")));
+
+        // Verify role-tagged recentHubBotHistory rows preserve assistant/user roles.
+        let role_rows = vec![
+            json!({"role": "user", "content": "이전 질문"}),
+            json!({"role": "assistant", "content": "이전 답변"}),
+        ];
+        let parsed_roles = history_messages(&role_rows);
+        assert_eq!(parsed_roles.len(), 2);
+        assert_eq!(parsed_roles[0].role, crate::llm::LlmRole::User);
+        assert_eq!(parsed_roles[1].role, crate::llm::LlmRole::Assistant);
+
+        // Verify load_context prefers non-empty request.history over broker all-room recent_messages.
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("깔끔한 응답"))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [],
+                        "recent_messages": [
+                            {"id": 500, "room_id": "peer:4wey0xv9:fk6glpx2", "from_id": "4wey0xv9", "text": "오염된 봇 DM"},
+                            {"id": 499, "room_id": "direct:hubbot", "from_id": "human", "text": "브로커 구기록"}
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut req = turn_request("지금 상황 정리해줘", test_config(&llm.url("/v1")));
+        req.history = vec![
+            json!({"role": "user", "content": "직접 방 질문"}),
+            json!({"role": "assistant", "content": "직접 방 답변"}),
+        ];
+        let resp = engine.handle_turn(req).await;
+        assert!(resp.ok);
+        let recorded = llm.requests();
+        assert_eq!(recorded.len(), 1);
+        assert!(recorded[0].body.contains("직접 방 질문"));
+        assert!(recorded[0].body.contains("직접 방 답변"));
+        assert!(!recorded[0].body.contains("오염된 봇 DM"));
+        assert!(!recorded[0].body.contains("브로커 구기록"));
+    }
+
+    #[tokio::test]
+    async fn duplicate_read_only_tool_breaks_loop_early_and_synthesizes_real_answer() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                let body: Value = serde_json::from_str(&request.body).expect("llm request json");
+                if call == 0 {
+                    assert_eq!(body["max_tokens"], FOREGROUND_MAX_TOKENS);
+                    (200, openai_response_tool(&[("list_tasks", json!({}))]))
+                } else if call == 1 {
+                    // Round 2 must receive native tool_calls + role=tool messages, not synthetic text.
+                    let msgs = body["messages"].as_array().expect("messages");
+                    assert!(
+                        msgs.iter()
+                            .any(|m| m["role"] == "assistant" && m.get("tool_calls").is_some()),
+                        "expected native assistant tool_calls in {msgs:?}"
+                    );
+                    assert!(
+                        msgs.iter()
+                            .any(|m| m["role"] == "tool" && m["tool_call_id"] == "call_0"),
+                        "expected native role=tool message in {msgs:?}"
+                    );
+                    assert!(!request.body.contains("도구 실행을 요청했습니다."));
+                    // Repeat identical read-only call with empty text to trigger anti-loop break.
+                    (200, openai_response_tool(&[("list_tasks", json!({}))]))
+                } else {
+                    // Tool-free synthesis turn must omit tools and produce a real Korean answer.
+                    assert!(
+                        body.get("tools").is_none()
+                            || body["tools"].as_array().is_some_and(Vec::is_empty),
+                        "synthesis turn must be tool-free: {body}"
+                    );
+                    assert!(request.body.contains("배포 점검"));
+                    (
+                        200,
+                        openai_response_text("현재 진행 중인 업무는 1건(배포 점검)입니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": [], "recent_messages": []}))
+            } else if request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({
+                        "tasks": [
+                            {"id": 7, "title": "배포 점검", "status": "in_progress", "assignees": []}
+                        ],
+                        "counts": {"in_progress": 1}
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "승인·미응답 정리",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.text.contains("배포 점검"));
+        assert!(!response.text.contains("요청을 처리했습니다."));
+        // Round 0 (tool) + Round 1 (duplicate read -> early break) + Synthesis = 3 LLM calls, not 5+.
+        assert_eq!(llm.requests().len(), 3);
+        let task_hits = broker
+            .requests()
+            .into_iter()
+            .filter(|req| req.path.starts_with("/api/tasks"))
+            .count();
+        assert_eq!(
+            task_hits, 1,
+            "duplicate read-only tool must not re-hit broker"
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_round_zero_reply_without_tools_returns_fallback_not_stub() {
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("   "))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "현재 봇 현황 알려줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(
+            !response.ok,
+            "empty round-0 reply must return fallback ok=false"
+        );
+        assert!(response.text.is_empty());
+        assert!(!response.staged);
+        assert!(!response.detached);
+    }
+
+    #[tokio::test]
+    async fn empty_synthesis_after_tools_falls_back_to_korean_tool_summary() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (200, openai_response_tool(&[("list_tasks", json!({}))]))
+                } else {
+                    (200, openai_response_text("   "))
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": [], "recent_messages": []}))
+            } else if request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({
+                        "tasks": [
+                            {"id": 9, "title": "장애 복구", "status": "in_progress", "assignees": []}
+                        ],
+                        "counts": {"in_progress": 1}
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request("업무 알려줘", test_config(&llm.url("/v1"))))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.text.contains("업무 1건을 확인했습니다."));
+        assert!(!response.text.contains("요청을 처리했습니다."));
     }
 }

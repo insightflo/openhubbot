@@ -2,7 +2,10 @@ use crate::config::{HubBotConfig, canonical_provider_id};
 use crate::redact::SecretRedactor;
 use rig_core::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
 use rig_core::error::ProviderError;
-use rig_core::message::{AssistantContent, Message, ToolName};
+use rig_core::message::{
+    AssistantContent, AssistantMessage, CallId, Message, ToolCall, ToolFunction, ToolName,
+    ToolResult, ToolResultContent,
+};
 use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::ollama::OllamaConfig;
@@ -18,20 +21,35 @@ const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
 const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 
-/// Role of one simple text chat message.
+/// Role of one chat message passed into a completion turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LlmRole {
     System,
     User,
     Assistant,
+    Tool,
 }
 
-/// Provider-independent text message passed into one completion turn.
+/// One normalized tool execution result returned to the model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LlmToolResult {
+    pub call_id: String,
+    pub tool_name: String,
+    pub content: String,
+    #[serde(default)]
+    pub is_error: bool,
+}
+
+/// Provider-independent chat message passed into one completion turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LlmMessage {
     pub role: LlmRole,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_calls: Vec<LlmToolCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tool_results: Vec<LlmToolResult>,
 }
 
 impl LlmMessage {
@@ -39,6 +57,8 @@ impl LlmMessage {
         Self {
             role: LlmRole::System,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
         }
     }
 
@@ -46,6 +66,8 @@ impl LlmMessage {
         Self {
             role: LlmRole::User,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
         }
     }
 
@@ -53,6 +75,26 @@ impl LlmMessage {
         Self {
             role: LlmRole::Assistant,
             content: content.into(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+        }
+    }
+
+    pub fn assistant_tool_calls(content: impl Into<String>, tool_calls: Vec<LlmToolCall>) -> Self {
+        Self {
+            role: LlmRole::Assistant,
+            content: content.into(),
+            tool_calls,
+            tool_results: Vec::new(),
+        }
+    }
+
+    pub fn tool_results(tool_results: Vec<LlmToolResult>) -> Self {
+        Self {
+            role: LlmRole::Tool,
+            content: String::new(),
+            tool_calls: Vec::new(),
+            tool_results,
         }
     }
 
@@ -60,7 +102,48 @@ impl LlmMessage {
         match self.role {
             LlmRole::System => Message::system(self.content.clone()),
             LlmRole::User => Message::user(self.content.clone()),
-            LlmRole::Assistant => Message::assistant(self.content.clone()),
+            LlmRole::Assistant => {
+                if self.tool_calls.is_empty() {
+                    Message::assistant(self.content.clone())
+                } else {
+                    let mut parts = Vec::with_capacity(self.tool_calls.len() + 1);
+                    if !self.content.trim().is_empty() {
+                        parts.push(AssistantContent::text(self.content.clone()));
+                    }
+                    for call in &self.tool_calls {
+                        let name = ToolName::new(call.name.clone()).unwrap_or_else(|_| {
+                            ToolName::new("unknown_tool").expect("nonempty fallback tool name")
+                        });
+                        let function = ToolFunction::new(name, call.arguments.clone());
+                        parts.push(AssistantContent::ToolCall(ToolCall::from_wire(
+                            call.id.clone(),
+                            function,
+                        )));
+                    }
+                    Message::Assistant(AssistantMessage::new(parts))
+                }
+            }
+            LlmRole::Tool => {
+                if self.tool_results.is_empty() {
+                    return Message::user(self.content.clone());
+                }
+                let results = self
+                    .tool_results
+                    .iter()
+                    .map(|result| {
+                        let name = ToolName::new(result.tool_name.clone()).unwrap_or_else(|_| {
+                            ToolName::new("unknown_tool").expect("nonempty fallback tool name")
+                        });
+                        ToolResult {
+                            call: CallId::from_wire(result.call_id.clone()),
+                            name,
+                            content: vec![ToolResultContent::text(result.content.clone())],
+                            is_error: result.is_error,
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                Message::tool_results(results)
+            }
         }
     }
 }
@@ -612,5 +695,106 @@ mod tests {
             .expect("runtime")
             .block_on(client.complete(&[], &[], None, token));
         assert_eq!(result.expect_err("empty"), LlmError::EmptyMessages);
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_serializes_native_assistant_tool_calls_and_tool_results() {
+        let server = MockHttpServer::start(|_| {
+            (
+                200,
+                json!({
+                    "id":"chatcmpl-followup",
+                    "object":"chat.completion",
+                    "created":0,
+                    "model":"glm-5.3",
+                    "choices":[{
+                        "index":0,
+                        "message":{"role":"assistant","content":"모든 봇이 정상입니다."},
+                        "finish_reason":"stop"
+                    }],
+                    "usage":{"prompt_tokens":20,"completion_tokens":8,"total_tokens":28}
+                }),
+            )
+        })
+        .await;
+        let client = openai_client(server.url("/v1"), Duration::from_secs(2));
+        let response = client
+            .complete(
+                &[
+                    LlmMessage::system("Use tools."),
+                    LlmMessage::user("Check tasks and bots"),
+                    LlmMessage::assistant_tool_calls(
+                        "",
+                        vec![
+                            LlmToolCall {
+                                id: "call_list".to_owned(),
+                                name: "list_tasks".to_owned(),
+                                arguments: json!({"limit": 5}),
+                            },
+                            LlmToolCall {
+                                id: "call_status".to_owned(),
+                                name: "bot_status".to_owned(),
+                                arguments: json!({"verbose": true}),
+                            },
+                        ],
+                    ),
+                    LlmMessage::tool_results(vec![
+                        LlmToolResult {
+                            call_id: "call_list".to_owned(),
+                            tool_name: "list_tasks".to_owned(),
+                            content: "업무 2건".to_owned(),
+                            is_error: false,
+                        },
+                        LlmToolResult {
+                            call_id: "call_status".to_owned(),
+                            tool_name: "bot_status".to_owned(),
+                            content: "봇 3대 온라인".to_owned(),
+                            is_error: false,
+                        },
+                    ]),
+                ],
+                &test_tools(),
+                Some(1024),
+                CancellationToken::new(),
+            )
+            .await
+            .expect("followup completion");
+        assert_eq!(response.text, "모든 봇이 정상입니다.");
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        let messages = body["messages"].as_array().expect("messages array");
+
+        let assistant_msg = messages
+            .iter()
+            .find(|msg| msg["role"] == "assistant")
+            .expect("assistant tool_calls message");
+        let tool_calls = assistant_msg["tool_calls"]
+            .as_array()
+            .expect("assistant tool_calls array");
+        assert_eq!(tool_calls.len(), 2);
+        assert_eq!(tool_calls[0]["id"], "call_list");
+        assert_eq!(tool_calls[0]["function"]["name"], "list_tasks");
+        assert_eq!(tool_calls[1]["id"], "call_status");
+        assert_eq!(tool_calls[1]["function"]["name"], "bot_status");
+
+        let tool_msgs = messages
+            .iter()
+            .filter(|msg| msg["role"] == "tool")
+            .collect::<Vec<_>>();
+        assert_eq!(tool_msgs.len(), 2);
+        assert_eq!(tool_msgs[0]["tool_call_id"], "call_list");
+        assert!(
+            tool_msgs[0]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("업무 2건"))
+        );
+        assert_eq!(tool_msgs[1]["tool_call_id"], "call_status");
+        assert!(
+            tool_msgs[1]["content"]
+                .as_str()
+                .is_some_and(|c| c.contains("봇 3대 온라인"))
+        );
     }
 }
