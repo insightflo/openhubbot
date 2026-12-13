@@ -20716,21 +20716,30 @@ function mentionCandidatesForRoom(cfg, query = '') {
  return list;
 }
 function resolveReplyTargetPeerId(replyObj, cfg) {
- if (!replyObj || !replyObj.fromId || isMeSender(replyObj.fromId)) return null;
- const rawId = text(replyObj.fromId);
+ const senderId = replyObj ? (replyObj.fromId != null ? replyObj.fromId : replyObj.from_id) : null;
+ if (!senderId || isMeSender(senderId)) return null;
+ const rawId = text(senderId).trim();
+ if (!rawId) return null;
+ const activeTargets = cfg && Array.isArray(cfg.sendTargets) ? cfg.sendTargets : [];
  const peer = peers().find(p => p.id === rawId);
+ let targetId = rawId;
  if (peer && isHost(peer)) {
   const children = hostChildren(peer.id);
-  const inRoom = cfg && Array.isArray(cfg.members) ? children.find(c => cfg.members.includes(c.id)) : null;
-  if (inRoom) return inRoom.id;
-  if (children.length) return children[0].id;
+  const inActiveTargets = activeTargets.length
+   ? children.find(c => activeTargets.includes(c.id) && !isMuted(c))
+   : null;
+  if (!inActiveTargets) return null;
+  targetId = inActiveTargets.id;
  }
- return rawId;
+ const targetPeer = peers().find(p => p.id === targetId);
+ if (isMuted(targetPeer)) return null;
+ if (activeTargets.length && !activeTargets.includes(targetId)) return null;
+ return targetId;
 }
-function resolveEffectiveTargets(textVal, cfg) {
+function resolveEffectiveTargets(textVal, cfg, replyObj = ktmReplyTo) {
  if (!cfg || (cfg.type !== 'all' && cfg.type !== 'group' && cfg.type !== 'peer_pair')) return {targets:cfg ? cfg.sendTargets : [],mentioned:false,replyScoped:false};
  const str = text(textVal);
- const replyPeerId = resolveReplyTargetPeerId(ktmReplyTo, cfg);
+ const replyPeerId = resolveReplyTargetPeerId(replyObj, cfg);
  if (!str.includes('@')) {
   if (replyPeerId) return {targets:[replyPeerId],mentioned:false,replyScoped:true};
   return {targets:cfg.sendTargets,mentioned:false,replyScoped:false};
@@ -26643,11 +26652,8 @@ if ($('ktmThreadForm')) {
   const cfg = roomConfig(activeRoomId);
   const idx = lastRenderedRoomThreadIndex || buildReplyThreadsIndex(lastRenderedRoomTimeline);
   const rootItem = idx.getRootItem(activeThreadRootId);
-  const resolved = resolveEffectiveTargets(bodyText, cfg);
-  let sendTargets = resolved.targets;
-  if (!sendTargets.length && rootItem && rootItem.fromId && !rootItem.fromMe) {
-   sendTargets = [rootItem.fromId];
-  }
+  const resolved = resolveEffectiveTargets(bodyText, cfg, rootItem || null);
+  const sendTargets = resolved.targets;
   if (!sendTargets.length) {
    status('ktmThreadStatus', t('전송할 대상 봇이 없습니다.', 'No target bots available.'));
    return;

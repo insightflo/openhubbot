@@ -1951,7 +1951,8 @@ interface ListPeersRequest {
 
 interface SendMessageRequest {
   from_id: PeerId;
-  to_id: PeerId;
+  to_id?: PeerId;
+  to?: PeerId;
   text: string;
   room_id?: string;
   reply_to_id?: number;
@@ -9275,6 +9276,31 @@ function resolveRecipient(address: string): PeerWithAlias | null {
   return null;
 }
 
+// When a caller replies (`reply_to_id`) without specifying an explicit peer
+// recipient (or passing the room ID itself as `to_id`), fall back to the
+// parent message's sender — while refusing cross-room leaks and self-replies.
+function resolveReplyFallbackRecipient(
+  replyToId: number | null,
+  roomId: string | null,
+  fromId: string,
+): { targetId: string; roomId: string | null } | null {
+  if (!replyToId || !Number.isInteger(replyToId) || replyToId <= 0) return null;
+  const parent = db.query("SELECT from_id, room_id FROM messages WHERE id = ?").get(replyToId) as {
+    from_id: string | null;
+    room_id: string | null;
+  } | null;
+  if (!parent) return null;
+  const normalizedRoom = typeof roomId === "string" && roomId.trim() ? roomId.trim() : null;
+  const parentRoom = typeof parent.room_id === "string" && parent.room_id.trim() ? parent.room_id.trim() : null;
+  if (normalizedRoom && parentRoom && parentRoom !== normalizedRoom) return null;
+  const parentFromId = typeof parent.from_id === "string" ? parent.from_id.trim() : "";
+  if (!parentFromId || parentFromId === fromId) return null;
+  return {
+    targetId: parentFromId,
+    roomId: normalizedRoom || parentRoom || null,
+  };
+}
+
 function normalizeAlias(value: unknown): string | null {
   if (value === undefined || value === null) {
     return null;
@@ -10410,19 +10436,23 @@ function handleSendMessage(
     host_id: string | null;
   } | null;
   const rawBody = body as unknown as Record<string, unknown>;
+  const rawToId = (typeof body.to_id === "string" && body.to_id.trim())
+    ? body.to_id.trim()
+    : (typeof rawBody.to === "string" ? rawBody.to.trim() : "");
   const hubBotRoomCandidate = normalizeRoomId(rawBody.room_id);
-  if (isHubBotTargetAddress(body.to_id, hubBotRoomCandidate)) {
+  const replyToId = normalizeReplyToId(rawBody.reply_to_id);
+  if (isHubBotTargetAddress(rawToId, hubBotRoomCandidate)) {
     return handleHubBotSendMessage({
       from_id: body.from_id,
       from_alias: sender?.alias ?? (body.from_id === "dashboard" ? "Dashboard" : null),
       from_role: sender?.role ?? (body.from_id === "dashboard" ? "human" : null),
       text: body.text,
       attachments: resolveAttachmentIds(body.attachments),
-      reply_to_id: normalizeReplyToId(rawBody.reply_to_id),
+      reply_to_id: replyToId,
       voice_call: typeof rawBody.voice_call === "boolean" ? rawBody.voice_call : undefined,
     });
   }
-  let roomId = normalizeRoomId(rawBody.room_id);
+  let roomId = hubBotRoomCandidate;
   assertPeerRoomParticipant(roomId, body.from_id, sender);
   const isSystemNote = rawBody.system_note === true;
   if (!isSystemNote && sender && sender.id !== "dashboard") {
@@ -10443,24 +10473,56 @@ function handleSendMessage(
     if (senderStatusChanged) broadcastSnapshot();
   }
 
+  let effectiveToId = rawToId;
+  let usedReplyFallback = false;
+  const needsReplyFallback = !rawToId || (roomId !== null && rawToId === roomId);
+  if (needsReplyFallback && replyToId) {
+    const replyFallback = resolveReplyFallbackRecipient(replyToId, roomId, body.from_id);
+    if (replyFallback) {
+      effectiveToId = replyFallback.targetId;
+      usedReplyFallback = true;
+      if (!roomId && replyFallback.roomId) {
+        roomId = replyFallback.roomId;
+      }
+    } else {
+      return { ok: false, error: "to_id is required when reply target cannot be resolved" };
+    }
+  }
+  if (!effectiveToId) {
+    return { ok: false, error: "to_id is required" };
+  }
+  if (isHubBotTargetAddress(effectiveToId, roomId)) {
+    return handleHubBotSendMessage({
+      from_id: body.from_id,
+      from_alias: sender?.alias ?? (body.from_id === "dashboard" ? "Dashboard" : null),
+      from_role: sender?.role ?? (body.from_id === "dashboard" ? "human" : null),
+      text: body.text,
+      attachments: resolveAttachmentIds(body.attachments),
+      reply_to_id: replyToId,
+      voice_call: typeof rawBody.voice_call === "boolean" ? rawBody.voice_call : undefined,
+    });
+  }
+
   // Preserve exact-ID compatibility, then resolve a human-readable alias. A host
   // address resolves to the host's representative agent (see resolveRecipient).
   let target: PeerWithAlias | null = null;
   try {
-    target = resolveRecipient(body.to_id);
+    target = resolveRecipient(effectiveToId);
   } catch (error) {
     if (!(error instanceof PeerNotFoundError)) throw error;
     return { ok: false, error: error.message };
   }
   if (!target) {
-    return { ok: false, error: `Peer ${body.to_id} not found` };
+    return { ok: false, error: `Peer ${effectiveToId} not found` };
+  }
+  if (usedReplyFallback && target.id === body.from_id) {
+    return { ok: false, error: "Cannot auto-route reply to sender" };
   }
   if (isPeerMuted(body.from_id) || (target.id !== "dashboard" && isPeerMuted(target.id))) {
     return { ok: false, error: "peer_muted: peer is currently paused (muted)" };
   }
 
   const attachments = resolveAttachmentIds(body.attachments);
-  const replyToId = normalizeReplyToId(rawBody.reply_to_id);
   const proactive = rawBody.proactive === true || rawBody.proactive === 1 || rawBody.proactive === "true";
   // Bot-to-bot ping-pong loop circuit breaker (never blocks human operators).
   const senderRole = (sender?.role ?? "").toLowerCase();
@@ -16580,7 +16642,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             }
           }
           const attachments = resolveAttachmentIds(body.attachments);
-          const roomId = normalizeRoomId(body.room_id);
+          let roomId = normalizeRoomId(body.room_id);
           const replyToId = normalizeReplyToId(body.reply_to_id);
           if (isHubBotTargetAddress(body.to_id, roomId)) {
             if (!Array.isArray(body.to_ids)) {
@@ -16661,11 +16723,59 @@ async function route(req: Request, url: URL): Promise<Response> {
             }
             return Response.json({ ok: true, sent, count: sent.length, from_id: fromId, from_alias: fromAlias, room_id: roomId, reply_to_id: replyToId }, { status: 201 });
           }
-          if (typeof body.to_id !== "string") {
+          if (body.to_id !== undefined && body.to_id !== null && typeof body.to_id !== "string") {
             throw new RequestValidationError("to_id and text must be strings");
           }
-          const target = resolveRecipient(body.to_id);
+          const rawToId = typeof body.to_id === "string" ? body.to_id.trim() : "";
+          let effectiveToId = rawToId;
+          let usedReplyFallback = false;
+          const needsReplyFallback = !rawToId || (roomId !== null && rawToId === roomId);
+          if (needsReplyFallback && replyToId) {
+            const replyFallback = resolveReplyFallbackRecipient(replyToId, roomId, fromId);
+            if (replyFallback) {
+              effectiveToId = replyFallback.targetId;
+              usedReplyFallback = true;
+              if (!roomId && replyFallback.roomId) {
+                roomId = replyFallback.roomId;
+                assertPeerRoomParticipant(roomId, fromId, apiSenderPeer);
+              }
+            } else {
+              throw new RequestValidationError("to_id and text must be strings");
+            }
+          }
+          if (!effectiveToId) {
+            throw new RequestValidationError("to_id and text must be strings");
+          }
+          if (isHubBotTargetAddress(effectiveToId, roomId)) {
+            const hubBotResult = handleHubBotSendMessage({
+              from_id: fromId,
+              from_alias: fromAlias,
+              from_role: fromId === "dashboard" ? "human" : (getPeer(fromId)?.role ?? null),
+              text: typeof body.text === "string" ? body.text : "",
+              attachments,
+              reply_to_id: replyToId,
+              voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
+            });
+            if (!hubBotResult.ok) {
+              return Response.json({ error: hubBotResult.error }, { status: 400 });
+            }
+            return Response.json({
+              ok: true,
+              id: hubBotResult.message_id,
+              from_id: fromId,
+              from_alias: fromAlias,
+              to_id: HUBBOT_ID,
+              to_alias: HUBBOT_NAME,
+              room_id: HUBBOT_ROOM_ID,
+              reply_to_id: replyToId,
+              ...(hubBotResult.accepted_as ? { accepted_as: hubBotResult.accepted_as } : {}),
+            }, { status: 201 });
+          }
+          const target = resolveRecipient(effectiveToId);
           if (!target) throw new PeerNotFoundError("Peer not found");
+          if (usedReplyFallback && target.id === fromId) {
+            throw new RequestValidationError("Cannot auto-route reply to sender");
+          }
           if (isPeerMuted(target.id)) {
             return Response.json(
               { error: "peer_muted", message: `${target.alias || target.id} is paused (muted). Resume it before sending.` },
