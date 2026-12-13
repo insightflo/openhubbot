@@ -587,6 +587,15 @@ fn looks_like_unbacked_confirmation_reply(text: &str) -> bool {
     {
         return true;
     }
+    // Engine-only batch-result headers. `confirm_pending_batch` emits
+    // "✅/⚠️/❌ 확인된 N건..." exclusively after REAL tool execution inside
+    // the confirm path, which returns before this loop ever sees a reply —
+    // so a text-only reply here can only be a few-shot-copied fake
+    // execution claim and must be caught unconditionally.
+    if text.contains("✅ 확인된 ") || text.contains("⚠️ 확인된 ") || text.contains("❌ 확인된 ")
+    {
+        return true;
+    }
     if text.contains('🔎')
         && (text.contains("확인해 주시면")
             || text.contains("진행할까요")
@@ -611,6 +620,7 @@ fn looks_like_unbacked_confirmation_reply(text: &str) -> bool {
     let has_structured_preview_fields = (text.contains("호스트:")
         && (text.contains("CLI:")
             || text.contains("새 봇 별칭:")
+            || text.contains("별칭:")
             || text.contains("하위 에이전트:")))
         || (text.contains("방 이름:")
             && (text.contains("초기 참여자:") || text.contains("참여자:")));
@@ -1887,10 +1897,11 @@ impl HubBotEngine {
                     );
                     messages.push(LlmMessage::assistant(response.text.clone()));
                     messages.push(LlmMessage::user(
-                        "방금 응답은 실제 도구를 호출하지 않고 확인 문구만 텍스트로 작성했습니다. \
-                         실행 전 확인 카드는 시스템이 도구 호출을 받아 자동으로 생성합니다. \
-                         확인 문구를 직접 쓰지 말고 지금 즉시 해당하는 실행 도구(예: add_host_cli_bot, register_host_agent, \
-                         create_room, update_room, delete_room, create_and_assign_task, update_task, send_message_to_bot 등)를 호출하세요."
+                        "방금 응답은 실제 도구를 호출하지 않고 확인·실행 완료 문구만 텍스트로 작성했습니다. \
+                         실행 전 확인 카드와 실제 실행 결과는 시스템이 도구 호출을 받아 자동으로 처리합니다. \
+                         완료 문구나 확인 문구를 직접 쓰지 말고 지금 즉시 해당하는 실행 도구 \
+                         (add_host_cli_bot, register_host_agent, create_room, update_room, delete_room, \
+                         create_and_assign_task, update_task, send_message_to_bot 등)를 호출하세요."
                             .to_owned(),
                     ));
                     continue;
@@ -3503,6 +3514,60 @@ fn is_history_confirmation_prompt(text: &str) -> bool {
         || text.starts_with("[이전 확인 안내]")
 }
 
+/// Neutralize engine execution-batch boilerplate in an assistant history row.
+/// Rows produced by `confirm_pending_batch` open with a batch-result header
+/// ("✅ 확인된 N건을 모두 실행했습니다...") followed by numbered preview
+/// subheaders ("1. ...합니다") and the broker's factual outcome lines. Left
+/// verbatim in few-shot history, that template taught the model to emit a
+/// fake execution claim with zero tool calls (RSI Round 5, S14). Only the
+/// bare factual outcome sentences survive — the header and numbered
+/// subheaders are dropped, joined by newlines with NO fixed prefix and NO
+/// uniform opener (so no new engine-emitted template can be mimicked),
+/// clipped to 320 chars. Non-batch rows are returned unchanged.
+fn neutralize_history_execution_boilerplate(text: &str) -> String {
+    const BATCH_HEADERS: [&str; 3] = ["✅ 확인된 ", "⚠️ 확인된 ", "❌ 확인된 "];
+    const MAX_NEUTRALIZED_CHARS: usize = 320;
+    let trimmed = text.trim();
+    if !BATCH_HEADERS
+        .iter()
+        .any(|header| trimmed.starts_with(header))
+    {
+        return text.to_owned();
+    }
+    // Drop the batch header line, then drop numbered preview subheaders
+    // ("1. ...합니다") while keeping every other non-empty line — these are
+    // the factual outcome sentences produced by the real broker execution.
+    let outcomes: Vec<&str> = trimmed
+        .lines()
+        .skip(1)
+        .map(str::trim)
+        .filter(|line| {
+            if line.is_empty() {
+                return false;
+            }
+            let digit_end = line.bytes().take_while(u8::is_ascii_digit).count();
+            let is_numbered_subheader = digit_end > 0 && line[digit_end..].starts_with(". ");
+            !is_numbered_subheader
+        })
+        .collect();
+    if outcomes.is_empty() {
+        // No outcome lines extracted: fall back to the first non-empty line
+        // with the batch header prefix stripped cleanly, so the row still
+        // reads as ordinary prose instead of an engine template.
+        let fallback = trimmed
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let stripped = BATCH_HEADERS
+            .iter()
+            .find_map(|header| fallback.strip_prefix(header))
+            .unwrap_or(fallback);
+        return clip_chars(stripped, MAX_NEUTRALIZED_CHARS);
+    }
+    clip_chars(&outcomes.join("\n"), MAX_NEUTRALIZED_CHARS)
+}
+
 fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
     let mut filtered: Vec<(usize, Option<i64>, String, bool)> = rows
         .iter()
@@ -3553,7 +3618,16 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
     kept[start..]
         .iter()
         .map(|(text, is_assistant)| {
-            let clipped = clip_chars(text, 1_500);
+            // Assistant execution-batch rows are neutralized so no
+            // engine-emitted "✅ 확인된 N건..." template ever re-enters the
+            // few-shot history as a mimicry source, while every factual
+            // past outcome stays visible to the model.
+            let owned = if *is_assistant {
+                neutralize_history_execution_boilerplate(text)
+            } else {
+                (*text).to_owned()
+            };
+            let clipped = clip_chars(&owned, 1_500);
             if *is_assistant {
                 LlmMessage::assistant(clipped)
             } else {
@@ -5072,6 +5146,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_then_act_fake_execution_claim_triggers_retry_and_stages_write_tools() {
+        // S14 replay: two read-only rounds, then in write-only phase the
+        // model emits a fake "✅ 확인된 2건을 모두 실행했습니다..." claim with
+        // zero tool calls. The engine catches it, fires the one-shot
+        // corrective retry with the write-only toolset, and the model then
+        // calls the real write tools — 4 LLM calls total.
+        let fake_claim = "✅ 확인된 2건을 모두 실행했습니다. (성공 2건)\n1. 맥대표에게 메시지를 보냅니다...\n맥대표에게 메시지를 보냈습니다.";
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    0 => (200, openai_response_tool(&[("list_tasks", json!({}))])),
+                    1 => (
+                        200,
+                        openai_response_tool(&[("read_room_messages", json!({}))]),
+                    ),
+                    2 => {
+                        assert!(
+                            request.body.contains("충분한 조회 결과를 확보했습니다"),
+                            "round 3 must carry the write-only nudge: {}",
+                            request.body
+                        );
+                        (200, openai_response_text(fake_claim))
+                    }
+                    _ => {
+                        assert!(
+                            request
+                                .body
+                                .contains("완료 문구나 확인 문구를 직접 쓰지 말고"),
+                            "corrective retry nudge must reach the model: {}",
+                            request.body
+                        );
+                        (
+                            200,
+                            openai_response_tool(&[
+                                (
+                                    "send_message_to_bot",
+                                    json!({"bot_id": "bot-11", "text": "블로커 확인 요청"}),
+                                ),
+                                (
+                                    "update_task",
+                                    json!({"task_id": 7, "status": "in_progress"}),
+                                ),
+                            ]),
+                        )
+                    }
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [
+                            {"id": "human", "role": "human", "status": "online"},
+                            {"id": "bot-11", "role": "bot", "status": "online"}
+                        ],
+                        "rooms": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path.starts_with("/api/tasks") && request.method == "GET" {
+                (
+                    200,
+                    json!({
+                        "tasks": [
+                            {"id": 7, "title": "배포 점검", "status": "queued", "assignees": []}
+                        ],
+                        "counts": {"queued": 1}
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "task:7 상황 확인하고 봇에게 코멘트 남겨서 진행시켜",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(
+            response.staged,
+            "retry must stage the real write tools: {response:?}"
+        );
+        assert!(
+            !response.text.contains("✅ 확인된 "),
+            "the fake execution claim must never ship: {}",
+            response.text
+        );
+        assert_eq!(llm.requests().len(), 4, "expected 4 LLM calls");
+    }
+
+    #[tokio::test]
     async fn fake_confirmation_plain_text_triggers_single_self_correction_retry_and_stages_tool() {
         let llm_calls = Arc::new(AtomicUsize::new(0));
         let llm = {
@@ -5388,14 +5563,13 @@ mod tests {
             hubbot_row("user", "진행해"),
         ];
         let parsed = history_messages(&rows);
-        // Card+ack pairs are dropped; request, execution summary and the
-        // non-bare follow-up all survive.
+        // Card+ack pairs are dropped; request, neutralized execution summary
+        // and the non-bare follow-up all survive.
         assert_eq!(parsed.len(), 3, "{parsed:?}");
         assert_eq!(parsed[0].content, "운영방 만들어줘");
-        assert_eq!(
-            parsed[1].content,
-            "✅ 확인된 1건을 모두 실행했습니다.\n그룹방 '운영방'을(를) 만들었습니다."
-        );
+        // The execution-batch row is neutralized: the batch header is dropped
+        // and only the bare factual outcome sentence survives.
+        assert_eq!(parsed[1].content, "그룹방 '운영방'을(를) 만들었습니다.");
         assert_eq!(
             parsed[2].content,
             "참여자에 봇도 넣어줄래? 방 이름은 유지하고"
@@ -5405,8 +5579,52 @@ mod tests {
                 !msg.content.contains("확인이 필요합니다")
                     && !msg.content.contains("[이전 확인 안내]")
                     && !msg.content.contains("[선택지]")
+                    && !msg.content.contains("확인된 ")
             }),
-            "no confirmation boilerplate may survive: {parsed:?}"
+            "no confirmation or execution-batch boilerplate may survive: {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn history_messages_neutralizes_execution_batch_boilerplate_while_keeping_facts() {
+        let rows = vec![
+            hubbot_row("user", "승인 카드 기록하고 마케팅 협업방 만들어줘"),
+            hubbot_row(
+                "assistant",
+                "✅ 확인된 2건을 모두 실행했습니다. (성공 2건)\n\n1. 승인 카드 #1 결정을 기록합니다\n승인 카드 #1 결정을 기록했습니다.\n\n2. 그룹방 '마케팅 협업방'을(를) 만듭니다\n그룹방 '마케팅 협업방'을(를) 만들었습니다.",
+            ),
+            hubbot_row("user", "고마워"),
+        ];
+        let parsed = history_messages(&rows);
+        assert_eq!(parsed.len(), 3, "{parsed:?}");
+        let batch_row = &parsed[1].content;
+        assert!(
+            !batch_row.contains("✅ 확인된 "),
+            "batch-result header must not survive: {batch_row}"
+        );
+        assert!(
+            !batch_row.contains("처리 완료: "),
+            "no fixed engine prefix may be stamped back in: {batch_row}"
+        );
+        assert_eq!(
+            batch_row,
+            "승인 카드 #1 결정을 기록했습니다.\n그룹방 '마케팅 협업방'을(를) 만들었습니다."
+        );
+
+        // Header-only fallback: extraction finds no outcome lines, so the
+        // first non-empty line ships with the header prefix stripped.
+        let fallback_rows = vec![hubbot_row(
+            "assistant",
+            "⚠️ 확인된 3건 중 2건 성공 · 1건 실패했습니다.",
+        )];
+        let fallback = history_messages(&fallback_rows);
+        assert_eq!(fallback[0].content, "3건 중 2건 성공 · 1건 실패했습니다.");
+
+        // Non-batch assistant rows pass through unchanged.
+        let plain_rows = vec![hubbot_row("assistant", "오늘 회의는 3시입니다.")];
+        assert_eq!(
+            history_messages(&plain_rows)[0].content,
+            "오늘 회의는 3시입니다."
         );
     }
 
@@ -5495,6 +5713,36 @@ mod tests {
         // Structured preview fields paired with a preview verb do trigger.
         assert!(looks_like_unbacked_confirmation_reply(
             "호스트 'OpenBot-Mac'에 '코덱스비서' 봇을 추가합니다\n호스트: OpenBot-Mac\nCLI: codex\n새 봇 별칭: 코덱스비서"
+        ));
+        // The short-form "별칭:" label also counts as a structured preview
+        // field, but only behind the verb/ask gate.
+        assert!(looks_like_unbacked_confirmation_reply(
+            "호스트 'OpenBot-Mac'에 '코덱스비서' 봇을 등록합니다\n호스트: OpenBot-Mac\n별칭: 코덱스비서"
+        ));
+        assert!(!looks_like_unbacked_confirmation_reply(
+            "호스트: OpenBot-Mac\n별칭: 코덱스비서\nCLI: codex"
+        ));
+
+        // Engine-only batch-result headers (RSI Round 5): these are emitted
+        // exclusively by confirm_pending_batch after real execution, so any
+        // text-only reply carrying them is a fake execution claim.
+        assert!(looks_like_unbacked_confirmation_reply(
+            "✅ 확인된 2건을 모두 실행했습니다. (성공 2건)\n1. 맥대표에게 메시지를 보냅니다...\n맥대표에게 메시지를 보냈습니다."
+        ));
+        assert!(looks_like_unbacked_confirmation_reply(
+            "⚠️ 확인된 2건 중 1건 성공"
+        ));
+        assert!(looks_like_unbacked_confirmation_reply(
+            "❌ 확인된 1건 실행 실패"
+        ));
+        // Read-only summaries and status texts never contain the emoji
+        // batch header, so they stay immune.
+        assert!(!looks_like_unbacked_confirmation_reply("✅ 정상"));
+        assert!(!looks_like_unbacked_confirmation_reply(
+            "호스트: OpenBot-Mac\nCLI: codex, claude"
+        ));
+        assert!(!looks_like_unbacked_confirmation_reply(
+            "방 이름: 해커톤 진행방\n참여자: 헌터, 맥대표"
         ));
     }
 
