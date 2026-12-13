@@ -300,6 +300,12 @@ class BrokerPushCrudTests(unittest.TestCase):
         self.assertEqual(1, snap["topology_edges"][0]["undelivered"])
         self.assertEqual(pushed, snap["recent_messages"][0])
         self.post("/mark-message-delivered", {"id": message["id"]})
+        delivered_ev = self.event(stream, "message_delivered")
+        self.assertEqual([message["id"]], delivered_ev["ids"])
+        self.assertEqual(
+            [{"id": message["id"], "room_id": pushed.get("room_id"), "to_id": peer["id"]}],
+            delivered_ev["items"],
+        )
         self.assertEqual(0, self.event(stream, "snapshot")["stats"]["messages_undelivered"])
         self.request("PATCH", "/api/peers/" + peer["id"], {"summary": "updated"})
         self.assertEqual("updated", self.event(stream, "snapshot")["peers"][0]["summary"])
