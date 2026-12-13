@@ -4064,13 +4064,18 @@ function hubBotInternalHubSettings(): {
 
 function buildHubBotInternalContext(): Record<string, unknown> {
   const config = loadHubBotConfig(hubBotSettingStore);
+  // Dossier rows (dossier/fact) are serialized exactly once, under `dossiers` —
+  // never twice. The Rust engine chains memories+dossiers, so an ID appearing
+  // in both would be double-fed to the model.
+  const dossiers = hubBotOps.listDossierMemories();
+  const dossierIds = new Set(dossiers.map((d) => d.id));
   return {
     config: publicHubBotConfig(hubBotSettingStore),
     mode: deriveHubBotMode(config),
     peers: hubBotHostObject.listPeers(),
     tasks: slimInternalContextTasks(),
     rooms: listInternalContextRooms(),
-    memories: hubBotOps.listMemories(true),
+    memories: hubBotOps.listMemories(true).filter((m) => !dossierIds.has(m.id)),
     skills: hubBotSkills.listSkills(),
     routines: hubBotRoutines.listRoutines({ includeRuns: true, runsLimit: HUBBOT_ROUTINE_KEEP_RUNS }),
     briefing: hubBotOps.computeBriefing(),
@@ -4078,7 +4083,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     // Additive mighty-ops context keys (strictly optional for older clients).
     pending_approvals: listHumanApprovals(50, "pending"),
     hub_settings: hubBotInternalHubSettings(),
-    dossiers: hubBotOps.listDossierMemories(),
+    dossiers,
   };
 }
 

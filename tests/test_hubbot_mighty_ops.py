@@ -849,6 +849,76 @@ class ThreeTierMemoryTests(MightyOpsTestCase):
         self.assertFalse(all_memories[standalone["id"]]["active"])
         self.assertEqual(all_memories[standalone["id"]]["superseded_by"], replacement["id"])
 
+    def test_context_memories_and_dossiers_have_zero_id_overlap(self) -> None:
+        self.create_memory(
+            "PiPi 상태 브리프",
+            "PiPi 최신 상태 요약.",
+            kind="dossier",
+            scope="ckldym48",
+            upsert_by_scope=True,
+        )
+        self.create_memory(
+            "PiPi 팩트",
+            "PiPi 관련 팩트.",
+            kind="fact",
+            scope="PiPi",
+            upsert_by_scope=True,
+        )
+        self.create_memory("카논 규칙", "항상 지키는 규칙", kind="canon")
+        self.create_memory("실수 교훈", "되풀이하지 말 것", kind="mistake")
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        memory_ids = {m["id"] for m in context["memories"]}
+        dossier_ids = {d["id"] for d in context["dossiers"]}
+        self.assertEqual(memory_ids & dossier_ids, set())
+
+        dossier_kinds = {d.get("kind") for d in context["dossiers"]}
+        self.assertIn("dossier", dossier_kinds)
+        self.assertIn("fact", dossier_kinds)
+        memory_kinds = {m.get("kind") for m in context["memories"]}
+        self.assertIn("canon", memory_kinds)
+        self.assertIn("mistake", memory_kinds)
+        self.assertNotIn("dossier", memory_kinds)
+        self.assertNotIn("fact", memory_kinds)
+
+    def test_same_title_dossier_upsert_across_scopes_supersedes_older(self) -> None:
+        first = self.create_memory(
+            "PiPi 상태 브리프",
+            "첫 브리프 (ckldym48 스코프).",
+            kind="dossier",
+            scope="ckldym48",
+            upsert_by_scope=True,
+        )
+        # Same-title `fact` row must never be superseded by dossier logic.
+        fact = self.create_memory(
+            "PiPi 상태 브리프",
+            "같은 제목의 팩트 행.",
+            kind="fact",
+            scope="fact-scope",
+            upsert_by_scope=True,
+        )
+        second = self.create_memory(
+            "PiPi 상태 브리프",
+            "최신 브리프 (PiPi 스코프).",
+            kind="dossier",
+            scope="PiPi",
+            upsert_by_scope=True,
+        )
+
+        all_memories = {m["id"]: m for m in self.user_memories()}
+        self.assertFalse(all_memories[first["id"]]["active"])
+        self.assertEqual(all_memories[first["id"]]["superseded_by"], second["id"])
+        self.assertTrue(all_memories[second["id"]]["active"])
+        self.assertIsNone(all_memories[second["id"]]["superseded_by"])
+        self.assertTrue(all_memories[fact["id"]]["active"])
+        self.assertIsNone(all_memories[fact["id"]]["superseded_by"])
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        active_dossier_titles = [d["title"] for d in context["dossiers"] if d.get("kind") == "dossier"]
+        self.assertEqual(active_dossier_titles, ["PiPi 상태 브리프"])
+
     def test_ttl_and_expires_at_lifecycle(self) -> None:
         now_ms = int(time.time() * 1000)
         ttl_memory = self.create_memory("임시 규칙", "1시간 동안만 유효", ttl_hours=1)
