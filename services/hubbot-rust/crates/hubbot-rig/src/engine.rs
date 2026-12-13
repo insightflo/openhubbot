@@ -18,13 +18,16 @@ use crate::jobs::{
     HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool,
     format_job_start_ack, format_jobs_context_block,
 };
-use crate::llm::{HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolResult};
+use crate::llm::{
+    HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
+};
 use crate::skills::render_active_skills_section;
 use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_live_preflight_error,
     action_preview_lines_with_context, action_summary_with_context, denial_message,
-    evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions, parse_peer_infos,
-    parse_tool_call, resolve_requester_display_label, resolve_room_display_label,
+    evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions,
+    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
+    resolve_requester_display_label, resolve_room_display_label,
 };
 use chrono::DateTime;
 use hubbot_policy_core::{
@@ -566,6 +569,45 @@ fn option_number_with_selection_verb(text: &str) -> bool {
                     return true;
                 }
             }
+        }
+    }
+    false
+}
+
+/// Deterministic matcher for a text-only reply that mimics the staged
+/// confirmation-card boilerplate (header, choice menu, or "확인해 주시면…
+/// 진행할까요" phrasing) without any tool call behind it. Real cards are
+/// always produced by the system after tool calls, so a match here means the
+/// model few-shot-copied the pattern from history and nothing was staged.
+fn looks_like_unbacked_confirmation_reply(text: &str) -> bool {
+    if text.contains("실행 전 확인이 필요합니다") || text.contains("✅ 확인 · 바로 실행")
+    {
+        return true;
+    }
+    text.contains('🔎')
+        && (text.contains("확인해 주시면")
+            || text.contains("진행할까요")
+            || text.contains("바로 실행"))
+}
+
+/// Whether the CURRENT user turn explicitly asked to omit the revise note
+/// ("메모 없이", "without note", …). A revise decision always requires a
+/// note; when the user forbade one, the model must never fabricate it, so
+/// the engine refuses the decision deterministically before staging.
+fn user_turn_explicitly_omits_revise_note(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    for token in [
+        "메모 없이",
+        "메모없이",
+        "사유 없이",
+        "사유없이",
+        "코멘트 없이",
+        "without note",
+        "without a note",
+        "no note",
+    ] {
+        if lowered.contains(token) {
+            return true;
         }
     }
     false
@@ -1759,6 +1801,9 @@ impl HubBotEngine {
         let mut executed_tool_summaries: Vec<String> = Vec::new();
         let mut needs_truncation_retry = false;
         let mut read_only_rounds_completed: usize = 0;
+        let mut retried_fake_confirmation = false;
+        let mut write_only_phase = false;
+        let mut active_tools: Vec<LlmToolDef> = tools.clone();
 
         for round in 0..MAX_TOOL_ROUNDS {
             if cancellation.is_cancelled() {
@@ -1772,7 +1817,7 @@ impl HubBotEngine {
                 );
             }
             let response = llm
-                .complete(&messages, &tools, None, cancellation.clone())
+                .complete(&messages, &active_tools, None, cancellation.clone())
                 .await
                 .map_err(|error| match error {
                     LlmError::Cancelled => TurnExecutionError::Cancelled,
@@ -1788,8 +1833,40 @@ impl HubBotEngine {
                     );
                     last_text.clear();
                     needs_truncation_retry = true;
-                } else if !response.text.trim().is_empty() {
+                } else if !response.text.trim().is_empty()
+                    && !looks_like_unbacked_confirmation_reply(&response.text)
+                {
+                    // A text-only reply that mimics the confirmation-card
+                    // boilerplate never becomes `last_text`: nothing was
+                    // staged, so shipping the header would lie to the user.
+                    // The retry below (or synthesis fallback) replaces it.
                     last_text = response.text.clone();
+                }
+                // Deterministic self-correction: the model few-shot-copied
+                // the staged-card boilerplate from history and wrote a fake
+                // confirmation prompt without calling any tool. Exactly one
+                // retry per turn pushes a corrective nudge so the model
+                // either calls the real execution tool or answers plainly.
+                if pending_confirmation.is_empty()
+                    && !retried_fake_confirmation
+                    && !entered_work_phase.load(Ordering::SeqCst)
+                    && looks_like_unbacked_confirmation_reply(&response.text)
+                    && round + 1 < MAX_TOOL_ROUNDS
+                {
+                    retried_fake_confirmation = true;
+                    tracing::warn!(
+                        round = round + 1,
+                        "fake confirmation text-only reply; retrying once with corrective nudge"
+                    );
+                    messages.push(LlmMessage::assistant(response.text.clone()));
+                    messages.push(LlmMessage::user(
+                        "방금 응답은 실제 도구를 호출하지 않고 확인 문구만 텍스트로 작성했습니다. \
+                         실행 전 확인 카드는 시스템이 도구 호출을 받아 자동으로 생성합니다. \
+                         확인 문구를 직접 쓰지 말고 지금 즉시 해당하는 실행 도구(예: add_host_cli_bot, register_host_agent, \
+                         create_room, update_room, delete_room, create_and_assign_task, update_task, send_message_to_bot 등)를 호출하세요."
+                            .to_owned(),
+                    ));
+                    continue;
                 }
                 break;
             }
@@ -1866,6 +1943,30 @@ impl HubBotEngine {
                     && !user_turn_requests_approval_decision(&request.text)
                 {
                     let guidance = "현재 사용자 메시지는 승인·거절 실행 요청이 아니라 현황 확인/질문입니다. decide_approval을 호출하지 말고, 대기 중인 승인 카드의 제목·요청자·내용을 포함해 사용자가 요청한 현황을 바로 답변해 주세요.";
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    executed_tool_summaries.push(guidance.to_owned());
+                    executed_tool_details.push(guidance.to_owned());
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: guidance.to_owned(),
+                            is_error: true,
+                        });
+                    }
+                    continue;
+                }
+                // Deterministic guard: the user explicitly asked for a revise
+                // "without a note", but revise always requires one. The model
+                // must never fabricate a note to bypass the empty-note rule,
+                // so refuse before staging and ask the user for the reason.
+                if let HubBotAction::DecideApproval { decision, .. } = &action
+                    && !is_unattended_routine
+                    && decision == "revise"
+                    && user_turn_explicitly_omits_revise_note(&request.text)
+                {
+                    let guidance = "사용자가 메모 없이 수정 요청을 지시했습니다. 수정 요청(revise)은 수정 사유(메모)가 필수이며, 메모를 임의로 지어내서는 안 됩니다. 사용자에게 메모 없이는 처리할 수 없음을 안내하고 수정 사유를 요청하세요.";
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
                     executed_tool_summaries.push(guidance.to_owned());
@@ -2108,16 +2209,29 @@ impl HubBotEngine {
                 && !round_starts_work
                 && pending_confirmation.len() == pending_confirmation_before_round
                 && denied_count == denied_before_round;
+            let mut entering_write_only_phase = false;
             if round_is_pure_read_only {
                 read_only_rounds_completed = read_only_rounds_completed.saturating_add(1);
-                if read_only_rounds_completed >= MAX_READ_ONLY_FOREGROUND_ROUNDS {
+                if read_only_rounds_completed >= MAX_READ_ONLY_FOREGROUND_ROUNDS
+                    && !write_only_phase
+                {
+                    // Two pure-read rounds hold every needed live datum, so
+                    // the next (and last) round drops the 12 read-inspection
+                    // tools but keeps every write/coordination tool: pure-read
+                    // turns answer immediately (still 3 LLM calls total),
+                    // read-then-act turns can still execute in Round 3.
+                    write_only_phase = true;
+                    entering_write_only_phase = true;
+                    active_tools = tools
+                        .iter()
+                        .filter(|tool| !is_read_only_inspection_tool(&tool.name))
+                        .cloned()
+                        .collect();
                     tracing::info!(
                         round = round + 1,
                         read_only_rounds_completed,
-                        "breaking foreground tool loop after read-only round budget; forcing tool-free synthesis"
+                        "entering final action-or-answer round with read-inspection tools removed"
                     );
-                    last_text.clear();
-                    break;
                 }
             }
 
@@ -2130,6 +2244,12 @@ impl HubBotEngine {
                 round_calls,
             ));
             messages.push(LlmMessage::tool_results(tool_results));
+            if entering_write_only_phase {
+                messages.push(LlmMessage::user(
+                    "충분한 조회 결과를 확보했습니다. 추가 조회 도구는 더 이상 호출하지 마세요. 단순 현황·질의 답변이면 도구 호출 없이 지금 바로 간결하게 요약해 답하고, 사용자가 요청한 실행·조율·변경 작업이 있으면 지금 즉시 해당하는 실행 도구를 호출하세요."
+                        .to_owned(),
+                ));
+            }
         }
 
         if !pending_confirmation.is_empty() {
@@ -3343,6 +3463,46 @@ fn history_row_is_assistant(row: &Value) -> bool {
     from == crate::tools::HUBBOT_ID
 }
 
+/// Collapse a prior assistant confirmation-card message into a compact
+/// neutral summary. Staged cards land verbatim in `recent_messages` as
+/// "🔎 실행 전 확인이 필요합니다. …\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
+/// keeping that boilerplate in the prompt few-shot-conditions real models
+/// into writing fake confirmation cards as plain text without tool calls.
+/// A bare "[선택지]" alone is not enough (bot decision menus use it too);
+/// the confirmation header or a "[선택지]" paired with "✅ 확인" must appear.
+fn sanitize_history_assistant_message(text: &str) -> Option<String> {
+    let has_header = text.contains("실행 전 확인이 필요합니다");
+    let has_choice_menu = text.contains("[선택지]") && text.contains("✅ 확인");
+    if !has_header && !has_choice_menu {
+        return None;
+    }
+    let mut cleaned = strip_trailing_choice_blocks(text);
+    if !has_header {
+        return Some(clip_chars(
+            &format!("[이전 확인 안내] {}", cleaned.trim()),
+            240,
+        ));
+    }
+    // Drop the header line(s): "🔎 실행 전 확인이 필요합니다." plus the
+    // "(총 N건 일괄 실행)" variant and any immediately following warning
+    // lines so only the proposed-action content survives.
+    let body: Vec<&str> = cleaned
+        .lines()
+        .skip_while(|line| {
+            let line = line.trim();
+            line.starts_with("🔎")
+                || line.starts_with("⚠️")
+                || line.is_empty()
+                || line.contains("실행 전 확인이 필요합니다")
+        })
+        .collect::<Vec<_>>();
+    cleaned = body.join("\n").trim().to_owned();
+    if cleaned.is_empty() {
+        return Some("[이전 확인 안내] (내용 없음)".to_owned());
+    }
+    Some(clip_chars(&format!("[이전 확인 안내] {}", cleaned), 240))
+}
+
 fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
     let mut filtered: Vec<(usize, Option<i64>, String, bool)> = rows
         .iter()
@@ -3375,6 +3535,9 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
         .iter()
         .map(|(_, _, text, is_assistant)| {
             let clipped = clip_chars(text, 1_500);
+            if *is_assistant && let Some(sanitized) = sanitize_history_assistant_message(&clipped) {
+                return LlmMessage::assistant(sanitized);
+            }
             if *is_assistant {
                 LlmMessage::assistant(clipped)
             } else {
@@ -4732,14 +4895,36 @@ mod tests {
                 } else {
                     let body: Value =
                         serde_json::from_str(&request.body).expect("llm request json");
+                    let tools = body["tools"].as_array().cloned().unwrap_or_default();
+                    assert!(!tools.is_empty(), "final round keeps write tools: {body}");
+                    for name in [
+                        "list_peers",
+                        "list_rooms",
+                        "read_room_messages",
+                        "search_messages",
+                        "fleet_health_audit",
+                        "list_tasks",
+                        "list_routines",
+                        "list_memories",
+                        "list_pending_approvals",
+                        "list_background_jobs",
+                        "ops_self_audit",
+                        "list_host_capabilities",
+                    ] {
+                        assert!(
+                            !tools.iter().any(|tool| tool["function"]["name"] == name),
+                            "read-inspection tool {name} must be dropped on the final round: {body}"
+                        );
+                    }
                     assert!(
-                        body.get("tools").is_none()
-                            || body["tools"].as_array().is_some_and(Vec::is_empty),
-                        "budget synthesis must be tool-free: {body}"
+                        tools
+                            .iter()
+                            .any(|tool| tool["function"]["name"] == "send_message_to_bot"),
+                        "write/coordination tools must stay available: {body}"
                     );
                     assert!(
                         request.body.contains("충분한 조회 결과를 확보했습니다"),
-                        "synthesis must carry the no-more-tools nudge: {}",
+                        "final round must carry the no-more-lookup nudge: {}",
                         request.body
                     );
                     (
@@ -4779,8 +4964,9 @@ mod tests {
             .await;
         assert!(response.ok, "unexpected response: {response:?}");
         assert!(response.text.contains("최종 답변"));
-        // Round 0 + Round 1 (budget break) + tool-free synthesis = 3 LLM calls,
-        // never the full 5-round loop.
+        // Round 0 + Round 1 (read budget) + final action-or-answer round
+        // (tool call absent, plain answer) = 3 LLM calls, never the full
+        // 5-round loop.
         assert_eq!(llm.requests().len(), 3);
         assert_eq!(
             broker
@@ -4797,6 +4983,346 @@ mod tests {
                 .filter(|req| req.path.starts_with("/api/hubbot/memories"))
                 .count(),
             1
+        );
+    }
+
+    #[tokio::test]
+    async fn read_then_act_turn_can_stage_write_tools_after_two_read_rounds() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (200, openai_response_tool(&[("list_tasks", json!({}))]))
+                } else if call == 1 {
+                    (
+                        200,
+                        openai_response_tool(&[("read_room_messages", json!({}))]),
+                    )
+                } else {
+                    assert!(
+                        request.body.contains("충분한 조회 결과를 확보했습니다"),
+                        "final round must carry the action-or-answer nudge: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_tool(&[
+                            (
+                                "send_message_to_bot",
+                                json!({"bot_id": "bot-11", "text": "블로커 확인 요청"}),
+                            ),
+                            (
+                                "update_task",
+                                json!({"task_id": 7, "status": "in_progress"}),
+                            ),
+                        ]),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else if request.path.starts_with("/api/tasks") && request.method == "GET" {
+                (
+                    200,
+                    json!({
+                        "tasks": [
+                            {"id": 7, "title": "배포 점검", "status": "queued", "assignees": []}
+                        ],
+                        "counts": {"queued": 1}
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "task:7 상황 확인하고 봇에게 코멘트 남겨서 진행시켜",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.staged, "write tools must stage: {response:?}");
+        assert_eq!(llm.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn fake_confirmation_plain_text_triggers_single_self_correction_retry_and_stages_tool() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_text(
+                            "🔎 실행 전 확인이 필요합니다.\n방 만들기 grp:ops\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소",
+                        ),
+                    )
+                } else {
+                    assert!(
+                        request.body.contains("확인 문구를 직접 쓰지 말고"),
+                        "corrective nudge must reach the model: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_tool(&[(
+                            "create_room",
+                            json!({"name": "운영방", "members": ["bot-11"]}),
+                        )]),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [
+                            {"id": "human", "role": "human", "status": "online"},
+                            {"id": "bot-11", "role": "bot", "status": "online"}
+                        ],
+                        "rooms": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "운영방 만들어줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(
+            response.staged,
+            "retry must stage the real tool: {response:?}"
+        );
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn fake_confirmation_retry_exhausted_never_ships_fake_header() {
+        let fake_text = "🔎 실행 전 확인이 필요합니다.\n방 만들기 grp:ops\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
+        let llm = MockHttpServer::start(move |_| (200, openai_response_text(fake_text))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "운영방 만들어줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(!response.staged, "nothing may be staged: {response:?}");
+        assert!(
+            !response.text.contains("실행 전 확인이 필요합니다"),
+            "the raw fake header must never ship: {}",
+            response.text
+        );
+        // Exactly one retry, then give up without lying.
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn revise_decision_refused_when_user_explicitly_says_without_note_even_if_llm_fabricates_note()
+     {
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_tool(&[(
+                    "decide_approval",
+                    json!({
+                        "approval_id": 7,
+                        "decision": "revise",
+                        "note": "모델이 지어낸 수정 사유"
+                    }),
+                )]),
+            )
+        })
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [{"id": "human", "role": "human", "status": "online"}],
+                        "pending_approvals": [
+                            {"id": 7, "status": "pending", "title": "배포 승인"}
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "7번 카드 메모 없이 수정 요청으로 처리해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(
+            !response.staged,
+            "fabricated-note revise must not stage: {response:?}"
+        );
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|request| request.path.starts_with("/api/approvals")),
+            "no approval decision may be sent"
+        );
+    }
+
+    #[test]
+    fn sanitize_history_assistant_message_strips_confirmation_boilerplate() {
+        let card = "🔎 실행 전 확인이 필요합니다.\n방 만들기 grp:ops (참여자 bot-11)\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
+        let sanitized = sanitize_history_assistant_message(card).expect("card must be sanitized");
+        assert!(sanitized.starts_with("[이전 확인 안내] "), "{sanitized}");
+        assert!(
+            sanitized.contains("grp:ops"),
+            "proposed action survives: {sanitized}"
+        );
+        assert!(
+            !sanitized.contains("실행 전 확인이 필요합니다"),
+            "{sanitized}"
+        );
+        assert!(!sanitized.contains("[선택지]"), "{sanitized}");
+        assert!(!sanitized.contains("✅"), "{sanitized}");
+
+        let batch = "🔎 실행 전 확인이 필요합니다. (총 2건 일괄 실행)\n1. 방 만들기\n2. 업무 배정\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
+        let sanitized = sanitize_history_assistant_message(batch).expect("batch sanitized");
+        assert!(sanitized.contains("방 만들기"), "{sanitized}");
+        assert!(!sanitized.contains("총 2건"), "{sanitized}");
+
+        // A bare decision-card menu (no confirmation header) is untouched.
+        assert_eq!(
+            sanitize_history_assistant_message("[선택지]\n1. 승인\n2. 반려"),
+            None
+        );
+        assert_eq!(sanitize_history_assistant_message("평범한 이전 답변"), None);
+
+        // The ~240-char clip keeps the prompt compact.
+        let long_body = format!("🔎 실행 전 확인이 필요합니다.\n{}", "긴내용".repeat(200));
+        let sanitized =
+            sanitize_history_assistant_message(&long_body).expect("long card sanitized");
+        assert!(sanitized.chars().count() <= 241, "{sanitized}");
+    }
+
+    #[test]
+    fn looks_like_unbacked_confirmation_reply_matches_only_boilerplate() {
+        assert!(looks_like_unbacked_confirmation_reply(
+            "🔎 실행 전 확인이 필요합니다."
+        ));
+        assert!(looks_like_unbacked_confirmation_reply(
+            "확인해 주시면 바로 진행하겠습니다.\n✅ 확인 · 바로 실행"
+        ));
+        assert!(looks_like_unbacked_confirmation_reply("🔎 진행할까요?"));
+        assert!(!looks_like_unbacked_confirmation_reply(
+            "확인된 업무 목록을 정리해 드릴게요."
+        ));
+        assert!(!looks_like_unbacked_confirmation_reply(""));
+    }
+
+    #[test]
+    fn user_turn_explicitly_omits_revise_note_matches_phrases() {
+        for text in [
+            "메모 없이 수정해줘",
+            "메모없이 처리해",
+            "사유 없이 revise 해줘",
+            "사유없이 처리",
+            "코멘트 없이 수정 요청",
+            "Please revise without note",
+            "revise without a note",
+            "revise, no note",
+        ] {
+            assert!(user_turn_explicitly_omits_revise_note(text), "{text}");
+        }
+        for text in ["수정 요청으로 처리해줘", "note를 포함해 revise 해줘", ""] {
+            assert!(!user_turn_explicitly_omits_revise_note(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn read_only_tool_names_match_action_set() {
+        let read_actions = vec![
+            HubBotAction::ListPeers,
+            HubBotAction::ListRooms {
+                kind: None,
+                q: None,
+            },
+            HubBotAction::ReadRoomMessages {
+                room_id: None,
+                peer: None,
+                limit: None,
+            },
+            HubBotAction::SearchMessages {
+                query: "q".to_owned(),
+                room_id: None,
+                from_id: None,
+                since_hours: None,
+                limit: None,
+            },
+            HubBotAction::FleetHealthAudit,
+            HubBotAction::ListTasks {
+                bot_id: None,
+                status: None,
+                limit: None,
+            },
+            HubBotAction::ListRoutines,
+            HubBotAction::ListMemories,
+            HubBotAction::ListPendingApprovals,
+            HubBotAction::ListBackgroundJobs {
+                status: None,
+                limit: None,
+            },
+            HubBotAction::OpsSelfAudit,
+            HubBotAction::ListHostCapabilities { host_id: None },
+        ];
+        for action in &read_actions {
+            assert!(is_read_only_action(action), "{}", action.tool_name());
+        }
+        let action_names: HashSet<&str> = read_actions.iter().map(|a| a.tool_name()).collect();
+        let definitions = hubbot_tool_definitions();
+        let tool_names: HashSet<&str> = definitions
+            .iter()
+            .filter(|tool| is_read_only_inspection_tool(&tool.name))
+            .map(|tool| tool.name.as_str())
+            .collect();
+        assert_eq!(
+            action_names, tool_names,
+            "tools::is_read_only_inspection_tool and engine::is_read_only_action drifted"
         );
     }
 

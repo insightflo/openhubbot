@@ -633,6 +633,29 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
     }
 }
 
+/// The exact set of pure read/inspection tool names whose availability is
+/// dropped after the foreground read-only round budget so the final
+/// action-or-answer round can still call write/coordination tools. Must stay
+/// 1:1 with the engine's `is_read_only_action` variant set —
+/// `read_only_tool_names_match_action_set` (engine tests) enforces parity.
+pub fn is_read_only_inspection_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "list_peers"
+            | "list_rooms"
+            | "read_room_messages"
+            | "search_messages"
+            | "fleet_health_audit"
+            | "list_tasks"
+            | "list_routines"
+            | "list_memories"
+            | "list_pending_approvals"
+            | "list_background_jobs"
+            | "ops_self_audit"
+            | "list_host_capabilities"
+    )
+}
+
 /// LLM tool definitions for the complete COO tool surface.
 pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
     vec![
@@ -1015,7 +1038,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "decide_approval",
-            "대기 중인 사람 승인 카드를 승인·거절·수정 지시로 결정합니다.",
+            "대기 중인 사람 승인 카드를 승인·거절·수정 지시로 결정합니다. revise는 수정 사유(note)가 필수이며, 사용자가 사유를 주지 않았거나 '메모 없이'를 명시한 경우 note를 지어내지 말고 사용자에게 수정 사유를 요청하세요.",
             schema_object(
                 json!({
                     "approval_id": int_schema("승인 카드 ID"),
@@ -3896,6 +3919,19 @@ pub async fn action_live_preflight_error(
     if let Some(error) = action_preflight_error(action, ctx, sender_id) {
         return Some(error);
     }
+    // Real broker snapshots carry a mode/hub_settings/briefing marker. On
+    // those, an empty `pending_approvals` is authoritative (zero pending
+    // cards), so refuse decide_approval upfront instead of staging a card
+    // that can only fail with a 404 at the broker. Bare unit-test contexts
+    // keep the sync "unknown" semantics above.
+    if let HubBotAction::DecideApproval { approval_id, .. } = action
+        && ctx.pending_approvals.is_empty()
+        && (!ctx.mode.is_empty() || !ctx.hub_settings.is_null() || !ctx.briefing.is_null())
+    {
+        return Some(format!(
+            "⛔ 현재 대기 중인 승인 카드가 없어 승인 카드 #{approval_id}을(를) 처리할 수 없습니다."
+        ));
+    }
     let host_target = match action {
         HubBotAction::RegisterHostAgent { host_id, .. }
         | HubBotAction::AddHostCliBot { host_id, .. } => host_id,
@@ -4275,7 +4311,10 @@ pub async fn execute_broker_action_with_jobs(
             bot_ids,
         } => {
             if target == "room_all" && bot_ids.is_empty() {
-                return match broker.send_message("all", text, Some("all")).await {
+                // `resolveRecipient('all')` 404s on the broker, so the room
+                // broadcast goes to the dashboard recipient scoped to the
+                // `all` public room instead of a nonexistent `all` peer.
+                return match broker.send_message("dashboard", text, Some("all")).await {
                     Ok(response) => {
                         let message_id = message_id_from_response(&response);
                         ActionExecutionResult::success(
@@ -7252,6 +7291,66 @@ mod tests {
             error.contains("호스트 상태를 확인하지 못했습니다"),
             "error: {error}"
         );
+    }
+
+    #[tokio::test]
+    async fn live_preflight_refuses_decide_approval_when_real_broker_has_zero_pending_approvals() {
+        let (client, server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+        let decide = HubBotAction::DecideApproval {
+            approval_id: 6,
+            decision: "approve".to_owned(),
+            note: None,
+            selected_option: None,
+        };
+        // A real broker snapshot (mode="chat") with zero pending approvals
+        // must refuse decide_approval before staging — approval #6 cannot
+        // exist, so a staged card could only fail at the broker.
+        let mut real_ctx = coo_context();
+        real_ctx.mode = "chat".to_owned();
+        real_ctx.pending_approvals = Vec::new();
+        let error = action_live_preflight_error(&decide, &real_ctx, &client, "dashboard")
+            .await
+            .expect("zero pending approvals on a real broker must be refused");
+        assert!(error.contains("대기 중인 승인 카드가 없"), "error: {error}");
+        assert!(error.contains("#6"), "error: {error}");
+
+        // Bare unit-test contexts (no mode/hub_settings/briefing marker)
+        // keep the sync "unknown" semantics and never hit the broker.
+        let before = server.requests().len();
+        assert!(
+            action_live_preflight_error(&decide, &coo_context(), &client, "dashboard")
+                .await
+                .is_none(),
+            "backward compatibility: bare contexts keep unknown semantics"
+        );
+        assert_eq!(server.requests().len(), before);
+    }
+
+    #[tokio::test]
+    async fn broadcast_room_all_targets_dashboard_recipient_in_all_room() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/messages");
+            (200, json!({"message_id": 42}))
+        })
+        .await;
+        let action = HubBotAction::BroadcastMessage {
+            text: "전체 공지".to_owned(),
+            target: "room_all".to_owned(),
+            bot_ids: Vec::new(),
+        };
+        let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+        assert!(result.ok, "result: {:?}", result);
+        let body = &server.requests()[0].body;
+        assert!(
+            body.contains("\"to_id\":\"dashboard\""),
+            "must target the dashboard recipient, not a 404-ing 'all' peer: {body}"
+        );
+        assert!(
+            body.contains("\"room_id\":\"all\""),
+            "must scope the message to the 'all' public room: {body}"
+        );
+        assert!(!body.contains("\"to_id\":\"all\""), "body: {body}");
     }
 
     #[tokio::test]
