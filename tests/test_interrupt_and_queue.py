@@ -169,6 +169,119 @@ class BrokerInterruptAndQueueCancelTests(unittest.TestCase):
         self.assertEqual(conf_code, 409)
         self.assertEqual(conf_res.get("error"), "already_delivered")
 
+    def _collect_dashboard_sse_events(self, wanted: list[str], action, settle_s: float = 0.5) -> list[tuple[str, object]]:
+        """Subscribe to the dashboard SSE stream, run `action`, collect named events."""
+        collected: list[tuple[str, object]] = []
+        done = threading.Event()
+
+        def _reader() -> None:
+            req = urllib.request.Request(
+                f"{self.base}/api/stream",
+                headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/event-stream"},
+            )
+            try:
+                with urllib.request.urlopen(req, timeout=6.0) as resp:
+                    ev_name = ""
+                    for raw in resp:
+                        line = raw.decode("utf-8", errors="replace").strip()
+                        if line.startswith("event:"):
+                            ev_name = line[6:].strip()
+                        elif line.startswith("data:") and ev_name:
+                            try:
+                                payload = json.loads(line[5:].strip())
+                            except Exception:
+                                payload = None
+                            collected.append((ev_name, payload))
+                            ev_name = ""
+                            if all(name in [n for n, _ in collected] for name in wanted):
+                                break
+            except Exception:
+                pass
+            finally:
+                done.set()
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        time.sleep(settle_s)
+        action()
+        t.join(timeout=8.0)
+        return collected
+
+    def test_delete_message_broadcasts_sse_message_deleted(self) -> None:
+        _, bot = self._req("POST", "/api/peers", {"alias": "SseDelBot", "role": "peer", "summary": "Bot"})
+        bot_id = bot["id"]
+        code, msg = self._req("POST", "/api/messages", {"to_id": bot_id, "text": "SSE 삭제 이벤트용 메시지"})
+        self.assertEqual(code, 201)
+        message_id = msg["id"]
+
+        def _cancel() -> None:
+            del_code, del_res = self._req("DELETE", f"/api/messages/{message_id}")
+            self.assertEqual(del_code, 200)
+            self.assertTrue(del_res["ok"])
+
+        events = self._collect_dashboard_sse_events(["message_deleted"], _cancel)
+        deleted = [payload for name, payload in events if name == "message_deleted"]
+        self.assertTrue(deleted, "Expected SSE message_deleted event on successful DELETE")
+        payload = deleted[0]
+        self.assertEqual(payload["id"], message_id)
+        self.assertEqual(payload["to_id"], bot_id)
+        self.assertIn("from_id", payload)
+        self.assertIn("room_id", payload)
+
+    def test_poll_and_read_broadcast_sse_message_delivered_only_on_transition(self) -> None:
+        _, bot = self._req("POST", "/api/peers", {"alias": "SseDeliveredBot", "role": "peer", "summary": "Bot"})
+        bot_id = bot["id"]
+        code, msg = self._req("POST", "/api/messages", {"to_id": bot_id, "text": "SSE 전달 이벤트용 메시지"})
+        self.assertEqual(code, 201)
+        message_id = msg["id"]
+
+        def _poll() -> None:
+            poll_code, _poll_res = self._req("POST", "/poll-messages", {"id": bot_id})
+            self.assertEqual(poll_code, 200)
+
+        events = self._collect_dashboard_sse_events(["message_delivered"], _poll)
+        delivered_events = [payload for name, payload in events if name == "message_delivered"]
+        self.assertEqual(len(delivered_events), 1)
+        payload = delivered_events[0]
+        self.assertEqual(payload["ids"], [message_id])
+        self.assertEqual(payload["items"][0]["id"], message_id)
+        self.assertEqual(payload["items"][0]["to_id"], bot_id)
+
+        # Already-delivered rows must NOT emit another message_delivered event.
+        def _poll_again() -> None:
+            self._req("POST", "/poll-messages", {"id": bot_id})
+
+        events_after = self._collect_dashboard_sse_events(["never"], _poll_again, settle_s=0.8)
+        self.assertEqual(
+            [name for name, _ in events_after if name == "message_delivered"],
+            [],
+            "message_delivered must only fire on 0 -> 1 transitions",
+        )
+
+    def test_mark_message_delivered_route_and_read_are_idempotent_for_sse(self) -> None:
+        _, bot = self._req("POST", "/api/peers", {"alias": "SseReadBot", "role": "peer", "summary": "Bot"})
+        bot_id = bot["id"]
+        code, msg = self._req("POST", "/api/messages", {"to_id": bot_id, "text": "읽음 처리 이벤트용"})
+        self.assertEqual(code, 201)
+        message_id = msg["id"]
+
+        def _mark() -> None:
+            mark_code, _ = self._req("POST", "/mark-message-delivered", {"id": message_id})
+            self.assertEqual(mark_code, 200)
+
+        events = self._collect_dashboard_sse_events(["message_delivered"], _mark)
+        delivered_events = [payload for name, payload in events if name == "message_delivered"]
+        self.assertEqual(len(delivered_events), 1)
+        self.assertEqual(delivered_events[0]["ids"], [message_id])
+
+        # Re-reading an already-delivered id (e.g. /api/messages/read) must stay silent.
+        def _read_again() -> None:
+            read_code, _ = self._req("POST", "/api/messages/read", {"ids": [message_id]})
+            self.assertEqual(read_code, 200)
+
+        events_after = self._collect_dashboard_sse_events(["never"], _read_again, settle_s=0.8)
+        self.assertEqual([name for name, _ in events_after if name == "message_delivered"], [])
+
     def test_literal_backslash_n_is_unescaped_while_preserving_code_and_windows_paths(self) -> None:
         _, bot = self._req("POST", "/api/peers", {"alias": "MacRep", "role": "openbot", "summary": "Bot"})
         bot_id = bot["id"]
