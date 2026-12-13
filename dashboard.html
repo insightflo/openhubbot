@@ -10630,6 +10630,26 @@ function connect(epoch) {
    }
   } catch { status('globalError', 'Could not read a live message event.'); }
  });
+ stream.addEventListener('message_deleted', event => {
+  if (epoch !== generation || source !== stream) return;
+  try {
+   const payload = JSON.parse(event.data); if (!payload || typeof payload !== 'object') return;
+   const idNum = Number(payload.id);
+   if (!Number.isFinite(idNum) || idNum <= 0) return;
+   purgeMessageIdFromLocalState(idNum);
+   renderFlow(); renderSelectedMessages(); renderMessengerIfOpen(); updateUnreadBadge();
+  } catch { status('globalError', 'Could not read a message deletion event.'); }
+ });
+ stream.addEventListener('message_delivered', event => {
+  if (epoch !== generation || source !== stream) return;
+  try {
+   const payload = JSON.parse(event.data); if (!payload || typeof payload !== 'object') return;
+   const ids = Array.isArray(payload.ids) ? payload.ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
+   if (!ids.length) return;
+   for (const idNum of ids) settleMessageDeliveredInLocalState(idNum);
+   renderFlow(); renderSelectedMessages(); renderMessengerIfOpen(); updateUnreadBadge();
+  } catch { status('globalError', 'Could not read a message delivery event.'); }
+ });
  stream.onerror = async () => { if (epoch !== generation || source !== stream) return; wasDisconnected = true; setConnection(false); if (probing) return; probing = true; try { await refresh(epoch); } catch (error) { if (epoch === generation) status('globalError', error.message); } finally { probing = false; } };
 }
 function syncSelectionControls() {
@@ -16233,6 +16253,22 @@ function purgeMessageIdFromLocalState(messageId) {
   latest = {...latest, recent_messages: latest.recent_messages.filter(m => !m || Number(m.id) !== idNum)};
  }
 }
+function settleMessageDeliveredInLocalState(messageId) {
+ const idNum = Number(messageId);
+ if (!Number.isFinite(idNum) || idNum <= 0) return;
+ const markDeliveredRow = m => (m && Number(m.id) === idNum && !delivered(m)) ? {...m, delivered: 1} : m;
+ for (const [k, list] of roomHistoryCache.entries()) {
+  if (Array.isArray(list) && list.some(m => m && Number(m.id) === idNum && !delivered(m))) {
+   roomHistoryCache.set(k, list.map(markDeliveredRow));
+  }
+ }
+ if (displayed && Array.isArray(displayed.recent_messages)) {
+  displayed = {...displayed, recent_messages: displayed.recent_messages.map(markDeliveredRow)};
+ }
+ if (latest && Array.isArray(latest.recent_messages)) {
+  latest = {...latest, recent_messages: latest.recent_messages.map(markDeliveredRow)};
+ }
+}
 async function cancelQueuedMessage(messageId, btnEl) {
  if (btnEl) btnEl.disabled = true;
  try {
@@ -16243,10 +16279,18 @@ async function cancelQueuedMessage(messageId, btnEl) {
   await refresh();
  } catch (error) {
   if (error && error.status === 409) {
+   settleMessageDeliveredInLocalState(messageId);
+   renderFlow(); renderSelectedMessages(); renderMessengerIfOpen();
    const msg = t('이미 전달된 메시지입니다.', 'Message was already delivered.');
    showToast(msg, 'warn');
    status('ktmStatus', msg, 'error');
    await refresh();
+  } else if (error && error.status === 404) {
+   purgeMessageIdFromLocalState(messageId);
+   renderFlow(); renderSelectedMessages(); renderMessengerIfOpen();
+   const goneMsg = t('이미 삭제된 메시지입니다.', 'Message was already removed.');
+   showToast(goneMsg, 'warn');
+   status('ktmStatus', goneMsg, 'error');
   } else {
    const errMsg = (error && error.message) ? error.message : t('전송 취소 실패', 'Failed to cancel queued message');
    showToast(errMsg, 'warn');
@@ -16267,16 +16311,17 @@ async function cancelAllQueuedMessagesForRoom(pendingMessages, btnEl) {
   const results = await Promise.allSettled(
    list.map(m => api('/api/messages/' + encodeURIComponent(String(m.id)), { method: 'DELETE' }).then(() => m.id))
   );
-  for (const res of results) {
+  results.forEach((res, idx) => {
    if (res.status === 'fulfilled') {
     okCount += 1;
     purgeMessageIdFromLocalState(res.value);
    } else if (res.reason && res.reason.status === 409) {
     conflictCount += 1;
+    settleMessageDeliveredInLocalState(list[idx] && list[idx].id);
    } else if (!failMsg && res.reason) {
     failMsg = res.reason.message || String(res.reason);
    }
-  }
+  });
   if (okCount > 0) {
    showToast(t('대기 중인 메시지 ' + okCount + '건을 모두 삭제했습니다.', 'Cleared ' + okCount + ' queued messages.'), 'success');
    status('ktmStatus', '');

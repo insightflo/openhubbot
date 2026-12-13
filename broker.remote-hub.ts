@@ -3331,7 +3331,7 @@ const hubBotOpsHost: HubBotOpsHost = {
     ).get() as { id: string } | null;
     const toId = target?.id ?? "dashboard";
     const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-    db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [id]);
+    markMessageDelivered(id);
     broadcastDashboardMessage(id);
     broadcastSnapshot();
     const row = db.query("SELECT id, from_id, text, sent_at FROM messages WHERE id = ?").get(id) as {
@@ -3618,7 +3618,7 @@ function handleHubBotSendMessage(input: {
     HUBBOT_ROOM_ID,
     input.reply_to_id,
   );
-  db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [id]);
+  markMessageDelivered(id);
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   const senderId = input.from_id;
@@ -3709,7 +3709,7 @@ function handleHubBotBotReport(input: {
     `direct:${input.from_id}`,
     input.reply_to_id ?? outreach.id,
   );
-  db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [id]);
+  markMessageDelivered(id);
   if (outreach.id) {
     db.run("UPDATE messages SET replied_at = ? WHERE id = ? AND replied_at IS NULL", [new Date().toISOString(), outreach.id]);
   }
@@ -3852,16 +3852,40 @@ async function callRustHubBot<T>(method: string, path: string, body?: unknown, o
   }
 }
 
+const HUBBOT_HISTORY_NOISE_PREFIXES = [
+  "✅ 백그라운드 작업 #",
+  "⚠️ 백그라운드 작업 #",
+  "❌ 백그라운드 작업 #",
+  "📋 [작업 완료",
+  "⚠️ [작업 중단",
+];
+const HUBBOT_HISTORY_NOISE_CONTAINS = ["작업을 끊지 않고 계속 진행 중", "별도 작업 세션(#"];
+
+function isHubBotHistoryNoise(fromId: string, text: string): boolean {
+  if (fromId !== HUBBOT_ID) return false;
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) return false;
+  if (HUBBOT_HISTORY_NOISE_PREFIXES.some((prefix) => trimmed.startsWith(prefix))) return true;
+  return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
+}
+
 function recentHubBotHistory(limit = 16): Array<{ role: "assistant" | "user"; content: string }> {
-  const safeLimit = Math.min(100, Math.max(1, Math.round(limit)));
-  return [...hubBotHostObject.loadHistory(safeLimit)]
-    .sort((a, b) => a.id - b.id)
-    .filter((row) => (row.text ?? "").trim())
-    .slice(-safeLimit)
-    .map((row) => ({
-      role: row.from_id === HUBBOT_ID ? "assistant" as const : "user" as const,
-      content: row.text.slice(0, 2000),
-    }));
+  const safeLimit = Math.max(1, Math.min(32, Math.floor(limit)));
+  // Wider raw window straight from `messages` (loadHistory itself stays
+  // unchanged); automated work-session reports are filtered out so the chat
+  // session history only carries human-relevant conversation.
+  const rawLimit = Math.min(64, safeLimit * 3);
+  const rawRows = db.query(
+    "SELECT id, from_id, text, sent_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
+  ).all(HUBBOT_ROOM_ID, rawLimit) as Array<{ id: number; from_id: string; text: string; sent_at: string }>;
+  const clean = rawRows
+    .filter((row) => (row.text ?? "").trim() && !isHubBotHistoryNoise(row.from_id, row.text))
+    .slice(0, safeLimit)
+    .sort((a, b) => a.id - b.id);
+  return clean.map((row) => ({
+    role: row.from_id === HUBBOT_ID ? "assistant" as const : "user" as const,
+    content: row.text.slice(0, 2000),
+  }));
 }
 
 async function handleHubBotRuntimeRoute(): Promise<Response> {
@@ -4069,7 +4093,7 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
     toId = directTarget && directTarget !== HUBBOT_ID ? directTarget : resolvePrimaryHumanRecipient().id;
   }
   const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId);
-  db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [id]);
+  markMessageDelivered(id);
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   return { ok: true, message_id: id };
@@ -4265,7 +4289,7 @@ async function processHubBotBotReport(input: {
     const body = report.length > 1200 ? `${report.slice(0, 1199)}…` : report;
     const text = `📩 **${name} 보고 도착**\n${body}`;
     const id = insertMessageRow(HUBBOT_ID, recipient.id, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-    db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [id]);
+    markMessageDelivered(id);
     broadcastDashboardMessage(id);
     broadcastSnapshot();
   } catch { /* a relay failure must never break the bot's message path */ }
@@ -4314,7 +4338,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             HUBBOT_ROOM_ID,
             input.userMessageId,
           );
-          db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [replyId]);
+          markMessageDelivered(replyId);
           broadcastDashboardMessage(replyId);
           return;
         }
@@ -4359,7 +4383,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
       HUBBOT_ROOM_ID,
       input.userMessageId,
     );
-    db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [replyId]);
+    markMessageDelivered(replyId);
     broadcastDashboardMessage(replyId);
   } catch (error) {
     // Never post a stale reply OR a stale timeout fallback for a dead turn.
@@ -4376,7 +4400,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         HUBBOT_ROOM_ID,
         input.userMessageId,
       );
-      db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [replyId]);
+      markMessageDelivered(replyId);
       broadcastDashboardMessage(replyId);
     } catch { /* never break the broker on HubBot failures */ }
   } finally {
@@ -4396,7 +4420,7 @@ function seedHubBotWelcome(): { ok: true; seeded: boolean; message: { id: number
   const target = human?.id ?? "dashboard";
   const text = buildHubBotWelcomeMessage(hubBotHostObject.listPeers());
   const id = insertMessageRow(HUBBOT_ID, target, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-  db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [id]);
+  markMessageDelivered(id);
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   const row = db.query("SELECT id, from_id, text, sent_at FROM messages WHERE id = ?").get(id) as {
@@ -5019,7 +5043,7 @@ async function runManualHubBotInspection(
       const reply = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
       if (reply) {
         const replyId = insertMessageRow(HUBBOT_ID, senderId, reply, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-        db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [replyId]);
+        markMessageDelivered(replyId);
         broadcastDashboardMessage(replyId);
         broadcastSnapshot();
         return;
@@ -9207,6 +9231,10 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
         [replyToId, fromId],
       );
       if (deliveryRes.changes > 0) {
+        const deliveredRow = db.query("SELECT id, room_id, to_id FROM messages WHERE id = ?").get(replyToId) as
+          | { id: number; room_id: string | null; to_id: string }
+          | null;
+        if (deliveredRow) broadcastDashboardMessagesDelivered([deliveredRow]);
         const replier = getPeer(fromId);
         if (!replier || (replier.role ?? "").toLowerCase() !== "human") {
           advanceTasksOnMessageDelivered(replyToId);
@@ -9278,10 +9306,6 @@ function insertSettledMessageRow(
   );
   return Number(inserted.lastInsertRowid);
 }
-
-const markDelivered = db.prepare(`
-  UPDATE messages SET delivered = 1 WHERE id = ?
-`);
 
 // --- Generate peer ID ---
 
@@ -11656,9 +11680,14 @@ function handleCancelPendingMessage(messageId: number): Response {
   if (!Number.isInteger(messageId) || messageId <= 0) {
     throw new RequestValidationError("Invalid message id");
   }
-  const row = db.query("SELECT id, delivered FROM messages WHERE id = ?").get(messageId) as {
+  const row = db.query(
+    "SELECT id, delivered, room_id, from_id, to_id FROM messages WHERE id = ?",
+  ).get(messageId) as {
     id: number;
     delivered: number;
+    room_id: string | null;
+    from_id: string;
+    to_id: string;
   } | null;
   if (!row) {
     return Response.json({ ok: false, error: "not_found", message: "메시지를 찾을 수 없습니다." }, { status: 404 });
@@ -11676,6 +11705,12 @@ function handleCancelPendingMessage(messageId: number): Response {
       { status: 409 },
     );
   }
+  broadcastDashboardMessageDeleted({
+    id: row.id,
+    room_id: row.room_id,
+    from_id: row.from_id,
+    to_id: row.to_id,
+  });
   broadcastSnapshot();
   return Response.json({ ok: true, id: messageId });
 }
@@ -11708,7 +11743,7 @@ function handlePollMessages(body: PollMessagesRequest & { mark_delivered?: boole
 
   if (body.mark_delivered !== false) {
     for (const msg of messages) {
-      markDelivered.run(msg.id);
+      markMessageDelivered(msg.id);
       advanceTasksOnMessageDelivered(msg.id);
     }
     if (messages.length || statusChanged) broadcastSnapshot();
@@ -11795,17 +11830,20 @@ function handleAckMessages(body: Record<string, unknown>): { ok: true; acked: nu
   const idPh = ids.map(() => "?").join(", ");
   const toPh = allowedIds.map(() => "?").join(", ");
   const rows = db.query(
-    `SELECT id, to_id, delivered FROM messages WHERE id IN (${idPh}) AND to_id IN (${toPh}) ORDER BY id ASC`,
-  ).all(...ids, ...allowedIds) as { id: number; to_id: string; delivered: number }[];
+    `SELECT id, room_id, to_id, delivered FROM messages WHERE id IN (${idPh}) AND to_id IN (${toPh}) ORDER BY id ASC`,
+  ).all(...ids, ...allowedIds) as { id: number; room_id: string | null; to_id: string; delivered: number }[];
   let newlyAcked = 0;
+  const deliveredRows: Array<{ id: number; room_id: string | null; to_id: string }> = [];
   for (const row of rows) {
     if (Number(row.delivered) === 1) continue;
     const res = db.run("UPDATE messages SET delivered = 1 WHERE id = ? AND to_id = ? AND delivered = 0", [row.id, row.to_id]);
     if (res.changes > 0) {
       newlyAcked += res.changes;
+      deliveredRows.push({ id: row.id, room_id: row.room_id, to_id: row.to_id });
       advanceTasksOnMessageDelivered(row.id);
     }
   }
+  if (deliveredRows.length) broadcastDashboardMessagesDelivered(deliveredRows);
   if (newlyAcked || statusChanged) broadcastSnapshot();
   const ackedIds = rows.map((row) => row.id);
   return { ok: true, acked: ackedIds.length, ids: ackedIds };
@@ -12642,7 +12680,7 @@ async function dispatchServiceBotMessage(peerId: string, messageId: number): Pro
   const msg = toMessage(row);
   if (msg.from_id === peerId) return;
 
-  markDelivered.run(messageId);
+  markMessageDelivered(messageId);
   setPeerActivity(peerId, "working", `${cfg.model || cfg.provider || cfg.adapter} 응답 생성 중…`);
   broadcastSnapshot();
 
@@ -13257,6 +13295,47 @@ function broadcastDashboardMessage(messageId: number): void {
   for (const controller of dashboardSubscribers) push(controller, event("message", message));
 }
 
+type DeliveredTransitionRow = { id: number; room_id: string | null; to_id: string };
+
+function broadcastDashboardMessageDeleted(payload: {
+  id: number;
+  room_id: string | null;
+  from_id: string;
+  to_id: string;
+}): void {
+  if (!dashboardSubscribers.size) return;
+  const data = event("message_deleted", payload);
+  for (const controller of dashboardSubscribers) push(controller, data);
+}
+
+function broadcastDashboardMessagesDelivered(rows: DeliveredTransitionRow[]): void {
+  if (!dashboardSubscribers.size || rows.length === 0) return;
+  const data = event("message_delivered", { ids: rows.map((row) => row.id), items: rows });
+  for (const controller of dashboardSubscribers) push(controller, data);
+}
+
+/**
+ * Centralized `delivered = 0 -> 1` transition. Selects the still-undelivered
+ * rows first so the SSE `message_delivered` event is emitted ONLY for rows
+ * that actually transitioned (idempotent on already-delivered rows).
+ */
+function markMessagesDeliveredByIds(ids: number[]): DeliveredTransitionRow[] {
+  const clean = [...new Set(ids)].filter((id) => Number.isInteger(id) && id > 0);
+  if (clean.length === 0) return [];
+  const ph = clean.map(() => "?").join(", ");
+  const changedRows = db.query(
+    `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND id IN (${ph})`,
+  ).all(...clean) as DeliveredTransitionRow[];
+  if (changedRows.length === 0) return [];
+  db.run(`UPDATE messages SET delivered = 1 WHERE delivered = 0 AND id IN (${ph})`, clean);
+  broadcastDashboardMessagesDelivered(changedRows);
+  return changedRows;
+}
+
+function markMessageDelivered(id: number): DeliveredTransitionRow[] {
+  return markMessagesDeliveredByIds([id]);
+}
+
 function touchPeerSsePresence(peerId: string, { revive = false }: { revive?: boolean } = {}): void {
   if (isRevoked(peerId)) return;
   const peer = getPeer(peerId);
@@ -13498,10 +13577,14 @@ function patchPeer(id: string, body: Record<string, unknown>) {
     db.run(`UPDATE peers SET muted = ? WHERE id IN (${ph})`, [nextMuted, ...affectedIds]);
     if (nextMuted) {
       // Immediately drain any queued undelivered messages and reset activity so runaway loops halt at once.
+      const drainedRows = db.query(
+        `SELECT id, room_id, to_id FROM messages WHERE delivered = 0 AND (to_id IN (${ph}) OR from_id IN (${ph}))`,
+      ).all(...affectedIds, ...affectedIds) as Array<{ id: number; room_id: string | null; to_id: string }>;
       db.run(
         `UPDATE messages SET delivered = 1 WHERE delivered = 0 AND (to_id IN (${ph}) OR from_id IN (${ph}))`,
         [...affectedIds, ...affectedIds],
       );
+      if (drainedRows.length) broadcastDashboardMessagesDelivered(drainedRows);
       db.run(
         `UPDATE peers SET activity = 'idle', activity_detail = '' WHERE id IN (${ph})`,
         [...affectedIds],
@@ -17780,8 +17863,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             if (!Number.isInteger(rawId) || rawId <= 0) {
               throw new RequestValidationError("each message id must be a positive integer");
             }
-            const res = markDelivered.run(rawId);
-            marked += res.changes;
+            marked += markMessageDelivered(rawId).length;
           }
           if (marked) broadcastSnapshot();
           return Response.json({ ok: true, marked });
@@ -17841,7 +17923,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (!Number.isInteger(body.id) || body.id <= 0) {
             throw new RequestValidationError("id must be a positive integer");
           }
-          markDelivered.run(body.id);
+          markMessageDelivered(body.id);
           advanceTasksOnMessageDelivered(body.id);
           broadcastSnapshot();
           return Response.json({ ok: true });

@@ -231,6 +231,60 @@ class HubBotOpsStaticTests(unittest.TestCase):
                 self.assertIn(pair, self.html)
 
 
+class PendingMessageSettleWebTests(unittest.TestCase):
+    """Regression tests for live pending-outgoing cleanup in the web dashboard."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+
+    def test_dashboard_listens_to_message_deleted_and_message_delivered_sse(self) -> None:
+        for token in (
+            "stream.addEventListener('message_deleted'",
+            "stream.addEventListener('message_delivered'",
+            "settleMessageDeliveredInLocalState(idNum)",
+            "purgeMessageIdFromLocalState(idNum)",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.html)
+        # The SSE handlers re-render the pending strip / active room view.
+        for token in (
+            "renderFlow(); renderSelectedMessages(); renderMessengerIfOpen(); updateUnreadBadge();",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.html)
+
+    def test_cancel_handler_settles_404_and_409_in_local_cache(self) -> None:
+        for token in (
+            "function settleMessageDeliveredInLocalState",
+            "function purgeMessageIdFromLocalState",
+            "error.status === 409",
+            "error.status === 404",
+            "settleMessageDeliveredInLocalState(messageId)",
+            "purgeMessageIdFromLocalState(messageId)",
+            "settleMessageDeliveredInLocalState(list[idx] && list[idx].id)",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.html)
+        # 409 marks delivered=1; 404 prunes the zombie chip locally.
+        cancel_start = self.html.index("async function cancelQueuedMessage(messageId, btnEl)")
+        cancel_body = self.html[cancel_start : self.html.index("async function cancelAllQueuedMessagesForRoom", cancel_start)]
+        self.assertIn("settleMessageDeliveredInLocalState(messageId);", cancel_body)
+        self.assertIn("purgeMessageIdFromLocalState(messageId);", cancel_body)
+        for forbidden in FORBIDDEN_HTML_WRITERS + FORBIDDEN_EVAL:
+            self.assertNotIn(forbidden, cancel_body)
+
+    def test_pending_settle_code_has_zero_prohibited_tokens(self) -> None:
+        scripts = _extract_scripts(self.html)
+        self.assertGreaterEqual(len(scripts), 1)
+        for idx, script in enumerate(scripts):
+            if not script.strip():
+                continue
+            with self.subTest(script_index=idx):
+                for forbidden in FORBIDDEN_HTML_WRITERS + FORBIDDEN_EVAL:
+                    self.assertNotIn(forbidden, script)
+
+
 class HubBotOpsBehaviorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
