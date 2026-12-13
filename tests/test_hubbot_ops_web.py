@@ -292,6 +292,65 @@ console.log(JSON.stringify({ canonical, flat, summary: hubBotBriefingSummaryText
         self.assertIn("승인 대기 1", result["summary"])
         self.assertIn("멈춘 업무 1", result["summary"])
 
+    def test_approval_jump_button_in_needs_you_acts(self) -> None:
+        acts = self.html.index('id="hubbotNeedsYouActs"')
+        jump = self.html.index('id="hubbotNeedsYouApprovalJumpBtn"')
+        scan = self.html.index('id="hubbotNeedsYouScanBtn"')
+        self.assertLess(acts, jump)
+        self.assertLess(jump, scan)
+        self.assertIn('aria-label="승인 카드 열기"', self.html)
+        jump_tag = self.html[self.html.rfind("<button", 0, jump) : self.html.index(">", jump) + 1]
+        self.assertIn("hidden", jump_tag)
+
+    def test_approval_jump_wires_open_messenger_room(self) -> None:
+        for token in (
+            "$('hubbotNeedsYouApprovalJumpBtn')",
+            "hubBotBriefingCache.pending_approval_items",
+            "displayed.approvals",
+            "openMessengerRoom(targetRoom)",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.html)
+        handlers = self.html[self.html.index("hubbotNeedsYouApprovalJumpBtn')") :]
+        handler = handlers[: handlers.index(");") + 2]
+        for forbidden in FORBIDDEN_HTML_WRITERS + FORBIDDEN_EVAL:
+            self.assertNotIn(forbidden, handler)
+
+    def test_scan_watchdog_live_report_toast(self) -> None:
+        for token in (
+            "res.report_requested || res.delegated_to_background",
+            "허브봇에게 실시간 점검·보고를 요청했습니다. 잠시 후 대화방에 보고가 올라옵니다.",
+            "Requested a live HubBot inspection report in chat.",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.html)
+
+    def test_briefing_array_inputs_and_new_fields(self) -> None:
+        result = self._run_helpers("""
+const arrayInput = normalizeHubBotBriefing({ pending_approvals: [ { id: 'ap-1', title: 'Deploy', peer_id: 'p1', source_room_id: 'team:ops' }, { room_id: 'room-2' } ], stalled_tasks: [ {}, {} ], degraded_bots: 1, unanswered_rooms: 2, ops_watch_count: 0 });
+const numericInput = normalizeHubBotBriefing({ pending_approvals: 1, stalled_tasks: 1, degraded_bots: 1, unanswered_rooms: 1 });
+const derivedInput = normalizeHubBotBriefing({ stalled_tasks: 2, degraded_bots: 1, unanswered_rooms: 3 });
+const nullInput = normalizeHubBotBriefing(null);
+console.log(JSON.stringify({ arrayInput, numericInput, derivedInput, nullInput }));
+""")
+        self.assertEqual(result["arrayInput"]["pending_approvals"], 2)
+        self.assertEqual(result["arrayInput"]["stalled_tasks"], 2)
+        self.assertEqual(result["arrayInput"]["degraded_bots"], 1)
+        self.assertEqual(result["arrayInput"]["unanswered_rooms"], 2)
+        self.assertEqual(result["arrayInput"]["ops_watch_count"], 5)
+        items = result["arrayInput"]["pending_approval_items"]
+        self.assertEqual(items[0]["id"], "ap-1")
+        self.assertEqual(items[0]["title"], "Deploy")
+        self.assertEqual(items[0]["peer_id"], "p1")
+        self.assertEqual(items[0]["room_id"], "team:ops")
+        self.assertEqual(items[0]["source_room_id"], "team:ops")
+        self.assertEqual(items[1]["room_id"], "room-2")
+        self.assertEqual(result["numericInput"]["pending_approval_items"], [])
+        self.assertEqual(result["numericInput"]["ops_watch_count"], 3)
+        self.assertEqual(result["derivedInput"]["ops_watch_count"], 6)
+        self.assertEqual(result["nullInput"]["pending_approval_items"], [])
+        self.assertEqual(result["nullInput"]["ops_watch_count"], 0)
+
     def test_stall_threshold_and_watchdog_normalization(self) -> None:
         result = self._run_helpers(
             """
