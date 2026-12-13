@@ -491,11 +491,11 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertLessEqual(len(recent), 12)
         self.assertTrue(all(m.get("room_id") == "direct:hubbot" for m in recent), recent)
         for message in recent:
-            self.assertLessEqual(len(str(message.get("text", ""))), 400, message)
+            self.assertLessEqual(len(str(message.get("text", ""))), 320, message)
         # Newest-first ordering, and none of the 100 noise messages leaked in.
         self.assertIn("긴 직접 메시지", recent[0]["text"])
         self.assertTrue(recent[0]["text"].endswith("…"))
-        self.assertEqual(recent[0]["text"].count("x"), 390)
+        self.assertEqual(recent[0]["text"].count("x"), 310)
         for message in recent:
             self.assertNotIn("noise message", str(message.get("text", "")))
             self.assertNotIn("noise reply", str(message.get("text", "")))
@@ -563,6 +563,72 @@ class InternalContextDietTests(MightyOpsTestCase):
             with self.subTest(path=path):
                 status, payload = self.request("GET", path, token=None)
                 self.assertEqual(status, 401, payload)
+
+    def test_context_trims_task_updates_and_inactive_memories(self) -> None:
+        """task.updates history and inactive memories never bloat the payload."""
+        human = self.create_peer("Owner2", "human")
+        bot = self.create_peer("UpdaterBot")
+        task = self.create_task(
+            "업데이트 폭탄 업무",
+            [bot],
+            status="in_progress",
+            dispatch=False,
+        )
+        # 15 update entries of 500 chars each, written raw so the write-time
+        # clip (240 chars) cannot mask the read-time trim under test.
+        updates = [
+            {
+                "at": "2021-06-01T00:00:00.000Z",
+                "by": "human",
+                "kind": "note",
+                "text": f"진행 메모 {i} " + "u" * 500,
+            }
+            for i in range(15)
+        ]
+        self.sqlite_exec(
+            "UPDATE tasks SET updates_json = ?, latest_update = ? WHERE id = ?",
+            (json.dumps(updates), "최종 상태 " + "L" * 500, task["id"]),
+        )
+
+        # One live memory + one superseded (deactivated) memory.
+        live = self.create_memory("살아있는 규칙", "컨텍스트에 남아 있어야 한다.", kind="rule")
+        stale = self.create_memory("폐기된 규칙 v1", "컨텍스트에서 빠져야 한다.", kind="rule")
+        replacement = self.create_memory(
+            "폐기된 규칙 v2",
+            "대체 규칙",
+            kind="rule",
+            supersedes_id=stale["id"],
+        )
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+
+        trimmed = next(t for t in context["tasks"] if t["id"] == task["id"])
+        # updates stays an array, capped at the LAST 2 entries.
+        self.assertIsInstance(trimmed["updates"], list)
+        self.assertLessEqual(len(trimmed["updates"]), 2)
+        self.assertEqual(len(trimmed["updates"]), 2)
+        kept_texts = [entry["text"] for entry in trimmed["updates"]]
+        for text in kept_texts:
+            self.assertLessEqual(len(text), 200, text)
+            self.assertTrue(text.endswith("…"), text)
+        # The newest two updates survive (indexes 13 and 14).
+        self.assertTrue(kept_texts[0].startswith("진행 메모 13"), kept_texts[0])
+        self.assertTrue(kept_texts[1].startswith("진행 메모 14"), kept_texts[1])
+        self.assertNotIn("진행 메모 0", "\n".join(kept_texts))
+        # latest_update string clipped to <= 280 chars.
+        self.assertLessEqual(len(str(trimmed["latest_update"])), 280, trimmed["latest_update"])
+        self.assertTrue(str(trimmed["latest_update"]).endswith("…"), trimmed["latest_update"])
+
+        # Deactivated memories are excluded from the live context payload …
+        memory_ids = {memory["id"] for memory in context["memories"]}
+        self.assertIn(live["id"], memory_ids)
+        self.assertIn(replacement["id"], memory_ids)
+        self.assertNotIn(stale["id"], memory_ids)
+        # … while GET /api/hubbot/memories still returns the full history.
+        all_memory_ids = {memory["id"] for memory in self.user_memories()}
+        self.assertIn(stale["id"], all_memory_ids)
+        self.assertIn(live["id"], all_memory_ids)
 
     def test_context_carries_pending_approvals_and_dossiers(self) -> None:
         fixture = self._fixture()
