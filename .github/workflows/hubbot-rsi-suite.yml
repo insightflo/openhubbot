@@ -1,0 +1,72 @@
+name: HubBot RSI Regression Suite
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - broker.remote-hub.ts
+      - hubbot_*.ts
+      - services/hubbot-rust/**
+      - scripts/hubbot_rsi_suite.py
+      - tests/test_hubbot_rsi_suite.py
+      - .github/workflows/hubbot-rsi-suite.yml
+  pull_request:
+    paths:
+      - broker.remote-hub.ts
+      - hubbot_*.ts
+      - services/hubbot-rust/**
+      - scripts/hubbot_rsi_suite.py
+      - tests/test_hubbot_rsi_suite.py
+      - .github/workflows/hubbot-rsi-suite.yml
+  schedule:
+    - cron: "0 19 * * *" # 04:00 KST
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rsi-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/hubbot-rust -> target
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Build peers-hubbot
+        run: cargo build --manifest-path services/hubbot-rust/Cargo.toml -p peers-hubbot
+
+      - name: Run HubBot RSI suite (mock)
+        env:
+          PEERS_HUBBOT_BIN: ${{ github.workspace }}/services/hubbot-rust/target/debug/peers-hubbot
+          PEERS_RSI_REQUIRE_BIN: "1"
+        run: python3 -u scripts/hubbot_rsi_suite.py --mode mock --json /tmp/hubbot-rsi-report.json
+
+      - name: Run HubBot RSI E2E unittests
+        env:
+          PEERS_HUBBOT_BIN: ${{ github.workspace }}/services/hubbot-rust/target/debug/peers-hubbot
+          PEERS_RSI_REQUIRE_BIN: "1"
+        run: python3 -u -m unittest tests/test_hubbot_rsi_suite.py tests/test_hubbot_rust_e2e.py
+
+      - name: Upload RSI report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hubbot-rsi-report
+          path: /tmp/hubbot-rsi-report.json
+          if-no-files-found: ignore
