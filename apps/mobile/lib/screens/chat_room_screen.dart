@@ -8827,7 +8827,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 if (isNarrow || isGroup || directPeer != null) {
                   items.add(const PopupMenuDivider());
                 }
-                if (isNarrow) {
+                if (isNarrow && !isHubBot) {
                   // H2: phones (<600dp) hide the standalone Zen AppBar button,
                   // so the identical toggle (same `zen_mode` value → same
                   // `_toggleZenMode()` handler) must also live here for

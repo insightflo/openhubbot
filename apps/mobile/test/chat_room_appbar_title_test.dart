@@ -154,6 +154,33 @@ class _AppBarTitleFakeHub {
           'rooms': rooms,
           'tasks': tasks,
           'task_counts': {'in_progress': tasks.length},
+          'hubbot': {
+            'id': 'hubbot',
+            'name': 'hubbot',
+            'display_name': '허브봇',
+            'kind': 'hubbot',
+            'is_builtin': true,
+            'status': 'online',
+            'online': true,
+            'room_id': 'direct:hubbot',
+            'activity': 'idle',
+            'activity_detail': '',
+            'summary': '내 봇·업무·설정을 안내하는 기본 내장 AI',
+            'mode': 'autonomous',
+            'provider': 'chatgpt-sub',
+            'auth_type': 'subscription',
+            'model': 'gpt-5.2',
+            'configured': true,
+            'confirm_before_action': true,
+            'auto_welcome': true,
+            'avatar_id': 'spark',
+            'avatar_color': 'teal',
+            'proactive_watchdog': true,
+            'stall_threshold_minutes': 25,
+            'needs_you_count': 0,
+            'active_memories_count': 0,
+            'running_missions_count': 0,
+          },
         });
       }
 
@@ -465,6 +492,43 @@ void main() {
               'Expected zero overflows/constraint errors across 360x640 & '
               '412x915 @1.3x light/dark pushed routes: $overflowErrors',
         );
+      },
+    );
+
+    testWidgets(
+      'HubBot room overflow menu renders exactly one Zen menu item at 360x640 @1.3x (no narrow-branch duplicate)',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        final fake = _AppBarTitleFakeHub();
+        final controller = await _createController(fake);
+        addTearDown(controller.dispose);
+        addTearDown(fake.dispose);
+
+        await _pushChatRoom(
+          tester,
+          controller: controller,
+          roomId: 'direct:hubbot',
+          theme: buildLightTheme(),
+          textScale: 1.3,
+        );
+        await tester.pumpAndSettle();
+
+        // Zen is exposed only via the dedicated HubBot menu block; the
+        // narrow non-HubBot branch must not add a second identical row.
+        await tester.tap(find.byKey(const ValueKey('chat-room-menu-btn')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('chat-zen-mode-menu-item')),
+          findsOneWidget,
+          reason:
+              'HubBot ⋯ menu must contain exactly one '
+              '`chat-zen-mode-menu-item` (HubBot block only, no narrow dup)',
+        );
+
+        await _unmountRoom(tester);
       },
     );
   });
