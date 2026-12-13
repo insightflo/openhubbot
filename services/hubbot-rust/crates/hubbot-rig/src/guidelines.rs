@@ -191,6 +191,8 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
     "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
     "음성 통화 중에는 마크다운 없이 1~3문장의 짧은 구어체로 답한다.",
+    "봇 프로비저닝은 list_host_capabilities로 각 호스트의 미등록 하위 에이전트와 설치 CLI를 먼저 확인한 뒤, 미등록 하위 에이전트는 register_host_agent(온라인 호스트), 설치된 CLI는 add_host_cli_bot으로 추가한다.",
+    "그룹방 관리는 create_room(생성)·update_room(이름/참여자/봇 릴레이)·delete_room(grp:* 삭제)으로 하고, 업무방(task:*)은 hide_task_room·hide_done_task_rooms로 숨긴다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.

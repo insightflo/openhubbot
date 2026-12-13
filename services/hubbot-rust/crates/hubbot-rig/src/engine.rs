@@ -21,10 +21,10 @@ use crate::jobs::{
 use crate::llm::{HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolResult};
 use crate::skills::render_active_skills_section;
 use crate::tools::{
-    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines_with_context,
-    action_summary_with_context, approval_preflight_error, denial_message, evaluate_action,
-    execute_broker_action_with_jobs, hubbot_tool_definitions, parse_peer_infos, parse_tool_call,
-    resolve_requester_display_label, resolve_room_display_label,
+    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_live_preflight_error,
+    action_preview_lines_with_context, action_summary_with_context, denial_message,
+    evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions, parse_peer_infos,
+    parse_tool_call, resolve_requester_display_label, resolve_room_display_label,
 };
 use chrono::DateTime;
 use hubbot_policy_core::{
@@ -510,6 +510,7 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListMemories
             | HubBotAction::ListPendingApprovals
             | HubBotAction::ListBackgroundJobs { .. }
+            | HubBotAction::ListHostCapabilities { .. }
     )
 }
 
@@ -1879,12 +1880,13 @@ impl HubBotEngine {
                     }
                     continue;
                 }
-                // Pre-staging pre-flight: refuse approval actions that are
-                // guaranteed to fail the broker's human_only guard (or carry
-                // an empty revise note / invalid card id) before ever asking
-                // the user for confirmation.
+                // Pre-staging pre-flight: refuse approval actions and COO
+                // bot/room actions that are guaranteed to fail at the broker
+                // (human_only guard, offline host, uninstalled CLI, unknown
+                // room/member) before ever asking the user for confirmation.
                 if let Some(refusal) =
-                    approval_preflight_error(&action, context, &request.sender_id)
+                    action_live_preflight_error(&action, context, &self.broker, &request.sender_id)
+                        .await
                 {
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
@@ -2427,7 +2429,7 @@ impl HubBotEngine {
                 false,
             );
             let (ok, message) = if let Some(refusal) =
-                approval_preflight_error(action, &context, &batch.sender_id)
+                action_live_preflight_error(action, &context, &self.broker, &batch.sender_id).await
             {
                 (false, refusal)
             } else if decision == DECISION_ALLOW {
@@ -5343,5 +5345,236 @@ mod tests {
             detached_jobs, 0,
             "rapid follow-up must not spawn a competing detached turn"
         );
+    }
+
+    #[tokio::test]
+    async fn upfront_preflight_refuses_uninstalled_cli_bot_before_staging() {
+        // The model asks to add a CLI bot for a CLI the host has not
+        // installed (host reports codex as installed: false). The live
+        // preflight must refuse before any confirmation card is staged and
+        // before the provisioning endpoint is ever touched.
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_tool(&[(
+                    "add_host_cli_bot",
+                    json!({
+                        "host_id": "랩 호스트",
+                        "alias": "lab-gemini",
+                        "cli": "gemini"
+                    }),
+                )]),
+            )
+        })
+        .await;
+        let peers = json!({
+            "peers": [
+                {
+                    "id": "host-9",
+                    "alias": "Lab-Host",
+                    "display_name": "랩 호스트",
+                    "kind": "openbot-host",
+                    "status": "online",
+                    "agents": [{"id": "agent-1", "name": "리서처"}],
+                    "host_capabilities": {
+                        "installed_clis": [
+                            {"cli": "claude", "installed": true},
+                            {"cli": "codemini", "installed": false}
+                        ]
+                    }
+                }
+            ]
+        });
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": peers["peers"].clone()}))
+            } else if request.path == "/api/peers" {
+                (200, peers.clone())
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "랩 호스트에 gemini 봇 추가해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "turn stays ok: {response:?}");
+        assert!(
+            !response.staged,
+            "impossible CLI bot must never be staged: {response:?}"
+        );
+        assert!(
+            response.text.contains("설치되어 있지 않습니다"),
+            "refusal text: {}",
+            response.text
+        );
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|request| request.path.starts_with("/api/hosts/")),
+            "provisioning endpoint must not be touched: {:?}",
+            broker
+                .requests()
+                .iter()
+                .map(|request| request.path.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn list_host_capabilities_runs_as_read_only_tool_round() {
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_tool(&[("list_host_capabilities", json!({}))]),
+            )
+        })
+        .await;
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": []}),
+                )
+            } else if request.path == "/api/peers" {
+                (
+                    200,
+                    json!({
+                        "peers": [
+                            {
+                                "id": "host-9",
+                                "display_name": "랩 호스트",
+                                "kind": "openbot-host",
+                                "status": "online",
+                                "agents": [],
+                                "host_capabilities": {"installed_clis": [{"cli": "claude", "installed": true}]}
+                            }
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "호스트에 뭐 설치되어 있어?",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "turn stays ok: {response:?}");
+        assert!(!response.staged, "read-only tool must auto-execute");
+        assert!(
+            broker
+                .requests()
+                .iter()
+                .any(|request| request.path == "/api/peers"),
+            "capability listing must hit the live peer roster"
+        );
+    }
+
+    #[tokio::test]
+    async fn staged_room_management_confirms_and_executes_through_broker() {
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_tool(&[(
+                    "update_room",
+                    json!({
+                        "room_id": "운영방",
+                        "add_members": ["맥대표"]
+                    }),
+                )]),
+            )
+        })
+        .await;
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [
+                            {"id": "human", "role": "human", "status": "online"},
+                            {
+                                "id": "bot-12",
+                                "alias": "MacBot",
+                                "display_name": "맥대표",
+                                "role": "bot",
+                                "peer_category": "agent_bot",
+                                "status": "online"
+                            }
+                        ],
+                        "rooms": [
+                            {"id": "grp:ops", "name": "운영방", "members": ["human"]}
+                        ]
+                    }),
+                )
+            } else if request.method == "PATCH" && request.path == "/api/rooms/grp%3Aops" {
+                (
+                    200,
+                    json!({"id": "grp:ops", "name": "운영방", "members": ["human", "bot-12"]}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let staged = engine
+            .handle_turn(turn_request(
+                "운영방에 맥대표 추가해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(staged.staged, "room change must stage: {staged:?}");
+        assert!(
+            staged.text.contains("운영방"),
+            "preview shows resolved room title: {}",
+            staged.text
+        );
+        assert!(
+            !staged.text.contains("grp:ops"),
+            "raw room id must not leak: {}",
+            staged.text
+        );
+        assert!(
+            staged.text.contains("추가: 맥대표"),
+            "preview shows resolved member label: {}",
+            staged.text
+        );
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|request| request.method == "PATCH"),
+            "staged room change must wait for confirmation"
+        );
+
+        let confirmed = engine
+            .handle_turn(turn_request("확인", test_config(&llm.url("/v1"))))
+            .await;
+        assert!(confirmed.ok, "confirm turn ok: {confirmed:?}");
+        assert!(!confirmed.staged);
+        assert!(
+            confirmed.text.contains("모두 실행했습니다"),
+            "confirm result: {}",
+            confirmed.text
+        );
+        let patch_body = broker
+            .requests()
+            .iter()
+            .find(|request| request.method == "PATCH")
+            .map(|request| request.body.clone())
+            .expect("patch executed after confirmation");
+        let body: Value = serde_json::from_str(&patch_body).expect("patch body");
+        assert_eq!(body["members"], json!(["human", "bot-12"]));
     }
 }
