@@ -3302,6 +3302,94 @@ List<String> _briefingItems(dynamic raw) {
   return List<String>.unmodifiable(out);
 }
 
+/// One pending human approval surfaced by the HubBot briefing, with enough
+/// context (room, peer, age) to deep-link the human straight to the approval
+/// card's room.
+class HubBotBriefingApproval {
+  const HubBotBriefingApproval({
+    this.id = 0,
+    this.title = '',
+    this.peerId = '',
+    this.peerName = '',
+    this.roomId = '',
+    this.ageMinutes = 0,
+  });
+
+  final int id;
+  final String title;
+  final String peerId;
+  final String peerName;
+  final String roomId;
+  final int ageMinutes;
+
+  /// Room this approval lives in: the explicit source room when present, a
+  /// `direct:<peerId>` fallback, or `all` as the last resort.
+  String get targetRoomId {
+    final room = roomId.trim();
+    if (room.isNotEmpty) return room;
+    final peer = peerId.trim();
+    if (peer.isNotEmpty) return 'direct:$peer';
+    return 'all';
+  }
+
+  factory HubBotBriefingApproval.fromJson(Map<String, dynamic> json) {
+    return HubBotBriefingApproval(
+      id: _intOr(json['id'], 0),
+      title:
+          _stringOrNull(json['title']) ??
+          _stringOrNull(json['summary']) ??
+          _stringOrNull(json['label']) ??
+          '',
+      peerId: _stringOrNull(json['peer_id']) ?? '',
+      peerName:
+          _stringOrNull(json['peer_name']) ??
+          _stringOrNull(json['requester_alias']) ??
+          '',
+      roomId: _stringOrNull(json['room_id']) ?? _stringOrNull(json['source_room_id']) ?? '',
+      ageMinutes: _intOr(json['age_minutes'], 0),
+    );
+  }
+}
+
+/// One stalled task the HubBot watchdog is watching on its own.
+class HubBotBriefingStalledTask {
+  const HubBotBriefingStalledTask({
+    this.id = 0,
+    this.title = '',
+    this.roomId = '',
+    this.assigneeNames = const [],
+    this.idleMinutes = 0,
+  });
+
+  final int id;
+  final String title;
+  final String roomId;
+  final List<String> assigneeNames;
+  final int idleMinutes;
+
+  /// Room this task lives in: the explicit room when present, otherwise a
+  /// `task:<id>` pseudo-room so the UI can still route somewhere useful.
+  String get targetRoomId {
+    final room = roomId.trim();
+    if (room.isNotEmpty) return room;
+    return id > 0 ? 'task:$id' : '';
+  }
+
+  factory HubBotBriefingStalledTask.fromJson(Map<String, dynamic> json) {
+    return HubBotBriefingStalledTask(
+      id: _intOr(json['id'], 0),
+      title:
+          _stringOrNull(json['title']) ??
+          _stringOrNull(json['summary']) ??
+          _stringOrNull(json['label']) ??
+          '',
+      roomId: _stringOrNull(json['room_id']) ?? _stringOrNull(json['source_room_id']) ?? '',
+      assigneeNames: _briefingItems(json['assignee_names']),
+      idleMinutes: _intOr(json['idle_minutes'], 0),
+    );
+  }
+}
+
 /// Proactive watchdog briefing (`GET /hubbot/briefing`).
 ///
 /// Older hubs that do not implement the endpoint surface as an empty, safe
@@ -3318,6 +3406,10 @@ class HubBotBriefing {
     this.proactiveWatchdog = true,
     this.stallThresholdMinutes = 15,
     this.postedToChat = false,
+    this.approvalItems = const [],
+    this.stalledTaskItems = const [],
+    this.opsWatchCount = 0,
+    this.mode = '',
   });
 
   const HubBotBriefing.empty() : this();
@@ -3333,6 +3425,18 @@ class HubBotBriefing {
   final int stallThresholdMinutes;
   final bool postedToChat;
 
+  /// Structured pending approvals (adds to the legacy string list above).
+  final List<HubBotBriefingApproval> approvalItems;
+
+  /// Structured stalled tasks the watchdog is watching autonomously.
+  final List<HubBotBriefingStalledTask> stalledTaskItems;
+
+  /// How many items HubBot is watching on its own (stalled + degraded).
+  final int opsWatchCount;
+
+  /// HubBot operating mode (e.g. `autonomous`); empty on older hubs.
+  final String mode;
+
   bool get needsYou => needsYouCount > 0;
 
   bool get isEmpty =>
@@ -3342,6 +3446,9 @@ class HubBotBriefing {
       stalledTasks.isEmpty &&
       degradedBots.isEmpty &&
       idleBots.isEmpty;
+
+  bool get isAutonomous =>
+      mode.trim().toLowerCase() == 'autonomous' || stalledTaskItems.isNotEmpty;
 
   factory HubBotBriefing.fromJson(Map<String, dynamic> json) {
     final raw = json['briefing'] is Map
@@ -3353,6 +3460,10 @@ class HubBotBriefing {
     final idle = _briefingItems(raw['idle_bots']);
     final declared = _intOr(raw['needs_you_count'], -1);
     final derived = pending.length + stalled.length + degraded.length;
+    final approvals = _parseBriefingApprovals(raw['pending_approvals']);
+    final stalledItems = _parseBriefingStalledTasks(raw['stalled_tasks']);
+    final opsWatchDeclared = _intOr(raw['ops_watch_count'], -1);
+    final opsWatchDerived = stalled.length + degraded.length;
     return HubBotBriefing(
       generatedAt: _stringOrNull(raw['generated_at']) ?? '',
       summary: _stringOrNull(raw['summary']) ?? '',
@@ -3364,8 +3475,42 @@ class HubBotBriefing {
       proactiveWatchdog: raw['proactive_watchdog'] != false,
       stallThresholdMinutes: _intOr(raw['stall_threshold_minutes'], 15),
       postedToChat: raw['posted_to_chat'] == true,
+      approvalItems: approvals,
+      stalledTaskItems: stalledItems,
+      opsWatchCount: opsWatchDeclared >= 0
+          ? opsWatchDeclared
+          : opsWatchDerived,
+      mode: _stringOrNull(raw['mode']) ?? '',
     );
   }
+}
+
+List<HubBotBriefingApproval> _parseBriefingApprovals(dynamic raw) {
+  final out = <HubBotBriefingApproval>[];
+  if (raw is List) {
+    for (final item in raw) {
+      if (item is Map) {
+        out.add(HubBotBriefingApproval.fromJson(
+          Map<String, dynamic>.from(item),
+        ));
+      }
+    }
+  }
+  return List<HubBotBriefingApproval>.unmodifiable(out);
+}
+
+List<HubBotBriefingStalledTask> _parseBriefingStalledTasks(dynamic raw) {
+  final out = <HubBotBriefingStalledTask>[];
+  if (raw is List) {
+    for (final item in raw) {
+      if (item is Map) {
+        out.add(HubBotBriefingStalledTask.fromJson(
+          Map<String, dynamic>.from(item),
+        ));
+      }
+    }
+  }
+  return List<HubBotBriefingStalledTask>.unmodifiable(out);
 }
 
 /// One shared decision-memory rule (`/hubbot/memories`).

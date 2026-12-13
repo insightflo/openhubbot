@@ -279,6 +279,7 @@ class ChatRoomScreen extends StatefulWidget {
     this.voiceService,
     this.mediaViewerService,
     this.onOpenBoard,
+    this.initialHighlightMessageId,
   });
 
   final HubController controller;
@@ -288,6 +289,11 @@ class ChatRoomScreen extends StatefulWidget {
   final VoiceService? voiceService;
   final MediaViewerService? mediaViewerService;
   final VoidCallback? onOpenBoard;
+
+  /// Message ID to scroll to once the room's messages are loaded — used by
+  /// cross-room deep links (e.g. HubBot approval rows) so the pushed room
+  /// lands directly on the approval card.
+  final int? initialHighlightMessageId;
 
   /// Formats loaded room messages chronologically as a clean Markdown transcript:
   /// `# <Room Title>\n\n**Sender** (HH:MM):\n<text>\n`
@@ -545,6 +551,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   final Map<int, GlobalKey> _messageItemKeys = {};
   int _jumpGeneration = 0;
   int? _pendingJumpMessageId;
+
+  /// One-shot guard for [ChatRoomScreen.initialHighlightMessageId] jumps.
+  bool _didInitialHighlightJump = false;
   int? _highlightedMessageId;
   Timer? _highlightTimer;
   String? _didAutoJumpUnansweredForRoom;
@@ -2344,6 +2353,102 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     }
   }
 
+  /// Quick-tools `지금 점검`: triggers the watchdog scan directly (HubBot
+  /// posts its report into chat) and tells the user what to expect.
+  Future<void> _triggerLiveHubBotScan(AppStrings s) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    try {
+      await widget.controller.triggerHubBotWatchdogScan();
+    } catch (_) {
+      // Older hubs without the endpoint: fall back to opening the ops sheet.
+      if (!mounted) return;
+      await showHubBotOpsSheet(
+        context,
+        widget.controller,
+        onOpenRoom: _openRoomFromHubBotOps,
+      );
+      return;
+    }
+    if (!mounted) return;
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text(
+          s.t(
+            '허브봇에게 실시간 점검·보고를 요청했습니다. 잠시 후 대화방에 보고가 올라옵니다.',
+            'Requested a live HubBot inspection report in chat.',
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Deep-link entry from HubBot ops-sheet rows. Resolves the authoritative
+  /// room for [approvalId] — a matched `HumanApproval.sourceRoomId` ALWAYS
+  /// wins over the briefing's `direct:<peerId>` fallback — then either jumps
+  /// inside this room or pushes the target room scrolled to the approval's
+  /// `relayMessageId`.
+  void _openRoomFromHubBotOps(String roomId, {int? approvalId}) {
+    HumanApproval? matched;
+    if (approvalId != null) {
+      for (final a in widget.controller.approvals) {
+        if (a.id == approvalId) {
+          matched = a;
+          break;
+        }
+      }
+    }
+    final matchedRoom = matched?.sourceRoomId.trim() ?? '';
+    final requestedRoom = roomId.trim();
+    final String targetRoomId;
+    if (matchedRoom.isNotEmpty) {
+      targetRoomId = matchedRoom;
+    } else if (requestedRoom.isNotEmpty) {
+      targetRoomId = requestedRoom;
+    } else {
+      final requester = matched?.requesterId.trim() ?? '';
+      targetRoomId = requester.isNotEmpty ? 'direct:$requester' : 'all';
+    }
+    if (targetRoomId.isEmpty) return;
+    if (targetRoomId == widget.roomId) {
+      final relayId = matched?.relayMessageId;
+      if (relayId != null) _jumpToMessageIdInRoom(relayId);
+      return;
+    }
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => ChatRoomScreen(
+          controller: widget.controller,
+          roomId: targetRoomId,
+          initialHighlightMessageId: matched?.relayMessageId,
+        ),
+      ),
+    );
+  }
+
+  /// One-shot jump for [ChatRoomScreen.initialHighlightMessageId]: fires as
+  /// soon as the room's timeline actually contains the target message.
+  bool _tryInitialHighlightJump(String targetRoomId, int openGen) {
+    final highlightId = widget.initialHighlightMessageId;
+    if (highlightId == null || _didInitialHighlightJump) return false;
+    final timeline = widget.controller.timelineForRoom(targetRoomId);
+    final hasTarget = timeline.any(
+      (item) => item.primary.id == highlightId || item.ids.contains(highlightId),
+    );
+    if (!hasTarget) return false;
+    _didInitialHighlightJump = true;
+    _initialScrollDone = true;
+    setState(() {});
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted ||
+          widget.roomId != targetRoomId ||
+          openGen != _roomOpenGeneration) {
+        return;
+      }
+      _jumpToMessageIdInRoom(highlightId);
+    });
+    return true;
+  }
+
   void _jumpToMessageIdInRoom(int messageId) {
     final fullTimeline = widget.controller.timelineForRoom(widget.roomId);
     if (fullTimeline.isEmpty) return;
@@ -2403,6 +2508,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         if (msgs.isNotEmpty) {
           _lastSeenLatestMsgId = msgs.last.id;
         }
+        if (_tryInitialHighlightJump(targetRoomId, openGen)) return;
         final jumpId =
             _pendingJumpMessageId ??
             widget.controller.takePendingJumpMessageId(targetRoomId);
@@ -6376,6 +6482,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 onPressed: () => showHubBotOpsSheet(
                   context,
                   widget.controller,
+                  onOpenRoom: _openRoomFromHubBotOps,
                 ),
                 child: Row(
                   mainAxisSize: MainAxisSize.min,
@@ -6537,7 +6644,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         icon: Icons.dashboard_customize_outlined,
         label: s.t('앱·모듈', 'Apps'),
         onTap: () => run(
-          () => unawaited(showHubBotOpsSheet(context, widget.controller)),
+          () => unawaited(showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps)),
         ),
       ),
       (
@@ -6746,9 +6853,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                             isDark: isDark,
                             fg: amberFg,
                             onTap: () => run(
-                              () => unawaited(
-                                showHubBotOpsSheet(context, widget.controller),
-                              ),
+                              () => _triggerLiveHubBotScan(s),
                             ),
                           ),
                         ),
@@ -6763,7 +6868,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                             fg: amberFg,
                             onTap: () => run(
                               () => unawaited(
-                                showHubBotOpsSheet(context, widget.controller),
+                                showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps),
                               ),
                             ),
                           ),
@@ -8526,7 +8631,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       showHubBotSettingsSheet(context, widget.controller),
                     );
                   case 'hubbot_ops':
-                    unawaited(showHubBotOpsSheet(context, widget.controller));
+                    unawaited(showHubBotOpsSheet(context, widget.controller, onOpenRoom: _openRoomFromHubBotOps));
                   case 'voice_call':
                     final peer = hubbot?.toVirtualPeerInfo();
                     if (peer != null) {
