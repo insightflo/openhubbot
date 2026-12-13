@@ -366,6 +366,7 @@ class _OptimisticMessage {
     required this.text,
     required this.createdAt,
     required this.replyToId,
+    this.replyToSenderId,
     required this.createTask,
     required this.mentionPeerIds,
     required this.includeOfflineInAll,
@@ -375,6 +376,7 @@ class _OptimisticMessage {
   final String text;
   final DateTime createdAt;
   final int? replyToId;
+  final String? replyToSenderId;
   final bool createTask;
   final List<String>? mentionPeerIds;
   final bool includeOfflineInAll;
@@ -4264,7 +4266,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     );
   }
 
-  Future<void> _send({String? overrideText, int? overrideReplyToId}) async {
+  Future<void> _send({
+    String? overrideText,
+    int? overrideReplyToId,
+    String? overrideReplyToSenderId,
+  }) async {
     if (_voiceActive) {
       await _stopVoiceInput();
     }
@@ -4274,6 +4280,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         : List<PendingAttachment>.unmodifiable(_pendingAttachments);
     if (text.isEmpty && attachments.isEmpty) return;
 
+    final effectiveReplyToId = overrideReplyToId ?? _replyTo?.id;
+    final effectiveReplyToSenderId = overrideReplyToId != null
+        ? overrideReplyToSenderId
+        : _replyTo?.fromId;
+
     // Attachment uploads keep pending chips in the composer on failure so the
     // user can retry upload directly; text-only messages use optimistic overlay.
     if (attachments.isEmpty) {
@@ -4281,7 +4292,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         localId: 'opt-${++_optimisticSeq}',
         text: text,
         createdAt: DateTime.now(),
-        replyToId: overrideReplyToId ?? _replyTo?.id,
+        replyToId: effectiveReplyToId,
+        replyToSenderId: effectiveReplyToSenderId,
         createTask: overrideText != null ? false : _createTask,
         mentionPeerIds: _mentionIds.isEmpty ? null : _mentionIds.toList(),
         includeOfflineInAll: _allIncludeOffline,
@@ -4322,7 +4334,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       await widget.controller.sendRoomMessage(
         roomId: widget.roomId,
         text: text,
-        replyToId: overrideReplyToId ?? _replyTo?.id,
+        replyToId: effectiveReplyToId,
+        replyToSenderId: effectiveReplyToSenderId,
         createTask: overrideText != null ? false : _createTask,
         mentionPeerIds: _mentionIds.isEmpty ? null : _mentionIds.toList(),
         attachments: attachments,
@@ -4362,6 +4375,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         roomId: widget.roomId,
         text: opt.text,
         replyToId: opt.replyToId,
+        replyToSenderId: opt.replyToSenderId,
         createTask: opt.createTask,
         mentionPeerIds: opt.mentionPeerIds,
         includeOfflineInAll: opt.includeOfflineInAll,
@@ -4449,7 +4463,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   Future<void> _sendQuickChoice(ChatMessage sourceMsg, String choice) async {
     if (_sending || _consumedChoiceMsgIds.contains(sourceMsg.id)) return;
     setState(() => _consumedChoiceMsgIds.add(sourceMsg.id));
-    await _send(overrideText: choice, overrideReplyToId: sourceMsg.id);
+    await _send(
+      overrideText: choice,
+      overrideReplyToId: sourceMsg.id,
+      overrideReplyToSenderId: sourceMsg.fromId,
+    );
   }
 
   HumanApproval? _approvalForMessage(ChatMessage m) {
@@ -9920,42 +9938,102 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
               ),
             if (_replyTo != null)
-              TextFieldTapRegion(
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: isDark ? AppColors.darkCard : cs.surface,
-                    border: Border(
-                      top: BorderSide(
-                        color: isDark
-                            ? AppColors.darkBorderSubtle
-                            : AppColors.lightBorder,
-                      ),
+              Builder(
+                builder: (context) {
+                  final replyTo = _replyTo!;
+                  return TextFieldTapRegion(
+                    child: ValueListenableBuilder<TextEditingValue>(
+                      valueListenable: _textCtrl,
+                      builder: (context, textVal, _) {
+                        final replyPool = isAll
+                            ? (_allIncludeOffline
+                                  ? widget.controller.botPeers
+                                  : widget.controller.onlineBots)
+                            : members;
+                        final autoTargetId = isMulti
+                            ? widget.controller.resolveGroupReplyTarget(
+                                widget.roomId,
+                                replyToId: replyTo.id,
+                                replyToSenderId: replyTo.fromId,
+                                text: textVal.text,
+                                mentionPeerIds: _mentionIds.toList(),
+                                pool: replyPool,
+                              )
+                            : null;
+                        final autoTargetLabel = autoTargetId != null
+                            ? widget.controller.peerLabelById(autoTargetId)
+                            : null;
+                        return Container(
+                          decoration: BoxDecoration(
+                            color: isDark ? AppColors.darkCard : cs.surface,
+                            border: Border(
+                              top: BorderSide(
+                                color: isDark
+                                    ? AppColors.darkBorderSubtle
+                                    : AppColors.lightBorder,
+                              ),
+                            ),
+                          ),
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 6,
+                          ),
+                          child: Row(
+                            children: [
+                              const Icon(
+                                Icons.reply,
+                                size: 16,
+                                color: AppColors.teal,
+                              ),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      '${widget.controller.senderLabelFor(replyTo)}: ${replyTo.text}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(fontSize: 12),
+                                    ),
+                                    if (autoTargetLabel != null) ...[
+                                      const SizedBox(height: 1),
+                                      Text(
+                                        s.t(
+                                          '→ $autoTargetLabel에게만 답장',
+                                          '→ Replying to $autoTargetLabel',
+                                        ),
+                                        key: const Key(
+                                          'chat-reply-auto-target',
+                                        ),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                          color: isDark
+                                              ? AppColors.chatUnreadDark
+                                              : AppColors.chatUnreadLight,
+                                        ),
+                                      ),
+                                    ],
+                                  ],
+                                ),
+                              ),
+                              IconButton(
+                                visualDensity: VisualDensity.compact,
+                                icon: const Icon(Icons.close, size: 16),
+                                onPressed: () =>
+                                    setState(() => _replyTo = null),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
                     ),
-                  ),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 14,
-                    vertical: 6,
-                  ),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.reply, size: 16, color: AppColors.teal),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Text(
-                          '${widget.controller.senderLabelFor(_replyTo!)}: ${_replyTo!.text}',
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(fontSize: 12),
-                        ),
-                      ),
-                      IconButton(
-                        visualDensity: VisualDensity.compact,
-                        icon: const Icon(Icons.close, size: 16),
-                        onPressed: () => setState(() => _replyTo = null),
-                      ),
-                    ],
-                  ),
-                ),
+                  );
+                },
               ),
             TextFieldTapRegion(
               child: SafeArea(
