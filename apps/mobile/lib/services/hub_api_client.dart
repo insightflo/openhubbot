@@ -1315,6 +1315,72 @@ class HubApiClient {
   static bool _isMissingRoute(HubApiException e) =>
       e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501;
 
+  /// Probes the active HubBot runtime (`GET /hubbot/runtime`).
+  ///
+  /// Older hubs without the route degrade quietly to `null`.
+  Future<HubBotRuntimeStatus?> fetchHubBotRuntime() async {
+    try {
+      final data = await _requestHubBot('GET', '/hubbot/runtime');
+      return HubBotRuntimeStatus.fromJson(data);
+    } on HubApiException catch (e) {
+      if (_isMissingRoute(e)) return null;
+      rethrow;
+    }
+  }
+
+  /// Lists durable HubBot background jobs (`GET /hubbot/jobs`).
+  ///
+  /// Older hubs without the route degrade cleanly to an empty list and `'bun'`
+  /// runtime so the 5th ops tab renders its calm empty state.
+  Future<HubBotJobsResult> fetchHubBotJobs({
+    String? status,
+    int limit = 50,
+  }) async {
+    final cleanStatus = status?.trim();
+    final query = <String, String>{
+      'limit': '${limit.clamp(1, 500)}',
+      if (cleanStatus != null && cleanStatus.isNotEmpty) 'status': cleanStatus,
+    };
+    try {
+      final data = await _requestHubBot('GET', '/hubbot/jobs', query: query);
+      return HubBotJobsResult.fromJson(data);
+    } on HubApiException catch (e) {
+      if (_isMissingRoute(e)) {
+        return const HubBotJobsResult(jobs: <HubBotJob>[], runtime: 'bun');
+      }
+      rethrow;
+    }
+  }
+
+  /// Sends a mid-flight steering note to an active background job
+  /// (`POST /hubbot/jobs/:id/message`).
+  Future<HubBotJob> messageHubBotJob(int jobId, String message) async {
+    final trimmed = message.trim();
+    final data = await _requestHubBot(
+      'POST',
+      '/hubbot/jobs/$jobId/message',
+      body: <String, dynamic>{'message': trimmed},
+    );
+    return HubBotJob.fromJson(_firstMapPayload(data, const ['job', 'item']));
+  }
+
+  /// Cancels an active background job (`POST /hubbot/jobs/:id/cancel`).
+  ///
+  /// Always sends an explicit JSON map body (`{'reason': ...}` or `{}`): a
+  /// bodyless/chunked POST fails `req.json()` behind `cloudflared`.
+  Future<HubBotJob> cancelHubBotJob(int jobId, {String? reason}) async {
+    final trimmedReason = reason?.trim() ?? '';
+    final payload = trimmedReason.isNotEmpty
+        ? <String, dynamic>{'reason': trimmedReason}
+        : const <String, dynamic>{};
+    final data = await _requestHubBot(
+      'POST',
+      '/hubbot/jobs/$jobId/cancel',
+      body: payload,
+    );
+    return HubBotJob.fromJson(_firstMapPayload(data, const ['job', 'item']));
+  }
+
   /// Lists the built-in 5-skill operating pack (`GET /hubbot/skills`).
   ///
   /// Older hubs without the route return an empty list so the settings sheet

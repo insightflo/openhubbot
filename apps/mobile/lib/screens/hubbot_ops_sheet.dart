@@ -18,9 +18,9 @@ Future<void> showHubBotOpsSheet(
   );
 }
 
-/// Four-tab HubBot operations surface:
+/// Five-tab HubBot operations surface:
 /// 확인 필요 (Needs You) / 공유 규칙 (shared memory) / 루틴 (routines) /
-/// 미션 (missions).
+/// 미션 (missions) / 작업 (background jobs).
 ///
 /// Renders cleanly at `360x640` with `1.3x` text scaling, uses `>= 48dp` touch
 /// targets, and always disposes its text controllers in [dispose].
@@ -57,9 +57,12 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   bool _missionBusy = false;
   bool _routineBusy = false;
   bool _dreaming = false;
+  bool _jobsRefreshing = false;
+  String _jobsFilter = 'all';
   int? _evolutionBusy;
   final Set<int> _missionRowBusy = <int>{};
   final Set<int> _routineRowBusy = <int>{};
+  final Set<int> _jobRowBusy = <int>{};
 
   String? _feedback;
   bool _feedbackIsError = false;
@@ -99,6 +102,8 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         _controller.fetchHubBotMissions(),
         _controller.fetchHubBotRoutines(),
         _controller.loadHubBotEvolutions(),
+        _controller.fetchHubBotRuntime(),
+        _controller.fetchHubBotJobs(),
       ]);
     } catch (_) {
       // Older hubs / transient failures degrade to whatever is cached.
@@ -372,11 +377,12 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         ),
         child: LayoutBuilder(
           builder: (context, constraints) {
-            final isCompact = constraints.maxHeight < 360;
+            final isCompact = constraints.maxHeight <= 420;
             final body = switch (_tab) {
               'memories' => _buildMemoriesTab(s, cs, isDark),
               'routines' => _buildRoutinesTab(s, cs, isDark),
               'missions' => _buildMissionsTab(s, cs, isDark),
+              'jobs' => _buildJobsTab(s, cs, isDark),
               _ => _buildNeedsYouTab(s, cs, isDark),
             };
             final feedback = <Widget>[
@@ -477,8 +483,8 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
               const SizedBox(height: 2),
               Text(
                 s.t(
-                  '확인 필요 · 공유 규칙 · 루틴 · 미션을 한 곳에서',
-                  'Needs-you, shared rules, routines and missions in one place',
+                  '확인 필요 · 공유 규칙 · 루틴 · 미션 · 작업을 한 곳에서',
+                  'Needs-you, rules, routines, missions and jobs in one place',
                 ),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
@@ -508,11 +514,16 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   /// label stays fully visible and reachable in KO and EN, and the row height
   /// simply grows into the sheet's scroll view when it must.
   Widget _buildTabs(AppStrings s) {
+    final activeJobsCount = _controller.activeHubBotJobsCount;
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final badgeAccent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final tabs = <(String, String, String)>[
       ('needs_you', s.t('확인 필요', 'Needs You'), 'hubbot-ops-tab-needs-you'),
       ('memories', s.t('공유 규칙', 'Shared Rules'), 'hubbot-ops-tab-memories'),
       ('routines', s.t('루틴', 'Routines'), 'hubbot-ops-tab-routines'),
       ('missions', s.t('미션', 'Missions'), 'hubbot-ops-tab-missions'),
+      ('jobs', s.t('작업', 'Jobs'), 'hubbot-ops-tab-jobs'),
     ];
     return Wrap(
       key: const ValueKey('hubbot-ops-tabs'),
@@ -522,7 +533,39 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         for (final (value, label, key) in tabs)
           ChoiceChip(
             key: ValueKey(key),
-            label: Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+            label: value == 'jobs' && activeJobsCount > 0
+                ? Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
+                      const SizedBox(width: 5),
+                      Container(
+                        key: const ValueKey('hubbot-ops-tab-jobs-badge'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 5,
+                          vertical: 1,
+                        ),
+                        decoration: BoxDecoration(
+                          color: _tab == 'jobs'
+                              ? cs.onSecondaryContainer.withValues(alpha: 0.14)
+                              : badgeAccent.withValues(alpha: 0.18),
+                          borderRadius: BorderRadius.circular(AppRadius.pill),
+                        ),
+                        child: Text(
+                          '$activeJobsCount',
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: _tab == 'jobs'
+                                ? cs.onSecondaryContainer
+                                : badgeAccent,
+                          ),
+                        ),
+                      ),
+                    ],
+                  )
+                : Text(label, maxLines: 1, overflow: TextOverflow.ellipsis),
             selected: _tab == value,
             showCheckmark: false,
             materialTapTargetSize: MaterialTapTargetSize.padded,
@@ -2158,6 +2201,785 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
           ),
         ],
       ),
+    );
+  }
+
+  // ---------------------------------------------------------------------------
+  // 작업 (background jobs & runtime)
+  // ---------------------------------------------------------------------------
+
+  Future<void> _refreshJobs() async {
+    if (_jobsRefreshing) return;
+    final s = AppStrings.of(context, _controller);
+    setState(() {
+      _jobsRefreshing = true;
+      _feedback = null;
+    });
+    try {
+      await Future.wait<void>([
+        _controller.fetchHubBotRuntime(),
+        _controller.fetchHubBotJobs(),
+      ]);
+      if (!mounted) return;
+      setState(() {});
+    } catch (e) {
+      if (!mounted) return;
+      _setFeedback(
+        e.toString().trim().isEmpty
+            ? s.t('작업 목록을 불러오지 못했습니다.', 'Could not refresh jobs.')
+            : e.toString(),
+        isError: true,
+      );
+    } finally {
+      if (mounted) setState(() => _jobsRefreshing = false);
+    }
+  }
+
+  Future<void> _openSteerJobDialog(HubBotJob job) async {
+    final s = AppStrings.of(context, _controller);
+    final sent = await showDialog<bool>(
+      context: context,
+      builder: (_) => _JobSteerDialog(
+        job: job,
+        strings: s,
+        onSubmit: (message) async {
+          await _controller.messageHubBotJob(job.id, message);
+        },
+      ),
+    );
+    if (sent == true && mounted) {
+      setState(() {});
+      _setFeedback(s.t('중간 지시를 전달했습니다.', 'Steering note sent.'));
+    }
+  }
+
+  Future<void> _confirmCancelJob(HubBotJob job) async {
+    final s = AppStrings.of(context, _controller);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        key: ValueKey('hubbot-job-cancel-dialog-${job.id}'),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.dialog),
+        ),
+        title: Text(s.t('작업을 취소할까요?', 'Cancel this job?')),
+        content: Text(
+          s.t(
+            '“${job.labelFor(en: s.isEnglish)}” 백그라운드 작업이 즉시 중단됩니다.',
+            'The background job “${job.labelFor(en: s.isEnglish)}” will be stopped.',
+          ),
+        ),
+        actions: [
+          TextButton(
+            key: const ValueKey('hubbot-job-cancel-dismiss'),
+            style: TextButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(s.t('유지', 'Keep running')),
+          ),
+          FilledButton(
+            key: const ValueKey('hubbot-job-cancel-confirm'),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+              backgroundColor: isDark
+                  ? AppColors.rose
+                  : AppColors.roseLightText,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(s.t('취소 실행', 'Cancel job')),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() {
+      _jobRowBusy.add(job.id);
+      _feedback = null;
+    });
+    try {
+      await _controller.cancelHubBotJob(job.id);
+      if (!mounted) return;
+      setState(() {});
+      _setFeedback(s.t('작업을 취소했습니다.', 'Job cancelled.'));
+    } catch (e) {
+      if (!mounted) return;
+      _setFeedback(e.toString(), isError: true);
+    } finally {
+      if (mounted) setState(() => _jobRowBusy.remove(job.id));
+    }
+  }
+
+  List<HubBotJob> _filteredJobs(List<HubBotJob> jobs) {
+    return switch (_jobsFilter) {
+      'active' => jobs.where((j) => j.isActive).toList(),
+      'completed' => jobs.where((j) => j.isCompleted).toList(),
+      'failed_cancelled' =>
+        jobs.where((j) => j.isFailed || j.isCancelled).toList(),
+      _ => jobs,
+    };
+  }
+
+  Widget _buildJobsTab(AppStrings s, ColorScheme cs, bool isDark) {
+    final runtime = _controller.hubBotRuntime;
+    final jobs = _controller.hubBotJobs;
+    final visibleJobs = _filteredJobs(jobs);
+    final jobsError = _controller.hubBotJobsError;
+    final filters = <(String, String, String)>[
+      ('all', s.t('전체', 'All'), 'hubbot-jobs-filter-all'),
+      ('active', s.t('진행 중', 'Active'), 'hubbot-jobs-filter-active'),
+      ('completed', s.t('완료', 'Completed'), 'hubbot-jobs-filter-completed'),
+      (
+        'failed_cancelled',
+        s.t('실패/취소', 'Failed/Cancelled'),
+        'hubbot-jobs-filter-failed',
+      ),
+    ];
+
+    return Column(
+      key: const ValueKey('hubbot-ops-pane-jobs'),
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        _buildJobsRuntimeCard(s, cs, isDark, runtime, jobs),
+        if (jobsError != null && jobsError.trim().isNotEmpty) ...[
+          const SizedBox(height: 6),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              jobsError.trim(),
+              key: const ValueKey('hubbot-jobs-error'),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: isDark ? AppColors.rose : AppColors.roseLightText,
+              ),
+            ),
+          ),
+        ],
+        const SizedBox(height: 8),
+        Wrap(
+          key: const ValueKey('hubbot-jobs-filters'),
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final (value, label, key) in filters)
+              ChoiceChip(
+                key: ValueKey(key),
+                label: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                selected: _jobsFilter == value,
+                showCheckmark: false,
+                materialTapTargetSize: MaterialTapTargetSize.padded,
+                visualDensity: VisualDensity.compact,
+                labelPadding: const EdgeInsets.symmetric(horizontal: 6),
+                onSelected: (_) => setState(() => _jobsFilter = value),
+              ),
+          ],
+        ),
+        const SizedBox(height: 10),
+        if ((_loading || _controller.hubBotJobsLoading) && jobs.isEmpty)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 16),
+            child: Center(
+              child: SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2),
+              ),
+            ),
+          )
+        else if (visibleJobs.isEmpty)
+          _buildJobsEmptyState(
+            s,
+            cs,
+            isDark,
+            runtime: runtime,
+            hasAnyJobs: jobs.isNotEmpty,
+          )
+        else
+          for (final job in visibleJobs) _buildJobCard(s, cs, isDark, job),
+      ],
+    );
+  }
+
+  Widget _buildJobsRuntimeCard(
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+    HubBotRuntimeStatus? runtime,
+    List<HubBotJob> jobs,
+  ) {
+    final brightness = Theme.of(context).brightness;
+    final String pillLabel;
+    final Color pillColor;
+    if (runtime == null) {
+      pillLabel = _loading
+          ? s.t('확인 중', 'Checking')
+          : s.t('구버전 허브', 'Legacy hub');
+      pillColor = cs.onSurface.withValues(alpha: 0.62);
+    } else if (runtime.isRustActive) {
+      pillLabel = runtime.statusLabel(en: s.isEnglish);
+      pillColor = isDark ? AppColors.emerald : AppColors.emeraldLightText;
+    } else if (runtime.isRustConfigured) {
+      pillLabel = runtime.statusLabel(en: s.isEnglish);
+      pillColor = AppColors.amberTextFor(brightness);
+    } else {
+      pillLabel = runtime.statusLabel(en: s.isEnglish);
+      pillColor = cs.onSurface.withValues(alpha: 0.62);
+    }
+
+    final activeCount = jobs.isNotEmpty
+        ? jobs.where((j) => j.isActive).length
+        : (runtime?.activeJobs ?? 0);
+    final queuedCount = jobs.isNotEmpty
+        ? jobs.where((j) => j.isQueued).length
+        : (runtime?.queuedJobs ?? 0);
+    final totalCount = jobs.length > (runtime?.totalJobs ?? 0)
+        ? jobs.length
+        : (runtime?.totalJobs ?? jobs.length);
+
+    return Container(
+      key: const ValueKey('hubbot-jobs-runtime-card'),
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 10, 6, 10),
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkCard : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(AppRadius.card),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: 0.08),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    Text(
+                      s.t('백그라운드 런타임', 'Background runtime'),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 13,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    KeyedSubtree(
+                      key: const ValueKey('hubbot-jobs-runtime-pill'),
+                      child: _opsStatusPill(pillLabel, pillColor),
+                    ),
+                  ],
+                ),
+              ),
+              IconButton(
+                key: const ValueKey('hubbot-jobs-refresh-btn'),
+                tooltip: s.t('작업 목록 새로고침', 'Refresh jobs'),
+                constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+                onPressed: _jobsRefreshing ? null : _refreshJobs,
+                icon: _jobsRefreshing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.refresh_rounded, size: 20),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            key: const ValueKey('hubbot-jobs-counts'),
+            spacing: 12,
+            runSpacing: 4,
+            children: [
+              _jobMetricText(
+                s.t('진행 중 $activeCount', 'Active $activeCount'),
+                cs,
+              ),
+              _jobMetricText(
+                s.t('대기 $queuedCount', 'Queued $queuedCount'),
+                cs,
+              ),
+              _jobMetricText(
+                s.t('전체 $totalCount', 'Total $totalCount'),
+                cs,
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _jobMetricText(String label, ColorScheme cs) {
+    return Text(
+      label,
+      maxLines: 1,
+      overflow: TextOverflow.ellipsis,
+      style: TextStyle(
+        fontSize: 11.5,
+        fontWeight: FontWeight.w600,
+        fontFeatures: const [FontFeature.tabularFigures()],
+        color: cs.onSurface.withValues(alpha: 0.72),
+      ),
+    );
+  }
+
+  Widget _buildJobsEmptyState(
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark, {
+    required HubBotRuntimeStatus? runtime,
+    required bool hasAnyJobs,
+  }) {
+    final String message;
+    if (!hasAnyJobs && runtime != null && !runtime.isRustActive) {
+      message = s.t(
+        '현재 Bun 모드로 동작 중이어서 백그라운드 작업 큐가 비어 있습니다. Rust 런타임이 활성화되면 이곳에 작업이 표시됩니다.',
+        'Running in Bun mode, so the background job queue is inactive. Jobs appear here when the Rust runtime is active.',
+      );
+    } else if (hasAnyJobs) {
+      message = s.t(
+        '선택한 상태에 해당하는 백그라운드 작업이 없습니다.',
+        'No background jobs match the selected filter.',
+      );
+    } else {
+      message = s.t(
+        '진행 중이거나 최근 완료된 백그라운드 작업이 없습니다.',
+        'No active or recent background jobs yet.',
+      );
+    }
+
+    return Container(
+      key: const ValueKey('hubbot-jobs-empty'),
+      width: double.infinity,
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkCard : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(AppRadius.card),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: 0.08),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            message,
+            style: TextStyle(
+              fontSize: 12,
+              height: 1.4,
+              color: cs.onSurface.withValues(alpha: 0.72),
+            ),
+          ),
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            key: const ValueKey('hubbot-jobs-empty-refresh'),
+            style: OutlinedButton.styleFrom(
+              minimumSize: const Size(48, 48),
+              tapTargetSize: MaterialTapTargetSize.padded,
+            ),
+            onPressed: _jobsRefreshing ? null : _refreshJobs,
+            icon: const Icon(Icons.refresh_rounded, size: 17),
+            label: Text(s.t('새로고침', 'Refresh')),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildJobCard(
+    AppStrings s,
+    ColorScheme cs,
+    bool isDark,
+    HubBotJob job,
+  ) {
+    final brightness = Theme.of(context).brightness;
+    final rowBusy = _jobRowBusy.contains(job.id);
+    final statusColor = switch (job.normalizedStatus) {
+      'running' => isDark ? AppColors.teal : AppColors.chatUnreadLight,
+      'queued' => AppColors.amberTextFor(brightness),
+      'completed' => isDark ? AppColors.emerald : AppColors.emeraldLightText,
+      'failed' => isDark ? AppColors.rose : AppColors.roseLightText,
+      _ => cs.onSurface.withValues(alpha: 0.58),
+    };
+    final timestampMs = job.finishedAt > 0
+        ? job.finishedAt
+        : (job.startedAt > 0 ? job.startedAt : job.createdAt);
+    final timeLabel = _formatRoutineTime(timestampMs);
+    final metaParts = <String>[
+      job.kindLabel(en: s.isEnglish),
+      if (timeLabel.isNotEmpty) timeLabel,
+    ];
+
+    return Container(
+      key: ValueKey('hubbot-job-card-${job.id}'),
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 8),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkCard : cs.surfaceContainerLowest,
+        borderRadius: BorderRadius.circular(AppRadius.card),
+        border: Border.all(
+          color: cs.onSurface.withValues(alpha: 0.08),
+          width: 0.8,
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  job.labelFor(en: s.isEnglish),
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 6),
+              _opsStatusPill(job.statusLabel(en: s.isEnglish), statusColor),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                metaParts.join(' · '),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11.5,
+                  fontWeight: FontWeight.w600,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                  color: cs.onSurface.withValues(alpha: 0.66),
+                ),
+              ),
+              if (job.hasBatch)
+                Container(
+                  key: ValueKey('hubbot-job-batch-${job.id}'),
+                  constraints: const BoxConstraints(maxWidth: 160),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 6,
+                    vertical: 1.5,
+                  ),
+                  decoration: BoxDecoration(
+                    color: cs.onSurface.withValues(
+                      alpha: isDark ? 0.10 : 0.06,
+                    ),
+                    borderRadius: BorderRadius.circular(AppRadius.pill),
+                  ),
+                  child: Text(
+                    job.batchId,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w600,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color: cs.onSurface.withValues(alpha: 0.78),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          if (job.isActive && job.progressDetail.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              job.progressDetail.trim(),
+              key: ValueKey('hubbot-job-progress-${job.id}'),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.35,
+                color: cs.onSurface.withValues(alpha: 0.78),
+              ),
+            ),
+          ] else if (job.resultSummary.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              job.resultSummary.trim(),
+              key: ValueKey('hubbot-job-summary-${job.id}'),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.35,
+                color: cs.onSurface.withValues(alpha: 0.78),
+              ),
+            ),
+          ],
+          if (job.error.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              job.error.trim(),
+              key: ValueKey('hubbot-job-error-${job.id}'),
+              maxLines: 3,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                height: 1.35,
+                fontWeight: FontWeight.w600,
+                color: isDark ? AppColors.rose : AppColors.roseLightText,
+              ),
+            ),
+          ],
+          if (job.steeringNotes.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Container(
+              key: ValueKey('hubbot-job-notes-${job.id}'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 6),
+              decoration: BoxDecoration(
+                color: cs.onSurface.withValues(alpha: isDark ? 0.06 : 0.04),
+                borderRadius: BorderRadius.circular(AppRadius.xs),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    s.t(
+                      '중간 지시 (${job.steeringNotes.length})',
+                      'Steering notes (${job.steeringNotes.length})',
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 10.5,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color: cs.onSurface.withValues(alpha: 0.68),
+                    ),
+                  ),
+                  const SizedBox(height: 2),
+                  for (final note in job.steeringNotes.reversed.take(2))
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        '• $note',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11.5,
+                          height: 1.3,
+                          color: cs.onSurface.withValues(alpha: 0.80),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ],
+          if (job.isActive) ...[
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 8,
+              runSpacing: 6,
+              children: [
+                FilledButton.icon(
+                  key: ValueKey('hubbot-job-steer-${job.id}'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  onPressed: rowBusy ? null : () => _openSteerJobDialog(job),
+                  icon: rowBusy
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.send_rounded, size: 16),
+                  label: Text(s.t('중간 지시', 'Steer')),
+                ),
+                OutlinedButton.icon(
+                  key: ValueKey('hubbot-job-cancel-${job.id}'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                    foregroundColor: isDark
+                        ? AppColors.rose
+                        : AppColors.roseLightText,
+                  ),
+                  onPressed: rowBusy ? null : () => _confirmCancelJob(job),
+                  icon: const Icon(Icons.stop_circle_outlined, size: 17),
+                  label: Text(s.t('취소', 'Cancel')),
+                ),
+              ],
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+/// Self-contained steering-note dialog that owns and disposes its
+/// [TextEditingController] cleanly on close.
+class _JobSteerDialog extends StatefulWidget {
+  const _JobSteerDialog({
+    required this.job,
+    required this.strings,
+    required this.onSubmit,
+  });
+
+  final HubBotJob job;
+  final AppStrings strings;
+  final Future<void> Function(String message) onSubmit;
+
+  @override
+  State<_JobSteerDialog> createState() => _JobSteerDialogState();
+}
+
+class _JobSteerDialogState extends State<_JobSteerDialog> {
+  late final TextEditingController _ctrl;
+  bool _submitting = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final s = widget.strings;
+    final text = _ctrl.text.trim();
+    if (text.isEmpty) {
+      setState(() {
+        _errorText = s.t('중간 지시 내용을 입력해 주세요.', 'Enter a steering note.');
+      });
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+    try {
+      await widget.onSubmit(text);
+      if (!mounted) return;
+      Navigator.of(context).pop(true);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _submitting = false;
+        _errorText = e.toString();
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = widget.strings;
+    final cs = Theme.of(context).colorScheme;
+    return AlertDialog(
+      key: ValueKey('hubbot-job-steer-dialog-${widget.job.id}'),
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AppRadius.dialog),
+      ),
+      title: Text(s.t('중간 지시 보내기', 'Send steering note')),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              widget.job.labelFor(en: s.isEnglish),
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface.withValues(alpha: 0.72),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const ValueKey('hubbot-job-steer-input'),
+              controller: _ctrl,
+              autofocus: true,
+              enabled: !_submitting,
+              minLines: 2,
+              maxLines: 4,
+              decoration: InputDecoration(
+                labelText: s.t('지시 내용', 'Steering message'),
+                hintText: s.t(
+                  '예: 우선순위를 보안 점검으로 먼저 바꿔 줘.',
+                  'e.g. Prioritize security checks first.',
+                ),
+                errorText: _errorText,
+                alignLabelWithHint: true,
+                isDense: true,
+              ),
+              onChanged: (_) {
+                if (_errorText != null) {
+                  setState(() => _errorText = null);
+                }
+              },
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const ValueKey('hubbot-job-steer-dismiss'),
+          style: TextButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          onPressed: _submitting
+              ? null
+              : () => Navigator.of(context).pop(false),
+          child: Text(s.t('닫기', 'Cancel')),
+        ),
+        FilledButton(
+          key: const ValueKey('hubbot-job-steer-submit'),
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(48, 48),
+            tapTargetSize: MaterialTapTargetSize.padded,
+          ),
+          onPressed: _submitting ? null : _submit,
+          child: _submitting
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(s.t('보내기', 'Send')),
+        ),
+      ],
     );
   }
 }

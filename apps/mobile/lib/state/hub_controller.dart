@@ -366,6 +366,27 @@ class HubController extends ChangeNotifier {
   /// `/hubbot/routines`.
   List<HubBotRoutine> get hubBotRoutines => _hubBotRoutines;
 
+  HubBotRuntimeStatus? _hubBotRuntime;
+
+  /// Active HubBot execution runtime (`rust` sidecar vs `bun` fallback).
+  /// `null` before first probe or on legacy hubs without `/hubbot/runtime`.
+  HubBotRuntimeStatus? get hubBotRuntime => _hubBotRuntime;
+
+  List<HubBotJob> _hubBotJobs = const <HubBotJob>[];
+
+  /// Durable HubBot background jobs; empty on legacy hubs or Bun mode.
+  List<HubBotJob> get hubBotJobs => _hubBotJobs;
+
+  bool _hubBotJobsLoading = false;
+  bool get hubBotJobsLoading => _hubBotJobsLoading;
+
+  String? _hubBotJobsError;
+  String? get hubBotJobsError => _hubBotJobsError;
+
+  /// Count of currently queued or running background jobs.
+  int get activeHubBotJobsCount =>
+      _hubBotJobs.where((job) => job.isActive).length;
+
   List<HubBotSkill> _hubBotSkills = const <HubBotSkill>[];
 
   /// Built-in 5-skill operating pack; empty on older hubs.
@@ -2309,6 +2330,10 @@ class HubController extends ChangeNotifier {
     _client = null;
     _connectionState = HubConnectionState.disconnected;
     _telephonyConfig = const TelephonyConfig.empty();
+    _hubBotRuntime = null;
+    _hubBotJobs = const <HubBotJob>[];
+    _hubBotJobsLoading = false;
+    _hubBotJobsError = null;
     _peers = const [];
     _rooms = const [];
     _tasks = const [];
@@ -2845,6 +2870,154 @@ class HubController extends ChangeNotifier {
       for (final r in _hubBotRoutines)
         if (r.id == routine.id) routine else r,
     ]);
+    notifyListeners();
+  }
+
+  /// Probes the active HubBot runtime (`GET /hubbot/runtime`).
+  ///
+  /// Legacy hubs (404/405/501) resolve cleanly to `null` without throwing.
+  Future<HubBotRuntimeStatus?> fetchHubBotRuntime() async {
+    final c = _client;
+    if (c == null) return _hubBotRuntime;
+    final epoch = _connectionEpoch;
+    try {
+      final status = await c.fetchHubBotRuntime();
+      if (epoch != _connectionEpoch) return status;
+      _hubBotRuntime = status;
+      notifyListeners();
+      return status;
+    } on HubApiException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) {
+        if (epoch == _connectionEpoch) {
+          _hubBotRuntime = null;
+          notifyListeners();
+        }
+        return null;
+      }
+      if (e.statusCode == 503) {
+        const degraded = HubBotRuntimeStatus(
+          runtime: 'rust',
+          rustHealthy: false,
+        );
+        if (epoch == _connectionEpoch) {
+          _hubBotRuntime = degraded;
+          notifyListeners();
+        }
+        return degraded;
+      }
+      rethrow;
+    }
+  }
+
+  /// Lists durable HubBot background jobs (`GET /hubbot/jobs`).
+  ///
+  /// Legacy hubs (404/405/501) collapse cleanly to an empty list without
+  /// setting an error banner. Avoids calling `notifyListeners()` synchronously
+  /// before the first `await` so sheets can safely invoke it inside `initState`.
+  Future<List<HubBotJob>> fetchHubBotJobs({
+    String? status,
+    int limit = 50,
+  }) async {
+    final c = _client;
+    if (c == null) return _hubBotJobs;
+    final epoch = _connectionEpoch;
+    _hubBotJobsLoading = true;
+    _hubBotJobsError = null;
+    try {
+      final result = await c.fetchHubBotJobs(status: status, limit: limit);
+      if (epoch != _connectionEpoch) return result.jobs;
+      _hubBotJobs = result.jobs;
+      _hubBotJobsLoading = false;
+      _hubBotJobsError = null;
+      notifyListeners();
+      return result.jobs;
+    } on HubApiException catch (e) {
+      if (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501) {
+        if (epoch == _connectionEpoch) {
+          _hubBotJobs = const <HubBotJob>[];
+          _hubBotJobsLoading = false;
+          _hubBotJobsError = null;
+          notifyListeners();
+        }
+        return _hubBotJobs;
+      }
+      if (epoch == _connectionEpoch) {
+        _hubBotJobsLoading = false;
+        _hubBotJobsError = e.message;
+        notifyListeners();
+      }
+      rethrow;
+    } catch (e) {
+      if (epoch == _connectionEpoch) {
+        _hubBotJobsLoading = false;
+        _hubBotJobsError = e.toString();
+        notifyListeners();
+      }
+      rethrow;
+    }
+  }
+
+  /// Sends a mid-flight steering note to an active background job
+  /// (`POST /hubbot/jobs/:id/message`) and updates local state in place.
+  Future<HubBotJob> messageHubBotJob(int jobId, String message) async {
+    final c = _client;
+    if (c == null) {
+      throw HubApiException('연결된 허브가 없습니다.');
+    }
+    final clean = message.trim();
+    if (clean.isEmpty) {
+      throw HubApiException('중간 지시 내용을 입력해 주세요.');
+    }
+    final job = await c.messageHubBotJob(jobId, clean);
+    _replaceHubBotJob(job);
+    return job;
+  }
+
+  /// Cancels an active background job (`POST /hubbot/jobs/:id/cancel`) and
+  /// updates local state in place.
+  Future<HubBotJob> cancelHubBotJob(int jobId, {String? reason}) async {
+    final c = _client;
+    if (c == null) {
+      throw HubApiException('연결된 허브가 없습니다.');
+    }
+    final job = await c.cancelHubBotJob(jobId, reason: reason);
+    _replaceHubBotJob(job);
+    return job;
+  }
+
+  void _replaceHubBotJob(HubBotJob job) {
+    HubBotJob? previous;
+    var replaced = false;
+    final next = <HubBotJob>[];
+    for (final existing in _hubBotJobs) {
+      if (existing.id == job.id) {
+        previous = existing;
+        replaced = true;
+        next.add(job);
+      } else {
+        next.add(existing);
+      }
+    }
+    if (!replaced) {
+      next.insert(0, job);
+    }
+    _hubBotJobs = List<HubBotJob>.unmodifiable(next);
+    final rt = _hubBotRuntime;
+    if (rt != null &&
+        previous != null &&
+        previous.normalizedStatus != job.normalizedStatus) {
+      var queued = rt.queuedJobs;
+      var running = rt.runningJobs;
+      if (previous.isQueued && queued > 0) queued--;
+      if (previous.isRunning && running > 0) running--;
+      if (job.isQueued) queued++;
+      if (job.isRunning) running++;
+      _hubBotRuntime = rt.copyWith(
+        queuedJobs: queued,
+        runningJobs: running,
+        activeJobs: queued + running,
+      );
+    }
     notifyListeners();
   }
 
@@ -3696,6 +3869,10 @@ class HubController extends ChangeNotifier {
     _hubBotMemories = const <HubBotMemory>[];
     _hubBotMissions = const <HubBotMission>[];
     _hubBotRoutines = const <HubBotRoutine>[];
+    _hubBotRuntime = null;
+    _hubBotJobs = const <HubBotJob>[];
+    _hubBotJobsLoading = false;
+    _hubBotJobsError = null;
     _hubBotSkills = const <HubBotSkill>[];
     _hubBotEvolutions = const <HubBotEvolution>[];
     _lastHubBotDream = null;
