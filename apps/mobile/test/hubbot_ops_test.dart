@@ -84,12 +84,30 @@ Map<String, dynamic> _briefingPayload() => <String, dynamic>{
     'summary': '결제 승인 2건과 멈춘 작업 1건이 있습니다.',
     'needs_you_count': 3,
     'pending_approvals': [
-      {'id': 'a1', 'summary': '결제 승인: 호스팅 비용'},
+      {
+        'id': 11,
+        'title': '결제 승인: 호스팅 비용',
+        'summary': '결제 승인: 호스팅 비용',
+        'peer_id': 'codex',
+        'peer_name': 'Codex',
+        'room_id': 'task:99',
+        'age_minutes': 12,
+      },
       '배포 승인: 프로덕션',
     ],
-    'stalled_tasks': ['알림 정리 작업이 25분째 멈춤'],
+    'stalled_tasks': [
+      {
+        'id': 77,
+        'title': '알림 정리 작업',
+        'summary': '알림 정리 작업이 25분째 멈춤',
+        'assignee_names': ['codex'],
+        'idle_minutes': 25,
+      },
+    ],
     'degraded_bots': ['codex 응답 저하'],
     'idle_bots': ['grok 대기 중'],
+    'ops_watch_count': 2,
+    'mode': 'autonomous',
     'proactive_watchdog': true,
     'stall_threshold_minutes': 25,
   },
@@ -346,6 +364,78 @@ void main() {
       expect(briefing.proactiveWatchdog, isTrue);
       expect(briefing.stallThresholdMinutes, 15);
       expect(briefing.isEmpty, isTrue);
+    });
+
+    test('HubBotBriefing parses structured approval & stalled-task items', () {
+      final briefing = HubBotBriefing.fromJson(_briefingPayload());
+      expect(briefing.mode, 'autonomous');
+      expect(briefing.isAutonomous, isTrue);
+      expect(briefing.opsWatchCount, 2);
+
+      expect(briefing.approvalItems, hasLength(1));
+      final approval = briefing.approvalItems.single;
+      expect(approval.id, 11);
+      expect(approval.title, '결제 승인: 호스팅 비용');
+      expect(approval.peerName, 'Codex');
+      expect(approval.ageMinutes, 12);
+      expect(approval.targetRoomId, 'task:99');
+
+      expect(briefing.stalledTaskItems, hasLength(1));
+      final stalled = briefing.stalledTaskItems.single;
+      expect(stalled.id, 77);
+      expect(stalled.assigneeNames, ['codex']);
+      expect(stalled.idleMinutes, 25);
+      expect(stalled.targetRoomId, 'task:77');
+    });
+
+    test('approval targetRoomId falls back direct:<peerId> then all', () {
+      expect(
+        HubBotBriefingApproval.fromJson({
+          'id': 1,
+          'title': 'x',
+          'room_id': '  ',
+          'peer_id': 'codex',
+        }).targetRoomId,
+        'direct:codex',
+      );
+      expect(
+        HubBotBriefingApproval.fromJson({
+          'id': 2,
+          'title': 'x',
+          'source_room_id': '',
+          'peer_id': '  ',
+        }).targetRoomId,
+        'all',
+      );
+      expect(
+        HubBotBriefingStalledTask.fromJson({
+          'id': 5,
+          'title': 'x',
+          'source_room_id': '  ',
+        }).targetRoomId,
+        'task:5',
+      );
+      expect(
+        HubBotBriefingStalledTask.fromJson({
+          'title': 'x',
+          'room_id': '',
+        }).targetRoomId,
+        '',
+      );
+    });
+
+    test('ops_watch_count derives from stalled + degraded when omitted', () {
+      final briefing = HubBotBriefing.fromJson({
+        'briefing': {
+          'stalled_tasks': [
+            {'id': 1, 'title': 'a'},
+          ],
+          'degraded_bots': ['b', 'c'],
+        },
+      });
+      expect(briefing.opsWatchCount, 3);
+      expect(briefing.mode, '');
+      expect(briefing.isAutonomous, isTrue);
     });
 
     test('HubBotMemory parses canonical list and tolerates garbage', () {
@@ -651,7 +741,10 @@ void main() {
       );
       expect(tester.takeException(), isNull);
 
-      await tester.tap(find.byKey(const ValueKey('hubbot-ops-scan-btn')));
+      final scanBtn = find.byKey(const ValueKey('hubbot-ops-scan-btn'));
+      await tester.ensureVisible(scanBtn);
+      await tester.pump();
+      await tester.tap(scanBtn);
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 80));
       expect(
@@ -736,6 +829,142 @@ void main() {
         hasLength(1),
       );
       expect(controller.hubBotMissions.first.isRunning, isTrue);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('HubBotOpsSheet navigation & touch targets', () {
+    Widget sheetHost(
+      HubController controller,
+      HubBotOpenRoomCallback? onOpenRoom,
+    ) {
+      return _scaledApp(
+        Builder(
+          builder: (context) => Scaffold(
+            body: Center(
+              child: TextButton(
+                key: const ValueKey('open-ops-sheet-btn'),
+                onPressed: () => Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => Scaffold(
+                      body: HubBotOpsSheet(
+                        controller: controller,
+                        onOpenRoom: onOpenRoom,
+                      ),
+                    ),
+                  ),
+                ),
+                child: const Text('open'),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    Future<void> openSheet(WidgetTester tester) async {
+      await tester.tap(find.byKey(const ValueKey('open-ops-sheet-btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+    }
+
+    testWidgets(
+      'approval & stalled rows invoke onOpenRoom, pop the sheet, keep '
+      '>=48dp and 0 overflow at 360x640 @ 1.3x',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final fake = _FakeHub();
+        final controller = await _createController(fake);
+        addTearDown(() async {
+          controller.dispose();
+          await fake.dispose();
+        });
+
+        final opened = <(String, int?)>[];
+        await tester.pumpWidget(
+          sheetHost(
+            controller,
+            (roomId, {approvalId}) => opened.add((roomId, approvalId)),
+          ),
+        );
+        await tester.pump();
+        await openSheet(tester);
+
+        final approvalItem = find.byKey(
+          const ValueKey('hubbot-ops-approval-item-11'),
+        );
+        final stalledItem = find.byKey(
+          const ValueKey('hubbot-ops-stalled-item-77'),
+        );
+        expect(approvalItem, findsOneWidget);
+        expect(stalledItem, findsOneWidget);
+        expect(tester.takeException(), isNull);
+
+        // >= 48dp touch targets even at 1.3x text scaling.
+        expect(tester.getSize(find.descendant(
+          of: approvalItem,
+          matching: find.byType(ConstrainedBox),
+        )).height, greaterThanOrEqualTo(48));
+        expect(tester.getSize(find.descendant(
+          of: stalledItem,
+          matching: find.byType(ConstrainedBox),
+        )).height, greaterThanOrEqualTo(48));
+
+        await tester.ensureVisible(approvalItem);
+        await tester.pump();
+        await tester.tap(approvalItem);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(opened, [('task:99', 11)]);
+        expect(find.byType(HubBotOpsSheet), findsNothing);
+
+        await openSheet(tester);
+        await tester.ensureVisible(stalledItem);
+        await tester.pump();
+        await tester.tap(stalledItem);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(opened, [
+          ('task:99', 11),
+          ('task:77', null),
+        ]);
+        expect(find.byType(HubBotOpsSheet), findsNothing);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('scan button shows live-report feedback', (tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await tester.pumpWidget(sheetHost(controller, null));
+      await tester.pump();
+      await openSheet(tester);
+
+      await tester.tap(find.byKey(const ValueKey('hubbot-ops-scan-btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(
+        fake.calls.where((c) => c == 'POST /hubbot/watchdog/scan'),
+        hasLength(1),
+      );
+      expect(
+        find.textContaining('실시간 점검·보고를 요청했습니다'),
+        findsOneWidget,
+      );
       expect(tester.takeException(), isNull);
     });
   });

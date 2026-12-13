@@ -6,15 +6,19 @@ import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 
+/// Opens a HubBot-managed room (or pseudo-room) from an ops-sheet row.
+typedef HubBotOpenRoomCallback = void Function(String roomId, {int? approvalId});
+
 /// Opens the HubBot ops hub (briefing / shared rules / missions) as a modal
 /// bottom sheet.
 Future<void> showHubBotOpsSheet(
   BuildContext context,
-  HubController controller,
-) async {
+  HubController controller, {
+  HubBotOpenRoomCallback? onOpenRoom,
+}) async {
   await showAppModalBottomSheet<void>(
     context: context,
-    builder: (_) => HubBotOpsSheet(controller: controller),
+    builder: (_) => HubBotOpsSheet(controller: controller, onOpenRoom: onOpenRoom),
   );
 }
 
@@ -25,9 +29,13 @@ Future<void> showHubBotOpsSheet(
 /// Renders cleanly at `360x640` with `1.3x` text scaling, uses `>= 48dp` touch
 /// targets, and always disposes its text controllers in [dispose].
 class HubBotOpsSheet extends StatefulWidget {
-  const HubBotOpsSheet({super.key, required this.controller});
+  const HubBotOpsSheet({super.key, required this.controller, this.onOpenRoom});
 
   final HubController controller;
+
+  /// Deep-link callback: tapping an approval / stalled task closes this sheet
+  /// and asks the host screen to open the item's room.
+  final HubBotOpenRoomCallback? onOpenRoom;
 
   @override
   State<HubBotOpsSheet> createState() => _HubBotOpsSheetState();
@@ -187,8 +195,10 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       if (!mounted) return;
       setState(() {});
       _setFeedback(
-        AppStrings.of(context, _controller).t('지금 점검을 실행했습니다.',
-            'Scan started.'),
+        AppStrings.of(context, _controller).t(
+          '허브봇에게 실시간 점검·보고를 요청했습니다. 잠시 후 대화방에 보고가 올라옵니다.',
+          'Requested a live HubBot inspection report in chat.',
+        ),
       );
     } catch (e) {
       if (!mounted) return;
@@ -689,20 +699,38 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
             ),
           )
         else ...[
-          _buildBriefingGroup(
-            s,
-            cs,
-            label: s.t('대기 중인 승인', 'Pending approvals'),
-            items: briefing.pendingApprovals,
-            icon: Icons.verified_user_outlined,
-          ),
-          _buildBriefingGroup(
-            s,
-            cs,
-            label: s.t('멈춘 작업', 'Stalled tasks'),
-            items: briefing.stalledTasks,
-            icon: Icons.timer_off_outlined,
-          ),
+          if (briefing.approvalItems.isNotEmpty) ...[
+            _buildApprovalItemsSection(s, cs, briefing.approvalItems),
+          ] else if (briefing.pendingApprovals.isNotEmpty)
+            _buildBriefingGroup(
+              s,
+              cs,
+              label: s.t('대기 중인 승인', 'Pending approvals'),
+              items: briefing.pendingApprovals,
+              icon: Icons.verified_user_outlined,
+            ),
+          if (briefing.isAutonomous)
+            if (briefing.stalledTaskItems.isNotEmpty)
+              _buildStalledTasksSection(s, cs, briefing.stalledTaskItems)
+            else
+              _buildBriefingGroup(
+                s,
+                cs,
+                label: s.t(
+                  '허브봇 감시 중인 멈춤 의심',
+                  'HubBot watching stalled tasks',
+                ),
+                items: briefing.stalledTasks,
+                icon: Icons.timer_off_outlined,
+              )
+          else if (briefing.stalledTasks.isNotEmpty)
+            _buildBriefingGroup(
+              s,
+              cs,
+              label: s.t('멈춘 작업', 'Stalled tasks'),
+              items: briefing.stalledTasks,
+              icon: Icons.timer_off_outlined,
+            ),
           _buildBriefingGroup(
             s,
             cs,
@@ -734,6 +762,213 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
         ],
       ],
     );
+  }
+
+  Widget _buildApprovalItemsSection(
+    AppStrings s,
+    ColorScheme cs,
+    List<HubBotBriefingApproval> items,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.verified_user_outlined,
+                size: 15,
+                color: cs.onSurface.withValues(alpha: 0.7),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '대기 중인 승인 · ${items.length}',
+                    'Pending approvals · ${items.length}',
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          for (final item in items)
+            _buildTappableItem(
+              key: ValueKey('hubbot-ops-approval-item-${item.id}'),
+              title: item.title,
+              subtitle: item.peerName.trim().isNotEmpty || item.ageMinutes > 0
+                  ? [
+                      if (item.peerName.trim().isNotEmpty) item.peerName.trim(),
+                      if (item.ageMinutes > 0) '${item.ageMinutes}분 전',
+                    ].join(' · ')
+                  : '',
+              onTap: () => _openFromOps(
+                item.targetRoomId,
+                approvalId: item.id,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildStalledTasksSection(
+    AppStrings s,
+    ColorScheme cs,
+    List<HubBotBriefingStalledTask> items,
+  ) {
+    return Padding(
+      padding: const EdgeInsets.only(top: 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(
+                Icons.timer_off_outlined,
+                size: 15,
+                color: cs.onSurface.withValues(alpha: 0.7),
+              ),
+              const SizedBox(width: 6),
+              Expanded(
+                child: Text(
+                  s.t(
+                    '허브봇 감시 중인 멈춤 의심 · ${items.length}',
+                    'HubBot watching stalled tasks · ${items.length}',
+                  ),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(
+            s.t(
+              '허브봇이 상태를 점검·보고합니다. 탭하면 업무방으로 이동합니다.',
+              'HubBot inspects and reports. Tap to open the task room.',
+            ),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11,
+              height: 1.3,
+              color: cs.onSurface.withValues(alpha: 0.66),
+            ),
+          ),
+          const SizedBox(height: 4),
+          for (final item in items)
+            _buildTappableItem(
+              key: ValueKey('hubbot-ops-stalled-item-${item.id}'),
+              title: item.title,
+              subtitle: item.assigneeNames.isNotEmpty
+                  ? item.assigneeNames.join(', ')
+                  : (item.idleMinutes > 0 ? '${item.idleMinutes}분 무활동' : ''),
+              onTap: () => _openFromOps(item.targetRoomId),
+            ),
+        ],
+      ),
+    );
+  }
+
+  /// Shared `>= 48dp` tappable row for approvals and stalled tasks.
+  Widget _buildTappableItem({
+    required Key key,
+    required String title,
+    required String subtitle,
+    required VoidCallback? onTap,
+  }) {
+    final cs = Theme.of(context).colorScheme;
+    final enabled = onTap != null;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Material(
+        color: cs.onSurface.withValues(alpha: 0.04),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        child: InkWell(
+          key: key,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          onTap: onTap,
+          child: Semantics(
+            button: true,
+            enabled: enabled,
+            child: Container(
+              constraints: const BoxConstraints(minHeight: 48),
+              alignment: Alignment.centerLeft,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          title,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            height: 1.3,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                        if (subtitle.trim().isNotEmpty) ...[
+                          const SizedBox(height: 1),
+                          Text(
+                            subtitle,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 10.5,
+                              height: 1.25,
+                              color: cs.onSurface.withValues(alpha: 0.62),
+                            ),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                  if (enabled) ...[
+                    const SizedBox(width: 6),
+                    Text(
+                      AppStrings.of(context, _controller).t('열기', 'Open'),
+                      style: TextStyle(
+                        fontSize: 11,
+                        fontWeight: FontWeight.w700,
+                        color: cs.onSurface.withValues(alpha: 0.55),
+                      ),
+                    ),
+                    Icon(
+                      Icons.chevron_right_rounded,
+                      size: 18,
+                      color: cs.onSurface.withValues(alpha: 0.45),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Closes the sheet then hands the room deep-link to the host screen.
+  void _openFromOps(String roomId, {int? approvalId}) {
+    if (roomId.trim().isEmpty) return;
+    Navigator.of(context).maybePop();
+    widget.onOpenRoom?.call(roomId, approvalId: approvalId);
   }
 
   Widget _buildBriefingGroup(
