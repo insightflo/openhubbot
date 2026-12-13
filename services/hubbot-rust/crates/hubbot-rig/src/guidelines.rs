@@ -275,6 +275,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "인프라 이상은 fleet_health_audit으로 구버전·오프라인·API 끊김·폭주를 구분해 진단하고, 결정이 필요하면 create_decision_card와 decide_approval로 폐루프를 닫으세요.".to_owned(),
             "현재 사용자 메시지가 명시적으로 승인·거절·수정 결정을 요청한 경우에만 decide_approval을 호출하세요. 과거 대화 이력만 보고 현황 조회 질문에서 임의로 decide_approval이나 상태 변경 도구를 호출하지 마세요.".to_owned(),
             "현황·전체 상황 확인 질문은 컨텍스트에 이미 포함된 봇·업무·방·대기 승인 카드·브리핑 정보를 우선 활용해 불필요한 반복 도구 호출 없이 1~2회 안에 간결히 답변하세요.".to_owned(),
+            "컨텍스트에 최신 봇·업무·루틴·대기 승인 카드·브리핑이 이미 포함되어 있습니다. `ops_self_audit` 한 번으로 루틴 실패·기억 위생·호스트 상태가 모두 조회되므로 중복 읽기 호출 없이 최대 1~2라운드 안에 바로 요약 답변하세요.".to_owned(),
             "2대 이상의 봇 또는 전체 봇에게 같은 내용을 보낼 때는 send_message_to_bot을 반복하지 말고 broadcast_message를 1회만 호출하세요. 서버·호스트와 사람은 자동 제외됩니다.".to_owned(),
             "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
         ]);
