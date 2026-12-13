@@ -975,7 +975,44 @@ pub fn format_job_start_ack(job: &HubBotJobRecord) -> String {
 }
 
 /// User-facing single-job completion report.
+///
+/// Detached foreground turns are invisible plumbing: a completed report is
+/// just the model's final answer (no `✅ 백그라운드 작업 #N` chrome, no
+/// `제목:` header) so a soft-detached reply reads like a normal HubBot
+/// answer. Explicit background jobs keep the structured header.
 pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
+    if job.kind == HubBotJobKind::DetachedTurn {
+        let detail = job
+            .result_summary
+            .as_deref()
+            .or(job.error.as_deref())
+            .unwrap_or("");
+        return match job.status {
+            HubBotJobStatus::Completed => {
+                let text = clip(detail, 3000);
+                if text.trim().is_empty() {
+                    "요청을 마무리했지만 결과 텍스트가 비어 있습니다.".to_owned()
+                } else {
+                    text
+                }
+            }
+            HubBotJobStatus::Failed => {
+                let text = clip(detail, 3000);
+                if text.trim().is_empty() {
+                    "요청을 확인하는 중 문제가 발생해 마무리하지 못했습니다. 잠시 후 다시 요청해 주세요."
+                        .to_owned()
+                } else {
+                    text
+                }
+            }
+            HubBotJobStatus::Cancelled => {
+                "이전 요청이 새 요청으로 대체되어 취소되었습니다.".to_owned()
+            }
+            HubBotJobStatus::Queued | HubBotJobStatus::Running => {
+                "이전 요청을 이어서 확인하고 있습니다.".to_owned()
+            }
+        };
+    }
     let heading = match job.status {
         HubBotJobStatus::Completed => format!("✅ 백그라운드 작업 #{} 완료", job.id),
         HubBotJobStatus::Failed => format!("⚠️ 백그라운드 작업 #{} 실패", job.id),
@@ -1405,5 +1442,71 @@ mod tests {
         assert!(format_job_start_ack(&job).contains("#7"));
         assert!(format_single_job_report(&job).contains("결과"));
         assert!(format_batch_jobs_report("batch", &[job]).contains("총 1건"));
+    }
+    #[test]
+    fn detached_turn_report_is_clean_reply_text_without_job_chrome() {
+        let now = Utc::now();
+        let base = |kind, status, summary: Option<String>, error: Option<String>| HubBotJobRecord {
+            id: 9,
+            batch_id: None,
+            title: "이어서 확인: 질문".to_owned(),
+            prompt: "prompt".to_owned(),
+            kind,
+            source_room_id: None,
+            requested_by: None,
+            allow_safe_outreach: false,
+            status,
+            progress_detail: None,
+            steering_notes_json: json!([]).to_string(),
+            result_summary: summary,
+            error,
+            reply_message_id: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: Some(now),
+        };
+        let completed = base(
+            HubBotJobKind::DetachedTurn,
+            HubBotJobStatus::Completed,
+            Some("소프트 분리된 턴의 최종 답변입니다.".to_owned()),
+            None,
+        );
+        let text = format_single_job_report(&completed);
+        assert_eq!(text, "소프트 분리된 턴의 최종 답변입니다.");
+        assert!(!text.contains("✅ 백그라운드 작업 #"));
+        assert!(!text.contains("제목:"));
+        assert!(!text.contains("이어서 확인"));
+
+        let failed = base(
+            HubBotJobKind::DetachedTurn,
+            HubBotJobStatus::Failed,
+            None,
+            Some(
+                "요청을 확인하는 중 응답 모델 지연으로 시간 내에 마무리하지 못했습니다.".to_owned(),
+            ),
+        );
+        let failed_text = format_single_job_report(&failed);
+        assert!(failed_text.contains("응답 모델 지연"));
+        assert!(!failed_text.contains("⚠️ 백그라운드 작업 #"));
+        assert!(!failed_text.contains("제목:"));
+
+        let cancelled = base(
+            HubBotJobKind::DetachedTurn,
+            HubBotJobStatus::Cancelled,
+            None,
+            None,
+        );
+        assert!(format_single_job_report(&cancelled).contains("취소"));
+
+        // Explicit background jobs keep the structured header.
+        let background = base(
+            HubBotJobKind::Background,
+            HubBotJobStatus::Completed,
+            Some("조사 결과".to_owned()),
+            None,
+        );
+        let background_text = format_single_job_report(&background);
+        assert!(background_text.contains("✅ 백그라운드 작업 #9 완료"));
+        assert!(background_text.contains("제목:"));
     }
 }

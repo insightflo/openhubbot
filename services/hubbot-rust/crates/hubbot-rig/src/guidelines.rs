@@ -234,6 +234,9 @@ pub struct SystemPromptInput {
     pub skill_section: String,
     pub system_prompt_extra: String,
     pub jobs_context_block: String,
+    /// Concise `[대기 중인 승인 카드]` block rendered into the prompt so the
+    /// model knows every pending card on Round 0 without tool calls.
+    pub pending_approvals_block: String,
 }
 
 fn push_if_nonempty(lines: &mut Vec<String>, value: &str) {
@@ -270,6 +273,8 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "빠른 Q&A와 간단한 읽기는 Chat Session에서 즉시 답하세요. 다단계 조사, 장시간 검증, 여러 봇 조율처럼 CEO를 기다리게 하는 작업은 start_background_job으로 넘기고 접수 내용과 확인 방법만 간결히 답하세요.".to_owned(),
             "예약·반복 자동화는 create_routine으로 처리하고, 봇의 진행 여부·산출물·막힘은 list_rooms·read_room_messages·search_messages로 실제 대화 근거를 먼저 확인하세요.".to_owned(),
             "인프라 이상은 fleet_health_audit으로 구버전·오프라인·API 끊김·폭주를 구분해 진단하고, 결정이 필요하면 create_decision_card와 decide_approval로 폐루프를 닫으세요.".to_owned(),
+            "현재 사용자 메시지가 명시적으로 승인·거절·수정 결정을 요청한 경우에만 decide_approval을 호출하세요. 과거 대화 이력만 보고 현황 조회 질문에서 임의로 decide_approval이나 상태 변경 도구를 호출하지 마세요.".to_owned(),
+            "현황·전체 상황 확인 질문은 컨텍스트에 이미 포함된 봇·업무·방·대기 승인 카드·브리핑 정보를 우선 활용해 불필요한 반복 도구 호출 없이 1~2회 안에 간결히 답변하세요.".to_owned(),
             "2대 이상의 봇 또는 전체 봇에게 같은 내용을 보낼 때는 send_message_to_bot을 반복하지 말고 broadcast_message를 1회만 호출하세요. 서버·호스트와 사람은 자동 제외됩니다.".to_owned(),
             "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
         ]);
@@ -282,6 +287,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     push_if_nonempty(&mut lines, &input.active_memories);
     push_if_nonempty(&mut lines, &input.skill_section);
     push_if_nonempty(&mut lines, &input.jobs_context_block);
+    push_if_nonempty(&mut lines, &input.pending_approvals_block);
 
     if !input.fleet_summary.trim().is_empty() {
         lines.push(format!("현재 상태: {}", input.fleet_summary.trim()));
