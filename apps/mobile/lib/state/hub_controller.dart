@@ -1680,7 +1680,11 @@ class HubController extends ChangeNotifier {
   /// room. Invoked ONLY after unfiltered latest-page fetches (no `beforeId`)
   /// in [loadRoomInitial] and [_refreshRoomMessagesQuietly]; older scrolled-
   /// back pages ([loadOlderRoomMessages], `beforeId != null`) and filtered
-  /// views are strictly untouched.
+  /// views are strictly untouched. An empty [fetched] page is a non-destructive
+  /// no-op: an older hub, fallback proxy, or snapshot-only stub returning `[]`
+  /// must never wipe already-loaded room messages (empty-room single-message
+  /// removals are handled by SSE `message_deleted`/`message_delivered` and
+  /// `cancelPendingMessageDetailed` 404/409 cleanup).
   ///
   /// Coverage rule: optimistic local messages (`id <= 0`) are never pruned.
   /// With `!hasMore` the page is the entire room history, so any cached
@@ -1702,15 +1706,23 @@ class HubController extends ChangeNotifier {
       for (final m in fetched)
         if (m.id > 0) m.id,
     };
+    if (fetchedIds.isEmpty) {
+      // Never wipe a snapshot-populated room when an older hub, fallback
+      // proxy, or snapshot-only stub returns an empty `/api/messages` page.
+      // Single-message removals in an empty room are still handled by SSE
+      // `message_deleted`/`message_delivered` and `cancelPendingMessageDetailed`
+      // 404/409 cleanup.
+      return;
+    }
     int? minFetchedId;
-    if (hasMore && fetchedIds.isNotEmpty) {
+    if (hasMore) {
       minFetchedId = fetchedIds.reduce((a, b) => a < b ? a : b);
     }
     final pruned = existing.where((m) {
       if (m.id <= 0) return true; // optimistic local message
       if (fetchedIds.contains(m.id)) return true;
       if (!hasMore) return false;
-      if (minFetchedId == null || fetchedIds.isEmpty) return true;
+      if (minFetchedId == null) return true;
       return m.id < minFetchedId; // older scrolled-back page
     }).toList();
     if (pruned.length != existing.length) {

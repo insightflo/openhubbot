@@ -689,6 +689,30 @@ void main() {
         isTrue,
       );
     });
+
+    test('empty latest-page response preserves snapshot-loaded messages',
+        () async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [
+          _msg(42, '스냅샷으로 로드된 42', delivered: 1),
+          _msg(43, '스냅샷으로 로드된 43', delivered: 1),
+        ],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      expect(controller.messagesForRoom('direct:b1').length, 2);
+
+      // Empty `/api/messages` page (has_more: false) must never wipe the
+      // snapshot-populated cache.
+      fake.messages.clear();
+      await controller.loadRoomInitial('direct:b1');
+
+      final room = controller.messagesForRoom('direct:b1');
+      expect(room.any((m) => m.id == 42), isTrue);
+      expect(room.any((m) => m.id == 43), isTrue);
+    });
   });
 
   group('SSE message_deleted / message_delivered', () {
