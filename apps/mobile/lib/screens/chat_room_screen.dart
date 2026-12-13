@@ -7712,7 +7712,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     final cs = Theme.of(context).colorScheme;
     final s = AppStrings.of(context, widget.controller);
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final isNarrow = MediaQuery.sizeOf(context).width < 400;
+    // H2: modern phones (360-480dp) use the compact AppBar; tablets/desktops
+    // (>= 600dp, incl. Flutter's default 800x600 test viewport) keep the full
+    // AppBar with every action button untouched.
+    final isNarrow = MediaQuery.sizeOf(context).width < 600;
     final mutedTextAlpha = isDark ? 0.78 : 0.74;
     final rawMessages = widget.controller.messagesForRoom(widget.roomId);
     final fullTimeline = widget.controller.timelineForRoom(widget.roomId);
@@ -7971,6 +7974,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         backgroundColor: isDark
             ? AppColors.chatHeaderDark
             : AppColors.chatHeaderLight,
+        // H2: reclaim title width on phones — tighten the leading back-button
+        // slot (56 -> 44) and the leading/title gap (16 -> 4). Wide viewports
+        // keep the Material defaults (null).
+        leadingWidth: isNarrow ? 44 : null,
+        titleSpacing: isNarrow ? 4 : null,
         bottom: PreferredSize(
           preferredSize: const Size.fromHeight(0.6),
           child: Container(
@@ -7991,7 +7999,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 colorOverride: (hubbot?.avatarColor.trim().isNotEmpty ?? false)
                     ? hubbot!.avatarColor.trim()
                     : 'teal',
-                size: 32,
+                // H2: 28dp avatar on phones so the title keeps more room.
+                size: isNarrow ? 28 : 32,
                 isOffline: hubbot?.online == false,
                 slimeState: resolveBotSlimeState(
                   status: hubbot?.online == false
@@ -8009,7 +8018,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               BotAvatarWidget(
                 key: ValueKey('chat-appbar-bot-avatar-${directPeer.id}'),
                 peer: directPeer,
-                size: 32,
+                // H2: 28dp avatar on phones so the title keeps more room.
+                size: isNarrow ? 28 : 32,
                 isOffline: !directPeer.isOnline,
                 slimeState: resolveBotSlimeState(
                   status: directPeer.status,
@@ -8037,7 +8047,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 children: [
                   Row(
                     children: [
-                      if (directPeer != null) ...[
+                      // H2: the green status dot is redundant on phones — the
+                      // subtitle right below already shows online/offline state.
+                      if (directPeer != null && !isNarrow) ...[
                         Container(
                           width: 9,
                           height: 9,
@@ -8099,10 +8111,12 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                       Flexible(
                         child: Text(
                           isHubBot ? s.t('허브봇', 'HubBot') : appBarTitle,
+                          key: const ValueKey('chat-appbar-room-title'),
                           maxLines: 1,
+                          softWrap: false,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 16,
+                            fontSize: isNarrow ? 15 : 16,
                             fontWeight: FontWeight.w700,
                             letterSpacing: -0.2,
                             color: directPeer != null && !directPeer.isOnline
@@ -8111,7 +8125,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           ),
                         ),
                       ),
-                      if (isMulti && memberCount > 0) ...[
+                      // H2: memberCount is omitted on phones — the subtitle
+                      // right below already shows online/total member counts.
+                      if (!isNarrow && isMulti && memberCount > 0) ...[
                         const SizedBox(width: 6),
                         Text(
                           '$memberCount',
@@ -8330,7 +8346,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 onPressed: _toggleQuickTools,
               ),
             ),
-          if (!isHubBot)
+          // H2: phones (<600dp) hide the standalone Zen button from the AppBar
+          // and expose the identical toggle via the `⋯` overflow menu
+          // (`chat-zen-mode-menu-item`, shared `_toggleZenMode()` handler),
+          // keeping Zen reachable in one tap while reclaiming 48dp of title.
+          if (!isHubBot && !isNarrow)
             Semantics(
               button: true,
               toggled: _zenMode,
@@ -8434,6 +8454,18 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           if (showOverflowMenu)
             PopupMenuButton<String>(
               key: _roomMenuKey,
+              // H2: tighten the `⋯` button on phones to match the compact
+              // search/voice action buttons (36dp slot).
+              padding: isNarrow
+                  ? const EdgeInsets.symmetric(horizontal: 4)
+                  : const EdgeInsets.all(8),
+              constraints: isNarrow ? compactActionConstraints : null,
+              style: isNarrow
+                  ? IconButton.styleFrom(
+                      minimumSize: const Size(36, 36),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    )
+                  : null,
               icon: SizedBox(
                 key: const ValueKey('chat-room-menu-btn'),
                 width: 24,
@@ -8795,7 +8827,25 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                 if (isNarrow || isGroup || directPeer != null) {
                   items.add(const PopupMenuDivider());
                 }
-                if (isNarrow) {
+                if (isNarrow && !isHubBot) {
+                  // H2: phones (<600dp) hide the standalone Zen AppBar button,
+                  // so the identical toggle (same `zen_mode` value → same
+                  // `_toggleZenMode()` handler) must also live here for
+                  // non-HubBot rooms.
+                  items.add(
+                    PopupMenuItem(
+                      key: const ValueKey('chat-zen-mode-menu-item'),
+                      value: 'zen_mode',
+                      child: KubaiPopupMenuRow(
+                        icon: KubaiIconName.eye,
+                        color: accentColor,
+                        active: _zenMode,
+                        label: _zenMode
+                            ? s.t('집중 모드 해제', 'Exit Zen focus mode')
+                            : s.t('집중 모드', 'Zen focus mode'),
+                      ),
+                    ),
+                  );
                   if (directPeer != null && !directPeer.isHuman) {
                     items.add(
                       PopupMenuItem(
