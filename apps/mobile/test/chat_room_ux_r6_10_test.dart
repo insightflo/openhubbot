@@ -1209,23 +1209,49 @@ Middle text
               );
               await tester.pumpAndSettle();
 
-              // 1) Zen button >= 48dp & WCAG AA contrast on AppBar header.
-              final zenBtn = find.byKey(const ValueKey('chat-zen-mode-btn'));
-              expect(zenBtn, findsOneWidget, reason: label);
-              expect(tester.getSize(zenBtn).width, greaterThanOrEqualTo(48.0));
-              expect(tester.getSize(zenBtn).height, greaterThanOrEqualTo(48.0));
-              final zenIcon = tester.widget<Icon>(
-                find.descendant(of: zenBtn, matching: find.byType(Icon)),
-              );
-              expect(
-                _contrastRatio(zenIcon.color!, th.headerBg),
-                greaterThanOrEqualTo(4.5),
-                reason: '$label zen icon contrast',
-              );
+              // 1) Zen activation is viewport-conditional (H2 AppBar title):
+              //    - phones (<600dp): the standalone Zen button is hidden from
+              //      the AppBar; toggle via the ⋯ overflow menu item instead.
+              //    - wide (>=600dp): keep the exact >=48x48dp AppBar button +
+              //      WCAG AA icon contrast assertions.
+              if (vp.size.width < 600) {
+                expect(
+                  find.byKey(const ValueKey('chat-zen-mode-btn')),
+                  findsNothing,
+                  reason: '$label zen AppBar button hidden on narrow',
+                );
+                await tester.tap(
+                  find.byKey(const ValueKey('chat-room-menu-btn')),
+                );
+                await tester.pumpAndSettle();
+                await tester.tap(
+                  find.byKey(const ValueKey('chat-zen-mode-menu-item')),
+                );
+                await tester.pumpAndSettle();
+              } else {
+                final zenBtn = find.byKey(const ValueKey('chat-zen-mode-btn'));
+                expect(zenBtn, findsOneWidget, reason: label);
+                expect(
+                  tester.getSize(zenBtn).width,
+                  greaterThanOrEqualTo(48.0),
+                );
+                expect(
+                  tester.getSize(zenBtn).height,
+                  greaterThanOrEqualTo(48.0),
+                );
+                final zenIcon = tester.widget<Icon>(
+                  find.descendant(of: zenBtn, matching: find.byType(Icon)),
+                );
+                expect(
+                  _contrastRatio(zenIcon.color!, th.headerBg),
+                  greaterThanOrEqualTo(4.5),
+                  reason: '$label zen icon contrast',
+                );
 
-              // Activate Zen mode -> verify Exit Zen >= 48dp & WCAG AA.
-              await tester.tap(zenBtn);
-              await tester.pumpAndSettle();
+                // Activate Zen mode -> verify Exit Zen >= 48dp & WCAG AA.
+                await tester.tap(zenBtn);
+                await tester.pumpAndSettle();
+              }
               final exitZenBtn = find.byKey(const ValueKey('chat-zen-exit-btn'));
               expect(exitZenBtn, findsOneWidget, reason: label);
               expect(
