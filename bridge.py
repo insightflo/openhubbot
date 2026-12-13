@@ -54,7 +54,7 @@ def _read_plugin_version() -> str:
             return version
     except OSError:
         pass
-    return "0.8.23"
+    return "0.8.24"
 
 
 PLUGIN_VERSION = _read_plugin_version()
