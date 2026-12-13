@@ -2124,7 +2124,7 @@ impl HubBotEngine {
         // success, partial failure, or total failure. Voice turns get this
         // whole text sanitized in execute_turn_request before it is spoken.
         let mut text = if failed == 0 {
-            format!("✅ 확인된 {total}건을 실행했습니다. (성공 {succeeded}건)")
+            format!("✅ 확인된 {total}건을 모두 실행했습니다. (성공 {succeeded}건)")
         } else if succeeded > 0 {
             format!("⚠️ 확인된 {total}건 중 {succeeded}건 성공 · {failed}건 실패했습니다.")
         } else {
