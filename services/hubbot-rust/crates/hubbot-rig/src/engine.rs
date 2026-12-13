@@ -2004,7 +2004,7 @@ impl HubBotEngine {
                     && decision == "revise"
                     && user_turn_explicitly_omits_revise_note(&request.text)
                 {
-                    let guidance = "사용자가 메모 없이 수정 요청을 지시했습니다. 수정 요청(revise)은 수정 사유(메모)가 필수이며, 메모를 임의로 지어내서는 안 됩니다. 사용자에게 메모 없이는 처리할 수 없음을 안내하고 수정 사유를 요청하세요.";
+                    let guidance = "사용자가 메모 없이 수정 요청을 지시했습니다. 수정 요청(revise)은 수정 사유(메모)가 필수이며, 메모를 임의로 지어내서는 안 됩니다. 사용자에게 메모 없이는 처리할 수 없음을 안내하고 수정 사유를 요청하세요. 추가 조회 없이 지금 바로 사용자에게 실행 불가 사유를 간결하게 안내해 주세요.";
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
                     executed_tool_summaries.push(guidance.to_owned());
