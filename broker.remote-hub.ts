@@ -9506,7 +9506,7 @@ function assertPeerRoomParticipant(
   if (!roomId || !roomId.startsWith("peer:")) return;
   const parts = roomId.slice("peer:".length).split(":").map((s) => s.trim()).filter(Boolean);
   if (parts.length !== 2) return;
-  if (senderId === "dashboard") return;
+  if (senderId === "dashboard" || senderId === HUBBOT_ID) return;
   const peer = senderPeer ?? getPeer(senderId);
   if ((peer?.role ?? "").toLowerCase() === "human") return;
   const participants = new Set<string>(parts);
@@ -17469,13 +17469,23 @@ async function route(req: Request, url: URL): Promise<Response> {
             if (typeof body.from_id !== "string") {
               throw new RequestValidationError("from_id must be a string");
             }
-            const sender = resolvePeer(body.from_id);
-            if (!sender) throw new PeerNotFoundError("Sender peer not found");
-            fromId = sender.id;
-            fromAlias = sender.alias ?? sender.id;
-            fromKind = "peer";
-            if (sender.role === "human") {
-              db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [new Date().toISOString(), sender.id]);
+            if (body.from_id === HUBBOT_ID) {
+              // Virtual built-in HubBot sender (Rust `peers-hubbot` posts
+              // from_id="hubbot"). It is not a `peers` table row, so skip
+              // resolvePeer; apiSenderPeer stays null below, which keeps the
+              // human-only auto-task trigger off for HubBot-authored messages.
+              fromId = HUBBOT_ID;
+              fromAlias = HUBBOT_NAME;
+              fromKind = "peer";
+            } else {
+              const sender = resolvePeer(body.from_id);
+              if (!sender) throw new PeerNotFoundError("Sender peer not found");
+              fromId = sender.id;
+              fromAlias = sender.alias ?? sender.id;
+              fromKind = "peer";
+              if (sender.role === "human") {
+                db.run("UPDATE peers SET last_seen = ?, status = 'online' WHERE id = ?", [new Date().toISOString(), sender.id]);
+              }
             }
           }
           const attachments = resolveAttachmentIds(body.attachments);
@@ -17508,6 +17518,13 @@ async function route(req: Request, url: URL): Promise<Response> {
               }, { status: 201 });
             }
           }
+          // HubBot-authored messages get the active shared-memory block
+          // injected server-side, matching hubBotHostObject.sendMessageToBot.
+          // Computed after the hubbot-target rejection blocks above (and any
+          // hubbot self-target below returns 400 before inserting), so a
+          // self-loop never gets injected. Used by both the to_ids loop and
+          // the single-target insertMessageRow below.
+          const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text) : body.text;
           const apiSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
           assertPeerRoomParticipant(roomId, fromId, apiSenderPeer);
           if (Array.isArray(body.to_ids)) {
@@ -17542,7 +17559,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             }
             const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
             for (const target of targets) {
-              const id = insertMessageRow(fromId, target.id, body.text, fromAlias, fromKind, attachments, roomId, replyToId);
+              const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, roomId, replyToId);
               notifyMessage(target.id, id);
               sent.push({ id, to_id: target.id, to_alias: target.alias });
             }
@@ -17619,6 +17636,12 @@ async function route(req: Request, url: URL): Promise<Response> {
               { status: 409 },
             );
           }
+          // HubBot 1:1 delivery defaults to the bot's direct room (mirrors
+          // hubBotHostObject.sendMessageToBot); explicit room_id ("all",
+          // "grp:*", "task:*") is preserved.
+          if (fromId === HUBBOT_ID && roomId === null) {
+            roomId = `direct:${target.id}`;
+          }
           const singleSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
           // Split-task replies from a bot land in `task:N` instead of the room the
           // split was carved out of (see resolveSplitTaskReplyRoom).
@@ -17627,7 +17650,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             ? resolveSplitTaskReplyRoom(singleSenderPeer.id, roomId ?? `direct:${singleSenderPeer.id}`, replyToId)
             : null;
           const effectiveRoomId = splitRoute ? splitRoute.roomId : roomId;
-          const id = insertMessageRow(fromId, target.id, body.text, fromAlias, fromKind, attachments, effectiveRoomId, replyToId);
+          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, replyToId);
           // Mirror a settled summary back into the source room so the human sees
           // that the report arrived in `task:N` (they may have that room hidden).
           const mirrorTaskId = parseTaskRoomId(effectiveRoomId);

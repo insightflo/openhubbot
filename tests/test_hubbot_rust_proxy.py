@@ -674,5 +674,161 @@ class RustInternalEndpointTests(HubBotRustProxyTestCase):
         self.assertEqual(set(snapshot["hubbot"].keys()), SNAPSHOT_HUBBOT_KEYS)
 
 
+class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
+    """POST /api/messages with the virtual built-in `hubbot` sender.
+
+    Rust `peers-hubbot` posts `{"from_id": "hubbot", ...}`; the sender is a
+    virtual peer (no `peers` row), so the endpoint must resolve it inline,
+    inject the active shared-memory block, and default the room to the
+    target's 1:1 room — mirroring hubBotHostObject.sendMessageToBot.
+    """
+
+    def _create_memory(self, title: str, rule: str) -> None:
+        status, payload = self.request(
+            "POST",
+            "/api/hubbot/memories",
+            {"title": title, "rule": rule, "active": True},
+        )
+        self.assertEqual(status, 201, payload)
+
+    def test_hubbot_sender_single_target_direct_room_no_auto_task(self) -> None:
+        bot = self.create_peer("Rust Bot")
+        before_tasks = self.sqlite_one("SELECT COUNT(*) FROM tasks")[0]
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_id": bot, "text": "hubbot sender direct message"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["from_id"], "hubbot")
+        self.assertEqual(payload["from_alias"], "허브봇")
+        self.assertEqual(payload["to_id"], bot)
+        self.assertEqual(payload["room_id"], f"direct:{bot}")
+        message_id = int(payload["id"])
+        row = self.sqlite_one(
+            "SELECT from_id, to_id, text, room_id, from_alias, from_kind FROM messages WHERE id = ?",
+            (message_id,),
+        )
+        self.assertEqual(row[0], "hubbot")
+        self.assertEqual(row[1], bot)
+        self.assertTrue(
+            str(row[2]).startswith("hubbot sender direct message"),
+            row[2],
+        )
+        self.assertEqual(row[3], f"direct:{bot}")
+        self.assertEqual(row[4], "허브봇")
+        self.assertEqual(row[5], "peer")
+        # HubBot-authored messages must not create auto-tasks (human-only rule).
+        after_tasks = self.sqlite_one("SELECT COUNT(*) FROM tasks")[0]
+        self.assertEqual(after_tasks, before_tasks)
+
+    def test_hubbot_sender_explicit_room_id_preserved(self) -> None:
+        bot = self.create_peer("Room Bot")
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_id": bot, "room_id": "all", "text": "hubbot sender room broadcast"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["room_id"], "all")
+        row = self.sqlite_one(
+            "SELECT room_id FROM messages WHERE id = ?",
+            (int(payload["id"]),),
+        )
+        self.assertEqual(row[0], "all")
+
+    def test_hubbot_sender_to_ids_batch(self) -> None:
+        bot_a = self.create_peer("Batch Bot A")
+        bot_b = self.create_peer("Batch Bot B")
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_ids": [bot_a, bot_b], "text": "hubbot sender batch message"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["count"], 2)
+        sent_ids = {item["to_id"] for item in payload["sent"]}
+        self.assertEqual(sent_ids, {bot_a, bot_b})
+        for target in (bot_a, bot_b):
+            row = self.sqlite_one(
+                "SELECT from_id, from_alias, from_kind, text FROM messages WHERE to_id = ? ORDER BY id DESC LIMIT 1",
+                (target,),
+            )
+            self.assertEqual(row[0], "hubbot")
+            self.assertEqual(row[1], "허브봇")
+            self.assertEqual(row[2], "peer")
+            self.assertTrue(
+                str(row[3]).startswith("hubbot sender batch message"),
+                row[3],
+            )
+
+    def test_hubbot_sender_self_loop_rejected(self) -> None:
+        for body in (
+            {"from_id": "hubbot", "to_id": "hubbot", "text": "self loop"},
+            {"from_id": "hubbot", "room_id": "direct:hubbot", "to_id": "", "text": "self loop room"},
+            {"from_id": "hubbot", "to_id": "dashboard", "room_id": "direct:hubbot", "text": "self loop via room"},
+        ):
+            with self.subTest(body=body):
+                status, payload = self.request("POST", "/api/messages", body)
+                self.assertEqual(status, 400, payload)
+
+    def test_unknown_from_id_still_404(self) -> None:
+        bot = self.create_peer("Some Bot")
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "nonexistent-peer", "to_id": bot, "text": "ghost sender"},
+        )
+        self.assertEqual(status, 404, payload)
+        error_text = f"{payload.get('error', '')} {payload.get('message', '')}"
+        self.assertIn("Sender peer not found", error_text)
+
+    def test_hubbot_sender_injects_active_shared_memories(self) -> None:
+        self._create_memory("배포 규칙", "배포 전 반드시 허브봇에게 보고한다")
+        bot = self.create_peer("Inject Bot")
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_id": bot, "text": "hubbot sender with memories"},
+        )
+        self.assertEqual(status, 201, payload)
+        row = self.sqlite_one(
+            "SELECT text FROM messages WHERE id = ?",
+            (int(payload["id"]),),
+        )
+        self.assertIn("hubbot sender with memories", row[0])
+        self.assertIn("[공유 운영 규칙]", row[0])
+        self.assertIn("배포 규칙", row[0])
+        self.assertIn("배포 전 반드시 허브봇에게 보고한다", row[0])
+
+    def test_regular_bot_sender_not_injected(self) -> None:
+        self._create_memory("배포 규칙", "배포 전 반드시 허브봇에게 보고한다")
+        sender = self.create_peer("Ordinary Bot")
+        receiver = self.create_peer("Receiver Bot")
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": sender, "to_id": receiver, "text": "plain bot message"},
+        )
+        self.assertEqual(status, 201, payload)
+        row = self.sqlite_one(
+            "SELECT text FROM messages WHERE id = ?",
+            (int(payload["id"]),),
+        )
+        self.assertEqual(row[0], "plain bot message")
+
+    def test_hubbot_sender_can_post_to_peer_room(self) -> None:
+        bot_a = self.create_peer("Room Peer A")
+        bot_b = self.create_peer("Room Peer B")
+        peer_room = f"peer:{bot_a}:{bot_b}"
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_id": bot_a, "room_id": peer_room, "text": "hubbot joins the peer room"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload["room_id"], peer_room)
+
+
 if __name__ == "__main__":
     unittest.main()
