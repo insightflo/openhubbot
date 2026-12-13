@@ -4563,8 +4563,36 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
   }
   if (method === "POST" && sub === "/watchdog/scan") {
     const body = await readOptionalJsonObject(req);
+    const config = loadHubBotConfig(hubBotSettingStore);
     const done = beginHubBotWork("봇 상태 점검 중…");
     try {
+      if (deriveHubBotMode(config) === "autonomous" && body.post_to_chat !== false) {
+        const scan = hubBotOps.runWatchdogScan({
+          post_to_chat: false,
+          force: body.force === true,
+          record_cooldowns: false,
+        });
+        hubBotOpsHost.broadcastSnapshot();
+        if (scan.fresh_alerts.length > 0 && !hubBotWatchdogTriageInFlight) {
+          hubBotOps.markWatchdogAlertsHandled(scan.fresh_alerts.map((alert) => alert.key));
+          hubBotWatchdogLastBackgroundAt = Date.now();
+          hubBotWatchdogTriageInFlight = true;
+          void hubBotEngine.evaluateBackgroundWatchdog({
+            config,
+            signals: scan.fresh_alerts,
+            briefingSummary: scan.briefing.summary,
+          }).catch(() => {
+            /* Fail-quiet: autonomous watchdog never posts a mechanical fallback. */
+          }).finally(() => {
+            hubBotWatchdogTriageInFlight = false;
+          });
+        }
+        return Response.json({
+          ...scan,
+          posted: false,
+          delegated_to_background: scan.fresh_alerts.length > 0,
+        });
+      }
       return Response.json(hubBotOps.runWatchdogScan({
         post_to_chat: body.post_to_chat !== false,
         force: body.force === true,
