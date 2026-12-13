@@ -1341,6 +1341,21 @@ export class HubBotOps {
         [created.id, now, kind, scope, created.id],
       );
     }
+    // Dossier-only same-title superseding: an active `dossier` with the same
+    // trimmed lowercase title is superseded regardless of scope, so exactly
+    // one live revision exists per dossier subject. Fact/canon/mistake/
+    // suppression rows are never touched here.
+    if (upsertByScope && kind === "dossier" && active === 1) {
+      const normTitle = title.trim().toLowerCase();
+      if (normTitle) {
+        this.db.run(
+          `UPDATE hubbot_memories SET active = 0, superseded_by = ?, updated_at = ?
+           WHERE kind = 'dossier' AND active = 1 AND id != ?
+             AND LOWER(TRIM(title)) = ?`,
+          [created.id, now, created.id, normTitle],
+        );
+      }
+    }
     // Explicit single-row supersede (provenance chain without a scope match).
     if (supersedesId && supersedesId !== created.id) {
       this.db.run(
