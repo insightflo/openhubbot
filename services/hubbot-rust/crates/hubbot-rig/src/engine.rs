@@ -24,6 +24,7 @@ use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines_with_context,
     action_summary_with_context, approval_preflight_error, denial_message, evaluate_action,
     execute_broker_action_with_jobs, hubbot_tool_definitions, parse_peer_infos, parse_tool_call,
+    resolve_requester_display_label, resolve_room_display_label,
 };
 use chrono::DateTime;
 use hubbot_policy_core::{
@@ -38,10 +39,30 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: usize = 5;
+
+/// One uncached read-only call deferred from a round's action loop for
+/// concurrent execution: the original call slots, the action, and its
+/// read-dedup cache key.
+type DeferredReadCall = (Vec<(usize, LlmToolCall)>, HubBotAction, Option<String>);
+
+/// Result of a concurrently executed read-only call, keyed by the original
+/// first call index so reassembly order is deterministic.
+type JoinedReadResult = (
+    usize,
+    Vec<(usize, LlmToolCall)>,
+    HubBotAction,
+    Option<String>,
+    crate::tools::ActionExecutionResult,
+);
+/// Pure inspection turns must not burn 3-5 slow LLM rounds: after this many
+/// consecutive read-only rounds the loop breaks into the tool-free synthesis
+/// pass. Turns containing any write/confirm/spawn/denied action keep the full
+/// MAX_TOOL_ROUNDS budget.
+const MAX_READ_ONLY_FOREGROUND_ROUNDS: usize = 2;
 const TRUNCATED_FRAGMENT_MIN_CHARS: usize = 24;
 const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 잘렸습니다. 긴 추론 없이 핵심 답변만 한국어로 완전한 문장으로 바로 작성해 주세요.";
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
@@ -354,9 +375,15 @@ pub fn strip_trailing_choice_blocks(text: &str) -> String {
 }
 
 /// Concise `[대기 중인 승인 카드]` prompt block (up to 6 cards) so HubBot
-/// knows every pending card on Round 0 without extra tool calls. Room
-/// references are never raw `direct:<id>` ids.
-fn format_pending_approvals_context_block(pending: &[Value]) -> String {
+/// knows every pending card on Round 0 without extra tool calls. Requester
+/// ids resolve against known peers and room ids against context rooms, so
+/// the model never sees raw peer ids or `direct:<id>` references when a
+/// readable name exists.
+fn format_pending_approvals_context_block(
+    pending: &[Value],
+    peers: &[PeerInfo],
+    rooms: &[Value],
+) -> String {
     let cards: Vec<&Value> = pending
         .iter()
         .filter(|entry| {
@@ -391,25 +418,34 @@ fn format_pending_approvals_context_block(pending: &[Value]) -> String {
             .map(|id| format!("#{id}"))
             .unwrap_or_else(|| "(id 없음)".to_owned());
         let title = field(entry, &["title", "card_title"]);
-        let requester = field(
+        let requester = match field(
             entry,
             &[
                 "requester_alias",
                 "requester_name",
                 "requester_display_name",
-                "requester_id",
             ],
-        );
-        let room_label = field(entry, &["source_room_label", "source_room_name"]);
-        let room = if room_label.is_empty() {
-            let raw = field(entry, &["source_room_id", "room_id"]);
-            if raw.starts_with("direct:") || raw.starts_with("peer:") {
-                "1:1 대화방".to_owned()
-            } else {
-                raw
+        ) {
+            explicit if !explicit.is_empty() => explicit,
+            _ => {
+                let raw = field(entry, &["requester_id"]);
+                if raw.is_empty() {
+                    raw
+                } else {
+                    resolve_requester_display_label(&raw, peers).unwrap_or(raw)
+                }
             }
-        } else {
-            room_label
+        };
+        let room = match field(entry, &["source_room_label", "source_room_name"]) {
+            explicit if !explicit.is_empty() => explicit,
+            _ => {
+                let raw = field(entry, &["source_room_id", "room_id"]);
+                if raw.is_empty() {
+                    raw
+                } else {
+                    resolve_room_display_label(&raw, rooms)
+                }
+            }
         };
         let summary = field(entry, &["summary"]);
         let mut line = format!("\n- {id} · {title}");
@@ -714,7 +750,7 @@ fn build_synthesis_messages(
 ) -> Vec<LlmMessage> {
     let mut messages = base_messages.to_vec();
     messages.push(LlmMessage::user(format!(
-        "[도구 실행 결과]\n{}\n\n위 도구 실행 결과를 바탕으로 사용자 요청에 간결하고 사실에 근거한 한국어 답변을 작성해 주세요. 도구를 추가로 호출하지 말고 확인된 내용만 바로 정리해 답변하세요.",
+        "[도구 실행 결과]\n{}\n\n충분한 조회 결과를 확보했습니다. 추가 도구 호출 없이 지금까지 확인한 사실만으로 바로 간결하게 답변해 주세요.",
         executed_tool_details.join("\n\n")
     )));
     messages
@@ -808,6 +844,7 @@ struct BackgroundRuntime {
 }
 
 /// Synchronous adapter exposed to `tools.rs` for job actions.
+#[derive(Clone)]
 struct EngineJobActionHandler {
     runtime: BackgroundRuntime,
     batch_id: Option<String>,
@@ -1720,6 +1757,7 @@ impl HubBotEngine {
         let mut executed_tool_details: Vec<String> = Vec::new();
         let mut executed_tool_summaries: Vec<String> = Vec::new();
         let mut needs_truncation_retry = false;
+        let mut read_only_rounds_completed: usize = 0;
 
         for round in 0..MAX_TOOL_ROUNDS {
             if cancellation.is_cancelled() {
@@ -1811,6 +1849,10 @@ impl HubBotEngine {
             let mut duplicate_read_count = 0_usize;
             let mut non_duplicate_non_confirm_count = parse_error_count;
             let mut round_new_read_keys: Vec<(String, String)> = Vec::new();
+            let mut deferred_round_reads: Vec<DeferredReadCall> = Vec::new();
+            let pending_confirmation_before_round = pending_confirmation.len();
+            let denied_before_round = denied_count;
+            let mut round_read_executed = 0_usize;
 
             for (group_calls, action) in grouped_actions {
                 // Deterministic guard: an unsolicited decide_approval on a
@@ -1895,6 +1937,14 @@ impl HubBotEngine {
                             }
                             continue;
                         }
+                        if read_key.is_some() {
+                            // Uncached read-only calls inside one round target
+                            // independent broker endpoints, so defer them to
+                            // the round's concurrent batch below instead of
+                            // serializing slow sequential lookups.
+                            deferred_round_reads.push((group_calls, action, read_key));
+                            continue;
+                        }
                         non_duplicate_non_confirm_count =
                             non_duplicate_non_confirm_count.saturating_add(1);
                         let result = execute_broker_action_with_jobs(
@@ -1968,6 +2018,68 @@ impl HubBotEngine {
                 }
             }
 
+            // Uncached read-only lookups collected above run concurrently
+            // (each on its own broker call) and are reassembled back into
+            // the original `call_id` slots afterwards. The broker context is
+            // immutable for reads, so a per-round snapshot is race-free;
+            // `execute_broker_action_with_jobs` itself is left untouched.
+            if !deferred_round_reads.is_empty() {
+                let ctx_snapshot = Arc::new(context.clone());
+                let actor_id = request.sender_id.clone();
+                let mut read_tasks: JoinSet<JoinedReadResult> = JoinSet::new();
+                for (group_calls, action, read_key) in deferred_round_reads {
+                    let order = group_calls
+                        .first()
+                        .map(|(index, _)| *index)
+                        .unwrap_or(usize::MAX);
+                    let broker = Arc::clone(&self.broker);
+                    let ctx_snapshot = Arc::clone(&ctx_snapshot);
+                    let actor_id = actor_id.clone();
+                    let handler = handler.clone();
+                    read_tasks.spawn(async move {
+                        let result = execute_broker_action_with_jobs(
+                            &action,
+                            &broker,
+                            &ctx_snapshot,
+                            &actor_id,
+                            Some(&handler),
+                        )
+                        .await;
+                        (order, group_calls, action, read_key, result)
+                    });
+                }
+                let mut joined_reads = Vec::with_capacity(read_tasks.len());
+                while let Some(joined) = read_tasks.join_next().await {
+                    joined_reads.push(joined.expect("concurrent read-only broker task"));
+                }
+                // Reassemble deterministically in the original call order so
+                // summaries and logs stay stable regardless of completion order.
+                joined_reads.sort_by_key(|(order, _, _, _, _)| *order);
+                for (_, group_calls, action, read_key, result) in joined_reads {
+                    round_read_executed = round_read_executed.saturating_add(1);
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    let summary_line = format!("[{}]\n{}", action.tool_name(), result.message);
+                    let rendered_for_llm = format_tool_result_for_llm(action.tool_name(), &result);
+                    executed_tool_summaries.push(summary_line);
+                    executed_tool_details.push(rendered_for_llm.clone());
+                    if let Some(key) = read_key {
+                        round_new_read_keys.push((key, rendered_for_llm.clone()));
+                    }
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: rendered_for_llm.clone(),
+                            is_error: !result.ok,
+                        });
+                    }
+                }
+                if cancellation.is_cancelled() {
+                    return Err(TurnExecutionError::Cancelled);
+                }
+            }
+
             for (key, rendered) in round_new_read_keys {
                 seen_read_calls.insert(key.clone());
                 seen_read_results.insert(key, rendered);
@@ -1983,6 +2095,28 @@ impl HubBotEngine {
                     "breaking foreground tool loop after duplicate read-only round"
                 );
                 break;
+            }
+            // Soft read-only round budget: once two consecutive rounds ran
+            // only uncached read-only lookups (no writes, staged batches,
+            // spawns, denials, or parse errors), the turn already holds every
+            // needed live datum, so break straight into the tool-free final
+            // synthesis pass instead of letting the model spiral through
+            // 3-5 slow inspection rounds. Mutating turns keep MAX_TOOL_ROUNDS.
+            let round_is_pure_read_only = round_read_executed > 0
+                && !round_starts_work
+                && pending_confirmation.len() == pending_confirmation_before_round
+                && denied_count == denied_before_round;
+            if round_is_pure_read_only {
+                read_only_rounds_completed = read_only_rounds_completed.saturating_add(1);
+                if read_only_rounds_completed >= MAX_READ_ONLY_FOREGROUND_ROUNDS {
+                    tracing::info!(
+                        round = round + 1,
+                        read_only_rounds_completed,
+                        "breaking foreground tool loop after read-only round budget; forcing tool-free synthesis"
+                    );
+                    last_text.clear();
+                    break;
+                }
             }
 
             let tool_results = results_by_index.into_iter().flatten().collect::<Vec<_>>();
@@ -2189,6 +2323,8 @@ impl HubBotEngine {
             jobs_context_block: format_jobs_context_block(&jobs),
             pending_approvals_block: format_pending_approvals_context_block(
                 &context.pending_approvals,
+                peers,
+                &context.rooms,
             ),
         })
     }
@@ -4411,6 +4547,294 @@ mod tests {
             task_hits, 1,
             "duplicate read-only tool must not re-hit broker"
         );
+    }
+
+    /// Mock broker whose non-context endpoints answer only after an async
+    /// delay, so wall-clock timing proves concurrent read-only execution.
+    struct DelayedRouteServer {
+        base_url: String,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl DelayedRouteServer {
+        async fn start<F>(delay: Duration, route: F) -> Self
+        where
+            F: Fn(&str) -> Value + Send + Sync + 'static,
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio::net::TcpListener;
+
+            let listener = TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind delayed route listener");
+            let addr = listener.local_addr().expect("delayed route addr");
+            let route = Arc::new(route);
+            let task = tokio::spawn(async move {
+                loop {
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        continue;
+                    };
+                    let route = Arc::clone(&route);
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 4096];
+                        let mut raw = Vec::new();
+                        let mut header_end = None;
+                        for _ in 0..64 {
+                            let Ok(read) = socket.read(&mut buf).await else {
+                                return;
+                            };
+                            if read == 0 {
+                                break;
+                            }
+                            raw.extend_from_slice(&buf[..read]);
+                            if header_end.is_none() {
+                                header_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                            }
+                            if let Some(end) = header_end {
+                                let head = String::from_utf8_lossy(&raw[..end]);
+                                let content_len = head
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                                if raw.len() >= end + 4 + content_len {
+                                    break;
+                                }
+                            }
+                        }
+                        let Some(end) = header_end else {
+                            return;
+                        };
+                        let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                        let path = head
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                            .map(|target| target.split('?').next().unwrap_or(target).to_owned())
+                            .unwrap_or_default();
+                        if path != "/api/hubbot/internal/context" {
+                            tokio::time::sleep(delay).await;
+                        }
+                        let body = serde_json::to_string(&route(&path)).expect("route body");
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = socket.write_all(response.as_bytes()).await;
+                    });
+                }
+            });
+            Self {
+                base_url: format!("http://{addr}"),
+                task,
+            }
+        }
+    }
+
+    impl Drop for DelayedRouteServer {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_read_only_round_runs_in_parallel_and_preserves_call_order() {
+        // Three 300ms broker reads in one round: sequential execution would
+        // need >=900ms of broker time alone, concurrent execution ~300ms.
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_tool(&[
+                            ("list_tasks", json!({})),
+                            ("list_routines", json!({})),
+                            ("list_memories", json!({})),
+                        ]),
+                    )
+                } else {
+                    (
+                        200,
+                        openai_response_text("병렬로 확인한 결과를 정리한 답변입니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = DelayedRouteServer::start(Duration::from_millis(300), |path| {
+            if path.starts_with("/api/tasks") {
+                json!({"tasks": [], "counts": {}})
+            } else if path.starts_with("/api/hubbot/routines") {
+                json!({"routines": []})
+            } else if path.starts_with("/api/hubbot/memories") {
+                json!({"memories": []})
+            } else {
+                json!({"config": {}, "peers": [], "recent_messages": []})
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let started = tokio::time::Instant::now();
+        let response = engine
+            .handle_turn(turn_request(
+                "전체 현황 한 번에 확인해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        let elapsed = started.elapsed();
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.text.contains("정리한 답변"));
+        assert_eq!(llm.requests().len(), 2);
+        assert!(
+            elapsed < Duration::from_millis(700),
+            "three 300ms read-only calls must run concurrently, took {elapsed:?}"
+        );
+        let round1 = &llm.requests()[1];
+        let positions: Vec<usize> = ["call_0", "call_1", "call_2"]
+            .into_iter()
+            .map(|id| {
+                round1
+                    .body
+                    .find(id)
+                    .unwrap_or_else(|| panic!("missing {id}"))
+            })
+            .collect();
+        assert!(
+            positions[0] < positions[1] && positions[1] < positions[2],
+            "tool results must preserve original call_id order: {}",
+            round1.body
+        );
+    }
+
+    #[tokio::test]
+    async fn pure_read_only_turn_stops_after_two_rounds_and_synthesizes_without_tools() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (200, openai_response_tool(&[("list_tasks", json!({}))]))
+                } else if call == 1 {
+                    // A *different* read-only call so the duplicate-read guard
+                    // does not fire; only the 2-round budget may stop the loop.
+                    (200, openai_response_tool(&[("list_memories", json!({}))]))
+                } else {
+                    let body: Value =
+                        serde_json::from_str(&request.body).expect("llm request json");
+                    assert!(
+                        body.get("tools").is_none()
+                            || body["tools"].as_array().is_some_and(Vec::is_empty),
+                        "budget synthesis must be tool-free: {body}"
+                    );
+                    assert!(
+                        request.body.contains("충분한 조회 결과를 확보했습니다"),
+                        "synthesis must carry the no-more-tools nudge: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_text("확인된 업무와 메모리로 정리한 최종 답변입니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": [], "recent_messages": []}))
+            } else if request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({
+                        "tasks": [
+                            {"id": 7, "title": "배포 점검", "status": "in_progress", "assignees": []}
+                        ],
+                        "counts": {"in_progress": 1}
+                    }),
+                )
+            } else if request.path.starts_with("/api/hubbot/memories") {
+                (200, json!({"memories": [{"id": 1, "text": "야간 배치 점검"}]}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "지금 허브 운영 상태 자가진단 해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.text.contains("최종 답변"));
+        // Round 0 + Round 1 (budget break) + tool-free synthesis = 3 LLM calls,
+        // never the full 5-round loop.
+        assert_eq!(llm.requests().len(), 3);
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path.starts_with("/api/tasks"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path.starts_with("/api/hubbot/memories"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn pending_approvals_prompt_block_resolves_peer_and_room_names() {
+        let peers = vec![PeerInfo {
+            id: "uztadmnp".to_owned(),
+            display_name: Some("OpenBot-Mac-해커톤".to_owned()),
+            ..PeerInfo::default()
+        }];
+        let pending = vec![json!({
+            "id": 9,
+            "status": "pending",
+            "title": "해커톤 결산 보고",
+            "requester_id": "uztadmnp",
+            "source_room_id": "grp:hackathon"
+        })];
+        let rooms = vec![json!({"id": "grp:hackathon", "name": "해커톤 진행방"})];
+        let block = format_pending_approvals_context_block(&pending, &peers, &rooms);
+        assert!(block.contains("요청자: OpenBot-Mac-해커톤"), "{block}");
+        assert!(block.contains("관련 방: 해커톤 진행방"), "{block}");
+        assert!(!block.contains("uztadmnp"), "raw peer id leaked: {block}");
+        assert!(
+            !block.contains("grp:hackathon"),
+            "raw room id leaked: {block}"
+        );
+
+        let direct = vec![json!({
+            "id": 10,
+            "status": "pending",
+            "title": "1:1 요청",
+            "requester_id": "uztadmnp",
+            "source_room_id": "direct:abc-123"
+        })];
+        let direct_block = format_pending_approvals_context_block(&direct, &peers, &rooms);
+        assert!(
+            direct_block.contains("관련 방: 1:1 대화방"),
+            "{direct_block}"
+        );
+        assert!(!direct_block.contains("direct:"), "{direct_block}");
     }
 
     #[tokio::test]

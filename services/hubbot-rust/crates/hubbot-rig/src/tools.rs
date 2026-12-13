@@ -1691,11 +1691,63 @@ pub fn decision_label_kr(decision: &str) -> String {
     }
 }
 
+/// Resolve a raw internal requester id against known peers, preferring the
+/// human-readable display name or alias so user-facing previews never print
+/// raw peer ids when a readable name exists.
+pub(crate) fn resolve_requester_display_label(raw_id: &str, peers: &[PeerInfo]) -> Option<String> {
+    let raw_id = raw_id.trim();
+    if raw_id.is_empty() {
+        return None;
+    }
+    peers
+        .iter()
+        .find(|peer| peer.id == raw_id)
+        .and_then(|peer| {
+            [&peer.display_name, &peer.alias, &peer.name]
+                .into_iter()
+                .flatten()
+                .map(|value| value.trim())
+                .find(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+}
+
+/// Resolve a raw room id against the broker's room rows, preferring the
+/// room's name/title/label. `direct:`/`peer:` references never leak: they
+/// degrade to a generic 1:1 label even when no matching room row exists.
+pub(crate) fn resolve_room_display_label(raw_id: &str, rooms: &[Value]) -> String {
+    let raw = raw_id.trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    if raw.starts_with("direct:") || raw.starts_with("peer:") {
+        return "1:1 대화방".to_owned();
+    }
+    rooms
+        .iter()
+        .find(|room| {
+            room.get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .is_some_and(|id| id == raw)
+        })
+        .and_then(|room| {
+            ["name", "title", "label"].into_iter().find_map(|key| {
+                room.get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+        })
+        .unwrap_or_else(|| raw.to_owned())
+}
+
 /// Sanitized human-readable fields of one pending-approval entry.
 ///
 /// Never exposes a raw `direct:<id>` room reference: a label/name is used
 /// when present, and a bare `direct:`/`peer:` id degrades to a generic label.
-fn pending_approval_view(entry: &Value) -> Value {
+fn pending_approval_view(entry: &Value, peers: &[PeerInfo], rooms: &[Value]) -> Value {
     fn str_field(entry: &Value, keys: &[&str]) -> Option<String> {
         keys.iter().find_map(|key| {
             entry
@@ -1715,19 +1767,17 @@ fn pending_approval_view(entry: &Value) -> Value {
             "requester_display_name",
         ],
     )
+    .or_else(|| {
+        str_field(entry, &["requester_id"])
+            .and_then(|raw| resolve_requester_display_label(&raw, peers))
+    })
     .or_else(|| str_field(entry, &["requester_id"]))
     .unwrap_or_default();
-    let room_label =
-        str_field(entry, &["source_room_label", "source_room_name"]).unwrap_or_default();
-    let room = if room_label.is_empty() {
-        match str_field(entry, &["source_room_id", "room_id"]) {
-            Some(room) if room.starts_with("direct:") || room.starts_with("peer:") => {
-                "1:1 대화방".to_owned()
-            }
-            other => other.unwrap_or_default(),
-        }
-    } else {
-        room_label
+    let room = match str_field(entry, &["source_room_label", "source_room_name"]) {
+        Some(label) => label,
+        None => str_field(entry, &["source_room_id", "room_id"])
+            .map(|raw| resolve_room_display_label(&raw, rooms))
+            .unwrap_or_default(),
     };
     let summary = str_field(entry, &["summary"]).unwrap_or_default();
     let options: Vec<String> = entry
@@ -1783,10 +1833,15 @@ fn pending_approval_entries(ctx: Option<&BrokerContext>) -> Vec<Value> {
     .unwrap_or_default()
 }
 
-fn pending_approval_by_id(ctx: Option<&BrokerContext>, approval_id: i64) -> Option<Value> {
+fn pending_approval_by_id(
+    ctx: Option<&BrokerContext>,
+    approval_id: i64,
+    peers: &[PeerInfo],
+    rooms: &[Value],
+) -> Option<Value> {
     pending_approval_entries(ctx)
         .into_iter()
-        .map(|entry| pending_approval_view(&entry))
+        .map(|entry| pending_approval_view(&entry, peers, rooms))
         .find(|entry| {
             entry
                 .get("id")
@@ -1814,7 +1869,8 @@ pub fn action_summary_with_context(
     } = action
     {
         let kr_decision = decision_label_kr(decision);
-        let title = pending_approval_by_id(ctx, *approval_id).and_then(|entry| {
+        let rooms: &[Value] = ctx.map(|ctx| ctx.rooms.as_slice()).unwrap_or(&[]);
+        let title = pending_approval_by_id(ctx, *approval_id, peers, rooms).and_then(|entry| {
             entry
                 .get("title")
                 .and_then(Value::as_str)
@@ -2009,8 +2065,9 @@ pub fn action_preview_lines_with_context(
     } = action
     {
         let kr_decision = decision_label_kr(decision);
+        let rooms: &[Value] = ctx.map(|ctx| ctx.rooms.as_slice()).unwrap_or(&[]);
         let mut lines = vec![action_summary_with_context(action, peers, ctx)];
-        if let Some(entry) = pending_approval_by_id(ctx, *approval_id) {
+        if let Some(entry) = pending_approval_by_id(ctx, *approval_id, peers, rooms) {
             for (key, label) in [
                 ("title", "카드 제목"),
                 ("requester", "요청자"),
@@ -2917,7 +2974,7 @@ pub async fn execute_broker_action_with_jobs(
         HubBotAction::ListPendingApprovals => {
             let approvals = pending_approval_entries(Some(ctx))
                 .iter()
-                .map(pending_approval_view)
+                .map(|entry| pending_approval_view(entry, &peers, &ctx.rooms))
                 .collect::<Vec<_>>();
             let count = approvals.len();
             ActionExecutionResult::success(
@@ -4919,6 +4976,76 @@ mod tests {
         assert_eq!(
             action_summary(&decide_action(7, "approve", None), &peers),
             action_summary_with_context(&decide_action(7, "approve", None), &peers, None)
+        );
+    }
+
+    #[test]
+    fn decide_approval_preview_resolves_requester_and_room_from_peers_and_rooms() {
+        let peers = vec![PeerInfo {
+            id: "uztadmnp".to_owned(),
+            display_name: Some("OpenBot-Mac-해커톤".to_owned()),
+            ..PeerInfo::default()
+        }];
+        let ctx = BrokerContext {
+            peers: vec![json!({"id": "uztadmnp", "display_name": "OpenBot-Mac-해커톤"})],
+            rooms: vec![json!({"id": "grp:hackathon", "name": "해커톤 진행방"})],
+            pending_approvals: vec![json!({
+                "id": 9,
+                "status": "pending",
+                "title": "해커톤 결산 보고",
+                "requester_id": "uztadmnp",
+                "source_room_id": "grp:hackathon",
+                "summary": "해커톤 결과를 정리해 보고합니다.",
+                "options": ["승인"]
+            })],
+            ..BrokerContext::default()
+        };
+        let lines = action_preview_lines_with_context(
+            &decide_action(9, "approve", None),
+            &peers,
+            Some(&ctx),
+        );
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("요청자: OpenBot-Mac-해커톤"),
+            "preview: {joined}"
+        );
+        assert!(
+            joined.contains("관련 방: 해커톤 진행방"),
+            "preview: {joined}"
+        );
+        assert!(!joined.contains("uztadmnp"), "raw peer id leaked: {joined}");
+        assert!(
+            !joined.contains("grp:hackathon"),
+            "raw room id leaked: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_pending_approvals_resolves_requester_and_room_names() {
+        let (client, _server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+        let ctx = BrokerContext {
+            peers: vec![json!({"id": "uztadmnp", "display_name": "OpenBot-Mac-해커톤"})],
+            rooms: vec![json!({"id": "grp:hackathon", "name": "해커톤 진행방"})],
+            pending_approvals: vec![json!({
+                "id": 9,
+                "status": "pending",
+                "title": "해커톤 결산 보고",
+                "requester_id": "uztadmnp",
+                "source_room_id": "grp:hackathon"
+            })],
+            ..BrokerContext::default()
+        };
+        let action = HubBotAction::ListPendingApprovals;
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(
+            result.data["approvals"][0]["requester"],
+            json!("OpenBot-Mac-해커톤")
+        );
+        assert_eq!(
+            result.data["approvals"][0]["source_room"],
+            json!("해커톤 진행방")
         );
     }
 
