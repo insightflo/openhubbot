@@ -3503,6 +3503,79 @@ function isHubBotTargetAddress(toId: unknown, roomId?: string | null): boolean {
     || raw === "hub_bot" || normalizedRoom === HUBBOT_ROOM_ID;
 }
 
+const HUBBOT_INPUT_COALESCE_MS = (() => {
+  const raw = Number.parseInt(String(process.env.HUBBOT_INPUT_COALESCE_MS ?? ""), 10);
+  if (!Number.isFinite(raw)) return 700;
+  return Math.min(5000, Math.max(0, raw));
+})();
+const HUBBOT_MAX_COALESCE_MSGS = 6;
+const HUBBOT_INSTANT_REPLY_TEXTS = new Set([
+  "확인",
+  "취소",
+  "✅ 확인 · 바로 실행",
+  "❌ 취소",
+  "실행",
+  "yes",
+  "no",
+  "ok",
+  "cancel",
+  "승인",
+  "거절",
+]);
+
+interface HubBotCoalesceBuffer {
+  senderId: string;
+  parts: string[];
+  latestMessageId: number;
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
+/** Rapid human chat bubbles are merged per senderId before a single turn fires. */
+const hubBotCoalesceBuffers = new Map<string, HubBotCoalesceBuffer>();
+
+function isHubBotInstantReplyText(text: string): boolean {
+  if (text.startsWith("/")) return true;
+  return HUBBOT_INSTANT_REPLY_TEXTS.has(text) || HUBBOT_INSTANT_REPLY_TEXTS.has(text.toLowerCase());
+}
+
+function dispatchHubBotCoalescedTurn(senderId: string): void {
+  const buffer = hubBotCoalesceBuffers.get(senderId);
+  if (!buffer) return;
+  hubBotCoalesceBuffers.delete(senderId);
+  if (buffer.timer !== null) clearTimeout(buffer.timer);
+  void processHubBotTurn({
+    senderId,
+    text: buffer.parts.join("\n"),
+    userMessageId: buffer.latestMessageId,
+    voiceCall: false,
+  });
+}
+
+function scheduleHubBotCoalesceFlush(senderId: string): void {
+  const buffer = hubBotCoalesceBuffers.get(senderId);
+  if (!buffer) return;
+  if (buffer.timer !== null) clearTimeout(buffer.timer);
+  buffer.timer = setTimeout(() => {
+    buffer.timer = null;
+    dispatchHubBotCoalescedTurn(senderId);
+  }, HUBBOT_INPUT_COALESCE_MS);
+}
+
+/** Drop a pending same-sender burst without dispatching (immediate-bypass path). */
+function cancelHubBotCoalesceBuffer(senderId: string): void {
+  const buffer = hubBotCoalesceBuffers.get(senderId);
+  if (!buffer) return;
+  hubBotCoalesceBuffers.delete(senderId);
+  if (buffer.timer !== null) clearTimeout(buffer.timer);
+}
+
+/** Flush another sender's pending burst so turn order follows arrival order. */
+function flushOtherHubBotCoalesceSenders(senderId: string): void {
+  for (const other of Array.from(hubBotCoalesceBuffers.keys())) {
+    if (other !== senderId) dispatchHubBotCoalescedTurn(other);
+  }
+}
+
 function handleHubBotSendMessage(input: {
   from_id: string;
   from_alias: string | null;
@@ -3545,7 +3618,36 @@ function handleHubBotSendMessage(input: {
   const senderId = input.from_id;
   // Explicit flag only: voice_call === true is the sole way to activate voice
   // mode for this turn (see processHubBotTurn).
-  void processHubBotTurn({ senderId, text, userMessageId: id, voiceCall: input.voice_call === true });
+  const voiceCall = input.voice_call === true;
+  flushOtherHubBotCoalesceSenders(senderId);
+  if (voiceCall || HUBBOT_INPUT_COALESCE_MS === 0 || isHubBotInstantReplyText(text)) {
+    // Bypass the debounce entirely. Any pending same-sender burst is cleared
+    // (timer cancelled) so a later timer can never fire out-of-order behind
+    // this immediate turn; another sender's pending burst is flushed first so
+    // turn order still follows arrival order.
+    flushOtherHubBotCoalesceSenders(senderId);
+    cancelHubBotCoalesceBuffer(senderId);
+    void processHubBotTurn({ senderId, text, userMessageId: id, voiceCall });
+    return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: HUBBOT_ROOM_ID };
+  }
+  const buffer = hubBotCoalesceBuffers.get(senderId);
+  if (buffer) {
+    buffer.parts.push(text);
+    buffer.latestMessageId = id;
+    if (buffer.parts.length >= HUBBOT_MAX_COALESCE_MSGS) {
+      dispatchHubBotCoalescedTurn(senderId);
+    } else {
+      scheduleHubBotCoalesceFlush(senderId);
+    }
+  } else {
+    hubBotCoalesceBuffers.set(senderId, {
+      senderId,
+      parts: [text],
+      latestMessageId: id,
+      timer: null,
+    });
+    scheduleHubBotCoalesceFlush(senderId);
+  }
   return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: HUBBOT_ROOM_ID };
 }
 

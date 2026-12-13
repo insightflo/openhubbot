@@ -167,6 +167,7 @@ class MockLLMServer:
     def __init__(self, responses: list[dict[str, Any]] | None = None) -> None:
         self.responses = list(responses or [])
         self.requests: list[dict[str, Any]] = []
+        self.receipt_times: list[float] = []
         self.lock = threading.Lock()
         outer = self
 
@@ -183,6 +184,7 @@ class MockLLMServer:
                     body = {}
                 with outer.lock:
                     outer.requests.append(body)
+                    outer.receipt_times.append(time.monotonic())
                     payload = outer.responses.pop(0) if outer.responses else _openai_text("확인했습니다.")
                 encoded = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
@@ -227,6 +229,14 @@ class HubBotOpsTestCase(unittest.TestCase):
         for key in ("HUBBOT_PROVIDER", "HUBBOT_AUTH_TYPE", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY"):
             self.env.pop(key, None)
         self.env.update(self.env_overrides)
+        # Deterministic single-turn behavior for every legacy test: no rapid
+        # bubble coalescing delay (see RapidMessageCoalescingTests for the
+        # real 700ms production default and the explicit 400ms variant).
+        coalesce_env = getattr(self, "hubbot_input_coalesce_env", "0")
+        if coalesce_env is None:
+            self.env.pop("HUBBOT_INPUT_COALESCE_MS", None)
+        else:
+            self.env["HUBBOT_INPUT_COALESCE_MS"] = str(coalesce_env)
         self.broker = subprocess.Popen(
             ["bun", str(BROKER_PATH)],
             cwd=REPO_ROOT,
@@ -2837,6 +2847,127 @@ class ConcurrentTurnAndVoiceTests(HubBotOpsTestCase):
         plain_system = server.requests[0]["messages"][0]["content"]
         self.assertNotIn("지금은 음성 통화 중입니다", plain_system)
         self.assertIn("구조화된 운영 요약은", plain_system)
+
+
+class RapidMessageCoalescingTests(HubBotOpsTestCase):
+    """Rapid multi-bubble text turns are coalesced (Hermes turn-lease debounce).
+
+    Legacy tests pin HUBBOT_INPUT_COALESCE_MS=0; these subclasses spawn the
+    broker with the env var UNSET (production 700ms default) or explicitly
+    400ms to exercise the real debounce path.
+    """
+
+    hubbot_input_coalesce_env: str | None = None
+
+    def _use_llm(self, base_url: str) -> None:
+        status, payload = self.put_config(
+            {
+                "provider": "openai",
+                "api_key": "sk-test-hubbot-coalesce-123456",
+                "base_url": base_url,
+                "model": "gpt-test",
+            }
+        )
+        self.assertEqual(status, 200, payload)
+
+    def _llm_user_texts(self, server: MockLLMServer) -> list[str]:
+        texts: list[str] = []
+        for request in server.requests:
+            for message in request.get("messages", []):
+                if message.get("role") == "user":
+                    content = message.get("content")
+                    if isinstance(content, str):
+                        texts.append(content)
+        return texts
+
+    def test_two_rapid_bubbles_merge_into_one_turn(self) -> None:
+        server = MockLLMServer(responses=[_openai_text("합친 답변입니다.")])
+        self.mock_servers.append(server)
+        self._use_llm(server.base_url)
+        human = self.create_peer("ceo", role="human")
+
+        first_id = self.send_to_hubbot(human, "첫 번째 버블")
+        time.sleep(0.1)
+        second_id = self.send_to_hubbot(human, "두 번째 버블")
+
+        reply = self.wait_hub_reply(second_id, timeout=15.0)
+        self.assertIn("합친 답변입니다", reply["text"])
+
+        # EXACTLY 1 LLM call, containing BOTH bubbles joined by a newline.
+        self.assertEqual(len(server.requests), 1, server.requests)
+        user_texts = self._llm_user_texts(server)
+        self.assertTrue(any("첫 번째 버블\n두 번째 버블" in t for t in user_texts), user_texts)
+
+        # EXACTLY 1 HubBot reply, anchored to bubble 2's id.
+        replies = [m for m in self.messages() if m.get("from_id") == "hubbot"]
+        self.assertEqual([m.get("reply_to_id") for m in replies], [second_id])
+        self.assertFalse(any(m.get("reply_to_id") == first_id for m in replies))
+
+    def test_voice_call_bypasses_debounce_immediately(self) -> None:
+        server = MockLLMServer(responses=[_openai_text("음성 모드 답변입니다.")])
+        self.mock_servers.append(server)
+        self._use_llm(server.base_url)
+        human = self.create_peer("ceo", role="human")
+
+        # A text bubble opens the debounce window...
+        self.send_to_hubbot(human, "버퍼된 텍스트 질문")
+        time.sleep(0.05)
+        sent_at = time.monotonic()
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": human, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "지금 상태 어때", "voice_call": True},
+        )
+        self.assertEqual(status, 201, payload)
+        voice_id = int(payload["id"])
+
+        reply = self.wait_hub_reply(voice_id, timeout=15.0)
+        self.assertIn("음성 모드 답변입니다", reply["text"])
+
+        # EXACTLY 1 LLM call: the voice turn itself, NOT merged with the
+        # pending text bubble and NOT delayed behind the 700ms debounce.
+        self.assertEqual(len(server.requests), 1, server.requests)
+        user_texts = self._llm_user_texts(server)
+        final_user = user_texts[-1]
+        self.assertIn("지금 상태 어때", final_user)
+        self.assertNotIn("버퍼된 텍스트 질문", final_user)
+        self.assertLess(server.receipt_times[0] - sent_at, 0.65)
+
+        # The pending burst was cleared: exactly 1 reply, anchored to the voice id.
+        replies = [m for m in self.messages() if m.get("from_id") == "hubbot"]
+        self.assertEqual([m.get("reply_to_id") for m in replies], [voice_id])
+
+    def test_explicit_confirmation_bypasses_debounce_immediately(self) -> None:
+        server = MockLLMServer(responses=[_openai_text("확인 처리했습니다.")])
+        self.mock_servers.append(server)
+        self._use_llm(server.base_url)
+        human = self.create_peer("ceo", role="human")
+
+        self.send_to_hubbot(human, "버퍼된 텍스트 질문")
+        time.sleep(0.05)
+        sent_at = time.monotonic()
+        confirm_id = self.send_to_hubbot(human, "확인")
+
+        reply = self.wait_hub_reply(confirm_id, timeout=15.0)
+        self.assertIn("확인 처리했습니다", reply["text"])
+
+        # EXACTLY 1 LLM call with the confirmation alone: no merge with the
+        # pending bubble, no 700ms debounce delay.
+        self.assertEqual(len(server.requests), 1, server.requests)
+        user_texts = self._llm_user_texts(server)
+        final_user = user_texts[-1]
+        self.assertIn("확인", final_user)
+        self.assertNotIn("버퍼된 텍스트 질문", final_user)
+        self.assertLess(server.receipt_times[0] - sent_at, 0.65)
+
+        replies = [m for m in self.messages() if m.get("from_id") == "hubbot"]
+        self.assertEqual([m.get("reply_to_id") for m in replies], [confirm_id])
+
+
+class RapidExplicit400CoalesceTests(RapidMessageCoalescingTests):
+    """Explicit HUBBOT_INPUT_COALESCE_MS=400 debounce (same suite, 400ms)."""
+
+    hubbot_input_coalesce_env = "400"
 
 
 class _MockRustDetachedServer:
