@@ -406,6 +406,84 @@ impl BrokerClient {
         Ok(envelope.hits)
     }
 
+    /// List the full peer roster as raw broker JSON rows.
+    ///
+    /// Rows intentionally stay JSON: `openbot-host` peers carry evolving
+    /// `host_capabilities` / `desired_cli_bots` sub-objects that this client
+    /// does not re-schema.
+    pub async fn list_peers(&self) -> Result<Vec<Value>, BrokerError> {
+        #[derive(Deserialize)]
+        struct PeersEnvelope {
+            #[serde(default)]
+            peers: Vec<Value>,
+        }
+        let envelope: PeersEnvelope = self
+            .send_json(self.request(Method::GET, "/api/peers"))
+            .await?;
+        Ok(envelope.peers)
+    }
+
+    /// Create a managed peer (HTTP 201). Used both for standalone peers and
+    /// for registering a host sub-agent (`kind: "openbot"` with `host_id` +
+    /// `agent_id`).
+    pub async fn create_peer(&self, body: &Value) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/peers", body).await
+    }
+
+    /// Upsert one desired CLI bot on an OpenBot host (`POST
+    /// /api/hosts/:hostId/cli-bots`). Works even while the host is offline:
+    /// the broker queues the desired bot for the next connect.
+    pub async fn upsert_host_cli_bot(
+        &self,
+        host_id: &str,
+        body: &Value,
+    ) -> Result<Value, BrokerError> {
+        self.post_serialized(
+            &format!(
+                "/api/hosts/{}/cli-bots",
+                percent_encode_path_segment(host_id)
+            ),
+            body,
+        )
+        .await
+    }
+
+    /// Patch one chat room (`name`, `members`, `bot_relay`).
+    pub async fn update_room(&self, room_id: &str, body: &Value) -> Result<Value, BrokerError> {
+        let encoded = percent_encode_path_segment(room_id);
+        self.send_json(
+            self.request(Method::PATCH, &format!("/api/rooms/{encoded}"))
+                .json(body),
+        )
+        .await
+    }
+
+    /// Soft-delete one chat room (tombstone; existing messages are kept).
+    pub async fn delete_room(&self, room_id: &str) -> Result<Value, BrokerError> {
+        let encoded = percent_encode_path_segment(room_id);
+        self.send_json(self.request(Method::DELETE, &format!("/api/rooms/{encoded}")))
+            .await
+    }
+
+    /// Read the hidden task-room preference list (`hidden_room_ids`,
+    /// `auto_hide_completed`).
+    pub async fn get_hidden_task_rooms(&self) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::GET, "/api/rooms/hidden"))
+            .await
+    }
+
+    /// Replace the hidden task-room preference list.
+    pub async fn set_hidden_task_rooms(&self, body: &Value) -> Result<Value, BrokerError> {
+        let body = self.body_value(body)?;
+        self.send_json(self.request(Method::PUT, "/api/rooms/hidden").json(&body))
+            .await
+    }
+
+    /// Hide every completed task room in one call.
+    pub async fn hide_completed_task_rooms(&self) -> Result<Value, BrokerError> {
+        self.post_empty("/api/rooms/hide-completed").await
+    }
+
     /// Run the broker's read-only Mighty Ops self-audit.
     pub async fn self_audit(&self) -> Result<Value, BrokerError> {
         self.send_json(self.request(Method::GET, "/api/hubbot/internal/self-audit"))
@@ -951,6 +1029,162 @@ mod tests {
         assert_eq!(requests[1].path, "/api/hubbot/internal/settings");
     }
 
+    #[tokio::test]
+    async fn coo_room_and_host_routes_use_expected_methods_paths_and_bodies() {
+        let (client, server) = client_and_server(|request| {
+            let response = match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/peers") => json!({
+                    "peers": [
+                        {"id": "host-1", "kind": "openbot-host", "status": "online", "agents": []}
+                    ]
+                }),
+                ("POST", "/api/peers") => json!({"id": "bot-3", "ok": true}),
+                ("POST", "/api/hosts/host%201/cli-bots") => {
+                    json!({"ok": true, "host_id": "host 1", "desired_cli_bots": []})
+                }
+                ("PATCH", "/api/rooms/grp%3Aops") => {
+                    json!({"id": "grp:ops", "name": "신규 오퍼스", "members": ["bot-1"]})
+                }
+                ("DELETE", "/api/rooms/grp%3Aold") => json!({"ok": true, "id": "grp:old"}),
+                _ => json!({"ok": true}),
+            };
+            (
+                if response["ok"].as_bool().unwrap_or(true) {
+                    200
+                } else {
+                    500
+                },
+                response,
+            )
+        })
+        .await;
+
+        let peers = client.list_peers().await.expect("list peers");
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0]["kind"], "openbot-host");
+
+        let body = json!({
+            "alias": "researcher",
+            "kind": "openbot",
+            "host_id": "host 1",
+            "agent_id": "agent-7"
+        });
+        let created = client.create_peer(&body).await.expect("create peer");
+        assert_eq!(created["id"], "bot-3");
+
+        let cli_bot = json!({
+            "action": "upsert",
+            "bot": {"alias": "researcher", "cli": "claude"}
+        });
+        let upserted = client
+            .upsert_host_cli_bot("host 1", &cli_bot)
+            .await
+            .expect("upsert cli bot");
+        assert_eq!(upserted["host_id"], "host 1");
+
+        let patch = json!({"name": "신규 오퍼스", "members": ["bot-1"]});
+        let patched = client
+            .update_room("grp:ops", &patch)
+            .await
+            .expect("patch room");
+        assert_eq!(patched["name"], "신규 오퍼스");
+
+        let deleted = client.delete_room("grp:old").await.expect("delete room");
+        assert_eq!(deleted["id"], "grp:old");
+
+        let requests = server.requests();
+        let routes: Vec<(&str, &str)> = requests
+            .iter()
+            .map(|request| (request.method.as_str(), request.path.as_str()))
+            .collect();
+        assert_eq!(
+            routes,
+            vec![
+                ("GET", "/api/peers"),
+                ("POST", "/api/peers"),
+                ("POST", "/api/hosts/host%201/cli-bots"),
+                ("PATCH", "/api/rooms/grp%3Aops"),
+                ("DELETE", "/api/rooms/grp%3Aold"),
+            ]
+        );
+        let peer_body: Value = serde_json::from_str(&requests[1].body).expect("peer body");
+        assert_eq!(peer_body, body);
+        let cli_body: Value = serde_json::from_str(&requests[2].body).expect("cli bot body");
+        assert_eq!(cli_body, cli_bot);
+        let patch_body: Value = serde_json::from_str(&requests[3].body).expect("patch body");
+        assert_eq!(patch_body, patch);
+        assert_eq!(requests[4].body, "");
+    }
+
+    #[tokio::test]
+    async fn hidden_task_room_routes_round_trip_the_preference_payload() {
+        let (client, server) = client_and_server(|request| {
+            let response = match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/rooms/hidden") => {
+                    json!({"ok": true, "hidden_room_ids": ["task:7"], "auto_hide_completed": false})
+                }
+                ("PUT", "/api/rooms/hidden") => json!({
+                    "ok": true,
+                    "hidden_room_ids": ["task:7", "task:8"],
+                    "auto_hide_completed": false,
+                }),
+                ("POST", "/api/rooms/hide-completed") => json!({
+                    "ok": true,
+                    "added_count": 2,
+                    "hidden_room_ids": ["task:7", "task:8"],
+                    "auto_hide_completed": false,
+                }),
+                _ => json!({"ok": false}),
+            };
+            (200, response)
+        })
+        .await;
+
+        let current = client.get_hidden_task_rooms().await.expect("get hidden");
+        assert_eq!(current["hidden_room_ids"], json!(["task:7"]));
+
+        let next = json!({"hidden_room_ids": ["task:7", "task:8"]});
+        let updated = client
+            .set_hidden_task_rooms(&next)
+            .await
+            .expect("set hidden");
+        assert_eq!(updated["hidden_room_ids"], json!(["task:7", "task:8"]));
+
+        let hidden = client
+            .hide_completed_task_rooms()
+            .await
+            .expect("hide completed");
+        assert_eq!(hidden["added_count"], 2);
+
+        let requests = server.requests();
+        assert_eq!(
+            requests
+                .iter()
+                .map(|request| (request.method.as_str(), request.path.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("GET", "/api/rooms/hidden"),
+                ("PUT", "/api/rooms/hidden"),
+                ("POST", "/api/rooms/hide-completed"),
+            ]
+        );
+        let put_body: Value = serde_json::from_str(&requests[1].body).expect("put body");
+        assert_eq!(put_body, next);
+        assert_eq!(requests[2].body, "{}");
+    }
+
+    #[tokio::test]
+    async fn probe_paths() {
+        let (client, server) = client_and_server(|_| (200, serde_json::json!({"ok": true}))).await;
+        client
+            .update_room("grp:ops", &serde_json::json!({}))
+            .await
+            .unwrap();
+        client.delete_room("grp:ops").await.unwrap();
+        for r in server.requests() {
+            println!("PATH: {} {}", r.method, r.path);
+        }
+    }
     #[test]
     fn rejects_non_loopback_base_urls() {
         assert!(matches!(

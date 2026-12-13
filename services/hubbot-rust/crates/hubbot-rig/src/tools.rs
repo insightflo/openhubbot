@@ -36,6 +36,8 @@ pub struct PeerInfo {
     pub agent_name: Option<String>,
     pub name: Option<String>,
     pub kind: Option<String>,
+    #[serde(default)]
+    pub agent_id: Option<String>,
     pub role: Option<String>,
     pub peer_category: Option<String>,
     pub host_id: Option<String>,
@@ -52,6 +54,10 @@ pub struct PeerInfo {
     pub active_tasks: i64,
     pub unanswered_count: i64,
     pub agents: Vec<Value>,
+    #[serde(default)]
+    pub host_capabilities: Option<Value>,
+    #[serde(default)]
+    pub desired_cli_bots: Option<Vec<Value>>,
 }
 
 impl PeerInfo {
@@ -428,6 +434,49 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hide_completed_rooms: Option<bool>,
     },
+    ListHostCapabilities {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host_id: Option<String>,
+    },
+    RegisterHostAgent {
+        host_id: String,
+        agent_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alias: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<String>,
+    },
+    AddHostCliBot {
+        host_id: String,
+        alias: String,
+        cli: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cwd: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_approve: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
+    },
+    UpdateRoom {
+        room_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        members: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        add_members: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        remove_members: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_relay: Option<bool>,
+    },
+    DeleteRoom {
+        room_id: String,
+    },
     DecideApproval {
         approval_id: i64,
         decision: String,
@@ -477,6 +526,11 @@ impl HubBotAction {
             Self::UpsertDossier { .. } => "upsert_dossier",
             Self::SuppressFalsePositive { .. } => "suppress_false_positive",
             Self::UpdateHubSettings { .. } => "update_hub_settings",
+            Self::ListHostCapabilities { .. } => "list_host_capabilities",
+            Self::RegisterHostAgent { .. } => "register_host_agent",
+            Self::AddHostCliBot { .. } => "add_host_cli_bot",
+            Self::UpdateRoom { .. } => "update_room",
+            Self::DeleteRoom { .. } => "delete_room",
             Self::DecideApproval { .. } => "decide_approval",
         }
     }
@@ -501,23 +555,28 @@ impl HubBotAction {
             | Self::OpsSelfAudit
             | Self::UpsertDossier { .. }
             | Self::SuppressFalsePositive { .. }
-            | Self::UpdateHubSettings { .. } => ACTION_READ,
+            | Self::UpdateHubSettings { .. }
+            | Self::ListHostCapabilities { .. } => ACTION_READ,
             Self::SendMessageToBot { .. } | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
             Self::CreateAndAssignTask { .. }
             | Self::UpdateTask { .. }
             | Self::ReassignTask { .. }
             | Self::HideTaskRoom { .. }
             | Self::HideDoneTaskRooms => ACTION_TASK_MUTATION,
-            Self::UpdatePeer { .. } | Self::InterruptPeer { .. } | Self::ReconnectBot { .. } => {
-                ACTION_PEER_INFRA
-            }
+            Self::UpdatePeer { .. }
+            | Self::InterruptPeer { .. }
+            | Self::ReconnectBot { .. }
+            | Self::RegisterHostAgent { .. }
+            | Self::AddHostCliBot { .. } => ACTION_PEER_INFRA,
             Self::CreateRoom { .. }
             | Self::CreateRoutine { .. }
             | Self::UpdateRoutine { .. }
             | Self::DeleteRoutine { .. }
             | Self::RunRoutineNow { .. }
             | Self::CancelMission { .. }
-            | Self::SaveSharedMemory { .. } => ACTION_ROOM_OR_ROUTINE,
+            | Self::SaveSharedMemory { .. }
+            | Self::UpdateRoom { .. }
+            | Self::DeleteRoom { .. } => ACTION_ROOM_OR_ROUTINE,
             Self::DecideApproval { .. } => ACTION_APPROVAL,
         }
     }
@@ -529,6 +588,9 @@ impl HubBotAction {
             | Self::ReassignTask { bot_id, .. }
             | Self::ReconnectBot { bot_id, .. } => Some(bot_id),
             Self::UpdatePeer { peer_id } | Self::InterruptPeer { peer_id, .. } => Some(peer_id),
+            Self::RegisterHostAgent { host_id, .. } | Self::AddHostCliBot { host_id, .. } => {
+                Some(host_id)
+            }
             _ => None,
         }
     }
@@ -964,6 +1026,69 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                 &["approval_id", "decision"],
             ),
         ),
+        tool_def(
+            "list_host_capabilities",
+            "각 호스트의 등록된 봇, 미등록 하위 에이전트, 설치된 CLI, 관리 중 CLI 봇 목록을 조회합니다. 봇 추가 전에 먼저 확인하세요.",
+            schema_object(
+                json!({
+                    "host_id": opt_str_schema("특정 호스트 id/별칭(선택, 없으면 전체 호스트)"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "register_host_agent",
+            "온라인 호스트에 있는 미등록 하위 에이전트를 허브 봇으로 새로 등록합니다. 먼저 list_host_capabilities로 확인하세요.",
+            schema_object(
+                json!({
+                    "host_id": str_schema("호스트 id/표시 이름"),
+                    "agent_id": str_schema("호스트에 보고된 하위 에이전트 id"),
+                    "alias": opt_str_schema("새 봇 별칭(기본: 에이전트 이름)"),
+                    "role": opt_str_schema("역할 태그"),
+                    "summary": opt_str_schema("한 줄 소개"),
+                }),
+                &["host_id", "agent_id"],
+            ),
+        ),
+        tool_def(
+            "add_host_cli_bot",
+            "호스트에 설치된 CLI(claude/codex/agy/pi/gemini/opencode)로 새 CLI 봇을 추가합니다. 호스트가 오프라인이면 다음 연결 때 자동 반영됩니다.",
+            schema_object(
+                json!({
+                    "host_id": str_schema("호스트 id/표시 이름"),
+                    "alias": str_schema("새 CLI 봇 별칭"),
+                    "cli": str_schema("claude, codex, agy, pi, gemini, opencode 중 하나"),
+                    "cwd": opt_str_schema("작업 경로"),
+                    "agent_id": opt_str_schema("연결할 하위 에이전트 id"),
+                    "auto_approve": bool_schema("호스트에서 자동 승인 여부"),
+                    "enabled": bool_schema("활성 여부"),
+                }),
+                &["host_id", "alias", "cli"],
+            ),
+        ),
+        tool_def(
+            "update_room",
+            "그룹 대화방의 이름·참여자·봇 릴레이 설정을 수정합니다.",
+            schema_object(
+                json!({
+                    "room_id": str_schema("그룹방 id 또는 이름"),
+                    "name": opt_str_schema("새 방 이름"),
+                    "members": opt_str_schema("참여자 전체 교체 목록"),
+                    "add_members": str_array_schema("추가할 참여자 목록"),
+                    "remove_members": str_array_schema("제외할 참여자 목록"),
+                    "bot_relay": bool_schema("봇 릴레이 허용 여부"),
+                }),
+                &["room_id"],
+            ),
+        ),
+        tool_def(
+            "delete_room",
+            "그룹 대화방을 삭제(목록에서 숨김)합니다. 기존 메시지는 보존됩니다. 업무방(task:*)은 hide_task_room을 사용하세요.",
+            schema_object(
+                json!({"room_id": str_schema("삭제할 그룹방 id 또는 이름")}),
+                &["room_id"],
+            ),
+        ),
     ]
 }
 
@@ -1281,6 +1406,40 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             note: opt_string(args, "note"),
             selected_option: opt_string(args, "selected_option"),
         }),
+        "list_host_capabilities" => Ok(HubBotAction::ListHostCapabilities {
+            host_id: opt_string_any(args, &["host_id", "host", "peer_id"]),
+        }),
+        "register_host_agent" => Ok(HubBotAction::RegisterHostAgent {
+            host_id: opt_string_any(args, &["host_id", "host"])
+                .ok_or_else(|| format!("{name}: missing or empty `host_id`"))?,
+            agent_id: req_string(args, "agent_id", name)?,
+            alias: opt_string(args, "alias"),
+            role: opt_string(args, "role"),
+            summary: opt_string(args, "summary"),
+        }),
+        "add_host_cli_bot" => Ok(HubBotAction::AddHostCliBot {
+            host_id: opt_string_any(args, &["host_id", "host"])
+                .ok_or_else(|| format!("{name}: missing or empty `host_id`"))?,
+            alias: req_string(args, "alias", name)?,
+            cli: req_string(args, "cli", name)?.to_ascii_lowercase(),
+            cwd: opt_string(args, "cwd"),
+            agent_id: opt_string(args, "agent_id"),
+            auto_approve: opt_bool(args, "auto_approve"),
+            enabled: opt_bool(args, "enabled"),
+        }),
+        "update_room" => Ok(HubBotAction::UpdateRoom {
+            room_id: opt_string_any(args, &["room_id", "room"])
+                .ok_or_else(|| format!("{name}: missing or empty `room_id`"))?,
+            name: opt_string(args, "name"),
+            members: opt_string_list(args, "members"),
+            add_members: opt_string_list(args, "add_members"),
+            remove_members: opt_string_list(args, "remove_members"),
+            bot_relay: opt_bool(args, "bot_relay"),
+        }),
+        "delete_room" => Ok(HubBotAction::DeleteRoom {
+            room_id: opt_string_any(args, &["room_id", "room"])
+                .ok_or_else(|| format!("{name}: missing or empty `room_id`"))?,
+        }),
         _ => Err(format!("unknown HubBot tool: {name}")),
     }
 }
@@ -1326,6 +1485,33 @@ fn valid_due_at(value: Option<&String>) -> bool {
 
 fn positive_id(value: i64) -> bool {
     value > 0
+}
+
+/// CLI kinds the broker accepts for host CLI-bot provisioning.
+fn valid_cli(cli: &str) -> bool {
+    matches!(
+        cli,
+        "claude" | "codex" | "agy" | "pi" | "gemini" | "opencode"
+    )
+}
+
+/// Broker `agent_id` contract: `^[a-z0-9][a-z0-9_-]{0,63}$` (trimmed lowercase).
+fn valid_agent_id_format(raw: &str) -> bool {
+    let value = raw.trim().to_ascii_lowercase();
+    let mut chars = value.chars();
+    match chars.next() {
+        Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
+        _ => return false,
+    }
+    value.len() <= 64
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        && !value.is_empty()
+}
+
+/// Aliases the broker reserves for the built-in HubBot peer.
+fn reserved_peer_alias(alias: &str) -> bool {
+    let lowered = alias.trim().to_ascii_lowercase();
+    lowered == "hubbot" || lowered == "허브봇"
 }
 
 fn nonblank(value: &str) -> bool {
@@ -1484,6 +1670,51 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                     .as_deref()
                     .is_none_or(|option| !option.trim().is_empty())
         }
+        HubBotAction::ListHostCapabilities { .. } => true,
+        HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            ..
+        } => {
+            nonblank(host_id)
+                && nonblank(agent_id)
+                && valid_agent_id_format(agent_id)
+                && alias
+                    .as_deref()
+                    .is_none_or(|alias| nonblank(alias) && alias.trim().len() <= 64)
+        }
+        HubBotAction::AddHostCliBot {
+            host_id,
+            alias,
+            cli,
+            agent_id,
+            ..
+        } => {
+            nonblank(host_id)
+                && nonblank(alias)
+                && valid_cli(cli)
+                && agent_id.as_deref().is_none_or(valid_agent_id_format)
+        }
+        HubBotAction::UpdateRoom {
+            room_id,
+            name,
+            members,
+            add_members,
+            remove_members,
+            bot_relay,
+        } => {
+            nonblank(room_id)
+                && name.as_deref().is_none_or(nonblank)
+                && (name.is_some()
+                    || members.is_some()
+                    || add_members.is_some()
+                    || remove_members.is_some()
+                    || bot_relay.is_some())
+                && !(members.is_some() && (add_members.is_some() || remove_members.is_some()))
+                && members.as_ref().is_none_or(|members| !members.is_empty())
+        }
+        HubBotAction::DeleteRoom { room_id } => nonblank(room_id),
         _ => true,
     }
 }
@@ -1743,6 +1974,213 @@ pub(crate) fn resolve_room_display_label(raw_id: &str, rooms: &[Value]) -> Strin
         .unwrap_or_else(|| raw.to_owned())
 }
 
+/// Raw id of one broker room row ("" when absent).
+fn room_row_id(room: &Value) -> &str {
+    room.get("id").and_then(Value::as_str).unwrap_or_default()
+}
+
+/// User-facing title of one broker room row: `name`/`title`/`label` when set,
+/// falling back to the raw id.
+fn room_row_title(room: &Value) -> String {
+    ["name", "title", "label"]
+        .into_iter()
+        .find_map(|key| {
+            room.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        })
+        .unwrap_or_else(|| room_row_id(room))
+        .to_owned()
+}
+
+/// Current member ids of one broker room row.
+fn room_row_members(room: &Value) -> Vec<String> {
+    room.get("members")
+        .and_then(Value::as_array)
+        .map(|members| {
+            members
+                .iter()
+                .filter_map(|member| {
+                    member
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .map(str::to_owned)
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Resolve one group room by exact id, or by exact case-insensitive name
+/// among `grp:*` rooms. Several same-named `grp:*` rooms are an ambiguity
+/// error listing their ids instead of a silent pick.
+fn resolve_group_room_row<'a>(raw: &str, rooms: &'a [Value]) -> Result<&'a Value, String> {
+    let needle = raw.trim();
+    if needle.is_empty() {
+        return Err("방을 지정해 주세요.".to_owned());
+    }
+    if let Some(room) = rooms.iter().find(|room| room_row_id(room) == needle) {
+        return Ok(room);
+    }
+    let named: Vec<&Value> = rooms
+        .iter()
+        .filter(|room| {
+            room_row_id(room).starts_with("grp:")
+                && !room_row_title(room).is_empty()
+                && room_row_title(room).eq_ignore_ascii_case(needle)
+        })
+        .collect();
+    match named.len() {
+        0 => Err(format!(
+            "'{needle}'에 해당하는 그룹 대화방을 찾을 수 없습니다."
+        )),
+        1 => Ok(named[0]),
+        _ => {
+            let ids = named
+                .iter()
+                .map(|room| room_row_id(room))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(format!(
+                "'{needle}' 이름의 그룹 대화방이 여러 개({ids})라 자동으로 고를 수 없습니다. 방을 지정해 주세요."
+            ))
+        }
+    }
+}
+
+/// Resolve one room-member target to a canonical peer id. Server hosts are
+/// never valid room members; virtual `dashboard`/`human` labels pass only
+/// when they are already listed in the room's existing members.
+fn resolve_room_member(
+    raw: &str,
+    peers: &[PeerInfo],
+    existing_members: &[String],
+) -> Result<String, String> {
+    let needle = raw.trim();
+    if needle.is_empty() {
+        return Err("빈 참여자 이름은 사용할 수 없습니다.".to_owned());
+    }
+    if let Some(peer) = resolve_peer(needle, peers) {
+        if classify_peer_info(peer) == TARGET_HOST {
+            return Err(format!(
+                "서버 호스트({})은(는) 실행 환경이라 대화방 참여자가 될 수 없습니다.",
+                peer.display_label()
+            ));
+        }
+        return Ok(peer.id.clone());
+    }
+    if existing_members
+        .iter()
+        .any(|member| member.eq_ignore_ascii_case(needle))
+    {
+        return Ok(needle.to_ascii_lowercase());
+    }
+    Err(format!("찾을 수 없는 참여자: {needle}"))
+}
+
+/// Compute the final member id list for an `update_room` call: an explicit
+/// `members` replacement, or the room's current members plus additions and
+/// then removals (additions first, removals last, deduplicated).
+fn merged_room_members(
+    room: Option<&Value>,
+    members: Option<&Vec<String>>,
+    add_members: Option<&Vec<String>>,
+    remove_members: Option<&Vec<String>>,
+    peers: &[PeerInfo],
+) -> Result<Vec<String>, String> {
+    let current = room.map(room_row_members).unwrap_or_default();
+    let push_unique = |list: &mut Vec<String>, id: String| {
+        if !id.is_empty() && !list.iter().any(|existing| existing == &id) {
+            list.push(id);
+        }
+    };
+    let mut resolved = Vec::new();
+    if let Some(members) = members {
+        for member in members {
+            let id = resolve_room_member(member, peers, &current)?;
+            push_unique(&mut resolved, id);
+        }
+    } else {
+        for member in &current {
+            push_unique(&mut resolved, member.clone());
+        }
+        for member in add_members.iter().flat_map(|members| members.iter()) {
+            let id = resolve_room_member(member, peers, &current)?;
+            push_unique(&mut resolved, id);
+        }
+    }
+    for member in remove_members.iter().flat_map(|members| members.iter()) {
+        let id = resolve_room_member(member, peers, &current)?;
+        resolved.retain(|existing| !existing.eq_ignore_ascii_case(&id));
+    }
+    if resolved.is_empty() {
+        return Err("그룹 대화방에는 참여자가 1명 이상 남아야 합니다.".to_owned());
+    }
+    if resolved.len() > 64 {
+        return Err("참여자는 최대 64명까지 지정할 수 있습니다.".to_owned());
+    }
+    Ok(resolved)
+}
+
+/// Resolve an `openbot-host` peer target by id/alias/display/agent name.
+fn resolve_host_peer<'a>(target: &str, peers: &'a [PeerInfo]) -> Option<&'a PeerInfo> {
+    peers
+        .iter()
+        .find(|peer| peer.matches_target(target) && classify_peer_info(peer) == TARGET_HOST)
+}
+
+/// Effective alias for registering a host sub-agent: trimmed explicit alias,
+/// falling back to the matching host-reported agent name, then the agent id.
+fn effective_register_alias(host: &PeerInfo, agent_id: &str, explicit: Option<&String>) -> String {
+    if let Some(alias) = explicit
+        .map(|alias| alias.trim())
+        .filter(|alias| !alias.is_empty())
+    {
+        return alias.to_owned();
+    }
+    host.agents
+        .iter()
+        .find(|agent| {
+            agent
+                .get("id")
+                .and_then(Value::as_str)
+                .is_some_and(|id| id == agent_id)
+        })
+        .and_then(|agent| {
+            agent
+                .get("name")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| agent_id.trim().to_owned())
+}
+
+/// Installed CLI names a host reports, strictly filtered by
+/// `installed != false`. `None` means the host reported no capability block
+/// (unknown), which must never false-block provisioning.
+fn host_installed_clis(host: &PeerInfo) -> Option<Vec<String>> {
+    let raw = host
+        .host_capabilities
+        .as_ref()?
+        .get("installed_clis")?
+        .as_array()?;
+    Some(
+        raw.iter()
+            .filter_map(|entry| {
+                let installed = entry.get("installed").and_then(Value::as_bool);
+                (installed != Some(false))
+                    .then(|| entry.get("cli").and_then(Value::as_str))
+                    .flatten()
+                    .map(str::to_owned)
+            })
+            .collect(),
+    )
+}
+
 /// Sanitized human-readable fields of one pending-approval entry.
 ///
 /// Never exposes a raw `direct:<id>` room reference: a label/name is used
@@ -1884,7 +2322,105 @@ pub fn action_summary_with_context(
             None => format!("승인 카드 #{approval_id}을(를) {kr_decision}합니다"),
         };
     }
-    action_summary_plain(action, peers)
+    let peers = ctx.map(|ctx| parse_peer_infos(&ctx.peers));
+    match action {
+        HubBotAction::CreateRoom { name, members, .. } => {
+            if let Some(peers) = &peers {
+                let labels = joined_labels(members, peers);
+                return format!(
+                    "그룹방 '{}'을(를) 만들고 참여자: {} 을(를) 초대합니다",
+                    clip_chars(name, 50),
+                    labels
+                );
+            }
+        }
+        HubBotAction::ListHostCapabilities { host_id } => {
+            return match host_id {
+                Some(host) => {
+                    let label = peers
+                        .as_deref()
+                        .and_then(|peers| resolve_host_peer(host, peers))
+                        .map(PeerInfo::display_label)
+                        .unwrap_or_else(|| host.trim().to_owned());
+                    format!("호스트 '{label}'의 설치 CLI와 봇 구성을 조회합니다")
+                }
+                None => "호스트별 설치 CLI와 봇 구성을 조회합니다".to_owned(),
+            };
+        }
+        HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            ..
+        } => {
+            let host_label = peers
+                .as_deref()
+                .and_then(|peers| resolve_host_peer(host_id, peers))
+                .map(|host| {
+                    let alias = effective_register_alias(host, agent_id, alias.as_ref());
+                    (host.display_label(), alias)
+                });
+            return match host_label {
+                Some((host_name, effective_alias)) => format!(
+                    "호스트 '{host_name}'의 하위 에이전트 '{agent_id}'을(를) 새 봇 '{effective_alias}'(으)로 등록합니다"
+                ),
+                None => format!("호스트 하위 에이전트 '{agent_id}'을(를) 새 봇으로 등록합니다"),
+            };
+        }
+        HubBotAction::AddHostCliBot {
+            host_id,
+            alias,
+            cli,
+            cwd,
+            ..
+        } => {
+            let host = peers
+                .as_deref()
+                .and_then(|peers| resolve_host_peer(host_id, peers));
+            let host_name = host.map(PeerInfo::display_label);
+            let offline_note = host
+                .filter(|host| {
+                    host.status
+                        .as_deref()
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case("offline")
+                })
+                .map(|_| " (현재 오프라인이므로 연결 시 자동 반영)")
+                .unwrap_or("");
+            let cwd_note = cwd
+                .as_deref()
+                .map(|cwd| format!(" (작업 경로: {cwd})"))
+                .unwrap_or_default();
+            return match host_name {
+                Some(host_name) => format!(
+                    "호스트 '{host_name}'에 {cli} CLI 봇 '{alias}'을(를) 추가합니다{cwd_note}{offline_note}"
+                ),
+                None => format!("{cli} CLI 봇 '{alias}'을(를) 추가합니다{cwd_note}"),
+            };
+        }
+        HubBotAction::UpdateRoom { room_id, .. } => {
+            if let Some(rooms) = ctx.map(|ctx| ctx.rooms.as_slice())
+                && let Ok(room) = resolve_group_room_row(room_id, rooms)
+            {
+                return format!(
+                    "그룹 대화방 '{}'을(를) 수정합니다",
+                    clip_chars(&room_row_title(room), 60)
+                );
+            }
+        }
+        HubBotAction::DeleteRoom { room_id } => {
+            if let Some(rooms) = ctx.map(|ctx| ctx.rooms.as_slice())
+                && let Ok(room) = resolve_group_room_row(room_id, rooms)
+            {
+                return format!(
+                    "그룹 대화방 '{}'을(를) 삭제(목록에서 숨김)합니다 (기존 메시지는 보존됩니다)",
+                    clip_chars(&room_row_title(room), 60)
+                );
+            }
+        }
+        _ => {}
+    }
+    action_summary_plain(action, peers.as_deref().unwrap_or(&[]))
 }
 
 fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
@@ -2037,6 +2573,49 @@ fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
             )
         }
         HubBotAction::UpdateHubSettings { .. } => "허브 운영 설정을 변경합니다".to_owned(),
+        HubBotAction::ListHostCapabilities { host_id } => match host_id {
+            Some(host) => format!("호스트 '{}'의 설치 CLI와 봇 구성을 조회합니다", host.trim()),
+            None => "호스트별 설치 CLI와 봇 구성을 조회합니다".to_owned(),
+        },
+        HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            ..
+        } => {
+            let host_label = peer_label_for(host_id, peers);
+            let alias_label = alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|alias| !alias.is_empty())
+                .unwrap_or(agent_id.trim());
+            format!(
+                "호스트 '{host_label}'의 하위 에이전트 '{agent_id}'을(를) 새 봇 '{alias_label}'(으)로 등록합니다"
+            )
+        }
+        HubBotAction::AddHostCliBot {
+            host_id,
+            alias,
+            cli,
+            cwd,
+            ..
+        } => {
+            let cwd_note = cwd
+                .as_deref()
+                .map(|cwd| format!(" (작업 경로: {cwd})"))
+                .unwrap_or_default();
+            format!(
+                "호스트 '{}'에 {cli} CLI 봇 '{alias}'을(를) 추가합니다{cwd_note}",
+                peer_label_for(host_id, peers)
+            )
+        }
+        HubBotAction::UpdateRoom { room_id, .. } => {
+            format!("그룹 대화방 '{}'을(를) 수정합니다", room_id.trim())
+        }
+        HubBotAction::DeleteRoom { room_id } => format!(
+            "그룹 대화방 '{}'을(를) 삭제(목록에서 숨김)합니다 (기존 메시지는 보존됩니다)",
+            room_id.trim()
+        ),
         HubBotAction::DecideApproval {
             approval_id,
             decision,
@@ -2108,7 +2687,156 @@ pub fn action_preview_lines_with_context(
         return lines;
     }
     let lines = vec![action_summary_with_context(action, peers, ctx)];
-    action_preview_lines_plain(action, peers, lines)
+    match ctx {
+        Some(ctx) => action_preview_lines_with_room_context(action, peers, ctx, lines),
+        None => action_preview_lines_plain(action, peers, lines),
+    }
+}
+
+/// Context-aware detail lines for the COO room/host actions: resolved peer
+/// display names and room titles instead of raw ids and room slugs.
+fn action_preview_lines_with_room_context(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    ctx: &BrokerContext,
+    mut lines: Vec<String>,
+) -> Vec<String> {
+    let ctx_peers = parse_peer_infos(&ctx.peers);
+    let member_labels = |ids: &[String]| -> String {
+        ids.iter()
+            .map(|id| peer_label_for(id, &ctx_peers))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match action {
+        HubBotAction::CreateRoom {
+            members, bot_relay, ..
+        } => {
+            lines.push(format!("참여자: {}", joined_labels(members, peers)));
+            lines.push(format!(
+                "봇 릴레이: {}",
+                if *bot_relay { "허용" } else { "차단" }
+            ));
+        }
+        HubBotAction::ListHostCapabilities { .. } => {}
+        HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            role,
+            summary,
+        } => {
+            if let Some(host) = resolve_host_peer(host_id, &ctx_peers) {
+                lines.push(format!("호스트: {}", host.display_label()));
+            }
+            lines.push(format!("하위 에이전트: {agent_id}"));
+            if let Some(alias) = alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|alias| !alias.is_empty())
+            {
+                lines.push(format!("새 봇 별칭: {alias}"));
+            }
+            if let Some(role) = role
+                .as_deref()
+                .map(str::trim)
+                .filter(|role| !role.is_empty())
+            {
+                lines.push(format!("역할: {role}"));
+            }
+            if let Some(summary) = summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|summary| !summary.is_empty())
+            {
+                lines.push(format!("소개: {}", clip_chars(summary, 120)));
+            }
+        }
+        HubBotAction::AddHostCliBot {
+            host_id,
+            alias,
+            cli,
+            cwd,
+            agent_id,
+            auto_approve,
+            enabled,
+        } => {
+            if let Some(host) = resolve_host_peer(host_id, &ctx_peers) {
+                lines.push(format!("호스트: {}", host.display_label()));
+            }
+            lines.push(format!("CLI: {cli}"));
+            lines.push(format!("별칭: {alias}"));
+            if let Some(cwd) = cwd.as_deref().map(str::trim).filter(|cwd| !cwd.is_empty()) {
+                lines.push(format!("작업 경로: {cwd}"));
+            }
+            if let Some(agent_id) = agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|agent_id| !agent_id.is_empty())
+            {
+                lines.push(format!("연결 하위 에이전트: {agent_id}"));
+            }
+            lines.push(format!(
+                "자동 승인: {}",
+                if auto_approve.unwrap_or(false) {
+                    "허용"
+                } else {
+                    "차단"
+                }
+            ));
+            lines.push(format!(
+                "활성: {}",
+                if enabled.unwrap_or(true) {
+                    "예"
+                } else {
+                    "아니오"
+                }
+            ));
+        }
+        HubBotAction::UpdateRoom {
+            room_id,
+            name,
+            members,
+            add_members,
+            remove_members,
+            bot_relay,
+        } => {
+            if let Ok(room) = resolve_group_room_row(room_id, &ctx.rooms) {
+                let current = room_row_members(room);
+                if !current.is_empty() {
+                    lines.push(format!("현재 참여자: {}", member_labels(&current)));
+                }
+            }
+            if let Some(name) = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                lines.push(format!("새 이름: {}", clip_chars(name, 60)));
+            }
+            if let Some(members) = members {
+                lines.push(format!(
+                    "참여자 전체 교체: {}",
+                    joined_labels(members, peers)
+                ));
+            }
+            if let Some(add) = add_members {
+                lines.push(format!("추가: {}", joined_labels(add, peers)));
+            }
+            if let Some(remove) = remove_members {
+                lines.push(format!("제외: {}", joined_labels(remove, peers)));
+            }
+            if let Some(bot_relay) = bot_relay {
+                lines.push(format!(
+                    "봇 릴레이: {}",
+                    if *bot_relay { "허용" } else { "차단" }
+                ));
+            }
+        }
+        HubBotAction::DeleteRoom { .. } => {}
+        _ => return action_preview_lines_plain(action, peers, lines),
+    }
+    lines
 }
 
 fn action_preview_lines_plain(
@@ -2181,6 +2909,108 @@ fn action_preview_lines_plain(
                 lines.push(format!("시각: {time}"));
             }
             lines.push(format!("지시: {}", clip_chars(prompt, 120)));
+        }
+        HubBotAction::CreateRoom {
+            members, bot_relay, ..
+        } => {
+            lines.push(format!("참여자: {}", joined_labels(members, peers)));
+            lines.push(format!(
+                "봇 릴레이: {}",
+                if *bot_relay { "허용" } else { "차단" }
+            ));
+        }
+        HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            role,
+            summary,
+        } => {
+            lines.push(format!("호스트: {}", peer_label_for(host_id, peers)));
+            lines.push(format!("하위 에이전트: {agent_id}"));
+            if let Some(alias) = alias
+                .as_deref()
+                .map(str::trim)
+                .filter(|alias| !alias.is_empty())
+            {
+                lines.push(format!("새 봇 별칭: {alias}"));
+            }
+            if let Some(role) = role.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                lines.push(format!("역할: {role}"));
+            }
+            if let Some(summary) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                lines.push(format!("소개: {}", clip_chars(summary, 120)));
+            }
+        }
+        HubBotAction::AddHostCliBot {
+            host_id,
+            alias,
+            cli,
+            cwd,
+            agent_id,
+            auto_approve,
+            enabled,
+        } => {
+            lines.push(format!("호스트: {}", peer_label_for(host_id, peers)));
+            lines.push(format!("CLI: {cli}"));
+            lines.push(format!("별칭: {alias}"));
+            if let Some(cwd) = cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+                lines.push(format!("작업 경로: {cwd}"));
+            }
+            if let Some(agent_id) = agent_id.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+                lines.push(format!("연결 하위 에이전트: {agent_id}"));
+            }
+            lines.push(format!(
+                "자동 승인: {}",
+                if auto_approve.unwrap_or(false) {
+                    "허용"
+                } else {
+                    "차단"
+                }
+            ));
+            lines.push(format!(
+                "활성: {}",
+                if enabled.unwrap_or(true) {
+                    "예"
+                } else {
+                    "아니오"
+                }
+            ));
+        }
+        HubBotAction::UpdateRoom {
+            room_id,
+            name,
+            members,
+            add_members,
+            remove_members,
+            bot_relay,
+        } => {
+            lines.push(format!("대상 방: {}", room_id.trim()));
+            if let Some(name) = name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                lines.push(format!("새 이름: {}", clip_chars(name, 60)));
+            }
+            if let Some(members) = members {
+                lines.push(format!(
+                    "참여자 전체 교체: {}",
+                    joined_labels(members, peers)
+                ));
+            }
+            if let Some(add) = add_members {
+                lines.push(format!("추가: {}", joined_labels(add, peers)));
+            }
+            if let Some(remove) = remove_members {
+                lines.push(format!("제외: {}", joined_labels(remove, peers)));
+            }
+            if let Some(bot_relay) = bot_relay {
+                lines.push(format!(
+                    "봇 릴레이: {}",
+                    if *bot_relay { "허용" } else { "차단" }
+                ));
+            }
+        }
+        HubBotAction::DeleteRoom { room_id } => {
+            lines.push(format!("대상 방: {}", room_id.trim()));
+            lines.push("삭제 후 기존 메시지는 보존됩니다".to_owned());
         }
         HubBotAction::DecideApproval { .. } => {}
         HubBotAction::UpsertDossier {
@@ -2810,6 +3640,352 @@ pub fn approval_preflight_error(
     None
 }
 
+/// Resolve the host target for a bot-provisioning action, producing a clean
+/// Korean refusal when the target is missing or not an `openbot-host` peer.
+fn host_target_preflight_error<'a>(
+    host_id: &str,
+    peers: &'a [PeerInfo],
+) -> Result<&'a PeerInfo, String> {
+    let needle = host_id.trim();
+    if needle.is_empty() {
+        return Err("호스트를 지정해 주세요.".to_owned());
+    }
+    match resolve_peer(needle, peers) {
+        Some(host) if classify_peer_info(host) == TARGET_HOST => Ok(host),
+        Some(peer) => Err(format!(
+            "⛔ {}은(는) 서버 호스트(openbot-host)가 아니라 하위 에이전트 등록·CLI 봇 추가 대상이 될 수 없습니다.",
+            peer.display_label()
+        )),
+        None => Err(format!("⛔ 호스트({needle})을(를) 찾을 수 없습니다.")),
+    }
+}
+
+fn alias_preflight_error(alias: &str) -> Option<String> {
+    let trimmed = alias.trim();
+    if trimmed.is_empty() {
+        return Some("⛔ 봇 별칭을 1자 이상 지정해 주세요.".to_owned());
+    }
+    if trimmed.chars().count() > 64 {
+        return Some("⛔ 봇 별칭은 최대 64자까지 지정할 수 있습니다.".to_owned());
+    }
+    if reserved_peer_alias(trimmed) {
+        return Some(
+            "⛔ 'hubbot'/'허브봇'은 예약된 이름이라 봇 별칭으로 사용할 수 없습니다.".to_owned(),
+        );
+    }
+    None
+}
+
+fn create_room_preflight_error(members: &[String], peers: &[PeerInfo]) -> Option<String> {
+    if members.is_empty() {
+        return Some("⛔ 그룹방 참여자를 1명 이상 지정해 주세요.".to_owned());
+    }
+    if members.len() > 64 {
+        return Some("⛔ 그룹방 참여자는 최대 64명까지 지정할 수 있습니다.".to_owned());
+    }
+    for member in members {
+        if let Err(error) = resolve_room_member(member, peers, &[]) {
+            return Some(format!("⛔ {error}"));
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_room_preflight_error(
+    room_id: &str,
+    name: Option<&String>,
+    members: Option<&Vec<String>>,
+    add_members: Option<&Vec<String>>,
+    remove_members: Option<&Vec<String>>,
+    bot_relay: Option<bool>,
+    ctx: &BrokerContext,
+    peers: &[PeerInfo],
+) -> Option<String> {
+    if members.is_some() && (add_members.is_some() || remove_members.is_some()) {
+        return Some(
+            "⛔ members 전체 교체와 add_members/remove_members 증감은 함께 지정할 수 없습니다."
+                .to_owned(),
+        );
+    }
+    if name.is_none()
+        && members.is_none()
+        && add_members.is_none()
+        && remove_members.is_none()
+        && bot_relay.is_none()
+    {
+        return Some("⛔ 변경할 항목(이름·참여자·봇 릴레이)을 하나 이상 지정해 주세요.".to_owned());
+    }
+    let room = match resolve_group_room_row(room_id, &ctx.rooms) {
+        Ok(room) => room,
+        Err(error) => return Some(format!("⛔ {error}")),
+    };
+    let room_id = room_row_id(room);
+    if room_id.starts_with("task:") {
+        return Some(
+            "⛔ 업무방(task:*)은 이름·참여자 수정 대상이 아닙니다. 업무방 정리는 hide_task_room을 사용해 주세요."
+                .to_owned(),
+        );
+    }
+    if !room_id.starts_with("grp:") {
+        return Some(
+            "⛔ 그룹 대화방(grp:*)만 수정할 수 있습니다. 1:1 대화방은 개별 피어와 직접 대화하세요."
+                .to_owned(),
+        );
+    }
+    if let Some(name) = name.map(|name| name.trim()).filter(|name| !name.is_empty())
+        && name.chars().count() > 64
+    {
+        return Some("⛔ 방 이름은 최대 64자까지 지정할 수 있습니다.".to_owned());
+    }
+    if let Err(error) = merged_room_members(Some(room), members, add_members, remove_members, peers)
+    {
+        return Some(format!("⛔ {error}"));
+    }
+    None
+}
+
+fn delete_room_preflight_error(room_id: &str, rooms: &[Value]) -> Option<String> {
+    let room = match resolve_group_room_row(room_id, rooms) {
+        Ok(room) => room,
+        Err(error) => return Some(format!("⛔ {error}")),
+    };
+    let resolved_id = room_row_id(room);
+    if resolved_id.starts_with("task:") {
+        return Some(
+            "⛔ 업무방(task:*)은 삭제할 수 없습니다. 업무방은 기록 보존을 위해 hide_task_room으로 목록에서 숨겨 주세요."
+                .to_owned(),
+        );
+    }
+    if !resolved_id.starts_with("grp:") {
+        return Some(
+            "⛔ 그룹 대화방(grp:*)만 삭제할 수 있습니다. 1:1 대화방·전체 공용방은 삭제 대상이 아닙니다."
+                .to_owned(),
+        );
+    }
+    None
+}
+
+/// Upfront (pre-staging) validation against the current broker context.
+///
+/// Runs the approval preflight first, then refuses actions that are
+/// guaranteed to fail at the broker (bad room, bad host, ambiguous member
+/// merge) BEFORE a confirmation card is ever staged. `None` means the action
+/// may proceed toward staging/execution.
+pub fn action_preflight_error(
+    action: &HubBotAction,
+    ctx: &BrokerContext,
+    sender_id: &str,
+) -> Option<String> {
+    if let Some(error) = approval_preflight_error(action, ctx, sender_id) {
+        return Some(error);
+    }
+    let peers = parse_peer_infos(&ctx.peers);
+    match action {
+        HubBotAction::CreateRoom { members, .. } => create_room_preflight_error(members, &peers),
+        HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            ..
+        } => {
+            let host = match host_target_preflight_error(host_id, &peers) {
+                Ok(host) => host,
+                Err(error) => return Some(error),
+            };
+            if let Some(error) =
+                alias_preflight_error(&effective_register_alias(host, agent_id, alias.as_ref()))
+            {
+                return Some(error);
+            }
+            // Alias conflict: the broker compares against existing peers'
+            // `alias` and `id` only (aliasKey), case-insensitively.
+            let effective_alias = effective_register_alias(host, agent_id, alias.as_ref());
+            if peers.iter().any(|peer| {
+                peer.id.eq_ignore_ascii_case(effective_alias.trim())
+                    || peer
+                        .alias
+                        .as_deref()
+                        .is_some_and(|alias| alias.eq_ignore_ascii_case(effective_alias.trim()))
+            }) {
+                return Some(format!(
+                    "⛔ 봇 별칭 '{}'은(는) 이미 등록된 피어가 사용 중입니다. 다른 별칭을 지정해 주세요.",
+                    effective_alias
+                ));
+            }
+            // Context-level agent membership: a host that already reported
+            // its agent list must contain this agent id.
+            if !host.agents.is_empty()
+                && !host.agents.iter().any(|agent| {
+                    agent
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id == agent_id.trim())
+                })
+            {
+                return Some(format!(
+                    "⛔ 호스트 '{}'에 하위 에이전트 '{}'이(가) 없습니다. list_host_capabilities로 등록 가능한 에이전트를 확인해 주세요.",
+                    host.display_label(),
+                    agent_id
+                ));
+            }
+            None
+        }
+        HubBotAction::AddHostCliBot {
+            host_id,
+            alias,
+            cli,
+            agent_id,
+            ..
+        } => {
+            if let Some(error) = host_target_preflight_error(host_id, &peers).err() {
+                return Some(error);
+            }
+            if let Some(error) = alias_preflight_error(alias) {
+                return Some(error);
+            }
+            if !valid_cli(cli) {
+                return Some(format!(
+                    "⛔ CLI는 claude, codex, agy, pi, gemini, opencode 중 하나여야 합니다. (지정: {cli})"
+                ));
+            }
+            if let Some(agent_id) = agent_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|agent_id| !agent_id.is_empty())
+                && !valid_agent_id_format(agent_id)
+            {
+                return Some(format!(
+                    "⛔ 하위 에이전트 id는 소문자·숫자로 시작하고 a-z0-9_-만 쓰는 64자 이내 형식이어야 합니다. (지정: {agent_id})"
+                ));
+            }
+            None
+        }
+        HubBotAction::UpdateRoom {
+            room_id,
+            name,
+            members,
+            add_members,
+            remove_members,
+            bot_relay,
+        } => update_room_preflight_error(
+            room_id,
+            name.as_ref(),
+            members.as_ref(),
+            add_members.as_ref(),
+            remove_members.as_ref(),
+            *bot_relay,
+            ctx,
+            &peers,
+        ),
+        HubBotAction::DeleteRoom { room_id } => delete_room_preflight_error(room_id, &ctx.rooms),
+        _ => None,
+    }
+}
+
+/// Live pre-staging validation: runs [`action_preflight_error`] first, then
+/// (only for bot provisioning) re-reads the broker's live peer list so an
+/// offline host, missing agent, or uninstalled CLI is refused cleanly before
+/// a confirmation card is staged.
+pub async fn action_live_preflight_error(
+    action: &HubBotAction,
+    ctx: &BrokerContext,
+    broker: &BrokerClient,
+    sender_id: &str,
+) -> Option<String> {
+    if let Some(error) = action_preflight_error(action, ctx, sender_id) {
+        return Some(error);
+    }
+    let host_target = match action {
+        HubBotAction::RegisterHostAgent { host_id, .. }
+        | HubBotAction::AddHostCliBot { host_id, .. } => host_id,
+        _ => return None,
+    };
+    let live_rows = match broker.list_peers().await {
+        Ok(rows) => rows,
+        Err(_) => {
+            return Some(
+                "⛔ 호스트 상태를 확인하지 못했습니다. 잠시 후 다시 시도해 주세요.".to_owned(),
+            );
+        }
+    };
+    let live_peers = parse_peer_infos(&live_rows);
+    let host = match resolve_host_peer(host_target, &live_peers) {
+        Some(host) => host,
+        None => {
+            return Some(format!(
+                "⛔ 호스트({})을(를) 현재 호스트 목록에서 찾을 수 없습니다.",
+                host_target.trim()
+            ));
+        }
+    };
+    match action {
+        HubBotAction::RegisterHostAgent { agent_id, .. } => {
+            if !host
+                .status
+                .as_deref()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case("online")
+            {
+                return Some(format!(
+                    "⛔ 호스트 '{}'이(가) 현재 오프라인이라 하위 에이전트를 등록할 수 없습니다. 호스트를 먼저 연결해 주세요.",
+                    host.display_label()
+                ));
+            }
+            if !host.agents.is_empty()
+                && !host.agents.iter().any(|agent| {
+                    agent
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id == agent_id.trim())
+                })
+            {
+                return Some(format!(
+                    "⛔ 호스트 '{}'에 하위 에이전트 '{}'이(가) 없습니다.",
+                    host.display_label(),
+                    agent_id
+                ));
+            }
+            let already_registered = live_peers.iter().any(|peer| {
+                peer.host_id
+                    .as_deref()
+                    .is_some_and(|host_id| host_id == host.id)
+                    && peer
+                        .agent_id
+                        .as_deref()
+                        .is_some_and(|peer_agent| peer_agent == agent_id.trim())
+            });
+            if already_registered {
+                return Some(format!(
+                    "⛔ 호스트 '{}'의 하위 에이전트 '{}'은(는) 이미 봇으로 등록되어 있습니다.",
+                    host.display_label(),
+                    agent_id
+                ));
+            }
+            None
+        }
+        HubBotAction::AddHostCliBot { cli, .. } => {
+            // `installed_clis` entries carry `installed: false` for missing
+            // CLIs; an absent/empty capability block is unknown, not a block.
+            if let Some(installed) = host_installed_clis(host)
+                && !installed.is_empty()
+                && !installed
+                    .iter()
+                    .any(|entry| entry.eq_ignore_ascii_case(cli))
+            {
+                return Some(format!(
+                    "⛔ 호스트 '{}'에 {} CLI가 설치되어 있지 않습니다. 설치된 CLI: {}",
+                    host.display_label(),
+                    cli,
+                    installed.join(", ")
+                ));
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Execute an already approved broker-backed action without a job handler.
 /// `actor_id` is the verified human operator id threaded from the turn
 /// sender; it is only used for human-approval decisions.
@@ -3227,9 +4403,68 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("업무 재배정", error),
             }
         }
-        HubBotAction::HideTaskRoom { .. } | HubBotAction::HideDoneTaskRooms => {
-            unavailable("업무방 숨기기")
+        HubBotAction::HideTaskRoom { task_id } => {
+            let room_id = format!("task:{task_id}");
+            let current = match broker.get_hidden_task_rooms().await {
+                Ok(value) => value,
+                Err(error) => return broker_error("업무방 숨기기", error),
+            };
+            let mut hidden: Vec<String> = current
+                .get("hidden_room_ids")
+                .and_then(Value::as_array)
+                .map(|ids| {
+                    ids.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let already_hidden = hidden.iter().any(|id| id == &room_id);
+            if !already_hidden {
+                hidden.push(room_id.clone());
+            }
+            match broker
+                .set_hidden_task_rooms(&json!({ "hidden_room_ids": hidden }))
+                .await
+            {
+                Ok(value) => ActionExecutionResult::success(
+                    if already_hidden {
+                        format!("완료된 업무방 #{task_id}은(는) 이미 숨겨져 있습니다.")
+                    } else {
+                        format!("완료된 업무방 #{task_id}을(를) 숨겼습니다.")
+                    },
+                    json!({
+                        "task_id": task_id,
+                        "room_id": room_id,
+                        "added_count": if already_hidden { 0 } else { 1 },
+                        "hidden_room_ids": hidden,
+                        "response": value,
+                    }),
+                ),
+                Err(error) => broker_error("업무방 숨기기", error),
+            }
         }
+        HubBotAction::HideDoneTaskRooms => match broker.hide_completed_task_rooms().await {
+            Ok(value) => {
+                let added_count = value
+                    .get("added_count")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default();
+                let total = value
+                    .get("hidden_room_ids")
+                    .and_then(Value::as_array)
+                    .map(Vec::len)
+                    .unwrap_or_default();
+                ActionExecutionResult::success(
+                    format!(
+                        "완료된 업무방 {}개를 숨겼습니다. (현재 숨김 총 {}개)",
+                        added_count, total
+                    ),
+                    value,
+                )
+            }
+            Err(error) => broker_error("완료 업무방 일괄 숨김", error),
+        },
         HubBotAction::UpdatePeer { peer_id } => {
             let target = resolve_peer_id(peer_id, &peers);
             match broker.update_peer(&target).await {
@@ -3278,6 +4513,285 @@ pub async fn execute_broker_action_with_jobs(
                     value,
                 ),
                 Err(error) => broker_error("방 생성", error),
+            }
+        }
+        HubBotAction::ListHostCapabilities { host_id } => {
+            let rows = match broker.list_peers().await {
+                Ok(rows) => rows,
+                Err(error) => return broker_error("호스트 구성 조회", error),
+            };
+            let infos = parse_peer_infos(&rows);
+            let hosts: Vec<&PeerInfo> = infos
+                .iter()
+                .filter(|peer| classify_peer_info(peer) == TARGET_HOST)
+                .filter(|peer| {
+                    host_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .is_none_or(|needle| {
+                            peer.id.eq_ignore_ascii_case(needle) || peer.matches_target(needle)
+                        })
+                })
+                .collect();
+            if let Some(host_id) = host_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                && hosts.is_empty()
+            {
+                return ActionExecutionResult::failure(format!(
+                    "호스트({host_id})을(를) 찾을 수 없습니다."
+                ));
+            }
+            let mut total_unregistered = 0_usize;
+            let mut total_installed = 0_usize;
+            let mut entries = Vec::with_capacity(hosts.len());
+            for host in &hosts {
+                let registered: Vec<&PeerInfo> = infos
+                    .iter()
+                    .filter(|peer| {
+                        peer.host_id
+                            .as_deref()
+                            .is_some_and(|host_id| host_id == host.id)
+                            && is_assignable_agent(classify_peer_info(peer))
+                    })
+                    .collect();
+                let registered_agent_ids: Vec<&str> = registered
+                    .iter()
+                    .filter_map(|peer| peer.agent_id.as_deref())
+                    .map(str::trim)
+                    .filter(|id| !id.is_empty())
+                    .collect();
+                let unregistered_agents: Vec<Value> = host
+                    .agents
+                    .iter()
+                    .filter(|agent| {
+                        let id = agent
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or_default();
+                        !id.is_empty() && !registered_agent_ids.contains(&id)
+                    })
+                    .map(|agent| {
+                        json!({
+                            "id": agent.get("id").cloned().unwrap_or(Value::Null),
+                            "name": agent.get("name").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .collect();
+                // Only CLIs reported with `installed != false` count as
+                // installed; hosts reporting `installed: false` entries are
+                // filtered out here.
+                let installed_clis = host_installed_clis(host).unwrap_or_default();
+                let managed_cli_bots = host
+                    .desired_cli_bots
+                    .clone()
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|bot| {
+                        json!({
+                            "alias": bot.get("alias").cloned().unwrap_or(Value::Null),
+                            "cli": bot.get("cli").cloned().unwrap_or(Value::Null),
+                            "enabled": bot.get("enabled").cloned().unwrap_or(Value::Null),
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                total_unregistered += unregistered_agents.len();
+                total_installed += installed_clis.len();
+                entries.push(json!({
+                    "host_id": host.id,
+                    "host_name": host.display_label(),
+                    "status": host.status.clone().unwrap_or_default(),
+                    "registered_bots": registered.iter().map(|peer| json!({
+                        "id": peer.id,
+                        "name": peer.display_label(),
+                    })).collect::<Vec<_>>(),
+                    "unregistered_agents": unregistered_agents,
+                    "installed_clis": installed_clis,
+                    "managed_cli_bots": managed_cli_bots,
+                }));
+            }
+            ActionExecutionResult::success(
+                if host_id.is_some() && entries.len() == 1 {
+                    format!(
+                        "호스트 '{}'의 구성을 확인했습니다: 미등록 하위 에이전트 {}개, 설치 CLI {}종.",
+                        entries[0]["host_name"].as_str().unwrap_or_default(),
+                        total_unregistered,
+                        total_installed
+                    )
+                } else {
+                    format!(
+                        "호스트 {}개를 확인했습니다: 미등록 하위 에이전트 {}개, 설치 CLI {}종.",
+                        entries.len(),
+                        total_unregistered,
+                        total_installed
+                    )
+                },
+                json!({ "hosts": entries, "count": hosts.len() }),
+            )
+        }
+        HubBotAction::RegisterHostAgent {
+            host_id,
+            agent_id,
+            alias,
+            role,
+            summary,
+        } => {
+            let Some(host) = resolve_host_peer(host_id, &peers) else {
+                return ActionExecutionResult::failure(format!(
+                    "호스트({})을(를) 찾을 수 없습니다.",
+                    host_id.trim()
+                ));
+            };
+            let effective_alias = effective_register_alias(host, agent_id, alias.as_ref());
+            let mut payload = Map::new();
+            payload.insert("alias".to_owned(), json!(effective_alias));
+            payload.insert("kind".to_owned(), json!("openbot"));
+            payload.insert("host_id".to_owned(), json!(host.id));
+            payload.insert("agent_id".to_owned(), json!(agent_id.trim()));
+            put_opt_string(&mut payload, "role", role.as_ref());
+            put_opt_string(&mut payload, "summary", summary.as_ref());
+            match broker.create_peer(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "호스트 '{}'의 하위 에이전트 '{}'을(를) 봇 '{}'(으)로 등록했습니다.",
+                        host.display_label(),
+                        agent_id,
+                        effective_alias
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("하위 에이전트 등록", error),
+            }
+        }
+        HubBotAction::AddHostCliBot {
+            host_id,
+            alias,
+            cli,
+            cwd,
+            agent_id,
+            auto_approve,
+            enabled,
+        } => {
+            let Some(host) = resolve_host_peer(host_id, &peers) else {
+                return ActionExecutionResult::failure(format!(
+                    "호스트({})을(를) 찾을 수 없습니다.",
+                    host_id.trim()
+                ));
+            };
+            let mut bot = Map::new();
+            bot.insert("alias".to_owned(), json!(alias));
+            bot.insert("cli".to_owned(), json!(cli));
+            put_opt_string(&mut bot, "cwd", cwd.as_ref());
+            put_opt_string(&mut bot, "agent_id", agent_id.as_ref());
+            bot.insert(
+                "auto_approve".to_owned(),
+                json!(auto_approve.unwrap_or(false)),
+            );
+            bot.insert("enabled".to_owned(), json!(enabled.unwrap_or(true)));
+            let body = json!({ "action": "upsert", "bot": Value::Object(bot) });
+            match broker.upsert_host_cli_bot(&host.id, &body).await {
+                Ok(value) => {
+                    let offline_note = if host
+                        .status
+                        .as_deref()
+                        .unwrap_or_default()
+                        .eq_ignore_ascii_case("offline")
+                    {
+                        " (현재 오프라인이므로 연결 시 자동 반영)"
+                    } else {
+                        ""
+                    };
+                    ActionExecutionResult::success(
+                        format!(
+                            "호스트 '{}'에 {} CLI 봇 '{}'을(를) 추가했습니다.{offline_note}",
+                            host.display_label(),
+                            cli,
+                            alias
+                        ),
+                        value,
+                    )
+                }
+                Err(error) => broker_error("CLI 봇 추가", error),
+            }
+        }
+        HubBotAction::UpdateRoom {
+            room_id,
+            name,
+            members,
+            add_members,
+            remove_members,
+            bot_relay,
+        } => {
+            let room = match resolve_group_room_row(room_id, &ctx.rooms) {
+                Ok(room) => room,
+                Err(error) => {
+                    return ActionExecutionResult::failure(format!(
+                        "그룹 대화방을 찾지 못했습니다: {error}"
+                    ));
+                }
+            };
+            let title = room_row_title(room);
+            let resolved_id = room_row_id(room).to_owned();
+            let member_change_requested =
+                members.is_some() || add_members.is_some() || remove_members.is_some();
+            let mut payload = Map::new();
+            put_opt_string(&mut payload, "name", name.as_ref());
+            if member_change_requested {
+                match merged_room_members(
+                    Some(room),
+                    members.as_ref(),
+                    add_members.as_ref(),
+                    remove_members.as_ref(),
+                    &peers,
+                ) {
+                    Ok(resolved) => {
+                        put_string_list(&mut payload, "members", &resolved);
+                    }
+                    Err(error) => {
+                        return ActionExecutionResult::failure(format!(
+                            "참여자 목록을 확정하지 못했습니다: {error}"
+                        ));
+                    }
+                }
+            }
+            put_opt_bool(&mut payload, "bot_relay", *bot_relay);
+            match broker
+                .update_room(&resolved_id, &Value::Object(payload))
+                .await
+            {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "그룹 대화방 '{}'을(를) 수정했습니다.",
+                        clip_chars(&title, 60)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("방 수정", error),
+            }
+        }
+        HubBotAction::DeleteRoom { room_id } => {
+            let room = match resolve_group_room_row(room_id, &ctx.rooms) {
+                Ok(room) => room,
+                Err(error) => {
+                    return ActionExecutionResult::failure(format!(
+                        "그룹 대화방을 찾지 못했습니다: {error}"
+                    ));
+                }
+            };
+            let title = room_row_title(room);
+            let resolved_id = room_row_id(room).to_owned();
+            match broker.delete_room(&resolved_id).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "그룹 대화방 '{}'을(를) 삭제(목록에서 숨김)했습니다. 기존 메시지는 보존됩니다.",
+                        clip_chars(&title, 60)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("방 삭제", error),
             }
         }
         HubBotAction::CreateRoutine {
@@ -3525,10 +5039,11 @@ pub async fn execute_broker_action_with_jobs(
 #[cfg(test)]
 mod tests {
     use super::{
-        HubBotAction, PeerInfo, action_preview_lines, action_preview_lines_with_context,
-        action_summary, action_summary_with_context, approval_preflight_error,
-        classify_target_peer, coalesce_actions, denial_message, evaluate_action,
-        execute_broker_action, parse_peer_infos, parse_tool_call,
+        HubBotAction, PeerInfo, action_live_preflight_error, action_preflight_error,
+        action_preview_lines, action_preview_lines_with_context, action_summary,
+        action_summary_with_context, approval_preflight_error, classify_target_peer,
+        coalesce_actions, denial_message, evaluate_action, execute_broker_action, parse_peer_infos,
+        parse_tool_call,
     };
     use crate::broker_client::{BrokerClient, BrokerContext};
     use crate::hubbot_tool_definitions;
@@ -5069,5 +6584,948 @@ mod tests {
         let none = execute_broker_action(&action, &client, &empty, "human").await;
         assert!(none.ok);
         assert_eq!(none.data["count"], 0);
+    }
+
+    // ---------------------------------------------------------------------------
+    // COO bot-provisioning & room-management tools
+    // ---------------------------------------------------------------------------
+
+    fn coo_peer_rows() -> Vec<Value> {
+        vec![
+            json!({
+                "id": "host-9",
+                "alias": "Lab-Host",
+                "display_name": "랩 호스트",
+                "kind": "openbot-host",
+                "role": "host",
+                "status": "online",
+                "agents": [
+                    {"id": "agent-1", "name": "리서처"},
+                    {"id": "agent-2", "name": "분석가"}
+                ],
+                "host_capabilities": {
+                    "installed_clis": [
+                        {"cli": "claude", "installed": true, "version": "2.1.0"},
+                        {"cli": "codex", "installed": false},
+                        {"cli": "pi", "installed": true}
+                    ]
+                },
+                "desired_cli_bots": [
+                    {"alias": "lab-claude", "cli": "claude", "enabled": true}
+                ]
+            }),
+            json!({
+                "id": "bot-11",
+                "alias": "Researcher",
+                "display_name": "리서처봇",
+                "kind": "openbot",
+                "role": "bot",
+                "peer_category": "agent_bot",
+                "status": "online",
+                "host_id": "host-9",
+                "agent_id": "agent-1"
+            }),
+            json!({
+                "id": "bot-12",
+                "alias": "MacBot",
+                "display_name": "맥대표",
+                "kind": "openbot",
+                "role": "bot",
+                "peer_category": "agent_bot",
+                "status": "online",
+                "host_id": "host-9"
+            }),
+            json!({
+                "id": "human",
+                "alias": "CEO",
+                "display_name": "대표",
+                "role": "human",
+                "status": "online"
+            }),
+        ]
+    }
+
+    fn coo_context() -> BrokerContext {
+        BrokerContext {
+            peers: coo_peer_rows(),
+            rooms: vec![
+                json!({"id": "grp:ops", "name": "운영방", "members": ["bot-11", "human"]}),
+                json!({"id": "grp:dup-a", "name": "중복방", "members": ["bot-11"]}),
+                json!({"id": "grp:dup-b", "name": "중복방", "members": ["human"]}),
+                json!({"id": "task:9", "name": "업무방 9", "members": ["bot-11", "human"]}),
+            ],
+            ..BrokerContext::default()
+        }
+    }
+
+    fn register_action(host: &str, agent: &str) -> HubBotAction {
+        HubBotAction::RegisterHostAgent {
+            host_id: host.to_owned(),
+            agent_id: agent.to_owned(),
+            alias: None,
+            role: None,
+            summary: None,
+        }
+    }
+
+    fn add_cli_action(host: &str, cli: &str) -> HubBotAction {
+        HubBotAction::AddHostCliBot {
+            host_id: host.to_owned(),
+            alias: format!("lab-{cli}"),
+            cli: cli.to_owned(),
+            cwd: None,
+            agent_id: None,
+            auto_approve: None,
+            enabled: None,
+        }
+    }
+
+    fn update_room_action(room: &str) -> HubBotAction {
+        HubBotAction::UpdateRoom {
+            room_id: room.to_owned(),
+            name: None,
+            members: None,
+            add_members: None,
+            remove_members: None,
+            bot_relay: Some(true),
+        }
+    }
+
+    #[test]
+    fn coo_tools_parse_round_trip_and_definitions_are_exposed() {
+        let cases: Vec<(&str, Value, HubBotAction)> = vec![
+            (
+                "list_host_capabilities",
+                json!({"host_id": "랩 호스트"}),
+                HubBotAction::ListHostCapabilities {
+                    host_id: Some("랩 호스트".to_owned()),
+                },
+            ),
+            (
+                "register_host_agent",
+                json!({"host_id": "랩 호스트", "agent_id": "agent-2", "alias": "분석가", "role": "research", "summary": "조사 담당"}),
+                HubBotAction::RegisterHostAgent {
+                    host_id: "랩 호스트".to_owned(),
+                    agent_id: "agent-2".to_owned(),
+                    alias: Some("분석가".to_owned()),
+                    role: Some("research".to_owned()),
+                    summary: Some("조사 담당".to_owned()),
+                },
+            ),
+            (
+                "add_host_cli_bot",
+                json!({"host_id": "랩 호스트", "alias": "lab-pi", "cli": "PI", "cwd": "/tmp/lab", "agent_id": "agent-2", "auto_approve": true, "enabled": false}),
+                HubBotAction::AddHostCliBot {
+                    host_id: "랩 호스트".to_owned(),
+                    alias: "lab-pi".to_owned(),
+                    cli: "pi".to_owned(),
+                    cwd: Some("/tmp/lab".to_owned()),
+                    agent_id: Some("agent-2".to_owned()),
+                    auto_approve: Some(true),
+                    enabled: Some(false),
+                },
+            ),
+            (
+                "update_room",
+                json!({"room_id": "운영방", "name": "신규 운영방", "add_members": ["맥대표"], "remove_members": ["리서처봇"], "bot_relay": true}),
+                HubBotAction::UpdateRoom {
+                    room_id: "운영방".to_owned(),
+                    name: Some("신규 운영방".to_owned()),
+                    members: None,
+                    add_members: Some(vec!["맥대표".to_owned()]),
+                    remove_members: Some(vec!["리서처봇".to_owned()]),
+                    bot_relay: Some(true),
+                },
+            ),
+            (
+                "delete_room",
+                json!({"room_id": "grp:ops"}),
+                HubBotAction::DeleteRoom {
+                    room_id: "grp:ops".to_owned(),
+                },
+            ),
+        ];
+
+        for (name, args, expected) in cases {
+            let parsed = parse_tool_call(name, &args).expect("coo tool should parse");
+            assert_eq!(parsed, expected, "parsed action for {name}");
+            assert_eq!(parsed.tool_name(), name);
+            let serialized = serde_json::to_value(&parsed).expect("serialize");
+            let decoded: HubBotAction = serde_json::from_value(serialized).expect("deserialize");
+            assert_eq!(decoded, parsed, "serde round-trip for {name}");
+        }
+
+        let definitions = hubbot_tool_definitions();
+        let names = definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "list_host_capabilities",
+            "register_host_agent",
+            "add_host_cli_bot",
+            "update_room",
+            "delete_room",
+        ] {
+            assert!(names.contains(&expected), "missing tool: {expected}");
+        }
+    }
+
+    #[test]
+    fn coo_policy_gates_provisioning_and_room_management() {
+        let peers = parse_peer_infos(&coo_peer_rows());
+
+        // Read-only capability listing auto-executes everywhere.
+        let list = HubBotAction::ListHostCapabilities {
+            host_id: Some("랩 호스트".to_owned()),
+        };
+        assert_eq!(
+            evaluate_interactive(&list, &peers, false, false),
+            DECISION_ALLOW
+        );
+        assert_eq!(evaluate_unattended(&list, &peers, false), DECISION_ALLOW);
+
+        // Host provisioning is confirm-gated interactively and denied in
+        // autonomous routines.
+        for action in [
+            register_action("랩 호스트", "agent-2"),
+            add_cli_action("랩 호스트", "pi"),
+        ] {
+            assert_interactive_confirmation_ladder(&action, &peers);
+            assert_eq!(
+                evaluate_unattended(&action, &peers, true),
+                DECISION_DENY,
+                "{} must be denied unattended",
+                action.tool_name()
+            );
+        }
+
+        // Human/hubbot/unknown targets never pass policy.
+        for target in ["human", "대표", "hubbot", "missing-host"] {
+            for action in [
+                register_action(target, "agent-2"),
+                add_cli_action(target, "pi"),
+            ] {
+                assert_eq!(
+                    evaluate_interactive(&action, &peers, true, true),
+                    DECISION_DENY,
+                    "{} must be denied for {target}",
+                    action.tool_name()
+                );
+            }
+        }
+
+        // Room management is confirm-gated interactively, denied unattended.
+        for action in [
+            update_room_action("운영방"),
+            HubBotAction::DeleteRoom {
+                room_id: "grp:ops".to_owned(),
+            },
+        ] {
+            assert_interactive_confirmation_ladder(&action, &peers);
+            assert_eq!(evaluate_unattended(&action, &peers, false), DECISION_DENY);
+        }
+    }
+
+    #[test]
+    fn coo_shape_validation_rejects_bad_cli_and_bad_agent_ids() {
+        let peers = parse_peer_infos(&coo_peer_rows());
+        let bad_cli = HubBotAction::AddHostCliBot {
+            host_id: "랩 호스트".to_owned(),
+            alias: "lab-x".to_owned(),
+            cli: "cursor".to_owned(),
+            cwd: None,
+            agent_id: None,
+            auto_approve: None,
+            enabled: None,
+        };
+        assert_eq!(
+            evaluate_interactive(&bad_cli, &peers, false, false),
+            DECISION_DENY,
+            "invalid CLI must be denied before policy"
+        );
+
+        let bad_agent_id = HubBotAction::RegisterHostAgent {
+            host_id: "랩 호스트".to_owned(),
+            agent_id: "Bad Agent!".to_owned(),
+            alias: None,
+            role: None,
+            summary: None,
+        };
+        assert_eq!(
+            evaluate_interactive(&bad_agent_id, &peers, false, false),
+            DECISION_DENY
+        );
+
+        let empty_update = HubBotAction::UpdateRoom {
+            room_id: "grp:ops".to_owned(),
+            name: None,
+            members: None,
+            add_members: None,
+            remove_members: None,
+            bot_relay: None,
+        };
+        assert_eq!(
+            evaluate_interactive(&empty_update, &peers, false, false),
+            DECISION_DENY,
+            "update_room without any mutation field must be denied"
+        );
+
+        let ambiguous = HubBotAction::UpdateRoom {
+            room_id: "grp:ops".to_owned(),
+            name: None,
+            members: Some(vec!["bot-11".to_owned()]),
+            add_members: Some(vec!["bot-12".to_owned()]),
+            remove_members: None,
+            bot_relay: None,
+        };
+        assert_eq!(
+            evaluate_interactive(&ambiguous, &peers, false, false),
+            DECISION_DENY
+        );
+    }
+
+    #[test]
+    fn coo_previews_are_human_readable_without_raw_ids() {
+        let ctx = coo_context();
+        let peers = parse_peer_infos(&ctx.peers);
+
+        let register = register_action("랩 호스트", "agent-2");
+        let summary = action_summary_with_context(&register, &peers, Some(&ctx));
+        assert!(summary.contains("랩 호스트"), "summary: {summary}");
+        assert!(summary.contains("agent-2"));
+        assert!(summary.contains("분석가"), "default alias from agent name");
+        assert!(!summary.contains("host-9"), "raw host id must not leak");
+        let lines = action_preview_lines_with_context(&register, &peers, Some(&ctx));
+        let joined = lines.join("\n");
+        assert!(joined.contains("호스트: 랩 호스트"), "preview: {joined}");
+        assert!(joined.contains("하위 에이전트: agent-2"));
+        assert!(!joined.contains("host-9"));
+
+        let add = HubBotAction::AddHostCliBot {
+            host_id: "랩 호스트".to_owned(),
+            alias: "lab-pi".to_owned(),
+            cli: "pi".to_owned(),
+            cwd: Some("/tmp/lab".to_owned()),
+            agent_id: None,
+            auto_approve: None,
+            enabled: None,
+        };
+        let add_summary = action_summary_with_context(&add, &peers, Some(&ctx));
+        assert!(add_summary.contains("랩 호스트"));
+        assert!(add_summary.contains("pi CLI 봇 'lab-pi'"));
+        assert!(add_summary.contains("작업 경로: /tmp/lab"));
+        assert!(!add_summary.contains("host-9"));
+
+        let update = HubBotAction::UpdateRoom {
+            room_id: "운영방".to_owned(),
+            name: None,
+            members: None,
+            add_members: Some(vec!["맥대표".to_owned()]),
+            remove_members: Some(vec!["리서처봇".to_owned()]),
+            bot_relay: Some(true),
+        };
+        let update_summary = action_summary_with_context(&update, &peers, Some(&ctx));
+        assert!(
+            update_summary.contains("운영방"),
+            "summary: {update_summary}"
+        );
+        assert!(
+            !update_summary.contains("grp:ops"),
+            "raw room id must not leak"
+        );
+        let update_lines = action_preview_lines_with_context(&update, &peers, Some(&ctx));
+        let joined = update_lines.join("\n");
+        assert!(
+            joined.contains("현재 참여자: 리서처봇, 대표"),
+            "preview: {joined}"
+        );
+        assert!(joined.contains("추가: 맥대표"));
+        assert!(joined.contains("제외: 리서처봇"));
+        assert!(joined.contains("봇 릴레이: 허용"));
+        assert!(!joined.contains("grp:ops"));
+
+        let delete = HubBotAction::DeleteRoom {
+            room_id: "grp:ops".to_owned(),
+        };
+        let delete_summary = action_summary_with_context(&delete, &peers, Some(&ctx));
+        assert!(delete_summary.contains("운영방"));
+        assert!(delete_summary.contains("기존 메시지는 보존"));
+        assert!(!delete_summary.contains("grp:ops"));
+
+        let create = HubBotAction::CreateRoom {
+            name: "전략방".to_owned(),
+            members: vec!["리서처봇".to_owned(), "대표".to_owned()],
+            id: None,
+            bot_relay: false,
+        };
+        let create_summary = action_summary_with_context(&create, &peers, Some(&ctx));
+        assert!(
+            create_summary.contains("참여자: 리서처봇, 대표"),
+            "summary: {create_summary}"
+        );
+        let create_lines = action_preview_lines_with_context(&create, &peers, Some(&ctx));
+        assert!(create_lines.join("\n").contains("참여자: 리서처봇, 대표"));
+    }
+
+    #[test]
+    fn add_host_cli_bot_preview_notes_offline_hosts() {
+        let mut ctx = coo_context();
+        ctx.peers[0]["status"] = json!("offline");
+        let peers = parse_peer_infos(&ctx.peers);
+        let action = add_cli_action("랩 호스트", "pi");
+        let summary = action_summary_with_context(&action, &peers, Some(&ctx));
+        assert!(
+            summary.contains("현재 오프라인이므로 연결 시 자동 반영"),
+            "summary: {summary}"
+        );
+    }
+
+    #[test]
+    fn sync_preflight_refuses_room_and_member_violations_upfront() {
+        let ctx = coo_context();
+
+        // Ambiguous full-replace plus delta.
+        let ambiguous = HubBotAction::UpdateRoom {
+            room_id: "grp:ops".to_owned(),
+            name: None,
+            members: Some(vec!["bot-11".to_owned()]),
+            add_members: Some(vec!["bot-12".to_owned()]),
+            remove_members: None,
+            bot_relay: None,
+        };
+        let error = action_preflight_error(&ambiguous, &ctx, "human").expect("ambiguous");
+        assert!(error.contains("함께 지정할 수 없습니다"), "error: {error}");
+
+        // Unknown room.
+        let unknown = update_room_action("없는 방");
+        let error = action_preflight_error(&unknown, &ctx, "human").expect("unknown room");
+        assert!(error.contains("찾을 수 없습니다"), "error: {error}");
+
+        // Ambiguous duplicate room names.
+        let duplicate = update_room_action("중복방");
+        let error = action_preflight_error(&duplicate, &ctx, "human").expect("duplicate");
+        assert!(error.contains("여러 개"), "error: {error}");
+        assert!(error.contains("grp:dup-a"), "error: {error}");
+
+        // Non-group rooms.
+        let task_update = update_room_action("task:9");
+        let error = action_preflight_error(&task_update, &ctx, "human").expect("task update");
+        assert!(error.contains("task:"), "error: {error}");
+        let task_delete = HubBotAction::DeleteRoom {
+            room_id: "task:9".to_owned(),
+        };
+        let error = action_preflight_error(&task_delete, &ctx, "human").expect("task delete");
+        assert!(error.contains("hide_task_room"), "error: {error}");
+
+        // Hosts cannot be room members; unknown members are rejected; removing
+        // everyone empties the room.
+        let host_member = HubBotAction::UpdateRoom {
+            room_id: "grp:ops".to_owned(),
+            name: None,
+            members: None,
+            add_members: Some(vec!["랩 호스트".to_owned()]),
+            remove_members: None,
+            bot_relay: None,
+        };
+        let error = action_preflight_error(&host_member, &ctx, "human").expect("host member");
+        assert!(error.contains("참여자가 될 수 없습니다"), "error: {error}");
+
+        let unknown_member = HubBotAction::UpdateRoom {
+            room_id: "grp:ops".to_owned(),
+            name: None,
+            members: None,
+            add_members: Some(vec!["모르는봇".to_owned()]),
+            remove_members: None,
+            bot_relay: None,
+        };
+        let error = action_preflight_error(&unknown_member, &ctx, "human").expect("unknown member");
+        assert!(error.contains("찾을 수 없는 참여자"), "error: {error}");
+
+        let empty_room = HubBotAction::UpdateRoom {
+            room_id: "grp:ops".to_owned(),
+            name: None,
+            members: None,
+            add_members: None,
+            remove_members: Some(vec!["리서처봇".to_owned(), "대표".to_owned()]),
+            bot_relay: None,
+        };
+        let error = action_preflight_error(&empty_room, &ctx, "human").expect("empty room");
+        assert!(error.contains("1명 이상"), "error: {error}");
+
+        // CreateRoom preflight: empty, host, unknown.
+        let empty_create = HubBotAction::CreateRoom {
+            name: "방".to_owned(),
+            members: vec![],
+            id: None,
+            bot_relay: false,
+        };
+        let error = action_preflight_error(&empty_create, &ctx, "human").expect("empty create");
+        assert!(error.contains("1명 이상"), "error: {error}");
+        let host_create = HubBotAction::CreateRoom {
+            name: "방".to_owned(),
+            members: vec!["랩 호스트".to_owned()],
+            id: None,
+            bot_relay: false,
+        };
+        let error = action_preflight_error(&host_create, &ctx, "human").expect("host create");
+        assert!(error.contains("참여자가 될 수 없습니다"), "error: {error}");
+
+        // Valid update passes preflight.
+        let valid = HubBotAction::UpdateRoom {
+            room_id: "grp:ops".to_owned(),
+            name: None,
+            members: None,
+            add_members: Some(vec!["맥대표".to_owned()]),
+            remove_members: Some(vec!["리서처봇".to_owned()]),
+            bot_relay: None,
+        };
+        assert!(action_preflight_error(&valid, &ctx, "human").is_none());
+    }
+
+    #[test]
+    fn sync_preflight_refuses_bad_host_provisioning_shapes() {
+        let ctx = coo_context();
+
+        // Non-host target.
+        let not_host = register_action("리서처봇", "agent-2");
+        let error = action_preflight_error(&not_host, &ctx, "human").expect("not a host");
+        assert!(error.contains("서버 호스트"), "error: {error}");
+
+        // Missing host.
+        let missing = add_cli_action("없는호스트", "pi");
+        let error = action_preflight_error(&missing, &ctx, "human").expect("missing host");
+        assert!(error.contains("찾을 수 없습니다"), "error: {error}");
+
+        // Reserved alias.
+        let reserved = HubBotAction::AddHostCliBot {
+            host_id: "랩 호스트".to_owned(),
+            alias: "HubBot".to_owned(),
+            cli: "pi".to_owned(),
+            cwd: None,
+            agent_id: None,
+            auto_approve: None,
+            enabled: None,
+        };
+        let error = action_preflight_error(&reserved, &ctx, "human").expect("reserved alias");
+        assert!(error.contains("예약된"), "error: {error}");
+
+        // Conflicting registered alias (alias and id only).
+        let conflict = HubBotAction::RegisterHostAgent {
+            host_id: "랩 호스트".to_owned(),
+            agent_id: "agent-2".to_owned(),
+            alias: Some("researcher".to_owned()),
+            role: None,
+            summary: None,
+        };
+        let error = action_preflight_error(&conflict, &ctx, "human").expect("alias conflict");
+        assert!(error.contains("이미 등록된 피어"), "error: {error}");
+
+        // Agent not reported by the context host.
+        let unknown_agent = register_action("랩 호스트", "agent-99");
+        let error = action_preflight_error(&unknown_agent, &ctx, "human").expect("bad agent");
+        assert!(error.contains("하위 에이전트 'agent-99'"), "error: {error}");
+
+        // Invalid CLI.
+        let bad_cli = HubBotAction::AddHostCliBot {
+            host_id: "랩 호스트".to_owned(),
+            alias: "lab-x".to_owned(),
+            cli: "cursor".to_owned(),
+            cwd: None,
+            agent_id: None,
+            auto_approve: None,
+            enabled: None,
+        };
+        let error = action_preflight_error(&bad_cli, &ctx, "human").expect("bad cli");
+        assert!(error.contains("opencode"), "error: {error}");
+
+        // Invalid agent_id format.
+        let bad_agent_id = HubBotAction::AddHostCliBot {
+            host_id: "랩 호스트".to_owned(),
+            alias: "lab-x".to_owned(),
+            cli: "pi".to_owned(),
+            cwd: None,
+            agent_id: Some("Bad Agent!".to_owned()),
+            auto_approve: None,
+            enabled: None,
+        };
+        let error = action_preflight_error(&bad_agent_id, &ctx, "human").expect("bad agent id");
+        assert!(error.contains("하위 에이전트 id"), "error: {error}");
+
+        // Valid provisioning passes.
+        assert!(
+            action_preflight_error(&register_action("랩 호스트", "agent-2"), &ctx, "human")
+                .is_none()
+        );
+        assert!(
+            action_preflight_error(&add_cli_action("랩 호스트", "pi"), &ctx, "human").is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn live_preflight_verifies_host_agents_and_installed_clis() {
+        let (client, server) = client_and_server(|request| {
+            assert!(request.path == "/api/peers", "path: {}", request.path);
+            (200, json!({"peers": coo_peer_rows()}))
+        })
+        .await;
+        let ctx = coo_context();
+
+        // Uninstalled CLI (codex reports installed: false) is refused upfront
+        // listing only the actually installed CLIs.
+        let codex = add_cli_action("랩 호스트", "codex");
+        let error = action_live_preflight_error(&codex, &ctx, &client, "human")
+            .await
+            .expect("uninstalled cli must be refused");
+        assert!(error.contains("설치되어 있지 않습니다"), "error: {error}");
+        assert!(error.contains("claude, pi"), "error: {error}");
+        assert!(!error.contains("codex,"), "error: {error}");
+
+        // Installed CLI passes.
+        assert!(
+            action_live_preflight_error(&add_cli_action("랩 호스트", "pi"), &ctx, &client, "human")
+                .await
+                .is_none()
+        );
+
+        // Already-registered agent is refused.
+        let duplicate_agent = register_action("랩 호스트", "agent-1");
+        let error = action_live_preflight_error(&duplicate_agent, &ctx, &client, "human")
+            .await
+            .expect("duplicate agent must be refused");
+        assert!(error.contains("이미 봇으로 등록"), "error: {error}");
+
+        // Unregistered agent passes.
+        assert!(
+            action_live_preflight_error(
+                &register_action("랩 호스트", "agent-2"),
+                &ctx,
+                &client,
+                "human"
+            )
+            .await
+            .is_none()
+        );
+
+        // Non-provisioning actions never hit the live peer list.
+        let before = server.requests().len();
+        assert!(
+            action_live_preflight_error(&update_room_action("grp:ops"), &ctx, &client, "human")
+                .await
+                .is_none()
+        );
+        assert!(
+            action_live_preflight_error(&HubBotAction::ListPeers, &ctx, &client, "human")
+                .await
+                .is_none()
+        );
+        assert_eq!(server.requests().len(), before);
+    }
+
+    #[tokio::test]
+    async fn live_preflight_refuses_offline_hosts_and_broker_failures_cleanly() {
+        let mut offline_rows = coo_peer_rows();
+        offline_rows[0]["status"] = json!("offline");
+        let (client, _server) = client_and_server(move |request| {
+            assert!(request.path == "/api/peers");
+            (200, json!({"peers": offline_rows.clone()}))
+        })
+        .await;
+        let ctx = coo_context();
+        let offline = register_action("랩 호스트", "agent-2");
+        let error = action_live_preflight_error(&offline, &ctx, &client, "human")
+            .await
+            .expect("offline host must be refused");
+        assert!(error.contains("오프라인"), "error: {error}");
+
+        // Broker failure produces a clean Korean refusal, never silent staging.
+        let (failing, _server) = client_and_server(|_| (500, json!({"error": "boom"}))).await;
+        let error = action_live_preflight_error(
+            &add_cli_action("랩 호스트", "pi"),
+            &ctx,
+            &failing,
+            "human",
+        )
+        .await
+        .expect("broker failure must be refused");
+        assert!(
+            error.contains("호스트 상태를 확인하지 못했습니다"),
+            "error: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_preflight_treats_null_capabilities_as_unknown() {
+        let mut rows = coo_peer_rows();
+        rows[0].as_object_mut().unwrap().remove("host_capabilities");
+        let (client, _server) =
+            client_and_server(move |_| (200, json!({"peers": rows.clone()}))).await;
+        let ctx = coo_context();
+        assert!(
+            action_live_preflight_error(
+                &add_cli_action("랩 호스트", "gemini"),
+                &ctx,
+                &client,
+                "human"
+            )
+            .await
+            .is_none(),
+            "null host_capabilities must not false-block"
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_list_host_capabilities_with_installed_filtering() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/api/peers");
+            (200, json!({"peers": coo_peer_rows()}))
+        })
+        .await;
+        let result = execute_broker_action(
+            &HubBotAction::ListHostCapabilities {
+                host_id: Some("랩 호스트".to_owned()),
+            },
+            &client,
+            &coo_context(),
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert!(
+            result.message.contains("미등록 하위 에이전트 1개"),
+            "message: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("설치 CLI 2종"),
+            "message: {}",
+            result.message
+        );
+        let hosts = result.data["hosts"].as_array().expect("hosts").clone();
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0]["host_name"], "랩 호스트");
+        assert_eq!(hosts[0]["installed_clis"], json!(["claude", "pi"]));
+        let unregistered = hosts[0]["unregistered_agents"].as_array().unwrap().clone();
+        assert_eq!(unregistered.len(), 1);
+        assert_eq!(unregistered[0]["id"], "agent-2");
+        assert_eq!(unregistered[0]["name"], "분석가");
+        let registered = hosts[0]["registered_bots"].as_array().unwrap().clone();
+        assert_eq!(registered.len(), 2);
+        assert_eq!(hosts[0]["managed_cli_bots"][0]["alias"], "lab-claude");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn executes_register_host_agent_with_derived_alias() {
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "id": "bot-13"}))).await;
+        let action = HubBotAction::RegisterHostAgent {
+            host_id: "랩 호스트".to_owned(),
+            agent_id: "agent-2".to_owned(),
+            alias: None,
+            role: Some("research".to_owned()),
+            summary: Some("조사 담당".to_owned()),
+        };
+        let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+        assert!(result.ok, "{}", result.message);
+        assert!(
+            result.message.contains("분석가"),
+            "message: {}",
+            result.message
+        );
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/peers");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("peer body");
+        assert_eq!(body["alias"], "분석가");
+        assert_eq!(body["kind"], "openbot");
+        assert_eq!(body["host_id"], "host-9");
+        assert_eq!(body["agent_id"], "agent-2");
+        assert_eq!(body["role"], "research");
+        assert_eq!(body["summary"], "조사 담당");
+    }
+
+    #[tokio::test]
+    async fn executes_add_host_cli_bot_with_upsert_payload_and_defaults() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hosts/host-9/cli-bots");
+            (
+                200,
+                json!({"ok": true, "host_id": "host-9", "desired_cli_bots": []}),
+            )
+        })
+        .await;
+        let action = HubBotAction::AddHostCliBot {
+            host_id: "랩 호스트".to_owned(),
+            alias: "lab-pi".to_owned(),
+            cli: "pi".to_owned(),
+            cwd: Some("/tmp/lab".to_owned()),
+            agent_id: Some("agent-2".to_owned()),
+            auto_approve: None,
+            enabled: None,
+        };
+        let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("pi CLI 봇 'lab-pi'"));
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("cli bot body");
+        assert_eq!(body["action"], "upsert");
+        assert_eq!(body["bot"]["alias"], "lab-pi");
+        assert_eq!(body["bot"]["cli"], "pi");
+        assert_eq!(body["bot"]["cwd"], "/tmp/lab");
+        assert_eq!(body["bot"]["agent_id"], "agent-2");
+        assert_eq!(body["bot"]["auto_approve"], false);
+        assert_eq!(body["bot"]["enabled"], true);
+    }
+
+    #[tokio::test]
+    async fn executes_update_room_with_resolved_member_merging() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "PATCH");
+            assert_eq!(request.path, "/api/rooms/grp%3Aops");
+            (
+                200,
+                json!({"id": "grp:ops", "name": "운영방", "members": ["human", "bot-12"]}),
+            )
+        })
+        .await;
+        let action = HubBotAction::UpdateRoom {
+            room_id: "운영방".to_owned(),
+            name: None,
+            members: None,
+            add_members: Some(vec!["맥대표".to_owned()]),
+            remove_members: Some(vec!["리서처봇".to_owned()]),
+            bot_relay: Some(true),
+        };
+        let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("운영방"));
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("patch body");
+        assert_eq!(body["members"], json!(["human", "bot-12"]));
+        assert_eq!(body["bot_relay"], true);
+        assert!(body.get("name").is_none());
+    }
+
+    #[tokio::test]
+    async fn executes_delete_room_resolving_group_room_names() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "DELETE");
+            assert_eq!(request.path, "/api/rooms/grp%3Aops");
+            (200, json!({"ok": true, "id": "grp:ops"}))
+        })
+        .await;
+        let action = HubBotAction::DeleteRoom {
+            room_id: "운영방".to_owned(),
+        };
+        let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("운영방"));
+        assert!(result.message.contains("보존"));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn executes_hide_task_room_through_hidden_preference_routes() {
+        let (client, server) = client_and_server(|request| {
+            let response = match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/rooms/hidden") => {
+                    json!({"ok": true, "hidden_room_ids": ["task:7"], "auto_hide_completed": false})
+                }
+                ("PUT", "/api/rooms/hidden") => json!({"ok": true}),
+                _ => json!({"ok": false}),
+            };
+            (200, response)
+        })
+        .await;
+        let result = execute_broker_action(
+            &HubBotAction::HideTaskRoom { task_id: 9 },
+            &client,
+            &coo_context(),
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("#9"), "message: {}", result.message);
+        assert_eq!(result.data["added_count"], 1);
+        let put: Value = serde_json::from_str(
+            &server
+                .requests()
+                .iter()
+                .find(|request| request.method == "PUT")
+                .expect("put request")
+                .body,
+        )
+        .expect("put body");
+        assert_eq!(put["hidden_room_ids"], json!(["task:7", "task:9"]));
+    }
+
+    #[tokio::test]
+    async fn executes_hide_task_room_deduplicates_already_hidden_rooms() {
+        let (client, server) = client_and_server(|request| {
+            let response = match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/rooms/hidden") => {
+                    json!({"ok": true, "hidden_room_ids": ["task:9"]})
+                }
+                ("PUT", "/api/rooms/hidden") => json!({"ok": true}),
+                _ => json!({"ok": false}),
+            };
+            (200, response)
+        })
+        .await;
+        let result = execute_broker_action(
+            &HubBotAction::HideTaskRoom { task_id: 9 },
+            &client,
+            &coo_context(),
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert!(
+            result.message.contains("이미 숨겨져"),
+            "message: {}",
+            result.message
+        );
+        assert_eq!(result.data["added_count"], 0);
+        let put: Value = serde_json::from_str(
+            &server
+                .requests()
+                .iter()
+                .find(|request| request.method == "PUT")
+                .expect("put request")
+                .body,
+        )
+        .expect("put body");
+        assert_eq!(put["hidden_room_ids"], json!(["task:9"]));
+    }
+
+    #[tokio::test]
+    async fn executes_hide_done_task_rooms_with_counts() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/rooms/hide-completed");
+            (200, json!({"ok": true, "added_count": 3, "hidden_room_ids": ["task:1", "task:2", "task:3"]}))
+        })
+        .await;
+        let result = execute_broker_action(
+            &HubBotAction::HideDoneTaskRooms,
+            &client,
+            &coo_context(),
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert!(
+            result.message.contains("3개를 숨겼습니다"),
+            "message: {}",
+            result.message
+        );
+        assert!(
+            result.message.contains("총 3개"),
+            "message: {}",
+            result.message
+        );
+        assert_eq!(server.requests()[0].body, "{}");
     }
 }
