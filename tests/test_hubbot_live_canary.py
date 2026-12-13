@@ -111,9 +111,34 @@ class TestCheck1Failures(CanaryTestCase):
         self.assertFalse(r["ok"])
         self.assertIn("decision_stats.errors", r["detail"])
 
-    def test_fails_when_recent_messages_not_empty(self):
-        self.state.broker["/api/hubbot/internal/context"] = {
-            "recent_messages": [{"id": 1, "text": "stale"}]}
+    def test_empty_recent_messages_passes(self):
+        self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": []}
+        r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
+        self.assertTrue(r["ok"], msg=r["detail"])
+
+    def test_direct_hubbot_only_recent_messages_pass(self):
+        self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": [
+            {"room_id": "direct:hubbot", "text": "hi"} for _ in range(12)]}
+        r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
+        self.assertTrue(r["ok"], msg=r["detail"])
+
+    def test_fails_on_cross_room_leak_in_recent_messages(self):
+        self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": [
+            {"room_id": "direct:hubbot", "text": "ok"},
+            {"room_id": "grp:other", "text": "leak"}]}
+        r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
+        self.assertFalse(r["ok"])
+        self.assertIn("grp:other", r["detail"])
+
+    def test_fails_when_recent_messages_over_15(self):
+        self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": [
+            {"room_id": "direct:hubbot", "text": "hi"} for _ in range(16)]}
+        r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
+        self.assertFalse(r["ok"])
+        self.assertIn("recent_messages", r["detail"])
+
+    def test_fails_when_recent_messages_not_a_list(self):
+        self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": "nope"}
         r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
         self.assertFalse(r["ok"])
         self.assertIn("recent_messages", r["detail"])
@@ -211,6 +236,27 @@ class TestCheck3Failures(CanaryTestCase):
         ])
         self.assertTrue(r["ok"], msg=r["detail"])
 
+    def test_desc_ordered_messages_inspect_newest_hubbot_reply(self):
+        # Broker /api/messages returns DESC (newest first): newest hubbot reply is
+        # healthy, older stub must not false-fail.
+        r = self._read_only_check_with_messages([
+            {"id": 30, "from_id": "hubbot", "from_name": "HubBot",
+             "text": "루틴은 3개 모두 정상입니다. 운영도 안정적입니다. 조치 불필요합니다."},
+            {"id": 29, "sender_id": "ceo", "text": "확인해줘"},
+            {"id": 28, "from_id": "hubbot", "text": "요청을 처리했습니다."},
+        ])
+        self.assertTrue(r["ok"], msg=r["detail"])
+
+    def test_desc_ordered_messages_fail_when_newest_hubbot_reply_is_stub(self):
+        r = self._read_only_check_with_messages([
+            {"id": 30, "from_id": "hubbot", "from_name": "허브봇", "text": "요청을 처리했습니다."},
+            {"id": 29, "sender_id": "ceo", "text": "확인해줘"},
+            {"id": 28, "from_id": "hubbot",
+             "text": "루틴은 3개 모두 정상입니다. 운영도 안정적입니다. 조치 불필요합니다."},
+        ])
+        self.assertFalse(r["ok"])
+        self.assertIn("stub", r["detail"])
+
 
 class TestCheck4And5Failures(CanaryTestCase):
     def test_fails_on_enabled_routine_error(self):
@@ -231,6 +277,14 @@ class TestCheck4And5Failures(CanaryTestCase):
         self.state.broker["/hubbot/jobs"] = {
             "ok": True, "runtime": "rust-rig",
             "jobs": [{"id": "j9", "status": "running", "started_at": time.time() - 3600}]}
+        r = check_by_id(canary.run_all_checks(self.config()), "jobs_and_bot_report_contract")
+        self.assertFalse(r["ok"])
+        self.assertIn("stuck job", r["detail"])
+
+    def test_fails_on_stuck_running_job_with_naive_iso_timestamp(self):
+        self.state.broker["/hubbot/jobs"] = {
+            "ok": True, "runtime": "rust-rig",
+            "jobs": [{"id": "j10", "status": "running", "started_at": "2020-01-01T00:00:00"}]}
         r = check_by_id(canary.run_all_checks(self.config()), "jobs_and_bot_report_contract")
         self.assertFalse(r["ok"])
         self.assertIn("stuck job", r["detail"])

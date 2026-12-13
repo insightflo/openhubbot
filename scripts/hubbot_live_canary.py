@@ -119,11 +119,11 @@ def _as_list(payload):
 def _is_active_memory(item) -> bool:
     if not isinstance(item, dict):
         return False
-    if item.get("superseded"):
+    if item.get("superseded") or item.get("superseded_by"):
         return False
     if item.get("active") is False:
         return False
-    if item.get("status") in ("deleted", "archived", "superseded"):
+    if item.get("status") in ("deleted", "archived", "superseded", "inactive"):
         return False
     return True
 
@@ -139,7 +139,7 @@ def _parse_ts(value):
         try:
             dt = datetime.fromisoformat(s)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone)
+                dt = dt.replace(tzinfo=timezone.utc)
             return dt.timestamp()
         except Exception:
             return None
@@ -202,10 +202,18 @@ def check_runtime_and_context_diet(cfg):
             problems.append("context payload is not JSON object")
         else:
             recent = ctx.get("recent_messages")
-            if recent is None:
-                problems.append("context missing recent_messages")
-            elif recent != []:
-                problems.append("recent_messages={!r} (expected empty)".format(recent))
+            if not isinstance(recent, list):
+                problems.append("recent_messages={!r} (expected list)".format(
+                    recent if recent is None else type(recent).__name__))
+            elif len(recent) > 15:
+                problems.append("recent_messages has {} entries (expected <= 15)".format(len(recent)))
+            else:
+                for elem in recent:
+                    if not isinstance(elem, dict):
+                        continue
+                    room_id = elem.get("room_id")
+                    if room_id and room_id != "direct:hubbot":
+                        problems.append("recent_messages cross-room leak: room_id={!r}".format(room_id))
     except HttpError as e:
         problems.append("/api/hubbot/internal/context: {}".format(e))
 
@@ -253,10 +261,12 @@ def check_memory_hygiene_and_fts_search(cfg):
         status, rooms, _ = http_json(
             cfg.broker_url + "/api/hubbot/rooms/search?q=" + urllib.parse.quote("해커톤"),
             token=cfg.token, timeout=cfg.timeout)
-        if status != 200:
-            problems.append("rooms/search status {}".format(status))
-        if not isinstance(rooms, (dict, list)):
+        if not isinstance(rooms, dict):
             problems.append("rooms/search returned non-JSON-object payload")
+        elif rooms.get("ok") is False:
+            problems.append("rooms/search ok={!r}".format(rooms.get("ok")))
+        elif not (isinstance(rooms.get("hits"), list) or isinstance(rooms.get("rooms"), list)):
+            problems.append("rooms/search missing hits/rooms list")
     except HttpError as e:
         problems.append("/api/hubbot/rooms/search: {}".format(e))
 
@@ -271,14 +281,28 @@ def check_memory_hygiene_and_fts_search(cfg):
 
 
 def _find_latest_hubbot_message(messages):
-    for msg in reversed(messages):
+    candidates = []
+    for msg in messages:
         if not isinstance(msg, dict):
             continue
-        sender = " ".join(str(msg.get(k, "")) for k in ("sender", "sender_id", "from", "author", "role"))
-        if "hubbot" in sender.lower() or msg.get("bot") is True:
-            text = msg.get("text") if msg.get("text") is not None else msg.get("content")
-            return text
-    return None
+        sender = " ".join(str(msg.get(k) or "") for k in (
+            "sender", "sender_id", "from", "from_id", "from_name", "author", "role"))
+        if ("hubbot" in sender.lower() or "허브봇" in sender) or msg.get("bot") is True:
+            candidates.append(msg)
+    if not candidates:
+        return None
+    def _numeric_id(m):
+        try:
+            return int(m.get("id"))
+        except (TypeError, ValueError):
+            return None
+    with_ids = [m for m in candidates if _numeric_id(m) is not None]
+    if with_ids:
+        latest = max(with_ids, key=_numeric_id)
+    else:
+        latest = candidates[-1]
+    text = latest.get("text") if latest.get("text") is not None else latest.get("content")
+    return text
 
 
 def check_anti_stub_and_truncation_guard(cfg):
@@ -287,8 +311,7 @@ def check_anti_stub_and_truncation_guard(cfg):
 
     if cfg.include_live_turn:
         prompt = "예약 루틴 현황과 현재 운영 상태를 3줄로 요약해줘"
-        body = {"prompt": prompt, "message": prompt, "sender_id": "canary",
-                "user_message_id": 0, "history": []}
+        body = {"sender_id": "canary", "text": prompt, "message_id": 0, "history": []}
         url = cfg.rust_url.rstrip("/") + "/internal/turn"
         try:
             _, turn, _ = http_json(url, method="POST", token=cfg.token, body=body, timeout=cfg.timeout)
@@ -415,7 +438,9 @@ def check_jobs_and_bot_report_contract(cfg):
     if cfg.verify_bot_report:
         url = cfg.rust_url.rstrip("/") + "/internal/bot-report"
         try:
-            _, report, _ = http_json(url, method="POST", token=cfg.token, body={}, timeout=cfg.timeout)
+            _, report, _ = http_json(url, method="POST", token=cfg.token, body={
+                "bot_id": "canary-probe", "bot_name": "CanaryProbe",
+                "text": "", "report_message_id": 0}, timeout=cfg.timeout)
             if not isinstance(report, dict) or report.get("ok") is not True:
                 problems.append("internal/bot-report ok={!r} (expected True)".format(
                     report.get("ok") if isinstance(report, dict) else report))
@@ -516,7 +541,9 @@ HEALTHY_MEMORIES = [
     {"id": "m1", "title": "주간 회의 요약 규칙", "active": True},
     {"id": "m2", "title": "구형 업무방 분리 규칙", "active": True, "superseded": True},
 ]
-HEALTHY_ROOMS_SEARCH = {"rooms": [{"id": "room:hackathon", "title": "해커톤 준비방"}]}
+HEALTHY_ROOMS_SEARCH = {"ok": True, "query": "해커톤", "hits": [
+    {"id": 1, "room_id": "grp:hackathon", "from_name": "CEO", "text": "해커톤 준비",
+     "sent_at": "2026-12-13T00:00:00Z"}]}
 HEALTHY_MESSAGES = [
     {"id": 1, "sender_id": "ceo", "text": "상태 좀 봐줘"},
     {"id": 2, "sender_id": "hubbot",
