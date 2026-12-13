@@ -24,6 +24,7 @@ class OutboxItem {
     required this.text,
     required this.createdAt,
     this.replyToId,
+    this.replyToSenderId,
     this.createTask = false,
     this.mentionPeerIds = const <String>[],
     this.includeOfflineInAll = false,
@@ -35,6 +36,7 @@ class OutboxItem {
   final String text;
   final String createdAt;
   final int? replyToId;
+  final String? replyToSenderId;
   final bool createTask;
   final List<String> mentionPeerIds;
   final bool includeOfflineInAll;
@@ -46,6 +48,7 @@ class OutboxItem {
     String? text,
     String? createdAt,
     int? replyToId,
+    String? replyToSenderId,
     bool? createTask,
     List<String>? mentionPeerIds,
     bool? includeOfflineInAll,
@@ -58,6 +61,7 @@ class OutboxItem {
       text: text ?? this.text,
       createdAt: createdAt ?? this.createdAt,
       replyToId: replyToId ?? this.replyToId,
+      replyToSenderId: replyToSenderId ?? this.replyToSenderId,
       createTask: createTask ?? this.createTask,
       mentionPeerIds: mentionPeerIds ?? this.mentionPeerIds,
       includeOfflineInAll: includeOfflineInAll ?? this.includeOfflineInAll,
@@ -71,6 +75,8 @@ class OutboxItem {
     'text': text,
     'createdAt': createdAt,
     if (replyToId != null) 'replyToId': replyToId,
+    if (replyToSenderId != null && replyToSenderId!.trim().isNotEmpty)
+      'replyToSenderId': replyToSenderId!.trim(),
     if (createTask) 'createTask': true,
     if (mentionPeerIds.isNotEmpty) 'mentionPeerIds': mentionPeerIds,
     if (includeOfflineInAll) 'includeOfflineInAll': true,
@@ -85,6 +91,7 @@ class OutboxItem {
               .where((e) => e.isNotEmpty)
               .toList(growable: false)
         : const <String>[];
+    final replySenderStr = json['replyToSenderId']?.toString().trim();
     final errStr = json['lastError']?.toString().trim();
     return OutboxItem(
       id: (json['id'] ?? '').toString().trim(),
@@ -92,6 +99,9 @@ class OutboxItem {
       text: (json['text'] ?? '').toString(),
       createdAt: (json['createdAt'] ?? '').toString().trim(),
       replyToId: (json['replyToId'] as num?)?.toInt(),
+      replyToSenderId: (replySenderStr != null && replySenderStr.isNotEmpty)
+          ? replySenderStr
+          : null,
       createTask: json['createTask'] == true,
       mentionPeerIds: mentions,
       includeOfflineInAll: json['includeOfflineInAll'] == true,
@@ -1938,6 +1948,7 @@ class HubController extends ChangeNotifier {
     required String roomId,
     required String text,
     int? replyToId,
+    String? replyToSenderId,
     bool createTask = false,
     List<String>? mentionPeerIds,
     bool includeOfflineInAll = false,
@@ -1945,12 +1956,26 @@ class HubController extends ChangeNotifier {
   }) async {
     final normalizedRoom = normalizeRoomId(roomId);
     final trimmedText = text.trim();
+    var resolvedReplySender = replyToSenderId?.trim();
+    if ((resolvedReplySender == null || resolvedReplySender.isEmpty) &&
+        replyToId != null) {
+      for (final msg in messagesForRoom(normalizedRoom)) {
+        if (msg.id == replyToId && msg.fromId.trim().isNotEmpty) {
+          resolvedReplySender = msg.fromId.trim();
+          break;
+        }
+      }
+    }
     final item = OutboxItem(
       id: 'outbox_${DateTime.now().microsecondsSinceEpoch}_${++_outboxSeq}',
       roomId: normalizedRoom,
       text: trimmedText,
       createdAt: DateTime.now().toUtc().toIso8601String(),
       replyToId: replyToId,
+      replyToSenderId:
+          (resolvedReplySender != null && resolvedReplySender.isNotEmpty)
+          ? resolvedReplySender
+          : null,
       createTask: createTask,
       mentionPeerIds: mentionPeerIds == null
           ? const <String>[]
@@ -1994,6 +2019,7 @@ class HubController extends ChangeNotifier {
             roomId: item.roomId,
             text: item.text,
             replyToId: item.replyToId,
+            replyToSenderId: item.replyToSenderId,
             createTask: item.createTask,
             mentionPeerIds: item.mentionPeerIds.isEmpty
                 ? null
@@ -4427,6 +4453,130 @@ class HubController extends ChangeNotifier {
     await refresh();
   }
 
+  static final RegExp _allMentionPattern = RegExp(
+    r'(?:^|\s)@(?:all|전체)(?=$|\s|[,.:;!?])',
+    caseSensitive: false,
+  );
+
+  static bool _isGroupReplyRoom(String roomId) {
+    final normalized = normalizeRoomId(roomId);
+    return normalized == 'all' ||
+        normalized.startsWith('grp:') ||
+        normalized.startsWith('task:');
+  }
+
+  static bool _hasAllMention(String text) =>
+      _allMentionPattern.hasMatch(text.toLowerCase());
+
+  static List<String> _matchExplicitBotMentions(
+    String text,
+    Iterable<PeerInfo> candidates,
+  ) {
+    final sorted = List<PeerInfo>.of(candidates)
+      ..sort((a, b) => b.label.length.compareTo(a.label.length));
+    final matched = <String>[];
+    for (final bot in sorted) {
+      final names = <String>{
+        bot.label.trim(),
+        if ((bot.alias ?? '').trim().isNotEmpty) bot.alias!.trim(),
+      }..removeWhere((n) => n.isEmpty);
+      final orderedNames = names.toList()
+        ..sort((a, b) => b.length.compareTo(a.length));
+      for (final name in orderedNames) {
+        final escaped = RegExp.escape(name);
+        final re = RegExp(
+          '(?:^|\\s)@$escaped(?=\$|\\s|[,.:;!?])',
+          caseSensitive: false,
+        );
+        if (re.hasMatch(text)) {
+          final id = bot.id.trim();
+          if (id.isNotEmpty && !matched.contains(id)) {
+            matched.add(id);
+          }
+          break;
+        }
+      }
+    }
+    return matched;
+  }
+
+  /// Resolves the implicit auto-reply recipient bot ID in multi-peer rooms
+  /// (`all`, `grp:*`, `task:*`) when replying to a bot message without explicit
+  /// recipient selection (`@all`/`@전체`, mention chips, or typed `@BotName`).
+  ///
+  /// Returns `null` when explicit recipients exist, [replyToId] is `null`, the
+  /// parent sender is empty/self/human, or no eligible non-muted bot in [pool]
+  /// matches (allowing callers to gracefully fall back to room broadcast).
+  String? resolveGroupReplyTarget(
+    String roomId, {
+    required int? replyToId,
+    String? replyToSenderId,
+    required String text,
+    required List<String> mentionPeerIds,
+    required List<PeerInfo> pool,
+  }) {
+    final normalizedRoom = normalizeRoomId(roomId);
+    if (!_isGroupReplyRoom(normalizedRoom)) return null;
+    if (replyToId == null) return null;
+
+    if (mentionPeerIds.any((id) => id.trim().isNotEmpty)) return null;
+    if (_hasAllMention(text)) return null;
+
+    final mentionCandidates = <PeerInfo>[
+      ...pool,
+      if (normalizedRoom == 'all')
+        for (final bot in botPeers)
+          if (!pool.any((p) => p.id == bot.id)) bot,
+    ];
+    if (_matchExplicitBotMentions(text, mentionCandidates).isNotEmpty) {
+      return null;
+    }
+
+    var parentFromId = (replyToSenderId ?? '').trim();
+    if (parentFromId.isEmpty) {
+      for (final msg in messagesForRoom(normalizedRoom)) {
+        if (msg.id == replyToId) {
+          parentFromId = msg.fromId.trim();
+          break;
+        }
+      }
+    }
+    if (parentFromId.isEmpty) return null;
+
+    final lowerFrom = parentFromId.toLowerCase();
+    if (isMySender(parentFromId) ||
+        lowerFrom == 'dashboard' ||
+        lowerFrom == 'human') {
+      return null;
+    }
+    final knownSender = peerById(parentFromId);
+    if (knownSender != null && knownSender.isHuman) return null;
+
+    PeerInfo? hostInPool;
+    for (final peer in pool) {
+      if (peer.id == parentFromId) {
+        if (peer.isHuman || peer.muted) return null;
+        if (!peer.isHost) return peer.id;
+        hostInPool = peer;
+        break;
+      }
+    }
+
+    final hostPeer = knownSender ?? hostInPool;
+    if (hostPeer != null && hostPeer.isHost) {
+      for (final candidate in pool) {
+        if ((candidate.hostId ?? '').trim() == parentFromId &&
+            !candidate.muted &&
+            !candidate.isHuman &&
+            !candidate.isHost) {
+          return candidate.id;
+        }
+      }
+    }
+
+    return null;
+  }
+
   /// Resolves target bot IDs for group/all room messages, honoring `@all` / `@전체`,
   /// explicit chip selections, and typed `@BotName` mentions in [text].
   List<String> resolveMentionTargets({
@@ -4439,18 +4589,14 @@ class HubController extends ChangeNotifier {
         ? (includeOfflineInAll ? botPeers : onlineBots)
         : roomMembers(roomId);
     final poolIds = pool.map((b) => b.id).toSet();
-    final lowerText = text.toLowerCase();
-    final hasAllMention = RegExp(
-      r'(?:^|\s)@(?:all|전체)(?=$|\s|[,.:;!?])',
-      caseSensitive: false,
-    ).hasMatch(lowerText);
-    if (hasAllMention) {
+    if (_hasAllMention(text)) {
       return pool.map((b) => b.id).toList();
     }
 
     final resolved = <String>[];
     void addId(String id) {
-      if (id.isNotEmpty && !resolved.contains(id)) resolved.add(id);
+      final clean = id.trim();
+      if (clean.isNotEmpty && !resolved.contains(clean)) resolved.add(clean);
     }
 
     if (explicitMentionIds != null) {
@@ -4460,24 +4606,9 @@ class HubController extends ChangeNotifier {
     }
 
     // Parse typed @Name mentions against all bots in room (longest name first).
-    final candidates = (roomId == 'all' ? botPeers : roomMembers(roomId))
-      ..sort((a, b) => b.label.length.compareTo(a.label.length));
-    for (final bot in candidates) {
-      final names = <String>{
-        bot.label.trim(),
-        if ((bot.alias ?? '').trim().isNotEmpty) bot.alias!.trim(),
-      }..removeWhere((n) => n.isEmpty);
-      for (final name in names) {
-        final escaped = RegExp.escape(name);
-        final re = RegExp(
-          '(?:^|\\s)@$escaped(?=\$|\\s|[,.:;!?])',
-          caseSensitive: false,
-        );
-        if (re.hasMatch(text)) {
-          addId(bot.id);
-          break;
-        }
-      }
+    final candidates = roomId == 'all' ? botPeers : roomMembers(roomId);
+    for (final id in _matchExplicitBotMentions(text, candidates)) {
+      addId(id);
     }
 
     if (resolved.isNotEmpty) return resolved;
@@ -4534,6 +4665,7 @@ class HubController extends ChangeNotifier {
     required String roomId,
     required String text,
     int? replyToId,
+    String? replyToSenderId,
     bool createTask = false,
     List<String>? mentionPeerIds,
     List<PendingAttachment>? attachments,
@@ -4617,12 +4749,23 @@ class HubController extends ChangeNotifier {
         rethrow;
       }
     } else if (roomId == 'all') {
-      final targets = resolveMentionTargets(
-        roomId: 'all',
+      final pool = includeOfflineInAll ? botPeers : onlineBots;
+      final autoReplyTarget = resolveGroupReplyTarget(
+        'all',
+        replyToId: replyToId,
+        replyToSenderId: replyToSenderId,
         text: trimmed,
-        explicitMentionIds: mentionPeerIds,
-        includeOfflineInAll: includeOfflineInAll,
+        mentionPeerIds: mentionPeerIds ?? const <String>[],
+        pool: pool,
       );
+      final targets = autoReplyTarget != null
+          ? <String>[autoReplyTarget]
+          : resolveMentionTargets(
+              roomId: 'all',
+              text: trimmed,
+              explicitMentionIds: mentionPeerIds,
+              includeOfflineInAll: includeOfflineInAll,
+            );
       if (targets.isEmpty) {
         throw HubApiException(
           includeOfflineInAll
@@ -4646,11 +4789,23 @@ class HubController extends ChangeNotifier {
         attachments: attachmentIds,
       );
     } else {
-      var targets = resolveMentionTargets(
-        roomId: roomId,
-        text: trimmed,
-        explicitMentionIds: mentionPeerIds,
-      );
+      final autoReplyTarget = _isGroupReplyRoom(roomId)
+          ? resolveGroupReplyTarget(
+              roomId,
+              replyToId: replyToId,
+              replyToSenderId: replyToSenderId,
+              text: trimmed,
+              mentionPeerIds: mentionPeerIds ?? const <String>[],
+              pool: roomMembers(roomId),
+            )
+          : null;
+      var targets = autoReplyTarget != null
+          ? <String>[autoReplyTarget]
+          : resolveMentionTargets(
+              roomId: roomId,
+              text: trimmed,
+              explicitMentionIds: mentionPeerIds,
+            );
       if (targets.isEmpty && roomId.startsWith('peer:')) {
         final parsed = parseBotPairRoomId(roomId);
         if (parsed != null) {
