@@ -26,6 +26,9 @@ type SplitTaskFromRoomRequest struct {
 	PostSourceNotice     *bool    `json:"post_source_notice,omitempty"`
 	FromID               string   `json:"from_id,omitempty"`
 	Priority             string   `json:"priority,omitempty"`
+	// AutoSplit marks an automated (bridge-initiated) split so the hub can gate
+	// it behind its default-off auto_split_task_enabled setting.
+	AutoSplit bool `json:"auto_split,omitempty"`
 }
 
 // ChatRoomSummary represents a chat room returned by GET /api/rooms or split responses.
@@ -48,6 +51,9 @@ type SplitTaskFromRoomResult struct {
 	Dispatched        []int64         `json:"dispatched"`
 	BriefingMessageID int64           `json:"briefing_message_id"`
 	SourceNoticeID    *int64          `json:"source_notice_id,omitempty"`
+	// Skipped is true when the hub gated the automated split off
+	// (auto_split_task_enabled=false): no task and no topic room were created.
+	Skipped bool `json:"skipped,omitempty"`
 }
 
 // ChildActivityUpdate represents one child peer's activity inside a host batch update.

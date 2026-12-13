@@ -47,6 +47,7 @@ type asyncMockBroker struct {
 	activities    []recordedActivity
 	splitFailCode int
 	splitTaskID   int64
+	splitSkipped  bool
 }
 
 func newAsyncMockBroker(t *testing.T) *asyncMockBroker {
@@ -69,10 +70,20 @@ func newAsyncMockBroker(t *testing.T) *asyncMockBroker {
 			b.splitRequests = append(b.splitRequests, req)
 			failCode := b.splitFailCode
 			tid := b.splitTaskID
+			skipped := b.splitSkipped
 			b.mu.Unlock()
 			if failCode > 0 {
 				w.WriteHeader(failCode)
 				fmt.Fprintf(w, `{"error":"split failed %d"}`, failCode)
+				return
+			}
+			if skipped {
+				// Hub gate response: auto_split_task_enabled=false skips the split.
+				_ = json.NewEncoder(w).Encode(hub.SplitTaskFromRoomResult{
+					OK:           true,
+					Skipped:      true,
+					SourceRoomID: req.SourceRoomID,
+				})
 				return
 			}
 			_ = json.NewEncoder(w).Encode(hub.SplitTaskFromRoomResult{
@@ -520,6 +531,9 @@ func TestAsyncDispatcherAutoSplitTaskAndLoopGuards(t *testing.T) {
 	if !req.SkipRequesterTrigger {
 		t.Fatalf("SkipRequesterTrigger MUST be true to prevent self-trigger loops")
 	}
+	if !req.AutoSplit {
+		t.Fatalf("AutoSplit MUST be true so the hub can gate automated splits")
+	}
 	if req.PostSourceNotice == nil || *req.PostSourceNotice != true {
 		t.Fatalf("PostSourceNotice MUST be true: %+v", req.PostSourceNotice)
 	}
@@ -658,6 +672,85 @@ func TestAsyncDispatcherAutoSplitFailureFallsBackToPlainAck(t *testing.T) {
 	calls := sender.snapshot()
 	if len(calls) < 2 || calls[0].state != "working" || calls[len(calls)-1].state != "idle" {
 		t.Fatalf("unexpected activity calls after split failure fallback: %+v", calls)
+	}
+}
+
+// The hub's default-off auto_split_task_enabled gate skips automated splits:
+// splitAutoTask must return (0, "") cleanly so the turn stays in the original
+// chat room (plain ack + reply posted there, no UpdateTask, no task room).
+func TestAsyncDispatcherAutoSplitSkippedStaysInOriginalRoom(t *testing.T) {
+	broker := newAsyncMockBroker(t)
+	broker.splitTaskID = 0
+	broker.splitSkipped = true
+	hc := broker.newHubClient(t, "bot-gated")
+	sender := &fakeActivitySender{}
+	act := NewActivityStreamer(ActivityStreamerConfig{Sender: sender, Interval: time.Hour})
+
+	gate := make(chan struct{})
+	inner := &funcTestHandler{
+		handleFn: func(ctx context.Context, msgs []hub.Message) error {
+			<-gate
+			return nil
+		},
+	}
+
+	disp := NewAsyncDispatcher(inner, AsyncReceptionConfig{
+		Enabled:       true,
+		AckDelay:      30 * time.Millisecond,
+		AutoSplitTask: true,
+		Hub:           hc,
+		Activity:      act,
+	})
+
+	if err := disp.HandleMessages(context.Background(), []hub.Message{{
+		ID:       801,
+		FromID:   "human-1",
+		FromRole: "human",
+		FromKind: "human",
+		RoomID:   "direct:bot-gated",
+		Text:     "heavy request while the hub gate skips automated splits",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for len(broker.sentSnapshot()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting for the plain ack after the gated split")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	close(gate)
+	disp.Wait()
+
+	// The split was attempted once and flagged as automated.
+	splits := broker.splitSnapshot()
+	if len(splits) != 1 {
+		t.Fatalf("expected 1 split request, got %d: %+v", len(splits), splits)
+	}
+	if !splits[0].AutoSplit {
+		t.Fatalf("AutoSplit MUST be true on automated split requests: %+v", splits[0])
+	}
+	if splits[0].SourceRoomID != "direct:bot-gated" {
+		t.Fatalf("expected split from the original room, got %+v", splits[0])
+	}
+
+	// Exactly 1 plain ack posted back into the ORIGINAL chat room (no task room).
+	sent := broker.sentSnapshot()
+	if len(sent) != 1 {
+		t.Fatalf("expected exactly 1 plain ack, got %d: %+v", len(sent), sent)
+	}
+	if room := fmt.Sprint(sent[0]["room_id"]); room != "direct:bot-gated" {
+		t.Fatalf("ack MUST stay in the original room direct:bot-gated, got %q", room)
+	}
+	ackText := fmt.Sprint(sent[0]["text"])
+	if !strings.Contains(ackText, "접수했습니다") || strings.Contains(ackText, "업무 #") {
+		t.Fatalf("expected plain fallback ack without task #, got %q", ackText)
+	}
+
+	// No task was created, so no UpdateTask call may happen.
+	if updates := broker.updateSnapshot(); len(updates) != 0 {
+		t.Fatalf("unexpected UpdateTask after skipped split: %+v", updates)
 	}
 }
 
@@ -1452,6 +1545,9 @@ func TestAsyncDispatcherAutoSplitGroupRoomBroadcastToIDFallback(t *testing.T) {
 	}
 	if req.NotifyBots == nil || *req.NotifyBots != false || !req.SkipRequesterTrigger {
 		t.Fatalf("loop guard flags missing on grp split: %+v", req)
+	}
+	if !req.AutoSplit {
+		t.Fatalf("AutoSplit MUST be true on automated grp split: %+v", req)
 	}
 }
 

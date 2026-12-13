@@ -1234,6 +1234,142 @@ class TaskTopicSplitTests(unittest.TestCase):
         self.assertEqual(status, 201, res)
         self._assert_concise_split_title(res["task"]["title"], verbose)
 
+    # --- auto_split_task_enabled: default-off central hub gate (Track H1) ---
+
+    def _seed_direct_room(self, bot_id: str) -> str:
+        human_id = self._create_human("GateOperator")
+        status, msg = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": human_id,
+                "to_id": bot_id,
+                "room_id": f"direct:{bot_id}",
+                "text": "무거운 요청을 원본 방에서 처리해줘",
+                "auto_task": False,
+            },
+        )
+        self.assertEqual(status, 201, msg)
+        self._poll_messages(bot_id)
+        return human_id
+
+    def _count_tasks(self) -> int:
+        status, data = self._req("GET", "/api/tasks?limit=500")
+        self.assertEqual(status, 200, data)
+        return sum(int(v) for v in data["counts"].values())
+
+    def test_auto_split_task_enabled_defaults_false(self) -> None:
+        status, data = self._req("GET", "/api/settings")
+        self.assertEqual(status, 200, data)
+        self.assertIn("auto_split_task_enabled", data)
+        self.assertIs(data["auto_split_task_enabled"], False)
+        # Snapshot surfaces the same default-off flag.
+        status, snap = self._req("GET", "/api/snapshot")
+        self.assertEqual(status, 200, snap)
+        self.assertIs(snap["auto_split_task_enabled"], False)
+
+    def test_auto_split_gated_off_skips_without_creating_anything(self) -> None:
+        bot_id = self._register_bot("GateBot", pid=4109)
+        self._seed_direct_room(bot_id)
+        tasks_before = self._count_tasks()
+        source_msgs_before = self._room_messages(f"direct:{bot_id}")
+
+        # (a) explicit auto_split flag
+        status, res = self._req(
+            "POST",
+            "/api/tasks/split-from-room",
+            {
+                "source_room_id": f"direct:{bot_id}",
+                "title": "자동 분리 게이트 검증",
+                "context_mode": "none",
+                "notify_bots": False,
+                "skip_requester_trigger": True,
+                "from_id": bot_id,
+                "auto_split": True,
+            },
+        )
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res, {"ok": True, "skipped": True, "reason": "auto_split_disabled"})
+
+        # (b) legacy AsyncDispatcher payload (no auto_split field)
+        status, res = self._req(
+            "POST",
+            "/api/tasks/split-from-room",
+            {
+                "source_room_id": f"direct:{bot_id}",
+                "title": "레거시 자동 분리 페이로드",
+                "context_mode": "none",
+                "notify_bots": False,
+                "skip_requester_trigger": True,
+                "from_id": bot_id,
+            },
+        )
+        self.assertEqual(status, 200, res)
+        self.assertEqual(res, {"ok": True, "skipped": True, "reason": "auto_split_disabled"})
+
+        # Zero tasks and zero task rooms were created.
+        self.assertEqual(self._count_tasks(), tasks_before)
+        status, rooms = self._req("GET", "/api/rooms")
+        self.assertEqual(status, 200, rooms)
+        task_rooms = [r for r in rooms["rooms"] if str(r["id"]).startswith("task:")]
+        self.assertEqual(task_rooms, [])
+        # No split notice was posted into the source room.
+        self.assertEqual(self._room_messages(f"direct:{bot_id}"), source_msgs_before)
+
+    def test_patch_settings_reenables_automated_split(self) -> None:
+        bot_id = self._register_bot("OptInBot", pid=4110)
+        self._seed_direct_room(bot_id)
+
+        status, res = self._req("PATCH", "/api/settings", {"auto_split_task_enabled": True})
+        self.assertEqual(status, 200, res)
+        self.assertIs(res["auto_split_task_enabled"], True)
+
+        status, settings = self._req("GET", "/api/settings")
+        self.assertEqual(status, 200, settings)
+        self.assertIs(settings["auto_split_task_enabled"], True)
+
+        status, res = self._req(
+            "POST",
+            "/api/tasks/split-from-room",
+            {
+                "source_room_id": f"direct:{bot_id}",
+                "title": "옵트인 후 자동 분리",
+                "context_mode": "none",
+                "notify_bots": False,
+                "skip_requester_trigger": True,
+                "from_id": bot_id,
+                "auto_split": True,
+            },
+        )
+        self.assertEqual(status, 201, res)
+        self.assertTrue(res["ok"])
+        self.assertGreater(int(res["task"]["id"]), 0)
+        self.assertEqual(res["room"]["id"], f"task:{res['task']['id']}")
+
+    def test_manual_human_split_still_created_while_gate_disabled(self) -> None:
+        bot_id = self._register_bot("ManualBot", pid=4111)
+        human_id = self._seed_direct_room(bot_id)
+
+        status, settings = self._req("GET", "/api/settings")
+        self.assertEqual(status, 200, settings)
+        self.assertIs(settings["auto_split_task_enabled"], False)
+
+        status, res = self._req(
+            "POST",
+            "/api/tasks/split-from-room",
+            {
+                "source_room_id": f"direct:{bot_id}",
+                "title": "수동 분리 업무",
+                "context_mode": "none",
+                "notify_bots": False,
+                "from_id": human_id,
+            },
+        )
+        self.assertEqual(status, 201, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["task"]["title"], "수동 분리 업무")
+        self.assertEqual(res["room"]["id"], f"task:{res['task']['id']}")
+
 
 if __name__ == "__main__":
     unittest.main()
