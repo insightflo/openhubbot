@@ -3381,6 +3381,12 @@ const hubBotOpsHost: HubBotOpsHost = {
       /* Cooldown persistence is best-effort; never break a watchdog tick. */
     }
   },
+  // Autonomy flag for the briefing: when a real LLM brain is configured,
+  // `needs_you_count` counts human approvals only and operational watches
+  // (stalled / degraded / unanswered) move into `ops_watch_count`.
+  isAutonomousMode(): boolean {
+    return deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous";
+  },
   createMissionTask(input) {
     return hubBotHostObject.createMissionTask(input);
   },
@@ -4973,6 +4979,67 @@ function hubBotRoutinesErrorResponse(error: unknown): Response {
   throw error;
 }
 
+/**
+ * User-requested ("지금 점검") inspection via the Rust HubBot brain.
+ *
+ * Mirrors the `/internal/turn` contract of `processHubBotTurn` exactly (same
+ * payload shape, same primary-human sender identity) but posts no synthetic
+ * user bubble into the chat: only the returned reply lands in `direct:hubbot`
+ * with `reply_to: null`. If Rust is unavailable or answers nothing, the Bun
+ * engine's `forceReport` path guarantees a real (never [SILENT]) report.
+ */
+async function runManualHubBotInspection(
+  scan: { fresh_alerts: Array<{ key: string; line: string }>; briefing: { summary: string } },
+  config: ReturnType<typeof loadHubBotConfig>,
+): Promise<void> {
+  const sender = db.query(
+    "SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC LIMIT 1",
+  ).get() as { id: string } | null;
+  const senderId = sender?.id ?? "dashboard";
+  const alertLines = (scan.fresh_alerts ?? []).map((alert) => alert.line).filter(Boolean);
+  const prompt = [
+    "사용자가 '지금 점검' 버튼을 눌렀습니다. 아래 브리핑과 신호를 확인하고, 필요하면 도구로 멈춤 의심 업무와 대화방을 점검한 뒤 결과를 자연스러운 한국어로 간결하게 보고하세요.",
+    "[SILENT]로 답하지 말고, 이상이 없으면 모든 봇과 업무가 정상이라고 알려주세요.",
+    "",
+    `브리핑 요약: ${scan.briefing.summary}`,
+    ...(alertLines.length ? ["", ...alertLines] : ["", "현재 경보 신호 없음"]),
+  ].join("\n");
+  try {
+    const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown }>("POST", "/internal/turn", {
+      sender_id: senderId,
+      text: prompt,
+      message_id: null,
+      voice_call: false,
+      config,
+      mode: deriveHubBotMode(config),
+      history: recentHubBotHistory(16),
+    }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+    if (rustResult.ok && rustResult.status >= 200 && rustResult.status < 300) {
+      const data = rustResult.data;
+      const reply = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
+      if (reply) {
+        const replyId = insertMessageRow(HUBBOT_ID, senderId, reply, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
+        db.run("UPDATE messages SET delivered = 1 WHERE id = ?", [replyId]);
+        broadcastDashboardMessage(replyId);
+        broadcastSnapshot();
+        return;
+      }
+    }
+    console.warn(
+      "[hubbot-rust] manual inspection fell back to bun:",
+      redactHubBotRustError(rustResult.ok ? `http_${rustResult.status}` : rustResult.error),
+    );
+  } catch {
+    /* Rust unreachable: the Bun engine below still owes the user a report. */
+  }
+  await hubBotEngine.evaluateBackgroundWatchdog({
+    config,
+    signals: scan.fresh_alerts,
+    briefingSummary: scan.briefing.summary,
+    forceReport: true,
+  });
+}
+
 async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
   if (method === "GET" && sub === "/briefing") {
     return Response.json(
@@ -4986,30 +5053,49 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
     const done = beginHubBotWork("봇 상태 점검 중…");
     try {
       if (deriveHubBotMode(config) === "autonomous" && body.post_to_chat !== false) {
+        const manualInspect = body.force === true;
         const scan = hubBotOps.runWatchdogScan({
           post_to_chat: false,
-          force: body.force === true,
+          force: manualInspect,
           record_cooldowns: false,
         });
         hubBotOpsHost.broadcastSnapshot();
-        if (scan.fresh_alerts.length > 0 && !hubBotWatchdogTriageInFlight) {
-          hubBotOps.markWatchdogAlertsHandled(scan.fresh_alerts.map((alert) => alert.key));
+        if ((scan.fresh_alerts.length > 0 || manualInspect) && !hubBotWatchdogTriageInFlight) {
+          if (scan.fresh_alerts.length > 0) {
+            hubBotOps.markWatchdogAlertsHandled(scan.fresh_alerts.map((alert) => alert.key));
+          }
           hubBotWatchdogLastBackgroundAt = Date.now();
           hubBotWatchdogTriageInFlight = true;
-          void hubBotEngine.evaluateBackgroundWatchdog({
-            config,
-            signals: scan.fresh_alerts,
-            briefingSummary: scan.briefing.summary,
-          }).catch(() => {
-            /* Fail-quiet: autonomous watchdog never posts a mechanical fallback. */
-          }).finally(() => {
+          const releaseTriage = () => {
             hubBotWatchdogTriageInFlight = false;
-          });
+          };
+          if (manualInspect && hubBotRuntime() === "rust") {
+            // User-tapped inspection with a live Rust brain: drive a real turn
+            // (no synthetic user bubble) and post its reply into direct:hubbot.
+            void runManualHubBotInspection(scan, config)
+              .catch(() => {
+                /* Best-effort: never surface a background failure to the HTTP caller. */
+              })
+              .finally(releaseTriage);
+          } else {
+            // Background tick — or manual inspection on the Bun runtime, where
+            // `forceReport` guarantees a real report instead of [SILENT].
+            void hubBotEngine.evaluateBackgroundWatchdog({
+              config,
+              signals: scan.fresh_alerts,
+              briefingSummary: scan.briefing.summary,
+              forceReport: manualInspect,
+            }).catch(() => {
+              /* Fail-quiet: autonomous watchdog never posts a mechanical fallback. */
+            }).finally(releaseTriage);
+          }
         }
         return Response.json({
           ...scan,
           posted: false,
-          delegated_to_background: scan.fresh_alerts.length > 0,
+          message: null,
+          delegated_to_background: scan.fresh_alerts.length > 0 || manualInspect,
+          report_requested: manualInspect,
         });
       }
       return Response.json(hubBotOps.runWatchdogScan({

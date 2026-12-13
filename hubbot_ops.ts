@@ -89,6 +89,8 @@ export interface HubBotOpsHost {
    */
   getWatchdogState?(): HubBotWatchdogState | null;
   saveWatchdogState?(state: HubBotWatchdogState): void;
+  /** Optional autonomy flag: when true the briefing isolates human-only approvals. */
+  isAutonomousMode?(): boolean;
 }
 
 export interface HubBotWatchdogState {
@@ -192,6 +194,10 @@ export interface HubBotBriefing {
    * removed from `unanswered_rooms` / `stalled_tasks` / `degraded_bots`.
    */
   suppressed_count?: number;
+  /** Operational watch signals (stalled + degraded + unanswered), always after suppression. */
+  ops_watch_count?: number;
+  /** "autonomous" = needs_you_count counts human approvals only; "builtin_stage1" = legacy sum. */
+  mode?: "autonomous" | "builtin_stage1";
 }
 
 /** A task counts as "due soon" from this many hours before its deadline. */
@@ -988,16 +994,42 @@ export class HubBotOps {
     }
 
     const unansweredTotal = unansweredRooms.reduce((sum, room) => sum + room.count, 0);
-    const needsYouCount = pendingApprovals.length + stalledTasks.length + degradedBots.length + unansweredTotal;
+    // Operational watch signals AFTER suppression: what HubBot monitors by itself.
+    const opsWatchCount = stalledTasks.length + degradedBots.length + unansweredTotal;
+    const autonomous = Boolean(this.host.isAutonomousMode?.());
 
-    const summaryParts: string[] = [];
-    if (pendingApprovals.length) summaryParts.push(`승인 대기 ${pendingApprovals.length}건`);
-    if (stalledTasks.length) summaryParts.push(`멈춤 의심 업무 ${stalledTasks.length}건`);
-    if (degradedBots.length) summaryParts.push(`API 끊김 ${degradedBots.length}대`);
-    if (unansweredTotal) summaryParts.push(`미응답 메시지 ${unansweredTotal}건`);
-    const baseSummary = needsYouCount > 0
-      ? `지금 확인 필요 ${needsYouCount}건 — ${summaryParts.join(", ")}`
-      : "지금은 사람이 확인할 긴급 항목이 없습니다.";
+    let needsYouCount: number;
+    let baseSummary: string;
+    if (autonomous) {
+      // Autonomous mode: `needs_you_count` is reserved STRICTLY for items that
+      // require a human decision. Stalled tasks, degraded bots and unanswered
+      // rooms stay in `ops_watch_count` for HubBot's own watchdog to triage.
+      needsYouCount = pendingApprovals.length;
+      const opsParts: string[] = [];
+      if (stalledTasks.length) opsParts.push(`멈춤 의심 업무 ${stalledTasks.length}건`);
+      if (degradedBots.length) opsParts.push(`API 끊김 ${degradedBots.length}대`);
+      if (unansweredTotal) opsParts.push(`미응답 메시지 ${unansweredTotal}건`);
+      if (pendingApprovals.length > 0) {
+        baseSummary = `지금 확인 필요 ${pendingApprovals.length}건 — 승인 대기 ${pendingApprovals.length}건`
+          + (opsWatchCount > 0 ? ` · 허브봇 감시 ${opsWatchCount}건` : "");
+      } else if (opsWatchCount > 0) {
+        baseSummary = `지금 사람이 확인할 승인 건은 없습니다. (허브봇 자율 감시: ${opsParts.join(", ")})`;
+      } else {
+        baseSummary = "지금은 사람이 확인할 긴급 항목이 없습니다.";
+      }
+    } else {
+      // Stage-1 (no LLM brain): keep the legacy formula and summary strings
+      // byte-identical so every existing stage-1 assertion stays green.
+      needsYouCount = pendingApprovals.length + opsWatchCount;
+      const summaryParts: string[] = [];
+      if (pendingApprovals.length) summaryParts.push(`승인 대기 ${pendingApprovals.length}건`);
+      if (stalledTasks.length) summaryParts.push(`멈춤 의심 업무 ${stalledTasks.length}건`);
+      if (degradedBots.length) summaryParts.push(`API 끊김 ${degradedBots.length}대`);
+      if (unansweredTotal) summaryParts.push(`미응답 메시지 ${unansweredTotal}건`);
+      baseSummary = needsYouCount > 0
+        ? `지금 확인 필요 ${needsYouCount}건 — ${summaryParts.join(", ")}`
+        : "지금은 사람이 확인할 긴급 항목이 없습니다.";
+    }
     // Deadlines are surfaced as an ADDITIVE hint: they never inflate
     // `needs_you_count` (the existing briefing arithmetic stays untouched).
     const overdueCount = dueSoonTasks.filter((task) => task.overdue).length;
@@ -1017,6 +1049,8 @@ export class HubBotOps {
       idle_bots: idleBots,
       due_soon_tasks: dueSoonTasks,
       suppressed_count: suppressedCount,
+      ops_watch_count: opsWatchCount,
+      mode: autonomous ? "autonomous" : "builtin_stage1",
     };
   }
 

@@ -2586,8 +2586,11 @@ class WatchdogAutonomousBackgroundTests(HubBotOpsTestCase):
         status, scan = self.request("POST", "/api/hubbot/watchdog/scan", {"post_to_chat": False})
         self.assertEqual(status, 200, scan)
         self.assertEqual(scan["fresh_alerts"], [])
-        # The signal itself is still visible in the quiet banner.
-        self.assertGreaterEqual(scan["briefing"]["needs_you_count"], 1)
+        # The signal itself is still visible to HubBot's autonomous watch:
+        # it moved out of the human-only `needs_you_count` into `ops_watch_count`.
+        self.assertEqual(scan["briefing"]["mode"], "autonomous")
+        self.assertEqual(scan["briefing"]["needs_you_count"], 0)
+        self.assertGreaterEqual(scan["briefing"]["ops_watch_count"], 1)
         self.assertEqual([b["id"] for b in scan["briefing"]["degraded_bots"]], [bot])
         self.assertEqual(self.messages(), [])
 
@@ -3295,6 +3298,164 @@ class AutonomousWatchdogScanRouteTests(HubBotOpsTestCase):
         self.assertNotIn(f"direct:{bot}", alert_line)
         self.assertIn("1:1 대화", result["message"]["text"])
         self.assertNotIn(f"direct:{bot}", result["message"]["text"])
+
+
+class AutonomousNeedsYouBriefingTests(HubBotOpsTestCase):
+    """Autonomous mode: ops watch signals never inflate the human needs_you_count."""
+
+    def _use_autonomous_llm(self) -> MockLLMServer:
+        mock = MockLLMServer(responses=[_openai_text("확인했습니다.")])
+        self.mock_servers.append(mock)
+        status, payload = self.put_config(
+            {
+                "provider": "openai",
+                "api_key": "sk-test-needs-you-autonomy-123456",
+                "base_url": mock.base_url,
+                "model": "gpt-test",
+                "confirm_before_action": False,
+            }
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["mode"], "autonomous")
+        return mock
+
+    def _create_ops_signals(self) -> None:
+        self.create_peer("Owner", "human")
+        stalled_bot = self.create_peer("SlowBot")
+        self.create_task("멈춘 업무", [stalled_bot], status="in_progress", dispatch=False)
+        self.sqlite_exec("UPDATE tasks SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = 1")
+        quiet_bot = self.create_peer("QuietBot")
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": self.human_id, "to_id": quiet_bot, "room_id": f"direct:{quiet_bot}", "text": "확인 부탁해요"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.sqlite_exec(
+            "UPDATE messages SET delivered = 1, from_kind = 'peer', sent_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+            (int(payload["id"]),),
+        )
+        broken_bot = self.create_peer("BrokenBot")
+        self.sqlite_exec(
+            "UPDATE peers SET backend_status = 'degraded', backend_error = 'socket hang up' WHERE id = ?",
+            (broken_bot,),
+        )
+
+    @property
+    def human_id(self) -> str:
+        row = self.sqlite_one(
+            "SELECT id FROM peers WHERE LOWER(role) = 'human' ORDER BY last_seen DESC LIMIT 1"
+        )
+        assert row is not None
+        return str(row[0])
+
+    def test_autonomous_briefing_isolates_ops_watch_count(self) -> None:
+        self._use_autonomous_llm()
+        self._create_ops_signals()
+
+        status, payload = self.request("GET", "/api/hubbot/briefing")
+        self.assertEqual(status, 200, payload)
+        briefing = payload["briefing"]
+        self.assertEqual(briefing["mode"], "autonomous")
+        self.assertEqual(briefing["needs_you_count"], 0, briefing)
+        self.assertGreaterEqual(briefing["ops_watch_count"], 3, briefing)
+        self.assertGreaterEqual(len(briefing["stalled_tasks"]), 1)
+        self.assertGreaterEqual(len(briefing["degraded_bots"]), 1)
+        self.assertGreaterEqual(len(briefing["unanswered_rooms"]), 1)
+        self.assertIn("허브봇 자율 감시", briefing["summary"])
+
+        # One human-decision approval is the ONLY thing that moves needs_you_count.
+        approval_bot = self.create_peer("ApproverBot")
+        status, approval = self.request(
+            "POST",
+            "/api/approvals",
+            {"requester_id": approval_bot, "title": "검토 승인", "summary": "확인"},
+        )
+        self.assertEqual(status, 201, approval)
+        status, payload = self.request("GET", "/api/hubbot/briefing")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["briefing"]["needs_you_count"], 1)
+        self.assertGreaterEqual(payload["briefing"]["ops_watch_count"], 3)
+        self.assertIn("승인 대기 1건", payload["briefing"]["summary"])
+
+    def test_stage1_briefing_counts_all_alerts(self) -> None:
+        # No LLM configured: stage-1 keeps the legacy sum of every alert.
+        self._create_ops_signals()
+        status, payload = self.request("GET", "/api/hubbot/briefing")
+        self.assertEqual(status, 200, payload)
+        briefing = payload["briefing"]
+        self.assertEqual(briefing["mode"], "builtin_stage1")
+        self.assertGreaterEqual(briefing["needs_you_count"], 3, briefing)
+        self.assertEqual(
+            briefing["needs_you_count"],
+            briefing["ops_watch_count"],
+        )
+        self.assertIn("지금 확인 필요", briefing["summary"])
+
+
+class ManualInspectionScanTests(HubBotOpsTestCase):
+    """A user-tapped `force:true` scan always ends in a real report, never silence."""
+
+    MECHANICAL_TEMPLATE = "🐝 확인이 필요한 항목"
+
+    def _use_mock_llm(self, responses: list[dict[str, Any]]) -> MockLLMServer:
+        mock = MockLLMServer(responses=responses)
+        self.mock_servers.append(mock)
+        status, payload = self.put_config(
+            {
+                "provider": "openai",
+                "api_key": "sk-test-manual-inspection-123456",
+                "base_url": mock.base_url,
+                "model": "gpt-test",
+                "confirm_before_action": False,
+            }
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["mode"], "autonomous")
+        return mock
+
+    def test_forced_scan_with_zero_alerts_still_delegates_and_reports(self) -> None:
+        report = "현재 모든 봇과 업무가 정상입니다. 멈춤 의심 업무도 없습니다."
+        self._use_mock_llm([_openai_text(report)])
+
+        status, scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True, "force": True},
+        )
+        self.assertEqual(status, 200, scan)
+        self.assertFalse(scan["posted"])
+        self.assertIsNone(scan["message"])
+        self.assertEqual(scan["fresh_alerts"], [])
+        self.assertTrue(scan["delegated_to_background"])
+        self.assertTrue(scan["report_requested"])
+
+        _wait_for(lambda: self.messages(), timeout=10.0, description="manual inspection report")
+        posted = self.messages()
+        self.assertEqual(len(posted), 1, posted)
+        self.assertEqual(posted[0]["from_id"], "hubbot")
+        self.assertEqual(posted[0]["text"], report)
+        self.assertNotIn(self.MECHANICAL_TEMPLATE, posted[0]["text"])
+
+    def test_forced_scan_silent_llm_still_posts_clean_fallback(self) -> None:
+        self._use_mock_llm([_openai_text("[SILENT]")])
+
+        status, scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True, "force": True},
+        )
+        self.assertEqual(status, 200, scan)
+        self.assertTrue(scan["delegated_to_background"])
+        self.assertTrue(scan["report_requested"])
+
+        _wait_for(lambda: self.messages(), timeout=10.0, description="fallback inspection report")
+        posted = self.messages()
+        self.assertEqual(len(posted), 1, posted)
+        self.assertEqual(posted[0]["from_id"], "hubbot")
+        self.assertTrue(posted[0]["text"].startswith("점검 결과: "), posted[0]["text"])
+        self.assertNotIn(self.MECHANICAL_TEMPLATE, posted[0]["text"])
+        self.assertNotIn("[SILENT]", posted[0]["text"])
 
 
 if __name__ == "__main__":
