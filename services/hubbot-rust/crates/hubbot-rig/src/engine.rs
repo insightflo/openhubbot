@@ -1351,7 +1351,9 @@ impl HubBotEngine {
                 detached: false,
             },
             Ok(Err(error)) => match error {
-                TurnExecutionError::Cancelled => HubBotTurnResponse::accepted_without_text(true),
+                // A cancelled turn is not a detach: no background job was
+                // spawned, so the follow-up caller sees a clean ack.
+                TurnExecutionError::Cancelled => HubBotTurnResponse::accepted_without_text(false),
                 other if other.should_fallback_to_bun() => HubBotTurnResponse::fallback(),
                 other => {
                     if voice_call {
@@ -1758,7 +1760,6 @@ impl HubBotEngine {
                 last_text = response.text.clone();
             }
 
-            entered_work_phase.store(true, Ordering::SeqCst);
             let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
             let mut results_by_index: Vec<Option<LlmToolResult>> = vec![None; round_calls.len()];
             let mut parsed = Vec::new();

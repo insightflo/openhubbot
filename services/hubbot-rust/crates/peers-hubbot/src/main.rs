@@ -370,6 +370,7 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hubbot_rig::jobs::HubBotJobKind;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -1006,7 +1007,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn router_auto_detaches_running_work_and_answers_new_message() {
+    async fn router_cancels_slow_read_only_turn_and_answers_new_message() {
         let llm = MockHttpServer::start(|request| {
             if request.body.contains("두 번째 질문") {
                 MockResponse::json(openai_text("두 번째 즉시 답변"))
@@ -1044,6 +1045,7 @@ mod tests {
         };
         let dir = TestTempDir::new();
         let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let engine = Arc::clone(&state.engine);
         let (base, task) = start_app(state).await;
         let http = client();
 
@@ -1086,18 +1088,41 @@ mod tests {
             "second turn blocked for {elapsed:?}"
         );
 
-        wait_for(
-            || {
-                broker.requests().iter().any(|request| {
-                    request.method == "POST"
-                        && request.path == "/api/hubbot/internal/post"
-                        && request.body.contains("첫 작업 완료")
-                })
-            },
-            "detached background completion report",
-        )
-        .await;
-        let _ = first_task.await;
+        // A slow read-only lookup never enters the work phase, so the rapid
+        // follow-up must cancel the first turn cleanly: no detached job, no
+        // competing background completion report.
+        let first = first_task
+            .await
+            .expect("first join")
+            .expect("first response");
+        assert_eq!(first.status(), 200);
+        let first_body: Value = first.json().await.expect("first json");
+        assert_eq!(first_body["ok"], true, "cancelled turn ack: {first_body}");
+        assert_eq!(
+            first_body["detached"], false,
+            "read-only turn must be cancelled, not detached: {first_body}"
+        );
+        // Give the cancelled 700ms tool call ample time to wrongly finish.
+        sleep(Duration::from_millis(900)).await;
+        assert!(
+            !broker.requests().iter().any(|request| {
+                request.method == "POST"
+                    && request.path == "/api/hubbot/internal/post"
+                    && request.body.contains("첫 작업 완료")
+            }),
+            "cancelled read-only turn must not post a completion report"
+        );
+        let detached_jobs = engine
+            .pool()
+            .list_jobs(None, 100)
+            .expect("list jobs")
+            .into_iter()
+            .filter(|job| job.kind == HubBotJobKind::DetachedTurn)
+            .count();
+        assert_eq!(
+            detached_jobs, 0,
+            "rapid follow-up must not detach a read-only turn"
+        );
         task.abort();
     }
 }
