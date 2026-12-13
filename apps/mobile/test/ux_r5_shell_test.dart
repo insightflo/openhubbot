@@ -46,11 +46,24 @@ class _R5ShellHarness {
     bool includeApprovals = true,
     bool includeUnread = true,
   }) {
-    final now = DateTime.now().toUtc();
-    final todayIso = now.subtract(const Duration(minutes: 25)).toIso8601String();
-    final yesterdayIso = now.subtract(const Duration(days: 1, hours: 1)).toIso8601String();
-    final thisWeekIso = now.subtract(const Duration(days: 4)).toIso8601String();
-    final olderIso = now.subtract(const Duration(days: 20)).toIso8601String();
+    final nowLocal = DateTime.now();
+    final startOfToday = DateTime(nowLocal.year, nowLocal.month, nowLocal.day);
+    final todayLocal = nowLocal.difference(startOfToday) >= const Duration(minutes: 25)
+        ? nowLocal.subtract(const Duration(minutes: 25))
+        : startOfToday;
+    final todayIso = todayLocal.toUtc().toIso8601String();
+    final yesterdayIso = startOfToday
+        .subtract(const Duration(hours: 12))
+        .toUtc()
+        .toIso8601String();
+    final thisWeekIso = startOfToday
+        .subtract(const Duration(days: 3, hours: 12))
+        .toUtc()
+        .toIso8601String();
+    final olderIso = startOfToday
+        .subtract(const Duration(days: 20))
+        .toUtc()
+        .toIso8601String();
 
     peers = <Map<String, dynamic>>[
       {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
@@ -328,6 +341,28 @@ void main() {
       expect(formatTaskRelativeAge(now.subtract(const Duration(days: 2)), now: now, isEnglish: true), '2d ago');
       expect(formatTaskRelativeAge(now.subtract(const Duration(days: 14)), now: now, isEnglish: true), '2w ago');
       expect(formatTaskRelativeAge(now.subtract(const Duration(days: 65)), now: now, isEnglish: true), '2mo ago');
+    });
+
+    test('midnight-anchored fixtures stay in their buckets at 00:10 and 00:53 (regression)', () {
+      for (final minute in [10, 53]) {
+        final now = DateTime(2026, 12, 9, 0, minute);
+        final startOfToday = DateTime(now.year, now.month, now.day);
+        final todayLocal = now.difference(startOfToday) >= const Duration(minutes: 25)
+            ? now.subtract(const Duration(minutes: 25))
+            : startOfToday;
+        final today = todayLocal;
+        final yesterday = startOfToday.subtract(const Duration(hours: 12));
+        final thisWeek = startOfToday.subtract(const Duration(days: 3, hours: 12));
+        final older = startOfToday.subtract(const Duration(days: 20));
+        expect(classifyTaskTimelineBucket(today, now: now), 'today',
+            reason: 'today fixture escaped bucket at 00:$minute');
+        expect(classifyTaskTimelineBucket(yesterday, now: now), 'yesterday',
+            reason: 'yesterday fixture escaped bucket at 00:$minute');
+        expect(classifyTaskTimelineBucket(thisWeek, now: now), 'this_week',
+            reason: 'this_week fixture escaped bucket at 00:$minute');
+        expect(classifyTaskTimelineBucket(older, now: now), 'older',
+            reason: 'older fixture escaped bucket at 00:$minute');
+      }
     });
 
     testWidgets(
