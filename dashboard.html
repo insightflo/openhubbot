@@ -1123,6 +1123,7 @@ body.board-mode #workspace,body.board-mode #instrumentsBar,body.board-mode #view
 .hubbot-needs-summary{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;line-height:1.3;color:inherit}
 .hubbot-needs-acts{flex:0 0 auto;display:flex;align-items:center;gap:5px;flex-wrap:nowrap}
 .hubbot-needs-bar .hubbot-needs-pill{min-height:24px;padding:2px 8px;border-radius:var(--r-pill);border:1px solid var(--warn-border);background:transparent;color:inherit;font-size:10.5px;font-weight:700}
+.hubbot-needs-bar .hubbot-needs-pill.is-accent{border-color:var(--amber);background:color-mix(in srgb,var(--amber) 14%,transparent)}
 .hubbot-needs-toggle{display:inline-flex;align-items:center;gap:4px;width:auto;min-height:24px;padding:2px 9px;border-radius:var(--r-pill);border:1px solid var(--warn-border);background:transparent;color:inherit;font-size:11px;font-weight:700;white-space:nowrap}
 .hubbot-needs-chev{font-size:12px;line-height:1}
 .hubbot-needs-dismiss{width:22px;height:22px;padding:0;border-radius:var(--r-pill);border-color:transparent;background:transparent;color:inherit;font-size:13px;line-height:1}
@@ -4107,6 +4108,7 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
     <button type="button" id="hubbotNeedsYouDismissBtn" class="hubbot-needs-dismiss" aria-label="확인 필요 요약 닫기" title="확인 필요 요약 닫기">×</button>
    </div>
    <div id="hubbotNeedsYouActs" class="hubbot-needs-acts">
+    <button type="button" id="hubbotNeedsYouApprovalJumpBtn" class="hubbot-needs-pill is-accent" aria-label="승인 카드 열기" title="승인 카드 열기" hidden><span class="kub-lbl">승인 카드 열기 ›</span></button>
     <button type="button" id="hubbotNeedsYouScanBtn" class="hubbot-needs-pill"><span class="kub-ico-slot" data-kub-ico="refresh" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">지금 점검</span></button>
     <button type="button" id="hubbotNeedsYouMemBtn" class="hubbot-needs-pill"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">공유 규칙 (0)</span></button>
     <button type="button" id="hubbotNeedsYouMissionBtn" class="hubbot-needs-pill"><span class="kub-ico-slot" data-kub-ico="rocket" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">미션 (0)</span></button>
@@ -30571,15 +30573,34 @@ function hubBotNeedsCount(hb) {
 function normalizeHubBotBriefing(raw) {
  const outer = hubBotPlainObject(raw) || {};
  const src = hubBotPlainObject(outer.briefing) || outer;
+ const approvalsRaw = Array.isArray(src.pending_approvals) ? src.pending_approvals : [];
+ const pendingApprovals = approvalsRaw.length || hubBotCount(src.pending_approvals);
+ const stalledTasks = Array.isArray(src.stalled_tasks) ? src.stalled_tasks.length : hubBotCount(src.stalled_tasks);
+ const degradedBots = Array.isArray(src.degraded_bots) ? src.degraded_bots.length : hubBotCount(src.degraded_bots);
+ const unansweredRooms = Array.isArray(src.unanswered_rooms) ? src.unanswered_rooms.length : hubBotCount(src.unanswered_rooms);
+ const approvalItems = approvalsRaw.map(item => {
+  const obj = hubBotPlainObject(item) || {};
+  return {
+   id: text(obj.id || obj.approval_id).trim(),
+   title: text(obj.title || obj.label || obj.summary).trim(),
+   peer_id: text(obj.peer_id || obj.requester_id).trim(),
+   peer_name: text(obj.peer_name || obj.requester_name).trim(),
+   requester_id: text(obj.requester_id).trim(),
+   room_id: text(obj.room_id || obj.source_room_id).trim(),
+   source_room_id: text(obj.source_room_id).trim(),
+  };
+ });
  return {
   generated_at: text(src.generated_at).trim(),
   needs_you_count: hubBotCount(src.needs_you_count),
   summary: text(src.summary).trim(),
-  pending_approvals: hubBotCount(src.pending_approvals),
-  stalled_tasks: hubBotCount(src.stalled_tasks),
-  degraded_bots: hubBotCount(src.degraded_bots),
-  unanswered_rooms: hubBotCount(src.unanswered_rooms),
+  pending_approvals: pendingApprovals,
+  stalled_tasks: stalledTasks,
+  degraded_bots: degradedBots,
+  unanswered_rooms: unansweredRooms,
   idle_bots: hubBotCount(src.idle_bots),
+  ops_watch_count: hubBotCount(src.ops_watch_count) || (stalledTasks + degradedBots + unansweredRooms),
+  pending_approval_items: approvalItems,
  };
 }
 function normalizeHubBotMemory(raw, fallbackId = '') {
@@ -31578,6 +31599,15 @@ function renderHubBotNeedsYouBar() {
  const memCount = hubBotSnapshotNumber('active_memories_count') || hubBotMemoriesCache.filter(m => m.active).length;
  const missionCount = hubBotSnapshotNumber('running_missions_count') || hubBotMissionsCache.filter(m => m.status === 'running').length;
  setKubBtnLabel('hubbotNeedsYouScanBtn', t('지금 점검', 'Scan now'));
+ const jumpBtn = $('hubbotNeedsYouApprovalJumpBtn');
+ if (jumpBtn) {
+  const items = briefing && Array.isArray(briefing.pending_approval_items) ? briefing.pending_approval_items : [];
+  jumpBtn.hidden = items.length === 0;
+  const jumpLbl = items.length === 1 ? t('승인 카드 열기 ›', 'Open approval ›') : t('승인 카드 열기 (' + items.length + ') ›', 'Open approvals (' + items.length + ') ›');
+  setKubBtnLabel(jumpBtn, jumpLbl);
+  jumpBtn.setAttribute('aria-label', jumpLbl);
+  jumpBtn.title = jumpLbl;
+ }
  setKubBtnLabel('hubbotNeedsYouMemBtn', t('공유 규칙 (' + memCount + ')', 'Rules (' + memCount + ')'));
  setKubBtnLabel('hubbotNeedsYouMissionBtn', t('미션 (' + missionCount + ')', 'Missions (' + missionCount + ')'));
  setKubBtnLabel('hubbotNeedsYouRoutineBtn', t('루틴 (' + hubBotRoutinesCache.length + ')', 'Routines (' + hubBotRoutinesCache.length + ')'));
@@ -31627,7 +31657,11 @@ async function scanHubBotWatchdog() {
   if (res) {
    hubBotBriefingCache = normalizeHubBotBriefing(res.briefing || res);
    hubBotBriefingAt = Date.now();
-   showToast(text(res.message).trim() || t('점검을 마쳤습니다.', 'Scan complete.'), 'success');
+   if ((res.report_requested || res.delegated_to_background) && !text(res.message).trim()) {
+    showToast(t('허브봇에게 실시간 점검·보고를 요청했습니다. 잠시 후 대화방에 보고가 올라옵니다.', 'Requested a live HubBot inspection report in chat.'), 'success');
+   } else {
+    showToast(text(res.message).trim() || t('점검을 마쳤습니다.', 'Scan complete.'), 'success');
+   }
    await refresh();
   } else {
    showToast(t('이 허브는 능동 점검을 지원하지 않습니다.', 'This hub does not support proactive scans.'), 'warn');
@@ -33221,6 +33255,27 @@ if ($('hubbotAuthCopyCodeBtn')) $('hubbotAuthCopyCodeBtn').addEventListener('cli
  try { await navigator.clipboard.writeText(code); showToast(t('인증 코드를 복사했습니다.', 'Authorization code copied.'), 'success'); } catch {}
 });
 if ($('hubbotNeedsYouScanBtn')) $('hubbotNeedsYouScanBtn').addEventListener('click', () => { void scanHubBotWatchdog(); });
+if ($('hubbotNeedsYouApprovalJumpBtn')) $('hubbotNeedsYouApprovalJumpBtn').addEventListener('click', () => {
+ let item = null;
+ const cachedItems = (hubBotBriefingCache && Array.isArray(hubBotBriefingCache.pending_approval_items)) ? hubBotBriefingCache.pending_approval_items : [];
+ item = cachedItems.length ? cachedItems[0] : null;
+ if (!item && displayed && Array.isArray(displayed.approvals)) {
+  const fallback = displayed.approvals.find(a => a && a.status === 'pending') || null;
+  if (fallback) {
+   item = {
+    room_id: text(fallback.room_id || fallback.source_room_id).trim(),
+    source_room_id: text(fallback.source_room_id).trim(),
+    peer_id: text(fallback.peer_id || fallback.requester_id).trim(),
+    requester_id: text(fallback.requester_id).trim(),
+   };
+  }
+ }
+ if (!item) return;
+ const peerId = text(item.peer_id).trim();
+ const requesterId = text(item.requester_id).trim();
+ const targetRoom = text(item.room_id).trim() || text(item.source_room_id).trim() || (peerId ? 'direct:' + peerId : (requesterId ? 'direct:' + requesterId : 'all'));
+ openMessengerRoom(targetRoom);
+});
 if ($('hubbotNeedsYouMemBtn')) $('hubbotNeedsYouMemBtn').addEventListener('click', () => { void openHubBotSettingsDialog($('hubbotNeedsYouMemBtn'), 'hubbotTabMemories'); });
 if ($('hubbotNeedsYouMissionBtn')) $('hubbotNeedsYouMissionBtn').addEventListener('click', () => { void openHubBotSettingsDialog($('hubbotNeedsYouMissionBtn'), 'hubbotTabMissions'); });
 if ($('hubbotNeedsYouToggle')) $('hubbotNeedsYouToggle').addEventListener('click', () => {
