@@ -39,6 +39,9 @@ class ConnectionTestResult {
   final AuthGateType authGate;
 }
 
+/// Outcome of `DELETE /api/messages/<id>` from the hub.
+enum CancelPendingResult { cancelled, alreadyDelivered, notFound }
+
 /// Server/local snapshot of completed task rooms hidden from the chat list.
 class HiddenTaskRoomPrefs {
   const HiddenTaskRoomPrefs({
@@ -1658,20 +1661,29 @@ class HubApiClient {
     }
   }
 
-  /// Cancels an undelivered queued message (`DELETE /api/messages/<id>`).
-  ///
-  /// Returns `true` on 2xx, `false` on 409 (`already_delivered`) or 404.
-  Future<bool> cancelPendingMessage(int messageId) async {
+  /// Cancels an undelivered queued message (`DELETE /api/messages/<id>`),
+  /// distinguishing the hub's outcomes so callers can reconcile local state:
+  /// 2xx -> [CancelPendingResult.cancelled], 409 (`already_delivered`) ->
+  /// [CancelPendingResult.alreadyDelivered], 404 (`not_found`) ->
+  /// [CancelPendingResult.notFound]. Other errors are rethrown.
+  Future<CancelPendingResult> cancelPendingMessageDetailed(
+    int messageId,
+  ) async {
     try {
       await _requestJson('DELETE', '/api/messages/$messageId');
-      return true;
+      return CancelPendingResult.cancelled;
     } on HubApiException catch (e) {
-      if (e.statusCode == 409 || e.statusCode == 404) {
-        return false;
-      }
+      if (e.statusCode == 409) return CancelPendingResult.alreadyDelivered;
+      if (e.statusCode == 404) return CancelPendingResult.notFound;
       rethrow;
     }
   }
+
+  /// Backward-compatible boolean wrapper around
+  /// [cancelPendingMessageDetailed]: `true` only on a successful cancel.
+  Future<bool> cancelPendingMessage(int messageId) async =>
+      (await cancelPendingMessageDetailed(messageId)) ==
+      CancelPendingResult.cancelled;
 
   /// Queries whether LiveKit Inference Deepgram Nova-3 STT is configured on
   /// this hub (`GET /api/voice/config`). Tolerates older hubs cleanly.
