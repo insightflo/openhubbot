@@ -102,6 +102,7 @@ import {
   type HubBotWatchdogSettings,
   type HubBotWatchdogState,
   type SharedMemoryCard,
+  type SharedMemoryInput,
 } from "./hubbot_ops";
 import {
   HubBotSkillsError,
@@ -3607,7 +3608,13 @@ function handleHubBotBotReport(input: {
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   const botName = hubBotPeerLabel(input.from_id) || input.from_alias || input.from_id;
-  processHubBotBotReport({ botId: input.from_id, botName, text, reportMessageId: id });
+  void processHubBotBotReport({
+    botId: input.from_id,
+    botName,
+    text,
+    reportMessageId: id,
+    roomId: `direct:${input.from_id}`,
+  });
   return {
     ok: true,
     message_id: id,
@@ -3809,19 +3816,79 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
   return Response.json(result.data, { status: result.status, headers: { "Cache-Control": "no-store" } });
 }
 
+/** Context diet: only the last N `direct:hubbot` messages, each clipped. */
+const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES = 12;
+const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS = 400;
+const HUBBOT_INTERNAL_CONTEXT_DONE_TASKS = 5;
+const HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS = 280;
+
+/**
+ * Last {@link HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES} `direct:hubbot`
+ * messages (newest-first, text clipped). Replaces the previous 100-message
+ * global cross-room dump (~70KB) with a ~2KB cold-start history that still
+ * gives Rust HubBot exactly the room it needs when `request.history` is empty.
+ */
+function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES): MessageWithAttachments[] {
+  const safeLimit = Math.min(50, Math.max(1, Math.round(limit)));
+  const rows = db.query(
+    `${messageProjection} WHERE m.room_id = ? ORDER BY m.id DESC LIMIT ?`,
+  ).all(HUBBOT_ROOM_ID, safeLimit) as MessageRow[];
+  return rows.map(toMessage).map((message) => ({
+    ...message,
+    text: clipTaskSnippet(message.text ?? "", HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS),
+  }));
+}
+
+/** Context diet: every non-done task + the newest N done tasks, clipped. */
+function slimInternalContextTasks(): TaskPublic[] {
+  const all = listTasks(500);
+  // `listTasks` orders done tasks last, newest-first inside the group.
+  const open = all.filter((task) => task.status !== "done");
+  const done = all.filter((task) => task.status === "done").slice(0, HUBBOT_INTERNAL_CONTEXT_DONE_TASKS);
+  const clipDescription = (task: TaskPublic): TaskPublic => ({
+    ...task,
+    description: clipTaskSnippet(task.description ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS),
+  });
+  return [...open, ...done].map(clipDescription);
+}
+
+/** Context diet: every room except hidden completed `task:*` rooms. */
+function listInternalContextRooms(): ChatRoomPublic[] {
+  const hidden = new Set(readHiddenTaskRoomPrefs().hidden_room_ids);
+  if (!hidden.size) return listChatRooms();
+  return listChatRooms().filter((room) => !hidden.has(room.id));
+}
+
+/** Operator-facing hub settings surfaced to Rust HubBot (additive context key). */
+function hubBotInternalHubSettings(): {
+  auto_task_enabled: boolean;
+  auto_split_task_enabled: boolean;
+  auto_hide_completed: boolean;
+} {
+  return {
+    auto_task_enabled: isAutoTaskEnabled(),
+    auto_split_task_enabled: isAutoSplitTaskEnabled(),
+    auto_hide_completed: readHiddenTaskRoomPrefs().auto_hide_completed,
+  };
+}
+
 function buildHubBotInternalContext(): Record<string, unknown> {
   const config = loadHubBotConfig(hubBotSettingStore);
   return {
     config: publicHubBotConfig(hubBotSettingStore),
     mode: deriveHubBotMode(config),
     peers: hubBotHostObject.listPeers(),
-    tasks: listTasks(500),
-    rooms: listChatRooms(),
+    tasks: slimInternalContextTasks(),
+    rooms: listInternalContextRooms(),
     memories: hubBotOps.listMemories(false),
     skills: hubBotSkills.listSkills(),
     routines: hubBotRoutines.listRoutines({ includeRuns: true, runsLimit: HUBBOT_ROUTINE_KEEP_RUNS }),
     briefing: hubBotOps.computeBriefing(),
-    recent_messages: recentMessages(100),
+    recent_messages: recentDirectHubBotMessages(),
+    // Additive mighty-ops context keys (strictly optional for older clients).
+    pending_approvals: listHumanApprovals(50, "pending"),
+    hub_settings: hubBotInternalHubSettings(),
+    dossiers: hubBotOps.listDossierMemories(),
   };
 }
 
@@ -3842,27 +3909,189 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   return { ok: true, message_id: id };
 }
 
+/** Hides every completed `task:*` room (shared merge point; idempotent). */
+function hideAllCompletedTaskRooms(): { hidden_room_ids: string[]; added_count: number } {
+  const next = mergeHiddenTaskRoomIds(doneTaskRoomIds());
+  broadcastSnapshot();
+  return { hidden_room_ids: next.hidden_room_ids, added_count: next.added_count };
+}
+
+/**
+ * `GET /api/hubbot/internal/self-audit`: one durable ops-health snapshot for
+ * the mighty-ops loop. Purely additive keys; nothing here mutates state.
+ */
+async function handleHubBotSelfAuditRoute(): Promise<Response> {
+  const runtime = hubBotRuntime();
+  let rustHealth: unknown = null;
+  if (runtime === "rust") {
+    const probe = await callRustHubBot<unknown>("GET", "/health", undefined, { timeoutMs: 1_500 });
+    rustHealth = probe.ok && probe.status >= 200 && probe.status < 300
+      ? probe.data
+      : { ok: false, error: probe.ok ? `http_${probe.status}` : probe.error };
+  }
+  const peers = hubBotHostObject.listPeers();
+  const hostPeers = peers.filter((peer) => classifyHubBotPeerCategory(peer) === "host");
+  const staleCutoffMs = Date.now() - Math.max(1, STALE_PEER_TIMEOUT_MS);
+  const hostLabel = (peer: HubBotPeerView): string => peerLabel(peer) || peer.alias || peer.id;
+  const staleHosts = hostPeers
+    .filter((peer) => {
+      const stamp = Date.parse(String((peer as HubBotPeerView & { last_seen?: string | null }).last_seen ?? "").trim());
+      return !Number.isFinite(stamp) || stamp < staleCutoffMs;
+    })
+    .map((peer) => ({ id: peer.id, name: hostLabel(peer) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const disconnectedHosts = hostPeers
+    .filter((peer) => (peer.status ?? "online") === "offline")
+    .map((peer) => ({ id: peer.id, name: hostLabel(peer) }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  const routineFailures = hubBotRoutines
+    .listRoutines({ includeRuns: false })
+    .filter((routine) => (Number(routine.consecutive_failures) || 0) > 0 || routine.last_status === "error")
+    .map((routine) => ({
+      id: routine.id,
+      title: routine.title,
+      consecutive_failures: Number(routine.consecutive_failures) || 0,
+      last_status: routine.last_status,
+      last_summary: clipTaskSnippet(routine.last_summary ?? "", 200),
+    }));
+  const hiddenRoomIds = new Set(readHiddenTaskRoomPrefs().hidden_room_ids);
+  const hideableCompletedRooms = doneTaskRoomIds().filter((roomId) => !hiddenRoomIds.has(roomId)).length;
+  const memoryHygiene = hubBotOps.getMemoryHygiene();
+  return Response.json(
+    {
+      ok: true,
+      generated_at: new Date().toISOString(),
+      hub_version: HUB_VERSION,
+      runtime,
+      hub_settings: hubBotInternalHubSettings(),
+      stale_hosts: staleHosts,
+      disconnected_hosts: disconnectedHosts,
+      routine_failures: routineFailures,
+      active_suppressions: memoryHygiene.suppression_count,
+      memory_hygiene: memoryHygiene,
+      pending_approvals_count: countPendingApprovals(),
+      hideable_completed_rooms_count: hideableCompletedRooms,
+      rust_health: rustHealth,
+    },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
+const HUBBOT_INTERNAL_SETTING_KEYS = [
+  "auto_task_enabled",
+  "auto_split_task_enabled",
+  "auto_hide_completed",
+  "hide_completed_rooms",
+] as const;
+
+/**
+ * `POST /api/hubbot/internal/settings`: safely updates the three operator hub
+ * settings and optionally hides every completed task room in one call.
+ * Unknown keys and non-boolean values are rejected; nothing else mutates.
+ */
+async function handleHubBotInternalSettingsRoute(req: Request): Promise<Response> {
+  const body = await readJsonObject(req, { allowEmpty: true });
+  for (const key of HUBBOT_INTERNAL_SETTING_KEYS) {
+    if (key in body && typeof body[key] !== "boolean") {
+      throw new RequestValidationError(`${key} must be a boolean`);
+    }
+  }
+  if ("auto_task_enabled" in body) setAutoTaskEnabled(body.auto_task_enabled === true);
+  if ("auto_split_task_enabled" in body) setAutoSplitTaskEnabled(body.auto_split_task_enabled === true);
+  if ("auto_hide_completed" in body) {
+    const current = readHiddenTaskRoomPrefs();
+    writeHiddenTaskRoomPrefs({
+      hidden_room_ids: current.hidden_room_ids,
+      auto_hide_completed: body.auto_hide_completed === true,
+    });
+  }
+  let hiddenAddedCount = 0;
+  if (body.hide_completed_rooms === true) {
+    hiddenAddedCount = hideAllCompletedTaskRooms().added_count;
+  }
+  broadcastSnapshot();
+  return Response.json({
+    ok: true,
+    hub_settings: hubBotInternalHubSettings(),
+    hidden_added_count: hiddenAddedCount,
+  });
+}
+
+/**
+ * `GET /api/hubbot/rooms/search`: FTS5-backed message search over every room
+ * with optional `room_id` / `from_id` / `since_hours` / `limit` filters.
+ */
+function handleHubBotRoomMessageSearchRoute(url: URL): Response {
+  const query = (url.searchParams.get("q") ?? "").trim();
+  if (!query) throw new RequestValidationError("q must not be empty");
+  const roomId = (url.searchParams.get("room_id") ?? "").trim();
+  const fromId = (url.searchParams.get("from_id") ?? "").trim();
+  const sinceHoursRaw = (url.searchParams.get("since_hours") ?? "").trim();
+  let sinceHours: number | undefined;
+  if (sinceHoursRaw) {
+    sinceHours = Number(sinceHoursRaw);
+    if (!Number.isFinite(sinceHours) || sinceHours <= 0) {
+      throw new RequestValidationError("since_hours must be a positive number");
+    }
+  }
+  const limitRaw = (url.searchParams.get("limit") ?? "").trim();
+  let limit: number | undefined;
+  if (limitRaw) {
+    limit = Number(limitRaw);
+    if (!Number.isFinite(limit) || limit < 1) {
+      throw new RequestValidationError("limit must be a positive integer");
+    }
+  }
+  const hits = searchRoomMessagesFromHub(query, {
+    ...(roomId ? { room_id: roomId } : {}),
+    ...(fromId ? { from_id: fromId } : {}),
+    ...(sinceHours !== undefined ? { since_hours: sinceHours } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  });
+  return Response.json(
+    { ok: true, query, hits },
+    { headers: { "Cache-Control": "no-store" } },
+  );
+}
+
 /**
  * Zero-loop bot report relay: HubBot NEVER answers the bot. It only posts a
  * concise, fact-preserving CEO update in `direct:hubbot` (which also becomes
  * conversation history HubBot immediately sees on the next human turn).
+ *
+ * Rust-first digestion: when `HUBBOT_RUNTIME=rust`, the report is forwarded to
+ * the Rust sidecar's `POST /internal/bot-report`. ONLY when the sidecar answers
+ * 2xx with `digested === true` does HubBot skip the raw `📩 보고 도착` relay —
+ * Bun mode, an unreachable sidecar, or `digested !== true` all fall back to the
+ * exact legacy relay so no bot report is ever lost.
  */
-function processHubBotBotReport(input: {
+async function processHubBotBotReport(input: {
   botId: string;
   botName: string;
   text: string;
   reportMessageId: number;
-}): void {
+  /** Room the report lives in (bot's direct room), forwarded to Rust when known. */
+  roomId?: string;
+}): Promise<void> {
   try {
     const report = (input.text ?? "").trim();
     if (!report) return;
     if (hubBotRuntime() === "rust") {
-      void callRustHubBot("POST", "/internal/bot-report", {
+      const rustResult = await callRustHubBot<{ digested?: unknown }>("POST", "/internal/bot-report", {
         bot_id: input.botId,
         bot_name: input.botName,
         text: report,
         report_message_id: input.reportMessageId,
-      }, { timeoutMs: hubBotRustTimeoutMs(5_000) }).catch(() => { });
+        room_id: input.roomId ?? null,
+      }, { timeoutMs: hubBotRustTimeoutMs(5_000) });
+      if (
+        rustResult.ok
+        && rustResult.status >= 200
+        && rustResult.status < 300
+        && rustResult.data?.digested === true
+      ) {
+        return; // Rust fully digested the report; no raw relay needed.
+      }
     }
     const recipient = resolvePrimaryHumanRecipient();
     if (recipient.id === input.botId) return;
@@ -4367,6 +4596,15 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const body = await readJsonObject(req, { allowEmpty: true });
     return Response.json(postHubBotInternalMessage(body));
   }
+  if (method === "GET" && sub === "/internal/self-audit") {
+    return await handleHubBotSelfAuditRoute();
+  }
+  if (method === "POST" && sub === "/internal/settings") {
+    return await handleHubBotInternalSettingsRoute(req);
+  }
+  if (method === "GET" && sub === "/rooms/search") {
+    return handleHubBotRoomMessageSearchRoute(url);
+  }
   if (method === "GET" && sub === "/config") {
     const forceRefresh = (url.searchParams.get("refresh") ?? "") === "1";
     return Response.json(await hubBotConfigResponse(forceRefresh), { headers: { "Cache-Control": "no-store" } });
@@ -4629,6 +4867,26 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       memories: result.memories,
     });
   }
+  if (method === "GET" && sub === "/memories/search") {
+    const limitRaw = (url.searchParams.get("limit") ?? "").trim();
+    let limit: number | undefined;
+    if (limitRaw) {
+      limit = Number(limitRaw);
+      if (!Number.isFinite(limit) || limit < 1) {
+        throw new RequestValidationError("limit must be a positive integer");
+      }
+    }
+    const memories = hubBotOps.searchMemories({
+      q: url.searchParams.get("q") ?? undefined,
+      kind: url.searchParams.get("kind") ?? undefined,
+      scope: url.searchParams.get("scope") ?? undefined,
+      ...(limit !== undefined ? { limit } : {}),
+    });
+    return Response.json(
+      { ok: true, memories },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }
   if (sub === "/memories") {
     if (method === "GET") {
       const activeOnly = (url.searchParams.get("active_only") ?? "") === "1";
@@ -4643,6 +4901,16 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
         tags: Array.isArray(body.tags) ? body.tags : [],
         source_bot: typeof body.source_bot === "string" ? body.source_bot : "",
         active: body.active !== false,
+        // 3-tier memory pass-through: kind, provenance, TTL and supersede hints.
+        // `createMemory` normalizes every value (unknown kinds -> 'rule',
+        // non-numeric ids/TTLs -> null), so junk input can never poison a row.
+        ...(typeof body.kind === "string" ? { kind: body.kind as SharedMemoryInput["kind"] } : {}),
+        ...(body.verified !== undefined ? { verified: body.verified === true } : {}),
+        ...(body.source_message_id !== undefined ? { source_message_id: Number(body.source_message_id) } : {}),
+        ...(body.expires_at !== undefined ? { expires_at: Number(body.expires_at) } : {}),
+        ...(body.ttl_hours !== undefined ? { ttl_hours: Number(body.ttl_hours) } : {}),
+        ...(body.supersedes_id !== undefined ? { supersedes_id: Number(body.supersedes_id) } : {}),
+        ...(body.upsert_by_scope !== undefined ? { upsert_by_scope: body.upsert_by_scope === true } : {}),
       });
       broadcastSnapshot();
       return Response.json(hubBotMemoryResponse(memory), { status: 201 });
@@ -4940,6 +5208,48 @@ if (unansweredIdxRow && (!unansweredIdxRow.sql || !unansweredIdxRow.sql.includes
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_messages_unanswered ON messages(to_id, sent_at) WHERE delivered = 1 AND replied_at IS NULL AND unanswered_cleared_at IS NULL");
 db.run("UPDATE messages SET delivered = 1 WHERE delivered = 0 AND replied_at IS NOT NULL");
+
+// --- Message full-text search (SQLite FTS5, external-content table) ---
+
+/**
+ * Additive FTS5 index over `messages.text`. Kept in sync by INSERT/DELETE and
+ * `UPDATE OF text` triggers; the one-time backfill only runs when the index is
+ * still empty while `messages` already holds rows (fresh upgrade on a live DB).
+ * Every step is failure-tolerant: without FTS5 the search below transparently
+ * degrades to the bounded LIKE scan.
+ */
+function ensureMessagesFtsSchema(): void {
+  try {
+    db.run(
+      `CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+         text, content='messages', content_rowid='id', tokenize='unicode61'
+       )`,
+    );
+    db.run(`CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+      INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+    END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+    END`);
+    db.run(`CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF text ON messages BEGIN
+      INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+      INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+    END`);
+    const ftsCount = Number(
+      (db.query("SELECT COUNT(*) AS n FROM messages_fts").get() as { n: number } | null)?.n ?? 0,
+    );
+    const messageCount = Number(
+      (db.query("SELECT COUNT(*) AS n FROM messages").get() as { n: number } | null)?.n ?? 0,
+    );
+    if (ftsCount === 0 && messageCount > 0) {
+      db.run("INSERT INTO messages_fts(rowid, text) SELECT id, text FROM messages");
+    }
+  } catch {
+    // FTS5 unavailable in this build: message search stays on the LIKE path.
+  }
+}
+ensureMessagesFtsSchema();
+
 for (const [column, definition] of [
   ["kind", "TEXT NOT NULL DEFAULT 'peer'"],
   ["host_id", "TEXT"],
@@ -11659,14 +11969,66 @@ function hubBotPeerLabelMap(): Map<string, string> {
   return map;
 }
 
+/** Strips every FTS5-special / non-word character from a raw search token. */
+function sanitizeFtsToken(token: string): string {
+  return token.replace(/[^\p{L}\p{N}_]+/gu, "").toLowerCase();
+}
+
+/** Tokens usable as FTS5 prefix terms (≥2 chars after sanitization). */
+function buildMessageFtsTokens(query: string): string[] {
+  return (query ?? "")
+    .split(/\s+/)
+    .map((token) => sanitizeFtsToken(token))
+    .filter((token) => token.length >= 2);
+}
+
+const CJK_RE = /[\u1100-\u11FF\u3000-\u303F\u3040-\u30FF\u3400-\u4DBF\u4E00-\u9FFF\uAC00-\uD7A3\uF900-\uFAFF]/;
+
 /**
- * Safe parameterized LIKE search over the newest messages (optional room
- * filter). Bounded to the newest {@link HUBBOT_MESSAGE_SEARCH_WINDOW} rows so a
- * large hub can never turn one HubBot search into a full-table scan.
+ * True when a token can never become a usable FTS5 prefix term — pure symbol
+ * tokens ("?!") and single CJK characters — so only a substring LIKE scan can
+ * answer the query correctly. Korean searches are frequently substring-shaped
+ * (no spaces), which FTS5 whole-token/prefix matching cannot express.
+ */
+function messageSearchNeedsLikeFallback(query: string): boolean {
+  return (query ?? "")
+    .split(/\s+/)
+    .filter(Boolean)
+    .some((token) => {
+      const stripped = sanitizeFtsToken(token);
+      if (!stripped) return true;
+      if (CJK_RE.test(token) && stripped.length < 2) return true;
+      return false;
+    });
+}
+
+/** Resolves an optional `from_id` search filter to a concrete peer id. */
+function resolveMessageSearchFromId(raw: string | null | undefined): string {
+  const value = (raw ?? "").trim();
+  if (!value) return "";
+  try {
+    const resolved = resolveRecipient(value) ?? resolvePeer(value);
+    if (resolved?.id) return resolved.id;
+  } catch {
+    /* Unknown alias: fall back to the raw value (exact id match). */
+  }
+  return value;
+}
+
+/**
+ * Ranked message search behind HubBot's `search_messages` tool and
+ * `GET /api/hubbot/rooms/search`.
+ *
+ * Fast path: SQLite FTS5 (`messages_fts`) with sanitized prefix terms, ranked
+ * by `bm25(messages_fts)` with recency as the tie-breaker. Fallback: the safe
+ * parameterized LIKE scan over the newest {@link HUBBOT_MESSAGE_SEARCH_WINDOW}
+ * rows, used when FTS5 is unavailable, the query is substring-shaped (short
+ * CJK/symbol tokens), or FTS5 simply returns no hit. Optional `room_id`,
+ * `from_id` and `since_hours` filters apply on both paths.
  */
 function searchRoomMessagesFromHub(
   query: string,
-  opts: { room_id?: string; limit?: number } = {},
+  opts: { room_id?: string; from_id?: string; since_hours?: number; limit?: number } = {},
 ): HubBotMessageSearchHit[] {
   const needle = (query ?? "").trim();
   if (!needle) return [];
@@ -11675,28 +12037,63 @@ function searchRoomMessagesFromHub(
   const roomFilter = roomId ? buildRoomMessagesFilter(roomId) : null;
   if (roomFilter?.empty) return [];
   const roomClause = roomFilter ? ` AND (${roomFilter.whereSql})` : "";
-  const rows = db.query(
-    `SELECT m.id, m.room_id, m.from_id, m.from_alias, m.text, m.sent_at
-     FROM (SELECT id, room_id, from_id, to_id, from_alias, text, sent_at
-           FROM messages ORDER BY id DESC LIMIT ${HUBBOT_MESSAGE_SEARCH_WINDOW}) m
-     WHERE m.text LIKE ? ESCAPE '\\'${roomClause}
-     ORDER BY m.id DESC LIMIT ?`,
-  ).all(`%${escapeLikePattern(needle)}%`, ...(roomFilter?.params ?? []), limit) as Array<{
+  const fromId = resolveMessageSearchFromId(opts.from_id);
+  const fromClause = fromId ? " AND m.from_id = ?" : "";
+  const sinceHoursRaw = Number(opts.since_hours);
+  const sinceMs = Number.isFinite(sinceHoursRaw) && sinceHoursRaw > 0
+    ? Date.now() - Math.min(sinceHoursRaw, 8760) * 3_600_000
+    : null;
+  const sinceClause = sinceMs !== null ? " AND m.sent_at >= ?" : "";
+  const filterParams: Array<string | number> = [
+    ...(roomFilter?.params ?? []),
+    ...(fromId ? [fromId] : []),
+    ...(sinceMs !== null ? [new Date(sinceMs).toISOString()] : []),
+  ];
+  type SearchRow = {
     id: number;
     room_id: string | null;
     from_id: string;
     from_alias: string | null;
     text: string;
     sent_at: string;
-  }>;
+  };
   const labelById = hubBotPeerLabelMap();
-  return rows.map((row) => ({
-    id: row.id,
-    room_id: row.room_id ?? null,
-    from_name: labelById.get(row.from_id) ?? (row.from_alias || row.from_id),
-    text: clipTaskSnippet(row.text ?? "", 300),
-    sent_at: row.sent_at,
-  }));
+  const toHits = (rows: SearchRow[]): HubBotMessageSearchHit[] =>
+    rows.map((row) => ({
+      id: row.id,
+      room_id: row.room_id ?? null,
+      from_name: labelById.get(row.from_id) ?? (row.from_alias || row.from_id),
+      text: clipTaskSnippet(row.text ?? "", 320),
+      sent_at: row.sent_at,
+    }));
+
+  // 1) FTS5 fast path (skipped for substring-shaped queries).
+  const ftsTokens = buildMessageFtsTokens(needle);
+  if (ftsTokens.length && !messageSearchNeedsLikeFallback(needle)) {
+    try {
+      const rows = db.query(
+        `SELECT m.id, m.room_id, m.from_id, m.from_alias, m.text, m.sent_at,
+                bm25(messages_fts) AS fts_rank
+         FROM messages_fts JOIN messages m ON m.id = messages_fts.rowid
+         WHERE messages_fts MATCH ?${roomClause}${fromClause}${sinceClause}
+         ORDER BY fts_rank ASC, m.id DESC
+         LIMIT ?`,
+      ).all(`${ftsTokens.map((token) => `${token}*`).join(" ")}`, ...filterParams, limit) as SearchRow[];
+      if (rows.length) return toHits(rows);
+    } catch {
+      // FTS5 missing/broken for this query: fall through to the LIKE scan.
+    }
+  }
+
+  // 2) Bounded LIKE fallback over the newest search window.
+  const rows = db.query(
+    `SELECT m.id, m.room_id, m.from_id, m.from_alias, m.text, m.sent_at
+     FROM (SELECT id, room_id, from_id, to_id, from_alias, text, sent_at
+           FROM messages ORDER BY id DESC LIMIT ${HUBBOT_MESSAGE_SEARCH_WINDOW}) m
+     WHERE m.text LIKE ? ESCAPE '\\'${roomClause}${fromClause}${sinceClause}
+     ORDER BY m.id DESC LIMIT ?`,
+  ).all(`%${escapeLikePattern(needle)}%`, ...filterParams, limit) as SearchRow[];
+  return toHits(rows);
 }
 
 /**
@@ -16199,11 +16596,16 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && /^\/hubbot\/jobs\/[^/]+\/(?:message|cancel)$/.test(path)) ||
     (method === "GET" && path === "/hubbot/internal/context") ||
     (method === "POST" && path === "/hubbot/internal/post") ||
+    (method === "GET" && path === "/hubbot/internal/self-audit") ||
+    (method === "POST" && path === "/hubbot/internal/settings") ||
+    (method === "GET" && path === "/hubbot/rooms/search") ||
+    (method === "GET" && path === "/hubbot/memories/search") ||
     (method === "GET" && path === "/hubbot/auth/status") ||
     (method === "GET" && path === "/hubbot/briefing") ||
     (method === "POST" && path === "/hubbot/watchdog/scan") ||
     ((method === "GET" || method === "POST") && path === "/hubbot/memories") ||
     (method === "POST" && path === "/hubbot/memories/seed-defaults") ||
+    (method === "GET" && path === "/hubbot/memories/search") ||
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/memories\/\d+$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/missions") ||
     (method === "POST" && /^\/hubbot\/missions\/\d+\/(?:launch|cancel)$/.test(path)) ||
@@ -16307,7 +16709,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
   const isHubBotOptionalBodyPost = method === "POST" &&
-    /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|missions(?:\/\d+\/(?:launch|cancel))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
+    /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
   if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&

@@ -187,6 +187,11 @@ export interface HubBotBriefing {
    * legacy briefing assertion) stays untouched on a deadline-free hub.
    */
   due_soon_tasks?: HubBotBriefingDueSoonTask[];
+  /**
+   * Additive: how many false-positive signals active `suppression` memories
+   * removed from `unanswered_rooms` / `stalled_tasks` / `degraded_bots`.
+   */
+  suppressed_count?: number;
 }
 
 /** A task counts as "due soon" from this many hours before its deadline. */
@@ -222,7 +227,12 @@ export interface HubBotWatchdogScanResult {
 // Shared decision memory shapes
 // ---------------------------------------------------------------------------
 
-export type HubBotMemoryKind = "rule" | "canon" | "mistake";
+/**
+ * Memory tiers: `rule`/`canon`/`mistake` are the classic shared decision
+ * cards; `suppression` silences false-positive briefing alerts, and
+ * `dossier`/`fact` carry long-lived per-subject reference knowledge.
+ */
+export type HubBotMemoryKind = "rule" | "canon" | "mistake" | "suppression" | "dossier" | "fact";
 
 export interface SharedMemoryCard {
   id: number;
@@ -239,6 +249,14 @@ export interface SharedMemoryCard {
   verified?: boolean;
   superseded_by?: number | null;
   coupled_tags?: string[];
+  /** Message that produced this memory (provenance), when known. */
+  source_message_id?: number | null;
+  /** Epoch ms after which the memory stops participating (TTL), when set. */
+  expires_at?: number | null;
+  /** Times `searchMemories` surfaced this memory. */
+  hit_count?: number;
+  /** Epoch ms of the last `searchMemories` hit. */
+  last_used_at?: number | null;
 }
 
 export interface SharedMemoryInput {
@@ -252,6 +270,33 @@ export interface SharedMemoryInput {
   evidence?: string;
   verified?: boolean;
   coupled_tags?: string[];
+  /** Provenance: id of the message this memory was distilled from. */
+  source_message_id?: number | null;
+  /** Absolute TTL: epoch ms after which the memory is considered expired. */
+  expires_at?: number | null;
+  /** Relative TTL: `expires_at = now + ttl_hours * 3_600_000` (ignored when `expires_at` is set). */
+  ttl_hours?: number;
+  /** Single prior memory to deactivate (`active = 0, superseded_by = newId`). */
+  supersedes_id?: number | null;
+  /** When true (with a non-empty scope), deactivate every prior ACTIVE memory with the same `(kind, scope)`. */
+  upsert_by_scope?: boolean;
+}
+
+/** LLM-free ranked memory search options. */
+export interface HubBotMemorySearchOptions {
+  q?: string;
+  kind?: string;
+  scope?: string;
+  limit?: number;
+}
+
+/** Compact memory-hygiene snapshot for the self-audit endpoint. */
+export interface HubBotMemoryHygiene {
+  total_active: number;
+  expired_count: number;
+  duplicate_titles: number;
+  dossier_count: number;
+  suppression_count: number;
 }
 
 /**
@@ -360,9 +405,26 @@ function parseTagsJson(raw: string | null | undefined): string[] {
   }
 }
 
+const MEMORY_KINDS: ReadonlySet<string> = new Set(["rule", "canon", "mistake", "suppression", "dossier", "fact"]);
+
 function parseMemoryKind(raw: unknown): HubBotMemoryKind {
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  return value === "canon" || value === "mistake" ? value : "rule";
+  return MEMORY_KINDS.has(value) ? (value as HubBotMemoryKind) : "rule";
+}
+
+/** Positive integer or `null` (never throws on junk input). */
+function normalizePositiveInt(raw: unknown): number | null {
+  const value = Number(raw);
+  return Number.isFinite(value) && Number.isInteger(value) && value > 0 ? value : null;
+}
+
+/** Resolves `expires_at` / `ttl_hours` into one absolute epoch-ms TTL. */
+function resolveMemoryExpiresAt(input: SharedMemoryInput, now = Date.now()): number | null {
+  const explicit = Number(input.expires_at);
+  if (Number.isFinite(explicit) && explicit > 0) return Math.round(explicit);
+  const ttlHours = Number(input.ttl_hours);
+  if (Number.isFinite(ttlHours) && ttlHours > 0) return Math.round(now + ttlHours * 3_600_000);
+  return null;
 }
 
 function parseStepsJson(raw: string | null | undefined): HubBotMissionStep[] {
@@ -618,6 +680,11 @@ export function ensureHubBotOpsSchema(db: Database): void {
     ["verified", "INTEGER NOT NULL DEFAULT 0"],
     ["superseded_by", "INTEGER"],
     ["coupled_tags_json", "TEXT NOT NULL DEFAULT '[]'"],
+    // 3-tier memory (provenance + TTL + suppression) columns; purely additive.
+    ["source_message_id", "INTEGER"],
+    ["expires_at", "INTEGER"],
+    ["hit_count", "INTEGER NOT NULL DEFAULT 0"],
+    ["last_used_at", "INTEGER"],
   ] as const) {
     if (!memoryColumns.has(column)) db.run(`ALTER TABLE hubbot_memories ADD COLUMN ${column} ${definition}`);
   }
@@ -635,6 +702,8 @@ export function ensureHubBotOpsSchema(db: Database): void {
   `);
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_memories_active ON hubbot_memories(active, updated_at)");
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_missions_status ON hubbot_missions(status, updated_at)");
+  // Scoped upserts and kind-filtered reads (dossiers, suppressions).
+  db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_memories_scope ON hubbot_memories(kind, scope, active)");
 }
 
 // ---------------------------------------------------------------------------
@@ -880,6 +949,44 @@ export class HubBotOps {
     }
     dueSoonTasks.sort((a, b) => a.hours_remaining - b.hours_remaining || a.id - b.id);
 
+    // False-positive suppression: active, non-expired `kind='suppression'`
+    // memories silence matching briefing alerts. Tokens live in the memory
+    // scope (whitespace/comma separated) and/or its tags, and address a signal
+    // as `room:<room_id>`, `peer:<peer_id>` or `task:<task_id>`.
+    const suppressionTokens = this.loadActiveSuppressionTokens(now);
+    let suppressedCount = 0;
+    if (suppressionTokens.size) {
+      const isSuppressed = (...candidates: string[]): boolean =>
+        candidates.some((candidate) => Boolean(candidate) && suppressionTokens.has(candidate.toLowerCase()));
+      const filteredUnanswered = unansweredRooms.filter((room) => {
+        if (isSuppressed(`room:${room.room_id}`, `peer:${room.peer_id}`)) {
+          suppressedCount += 1;
+          return false;
+        }
+        return true;
+      });
+      const filteredStalled = stalledTasks.filter((task) => {
+        if (isSuppressed(`task:${task.id}`, `room:${task.room_id}`)) {
+          suppressedCount += 1;
+          return false;
+        }
+        return true;
+      });
+      const filteredDegraded = degradedBots.filter((bot) => {
+        if (isSuppressed(`peer:${bot.id}`)) {
+          suppressedCount += 1;
+          return false;
+        }
+        return true;
+      });
+      unansweredRooms.length = 0;
+      unansweredRooms.push(...filteredUnanswered);
+      stalledTasks.length = 0;
+      stalledTasks.push(...filteredStalled);
+      degradedBots.length = 0;
+      degradedBots.push(...filteredDegraded);
+    }
+
     const unansweredTotal = unansweredRooms.reduce((sum, room) => sum + room.count, 0);
     const needsYouCount = pendingApprovals.length + stalledTasks.length + degradedBots.length + unansweredTotal;
 
@@ -909,11 +1016,35 @@ export class HubBotOps {
       unanswered_rooms: unansweredRooms,
       idle_bots: idleBots,
       due_soon_tasks: dueSoonTasks,
+      suppressed_count: suppressedCount,
     };
   }
 
   needsYouCount(precomputedPeers?: HubBotPeerView[]): number {
     return this.computeBriefing(Date.now(), precomputedPeers).needs_you_count;
+  }
+
+  /** Lower-cased suppression tokens (`room:*`, `peer:*`, `task:*`) active at `now`. */
+  private loadActiveSuppressionTokens(now: number): Set<string> {
+    const tokens = new Set<string>();
+    try {
+      const rows = this.db.query(
+        `SELECT scope, tags_json FROM hubbot_memories
+         WHERE active = 1 AND kind = 'suppression' AND (expires_at IS NULL OR expires_at > ?)`,
+      ).all(now) as Array<{ scope: string | null; tags_json: string | null }>;
+      for (const row of rows) {
+        const scopeTokens = String(row.scope ?? "")
+          .split(/[\s,;]+/)
+          .map((token) => token.trim())
+          .filter(Boolean);
+        for (const token of [...scopeTokens, ...parseTagsJson(row.tags_json)]) {
+          tokens.add(token.toLowerCase());
+        }
+      }
+    } catch {
+      /* Suppression is additive: a broken store must never break the briefing. */
+    }
+    return tokens;
   }
 
   // -- watchdog ----------------------------------------------------------
@@ -1031,6 +1162,10 @@ export class HubBotOps {
 
   private rowToMemory(row: Record<string, unknown>): SharedMemoryCard {
     const supersededBy = Number(row.superseded_by ?? 0);
+    const sourceMessageId = Number(row.source_message_id ?? 0);
+    const expiresAt = Number(row.expires_at ?? 0);
+    const hitCount = Number(row.hit_count ?? 0);
+    const lastUsedAt = Number(row.last_used_at ?? 0);
     return {
       id: Number(row.id),
       title: String(row.title ?? ""),
@@ -1046,14 +1181,26 @@ export class HubBotOps {
       verified: Number(row.verified ?? 0) !== 0,
       superseded_by: Number.isFinite(supersededBy) && supersededBy > 0 ? supersededBy : null,
       coupled_tags: parseTagsJson(row.coupled_tags_json as string | null),
+      source_message_id: Number.isFinite(sourceMessageId) && sourceMessageId > 0 ? sourceMessageId : null,
+      expires_at: Number.isFinite(expiresAt) && expiresAt > 0 ? expiresAt : null,
+      hit_count: Number.isFinite(hitCount) && hitCount >= 0 ? Math.round(hitCount) : 0,
+      last_used_at: Number.isFinite(lastUsedAt) && lastUsedAt > 0 ? lastUsedAt : null,
     };
   }
 
+  /** True when the memory row is expired at `now` (missing TTL = never). */
+  private static isExpiredAt(expiresAt: number | null | undefined, now: number): boolean {
+    return typeof expiresAt === "number" && Number.isFinite(expiresAt) && expiresAt > 0 && expiresAt <= now;
+  }
+
   listMemories(activeOnly = false): SharedMemoryCard[] {
-    const where = activeOnly ? "WHERE active = 1" : "";
+    // The active view also drops expired rows: an expired TTL behaves exactly
+    // like a deactivated memory everywhere consumers read "live" rules.
+    const where = activeOnly ? "WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?)" : "";
+    const params = activeOnly ? [Date.now()] : [];
     const rows = this.db.query(
       `SELECT * FROM hubbot_memories ${where} ORDER BY active DESC, updated_at DESC, id DESC`,
-    ).all() as Array<Record<string, unknown>>;
+    ).all(...params) as Array<Record<string, unknown>>;
     return rows.map((row) => this.rowToMemory(row));
   }
 
@@ -1138,15 +1285,37 @@ export class HubBotOps {
     const evidence = asString(input.evidence, 2000);
     const verified = input.verified === true ? 1 : 0;
     const coupledTags = parseStringArray(input.coupled_tags);
+    const sourceMessageId = normalizePositiveInt(input.source_message_id);
+    const expiresAt = resolveMemoryExpiresAt(input);
+    const supersedesId = normalizePositiveInt(input.supersedes_id);
+    const upsertByScope = input.upsert_by_scope === true;
     const now = Date.now();
     this.db.run(
       `INSERT INTO hubbot_memories
-         (title, rule, scope, tags_json, source_bot, active, created_at, updated_at, kind, evidence, verified, superseded_by, coupled_tags_json)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)`,
-      [title, rule, scope, JSON.stringify(tags), sourceBot, active, now, now, kind, evidence, verified, JSON.stringify(coupledTags)],
+         (title, rule, scope, tags_json, source_bot, active, created_at, updated_at, kind, evidence, verified, superseded_by, coupled_tags_json, source_message_id, expires_at, hit_count, last_used_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, 0, NULL)`,
+      [title, rule, scope, JSON.stringify(tags), sourceBot, active, now, now, kind, evidence, verified, JSON.stringify(coupledTags), sourceMessageId, expiresAt],
     );
     const row = this.db.query("SELECT * FROM hubbot_memories ORDER BY id DESC LIMIT 1").get() as Record<string, unknown>;
-    return this.rowToMemory(row);
+    const created = this.rowToMemory(row);
+    // Scoped upsert: prior ACTIVE memories of the same (kind, scope) are
+    // superseded so exactly one revision stays live for that subject.
+    if (upsertByScope && scope) {
+      this.db.run(
+        `UPDATE hubbot_memories SET active = 0, superseded_by = ?, updated_at = ?
+         WHERE kind = ? AND scope = ? AND active = 1 AND id != ?`,
+        [created.id, now, kind, scope, created.id],
+      );
+    }
+    // Explicit single-row supersede (provenance chain without a scope match).
+    if (supersedesId && supersedesId !== created.id) {
+      this.db.run(
+        `UPDATE hubbot_memories SET active = 0, superseded_by = ?, updated_at = ?
+         WHERE id = ? AND id != ?`,
+        [created.id, now, supersedesId, created.id],
+      );
+    }
+    return this.getMemory(created.id) ?? created;
   }
 
   patchMemory(id: number, patch: Record<string, unknown>): SharedMemoryCard {
@@ -1192,8 +1361,110 @@ export class HubBotOps {
   }
 
   activeMemoryCount(): number {
-    const row = this.db.query("SELECT COUNT(*) AS n FROM hubbot_memories WHERE active = 1").get() as { n: number } | null;
+    const row = this.db.query("SELECT COUNT(*) AS n FROM hubbot_memories WHERE active = 1 AND (expires_at IS NULL OR expires_at > ?)").get(Date.now()) as { n: number } | null;
     return Number(row?.n ?? 0) || 0;
+  }
+
+  /**
+   * LLM-free ranked memory search. Scoring: title hit (+4/token) > tag hit
+   * (+3/token) > rule hit (+2/token) > scope hit (+1/token), plus a `verified`
+   * boost (+1) and a small recency boost (up to +1, decaying over 30 days).
+   * Inactive, superseded and expired rows never participate.
+   */
+  searchMemories(opts: HubBotMemorySearchOptions = {}): SharedMemoryCard[] {
+    const limit = Math.min(50, Math.max(1, Math.round(Number(opts.limit) || 20)));
+    const kind = typeof opts.kind === "string" ? opts.kind.trim().toLowerCase() : "";
+    const scope = typeof opts.scope === "string" ? opts.scope.trim() : "";
+    const q = typeof opts.q === "string" ? opts.q.trim().toLowerCase() : "";
+    const tokens = q ? q.split(/\s+/).map((token) => token.trim()).filter(Boolean) : [];
+    const now = Date.now();
+    const clauses = ["active = 1", "(expires_at IS NULL OR expires_at > ?)"];
+    const params: Array<string | number> = [now];
+    if (kind && MEMORY_KINDS.has(kind)) {
+      clauses.push("kind = ?");
+      params.push(kind);
+    }
+    if (scope) {
+      clauses.push("scope = ?");
+      params.push(scope);
+    }
+    const rows = this.db.query(
+      `SELECT * FROM hubbot_memories WHERE ${clauses.join(" AND ")} ORDER BY updated_at DESC, id DESC`,
+    ).all(...params) as Array<Record<string, unknown>>;
+    const scored: Array<{ memory: SharedMemoryCard; score: number }> = [];
+    for (const row of rows) {
+      const memory = this.rowToMemory(row);
+      let score = 0;
+      if (tokens.length) {
+        const title = memory.title.toLowerCase();
+        const ruleText = memory.rule.toLowerCase();
+        const tags = memory.tags.map((tag) => tag.toLowerCase());
+        const scopeLower = memory.scope.toLowerCase();
+        for (const token of tokens) {
+          if (title.includes(token)) score += 4;
+          if (ruleText.includes(token)) score += 2;
+          if (tags.some((tag) => tag.includes(token))) score += 3;
+          if (scopeLower.includes(token)) score += 1;
+        }
+        if (!score) continue; // a keyword search only returns actual matches
+      }
+      if (memory.verified) score += 1;
+      const ageHours = Math.max(0, (now - memory.updated_at) / 3_600_000);
+      score += Math.max(0, 1 - ageHours / 720);
+      scored.push({ memory, score });
+    }
+    scored.sort((a, b) => b.score - a.score || b.memory.updated_at - a.memory.updated_at || b.memory.id - a.memory.id);
+    const top = scored.slice(0, limit).map((entry) => entry.memory);
+    // Usage telemetry for the hygiene report (keyword searches only).
+    if (q) {
+      for (const memory of top) {
+        memory.hit_count = (memory.hit_count ?? 0) + 1;
+        memory.last_used_at = now;
+        try {
+          this.db.run("UPDATE hubbot_memories SET hit_count = hit_count + 1, last_used_at = ? WHERE id = ?", [now, memory.id]);
+        } catch {
+          /* Telemetry is best-effort. */
+        }
+      }
+    }
+    return top;
+  }
+
+  /** Active, non-expired `dossier`/`fact` memories (long-lived reference knowledge). */
+  listDossierMemories(limit = 20): SharedMemoryCard[] {
+    const now = Date.now();
+    const safeLimit = Math.min(50, Math.max(1, Math.round(limit)));
+    const rows = this.db.query(
+      `SELECT * FROM hubbot_memories
+       WHERE active = 1 AND kind IN ('dossier', 'fact') AND (expires_at IS NULL OR expires_at > ?)
+       ORDER BY updated_at DESC, id DESC LIMIT ?`,
+    ).all(now, safeLimit) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.rowToMemory(row));
+  }
+
+  /** Memory-hygiene snapshot for the self-audit endpoint. */
+  getMemoryHygiene(): HubBotMemoryHygiene {
+    const now = Date.now();
+    const countOf = (where: string, params: Array<string | number> = []): number => {
+      const row = this.db.query(`SELECT COUNT(*) AS n FROM hubbot_memories WHERE ${where}`).get(...params) as { n: number } | null;
+      return Number(row?.n ?? 0) || 0;
+    };
+    const activeTitles = (this.db.query("SELECT title FROM hubbot_memories WHERE active = 1").all() as Array<{ title: string | null }>)
+      .map((row) => (row.title ?? "").trim().toLowerCase())
+      .filter(Boolean);
+    const titleCounts = new Map<string, number>();
+    for (const title of activeTitles) titleCounts.set(title, (titleCounts.get(title) ?? 0) + 1);
+    let duplicateTitles = 0;
+    for (const occurrences of titleCounts.values()) {
+      if (occurrences > 1) duplicateTitles += occurrences - 1;
+    }
+    return {
+      total_active: countOf("active = 1"),
+      expired_count: countOf("expires_at IS NOT NULL AND expires_at <= ?", [now]),
+      duplicate_titles: duplicateTitles,
+      dossier_count: countOf("active = 1 AND (expires_at IS NULL OR expires_at > ?) AND kind IN ('dossier', 'fact')", [now]),
+      suppression_count: countOf("active = 1 AND (expires_at IS NULL OR expires_at > ?) AND kind = 'suppression'", [now]),
+    };
   }
 
   // -- missions ----------------------------------------------------------
