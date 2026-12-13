@@ -4493,6 +4493,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     HumanApproval approval,
     String decision, {
     String? note,
+    String? selectedOption,
   }) async {
     if (_submittingApprovalIds.contains(approval.id)) return;
     setState(() => _submittingApprovalIds.add(approval.id));
@@ -4501,6 +4502,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         approval.id,
         decision: decision,
         note: note,
+        selectedOption: selectedOption,
       );
     } catch (e) {
       if (!mounted) return;
@@ -4547,12 +4549,16 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
       'revision_requested' ||
       'revise' ||
       'revised' => s.t('수정 요청됨', 'Revision requested'),
+      'cancelled' || 'canceled' => s.t('취소됨', 'Cancelled'),
       _ => status,
     };
   }
 
-  Color _approvalStatusColor(HumanApproval approval) {
+  Color _approvalStatusColor(HumanApproval approval, bool isDark) {
     if (approval.isPending) return AppColors.amber;
+    if (approval.isCancelled) {
+      return isDark ? AppColors.darkMuted : AppColors.lightMuted;
+    }
     return switch (approval.status.trim().toLowerCase()) {
       'approved' || 'approve' => AppColors.emerald,
       'rejected' || 'reject' => AppColors.rose,
@@ -4561,8 +4567,14 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   }
 
   Widget _buildApprovalCard(AppStrings s, HumanApproval approval, bool isDark) {
-    final color = _approvalStatusColor(approval);
+    final color = _approvalStatusColor(approval, isDark);
     final submitting = _submittingApprovalIds.contains(approval.id);
+    // Server-provided options (>= 2) turn a pending card into a multi-choice
+    // card; classic approvals keep the exact legacy [승인][거절][수정 요청] row.
+    final showChoiceButtons =
+        approval.isPending && approval.options.length >= 2;
+    final selectedOption = approval.selectedOption?.trim() ?? '';
+    final decisionNote = approval.decisionNote?.trim() ?? '';
     final fromBotRoom =
         approval.sourceRoomId.trim().isNotEmpty &&
         !approval.sourceRoomId.startsWith('direct:');
@@ -4638,17 +4650,43 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
             ),
           ],
-          if (approval.decisionNote?.trim().isNotEmpty == true) ...[
+          if (!approval.isPending && selectedOption.isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Container(
+              key: ValueKey('approval-selected-${approval.id}'),
+              width: double.infinity,
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 7),
+              decoration: BoxDecoration(
+                color: color.withValues(alpha: 0.10),
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(
+                  color: color.withValues(alpha: 0.32),
+                  width: 0.8,
+                ),
+              ),
+              child: Text(
+                s.t('선택: $selectedOption', 'Selected: $selectedOption'),
+                style: TextStyle(
+                  fontSize: 12,
+                  height: 1.32,
+                  fontWeight: FontWeight.w800,
+                  color: color,
+                ),
+              ),
+            ),
+          ],
+          if (!approval.isPending &&
+              decisionNote.isNotEmpty &&
+              decisionNote != selectedOption) ...[
             const SizedBox(height: 6),
             Text(
-              s.t(
-                '메모: ${approval.decisionNote}',
-                'Note: ${approval.decisionNote}',
-              ),
+              s.t('메모: $decisionNote', 'Note: $decisionNote'),
               style: const TextStyle(fontSize: 11.5, height: 1.3),
             ),
           ],
-          if (approval.isPending) ...[
+          if (showChoiceButtons) ...[
+            ..._buildApprovalChoiceSection(s, approval, submitting, isDark),
+          ] else if (approval.isPending) ...[
             const SizedBox(height: 9),
             Wrap(
               spacing: 6,
@@ -4712,6 +4750,145 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
           ],
         ],
       ),
+    );
+  }
+
+  /// Multi-choice section for pending approvals with server-provided
+  /// `options`: full-width option buttons (>= 48dp, wrapping gracefully for
+  /// long Korean labels), a subtle divider, then a quiet secondary
+  /// [거절] / [직접 입력 / 수정 요청] row that both keep a 48dp tap target.
+  List<Widget> _buildApprovalChoiceSection(
+    AppStrings s,
+    HumanApproval approval,
+    bool submitting,
+    bool isDark,
+  ) {
+    return [
+      const SizedBox(height: 9),
+      for (var i = 0; i < approval.options.length; i++) ...[
+        if (i > 0) const SizedBox(height: 6),
+        _buildApprovalOptionButton(s, approval, i, submitting),
+      ],
+      const SizedBox(height: 10),
+      Divider(
+        height: 1,
+        thickness: 0.8,
+        color: isDark
+            ? Colors.white.withValues(alpha: 0.08)
+            : Colors.black.withValues(alpha: 0.07),
+      ),
+      const SizedBox(height: 8),
+      Row(
+        children: [
+          Expanded(
+            child: OutlinedButton(
+              key: ValueKey('approval-reject-${approval.id}'),
+              style: OutlinedButton.styleFrom(
+                foregroundColor: AppColors.rose,
+                minimumSize: const Size(0, 48),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+              ),
+              onPressed: submitting
+                  ? null
+                  : () => _decideApproval(approval, 'rejected'),
+              child: Text(
+                s.t('거절', 'Reject'),
+                style: const TextStyle(fontSize: 12),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: OutlinedButton(
+              key: ValueKey('approval-revise-${approval.id}'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(0, 48),
+                padding: const EdgeInsets.symmetric(horizontal: 10),
+              ),
+              onPressed: submitting
+                  ? null
+                  : () => _showReviseApprovalDialog(approval),
+              child: Text(
+                s.t('직접 입력 / 수정 요청', 'Custom note / Revise'),
+                style: const TextStyle(fontSize: 12),
+                textAlign: TextAlign.center,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ];
+  }
+
+  /// One full-width choice button. The first option is emphasized — filled
+  /// emerald when its label marks it as recommended (추천/recommended), tonal
+  /// otherwise — and remaining options render as outlined buttons. All grow
+  /// vertically so wrapped multi-line labels never clip.
+  Widget _buildApprovalOptionButton(
+    AppStrings s,
+    HumanApproval approval,
+    int index,
+    bool submitting,
+  ) {
+    final label = approval.options[index].trim();
+    final recommended =
+        label.contains('추천') ||
+        label.toLowerCase().contains('recommended');
+    final onPressed = submitting
+        ? null
+        : () => _decideApproval(approval, 'approved', selectedOption: label);
+    final labelStyle = TextStyle(
+      fontSize: 12.5,
+      height: 1.3,
+      fontWeight: index == 0 ? FontWeight.w700 : FontWeight.w600,
+    );
+    if (index == 0) {
+      // Recommended first option: filled emerald. Otherwise tonal, so the
+      // emphasized pick still reads softer than the primary action color.
+      final recommendedStyle = FilledButton.styleFrom(
+        backgroundColor: AppColors.emerald,
+        foregroundColor: Colors.white,
+        minimumSize: const Size(double.infinity, 48),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        alignment: Alignment.centerLeft,
+      );
+      final tonalStyle = FilledButton.styleFrom(
+        minimumSize: const Size(double.infinity, 48),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        alignment: Alignment.centerLeft,
+      );
+      return recommended
+          ? FilledButton(
+              key: ValueKey('approval-option-${approval.id}-$index'),
+              style: recommendedStyle,
+              onPressed: onPressed,
+              child: Text(
+                label,
+                style: labelStyle,
+                textAlign: TextAlign.start,
+              ),
+            )
+          : FilledButton.tonal(
+              key: ValueKey('approval-option-${approval.id}-$index'),
+              style: tonalStyle,
+              onPressed: onPressed,
+              child: Text(
+                label,
+                style: labelStyle,
+                textAlign: TextAlign.start,
+              ),
+            );
+    }
+    return OutlinedButton(
+      key: ValueKey('approval-option-${approval.id}-$index'),
+      style: OutlinedButton.styleFrom(
+        minimumSize: const Size(double.infinity, 48),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+        alignment: Alignment.centerLeft,
+      ),
+      onPressed: onPressed,
+      child: Text(label, style: labelStyle, textAlign: TextAlign.start),
     );
   }
 

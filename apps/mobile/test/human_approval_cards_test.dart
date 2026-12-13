@@ -42,6 +42,33 @@ Map<String, dynamic> _approvalJson({String status = 'pending'}) => {
   'decided_at': status == 'pending' ? null : '2026-01-02T04:04:05Z',
 };
 
+Map<String, dynamic> _choiceApprovalJson({
+  String status = 'pending',
+  String? selectedOption,
+}) => {
+  'id': 43,
+  'requester_id': 'builder',
+  'requester_alias': 'Builder',
+  'target_human_id': 'me',
+  'source_room_id': 'grp:launch',
+  'source_room_label': 'Launch Crew',
+  'source_message_id': 101,
+  'relay_message_id': 201,
+  'title': 'Archil 제출용 YouTube 채널 선택 (3지선다)',
+  'summary': 'Archil이 최종 제출할 YouTube 채널을 3가지 후보 중에서 골라 주세요.',
+  'status': status,
+  'options': [
+    '인플로(추천)',
+    '월간 코드리뷰 — 국내외 기술 아티클을 월간 단위로 큐레이션해서 요약 뉴스레터로 제공하는 채널',
+    '테크 브리핑',
+  ],
+  'selected_option': selectedOption,
+  'decision_note': null,
+  'decided_by': null,
+  'created_at': '2026-01-02T03:04:05Z',
+  'decided_at': null,
+};
+
 Future<HubController> _demoController({
   bool korean = true,
   DemoHubApiClient? demo,
@@ -63,6 +90,7 @@ Future<HubController> _demoController({
 Future<void> _pumpRoom(
   WidgetTester tester,
   HubController controller, {
+  String roomId = 'direct:scout',
   Future<bool> Function(Uri)? attachmentLauncher,
 }) async {
   await tester.pumpWidget(
@@ -70,7 +98,7 @@ Future<void> _pumpRoom(
       theme: buildDarkTheme(),
       home: ChatRoomScreen(
         controller: controller,
-        roomId: 'direct:scout',
+        roomId: roomId,
         attachmentLauncher: attachmentLauncher,
       ),
     ),
@@ -89,7 +117,39 @@ class _BlockingDecisionDemoClient extends DemoHubApiClient {
     required String decision,
     String? note,
     String? decidedBy,
+    String? selectedOption,
   }) => completer.future;
+}
+
+/// Captures decideApproval arguments (including selectedOption) while
+/// delegating to the real demo implementation, so widget-level flows can be
+/// asserted without touching the exact-map JSON tests.
+class _CapturingDemoClient extends DemoHubApiClient {
+  _CapturingDemoClient({required super.includeChoiceApproval})
+    : super(korean: true, replyDelay: Duration.zero);
+
+  final List<Map<String, String?>> decideCalls = <Map<String, String?>>[];
+
+  @override
+  Future<HumanApproval> decideApproval(
+    int approvalId, {
+    required String decision,
+    String? note,
+    String? decidedBy,
+    String? selectedOption,
+  }) {
+    decideCalls.add({
+      'decision': decision,
+      'selected_option': selectedOption,
+    });
+    return super.decideApproval(
+      approvalId,
+      decision: decision,
+      note: note,
+      decidedBy: decidedBy,
+      selectedOption: selectedOption,
+    );
+  }
 }
 
 void main() {
@@ -138,6 +198,48 @@ void main() {
       expect(explicit.approvals.single.status, 'approved');
       expect(explicit.pendingApprovalsCount, 3);
     });
+
+    test('HumanApproval.fromJson parses options and selected_option', () {
+      final approval = HumanApproval.fromJson(_choiceApprovalJson());
+      expect(approval.id, 43);
+      expect(approval.options, hasLength(3));
+      expect(approval.options.first, '인플로(추천)');
+      expect(approval.selectedOption, isNull);
+      expect(approval.isPending, isTrue);
+      expect(approval.isCancelled, isFalse);
+
+      final decided = HumanApproval.fromJson(
+        _choiceApprovalJson(status: 'approved', selectedOption: '인플로(추천)'),
+      );
+      expect(decided.selectedOption, '인플로(추천)');
+      expect(decided.isPending, isFalse);
+
+      final cancelled = HumanApproval.fromJson(
+        _choiceApprovalJson(status: 'cancelled'),
+      );
+      expect(cancelled.isCancelled, isTrue);
+      expect(cancelled.isPending, isFalse);
+    });
+
+    test('HumanApproval.fromJson tolerates legacy payloads without options', () {
+      final legacy = HumanApproval.fromJson(_approvalJson());
+      expect(legacy.options, isEmpty);
+      expect(legacy.selectedOption, isNull);
+
+      final noisy = HumanApproval.fromJson({
+        ..._approvalJson(),
+        'options': <Object?>['', '   ', null, 'OK'],
+      });
+      expect(noisy.options, ['OK']);
+
+      final updated = noisy.copyWith(
+        status: 'approved',
+        selectedOption: 'OK',
+      );
+      expect(updated.status, 'approved');
+      expect(updated.options, ['OK']);
+      expect(updated.selectedOption, 'OK');
+    });
   });
 
   group('HubApiClient approval/link contracts', () {
@@ -170,6 +272,44 @@ void main() {
         'note': 'ship it',
         'decided_by': 'me',
       });
+    });
+
+    test('decideApproval includes selected_option only when non-empty', () async {
+      final requests = <http.Request>[];
+      final mock = MockClient((req) async {
+        requests.add(req);
+        return _json({
+          'approval': _choiceApprovalJson(
+            status: 'approved',
+            selectedOption: '인플로(추천)',
+          ),
+        });
+      });
+      final api = HubApiClient(
+        baseUrl: 'https://hub.example.com',
+        token: 'token',
+        httpClient: mock,
+      );
+
+      final approval = await api.decideApproval(
+        43,
+        decision: 'approved',
+        selectedOption: '인플로(추천)',
+        decidedBy: 'me',
+      );
+
+      expect(approval.selectedOption, '인플로(추천)');
+      expect(approval.options, hasLength(3));
+      expect(jsonDecode(requests[0].body), {
+        'decision': 'approved',
+        'selected_option': '인플로(추천)',
+        'decided_by': 'me',
+      });
+
+      // Whitespace-only selected_option must not leak into the JSON body.
+      await api.decideApproval(43, decision: 'approved', selectedOption: '   ');
+      expect(jsonDecode(requests[1].body), {'decision': 'approved'});
+      expect(requests, hasLength(2));
     });
 
     test('checkLinkSafety GETs encoded url and optional label', () async {
@@ -467,6 +607,196 @@ void main() {
       );
       await tester.pumpAndSettle();
     });
+  });
+
+  group('multi-choice approval cards', () {
+    testWidgets(
+      '3-choice card renders options, hides approve, and submits the pick',
+      (tester) async {
+        final demo = _CapturingDemoClient(includeChoiceApproval: true);
+        final controller = await _demoController(demo: demo);
+        await _pumpRoom(tester, controller, roomId: 'direct:builder');
+
+        final choice = controller.approvals.firstWhere(
+          (a) => a.title.contains('(삼지선다)'),
+        );
+        final id = choice.id;
+
+        expect(find.byKey(ValueKey('approval-card-$id')), findsOneWidget);
+        expect(
+          find.text('Archil 제출용 YouTube 채널 선택 (삼지선다)'),
+          findsOneWidget,
+        );
+        for (var i = 0; i < 3; i++) {
+          expect(find.byKey(ValueKey('approval-option-$id-$i')), findsOneWidget);
+        }
+        // Multi-choice card replaces the classic Approve button...
+        expect(find.byKey(ValueKey('approval-approve-$id')), findsNothing);
+        // ...but keeps reject/revise reachable as quiet secondary actions.
+        expect(find.byKey(ValueKey('approval-reject-$id')), findsOneWidget);
+        expect(find.byKey(ValueKey('approval-revise-$id')), findsOneWidget);
+
+        await tester.tap(find.byKey(ValueKey('approval-option-$id-0')));
+        await tester.pumpAndSettle();
+
+        expect(demo.decideCalls, hasLength(1));
+        expect(demo.decideCalls.single['decision'], 'approved');
+        expect(demo.decideCalls.single['selected_option'], '인플로(추천)');
+
+        final resolved = controller.approvals.firstWhere((a) => a.id == id);
+        expect(resolved.status, 'approved');
+        expect(resolved.selectedOption, '인플로(추천)');
+        // Resolved card shows the selected choice cleanly and does not
+        // duplicate it as a note when decisionNote == selectedOption.
+        expect(
+          find.textContaining('선택: 인플로(추천)'),
+          findsOneWidget,
+        );
+        expect(find.textContaining('메모: 인플로(추천)'), findsNothing);
+        expect(find.byKey(ValueKey('approval-option-$id-0')), findsNothing);
+      },
+    );
+
+    testWidgets(
+      'classic approval (options: []) keeps the exact legacy buttons',
+      (tester) async {
+        final controller = await _demoController(
+          demo: DemoHubApiClient(
+            korean: true,
+            replyDelay: Duration.zero,
+            includeChoiceApproval: true,
+          ),
+        );
+        await _pumpRoom(tester, controller);
+
+        final classic = controller.approvals.firstWhere(
+          (a) => a.isPending && a.options.isEmpty,
+        );
+        expect(classic.options, isEmpty);
+        expect(
+          find.byKey(ValueKey('approval-approve-${classic.id}')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(ValueKey('approval-reject-${classic.id}')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(ValueKey('approval-revise-${classic.id}')),
+          findsOneWidget,
+        );
+        // No option buttons leak onto the classic card.
+        expect(
+          find.byKey(ValueKey('approval-option-${classic.id}-0')),
+          findsNothing,
+        );
+      },
+    );
+
+    testWidgets('cancelled approval renders Cancelled chip and no actions', (
+      tester,
+    ) async {
+      final controller = await _demoController(
+        demo: DemoHubApiClient(
+          korean: true,
+          replyDelay: Duration.zero,
+          includeChoiceApproval: true,
+        ),
+      );
+      await _pumpRoom(tester, controller, roomId: 'direct:reviewer');
+
+      final cancelled = controller.approvals.firstWhere((a) => a.isCancelled);
+      expect(find.text('취소됨'), findsOneWidget);
+      expect(
+        find.byKey(ValueKey('approval-approve-${cancelled.id}')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(ValueKey('approval-reject-${cancelled.id}')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(ValueKey('approval-revise-${cancelled.id}')),
+        findsNothing,
+      );
+      // Decided (non-pending) cards still surface their memo.
+      expect(
+        find.text('메모: 제출 마감 후 자동 취소됨'),
+        findsOneWidget,
+      );
+    });
+
+    testWidgets(
+      'zero overflow at 360x640 @ 1.3x in light & dark; buttons >= 48dp',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(() {
+          tester.view.resetPhysicalSize();
+          tester.view.resetDevicePixelRatio();
+        });
+
+        final overflowErrors = <FlutterErrorDetails>[];
+        final oldOnError = FlutterError.onError;
+        FlutterError.onError = (details) {
+          if (details.exceptionAsString().contains('overflowed')) {
+            overflowErrors.add(details);
+          }
+          oldOnError?.call(details);
+        };
+        addTearDown(() => FlutterError.onError = oldOnError);
+
+        final controller = await _demoController(
+          demo: DemoHubApiClient(
+            korean: true,
+            replyDelay: Duration.zero,
+            includeChoiceApproval: true,
+          ),
+        );
+        final choice = controller.approvals.firstWhere(
+          (a) => a.title.contains('(삼지선다)'),
+        );
+        final id = choice.id;
+
+        for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              darkTheme: buildDarkTheme(),
+              themeMode: mode,
+              home: MediaQuery(
+                data: const MediaQueryData(
+                  size: Size(360, 640),
+                  textScaler: TextScaler.linear(1.3),
+                ),
+                child: ChatRoomScreen(
+                  controller: controller,
+                  roomId: 'direct:builder',
+                ),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          for (var i = 0; i < 3; i++) {
+            expect(
+              tester.getSize(find.byKey(ValueKey('approval-option-$id-$i'))).height,
+              greaterThanOrEqualTo(48.0),
+            );
+          }
+          expect(
+            tester.getSize(find.byKey(ValueKey('approval-reject-$id'))).height,
+            greaterThanOrEqualTo(48.0),
+          );
+          expect(
+            tester.getSize(find.byKey(ValueKey('approval-revise-$id'))).height,
+            greaterThanOrEqualTo(48.0),
+          );
+        }
+        expect(overflowErrors, isEmpty);
+      },
+    );
   });
 
   group('chat link safety widgets', () {

@@ -134,6 +134,7 @@ class DemoHubApiClient extends HubApiClient {
   DemoHubApiClient({
     this.korean = true,
     this.replyDelay = const Duration(milliseconds: 350),
+    this.includeChoiceApproval = false,
     super.httpClient,
   }) : super(baseUrl: 'http://localhost', token: kDemoHubToken) {
     _seedInitialData();
@@ -147,6 +148,14 @@ class DemoHubApiClient extends HubApiClient {
   /// Keep configurable so unit and widget tests can use short delays and
   /// verify clean timer cancellation on [close].
   final Duration replyDelay;
+
+  /// When true, seeds extra approval fixtures on top of the classic one:
+  /// a pending 3-way multi-choice approval relayed into `direct:builder`
+  /// and an already-cancelled approval in `direct:reviewer`.
+  ///
+  /// Off by default so existing demo snapshots (pending counts, message
+  /// tails, single-approval tests) stay byte-for-byte stable.
+  final bool includeChoiceApproval;
 
   final StreamController<SseEvent> _streamController =
       StreamController<SseEvent>.broadcast();
@@ -835,7 +844,7 @@ class DemoHubApiClient extends HubApiClient {
       sentAt: _isoOffset(const Duration(minutes: -6)),
       delivered: true,
     );
-    _addSeedMessage(
+    final builderStatusMessage = _addSeedMessage(
       fromId: 'builder',
       toId: 'me',
       roomId: 'grp:launch',
@@ -879,6 +888,10 @@ class DemoHubApiClient extends HubApiClient {
         createdAt: approvalCreatedAt,
       ),
     );
+
+    if (includeChoiceApproval) {
+      _seedChoiceApprovals(sourceMessageId: builderStatusMessage.id);
+    }
 
     // 5) 1:1 direct:scout welcome message with quick-reply choice buttons
     _addSeedMessage(
@@ -1016,6 +1029,99 @@ class DemoHubApiClient extends HubApiClient {
         ],
       ),
     ]);
+  }
+
+  /// Seeds the multi-choice and cancelled approval fixtures used when
+  /// [includeChoiceApproval] is enabled.
+  ///
+  /// (a) A pending 3-way (3-choice) approval relayed into `direct:builder`
+  ///     so the mobile card can render full-width option buttons.
+  /// (b) An already-cancelled approval in `direct:reviewer` so the cancelled
+  ///     status chip (cancelled) can be exercised without a live decision.
+  void _seedChoiceApprovals({required int sourceMessageId}) {
+    final choiceId = _nextApprovalId++;
+    final choiceCreatedAt = _isoOffset(const Duration(minutes: -2));
+    final choiceRelay = _addSeedMessage(
+      fromId: 'builder',
+      toId: 'me',
+      roomId: 'direct:builder',
+      text: _t(
+        '[승인요청 #$choiceId] Archil 제출용 YouTube 채널 선택 (삼지선다)\n'
+        'Archil이 이번 달 제출할 YouTube 채널을 3가지 후보 중에서 골라 주세요.',
+        '[Approval Request #$choiceId] Choose the YouTube channel for Archil\'s submission (3-way choice)\nPick one of the three candidate channels for this month.',
+      ),
+      sentAt: choiceCreatedAt,
+      delivered: true,
+    );
+    _approvals.add(
+      HumanApproval(
+        id: choiceId,
+        requesterId: 'builder',
+        requesterAlias: 'Builder',
+        targetHumanId: 'me',
+        sourceRoomId: 'grp:launch',
+        sourceRoomLabel: 'Launch Crew',
+        sourceMessageId: sourceMessageId,
+        relayMessageId: choiceRelay.id,
+        title: _t(
+          'Archil 제출용 YouTube 채널 선택 (삼지선다)',
+          'Choose the YouTube channel for Archil (3-way)',
+        ),
+        summary: _t(
+          'Archil이 최종 제출할 YouTube 채널을 3가지 후보 중에서 선택해 주세요. 선택한 채널로 제출이 진행됩니다.',
+          'Pick one of the three candidate channels Archil should submit to. The submission proceeds on the chosen channel.',
+        ),
+        options: [
+          _t('인플로(추천)', 'Inflow (recommended)'),
+          _t(
+            '월간 코드리뷰 — 국내외 기술 아티클을 월간 단위로 큐레이션해서 요약 뉴스레터로 제공하는 채널',
+            'Monthly Code Review — a curated monthly digest channel that summarizes Korean and international engineering articles',
+          ),
+          _t('테크 브리핑', 'Tech Briefing'),
+        ],
+        status: 'pending',
+        createdAt: choiceCreatedAt,
+      ),
+    );
+
+    final cancelledId = _nextApprovalId++;
+    final cancelledCreatedAt = _isoOffset(const Duration(minutes: -90));
+    final cancelledRelay = _addSeedMessage(
+      fromId: 'reviewer',
+      toId: 'me',
+      roomId: 'direct:reviewer',
+      text: _t(
+        '[승인요청 #$cancelledId] 야간 점검 창구 승인\n제출 마감이 지나 자동으로 취소된 승인 요청입니다.',
+        '[Approval Request #$cancelledId] Nightly maintenance window approval\nThis approval request was cancelled automatically after the submission deadline.',
+      ),
+      sentAt: cancelledCreatedAt,
+      delivered: true,
+    );
+    _approvals.add(
+      HumanApproval(
+        id: cancelledId,
+        requesterId: 'reviewer',
+        requesterAlias: 'Reviewer',
+        targetHumanId: 'me',
+        sourceRoomId: 'grp:launch',
+        sourceRoomLabel: 'Launch Crew',
+        sourceMessageId: sourceMessageId,
+        relayMessageId: cancelledRelay.id,
+        title: _t('야간 점검 창구 승인', 'Nightly maintenance window approval'),
+        summary: _t(
+          '정기 야간 점검 창구 진행 여부를 확인하는 승인 요청이었습니다. 마감 후 자동 취소되었습니다.',
+          'An approval asking whether to run the scheduled nightly maintenance window. It was cancelled automatically after the deadline.',
+        ),
+        status: 'cancelled',
+        decisionNote: _t(
+          '제출 마감 후 자동 취소됨',
+          'Cancelled automatically after the submission deadline',
+        ),
+        decidedBy: 'hub',
+        createdAt: cancelledCreatedAt,
+        decidedAt: _isoOffset(const Duration(minutes: -80)),
+      ),
+    );
   }
 
   ChatMessage _addSeedMessage({
@@ -1408,6 +1514,7 @@ class DemoHubApiClient extends HubApiClient {
     required String decision,
     String? note,
     String? decidedBy,
+    String? selectedOption,
   }) async {
     final idx = _approvals.indexWhere((a) => a.id == approvalId);
     if (idx < 0) {
@@ -1431,9 +1538,13 @@ class DemoHubApiClient extends HubApiClient {
     if (nextStatus == 'revised' && trimmedNote.isEmpty) {
       throw HubApiException('revision_note_required', statusCode: 400);
     }
+    final trimmedOption = selectedOption?.trim() ?? '';
     final updated = current.copyWith(
       status: nextStatus,
-      decisionNote: trimmedNote.isNotEmpty ? trimmedNote : null,
+      decisionNote: trimmedNote.isNotEmpty
+          ? trimmedNote
+          : (trimmedOption.isNotEmpty ? trimmedOption : null),
+      selectedOption: trimmedOption.isNotEmpty ? trimmedOption : null,
       decidedBy: decidedBy?.trim().isNotEmpty == true
           ? decidedBy!.trim()
           : 'me',

@@ -1351,6 +1351,8 @@ class HumanApproval {
     this.title = '',
     this.summary = '',
     this.status = 'pending',
+    this.options = const [],
+    this.selectedOption,
     this.decisionNote,
     this.decidedBy,
     this.createdAt = '',
@@ -1368,6 +1370,18 @@ class HumanApproval {
   final String title;
   final String summary;
   final String status;
+
+  /// Server-provided answer options for multi-choice approvals.
+  ///
+  /// The broker is the single source of truth: it extracts options when the
+  /// approval is written, so the client trusts this list directly and applies
+  /// no duplicate extraction heuristic. Legacy payloads without `options`
+  /// deserialize to an empty list.
+  final List<String> options;
+
+  /// The option the human picked, once a multi-choice approval is decided.
+  final String? selectedOption;
+
   final String? decisionNote;
   final String? decidedBy;
   final String createdAt;
@@ -1375,8 +1389,12 @@ class HumanApproval {
 
   bool get isPending => status.trim().toLowerCase() == 'pending';
 
+  bool get isCancelled => status.trim().toLowerCase() == 'cancelled';
+
   HumanApproval copyWith({
     String? status,
+    List<String>? options,
+    String? selectedOption,
     String? decisionNote,
     String? decidedBy,
     String? decidedAt,
@@ -1392,6 +1410,8 @@ class HumanApproval {
     title: title,
     summary: summary,
     status: status ?? this.status,
+    options: options ?? this.options,
+    selectedOption: selectedOption ?? this.selectedOption,
     decisionNote: decisionNote ?? this.decisionNote,
     decidedBy: decidedBy ?? this.decidedBy,
     createdAt: createdAt,
@@ -1410,6 +1430,8 @@ class HumanApproval {
     'title': title,
     'summary': summary,
     'status': status,
+    'options': options,
+    'selected_option': selectedOption,
     'decision_note': decisionNote,
     'decided_by': decidedBy,
     'created_at': createdAt,
@@ -1428,11 +1450,25 @@ class HumanApproval {
     title: (json['title'] ?? '').toString(),
     summary: (json['summary'] ?? '').toString(),
     status: (json['status'] ?? 'pending').toString(),
+    options: _parseApprovalOptions(json['options']),
+    selectedOption: json['selected_option']?.toString(),
     decisionNote: json['decision_note']?.toString(),
     decidedBy: json['decided_by']?.toString(),
     createdAt: (json['created_at'] ?? '').toString(),
     decidedAt: json['decided_at']?.toString(),
   );
+
+  /// Parses `options` defensively: non-list or legacy payloads yield an
+  /// immutable empty list; blank/null entries are dropped.
+  static List<String> _parseApprovalOptions(Object? raw) {
+    if (raw is! List) return const <String>[];
+    final values = <String>[];
+    for (final entry in raw) {
+      final value = entry?.toString().trim() ?? '';
+      if (value.isNotEmpty) values.add(value);
+    }
+    return List<String>.unmodifiable(values);
+  }
 }
 
 class LinkSafetyReason {

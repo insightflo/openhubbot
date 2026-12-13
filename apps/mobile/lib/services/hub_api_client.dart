@@ -472,6 +472,7 @@ class HubApiClient {
     required String decision,
     String? note,
     String? decidedBy,
+    String? selectedOption,
   }) async {
     final data = await _requestJson(
       'POST',
@@ -481,6 +482,8 @@ class HubApiClient {
         if (note != null && note.trim().isNotEmpty) 'note': note.trim(),
         if (decidedBy != null && decidedBy.trim().isNotEmpty)
           'decided_by': decidedBy.trim(),
+        if (selectedOption != null && selectedOption.trim().isNotEmpty)
+          'selected_option': selectedOption.trim(),
       },
     );
     final rawApproval = data['approval'];
