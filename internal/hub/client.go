@@ -1307,7 +1307,10 @@ func (c *Client) ReplyToAs(ctx context.Context, fromID string, msgID int64, text
 	return c.SendMessageAsReply(ctx, resolvedFrom, toID, room, msgID, text, false, files)
 }
 
-func (c *Client) RequestApproval(ctx context.Context, title, summary, sourceRoomID, requesterID string) (map[string]any, error) {
+// RequestApproval creates a human approval card on the hub. The optional
+// variadic options (2-6 non-empty labels) turn the card into a multi-choice
+// question the operator answers by picking one option.
+func (c *Client) RequestApproval(ctx context.Context, title, summary, sourceRoomID, requesterID string, options ...string) (map[string]any, error) {
 	if strings.TrimSpace(requesterID) == "" {
 		if _, err := c.EnsureOnline(ctx); err != nil {
 			return nil, err
@@ -1320,6 +1323,17 @@ func (c *Client) RequestApproval(ctx context.Context, title, summary, sourceRoom
 	}
 	if sourceRoomID != "" {
 		body["source_room_id"] = sourceRoomID
+	}
+	if len(options) > 0 {
+		cleaned := make([]string, 0, len(options))
+		for _, option := range options {
+			if trimmed := strings.TrimSpace(option); trimmed != "" {
+				cleaned = append(cleaned, trimmed)
+			}
+		}
+		if len(cleaned) > 0 {
+			body["options"] = cleaned
+		}
 	}
 	var out map[string]any
 	err := c.jsonWithAPIFallback(ctx, "POST", "/approvals", "/api/approvals", body, &out)

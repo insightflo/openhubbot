@@ -2961,16 +2961,29 @@ const hubBotHostObject: HubBotHost = {
       return { ok: false, message: error instanceof Error ? error.message : "결정 카드를 만들지 못했습니다." };
     }
   },
-  async decideApproval(input) {
+  async decideApproval(input: {
+    approval_id: number;
+    decision: "approve" | "reject" | "revise";
+    note?: string;
+    selected_option?: string;
+  }) {
     const decision = input.decision === "approve" ? "approved" : input.decision === "reject" ? "rejected" : "revised";
     const note = (input.note ?? "").trim();
+    const selectedOption = (input.selected_option ?? "").trim();
     if (decision === "revised" && !note) {
       return { ok: false, message: "수정 지시(revise)에는 어떤 점을 고칠지 메모(note)가 필요합니다." };
     }
     if (note.length > 2000) return { ok: false, message: "결정 메모는 2000자 이내여야 합니다." };
+    if (selectedOption) {
+      const target = getHumanApproval(input.approval_id);
+      if (target && (target.options.length < APPROVAL_OPTION_MIN_COUNT || !target.options.includes(selectedOption))) {
+        return { ok: false, message: `승인 카드 #${input.approval_id}에 없는 선택지입니다: ${clipTaskSnippet(selectedOption, 80)}` };
+      }
+    }
     const outcome = applyHumanApprovalDecision(input.approval_id, {
       decision,
       note,
+      selectedOption,
       decidedById: "dashboard",
     });
     if (!outcome.ok) {
@@ -2987,6 +3000,7 @@ const hubBotHostObject: HubBotHost = {
       ok: true,
       message: [
         `✅ 승인 카드 #${input.approval_id} **${outcome.approval?.title ?? ""}**을(를) ${label} 처리했습니다.`,
+        selectedOption ? `• 선택: ${clipTaskSnippet(selectedOption, 200)}` : "",
         note ? `• 메모: ${clipTaskSnippet(note, 200)}` : "",
         "• 요청 봇과 원래 대화방에 결정을 전달했습니다.",
       ].filter(Boolean).join("\n"),
@@ -5608,6 +5622,15 @@ db.run(`
 `);
 db.run("CREATE INDEX IF NOT EXISTS idx_human_approvals_status ON human_approvals(status, id DESC)");
 db.run("CREATE INDEX IF NOT EXISTS idx_human_approvals_requester ON human_approvals(requester_id, id DESC)");
+// Multi-choice approval cards: explicit `options` list (JSON string array) plus
+// the option the human finally picked. Strictly additive columns — legacy rows
+// keep NULL and `toHumanApproval` lazily infers/falls back to classic approve/reject.
+if (!hasColumn("human_approvals", "options_json")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN options_json TEXT");
+}
+if (!hasColumn("human_approvals", "selected_option")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN selected_option TEXT");
+}
 
 type TaskStatus = "queued" | "in_progress" | "review" | "done";
 type TaskPriority = "low" | "normal" | "high";
@@ -5845,6 +5868,8 @@ interface HumanApprovalRow {
   relay_message_id: number | null;
   title: string;
   summary: string;
+  options_json: string | null;
+  selected_option: string | null;
   status: string;
   decision_note: string | null;
   decided_by: string | null;
@@ -5863,6 +5888,8 @@ interface HumanApprovalPublic {
   relay_message_id: number | null;
   title: string;
   summary: string;
+  options: string[];
+  selected_option: string | null;
   status: HumanApprovalStatus;
   decision_note: string | null;
   decided_by: string | null;
@@ -5873,7 +5900,136 @@ interface HumanApprovalPublic {
 const HUMAN_APPROVAL_STATUSES = new Set<string>(["pending", "approved", "rejected", "revised", "cancelled"]);
 const HUMAN_APPROVAL_DECISIONS = new Set<string>(["approved", "rejected", "revised"]);
 
+/** Thrown when an explicit `options` array fails the 2..6 invariant (HTTP 400 `invalid_options`). */
+class InvalidApprovalOptionsError extends Error {}
+
+const APPROVAL_OPTION_MIN_COUNT = 2;
+const APPROVAL_OPTION_MAX_COUNT = 6;
+const APPROVAL_OPTION_MAX_CHARS = 120;
+const APPROVAL_OPTION_LABEL_MAX_CHARS = 60;
+// A standalone `[선택지]` / `Choices:` header line inside the summary.
+const APPROVAL_OPTIONS_HEADER_RE = /^\s*[\[(]?\s*(?:선택지|선택\s*옵션|선택\s*사항|choices?|options?)\s*[\])]\s*[:：]?\s*$/i;
+// Choice-question intent in the title or summary (Korean first, then English).
+const APPROVAL_CHOICE_INTENT_RE = /선택|선다|중\s*하나|중에서|택\s?1|골라|고르|어느\s*것|choose|pick\s+one|select\s+one|which\s+option/i;
+// Numbered option lines: `1) 인플로(추천)` / `1. 인플로(추천)` / `① 인플로(추천)`.
+const APPROVAL_NUMBERED_LINE_RE = /^\s*(?:[1-6][.)]|[①②③④⑤⑥])\s+(.+)$/;
+// Bullet/numbered lines under an explicit header: `- 인플로`, `* 인플로`, `• 인플로`, `2) 인플로`.
+const APPROVAL_HEADER_BLOCK_LINE_RE = /^\s*(?:[-*•]|\d{1,2}[.)]|[①②③④⑤⑥])\s+(.+)$/;
+
+/** Trims, drops empties, dedupes (order-preserving) and clamps each label to 120 chars. */
+function sanitizeApprovalOptionList(values: unknown[]): string[] {
+  const seen = new Set<string>();
+  const options: string[] = [];
+  for (const value of values) {
+    if (typeof value !== "string") continue;
+    const trimmed = value.trim().slice(0, APPROVAL_OPTION_MAX_CHARS);
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    options.push(trimmed);
+  }
+  return options;
+}
+
+/**
+ * Case-2 label cleanup: strip the trailing explanation after ` — ` / ` -- ` / ` - `
+ * ONLY when the prefix is at least 2 chars and the full line is long (>32 chars),
+ * so short labels keep their full wording. Clamps the result to 60 chars.
+ */
+function approvalOptionLabelFromLine(rawLabel: string): string {
+  let label = rawLabel.trim();
+  // First ` — ` / ` -- ` / ` - ` separator; the lazy prefix finds the earliest one.
+  const separatorMatch = /^(.{2,}?)\s+(?:--|—|-)\s+(.+)$/.exec(label);
+  if (separatorMatch && separatorMatch[1].trim().length >= 2 && label.length > 32) {
+    label = separatorMatch[1].trim();
+  }
+  return label.slice(0, APPROVAL_OPTION_LABEL_MAX_CHARS).trim();
+}
+
+/** Case 1: explicit `[선택지]` / `Choices:` header block with 2..6 bullet/numbered lines. */
+function extractHeaderBlockApprovalOptions(summary: string): string[] {
+  const lines = summary.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    if (!APPROVAL_OPTIONS_HEADER_RE.test(lines[index])) continue;
+    const collected: string[] = [];
+    for (let cursor = index + 1; cursor < lines.length; cursor++) {
+      const lineMatch = APPROVAL_HEADER_BLOCK_LINE_RE.exec(lines[cursor]);
+      if (!lineMatch) break;
+      const label = lineMatch[1].trim().slice(0, APPROVAL_OPTION_MAX_CHARS);
+      if (!label) break;
+      collected.push(label);
+    }
+    const sanitized = sanitizeApprovalOptionList(collected);
+    return sanitized.length >= APPROVAL_OPTION_MIN_COUNT && sanitized.length <= APPROVAL_OPTION_MAX_COUNT
+      ? sanitized
+      : [];
+  }
+  return [];
+}
+
+/** Case 2: choice-question intent + 2..6 crisp numbered lines (`1) ...` / `① ...`). */
+function extractNumberedApprovalOptions(summary: string): string[] {
+  const labels: string[] = [];
+  for (const line of summary.split(/\r?\n/)) {
+    const lineMatch = APPROVAL_NUMBERED_LINE_RE.exec(line);
+    if (!lineMatch) continue;
+    const label = approvalOptionLabelFromLine(lineMatch[1]);
+    if (label) labels.push(label);
+  }
+  const sanitized = sanitizeApprovalOptionList(labels);
+  return sanitized.length >= APPROVAL_OPTION_MIN_COUNT && sanitized.length <= APPROVAL_OPTION_MAX_COUNT
+    ? sanitized
+    : [];
+}
+
+/** Conservative inference: NEVER false-positives on plain bulleted summaries. */
+function inferApprovalOptionsFromText(title: string, summary: string): string[] {
+  const headerOptions = extractHeaderBlockApprovalOptions(summary);
+  if (headerOptions.length) return headerOptions;
+  const hasChoiceIntent = APPROVAL_CHOICE_INTENT_RE.test(title) || APPROVAL_CHOICE_INTENT_RE.test(summary);
+  if (!hasChoiceIntent) return [];
+  return extractNumberedApprovalOptions(summary);
+}
+
+/**
+ * Normalizes approval `options`:
+ * - explicit array (or `choices` alias) -> sanitize, then require 2..6 items
+ *   (invalid explicit counts throw `InvalidApprovalOptionsError` -> 400 invalid_options);
+ * - omitted/empty -> conservative auto-inference from title/summary (never throws).
+ */
+function normalizeApprovalOptions(rawOptions: unknown, title: string, summary: string): string[] {
+  if (rawOptions === undefined || rawOptions === null) {
+    return inferApprovalOptionsFromText(title, summary);
+  }
+  if (!Array.isArray(rawOptions)) {
+    throw new InvalidApprovalOptionsError("options must be an array of strings");
+  }
+  const sanitized = sanitizeApprovalOptionList(rawOptions);
+  if (!sanitized.length) {
+    return inferApprovalOptionsFromText(title, summary);
+  }
+  if (sanitized.length < APPROVAL_OPTION_MIN_COUNT || sanitized.length > APPROVAL_OPTION_MAX_COUNT) {
+    throw new InvalidApprovalOptionsError("options must contain between 2 and 6 non-empty choices");
+  }
+  return sanitized;
+}
+
 function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
+  let options: string[] = [];
+  if (typeof row.options_json === "string" && row.options_json.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(row.options_json);
+      if (Array.isArray(parsed)) {
+        const sanitized = sanitizeApprovalOptionList(parsed).slice(0, APPROVAL_OPTION_MAX_COUNT);
+        options = sanitized.length >= APPROVAL_OPTION_MIN_COUNT ? sanitized : [];
+      }
+    } catch {
+      options = [];
+    }
+  } else {
+    // Legacy pre-migration row (options_json NULL): lazily infer so existing
+    // multi-choice approvals still render option buttons.
+    options = normalizeApprovalOptions(null, row.title, row.summary);
+  }
   return {
     id: row.id,
     requester_id: row.requester_id,
@@ -5885,6 +6041,8 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
     relay_message_id: row.relay_message_id,
     title: row.title,
     summary: row.summary,
+    options,
+    selected_option: typeof row.selected_option === "string" && row.selected_option.trim() ? row.selected_option.trim() : null,
     status: (HUMAN_APPROVAL_STATUSES.has(row.status) ? row.status : "pending") as HumanApprovalStatus,
     decision_note: row.decision_note,
     decided_by: row.decided_by,
@@ -5953,16 +6111,22 @@ function insertHumanApprovalRecord(input: {
   targetHumanId: string;
   title: string;
   summary: string;
+  options?: string[] | null;
   sourceRoomId?: string | null;
   sourceMessageId?: number | null;
   relayMessageId?: number | null;
 }): HumanApprovalPublic {
+  // Store `options_json` on EVERY write ("[]" when empty) so post-migration rows
+  // never hit the legacy lazy-inference path in `toHumanApproval`.
+  const options = Array.isArray(input.options)
+    ? sanitizeApprovalOptionList(input.options)
+    : normalizeApprovalOptions(null, input.title, input.summary);
   const now = new Date().toISOString();
   const inserted = db.run(
     `INSERT INTO human_approvals (
       requester_id, requester_alias, target_human_id, source_room_id, source_room_label,
-      source_message_id, relay_message_id, title, summary, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      source_message_id, relay_message_id, title, summary, options_json, status, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
     [
       input.requester.id,
       input.requester.alias ?? input.requester.id,
@@ -5973,6 +6137,7 @@ function insertHumanApprovalRecord(input: {
       input.relayMessageId ?? null,
       input.title,
       input.summary,
+      JSON.stringify(options),
       now,
     ],
   );
@@ -6049,19 +6214,25 @@ function createHumanApprovalWithRelay(input: {
   targetHuman: PeerWithAlias;
   title: string;
   summary: string;
+  options?: unknown;
   sourceRoomId?: string | null;
   sourceMessageId?: number | null;
 }): { approval: HumanApprovalPublic; message_id: number } {
+  const options = normalizeApprovalOptions(input.options, input.title, input.summary);
   const initial = insertHumanApprovalRecord({
     requester: input.requester,
     targetHumanId: input.targetHuman.id,
     title: input.title,
     summary: input.summary,
+    options,
     sourceRoomId: input.sourceRoomId ?? null,
     sourceMessageId: input.sourceMessageId ?? null,
   });
   const summaryBlock = input.summary ? `${input.summary}\n` : "";
-  const relayText = `[승인요청 #${initial.id}] ${input.title}\n${summaryBlock}\n[선택지]\n- ✅ 승인\n- ❌ 거절`;
+  const choicesBlock = options.length >= APPROVAL_OPTION_MIN_COUNT
+    ? options.map((option) => `- ${option}`).join("\n")
+    : "- ✅ 승인\n- ❌ 거절";
+  const relayText = `[승인요청 #${initial.id}] ${input.title}\n${summaryBlock}\n[선택지]\n${choicesBlock}`;
   const roomId = resolveApprovalRelayRoom(input.requester.id, input.sourceRoomId);
   const msgId = insertMessageRow(
     input.requester.id,
@@ -6101,6 +6272,7 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
   if (!requester) throw new PeerNotFoundError(`Peer ${rawRequester} not found`);
   const { title, summary } = validateApprovalTextFields(body.title, body.summary);
   const targetHuman = resolveApprovalTargetHuman(body.target_human_id);
+  const rawOptions = body.options !== undefined ? body.options : body.choices;
   const sourceRoomId = normalizeRoomId(body.source_room_id);
   const sourceMessageId = Number.isInteger(body.source_message_id) && Number(body.source_message_id) > 0
     ? Number(body.source_message_id)
@@ -6110,6 +6282,7 @@ function handleCreateHumanApproval(body: Record<string, unknown>): { approval: H
     targetHuman,
     title,
     summary,
+    options: rawOptions,
     sourceRoomId,
     sourceMessageId,
   });
@@ -6273,7 +6446,20 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
     return humanOnlyApprovalResponse();
   }
 
-  const decision = typeof body.decision === "string" ? body.decision.trim().toLowerCase() : "";
+  const selectedOptionSource = body.selected_option;
+  let selectedOption = "";
+  if (selectedOptionSource !== undefined && selectedOptionSource !== null) {
+    if (typeof selectedOptionSource !== "string") {
+      return Response.json({ error: "invalid_option", message: "selected_option must be a string" }, { status: 400 });
+    }
+    selectedOption = selectedOptionSource.trim();
+  }
+  let decision = typeof body.decision === "string" ? body.decision.trim().toLowerCase() : "";
+  // A picked option implies approval: default `decision='approved'` BEFORE the
+  // whitelist check so `selected_option` alone is a valid decide payload.
+  if (selectedOption && !decision) {
+    decision = "approved";
+  }
   if (!HUMAN_APPROVAL_DECISIONS.has(decision)) {
     return Response.json({ error: "invalid_decision", message: "decision must be approved, rejected, or revised" }, { status: 400 });
   }
@@ -6285,10 +6471,23 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
   if (decision === "revised" && !note) {
     return Response.json({ error: "note_required", message: "revised decisions require a non-empty note" }, { status: 400 });
   }
+  if (selectedOption) {
+    const current = getHumanApproval(id);
+    if (!current) {
+      return Response.json({ error: "not_found", message: "Approval not found" }, { status: 404 });
+    }
+    if (current.options.length < APPROVAL_OPTION_MIN_COUNT || !current.options.includes(selectedOption)) {
+      return Response.json(
+        { error: "invalid_option", message: "selected_option must match one of the approval's options" },
+        { status: 400 },
+      );
+    }
+  }
 
   const outcome = applyHumanApprovalDecision(id, {
     decision,
     note,
+    selectedOption,
     decidedById: decidedPeer?.id ?? (decidedByRaw.toLowerCase() === "dashboard" ? "dashboard" : ""),
   });
   if (!outcome.ok) {
@@ -6304,23 +6503,28 @@ function handleDecideHumanApproval(id: number, body: Record<string, unknown>, re
  * Persists ONE human decision and relays it straight back to the requesting bot
  * and its source room.
  *
- * Shared by the HTTP surface (`PATCH /api/approvals/:id`, identity already
+ * Shared by the HTTP surface (`POST /api/approvals/:id/decide`, identity already
  * verified by the caller) and HubBot's `decide_approval` tool, so a decision can
  * never be recorded on one surface without the bot hearing it on the other.
  */
 function applyHumanApprovalDecision(
   id: number,
-  input: { decision: string; note: string; decidedById: string },
+  input: { decision: string; note: string; selectedOption?: string; decidedById: string },
 ): { ok: boolean; status: number; error?: string; message?: string; approval?: HumanApprovalPublic | null; message_id?: number } {
   const existing = getHumanApproval(id);
   if (!existing) return { ok: false, status: 404, error: "not_found", message: "Approval not found" };
+  const selectedOption = (input.selectedOption ?? "").trim();
+  const note = input.note.trim();
   const decidedAt = new Date().toISOString();
   const storedDecidedBy = input.decidedById || existing.target_human_id || "dashboard";
+  // Keep `decision_note` verbatim for classic decisions; for a picked option store
+  // the choice itself (plus the note appended after an em-dash when both exist).
+  const storedNote = selectedOption ? (note ? `${selectedOption} — ${note}` : selectedOption) : (note || null);
   const updated = db.run(
     `UPDATE human_approvals
-     SET status = ?, decision_note = ?, decided_by = ?, decided_at = ?
+     SET status = ?, decision_note = ?, selected_option = ?, decided_by = ?, decided_at = ?
      WHERE id = ? AND status = 'pending'`,
-    [input.decision, input.note || null, storedDecidedBy, decidedAt, id],
+    [input.decision, storedNote, selectedOption || null, storedDecidedBy, decidedAt, id],
   );
   if (Number(updated.changes) !== 1) {
     return { ok: false, status: 409, error: "already_decided", approval: getHumanApproval(id) };
@@ -6340,7 +6544,9 @@ function applyHumanApprovalDecision(
   const fromKind = humanSender ? "peer" : "system";
   let replyText = "";
   if (input.decision === "approved") {
-    replyText = `✅ [승인 완료 #${approval.id}] ${approval.title}`;
+    replyText = selectedOption
+      ? `✅ [승인 완료 #${approval.id}] 선택: ${selectedOption}`
+      : `✅ [승인 완료 #${approval.id}] ${approval.title}`;
     if (input.note) replyText += `\n${input.note}`;
   } else if (input.decision === "rejected") {
     replyText = `❌ [거절됨 #${approval.id}] ${approval.title}`;
@@ -13820,13 +14026,18 @@ const MCP_TOOLS = [
   },
   {
     name: "request_approval",
-    description: "Create a human approval card for a decision that requires the human operator. The hub relays a clickable [승인요청] message with approve/reject choices and wakes you with the decision reply.",
+    description: "Create a human approval card for a decision that requires the human operator. Pass 2-6 `options` strings to make it a multi-choice card (the operator picks one option); without options it is a plain approve/reject request. The hub relays the choices and wakes you with the decision reply.",
     inputSchema: {
       type: "object",
       properties: {
         title: { type: "string", description: "Short approval request title (required, max 200 chars)." },
         summary: { type: "string", description: "Optional context or decision details (max 2000 chars)." },
         source_room_id: { type: "string", description: "Optional originating chat room ID." },
+        options: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional 2-6 explicit choice labels for a multi-choice approval card.",
+        },
       },
       required: ["title"],
       additionalProperties: false,
@@ -14068,6 +14279,7 @@ function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId
         targetHuman: resolvePrimaryHumanRecipient(),
         title,
         summary,
+        options: args.options,
         sourceRoomId: normalizeRoomId(args.source_room_id),
       });
       return { ok: true, approval: result.approval };
@@ -16937,6 +17149,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (e instanceof AliasValidationError) {
       return Response.json({ error: "invalid_alias", message: e.message }, { status: 400 });
+    }
+    if (e instanceof InvalidApprovalOptionsError) {
+      return Response.json({ error: "invalid_options", message: e.message }, { status: 400 });
     }
     if (e instanceof RequestValidationError || e instanceof SyntaxError) {
       return Response.json({ error: "invalid_request", message: e.message }, { status: 400 });

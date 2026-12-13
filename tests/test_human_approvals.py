@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -129,7 +130,7 @@ class LiveBrokerTestCase(unittest.TestCase):
         )
         return str(payload["id"])
 
-    def _create_approval(self, title: str = "배포 진행해도 될까요?", summary: str = "검수 완료", room: str = "") -> dict:
+    def _create_approval(self, title: str = "배포 진행해도 될까요?", summary: str = "검수 완료", room: str = "", options: list[str] | None = None, choices: list[str] | None = None) -> dict:
         body: dict[str, object] = {
             "requester_id": self.ids["bot_a"],
             "title": title,
@@ -137,7 +138,12 @@ class LiveBrokerTestCase(unittest.TestCase):
         }
         if room:
             body["source_room_id"] = room
-        _, payload = self._req("POST", "/api/approvals", body, expected=201)
+        if options is not None:
+            body["options"] = options
+        if choices is not None:
+            body["choices"] = choices
+        status, payload = self._req("POST", "/api/approvals", body)
+        self.assertEqual(status, 201, payload)
         return payload["approval"]
 
     def _messages(self) -> list[dict]:
@@ -239,6 +245,240 @@ class LiveBrokerTestCase(unittest.TestCase):
         self.assertEqual(payload["approval"]["status"], "revised")
         reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
         self.assertEqual(reply["text"], f"💬 [수정 지시 #{revised['id']}] 수정 케이스\n범위를 줄여서 다시 요청")
+
+    def test_explicit_options_create_relay_and_decide_selected_option(self) -> None:
+        approval = self._create_approval(
+            title="Archil 제출용 YouTube 채널 선택",
+            summary="어느 채널로 제출할까요?",
+            options=[" 인플로(추천) ", "새 Dongkyoo Kwak 채널", "참살빵 TV", "인플로(추천)"],
+        )
+        self.assertEqual(approval["status"], "pending")
+        # Explicit options are trimmed + deduped (order-preserving) on write.
+        self.assertEqual(approval["options"], ["인플로(추천)", "새 Dongkyoo Kwak 채널", "참살빵 TV"])
+        self.assertIsNone(approval["selected_option"])
+
+        relay = next(m for m in self._messages() if m["id"] == approval["relay_message_id"])
+        self.assertEqual(
+            relay["text"],
+            f"[승인요청 #{approval['id']}] Archil 제출용 YouTube 채널 선택\n"
+            "어느 채널로 제출할까요?\n\n"
+            "[선택지]\n"
+            "- 인플로(추천)\n"
+            "- 새 Dongkyoo Kwak 채널\n"
+            "- 참살빵 TV",
+        )
+
+        # selected_option alone (decision omitted) defaults to 'approved'.
+        _, payload = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"selected_option": "인플로(추천)", "decided_by": self.ids["human"]},
+            expected=200,
+        )
+        decided = payload["approval"]
+        self.assertEqual(decided["status"], "approved")
+        self.assertEqual(decided["selected_option"], "인플로(추천)")
+        self.assertEqual(decided["decision_note"], "인플로(추천)")
+        reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 인플로(추천)")
+        self.assertEqual(reply["to_id"], self.ids["bot_a"])
+        self.assertEqual(reply["room_id"], f"direct:{self.ids['bot_a']}")
+        self.assertEqual(reply["reply_to_id"], approval["relay_message_id"])
+
+    def test_decide_selected_option_with_note_combines_decision_note(self) -> None:
+        approval = self._create_approval(title="채널 결정", summary="", options=["A안", "B안"])
+        _, payload = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"decision": "approved", "selected_option": "B안", "note": "진행하세요", "decided_by": self.ids["human"]},
+            expected=200,
+        )
+        self.assertEqual(payload["approval"]["selected_option"], "B안")
+        self.assertEqual(payload["approval"]["decision_note"], "B안 — 진행하세요")
+        reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: B안\n진행하세요")
+
+    def test_decide_selected_option_rejects_mismatch_and_missing_options(self) -> None:
+        multi = self._create_approval(title="다중 선택", summary="", options=["X", "Y"])
+        classic = self._create_approval(title="일반 승인", summary="일반 카드")
+        self.assertEqual(classic["options"], [])
+
+        # Option that does not match approval.options -> 400 invalid_option
+        _, mismatch = self._req(
+            "POST",
+            f"/api/approvals/{multi['id']}/decide",
+            {"selected_option": "없는 옵션", "decided_by": self.ids["human"]},
+            expected=400,
+        )
+        self.assertEqual(mismatch["error"], "invalid_option")
+
+        # selected_option on an approval with options.length < 2 -> 400 invalid_option
+        _, no_options = self._req(
+            "POST",
+            f"/api/approvals/{classic['id']}/decide",
+            {"selected_option": "아무거나", "decided_by": self.ids["human"]},
+            expected=400,
+        )
+        self.assertEqual(no_options["error"], "invalid_option")
+
+        # Non-string selected_option -> 400 invalid_option
+        _, non_string = self._req(
+            "POST",
+            f"/api/approvals/{multi['id']}/decide",
+            {"selected_option": 3, "decided_by": self.ids["human"]},
+            expected=400,
+        )
+        self.assertEqual(non_string["error"], "invalid_option")
+
+        # Explicitly invalid decision alongside selected_option still 400s.
+        _, bad_decision = self._req(
+            "POST",
+            f"/api/approvals/{multi['id']}/decide",
+            {"decision": "maybe", "selected_option": "X", "decided_by": self.ids["human"]},
+            expected=400,
+        )
+        self.assertEqual(bad_decision["error"], "invalid_decision")
+
+        # Spoofing guards stay untouched even when selected_option is present.
+        _, spoofed = self._req(
+            "POST",
+            f"/api/approvals/{multi['id']}/decide",
+            {"selected_option": "X", "decided_by": self.ids["bot_a"]},
+            expected=403,
+        )
+        self.assertEqual(spoofed["error"], "human_only")
+
+        # The classic card is still decidable without selected_option (verbatim flow).
+        _, ok = self._req(
+            "POST",
+            f"/api/approvals/{classic['id']}/decide",
+            {"decision": "approved", "note": "그대로 진행", "decided_by": self.ids["human"]},
+            expected=200,
+        )
+        self.assertEqual(ok["approval"]["status"], "approved")
+        self.assertIsNone(ok["approval"]["selected_option"])
+
+    def test_create_approval_invalid_options_count_and_type(self) -> None:
+        for bad_options in (["only-one"], ["1", "2", "3", "4", "5", "6", "7"], "not-an-array", 42):
+            with self.subTest(bad_options=bad_options):
+                _, payload = self._req(
+                    "POST",
+                    "/api/approvals",
+                    {"requester_id": self.ids["bot_a"], "title": "잘못된 옵션", "summary": "", "options": bad_options},
+                    expected=400,
+                )
+                self.assertEqual(payload["error"], "invalid_options")
+
+        # Empty explicit array falls through to conservative inference (no error).
+        empty = self._create_approval(title="빈 옵션", summary="일반 요약입니다", options=[])
+        self.assertEqual(empty["options"], [])
+
+        # `choices` alias is accepted identically.
+        aliased = self._create_approval(title="별칭 테스트", summary="", choices=["P", "Q"])
+        self.assertEqual(aliased["options"], ["P", "Q"])
+
+    def test_auto_extraction_ceo_three_way_choice_and_bulleted_non_choice(self) -> None:
+        ceo_summary = (
+            "1) 인플로(추천) — 채널 이미 구축되어 있어 바로 Archil 제출이 가능합니다\n"
+            "2) 새 Dongkyoo Kwak 채널 — 브랜드 분리가 가능하지만 처음부터 구축해야 합니다\n"
+            "3) 참살빵 TV — 기존 요리 중심 채널이라 Archil 주제와 어울리지 않을 수 있습니다"
+        )
+        extracted = self._create_approval(
+            title="Archil 제출용 YouTube 채널 선택 (3지선다)",
+            summary=ceo_summary,
+        )
+        self.assertEqual(
+            extracted["options"],
+            ["인플로(추천)", "새 Dongkyoo Kwak 채널", "참살빵 TV"],
+        )
+        relay = next(m for m in self._messages() if m["id"] == extracted["relay_message_id"])
+        self.assertIn("[선택지]\n- 인플로(추천)\n- 새 Dongkyoo Kwak 채널\n- 참살빵 TV", relay["text"])
+
+        # Non-choice bulleted summary must NOT false-positive into options.
+        bulleted = self._create_approval(
+            title="주간 배포 상태 보고",
+            summary="- 파일 검수 완료\n- 링크 확인 완료\n- 배포 대기 중",
+        )
+        self.assertEqual(bulleted["options"], [])
+        relay = next(m for m in self._messages() if m["id"] == bulleted["relay_message_id"])
+        self.assertIn("[선택지]\n- ✅ 승인\n- ❌ 거절", relay["text"])
+
+        # Numbered lines WITHOUT choice-question intent also stay classic.
+        numbered = self._create_approval(
+            title="배포 체크리스트",
+            summary="1) 파일 검수\n2) 링크 확인\n3) 알림 발송",
+        )
+        self.assertEqual(numbered["options"], [])
+
+    def test_legacy_null_options_json_row_lazily_infers_options(self) -> None:
+        approval = self._create_approval(
+            title="Archil 제출용 YouTube 채널 선택 (3지선다)",
+            summary=(
+                "1) 인플로(추천) — 채널 이미 구축되어 있어 바로 Archil 제출이 가능합니다\n"
+                "2) 새 Dongkyoo Kwak 채널 — 브랜드 분리가 가능하지만 처음부터 구축해야 합니다\n"
+                "3) 참살빵 TV — 기존 요리 중심 채널이라 Archil 주제와 어울리지 않을 수 있습니다"
+            ),
+        )
+        self.assertEqual(len(approval["options"]), 3)
+        with sqlite3.connect(self.root / "peers.db") as db:
+            db.execute("UPDATE human_approvals SET options_json = NULL WHERE id = ?", (approval["id"],))
+
+        _, listing = self._req("GET", "/api/approvals?status=all&limit=50", expected=200)
+        row = next(a for a in listing["approvals"] if a["id"] == approval["id"])
+        self.assertEqual(
+            row["options"],
+            ["인플로(추천)", "새 Dongkyoo Kwak 채널", "참살빵 TV"],
+        )
+
+        # A legacy multi-choice row is decidable through the lazily-inferred options.
+        _, payload = self._req(
+            "POST",
+            f"/api/approvals/{approval['id']}/decide",
+            {"selected_option": "참살빵 TV", "decided_by": self.ids["human"]},
+            expected=200,
+        )
+        self.assertEqual(payload["approval"]["selected_option"], "참살빵 TV")
+        reply = next(m for m in self._messages() if m["id"] == payload["message_id"])
+        self.assertEqual(reply["text"], f"✅ [승인 완료 #{approval['id']}] 선택: 참살빵 TV")
+
+    def test_decide_route_has_no_bare_alias_outside_api(self) -> None:
+        approval = self._create_approval(title="경로 확인")
+        # Security invariant: POST /approvals/:id/decide (bare, non-/api) must NOT exist.
+        status, payload = self._req(
+            "POST",
+            f"/approvals/{approval['id']}/decide",
+            {"decision": "approved", "decided_by": self.ids["human"]},
+        )
+        self.assertEqual(status, 404, payload)
+
+    def test_mcp_request_approval_accepts_options(self) -> None:
+        rpc = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "request_approval",
+                "arguments": {
+                    "title": "MCP 다중 선택 승인",
+                    "summary": "MCP 경유 선택 카드",
+                    "options": ["옵션 A", "옵션 B"],
+                },
+            },
+        }
+        _, payload = self._req("POST", f"/mcp?peer={self.ids['bot_a']}", rpc, expected=200)
+        self.assertFalse(payload["result"]["isError"])
+        data = json.loads(payload["result"]["content"][0]["text"])
+        self.assertEqual(data["approval"]["options"], ["옵션 A", "옵션 B"])
+
+        _, tools_payload = self._req(
+            "POST",
+            f"/mcp?peer={self.ids['bot_a']}",
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+            expected=200,
+        )
+        tool = next(t for t in tools_payload["result"]["tools"] if t["name"] == "request_approval")
+        self.assertIn("options", tool["inputSchema"]["properties"])
+        self.assertEqual(tool["inputSchema"]["properties"]["options"]["type"], "array")
 
     def test_decide_rejects_bot_spoofing_in_body_and_headers(self) -> None:
         approval = self._create_approval(title="스푸핑 방지")
@@ -649,6 +889,121 @@ class BridgeAndClientUnitTests(unittest.TestCase):
         self.assertEqual(args.summary, "세부사항")
         self.assertEqual(args.room, "peer:room")
         self.assertEqual(args.from_id, "BotA")
+        self.assertEqual(args.option, [])
+
+    def test_peers_client_approval_request_forwards_options_and_option_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            client = peers_client.PeersClient(
+                broker_url="http://127.0.0.1:1",
+                broker_auth="token",
+                name="ClientBot",
+                state_dir=Path(td).resolve(),
+            )
+            with (
+                mock.patch.object(client, "ensure_online", return_value="self-peer"),
+                mock.patch.object(client, "request_json", return_value={"ok": True}) as request_json,
+            ):
+                result = client.approval_request(
+                    title="채널 선택",
+                    summary="3지선다",
+                    room_id="peer:room",
+                    requester_id="override-peer",
+                    options=[" 인플로(추천) ", "", "참살빵 TV"],
+                )
+        self.assertEqual(result, {"ok": True})
+        request_json.assert_called_once_with(
+            "POST",
+            "/approvals",
+            {
+                "requester_id": "override-peer",
+                "title": "채널 선택",
+                "summary": "3지선다",
+                "source_room_id": "peer:room",
+                "options": ["인플로(추천)", "참살빵 TV"],
+            },
+        )
+
+        args = peers_client.build_parser().parse_args(
+            [
+                "approval-request",
+                "--title",
+                "채널 선택",
+                "--option",
+                "인플로(추천)",
+                "--option",
+                "새 Dongkyoo Kwak 채널",
+                "--option",
+                "참살빵 TV",
+            ]
+        )
+        self.assertEqual(args.cmd, "approval-request")
+        self.assertEqual(
+            args.option,
+            ["인플로(추천)", "새 Dongkyoo Kwak 채널", "참살빵 TV"],
+        )
+
+
+class MultiChoiceApprovalStaticContractTests(unittest.TestCase):
+    """Static DOM/CLI contracts for multi-choice approval cards (no live broker)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dashboard = (REPO_ROOT / "dashboard.html").read_text(encoding="utf-8")
+        cls.go_client = (REPO_ROOT / "internal" / "hub" / "client.go").read_text(encoding="utf-8")
+        cls.go_main = (REPO_ROOT / "cmd" / "peers" / "main.go").read_text(encoding="utf-8")
+
+    def test_dashboard_renders_option_buttons_with_pure_dom_and_i18n(self) -> None:
+        html = self.dashboard
+        # ZERO innerHTML anywhere; pure DOM construction only.
+        self.assertNotIn("innerHTML", html)
+        self.assertNotIn("insertAdjacentHTML", html)
+        # Multi-choice button styles + container.
+        self.assertIn(".kt-approval-options{", html)
+        self.assertIn(".kt-approval-option-btn{", html)
+        self.assertIn(".kt-approval-option-btn:disabled{", html)
+        # Option group is rendered only for pending cards with >= 2 options.
+        self.assertIn(
+            "const options = (Array.isArray(ap.options) ? ap.options : []).map(opt => text(opt).trim()).filter(Boolean);",
+            html,
+        )
+        self.assertIn("if (options.length >= 2) {", html)
+        # Each option button decides with selected_option (pure createElement/textContent via el()).
+        self.assertIn("el('button','kt-approval-option-btn',opt)", html)
+        self.assertIn("void submitApprovalDecision(ap,'approved','',card,opt);", html)
+        # Accessible labels + KO/EN i18n on the option group and buttons.
+        self.assertIn("optionWrap.setAttribute('role','group');", html)
+        self.assertIn("optionWrap.setAttribute('aria-label',t('선택지 중 하나를 골라 승인','Pick one option to approve'));", html)
+        self.assertIn("optionBtn.setAttribute('aria-label',t('승인: ','Approve: ') + opt);", html)
+        # Secondary classic actions still exist below the option group.
+        self.assertLess(
+            html.index("el('button','kt-approval-option-btn',opt)"),
+            html.index("const rejectBtn = el('button','kt-approval-reject'"),
+        )
+        # Classic [승인] [거절] [수정 지시] [취소] row is kept verbatim for options.length < 2.
+        self.assertIn("el('button','kt-approval-approve',t('✅ 승인','✅ Approve'))", html)
+        self.assertIn("actions.append(approveBtn,rejectBtn,reviseBtn,cancelBtn);", html)
+        # Decision POST body carries selected_option.
+        self.assertIn("if (selectedOption) body.selected_option = selectedOption;", html)
+        # Resolved cards show the picked option with a KO/EN label.
+        self.assertIn("'✅ ' + t('선택','Choice') + ': ' + chosen", html)
+
+    def test_dashboard_decide_route_stays_api_only(self) -> None:
+        html = self.dashboard
+        self.assertIn("await api('/api/approvals/' + ap.id + '/decide'", html)
+        self.assertNotIn("'/approvals/' + ap.id + '/decide'", html)
+
+    def test_go_client_and_cli_expose_repeatable_option_flag(self) -> None:
+        self.assertIn("options ...string", self.go_client)
+        self.assertIn('body["options"] = cleaned', self.go_client)
+        self.assertIn('f.Var(&options, "option",', self.go_main)
+        self.assertIn("hc.RequestApproval(ctx, title, *summary, *room, *requester, options...)", self.go_main)
+
+    def test_skill_documents_multi_choice_approval_options(self) -> None:
+        skill = (REPO_ROOT / "skills" / "peers" / "SKILL.md").read_text(encoding="utf-8")
+        self.assertIn('--option "인플로(추천)"', skill)
+        self.assertIn('--option "새 Dongkyoo Kwak 채널"', skill)
+        self.assertIn('"options": ["인플로(추천)", "새 Dongkyoo Kwak 채널", "참살빵 TV"]', skill)
+        self.assertIn("✅ [승인 완료 #id] 선택: <option>", skill)
 
 
 if __name__ == "__main__":

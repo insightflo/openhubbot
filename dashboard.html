@@ -566,6 +566,10 @@ dialog.media-lightbox.html-mode{width:min(94vw,1240px);height:min(90dvh,860px)}
 .kt-approval-actions{display:flex;flex-wrap:wrap;gap:6px}
 .kt-approval-actions button{padding:6px 10px;font-size:11.5px;font-weight:700;border-radius:8px}
 .kt-approval-actions button:disabled{opacity:.55;cursor:default}
+.kt-approval-options{display:flex;flex-wrap:wrap;gap:6px}
+.kt-approval-option-btn{padding:7px 13px;font-size:12px;font-weight:700;border-radius:999px;border:1px solid var(--warn-border);background:var(--notice-bg);color:var(--notice-text);line-height:1.35;text-align:left;max-width:100%;white-space:normal;overflow-wrap:anywhere}
+.kt-approval-option-btn:hover:not(:disabled){border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
+.kt-approval-option-btn:disabled{opacity:.55;cursor:default}
 .kt-approval-cancel{background:transparent;border-color:var(--border);color:var(--muted)}
 .kt-approval-cancel:hover:not(:disabled){border-color:var(--soft);color:var(--text)}
 .kt-approval-note-editor{display:flex;gap:6px;align-items:center}
@@ -10035,7 +10039,7 @@ function renderKtmApprovalBanner() {
  banner.hidden = false;
  if ($('ktmApprovalsPopover') && !$('ktmApprovalsPopover').hidden) renderApprovalsPopover();
 }
-async function submitApprovalDecision(ap, decision, note = '', card = null) {
+async function submitApprovalDecision(ap, decision, note = '', card = null, selectedOption = null) {
  if (!ap || ap.id == null) return;
  const buttons = card ? [...card.querySelectorAll('button')] : [];
  const inputs = card ? [...card.querySelectorAll('.kt-approval-note-input')] : [];
@@ -10045,7 +10049,9 @@ async function submitApprovalDecision(ap, decision, note = '', card = null) {
   if (decision === 'revised') {
    await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify({ decision: 'revised', note, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) });
   } else {
-   await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify({ decision, decided_by: (mePeer() && mePeer().id) || 'dashboard' }) });
+   const body = { decision, decided_by: (mePeer() && mePeer().id) || 'dashboard' };
+   if (selectedOption) body.selected_option = selectedOption;
+   await api('/api/approvals/' + ap.id + '/decide', { method: 'POST', body: JSON.stringify(body) });
   }
  } catch (error) {
   if (error && error.status === 409) {
@@ -10095,15 +10101,7 @@ function renderApprovalCard(ap) {
  if (text(ap.summary).trim()) body.append(el('div','kt-approval-summary',ap.summary));
  card.append(head,body);
  if (info.key === 'pending') {
-  const actions = el('div','kt-approval-actions');
-  const approveBtn = el('button','kt-approval-approve',t('✅ 승인','✅ Approve'));
-  const rejectBtn = el('button','kt-approval-reject',t('❌ 거절','❌ Reject'));
-  const reviseBtn = el('button','kt-approval-revise',t('💬 수정 지시','💬 Revise'));
-  const cancelBtn = el('button','kt-approval-cancel',t('취소','Cancel'));
-  for (const btn of [approveBtn,rejectBtn,reviseBtn,cancelBtn]) btn.type = 'button';
-  approveBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalDecision(ap,'approved','',card); });
-  rejectBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalDecision(ap,'rejected','',card); });
-  cancelBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalCancel(ap,card); });
+  const options = (Array.isArray(ap.options) ? ap.options : []).map(opt => text(opt).trim()).filter(Boolean);
   const noteWrap = el('div','kt-approval-note-editor');
   noteWrap.hidden = true;
   const noteInput = document.createElement('input');
@@ -10111,6 +10109,7 @@ function renderApprovalCard(ap) {
   noteInput.type = 'text';
   noteInput.maxLength = 500;
   noteInput.placeholder = t('수정 지시 내용을 입력…','Describe the requested revision…');
+  noteInput.setAttribute('aria-label', t('수정 지시 내용', 'Revision instructions'));
   const noteSend = el('button','kt-approval-note-send',t('지시 보내기','Send instructions'));
   noteSend.type = 'button';
   const submitRevision = () => {
@@ -10122,21 +10121,70 @@ function renderApprovalCard(ap) {
    }
    void submitApprovalDecision(ap,'revised',note,card);
   };
-  reviseBtn.addEventListener('click',event => {
-   event.stopPropagation();
-   noteWrap.hidden = !noteWrap.hidden;
-   if (!noteWrap.hidden) noteInput.focus();
-  });
   noteSend.addEventListener('click',event => { event.stopPropagation(); submitRevision(); });
   noteInput.addEventListener('click',event => event.stopPropagation());
   noteInput.addEventListener('keydown',event => {
    if (event.key === 'Enter') { event.preventDefault(); event.stopPropagation(); submitRevision(); }
   });
   noteWrap.append(noteInput,noteSend);
-  actions.append(approveBtn,rejectBtn,reviseBtn,cancelBtn);
-  card.append(actions,noteWrap);
- } else if (text(ap.decision_note).trim()) {
-  card.append(el('div','kt-approval-resolution','💬 ' + text(ap.decision_note)));
+  if (options.length >= 2) {
+   // Multi-choice card: one dedicated button per option (clicking one approves
+   // with that `selected_option`), plus the classic reject/revise/cancel row below.
+   const optionWrap = el('div','kt-approval-options');
+   optionWrap.setAttribute('role','group');
+   optionWrap.setAttribute('aria-label',t('선택지 중 하나를 골라 승인','Pick one option to approve'));
+   for (const opt of options) {
+    const optionBtn = el('button','kt-approval-option-btn',opt);
+    optionBtn.type = 'button';
+    optionBtn.title = t('이 선택지로 승인','Approve with this option');
+    optionBtn.setAttribute('aria-label',t('승인: ','Approve: ') + opt);
+    optionBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalDecision(ap,'approved','',card,opt); });
+    optionWrap.append(optionBtn);
+   }
+   const actions = el('div','kt-approval-actions');
+   const rejectBtn = el('button','kt-approval-reject',t('❌ 거절','❌ Reject'));
+   const reviseBtn = el('button','kt-approval-revise',t('💬 수정 지시','💬 Revise'));
+   const cancelBtn = el('button','kt-approval-cancel',t('취소','Cancel'));
+   for (const btn of [rejectBtn,reviseBtn,cancelBtn]) btn.type = 'button';
+   rejectBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalDecision(ap,'rejected','',card); });
+   cancelBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalCancel(ap,card); });
+   reviseBtn.addEventListener('click',event => {
+    event.stopPropagation();
+    noteWrap.hidden = !noteWrap.hidden;
+    if (!noteWrap.hidden) noteInput.focus();
+   });
+   actions.append(rejectBtn,reviseBtn,cancelBtn);
+   card.append(optionWrap,actions,noteWrap);
+  } else {
+   const actions = el('div','kt-approval-actions');
+   const approveBtn = el('button','kt-approval-approve',t('✅ 승인','✅ Approve'));
+   const rejectBtn = el('button','kt-approval-reject',t('❌ 거절','❌ Reject'));
+   const reviseBtn = el('button','kt-approval-revise',t('💬 수정 지시','💬 Revise'));
+   const cancelBtn = el('button','kt-approval-cancel',t('취소','Cancel'));
+   for (const btn of [approveBtn,rejectBtn,reviseBtn,cancelBtn]) btn.type = 'button';
+   approveBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalDecision(ap,'approved','',card); });
+   rejectBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalDecision(ap,'rejected','',card); });
+   cancelBtn.addEventListener('click',event => { event.stopPropagation(); void submitApprovalCancel(ap,card); });
+   reviseBtn.addEventListener('click',event => {
+    event.stopPropagation();
+    noteWrap.hidden = !noteWrap.hidden;
+    if (!noteWrap.hidden) noteInput.focus();
+   });
+   actions.append(approveBtn,rejectBtn,reviseBtn,cancelBtn);
+   card.append(actions,noteWrap);
+  }
+ } else {
+  const chosen = text(ap.selected_option).trim();
+  const resolutionNote = text(ap.decision_note).trim();
+  if (chosen) {
+   card.append(el('div','kt-approval-resolution','✅ ' + t('선택','Choice') + ': ' + chosen));
+   const extra = resolutionNote.startsWith(chosen)
+    ? resolutionNote.slice(chosen.length).replace(/^\s*[—-]+\s*/, '').trim()
+    : resolutionNote;
+   if (extra) card.append(el('div','kt-approval-resolution','💬 ' + extra));
+  } else if (resolutionNote) {
+   card.append(el('div','kt-approval-resolution','💬 ' + resolutionNote));
+  }
  }
  return card;
 }
