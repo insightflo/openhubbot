@@ -1,6 +1,6 @@
 use crate::config::{HubBotConfig, canonical_provider_id};
 use crate::redact::SecretRedactor;
-use rig_core::completion::{CompletionRequest, CompletionResponse, ToolDefinition};
+use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason, ToolDefinition};
 use rig_core::error::ProviderError;
 use rig_core::message::{
     AssistantContent, AssistantMessage, CallId, Message, ToolCall, ToolFunction, ToolName,
@@ -18,6 +18,7 @@ use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
 const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4_096;
 const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
 
@@ -173,6 +174,7 @@ pub struct LlmTurnResponse {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub truncated: bool,
     pub provider: String,
     pub model: String,
     pub raw: Value,
@@ -384,7 +386,13 @@ impl HubBotLlmClient {
                 .collect::<Result<Vec<_>, LlmError>>()?;
             request = request.tools(definitions);
         }
-        request = request.max_tokens(max_tokens);
+        let effective_max_tokens = match self.kind {
+            ProviderKind::Anthropic => max_tokens.or(Some(ANTHROPIC_DEFAULT_MAX_TOKENS)),
+            ProviderKind::OpenAiCompatible | ProviderKind::Gemini | ProviderKind::Ollama => {
+                max_tokens
+            }
+        };
+        request = request.max_tokens(effective_max_tokens);
         Ok(request)
     }
 
@@ -458,12 +466,14 @@ impl HubBotLlmClient {
                 _ => {}
             }
         }
+        let truncated = matches!(response.finish_reason(), Some(FinishReason::Length));
         LlmTurnResponse {
             text,
             tool_calls,
             input_tokens: response.usage.input_tokens,
             output_tokens: response.usage.output_tokens,
             total_tokens: response.usage.total_tokens,
+            truncated,
             provider: self.provider.clone(),
             model: response.model().unwrap_or(&self.model).to_owned(),
             raw: response.raw,
@@ -796,5 +806,179 @@ mod tests {
                 .as_str()
                 .is_some_and(|c| c.contains("봇 3대 온라인"))
         );
+    }
+
+    #[tokio::test]
+    async fn openai_compatible_omits_max_tokens_when_none() {
+        let server = MockHttpServer::start(|_| {
+            (
+                200,
+                json!({
+                    "id":"chatcmpl-no-max",
+                    "object":"chat.completion",
+                    "created":0,
+                    "model":"glm-5.3",
+                    "choices":[{
+                        "index":0,
+                        "message":{"role":"assistant","content":"완료했습니다."},
+                        "finish_reason":"stop"
+                    }],
+                    "usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14}
+                }),
+            )
+        })
+        .await;
+
+        for provider in ["openai", "zai"] {
+            let client = HubBotLlmClient::new(
+                provider,
+                "glm-5.3",
+                server.url("/v1"),
+                API_SECRET,
+                Duration::from_secs(2),
+            )
+            .expect("client");
+            let response = client
+                .complete(
+                    &[LlmMessage::user("상태 확인해줘")],
+                    &[],
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("completion");
+            assert_eq!(response.text, "완료했습니다.");
+            assert!(!response.truncated);
+        }
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 2);
+        for req in recorded {
+            let body: Value = serde_json::from_str(&req.body).expect("request body");
+            assert!(
+                body.get("max_tokens").is_none(),
+                "OpenAI-compatible request must omit max_tokens when None: {body}"
+            );
+            assert!(
+                body.get("max_completion_tokens").is_none(),
+                "OpenAI-compatible request must omit max_completion_tokens when None: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_defaults_max_tokens_when_none() {
+        let server = MockHttpServer::start(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/v1/messages");
+            (
+                200,
+                json!({
+                    "id":"msg_test",
+                    "type":"message",
+                    "role":"assistant",
+                    "model":"claude-sonnet-4-6",
+                    "content":[{"type":"text","text":"안정적으로 동작 중입니다."}],
+                    "stop_reason":"end_turn",
+                    "usage":{"input_tokens":12,"output_tokens":6}
+                }),
+            )
+        })
+        .await;
+
+        let client = HubBotLlmClient::new(
+            "anthropic",
+            "claude-sonnet-4-6",
+            server.url(""),
+            API_SECRET,
+            Duration::from_secs(2),
+        )
+        .expect("anthropic client");
+        let response = client
+            .complete(
+                &[LlmMessage::user("상태 알려줘")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("anthropic completion");
+        assert_eq!(response.text, "안정적으로 동작 중입니다.");
+        assert!(!response.truncated);
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request body");
+        assert_eq!(body["max_tokens"], ANTHROPIC_DEFAULT_MAX_TOKENS);
+    }
+
+    #[tokio::test]
+    async fn finish_reason_length_sets_truncated_true() {
+        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server = {
+            let calls = std::sync::Arc::clone(&calls);
+            MockHttpServer::start(move |_| {
+                let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        json!({
+                            "id":"chatcmpl-trunc",
+                            "object":"chat.completion",
+                            "created":0,
+                            "model":"glm-5.3",
+                            "choices":[{
+                                "index":0,
+                                "message":{"role":"assistant","content":"루"},
+                                "finish_reason":"length"
+                            }],
+                            "usage":{"prompt_tokens":100,"completion_tokens":4096,"total_tokens":4196}
+                        }),
+                    )
+                } else {
+                    (
+                        200,
+                        json!({
+                            "id":"chatcmpl-stop",
+                            "object":"chat.completion",
+                            "created":0,
+                            "model":"glm-5.3",
+                            "choices":[{
+                                "index":0,
+                                "message":{"role":"assistant","content":"루틴이 정상 실행되었습니다."},
+                                "finish_reason":"stop"
+                            }],
+                            "usage":{"prompt_tokens":100,"completion_tokens":15,"total_tokens":115}
+                        }),
+                    )
+                }
+            })
+            .await
+        };
+
+        let client = openai_client(server.url("/v1"), Duration::from_secs(2));
+        let truncated = client
+            .complete(
+                &[LlmMessage::user("루틴 실행은 했어?")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("truncated response");
+        assert_eq!(truncated.text, "루");
+        assert!(truncated.truncated);
+
+        let normal = client
+            .complete(
+                &[LlmMessage::user("루틴 실행은 했어?")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("normal response");
+        assert_eq!(normal.text, "루틴이 정상 실행되었습니다.");
+        assert!(!normal.truncated);
     }
 }

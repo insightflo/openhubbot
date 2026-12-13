@@ -37,9 +37,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: usize = 5;
-const FOREGROUND_MAX_TOKENS: u64 = 4_096;
-const VOICE_MAX_TOKENS: u64 = 1_500;
-const BACKGROUND_MAX_TOKENS: u64 = 4_096;
+const TRUNCATED_FRAGMENT_MIN_CHARS: usize = 24;
+const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 잘렸습니다. 긴 추론 없이 핵심 답변만 한국어로 완전한 문장으로 바로 작성해 주세요.";
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 const MAX_BOT_REPORTS: usize = 20;
 const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
@@ -439,6 +438,10 @@ fn format_tool_result_for_llm(
     )
 }
 
+fn is_suspicious_truncated_fragment(text: &str, truncated: bool) -> bool {
+    truncated && text.trim().chars().count() < TRUNCATED_FRAGMENT_MIN_CHARS
+}
+
 fn build_synthesis_messages(
     base_messages: &[LlmMessage],
     executed_tool_details: &[String],
@@ -449,6 +452,63 @@ fn build_synthesis_messages(
         executed_tool_details.join("\n\n")
     )));
     messages
+}
+
+fn build_truncation_retry_messages(
+    base_messages: &[LlmMessage],
+    executed_tool_details: &[String],
+) -> Vec<LlmMessage> {
+    let mut messages = base_messages.to_vec();
+    if executed_tool_details.is_empty() {
+        messages.push(LlmMessage::user(CONCISE_TRUNCATION_RETRY_PROMPT));
+    } else {
+        messages.push(LlmMessage::user(format!(
+            "[도구 실행 결과]\n{}\n\n{}",
+            executed_tool_details.join("\n\n"),
+            CONCISE_TRUNCATION_RETRY_PROMPT
+        )));
+    }
+    messages
+}
+
+async fn run_concise_truncation_retry(
+    llm: &HubBotLlmClient,
+    base_messages: &[LlmMessage],
+    executed_tool_details: &[String],
+    cancellation: CancellationToken,
+    context_label: &str,
+) -> Result<Option<String>, LlmError> {
+    if cancellation.is_cancelled() {
+        return Err(LlmError::Cancelled);
+    }
+    let retry_messages = build_truncation_retry_messages(base_messages, executed_tool_details);
+    match llm.complete(&retry_messages, &[], None, cancellation).await {
+        Ok(retry) => {
+            let cleaned = strip_trailing_choice_blocks(&retry.text);
+            if !cleaned.trim().is_empty()
+                && !is_suspicious_truncated_fragment(&cleaned, retry.truncated)
+            {
+                Ok(Some(cleaned))
+            } else {
+                tracing::warn!(
+                    context = context_label,
+                    truncated = retry.truncated,
+                    chars = cleaned.trim().chars().count(),
+                    "concise truncation retry still produced empty or suspicious truncated fragment"
+                );
+                Ok(None)
+            }
+        }
+        Err(LlmError::Cancelled) => Err(LlmError::Cancelled),
+        Err(error) => {
+            tracing::warn!(
+                context = context_label,
+                error = %error,
+                "concise truncation retry failed"
+            );
+            Ok(None)
+        }
+    }
 }
 
 fn format_tool_summary_fallback(summaries: &[String]) -> String {
@@ -1120,11 +1180,6 @@ impl HubBotEngine {
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
         let tools = hubbot_tool_definitions();
         let system_prompt = self.build_prompt(context, &peers, request.voice_call);
-        let max_tokens = if request.voice_call {
-            VOICE_MAX_TOKENS
-        } else {
-            FOREGROUND_MAX_TOKENS
-        };
         let mut base_messages = vec![LlmMessage::system(system_prompt)];
         base_messages.extend(history_messages(&context.recent_messages));
         base_messages.push(LlmMessage::user(request.text.clone()));
@@ -1139,23 +1194,38 @@ impl HubBotEngine {
         let mut seen_read_results: HashMap<String, String> = HashMap::new();
         let mut executed_tool_details: Vec<String> = Vec::new();
         let mut executed_tool_summaries: Vec<String> = Vec::new();
+        let mut needs_truncation_retry = false;
 
         for round in 0..MAX_TOOL_ROUNDS {
             if cancellation.is_cancelled() {
                 return Err(TurnExecutionError::Cancelled);
             }
             let response = llm
-                .complete(&messages, &tools, Some(max_tokens), cancellation.clone())
+                .complete(&messages, &tools, None, cancellation.clone())
                 .await
                 .map_err(|error| match error {
                     LlmError::Cancelled => TurnExecutionError::Cancelled,
                     other => TurnExecutionError::Engine(EngineError::Llm(other)),
                 })?;
-            if !response.text.trim().is_empty() {
-                last_text = response.text.clone();
-            }
+            let stripped_text = strip_trailing_choice_blocks(&response.text);
             if response.tool_calls.is_empty() {
+                if is_suspicious_truncated_fragment(&stripped_text, response.truncated) {
+                    tracing::warn!(
+                        round = round + 1,
+                        chars = stripped_text.trim().chars().count(),
+                        "foreground model reply truncated into suspicious short fragment; scheduling concise retry"
+                    );
+                    last_text.clear();
+                    needs_truncation_retry = true;
+                } else if !response.text.trim().is_empty() {
+                    last_text = response.text.clone();
+                }
                 break;
+            }
+            if !response.text.trim().is_empty()
+                && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
+            {
+                last_text = response.text.clone();
             }
 
             entered_work_phase.store(true, Ordering::SeqCst);
@@ -1353,7 +1423,28 @@ impl HubBotEngine {
         }
 
         let mut text = strip_trailing_choice_blocks(&last_text);
-        if text.trim().is_empty() {
+        if needs_truncation_retry {
+            if let Some(recovered) = run_concise_truncation_retry(
+                &llm,
+                &base_messages,
+                &executed_tool_details,
+                cancellation.clone(),
+                "foreground",
+            )
+            .await
+            .map_err(|error| match error {
+                LlmError::Cancelled => TurnExecutionError::Cancelled,
+                other => TurnExecutionError::Engine(EngineError::Llm(other)),
+            })? {
+                text = recovered;
+            }
+            if text.trim().is_empty() && !executed_tool_summaries.is_empty() {
+                text = format_tool_summary_fallback(&executed_tool_summaries);
+            }
+            if text.trim().is_empty() {
+                return Err(TurnExecutionError::EmptyModelReply);
+            }
+        } else if text.trim().is_empty() {
             if executed_tool_summaries.is_empty() {
                 return Err(TurnExecutionError::EmptyModelReply);
             }
@@ -1362,17 +1453,22 @@ impl HubBotEngine {
             }
             let synthesis_messages =
                 build_synthesis_messages(&base_messages, &executed_tool_details);
+            let mut synth_truncated = false;
             match llm
-                .complete(
-                    &synthesis_messages,
-                    &[],
-                    Some(max_tokens),
-                    cancellation.clone(),
-                )
+                .complete(&synthesis_messages, &[], None, cancellation.clone())
                 .await
             {
                 Ok(synth) => {
-                    text = strip_trailing_choice_blocks(&synth.text);
+                    let cleaned = strip_trailing_choice_blocks(&synth.text);
+                    if is_suspicious_truncated_fragment(&cleaned, synth.truncated) {
+                        tracing::warn!(
+                            chars = cleaned.trim().chars().count(),
+                            "foreground tool-free synthesis truncated into suspicious short fragment; retrying concisely"
+                        );
+                        synth_truncated = true;
+                    } else {
+                        text = cleaned;
+                    }
                 }
                 Err(LlmError::Cancelled) => return Err(TurnExecutionError::Cancelled),
                 Err(error) => {
@@ -1381,6 +1477,22 @@ impl HubBotEngine {
                         "foreground tool-free synthesis turn failed; falling back to tool summary"
                     );
                 }
+            }
+            if synth_truncated
+                && let Some(recovered) = run_concise_truncation_retry(
+                    &llm,
+                    &base_messages,
+                    &executed_tool_details,
+                    cancellation.clone(),
+                    "foreground-synthesis",
+                )
+                .await
+                .map_err(|error| match error {
+                    LlmError::Cancelled => TurnExecutionError::Cancelled,
+                    other => TurnExecutionError::Engine(EngineError::Llm(other)),
+                })?
+            {
+                text = recovered;
             }
             if text.trim().is_empty() {
                 text = format_tool_summary_fallback(&executed_tool_summaries);
@@ -1684,6 +1796,7 @@ async fn run_background_job(
     let mut seen_read_results: HashMap<String, String> = HashMap::new();
     let mut executed_tool_details: Vec<String> = Vec::new();
     let mut executed_tool_summaries: Vec<String> = Vec::new();
+    let mut needs_truncation_retry = false;
 
     for round in 0..MAX_TOOL_ROUNDS {
         if cancellation.is_cancelled() {
@@ -1705,22 +1818,32 @@ async fn run_background_job(
         }
 
         let response = match llm
-            .complete(
-                &messages,
-                &tools,
-                Some(BACKGROUND_MAX_TOKENS),
-                cancellation.clone(),
-            )
+            .complete(&messages, &tools, None, cancellation.clone())
             .await
         {
             Ok(response) => response,
             Err(error) => return Err(error.to_string()),
         };
-        if !response.text.trim().is_empty() {
-            final_text = response.text.clone();
-        }
+        let stripped_text = strip_trailing_choice_blocks(&response.text);
         if response.tool_calls.is_empty() {
+            if is_suspicious_truncated_fragment(&stripped_text, response.truncated) {
+                tracing::warn!(
+                    round = round + 1,
+                    job_id = job.id,
+                    chars = stripped_text.trim().chars().count(),
+                    "background model reply truncated into suspicious short fragment; scheduling concise retry"
+                );
+                final_text.clear();
+                needs_truncation_retry = true;
+            } else if !response.text.trim().is_empty() {
+                final_text = response.text.clone();
+            }
             break;
+        }
+        if !response.text.trim().is_empty()
+            && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
+        {
+            final_text = response.text.clone();
         }
 
         let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
@@ -1856,22 +1979,49 @@ async fn run_background_job(
     }
 
     let mut final_text = strip_trailing_choice_blocks(&final_text);
-    if final_text.trim().is_empty() && !executed_tool_summaries.is_empty() {
+    if needs_truncation_retry {
+        match run_concise_truncation_retry(
+            &llm,
+            &base_messages,
+            &executed_tool_details,
+            cancellation.clone(),
+            "background",
+        )
+        .await
+        {
+            Ok(Some(recovered)) => final_text = recovered,
+            Ok(None) => {}
+            Err(LlmError::Cancelled) => return Err("cancelled".to_owned()),
+            Err(error) => return Err(error.to_string()),
+        }
+        if final_text.trim().is_empty() && !executed_tool_summaries.is_empty() {
+            final_text = format_tool_summary_fallback(&executed_tool_summaries);
+        }
+        if final_text.trim().is_empty() {
+            return Err("empty model reply".to_owned());
+        }
+    } else if final_text.trim().is_empty() && !executed_tool_summaries.is_empty() {
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
         let synthesis_messages = build_synthesis_messages(&base_messages, &executed_tool_details);
+        let mut synth_truncated = false;
         match llm
-            .complete(
-                &synthesis_messages,
-                &[],
-                Some(BACKGROUND_MAX_TOKENS),
-                cancellation.clone(),
-            )
+            .complete(&synthesis_messages, &[], None, cancellation.clone())
             .await
         {
             Ok(synth) => {
-                final_text = strip_trailing_choice_blocks(&synth.text);
+                let cleaned = strip_trailing_choice_blocks(&synth.text);
+                if is_suspicious_truncated_fragment(&cleaned, synth.truncated) {
+                    tracing::warn!(
+                        job_id = job.id,
+                        chars = cleaned.trim().chars().count(),
+                        "background tool-free synthesis truncated into suspicious short fragment; retrying concisely"
+                    );
+                    synth_truncated = true;
+                } else {
+                    final_text = cleaned;
+                }
             }
             Err(LlmError::Cancelled) => return Err("cancelled".to_owned()),
             Err(error) => {
@@ -1880,6 +2030,22 @@ async fn run_background_job(
                     job_id = job.id,
                     "background tool-free synthesis turn failed; falling back to tool summary"
                 );
+            }
+        }
+        if synth_truncated {
+            match run_concise_truncation_retry(
+                &llm,
+                &base_messages,
+                &executed_tool_details,
+                cancellation.clone(),
+                "background-synthesis",
+            )
+            .await
+            {
+                Ok(Some(recovered)) => final_text = recovered,
+                Ok(None) => {}
+                Err(LlmError::Cancelled) => return Err("cancelled".to_owned()),
+                Err(error) => return Err(error.to_string()),
             }
         }
         if final_text.trim().is_empty() {
@@ -2098,12 +2264,16 @@ mod tests {
     const TEST_SECRET: &str = "engine-test-secret";
 
     fn openai_response_text(text: &str) -> Value {
+        openai_response_text_with_finish_reason(text, "stop")
+    }
+
+    fn openai_response_text_with_finish_reason(text: &str, finish_reason: &str) -> Value {
         json!({
             "id":"chatcmpl-test",
             "object":"chat.completion",
             "created":0,
             "model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":"stop"}],
+            "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":finish_reason}],
             "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
         })
     }
@@ -2927,7 +3097,10 @@ mod tests {
                 let call = llm_calls.fetch_add(1, Ordering::SeqCst);
                 let body: Value = serde_json::from_str(&request.body).expect("llm request json");
                 if call == 0 {
-                    assert_eq!(body["max_tokens"], FOREGROUND_MAX_TOKENS);
+                    assert!(
+                        body.get("max_tokens").is_none(),
+                        "OpenAI-compatible request should omit max_tokens: {body}"
+                    );
                     (200, openai_response_tool(&[("list_tasks", json!({}))]))
                 } else if call == 1 {
                     // Round 2 must receive native tool_calls + role=tool messages, not synthetic text.
@@ -3072,5 +3245,194 @@ mod tests {
         assert!(response.ok, "unexpected response: {response:?}");
         assert!(response.text.contains("업무 1건을 확인했습니다."));
         assert!(!response.text.contains("요청을 처리했습니다."));
+    }
+
+    #[test]
+    fn suspicious_truncated_fragment_helper_checks_flag_and_length() {
+        assert!(is_suspicious_truncated_fragment("루", true));
+        assert!(is_suspicious_truncated_fragment("", true));
+        assert!(is_suspicious_truncated_fragment(&"가".repeat(23), true));
+        assert!(!is_suspicious_truncated_fragment(&"가".repeat(24), true));
+        assert!(!is_suspicious_truncated_fragment("루", false));
+        assert!(!is_suspicious_truncated_fragment("정상입니다.", false));
+    }
+
+    #[tokio::test]
+    async fn truncated_fragment_reply_retries_and_returns_complete_answer() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                let body: Value = serde_json::from_str(&request.body).expect("llm request json");
+                assert!(
+                    body.get("max_tokens").is_none(),
+                    "OpenAI-compatible request must omit max_tokens: {body}"
+                );
+                if call == 0 {
+                    (200, openai_response_text_with_finish_reason("루", "length"))
+                } else {
+                    assert!(
+                        body.get("tools").is_none()
+                            || body["tools"].as_array().is_some_and(Vec::is_empty),
+                        "concise truncation retry must be tool-free: {body}"
+                    );
+                    assert!(
+                        request.body.contains("앞선 응답이 너무 짧게 잘렸습니다"),
+                        "retry must include concise instruction: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_text("루틴은 정상 실행되었고 현재 누락된 항목은 없습니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "루틴 실행은 했어?",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert_eq!(
+            response.text,
+            "루틴은 정상 실행되었고 현재 누락된 항목은 없습니다."
+        );
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn repeated_truncated_fragment_falls_back_to_bun_instead_of_posting_fragment() {
+        let llm = MockHttpServer::start(|request| {
+            let body: Value = serde_json::from_str(&request.body).expect("llm request json");
+            assert!(
+                body.get("max_tokens").is_none(),
+                "OpenAI-compatible request must omit max_tokens: {body}"
+            );
+            (200, openai_response_text_with_finish_reason("루", "length"))
+        })
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "루틴 실행은 했어?",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(
+            !response.ok,
+            "repeated truncated fragment must fall back to Bun (ok=false): {response:?}"
+        );
+        assert!(
+            response.text.is_empty(),
+            "must never post truncated fragment: {response:?}"
+        );
+        assert!(!response.staged);
+        assert!(!response.detached);
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn background_job_truncated_fragment_retries_and_returns_complete_answer() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                let body: Value = serde_json::from_str(&request.body).expect("llm request json");
+                assert!(
+                    body.get("max_tokens").is_none(),
+                    "background OpenAI-compatible request must omit max_tokens: {body}"
+                );
+                if call == 0 {
+                    (200, openai_response_text_with_finish_reason("루", "length"))
+                } else {
+                    assert!(
+                        body.get("tools").is_none()
+                            || body["tools"].as_array().is_some_and(Vec::is_empty),
+                        "background truncation retry must be tool-free: {body}"
+                    );
+                    (
+                        200,
+                        openai_response_text("백그라운드 점검 결과 모든 봇이 정상입니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "상태를 점검해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(record) = engine.pool().get_job(job.id).expect("job lookup")
+                    && record.is_terminal()
+                {
+                    assert_eq!(record.status, HubBotJobStatus::Completed);
+                    assert_eq!(
+                        record.result_summary.as_deref(),
+                        Some("백그라운드 점검 결과 모든 봇이 정상입니다.")
+                    );
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("background job completion");
+        assert_eq!(llm.requests().len(), 2);
     }
 }
