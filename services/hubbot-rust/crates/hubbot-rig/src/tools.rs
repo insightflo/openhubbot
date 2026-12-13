@@ -432,6 +432,8 @@ pub enum HubBotAction {
         decision: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         note: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        selected_option: Option<String>,
     },
 }
 
@@ -949,6 +951,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "approval_id": int_schema("승인 카드 ID"),
                     "decision": str_schema("approve, reject, revise 중 하나"),
                     "note": opt_str_schema("결정 메모. revise에는 필수"),
+                    "selected_option": opt_str_schema("다중 선택 승인 카드에서 선택한 항목"),
                 }),
                 &["approval_id", "decision"],
             ),
@@ -1267,6 +1270,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             approval_id: req_i64(args, "approval_id", name)?,
             decision: normalize_decision(req_string(args, "decision", name)?),
             note: opt_string(args, "note"),
+            selected_option: opt_string(args, "selected_option"),
         }),
         _ => Err(format!("unknown HubBot tool: {name}")),
     }
@@ -1461,11 +1465,15 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
             approval_id,
             decision,
             note,
+            selected_option,
         } => {
             positive_id(*approval_id)
                 && matches!(decision.as_str(), "approve" | "reject" | "revise")
                 && (decision != "revise"
                     || note.as_deref().is_some_and(|note| !note.trim().is_empty()))
+                && selected_option
+                    .as_deref()
+                    .is_none_or(|option| !option.trim().is_empty())
         }
         _ => true,
     }
@@ -1891,10 +1899,21 @@ pub fn action_preview_lines(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<St
             }
             lines.push(format!("지시: {}", clip_chars(prompt, 120)));
         }
-        HubBotAction::DecideApproval { decision, note, .. } => {
+        HubBotAction::DecideApproval {
+            decision,
+            note,
+            selected_option,
+            ..
+        } => {
             lines.push(format!("결정: {decision}"));
             if let Some(note) = note.as_deref().filter(|value| !value.trim().is_empty()) {
                 lines.push(format!("메모: {}", clip_chars(note, 120)));
+            }
+            if let Some(option) = selected_option
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                lines.push(format!("선택 항목: {}", clip_chars(option, 120)));
             }
         }
         HubBotAction::UpsertDossier {
@@ -2439,23 +2458,114 @@ fn routine_payload(fields: RoutinePayloadFields<'_>) -> Value {
     Value::Object(map)
 }
 
+/// Pre-staging pre-flight validation for human approval decisions.
+///
+/// The engine calls this at the staging layer *before* asking the user
+/// "실행 전 확인이 필요합니다" so an action that is guaranteed to fail the
+/// broker's `human_only` guard (HTTP 403) never reaches the confirmation
+/// card. Returning `Some(reason)` means: refuse upfront with this Korean
+/// explanation. `None` means the action may proceed to staging/execution.
+///
+/// Compatibility rule: when `ctx.pending_approvals` is empty (e.g. a unit
+/// test's `BrokerContext::default()`), the approval-id membership check is
+/// skipped so existing callers keep working; only a non-positive id is
+/// rejected regardless.
+pub fn approval_preflight_error(
+    action: &HubBotAction,
+    ctx: &BrokerContext,
+    actor_id: &str,
+) -> Option<String> {
+    let HubBotAction::DecideApproval {
+        approval_id,
+        decision,
+        note,
+        selected_option: _,
+    } = action
+    else {
+        return None;
+    };
+
+    // 1. Only a verified human operator may decide approvals. The broker
+    //    rejects everything else with 403 human_only, so refuse before staging
+    //    instead of asking for a confirmation that can never succeed.
+    let actor = actor_id.trim();
+    let is_human = !actor.is_empty()
+        && (actor.eq_ignore_ascii_case("dashboard")
+            || parse_peer_infos(&ctx.peers).iter().any(|peer| {
+                peer.id.eq_ignore_ascii_case(actor)
+                    && peer
+                        .role
+                        .as_deref()
+                        .is_some_and(|role| role.eq_ignore_ascii_case("human"))
+            }));
+    if !is_human {
+        return Some(format!(
+            "⛔ 승인 결정은 사람 운영자만 할 수 있습니다. 현재 요청자({actor})는 사람 계정이 아니어서 승인 카드 #{approval_id} 결정을 실행하지 않았습니다."
+        ));
+    }
+
+    // 2. A revise decision without a concrete note is refused upfront.
+    if decision == "revise" && note.as_deref().unwrap_or_default().trim().is_empty() {
+        return Some(
+            "⛔ 수정 요청(revise)은 구체적인 수정 사유(note)가 필요합니다. 어떤 점을 고칠지 메모와 함께 다시 요청해 주세요."
+                .to_owned(),
+        );
+    }
+
+    // 3. Approval id sanity against the broker's pending list (when known).
+    if *approval_id <= 0 {
+        return Some("⛔ 승인 카드 ID는 1 이상의 유효한 숫자여야 합니다.".to_owned());
+    }
+    if !ctx.pending_approvals.is_empty() {
+        let matches = |entry: &Value| {
+            entry
+                .get("id")
+                .and_then(Value::as_i64)
+                .is_some_and(|id| id == *approval_id)
+        };
+        if let Some(entry) = ctx.pending_approvals.iter().find(|entry| matches(entry)) {
+            let status = entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_ascii_lowercase();
+            if status != "pending" {
+                return Some(format!(
+                    "⛔ 승인 카드 #{approval_id}은(는) 이미 {status} 상태라 더 이상 결정할 수 없습니다."
+                ));
+            }
+        } else {
+            return Some(format!(
+                "⛔ 승인 카드 #{approval_id}은(는) 현재 대기 중인 승인 목록에 없습니다. 승인 카드 ID를 확인해 주세요."
+            ));
+        }
+    }
+    None
+}
+
 /// Execute an already approved broker-backed action without a job handler.
+/// `actor_id` is the verified human operator id threaded from the turn
+/// sender; it is only used for human-approval decisions.
 pub async fn execute_broker_action(
     action: &HubBotAction,
     broker: &BrokerClient,
     ctx: &BrokerContext,
+    actor_id: &str,
 ) -> ActionExecutionResult {
-    execute_broker_action_with_jobs(action, broker, ctx, None).await
+    execute_broker_action_with_jobs(action, broker, ctx, actor_id, None).await
 }
 
 /// Execute an already approved broker-backed action.
 ///
 /// This function assumes policy evaluation and human confirmation happened in
 /// the caller. It never asks the model to execute hidden policy itself.
+/// `actor_id` is the verified human operator id threaded from the turn
+/// sender; it is only used for human-approval decisions.
 pub async fn execute_broker_action_with_jobs(
     action: &HubBotAction,
     broker: &BrokerClient,
     ctx: &BrokerContext,
+    actor_id: &str,
     job_handler: Option<&dyn JobActionHandler>,
 ) -> ActionExecutionResult {
     let peers = parse_peer_infos(&ctx.peers);
@@ -3094,14 +3204,30 @@ pub async fn execute_broker_action_with_jobs(
             approval_id,
             decision,
             note,
+            selected_option,
         } => {
             let broker_decision = match decision.as_str() {
                 "approve" => "approved",
                 "reject" => "rejected",
                 _ => "revised",
             };
+            let actor = if actor_id.trim().is_empty() {
+                // The engine layer pre-flights human identity before staging,
+                // so an empty actor here means an unattended/background path
+                // that policy already denies; keep the broker's human_only
+                // guard authoritative by sending the bot identity as-is.
+                "hubbot"
+            } else {
+                actor_id.trim()
+            };
             match broker
-                .decide_approval(*approval_id, broker_decision, note.as_deref())
+                .decide_approval(
+                    *approval_id,
+                    broker_decision,
+                    note.as_deref(),
+                    actor,
+                    selected_option.as_deref(),
+                )
                 .await
             {
                 Ok(value) => ActionExecutionResult::success(
@@ -3117,8 +3243,8 @@ pub async fn execute_broker_action_with_jobs(
 #[cfg(test)]
 mod tests {
     use super::{
-        HubBotAction, PeerInfo, classify_target_peer, coalesce_actions, denial_message,
-        evaluate_action, execute_broker_action, parse_peer_infos, parse_tool_call,
+        HubBotAction, PeerInfo, approval_preflight_error, classify_target_peer, coalesce_actions,
+        denial_message, evaluate_action, execute_broker_action, parse_peer_infos, parse_tool_call,
     };
     use crate::broker_client::{BrokerClient, BrokerContext};
     use crate::hubbot_tool_definitions;
@@ -3498,6 +3624,7 @@ mod tests {
                 approval_id: 8,
                 decision: "approve".to_owned(),
                 note: None,
+                selected_option: None,
             },
         ];
 
@@ -3711,11 +3838,12 @@ mod tests {
             ),
             (
                 "decide_approval",
-                json!({"approval_id": 44, "decision": "approved", "note": "진행"}),
+                json!({"approval_id": 44, "decision": "approved", "note": "진행", "selected_option": "옵션 A"}),
                 HubBotAction::DecideApproval {
                     approval_id: 44,
                     decision: "approve".to_owned(),
                     note: Some("진행".to_owned()),
+                    selected_option: Some("옵션 A".to_owned()),
                 },
             ),
             ("ops_self_audit", json!({}), HubBotAction::OpsSelfAudit),
@@ -3853,6 +3981,7 @@ mod tests {
             },
             &client,
             &ctx,
+            "human",
         )
         .await;
         assert!(room_result.ok, "{}", room_result.message);
@@ -3873,6 +4002,7 @@ mod tests {
             },
             &client,
             &ctx,
+            "human",
         )
         .await;
         assert!(peer_result.ok, "{}", peer_result.message);
@@ -3928,7 +4058,8 @@ mod tests {
             json!({"id": "hubbot", "kind": "hubbot", "status": "online"}),
         ];
 
-        let result = execute_broker_action(&HubBotAction::FleetHealthAudit, &client, &ctx).await;
+        let result =
+            execute_broker_action(&HubBotAction::FleetHealthAudit, &client, &ctx, "human").await;
         assert!(result.ok, "{}", result.message);
         let audit = &result.data["audit"];
         assert_eq!(
@@ -3970,8 +4101,13 @@ mod tests {
     async fn executes_update_peer_with_display_name_resolution() {
         let (client, server) =
             client_and_server(|_| (200, json!({"ok": true, "requested": "host-1"}))).await;
-        let result =
-            execute_broker_action(&update_peer_action("맥 호스트"), &client, &context()).await;
+        let result = execute_broker_action(
+            &update_peer_action("맥 호스트"),
+            &client,
+            &context(),
+            "human",
+        )
+        .await;
 
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.data["requested"], "host-1");
@@ -3991,7 +4127,7 @@ mod tests {
             peer_id: Some("Hunter".to_owned()),
             room_id: Some("task:42".to_owned()),
         };
-        let result = execute_broker_action(&action, &client, &context()).await;
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
 
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.data["id"], 12);
@@ -4007,6 +4143,82 @@ mod tests {
         assert_eq!(body["source_room_id"], "task:42");
     }
 
+    fn decide_action(approval_id: i64, decision: &str, note: Option<&str>) -> HubBotAction {
+        HubBotAction::DecideApproval {
+            approval_id,
+            decision: decision.to_owned(),
+            note: note.map(str::to_owned),
+            selected_option: None,
+        }
+    }
+
+    #[test]
+    fn preflight_accepts_verified_human_actors_before_staging() {
+        let ctx = context();
+        // A peer listed with role "human" passes the human-identity check.
+        assert!(
+            approval_preflight_error(&decide_action(7, "approve", None), &ctx, "human").is_none()
+        );
+        // The dashboard operator id is a verified human surface.
+        assert!(
+            approval_preflight_error(&decide_action(7, "reject", None), &ctx, "DASHBOARD")
+                .is_none()
+        );
+        // An empty pending list never blocks a positive approval id
+        // (keeps BrokerContext::default() callers compatible).
+        assert!(
+            approval_preflight_error(&decide_action(9, "approve", None), &ctx, "human").is_none()
+        );
+    }
+
+    #[test]
+    fn preflight_refuses_non_human_senders_before_staging() {
+        let ctx = context();
+        for actor in ["bot-1", "hubbot", "missing-peer", ""] {
+            let refusal = approval_preflight_error(&decide_action(7, "approve", None), &ctx, actor)
+                .unwrap_or_else(|| panic!("actor {actor:?} must be refused"));
+            assert!(
+                refusal.contains("사람 운영자만"),
+                "refusal must explain the human_only rule: {refusal}"
+            );
+        }
+    }
+
+    #[test]
+    fn preflight_refuses_empty_revise_note_and_invalid_ids_upfront() {
+        let ctx = context();
+        let revise = approval_preflight_error(&decide_action(7, "revise", None), &ctx, "human")
+            .expect("empty revise note must be refused");
+        assert!(revise.contains("수정 사유"));
+        assert!(revise.contains("note"));
+
+        let zero_id = approval_preflight_error(&decide_action(0, "approve", None), &ctx, "human")
+            .expect("non-positive approval id must be refused");
+        assert!(zero_id.contains("1 이상"));
+    }
+
+    #[test]
+    fn preflight_checks_approval_membership_only_when_pending_list_is_known() {
+        let human_actor = "human";
+        let mut pending = context();
+        pending.pending_approvals = vec![json!({"id": 7, "status": "pending"})];
+        assert!(
+            approval_preflight_error(&decide_action(7, "approve", None), &pending, human_actor)
+                .is_none()
+        );
+        let missing =
+            approval_preflight_error(&decide_action(8, "approve", None), &pending, human_actor)
+                .expect("unknown card id must be refused");
+        assert!(missing.contains("대기 중인 승인 목록에 없습니다"));
+
+        let mut decided = context();
+        decided.pending_approvals = vec![json!({"id": 7, "status": "approved"})];
+        let already =
+            approval_preflight_error(&decide_action(7, "approve", None), &decided, human_actor)
+                .expect("already-decided card must be refused");
+        assert!(already.contains("approved"));
+    }
+
     #[tokio::test]
     async fn executes_decide_approval_with_broker_decision_mapping() {
         let (client, server) =
@@ -4015,8 +4227,9 @@ mod tests {
             approval_id: 44,
             decision: "approve".to_owned(),
             note: Some("진행하세요".to_owned()),
+            selected_option: Some("옵션 B".to_owned()),
         };
-        let result = execute_broker_action(&action, &client, &context()).await;
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
 
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.data["status"], "approved");
@@ -4024,9 +4237,15 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!(requests[0].method, "POST");
         assert_eq!(requests[0].path, "/api/approvals/44/decide");
+        assert_eq!(
+            requests[0].headers.get("x-peer-id").map(String::as_str),
+            Some("human")
+        );
         let body: Value = serde_json::from_str(&requests[0].body).expect("decision body");
         assert_eq!(body["decision"], "approved");
         assert_eq!(body["note"], "진행하세요");
+        assert_eq!(body["decided_by"], "human");
+        assert_eq!(body["selected_option"], "옵션 B");
     }
 
     #[tokio::test]
@@ -4049,7 +4268,7 @@ mod tests {
             }),
         )
         .expect("routine action");
-        let result = execute_broker_action(&action, &client, &context()).await;
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
 
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.data["routine"]["id"], 9);
@@ -4084,7 +4303,7 @@ mod tests {
             latest_update: Some("테스트 통과".to_owned()),
             assignees: Some(vec!["Hunter".to_owned(), "섭스".to_owned()]),
         };
-        let result = execute_broker_action(&action, &client, &context()).await;
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
 
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.data["task"]["id"], 42);
@@ -4158,6 +4377,7 @@ mod tests {
             },
             &client,
             &ctx,
+            "human",
         )
         .await;
         assert!(result.ok, "{}", result.message);
@@ -4226,6 +4446,7 @@ mod tests {
             },
             &client,
             &ctx,
+            "human",
         )
         .await;
         assert!(result.ok, "{}", result.message);
@@ -4265,7 +4486,8 @@ mod tests {
             )
         })
         .await;
-        let result = execute_broker_action(&HubBotAction::OpsSelfAudit, &client, &context()).await;
+        let result =
+            execute_broker_action(&HubBotAction::OpsSelfAudit, &client, &context(), "human").await;
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.data["drift"][0]["kind"], "stale_dossier");
         assert_eq!(server.requests().len(), 1);
@@ -4282,7 +4504,7 @@ mod tests {
             source_message_id: Some(3928),
             ttl: None,
         };
-        let result = execute_broker_action(&action, &client, &context()).await;
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
 
         assert!(result.ok, "{}", result.message);
         assert!(result.message.contains("갱신했습니다"));
@@ -4312,7 +4534,7 @@ mod tests {
             source_message_id: Some(3926),
             ttl: Some(12),
         };
-        let result = execute_broker_action(&action, &client, &context()).await;
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
 
         assert!(result.ok, "{}", result.message);
         assert!(result.message.contains("등록했습니다"));
@@ -4341,7 +4563,7 @@ mod tests {
             auto_hide_completed: Some(true),
             hide_completed_rooms: None,
         };
-        let result = execute_broker_action(&action, &client, &context()).await;
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
 
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.data["auto_split_task_enabled"], false);

@@ -334,22 +334,34 @@ impl BrokerClient {
         self.post_serialized("/api/approvals", &input).await
     }
 
-    /// Record an approval decision (`approve`/`deny` as defined by the broker).
+    /// Record an approval decision (`approve`/`reject`/`revise` as defined
+    /// by the broker). `decided_by` is the verified human operator id: the
+    /// broker's `human_only` guard requires it in both the JSON body and the
+    /// `X-Peer-Id` header, otherwise a human's own confirmation is rejected
+    /// with HTTP 403.
+    #[allow(clippy::too_many_arguments)]
     pub async fn decide_approval(
         &self,
         approval_id: i64,
         decision: &str,
         note: Option<&str>,
+        decided_by: &str,
+        selected_option: Option<&str>,
     ) -> Result<Value, BrokerError> {
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "decision": decision,
             "note": note.unwrap_or(""),
+            "decided_by": decided_by,
         });
+        if let Some(selected) = selected_option.filter(|value| !value.trim().is_empty()) {
+            body["selected_option"] = Value::String(selected.to_owned());
+        }
         self.send_json(
             self.request(
                 Method::POST,
                 &format!("/api/approvals/{approval_id}/decide"),
             )
+            .header("X-Peer-Id", decided_by)
             .json(&body),
         )
         .await
@@ -621,6 +633,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decide_approval_sends_human_identity_and_selected_option() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert!(
+                request.path == "/api/approvals/44/decide"
+                    || request.path == "/api/approvals/45/decide"
+            );
+            (200, json!({"ok": true, "status": "approved"}))
+        })
+        .await;
+
+        let value = client
+            .decide_approval(44, "approved", Some("진행"), "c3ibh36n", Some("옵션 B"))
+            .await
+            .expect("decide");
+        assert_eq!(value["status"], "approved");
+        assert_eq!(
+            server.requests()[0]
+                .headers
+                .get("x-peer-id")
+                .map(String::as_str),
+            Some("c3ibh36n")
+        );
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+        assert_eq!(body["decision"], "approved");
+        assert_eq!(body["note"], "진행");
+        assert_eq!(body["decided_by"], "c3ibh36n");
+        assert_eq!(body["selected_option"], "옵션 B");
+
+        // An empty selected_option must be omitted from the payload entirely.
+        let value = client
+            .decide_approval(45, "rejected", None, "dashboard", Some("  "))
+            .await
+            .expect("decide without option");
+        assert!(value["ok"].as_bool().unwrap_or(false));
+        let body: Value = serde_json::from_str(&server.requests()[1].body).expect("body");
+        assert_eq!(body["decided_by"], "dashboard");
+        assert!(body.get("selected_option").is_none());
+    }
+
+    #[tokio::test]
     async fn post_hubbot_message_serializes_optional_fields() {
         let (client, server) = client_and_server(|request| {
             assert_eq!(request.method, "POST");
@@ -733,7 +786,7 @@ mod tests {
             .await
             .expect("approval");
         client
-            .decide_approval(2, "approve", Some("go"))
+            .decide_approval(2, "approve", Some("go"), "dashboard", Some("option-b"))
             .await
             .expect("decide");
         client

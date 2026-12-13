@@ -798,7 +798,7 @@ mod tests {
             confirm_body["text"]
                 .as_str()
                 .unwrap_or_default()
-                .contains("모두 실행했습니다")
+                .contains("실행했습니다. (성공 2건)")
         );
         let requests = broker.requests();
         let routine_posts = requests

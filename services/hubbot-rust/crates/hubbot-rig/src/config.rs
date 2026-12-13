@@ -32,6 +32,56 @@ fn default_voice_call_timeout_ms() -> u64 {
     30_000
 }
 
+/// Default soft progress-detach threshold for voice turns. A voice turn still
+/// running after this long returns interim guidance and keeps running in the
+/// background instead of being aborted.
+pub const DEFAULT_VOICE_SOFT_DETACH_MS: u64 = 18_000;
+
+/// Default soft progress-detach threshold for text turns.
+pub const DEFAULT_TEXT_SOFT_DETACH_MS: u64 = 45_000;
+
+/// Lower bound for any configured soft-detach threshold (keeps tests able to
+/// use e.g. 100ms while blocking zero/absurdly small production values).
+pub const MIN_SOFT_DETACH_MS: u64 = 50;
+
+/// Upper bound for any configured soft-detach threshold.
+pub const MAX_SOFT_DETACH_MS: u64 = 60_000;
+
+/// Generous per-LLM-request HTTP timeout for voice calls. A slow reasoning
+/// or tool round must never be severed mid-flight by the old 30s clamp.
+pub const DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS: u64 = 90_000;
+
+/// Clamp a configured soft-detach threshold into the supported range.
+pub fn clamp_soft_detach_ms(value: u64) -> u64 {
+    value.clamp(MIN_SOFT_DETACH_MS, MAX_SOFT_DETACH_MS)
+}
+
+/// Read a soft-detach env override. Returns `Some(0)` when the variable is
+/// set to `0` (explicitly disabled), `None` when unset or unparsable.
+fn soft_detach_env_override(get: &impl Fn(&str) -> Option<String>, name: &str) -> Option<u64> {
+    get(name).and_then(|value| value.trim().parse::<u64>().ok())
+}
+
+/// Read `HUBBOT_VOICE_SOFT_DETACH_MS` (0 disables) from a lookup function.
+pub fn voice_soft_detach_ms_from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    soft_detach_env_override(&get, "HUBBOT_VOICE_SOFT_DETACH_MS")
+}
+
+/// Read `HUBBOT_TEXT_SOFT_DETACH_MS` (0 disables) from a lookup function.
+pub fn text_soft_detach_ms_from_lookup(get: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    soft_detach_env_override(&get, "HUBBOT_TEXT_SOFT_DETACH_MS")
+}
+
+/// Read `HUBBOT_VOICE_SOFT_DETACH_MS` (0 disables) from the process env.
+pub fn voice_soft_detach_ms_from_env() -> Option<u64> {
+    voice_soft_detach_ms_from_lookup(|name| std::env::var(name).ok())
+}
+
+/// Read `HUBBOT_TEXT_SOFT_DETACH_MS` (0 disables) from the process env.
+pub fn text_soft_detach_ms_from_env() -> Option<u64> {
+    text_soft_detach_ms_from_lookup(|name| std::env::var(name).ok())
+}
+
 /// Default bot-report coalescing window before one digestion flush.
 pub const DEFAULT_REPORT_COALESCE_MS: u64 = 4_000;
 
@@ -354,6 +404,42 @@ fn validate_loopback_broker_url(raw: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soft_detach_env_overrides_parse_disable_and_clamp() {
+        assert_eq!(
+            voice_soft_detach_ms_from_lookup(|_| None),
+            None,
+            "unset env must not override"
+        );
+        assert_eq!(
+            voice_soft_detach_ms_from_lookup(|name| {
+                (name == "HUBBOT_VOICE_SOFT_DETACH_MS").then(|| "0".to_owned())
+            }),
+            Some(0)
+        );
+        assert_eq!(
+            voice_soft_detach_ms_from_lookup(|name| {
+                (name == "HUBBOT_VOICE_SOFT_DETACH_MS").then(|| " 2500 ".to_owned())
+            }),
+            Some(2_500)
+        );
+        assert_eq!(
+            voice_soft_detach_ms_from_lookup(|name| {
+                (name == "HUBBOT_VOICE_SOFT_DETACH_MS").then(|| "not-a-number".to_owned())
+            }),
+            None
+        );
+        assert_eq!(
+            text_soft_detach_ms_from_lookup(|name| {
+                (name == "HUBBOT_TEXT_SOFT_DETACH_MS").then(|| "0".to_owned())
+            }),
+            Some(0)
+        );
+        assert_eq!(clamp_soft_detach_ms(1), MIN_SOFT_DETACH_MS);
+        assert_eq!(clamp_soft_detach_ms(100), 100);
+        assert_eq!(clamp_soft_detach_ms(u64::MAX), MAX_SOFT_DETACH_MS);
+    }
 
     #[test]
     fn report_coalesce_ms_defaults_clamps_and_allows_zero() {
