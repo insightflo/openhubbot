@@ -9,7 +9,8 @@
 use crate::broker_client::{BrokerClient, BrokerContext};
 use crate::config::{
     DEFAULT_TEXT_SOFT_DETACH_MS, DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS, DEFAULT_VOICE_SOFT_DETACH_MS,
-    clamp_soft_detach_ms, text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
+    chat_work_split_from_env, clamp_soft_detach_ms, text_soft_detach_ms_from_env,
+    voice_soft_detach_ms_from_env,
 };
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{DecisionEngine, DecisionMode, DecisionTelemetry, Tier0Intent};
@@ -1018,6 +1019,9 @@ pub struct HubBotEngine {
     /// `Some(0)` explicitly disables soft detach; `None` falls back to config/defaults.
     voice_soft_detach_env: Option<u64>,
     text_soft_detach_env: Option<u64>,
+    /// Whether immediate work-session offload (chat/work split) is enabled
+    /// (`HUBBOT_CHAT_WORK_SPLIT`, default true).
+    chat_work_split_enabled: bool,
     turn_counter: Arc<AtomicU64>,
     batch_counter: Arc<AtomicU64>,
     decision_stats: Arc<Mutex<DecisionTelemetry>>,
@@ -1067,6 +1071,7 @@ impl HubBotEngine {
             report_coalesce_ms: report_coalesce_ms_from_env(),
             voice_soft_detach_env: voice_soft_detach_ms_from_env(),
             text_soft_detach_env: text_soft_detach_ms_from_env(),
+            chat_work_split_enabled: chat_work_split_from_env(),
             turn_counter: Arc::new(AtomicU64::new(1)),
             batch_counter: Arc::new(AtomicU64::new(1)),
             decision_stats: Arc::new(Mutex::new(DecisionTelemetry::default())),
@@ -1113,6 +1118,24 @@ impl HubBotEngine {
     /// The durable background work-session pool.
     pub fn pool(&self) -> &WorkSessionPool {
         &self.pool
+    }
+
+    /// Whether the chat/work session split (immediate work-session offload)
+    /// is enabled for this engine.
+    pub fn chat_work_split_enabled(&self) -> bool {
+        self.chat_work_split_enabled
+    }
+
+    /// Persist one completed chat-session turn into the durable
+    /// `hubbot_chat_sessions` ledger. Best-effort: failures only log.
+    fn record_chat_turn(&self, request: &HubBotTurnRequest, reply_text: &str) {
+        if let Err(error) = self.pool.record_chat_turn(
+            HUBBOT_ROOM_ID,
+            &clip_chars(&request.text, 200),
+            &clip_chars(reply_text, 400),
+        ) {
+            tracing::warn!(error = %error, "failed to record chat session turn");
+        }
     }
 
     /// Aggregate privacy-safe decision telemetry.
@@ -1320,6 +1343,48 @@ impl HubBotEngine {
             return HubBotTurnResponse::fallback();
         }
 
+        // Chat/work session split: an explicit background delegation or a
+        // fleet-wide survey/outreach request skips the ChatSession LLM loop
+        // entirely. A dedicated WorkSession is spawned immediately and the
+        // broker gets an instant acknowledgement (< 50ms, no LLM wait), so
+        // subsequent chat messages are never blocked behind the work.
+        if self.chat_work_split_enabled
+            && let Some(title) = should_offload_to_work_session(&request.text, request.voice_call)
+        {
+            let input = HubBotJobInput::background(title.clone(), request.text.clone())
+                .from_room(HUBBOT_ROOM_ID)
+                .requested_by(request.sender_id.clone());
+            match self.spawn_background_job_with_config(input, request.config.clone()) {
+                Ok(job) => {
+                    let ack = format!(
+                        "확인했어요 — 별도 작업 세션(#{job_id}: {title})에서 바로 처리할게요. \
+                         진행되는 동안 여기서 다른 대화 편하게 이어가셔도 됩니다.",
+                        job_id = job.id
+                    );
+                    tracing::info!(
+                        job_id = job.id,
+                        sender = %request.sender_id,
+                        "chat turn offloaded into dedicated work session"
+                    );
+                    self.record_chat_turn(&request, &ack);
+                    return HubBotTurnResponse {
+                        ok: true,
+                        text: ack,
+                        staged: false,
+                        action_id: None,
+                        job_id: Some(job.id),
+                        detached: true,
+                    };
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to offload chat turn into work session; answering in chat session"
+                    );
+                }
+            }
+        }
+
         self.detach_or_cancel_previous(&request);
 
         let turn_id = self.turn_counter.fetch_add(1, Ordering::Relaxed);
@@ -1428,6 +1493,9 @@ impl HubBotEngine {
         };
 
         self.cleanup_finished_slot(turn_id);
+        if response.ok && !response.text.trim().is_empty() {
+            self.record_chat_turn(&request, &response.text);
+        }
         response
     }
 
@@ -2463,6 +2531,18 @@ impl HubBotEngine {
             }
             extra.push_str(&bot_report_context);
         }
+        // Compact work-session ledger so the ChatSession can answer status
+        // questions or steer/cancel running work sessions without raw work
+        // transcripts ever entering the conversational chat history.
+        let work_ledger = self.pool.work_ledger_summary(3);
+        if !work_ledger.is_empty() {
+            if !extra.trim().is_empty() {
+                extra.push_str("\n\n");
+            }
+            extra.push_str(&format!(
+                "[작업 세션 현황 (별도 실행 중·최근 완료)]\n{work_ledger}"
+            ));
+        }
         let (agent_lines, host_lines) = peer_prompt_lines(peers);
         build_system_prompt(&SystemPromptInput {
             voice_call,
@@ -3472,6 +3552,63 @@ fn peer_prompt_lines(peers: &[PeerInfo]) -> (String, String) {
     (agent_text, host_text)
 }
 
+/// Deterministic, conservative classifier deciding whether a user message
+/// should be immediately offloaded into a dedicated background WorkSession
+/// instead of blocking the ChatSession loop.
+///
+/// Trigger set is deliberately conjunctive and narrow so ordinary
+/// conversational, status, approval, room, and bot commands (including every
+/// RSI operational prompt) ALWAYS stay synchronous in the ChatSession:
+/// 1. explicit delegation phrases ("백그라운드로", "작업 세션으로", …), or
+/// 2. a fleet-wide scope word ("전체 봇", "모든 봇", …) AND an
+///    outreach/collection verb ("물어봐", "취합", …).
+///
+/// Voice calls never offload: the spoken loop must answer in place.
+pub fn should_offload_to_work_session(user_message: &str, voice_call: bool) -> Option<String> {
+    if voice_call {
+        return None;
+    }
+    let text = user_message.trim();
+    if text.is_empty() {
+        return None;
+    }
+    const DELEGATION_PHRASES: [&str; 6] = [
+        "백그라운드로",
+        "작업 세션으로",
+        "작업 세션에서",
+        "비동기로",
+        "따로 돌려",
+        "뒤에서 돌려",
+    ];
+    if DELEGATION_PHRASES
+        .iter()
+        .any(|phrase| text.contains(phrase))
+    {
+        return Some(offload_title(text));
+    }
+    const FLEET_SCOPE_WORDS: [&str; 4] = ["전체 봇", "모든 봇", "각 봇", "전수"];
+    const OUTREACH_VERBS: [&str; 7] = [
+        "물어봐",
+        "물어보고",
+        "취합",
+        "브리핑 요청",
+        "보고 받",
+        "돌며",
+        "순회",
+    ];
+    let has_fleet_scope = FLEET_SCOPE_WORDS.iter().any(|word| text.contains(word));
+    let has_outreach = OUTREACH_VERBS.iter().any(|verb| text.contains(verb));
+    if has_fleet_scope && has_outreach {
+        return Some(offload_title(text));
+    }
+    None
+}
+
+/// Concise work-session title derived from the offloaded user message.
+fn offload_title(text: &str) -> String {
+    clip_chars(text.trim(), 60)
+}
+
 fn is_hubbot_history_row(row: &Value) -> bool {
     match row.get("room_id").and_then(Value::as_str).map(str::trim) {
         None | Some("") => true,
@@ -3512,6 +3649,29 @@ fn is_history_confirmation_prompt(text: &str) -> bool {
     text.contains("실행 전 확인이 필요합니다")
         || text.contains("✅ 확인 · 바로 실행")
         || text.starts_with("[이전 확인 안내]")
+}
+
+/// Whether a historical assistant row is an automated work-session system
+/// message (completion report card or interim detach boilerplate) rather
+/// than a genuine conversational reply. Such rows are dropped from the LLM
+/// chat history entirely so the ChatSession never few-shot-mimics
+/// work-session plumbing; the compact work-session ledger injected into the
+/// system prompt is the canonical view of running/finished work instead.
+fn is_work_session_system_row(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("✅ 백그라운드 작업 #")
+        || trimmed.starts_with("⚠️ 백그라운드 작업 #")
+        || trimmed.starts_with("❌ 백그라운드 작업 #")
+        || trimmed.starts_with("⏹️ 백그라운드 작업 #")
+        || trimmed.starts_with("📋 [작업 완료")
+        || trimmed.starts_with("⚠️ [작업 중단")
+        || trimmed.starts_with("⏹️ [작업 취소")
+    {
+        return true;
+    }
+    text.contains("작업을 끊지 않고 계속 진행 중")
+        || text.contains("끊지 않고 계속 확인 중")
+        || text.contains("별도 작업 세션(#")
 }
 
 /// Neutralize engine execution-batch boilerplate in an assistant history row.
@@ -3602,6 +3762,13 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
     let mut kept: Vec<(&str, bool)> = Vec::with_capacity(filtered.len());
     let mut prev_was_conf_prompt = false;
     for (_, _, text, is_assistant) in &filtered {
+        // Automated work-session system rows never pollute ChatSession
+        // history: completion cards and interim detach notices are plumbing,
+        // not conversation.
+        if *is_assistant && is_work_session_system_row(text) {
+            prev_was_conf_prompt = false;
+            continue;
+        }
         if *is_assistant && is_history_confirmation_prompt(text) {
             prev_was_conf_prompt = true;
             continue;
@@ -6593,5 +6760,321 @@ mod tests {
             .expect("patch executed after confirmation");
         let body: Value = serde_json::from_str(&patch_body).expect("patch body");
         assert_eq!(body["members"], json!(["human", "bot-12"]));
+    }
+    #[test]
+    fn should_offload_to_work_session_classifier_is_conservative() {
+        // Explicit delegation and fleet-wide outreach offload immediately.
+        assert!(
+            should_offload_to_work_session("백그라운드로 전체 봇 상태 점검해줘", false).is_some()
+        );
+        assert!(
+            should_offload_to_work_session("전체 봇에게 진행 상황 물어보고 취합해줘", false)
+                .is_some()
+        );
+        assert!(
+            should_offload_to_work_session("모든 봇 순회하면서 브리핑 요청해줘", false).is_some()
+        );
+        assert!(
+            should_offload_to_work_session("작업 세션으로 뮤즈 보고 정리해줘", false).is_some()
+        );
+        assert!(should_offload_to_work_session("비동기로 리서치 정리해줘", false).is_some());
+
+        // Voice calls never offload.
+        assert!(
+            should_offload_to_work_session("백그라운드로 전체 봇 상태 점검해줘", true).is_none()
+        );
+
+        // All 11 RSI prompts and ordinary operational commands stay in the
+        // ChatSession (synchronous).
+        for prompt in [
+            "대기 중인 승인 카드 처리해줘",
+            "시스에게 이번 주 보고 요청해줘",
+            "헌터 조사 상황 알려줘",
+            "맥호스트에 gemini CLI 봇 추가해줘",
+            "맥호스트의 researcher 하위 에이전트를 허브 봇으로 등록해줘",
+            "맥호스트에 codex CLI 봇 '코덱스비서' 추가해줘",
+            "'마케팅 협업방' 그룹방 만들어서 헌터랑 맥대표 초대해줘",
+            "'마케팅 협업방'을 '신제품 마케팅방'으로 이름 바꾸고 시스도 추가해줘",
+            "'종료된 행사방'은 삭제하고 끝난 업무방도 숨겨줘",
+            "'랜딩페이지 벤치마크' 업무 만들어서 헌터에게 배정해줘",
+            "'경쟁사 가격표 조사' 업무 상황 확인하고 맥대표에게 코멘트 남겨서 진행시켜줘",
+            "지금 상황 30초 브리핑해줘",
+            "전체 상황 알려줘",
+            "승인할 거 있어?",
+            "봇 목록 보여줘",
+            "방 목록 보여줘",
+            "무슨 작업 돌아가?",
+            "응",
+            "확인",
+            "진행해",
+        ] {
+            assert!(
+                should_offload_to_work_session(prompt, false).is_none(),
+                "must stay in chat session: {prompt}"
+            );
+        }
+
+        // Single stray keyword never fires: scope without outreach, or
+        // outreach without fleet scope.
+        assert!(should_offload_to_work_session("전체 봇 상태 알려줘", false).is_none());
+        assert!(should_offload_to_work_session("시스에게 상황 물어봐줘", false).is_none());
+    }
+
+    #[test]
+    fn history_messages_drops_work_session_system_rows() {
+        let rows = vec![
+            hubbot_row("user", "전체 봇에게 상황 물어보고 취합해줘"),
+            hubbot_row(
+                "assistant",
+                "✅ 백그라운드 작업 #39 완료\n제목: 봇 보고 통합 분석: 뮤즈2\n\n결과 요약",
+            ),
+            hubbot_row(
+                "assistant",
+                "📋 [작업 완료 · 전체 봇 상태 점검]\n점검 결과 요약",
+            ),
+            hubbot_row(
+                "assistant",
+                "⚠️ [작업 중단 · 봇 보고 통합 분석]\n일시적 오류",
+            ),
+            hubbot_row(
+                "assistant",
+                "요청하신 내용을 확인·처리하는 데 시간이 조금 더 걸리고 있습니다. 작업을 끊지 않고 계속 진행 중이며, 완료되는 대로 바로 결과를 알려드릴게요.",
+            ),
+            hubbot_row(
+                "assistant",
+                "확인했어요 — 별도 작업 세션(#42: 조사)에서 바로 처리할게요.",
+            ),
+            hubbot_row("assistant", "진행 상황 브리핑입니다. 헌터는 조사 중입니다."),
+        ];
+        let parsed = history_messages(&rows);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed[0].content, "전체 봇에게 상황 물어보고 취합해줘");
+        assert_eq!(
+            parsed[1].content,
+            "진행 상황 브리핑입니다. 헌터는 조사 중입니다."
+        );
+        assert!(
+            parsed.iter().all(|msg| {
+                !msg.content.contains("백그라운드 작업 #")
+                    && !msg.content.contains("[작업 완료")
+                    && !msg.content.contains("[작업 중단")
+                    && !msg.content.contains("끊지 않고")
+            }),
+            "work-session plumbing must never enter chat history: {parsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn work_session_offload_returns_instant_ack_and_spawns_job() {
+        let llm = MockHttpServer::start(move |_| {
+            (200, openai_response_text("백그라운드 작업 최종 결과 요약"))
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": llm_url,
+                            "api_key": ""
+                        },
+                        "mode": "chat",
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 88}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+
+        let started = std::time::Instant::now();
+        let response = engine
+            .handle_turn(turn_request(
+                "백그라운드로 전체 봇 상태 점검해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        // Instant ack: zero LLM wait in the ChatSession.
+        assert!(
+            started.elapsed() < Duration::from_millis(250),
+            "offload ack took {:?}",
+            started.elapsed()
+        );
+        assert!(response.ok, "offload response: {response:?}");
+        assert!(response.detached);
+        let job_id = response.job_id.expect("offloaded job id");
+        assert!(response.text.contains("별도 작업 세션(#"));
+        assert!(response.text.contains(&format!("#{job_id}")));
+
+        // The chat turn was durably recorded in the chat-session ledger.
+        let chat = engine
+            .pool()
+            .get_chat_session(HUBBOT_ROOM_ID)
+            .expect("chat session")
+            .expect("recorded");
+        assert_eq!(chat.turn_count, 1);
+        assert!(chat.last_user_preview.contains("전체 봇 상태 점검"));
+        assert!(chat.last_reply_preview.contains("별도 작업 세션"));
+
+        // A real dedicated WorkSession runs to completion and posts the
+        // clean work completion card into direct:hubbot.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if engine
+                    .pool()
+                    .get_job(job_id)
+                    .expect("job")
+                    .is_some_and(|job| job.is_terminal())
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("offloaded job settles");
+        let job = engine.pool().get_job(job_id).expect("job").expect("job");
+        assert_eq!(job.status, HubBotJobStatus::Completed);
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if broker.requests().iter().any(|request| {
+                    request.method == "POST"
+                        && request.path == "/api/hubbot/internal/post"
+                        && request.body.contains("📋 [작업 완료 · ")
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("clean work completion card posted");
+    }
+
+    #[tokio::test]
+    async fn operational_prompts_stay_synchronous_in_chat_session() {
+        let llm = MockHttpServer::start(move |_| (200, openai_response_text("즉시 답변"))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        for prompt in [
+            "전체 상황 알려줘",
+            "승인할 거 있어?",
+            "방 만들어줘",
+            "봇 추가해줘",
+        ] {
+            let response = engine
+                .handle_turn(turn_request(prompt, test_config(&llm.url("/v1"))))
+                .await;
+            assert!(response.ok, "{prompt}: {response:?}");
+            assert!(!response.detached, "{prompt} must stay synchronous");
+            assert_eq!(response.job_id, None, "{prompt} must not spawn a job");
+            assert_eq!(response.text, "즉시 답변");
+        }
+        assert_eq!(
+            engine.pool().list_jobs(None, 100).expect("jobs").len(),
+            0,
+            "no background jobs may be spawned by ordinary commands"
+        );
+        let chat = engine.pool().chat_session_snapshot(HUBBOT_ROOM_ID);
+        assert_eq!(chat.turn_count, 4, "chat turns are durably recorded");
+    }
+
+    #[tokio::test]
+    async fn concurrent_chat_turn_never_cancels_running_work_session() {
+        let llm = MockHttpServer::start(move |_| (200, openai_response_text("바로 답변"))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_executor = Arc::clone(&release);
+        let running = engine
+            .pool()
+            .enqueue(
+                HubBotJobInput::background("장기 작업 세션", "prompt"),
+                move |_job, _token, _rx| {
+                    let release = Arc::clone(&release_executor);
+                    async move {
+                        release.notified().await;
+                        Ok("완료".to_owned())
+                    }
+                },
+            )
+            .expect("enqueue running work session");
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if engine.pool().running_len() == 1 {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("work session starts");
+
+        // A new CEO chat message while the WorkSession runs must be answered
+        // immediately WITHOUT aborting the running WorkSession.
+        let response = engine
+            .handle_turn(turn_request(
+                "지금 상황 어떤가요?",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "chat response: {response:?}");
+        assert!(!response.detached);
+        assert_eq!(response.text, "바로 답변");
+        let job = engine
+            .pool()
+            .get_job(running.id)
+            .expect("job")
+            .expect("job");
+        assert!(
+            !job.is_terminal(),
+            "running WorkSession must never be cancelled by a ChatSession message"
+        );
+        assert_eq!(engine.pool().running_len(), 1);
+
+        release.notify_one();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                if engine
+                    .pool()
+                    .get_job(running.id)
+                    .expect("job")
+                    .is_some_and(|job| job.status == HubBotJobStatus::Completed)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("work session completes after being released");
     }
 }

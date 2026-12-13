@@ -176,6 +176,32 @@ impl HubBotJobRecord {
     }
 }
 
+/// Durable chat-session ledger row mirrored from `hubbot_chat_sessions`.
+/// This is the ChatSession state (one row per room), deliberately separate
+/// from the WorkSession records in `hubbot_jobs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSessionRecord {
+    pub session_id: String,
+    pub room_id: String,
+    pub turn_count: i64,
+    pub last_user_preview: String,
+    pub last_reply_preview: String,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Default for ChatSessionRecord {
+    fn default() -> Self {
+        Self {
+            session_id: String::new(),
+            room_id: String::new(),
+            turn_count: 0,
+            last_user_preview: String::new(),
+            last_reply_preview: String::new(),
+            updated_at: Utc::now(),
+        }
+    }
+}
+
 /// One user-facing report emitted by the pool. Single-job completions have
 /// `batch_id == None` and one job; batch completions carry every sibling.
 #[derive(Clone, Debug, PartialEq)]
@@ -771,6 +797,133 @@ impl WorkSessionPool {
     pub fn exit_foreground_turn(&self) {
         self.inner.exit_foreground();
     }
+
+    /// Record one completed chat-session turn for a room (upsert).
+    /// Previews are clipped by the caller; this only persists them.
+    pub fn record_chat_turn(
+        &self,
+        room_id: &str,
+        user_preview: &str,
+        reply_preview: &str,
+    ) -> Result<ChatSessionRecord, JobsError> {
+        let room_id = room_id.trim();
+        if room_id.is_empty() {
+            return Err(JobsError::Validation(
+                "chat session room_id must not be empty".to_owned(),
+            ));
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let session_id = room_id.to_owned();
+        let user_preview = clip(user_preview, 300);
+        let reply_preview = clip(reply_preview, 600);
+        {
+            let conn = self.inner.lock_db();
+            conn.execute(
+                "INSERT INTO hubbot_chat_sessions (
+                    session_id, room_id, turn_count, last_user_preview,
+                    last_reply_preview, updated_at
+                ) VALUES (?, ?, 1, ?, ?, ?)
+                ON CONFLICT(session_id) DO UPDATE SET
+                    turn_count = turn_count + 1,
+                    last_user_preview = excluded.last_user_preview,
+                    last_reply_preview = excluded.last_reply_preview,
+                    updated_at = excluded.updated_at",
+                params![session_id, room_id, user_preview, reply_preview, now_ms],
+            )?;
+        }
+        self.get_chat_session(room_id)?.ok_or_else(|| {
+            JobsError::InvalidData("chat session row vanished after upsert".to_owned())
+        })
+    }
+
+    /// Fetch the durable chat-session record for one room.
+    pub fn get_chat_session(&self, room_id: &str) -> Result<Option<ChatSessionRecord>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT session_id, room_id, turn_count, last_user_preview,
+                last_reply_preview, updated_at
+             FROM hubbot_chat_sessions WHERE session_id = ?",
+        )?;
+        let mut rows = statement.query(params![room_id.trim()])?;
+        if let Some(row) = rows.next()? {
+            Ok(Some(ChatSessionRecord {
+                session_id: row.get("session_id")?,
+                room_id: row.get("room_id")?,
+                turn_count: row.get("turn_count")?,
+                last_user_preview: row.get("last_user_preview")?,
+                last_reply_preview: row.get("last_reply_preview")?,
+                updated_at: parse_time_millis(row.get("updated_at")?),
+            }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Chat-session snapshot for observability endpoints. Returns a default
+    /// (turn_count 0) record when the room has never chatted.
+    pub fn chat_session_snapshot(&self, room_id: &str) -> ChatSessionRecord {
+        self.get_chat_session(room_id)
+            .unwrap_or_default()
+            .unwrap_or_default()
+    }
+
+    /// Compact (<= 600 chars) work-session ledger: active/queued Work
+    /// Sessions plus the last `max_completed` finished ones, one line each.
+    /// Empty when there is no work-session history at all.
+    pub fn work_ledger_summary(&self, max_completed: usize) -> String {
+        let active = self
+            .list_jobs(Some(HubBotJobStatus::Running), 5)
+            .unwrap_or_default();
+        let queued = self
+            .list_jobs(Some(HubBotJobStatus::Queued), 5)
+            .unwrap_or_default();
+        let completed = if max_completed > 0 {
+            let mut finished = self.list_jobs(None, 50).unwrap_or_default();
+            finished.retain(|job| job.is_terminal());
+            finished.truncate(max_completed);
+            finished
+        } else {
+            Vec::new()
+        };
+        if active.is_empty() && queued.is_empty() && completed.is_empty() {
+            return String::new();
+        }
+        let mut out = String::new();
+        let append_line = |out: &mut String, status: &str, job: &HubBotJobRecord| {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "- #{} [{}] {}",
+                job.id,
+                status,
+                clip(&job.title, 80)
+            ));
+        };
+        for job in &active {
+            append_line(&mut out, "실행 중", job);
+            let progress = job
+                .progress_detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|detail| format!(" (진행: {})", clip(detail, 60)))
+                .unwrap_or_default();
+            out.push_str(&progress);
+        }
+        for job in &queued {
+            append_line(&mut out, "대기 중", job);
+        }
+        for job in &completed {
+            let label = match job.status {
+                HubBotJobStatus::Completed => "완료",
+                HubBotJobStatus::Failed => "실패",
+                _ => "취소",
+            };
+            append_line(&mut out, label, job);
+        }
+        clip(&out, 600)
+    }
 }
 
 fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -796,7 +949,15 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         );
         CREATE INDEX IF NOT EXISTS idx_hubbot_jobs_status_id ON hubbot_jobs(status, id);
         CREATE INDEX IF NOT EXISTS idx_hubbot_jobs_batch_id ON hubbot_jobs(batch_id, id);
-        CREATE INDEX IF NOT EXISTS idx_hubbot_jobs_created_at ON hubbot_jobs(created_at);",
+        CREATE INDEX IF NOT EXISTS idx_hubbot_jobs_created_at ON hubbot_jobs(created_at);
+        CREATE TABLE IF NOT EXISTS hubbot_chat_sessions (
+            session_id TEXT PRIMARY KEY,
+            room_id TEXT NOT NULL,
+            turn_count INTEGER NOT NULL DEFAULT 0,
+            last_user_preview TEXT NOT NULL DEFAULT '',
+            last_reply_preview TEXT NOT NULL DEFAULT '',
+            updated_at INTEGER NOT NULL
+        );",
     )
 }
 
@@ -943,6 +1104,10 @@ fn parse_time(raw: &str) -> Result<DateTime<Utc>, JobsError> {
         })
 }
 
+fn parse_time_millis(raw: i64) -> DateTime<Utc> {
+    DateTime::from_timestamp_millis(raw).unwrap_or_else(Utc::now)
+}
+
 /// Compact context block for the foreground chat session.
 pub fn format_jobs_context_block(jobs: &[HubBotJobRecord]) -> String {
     if jobs.is_empty() {
@@ -979,7 +1144,8 @@ pub fn format_job_start_ack(job: &HubBotJobRecord) -> String {
 /// Detached foreground turns are invisible plumbing: a completed report is
 /// just the model's final answer (no `✅ 백그라운드 작업 #N` chrome, no
 /// `제목:` header) so a soft-detached reply reads like a normal HubBot
-/// answer. Explicit background jobs keep the structured header.
+/// answer. Explicit background jobs use the clean work-session report card
+/// (`📋 [작업 완료 · 제목]` / `⚠️ [작업 중단 · 제목]`).
 pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
     if job.kind == HubBotJobKind::DetachedTurn {
         let detail = job
@@ -1014,11 +1180,11 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
         };
     }
     let heading = match job.status {
-        HubBotJobStatus::Completed => format!("✅ 백그라운드 작업 #{} 완료", job.id),
-        HubBotJobStatus::Failed => format!("⚠️ 백그라운드 작업 #{} 실패", job.id),
-        HubBotJobStatus::Cancelled => format!("⏹️ 백그라운드 작업 #{} 취소", job.id),
+        HubBotJobStatus::Completed => format!("📋 [작업 완료 · {}]", clip(&job.title, 80)),
+        HubBotJobStatus::Failed => format!("⚠️ [작업 중단 · {}]", clip(&job.title, 80)),
+        HubBotJobStatus::Cancelled => format!("⏹️ [작업 취소 · {}]", clip(&job.title, 80)),
         HubBotJobStatus::Queued | HubBotJobStatus::Running => {
-            format!("백그라운드 작업 #{} 진행 상태", job.id)
+            format!("🔎 [작업 진행 중 · {}]", clip(&job.title, 80))
         }
     };
     let detail = job
@@ -1026,11 +1192,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
         .as_deref()
         .or(job.error.as_deref())
         .unwrap_or("세부 결과 없음");
-    format!(
-        "{heading}\n제목: {}\n\n{}",
-        clip(&job.title, 120),
-        clip(detail, 3000)
-    )
+    format!("{heading}\n{}", clip(detail, 3000))
 }
 
 /// User-facing consolidated report for every settled job in one batch.
@@ -1498,7 +1660,7 @@ mod tests {
         );
         assert!(format_single_job_report(&cancelled).contains("취소"));
 
-        // Explicit background jobs keep the structured header.
+        // Explicit background jobs use the clean work-session card format.
         let background = base(
             HubBotJobKind::Background,
             HubBotJobStatus::Completed,
@@ -1506,7 +1668,103 @@ mod tests {
             None,
         );
         let background_text = format_single_job_report(&background);
-        assert!(background_text.contains("✅ 백그라운드 작업 #9 완료"));
-        assert!(background_text.contains("제목:"));
+        assert!(background_text.contains("📋 [작업 완료 · 이어서 확인: 질문]"));
+        assert!(background_text.contains("조사 결과"));
+        assert!(!background_text.contains("✅ 백그라운드 작업 #"));
+        assert!(!background_text.contains("제목:"));
+
+        let failed_background = base(
+            HubBotJobKind::Background,
+            HubBotJobStatus::Failed,
+            None,
+            Some("일시적 오류".to_owned()),
+        );
+        let failed_card = format_single_job_report(&failed_background);
+        assert!(failed_card.contains("⚠️ [작업 중단 · 이어서 확인: 질문]"));
+        assert!(failed_card.contains("일시적 오류"));
+        assert!(!failed_card.contains("⚠️ 백그라운드 작업 #"));
+    }
+
+    #[test]
+    fn chat_session_recording_and_snapshot_are_durable() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        assert!(
+            pool.get_chat_session("direct:hubbot")
+                .expect("get")
+                .is_none()
+        );
+        let snapshot = pool.chat_session_snapshot("direct:hubbot");
+        assert_eq!(snapshot.turn_count, 0);
+
+        let first = pool
+            .record_chat_turn("direct:hubbot", "전체 상황 알려줘", "정상 답변입니다")
+            .expect("record");
+        assert_eq!(first.turn_count, 1);
+        assert_eq!(first.room_id, "direct:hubbot");
+        assert_eq!(first.last_user_preview, "전체 상황 알려줘");
+        assert_eq!(first.last_reply_preview, "정상 답변입니다");
+
+        let second = pool
+            .record_chat_turn("direct:hubbot", "두 번째 질문", "두 번째 답변")
+            .expect("record");
+        assert_eq!(second.turn_count, 2);
+        assert_eq!(second.last_user_preview, "두 번째 질문");
+        assert_eq!(second.last_reply_preview, "두 번째 답변");
+
+        let snapshot = pool.chat_session_snapshot("direct:hubbot");
+        assert_eq!(snapshot.turn_count, 2);
+        assert_eq!(snapshot.session_id, "direct:hubbot");
+
+        // A separate room keeps its own chat-session row.
+        assert!(pool.get_chat_session("grp:ops").expect("get").is_none());
+
+        // Empty room ids are rejected instead of creating junk rows.
+        assert!(pool.record_chat_turn("  ", "u", "r").is_err());
+    }
+
+    #[tokio::test]
+    async fn work_ledger_summary_lists_active_and_recent_completed() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_executor = Arc::clone(&release);
+        pool.enqueue(
+            HubBotJobInput::background("전체 봇 상태 점검", "prompt"),
+            move |_job, _token, _rx| {
+                let release = Arc::clone(&release_executor);
+                async move {
+                    release.notified().await;
+                    Ok("완료".to_owned())
+                }
+            },
+        )
+        .expect("running job");
+        pool.enqueue(
+            HubBotJobInput::background("대기 중 작업", "prompt"),
+            |_job, _token, _rx| async { Ok("완료".to_owned()) },
+        )
+        .expect("queued job");
+        wait_until(|| pool.running_len() == 1).await;
+
+        let ledger = pool.work_ledger_summary(3);
+        assert!(ledger.contains("[실행 중] 전체 봇 상태 점검"), "{ledger}");
+        assert!(ledger.contains("[대기 중]"), "{ledger}");
+        assert!(ledger.chars().count() <= 600, "{ledger}");
+        assert!(!ledger.contains("[완료]"), "no terminal jobs yet: {ledger}");
+
+        release.notify_one();
+        wait_until(|| {
+            pool.list_jobs(None, 10)
+                .expect("jobs")
+                .iter()
+                .filter(|job| job.is_terminal())
+                .count()
+                >= 1
+        })
+        .await;
+        let settled = pool.work_ledger_summary(3);
+        assert!(settled.contains("[완료]"), "{settled}");
+        assert!(settled.chars().count() <= 600, "{settled}");
     }
 }

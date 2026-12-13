@@ -34,11 +34,15 @@ fn default_voice_call_timeout_ms() -> u64 {
 
 /// Default soft progress-detach threshold for voice turns. A voice turn still
 /// running after this long returns interim guidance and keeps running in the
-/// background instead of being aborted.
-pub const DEFAULT_VOICE_SOFT_DETACH_MS: u64 = 18_000;
+/// background instead of being aborted. The chat session must never block on
+/// slow tool work, so this stays tight (12s).
+pub const DEFAULT_VOICE_SOFT_DETACH_MS: u64 = 12_000;
 
-/// Default soft progress-detach threshold for text turns.
-pub const DEFAULT_TEXT_SOFT_DETACH_MS: u64 = 45_000;
+/// Default soft progress-detach threshold for text turns. A text turn still
+/// running after this long returns interim guidance and keeps running in the
+/// background instead of being aborted (15s; 45s let the chat session block
+/// far too long on slow tool work).
+pub const DEFAULT_TEXT_SOFT_DETACH_MS: u64 = 15_000;
 
 /// Lower bound for any configured soft-detach threshold (keeps tests able to
 /// use e.g. 100ms while blocking zero/absurdly small production values).
@@ -80,6 +84,26 @@ pub fn voice_soft_detach_ms_from_env() -> Option<u64> {
 /// Read `HUBBOT_TEXT_SOFT_DETACH_MS` (0 disables) from the process env.
 pub fn text_soft_detach_ms_from_env() -> Option<u64> {
     text_soft_detach_ms_from_lookup(|name| std::env::var(name).ok())
+}
+
+/// Whether the chat/work session split (immediate work-session offload for
+/// explicit background delegation or fleet-wide campaign requests) is
+/// enabled. Enabled by default; a falsy `HUBBOT_CHAT_WORK_SPLIT` value
+/// (`0`, `false`, `off`, case-insensitive) disables the offload.
+pub fn chat_work_split_from_lookup(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("HUBBOT_CHAT_WORK_SPLIT")
+        .map(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+        .unwrap_or(true)
+}
+
+/// Read `HUBBOT_CHAT_WORK_SPLIT` from the process env.
+pub fn chat_work_split_from_env() -> bool {
+    chat_work_split_from_lookup(|name| std::env::var(name).ok())
 }
 
 /// Default bot-report coalescing window before one digestion flush.
@@ -439,6 +463,35 @@ mod tests {
         assert_eq!(clamp_soft_detach_ms(1), MIN_SOFT_DETACH_MS);
         assert_eq!(clamp_soft_detach_ms(100), 100);
         assert_eq!(clamp_soft_detach_ms(u64::MAX), MAX_SOFT_DETACH_MS);
+    }
+
+    #[test]
+    fn soft_detach_defaults_are_tight_and_clamped() {
+        assert_eq!(DEFAULT_TEXT_SOFT_DETACH_MS, 15_000);
+        assert_eq!(DEFAULT_VOICE_SOFT_DETACH_MS, 12_000);
+        const {
+            assert!(DEFAULT_TEXT_SOFT_DETACH_MS <= MAX_SOFT_DETACH_MS);
+            assert!(DEFAULT_VOICE_SOFT_DETACH_MS <= MAX_SOFT_DETACH_MS);
+        }
+    }
+
+    #[test]
+    fn chat_work_split_env_default_true_and_falsy_values_disable() {
+        assert!(chat_work_split_from_lookup(|_| None));
+        assert!(chat_work_split_from_lookup(|name| {
+            (name == "HUBBOT_CHAT_WORK_SPLIT").then(|| "1".to_owned())
+        }));
+        assert!(chat_work_split_from_lookup(|name| {
+            (name == "HUBBOT_CHAT_WORK_SPLIT").then(|| "true".to_owned())
+        }));
+        for falsy in ["0", "false", "off", "no", "OFF", " False "] {
+            assert!(
+                !chat_work_split_from_lookup(|name| {
+                    (name == "HUBBOT_CHAT_WORK_SPLIT").then(|| falsy.to_owned())
+                }),
+                "{falsy} must disable the chat/work split"
+            );
+        }
     }
 
     #[test]
