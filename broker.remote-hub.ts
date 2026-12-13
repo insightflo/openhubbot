@@ -3543,9 +3543,9 @@ function handleHubBotSendMessage(input: {
   broadcastDashboardMessage(id);
   broadcastSnapshot();
   const senderId = input.from_id;
-  // undefined means "fall back to the 30-min voice-call TTL"; an explicit
-  // boolean from /send-message always wins.
-  void processHubBotTurn({ senderId, text, userMessageId: id, voiceCall: input.voice_call });
+  // Explicit flag only: voice_call === true is the sole way to activate voice
+  // mode for this turn (see processHubBotTurn).
+  void processHubBotTurn({ senderId, text, userMessageId: id, voiceCall: input.voice_call === true });
   return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: HUBBOT_ROOM_ID };
 }
 
@@ -4164,9 +4164,11 @@ async function processHubBotBotReport(input: {
 }
 
 async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean }): Promise<void> {
-  const voiceCall = input.voiceCall !== undefined
-    ? input.voiceCall === true
-    : hubBotVoiceCallUntil > Date.now();
+  // Only an explicit voice_call: true activates voice mode. Omitted (e.g. plain
+  // text POST /api/messages from Web/Mobile) or false is ALWAYS normal text chat —
+  // never the sticky 30-min hubBotVoiceCallUntil TTL, which previously
+  // misclassified plain text as voice for 30 minutes after a token mint.
+  const voiceCall = input.voiceCall === true;
   const turn = beginHubBotTurn(HUBBOT_ROOM_ID);
   const done = beginHubBotWork("요청을 분석하고 있어요…");
   try {
@@ -4188,6 +4190,10 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         const data = rustResult.data;
         const text = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
         if (text) {
+          // Rust 200 { ok: true, detached: true, text } (interim Korean progress
+          // guidance) lands here: the non-empty text branch runs FIRST, so the
+          // guidance message is posted exactly once (sanitized for voice when
+          // voiceCall === true) and we return — no Bun fallback for detached jobs.
           const sanitized = voiceCall ? sanitizeHubBotVoiceReply(text) : text;
           const replyText = (sanitized ?? "").trim() || text;
           const replyId = insertMessageRow(

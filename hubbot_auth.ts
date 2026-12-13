@@ -1494,9 +1494,11 @@ export interface HubBotLLMOptions {
 // Long generations (e.g. SVG/story requests) routinely exceed 45s while the
 // provider connection itself is healthy, so the default budget is 120s.
 export const HUBBOT_LLM_TIMEOUT_DEFAULT_MS = 120_000;
-// Voice calls are conversational: a brisk 30s budget keeps spoken turns snappy
-// and guarantees a stalled generation never freezes the call for two minutes.
-export const HUBBOT_VOICE_LLM_TIMEOUT_MS = 30_000;
+// Voice calls are conversational, but real turns (Rust work, long TTS/LLM
+// stages) routinely run past 30s; a 30s budget aborted active turns mid-work.
+// 90s keeps the Bun fallback from killing an in-progress voice turn while
+// still bounding a truly stalled generation.
+export const HUBBOT_VOICE_LLM_TIMEOUT_MS = 90_000;
 
 function configSecrets(config: HubBotConfig): string[] {
   return [config.api_key, config.oauth_token, config.oauth_refresh_token].filter(Boolean);

@@ -2111,8 +2111,10 @@ class LLMTimeoutDefaultsTests(unittest.TestCase):
         )
         self.assertNotIn("opts.timeoutMs ?? 45_000", self.auth_source)
 
-    def test_voice_calls_use_a_brisk_30_second_budget(self) -> None:
-        self.assertIn("export const HUBBOT_VOICE_LLM_TIMEOUT_MS = 30_000;", self.auth_source)
+    def test_voice_calls_use_a_non_aborting_90_second_budget(self) -> None:
+        # Voice turns are non-aborting: a generous 90s budget keeps real work
+        # (Rust job, long TTS/LLM stages) from being killed at 30s mid-turn.
+        self.assertIn("export const HUBBOT_VOICE_LLM_TIMEOUT_MS = 90_000;", self.auth_source)
         self.assertIn("HUBBOT_VOICE_LLM_TIMEOUT_MS", self.engine_source)
         self.assertIn("voiceCall ? HUBBOT_VOICE_LLM_TIMEOUT_MS", self.engine_source)
 
@@ -2810,6 +2812,139 @@ class ConcurrentTurnAndVoiceTests(HubBotOpsTestCase):
         text_system = server.requests[1]["messages"][0]["content"]
         self.assertNotIn("지금은 음성 통화 중입니다", text_system)
         self.assertIn("구조화된 운영 요약은", text_system)
+
+    def test_plain_message_after_voice_token_runs_in_text_mode(self) -> None:
+        # After POST /api/voice/call/token the 30-min server-side TTL is active,
+        # but a plain /api/messages WITHOUT voice_call (Web/Mobile style) must
+        # stay in text mode — only an explicit voice_call: true wins.
+        server = MockLLMServer(responses=[_openai_text("텍스트 모드 답변입니다.")])
+        self.mock_servers.append(server)
+        self._use_llm(server.base_url)
+        human = self.create_peer("ceo", role="human")
+
+        status, payload = self.request("POST", "/api/voice/call/token", {"peer_id": "hubbot"})
+        self.assertEqual(status, 200, payload)
+
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": human, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "텍스트 질문"},
+        )
+        self.assertEqual(status, 201, payload)
+        reply = self.wait_hub_reply(int(payload["id"]))
+        self.assertIn("텍스트 모드 답변입니다", reply["text"])
+        self.assertNotIn("지금은 음성 통화 중입니다", reply["text"])
+        plain_system = server.requests[0]["messages"][0]["content"]
+        self.assertNotIn("지금은 음성 통화 중입니다", plain_system)
+        self.assertIn("구조화된 운영 요약은", plain_system)
+
+
+class _MockRustDetachedServer:
+    """Loopback Rust sidecar that returns a detached job with interim guidance text."""
+
+    def __init__(self, turn_payload: dict[str, Any]) -> None:
+        self.turn_payload = turn_payload
+        self.turns: list[dict[str, Any]] = []
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def _json(self, status: int, payload: dict[str, Any]) -> None:
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_GET(self) -> None:
+                if urllib.parse.urlsplit(self.path).path == "/health":
+                    self._json(200, {"ok": True, "runtime": "rust", "healthy": True})
+                    return
+                self._json(404, {"ok": False, "error": "not_found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    body = {}
+                path = urllib.parse.urlsplit(self.path).path
+                with outer.lock:
+                    if path == "/internal/turn":
+                        outer.turns.append(body)
+                        self._json(200, dict(outer.turn_payload))
+                        return
+                self._json(200, {"ok": True})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.httpd.server_address[:2]
+        self.base_url = f"http://127.0.0.1:{port}"
+
+    def close(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+
+class RustDetachedGuidanceTests(HubBotOpsTestCase):
+    """Rust 200 { ok, detached, job_id, text } posts the guidance once, no Bun fallback."""
+
+    def setUp(self) -> None:
+        self.rust = _MockRustDetachedServer(
+            {"ok": True, "detached": True, "job_id": 42, "text": "계속 확인 중입니다."}
+        )
+        self.env_overrides = {
+            "HUBBOT_RUNTIME": "rust",
+            "HUBBOT_RUST_URL": self.rust.base_url,
+            "HUBBOT_RUST_TIMEOUT_MS": "3000",
+        }
+        super().setUp()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        self.rust.close()
+
+    def test_detached_turn_with_text_posts_guidance_once_without_bun_fallback(self) -> None:
+        human = self.create_peer("ceo", role="human")
+        mock = MockLLMServer()
+        self.mock_servers.append(mock)
+        status, payload = self.put_config(
+            {
+                "provider": "openai",
+                "api_key": "sk-test-detached-guidance",
+                "base_url": mock.base_url,
+                "model": "gpt-test",
+            }
+        )
+        self.assertEqual(status, 200, payload)
+
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": human, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "오래 걸리는 작업 시작해줘"},
+        )
+        self.assertEqual(status, 201, payload)
+        reply = self.wait_hub_reply(int(payload["id"]))
+        self.assertIn("계속 확인 중입니다", reply["text"])
+
+        _wait_for(lambda: self.rust.turns, timeout=5.0, description="detached Rust turn")
+        time.sleep(0.75)
+
+        self.assertEqual(len(self.rust.turns), 1, self.rust.turns)
+        self.assertIs(self.rust.turns[0]["voice_call"], False)
+        self.assertFalse(mock.requests, "detached guidance turn duplicated into the Bun engine")
+        hub_replies = [
+            m for m in self.messages()
+            if m.get("from_id") == "hubbot" and m.get("reply_to_id") == int(payload["id"])
+        ]
+        self.assertEqual(len(hub_replies), 1, hub_replies)
 
 
 class BotToHubBotReportTests(HubBotOpsTestCase):
