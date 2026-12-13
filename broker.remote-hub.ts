@@ -3818,25 +3818,63 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
 
 /** Context diet: only the last N `direct:hubbot` messages, each clipped. */
 const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES = 12;
-const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS = 400;
+const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS = 320;
 const HUBBOT_INTERNAL_CONTEXT_DONE_TASKS = 5;
 const HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS = 280;
+/** Context diet: cap on `task.updates` history shipped to Rust HubBot. */
+const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATES_KEEP = 2;
+const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS = 200;
+const HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS = 280;
 
 /**
  * Last {@link HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES} `direct:hubbot`
- * messages (newest-first, text clipped). Replaces the previous 100-message
- * global cross-room dump (~70KB) with a ~2KB cold-start history that still
- * gives Rust HubBot exactly the room it needs when `request.history` is empty.
+ * messages (newest-first, text clipped, attachment blobs omitted). Replaces
+ * the previous 100-message global cross-room dump (~70KB) with a ~2KB
+ * cold-start history that still gives Rust HubBot exactly the room it needs
+ * when `request.history` is empty. Heavy unused attachment blobs stay out.
  */
-function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES): MessageWithAttachments[] {
+type SlimContextMessage = {
+  id: number;
+  room_id: string | null;
+  from_id: string;
+  from_alias: string | null;
+  to_id: string;
+  text: string;
+  sent_at: string;
+  reply_to_id: number | null;
+};
+
+function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES): SlimContextMessage[] {
   const safeLimit = Math.min(50, Math.max(1, Math.round(limit)));
   const rows = db.query(
     `${messageProjection} WHERE m.room_id = ? ORDER BY m.id DESC LIMIT ?`,
   ).all(HUBBOT_ROOM_ID, safeLimit) as MessageRow[];
-  return rows.map(toMessage).map((message) => ({
-    ...message,
-    text: clipTaskSnippet(message.text ?? "", HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS),
+  return rows.map((row) => ({
+    id: row.id,
+    room_id: row.room_id,
+    from_id: row.from_id,
+    from_alias: row.from_alias,
+    to_id: row.to_id,
+    text: clipTaskSnippet(normalizeLiteralNewlines(row.text ?? ""), HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS),
+    sent_at: row.sent_at,
+    reply_to_id: row.reply_to_id,
   }));
+}
+
+/** Clips any long text-ish field of a shipped update entry in place. */
+function clipContextTaskUpdateEntry(entry: TaskUpdateEntry): TaskUpdateEntry {
+  const source = entry as TaskUpdateEntry & Partial<Record<"message" | "summary" | "detail", unknown>>;
+  const clipOwn = (value: unknown): unknown =>
+    typeof value === "string" && value.length > HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS
+      ? clipTaskSnippet(value, HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS)
+      : value;
+  if (source.message !== undefined) source.message = clipOwn(source.message);
+  if (source.summary !== undefined) source.summary = clipOwn(source.summary);
+  if (source.detail !== undefined) source.detail = clipOwn(source.detail);
+  return {
+    ...entry,
+    text: clipTaskSnippet(entry.text ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS),
+  };
 }
 
 /** Context diet: every non-done task + the newest N done tasks, clipped. */
@@ -3845,11 +3883,31 @@ function slimInternalContextTasks(): TaskPublic[] {
   // `listTasks` orders done tasks last, newest-first inside the group.
   const open = all.filter((task) => task.status !== "done");
   const done = all.filter((task) => task.status === "done").slice(0, HUBBOT_INTERNAL_CONTEXT_DONE_TASKS);
-  const clipDescription = (task: TaskPublic): TaskPublic => ({
-    ...task,
-    description: clipTaskSnippet(task.description ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS),
-  });
-  return [...open, ...done].map(clipDescription);
+  const clipTask = (task: TaskPublic): TaskPublic => {
+    const updates = Array.isArray(task.updates)
+      ? task.updates.slice(-HUBBOT_INTERNAL_CONTEXT_TASK_UPDATES_KEEP).map(clipContextTaskUpdateEntry)
+      : task.updates;
+    const rawLatest: unknown = (task as TaskPublic & { latest_update?: unknown }).latest_update;
+    let latestUpdate: unknown = rawLatest;
+    if (typeof rawLatest === "string") {
+      latestUpdate = clipTaskSnippet(rawLatest, HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS);
+    } else if (rawLatest && typeof rawLatest === "object") {
+      const shaped = { ...(rawLatest as Record<string, unknown>) };
+      for (const key of ["text", "summary"]) {
+        if (typeof shaped[key] === "string") {
+          shaped[key] = clipTaskSnippet(shaped[key] as string, HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS);
+        }
+      }
+      latestUpdate = shaped;
+    }
+    return {
+      ...task,
+      description: clipTaskSnippet(task.description ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS),
+      updates,
+      latest_update: latestUpdate as TaskPublic["latest_update"],
+    };
+  };
+  return [...open, ...done].map(clipTask);
 }
 
 /** Context diet: every room except hidden completed `task:*` rooms. */
@@ -3880,7 +3938,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     peers: hubBotHostObject.listPeers(),
     tasks: slimInternalContextTasks(),
     rooms: listInternalContextRooms(),
-    memories: hubBotOps.listMemories(false),
+    memories: hubBotOps.listMemories(true),
     skills: hubBotSkills.listSkills(),
     routines: hubBotRoutines.listRoutines({ includeRuns: true, runsLimit: HUBBOT_ROUTINE_KEEP_RUNS }),
     briefing: hubBotOps.computeBriefing(),
