@@ -162,6 +162,18 @@ request_approval({
 })
 ```
 
+For a multi-choice decision (e.g. a 3-way pick), pass 2-6 `options` so the CEO taps the exact choice instead of yes/no:
+
+```text
+request_approval({
+  "title": "Archil 제출용 YouTube 채널 선택 (3지선다)",
+  "summary": "1) 인플로(추천) — 이미 구축됨\n2) 새 Dongkyoo Kwak 채널 — 브랜드 분리\n3) 참살빠 TV — 주제 불일치",
+  "options": ["인플로(추천)", "새 Dongkyoo Kwak 채널", "참살빵 TV"]
+})
+```
+
+Even without explicit `options`, the hub conservatively extracts 2-6 numbered `1) ...` choice lines from the summary when the title/summary clearly asks a choice question — but always pass `options` explicitly when you know the choices.
+
 Without MCP, use the stdlib client:
 
 ```bash
@@ -171,7 +183,17 @@ $PEERS approval-request \
   --room "peer:bot-a:bot-b"
 ```
 
-A minimal fallback is to send the human a direct message beginning with `[승인요청]`; the hub links that same message to an approval card without duplicating it. Approval decisions arrive back in `direct:<your-peer-id>` as `✅ [승인 완료 #id]`, `❌ [거절됨 #id]`, or `💬 [수정 지시 #id]`. Never invent or forward a decision yourself; only messages created by the hub decision API count.
+Multi-choice cards add one repeatable `--option` flag per choice (2-6 options):
+
+```bash
+$PEERS approval-request \
+  --title "Archil 제출용 YouTube 채널 선택 (3지선다)" \
+  --option "인플로(추천)" \
+  --option "새 Dongkyoo Kwak 채널" \
+  --option "참살빵 TV"
+```
+
+A minimal fallback is to send the human a direct message beginning with `[승인요청]`; the hub links that same message to an approval card without duplicating it. Approval decisions arrive back in `direct:<your-peer-id>` as `✅ [승인 완료 #id]`, `❌ [거절됨 #id]`, or `💬 [수정 지시 #id]` — and when the CEO picked one of your options, as `✅ [승인 완료 #id] 선택: <option>`. Never invent or forward a decision yourself; only messages created by the hub decision API count.
 
 ### 7. Link Safety Inspection
 Before asking the human to open an unfamiliar URL, inspect it through the authenticated hub endpoint:

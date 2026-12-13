@@ -768,8 +768,13 @@ class PeersClient:
         summary: str = "",
         room_id: str = "",
         requester_id: str = "",
+        options: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Create a human approval card through the hub approval API."""
+        """Create a human approval card through the hub approval API.
+
+        Pass 2-6 ``options`` for a multi-choice card (the operator picks one);
+        without options the card is a classic approve/reject request.
+        """
         pid = requester_id.strip() or self.ensure_online()
         body: dict[str, Any] = {
             "requester_id": pid,
@@ -779,6 +784,10 @@ class PeersClient:
             body["summary"] = summary
         if room_id:
             body["source_room_id"] = room_id
+        if options:
+            cleaned = [str(option).strip() for option in options if str(option).strip()]
+            if cleaned:
+                body["options"] = cleaned
         return self._request_json_with_fallback("POST", "/approvals", "/api/approvals", body)
 
     def list_tasks(self, status: str = "", assignee: str = "", limit: int = 100) -> dict[str, Any]:
@@ -1187,6 +1196,12 @@ def build_parser() -> argparse.ArgumentParser:
     p_approval.add_argument("--summary", default="", help="Optional approval context/details")
     p_approval.add_argument("--room", default="", help="Optional source room_id")
     p_approval.add_argument("--from", dest="from_id", default="", help="Optional requester peer alias/ID (default: this client)")
+    p_approval.add_argument(
+        "--option",
+        action="append",
+        default=[],
+        help="Multi-choice option label (repeatable, 2-6 options turn the card into a choice question)",
+    )
 
     p_reply = sub.add_parser("reply", help="Reply to an inbox message ID in its original room")
     p_reply.add_argument("msg_id", type=int, help="Message ID from `inbox`")
@@ -1365,6 +1380,7 @@ def main(argv: list[str] | None = None) -> int:
             summary=args.summary,
             room_id=args.room,
             requester_id=args.from_id,
+            options=[option for option in (args.option or []) if option.strip()] or None,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
