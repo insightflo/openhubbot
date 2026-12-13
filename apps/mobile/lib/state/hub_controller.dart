@@ -4619,6 +4619,7 @@ class HubController extends ChangeNotifier {
     int approvalId, {
     required String decision,
     String? note,
+    String? selectedOption,
   }) async {
     final c = _client;
     if (c == null) throw HubApiException('허브에 연결되지 않았습니다.');
@@ -4628,6 +4629,7 @@ class HubController extends ChangeNotifier {
         approvalId,
         decision: decision,
         note: note,
+        selectedOption: selectedOption,
         decidedBy: mePeer?.id,
       );
     } on HubApiException catch (e) {
