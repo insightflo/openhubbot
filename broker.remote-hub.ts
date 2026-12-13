@@ -5741,6 +5741,30 @@ function setAutoTaskEnabled(enabled: boolean): boolean {
   return enabled;
 }
 
+// Automated topic-room splitting (bridge auto-splits) is default-OFF: manual human
+// splits and explicit bot splits always run, while automated splits require the
+// hub operator to opt in centrally via PATCH /api/settings {"auto_split_task_enabled": true}.
+function isAutoSplitTaskEnabled(): boolean {
+  const row = db.query("SELECT value FROM hub_settings WHERE key = 'auto_split_task_enabled'").get() as { value: string } | null;
+  return row ? row.value === "1" : false;
+}
+
+function setAutoSplitTaskEnabled(enabled: boolean): boolean {
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES ('auto_split_task_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [enabled ? "1" : "0"],
+  );
+  broadcastSnapshot();
+  return enabled;
+}
+
+// True when the peer id resolves to a registered non-human peer (bots, hosts,
+// child agents). Unknown ids (e.g. the virtual "dashboard") count as human-side.
+function isNonHumanPeer(peerId: string): boolean {
+  const row = db.query("SELECT role FROM peers WHERE id = ?").get(peerId) as { role: string | null } | null;
+  return Boolean(row && String(row.role || "").trim().toLowerCase() !== "human");
+}
+
 function normalizeTaskStatus(raw: unknown, fallback: TaskStatus = "queued"): TaskStatus {
   if (raw === undefined || raw === null || raw === "") return fallback;
   const val = String(raw).trim().toLowerCase() as TaskStatus;
@@ -7590,11 +7614,29 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     return splitErrorResponse("from_id must be a string", 400);
   }
 
+  if (body.auto_split !== undefined && body.auto_split !== null && typeof body.auto_split !== "boolean") {
+    return splitErrorResponse("auto_split must be a boolean", 400);
+  }
+
   let priority: TaskPriority;
   try {
     priority = normalizeTaskPriority(body.priority, "normal");
   } catch (e) {
     return splitErrorResponse(e instanceof Error ? e.message : "Invalid priority", 400);
+  }
+
+  // Automated bridge split detection: the explicit auto_split flag, or the legacy
+  // bot payload shape (skip_requester_trigger=true + notify_bots=false sent by a
+  // non-human peer, e.g. the Go AsyncDispatcher). Manual human splits and explicit
+  // bot splits without that exact shape are never gated.
+  const sender = resolveSplitSender(body.from_id);
+  const isAutoSplitRequest = body.auto_split === true ||
+    (body.skip_requester_trigger === true && body.notify_bots === false && isNonHumanPeer(sender.fromId));
+  if (isAutoSplitRequest && !isAutoSplitTaskEnabled()) {
+    // Central hub gate (default OFF): skip automated splits without creating a
+    // task, without creating a task:#N topic room, and without posting any
+    // source-room notice, so the conversation stays in the original chat room.
+    return Response.json({ ok: true, skipped: true, reason: "auto_split_disabled" });
   }
 
   const isDirectSource = sourceRoomId.startsWith("direct:");
@@ -7684,7 +7726,6 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     2000,
   );
   const sourceMessageId = anchorMessageId ?? (contextMessages.length > 0 ? contextMessages[0].id : null);
-  const sender = resolveSplitSender(body.from_id);
 
   let createdTaskId = 0;
   let topicRoom: ChatRoomPublic | null = null;
@@ -11724,6 +11765,7 @@ function snapshot() {
     tasks,
     task_counts: taskCounts(),
     auto_task_enabled: isAutoTaskEnabled(),
+    auto_split_task_enabled: isAutoSplitTaskEnabled(),
     approvals: listHumanApprovals(50),
     pending_approvals_count: countPendingApprovals(),
     recent_messages: recentMessages(100),
@@ -14316,7 +14358,7 @@ function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId
       const status = typeof args.status === "string" ? args.status.trim().toLowerCase() : "";
       const assignee = typeof args.assignee === "string" ? args.assignee.trim() : "";
       const limit = Number.isInteger(args.limit) ? Number(args.limit) : 50;
-      return { tasks: listTasks(limit, status, assignee), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled() };
+      return { tasks: listTasks(limit, status, assignee), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled(), auto_split_task_enabled: isAutoSplitTaskEnabled() };
     }
     case "create_task": {
       const fromId = resolveSender(args.from_id) || "mcp";
@@ -16473,6 +16515,12 @@ async function route(req: Request, url: URL): Promise<Response> {
           if (kindParam === null && qParam === null) return Response.json({ rooms: listChatRooms() });
           return Response.json({ rooms: filterChatRooms(listChatRooms(), kindParam, qParam) });
         }
+        case "/api/settings":
+          return Response.json({
+            ok: true,
+            auto_task_enabled: isAutoTaskEnabled(),
+            auto_split_task_enabled: isAutoSplitTaskEnabled(),
+          });
         case "/api/tasks": {
           const requested = Number(url.searchParams.get("limit") ?? "200");
           const statusFilter = (url.searchParams.get("status") ?? "").trim().toLowerCase();
@@ -16481,6 +16529,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             tasks: listTasks(requested, statusFilter, assigneeFilter),
             counts: taskCounts(),
             auto_task_enabled: isAutoTaskEnabled(),
+            auto_split_task_enabled: isAutoSplitTaskEnabled(),
           });
         }
         case "/api/approvals": {
@@ -16805,10 +16854,18 @@ async function route(req: Request, url: URL): Promise<Response> {
         return Response.json(handlePatchTask(Number(taskRoute[1]), body));
       }
       if (method === "PATCH" && path === "/api/settings") {
+        let updated = false;
+        const result: Record<string, unknown> = { ok: true };
         if (typeof body.auto_task_enabled === "boolean") {
-          return Response.json({ ok: true, auto_task_enabled: setAutoTaskEnabled(body.auto_task_enabled) });
+          result.auto_task_enabled = setAutoTaskEnabled(body.auto_task_enabled);
+          updated = true;
         }
-        throw new RequestValidationError("Expected boolean setting");
+        if (typeof body.auto_split_task_enabled === "boolean") {
+          result.auto_split_task_enabled = setAutoSplitTaskEnabled(body.auto_split_task_enabled);
+          updated = true;
+        }
+        if (!updated) throw new RequestValidationError("Expected boolean setting");
+        return Response.json(result);
       }
       if (method === "POST") switch (path) {
         case "/api/peers":
@@ -17115,7 +17172,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           const lim = typeof body.limit === "number" ? body.limit : 100;
           const st = typeof body.status === "string" ? body.status.trim().toLowerCase() : "";
           const asg = typeof body.assignee === "string" ? body.assignee.trim() : "";
-          return Response.json({ tasks: listTasks(lim, st, asg), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled() });
+          return Response.json({ tasks: listTasks(lim, st, asg), counts: taskCounts(), auto_task_enabled: isAutoTaskEnabled(), auto_split_task_enabled: isAutoSplitTaskEnabled() });
         }
         case "/create-task":
           return Response.json(handleCreateTask(body, typeof body.from_id === "string" && body.from_id.trim() ? body.from_id.trim() : "peer"), { status: 201 });

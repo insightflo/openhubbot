@@ -710,12 +710,16 @@ func (d *AsyncDispatcher) splitAutoTask(ctx context.Context, ackState *AsyncAckS
 		SkipRequesterTrigger: true,
 		PostSourceNotice:     &postSourceNotice,
 		FromID:               responderID,
+		AutoSplit:            true,
 	})
 	if err != nil {
 		d.logf("async_dispatch: SplitTaskFromRoom failed for room %s (falling back to plain ack): %v", room, err)
 		return 0, ""
 	}
-	if res.Task.ID <= 0 {
+	if res.Skipped || res.Task.ID <= 0 {
+		// The hub gated the automated split off (auto_split_task_enabled=false) or
+		// created nothing: return cleanly, without error logging, so the turn stays
+		// in the original chat room and the reply is posted back there.
 		return 0, ""
 	}
 	taskID := res.Task.ID
