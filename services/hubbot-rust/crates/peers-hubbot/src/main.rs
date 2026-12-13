@@ -110,6 +110,9 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         .list_jobs(None, 1_000_000)
         .unwrap_or_default();
     let active = jobs.iter().filter(|job| !job.is_terminal()).count();
+    let chat_session =
+        serde_json::to_value(state.engine.pool().chat_session_snapshot("direct:hubbot"))
+            .unwrap_or(Value::Null);
     Json(json!({
         "ok": true,
         "runtime": "rust-rig",
@@ -118,6 +121,8 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "queued_jobs": state.engine.pool().queued_len(),
         "running_jobs": state.engine.pool().running_len(),
         "total_jobs": jobs.len(),
+        "chat_session": chat_session,
+        "chat_work_split_enabled": state.engine.chat_work_split_enabled(),
         "decision_stats": state.engine.decision_stats(),
     }))
 }
