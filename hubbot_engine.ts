@@ -2196,6 +2196,12 @@ export interface HubBotBackgroundWatchdogInput {
   config: HubBotConfig;
   signals: Array<{ key: string; line: string }>;
   briefingSummary?: string;
+  /**
+   * User-requested inspection ("지금 점검" tap): bypass the empty-signal early
+   * exit AND the [SILENT]/error fail-quiet suppression, so the operator always
+   * receives a real Korean inspection report — never dead silence.
+   */
+  forceReport?: boolean;
 }
 
 export interface HubBotBackgroundWatchdogResult {
@@ -2235,6 +2241,29 @@ function buildHubBotBackgroundWatchdogPrompt(
     "• 정말로 새롭고 급하며 지금 바로 행동이 필요할 때만, 자연스러운 한국어 1~2문장으로 짧게 알리세요.",
     "• 기계적 템플릿(예: \"🐝 확인이 필요한 항목 N건이에요.\"), 항목 나열, [선택지] 목록은 절대 쓰지 마세요.",
     "• 도구를 호출하지 말고 텍스트로만 답하세요.",
+  ].join("\n");
+}
+
+/**
+ * Prompt for an explicit user-requested inspection ("지금 점검" tap). Unlike the
+ * background tick, silence is NOT an acceptable answer: the operator tapped a
+ * button and must get a real, concise Korean status report.
+ */
+function buildHubBotManualInspectionPrompt(
+  signals: Array<{ key: string; line: string }>,
+  briefingSummary?: string,
+): string {
+  const summary = (briefingSummary ?? "").trim();
+  return [
+    "[사용자 요청 허브 점검]",
+    ...signals.map((signal) => signal.line),
+    ...(summary ? ["", `브리핑 요약: ${summary}`] : ["", "브리핑 요약: 현재 특별한 경보 신호가 없습니다."]),
+    "",
+    "사용자가 '지금 점검'을 직접 눌렀습니다. [SILENT]로 무음 처리하지 말고, 현재 멈춤 의심 업무·오류 봇·대기 승인 항목을 확인한 결과를 한국어로 간결하게 직접 보고하세요.",
+    "이상이 없으면 모든 봇과 업무가 정상이라고 알려주세요.",
+    "• 기계적 템플릿(예: \"🐝 확인이 필요한 항목 N건이에요.\")과 [선택지] 목록은 절대 쓰지 마세요.",
+    "• 필요하면 도구로 멈춤 의심 업무와 대화방을 확인해도 됩니다.",
+    "• 자연스러운 한국어 2~4문장으로 답하세요.",
   ].join("\n");
 }
 
@@ -2507,32 +2536,49 @@ export class HubBotEngine {
    */
   async evaluateBackgroundWatchdog(input: HubBotBackgroundWatchdogInput): Promise<HubBotBackgroundWatchdogResult> {
     const quiet: HubBotBackgroundWatchdogResult = { silent: true, posted: false, text: "" };
+    // A user-requested inspection ("지금 점검") must NEVER end in dead silence:
+    // if the LLM path fails or answers [SILENT], post the briefing summary.
+    const forceReport = input.forceReport === true;
+    const fallbackReport = (): HubBotBackgroundWatchdogResult => {
+      const summary = (input.briefingSummary ?? "").trim() || "현재 모든 봇과 업무가 정상입니다.";
+      const text = `점검 결과: ${summary}`;
+      if (!this.host.postProactiveToHubChat) return { silent: false, posted: false, text };
+      this.host.postProactiveToHubChat(text);
+      return { silent: false, posted: true, text };
+    };
     try {
-      if (resolveHubBotWatchdogMode(input.config) !== "autonomous") return quiet;
+      if (resolveHubBotWatchdogMode(input.config) !== "autonomous") {
+        return forceReport ? fallbackReport() : quiet;
+      }
       const signals = (input.signals ?? [])
         .map((signal) => ({ key: (signal?.key ?? "").trim(), line: (signal?.line ?? "").trim() }))
         .filter((signal) => signal.line.length > 0);
-      if (!signals.length) return quiet;
+      if (!signals.length && !forceReport) return quiet;
 
       const messages: HubBotLLMMessage[] = [
         { role: "system", content: this.systemPrompt(input.config) },
         ...this.historyMessages(12),
-        { role: "user", content: buildHubBotBackgroundWatchdogPrompt(signals, input.briefingSummary) },
+        {
+          role: "user",
+          content: forceReport
+            ? buildHubBotManualInspectionPrompt(signals, input.briefingSummary)
+            : buildHubBotBackgroundWatchdogPrompt(signals, input.briefingSummary),
+        },
       ];
       // Triage needs no tools: it only reads the signals + recent context.
       const result = await callHubBotLLM(input.config, messages, []);
-      if (!result.ok) return quiet;
+      if (!result.ok) return forceReport ? fallbackReport() : quiet;
 
       const verdict = parseWatchdogBackgroundVerdict(result.content);
-      if (verdict.silent) return quiet;
+      if (verdict.silent) return forceReport ? fallbackReport() : quiet;
       const text = verdict.text.trim();
-      if (!text) return quiet;
+      if (!text) return forceReport ? fallbackReport() : quiet;
       if (!this.host.postProactiveToHubChat) return quiet;
       this.host.postProactiveToHubChat(text);
       return { silent: false, posted: true, text };
     } catch {
       // Background ticks are best-effort: never spam, never throw into the broker.
-      return quiet;
+      return forceReport ? fallbackReport() : quiet;
     }
   }
 
