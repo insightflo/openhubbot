@@ -7,6 +7,10 @@
 //! orchestrates those primitives into the foreground/background lifecycle.
 
 use crate::broker_client::{BrokerClient, BrokerContext};
+use crate::config::{
+    DEFAULT_TEXT_SOFT_DETACH_MS, DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS, DEFAULT_VOICE_SOFT_DETACH_MS,
+    clamp_soft_detach_ms, text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
+};
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{DecisionEngine, DecisionMode, DecisionTelemetry, Tier0Intent};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
@@ -18,8 +22,8 @@ use crate::llm::{HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, Ll
 use crate::skills::render_active_skills_section;
 use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines, action_summary,
-    denial_message, evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions,
-    parse_peer_infos, parse_tool_call,
+    approval_preflight_error, denial_message, evaluate_action, execute_broker_action_with_jobs,
+    hubbot_tool_definitions, parse_peer_infos, parse_tool_call,
 };
 use chrono::DateTime;
 use hubbot_policy_core::{
@@ -43,8 +47,21 @@ const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 �
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 const MAX_BOT_REPORTS: usize = 20;
 const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
-const VOICE_BUDGET_MS: u64 = 30_000;
 const DETACHED_JOB_PREFIX: &str = "foreground-turn";
+/// The legacy voice hard-abort budget. A config value equal to this is
+/// treated as "unset" for the soft-detach threshold so the production
+/// default stays at 18 seconds.
+const LEGACY_VOICE_TIMEOUT_MS: u64 = 30_000;
+/// Interim spoken guidance for a voice turn that soft-detached into the
+/// background: the turn keeps running and its sanitized final answer is
+/// posted when it completes.
+const VOICE_DETACHED_GUIDANCE: &str = "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요. 끊지 않고 계속 확인 중이니 끝나면 바로 말씀드릴게요.";
+/// Interim guidance for a text turn that soft-detached into the background.
+const TEXT_DETACHED_GUIDANCE: &str = "요청하신 내용을 확인·처리하는 데 시간이 조금 더 걸리고 있습니다. 작업을 끊지 않고 계속 진행 중이며, 완료되는 대로 바로 결과를 알려드릴게요.";
+/// Natural spoken Korean apology for a genuine (non-timeout) voice turn
+/// error. Raw English diagnostics and ⚠️ markdown must never be read aloud.
+const VOICE_ERROR_GUIDANCE: &str =
+    "죄송합니다. 요청을 처리하는 중 일시적인 문제가 발생했습니다. 잠시 후 다시 말씀해 주세요.";
 /// Tool-result messages older than this many most-recent tool-result messages
 /// are eligible for `fast-jev-compaction`.
 const KEEP_RECENT_TOOL_RESULT_MESSAGES: usize = 4;
@@ -200,7 +217,6 @@ enum TurnExecutionError {
     Cancelled,
     EmptyModelReply,
     Engine(EngineError),
-    Message(String),
 }
 
 impl TurnExecutionError {
@@ -210,7 +226,6 @@ impl TurnExecutionError {
             Self::EmptyModelReply => "empty model reply".to_owned(),
             Self::Engine(EngineError::Llm(error)) => error.to_string(),
             Self::Engine(error) => error.to_string(),
-            Self::Message(message) => message.clone(),
         }
     }
 
@@ -721,6 +736,10 @@ pub struct HubBotEngine {
     bot_reports: Arc<Mutex<VecDeque<BotReportInput>>>,
     bot_report_coalesce: Arc<Mutex<HashMap<String, BotReportCoalesce>>>,
     report_coalesce_ms: u64,
+    /// Env overrides (`HUBBOT_VOICE_SOFT_DETACH_MS` / `HUBBOT_TEXT_SOFT_DETACH_MS`).
+    /// `Some(0)` explicitly disables soft detach; `None` falls back to config/defaults.
+    voice_soft_detach_env: Option<u64>,
+    text_soft_detach_env: Option<u64>,
     turn_counter: Arc<AtomicU64>,
     batch_counter: Arc<AtomicU64>,
     decision_stats: Arc<Mutex<DecisionTelemetry>>,
@@ -768,6 +787,8 @@ impl HubBotEngine {
             bot_reports: Arc::new(Mutex::new(VecDeque::new())),
             bot_report_coalesce: Arc::new(Mutex::new(HashMap::new())),
             report_coalesce_ms: report_coalesce_ms_from_env(),
+            voice_soft_detach_env: voice_soft_detach_ms_from_env(),
+            text_soft_detach_env: text_soft_detach_ms_from_env(),
             turn_counter: Arc::new(AtomicU64::new(1)),
             batch_counter: Arc::new(AtomicU64::new(1)),
             decision_stats: Arc::new(Mutex::new(DecisionTelemetry::default())),
@@ -1003,8 +1024,13 @@ impl HubBotEngine {
     /// Handle one foreground user turn. This function never blocks the new
     /// turn behind an older work-phase turn: older pre-tool turns are cancelled,
     /// while older work-phase turns are adopted by the durable pool.
+    ///
+    /// A turn that is still actively running after its soft progress-detach
+    /// threshold is NOT aborted: it keeps running in the background (adopted
+    /// by the pool), the foreground slot and guard are released immediately,
+    /// and interim guidance is returned with `detached: true` and the job id.
     pub async fn handle_turn(&self, request: HubBotTurnRequest) -> HubBotTurnResponse {
-        let _foreground_guard = self.pool.enter_foreground_turn();
+        let foreground_guard = self.pool.enter_foreground_turn();
         self.prune_expired_batches();
 
         if request.sender_id.trim().is_empty() || request.text.trim().is_empty() {
@@ -1022,7 +1048,7 @@ impl HubBotEngine {
         let token = CancellationToken::new();
         let entered_work_phase = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
-        let (result_tx, result_rx) = oneshot::channel::<TurnExecutionResult>();
+        let (result_tx, mut result_rx) = oneshot::channel::<TurnExecutionResult>();
 
         let engine = self.clone();
         let worker_request = request.clone();
@@ -1046,18 +1072,118 @@ impl HubBotEngine {
             job_outcome
         });
 
+        let handle_slot = Arc::new(Mutex::new(Some(handle)));
+        let detach_token = token.clone();
         let slot = ForegroundSlot {
             turn_id,
             token,
             entered_work_phase,
             completed,
-            handle: Arc::new(Mutex::new(Some(handle))),
+            handle: Arc::clone(&handle_slot),
             sender_id: request.sender_id.clone(),
             text: request.text.clone(),
         };
         lock_mutex(&self.foreground).insert(FOREGROUND_SLOT_KEY.to_owned(), slot);
 
-        let response = match result_rx.await {
+        let soft_detach_ms = self.soft_detach_ms(&request);
+        let mut foreground_guard = Some(foreground_guard);
+        let response = if soft_detach_ms == 0 {
+            Self::settle_turn_result(result_rx.await, request.voice_call)
+        } else {
+            match tokio::time::timeout(Duration::from_millis(soft_detach_ms), &mut result_rx).await
+            {
+                Ok(result) => Self::settle_turn_result(result, request.voice_call),
+                Err(_elapsed) => {
+                    // Soft progress-detach: never cancel or drop the running
+                    // turn. Adopt it into the durable pool so it runs to
+                    // completion and its final (voice-sanitized) answer is
+                    // posted automatically when it finishes.
+                    let handle = lock_mutex(&handle_slot).take();
+                    let job_id = handle.and_then(|handle| {
+                        let title = format!(
+                            "{DETACHED_JOB_PREFIX} #{turn_id}: {}",
+                            clip_chars(&request.text, 80)
+                        );
+                        let input = HubBotJobInput::background(title, request.text.clone())
+                            .from_room(HUBBOT_ROOM_ID)
+                            .requested_by(request.sender_id.clone());
+                        match self.pool.register_detached(input, detach_token, handle) {
+                            Ok(job) => {
+                                tracing::info!(
+                                    job_id = job.id,
+                                    turn_id,
+                                    sender = %request.sender_id,
+                                    "foreground turn soft-detached into work pool"
+                                );
+                                Some(job.id)
+                            }
+                            Err(error) => {
+                                tracing::error!(
+                                    error = %error,
+                                    "failed to register soft-detached foreground turn"
+                                );
+                                None
+                            }
+                        }
+                    });
+                    // Drop the result channel and release the foreground slot
+                    // and guard BEFORE returning interim guidance so the
+                    // detached completion report flushes immediately with
+                    // zero double-posting.
+                    drop(result_rx);
+                    self.remove_foreground_slot(turn_id);
+                    if let Some(guard) = foreground_guard.take() {
+                        guard.exit_foreground_turn();
+                    }
+                    let text = if request.voice_call {
+                        sanitize_voice_reply(VOICE_DETACHED_GUIDANCE)
+                    } else {
+                        TEXT_DETACHED_GUIDANCE.to_owned()
+                    };
+                    HubBotTurnResponse {
+                        ok: true,
+                        text,
+                        staged: false,
+                        action_id: None,
+                        job_id,
+                        detached: true,
+                    }
+                }
+            }
+        };
+
+        self.cleanup_finished_slot(turn_id);
+        response
+    }
+
+    /// Effective soft progress-detach threshold for one turn. `0` disables.
+    fn soft_detach_ms(&self, request: &HubBotTurnRequest) -> u64 {
+        if request.voice_call {
+            if let Some(ms) = self.voice_soft_detach_env {
+                return ms;
+            }
+            // A voice_call_timeout_ms tuned away from the legacy 30s hard-abort
+            // default acts as the soft-detach threshold (clamped so tests can
+            // use e.g. 100ms); otherwise the 18s production default applies.
+            let configured = request.config.voice_call_timeout_ms;
+            if configured > 0 && configured != LEGACY_VOICE_TIMEOUT_MS {
+                return clamp_soft_detach_ms(configured);
+            }
+            DEFAULT_VOICE_SOFT_DETACH_MS
+        } else {
+            self.text_soft_detach_env
+                .unwrap_or(DEFAULT_TEXT_SOFT_DETACH_MS)
+        }
+    }
+
+    /// Map one settled foreground turn execution result into the immediate
+    /// broker response. Voice turns never surface raw English diagnostics or
+    /// ⚠️ markdown: genuine errors become a natural spoken Korean apology.
+    fn settle_turn_result(
+        result: Result<TurnExecutionResult, oneshot::error::RecvError>,
+        voice_call: bool,
+    ) -> HubBotTurnResponse {
+        match result {
             Ok(Ok(output)) => HubBotTurnResponse {
                 ok: true,
                 text: output.text,
@@ -1069,16 +1195,30 @@ impl HubBotEngine {
             Ok(Err(error)) => match error {
                 TurnExecutionError::Cancelled => HubBotTurnResponse::accepted_without_text(true),
                 other if other.should_fallback_to_bun() => HubBotTurnResponse::fallback(),
-                other => HubBotTurnResponse::text(format!(
-                    "⚠️ 요청 처리 중 오류가 발생했습니다: {}",
-                    clip_chars(&other.display_message(), 500)
-                )),
+                other => {
+                    if voice_call {
+                        HubBotTurnResponse::text(sanitize_voice_reply(VOICE_ERROR_GUIDANCE))
+                    } else {
+                        HubBotTurnResponse::text(format!(
+                            "⚠️ 요청 처리 중 오류가 발생했습니다: {}",
+                            clip_chars(&other.display_message(), 500)
+                        ))
+                    }
+                }
             },
             Err(_) => HubBotTurnResponse::accepted_without_text(true),
-        };
+        }
+    }
 
-        self.cleanup_finished_slot(turn_id);
-        response
+    /// Remove this turn's foreground slot if it is still registered.
+    fn remove_foreground_slot(&self, turn_id: u64) {
+        let mut slots = lock_mutex(&self.foreground);
+        if slots
+            .get(FOREGROUND_SLOT_KEY)
+            .is_some_and(|slot| slot.turn_id == turn_id)
+        {
+            slots.remove(FOREGROUND_SLOT_KEY);
+        }
     }
 
     fn detach_or_cancel_previous(&self, request: &HubBotTurnRequest) {
@@ -1158,44 +1298,26 @@ impl HubBotEngine {
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
     ) -> TurnExecutionResult {
-        let budget_ms = if request.voice_call {
-            request
-                .config
-                .voice_call_timeout_ms
-                .clamp(1, VOICE_BUDGET_MS)
-        } else {
-            0
-        };
-        let result = if request.voice_call {
-            match tokio::time::timeout(
-                Duration::from_millis(budget_ms),
-                self.execute_turn_inner(request.clone(), cancellation, entered_work_phase),
-            )
+        // The soft progress-detach threshold is raced in handle_turn; the
+        // turn itself is never aborted on a timer. Voice sanitization stays
+        // here (not in the caller) so a detached turn's completion report is
+        // always voice-sanitized before it is posted.
+        self.execute_turn_inner(request.clone(), cancellation, entered_work_phase)
             .await
-            {
-                Ok(result) => result,
-                Err(_) => Err(TurnExecutionError::Message(
-                    "voice turn exceeded the 30 second budget".to_owned(),
-                )),
-            }
-        } else {
-            self.execute_turn_inner(request.clone(), cancellation, entered_work_phase)
-                .await
-        };
-        result.map(|mut output| {
-            if request.voice_call {
-                output.text = sanitize_voice_reply(&output.text);
-                if output.staged {
-                    // Voice calls never speak card menus; the staged batch remains
-                    // available for the next text confirmation, but the spoken
-                    // reply only states that confirmation is needed.
-                    output.text = sanitize_voice_reply(
-                        "실행 전 확인이 필요합니다. 화면의 확인 버튼이나 '확인'이라고 답해 주세요.",
-                    );
+            .map(|mut output| {
+                if request.voice_call {
+                    output.text = sanitize_voice_reply(&output.text);
+                    if output.staged {
+                        // Voice calls never speak card menus; the staged batch remains
+                        // available for the next text confirmation, but the spoken
+                        // reply only states that confirmation is needed.
+                        output.text = sanitize_voice_reply(
+                            "실행 전 확인이 필요합니다. 화면의 확인 버튼이나 '확인'이라고 답해 주세요.",
+                        );
+                    }
                 }
-            }
-            output
-        })
+                output
+            })
     }
 
     async fn execute_turn_inner(
@@ -1519,6 +1641,27 @@ impl HubBotEngine {
             let mut round_new_read_keys: Vec<(String, String)> = Vec::new();
 
             for (group_calls, action) in grouped_actions {
+                // Pre-staging pre-flight: refuse approval actions that are
+                // guaranteed to fail the broker's human_only guard (or carry
+                // an empty revise note / invalid card id) before ever asking
+                // the user for confirmation.
+                if let Some(refusal) =
+                    approval_preflight_error(&action, context, &request.sender_id)
+                {
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    executed_tool_summaries.push(refusal.clone());
+                    executed_tool_details.push(refusal.clone());
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: refusal.clone(),
+                            is_error: true,
+                        });
+                    }
+                    continue;
+                }
                 let decision = evaluate_action(
                     &action,
                     &peers,
@@ -1562,6 +1705,7 @@ impl HubBotEngine {
                             &action,
                             &self.broker,
                             context,
+                            &request.sender_id,
                             Some(&handler),
                         )
                         .await;
@@ -1765,9 +1909,10 @@ impl HubBotEngine {
     ) -> Result<HubBotLlmClient, LlmError> {
         let client = HubBotLlmClient::from_config(config)?;
         if voice_call {
-            Ok(client.with_timeout(Duration::from_millis(
-                config.voice_call_timeout_ms.clamp(1, VOICE_BUDGET_MS),
-            )))
+            // Voice turns get a generous per-request HTTP timeout so a slow
+            // reasoning or tool round is never severed mid-flight; slow turns
+            // soft-detach in handle_turn instead of being aborted.
+            Ok(client.with_timeout(Duration::from_millis(DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS)))
         } else {
             Ok(client)
         }
@@ -1943,10 +2088,19 @@ impl HubBotEngine {
                 false,
                 false,
             );
-            let (ok, message) = if decision == DECISION_ALLOW {
-                let result =
-                    execute_broker_action_with_jobs(action, &self.broker, &context, Some(&handler))
-                        .await;
+            let (ok, message) = if let Some(refusal) =
+                approval_preflight_error(action, &context, &batch.sender_id)
+            {
+                (false, refusal)
+            } else if decision == DECISION_ALLOW {
+                let result = execute_broker_action_with_jobs(
+                    action,
+                    &self.broker,
+                    &context,
+                    &batch.sender_id,
+                    Some(&handler),
+                )
+                .await;
                 if let HubBotAction::StartBackgroundJob { .. } = action {
                     last_job_id = extract_job_id(&result.data).or(last_job_id);
                 }
@@ -1966,10 +2120,15 @@ impl HubBotEngine {
                 strip_trailing_choice_blocks(&message)
             ));
         }
+        // Execution summary icon and copy reflect the real outcome: full
+        // success, partial failure, or total failure. Voice turns get this
+        // whole text sanitized in execute_turn_request before it is spoken.
         let mut text = if failed == 0 {
-            format!("✅ 확인된 {total}건을 모두 실행했습니다.")
+            format!("✅ 확인된 {total}건을 실행했습니다. (성공 {succeeded}건)")
+        } else if succeeded > 0 {
+            format!("⚠️ 확인된 {total}건 중 {succeeded}건 성공 · {failed}건 실패했습니다.")
         } else {
-            format!("✅ 확인된 {total}건을 실행했습니다. 성공 {succeeded}건 · 실패 {failed}건")
+            format!("❌ 확인된 {total}건 실행에 실패했습니다. (성공 0건 · 실패 {failed}건)")
         };
         text.push_str("\n\n");
         text.push_str(&sections.join("\n\n"));
@@ -2251,6 +2410,7 @@ async fn run_background_job(
                     &action,
                     &runtime.broker,
                     &context,
+                    job.requested_by.as_deref().unwrap_or("hubbot"),
                     Some(&handler),
                 )
                 .await;
@@ -3059,7 +3219,7 @@ mod tests {
             .handle_turn(turn_request("✅ 확인 · 바로 실행", config))
             .await;
         assert!(!confirm.staged);
-        assert!(confirm.text.contains("모두 실행했습니다"));
+        assert!(confirm.text.contains("실행했습니다. (성공 2건)"));
         let routine_posts = broker
             .requests()
             .into_iter()
@@ -3201,6 +3361,250 @@ mod tests {
         assert!(response.text.contains("핵심만 말합니다"));
         assert!(!response.text.contains("hubbot-card"));
         assert!(!response.text.contains("[선택지]"));
+    }
+
+    #[tokio::test]
+    async fn slow_voice_turn_soft_detaches_without_aborting_and_posts_sanitized_answer() {
+        // The LLM answers after 400ms; the voice soft-detach threshold is
+        // tuned to 100ms via voice_call_timeout_ms, so handle_turn must return
+        // interim guidance immediately while the turn keeps running.
+        let delayed_llm = DelayedSystemOneServer::start(
+            Duration::from_millis(400),
+            openai_response_text("느린 조사의 최종 답변입니다.\n\n[선택지]\n✅ 확인 · ❌ 취소"),
+        )
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true, "message_id": 77}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+            .expect("engine with reporting pool");
+
+        let mut config = test_config(&delayed_llm.base_url);
+        config.voice_call_timeout_ms = 100;
+        let mut request = turn_request("느린 조사 부탁해", config);
+        request.voice_call = true;
+
+        let started = std::time::Instant::now();
+        let response = engine.handle_turn(request).await;
+        assert!(started.elapsed() < Duration::from_millis(350));
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.detached);
+        assert!(response.job_id.is_some());
+        assert!(response.text.contains("끊지 않고 계속 확인 중"));
+        assert!(!response.text.contains("⚠️"));
+
+        let job_id = response.job_id.expect("detached job id");
+        // The turn must NOT be aborted: it completes in the background and the
+        // pool posts exactly one sanitized completion report to the broker.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                let terminal = engine
+                    .pool()
+                    .get_job(job_id)
+                    .expect("detached job lookup")
+                    .is_some_and(|job| job.is_terminal());
+                let posted = broker
+                    .requests()
+                    .iter()
+                    .any(|request| request.path == "/api/hubbot/internal/post");
+                if terminal && posted {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("detached completion flush");
+        sleep(Duration::from_millis(50)).await;
+
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posts.len(),
+            1,
+            "exactly one completion report, no double-posting"
+        );
+        let posted = &posts[0];
+        assert!(posted.method == "POST");
+        assert!(
+            posted.body.contains("느린 조사의 최종 답변입니다"),
+            "detached report must carry the final answer: {}",
+            posted.body
+        );
+        assert!(
+            !posted.body.contains("[선택지]"),
+            "detached voice report must be voice-sanitized: {}",
+            posted.body
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_confirmation_icons_reflect_partial_and_total_failure() {
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_tool(&[
+                    (
+                        "create_routine",
+                        json!({"title":"첫째 루틴","prompt":"점검","schedule_kind":"interval","interval_minutes":60}),
+                    ),
+                    (
+                        "create_routine",
+                        json!({"title":"둘째 루틴","prompt":"점검","schedule_kind":"interval","interval_minutes":60}),
+                    ),
+                ]),
+            )
+        })
+        .await;
+        // First routine POST succeeds, the second fails with 500.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let broker = {
+            let calls = Arc::clone(&calls);
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    (200, json!({"config": {}, "peers": []}))
+                } else if request.method == "POST" && request.path == "/api/hubbot/routines" {
+                    let call = calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        (200, json!({"ok": true, "routine": {"id": 1}}))
+                    } else {
+                        (500, json!({"error": "routine rejected"}))
+                    }
+                } else {
+                    (200, json!({"ok": true}))
+                }
+            })
+            .await
+        };
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let config = test_config(&llm.url("/v1"));
+        let first = engine
+            .handle_turn(turn_request("루틴 둘 만들어", config.clone()))
+            .await;
+        assert!(first.staged, "unexpected first response: {first:?}");
+
+        let confirm = engine
+            .handle_turn(turn_request("✅ 확인 · 바로 실행", config))
+            .await;
+        assert!(
+            confirm.text.contains("⚠️"),
+            "partial failure must warn: {confirm:?}"
+        );
+        assert!(confirm.text.contains("1건 성공 · 1건 실패"));
+        assert!(!confirm.text.contains("❌"));
+
+        // A batch where every action fails shows ❌, never ✅.
+        let llm2 = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_tool(&[
+                    (
+                        "create_routine",
+                        json!({"title":"실패 루틴","prompt":"점검","schedule_kind":"interval","interval_minutes":60}),
+                    ),
+                ]),
+            )
+        })
+        .await;
+        let broker2 = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.method == "POST" && request.path == "/api/hubbot/routines" {
+                (500, json!({"error": "routine rejected"}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine2, _dir2) = test_engine(broker2.base_url.clone()).await;
+        let config2 = test_config(&llm2.url("/v1"));
+        let stage = engine2
+            .handle_turn(turn_request("루틴 하나 만들어", config2.clone()))
+            .await;
+        assert!(stage.staged, "unexpected stage response: {stage:?}");
+        let confirm2 = engine2.handle_turn(turn_request("확인", config2)).await;
+        assert!(
+            confirm2.text.contains("❌"),
+            "total failure must error: {confirm2:?}"
+        );
+        assert!(confirm2.text.contains("성공 0건 · 실패 1건"));
+        assert!(!confirm2.text.contains("✅"));
+    }
+
+    #[tokio::test]
+    async fn decide_approval_from_non_human_sender_is_refused_before_staging() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_tool(&[(
+                            "decide_approval",
+                            json!({"approval_id": 7, "decision": "approve"}),
+                        )]),
+                    )
+                } else {
+                    (
+                        200,
+                        openai_response_text("사람 운영자만 승인할 수 있다고 안내했습니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [
+                            {"id": "bot-1", "role": "bot", "status": "online"},
+                            {"id": "human", "role": "human", "status": "online"}
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut request = turn_request("7번 승인카드 승인해줘", test_config(&llm.url("/v1")));
+        request.sender_id = "bot-1".to_owned();
+        let response = engine.handle_turn(request).await;
+        assert!(
+            !response.staged,
+            "guaranteed-403 approval must never be staged"
+        );
+        // The refusal is fed back to the model as a tool error before staging.
+        let round1 = &llm.requests()[1];
+        assert!(
+            round1.body.contains("사람 운영자만"),
+            "refusal must reach the model: {}",
+            round1.body
+        );
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|request| request.path.starts_with("/api/approvals")),
+            "no approval decision may be sent for a non-human sender"
+        );
     }
 
     #[tokio::test]
