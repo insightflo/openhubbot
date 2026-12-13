@@ -7,20 +7,21 @@
 //! orchestrates those primitives into the foreground/background lifecycle.
 
 use crate::broker_client::{BrokerClient, BrokerContext};
-use crate::config::HubBotConfig;
+use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{DecisionEngine, DecisionMode, DecisionTelemetry, Tier0Intent};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
 use crate::jobs::{
     HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool,
     format_job_start_ack, format_jobs_context_block,
 };
-use crate::llm::{HubBotLlmClient, LlmError, LlmMessage, LlmToolCall, LlmToolResult};
+use crate::llm::{HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolResult};
 use crate::skills::render_active_skills_section;
 use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines, action_summary,
     denial_message, evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions,
     parse_peer_infos, parse_tool_call,
 };
+use chrono::DateTime;
 use hubbot_policy_core::{
     DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, clamp_staged_batch,
 };
@@ -44,6 +45,25 @@ const MAX_BOT_REPORTS: usize = 20;
 const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
 const VOICE_BUDGET_MS: u64 = 30_000;
 const DETACHED_JOB_PREFIX: &str = "foreground-turn";
+/// Tool-result messages older than this many most-recent tool-result messages
+/// are eligible for `fast-jev-compaction`.
+const KEEP_RECENT_TOOL_RESULT_MESSAGES: usize = 4;
+/// Old tool results longer than this many characters are compacted.
+const MAX_OLD_TOOL_RESULT_CHARS: usize = 600;
+/// Characters of an old oversized tool result preserved in its compacted form.
+const COMPACTED_TOOL_RESULT_PREFIX_CHARS: usize = 240;
+/// Maximum distinct bots tracked in the bot-report coalescing buffer.
+const MAX_COALESCE_BOTS: usize = 32;
+/// Maximum reports buffered per bot while coalescing.
+const MAX_BUFFERED_PER_BOT: usize = 10;
+/// Digestion jobs whose final model summary is exactly this marker produce no
+/// user-visible post.
+const BOT_DIGEST_SILENT_MARKER: &str = "[SILENT]";
+/// Bounded broker fetch budget when resolving a digestion LLM configuration
+/// without a cached one.
+const BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS: u64 = 2_000;
+/// Maximum characters of one merged bot report quoted in a digestion prompt.
+const BOT_REPORT_PROMPT_CLIP_CHARS: usize = 2_000;
 
 /// Engine construction and lifecycle errors.
 #[derive(Debug, Error)]
@@ -145,6 +165,26 @@ pub struct BotReportInput {
     pub bot_name: String,
     pub text: String,
     pub report_message_id: Option<i64>,
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
+/// Immediate acknowledgement for one ingested bot report.
+///
+/// `accepted` means the report was stored for foreground context; `digested`
+/// means it was queued for coalesced background LLM digestion. When
+/// `digested` is false the broker safely falls back to its raw relay.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotReportAck {
+    pub accepted: bool,
+    pub digested: bool,
+}
+
+/// Per-bot coalescing state for bot-report digestion.
+#[derive(Debug, Default)]
+struct BotReportCoalesce {
+    reports: Vec<BotReportInput>,
+    timer_active: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -310,6 +350,7 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ReadRoomMessages { .. }
             | HubBotAction::SearchMessages { .. }
             | HubBotAction::FleetHealthAudit
+            | HubBotAction::OpsSelfAudit
             | HubBotAction::ListTasks { .. }
             | HubBotAction::ListRoutines
             | HubBotAction::ListMemories
@@ -436,6 +477,55 @@ fn format_tool_result_for_llm(
         result.message,
         clip_chars(&data_json, 6_000)
     )
+}
+
+/// Selectively compact old oversized tool outputs (`fast-jev-compaction`).
+///
+/// Only the `content` string of [`LlmToolResult`] items inside tool-role
+/// messages older than the most recent `keep_recent_tool_messages` tool-result
+/// messages is rewritten when it exceeds `max_old_chars`. No message is ever
+/// dropped or merged, and `call_id`, `tool_calls`, `name`, and `is_error` are
+/// never modified, so the strict ToolCall/ToolResult pairing invariant always
+/// survives compaction. Call this only on the working `messages` of a tool
+/// loop (never on `base_messages`), before rounds 2 and later.
+pub fn compact_prior_tool_results(
+    messages: &mut [LlmMessage],
+    keep_recent_tool_messages: usize,
+    max_old_chars: usize,
+) {
+    let tool_message_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == LlmRole::Tool)
+        .map(|(index, _)| index)
+        .collect();
+    if tool_message_indices.is_empty() {
+        return;
+    }
+    let old_count = tool_message_indices
+        .len()
+        .saturating_sub(keep_recent_tool_messages);
+    let old_indices: HashSet<usize> = tool_message_indices.into_iter().take(old_count).collect();
+
+    for (index, message) in messages.iter_mut().enumerate() {
+        if !old_indices.contains(&index) {
+            continue;
+        }
+        for result in message.tool_results.iter_mut() {
+            let original_chars = result.content.chars().count();
+            if original_chars <= max_old_chars {
+                continue;
+            }
+            let prefix: String = result
+                .content
+                .chars()
+                .take(COMPACTED_TOOL_RESULT_PREFIX_CHARS)
+                .collect();
+            result.content = format!(
+                "[이전 도구 결과 압축: {prefix} ... (원문 {original_chars}자, 최신 도구 출력 우선 유지)]"
+            );
+        }
+    }
 }
 
 fn is_suspicious_truncated_fragment(text: &str, truncated: bool) -> bool {
@@ -629,6 +719,8 @@ pub struct HubBotEngine {
     foreground: Arc<Mutex<HashMap<String, ForegroundSlot>>>,
     pending_batches: Arc<Mutex<HashMap<String, PendingBatch>>>,
     bot_reports: Arc<Mutex<VecDeque<BotReportInput>>>,
+    bot_report_coalesce: Arc<Mutex<HashMap<String, BotReportCoalesce>>>,
+    report_coalesce_ms: u64,
     turn_counter: Arc<AtomicU64>,
     batch_counter: Arc<AtomicU64>,
     decision_stats: Arc<Mutex<DecisionTelemetry>>,
@@ -637,7 +729,8 @@ pub struct HubBotEngine {
 
 impl HubBotEngine {
     /// Open an engine and its SQLite-backed work pool. Completion reports are
-    /// posted back to HubBot's direct room through the broker asynchronously.
+    /// posted back to HubBot's direct room through the broker asynchronously;
+    /// digestion jobs whose model summary is exactly `[SILENT]` post nothing.
     pub fn open(
         broker: Arc<BrokerClient>,
         db_path: impl AsRef<Path>,
@@ -645,6 +738,13 @@ impl HubBotEngine {
     ) -> Result<Self, EngineError> {
         let report_broker = Arc::clone(&broker);
         let pool = WorkSessionPool::new(db_path, max_concurrent_jobs, move |report| {
+            if report.jobs.iter().all(is_silent_digest_result) {
+                tracing::debug!(
+                    job_ids = ?report.jobs.iter().map(|job| job.id).collect::<Vec<_>>(),
+                    "silent bot-report digestion produced no user-visible post"
+                );
+                return;
+            }
             let broker = Arc::clone(&report_broker);
             tokio::spawn(async move {
                 if let Err(error) = broker
@@ -666,11 +766,21 @@ impl HubBotEngine {
             foreground: Arc::new(Mutex::new(HashMap::new())),
             pending_batches: Arc::new(Mutex::new(HashMap::new())),
             bot_reports: Arc::new(Mutex::new(VecDeque::new())),
+            bot_report_coalesce: Arc::new(Mutex::new(HashMap::new())),
+            report_coalesce_ms: report_coalesce_ms_from_env(),
             turn_counter: Arc::new(AtomicU64::new(1)),
             batch_counter: Arc::new(AtomicU64::new(1)),
             decision_stats: Arc::new(Mutex::new(DecisionTelemetry::default())),
             last_auth_config: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Override the bot-report coalescing window in milliseconds. `0` flushes
+    /// immediately. Mainly used by tests; production reads
+    /// `HUBBOT_REPORT_COALESCE_MS` (default 4000ms).
+    pub fn with_report_coalesce_ms(mut self, coalesce_ms: u64) -> Self {
+        self.report_coalesce_ms = coalesce_ms;
+        self
     }
 
     fn record_turn_config(&self, cfg: &HubBotConfig) {
@@ -716,17 +826,150 @@ impl HubBotEngine {
         lock_mutex(&self.bot_reports).len()
     }
 
-    /// Store one bounded bot report for immediate foreground context.
-    pub fn handle_bot_report(&self, input: BotReportInput) -> bool {
+    /// Ingest one bot report.
+    ///
+    /// The report is always stored for bounded foreground context. When an LLM
+    /// configuration is available (cached from an authenticated turn or a
+    /// non-`none` broker config) and the coalescing buffer has capacity, the
+    /// report is queued for bounded coalesced background digestion and a
+    /// single flush timer is spawned per bot. The acknowledgement returns
+    /// immediately so the broker's five-second HTTP budget never waits for the
+    /// coalescing window or any LLM call.
+    pub async fn handle_bot_report(&self, input: BotReportInput) -> BotReportAck {
         if input.text.trim().is_empty() {
-            return false;
+            return BotReportAck {
+                accepted: false,
+                digested: false,
+            };
         }
-        let mut reports = lock_mutex(&self.bot_reports);
-        if reports.len() >= MAX_BOT_REPORTS {
-            reports.pop_front();
+
+        {
+            let mut reports = lock_mutex(&self.bot_reports);
+            if reports.len() >= MAX_BOT_REPORTS {
+                reports.pop_front();
+            }
+            reports.push_back(input.clone());
         }
-        reports.push_back(input);
-        true
+
+        if self.resolve_digestion_config().await.is_none() {
+            return BotReportAck {
+                accepted: true,
+                digested: false,
+            };
+        }
+
+        let bot_id = if input.bot_id.trim().is_empty() {
+            "unknown".to_owned()
+        } else {
+            input.bot_id.trim().to_owned()
+        };
+        let (digested, spawn_timer) = {
+            let mut buffers = lock_mutex(&self.bot_report_coalesce);
+            let at_per_bot_capacity = buffers
+                .get(&bot_id)
+                .is_some_and(|state| state.reports.len() >= MAX_BUFFERED_PER_BOT);
+            let at_global_capacity =
+                !buffers.contains_key(&bot_id) && buffers.len() >= MAX_COALESCE_BOTS;
+            if at_per_bot_capacity || at_global_capacity {
+                (false, false)
+            } else {
+                let state = buffers.entry(bot_id.clone()).or_default();
+                state.reports.push(input);
+                if state.timer_active {
+                    (true, false)
+                } else {
+                    state.timer_active = true;
+                    (true, true)
+                }
+            }
+        };
+
+        if spawn_timer {
+            let engine = self.clone();
+            let timer_bot_id = bot_id;
+            tokio::spawn(async move {
+                if engine.report_coalesce_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(engine.report_coalesce_ms)).await;
+                }
+                engine.flush_bot_reports(&timer_bot_id).await;
+            });
+        }
+
+        BotReportAck {
+            accepted: true,
+            digested,
+        }
+    }
+
+    /// Drain one bot's coalesced reports and enqueue a single digestion job.
+    ///
+    /// Reports are merged chronologically so later corrections supersede
+    /// earlier claims inside one background job. When no LLM configuration is
+    /// available at flush time the buffer is dropped silently instead of
+    /// failing a job.
+    async fn flush_bot_reports(&self, bot_id: &str) {
+        let reports = {
+            let mut buffers = lock_mutex(&self.bot_report_coalesce);
+            let Some(state) = buffers.get_mut(bot_id) else {
+                return;
+            };
+            state.timer_active = false;
+            let drained = std::mem::take(&mut state.reports);
+            buffers.remove(bot_id);
+            drained
+        };
+        if reports.is_empty() {
+            return;
+        }
+        let Some(config) = self.resolve_digestion_config().await else {
+            tracing::debug!(
+                bot = %bot_id,
+                count = reports.len(),
+                "bot-report digestion skipped: no usable LLM configuration"
+            );
+            return;
+        };
+        let input = bot_report_digestion_job_input(bot_id, &reports);
+        match self.spawn_background_job_with_config(input, config) {
+            Ok(job) => tracing::info!(
+                job_id = job.id,
+                bot = %bot_id,
+                reports = reports.len(),
+                "queued coalesced bot-report digestion job"
+            ),
+            Err(error) => tracing::warn!(
+                error = %error,
+                bot = %bot_id,
+                "failed to queue bot-report digestion job"
+            ),
+        }
+    }
+
+    /// Resolve an LLM configuration usable for background digestion.
+    ///
+    /// Prefers the credential cache populated by authenticated foreground
+    /// turns; otherwise falls back to a bounded broker context fetch. Returns
+    /// `None` when no usable configuration exists (provider `none` or missing
+    /// credentials) so the broker can fall back to its raw relay.
+    async fn resolve_digestion_config(&self) -> Option<HubBotConfig> {
+        if let Some(cached) = self.cached_auth_config() {
+            return Some(cached);
+        }
+        let context = tokio::time::timeout(
+            Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
+            self.broker.fetch_context(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        let config = context.config;
+        if config.canonical_provider() == "none" {
+            return None;
+        }
+        let has_credentials = !config.api_key.trim().is_empty()
+            || !config.oauth_token.trim().is_empty()
+            || !config.decision_api_key.trim().is_empty();
+        has_credentials.then_some(config)
     }
 
     /// Enqueue one background job using a fresh broker context when possible.
@@ -1179,7 +1422,7 @@ impl HubBotEngine {
             .build_llm_client(&context.config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
         let tools = hubbot_tool_definitions();
-        let system_prompt = self.build_prompt(context, &peers, request.voice_call);
+        let system_prompt = self.build_prompt(context, &peers, request.voice_call, &request.text);
         let mut base_messages = vec![LlmMessage::system(system_prompt)];
         base_messages.extend(history_messages(&context.recent_messages));
         base_messages.push(LlmMessage::user(request.text.clone()));
@@ -1199,6 +1442,13 @@ impl HubBotEngine {
         for round in 0..MAX_TOOL_ROUNDS {
             if cancellation.is_cancelled() {
                 return Err(TurnExecutionError::Cancelled);
+            }
+            if round >= 1 {
+                compact_prior_tool_results(
+                    &mut messages,
+                    KEEP_RECENT_TOOL_RESULT_MESSAGES,
+                    MAX_OLD_TOOL_RESULT_CHARS,
+                );
             }
             let response = llm
                 .complete(&messages, &tools, None, cancellation.clone())
@@ -1528,6 +1778,7 @@ impl HubBotEngine {
         context: &BrokerContext,
         peers: &[PeerInfo],
         voice_call: bool,
+        query: &str,
     ) -> String {
         let jobs = self.pool.list_jobs(None, 20).unwrap_or_default();
         let skill_ids = context
@@ -1585,7 +1836,12 @@ impl HubBotEngine {
                 hosts: host_lines,
             }),
             decision_context: None,
-            active_memories: render_memories(&context.memories),
+            active_memories: render_memories_for_query(
+                &context.memories,
+                &context.dossiers,
+                query,
+                now_ms(),
+            ),
             skill_section: render_active_skills_section(&skill_ids),
             system_prompt_extra: extra,
             jobs_context_block: format_jobs_context_block(&jobs),
@@ -1726,6 +1982,75 @@ impl HubBotEngine {
     }
 }
 
+/// Whether one settled job is a digestion job whose model summary asked to
+/// stay silent, meaning no user-visible post should be made.
+fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
+    job.result_summary
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|summary| summary.eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER))
+}
+
+/// Build the single background-job input digesting one bot's coalesced reports.
+///
+/// Reports are ordered chronologically (by `report_message_id`) so a later
+/// correction such as `#3928` supersedes the earlier `#3926` claim inside one
+/// merged prompt, and the prompt carries the Mighty Ops digestion contract:
+/// refresh the dossier with provenance, answer concisely with `#msg_id`
+/// citations, ask for a CEO decision only when genuinely needed, and answer
+/// exactly `[SILENT]` for pure noise.
+fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> HubBotJobInput {
+    let mut ordered: Vec<&BotReportInput> = reports.iter().collect();
+    ordered.sort_by_key(|report| report.report_message_id.unwrap_or(0));
+    let bot_name = ordered
+        .iter()
+        .rev()
+        .find_map(|report| {
+            let name = report.bot_name.trim();
+            (!name.is_empty()).then(|| name.to_owned())
+        })
+        .unwrap_or_else(|| bot_id.to_owned());
+    let latest_message_id = ordered
+        .iter()
+        .rev()
+        .find_map(|report| report.report_message_id);
+    let room_hint = ordered
+        .iter()
+        .rev()
+        .find_map(|report| {
+            report
+                .room_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| HUBBOT_ROOM_ID.to_owned());
+
+    let mut merged = String::from("[병합된 봇 보고 원문 — 시간순]");
+    for report in &ordered {
+        let id_label = report
+            .report_message_id
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "(id 없음)".to_owned());
+        merged.push_str(&format!(
+            "\n- {id_label}: {}",
+            clip_chars(&report.text, BOT_REPORT_PROMPT_CLIP_CHARS)
+        ));
+    }
+    let provenance_line = latest_message_id
+        .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
+        .unwrap_or_default();
+    let prompt = format!(
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n3. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n4. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n5. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.",
+        ordered.len()
+    );
+    HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
+        .allowing_safe_outreach(true)
+        .from_room(room_hint)
+        .requested_by(bot_id)
+}
+
 fn spawn_background_job_with_runtime(
     runtime: &BackgroundRuntime,
     input: HubBotJobInput,
@@ -1781,7 +2106,7 @@ async fn run_background_job(
         ..context.clone()
     };
     let prompt_engine = HubBotEngine::new(runtime.broker.clone(), runtime.pool.clone());
-    let system_prompt = prompt_engine.build_prompt(&prompt_context, &peers, false);
+    let system_prompt = prompt_engine.build_prompt(&prompt_context, &peers, false, &job.prompt);
     let mut base_messages = vec![
         LlmMessage::system(system_prompt),
         LlmMessage::user(format!(
@@ -1815,6 +2140,14 @@ async fn run_background_job(
             ));
             base_messages.push(steering_message.clone());
             messages.push(steering_message);
+        }
+
+        if round >= 1 {
+            compact_prior_tool_results(
+                &mut messages,
+                KEEP_RECENT_TOOL_RESULT_MESSAGES,
+                MAX_OLD_TOOL_RESULT_CHARS,
+            );
         }
 
         let response = match llm
@@ -2104,31 +2437,328 @@ fn render_confirmation_preview(
     out
 }
 
-fn render_memories(memories: &[Value]) -> String {
-    if memories.is_empty() {
+/// Tier labels for the 3-tier query-aware memory blocks.
+const MEMORY_TIER_LABELS: [&str; 3] = [
+    "[핵심 운영 규칙]",
+    "[활성 오탐 억제·교훈]",
+    "[최신 프로젝트·방 브리프]",
+];
+/// Per-tier row limits: 10 rules, 6 suppressions, 8 dossier/facts.
+const MEMORY_TIER_LIMITS: [usize; 3] = [10, 6, 8];
+/// Maximum characters of one memory rule rendered into a prompt block.
+const MEMORY_RULE_CLIP_CHARS: usize = 200;
+
+/// One scored, filtered memory row candidate for prompt rendering.
+#[derive(Clone, Debug)]
+struct MemoryCandidate {
+    tier: usize,
+    score: f64,
+    id: i64,
+    created_ms: Option<u64>,
+    title: String,
+    rule: String,
+    scope: Option<String>,
+    expires_at: Option<u64>,
+    source_message_id: Option<i64>,
+    dedup_key: (String, String),
+}
+
+/// Which memory tier a row kind belongs to.
+fn memory_tier_for_kind(kind: &str) -> usize {
+    match kind {
+        "canon" | "rule" | "guideline" => 0,
+        "mistake" | "suppression" | "false_positive" | "suppress" => 1,
+        // dossier | fact | anything unknown stays informational.
+        _ => 2,
+    }
+}
+
+/// Parse a row timestamp that is either epoch milliseconds or RFC3339 text.
+fn memory_row_timestamp(value: Option<&Value>) -> Option<u64> {
+    match value {
+        Some(Value::Number(number)) => number
+            .as_f64()
+            .and_then(|ms| (ms.is_finite() && ms >= 0.0).then(|| ms.round() as u64)),
+        Some(Value::String(text)) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(ms) = trimmed.parse::<u64>() {
+                return Some(ms);
+            }
+            DateTime::parse_from_rfc3339(trimmed)
+                .ok()
+                .map(|time| time.timestamp_millis().max(0) as u64)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a row was superseded by another memory (non-null, non-empty).
+fn memory_row_is_superseded(row: &Value) -> bool {
+    match row.get("superseded_by") {
+        None | Some(Value::Null) => false,
+        Some(Value::String(text)) => !text.trim().is_empty(),
+        Some(_) => true,
+    }
+}
+
+/// Character bigrams of a normalized string for deterministic overlap scoring.
+fn char_bigrams(text: &str) -> HashSet<String> {
+    let chars: Vec<char> = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+    chars
+        .windows(2)
+        .map(|window| window.iter().collect::<String>())
+        .collect()
+}
+
+/// Deterministic relevance score of one memory row against the query.
+///
+/// Scoring uses token and character-bigram overlap plus a `verified` boost and
+/// a bounded recency bonus — never an extra LLM call. A single query-token hit
+/// always outweighs any combination of recency and verification boosts.
+fn memory_query_score(
+    query_tokens: &[String],
+    query_bigrams: &HashSet<String>,
+    row_text: &str,
+    verified: bool,
+    created_ms: Option<u64>,
+    now_ms: u64,
+) -> f64 {
+    let haystack = row_text.trim().to_lowercase();
+    let token_hits = query_tokens
+        .iter()
+        .filter(|token| haystack.contains(token.as_str()))
+        .count();
+    let mut score = token_hits as f64 * 3.0;
+    if !query_bigrams.is_empty() {
+        let row_bigrams = char_bigrams(&haystack);
+        let overlap = query_bigrams
+            .iter()
+            .filter(|bigram| row_bigrams.contains(*bigram))
+            .count();
+        score += 2.0 * overlap as f64 / query_bigrams.len() as f64;
+    }
+    if verified {
+        score += 1.0;
+    }
+    if let Some(created) = created_ms {
+        let age_hours = now_ms.saturating_sub(created) as f64 / 3_600_000.0;
+        score += 0.5 / (1.0 + age_hours / 24.0);
+    }
+    score
+}
+
+fn memory_display_title(row: &MemoryCandidate) -> String {
+    if row.title.trim().is_empty() {
+        row.scope.clone().unwrap_or_else(|| "메모리".to_owned())
+    } else {
+        row.title.clone()
+    }
+}
+
+fn format_memory_age(created_ms: Option<u64>, now_ms: u64) -> String {
+    let Some(created) = created_ms else {
+        return "시점 미상".to_owned();
+    };
+    let age_hours = now_ms.saturating_sub(created) / 3_600_000;
+    if age_hours == 0 {
+        "방금".to_owned()
+    } else if age_hours < 48 {
+        format!("{age_hours}시간 전")
+    } else {
+        format!("{}일 전", age_hours / 24)
+    }
+}
+
+fn format_memory_expiry(expires_at: Option<u64>, now_ms: u64) -> String {
+    let Some(expires_at) = expires_at else {
+        return "만료 없음".to_owned();
+    };
+    let remaining_hours = expires_at.saturating_sub(now_ms) / 3_600_000;
+    if remaining_hours == 0 {
+        "만료 1시간 미만".to_owned()
+    } else {
+        format!("만료 {remaining_hours}시간")
+    }
+}
+
+fn collect_memory_candidate(
+    row: &Value,
+    query_tokens: &[String],
+    query_bigrams: &HashSet<String>,
+    now_ms: u64,
+) -> Option<MemoryCandidate> {
+    if row.get("active").and_then(Value::as_bool) == Some(false) {
+        return None;
+    }
+    if memory_row_is_superseded(row) {
+        return None;
+    }
+    let expires_at = memory_row_timestamp(row.get("expires_at"));
+    if expires_at.is_some_and(|expires_at| expires_at <= now_ms) {
+        return None;
+    }
+    let rule = row
+        .get("rule")
+        .or_else(|| row.get("text"))
+        .or_else(|| row.get("content"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|rule| !rule.is_empty())?
+        .to_owned();
+    let kind = row
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "rule".to_owned());
+    let title = row
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or_default()
+        .to_owned();
+    let scope = row
+        .get("scope")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned);
+    let verified = row
+        .get("verified")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let created_ms = memory_row_timestamp(row.get("created_at"))
+        .or_else(|| memory_row_timestamp(row.get("updated_at")));
+    let source_message_id = row.get("source_message_id").and_then(Value::as_i64);
+    let id = row.get("id").and_then(Value::as_i64).unwrap_or_default();
+    let score_text = format!("{title} {rule} {}", scope.as_deref().unwrap_or_default());
+    let score = memory_query_score(
+        query_tokens,
+        query_bigrams,
+        &score_text,
+        verified,
+        created_ms,
+        now_ms,
+    );
+    let dedup_name = if title.is_empty() {
+        scope.clone().unwrap_or_default()
+    } else {
+        title.clone()
+    }
+    .to_lowercase();
+    Some(MemoryCandidate {
+        tier: memory_tier_for_kind(&kind),
+        score,
+        id,
+        created_ms,
+        title,
+        rule,
+        scope,
+        expires_at,
+        source_message_id,
+        dedup_key: (kind, dedup_name),
+    })
+}
+
+/// Render the 3-tier query-aware memory blocks for the system prompt.
+///
+/// Rows (memories plus broker dossiers) are filtered (inactive, superseded,
+/// expired), deduplicated by normalized `(kind, title/scope)`, scored
+/// deterministically by token/bigram overlap with `query` plus a `verified`
+/// boost and recency, and rendered as three concise blocks:
+/// `[핵심 운영 규칙]` (canon/rule), `[활성 오탐 억제·교훈]`
+/// (mistake/suppression, with scope and expiry), and
+/// `[최신 프로젝트·방 브리프]` (dossier/fact, with age and provenance).
+pub fn render_memories_for_query(
+    memories: &[Value],
+    dossiers: &[Value],
+    query: &str,
+    now_ms: u64,
+) -> String {
+    let normalized_query: String = query
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    let query_tokens: Vec<String> = normalized_query
+        .split_whitespace()
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let query_bigrams = char_bigrams(&normalized_query);
+
+    let mut candidates: Vec<MemoryCandidate> = memories
+        .iter()
+        .chain(dossiers.iter())
+        .filter_map(|row| collect_memory_candidate(row, &query_tokens, &query_bigrams, now_ms))
+        .collect();
+    if candidates.is_empty() {
         return String::new();
     }
-    let mut lines = vec!["[활성 기억]".to_owned()];
-    for memory in memories.iter().take(12) {
-        let title = memory
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("메모리");
-        let rule = memory
-            .get("rule")
-            .or_else(|| memory.get("text"))
-            .or_else(|| memory.get("content"))
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if !rule.trim().is_empty() {
-            lines.push(format!("- {title}: {}", clip_chars(rule, 180)));
+
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| right.created_ms.cmp(&left.created_ms))
+            .then_with(|| right.id.cmp(&left.id))
+    });
+    let mut seen_keys = HashSet::new();
+    let mut deduped: Vec<MemoryCandidate> = Vec::new();
+    for candidate in candidates {
+        if seen_keys.insert(candidate.dedup_key.clone()) {
+            deduped.push(candidate);
         }
     }
-    if lines.len() > 1 {
-        lines.join("\n")
-    } else {
-        String::new()
+
+    let mut blocks = Vec::new();
+    for (tier, label) in MEMORY_TIER_LABELS.iter().enumerate() {
+        let rows: Vec<&MemoryCandidate> = deduped
+            .iter()
+            .filter(|candidate| candidate.tier == tier)
+            .take(MEMORY_TIER_LIMITS[tier])
+            .collect();
+        if rows.is_empty() {
+            continue;
+        }
+        let mut lines = vec![(*label).to_owned()];
+        for row in rows {
+            let title = memory_display_title(row);
+            match tier {
+                1 => lines.push(format!(
+                    "- {} (범위: {}, {}): {}",
+                    title,
+                    row.scope.clone().unwrap_or_else(|| "전체".to_owned()),
+                    format_memory_expiry(row.expires_at, now_ms),
+                    clip_chars(&row.rule, MEMORY_RULE_CLIP_CHARS)
+                )),
+                2 => {
+                    let provenance = row
+                        .source_message_id
+                        .map(|id| format!(" 출처 #{id}"))
+                        .unwrap_or_default();
+                    lines.push(format!(
+                        "- {} ({}): {}{}",
+                        title,
+                        format_memory_age(row.created_ms, now_ms),
+                        clip_chars(&row.rule, MEMORY_RULE_CLIP_CHARS),
+                        provenance
+                    ));
+                }
+                _ => lines.push(format!(
+                    "- {}: {}",
+                    title,
+                    clip_chars(&row.rule, MEMORY_RULE_CLIP_CHARS)
+                )),
+            }
+        }
+        blocks.push(lines.join("\n"));
     }
+    blocks.join("\n")
 }
 
 fn fleet_summary(peers: &[PeerInfo]) -> String {

@@ -32,6 +32,37 @@ fn default_voice_call_timeout_ms() -> u64 {
     30_000
 }
 
+/// Default bot-report coalescing window before one digestion flush.
+pub const DEFAULT_REPORT_COALESCE_MS: u64 = 4_000;
+
+/// Upper bound for any configured bot-report coalescing window.
+pub const MAX_REPORT_COALESCE_MS: u64 = 600_000;
+
+/// Read the bot-report coalescing window (`HUBBOT_REPORT_COALESCE_MS`) from
+/// the process environment.
+///
+/// The default is 4 seconds; `0` flushes immediately (used by tests). Values
+/// above ten minutes are clamped.
+pub fn report_coalesce_ms_from_env() -> u64 {
+    report_coalesce_ms_from_lookup(|name| std::env::var(name).ok())
+}
+
+/// Read the bot-report coalescing window from a lookup function. Keeping this
+/// pure makes the parsing and clamping rules testable without mutating the
+/// process-wide environment.
+pub fn report_coalesce_ms_from_lookup(get: impl Fn(&str) -> Option<String>) -> u64 {
+    get("HUBBOT_REPORT_COALESCE_MS")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(clamp_report_coalesce_ms)
+        .unwrap_or(DEFAULT_REPORT_COALESCE_MS)
+}
+
+/// Clamp a requested coalescing window into the supported range (0 is valid
+/// and means immediate flush).
+pub fn clamp_report_coalesce_ms(value: u64) -> u64 {
+    value.min(MAX_REPORT_COALESCE_MS)
+}
+
 /// HubBot's persisted model and decision-model configuration.
 ///
 /// The field names intentionally mirror the Bun broker's JSON payload. A few
@@ -323,6 +354,38 @@ fn validate_loopback_broker_url(raw: &str) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn report_coalesce_ms_defaults_clamps_and_allows_zero() {
+        assert_eq!(
+            report_coalesce_ms_from_lookup(|_| None),
+            DEFAULT_REPORT_COALESCE_MS
+        );
+        assert_eq!(
+            report_coalesce_ms_from_lookup(|name| {
+                (name == "HUBBOT_REPORT_COALESCE_MS").then(|| "0".to_owned())
+            }),
+            0
+        );
+        assert_eq!(
+            report_coalesce_ms_from_lookup(|name| {
+                (name == "HUBBOT_REPORT_COALESCE_MS").then(|| "  250 ".to_owned())
+            }),
+            250
+        );
+        assert_eq!(
+            report_coalesce_ms_from_lookup(|name| {
+                (name == "HUBBOT_REPORT_COALESCE_MS").then(|| u64::MAX.to_string())
+            }),
+            MAX_REPORT_COALESCE_MS
+        );
+        assert_eq!(
+            report_coalesce_ms_from_lookup(|name| {
+                (name == "HUBBOT_REPORT_COALESCE_MS").then(|| "not-a-number".to_owned())
+            }),
+            DEFAULT_REPORT_COALESCE_MS
+        );
+    }
 
     #[test]
     fn config_deserializes_empty_and_extra_fields() {

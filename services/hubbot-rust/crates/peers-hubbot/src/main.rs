@@ -133,8 +133,8 @@ async fn handle_bot_report(
     State(state): State<AppState>,
     Json(report): Json<BotReportInput>,
 ) -> Json<Value> {
-    let accepted = state.engine.handle_bot_report(report);
-    Json(json!({"ok": true, "accepted": accepted}))
+    let ack = state.engine.handle_bot_report(report).await;
+    Json(json!({"ok": true, "accepted": ack.accepted, "digested": ack.digested}))
 }
 
 #[derive(Debug, Deserialize)]

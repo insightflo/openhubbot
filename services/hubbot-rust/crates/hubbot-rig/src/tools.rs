@@ -223,6 +223,10 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        from_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        since_hours: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
     FleetHealthAudit,
@@ -394,6 +398,35 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tags: Vec<String>,
     },
+    OpsSelfAudit,
+    UpsertDossier {
+        scope: String,
+        title: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_message_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl: Option<u32>,
+    },
+    SuppressFalsePositive {
+        scope: String,
+        title: String,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_message_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ttl: Option<u32>,
+    },
+    UpdateHubSettings {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_task_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_split_task_enabled: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auto_hide_completed: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hide_completed_rooms: Option<bool>,
+    },
     DecideApproval {
         approval_id: i64,
         decision: String,
@@ -436,6 +469,10 @@ impl HubBotAction {
             Self::RunRoutineNow { .. } => "run_routine_now",
             Self::CancelMission { .. } => "cancel_mission",
             Self::SaveSharedMemory { .. } => "save_shared_memory",
+            Self::OpsSelfAudit => "ops_self_audit",
+            Self::UpsertDossier { .. } => "upsert_dossier",
+            Self::SuppressFalsePositive { .. } => "suppress_false_positive",
+            Self::UpdateHubSettings { .. } => "update_hub_settings",
             Self::DecideApproval { .. } => "decide_approval",
         }
     }
@@ -455,7 +492,11 @@ impl HubBotAction {
             | Self::StartBackgroundJob { .. }
             | Self::MessageBackgroundJob { .. }
             | Self::CancelBackgroundJob { .. }
-            | Self::CreateDecisionCard { .. } => ACTION_READ,
+            | Self::CreateDecisionCard { .. }
+            | Self::OpsSelfAudit
+            | Self::UpsertDossier { .. }
+            | Self::SuppressFalsePositive { .. }
+            | Self::UpdateHubSettings { .. } => ACTION_READ,
             Self::SendMessageToBot { .. } | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
             Self::CreateAndAssignTask { .. }
             | Self::UpdateTask { .. }
@@ -558,11 +599,13 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "search_messages",
-            "최근 메시지에서 텍스트를 검색합니다.",
+            "서버 FTS5 인덱스로 전체 메시지를 검색합니다. 진행 흔적·근거 메시지를 찾을 때 사용하세요.",
             schema_object(
                 json!({
                     "query": str_schema("검색할 텍스트"),
                     "room_id": opt_str_schema("검색 범위를 제한할 방 ID"),
+                    "from_id": opt_str_schema("특정 발신자(봇/사람 id)로 제한"),
+                    "since_hours": int_schema("최근 N시간 이내 메시지로 제한"),
                     "limit": int_schema("최대 결과 수(1-40, 기본 15)"),
                 }),
                 &["query"],
@@ -853,6 +896,52 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             ),
         ),
         tool_def(
+            "ops_self_audit",
+            "허브봇 자체 운영 상태(설정·기억·작업 드리프트)를 읽기 전용으로 감사합니다. 운영 이상을 의심하면 먼저 호출하세요.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "upsert_dossier",
+            "프로젝트·방 상태 브리프(도시에)를 최신화합니다. 같은 scope는 덮어쓰고 출처 메시지를 남깁니다.",
+            schema_object(
+                json!({
+                    "scope": str_schema("도시에 범위(봇 id·프로젝트·방 식별자)"),
+                    "title": str_schema("브리프 제목"),
+                    "summary": str_schema("현재 상태 요약: 완료·진행 중·막힘·다음 액션"),
+                    "source_message_id": int_schema("근거가 된 메시지 ID"),
+                    "ttl": int_schema("유효 시간(시간, 기본 48)"),
+                }),
+                &["scope", "title", "summary"],
+            ),
+        ),
+        tool_def(
+            "suppress_false_positive",
+            "반복되는 오탐·거짓 경보를 일정 시간 억제하는 규칙을 등록합니다. 오탐으로 확인된 경보는 CEO에게 반복 보고하지 않게 됩니다.",
+            schema_object(
+                json!({
+                    "scope": str_schema("억제 범위(봇·방·경보 조건 식별자)"),
+                    "title": str_schema("억제 규칙 제목"),
+                    "reason": str_schema("오탐으로 판단한 근거"),
+                    "source_message_id": int_schema("근거가 된 메시지 ID"),
+                    "ttl": int_schema("억제 유지 시간(시간, 기본 24)"),
+                }),
+                &["scope", "title", "reason"],
+            ),
+        ),
+        tool_def(
+            "update_hub_settings",
+            "허브 운영 설정(자동 업무 생성·자동 업무방 분리·완료 업무방 숨김)을 변경합니다. 최소 하나의 설정을 지정하세요.",
+            schema_object(
+                json!({
+                    "auto_task_enabled": bool_schema("자동 업무 생성 사용 여부"),
+                    "auto_split_task_enabled": bool_schema("자동 업무방 분리 사용 여부"),
+                    "auto_hide_completed": bool_schema("완료 업무방 자동 숨김 여부"),
+                    "hide_completed_rooms": bool_schema("완료 업무방 숨김 여부"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
             "decide_approval",
             "대기 중인 사람 승인 카드를 승인·거절·수정 지시로 결정합니다.",
             schema_object(
@@ -1014,6 +1103,8 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         "search_messages" => Ok(HubBotAction::SearchMessages {
             query: req_string(args, "query", name)?,
             room_id: opt_string(args, "room_id"),
+            from_id: opt_string_any(args, &["from_id", "from"]),
+            since_hours: opt_u32(args, "since_hours"),
             limit: opt_u32(args, "limit"),
         }),
         "fleet_health_audit" => Ok(HubBotAction::FleetHealthAudit),
@@ -1148,6 +1239,29 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             rule: req_string(args, "rule", name)?,
             scope: opt_string(args, "scope"),
             tags: string_list_value(args.get("tags")),
+        }),
+        "ops_self_audit" => Ok(HubBotAction::OpsSelfAudit),
+        "upsert_dossier" => Ok(HubBotAction::UpsertDossier {
+            scope: req_string(args, "scope", name)?,
+            title: req_string(args, "title", name)?,
+            summary: opt_string_any(args, &["summary", "rule", "text"])
+                .ok_or_else(|| format!("{name}: missing or empty `summary`"))?,
+            source_message_id: opt_i64(args, "source_message_id"),
+            ttl: opt_u32(args, "ttl").or_else(|| opt_u32(args, "ttl_hours")),
+        }),
+        "suppress_false_positive" => Ok(HubBotAction::SuppressFalsePositive {
+            scope: req_string(args, "scope", name)?,
+            title: req_string(args, "title", name)?,
+            reason: opt_string_any(args, &["reason", "rule", "text"])
+                .ok_or_else(|| format!("{name}: missing or empty `reason`"))?,
+            source_message_id: opt_i64(args, "source_message_id"),
+            ttl: opt_u32(args, "ttl").or_else(|| opt_u32(args, "ttl_hours")),
+        }),
+        "update_hub_settings" => Ok(HubBotAction::UpdateHubSettings {
+            auto_task_enabled: opt_bool(args, "auto_task_enabled"),
+            auto_split_task_enabled: opt_bool(args, "auto_split_task_enabled"),
+            auto_hide_completed: opt_bool(args, "auto_hide_completed"),
+            hide_completed_rooms: opt_bool(args, "hide_completed_rooms"),
         }),
         "decide_approval" => Ok(HubBotAction::DecideApproval {
             approval_id: req_i64(args, "approval_id", name)?,
@@ -1307,6 +1421,42 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         }
         HubBotAction::CancelMission { mission_id } => positive_id(*mission_id),
         HubBotAction::SaveSharedMemory { title, rule, .. } => nonblank(title) && nonblank(rule),
+        HubBotAction::UpsertDossier {
+            scope,
+            title,
+            summary,
+            ttl,
+            ..
+        } => {
+            nonblank(scope)
+                && nonblank(title)
+                && nonblank(summary)
+                && ttl.is_none_or(|hours| hours > 0)
+        }
+        HubBotAction::SuppressFalsePositive {
+            scope,
+            title,
+            reason,
+            ttl,
+            ..
+        } => {
+            nonblank(scope)
+                && nonblank(title)
+                && nonblank(reason)
+                && ttl.is_none_or(|hours| hours > 0)
+        }
+        HubBotAction::UpdateHubSettings {
+            auto_task_enabled,
+            auto_split_task_enabled,
+            auto_hide_completed,
+            hide_completed_rooms,
+        } => {
+            auto_task_enabled.is_some()
+                || auto_split_task_enabled.is_some()
+                || auto_hide_completed.is_some()
+                || hide_completed_rooms.is_some()
+        }
+        HubBotAction::OpsSelfAudit => true,
         HubBotAction::DecideApproval {
             approval_id,
             decision,
@@ -1648,6 +1798,22 @@ pub fn action_summary(action: &HubBotAction, peers: &[PeerInfo]) -> String {
                 clip_chars(title, 60)
             )
         }
+        HubBotAction::OpsSelfAudit => "오퍼레이션 자가 감사를 실행합니다".to_owned(),
+        HubBotAction::UpsertDossier { scope, title, .. } => {
+            format!(
+                "프로젝트 브리프 '{}'({})을(를) 갱신합니다",
+                clip_chars(title, 60),
+                clip_chars(scope, 40)
+            )
+        }
+        HubBotAction::SuppressFalsePositive { scope, title, .. } => {
+            format!(
+                "오탐 억제 규칙 '{}'({})을(를) 등록합니다",
+                clip_chars(title, 60),
+                clip_chars(scope, 40)
+            )
+        }
+        HubBotAction::UpdateHubSettings { .. } => "허브 운영 설정을 변경합니다".to_owned(),
         HubBotAction::DecideApproval {
             approval_id,
             decision,
@@ -1730,6 +1896,51 @@ pub fn action_preview_lines(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<St
             if let Some(note) = note.as_deref().filter(|value| !value.trim().is_empty()) {
                 lines.push(format!("메모: {}", clip_chars(note, 120)));
             }
+        }
+        HubBotAction::UpsertDossier {
+            summary,
+            source_message_id,
+            ttl,
+            ..
+        } => {
+            lines.push(format!("요약: {}", clip_chars(summary, 120)));
+            if let Some(id) = source_message_id {
+                lines.push(format!("출처 메시지: #{id}"));
+            }
+            lines.push(format!("유효 시간: {}시간", ttl.unwrap_or(48)));
+        }
+        HubBotAction::SuppressFalsePositive {
+            reason,
+            source_message_id,
+            ttl,
+            ..
+        } => {
+            lines.push(format!("근거: {}", clip_chars(reason, 120)));
+            if let Some(id) = source_message_id {
+                lines.push(format!("출처 메시지: #{id}"));
+            }
+            lines.push(format!("억제 유지: {}시간", ttl.unwrap_or(24)));
+        }
+        HubBotAction::UpdateHubSettings {
+            auto_task_enabled,
+            auto_split_task_enabled,
+            auto_hide_completed,
+            hide_completed_rooms,
+        } => {
+            let mut changes = Vec::new();
+            if let Some(value) = auto_task_enabled {
+                changes.push(format!("자동 업무 생성={value}"));
+            }
+            if let Some(value) = auto_split_task_enabled {
+                changes.push(format!("자동 업무방 분리={value}"));
+            }
+            if let Some(value) = auto_hide_completed {
+                changes.push(format!("완료 업무방 자동 숨김={value}"));
+            }
+            if let Some(value) = hide_completed_rooms {
+                changes.push(format!("완료 업무방 숨김={value}"));
+            }
+            lines.push(format!("변경: {}", changes.join(" · ")));
         }
         _ => {}
     }
@@ -1960,6 +2171,8 @@ fn message_hit(message: &Value, peers: &[PeerInfo]) -> Value {
 fn search_messages_in_context(
     query: &str,
     room_id: Option<&str>,
+    from_id: Option<&str>,
+    since_hours: Option<u32>,
     limit: u32,
     ctx: &BrokerContext,
 ) -> Vec<Value> {
@@ -1979,6 +2192,26 @@ fn search_messages_in_context(
             })
         })
         .filter(|message| {
+            from_id.is_none_or(|from| {
+                message
+                    .get("from_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|value| value == from)
+            })
+        })
+        .filter(|message| {
+            since_hours.is_none_or(|hours| {
+                message
+                    .get("sent_at")
+                    .and_then(Value::as_str)
+                    .and_then(|sent_at| DateTime::parse_from_rfc3339(sent_at).ok())
+                    .map(|sent_at| {
+                        (Utc::now() - sent_at.with_timezone(&Utc)).num_hours() <= i64::from(hours)
+                    })
+                    .unwrap_or(true)
+            })
+        })
+        .filter(|message| {
             message
                 .get("text")
                 .and_then(Value::as_str)
@@ -1987,6 +2220,17 @@ fn search_messages_in_context(
         .take(limit as usize)
         .map(|message| message_hit(message, &peers))
         .collect()
+}
+
+/// Whether a broker search failure means the server-side FTS5 route is
+/// unavailable (old broker without the route, or a transport-level failure)
+/// and the local in-context fallback should be used instead.
+fn broker_search_unavailable(error: &BrokerError) -> bool {
+    match error {
+        BrokerError::Transport(_) => true,
+        BrokerError::Status { status, .. } => matches!(*status, 404 | 405 | 501 | 503),
+        _ => false,
+    }
 }
 
 fn compare_semver(left: &str, right: &str) -> i32 {
@@ -2254,18 +2498,47 @@ pub async fn execute_broker_action_with_jobs(
         HubBotAction::SearchMessages {
             query,
             room_id,
+            from_id,
+            since_hours,
             limit,
         } => {
-            let hits = search_messages_in_context(
-                query,
-                room_id.as_deref(),
-                clamp_limit(*limit, 15, 40),
-                ctx,
-            );
-            ActionExecutionResult::success(
-                format!("메시지 검색 결과 {}건을 찾았습니다.", hits.len()),
-                json!({"hits": hits, "count": hits.len()}),
-            )
+            let safe_limit = clamp_limit(*limit, 15, 40);
+            match broker
+                .search_messages(
+                    query,
+                    room_id.as_deref(),
+                    from_id.as_deref(),
+                    *since_hours,
+                    Some(safe_limit),
+                )
+                .await
+            {
+                Ok(hits) => ActionExecutionResult::success(
+                    format!("메시지 검색 결과 {}건을 찾았습니다.", hits.len()),
+                    json!({"hits": hits, "count": hits.len(), "source": "broker_fts5"}),
+                ),
+                Err(error) if broker_search_unavailable(&error) => {
+                    // Broker FTS5 unavailable (old broker or offline test):
+                    // fall back to the local recent-context search.
+                    let hits = search_messages_in_context(
+                        query,
+                        room_id.as_deref(),
+                        from_id.as_deref(),
+                        *since_hours,
+                        safe_limit,
+                        ctx,
+                    );
+                    ActionExecutionResult::success(
+                        format!("메시지 검색 결과 {}건을 찾았습니다.", hits.len()),
+                        json!({
+                            "hits": hits,
+                            "count": hits.len(),
+                            "source": "context_fallback"
+                        }),
+                    )
+                }
+                Err(error) => broker_error("메시지 검색", error),
+            }
         }
         HubBotAction::FleetHealthAudit => {
             let audit = fleet_health_audit_from_context(ctx);
@@ -2731,6 +3004,92 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("공유 메모리 저장", error),
             }
         }
+        HubBotAction::OpsSelfAudit => match broker.self_audit().await {
+            Ok(audit) => {
+                ActionExecutionResult::success("오퍼레이션 자가 감사를 완료했습니다.", audit)
+            }
+            Err(error) => broker_error("오퍼레이션 자가 감사", error),
+        },
+        HubBotAction::UpsertDossier {
+            scope,
+            title,
+            summary,
+            source_message_id,
+            ttl,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("kind".to_owned(), json!("dossier"));
+            payload.insert("scope".to_owned(), json!(scope));
+            payload.insert("title".to_owned(), json!(title));
+            payload.insert("rule".to_owned(), json!(summary));
+            if let Some(source_message_id) = source_message_id {
+                payload.insert("source_message_id".to_owned(), json!(source_message_id));
+            }
+            payload.insert("ttl_hours".to_owned(), json!(ttl.unwrap_or(48)));
+            payload.insert("upsert_by_scope".to_owned(), json!(true));
+            match broker.save_memory(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "프로젝트 브리프 '{}'({})을(를) 갱신했습니다.",
+                        clip_chars(title, 60),
+                        clip_chars(scope, 40)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("도시에 갱신", error),
+            }
+        }
+        HubBotAction::SuppressFalsePositive {
+            scope,
+            title,
+            reason,
+            source_message_id,
+            ttl,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("kind".to_owned(), json!("suppression"));
+            payload.insert("scope".to_owned(), json!(scope));
+            payload.insert("title".to_owned(), json!(title));
+            payload.insert("rule".to_owned(), json!(reason));
+            if let Some(source_message_id) = source_message_id {
+                payload.insert("source_message_id".to_owned(), json!(source_message_id));
+            }
+            payload.insert("ttl_hours".to_owned(), json!(ttl.unwrap_or(24)));
+            payload.insert("upsert_by_scope".to_owned(), json!(true));
+            match broker.save_memory(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "오탐 억제 규칙 '{}'({})을(를) 등록했습니다.",
+                        clip_chars(title, 60),
+                        clip_chars(scope, 40)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("오탐 억제 등록", error),
+            }
+        }
+        HubBotAction::UpdateHubSettings {
+            auto_task_enabled,
+            auto_split_task_enabled,
+            auto_hide_completed,
+            hide_completed_rooms,
+        } => {
+            let mut payload = Map::new();
+            put_opt_bool(&mut payload, "auto_task_enabled", *auto_task_enabled);
+            put_opt_bool(
+                &mut payload,
+                "auto_split_task_enabled",
+                *auto_split_task_enabled,
+            );
+            put_opt_bool(&mut payload, "auto_hide_completed", *auto_hide_completed);
+            put_opt_bool(&mut payload, "hide_completed_rooms", *hide_completed_rooms);
+            match broker.update_hub_settings(&Value::Object(payload)).await {
+                Ok(value) => {
+                    ActionExecutionResult::success("허브 운영 설정을 변경했습니다.", value)
+                }
+                Err(error) => broker_error("허브 설정 변경", error),
+            }
+        }
         HubBotAction::DecideApproval {
             approval_id,
             decision,
@@ -2762,7 +3121,9 @@ mod tests {
         evaluate_action, execute_broker_action, parse_peer_infos, parse_tool_call,
     };
     use crate::broker_client::{BrokerClient, BrokerContext};
+    use crate::hubbot_tool_definitions;
     use crate::test_support::{MockHttpServer, RecordedRequest};
+    use chrono::Utc;
     use hubbot_policy_core::{
         DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, TARGET_AGENT_BOT,
         TARGET_HOST, TARGET_HUBBOT, TARGET_HUMAN, TARGET_UNKNOWN,
@@ -3224,10 +3585,12 @@ mod tests {
             ),
             (
                 "search_messages",
-                json!({"query": "배포", "room_id": "grp:ops", "limit": 5}),
+                json!({"query": "배포", "room_id": "grp:ops", "from_id": "bot-1", "since_hours": 48, "limit": 5}),
                 HubBotAction::SearchMessages {
                     query: "배포".to_owned(),
                     room_id: Some("grp:ops".to_owned()),
+                    from_id: Some("bot-1".to_owned()),
+                    since_hours: Some(48),
                     limit: Some(5),
                 },
             ),
@@ -3353,6 +3716,39 @@ mod tests {
                     approval_id: 44,
                     decision: "approve".to_owned(),
                     note: Some("진행".to_owned()),
+                },
+            ),
+            ("ops_self_audit", json!({}), HubBotAction::OpsSelfAudit),
+            (
+                "upsert_dossier",
+                json!({"scope": "payments", "title": "결제 시스템 현황", "summary": "마이그레이션 80% 완료", "source_message_id": 3928, "ttl": 72}),
+                HubBotAction::UpsertDossier {
+                    scope: "payments".to_owned(),
+                    title: "결제 시스템 현황".to_owned(),
+                    summary: "마이그레이션 80% 완료".to_owned(),
+                    source_message_id: Some(3928),
+                    ttl: Some(72),
+                },
+            ),
+            (
+                "suppress_false_positive",
+                json!({"scope": "bot-a", "title": "센서A 오탐", "reason": "재시작 중 노이즈", "source_message_id": 3926}),
+                HubBotAction::SuppressFalsePositive {
+                    scope: "bot-a".to_owned(),
+                    title: "센서A 오탐".to_owned(),
+                    reason: "재시작 중 노이즈".to_owned(),
+                    source_message_id: Some(3926),
+                    ttl: None,
+                },
+            ),
+            (
+                "update_hub_settings",
+                json!({"auto_task_enabled": true, "hide_completed_rooms": false}),
+                HubBotAction::UpdateHubSettings {
+                    auto_task_enabled: Some(true),
+                    auto_split_task_enabled: None,
+                    auto_hide_completed: None,
+                    hide_completed_rooms: Some(false),
                 },
             ),
         ];
@@ -3704,5 +4100,324 @@ mod tests {
         assert_eq!(body["due_at"], "2026-01-01T00:00:00Z");
         assert_eq!(body["latest_update"], "테스트 통과");
         assert_eq!(body["assignees"], json!(["bot-1", "bot-2"]));
+    }
+
+    #[test]
+    fn tool_definitions_expose_new_mighty_ops_tools_and_search_filters() {
+        let definitions = hubbot_tool_definitions();
+        let names = definitions
+            .iter()
+            .map(|definition| definition.name.as_str())
+            .collect::<Vec<_>>();
+        for expected in [
+            "search_messages",
+            "ops_self_audit",
+            "upsert_dossier",
+            "suppress_false_positive",
+            "update_hub_settings",
+        ] {
+            assert!(names.contains(&expected), "missing tool: {expected}");
+        }
+        let search = definitions
+            .iter()
+            .find(|definition| definition.name == "search_messages")
+            .expect("search definition");
+        let params = &search.parameters;
+        for field in ["query", "room_id", "from_id", "since_hours", "limit"] {
+            assert!(
+                params["properties"].get(field).is_some(),
+                "search schema missing field: {field}"
+            );
+        }
+        assert_eq!(params["required"], json!(["query"]));
+    }
+
+    #[tokio::test]
+    async fn executes_search_messages_through_broker_fts5() {
+        let (client, server) = client_and_server(|request| {
+            assert!(request.path.starts_with("/api/hubbot/rooms/search?"));
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "hits": [
+                        {"id": 3928, "room_id": "direct:hubbot", "from_name": "헌터", "text": "마이그레이션 80% 완료", "sent_at": "2026-01-01T00:00:00Z"}
+                    ]
+                }),
+            )
+        })
+        .await;
+        let ctx = context();
+        let result = execute_broker_action(
+            &HubBotAction::SearchMessages {
+                query: "마이그레이션".to_owned(),
+                room_id: Some("direct:hubbot".to_owned()),
+                from_id: None,
+                since_hours: None,
+                limit: None,
+            },
+            &client,
+            &ctx,
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data["source"], "broker_fts5");
+        assert_eq!(result.data["count"], 1);
+        assert_eq!(result.data["hits"][0]["id"], 3928);
+        assert_eq!(result.data["hits"][0]["from_name"], "헌터");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert!(requests[0].path.contains("q="));
+        assert!(requests[0].path.contains("room_id=direct%3Ahubbot"));
+        assert!(requests[0].path.contains("limit=15"));
+    }
+
+    #[tokio::test]
+    async fn search_messages_falls_back_to_context_when_broker_route_missing() {
+        let (client, server) = client_and_server(|request| {
+            if request.path.starts_with("/api/hubbot/rooms/search") {
+                (404, json!({"error": "not_found"}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let mut ctx = context();
+        let recent_sent_at =
+            |hours_ago: i64| (Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339();
+        ctx.recent_messages = vec![
+            json!({
+                "id": 3926,
+                "room_id": "direct:hubbot",
+                "from_id": "bot-1",
+                "text": "배포 마이그레이션 시작",
+                "sent_at": recent_sent_at(1)
+            }),
+            json!({
+                "id": 3928,
+                "room_id": "direct:hubbot",
+                "from_id": "bot-1",
+                "text": "배포 마이그레이션 80% 완료",
+                "sent_at": recent_sent_at(0)
+            }),
+            json!({
+                "id": 3930,
+                "room_id": "direct:hubbot",
+                "from_id": "bot-1",
+                "text": "배포 아주 오래된 마이그레이션 메모",
+                "sent_at": recent_sent_at(24 * 400)
+            }),
+            json!({
+                "id": 3931,
+                "room_id": "peer:bot-1:bot-2",
+                "from_id": "bot-1",
+                "text": "다른 방 마이그레이션",
+                "sent_at": recent_sent_at(0)
+            }),
+        ];
+        let result = execute_broker_action(
+            &HubBotAction::SearchMessages {
+                query: "마이그레이션".to_owned(),
+                room_id: Some("direct:hubbot".to_owned()),
+                from_id: Some("bot-1".to_owned()),
+                since_hours: Some(48),
+                limit: None,
+            },
+            &client,
+            &ctx,
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data["source"], "context_fallback");
+        assert_eq!(result.data["count"], 2);
+        assert!(result.message.contains("2건"));
+        let hit_ids: Vec<i64> = result.data["hits"]
+            .as_array()
+            .expect("hits array")
+            .iter()
+            .map(|hit| hit["id"].as_i64().unwrap_or_default())
+            .collect();
+        assert!(hit_ids.contains(&3926));
+        assert!(hit_ids.contains(&3928));
+        assert!(!hit_ids.contains(&3930), "ancient message must be filtered");
+        assert!(
+            !hit_ids.contains(&3931),
+            "other-room message must be filtered"
+        );
+        // The search route was attempted before falling back.
+        assert!(
+            server
+                .requests()
+                .iter()
+                .any(|request| request.path.starts_with("/api/hubbot/rooms/search?"))
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_ops_self_audit_through_broker() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            assert_eq!(request.path, "/api/hubbot/internal/self-audit");
+            (
+                200,
+                json!({"ok": true, "drift": [{"kind": "stale_dossier", "count": 3}]}),
+            )
+        })
+        .await;
+        let result = execute_broker_action(&HubBotAction::OpsSelfAudit, &client, &context()).await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data["drift"][0]["kind"], "stale_dossier");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn executes_upsert_dossier_with_dossier_memory_payload() {
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "memory": {"id": 55}}))).await;
+        let action = HubBotAction::UpsertDossier {
+            scope: "payments".to_owned(),
+            title: "결제 시스템 현황".to_owned(),
+            summary: "마이그레이션 80% 완료, 검증 대기".to_owned(),
+            source_message_id: Some(3928),
+            ttl: None,
+        };
+        let result = execute_broker_action(&action, &client, &context()).await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("갱신했습니다"));
+        assert_eq!(result.data["memory"]["id"], 55);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/hubbot/memories");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("dossier body");
+        assert_eq!(body["kind"], "dossier");
+        assert_eq!(body["scope"], "payments");
+        assert_eq!(body["title"], "결제 시스템 현황");
+        assert_eq!(body["rule"], "마이그레이션 80% 완료, 검증 대기");
+        assert_eq!(body["source_message_id"], 3928);
+        assert_eq!(body["ttl_hours"], 48);
+        assert_eq!(body["upsert_by_scope"], true);
+    }
+
+    #[tokio::test]
+    async fn executes_suppress_false_positive_with_suppression_payload() {
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "memory": {"id": 56}}))).await;
+        let action = HubBotAction::SuppressFalsePositive {
+            scope: "bot-a".to_owned(),
+            title: "센서A 오탐".to_owned(),
+            reason: "재시작 중 노이즈로 확인".to_owned(),
+            source_message_id: Some(3926),
+            ttl: Some(12),
+        };
+        let result = execute_broker_action(&action, &client, &context()).await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("등록했습니다"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/hubbot/memories");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("suppression body");
+        assert_eq!(body["kind"], "suppression");
+        assert_eq!(body["scope"], "bot-a");
+        assert_eq!(body["title"], "센서A 오탐");
+        assert_eq!(body["rule"], "재시작 중 노이즈로 확인");
+        assert_eq!(body["source_message_id"], 3926);
+        assert_eq!(body["ttl_hours"], 12);
+        assert_eq!(body["upsert_by_scope"], true);
+    }
+
+    #[tokio::test]
+    async fn executes_update_hub_settings_with_partial_payload() {
+        let (client, server) =
+            client_and_server(|_| (200, json!({"ok": true, "auto_split_task_enabled": false})))
+                .await;
+        let action = HubBotAction::UpdateHubSettings {
+            auto_task_enabled: None,
+            auto_split_task_enabled: Some(false),
+            auto_hide_completed: Some(true),
+            hide_completed_rooms: None,
+        };
+        let result = execute_broker_action(&action, &client, &context()).await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data["auto_split_task_enabled"], false);
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/hubbot/internal/settings");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("settings body");
+        assert_eq!(body["auto_split_task_enabled"], false);
+        assert_eq!(body["auto_hide_completed"], true);
+        assert!(body.get("auto_task_enabled").is_none());
+        assert!(body.get("hide_completed_rooms").is_none());
+    }
+
+    #[test]
+    fn mighty_ops_actions_are_safe_and_reject_blank_or_empty_shapes() {
+        let peers = peers();
+        let read_actions = [
+            HubBotAction::OpsSelfAudit,
+            HubBotAction::UpsertDossier {
+                scope: "payments".to_owned(),
+                title: "결제 현황".to_owned(),
+                summary: "요약".to_owned(),
+                source_message_id: Some(3928),
+                ttl: Some(48),
+            },
+            HubBotAction::SuppressFalsePositive {
+                scope: "bot-a".to_owned(),
+                title: "오탐".to_owned(),
+                reason: "근거".to_owned(),
+                source_message_id: None,
+                ttl: None,
+            },
+            HubBotAction::UpdateHubSettings {
+                auto_task_enabled: Some(true),
+                auto_split_task_enabled: None,
+                auto_hide_completed: None,
+                hide_completed_rooms: None,
+            },
+        ];
+        for action in read_actions {
+            // Safe auto-exec: allowed interactively, after confirmation prompts, and unattended.
+            assert_eq!(
+                evaluate_action(&action, &peers, false, false, false, false),
+                DECISION_ALLOW,
+                "{} must auto-execute",
+                action.tool_name()
+            );
+            assert_eq!(
+                evaluate_action(&action, &peers, true, false, true, false),
+                DECISION_ALLOW,
+                "{} must stay allowed unattended",
+                action.tool_name()
+            );
+        }
+
+        // A blank `scope` is rejected at the parse layer (req_string trims),
+        // which already denies the call before policy evaluation.
+        let blank_dossier = parse_tool_call(
+            "upsert_dossier",
+            &json!({"scope": "  ", "title": "t", "summary": "s"}),
+        );
+        assert!(
+            blank_dossier.is_err(),
+            "blank scope must be rejected before policy validation"
+        );
+
+        let empty_settings = HubBotAction::UpdateHubSettings {
+            auto_task_enabled: None,
+            auto_split_task_enabled: None,
+            auto_hide_completed: None,
+            hide_completed_rooms: None,
+        };
+        assert_eq!(
+            evaluate_action(&empty_settings, &peers, false, false, false, false),
+            DECISION_DENY
+        );
     }
 }
