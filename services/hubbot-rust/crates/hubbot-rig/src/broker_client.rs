@@ -36,6 +36,12 @@ pub struct BrokerContext {
     pub briefing: Value,
     #[serde(default)]
     pub recent_messages: Vec<Value>,
+    #[serde(default)]
+    pub pending_approvals: Vec<Value>,
+    #[serde(default)]
+    pub hub_settings: Value,
+    #[serde(default)]
+    pub dossiers: Vec<Value>,
 }
 
 impl Default for BrokerContext {
@@ -51,6 +57,9 @@ impl Default for BrokerContext {
             routines: Vec::new(),
             briefing: Value::Null,
             recent_messages: Vec::new(),
+            pending_approvals: Vec::new(),
+            hub_settings: Value::Null,
+            dossiers: Vec::new(),
         }
     }
 }
@@ -344,6 +353,58 @@ impl BrokerClient {
             .json(&body),
         )
         .await
+    }
+
+    /// Search room messages through the broker's server-side FTS5 index.
+    ///
+    /// `room_id`, `from_id`, and `since_hours` narrow the search when the
+    /// broker supports those filters; `limit` is clamped to 1..=40.
+    pub async fn search_messages(
+        &self,
+        query: &str,
+        room_id: Option<&str>,
+        from_id: Option<&str>,
+        since_hours: Option<u32>,
+        limit: Option<u32>,
+    ) -> Result<Vec<Value>, BrokerError> {
+        #[derive(Deserialize)]
+        struct SearchEnvelope {
+            #[serde(default)]
+            hits: Vec<Value>,
+        }
+        let limit = limit.unwrap_or(15).clamp(1, 40);
+        let mut params: Vec<(&str, String)> = Vec::with_capacity(5);
+        params.push(("q", query.to_owned()));
+        if let Some(room_id) = room_id.map(str::trim).filter(|value| !value.is_empty()) {
+            params.push(("room_id", room_id.to_owned()));
+        }
+        if let Some(from_id) = from_id.map(str::trim).filter(|value| !value.is_empty()) {
+            params.push(("from_id", from_id.to_owned()));
+        }
+        if let Some(since_hours) = since_hours {
+            params.push(("since_hours", since_hours.to_string()));
+        }
+        params.push(("limit", limit.to_string()));
+        let envelope: SearchEnvelope = self
+            .send_json(
+                self.request(Method::GET, "/api/hubbot/rooms/search")
+                    .query(&params),
+            )
+            .await?;
+        Ok(envelope.hits)
+    }
+
+    /// Run the broker's read-only Mighty Ops self-audit.
+    pub async fn self_audit(&self) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::GET, "/api/hubbot/internal/self-audit"))
+            .await
+    }
+
+    /// Update hub operations settings such as auto task creation, automatic
+    /// task-room splitting, and completed-room hiding.
+    pub async fn update_hub_settings(&self, input: impl Serialize) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/hubbot/internal/settings", &input)
+            .await
     }
 
     /// List HubBot routines including recent runs.
@@ -716,6 +777,125 @@ mod tests {
         let rendered = error.to_string();
         assert!(!rendered.contains(secret));
         assert!(rendered.contains("‹SECRET_1›"));
+    }
+
+    #[tokio::test]
+    async fn context_decodes_new_optional_fields_and_stays_backward_compatible() {
+        let (client, server) = client_and_server(|_| {
+            (
+                200,
+                json!({
+                    "config": {"provider":"none"},
+                    "mode": "autonomous",
+                    "pending_approvals": [{"id": 7, "title": "배포 승인"}],
+                    "hub_settings": {"auto_task_enabled": false},
+                    "dossiers": [{"id": 12, "kind": "dossier", "scope": "payments"}],
+                    "memories": [{"id": 2, "kind": "suppression"}],
+                }),
+            )
+        })
+        .await;
+
+        let context = client.fetch_context().await.expect("context");
+        assert_eq!(context.pending_approvals.len(), 1);
+        assert_eq!(context.pending_approvals[0]["title"], "배포 승인");
+        assert_eq!(context.hub_settings["auto_task_enabled"], false);
+        assert_eq!(context.dossiers.len(), 1);
+        assert_eq!(context.dossiers[0]["scope"], "payments");
+        assert_eq!(context.memories[0]["kind"], "suppression");
+        assert_eq!(server.requests().len(), 1);
+
+        // Older broker payloads without the new fields still deserialize.
+        let (legacy, _server) =
+            client_and_server(|_| (200, json!({"config": {}, "mode": "chat", "memories": []})))
+                .await;
+        let legacy_context = legacy.fetch_context().await.expect("legacy context");
+        assert!(legacy_context.pending_approvals.is_empty());
+        assert_eq!(legacy_context.hub_settings, Value::Null);
+        assert!(legacy_context.dossiers.is_empty());
+    }
+
+    #[tokio::test]
+    async fn search_messages_hits_broker_fts5_route_with_query_params() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            assert!(request.path.starts_with("/api/hubbot/rooms/search?"),
+                "unexpected path: {}", request.path);
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "hits": [
+                        {"id": 3928, "room_id": "direct:hubbot", "from_name": "헌터", "text": "마이그레이션 80% 완료", "sent_at": "2026-01-01T00:00:00Z"},
+                        {"id": 3926, "room_id": "direct:hubbot", "from_name": "헌터", "text": "마이그레이션 시작", "sent_at": "2025-12-31T00:00:00Z"}
+                    ]
+                }),
+            )
+        })
+        .await;
+
+        let hits = client
+            .search_messages(
+                "마이그레이션",
+                Some("direct:hubbot"),
+                Some("bot-1"),
+                Some(48),
+                Some(5),
+            )
+            .await
+            .expect("search hits");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0]["id"], 3928);
+        assert_eq!(hits[0]["from_name"], "헌터");
+        assert_eq!(hits[1]["text"], "마이그레이션 시작");
+
+        let path = &server.requests()[0].path;
+        assert!(
+            path.contains("q=%EB%A7%88%EC%9D%B4%EA%B7%B8%EB%A0%88%EC%9D%B4%EC%85%98"),
+            "path: {path}"
+        );
+        assert!(path.contains("room_id=direct%3Ahubbot"), "path: {path}");
+        assert!(path.contains("from_id=bot-1"), "path: {path}");
+        assert!(path.contains("since_hours=48"), "path: {path}");
+        assert!(path.contains("limit=5"), "path: {path}");
+    }
+
+    #[tokio::test]
+    async fn self_audit_and_update_hub_settings_use_expected_routes() {
+        let (client, server) =
+            client_and_server(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", "/api/hubbot/internal/self-audit") => (
+                        200,
+                        json!({"ok": true, "drift": [{"kind": "stale_dossier", "count": 3}]}),
+                    ),
+                    ("POST", "/api/hubbot/internal/settings") => {
+                        let body: Value =
+                            serde_json::from_str(&request.body).expect("settings body");
+                        assert_eq!(body["auto_task_enabled"], true);
+                        assert_eq!(body["hide_completed_rooms"], false);
+                        (200, json!({"ok": true, "auto_task_enabled": true}))
+                    }
+                    _ => (404, json!({"ok": false})),
+                },
+            )
+            .await;
+
+        let audit = client.self_audit().await.expect("self audit");
+        assert_eq!(audit["drift"][0]["kind"], "stale_dossier");
+
+        let settings = client
+            .update_hub_settings(json!({"auto_task_enabled": true, "hide_completed_rooms": false}))
+            .await
+            .expect("update settings");
+        assert_eq!(settings["auto_task_enabled"], true);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/api/hubbot/internal/self-audit");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(requests[1].path, "/api/hubbot/internal/settings");
     }
 
     #[test]

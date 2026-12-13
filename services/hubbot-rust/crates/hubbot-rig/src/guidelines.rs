@@ -12,7 +12,7 @@ pub struct DefaultGuideline {
     pub tags: &'static [&'static str],
 }
 
-/// The eleven default operating guidelines shipped with guideline catalog v3.
+/// The fourteen default operating guidelines shipped with guideline catalog v4.
 ///
 /// They intentionally name no machine, host installation, UUID, or person so
 /// every hub can seed the same public operations baseline.
@@ -37,15 +37,51 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
         ],
     },
     DefaultGuideline {
-        id: "long-task-isolation",
+        id: "verify-before-alert",
+        category: "alerts",
+        title: "알림 전 검증 (Verify-Before-Alert)",
+        rule: "경보를 올리기 전에 반드시 해당 방의 최근 메시지를 먼저 읽어 실제 상황을 확인한다. 오탐으로 판명되면 CEO를 반복해서 괴롭히지 말고 suppress_false_positive로 억제 규칙을 등록한다.",
+        tags: &[
+            "alerts",
+            "verification",
+            "false-positive",
+            "default:verify-before-alert",
+        ],
+    },
+    DefaultGuideline {
+        id: "single-chat-room",
         category: "rooms",
-        title: "긴 작업·병렬 작업 업무방 분리",
-        rule: "단답·간단 조회는 현재 대화방에서 바로 답하고, 다단계·장시간 작업은 별도 업무방이나 미션으로 분리해 진행 상황과 결과를 추적한다.",
+        title: "단일 채팅방 운영 (Single Chat Room)",
+        rule: "대화는 direct:hubbot 한 곳에서 유지하고 task:* 업무방으로 자동 분리하지 않는다. 오래 걸리거나 병렬인 작업은 start_background_job으로 위임한다.",
         tags: &[
             "rooms",
-            "missions",
-            "long-running",
-            "default:long-task-isolation",
+            "single-room",
+            "background",
+            "default:single-chat-room",
+        ],
+    },
+    DefaultGuideline {
+        id: "dossier-provenance",
+        category: "memory",
+        title: "도시에 갱신·출처 명시 (Dossier & Provenance)",
+        rule: "프로젝트·방 상태는 upsert_dossier로 최신 브리프를 유지하고, 근거가 되는 메시지는 항상 #메시지ID 형태로 인용해 출처를 남긴다.",
+        tags: &[
+            "memory",
+            "dossier",
+            "provenance",
+            "default:dossier-provenance",
+        ],
+    },
+    DefaultGuideline {
+        id: "self-audit-first",
+        category: "operations",
+        title: "자가 감사 우선 (Self-Audit First)",
+        rule: "운영 드리프트가 의심되면 먼저 ops_self_audit로 허브 상태를 점검하고 update_hub_settings로 설정을 정돈한다.",
+        tags: &[
+            "operations",
+            "self-audit",
+            "settings",
+            "default:self-audit-first",
         ],
     },
     DefaultGuideline {
@@ -456,8 +492,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_guidelines_v3_contains_eleven_portable_rules() {
-        assert_eq!(HUBBOT_DEFAULT_GUIDELINES.len(), 11);
+    fn default_guidelines_v4_contains_fourteen_portable_rules() {
+        assert_eq!(HUBBOT_DEFAULT_GUIDELINES.len(), 14);
         let joined = HUBBOT_DEFAULT_GUIDELINES
             .iter()
             .map(|guideline| {
@@ -483,6 +519,15 @@ mod tests {
         }
         assert!(joined.contains("openbot-host"));
         assert!(joined.contains("display_name"));
+        // Mighty Ops guidelines replace the old long-task room isolation rule.
+        assert!(!joined.contains("long-task-isolation"));
+        assert!(!joined.contains("별도 업무방이나 미션으로 분리"));
+        assert!(joined.contains("suppress_false_positive"));
+        assert!(joined.contains("start_background_job"));
+        assert!(joined.contains("upsert_dossier"));
+        assert!(joined.contains("#메시지ID"));
+        assert!(joined.contains("ops_self_audit"));
+        assert!(joined.contains("update_hub_settings"));
     }
 
     #[test]
