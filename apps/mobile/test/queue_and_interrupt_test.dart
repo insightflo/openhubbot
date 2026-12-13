@@ -25,6 +25,7 @@ class _QueueInterruptFakeHub {
   _QueueInterruptFakeHub({
     this.botActivity = 'idle',
     this.botActivityDetail = '',
+    this.hasMore = false,
     List<Map<String, dynamic>>? initialMessages,
   }) : messages = initialMessages ?? [];
 
@@ -32,6 +33,9 @@ class _QueueInterruptFakeHub {
   final List<_RecordedReq> requests = [];
   String botActivity;
   String botActivityDetail;
+
+  /// Whether `GET /api/messages` advertises `has_more` (older pages exist).
+  bool hasMore;
   final List<Map<String, dynamic>> messages;
 
   http.StreamedResponse _jsonResp(Object data, {int status = 200}) {
@@ -92,7 +96,12 @@ class _QueueInterruptFakeHub {
       if (p.endsWith('/api/messages') && req.method == 'GET') {
         return _jsonResp({
           'messages': List<Map<String, dynamic>>.from(messages),
-          'has_more': false,
+          'has_more': hasMore,
+          if (hasMore && messages.isNotEmpty)
+            'next_before_id': (messages
+                    .map((m) => (m['id'] as num).toInt())
+                    .reduce((a, b) => a < b ? a : b)) -
+                1,
         });
       }
       if (p.startsWith('/api/messages/') && req.method == 'DELETE') {
@@ -164,6 +173,36 @@ Future<HubController> _createController(
     token: 'tok',
   );
   return c;
+}
+
+Map<String, dynamic> _msg(int id, String text, {required int delivered}) => {
+      'id': id,
+      'from_id': 'me1',
+      'from_alias': 'CEO',
+      'to_id': 'b1',
+      'room_id': 'direct:b1',
+      'text': text,
+      'sent_at': DateTime.now().toUtc().toIso8601String(),
+      'delivered': delivered,
+    };
+
+Future<void> _emitSse(
+  _QueueInterruptFakeHub fake,
+  String event,
+  Object data,
+) async {
+  final controllers = fake._sse;
+  // The controller opens its SSE connection asynchronously after
+  // addAndActivateHub; wait for the stream to be established.
+  for (var i = 0; i < 100 && controllers.isEmpty; i++) {
+    await Future<void>.delayed(const Duration(milliseconds: 10));
+  }
+  expect(controllers, isNotEmpty,
+      reason: 'controller should hold an open SSE connection');
+  final ctrl = controllers.last;
+  ctrl.add(utf8.encode('event: $event\ndata: ${jsonEncode(data)}\n\n'));
+  // Give the SSE parser a microtask/IO tick to dispatch the event.
+  await Future<void>.delayed(const Duration(milliseconds: 50));
 }
 
 void main() {
@@ -476,6 +515,291 @@ void main() {
       }
 
       expect(overflowErrors, isEmpty);
+    });
+  });
+
+  group('cancelPendingMessageDetailed outcomes', () {
+    test('client maps 200/409/404 to cancelled/alreadyDelivered/notFound',
+        () async {
+      var call = 0;
+      final mock = MockClient.streaming((req, bodyStream) async {
+        await bodyStream.drain<void>();
+        call++;
+        final status = call == 1 ? 200 : (call == 2 ? 409 : 404);
+        return http.StreamedResponse(
+          Stream.value(utf8.encode(jsonEncode({'ok': status == 200}))),
+          status,
+          headers: const {'content-type': 'application/json'},
+        );
+      });
+      final client = HubApiClient(
+        baseUrl: 'https://hub.example.test',
+        token: 'secret',
+        httpClient: mock,
+      );
+      addTearDown(client.close);
+
+      expect(
+        await client.cancelPendingMessageDetailed(42),
+        CancelPendingResult.cancelled,
+      );
+      expect(
+        await client.cancelPendingMessageDetailed(42),
+        CancelPendingResult.alreadyDelivered,
+      );
+      expect(
+        await client.cancelPendingMessageDetailed(42),
+        CancelPendingResult.notFound,
+      );
+    });
+
+    test('controller 409 marks message delivered and clears pending chip',
+        () async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [
+          _msg(42, '대기 중 메시지', delivered: 0),
+          _msg(43, '전달된 메시지', delivered: 1),
+        ],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      expect(controller.pendingOutgoingMessagesForRoom('direct:b1').length, 1);
+
+      // Server-side delivery lands after the snapshot was cached.
+      fake.messages.firstWhere((m) => m['id'] == 42)['delivered'] = 1;
+
+      final result = await controller.cancelPendingMessageDetailed(
+        42,
+        roomId: 'direct:b1',
+      );
+      expect(result, CancelPendingResult.alreadyDelivered);
+
+      final room = controller.messagesForRoom('direct:b1');
+      expect(room.any((m) => m.id == 42 && m.delivered), isTrue);
+      expect(controller.pendingOutgoingMessagesForRoom('direct:b1'), isEmpty);
+    });
+
+    test('controller 404 removes zombie message and clears pending chip',
+        () async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [_msg(42, '삭제된 좀비 메시지', delivered: 0)],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      expect(controller.pendingOutgoingMessagesForRoom('direct:b1').length, 1);
+
+      // Server already deleted it after the snapshot was cached.
+      fake.messages.removeWhere((m) => m['id'] == 42);
+
+      final result = await controller.cancelPendingMessageDetailed(
+        42,
+        roomId: 'direct:b1',
+      );
+      expect(result, CancelPendingResult.notFound);
+
+      expect(
+        controller.messagesForRoom('direct:b1').any((m) => m.id == 42),
+        isFalse,
+      );
+      expect(controller.pendingOutgoingMessagesForRoom('direct:b1'), isEmpty);
+    });
+  });
+
+  group('latest-page deletion reconciliation', () {
+    test('hasMore=false prunes any server-deleted id > 0', () async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [
+          _msg(42, '서버에서 삭제될 메시지', delivered: 1),
+          _msg(43, '남는 메시지', delivered: 1),
+        ],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      expect(controller.messagesForRoom('direct:b1').length, 2);
+
+      fake.messages.removeWhere((m) => m['id'] == 42);
+      await controller.loadRoomInitial('direct:b1');
+
+      final room = controller.messagesForRoom('direct:b1');
+      expect(room.any((m) => m.id == 42), isFalse);
+      expect(room.any((m) => m.id == 43), isTrue);
+    });
+
+    test(
+        'hasMore=true prunes only ids >= minFetchedId, keeps older pages and optimistic ids',
+        () async {
+      final fake = _QueueInterruptFakeHub(
+        hasMore: true,
+        initialMessages: [
+          // Optimistic local message (id <= 0): must survive reconciliation.
+          _msg(-5, '낙관적 로컬 메시지', delivered: 0),
+          _msg(30, '스크롤 위 과거 페이지 (보존)', delivered: 1),
+          _msg(40, '최신 페이지 40', delivered: 1),
+          _msg(41, '서버에서 삭제될 41', delivered: 1),
+          _msg(42, '최신 페이지 42', delivered: 1),
+        ],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      // Optimistic id <= 0 message was ingested via the snapshot cache.
+      expect(
+        controller.messagesForRoom('direct:b1').any((m) => m.id == -5),
+        isTrue,
+      );
+
+      fake.messages.removeWhere((m) => m['id'] == 30);
+      fake.messages.removeWhere((m) => m['id'] == 41);
+      await controller.loadRoomInitial('direct:b1');
+
+      final room = controller.messagesForRoom('direct:b1');
+      // 30 < minFetchedId(40): older scrolled-back page, untouched even
+      // though the server no longer returns it.
+      expect(room.any((m) => m.id == 30), isTrue);
+      // 41 >= 40 and absent from the latest page: pruned.
+      expect(room.any((m) => m.id == 41), isFalse);
+      expect(room.any((m) => m.id == 40), isTrue);
+      expect(room.any((m) => m.id == 42), isTrue);
+      // Optimistic id <= 0: never pruned.
+      expect(room.any((m) => m.id == -5), isTrue);
+    });
+
+    test("'all' room fetch never prunes", () async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [_msg(42, '유지되어야 함', delivered: 1)],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      fake.messages.clear();
+      await controller.loadRoomInitial('all');
+
+      // 'all' is explicitly excluded from reconciliation; the direct:b1
+      // bucket keeps its cached message.
+      expect(
+        controller.messagesForRoom('direct:b1').any((m) => m.id == 42),
+        isTrue,
+      );
+    });
+  });
+
+  group('SSE message_deleted / message_delivered', () {
+    test('message_deleted removes the cached message immediately', () async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [_msg(42, '삭제 이벤트 대상', delivered: 1)],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      expect(controller.messagesForRoom('direct:b1').length, 1);
+
+      await _emitSse(
+        fake,
+        'message_deleted',
+        {'id': 42, 'room_id': 'direct:b1'},
+      );
+
+      expect(controller.messagesForRoom('direct:b1'), isEmpty);
+    });
+
+    test('message_delivered marks cached messages delivered', () async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [
+          _msg(42, '대기 중 42', delivered: 0),
+          _msg(43, '대기 중 43', delivered: 0),
+        ],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      expect(controller.pendingOutgoingMessagesForRoom('direct:b1').length, 2);
+
+      await _emitSse(
+        fake,
+        'message_delivered',
+        {'ids': [42, 43]},
+      );
+
+      final room = controller.messagesForRoom('direct:b1');
+      expect(room.every((m) => m.delivered), isTrue);
+      expect(controller.pendingOutgoingMessagesForRoom('direct:b1'), isEmpty);
+    });
+  });
+
+  group('ChatRoomScreen cancel tap on 404/409', () {
+    testWidgets('tapping × on a 409 clears the pending chip immediately',
+        (tester) async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [_msg(42, '서버에서 이미 전달됨', delivered: 0)],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChatRoomScreen(controller: controller, roomId: 'direct:b1'),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('⏳ 대기 중 (1)'), findsOneWidget);
+
+      // Server reports it as already delivered after the snapshot cached it
+      // as pending.
+      fake.messages.firstWhere((m) => m['id'] == 42)['delivered'] = 1;
+
+      await tester.tap(find.byKey(const ValueKey('chat-cancel-pending-42')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        find.byKey(const ValueKey('chat-pending-queue-bar')),
+        findsNothing,
+      );
+      expect(find.text('이미 전달 완료되어 대기 목록에서 정리했습니다.'), findsOneWidget);
+    });
+
+    testWidgets('tapping × on a 404 clears the pending chip immediately',
+        (tester) async {
+      final fake = _QueueInterruptFakeHub(
+        initialMessages: [_msg(42, '서버에서 이미 삭제됨', delivered: 0)],
+      );
+      addTearDown(fake.dispose);
+      final controller = await _createController(fake);
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: ChatRoomScreen(controller: controller, roomId: 'direct:b1'),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+      expect(find.text('⏳ 대기 중 (1)'), findsOneWidget);
+
+      // Server already deleted the message.
+      fake.messages.removeWhere((m) => m['id'] == 42);
+
+      await tester.tap(find.byKey(const ValueKey('chat-cancel-pending-42')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 50));
+
+      expect(
+        find.byKey(const ValueKey('chat-pending-queue-bar')),
+        findsNothing,
+      );
+      expect(find.text('서버에 남아 있지 않아 대기 목록에서 정리했습니다.'), findsOneWidget);
     });
   });
 }

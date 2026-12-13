@@ -1669,9 +1669,52 @@ class HubController extends ChangeNotifier {
         explicitRoomId: roomId,
         notifyOnNew: false,
       );
+      _reconcileLatestRoomPage(roomId, page.messages, hasMore: page.hasMore);
       notifyListeners();
     } catch (_) {
       // Best-effort refresh; optimistic state already applied.
+    }
+  }
+
+  /// Prunes server-deleted messages from the cached latest page of a single
+  /// room. Invoked ONLY after unfiltered latest-page fetches (no `beforeId`)
+  /// in [loadRoomInitial] and [_refreshRoomMessagesQuietly]; older scrolled-
+  /// back pages ([loadOlderRoomMessages], `beforeId != null`) and filtered
+  /// views are strictly untouched.
+  ///
+  /// Coverage rule: optimistic local messages (`id <= 0`) are never pruned.
+  /// With `!hasMore` the page is the entire room history, so any cached
+  /// server-backed id absent from [fetched] was deleted. With `hasMore` the
+  /// latest page covers `[minFetchedId, +infty)` in ascending id order, so
+  /// only cached ids `>= minFetchedId` absent from [fetched] are pruned.
+  void _reconcileLatestRoomPage(
+    String roomId,
+    List<ChatMessage> fetched, {
+    required bool hasMore,
+  }) {
+    final normalized = normalizeRoomId(roomId);
+    if (normalized.isEmpty || normalized == 'all' || normalized == 'history') {
+      return;
+    }
+    final existing = _roomMessages[normalized];
+    if (existing == null || existing.isEmpty) return;
+    final fetchedIds = <int>{
+      for (final m in fetched)
+        if (m.id > 0) m.id,
+    };
+    int? minFetchedId;
+    if (hasMore && fetchedIds.isNotEmpty) {
+      minFetchedId = fetchedIds.reduce((a, b) => a < b ? a : b);
+    }
+    final pruned = existing.where((m) {
+      if (m.id <= 0) return true; // optimistic local message
+      if (fetchedIds.contains(m.id)) return true;
+      if (!hasMore) return false;
+      if (minFetchedId == null || fetchedIds.isEmpty) return true;
+      return m.id < minFetchedId; // older scrolled-back page
+    }).toList();
+    if (pruned.length != existing.length) {
+      _roomMessages[normalized] = pruned;
     }
   }
 
@@ -4104,6 +4147,38 @@ class HubController extends ChangeNotifier {
             _ingestMessages([msg], notifyOnNew: true);
             notifyListeners();
           }
+        } else if (event.event == 'message_deleted') {
+          final rawId = payload['id'] ?? payload['message_id'];
+          final id = rawId is num ? rawId.toInt() : null;
+          if (id != null) {
+            final rawRoomId = payload['room_id'];
+            if (rawRoomId is String && rawRoomId.trim().isNotEmpty) {
+              final roomKey = normalizeRoomId(rawRoomId);
+              final bucket = _roomMessages[roomKey];
+              if (bucket != null && bucket.any((m) => m.id == id)) {
+                _roomMessages[roomKey] = bucket
+                    .where((m) => m.id != id)
+                    .toList();
+              }
+            } else {
+              _removeCachedMessageById(id);
+            }
+            notifyListeners();
+          }
+        } else if (event.event == 'message_delivered') {
+          final ids = <int>{};
+          final rawIds = payload['ids'];
+          if (rawIds is List) {
+            for (final raw in rawIds) {
+              if (raw is num) ids.add(raw.toInt());
+            }
+          }
+          final rawSingle = payload['id'] ?? payload['message_id'];
+          if (rawSingle is num) ids.add(rawSingle.toInt());
+          if (ids.isNotEmpty) {
+            _markCachedMessagesDelivered(ids);
+            notifyListeners();
+          }
         }
       },
       onError: (Object err) {
@@ -4398,6 +4473,7 @@ class HubController extends ChangeNotifier {
         explicitRoomId: roomId,
         notifyOnNew: false,
       );
+      _reconcileLatestRoomPage(roomId, page.messages, hasMore: page.hasMore);
       _roomHasMore[roomId] = page.hasMore;
       _roomNextBeforeId[roomId] = page.nextBeforeId;
       markRoomRead(roomId);
@@ -4978,31 +5054,70 @@ class HubController extends ChangeNotifier {
     return anySucceeded;
   }
 
-  Future<bool> cancelPendingMessage(
+  /// Cancels (or reconciles) an undelivered queued message with full
+  /// outcome detail. On `cancelled` or `notFound` (404) the message is
+  /// immediately removed from every cached room/history bucket; on
+  /// `alreadyDelivered` (409) it is immediately marked delivered via
+  /// `copyWith(delivered: true)`. Either way listeners are notified and a
+  /// background refresh is triggered.
+  Future<CancelPendingResult> cancelPendingMessageDetailed(
     int messageId, {
     required String roomId,
   }) async {
     final c = _client;
-    if (c == null) return false;
-    final ok = await c.cancelPendingMessage(messageId);
-    if (ok) {
-      final normalized = normalizeRoomId(roomId);
-      final existing = _roomMessages[normalized];
-      if (existing != null) {
-        _roomMessages[normalized] = existing
-            .where((m) => m.id != messageId)
-            .toList();
-      }
-      final hist = _roomMessages['history'];
-      if (hist != null) {
-        _roomMessages['history'] = hist
-            .where((m) => m.id != messageId)
-            .toList();
-      }
-      notifyListeners();
-      await refresh();
+    if (c == null) {
+      return CancelPendingResult.notFound;
     }
-    return ok;
+    final CancelPendingResult result;
+    if (isDemoMode) {
+      // Demo hub: the demo client removes the message from its in-memory
+      // store and reports success; there is no distinct 409/404 surface.
+      result = await c.cancelPendingMessage(messageId)
+          ? CancelPendingResult.cancelled
+          : CancelPendingResult.notFound;
+    } else {
+      result = await c.cancelPendingMessageDetailed(messageId);
+    }
+    if (result == CancelPendingResult.alreadyDelivered) {
+      _markCachedMessagesDelivered([messageId]);
+    } else {
+      _removeCachedMessageById(messageId);
+    }
+    notifyListeners();
+    await refresh();
+    return result;
+  }
+
+  /// Backward-compatible boolean wrapper around
+  /// [cancelPendingMessageDetailed]: `true` only on a successful cancel.
+  Future<bool> cancelPendingMessage(
+    int messageId, {
+    required String roomId,
+  }) async =>
+      (await cancelPendingMessageDetailed(messageId, roomId: roomId)) ==
+      CancelPendingResult.cancelled;
+
+  void _removeCachedMessageById(int messageId) {
+    for (final key in _roomMessages.keys.toList()) {
+      final bucket = _roomMessages[key];
+      if (bucket == null || !bucket.any((m) => m.id == messageId)) continue;
+      _roomMessages[key] = bucket
+          .where((m) => m.id != messageId)
+          .toList();
+    }
+  }
+
+  void _markCachedMessagesDelivered(Iterable<int> messageIds) {
+    final ids = messageIds.toSet();
+    if (ids.isEmpty) return;
+    for (final key in _roomMessages.keys.toList()) {
+      final bucket = _roomMessages[key];
+      if (bucket == null) continue;
+      if (!bucket.any((m) => ids.contains(m.id) && !m.delivered)) continue;
+      _roomMessages[key] = bucket
+          .map((m) => ids.contains(m.id) ? m.copyWith(delivered: true) : m)
+          .toList();
+    }
   }
 
   final Map<String, int> _pendingJumpMessageIds = <String, int>{};

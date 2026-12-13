@@ -5682,23 +5682,42 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     if (_cancellingMsgIds.contains(msg.id)) return;
     setState(() => _cancellingMsgIds.add(msg.id));
     try {
-      final ok = await widget.controller.cancelPendingMessage(
+      final result = await widget.controller.cancelPendingMessageDetailed(
         msg.id,
         roomId: widget.roomId,
       );
       if (!mounted) return;
-      if (!ok) {
+      if (result == CancelPendingResult.alreadyDelivered) {
         ScaffoldMessenger.of(context)
           ..hideCurrentSnackBar()
           ..showSnackBar(
             SnackBar(
               duration: const Duration(seconds: 2),
               content: Text(
-                s.t('이미 전달된 메시지입니다.', 'Message was already delivered.'),
+                s.t(
+                  '이미 전달 완료되어 대기 목록에서 정리했습니다.',
+                  'Already delivered; cleared from queue.',
+                ),
+              ),
+            ),
+          );
+      } else if (result == CancelPendingResult.notFound) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              duration: const Duration(seconds: 2),
+              content: Text(
+                s.t(
+                  '서버에 남아 있지 않아 대기 목록에서 정리했습니다.',
+                  'Already removed on server; cleared from queue.',
+                ),
               ),
             ),
           );
       }
+      // CancelPendingResult.cancelled: the chip disappears immediately via
+      // the controller's local cache removal; no extra feedback needed.
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context)
