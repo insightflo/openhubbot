@@ -83,9 +83,10 @@ class TestAllPass(CanaryTestCase):
         # Regression: the CLI test used to alias os.environ and clear() it,
         # wiping PATH for every later test in the pytest process.
         path_before = os.environ.get("PATH")
+        token_before = os.environ.get("CLAUDE_PEERS_HUB_TOKEN")
         self.test_cli_json_output_and_exit_code()
         self.assertEqual(os.environ.get("PATH"), path_before)
-        self.assertNotIn("CLAUDE_PEERS_HUB_TOKEN", os.environ)
+        self.assertEqual(os.environ.get("CLAUDE_PEERS_HUB_TOKEN"), token_before)
 
     def test_self_test_passes(self):
         buf = io.StringIO()
