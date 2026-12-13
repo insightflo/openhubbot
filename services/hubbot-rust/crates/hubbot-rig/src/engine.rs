@@ -21,9 +21,9 @@ use crate::jobs::{
 use crate::llm::{HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolResult};
 use crate::skills::render_active_skills_section;
 use crate::tools::{
-    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines, action_summary,
-    approval_preflight_error, denial_message, evaluate_action, execute_broker_action_with_jobs,
-    hubbot_tool_definitions, parse_peer_infos, parse_tool_call,
+    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_preview_lines_with_context,
+    action_summary_with_context, approval_preflight_error, denial_message, evaluate_action,
+    execute_broker_action_with_jobs, hubbot_tool_definitions, parse_peer_infos, parse_tool_call,
 };
 use chrono::DateTime;
 use hubbot_policy_core::{
@@ -47,7 +47,7 @@ const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 �
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 const MAX_BOT_REPORTS: usize = 20;
 const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
-const DETACHED_JOB_PREFIX: &str = "foreground-turn";
+const DETACHED_JOB_PREFIX: &str = "이어서 확인";
 /// The legacy voice hard-abort budget. A config value equal to this is
 /// treated as "unset" for the soft-detach threshold so the production
 /// default stays at 18 seconds.
@@ -353,10 +353,113 @@ pub fn strip_trailing_choice_blocks(text: &str) -> String {
     }
 }
 
+/// Concise `[대기 중인 승인 카드]` prompt block (up to 6 cards) so HubBot
+/// knows every pending card on Round 0 without extra tool calls. Room
+/// references are never raw `direct:<id>` ids.
+fn format_pending_approvals_context_block(pending: &[Value]) -> String {
+    let cards: Vec<&Value> = pending
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .eq_ignore_ascii_case("pending")
+        })
+        .take(6)
+        .collect();
+    if cards.is_empty() {
+        return String::new();
+    }
+    fn field(entry: &Value, keys: &[&str]) -> String {
+        keys.iter()
+            .find_map(|key| {
+                entry
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    }
+    let mut out = String::from("[대기 중인 승인 카드]");
+    for entry in cards {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_i64)
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "(id 없음)".to_owned());
+        let title = field(entry, &["title", "card_title"]);
+        let requester = field(
+            entry,
+            &[
+                "requester_alias",
+                "requester_name",
+                "requester_display_name",
+                "requester_id",
+            ],
+        );
+        let room_label = field(entry, &["source_room_label", "source_room_name"]);
+        let room = if room_label.is_empty() {
+            let raw = field(entry, &["source_room_id", "room_id"]);
+            if raw.starts_with("direct:") || raw.starts_with("peer:") {
+                "1:1 대화방".to_owned()
+            } else {
+                raw
+            }
+        } else {
+            room_label
+        };
+        let summary = field(entry, &["summary"]);
+        let mut line = format!("\n- {id} · {title}");
+        if !requester.is_empty() {
+            line.push_str(&format!(" · 요청자: {requester}"));
+        }
+        if !room.is_empty() {
+            line.push_str(&format!(" · 관련 방: {room}"));
+        }
+        if !summary.is_empty() {
+            line.push_str(&format!(" · 요약: {}", clip_chars(&summary, 100)));
+        }
+        out.push_str(&line);
+    }
+    out
+}
+
 fn action_identity(action: &HubBotAction) -> String {
     serde_json::to_string(action).unwrap_or_else(|_| action.tool_name().to_owned())
 }
 
+/// Clean Korean user-facing message for a detached foreground turn failure.
+///
+/// The detached job's completion report is posted straight to the user, so
+/// raw English diagnostics (or secrets) must never leak through this path.
+fn friendly_detached_error_message(error: &TurnExecutionError) -> String {
+    match error {
+        TurnExecutionError::Cancelled => {
+            "이전 요청이 새 요청으로 대체되어 취소되었습니다.".to_owned()
+        }
+        TurnExecutionError::Engine(EngineError::Llm(LlmError::Timeout { .. })) => {
+            "요청을 확인하는 중 응답 모델 지연으로 시간 내에 마무리하지 못했습니다. 잠시 후 다시 말씀해 주시거나 범위를 좁혀 요청해 주세요."
+                .to_owned()
+        }
+        TurnExecutionError::Engine(EngineError::Llm(LlmError::Cancelled)) => {
+            "이전 요청이 새 요청으로 대체되어 취소되었습니다.".to_owned()
+        }
+        TurnExecutionError::Engine(EngineError::Llm(_)) => {
+            "요청을 처리하는 중 응답 모델 오류로 마무리하지 못했습니다. 잠시 후 다시 요청해 주세요."
+                .to_owned()
+        }
+        TurnExecutionError::EmptyModelReply => {
+            "요청에 대한 확정된 답변을 만들지 못했습니다. 요청을 조금 더 구체적으로 다시 말씀해 주세요."
+                .to_owned()
+        }
+        TurnExecutionError::Engine(_) => {
+            "요청을 처리하는 중 내부 오류가 발생했습니다. 잠시 후 다시 요청해 주세요.".to_owned()
+        }
+    }
+}
 fn is_read_only_action(action: &HubBotAction) -> bool {
     matches!(
         action,
@@ -369,8 +472,66 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListTasks { .. }
             | HubBotAction::ListRoutines
             | HubBotAction::ListMemories
+            | HubBotAction::ListPendingApprovals
             | HubBotAction::ListBackgroundJobs { .. }
     )
+}
+
+/// Whether the CURRENT user turn explicitly requests an approval/decision
+/// execution. Pure status questions like "전체 상황 확인해" or "카드 있는
+/// 방이 어디 있어?" return false so the engine never stages an unsolicited
+/// decide_approval.
+///
+/// Option numbers ("1번"/"2번"/"3번") count ONLY when paired in the same
+/// sentence with a selection/decision verb, so "1번 방 상황 알려줘" stays a
+/// read-only status question.
+pub(crate) fn user_turn_requests_approval_decision(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    for token in [
+        "승인",
+        "거절",
+        "반려",
+        "수정 요청",
+        "허락",
+        "허가",
+        "통과",
+        "결정해",
+        "결정 해",
+        "처리해",
+        "처리 해",
+    ] {
+        if lowered.contains(token) {
+            return true;
+        }
+    }
+    for token in ["approve", "reject", "revise", "accept", "deny"] {
+        if lowered.contains(token) {
+            return true;
+        }
+    }
+    option_number_with_selection_verb(text)
+}
+
+/// `"2번으로 해"`/`"1번 선택"` are decisions; a bare `"1번 방 상황 알려줘"`
+/// is not. A number token qualifies only when a selection verb appears
+/// within a short window around it.
+fn option_number_with_selection_verb(text: &str) -> bool {
+    const VERBS: [&str; 6] = ["선택", "고르", "로 해", "으로 해", "결정", "진행"];
+    for option in ["1번", "2번", "3번"] {
+        for (index, _) in text.match_indices(option) {
+            let start = index.saturating_sub(90);
+            let before = &text[start..index];
+            let after_start = index + option.len();
+            let after_end = (after_start + 90).min(text.len());
+            let after = &text[after_start..after_end];
+            for verb in VERBS {
+                if before.contains(verb) || after.contains(verb) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn canonicalize_json(value: &Value) -> Value {
@@ -1066,12 +1227,11 @@ impl HubBotEngine {
                 } else {
                     clip_chars(&output.text, 3000)
                 }),
-                Err(error) => Err(error.display_message()),
+                Err(error) => Err(friendly_detached_error_message(error)),
             };
             let _ = result_tx.send(outcome);
             job_outcome
         });
-
         let handle_slot = Arc::new(Mutex::new(Some(handle)));
         let detach_token = token.clone();
         let slot = ForegroundSlot {
@@ -1100,10 +1260,8 @@ impl HubBotEngine {
                     // posted automatically when it finishes.
                     let handle = lock_mutex(&handle_slot).take();
                     let job_id = handle.and_then(|handle| {
-                        let title = format!(
-                            "{DETACHED_JOB_PREFIX} #{turn_id}: {}",
-                            clip_chars(&request.text, 80)
-                        );
+                        let title =
+                            format!("{}: {}", DETACHED_JOB_PREFIX, clip_chars(&request.text, 80));
                         let input = HubBotJobInput::background(title, request.text.clone())
                             .from_room(HUBBOT_ROOM_ID)
                             .requested_by(request.sender_id.clone());
@@ -1193,7 +1351,9 @@ impl HubBotEngine {
                 detached: false,
             },
             Ok(Err(error)) => match error {
-                TurnExecutionError::Cancelled => HubBotTurnResponse::accepted_without_text(true),
+                // A cancelled turn is not a detach: no background job was
+                // spawned, so the follow-up caller sees a clean ack.
+                TurnExecutionError::Cancelled => HubBotTurnResponse::accepted_without_text(false),
                 other if other.should_fallback_to_bun() => HubBotTurnResponse::fallback(),
                 other => {
                     if voice_call {
@@ -1239,8 +1399,8 @@ impl HubBotEngine {
             return;
         };
         let title = format!(
-            "{DETACHED_JOB_PREFIX} #{}: {}",
-            previous.turn_id,
+            "{}: {}",
+            DETACHED_JOB_PREFIX,
             clip_chars(&previous.text, 80)
         );
         let input = HubBotJobInput::background(title, previous.text.clone())
@@ -1600,7 +1760,6 @@ impl HubBotEngine {
                 last_text = response.text.clone();
             }
 
-            entered_work_phase.store(true, Ordering::SeqCst);
             let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
             let mut results_by_index: Vec<Option<LlmToolResult>> = vec![None; round_calls.len()];
             let mut parsed = Vec::new();
@@ -1620,6 +1779,19 @@ impl HubBotEngine {
                 }
             }
             let grouped_actions = coalesce_parsed_calls(parsed);
+            // Work phase (superseding on a new message) starts only on a
+            // state-changing action, a spawned background job, or a tool-call
+            // parse failure — never on a pure read-only lookup, so two rapid
+            // follow-up messages cancel the idle read-only turn cleanly
+            // instead of racing duplicate detached LLM turns. The soft-detach
+            // timer in handle_turn still adopts slow turns unconditionally.
+            let round_starts_work = parse_error_count > 0
+                || grouped_actions
+                    .iter()
+                    .any(|(_, action)| !is_read_only_action(action));
+            if round_starts_work {
+                entered_work_phase.store(true, Ordering::SeqCst);
+            }
             let start_job_count = grouped_actions
                 .iter()
                 .filter(|(_, action)| matches!(action, HubBotAction::StartBackgroundJob { .. }))
@@ -1641,6 +1813,30 @@ impl HubBotEngine {
             let mut round_new_read_keys: Vec<(String, String)> = Vec::new();
 
             for (group_calls, action) in grouped_actions {
+                // Deterministic guard: an unsolicited decide_approval on a
+                // turn that never asked for an approval decision (e.g. a
+                // status question like "전체 상황 확인해") must not be staged
+                // or confirmed. Feed the model guidance instead so the turn
+                // continues and answers the actual question.
+                if !is_unattended_routine
+                    && matches!(action, HubBotAction::DecideApproval { .. })
+                    && !user_turn_requests_approval_decision(&request.text)
+                {
+                    let guidance = "현재 사용자 메시지는 승인·거절 실행 요청이 아니라 현황 확인/질문입니다. decide_approval을 호출하지 말고, 대기 중인 승인 카드의 제목·요청자·내용을 포함해 사용자가 요청한 현황을 바로 답변해 주세요.";
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    executed_tool_summaries.push(guidance.to_owned());
+                    executed_tool_details.push(guidance.to_owned());
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: guidance.to_owned(),
+                            is_error: true,
+                        });
+                    }
+                    continue;
+                }
                 // Pre-staging pre-flight: refuse approval actions that are
                 // guaranteed to fail the broker's human_only guard (or carry
                 // an empty revise note / invalid card id) before ever asking
@@ -1810,6 +2006,7 @@ impl HubBotEngine {
                 &request.sender_id,
                 pending_confirmation,
                 &peers,
+                Some(&*context),
                 denied_count,
                 overflow_count,
             );
@@ -1990,6 +2187,9 @@ impl HubBotEngine {
             skill_section: render_active_skills_section(&skill_ids),
             system_prompt_extra: extra,
             jobs_context_block: format_jobs_context_block(&jobs),
+            pending_approvals_block: format_pending_approvals_context_block(
+                &context.pending_approvals,
+            ),
         })
     }
 
@@ -2003,6 +2203,7 @@ impl HubBotEngine {
         sender_id: &str,
         actions: Vec<HubBotAction>,
         peers: &[PeerInfo],
+        context: Option<&BrokerContext>,
         denied_count: usize,
         overflow_count: usize,
     ) -> TurnExecutionOutput {
@@ -2011,10 +2212,11 @@ impl HubBotEngine {
         let expires_at_ms = created_at_ms.saturating_add(MAX_PENDING_BATCH_AGE_MS);
         let summaries = actions
             .iter()
-            .map(|action| action_summary(action, peers))
+            .map(|action| action_summary_with_context(action, peers, context))
             .collect::<Vec<_>>();
         let summary = summaries.join("; ");
-        let preview = render_confirmation_preview(&actions, peers, denied_count, overflow_count);
+        let preview =
+            render_confirmation_preview(&actions, peers, context, denied_count, overflow_count);
         let batch = PendingBatch {
             id: id.clone(),
             sender_id: sender_id.to_owned(),
@@ -2116,7 +2318,7 @@ impl HubBotEngine {
             sections.push(format!(
                 "{}. {}\n{}",
                 index + 1,
-                action_summary(action, &peers),
+                action_summary_with_context(action, &peers, Some(&context)),
                 strip_trailing_choice_blocks(&message)
             ));
         }
@@ -2558,6 +2760,7 @@ async fn run_background_job(
 fn render_confirmation_preview(
     actions: &[HubBotAction],
     peers: &[PeerInfo],
+    context: Option<&BrokerContext>,
     denied_count: usize,
     overflow_count: usize,
 ) -> String {
@@ -2580,12 +2783,12 @@ fn render_confirmation_preview(
         ));
     }
     if actions.len() == 1 {
-        for line in action_preview_lines(&actions[0], peers) {
+        for line in action_preview_lines_with_context(&actions[0], peers, context) {
             out.push_str(&format!("\n{}", strip_trailing_choice_blocks(&line)));
         }
     } else {
         for (index, action) in actions.iter().enumerate() {
-            let lines = action_preview_lines(action, peers);
+            let lines = action_preview_lines_with_context(action, peers, context);
             out.push_str(&format!(
                 "\n{}. {}",
                 index + 1,
@@ -3046,6 +3249,7 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::jobs::HubBotJobKind;
     use crate::test_support::MockHttpServer;
     use serde_json::json;
     use std::sync::atomic::AtomicUsize;
@@ -4468,5 +4672,252 @@ mod tests {
         .await
         .expect("background job completion");
         assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[test]
+    fn detached_error_messages_are_clean_korean_never_raw_english() {
+        let timeout = friendly_detached_error_message(&TurnExecutionError::Engine(
+            EngineError::Llm(LlmError::Timeout {
+                milliseconds: 120_000,
+            }),
+        ));
+        assert!(timeout.contains("응답 모델 지연"));
+        assert!(!timeout.contains("timed out"));
+        assert!(!timeout.to_lowercase().contains("llm"));
+
+        let cancelled = friendly_detached_error_message(&TurnExecutionError::Cancelled);
+        assert!(cancelled.contains("취소"));
+
+        let empty = friendly_detached_error_message(&TurnExecutionError::EmptyModelReply);
+        assert!(!empty.contains("empty"));
+    }
+
+    #[test]
+    fn user_turn_decision_intent_is_detected_conservatively() {
+        // Status/inspection questions never request an approval decision.
+        for text in [
+            "다시 한번 보자고. 지금 전체 상황 확인해.",
+            "전체 현황 알려줘",
+            "지금 뭐가 대기 중이야?",
+            "카드 있는 방이 어디있데?",
+            "1번 방 상황 알려줘",
+        ] {
+            assert!(
+                !user_turn_requests_approval_decision(text),
+                "status question must not look like a decision request: {text}"
+            );
+        }
+        // Explicit decision intents do.
+        for text in [
+            "승인 카드 #6 승인해줘",
+            "그 카드 거절해",
+            "결정해줘",
+            "approve it",
+            "2번으로 해줘",
+            "1번 선택할게",
+            "3번으로 진행",
+        ] {
+            assert!(
+                user_turn_requests_approval_decision(text),
+                "explicit decision must be detected: {text}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_turn_with_unsolicited_decide_approval_is_guided_not_staged() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_tool(&[(
+                            "decide_approval",
+                            json!({"approval_id": 6, "decision": "approve"}),
+                        )]),
+                    )
+                } else {
+                    (
+                        200,
+                        openai_response_text("지금 대기 중인 승인 카드는 6번 하나입니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [{"id": "human", "role": "human", "status": "online"}],
+                        "pending_approvals": [
+                            {"id": 6, "status": "pending", "title": "배포 승인"}
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut request = turn_request(
+            "다시 한번 보자고. 지금 전체 상황 확인해.",
+            test_config(&llm.url("/v1")),
+        );
+        request.sender_id = "human".to_owned();
+        let response = engine.handle_turn(request).await;
+        assert!(!response.staged, "unsolicited decision must not be staged");
+        assert!(
+            response.text.contains("대기 중인 승인 카드는 6번"),
+            "turn must end with the status answer: {response:?}"
+        );
+        // The guard guidance was fed back to the model as a tool result.
+        let round1 = &llm.requests()[1];
+        assert!(
+            round1.body.contains("승인·거절 실행 요청이 아니라"),
+            "guidance must reach the model: {}",
+            round1.body
+        );
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|request| request.path.starts_with("/api/approvals")),
+            "no approval decision may be sent for a status question"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_approval_decision_stages_with_rich_pending_card_preview() {
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_tool(&[(
+                    "decide_approval",
+                    json!({"approval_id": 7, "decision": "approve"}),
+                )]),
+            )
+        })
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [{"id": "human", "role": "human", "status": "online"}],
+                        "pending_approvals": [
+                            {
+                                "id": 7,
+                                "status": "pending",
+                                "title": "배포 승인",
+                                "requester_alias": "헌터",
+                                "source_room_id": "direct:abc-123",
+                                "summary": "프로덕션 배포를 승인해 주세요.",
+                                "options": ["지금 배포", "내일 배포"]
+                            }
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut request = turn_request("승인 카드 #7 승인해줘", test_config(&llm.url("/v1")));
+        request.sender_id = "human".to_owned();
+        let response = engine.handle_turn(request).await;
+        assert!(
+            response.staged,
+            "explicit decision must stage: {response:?}"
+        );
+        let text = &response.text;
+        assert!(text.contains("카드 제목: 배포 승인"), "preview: {text}");
+        assert!(text.contains("요청자: 헌터"), "preview: {text}");
+        assert!(text.contains("관련 방: 1:1 대화방"), "preview: {text}");
+        assert!(
+            !text.contains("direct:"),
+            "raw room id must never leak: {text}"
+        );
+        assert!(
+            text.contains("요약: 프로덕션 배포를 승인해 주세요."),
+            "preview: {text}"
+        );
+        assert!(
+            text.contains("선택지: 지금 배포 / 내일 배포"),
+            "preview: {text}"
+        );
+        assert!(text.contains("결정: 승인"), "preview: {text}");
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|request| request.path.starts_with("/api/approvals")),
+            "staged approval must wait for confirmation"
+        );
+    }
+
+    #[tokio::test]
+    async fn rapid_follow_up_cancels_read_only_turn_without_duplicate_detach() {
+        // Turn 1 starts a read-only list_peers round with a slow LLM; turn 2
+        // arrives moments later. Turn 1 must be cancelled cleanly (no
+        // competing DetachedTurn job), while soft-detach adoption still
+        // applies to genuinely slow turns (covered by the voice test above).
+        let llm = MockHttpServer::start(move |_| {
+            (200, openai_response_tool(&[("list_peers", json!({}))]))
+        })
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let config = test_config(&llm.url("/v1"));
+        let engine_clone = engine.clone();
+        let first = tokio::spawn(async move {
+            engine_clone
+                .handle_turn(turn_request("전체 현황 확인해", config))
+                .await
+        });
+        sleep(Duration::from_millis(50)).await;
+        let second = engine
+            .handle_turn(turn_request(
+                "다시 한번 보자고",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        let first = timeout(Duration::from_secs(5), first)
+            .await
+            .expect("first turn settles")
+            .expect("join");
+        assert!(first.ok, "cancelled turn stays ok: {first:?}");
+        assert!(
+            !first.detached,
+            "read-only turn must be cancelled, not detached: {first:?}"
+        );
+        assert!(second.ok, "second turn ok: {second:?}");
+        sleep(Duration::from_millis(100)).await;
+        let detached_jobs = engine
+            .pool()
+            .list_jobs(None, 100)
+            .expect("list jobs")
+            .into_iter()
+            .filter(|job| job.kind == HubBotJobKind::DetachedTurn)
+            .count();
+        assert_eq!(
+            detached_jobs, 0,
+            "rapid follow-up must not spawn a competing detached turn"
+        );
     }
 }

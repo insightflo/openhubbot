@@ -240,6 +240,7 @@ pub enum HubBotAction {
     },
     ListRoutines,
     ListMemories,
+    ListPendingApprovals,
     ListBackgroundJobs {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
@@ -449,6 +450,7 @@ impl HubBotAction {
             Self::ListTasks { .. } => "list_tasks",
             Self::ListRoutines => "list_routines",
             Self::ListMemories => "list_memories",
+            Self::ListPendingApprovals => "list_pending_approvals",
             Self::ListBackgroundJobs { .. } => "list_background_jobs",
             Self::StartBackgroundJob { .. } => "start_background_job",
             Self::MessageBackgroundJob { .. } => "message_background_job",
@@ -490,6 +492,7 @@ impl HubBotAction {
             | Self::ListTasks { .. }
             | Self::ListRoutines
             | Self::ListMemories
+            | Self::ListPendingApprovals
             | Self::ListBackgroundJobs { .. }
             | Self::StartBackgroundJob { .. }
             | Self::MessageBackgroundJob { .. }
@@ -638,6 +641,11 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         tool_def(
             "list_memories",
             "공유 운영 메모리 목록을 조회합니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "list_pending_approvals",
+            "사람 승인이 필요한 대기 중 결정 카드 목록(제목·요청자·요약·선택지)을 조회합니다.",
             schema_object(json!({}), &[]),
         ),
         tool_def(
@@ -1118,6 +1126,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         }),
         "list_routines" => Ok(HubBotAction::ListRoutines),
         "list_memories" => Ok(HubBotAction::ListMemories),
+        "list_pending_approvals" => Ok(HubBotAction::ListPendingApprovals),
         "list_background_jobs" => Ok(HubBotAction::ListBackgroundJobs {
             status: opt_string(args, "status"),
             limit: opt_u32(args, "limit"),
@@ -1672,8 +1681,157 @@ fn joined_labels(targets: &[String], peers: &[PeerInfo]) -> String {
         .join(", ")
 }
 
+/// Korean label for a `decide_approval` decision token.
+pub fn decision_label_kr(decision: &str) -> String {
+    match decision {
+        "approve" => "승인".to_owned(),
+        "reject" => "거절".to_owned(),
+        "revise" => "수정 요청".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+/// Sanitized human-readable fields of one pending-approval entry.
+///
+/// Never exposes a raw `direct:<id>` room reference: a label/name is used
+/// when present, and a bare `direct:`/`peer:` id degrades to a generic label.
+fn pending_approval_view(entry: &Value) -> Value {
+    fn str_field(entry: &Value, keys: &[&str]) -> Option<String> {
+        keys.iter().find_map(|key| {
+            entry
+                .get(*key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        })
+    }
+    let title = str_field(entry, &["title", "card_title"]).unwrap_or_default();
+    let requester = str_field(
+        entry,
+        &[
+            "requester_alias",
+            "requester_name",
+            "requester_display_name",
+        ],
+    )
+    .or_else(|| str_field(entry, &["requester_id"]))
+    .unwrap_or_default();
+    let room_label =
+        str_field(entry, &["source_room_label", "source_room_name"]).unwrap_or_default();
+    let room = if room_label.is_empty() {
+        match str_field(entry, &["source_room_id", "room_id"]) {
+            Some(room) if room.starts_with("direct:") || room.starts_with("peer:") => {
+                "1:1 대화방".to_owned()
+            }
+            other => other.unwrap_or_default(),
+        }
+    } else {
+        room_label
+    };
+    let summary = str_field(entry, &["summary"]).unwrap_or_default();
+    let options: Vec<String> = entry
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| {
+                    item.as_str().map(str::to_owned).or_else(|| {
+                        item.get("label")
+                            .or_else(|| item.get("text"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let status = str_field(entry, &["status"]).unwrap_or_else(|| "pending".to_owned());
+    let mut map = Map::new();
+    map.insert(
+        "id".to_owned(),
+        entry.get("id").cloned().unwrap_or(Value::Null),
+    );
+    map.insert("title".to_owned(), Value::String(title));
+    map.insert("requester".to_owned(), Value::String(requester));
+    map.insert("source_room".to_owned(), Value::String(room));
+    map.insert("summary".to_owned(), Value::String(summary));
+    map.insert(
+        "options".to_owned(),
+        Value::Array(options.into_iter().map(Value::String).collect()),
+    );
+    map.insert("status".to_owned(), Value::String(status));
+    Value::Object(map)
+}
+
+/// Pending-approval entries that are still undecided.
+fn pending_approval_entries(ctx: Option<&BrokerContext>) -> Vec<Value> {
+    ctx.map(|ctx| {
+        ctx.pending_approvals
+            .iter()
+            .filter(|entry| {
+                entry
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("pending")
+                    .eq_ignore_ascii_case("pending")
+            })
+            .cloned()
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
+fn pending_approval_by_id(ctx: Option<&BrokerContext>, approval_id: i64) -> Option<Value> {
+    pending_approval_entries(ctx)
+        .into_iter()
+        .map(|entry| pending_approval_view(&entry))
+        .find(|entry| {
+            entry
+                .get("id")
+                .and_then(Value::as_i64)
+                .is_some_and(|id| id == approval_id)
+        })
+}
+
 /// Human-readable one-line summary for a staged action.
 pub fn action_summary(action: &HubBotAction, peers: &[PeerInfo]) -> String {
+    action_summary_with_context(action, peers, None)
+}
+
+/// Context-aware summary: `DecideApproval` gains the pending card's title
+/// and a Korean decision label when the card is visible in `ctx`.
+pub fn action_summary_with_context(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    ctx: Option<&BrokerContext>,
+) -> String {
+    if let HubBotAction::DecideApproval {
+        approval_id,
+        decision,
+        ..
+    } = action
+    {
+        let kr_decision = decision_label_kr(decision);
+        let title = pending_approval_by_id(ctx, *approval_id).and_then(|entry| {
+            entry
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| clip_chars(value, 60))
+        });
+        return match title {
+            Some(title) => {
+                format!("승인 카드 #{approval_id} 「{title}」을(를) {kr_decision}합니다")
+            }
+            None => format!("승인 카드 #{approval_id}을(를) {kr_decision}합니다"),
+        };
+    }
+    action_summary_plain(action, peers)
+}
+
+fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
     match action {
         HubBotAction::ListPeers => "피어 상태를 조회합니다".to_owned(),
         HubBotAction::ListRooms { .. } => "채팅방 목록을 조회합니다".to_owned(),
@@ -1688,6 +1846,7 @@ pub fn action_summary(action: &HubBotAction, peers: &[PeerInfo]) -> String {
         HubBotAction::ListTasks { .. } => "업무 목록을 조회합니다".to_owned(),
         HubBotAction::ListRoutines => "예약 루틴 목록을 조회합니다".to_owned(),
         HubBotAction::ListMemories => "공유 운영 메모리를 조회합니다".to_owned(),
+        HubBotAction::ListPendingApprovals => "대기 중인 승인 카드 목록을 조회합니다".to_owned(),
         HubBotAction::ListBackgroundJobs { .. } => "백그라운드 작업 목록을 조회합니다".to_owned(),
         HubBotAction::StartBackgroundJob { title, .. } => {
             format!(
@@ -1829,10 +1988,77 @@ pub fn action_summary(action: &HubBotAction, peers: &[PeerInfo]) -> String {
         } => format!("승인 카드 #{approval_id}을(를) {decision} 결정합니다"),
     }
 }
-
 /// Detailed confirmation preview lines for one action.
 pub fn action_preview_lines(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<String> {
-    let mut lines = vec![action_summary(action, peers)];
+    action_preview_lines_with_context(action, peers, None)
+}
+
+/// Context-aware confirmation preview: a `DecideApproval` on a known pending
+/// card renders the full card (title, requester, room label, summary,
+/// options) plus the Korean decision label, never a raw `direct:<id>`.
+pub fn action_preview_lines_with_context(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    ctx: Option<&BrokerContext>,
+) -> Vec<String> {
+    if let HubBotAction::DecideApproval {
+        approval_id,
+        decision,
+        note,
+        selected_option,
+    } = action
+    {
+        let kr_decision = decision_label_kr(decision);
+        let mut lines = vec![action_summary_with_context(action, peers, ctx)];
+        if let Some(entry) = pending_approval_by_id(ctx, *approval_id) {
+            for (key, label) in [
+                ("title", "카드 제목"),
+                ("requester", "요청자"),
+                ("source_room", "관련 방"),
+                ("summary", "요약"),
+            ] {
+                if let Some(value) = entry
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                {
+                    lines.push(format!("{label}: {}", clip_chars(value, 180)));
+                }
+            }
+            if let Some(options) = entry.get("options").and_then(Value::as_array) {
+                let joined = options
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>()
+                    .join(" / ");
+                if !joined.is_empty() {
+                    lines.push(format!("선택지: {joined}"));
+                }
+            }
+        }
+        lines.push(format!("결정: {kr_decision}"));
+        if let Some(option) = selected_option
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+        {
+            lines.push(format!("선택 항목: {}", clip_chars(option, 120)));
+        }
+        if let Some(note) = note.as_deref().filter(|value| !value.trim().is_empty()) {
+            lines.push(format!("메모: {}", clip_chars(note, 120)));
+        }
+        return lines;
+    }
+    let lines = vec![action_summary_with_context(action, peers, ctx)];
+    action_preview_lines_plain(action, peers, lines)
+}
+
+fn action_preview_lines_plain(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    mut lines: Vec<String>,
+) -> Vec<String> {
     match action {
         HubBotAction::SendMessageToBot { bot_id, .. } => {
             lines.push(format!("대상: {}", peer_label_for(bot_id, peers)));
@@ -1899,23 +2125,7 @@ pub fn action_preview_lines(action: &HubBotAction, peers: &[PeerInfo]) -> Vec<St
             }
             lines.push(format!("지시: {}", clip_chars(prompt, 120)));
         }
-        HubBotAction::DecideApproval {
-            decision,
-            note,
-            selected_option,
-            ..
-        } => {
-            lines.push(format!("결정: {decision}"));
-            if let Some(note) = note.as_deref().filter(|value| !value.trim().is_empty()) {
-                lines.push(format!("메모: {}", clip_chars(note, 120)));
-            }
-            if let Some(option) = selected_option
-                .as_deref()
-                .filter(|value| !value.trim().is_empty())
-            {
-                lines.push(format!("선택 항목: {}", clip_chars(option, 120)));
-            }
-        }
+        HubBotAction::DecideApproval { .. } => {}
         HubBotAction::UpsertDossier {
             summary,
             source_message_id,
@@ -2704,6 +2914,21 @@ pub async fn execute_broker_action_with_jobs(
             ),
             Err(error) => broker_error("메모리 조회", error),
         },
+        HubBotAction::ListPendingApprovals => {
+            let approvals = pending_approval_entries(Some(ctx))
+                .iter()
+                .map(pending_approval_view)
+                .collect::<Vec<_>>();
+            let count = approvals.len();
+            ActionExecutionResult::success(
+                if count == 0 {
+                    "대기 중인 승인 카드가 없습니다.".to_owned()
+                } else {
+                    format!("대기 중인 승인 카드 {count}개를 확인했습니다.")
+                },
+                json!({"approvals": approvals, "count": count}),
+            )
+        }
         HubBotAction::ListBackgroundJobs { status, limit } => {
             let Some(handler) = job_handler else {
                 return ActionExecutionResult::failure(
@@ -3243,8 +3468,10 @@ pub async fn execute_broker_action_with_jobs(
 #[cfg(test)]
 mod tests {
     use super::{
-        HubBotAction, PeerInfo, approval_preflight_error, classify_target_peer, coalesce_actions,
-        denial_message, evaluate_action, execute_broker_action, parse_peer_infos, parse_tool_call,
+        HubBotAction, PeerInfo, action_preview_lines, action_preview_lines_with_context,
+        action_summary, action_summary_with_context, approval_preflight_error,
+        classify_target_peer, coalesce_actions, denial_message, evaluate_action,
+        execute_broker_action, parse_peer_infos, parse_tool_call,
     };
     use crate::broker_client::{BrokerClient, BrokerContext};
     use crate::hubbot_tool_definitions;
@@ -4641,5 +4868,79 @@ mod tests {
             evaluate_action(&empty_settings, &peers, false, false, false, false),
             DECISION_DENY
         );
+    }
+    fn preview_ctx() -> BrokerContext {
+        BrokerContext {
+            pending_approvals: vec![json!({
+                "id": 7,
+                "status": "pending",
+                "title": "배포 승인",
+                "requester_alias": "헌터",
+                "source_room_id": "direct:abc-123",
+                "summary": "프로덕션 배포를 승인해 주세요.",
+                "options": ["지금 배포", "내일 배포"]
+            })],
+            ..BrokerContext::default()
+        }
+    }
+
+    #[test]
+    fn decide_approval_preview_renders_full_sanitized_card_with_kr_decision() {
+        let peers: Vec<PeerInfo> = Vec::new();
+        let ctx = preview_ctx();
+        let lines = action_preview_lines_with_context(
+            &decide_action(7, "reject", None),
+            &peers,
+            Some(&ctx),
+        );
+        let joined = lines.join("\n");
+        assert!(joined.contains("카드 제목: 배포 승인"), "lines: {joined}");
+        assert!(joined.contains("요청자: 헌터"), "lines: {joined}");
+        assert!(joined.contains("관련 방: 1:1 대화방"), "lines: {joined}");
+        assert!(
+            !joined.contains("direct:"),
+            "raw room id must not leak: {joined}"
+        );
+        assert!(joined.contains("요약: 프로덕션 배포를 승인해 주세요."));
+        assert!(joined.contains("선택지: 지금 배포 / 내일 배포"));
+        assert!(joined.contains("결정: 거절"));
+
+        let summary =
+            action_summary_with_context(&decide_action(7, "approve", None), &peers, Some(&ctx));
+        assert!(
+            summary.contains("승인 카드 #7 「배포 승인」"),
+            "summary: {summary}"
+        );
+        assert!(summary.contains("승인합니다"));
+
+        // Legacy two-argument wrappers stay backward compatible.
+        let legacy = action_preview_lines(&decide_action(7, "revise", None), &peers);
+        assert!(legacy.join("\n").contains("결정: 수정 요청"));
+        assert_eq!(
+            action_summary(&decide_action(7, "approve", None), &peers),
+            action_summary_with_context(&decide_action(7, "approve", None), &peers, None)
+        );
+    }
+
+    #[tokio::test]
+    async fn list_pending_approvals_returns_sanitized_pending_cards() {
+        let (client, _server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+        let ctx = preview_ctx();
+        let action = HubBotAction::ListPendingApprovals;
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data["count"], 1);
+        assert_eq!(result.data["approvals"][0]["title"], "배포 승인");
+        assert_eq!(result.data["approvals"][0]["requester"], "헌터");
+        assert_eq!(result.data["approvals"][0]["source_room"], "1:1 대화방");
+        assert_eq!(
+            result.data["approvals"][0]["options"],
+            json!(["지금 배포", "내일 배포"])
+        );
+
+        let empty = BrokerContext::default();
+        let none = execute_broker_action(&action, &client, &empty, "human").await;
+        assert!(none.ok);
+        assert_eq!(none.data["count"], 0);
     }
 }
