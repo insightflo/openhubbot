@@ -8,6 +8,7 @@ import re
 import sys
 import time
 import unittest
+import unittest.mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS_DIR = os.path.join(os.path.dirname(HERE), "scripts")
@@ -67,21 +68,24 @@ class TestAllPass(CanaryTestCase):
             "--rust-url", "http://127.0.0.1:{}".format(self.rust.server_address[1]),
             "--include-live-turn", "--verify-bot-report", "--json",
         ]
-        env = dict(os.environ, CLAUDE_PEERS_HUB_TOKEN=self.state.token)
-        old = os.environ
-        try:
-            os.environ.clear()
-            os.environ.update(env)
+        with unittest.mock.patch.dict(
+            os.environ, {"CLAUDE_PEERS_HUB_TOKEN": self.state.token}, clear=False
+        ):
             buf = io.StringIO()
             with contextlib.redirect_stdout(buf):
                 code = canary.main(argv)
-        finally:
-            os.environ.clear()
-            os.environ.update(old)
         self.assertEqual(code, 0)
         payload = json.loads(buf.getvalue())
         self.assertTrue(payload["all_ok"])
         self.assertEqual(len(payload["results"]), 5)
+
+    def test_cli_preserves_path_env(self):
+        # Regression: the CLI test used to alias os.environ and clear() it,
+        # wiping PATH for every later test in the pytest process.
+        path_before = os.environ.get("PATH")
+        self.test_cli_json_output_and_exit_code()
+        self.assertEqual(os.environ.get("PATH"), path_before)
+        self.assertNotIn("CLAUDE_PEERS_HUB_TOKEN", os.environ)
 
     def test_self_test_passes(self):
         buf = io.StringIO()
