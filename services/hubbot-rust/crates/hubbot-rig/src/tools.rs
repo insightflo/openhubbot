@@ -2347,15 +2347,11 @@ pub fn action_summary_with_context(
     }
     let peers = ctx.map(|ctx| parse_peer_infos(&ctx.peers));
     match action {
-        HubBotAction::CreateRoom { name, members, .. } => {
-            if let Some(peers) = &peers {
-                let labels = joined_labels(members, peers);
-                return format!(
-                    "그룹방 '{}'을(를) 만들고 참여자: {} 을(를) 초대합니다",
-                    clip_chars(name, 50),
-                    labels
-                );
-            }
+        HubBotAction::CreateRoom { name, .. } => {
+            // The participant roster is already rendered on a dedicated
+            // preview line right below ("참여자: …"), so the summary line
+            // stays clean.
+            return format!("그룹방 '{}'을(를) 만듭니다", clip_chars(name, 60));
         }
         HubBotAction::ListHostCapabilities { host_id } => {
             return match host_id {
@@ -2546,11 +2542,9 @@ fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
                 "재시작"
             }
         ),
-        HubBotAction::CreateRoom { name, members, .. } => format!(
-            "그룹방 '{}'을(를) 만들고 {}명을 초대합니다",
-            clip_chars(name, 50),
-            members.len()
-        ),
+        HubBotAction::CreateRoom { name, .. } => {
+            format!("그룹방 '{}'을(를) 만듭니다", clip_chars(name, 60))
+        }
         HubBotAction::CreateRoutine {
             title,
             schedule_kind,
@@ -7000,7 +6994,7 @@ mod tests {
         };
         let create_summary = action_summary_with_context(&create, &peers, Some(&ctx));
         assert!(
-            create_summary.contains("참여자: 리서처봇, 대표"),
+            create_summary.contains("그룹방 '전략방'을(를) 만듭니다"),
             "summary: {create_summary}"
         );
         let create_lines = action_preview_lines_with_context(&create, &peers, Some(&ctx));

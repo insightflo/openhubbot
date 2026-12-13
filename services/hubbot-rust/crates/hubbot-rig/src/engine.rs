@@ -46,6 +46,7 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: usize = 5;
+const MAX_HISTORY_MESSAGES: usize = 16;
 
 /// One uncached read-only call deferred from a round's action loop for
 /// concurrent execution: the original call slots, the action, and its
@@ -580,14 +581,40 @@ fn option_number_with_selection_verb(text: &str) -> bool {
 /// always produced by the system after tool calls, so a match here means the
 /// model few-shot-copied the pattern from history and nothing was staged.
 fn looks_like_unbacked_confirmation_reply(text: &str) -> bool {
-    if text.contains("실행 전 확인이 필요합니다") || text.contains("✅ 확인 · 바로 실행")
+    if text.contains("실행 전 확인이 필요합니다")
+        || text.contains("✅ 확인 · 바로 실행")
+        || text.contains("[이전 확인 안내]")
     {
         return true;
     }
-    text.contains('🔎')
+    if text.contains('🔎')
         && (text.contains("확인해 주시면")
             || text.contains("진행할까요")
             || text.contains("바로 실행"))
+    {
+        return true;
+    }
+    // Structured preview shapes only count when the same text also carries a
+    // preview action-verb or confirm-ask. Read-only answers (host capability
+    // or room rosters) legitimately render "호스트:/CLI:" or
+    // "방 이름:/참여자:" labels without any verb and must never trigger the
+    // fake-confirmation retry.
+    let has_preview_verb_or_ask = text.contains("추가합니다")
+        || text.contains("등록합니다")
+        || text.contains("만듭니다")
+        || text.contains("생성합니다")
+        || text.contains("초대합니다")
+        || text.contains("배정합니다")
+        || text.contains("확인해 주시면")
+        || text.contains("진행할까요")
+        || text.contains("바로 실행");
+    let has_structured_preview_fields = (text.contains("호스트:")
+        && (text.contains("CLI:")
+            || text.contains("새 봇 별칭:")
+            || text.contains("하위 에이전트:")))
+        || (text.contains("방 이름:")
+            && (text.contains("초기 참여자:") || text.contains("참여자:")));
+    has_preview_verb_or_ask && has_structured_preview_fields
 }
 
 /// Whether the CURRENT user turn explicitly asked to omit the revise note
@@ -3463,44 +3490,17 @@ fn history_row_is_assistant(row: &Value) -> bool {
     from == crate::tools::HUBBOT_ID
 }
 
-/// Collapse a prior assistant confirmation-card message into a compact
-/// neutral summary. Staged cards land verbatim in `recent_messages` as
-/// "🔎 실행 전 확인이 필요합니다. …\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
-/// keeping that boilerplate in the prompt few-shot-conditions real models
-/// into writing fake confirmation cards as plain text without tool calls.
-/// A bare "[선택지]" alone is not enough (bot decision menus use it too);
-/// the confirmation header or a "[선택지]" paired with "✅ 확인" must appear.
-fn sanitize_history_assistant_message(text: &str) -> Option<String> {
-    let has_header = text.contains("실행 전 확인이 필요합니다");
-    let has_choice_menu = text.contains("[선택지]") && text.contains("✅ 확인");
-    if !has_header && !has_choice_menu {
-        return None;
-    }
-    let mut cleaned = strip_trailing_choice_blocks(text);
-    if !has_header {
-        return Some(clip_chars(
-            &format!("[이전 확인 안내] {}", cleaned.trim()),
-            240,
-        ));
-    }
-    // Drop the header line(s): "🔎 실행 전 확인이 필요합니다." plus the
-    // "(총 N건 일괄 실행)" variant and any immediately following warning
-    // lines so only the proposed-action content survives.
-    let body: Vec<&str> = cleaned
-        .lines()
-        .skip_while(|line| {
-            let line = line.trim();
-            line.starts_with("🔎")
-                || line.starts_with("⚠️")
-                || line.is_empty()
-                || line.contains("실행 전 확인이 필요합니다")
-        })
-        .collect::<Vec<_>>();
-    cleaned = body.join("\n").trim().to_owned();
-    if cleaned.is_empty() {
-        return Some("[이전 확인 안내] (내용 없음)".to_owned());
-    }
-    Some(clip_chars(&format!("[이전 확인 안내] {}", cleaned), 240))
+/// Whether a historical assistant message is an intermediate staged
+/// confirmation prompt (or the r3-era neutralized `[이전 확인 안내]`
+/// stand-in). Such rows are dropped from the LLM prompt entirely: any
+/// confirmation-prompt text kept as an `assistant` turn few-shot-conditions
+/// real models into mimicking the preview text without calling the tool.
+/// Execution summaries ("✅ 확인된 N건을 모두 실행했습니다…") never match and
+/// are always retained.
+fn is_history_confirmation_prompt(text: &str) -> bool {
+    text.contains("실행 전 확인이 필요합니다")
+        || text.contains("✅ 확인 · 바로 실행")
+        || text.starts_with("[이전 확인 안내]")
 }
 
 fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
@@ -3530,14 +3530,30 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
     if filtered.iter().any(|(_, id, _, _)| id.is_some()) {
         filtered.sort_by_key(|(idx, id, _, _)| (id.is_some(), id.unwrap_or(0), *idx));
     }
-    let start = filtered.len().saturating_sub(16);
-    filtered[start..]
+    // Pair-drop intermediate confirmation prompts together with the bare
+    // user acknowledgement (or cancellation) that immediately follows, over
+    // the FULL ordered rows and BEFORE the window slice, so a window-edge
+    // orphan ack is dropped too. Any other kept row resets the pairing.
+    let mut kept: Vec<(&str, bool)> = Vec::with_capacity(filtered.len());
+    let mut prev_was_conf_prompt = false;
+    for (_, _, text, is_assistant) in &filtered {
+        if *is_assistant && is_history_confirmation_prompt(text) {
+            prev_was_conf_prompt = true;
+            continue;
+        }
+        if !*is_assistant && prev_was_conf_prompt && (is_confirm_text(text) || is_cancel_text(text))
+        {
+            prev_was_conf_prompt = false;
+            continue;
+        }
+        kept.push((text.as_str(), *is_assistant));
+        prev_was_conf_prompt = false;
+    }
+    let start = kept.len().saturating_sub(MAX_HISTORY_MESSAGES);
+    kept[start..]
         .iter()
-        .map(|(_, _, text, is_assistant)| {
+        .map(|(text, is_assistant)| {
             let clipped = clip_chars(text, 1_500);
-            if *is_assistant && let Some(sanitized) = sanitize_history_assistant_message(&clipped) {
-                return LlmMessage::assistant(sanitized);
-            }
             if *is_assistant {
                 LlmMessage::assistant(clipped)
             } else {
@@ -5152,6 +5168,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn neutralized_confirmation_mimicry_retries_once_and_stages_cli_bot() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_text(
+                            "[이전 확인 안내] 호스트 'OpenBot-Mac'에 codex CLI 봇 '코덱스비서'을(를) 추가합니다",
+                        ),
+                    )
+                } else {
+                    assert!(
+                        request.body.contains("확인 문구를 직접 쓰지 말고"),
+                        "corrective nudge must reach the model: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_tool(&[(
+                            "add_host_cli_bot",
+                            json!({"host_id": "랩 호스트", "alias": "코덱스비서", "cli": "codex"}),
+                        )]),
+                    )
+                }
+            })
+            .await
+        };
+        let peers = json!({
+            "peers": [
+                {
+                    "id": "host-9",
+                    "alias": "Lab-Host",
+                    "display_name": "랩 호스트",
+                    "kind": "openbot-host",
+                    "status": "online",
+                    "agents": [],
+                    "host_capabilities": {
+                        "installed_clis": [
+                            {"cli": "claude", "installed": true},
+                            {"cli": "codex", "installed": true}
+                        ]
+                    }
+                }
+            ]
+        });
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": peers["peers"].clone()}))
+            } else if request.path == "/api/peers" {
+                (200, peers.clone())
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "코덱스 CLI 봇 하나 추가해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(
+            response.staged,
+            "retry must stage the real tool: {response:?}"
+        );
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn read_only_capability_answer_with_structured_fields_ships_without_retry() {
+        // A read-only list_host_capabilities turn whose final answer formats
+        // "호스트:/CLI:" labels is a legitimate roster answer, not a fake
+        // confirmation card: it must ship cleanly in exactly 2 LLM calls
+        // with zero corrective-retry nudge.
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_tool(&[("list_host_capabilities", json!({}))]),
+                    )
+                } else {
+                    assert!(
+                        !request.body.contains("확인 문구를 직접 쓰지 말고"),
+                        "no corrective nudge may be sent: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_text("호스트: OpenBot-Mac\nCLI: codex, claude"),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.path == "/api/peers" {
+                (
+                    200,
+                    json!({
+                        "peers": [
+                            {
+                                "id": "host-9",
+                                "display_name": "랩 호스트",
+                                "kind": "openbot-host",
+                                "status": "online",
+                                "agents": [],
+                                "host_capabilities": {"installed_clis": [{"cli": "claude", "installed": true}]}
+                            }
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "호스트에 뭐 설치되어 있어?",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "turn stays ok: {response:?}");
+        assert!(!response.staged, "read-only tool must auto-execute");
+        assert_eq!(llm.requests().len(), 2, "zero retry nudge expected");
+        assert!(
+            response.text.contains("호스트: OpenBot-Mac"),
+            "structured answer must ship verbatim: {}",
+            response.text
+        );
+    }
+
+    #[tokio::test]
     async fn revise_decision_refused_when_user_explicitly_says_without_note_even_if_llm_fabricates_note()
      {
         let llm = MockHttpServer::start(move |_| {
@@ -5205,39 +5365,103 @@ mod tests {
         );
     }
 
+    fn hubbot_row(role: &str, text: &str) -> Value {
+        json!({"role": role, "content": text})
+    }
+
     #[test]
-    fn sanitize_history_assistant_message_strips_confirmation_boilerplate() {
-        let card = "🔎 실행 전 확인이 필요합니다.\n방 만들기 grp:ops (참여자 bot-11)\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
-        let sanitized = sanitize_history_assistant_message(card).expect("card must be sanitized");
-        assert!(sanitized.starts_with("[이전 확인 안내] "), "{sanitized}");
-        assert!(
-            sanitized.contains("grp:ops"),
-            "proposed action survives: {sanitized}"
-        );
-        assert!(
-            !sanitized.contains("실행 전 확인이 필요합니다"),
-            "{sanitized}"
-        );
-        assert!(!sanitized.contains("[선택지]"), "{sanitized}");
-        assert!(!sanitized.contains("✅"), "{sanitized}");
-
-        let batch = "🔎 실행 전 확인이 필요합니다. (총 2건 일괄 실행)\n1. 방 만들기\n2. 업무 배정\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소";
-        let sanitized = sanitize_history_assistant_message(batch).expect("batch sanitized");
-        assert!(sanitized.contains("방 만들기"), "{sanitized}");
-        assert!(!sanitized.contains("총 2건"), "{sanitized}");
-
-        // A bare decision-card menu (no confirmation header) is untouched.
+    fn history_messages_pair_drops_confirmation_prompts_and_bare_acks() {
+        let rows = vec![
+            hubbot_row("user", "운영방 만들어줘"),
+            hubbot_row(
+                "assistant",
+                "🔎 실행 전 확인이 필요합니다.\n그룹방 '운영방'을(를) 만듭니다\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소",
+            ),
+            hubbot_row("user", "확인"),
+            hubbot_row(
+                "assistant",
+                "✅ 확인된 1건을 모두 실행했습니다.\n그룹방 '운영방'을(를) 만들었습니다.",
+            ),
+            hubbot_row("user", "참여자에 봇도 넣어줄래? 방 이름은 유지하고"),
+            // r3-era neutralized stand-in: also a confirmation prompt.
+            hubbot_row("assistant", "[이전 확인 안내] 업무 배정 task:7 → 리서처봇"),
+            hubbot_row("user", "진행해"),
+        ];
+        let parsed = history_messages(&rows);
+        // Card+ack pairs are dropped; request, execution summary and the
+        // non-bare follow-up all survive.
+        assert_eq!(parsed.len(), 3, "{parsed:?}");
+        assert_eq!(parsed[0].content, "운영방 만들어줘");
         assert_eq!(
-            sanitize_history_assistant_message("[선택지]\n1. 승인\n2. 반려"),
-            None
+            parsed[1].content,
+            "✅ 확인된 1건을 모두 실행했습니다.\n그룹방 '운영방'을(를) 만들었습니다."
         );
-        assert_eq!(sanitize_history_assistant_message("평범한 이전 답변"), None);
+        assert_eq!(
+            parsed[2].content,
+            "참여자에 봇도 넣어줄래? 방 이름은 유지하고"
+        );
+        assert!(
+            parsed.iter().all(|msg| {
+                !msg.content.contains("확인이 필요합니다")
+                    && !msg.content.contains("[이전 확인 안내]")
+                    && !msg.content.contains("[선택지]")
+            }),
+            "no confirmation boilerplate may survive: {parsed:?}"
+        );
+    }
 
-        // The ~240-char clip keeps the prompt compact.
-        let long_body = format!("🔎 실행 전 확인이 필요합니다.\n{}", "긴내용".repeat(200));
-        let sanitized =
-            sanitize_history_assistant_message(&long_body).expect("long card sanitized");
-        assert!(sanitized.chars().count() <= 241, "{sanitized}");
+    #[test]
+    fn history_messages_pair_drops_cancellation_ack_pair() {
+        let rows = vec![
+            hubbot_row("user", "업무 배정해줘"),
+            hubbot_row(
+                "assistant",
+                "🔎 실행 전 확인이 필요합니다.\n업무 배정 task:7\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소",
+            ),
+            hubbot_row("user", "취소"),
+            hubbot_row("assistant", "취소했습니다."),
+        ];
+        let parsed = history_messages(&rows);
+        assert_eq!(parsed.len(), 2, "{parsed:?}");
+        assert_eq!(parsed[0].content, "업무 배정해줘");
+        assert_eq!(parsed[1].content, "취소했습니다.");
+    }
+
+    #[test]
+    fn history_messages_drops_window_edge_orphan_ack() {
+        // 16 fillers, then a confirmation prompt whose card falls outside the
+        // 16-row window, then a bare ack. Pair-drop runs BEFORE the window
+        // slice, so the orphan trailing ack must disappear too.
+        let mut rows: Vec<Value> = (1..=16)
+            .map(|id| hubbot_row("user", &format!("filler-{id}")))
+            .collect();
+        rows.push(hubbot_row(
+            "assistant",
+            "🔎 실행 전 확인이 필요합니다.\n방 만들기\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소",
+        ));
+        rows.push(hubbot_row("user", "확인"));
+        let parsed = history_messages(&rows);
+        assert_eq!(parsed.len(), 16, "{parsed:?}");
+        assert_eq!(parsed[15].content, "filler-16");
+        assert!(
+            !parsed.iter().any(|msg| msg.content == "확인"),
+            "orphan bare ack must be dropped: {parsed:?}"
+        );
+    }
+
+    #[test]
+    fn history_messages_drops_voice_variant_confirmation_prompt() {
+        let rows = vec![
+            hubbot_row("user", "방 만들어줘"),
+            hubbot_row(
+                "assistant",
+                "🔎 실행 전 확인이 필요합니다.\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소",
+            ),
+            hubbot_row("user", "okay"),
+        ];
+        let parsed = history_messages(&rows);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert_eq!(parsed[0].content, "방 만들어줘");
     }
 
     #[test]
@@ -5253,6 +5477,25 @@ mod tests {
             "확인된 업무 목록을 정리해 드릴게요."
         ));
         assert!(!looks_like_unbacked_confirmation_reply(""));
+
+        // Read-only roster answers never carry a preview verb or confirm-ask,
+        // so the structured field labels alone must NOT trigger the retry.
+        assert!(!looks_like_unbacked_confirmation_reply(
+            "호스트: OpenBot-Mac\nCLI: codex, claude"
+        ));
+        assert!(!looks_like_unbacked_confirmation_reply(
+            "방 이름: 해커톤 진행방\n참여자: 헌터, 맥대표"
+        ));
+
+        // S11c mimicry: the neutralized history stand-in prefix has zero
+        // legitimate sources now, so it triggers unconditionally.
+        assert!(looks_like_unbacked_confirmation_reply(
+            "[이전 확인 안내] 호스트 'OpenBot-Mac'에 codex CLI 봇 '코덱스비서'을(를) 추가합니다"
+        ));
+        // Structured preview fields paired with a preview verb do trigger.
+        assert!(looks_like_unbacked_confirmation_reply(
+            "호스트 'OpenBot-Mac'에 '코덱스비서' 봇을 추가합니다\n호스트: OpenBot-Mac\nCLI: codex\n새 봇 별칭: 코덱스비서"
+        ));
     }
 
     #[test]
