@@ -123,7 +123,7 @@ class TestCheck1Failures(CanaryTestCase):
 
     def test_direct_hubbot_only_recent_messages_pass(self):
         self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": [
-            {"room_id": "direct:hubbot", "text": "hi"} for _ in range(12)]}
+            {"room_id": "direct:hubbot", "text": "hi"} for _ in range(24)]}
         r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
         self.assertTrue(r["ok"], msg=r["detail"])
 
@@ -135,12 +135,13 @@ class TestCheck1Failures(CanaryTestCase):
         self.assertFalse(r["ok"])
         self.assertIn("grp:other", r["detail"])
 
-    def test_fails_when_recent_messages_over_15(self):
+    def test_fails_when_recent_messages_over_28(self):
         self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": [
-            {"room_id": "direct:hubbot", "text": "hi"} for _ in range(16)]}
+            {"room_id": "direct:hubbot", "text": "hi"} for _ in range(29)]}
         r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
         self.assertFalse(r["ok"])
         self.assertIn("recent_messages", r["detail"])
+        self.assertIn("(expected <= 28)", r["detail"])
 
     def test_fails_when_recent_messages_not_a_list(self):
         self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": "nope"}
