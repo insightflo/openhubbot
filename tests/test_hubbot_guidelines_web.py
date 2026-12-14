@@ -148,6 +148,12 @@ class HubBotGuidelinesStaticTests(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertIn(f"'{key}'", keys_line)
 
+    def test_seed_availability_flag_is_declared(self) -> None:
+        declaration = "let hubBotDefaultGuidelinesSeedAvailable = true;"
+        use = "const seedable = show && hubBotDefaultGuidelinesSeedAvailable"
+        self.assertEqual(self.html.count(declaration), 1)
+        self.assertLess(self.html.index(declaration), self.html.index(use))
+
     def test_guidelines_and_seed_wiring_and_fail_open(self) -> None:
         for token in (
             "function hubBotDefaultGuidelines(cfg)",
