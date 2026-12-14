@@ -3754,13 +3754,21 @@ function handleHubBotSendMessage(input: {
 const HUBBOT_BOT_REPLY_WINDOW_MS = 60 * 60_000;
 const HUBBOT_BOT_REPLY_MAX_PER_OUTREACH = 2;
 const HUBBOT_BOT_REPLY_FALLBACK_WINDOW_MS = 10 * 60_000;
+const HUBBOT_PROACTIVE_REPORT_WINDOW_MS = 60 * 60_000;
+const HUBBOT_PROACTIVE_REPORT_MAX_PER_WINDOW = 3;
+const HUBBOT_PROACTIVE_REPORT_DEDUP_MS = 60_000;
 
 /**
- * Bounded bot → HubBot reply intake.
+ * Bounded bot → HubBot report intake.
  *
- * A bot may only answer HubBot when HubBot actually reached out to it, and at
- * most twice per outreach. Everything else keeps the historical
- * `hubbot_human_only` rejection so bot-to-bot ping-pong is impossible.
+ * 1. Outreach-reply path: when HubBot reached out to the bot within the reply
+ *    window, allow up to 2 replies per outreach (`accepted_as: "bot_report"`).
+ * 2. Proactive path: when there is no prior outreach, allow registered
+ *    assignable agent bots to submit unsolicited reports/alerts bounded to
+ *    3 per 60 minutes with a 60s duplicate-text cooldown
+ *    (`accepted_as: "bot_proactive_report"`).
+ *
+ * HubBot NEVER replies directly back to the bot on either path (zero-loop).
  */
 function handleHubBotBotReport(input: {
   from_id: string;
@@ -3780,13 +3788,82 @@ function handleHubBotBotReport(input: {
 } {
   const outreach = resolveHubBotOutreach(input.from_id, input.reply_to_id);
   if (!outreach) {
-    return { ok: false, error: "hubbot_human_only: only human operators can message HubBot (bot-to-bot ping-pong is blocked)" };
+    // Guard 1: Registered assignable agent bots only (no unknown senders,
+    // no HubBot self, no host containers, no human peers via this branch).
+    const peer = db.query(
+      "SELECT id, kind, role FROM peers WHERE id = ?",
+    ).get(input.from_id) as { id: string; kind: string | null; role: string | null } | null;
+    const peerKind = String(peer?.kind ?? "").trim().toLowerCase();
+    const peerRole = String(peer?.role ?? "").trim().toLowerCase();
+    if (
+      !peer
+      || peer.id === HUBBOT_ID
+      || peerKind === "openbot-host"
+      || peerKind.endsWith("-host")
+      || peerKind === "human"
+      || peerRole === "human"
+    ) {
+      return {
+        ok: false,
+        error: "hubbot_human_only: only registered agent bots or human operators can message HubBot",
+      };
+    }
+
+    // Guard 2: Per-bot sliding-window rate limit (3 / 60m) + 60s duplicate dedup.
+    const nowMs = Date.now();
+    const windowCutoff = new Date(nowMs - HUBBOT_PROACTIVE_REPORT_WINDOW_MS).toISOString();
+    const dedupCutoffMs = nowMs - HUBBOT_PROACTIVE_REPORT_DEDUP_MS;
+    const recentProactive = db.query(
+      `SELECT text, sent_at FROM messages
+       WHERE from_id = ? AND to_id = ? AND reply_to_id IS NULL AND sent_at >= ?`,
+    ).all(input.from_id, HUBBOT_ID, windowCutoff) as Array<{ text: string | null; sent_at: string }>;
+    const trimmedText = text.trim();
+    const hasRecentDuplicate = recentProactive.some((row) => {
+      const sentMs = Date.parse(row.sent_at);
+      return (row.text ?? "").trim() === trimmedText && Number.isFinite(sentMs) && sentMs >= dedupCutoffMs;
+    });
+    if (hasRecentDuplicate || recentProactive.length >= HUBBOT_PROACTIVE_REPORT_MAX_PER_WINDOW) {
+      return {
+        ok: false,
+        error: "hubbot_bot_report_rate_limited: proactive bot reports to HubBot are limited to 3 per 60 minutes (duplicate cooldown 60s)",
+      };
+    }
+
+    const id = insertMessageRow(
+      input.from_id,
+      HUBBOT_ID,
+      text,
+      input.from_alias,
+      "peer",
+      input.attachments,
+      `direct:${input.from_id}`,
+      null,
+    );
+    markMessageDelivered(id);
+    broadcastDashboardMessage(id);
+    broadcastSnapshot();
+    const botName = hubBotPeerLabel(input.from_id) || input.from_alias || input.from_id;
+    void processHubBotBotReport({
+      botId: input.from_id,
+      botName,
+      text,
+      reportMessageId: id,
+      roomId: `direct:${input.from_id}`,
+    });
+    return {
+      ok: true,
+      message_id: id,
+      to_id: HUBBOT_ID,
+      to_alias: HUBBOT_NAME,
+      room_id: HUBBOT_ROOM_ID,
+      accepted_as: "bot_proactive_report",
+    };
   }
   const cutoff = outreach.sent_at
     || new Date(Date.now() - HUBBOT_BOT_REPLY_FALLBACK_WINDOW_MS).toISOString();
   const counted = db.query(
     `SELECT COUNT(*) AS n FROM messages
-     WHERE from_id = ? AND to_id = ? AND sent_at >= ?`,
+     WHERE from_id = ? AND to_id = ? AND reply_to_id IS NOT NULL AND sent_at >= ?`,
   ).get(input.from_id, HUBBOT_ID, cutoff) as { n: number } | null;
   if ((Number(counted?.n ?? 0) || 0) >= HUBBOT_BOT_REPLY_MAX_PER_OUTREACH) {
     return { ok: false, error: "hubbot_human_only: only human operators can message HubBot (bot-to-bot ping-pong is blocked)" };
@@ -3954,6 +4031,18 @@ const HUBBOT_HISTORY_NOISE_PREFIXES = [
   "⚠️ [작업 중단",
 ];
 const HUBBOT_HISTORY_NOISE_CONTAINS = ["작업을 끊지 않고 계속 진행 중", "별도 작업 세션(#"];
+const HUBBOT_TRANSIENT_FILLER_MARKERS = [
+  "확인·처리할 항목이 많아 별도 작업 세션",
+  "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요",
+  "작업을 끊지 않고 계속 진행 중",
+  "끊지 않고 계속 확인 중",
+];
+
+function isHubBotTransientFillerText(text: string): boolean {
+  const trimmed = (text ?? "").trim();
+  if (!trimmed) return false;
+  return HUBBOT_TRANSIENT_FILLER_MARKERS.some((marker) => trimmed.includes(marker));
+}
 
 function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   if (fromId !== HUBBOT_ID) return false;
@@ -3963,22 +4052,28 @@ function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
 }
 
-function recentHubBotHistory(limit = 16): Array<{ role: "assistant" | "user"; content: string }> {
-  const safeLimit = Math.max(1, Math.min(32, Math.floor(limit)));
+function recentHubBotHistory(limit = 24): Array<{ id: number; role: "assistant" | "user"; content: string; sent_at: string }> {
+  const safeLimit = Math.max(1, Math.min(64, Math.floor(limit)));
   // Wider raw window straight from `messages` (loadHistory itself stays
-  // unchanged); automated work-session reports are filtered out so the chat
-  // session history only carries human-relevant conversation.
-  const rawLimit = Math.min(64, safeLimit * 3);
+  // unchanged); automated work-session reports and transient detach/progress
+  // fillers are filtered out so the chat session history only carries
+  // human-relevant conversation.
+  const rawLimit = Math.max(safeLimit * 4, 96);
   const rawRows = db.query(
     "SELECT id, from_id, text, sent_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
   ).all(HUBBOT_ROOM_ID, rawLimit) as Array<{ id: number; from_id: string; text: string; sent_at: string }>;
   const clean = rawRows
-    .filter((row) => (row.text ?? "").trim() && !isHubBotHistoryNoise(row.from_id, row.text))
+    .filter((row) => {
+      const text = row.text ?? "";
+      return Boolean(text.trim()) && !isHubBotHistoryNoise(row.from_id, text) && !isHubBotTransientFillerText(text);
+    })
     .slice(0, safeLimit)
     .sort((a, b) => a.id - b.id);
   return clean.map((row) => ({
+    id: row.id,
     role: row.from_id === HUBBOT_ID ? "assistant" as const : "user" as const,
     content: row.text.slice(0, 2000),
+    sent_at: row.sent_at,
   }));
 }
 
@@ -4043,7 +4138,7 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
 }
 
 /** Context diet: only the last N `direct:hubbot` messages, each clipped. */
-const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES = 12;
+const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES = 24;
 const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS = 320;
 const HUBBOT_INTERNAL_CONTEXT_DONE_TASKS = 5;
 const HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS = 280;
@@ -4078,10 +4173,14 @@ type SlimContextMessage = {
 
 function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES): SlimContextMessage[] {
   const safeLimit = Math.min(50, Math.max(1, Math.round(limit)));
+  const rawLimit = Math.max(safeLimit * 3, 64);
   const rows = db.query(
     `${messageProjection} WHERE m.room_id = ? ORDER BY m.id DESC LIMIT ?`,
-  ).all(HUBBOT_ROOM_ID, safeLimit) as MessageRow[];
-  return rows.map((row) => {
+  ).all(HUBBOT_ROOM_ID, rawLimit) as MessageRow[];
+  const cleanRows = rows
+    .filter((row) => !isHubBotTransientFillerText(row.text ?? ""))
+    .slice(0, safeLimit);
+  return cleanRows.map((row) => {
     const entry: SlimContextMessage = {
       id: row.id,
       from_id: row.from_id,
@@ -4590,7 +4689,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         voice_call: voiceCall,
         config,
         mode,
-        history: recentHubBotHistory(16),
+        history: recentHubBotHistory(24),
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       if (turn.superseded()) return;
       let fallbackReason = "";
@@ -5449,7 +5548,7 @@ async function runManualHubBotInspection(
       voice_call: false,
       config,
       mode: deriveHubBotMode(config),
-      history: recentHubBotHistory(16),
+      history: recentHubBotHistory(24),
     }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
     if (rustResult.ok && rustResult.status >= 200 && rustResult.status < 300) {
       const data = rustResult.data;
@@ -18988,7 +19087,8 @@ async function route(req: Request, url: URL): Promise<Response> {
                 voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
               });
               if (!hubBotResult.ok) {
-                return Response.json({ error: hubBotResult.error }, { status: 400 });
+                const status = (hubBotResult.error ?? "").startsWith("hubbot_bot_report_rate_limited") ? 429 : 400;
+                return Response.json({ error: hubBotResult.error }, { status });
               }
               return Response.json({
                 ok: true,
@@ -19096,7 +19196,8 @@ async function route(req: Request, url: URL): Promise<Response> {
               voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
             });
             if (!hubBotResult.ok) {
-              return Response.json({ error: hubBotResult.error }, { status: 400 });
+              const status = (hubBotResult.error ?? "").startsWith("hubbot_bot_report_rate_limited") ? 429 : 400;
+              return Response.json({ error: hubBotResult.error }, { status });
             }
             return Response.json({
               ok: true,

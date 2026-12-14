@@ -3131,15 +3131,136 @@ class BotToHubBotReportTests(HubBotOpsTestCase):
         self.assertIsNotNone(row)
         return int(row[0])
 
-    def test_unsolicited_bot_message_is_still_rejected(self) -> None:
+    def test_proactive_bot_report_accepted_relayed_and_rate_limited(self) -> None:
+        self.create_peer("ceo", role="human")
         bot = self.create_peer("Hunter")
+
+        # 1. First unsolicited report from a registered agent bot succeeds.
         status, payload = self.request(
             "POST",
             "/api/messages",
-            {"from_id": bot, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "그냥 끼어들기"},
+            {"from_id": bot, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "배포 헬스체크 실패 감지"},
         )
-        self.assertEqual(status, 400, payload)
-        self.assertIn("hubbot_human_only", str(payload.get("error")))
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_proactive_report")
+
+        # Stored in bot's own direct room with reply_to_id IS NULL.
+        stored = self.sqlite_one(
+            "SELECT to_id, room_id, reply_to_id FROM messages WHERE id = ?",
+            (int(payload["id"]),),
+        )
+        self.assertIsNotNone(stored)
+        self.assertEqual(stored[0], "hubbot")
+        self.assertEqual(stored[1], f"direct:{bot}")
+        self.assertIsNone(stored[2])
+
+        # Relayed to CEO in direct:hubbot without replying back to the bot.
+        ceo_messages = self.messages("direct:hubbot")
+        relays = [m for m in ceo_messages if m.get("from_id") == "hubbot" and "보고 도착" in str(m.get("text"))]
+        self.assertEqual(len(relays), 1, ceo_messages)
+        self.assertIn("Hunter", relays[0]["text"])
+        self.assertIn("배포 헬스체크 실패 감지", relays[0]["text"])
+        to_bot = self.sqlite_one(
+            "SELECT COUNT(*) FROM messages WHERE from_id = 'hubbot' AND to_id = ?",
+            (bot,),
+        )
+        self.assertEqual(int(to_bot[0]), 0)
+
+        # 2. Duplicate identical proactive report within 60s returns HTTP 429.
+        dup_status, dup_payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "  배포 헬스체크 실패 감지  "},
+        )
+        self.assertEqual(dup_status, 429, dup_payload)
+        self.assertIn("hubbot_bot_report_rate_limited", str(dup_payload.get("error")))
+
+        # 3. 2nd & 3rd distinct proactive reports succeed; 4th within 60m returns HTTP 429.
+        for idx, text in enumerate(("오류율 12% 상승", "자동 롤백 완료"), start=2):
+            st, body = self.request(
+                "POST",
+                "/api/messages",
+                {"from_id": bot, "to_id": "hubbot", "room_id": "direct:hubbot", "text": text},
+            )
+            self.assertEqual(st, 201, (idx, body))
+            self.assertEqual(body.get("accepted_as"), "bot_proactive_report")
+
+        fourth_status, fourth_payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "네 번째 별도 보고"},
+        )
+        self.assertEqual(fourth_status, 429, fourth_payload)
+        self.assertIn("hubbot_bot_report_rate_limited", str(fourth_payload.get("error")))
+
+        # Zero loop invariant: HubBot still never sent anything back to the bot.
+        to_bot_after = self.sqlite_one(
+            "SELECT COUNT(*) FROM messages WHERE from_id = 'hubbot' AND to_id = ?",
+            (bot,),
+        )
+        self.assertEqual(int(to_bot_after[0]), 0)
+
+        # Proactive reports (reply_to_id IS NULL) must NOT consume subsequent outreach-reply slots.
+        outreach_id = self._outreach(bot, "롤백 후 상태 재확인 부탁")
+        for idx, reply_text in enumerate(("정상 복구 1차 확인", "정상 복구 2차 확인"), start=1):
+            st, body = self.request(
+                "POST",
+                "/api/messages",
+                {
+                    "from_id": bot,
+                    "to_id": "hubbot",
+                    "room_id": "direct:hubbot",
+                    "text": reply_text,
+                    "reply_to_id": outreach_id,
+                },
+            )
+            self.assertEqual(st, 201, (idx, body))
+            self.assertEqual(body.get("accepted_as"), "bot_report")
+
+    def test_unsolicited_host_and_unknown_senders_are_rejected_with_400(self) -> None:
+        host = self.register_host("ServerHost")
+        custom_host = self.create_peer("EdgeHost")
+        self.sqlite_exec("UPDATE peers SET kind = 'worker-host' WHERE id = ?", (custom_host,))
+
+        # Host peers are rejected with HTTP 400 + hubbot_human_only on /api/messages.
+        for sender in (host, custom_host):
+            with self.subTest(endpoint="/api/messages", sender=sender):
+                status, payload = self.request(
+                    "POST",
+                    "/api/messages",
+                    {"from_id": sender, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "그냥 끼어들기"},
+                )
+                self.assertEqual(status, 400, payload)
+                self.assertIn("hubbot_human_only", str(payload.get("error")))
+
+        # Unknown sender is rejected on both /api/messages (404 peer_not_found)
+        # and /send-message (HTTP 200 ok=False + hubbot_human_only via Guard 1).
+        unknown_status, unknown_payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "unknown-ghost-bot", "to_id": "hubbot", "room_id": "direct:hubbot", "text": "그냥 끼어들기"},
+        )
+        self.assertEqual(unknown_status, 404, unknown_payload)
+
+        send_status, send_payload = self.request(
+            "POST",
+            "/send-message",
+            {"from_id": "unknown-ghost-bot", "to_id": "hubbot", "room_id": "direct:hubbot", "text": "그냥 끼어들기"},
+        )
+        self.assertEqual(send_status, 200, send_payload)
+        self.assertIs(send_payload.get("ok"), False, send_payload)
+        self.assertIn("hubbot_human_only", str(send_payload.get("error")))
+
+        # Empty-string peer.kind does not trip .endsWith("-host") and works safely.
+        blank_kind_bot = self.create_peer("BlankKindBot")
+        self.sqlite_exec("UPDATE peers SET kind = '' WHERE id = ?", (blank_kind_bot,))
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": blank_kind_bot, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "빈 kind 안전 보고"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_proactive_report")
 
     def test_bounded_reply_relays_to_ceo_without_answering_back(self) -> None:
         bot = self.create_peer("Hunter")
