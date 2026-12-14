@@ -1154,6 +1154,21 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .hubbot-needs-acts{flex:0 0 auto;display:flex;align-items:center;gap:5px;flex-wrap:nowrap}
 .hubbot-needs-bar .hubbot-needs-pill{min-height:24px;padding:2px 8px;border-radius:var(--r-pill);border:1px solid var(--warn-border);background:transparent;color:inherit;font-size:10.5px;font-weight:700}
 .hubbot-needs-bar .hubbot-needs-pill.is-accent{border-color:var(--amber);background:color-mix(in srgb,var(--amber) 14%,transparent)}
+.hubbot-needs-bar .hubbot-stalled-chip{flex:0 0 auto;min-height:24px;padding:2px 9px;border-radius:var(--r-pill);border:1px solid var(--warn-border);background:color-mix(in srgb,var(--amber) 16%,transparent);color:inherit;font-size:10.5px;font-weight:750;white-space:nowrap;font-variant-numeric:tabular-nums;cursor:pointer}
+.hubbot-needs-bar .hubbot-stalled-chip[aria-expanded="true"]{border-color:var(--amber);background:color-mix(in srgb,var(--amber) 24%,transparent)}
+.hubbot-needs-bar .hubbot-stalled-chip[hidden]{display:none!important}
+.hubbot-stalled-popover{flex-shrink:0;display:grid;gap:6px;padding:8px 12px;border-bottom:1px solid var(--warn-border);background:var(--panel-card-bg);color:var(--text);max-height:220px;overflow-y:auto}
+.hubbot-stalled-popover[hidden]{display:none!important}
+.hubbot-stalled-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border:1px solid var(--border);border-radius:10px;background:var(--input-bg)}
+.hubbot-stalled-main{display:grid;gap:2px;min-width:0;flex:1 1 auto}
+.hubbot-stalled-title{display:flex;align-items:baseline;gap:6px;min-width:0;font-size:12px;font-weight:700;color:var(--text)}
+.hubbot-stalled-id{flex:0 0 auto;font-size:11px;font-weight:800;color:var(--amber);font-variant-numeric:tabular-nums}
+.hubbot-stalled-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hubbot-stalled-meta{font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.hubbot-stalled-acts{display:flex;align-items:center;gap:6px;flex:0 0 auto}
+.hubbot-stalled-act{min-height:26px;padding:3px 9px;border:1px solid var(--border);border-radius:var(--r-pill);background:var(--btn-bg);color:var(--text);font-size:11px;font-weight:700;white-space:nowrap;cursor:pointer}
+.hubbot-stalled-act.is-primary{border-color:var(--primary-border);background:var(--primary-bg);color:var(--primary-text)}
+.hubbot-stalled-act:focus-visible,.hubbot-stalled-chip:focus-visible{outline:2px solid var(--cyan);outline-offset:2px}
 .hubbot-needs-toggle{display:inline-flex;align-items:center;gap:4px;width:auto;min-height:24px;padding:2px 9px;border-radius:var(--r-pill);border:1px solid var(--warn-border);background:transparent;color:inherit;font-size:11px;font-weight:700;white-space:nowrap}
 .hubbot-needs-chev{font-size:12px;line-height:1}
 .hubbot-needs-dismiss{width:22px;height:22px;padding:0;border-radius:var(--r-pill);border-color:transparent;background:transparent;color:inherit;font-size:13px;line-height:1}
@@ -2875,10 +2890,10 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .schedule-title-copy h1{margin:0;font-size:17px;font-weight:750;letter-spacing:-.3px;color:var(--text)}
 .schedule-subtitle{margin:0;font-size:12px;color:var(--sched-muted)}
 .schedule-date-nav,.schedule-view-toggle,.schedule-actions,.schedule-filter-row,.sched-status-filters{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
-.sched-nav-btn,.sched-view-btn,.sched-filter-chip,.sched-action-btn,.sched-primary-btn,.sched-empty-btn,.sched-insp-close,.sched-status-btn,.sched-mini-btn,.sched-dialog-btn{border:1px solid var(--sched-border);border-radius:9px;background:var(--sched-surface-soft);color:var(--sched-text);font:inherit;font-size:12px;font-weight:650;line-height:1.2;cursor:pointer}
+.sched-nav-btn,.sched-view-btn,.sched-filter-chip,.sched-chip,.sched-action-btn,.sched-primary-btn,.sched-empty-btn,.sched-insp-close,.sched-status-btn,.sched-mini-btn,.sched-dialog-btn{border:1px solid var(--sched-border);border-radius:9px;background:var(--sched-surface-soft);color:var(--sched-text);font:inherit;font-size:12px;font-weight:650;line-height:1.2;cursor:pointer}
 .sched-nav-btn,.sched-view-btn,.sched-action-btn,.sched-mini-btn{padding:7px 10px}
-.sched-nav-btn:hover,.sched-view-btn:hover,.sched-action-btn:hover,.sched-mini-btn:hover,.sched-filter-chip:hover,.sched-empty-btn:hover,.sched-status-btn:hover,.sched-dialog-btn:hover{border-color:var(--sched-border-strong)}
-.sched-nav-btn:focus-visible,.sched-view-btn:focus-visible,.sched-action-btn:focus-visible,.sched-primary-btn:focus-visible,.sched-filter-chip:focus-visible,.sched-empty-btn:focus-visible,.sched-insp-close:focus-visible,.sched-status-btn:focus-visible,.sched-mini-btn:focus-visible,.sched-dialog-btn:focus-visible,.sched-card:focus-visible,.schedule-space input:focus-visible,.schedule-space select:focus-visible,.schedule-inspector-drawer input:focus-visible,.schedule-inspector-drawer select:focus-visible,.schedule-inspector-drawer textarea:focus-visible,.schedule-inspector-drawer button:focus-visible,.schedule-edit-dialog input:focus-visible,.schedule-edit-dialog select:focus-visible,.schedule-edit-dialog textarea:focus-visible,.schedule-edit-dialog button:focus-visible{outline:2px solid var(--sched-focus);outline-offset:2px}
+.sched-nav-btn:hover,.sched-view-btn:hover,.sched-action-btn:hover,.sched-mini-btn:hover,.sched-filter-chip:hover,.sched-chip:hover,.sched-empty-btn:hover,.sched-status-btn:hover,.sched-dialog-btn:hover{border-color:var(--sched-border-strong)}
+.sched-nav-btn:focus-visible,.sched-view-btn:focus-visible,.sched-action-btn:focus-visible,.sched-primary-btn:focus-visible,.sched-filter-chip:focus-visible,.sched-chip:focus-visible,.sched-empty-btn:focus-visible,.sched-insp-close:focus-visible,.sched-status-btn:focus-visible,.sched-mini-btn:focus-visible,.sched-dialog-btn:focus-visible,.sched-card:focus-visible,.schedule-space input:focus-visible,.schedule-space select:focus-visible,.schedule-inspector-drawer input:focus-visible,.schedule-inspector-drawer select:focus-visible,.schedule-inspector-drawer textarea:focus-visible,.schedule-inspector-drawer button:focus-visible,.schedule-edit-dialog input:focus-visible,.schedule-edit-dialog select:focus-visible,.schedule-edit-dialog textarea:focus-visible,.schedule-edit-dialog button:focus-visible{outline:2px solid var(--sched-focus);outline-offset:2px}
 .sched-range-label{min-width:190px;padding:7px 10px;border-radius:9px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:12px;font-weight:700;text-align:center;color:var(--sched-soft)}
 .sched-view-btn[aria-pressed="true"]{background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
 .sched-primary-btn,.sched-empty-btn.primary{padding:8px 12px;background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
@@ -2897,34 +2912,50 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-field{display:flex;align-items:center;gap:7px;font-size:12px;font-weight:650;color:var(--sched-muted)}
 .sched-field select,.sched-field input,.sched-edit-field input,.sched-edit-field select,.sched-edit-field textarea,.sched-defer-form input,.sched-defer-form textarea{border:1px solid var(--sched-border);border-radius:9px;background:var(--sched-surface-raised);color:var(--sched-text);font:inherit;font-size:12px;padding:7px 9px}
 #schedSearchInput{width:190px}
+.sched-active-toggle{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;white-space:nowrap;font-variant-numeric:tabular-nums}
+.sched-active-toggle[aria-pressed="true"]{background:var(--sched-card-selected);border-color:var(--sched-border-strong);color:var(--sched-accent)}
 .schedule-body{position:relative;flex:1;min-height:0;display:flex;overflow:hidden;background:var(--sched-surface)}
-.sched-timeline-scroll{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
-.sched-timeline-frame{position:relative;display:grid;grid-template-columns:196px minmax(720px,1fr);min-width:916px;min-height:100%}
-.sched-corner{position:sticky;top:0;left:0;z-index:8;display:flex;align-items:center;padding:0 14px;height:48px;border-right:1px solid var(--sched-border);border-bottom:1px solid var(--sched-border);background:var(--sched-resource-bg);font-size:11px;font-weight:750;color:var(--sched-muted);text-transform:uppercase;letter-spacing:.08em}
-.sched-time-axis{position:sticky;top:0;z-index:6;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(68px,1fr);height:48px;border-bottom:1px solid var(--sched-border);background:var(--sched-axis-bg)}
-.sched-time-axis-cell{display:flex;align-items:center;justify-content:flex-start;padding:0 8px;border-right:1px solid var(--sched-grid-line);font-size:11px;font-weight:700;color:var(--sched-muted)}
+.sched-timeline-scroll{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;cursor:grab}
+.sched-timeline-scroll.is-panning{cursor:grabbing;user-select:none;-webkit-user-select:none}
+.sched-timeline-scroll.is-panning .sched-card{cursor:grabbing}
+.sched-timeline-frame{position:relative;display:grid;grid-template-columns:196px var(--sched-strip-width,12960px);min-width:13156px;min-height:100%}
+.sched-corner{position:sticky;top:0;left:0;z-index:8;display:flex;align-items:center;padding:0 14px;height:52px;border-right:1px solid var(--sched-border);border-bottom:1px solid var(--sched-border);background:var(--sched-resource-bg);font-size:11px;font-weight:750;color:var(--sched-muted);text-transform:uppercase;letter-spacing:.08em}
+.sched-time-axis{position:sticky;top:0;z-index:6;display:grid;height:52px;border-bottom:1px solid var(--sched-border);background:var(--sched-axis-bg)}
+.sched-timeline-frame[data-sched-view="day"] .sched-time-axis{grid-template-rows:24px 28px}
+.sched-day-band{grid-row:1;display:flex;align-items:center;padding:0 8px;border-bottom:1px solid var(--sched-grid-line);border-left:2px solid var(--sched-border-strong);background:var(--sched-axis-bg)}
+.sched-day-band:first-child{border-left:0}
+.sched-day-band.is-today-day{background:var(--sched-today-tint)}
+.sched-day-badge{position:sticky;left:206px;display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:750;color:var(--sched-soft);white-space:nowrap;font-variant-numeric:tabular-nums}
+.sched-day-band.is-today-day .sched-day-badge{background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
+.sched-time-axis-cell{display:flex;align-items:center;justify-content:flex-start;padding:0 8px;border-right:1px solid var(--sched-grid-line);font-size:11px;font-weight:700;color:var(--sched-muted);white-space:nowrap}
+.sched-timeline-frame[data-sched-view="day"] .sched-time-axis-cell{grid-row:2}
 .sched-time-axis-cell.is-workhour{background:var(--sched-work-tint);color:var(--sched-soft)}
-.sched-time-axis-cell.is-today{background:var(--sched-today-tint)}
+.sched-time-axis-cell.is-today{background:var(--sched-today-tint);color:var(--sched-text)}
+.sched-time-axis-cell.is-day-boundary{border-left:2px solid var(--sched-border-strong);color:var(--sched-text);font-weight:800}
+.sched-time-axis-cell.is-peek-day{opacity:.72;background:var(--sched-weekend-tint)}
 .sched-bot-rows{position:sticky;left:0;z-index:5;grid-column:1;grid-row:2;background:var(--sched-resource-bg);border-right:1px solid var(--sched-border)}
-.sched-bot-row{display:flex;align-items:center;gap:9px;min-height:72px;padding:10px 12px;border-bottom:1px solid var(--sched-grid-line);color:var(--sched-text)}
+.sched-bot-row{display:flex;align-items:center;gap:9px;min-height:74px;padding:10px 12px;border-bottom:1px solid var(--sched-grid-line);color:var(--sched-text)}
 .sched-bot-row-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .sched-bot-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:700}
 .sched-bot-meta{font-size:11px;color:var(--sched-muted)}
 .sched-bot-count{margin-left:auto;padding:2px 6px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:10.5px;font-weight:750;color:var(--sched-muted)}
-.sched-grid{position:relative;grid-column:2;grid-row:2;min-height:100%;background-size:72px 72px}
-.sched-grid-row{position:relative;min-height:72px;border-bottom:1px solid var(--sched-grid-line)}
+.sched-grid{position:relative;grid-column:2;grid-row:2;min-height:100%}
+.sched-grid-row{position:relative;min-height:74px;border-bottom:1px solid var(--sched-grid-line)}
 .sched-grid-row.is-workhour{background:var(--sched-work-tint)}
 .sched-grid-row.is-today{background:var(--sched-today-tint)}
-.sched-now-line{position:absolute;top:48px;bottom:0;width:2px;background:var(--sched-danger);z-index:7;pointer-events:none}
-.sched-now-pill{position:sticky;top:54px;display:inline-block;margin-left:4px;padding:3px 7px;border-radius:999px;background:var(--sched-danger);color:#fff;font-size:10.5px;font-weight:800;box-shadow:0 4px 14px rgba(0,0,0,.25)}
-.sched-card{position:absolute;display:flex;flex-direction:column;align-items:stretch;gap:2px;min-height:34px;padding:6px 8px 6px 11px;border:1px solid var(--card-border,var(--sched-border));border-radius:8px;background:var(--sched-card-bg);color:var(--sched-text);text-align:left;font:inherit;cursor:pointer;overflow:hidden;box-shadow:inset 3px 0 0 var(--card-status,var(--sched-accent)),0 5px 14px rgba(0,0,0,.14)}
+.sched-slot.is-day-boundary{border-left:2px solid var(--sched-border-strong)}
+.sched-slot.is-peek-day{background:var(--sched-weekend-tint)}
+.sched-now-line{position:absolute;top:52px;bottom:0;width:2px;background:var(--sched-danger);z-index:7;pointer-events:none}
+.sched-now-pill{position:sticky;top:58px;display:inline-block;margin-left:4px;padding:3px 7px;border-radius:999px;background:var(--sched-danger);color:#fff;font-size:10.5px;font-weight:800;box-shadow:0 4px 14px rgba(0,0,0,.25)}
+.sched-card{position:absolute;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:3px;height:56px;min-height:56px;padding:5px 8px 5px 10px;border:1px solid var(--card-border,var(--sched-border));border-radius:8px;background:var(--sched-card-bg);color:var(--sched-text);text-align:left;font:inherit;cursor:pointer;overflow:hidden;box-shadow:inset 3px 0 0 var(--card-status,var(--sched-accent)),0 4px 12px rgba(0,0,0,.14)}
 .sched-card:hover{border-color:var(--card-status,var(--sched-accent))}
 .sched-card.is-selected{background:var(--sched-card-selected);border-color:var(--card-status,var(--sched-accent));box-shadow:inset 3px 0 0 var(--card-status,var(--sched-accent)),0 0 0 2px var(--card-border,var(--sched-border-strong))}
-.sched-card-head{display:flex;align-items:center;gap:5px;min-width:0}
+.sched-card-head{display:flex;align-items:center;gap:5px;min-width:0;line-height:1.2;flex:0 0 auto}
 .sched-card-status-dot{width:6px;height:6px;border-radius:999px;background:var(--card-status,var(--sched-accent));flex:0 0 auto}
-.sched-card-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:11.5px;font-weight:750;color:var(--sched-text)}
-.sched-card-theme{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;font-weight:600;color:var(--sched-muted)}
-.sched-card-deferred{color:var(--sched-status-deferred);font-weight:800}
+.sched-card-time{flex:0 0 auto;font-size:10.5px;font-weight:750;color:var(--sched-soft)}
+.sched-card-theme{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;font-weight:600;color:var(--sched-muted)}
+.sched-card-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:12.5px;font-weight:600;line-height:1.3;word-break:keep-all;color:var(--sched-text)}
+.sched-card-deferred{flex:0 0 auto;font-size:11px;color:var(--sched-status-deferred);font-weight:800}
 .sched-st-pending{--card-status:var(--sched-status-pending);--card-border:var(--sched-status-pending-border)}
 .sched-st-done{--card-status:var(--sched-status-done);--card-border:var(--sched-status-done-border)}
 .sched-st-hold{--card-status:var(--sched-status-hold);--card-border:var(--sched-status-hold-border)}
@@ -3000,7 +3031,8 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  .schedule-filter-row{align-items:flex-start}
  .schedule-filter-tools{width:100%}
  #schedSearchInput{flex:1;min-width:140px}
- .sched-timeline-frame{grid-template-columns:156px minmax(680px,1fr)}
+ .sched-timeline-frame{grid-template-columns:156px var(--sched-strip-width,12960px)}
+ .sched-day-badge{left:164px}
  .sched-empty-state{left:176px}
  .sched-meta-row{grid-template-columns:1fr;gap:3px}
  .sched-edit-grid{grid-template-columns:1fr}
@@ -3408,6 +3440,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <button type="button" class="sched-filter-chip" data-sched-status-filter="deferred" aria-pressed="false"><span class="sched-status-dot" aria-hidden="true"></span><span>↪ 이연</span><span id="schedCountDeferred" class="sched-count">0</span></button>
     </div>
     <div class="schedule-filter-tools">
+     <button type="button" id="schedActiveBotsToggle" class="sched-chip sched-active-toggle" aria-pressed="false">일정 있는 봇만 (0/0)</button>
      <label class="sched-field" for="schedThemeFilter"><span>주제</span><select id="schedThemeFilter" aria-label="주제별 일정 필터"><option value="">전체 주제</option></select></label>
      <input type="search" id="schedSearchInput" placeholder="일정 검색…" aria-label="일정 검색" autocomplete="off">
     </div>
@@ -4495,6 +4528,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <div class="hubbot-needs-head">
     <span id="hubbotNeedsYouBadge" class="hubbot-needs-badge">확인 필요 0건</span>
     <span id="hubbotNeedsYouSummary" class="hubbot-needs-summary">모든 봇 정상</span>
+    <button type="button" id="hubbotNeedsYouStalledBtn" class="hubbot-needs-pill hubbot-stalled-chip" aria-expanded="false" aria-controls="hubbotStalledPopover" hidden><span class="kub-lbl">멈춘 업무 0</span></button>
     <button type="button" id="hubbotNeedsYouToggle" class="hubbot-needs-toggle" aria-expanded="false" aria-controls="hubbotNeedsYouActs" aria-label="확인 필요 요약 펼치기" title="확인 필요 요약 펼치기"><span class="kub-lbl">확인하기</span><span class="hubbot-needs-chev" aria-hidden="true">›</span></button>
     <button type="button" id="hubbotNeedsYouDismissBtn" class="hubbot-needs-dismiss" aria-label="확인 필요 요약 닫기" title="확인 필요 요약 닫기">×</button>
    </div>
@@ -4507,6 +4541,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <button type="button" id="hubbotNeedsYouJobsBtn" class="hubbot-needs-pill" hidden><span class="kub-ico-slot" data-kub-ico="bolt" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">작업 (0)</span></button>
    </div>
   </div>
+  <div id="hubbotStalledPopover" class="hubbot-stalled-popover" role="region" aria-label="멈춘 업무 목록" hidden></div>
   <div class="ktm-log-wrap">
    <div id="ktmLog" class="ktm-log kt-chat"></div>
    <button type="button" id="ktmScrollBottomBtn" class="ktm-scroll-bottom-btn" aria-label="최신 메시지로 이동" title="최신 메시지로 이동" hidden>↓<span id="ktmScrollBottomBadge" class="ktm-scroll-bottom-badge" hidden></span></button>
@@ -31852,9 +31887,14 @@ function hubBotNeedsCount(hb) {
 function normalizeHubBotBriefing(raw) {
  const outer = hubBotPlainObject(raw) || {};
  const src = hubBotPlainObject(outer.briefing) || outer;
- const approvalsRaw = Array.isArray(src.pending_approvals) ? src.pending_approvals : [];
+ const approvalsRaw = Array.isArray(src.pending_approvals)
+  ? src.pending_approvals
+  : (Array.isArray(src.pending_approval_items) ? src.pending_approval_items : []);
  const pendingApprovals = approvalsRaw.length || hubBotCount(src.pending_approvals);
- const stalledTasks = Array.isArray(src.stalled_tasks) ? src.stalled_tasks.length : hubBotCount(src.stalled_tasks);
+ const stalledRaw = Array.isArray(src.stalled_tasks)
+  ? src.stalled_tasks
+  : (Array.isArray(src.stalled_task_items) ? src.stalled_task_items : []);
+ const stalledTasks = stalledRaw.length || hubBotCount(src.stalled_tasks);
  const degradedBots = Array.isArray(src.degraded_bots) ? src.degraded_bots.length : hubBotCount(src.degraded_bots);
  const unansweredRooms = Array.isArray(src.unanswered_rooms) ? src.unanswered_rooms.length : hubBotCount(src.unanswered_rooms);
  const approvalItems = approvalsRaw.map(item => {
@@ -31869,6 +31909,22 @@ function normalizeHubBotBriefing(raw) {
    source_room_id: text(obj.source_room_id).trim(),
   };
  });
+ const stalledItems = stalledRaw.map(item => {
+  const obj = hubBotPlainObject(item) || {};
+  const idNum = Number(obj.id != null ? obj.id : obj.task_id);
+  const idVal = Number.isFinite(idNum) && idNum > 0 ? idNum : text(obj.id || obj.task_id).trim();
+  const rawAssignees = Array.isArray(obj.assignee_names)
+   ? obj.assignee_names
+   : (Array.isArray(obj.assignees) ? obj.assignees : (obj.assignee_name ? [obj.assignee_name] : []));
+  const assigneeNames = rawAssignees.map(a => text(a).trim()).filter(Boolean);
+  return {
+   id: idVal,
+   title: text(obj.title || obj.label || obj.summary).trim(),
+   room_id: text(obj.room_id || obj.source_room_id).trim(),
+   assignee_names: assigneeNames,
+   idle_minutes: hubBotCount(obj.idle_minutes != null ? obj.idle_minutes : obj.stalled_minutes),
+  };
+ });
  return {
   generated_at: text(src.generated_at).trim(),
   needs_you_count: hubBotCount(src.needs_you_count),
@@ -31880,6 +31936,7 @@ function normalizeHubBotBriefing(raw) {
   idle_bots: hubBotCount(src.idle_bots),
   ops_watch_count: hubBotCount(src.ops_watch_count) || (stalledTasks + degradedBots + unansweredRooms),
   pending_approval_items: approvalItems,
+  stalled_task_items: stalledItems,
  };
 }
 function normalizeHubBotMemory(raw, fallbackId = '') {
@@ -32862,12 +32919,110 @@ function hubBotSnapshotNumber(name) {
 function hubBotNeedsBarVisible() {
  return Boolean(hubBotSnapshot()) && activeRoomId === HUBBOT_ROOM_ID && !hubBotNeedsBarDismissed;
 }
+function closeHubBotStalledPopover(restoreFocus = false) {
+ const pop = $('hubbotStalledPopover');
+ const btn = $('hubbotNeedsYouStalledBtn');
+ if (pop) pop.hidden = true;
+ if (btn) {
+  btn.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && typeof btn.focus === 'function') btn.focus();
+ }
+}
+function renderHubBotStalledPopover(popoverEl, items, callbacks) {
+ if (!popoverEl) return 0;
+ const doc = popoverEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+ if (!doc) return 0;
+ const _t = typeof t === 'function' ? t : (ko) => ko;
+ const cb = callbacks && typeof callbacks === 'object' ? callbacks : {};
+ const list = Array.isArray(items) ? items : [];
+ popoverEl.replaceChildren();
+ let rendered = 0;
+ for (const item of list) {
+  if (!item || typeof item !== 'object') continue;
+  const row = doc.createElement('div');
+  row.className = 'hubbot-stalled-row';
+  if (item.id != null && String(item.id) !== '') row.setAttribute('data-task-id', String(item.id));
+  const main = doc.createElement('div');
+  main.className = 'hubbot-stalled-main';
+  const titleLine = doc.createElement('div');
+  titleLine.className = 'hubbot-stalled-title';
+  if (item.id != null && String(item.id) !== '') {
+   const idSpan = doc.createElement('span');
+   idSpan.className = 'hubbot-stalled-id';
+   idSpan.textContent = '#' + String(item.id);
+   titleLine.appendChild(idSpan);
+  }
+  const nameSpan = doc.createElement('span');
+  nameSpan.className = 'hubbot-stalled-name';
+  nameSpan.textContent = String(item.title || '').trim() || _t('제목 없는 업무', 'Untitled task');
+  titleLine.appendChild(nameSpan);
+  main.appendChild(titleLine);
+  const metaParts = [];
+  const assignees = Array.isArray(item.assignee_names) ? item.assignee_names.filter(Boolean) : [];
+  if (assignees.length) metaParts.push(assignees.join(', '));
+  const idleMin = Math.max(0, Number(item.idle_minutes) || 0);
+  if (idleMin > 0) metaParts.push(_t(idleMin + '분 무응답', idleMin + 'm idle'));
+  if (metaParts.length) {
+   const metaLine = doc.createElement('div');
+   metaLine.className = 'hubbot-stalled-meta';
+   metaLine.textContent = metaParts.join(' · ');
+   main.appendChild(metaLine);
+  }
+  row.appendChild(main);
+  const acts = doc.createElement('div');
+  acts.className = 'hubbot-stalled-acts';
+  const inspectBtn = doc.createElement('button');
+  inspectBtn.type = 'button';
+  inspectBtn.className = 'hubbot-stalled-act is-primary';
+  inspectBtn.setAttribute('data-stalled-action', 'inspect');
+  inspectBtn.textContent = _t('업무 보기', 'Inspect task');
+  inspectBtn.addEventListener('click', () => {
+   if (typeof cb.onInspectTask === 'function') cb.onInspectTask(item, inspectBtn);
+  });
+  acts.appendChild(inspectBtn);
+  const roomId = String(item.room_id || '').trim();
+  if (roomId) {
+   const roomBtn = doc.createElement('button');
+   roomBtn.type = 'button';
+   roomBtn.className = 'hubbot-stalled-act';
+   roomBtn.setAttribute('data-stalled-action', 'room');
+   roomBtn.textContent = _t('대화방', 'Open room');
+   roomBtn.addEventListener('click', () => {
+    if (typeof cb.onOpenRoom === 'function') cb.onOpenRoom(item, roomBtn);
+   });
+   acts.appendChild(roomBtn);
+  }
+  row.appendChild(acts);
+  popoverEl.appendChild(row);
+  rendered += 1;
+ }
+ return rendered;
+}
+function hubBotStalledPopoverCallbacks() {
+ return {
+  onInspectTask: (item, btn) => {
+   closeHubBotStalledPopover(false);
+   if (typeof closeMessengerIfOpenForNav === 'function') closeMessengerIfOpenForNav();
+   if (typeof focusBoardTask === 'function') focusBoardTask(item.id);
+   if (typeof openTaskInspector === 'function') openTaskInspector(item.id, btn);
+  },
+  onOpenRoom: (item) => {
+   closeHubBotStalledPopover(false);
+   if (item && item.room_id && typeof openMessengerRoom === 'function') {
+    openMessengerRoom(item.room_id, { explicitJump: true });
+   }
+  },
+ };
+}
 function renderHubBotNeedsYouBar() {
  const bar = $('hubbotNeedsYouBar');
  if (!bar) return;
  const show = hubBotNeedsBarVisible();
  bar.hidden = !show;
- if (!show) return;
+ if (!show) {
+  closeHubBotStalledPopover(false);
+  return;
+ }
  if (!bar.dataset.hrcInit) { bar.dataset.hrcInit = '1'; bar.classList.add('is-collapsed'); }
  const briefing = normalizeHubBotBriefing(hubBotBriefingCache || { needs_you_count: hubBotSnapshotNumber('needs_you_count') });
  const count = briefing.needs_you_count || hubBotSnapshotNumber('needs_you_count');
@@ -32878,6 +33033,27 @@ function renderHubBotNeedsYouBar() {
  }
  const summary = $('hubbotNeedsYouSummary');
  if (summary) summary.textContent = hubBotBriefingSummaryText(briefing);
+ const stalledBtn = $('hubbotNeedsYouStalledBtn');
+ const stalledPopover = $('hubbotStalledPopover');
+ const stalledItems = briefing && Array.isArray(briefing.stalled_task_items) ? briefing.stalled_task_items : [];
+ if (stalledBtn) {
+  const hasStalled = stalledItems.length > 0;
+  stalledBtn.hidden = !hasStalled;
+  if (hasStalled) {
+   const stalledLbl = t('멈춘 업무 ' + stalledItems.length, stalledItems.length + ' stalled');
+   setKubBtnLabel(stalledBtn, stalledLbl);
+   const tipTitles = stalledItems.map(item => (item.id ? ('#' + item.id + ' ') : '') + (item.title || '')).filter(Boolean).join(', ');
+   stalledBtn.title = tipTitles ? (stalledLbl + ': ' + tipTitles) : stalledLbl;
+   stalledBtn.setAttribute('aria-label', stalledBtn.title);
+   const popOpen = Boolean(stalledPopover && !stalledPopover.hidden);
+   stalledBtn.setAttribute('aria-expanded', String(popOpen));
+   if (stalledPopover && popOpen) {
+    renderHubBotStalledPopover(stalledPopover, stalledItems, hubBotStalledPopoverCallbacks());
+   }
+  } else {
+   closeHubBotStalledPopover(false);
+  }
+ }
  const memCount = hubBotSnapshotNumber('active_memories_count') || hubBotMemoriesCache.filter(m => m.active).length;
  const missionCount = hubBotSnapshotNumber('running_missions_count') || hubBotMissionsCache.filter(m => m.status === 'running').length;
  setKubBtnLabel('hubbotNeedsYouScanBtn', t('지금 점검', 'Scan now'));
@@ -32939,10 +33115,11 @@ async function scanHubBotWatchdog() {
   if (res) {
    hubBotBriefingCache = normalizeHubBotBriefing(res.briefing || res);
    hubBotBriefingAt = Date.now();
-   if ((res.report_requested || res.delegated_to_background) && !text(res.message).trim()) {
+   const scanMsg = (typeof res.message === 'object' && res.message ? text(res.message.text) : text(res.message)).trim();
+   if ((res.report_requested || res.delegated_to_background) && !scanMsg) {
     showToast(t('허브봇에게 실시간 점검·보고를 요청했습니다. 잠시 후 대화방에 보고가 올라옵니다.', 'Requested a live HubBot inspection report in chat.'), 'success');
    } else {
-    showToast(text(res.message).trim() || t('점검을 마쳤습니다.', 'Scan complete.'), 'success');
+    showToast(scanMsg || t('점검을 마쳤습니다.', 'Scan complete.'), 'success');
    }
    await refresh();
   } else {
@@ -34582,8 +34759,36 @@ if ($('hubbotNeedsYouToggle')) $('hubbotNeedsYouToggle').addEventListener('click
 if ($('hubbotNeedsYouDismissBtn')) $('hubbotNeedsYouDismissBtn').addEventListener('click', () => {
  hubBotNeedsBarDismissed = true;
  try { sessionStorage.setItem(HUBBOT_NEEDS_BAR_SESSION_KEY, '1'); } catch {}
+ closeHubBotStalledPopover(false);
  renderHubBotNeedsYouBar();
 });
+if ($('hubbotNeedsYouStalledBtn')) $('hubbotNeedsYouStalledBtn').addEventListener('click', () => {
+ const btn = $('hubbotNeedsYouStalledBtn');
+ const pop = $('hubbotStalledPopover');
+ if (!btn || !pop) return;
+ const willOpen = pop.hidden;
+ if (!willOpen) {
+  closeHubBotStalledPopover(false);
+  return;
+ }
+ const briefing = normalizeHubBotBriefing(hubBotBriefingCache || {});
+ const items = Array.isArray(briefing.stalled_task_items) ? briefing.stalled_task_items : [];
+ if (!items.length) {
+  closeHubBotStalledPopover(false);
+  return;
+ }
+ renderHubBotStalledPopover(pop, items, hubBotStalledPopoverCallbacks());
+ pop.hidden = false;
+ btn.setAttribute('aria-expanded', 'true');
+});
+document.addEventListener('keydown', event => {
+ if (event.key !== 'Escape' && event.key !== 'Esc') return;
+ const pop = $('hubbotStalledPopover');
+ if (!pop || pop.hidden) return;
+ event.preventDefault();
+ event.stopPropagation();
+ closeHubBotStalledPopover(true);
+}, true);
 if ($('hubbotMemAddBtn')) $('hubbotMemAddBtn').addEventListener('click', () => { void addHubBotMemory(); });
 if ($('hubbotSeedDefaultGuidelinesBtn')) $('hubbotSeedDefaultGuidelinesBtn').addEventListener('click', () => { void seedHubBotDefaultGuidelines(); });
 if ($('hubbotRunDreamBtn')) $('hubbotRunDreamBtn').addEventListener('click', () => { void runHubBotDream(false); });
@@ -34864,8 +35069,10 @@ if (/^#room=.+/.test(location.hash || '')) {
  }, 550);
 }
 // --- Bot Schedule Timeline Dashboard (start) ---
-function packScheduleLanes(items) {
+function packScheduleLanes(items, opts) {
  if (!Array.isArray(items) || !items.length) return [];
+ const cfg = opts && typeof opts === 'object' ? opts : {};
+ const minVisualMin = Math.max(0, Number(cfg.minVisualMin) || 0);
  const byBot = new Map();
  for (const raw of items) {
   if (!raw || typeof raw !== 'object') continue;
@@ -34881,7 +35088,8 @@ function packScheduleLanes(items) {
    const dur = Number(raw.duration_min);
    const durationMin = Number.isFinite(dur) && dur >= 15 ? Math.min(1440, Math.round(dur)) : 60;
    const endMs = startMs + durationMin * 60000;
-   return { raw, idx, startMs, endMs, durationMin };
+   const visualEndMs = startMs + Math.max(durationMin, minVisualMin) * 60000;
+   return { raw, idx, startMs, endMs, visualEndMs, durationMin };
   });
   prepared.sort((a, b) => (a.startMs - b.startMs) || (a.endMs - b.endMs) || String(a.raw.id || '').localeCompare(String(b.raw.id || '')) || (a.idx - b.idx));
   const laneEnds = [];
@@ -34896,9 +35104,9 @@ function packScheduleLanes(items) {
    }
    if (assigned < 0) {
     assigned = laneEnds.length;
-    laneEnds.push(entry.endMs);
+    laneEnds.push(entry.visualEndMs);
    } else {
-    laneEnds[assigned] = entry.endMs;
+    laneEnds[assigned] = entry.visualEndMs;
    }
    placed.push({ entry, lane: assigned });
   }
@@ -35037,12 +35245,14 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  btn.setAttribute('aria-pressed', String(isSelected));
  const themeText = String(item.theme || '').trim();
  const titleText = String(item.title || '').trim();
+ const timeLabel = layout && layout.timeLabel ? String(layout.timeLabel).trim() : '';
  const ariaParts = [];
  if (themeText) ariaParts.push('[' + themeText + ']');
  if (titleText) ariaParts.push(titleText);
+ if (timeLabel) ariaParts.push(timeLabel);
  ariaParts.push(statusLabels[status] || status);
  btn.setAttribute('aria-label', ariaParts.join(' · '));
- btn.title = ariaParts.join(' · ');
+ btn.title = (layout && layout.tooltip) ? String(layout.tooltip) : ariaParts.join(' · ');
  if (layout && typeof layout === 'object') {
   if (layout.left != null) btn.style.left = typeof layout.left === 'number' ? (layout.left + '%') : String(layout.left);
   if (layout.width != null) btn.style.width = typeof layout.width === 'number' ? (layout.width + '%') : String(layout.width);
@@ -35056,6 +35266,18 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  dot.className = 'sched-card-status-dot';
  dot.setAttribute('aria-hidden', 'true');
  head.appendChild(dot);
+ if (themeText) {
+  const themeSpan = doc.createElement('span');
+  themeSpan.className = 'sched-card-theme';
+  themeSpan.textContent = themeText;
+  head.appendChild(themeSpan);
+ }
+ if (timeLabel) {
+  const timeSpan = doc.createElement('span');
+  timeSpan.className = 'sched-card-time sched-time';
+  timeSpan.textContent = timeLabel;
+  head.appendChild(timeSpan);
+ }
  if (status === 'deferred') {
   const defMark = doc.createElement('span');
   defMark.className = 'sched-card-deferred';
@@ -35063,22 +35285,126 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
   defMark.textContent = '↪';
   head.appendChild(defMark);
  }
+ btn.appendChild(head);
  const titleSpan = doc.createElement('span');
  titleSpan.className = 'sched-card-title';
  titleSpan.textContent = titleText || '—';
- head.appendChild(titleSpan);
- btn.appendChild(head);
- if (themeText) {
-  const themeSpan = doc.createElement('span');
-  themeSpan.className = 'sched-card-theme';
-  themeSpan.textContent = themeText;
-  btn.appendChild(themeSpan);
- }
+ btn.appendChild(titleSpan);
  btn.addEventListener('click', event => {
   if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
   if (typeof onSelect === 'function') onSelect(item, btn);
  });
  return btn;
+}
+
+function createSchedulePanHandler(scroller, opts) {
+ const cfg = opts && typeof opts === 'object' ? opts : {};
+ const thresholdPx = Number.isFinite(Number(cfg.thresholdPx)) ? Math.max(0, Number(cfg.thresholdPx)) : 5;
+ const suppressClickMs = Number.isFinite(Number(cfg.suppressClickMs)) ? Math.max(0, Number(cfg.suppressClickMs)) : 220;
+ const nowFn = typeof cfg.nowFn === 'function' ? cfg.nowFn : () => Date.now();
+ const isInteractive = typeof cfg.isInteractiveTarget === 'function'
+  ? cfg.isInteractiveTarget
+  : target => {
+     if (!target || typeof target !== 'object') return false;
+     const tag = String(target.tagName || '').toUpperCase();
+     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'OPTION';
+    };
+ if (!scroller || typeof scroller.addEventListener !== 'function') {
+  return { isDragging: () => false, isClickSuppressed: () => false, destroy: () => {} };
+ }
+ const win = (scroller.ownerDocument && scroller.ownerDocument.defaultView) || (typeof window !== 'undefined' ? window : null);
+ let active = false;
+ let dragging = false;
+ let startX = 0;
+ let startScrollLeft = 0;
+ let suppressUntil = 0;
+ const onPointerDown = ev => {
+  if (!ev) return;
+  if (ev.button != null && ev.button !== 0) return;
+  if (ev.pointerType === 'touch') return;
+  if (isInteractive(ev.target)) return;
+  active = true;
+  dragging = false;
+  startX = Number(ev.clientX) || 0;
+  startScrollLeft = Number(scroller.scrollLeft) || 0;
+ };
+ const applyMove = ev => {
+  if (!active || !ev) return;
+  const dx = (Number(ev.clientX) || 0) - startX;
+  if (!dragging && Math.abs(dx) > thresholdPx) {
+   dragging = true;
+   if (scroller.classList) scroller.classList.add('is-panning');
+   if (typeof cfg.onPanStart === 'function') cfg.onPanStart();
+  }
+  if (dragging) {
+   scroller.scrollLeft = Math.max(0, startScrollLeft - dx);
+   if (typeof ev.preventDefault === 'function') ev.preventDefault();
+  }
+ };
+ const applyEnd = () => {
+  if (!active) return;
+  const wasDragging = dragging;
+  active = false;
+  dragging = false;
+  if (scroller.classList) scroller.classList.remove('is-panning');
+  if (wasDragging) {
+   suppressUntil = nowFn() + suppressClickMs;
+   if (typeof cfg.onPanEnd === 'function') cfg.onPanEnd();
+  }
+ };
+ const isFromScroller = ev => {
+  if (!ev || !ev.target) return false;
+  if (ev.target === scroller) return true;
+  return typeof scroller.contains === 'function' && scroller.contains(ev.target);
+ };
+ const onWinMove = ev => { if (!isFromScroller(ev)) applyMove(ev); };
+ const onWinEnd = ev => { if (!isFromScroller(ev)) applyEnd(); };
+ const onSuppressEvent = ev => {
+  if (nowFn() < suppressUntil) {
+   if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
+   if (ev && typeof ev.stopPropagation === 'function') ev.stopPropagation();
+   if (ev && typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+  }
+ };
+ const onWheel = ev => {
+  if (!ev || !ev.shiftKey) return;
+  const dy = Number(ev.deltaY) || 0;
+  const dx = Number(ev.deltaX) || 0;
+  if (Math.abs(dy) > 0 && Math.abs(dx) === 0) {
+   scroller.scrollLeft = Math.max(0, (Number(scroller.scrollLeft) || 0) + dy);
+   if (typeof ev.preventDefault === 'function') ev.preventDefault();
+  }
+ };
+ scroller.addEventListener('pointerdown', onPointerDown);
+ scroller.addEventListener('pointermove', applyMove);
+ scroller.addEventListener('pointerup', applyEnd);
+ scroller.addEventListener('pointercancel', applyEnd);
+ scroller.addEventListener('click', onSuppressEvent, true);
+ scroller.addEventListener('dblclick', onSuppressEvent, true);
+ scroller.addEventListener('wheel', onWheel, { passive: false });
+ if (win && win !== scroller && typeof win.addEventListener === 'function') {
+  win.addEventListener('pointermove', onWinMove);
+  win.addEventListener('pointerup', onWinEnd);
+  win.addEventListener('pointercancel', onWinEnd);
+ }
+ return {
+  isDragging: () => dragging,
+  isClickSuppressed: () => nowFn() < suppressUntil,
+  destroy: () => {
+   scroller.removeEventListener('pointerdown', onPointerDown);
+   scroller.removeEventListener('pointermove', applyMove);
+   scroller.removeEventListener('pointerup', applyEnd);
+   scroller.removeEventListener('pointercancel', applyEnd);
+   scroller.removeEventListener('click', onSuppressEvent, true);
+   scroller.removeEventListener('dblclick', onSuppressEvent, true);
+   scroller.removeEventListener('wheel', onWheel);
+   if (win && win !== scroller && typeof win.removeEventListener === 'function') {
+    win.removeEventListener('pointermove', onWinMove);
+    win.removeEventListener('pointerup', onWinEnd);
+    win.removeEventListener('pointercancel', onWinEnd);
+   }
+  },
+ };
 }
 
 function renderScheduleInspectorContent(item, bots, tz, callbacks) {
@@ -35270,9 +35596,9 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
 
 function renderScheduleTimelineGrid(container, data, state, callbacks) {
  const root = container || (typeof document !== 'undefined' ? document : null);
- if (!root) return { renderedCards: 0, botCount: 0, rangeStartMs: 0, rangeEndMs: 0, viewMode: 'day' };
+ if (!root) return { renderedCards: 0, botCount: 0, totalBotCount: 0, activeBotCount: 0, rangeStartMs: 0, rangeEndMs: 0, viewMode: 'day' };
  const doc = root.ownerDocument || (typeof document !== 'undefined' ? document : null);
- if (!doc) return { renderedCards: 0, botCount: 0, rangeStartMs: 0, rangeEndMs: 0, viewMode: 'day' };
+ if (!doc) return { renderedCards: 0, botCount: 0, totalBotCount: 0, activeBotCount: 0, rangeStartMs: 0, rangeEndMs: 0, viewMode: 'day' };
  const q = sel => (typeof root.querySelector === 'function' ? root.querySelector(sel) : null);
  const axisEl = q('#schedTimeAxis');
  const botRowsEl = q('#schedBotRows');
@@ -35332,59 +35658,139 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
   const asUtc2 = Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour, p2.minute, p2.second, 0);
   return step1 - (asUtc2 - guess);
  };
+ const formatHm = ms => {
+  const p = getTzParts(ms);
+  return String(p.hour).padStart(2, '0') + ':' + String(p.minute).padStart(2, '0');
+ };
+ const pad2 = n => String(n).padStart(2, '0');
+ const statusLabels = { pending: '미완료', done: '완료', hold: '보류', deferred: '이연' };
+ const buildCardTooltip = item => {
+  const themeText = String(item.theme || '').trim();
+  const titleText = String(item.title || '').trim() || '—';
+  const statusRaw = String(item.status || 'pending').trim().toLowerCase();
+  const stLbl = statusLabels[statusRaw] || statusLabels.pending;
+  const startHm = formatHm(item.startMs);
+  const endHm = formatHm(item.endMs);
+  return (themeText ? ('[' + themeText + '] ') : '') + titleText + ' (' + startHm + '–' + endHm + ' · ' + stLbl + ')';
+ };
  const anchorInput = st.anchorDate != null ? (st.anchorDate instanceof Date ? st.anchorDate.getTime() : Date.parse(st.anchorDate)) : nowMs;
  const anchorMs = Number.isFinite(anchorInput) ? anchorInput : nowMs;
  const anchorParts = getTzParts(anchorMs);
  const todayParts = getTzParts(nowMs);
- const isSameDayParts = (a, b) => a.year === b.year && a.month === b.month && a.day === b.day;
- let rangeStartMs = tzWallToUtcMs(anchorParts.year, anchorParts.month, anchorParts.day, 0, 0);
- let rangeEndMs = rangeStartMs + 86400000;
+ const DAY_COL_PX = 180;
+ const WEEK_COL_PX = 230;
+ const BOT_COL_PX = 196;
+ const LANE_PITCH = 62;
+ const CARD_HEIGHT = 56;
+ const ROW_PAD = 16;
+ const MIN_ROW_HEIGHT = 74;
+ let rangeStartMs = 0;
+ let rangeEndMs = 0;
  const columns = [];
+ const dayBands = [];
  const weekdaysKo = ['일', '월', '화', '수', '목', '금', '토'];
  if (viewMode === 'day') {
-  const anchorIsToday = isSameDayParts(anchorParts, todayParts);
-  for (let h = 0; h < 24; h += 1) {
-   const colStart = tzWallToUtcMs(anchorParts.year, anchorParts.month, anchorParts.day, h, 0);
-   columns.push({
-    label: String(h).padStart(2, '0') + ':00',
-    startMs: colStart,
-    isWorkhour: h >= 9 && h < 18,
-    isToday: anchorIsToday && h === todayParts.hour,
+  for (let dayOffset = -1; dayOffset <= 1; dayOffset += 1) {
+   const cur = new Date(Date.UTC(anchorParts.year, anchorParts.month - 1, anchorParts.day + dayOffset));
+   const y = cur.getUTCFullYear(), m = cur.getUTCMonth() + 1, day = cur.getUTCDate();
+   const dow = cur.getUTCDay();
+   const isTodayDay = y === todayParts.year && m === todayParts.month && day === todayParts.day;
+   const dayKey = y + '-' + pad2(m) + '-' + pad2(day);
+   const badgeText = m + '/' + day + ' (' + weekdaysKo[dow] + ')' + (isTodayDay ? ' · 오늘' : '');
+   const dayStartMs = tzWallToUtcMs(y, m, day, 0, 0);
+   dayBands.push({
+    dayOffset,
+    dayKey,
+    badgeText,
+    startMs: dayStartMs,
+    isTodayDay,
+    colStartIndex: (dayOffset + 1) * 24,
    });
+   for (let h = 0; h < 24; h += 1) {
+    const colStart = tzWallToUtcMs(y, m, day, h, 0);
+    columns.push({
+     label: pad2(h) + ':00',
+     startMs: colStart,
+     isWorkhour: h >= 9 && h < 18,
+     isToday: isTodayDay && h === todayParts.hour,
+     isDayBoundary: h === 0,
+     isPeekDay: false,
+     dayKey,
+     badgeText,
+    });
+   }
   }
   rangeStartMs = columns[0].startMs;
-  rangeEndMs = tzWallToUtcMs(anchorParts.year, anchorParts.month, anchorParts.day + 1, 0, 0);
+  const endDate = new Date(Date.UTC(anchorParts.year, anchorParts.month - 1, anchorParts.day + 2));
+  rangeEndMs = tzWallToUtcMs(endDate.getUTCFullYear(), endDate.getUTCMonth() + 1, endDate.getUTCDate(), 0, 0);
  } else {
   const anchorDow = new Date(Date.UTC(anchorParts.year, anchorParts.month - 1, anchorParts.day)).getUTCDay();
   const mondayDelta = (anchorDow + 6) % 7;
   const monDate = new Date(Date.UTC(anchorParts.year, anchorParts.month - 1, anchorParts.day - mondayDelta));
-  for (let d = 0; d < 7; d += 1) {
+  for (let d = -1; d <= 7; d += 1) {
    const cur = new Date(Date.UTC(monDate.getUTCFullYear(), monDate.getUTCMonth(), monDate.getUTCDate() + d));
+   const next = new Date(Date.UTC(monDate.getUTCFullYear(), monDate.getUTCMonth(), monDate.getUTCDate() + d + 1));
    const y = cur.getUTCFullYear(), m = cur.getUTCMonth() + 1, day = cur.getUTCDate();
    const colStart = tzWallToUtcMs(y, m, day, 0, 0);
+   const colEnd = tzWallToUtcMs(next.getUTCFullYear(), next.getUTCMonth() + 1, next.getUTCDate(), 0, 0);
    const dow = cur.getUTCDay();
+   const isTodayDay = y === todayParts.year && m === todayParts.month && day === todayParts.day;
+   const dayKey = y + '-' + pad2(m) + '-' + pad2(day);
    columns.push({
-    label: weekdaysKo[dow] + ' ' + m + '/' + day,
+    label: weekdaysKo[dow] + ' ' + m + '/' + day + (isTodayDay ? ' · 오늘' : ''),
     startMs: colStart,
+    endMs: colEnd,
     isWorkhour: dow >= 1 && dow <= 5,
-    isToday: y === todayParts.year && m === todayParts.month && day === todayParts.day,
+    isToday: isTodayDay,
+    isDayBoundary: d === 0 || d === 7,
+    isPeekDay: d < 0 || d > 6,
+    dayKey,
+    badgeText: m + '/' + day + ' (' + weekdaysKo[dow] + ')' + (isTodayDay ? ' · 오늘' : ''),
    });
   }
   rangeStartMs = columns[0].startMs;
-  const endDate = new Date(Date.UTC(monDate.getUTCFullYear(), monDate.getUTCMonth(), monDate.getUTCDate() + 7));
-  rangeEndMs = tzWallToUtcMs(endDate.getUTCFullYear(), endDate.getUTCMonth() + 1, endDate.getUTCDate(), 0, 0);
+  rangeEndMs = columns[columns.length - 1].endMs;
  }
- const colTemplate = viewMode === 'day' ? 'repeat(24, minmax(68px, 1fr))' : 'repeat(7, minmax(120px, 1fr))';
+ const colPx = viewMode === 'day' ? DAY_COL_PX : WEEK_COL_PX;
+ const stripWidthPx = columns.length * colPx;
+ const colTemplate = 'repeat(' + columns.length + ', ' + colPx + 'px)';
  if (frameEl) {
   frameEl.setAttribute('data-sched-view', viewMode);
-  frameEl.style.minWidth = viewMode === 'day' ? '1828px' : '1036px';
+  frameEl.style.setProperty('--sched-strip-width', stripWidthPx + 'px');
+  frameEl.style.minWidth = (BOT_COL_PX + stripWidthPx) + 'px';
  }
  if (axisEl) {
   axisEl.replaceChildren();
   axisEl.style.gridTemplateColumns = colTemplate;
-  for (const col of columns) {
+  if (viewMode === 'day') {
+   for (let bIdx = 0; bIdx < dayBands.length; bIdx += 1) {
+    const band = dayBands[bIdx];
+    const bandEl = doc.createElement('div');
+    bandEl.className = 'sched-day-band' + (band.isTodayDay ? ' is-today-day' : '');
+    bandEl.setAttribute('data-day-key', band.dayKey);
+    bandEl.setAttribute('data-day-boundary', '1');
+    bandEl.style.gridColumn = (band.colStartIndex + 1) + ' / span 24';
+    const badge = doc.createElement('span');
+    badge.className = 'sched-day-badge';
+    badge.textContent = band.badgeText;
+    bandEl.appendChild(badge);
+    axisEl.appendChild(bandEl);
+   }
+  }
+  for (let cIdx = 0; cIdx < columns.length; cIdx += 1) {
+   const col = columns[cIdx];
    const cell = doc.createElement('div');
-   cell.className = 'sched-time-axis-cell sched-time' + (col.isWorkhour ? ' is-workhour' : '') + (col.isToday ? ' is-today' : '');
+   const showDivider = col.isDayBoundary && cIdx > 0;
+   cell.className = 'sched-time-axis-cell sched-time'
+    + (col.isWorkhour ? ' is-workhour' : '')
+    + (col.isToday ? ' is-today' : '')
+    + (showDivider ? ' is-day-boundary' : '')
+    + (col.isPeekDay ? ' is-peek-day' : '');
+   cell.setAttribute('data-day-key', col.dayKey);
+   if (col.isDayBoundary) {
+    cell.setAttribute('data-day-boundary', '1');
+    cell.setAttribute('data-day-badge', col.badgeText);
+   }
    cell.textContent = col.label;
    axisEl.appendChild(cell);
   }
@@ -35398,7 +35804,9 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
   const eMs = sMs + dur * 60000;
   return eMs > rangeStartMs && sMs < rangeEndMs;
  });
- const packed = packScheduleLanes(visibleSchedules);
+ const packed = viewMode === 'day'
+  ? packScheduleLanes(visibleSchedules, { minVisualMin: 52 })
+  : packScheduleLanes(visibleSchedules);
  const packedByBot = new Map();
  for (const item of packed) {
   const key = String(item.bot_id == null ? '' : item.bot_id);
@@ -35418,7 +35826,7 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
  }
  const isBotOnline = b => Boolean(b && (b.online === true || String(b.status || '').toLowerCase() === 'online' || String(b.status || '').toLowerCase() === 'working'));
  const botDisplayName = b => String((b && (b.alias || b.name || b.id)) || '');
- const sortedBots = Array.from(botMap.values()).sort((a, b) => {
+ const allSortedBots = Array.from(botMap.values()).sort((a, b) => {
   const aCnt = (packedByBot.get(String(a.id)) || []).length;
   const bCnt = (packedByBot.get(String(b.id)) || []).length;
   const aHas = aCnt > 0 ? 1 : 0;
@@ -35429,17 +35837,45 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
   if (aOn !== bOn) return bOn - aOn;
   return botDisplayName(a).localeCompare(botDisplayName(b));
  });
+ const totalBotCount = allSortedBots.length;
+ const activeBotsList = allSortedBots.filter(b => (packedByBot.get(String(b.id)) || []).length > 0);
+ const activeBotCount = activeBotsList.length;
+ const wantActiveOnly = Boolean(st.activeBotsOnly);
+ const sortedBots = (wantActiveOnly && visibleSchedules.length > 0 && activeBotsList.length > 0)
+  ? activeBotsList
+  : allSortedBots;
  if (botRowsEl) botRowsEl.replaceChildren();
  if (gridEl) gridEl.replaceChildren();
- const LANE_HEIGHT = 48;
- const ROW_PAD = 16;
  const totalSpan = Math.max(1, rangeEndMs - rangeStartMs);
  let renderedCards = 0;
  for (const bot of sortedBots) {
   const botId = String(bot.id);
   const botItems = packedByBot.get(botId) || [];
-  const laneCount = botItems.length ? Math.max(...botItems.map(x => Number(x.laneCount) || 1)) : 1;
-  const rowHeight = Math.max(72, laneCount * LANE_HEIGHT + ROW_PAD);
+  let weekBuckets = null;
+  let rowHeight = MIN_ROW_HEIGHT;
+  if (viewMode === 'week') {
+   weekBuckets = columns.map(() => []);
+   for (const item of botItems) {
+    let bucketIdx = -1;
+    for (let cIdx = 0; cIdx < columns.length; cIdx += 1) {
+     if (item.startMs >= columns[cIdx].startMs && item.startMs < columns[cIdx].endMs) {
+      bucketIdx = cIdx;
+      break;
+     }
+    }
+    if (bucketIdx < 0 && item.endMs > rangeStartMs && item.startMs < rangeStartMs) bucketIdx = 0;
+    if (bucketIdx >= 0) weekBuckets[bucketIdx].push(item);
+   }
+   let maxStack = 1;
+   for (const bucket of weekBuckets) {
+    bucket.sort((a, b) => (a.startMs - b.startMs) || String(a.id || '').localeCompare(String(b.id || '')));
+    if (bucket.length > maxStack) maxStack = bucket.length;
+   }
+   rowHeight = Math.max(MIN_ROW_HEIGHT, maxStack * LANE_PITCH + ROW_PAD);
+  } else {
+   const laneCount = botItems.length ? Math.max(...botItems.map(x => Number(x.laneCount) || 1)) : 1;
+   rowHeight = Math.max(MIN_ROW_HEIGHT, laneCount * LANE_PITCH + ROW_PAD);
+  }
   if (botRowsEl) {
    const row = doc.createElement('div');
    row.className = 'sched-bot-row';
@@ -35478,12 +35914,20 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
    slotTrack.style.inset = '0';
    slotTrack.style.display = 'grid';
    slotTrack.style.gridTemplateColumns = colTemplate;
-   for (const col of columns) {
+   for (let cIdx = 0; cIdx < columns.length; cIdx += 1) {
+    const col = columns[cIdx];
     const slot = doc.createElement('div');
-    slot.className = 'sched-slot' + (col.isWorkhour ? ' is-workhour' : '') + (col.isToday ? ' is-today' : '');
+    const showDivider = col.isDayBoundary && cIdx > 0;
+    slot.className = 'sched-slot'
+     + (col.isWorkhour ? ' is-workhour' : '')
+     + (col.isToday ? ' is-today' : '')
+     + (showDivider ? ' is-day-boundary' : '')
+     + (col.isPeekDay ? ' is-peek-day' : '');
     slot.style.borderRight = '1px solid var(--sched-grid-line)';
     if (col.isToday) slot.style.background = 'var(--sched-today-tint)';
+    else if (col.isPeekDay) slot.style.background = 'var(--sched-weekend-tint)';
     else if (col.isWorkhour && viewMode === 'day') slot.style.background = 'var(--sched-work-tint)';
+    if (showDivider) slot.setAttribute('data-day-boundary', '1');
     const slotIso = new Date(col.startMs).toISOString();
     slot.setAttribute('data-slot-iso', slotIso);
     slot.addEventListener('dblclick', () => {
@@ -35492,30 +35936,62 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
     slotTrack.appendChild(slot);
    }
    gridRow.appendChild(slotTrack);
-   for (const item of botItems) {
-    const visStart = Math.max(item.startMs, rangeStartMs);
-    const visEnd = Math.min(item.endMs, rangeEndMs);
-    if (visEnd <= visStart) continue;
-    const leftPct = ((visStart - rangeStartMs) / totalSpan) * 100;
-    const minW = viewMode === 'day' ? 2.6 : 4.5;
-    const rawWidthPct = ((visEnd - visStart) / totalSpan) * 100;
-    const widthPct = Math.min(100 - leftPct, Math.max(minW, rawWidthPct));
-    const topPx = 8 + (Number(item.lane) || 0) * LANE_HEIGHT;
-    const heightPx = LANE_HEIGHT - 6;
-    const card = buildScheduleCardElement(
-     item,
-     {
-      left: leftPct.toFixed(3) + '%',
-      width: widthPct.toFixed(3) + '%',
-      top: topPx + 'px',
-      height: heightPx + 'px',
-     },
-     st.selectedId,
-     cb.onSelect
-    );
-    if (card) {
-     gridRow.appendChild(card);
-     renderedCards += 1;
+   if (viewMode === 'week' && weekBuckets) {
+    for (let dayIdx = 0; dayIdx < weekBuckets.length; dayIdx += 1) {
+     const bucket = weekBuckets[dayIdx];
+     for (let sIdx = 0; sIdx < bucket.length; sIdx += 1) {
+      const item = bucket[sIdx];
+      const leftPx = dayIdx * WEEK_COL_PX + 6;
+      const widthPx = WEEK_COL_PX - 12;
+      const topPx = 8 + sIdx * LANE_PITCH;
+      const card = buildScheduleCardElement(
+       item,
+       {
+        left: leftPx + 'px',
+        width: widthPx + 'px',
+        top: topPx + 'px',
+        height: CARD_HEIGHT + 'px',
+        timeLabel: formatHm(item.startMs),
+        tooltip: buildCardTooltip(item),
+       },
+       st.selectedId,
+       cb.onSelect
+      );
+      if (card) {
+       gridRow.appendChild(card);
+       renderedCards += 1;
+      }
+     }
+    }
+   } else {
+    for (const item of botItems) {
+     const visStart = Math.max(item.startMs, rangeStartMs);
+     const visEnd = Math.min(item.endMs, rangeEndMs);
+     if (visEnd <= visStart) continue;
+     const rawLeftPx = ((visStart - rangeStartMs) / 3600000) * DAY_COL_PX;
+     const rawWidthPx = ((visEnd - visStart) / 3600000) * DAY_COL_PX - 6;
+     const desiredWidthPx = Math.max(148, rawWidthPx);
+     const maxLeftPx = Math.max(2, stripWidthPx - Math.min(desiredWidthPx, stripWidthPx - 6) - 4);
+     const leftPx = Math.max(2, Math.min(rawLeftPx, maxLeftPx));
+     const widthPx = Math.max(40, Math.min(desiredWidthPx, stripWidthPx - leftPx - 4));
+     const topPx = 8 + (Number(item.lane) || 0) * LANE_PITCH;
+     const card = buildScheduleCardElement(
+      item,
+      {
+       left: Math.round(leftPx) + 'px',
+       width: Math.round(widthPx) + 'px',
+       top: topPx + 'px',
+       height: CARD_HEIGHT + 'px',
+       timeLabel: formatHm(item.startMs),
+       tooltip: buildCardTooltip(item),
+      },
+      st.selectedId,
+      cb.onSelect
+     );
+     if (card) {
+      gridRow.appendChild(card);
+      renderedCards += 1;
+     }
     }
    }
    gridEl.appendChild(gridRow);
@@ -35527,13 +36003,10 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
    nowLineEl.hidden = false;
    const gridOffset = gridEl && typeof gridEl.offsetLeft === 'number' && gridEl.offsetWidth > 0
     ? (gridEl.offsetLeft + gridEl.offsetWidth * frac)
-    : null;
-   nowLineEl.style.left = gridOffset != null
-    ? (Math.round(gridOffset) + 'px')
-    : ('calc(196px + (100% - 196px) * ' + frac.toFixed(5) + ')');
+    : (BOT_COL_PX + stripWidthPx * frac);
+   nowLineEl.style.left = Math.round(gridOffset) + 'px';
    if (nowPillEl) {
-    const np = getTzParts(nowMs);
-    nowPillEl.textContent = String(np.hour).padStart(2, '0') + ':' + String(np.minute).padStart(2, '0');
+    nowPillEl.textContent = formatHm(nowMs);
    }
   } else {
    nowLineEl.hidden = true;
@@ -35542,7 +36015,19 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
  if (emptyEl) {
   emptyEl.hidden = renderedCards > 0;
  }
- return { renderedCards, botCount: sortedBots.length, rangeStartMs, rangeEndMs, viewMode };
+ return {
+  renderedCards,
+  botCount: sortedBots.length,
+  totalBotCount,
+  activeBotCount,
+  rangeStartMs,
+  rangeEndMs,
+  viewMode,
+  colPx,
+  colCount: columns.length,
+  stripWidthPx,
+  dayBands,
+ };
 }
 
 // --- Schedule Interactive State & Wiring ---
@@ -35555,6 +36040,7 @@ function getScheduleState() {
    statusFilter: 'all',
    themeFilter: '',
    searchQuery: '',
+   activeBotsOnly: true,
    timezone: 'Asia/Seoul',
    schedules: [],
    bots: [],
@@ -35568,6 +36054,13 @@ function getScheduleState() {
    nowTimer: null,
    returnFocusEl: null,
    didAutoScrollDay: false,
+   lastGridMeta: null,
+   panHandler: null,
+   isProgrammaticScroll: false,
+   programmaticScrollTimer: null,
+   scrollLabelTimer: null,
+   edgeShiftTimer: null,
+   edgeShifting: false,
   };
  }
  return _scheduleStateStore;
@@ -35584,37 +36077,57 @@ function scheduleTzParts(ms, tz) {
    day: '2-digit',
    hour: '2-digit',
    minute: '2-digit',
+   second: '2-digit',
    hourCycle: 'h23',
   }).formatToParts(new Date(ms));
   const m = {};
   for (const p of parts) if (p.type !== 'literal') m[p.type] = Number(p.value);
-  return { year: m.year || 2026, month: m.month || 1, day: m.day || 1, hour: m.hour || 0, minute: m.minute || 0 };
+  return { year: m.year || 2026, month: m.month || 1, day: m.day || 1, hour: m.hour || 0, minute: m.minute || 0, second: m.second || 0 };
  } catch {
   const d = new Date(ms);
-  return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: d.getHours(), minute: d.getMinutes() };
+  return { year: d.getFullYear(), month: d.getMonth() + 1, day: d.getDate(), hour: d.getHours(), minute: d.getMinutes(), second: d.getSeconds() };
  }
+}
+
+function scheduleTzWallToUtcMs(year, month, day, hour, minute, tz) {
+ const guess = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+ const p1 = scheduleTzParts(guess, tz);
+ const asUtc1 = Date.UTC(p1.year, p1.month - 1, p1.day, p1.hour, p1.minute, p1.second || 0, 0);
+ const step1 = guess - (asUtc1 - guess);
+ const p2 = scheduleTzParts(step1, tz);
+ const asUtc2 = Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour, p2.minute, p2.second || 0, 0);
+ return step1 - (asUtc2 - guess);
 }
 
 function scheduleQueryWindow() {
  const st = getScheduleState();
+ const tz = st.timezone || 'Asia/Seoul';
  const baseMs = st.anchorDate instanceof Date ? st.anchorDate.getTime() : Date.now();
- const dayMs = 86400000;
+ const p = scheduleTzParts(baseMs, tz);
  if (st.viewMode === 'week') {
+  const dow = new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay();
+  const monDelta = (dow + 6) % 7;
+  const startDay = new Date(Date.UTC(p.year, p.month - 1, p.day - monDelta - 1));
+  const endDay = new Date(Date.UTC(p.year, p.month - 1, p.day - monDelta + 8));
   return {
-   from: new Date(baseMs - 8 * dayMs).toISOString(),
-   to: new Date(baseMs + 9 * dayMs).toISOString(),
+   from: new Date(scheduleTzWallToUtcMs(startDay.getUTCFullYear(), startDay.getUTCMonth() + 1, startDay.getUTCDate(), 0, 0, tz)).toISOString(),
+   to: new Date(scheduleTzWallToUtcMs(endDay.getUTCFullYear(), endDay.getUTCMonth() + 1, endDay.getUTCDate(), 0, 0, tz)).toISOString(),
   };
  }
+ const prevDay = new Date(Date.UTC(p.year, p.month - 1, p.day - 1));
+ const nextEndDay = new Date(Date.UTC(p.year, p.month - 1, p.day + 2));
  return {
-  from: new Date(baseMs - 2 * dayMs).toISOString(),
-  to: new Date(baseMs + 2 * dayMs).toISOString(),
+  from: new Date(scheduleTzWallToUtcMs(prevDay.getUTCFullYear(), prevDay.getUTCMonth() + 1, prevDay.getUTCDate(), 0, 0, tz)).toISOString(),
+  to: new Date(scheduleTzWallToUtcMs(nextEndDay.getUTCFullYear(), nextEndDay.getUTCMonth() + 1, nextEndDay.getUTCDate(), 0, 0, tz)).toISOString(),
  };
 }
 
-function formatScheduleRangeHeader() {
+function formatScheduleRangeHeader(overrideMs = null) {
  const st = getScheduleState();
  const tz = st.timezone || 'Asia/Seoul';
- const baseMs = st.anchorDate instanceof Date ? st.anchorDate.getTime() : Date.now();
+ const baseMs = overrideMs != null && Number.isFinite(overrideMs)
+  ? overrideMs
+  : (st.anchorDate instanceof Date ? st.anchorDate.getTime() : Date.now());
  try {
   if (st.viewMode === 'day') {
    return new Intl.DateTimeFormat('ko-KR', {
@@ -35643,6 +36156,16 @@ function updateSchedulePendingBadge(pendingCount) {
  const n = Math.max(0, Number(pendingCount) || 0);
  badge.hidden = n <= 0;
  badge.textContent = n > 99 ? '99+' : String(n);
+}
+
+function updateScheduleActiveBotsToggle(meta) {
+ const st = getScheduleState();
+ const btn = $('schedActiveBotsToggle');
+ if (!btn) return;
+ const activeCnt = meta && Number.isFinite(meta.activeBotCount) ? meta.activeBotCount : 0;
+ const totalCnt = meta && Number.isFinite(meta.totalBotCount) ? meta.totalBotCount : (Array.isArray(st.bots) ? st.bots.length : 0);
+ btn.setAttribute('aria-pressed', String(Boolean(st.activeBotsOnly)));
+ btn.textContent = t('일정 있는 봇만 (' + activeCnt + '/' + totalCnt + ')', 'Active bots only (' + activeCnt + '/' + totalCnt + ')');
 }
 
 function updateScheduleToolbarUi() {
@@ -35678,16 +36201,75 @@ function updateScheduleToolbarUi() {
   }
   themeSel.value = prev;
  }
+ updateScheduleActiveBotsToggle(st.lastGridMeta);
+}
+
+function setScheduleScrollLeft(scroller, leftPx) {
+ if (!scroller) return;
+ const st = getScheduleState();
+ st.isProgrammaticScroll = true;
+ if (st.programmaticScrollTimer) clearTimeout(st.programmaticScrollTimer);
+ scroller.scrollLeft = Math.max(0, Math.round(leftPx));
+ st.programmaticScrollTimer = setTimeout(() => {
+  st.isProgrammaticScroll = false;
+  st.programmaticScrollTimer = null;
+ }, 100);
 }
 
 function autoScrollScheduleDayView() {
  const st = getScheduleState();
- if (st.viewMode !== 'day') return;
  const scroller = $('schedTimelineScroll');
  if (!scroller) return;
+ if (st.viewMode === 'week') {
+  setScheduleScrollLeft(scroller, 230);
+  return;
+ }
  const p = scheduleTzParts(Date.now(), st.timezone);
  const targetHour = Math.max(0, (Number(p.hour) || 0) - 1);
- scroller.scrollLeft = Math.max(0, targetHour * 68);
+ setScheduleScrollLeft(scroller, (24 + targetHour) * 180);
+}
+
+function updateScheduleRangeLabelFromScroll(scroller) {
+ const st = getScheduleState();
+ const rangeLbl = $('schedRangeLabel');
+ const meta = st.lastGridMeta;
+ if (!scroller || !rangeLbl || !meta || !meta.stripWidthPx) return;
+ const visibleStrip = Math.max(0, (scroller.clientWidth || 0) - 196);
+ const centerX = Math.max(0, Math.min(meta.stripWidthPx - 1, (scroller.scrollLeft || 0) + visibleStrip / 2));
+ if (st.viewMode === 'day') {
+  const dayIdx = Math.max(0, Math.min(2, Math.floor(centerX / (24 * 180))));
+  const band = Array.isArray(meta.dayBands) ? meta.dayBands[dayIdx] : null;
+  const centerMs = band ? (band.startMs + 43200000) : (meta.rangeStartMs + dayIdx * 86400000 + 43200000);
+  rangeLbl.textContent = formatScheduleRangeHeader(centerMs);
+  return;
+ }
+ const colIdx = Math.max(0, Math.min(8, Math.floor(centerX / 230)));
+ const centerMs = meta.rangeStartMs + colIdx * 86400000 + 43200000;
+ rangeLbl.textContent = formatScheduleRangeHeader(centerMs);
+}
+
+async function maybeShiftScheduleEdge(scroller) {
+ const st = getScheduleState();
+ if (!scroller || !scheduleOpen) return;
+ if (st.isProgrammaticScroll || st.edgeShifting || st.loading) return;
+ if (st.panHandler && st.panHandler.isDragging()) return;
+ const maxScroll = scroller.scrollWidth - scroller.clientWidth;
+ if (maxScroll <= 40) return;
+ const EDGE_PX = 160;
+ let dir = 0;
+ if (scroller.scrollLeft < EDGE_PX) dir = -1;
+ else if (maxScroll - scroller.scrollLeft < EDGE_PX) dir = 1;
+ if (!dir) return;
+ st.edgeShifting = true;
+ try {
+  const shiftDays = st.viewMode === 'week' ? (dir * 7) : dir;
+  const shiftPx = st.viewMode === 'week' ? (dir * 7 * 230) : (dir * 24 * 180);
+  const targetScroll = Math.max(0, scroller.scrollLeft - shiftPx);
+  st.anchorDate = new Date(st.anchorDate.getTime() + shiftDays * 86400000);
+  await loadSchedules({ silent: true, preserveScrollTo: targetScroll });
+ } finally {
+  st.edgeShifting = false;
+ }
 }
 
 function openHubBotWithSchedulePrompt(promptText) {
@@ -35898,7 +36480,7 @@ function renderScheduleView() {
   theme: st.themeFilter,
   query: st.searchQuery,
  });
- renderScheduleTimelineGrid(
+ const meta = renderScheduleTimelineGrid(
   $('scheduleSpace'),
   {
    schedules: filteredItems,
@@ -35909,13 +36491,22 @@ function renderScheduleView() {
    viewMode: st.viewMode,
    anchorDate: st.anchorDate,
    selectedId: st.selectedId,
+   activeBotsOnly: st.activeBotsOnly,
    tz: st.timezone,
   },
   {
-   onSelect: (item, btn) => openScheduleInspector(item, btn),
-   onSlotDblClick: (botId, slotIso) => openScheduleEditDialog(null, { bot_id: botId, scheduled_at: slotIso }),
+   onSelect: (item, btn) => {
+    if (st.panHandler && st.panHandler.isClickSuppressed()) return;
+    openScheduleInspector(item, btn);
+   },
+   onSlotDblClick: (botId, slotIso) => {
+    if (st.panHandler && st.panHandler.isClickSuppressed()) return;
+    openScheduleEditDialog(null, { bot_id: botId, scheduled_at: slotIso });
+   },
   }
  );
+ st.lastGridMeta = meta;
+ updateScheduleActiveBotsToggle(meta);
  if (st.inspectorOpen && st.selectedId) {
   const fresh = (st.schedules || []).find(s => String(s.id) === String(st.selectedId));
   if (fresh) {
@@ -35948,7 +36539,11 @@ async function loadSchedules(opts = {}) {
    updateSchedulePendingBadge(st.counts.pending);
    if (scheduleOpen) {
     renderScheduleView();
-    if (!st.didAutoScrollDay && st.viewMode === 'day') {
+    const scroller = $('schedTimelineScroll');
+    if (opts && Number.isFinite(opts.preserveScrollTo) && scroller) {
+     setScheduleScrollLeft(scroller, opts.preserveScrollTo);
+     updateScheduleRangeLabelFromScroll(scroller);
+    } else if (!st.didAutoScrollDay) {
      st.didAutoScrollDay = true;
      requestAnimationFrame(autoScrollScheduleDayView);
     }
@@ -36002,7 +36597,9 @@ function setScheduleMode(open, pushUrl = true) {
   void loadSchedules();
   if (!st.nowTimer) {
    st.nowTimer = setInterval(() => {
-    if (scheduleOpen) renderScheduleView();
+    if (!scheduleOpen) return;
+    if (st.panHandler && st.panHandler.isDragging()) return;
+    renderScheduleView();
    }, 60000);
   }
  } else {
@@ -36068,8 +36665,39 @@ function wireScheduleDashboard() {
  if ($('schedViewWeekBtn')) {
   $('schedViewWeekBtn').addEventListener('click', () => {
    st.viewMode = 'week';
+   st.didAutoScrollDay = false;
    void loadSchedules();
   });
+ }
+ if ($('schedActiveBotsToggle')) {
+  $('schedActiveBotsToggle').addEventListener('click', () => {
+   st.activeBotsOnly = !st.activeBotsOnly;
+   renderScheduleView();
+  });
+ }
+ const scroller = $('schedTimelineScroll');
+ if (scroller) {
+  const scheduleEdgeCheck = () => {
+   if (st.edgeShiftTimer) clearTimeout(st.edgeShiftTimer);
+   st.edgeShiftTimer = setTimeout(() => {
+    st.edgeShiftTimer = null;
+    void maybeShiftScheduleEdge(scroller);
+   }, 180);
+  };
+  st.panHandler = createSchedulePanHandler(scroller, {
+   onPanEnd: () => {
+    updateScheduleRangeLabelFromScroll(scroller);
+    scheduleEdgeCheck();
+   },
+  });
+  scroller.addEventListener('scroll', () => {
+   if (st.scrollLabelTimer) clearTimeout(st.scrollLabelTimer);
+   st.scrollLabelTimer = setTimeout(() => {
+    st.scrollLabelTimer = null;
+    updateScheduleRangeLabelFromScroll(scroller);
+   }, 90);
+   if (!st.isProgrammaticScroll) scheduleEdgeCheck();
+  }, { passive: true });
  }
  for (const chip of document.querySelectorAll('.sched-filter-chip[data-sched-status-filter]')) {
   chip.addEventListener('click', () => {
