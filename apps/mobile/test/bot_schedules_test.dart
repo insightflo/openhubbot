@@ -1511,5 +1511,187 @@ void main() {
         }
       },
     );
+
+    testWidgets(
+      'Style 02 Chamfered Bot Module renders _ChamferCardPainter and _ChamferCardClipper on both agenda & timeline cards with cardHeight = 64',
+      (tester) async {
+        // 1) Agenda view (phone 390x844 Light)
+        await mountBoardWithSchedules(
+          tester,
+          size: const Size(390, 844),
+          themeMode: ThemeMode.light,
+        );
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        final agendaChamfer1 = find.byKey(
+          const ValueKey('schedule-card-chamfer-1'),
+        );
+        expect(agendaChamfer1, findsOneWidget);
+        final agendaPaint = tester.widget<CustomPaint>(agendaChamfer1);
+        expect(
+          agendaPaint.painter.runtimeType.toString(),
+          '_ChamferCardPainter',
+        );
+        expect(
+          agendaPaint.foregroundPainter.runtimeType.toString(),
+          '_ChamferCardPainter',
+        );
+        expect(
+          find.descendant(
+            of: agendaChamfer1,
+            matching: find.byWidgetPredicate(
+              (w) =>
+                  w is ClipPath &&
+                  w.clipper.runtimeType.toString() == '_ChamferCardClipper',
+            ),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: agendaChamfer1,
+            matching: find.byKey(const ValueKey('schedule-card-1')),
+          ),
+          findsOneWidget,
+        );
+
+        // Tap chamfered agenda card -> inspector opens cleanly
+        await tester.tap(find.byKey(const ValueKey('schedule-card-1')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('schedule-inspector-sheet')),
+          findsOneWidget,
+        );
+        await tester.tap(find.byTooltip('닫기'));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // 2) Timeline view (phone 390x844 Light + tablet 900x700 Dark)
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-view-timeline-btn')),
+        );
+        await tester.pumpAndSettle();
+
+        final timelineChamfer1 = find.byKey(
+          const ValueKey('schedule-timeline-chamfer-1'),
+        );
+        expect(timelineChamfer1, findsOneWidget);
+        final timelinePaint = tester.widget<CustomPaint>(timelineChamfer1);
+        expect(
+          timelinePaint.painter.runtimeType.toString(),
+          '_ChamferCardPainter',
+        );
+        expect(
+          timelinePaint.foregroundPainter.runtimeType.toString(),
+          '_ChamferCardPainter',
+        );
+        expect(
+          find.descendant(
+            of: timelineChamfer1,
+            matching: find.byWidgetPredicate(
+              (w) =>
+                  w is ClipPath &&
+                  w.clipper.runtimeType.toString() == '_ChamferCardClipper',
+            ),
+          ),
+          findsOneWidget,
+        );
+        expect(tester.getSize(timelineChamfer1).height, 64.0);
+        expect(
+          find.descendant(
+            of: timelineChamfer1,
+            matching: find.byKey(const ValueKey('schedule-timeline-card-1')),
+          ),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+
+        // 3) Dark mode tablet 900x700 timeline renders all 4 status chamfer cards
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await mountBoardWithSchedules(
+          tester,
+          size: const Size(900, 700),
+          themeMode: ThemeMode.dark,
+        );
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        for (final id in const [1, 2, 3, 4]) {
+          final finder = find.byKey(ValueKey('schedule-timeline-chamfer-$id'));
+          expect(finder, findsOneWidget);
+          final paint = tester.widget<CustomPaint>(finder);
+          expect(paint.painter.runtimeType.toString(), '_ChamferCardPainter');
+          expect(
+            paint.foregroundPainter.runtimeType.toString(),
+            '_ChamferCardPainter',
+          );
+          expect(tester.getSize(finder).height, 64.0);
+        }
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Chamfered agenda & timeline cards have ZERO RenderFlex overflow at 360x640 textScale 1.3 across KO & EN and Light & Dark',
+      (tester) async {
+        for (final lang in const [AppLanguage.ko, AppLanguage.en]) {
+          for (final themeMode in const [ThemeMode.light, ThemeMode.dark]) {
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+            await mountBoardWithSchedules(
+              tester,
+              size: const Size(360, 640),
+              textScale: 1.3,
+              lang: lang,
+              themeMode: themeMode,
+            );
+            expect(tester.takeException(), isNull);
+
+            await tester.tap(
+              find.byKey(const ValueKey('board-mode-schedule-btn')),
+            );
+            await tester.pumpAndSettle();
+
+            final cardListScrollable = find.descendant(
+              of: find.byKey(const ValueKey('schedule-card-list')),
+              matching: find.byType(Scrollable),
+            );
+            for (final id in const [1, 2, 3, 4]) {
+              final chamferCard = find.byKey(
+                ValueKey('schedule-card-chamfer-$id'),
+              );
+              await tester.scrollUntilVisible(
+                chamferCard,
+                160,
+                scrollable: cardListScrollable,
+              );
+              await tester.pumpAndSettle();
+              expect(chamferCard, findsOneWidget);
+              final cp = tester.widget<CustomPaint>(chamferCard);
+              expect(cp.painter.runtimeType.toString(), '_ChamferCardPainter');
+              expect(tester.takeException(), isNull);
+            }
+
+            await tester.tap(
+              find.byKey(const ValueKey('schedule-view-timeline-btn')),
+            );
+            await tester.pumpAndSettle();
+
+            for (final id in const [1, 2, 3, 4]) {
+              final tlChamfer = find.byKey(
+                ValueKey('schedule-timeline-chamfer-$id'),
+              );
+              expect(tlChamfer, findsOneWidget);
+              final cp = tester.widget<CustomPaint>(tlChamfer);
+              expect(cp.painter.runtimeType.toString(), '_ChamferCardPainter');
+              expect(tester.getSize(tlChamfer).height, 64.0);
+            }
+            expect(tester.takeException(), isNull);
+          }
+        }
+      },
+    );
   });
 }
