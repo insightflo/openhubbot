@@ -432,6 +432,248 @@ func TestRegisterOpenBotHost409RejectsReregisterAliasAdoption(t *testing.T) {
 	}
 }
 
+func TestRegisterOpenBotChild409NeverUnregistersAndAdoptsSavedOrHostAgent(t *testing.T) {
+	t.Run("adopts saved peer id via heartbeat with zero unregister", func(t *testing.T) {
+		var registerCalls, unregisterCalls, heartbeatCalls, listPeersCalls int32
+		var heartbeatID string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/register":
+				atomic.AddInt32(&registerCalls, 1)
+				w.WriteHeader(409)
+				fmt.Fprint(w, `{"error":"alias_conflict"}`)
+			case "/heartbeat":
+				atomic.AddInt32(&heartbeatCalls, 1)
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				heartbeatID, _ = body["id"].(string)
+				fmt.Fprint(w, `{"ok":true}`)
+			case "/list-peers":
+				atomic.AddInt32(&listPeersCalls, 1)
+				fmt.Fprint(w, `[]`)
+			case "/unregister":
+				atomic.AddInt32(&unregisterCalls, 1)
+				fmt.Fprint(w, `{"ok":true}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer ts.Close()
+
+		c := testClient(ts.URL)
+		defer c.close()
+		c.Kind = "openbot"
+		c.Name = "peers-bridge 리드"
+		c.HostID = "herdr-mac"
+		c.AgentID = "alpha"
+		if err := c.SavePeerID("uoo2sp7p"); err != nil {
+			t.Fatal(err)
+		}
+
+		id, err := c.Register(context.Background())
+		if err != nil || id != "uoo2sp7p" {
+			t.Fatalf("id=%q err=%v want uoo2sp7p", id, err)
+		}
+		if atomic.LoadInt32(&unregisterCalls) != 0 {
+			t.Fatalf("openbot child 409 destructively called /unregister (%d times)", unregisterCalls)
+		}
+		if atomic.LoadInt32(&registerCalls) != 1 {
+			t.Fatalf("register calls=%d want 1", registerCalls)
+		}
+		if atomic.LoadInt32(&heartbeatCalls) != 1 || heartbeatID != "uoo2sp7p" {
+			t.Fatalf("heartbeat calls=%d id=%q", heartbeatCalls, heartbeatID)
+		}
+		if atomic.LoadInt32(&listPeersCalls) != 0 {
+			t.Fatalf("unexpected /list-peers calls=%d", listPeersCalls)
+		}
+	})
+
+	t.Run("adopts renamed peer by host_id and agent_id when saved heartbeat requests reregister", func(t *testing.T) {
+		var registerCalls, unregisterCalls int32
+		var heartbeats []string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/register":
+				atomic.AddInt32(&registerCalls, 1)
+				w.WriteHeader(409)
+				fmt.Fprint(w, `{"error":"alias_conflict"}`)
+			case "/list-peers":
+				// Custom-renamed alias differs from c.Name, but (host_id, agent_id) match case-insensitively.
+				fmt.Fprint(w, `[
+					{"id":"other-peer","alias":"other","kind":"openbot","host_id":"herdr-mac","agent_id":"beta"},
+					{"id":"uoo2sp7p","alias":"peers 리드","kind":"openbot","host_id":"HERDR-MAC","agent_id":"ALPHA"}
+				]`)
+			case "/heartbeat":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				pid, _ := body["id"].(string)
+				heartbeats = append(heartbeats, pid)
+				if pid == "stale-saved" {
+					fmt.Fprint(w, `{"ok":true,"reregister":true}`)
+					return
+				}
+				fmt.Fprint(w, `{"ok":true}`)
+			case "/unregister":
+				atomic.AddInt32(&unregisterCalls, 1)
+				fmt.Fprint(w, `{"ok":true}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer ts.Close()
+
+		c := testClient(ts.URL)
+		defer c.close()
+		c.Kind = "openbot"
+		c.Name = "peers-bridge 리드"
+		c.HostID = "herdr-mac"
+		c.AgentID = "alpha"
+		if err := c.SavePeerID("stale-saved"); err != nil {
+			t.Fatal(err)
+		}
+
+		id, err := c.Register(context.Background())
+		if err != nil || id != "uoo2sp7p" {
+			t.Fatalf("id=%q err=%v want uoo2sp7p", id, err)
+		}
+		if atomic.LoadInt32(&unregisterCalls) != 0 {
+			t.Fatalf("openbot child 409 destructively called /unregister (%d times)", unregisterCalls)
+		}
+		if atomic.LoadInt32(&registerCalls) != 1 {
+			t.Fatalf("register calls=%d want 1", registerCalls)
+		}
+		if strings.Join(heartbeats, ",") != "stale-saved,uoo2sp7p" {
+			t.Fatalf("heartbeats=%v want [stale-saved uoo2sp7p]", heartbeats)
+		}
+		if c.PeerID() != "uoo2sp7p" {
+			t.Fatalf("saved peer id=%q want uoo2sp7p", c.PeerID())
+		}
+	})
+
+	t.Run("refuses ambiguous adoption when 2 peers match host_id and agent_id with no saved id", func(t *testing.T) {
+		var registerCalls, unregisterCalls, heartbeatCalls int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/register":
+				atomic.AddInt32(&registerCalls, 1)
+				w.WriteHeader(409)
+				fmt.Fprint(w, `{"error":"alias_conflict"}`)
+			case "/list-peers":
+				// Even though one duplicate still carries c.Name, we must not guess between 2 (host_id, agent_id) rows.
+				fmt.Fprint(w, `[
+					{"id":"uoo2sp7p","alias":"peers 리드","kind":"openbot","host_id":"herdr-mac","agent_id":"alpha"},
+					{"id":"qtj1e1qq","alias":"peers-bridge 리드","kind":"openbot","host_id":"herdr-mac","agent_id":"alpha"}
+				]`)
+			case "/heartbeat":
+				atomic.AddInt32(&heartbeatCalls, 1)
+				fmt.Fprint(w, `{"ok":true}`)
+			case "/unregister":
+				atomic.AddInt32(&unregisterCalls, 1)
+				fmt.Fprint(w, `{"ok":true}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer ts.Close()
+
+		c := testClient(ts.URL)
+		defer c.close()
+		c.Kind = "openbot"
+		c.Name = "peers-bridge 리드"
+		c.HostID = "herdr-mac"
+		c.AgentID = "alpha"
+
+		id, err := c.Register(context.Background())
+		if err == nil || !IsHTTPStatus(err, 409) {
+			t.Fatalf("err=%v want HTTP 409", err)
+		}
+		if id != "" {
+			t.Fatalf("id=%q want empty on ambiguous host/agent match", id)
+		}
+		if atomic.LoadInt32(&unregisterCalls) != 0 {
+			t.Fatalf("openbot child 409 destructively called /unregister (%d times)", unregisterCalls)
+		}
+		if atomic.LoadInt32(&heartbeatCalls) != 0 {
+			t.Fatalf("heartbeat calls=%d want 0 on ambiguous host/agent match", heartbeatCalls)
+		}
+		if atomic.LoadInt32(&registerCalls) != 1 {
+			t.Fatalf("register calls=%d want 1", registerCalls)
+		}
+	})
+
+	t.Run("rejects saved heartbeat when ok is false without reregister", func(t *testing.T) {
+		var unregisterCalls int32
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/register":
+				w.WriteHeader(409)
+				fmt.Fprint(w, `{"error":"alias_conflict"}`)
+			case "/list-peers":
+				fmt.Fprint(w, `[]`)
+			case "/heartbeat":
+				fmt.Fprint(w, `{"ok":false}`)
+			case "/unregister":
+				atomic.AddInt32(&unregisterCalls, 1)
+				fmt.Fprint(w, `{"ok":true}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer ts.Close()
+
+		c := testClient(ts.URL)
+		defer c.close()
+		c.Kind = "openbot"
+		c.Name = "peers-bridge 리드"
+		c.HostID = "herdr-mac"
+		c.AgentID = "alpha"
+		if err := c.SavePeerID("uoo2sp7p"); err != nil {
+			t.Fatal(err)
+		}
+
+		id, err := c.Register(context.Background())
+		if err == nil || !IsHTTPStatus(err, 409) || id != "" {
+			t.Fatalf("id=%q err=%v want empty id and HTTP 409", id, err)
+		}
+		if atomic.LoadInt32(&unregisterCalls) != 0 {
+			t.Fatalf("openbot child 409 destructively called /unregister (%d times)", unregisterCalls)
+		}
+	})
+
+	t.Run("picks saved when multiple peers match host_id and agent_id", func(t *testing.T) {
+		var heartbeatID string
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/list-peers":
+				fmt.Fprint(w, `[
+					{"id":"qtj1e1qq","alias":"peers-bridge 리드","kind":"openbot","host_id":"herdr-mac","agent_id":"alpha"},
+					{"id":"uoo2sp7p","alias":"peers 리드","kind":"openbot","host_id":"herdr-mac","agent_id":"alpha"}
+				]`)
+			case "/heartbeat":
+				var body map[string]any
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				heartbeatID, _ = body["id"].(string)
+				fmt.Fprint(w, `{"ok":true}`)
+			default:
+				w.WriteHeader(404)
+			}
+		}))
+		defer ts.Close()
+
+		c := testClient(ts.URL)
+		defer c.close()
+		c.Kind = "openbot"
+		c.Name = "peers-bridge 리드"
+		c.HostID = "herdr-mac"
+		c.AgentID = "alpha"
+
+		adopted, resolved := c.adoptPeerByHostAndAgent(context.Background(), "uoo2sp7p")
+		if !resolved || adopted != "uoo2sp7p" || heartbeatID != "uoo2sp7p" {
+			t.Fatalf("adopted=%q resolved=%v heartbeatID=%q want uoo2sp7p", adopted, resolved, heartbeatID)
+		}
+	})
+}
+
 func TestAttachmentDirOverrideAtomicDownloadAndSizeCache(t *testing.T) {
 	override := t.TempDir()
 	t.Setenv("PEERS_BRIDGE_ATTACHMENT_DIR", override)

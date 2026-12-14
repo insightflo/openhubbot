@@ -5992,6 +5992,8 @@ for (const [column, definition] of [
     db.run(`ALTER TABLE peers ADD COLUMN ${column} ${definition}`);
   }
 }
+// Backfill legacy self-registered host children as durable managed entries.
+db.run("UPDATE peers SET managed = 1 WHERE kind = 'openbot' AND host_id IS NOT NULL AND host_id <> '' AND managed = 0");
 // Agents reported by an OpenBot host daemon; replaced on every report.
 db.run(`
   CREATE TABLE IF NOT EXISTS host_agents (
@@ -12200,9 +12202,9 @@ function handleRegister(body: RegisterWithAliasRequest): RegisterResponse & { al
   if (agents && kind !== "openbot-host") {
     throw new RequestValidationError("agents may only be reported by kind openbot-host");
   }
-  // Hosts are durable address-book entries (their children depend on them),
-  // so they survive going stale like dashboard-managed peers.
-  const managed = kind === "openbot-host" ? 1 : 0;
+  // Hosts and self-registered host children are durable address-book entries,
+  // so they survive disconnects and /unregister like dashboard-managed peers.
+  const managed = kind === "openbot-host" || (kind === "openbot" && Boolean(hostId)) ? 1 : 0;
   const requestedPeerId = typeof body.peer_id === "string" ? body.peer_id.trim() : "";
   if (requestedPeerId) {
     const peerById = getPeer(requestedPeerId);
@@ -12233,6 +12235,27 @@ function handleRegister(body: RegisterWithAliasRequest): RegisterResponse & { al
       applyBackendHealth(peerById.id, backendStatus, body.backend_error);
       broadcastSnapshot();
       return { id: peerById.id, alias: peerById.alias };
+    }
+  }
+  if (kind === "openbot" && hostId && agentId) {
+    const childByHostAgent = db.query(
+      "SELECT * FROM peers WHERE host_id = ? AND agent_id = ? AND kind = 'openbot' AND managed = 1 ORDER BY alias_custom DESC, last_seen DESC LIMIT 1",
+    ).get(hostId, agentId) as PeerWithAlias | null;
+    if (childByHostAgent && (childByHostAgent.status === "offline" || body.bridge_mode === "cloud")) {
+      const nextSummary = body.bridge_mode === "cloud" && childByHostAgent.summary
+        ? childByHostAgent.summary
+        : (body.summary ?? "");
+      db.run(`UPDATE peers SET status = 'online', pid = ?, cwd = ?, git_root = ?,
+        tty = ?, summary = ?, last_seen = ?, kind = ?, host_id = ?, agent_id = ? WHERE id = ?`, [
+        body.pid, body.cwd, body.git_root ?? null, body.tty ?? null,
+        nextSummary, now, kind, hostId, agentId, childByHostAgent.id,
+      ]);
+      if (body.bridge_mode === "cloud") setServiceCloudConnected(childByHostAgent.id, true);
+      applyClientMeta(childByHostAgent.id, body as unknown as Record<string, unknown>);
+      applyHostCapabilities(childByHostAgent.id, kind, body as unknown as Record<string, unknown>);
+      applyBackendHealth(childByHostAgent.id, backendStatus, body.backend_error);
+      broadcastSnapshot();
+      return { id: childByHostAgent.id, alias: childByHostAgent.alias };
     }
   }
   let namedPeer = alias ? db.query("SELECT * FROM peers WHERE alias_key = ?")

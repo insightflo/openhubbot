@@ -648,7 +648,7 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 	}
 	err := c.JSON(ctx, "POST", "/register", payload, &res)
 	if err != nil && IsHTTPStatus(err, 409) {
-		if c.Kind == "openbot-host" {
+		if c.Kind == "openbot-host" || c.Kind == "openbot" {
 			if adopted := c.adoptOpenBotHostAfterConflict(ctx, saved); adopted != "" {
 				res.ID, err = adopted, nil
 			}
@@ -678,11 +678,67 @@ func (c *Client) Register(ctx context.Context) (string, error) {
 
 func (c *Client) adoptOpenBotHostAfterConflict(ctx context.Context, saved string) string {
 	if saved != "" {
-		if hb, err := c.Heartbeat(ctx, saved, "", ""); err == nil && hb != nil && !hb.Reregister {
+		if hb, err := c.Heartbeat(ctx, saved, "", ""); err == nil && hb != nil && hb.OK && !hb.Reregister {
 			return saved
 		}
 	}
+	if c.Kind == "openbot" && strings.TrimSpace(c.HostID) != "" && strings.TrimSpace(c.AgentID) != "" {
+		if adopted, resolved := c.adoptPeerByHostAndAgent(ctx, saved); resolved {
+			return adopted
+		}
+	}
 	return c.AdoptPeerByAlias(ctx)
+}
+
+func (c *Client) adoptPeerByHostAndAgent(ctx context.Context, saved string) (string, bool) {
+	wantHost := strings.ToLower(strings.TrimSpace(c.HostID))
+	wantAgent := strings.ToLower(strings.TrimSpace(c.AgentID))
+	if wantHost == "" || wantAgent == "" {
+		return "", false
+	}
+	peers, err := c.ListPeers(ctx)
+	if err != nil {
+		return "", false
+	}
+	savedTrim := strings.TrimSpace(saved)
+	var matches []Peer
+	seen := map[string]bool{}
+	for _, p := range peers {
+		id := strings.TrimSpace(p.ID)
+		if id == "" || seen[id] {
+			continue
+		}
+		peerKind := strings.ToLower(strings.TrimSpace(p.Kind))
+		if peerKind != "" && peerKind != "openbot" {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(p.HostID)) != wantHost || strings.ToLower(strings.TrimSpace(p.AgentID)) != wantAgent {
+			continue
+		}
+		seen[id] = true
+		matches = append(matches, p)
+	}
+	if len(matches) == 0 {
+		return "", false
+	}
+	var candidate *Peer
+	if len(matches) == 1 {
+		candidate = &matches[0]
+	} else if savedTrim != "" {
+		for i := range matches {
+			if strings.TrimSpace(matches[i].ID) == savedTrim {
+				candidate = &matches[i]
+				break
+			}
+		}
+	}
+	if candidate == nil {
+		return "", true
+	}
+	if hb, err := c.Heartbeat(ctx, candidate.ID, "", ""); err == nil && hb != nil && hb.OK && !hb.Reregister {
+		return candidate.ID, true
+	}
+	return "", true
 }
 
 func (c *Client) AdoptPeerByAlias(ctx context.Context) string {
@@ -711,7 +767,7 @@ func (c *Client) AdoptPeerByAlias(ctx context.Context) string {
 		if wantKind != "" && peerKind != "" && peerKind != wantKind {
 			continue
 		}
-		if wantKind == "openbot" && (p.HostID != c.HostID || p.AgentID != c.AgentID) {
+		if wantKind == "openbot" && (!strings.EqualFold(strings.TrimSpace(p.HostID), strings.TrimSpace(c.HostID)) || !strings.EqualFold(strings.TrimSpace(p.AgentID), strings.TrimSpace(c.AgentID))) {
 			continue
 		}
 		seen[id] = true
