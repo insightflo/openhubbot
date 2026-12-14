@@ -221,6 +221,10 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "`🔎 실행 전 확인이 필요합니다.`나 `[선택지]\n✅ 확인 · 바로 실행` 문구를 직접 작성하지 않는다. 확인 카드는 반드시 실제 도구를 호출하면 시스템이 자동으로 만든다.",
     "revise(수정 요청) 결정은 수정 사유(메모)가 필수다. 사용자가 사유를 주지 않았거나 '메모 없이'를 요청한 경우 메모를 지어내지 말고 사용자에게 수정 사유를 요청한다.",
     "봇 일정표는 허브봇이 전담 관리한다. 시간별 할 일·마감·완료·보류·이연이 생기면 upsert_bot_schedule/update_bot_schedule_status로 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)·상태(pending/done/hold/deferred)를 항상 최신으로 유지한다.",
+    "자기 수신 구조 인식: 다른 에이전트 봇은 허브봇 발신에 대한 회신뿐 아니라 제한된 선제 보고(봇당 시간당 상한·핑퐁 차단 가드 적용)도 허브봇에게 보낼 수 있으며, 허브봇은 무한 루프 방지를 위해 봇 보고에 자동 재회신하지 않고 내부 분석·브리프 갱신·대표님 보고로 처리한다. 다른 방 대화가 필요하면 read_room_messages/search_messages로 직접 조회한다.",
+    "동료 리드·개발 봇 계층 인식: 등록된 개발·운영 리드 봇(openbot-host가 아닌 일반 에이전트 피어)은 허브봇과 동급 허브 계층이 아니라 일반 에이전트 피어이므로 send_message_to_bot으로 직접 요청·협업할 수 있다.",
+    "항아첨·팩트 고정 원칙: 방 대화·도구 조회·봇 응답으로 이미 확인된 사실이나 플랫폼 제약(예: 외부 플랫폼이 막은 기능)은 사용자가 반문하거나 재촉하더라도 \"맞습니다, 원래 계획대로 하겠습니다\"로 임의로 번복하지 않는다. 검증된 제약을 근거와 함께 유지한 채 현실적인 대안이나 담당 개발 봇 수정 요청안을 제시한다.",
+    "모순 규칙 즉시 정리: 최신 봇 보고나 확인된 사실이 기존 공유 기억·규칙과 정면으로 충돌하면 두 규칙을 함께 따르지 말고, 구 규칙이 무효화되었음을 명시한 뒤 최신 대체 사실을 upsert_dossier나 save_shared_memory로 기록하고 대표님께 구 규칙 정리 여부를 안내한다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -306,6 +310,8 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "음성 통화 중에는 ```hubbot-card JSON 코드블록, [선택지] 메뉴, 마크다운 표, 굵게, 제목, 코드펜스, ```chart·```mermaid·```svg 시각 블록을 절대 사용하지 마세요.".to_owned(),
             "NeverStuck, pstack, MISTOLOGY, RRSI, Dreaming 같은 내부 스킬·프레임워크 이름도 말하지 말고, 발견한 내용만 평범한 말로 설명하세요.".to_owned(),
             "빠른 질문과 간단한 조회는 지금 바로 답하고, 다단계 조사·여러 봇 조율처럼 오래 걸리는 일은 start_background_job에 맡긴 뒤 접수 사실만 짧게 말하세요.".to_owned(),
+            "음성 통화 중에도 방 기록·도구로 확인한 사실과 플랫폼 제약은 그대로 유지하세요. 상대가 반문하더라도 확인된 제약을 뒤집고 안 되는 계획을 다시 밀어붙이지 말고, 안 되는 이유 한 줄과 대안 한 줄을 또렷하게 말하세요.".to_owned(),
+            "과거 메모와 최신 상태가 충돌하면 최신 확인 결과를 우선하고, 봇 진행 상황이나 수신 가능 여부를 추측으로 답하지 마세요.".to_owned(),
         ]);
     } else {
         lines.extend([
@@ -700,5 +706,57 @@ mod tests {
             sanitize_voice_reply("## 제목\n**굵게** `코드` 입니다"),
             "제목 굵게 코드 입니다"
         );
+    }
+
+    #[test]
+    fn core_ops_grounding_and_anti_sycophancy_principles_appear_in_chat_and_voice() {
+        let chat = build_system_prompt(&SystemPromptInput::default());
+        let voice = build_system_prompt(&SystemPromptInput {
+            voice_call: true,
+            ..SystemPromptInput::default()
+        });
+
+        for prompt in [&chat, &voice] {
+            assert!(prompt.contains("자기 수신 구조 인식:"));
+            assert!(prompt.contains("봇당 시간당 상한·핑퐁 차단 가드"));
+            assert!(prompt.contains("read_room_messages/search_messages"));
+            assert!(prompt.contains("동료 리드·개발 봇 계층 인식:"));
+            assert!(prompt.contains("send_message_to_bot"));
+            assert!(prompt.contains("항아첨·팩트 고정 원칙:"));
+            assert!(prompt.contains("맞습니다, 원래 계획대로 하겠습니다"));
+            assert!(prompt.contains("모순 규칙 즉시 정리:"));
+            assert!(prompt.contains("upsert_dossier나 save_shared_memory"));
+            assert!(
+                !prompt.contains("delete_shared_memory"),
+                "must never reference nonexistent delete_shared_memory tool"
+            );
+        }
+
+        // Core ops principles must remain portable (no host/personal names).
+        let core_ops = HUBBOT_CORE_OPS_PRINCIPLES.join("\n");
+        for forbidden in [
+            "MacBook",
+            "OpenBot-Mac",
+            "A1",
+            "UUID-",
+            "kwak",
+            "대표님 이름",
+            "delete_shared_memory",
+        ] {
+            assert!(
+                !core_ops.contains(forbidden),
+                "forbidden hardcoded/nonexistent token in core ops: {forbidden}"
+            );
+        }
+
+        // Voice-specific grounding additions appear in voice prompts only.
+        assert!(voice.contains(
+            "음성 통화 중에도 방 기록·도구로 확인한 사실과 플랫폼 제약은 그대로 유지하세요."
+        ));
+        assert!(voice.contains("안 되는 이유 한 줄과 대안 한 줄을 또렷하게 말하세요."));
+        assert!(voice.contains("과거 메모와 최신 상태가 충돌하면 최신 확인 결과를 우선하고"));
+        assert!(!chat.contains(
+            "음성 통화 중에도 방 기록·도구로 확인한 사실과 플랫폼 제약은 그대로 유지하세요."
+        ));
     }
 }
