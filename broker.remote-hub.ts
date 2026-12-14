@@ -4088,8 +4088,8 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     tasks: slimInternalContextTasks(),
     rooms: listInternalContextRooms(),
     memories: hubBotOps.listMemories(true).filter((m) => !dossierIds.has(m.id)),
-    skills: hubBotSkills.listSkills(),
-    routines: hubBotRoutines.listRoutines({ includeRuns: true, runsLimit: HUBBOT_ROUTINE_KEEP_RUNS }),
+    skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
+    routines: hubBotRoutines.listRoutines({ includeRuns: false }),
     briefing: hubBotOps.computeBriefing(),
     recent_messages: recentDirectHubBotMessages(),
     // Additive mighty-ops context keys (strictly optional for older clients).
