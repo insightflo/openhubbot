@@ -549,6 +549,56 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("if (agendaView) agendaView.hidden = false;", self.html)
         self.assertIn("if (!st.userPickedView && typeof window !== 'undefined' && window.innerWidth <= 760)", self.html)
 
+    def test_mobile_schedule_header_diet_css_and_markup(self) -> None:
+        css_start = self.html.index(":root{\n --sched-accent:")
+        css_end = self.html.index("</style>", css_start)
+        sched_css = self.html[css_start:css_end]
+        mob_idx = sched_css.index("@media (max-width: 760px){")
+        desktop_css = sched_css[:mob_idx]
+        mob_css = sched_css[mob_idx:]
+
+        # Gate 1 B & D: desktop hides #schedMobileFilterBtn via base CSS (no HTML hidden attr) and never collapses tools
+        self.assertIn("#schedMobileFilterBtn{display:none", desktop_css)
+        self.assertNotIn(".mobile-filters-open", desktop_css)
+        self.assertNotIn("backdrop-filter", sched_css)
+
+        # Gate 1 A, B, C: DOM presence & no hidden attribute on #schedMobileFilterBtn
+        space_m = re.search(r'<section id="scheduleSpace"[\s\S]*?</section>', self.html)
+        self.assertIsNotNone(space_m)
+        assert space_m is not None
+        space_html = space_m.group(0)
+        btn_m = re.search(r'<button\b[^>]*id="schedMobileFilterBtn"[^>]*>', space_html)
+        self.assertIsNotNone(btn_m, "missing #schedMobileFilterBtn in #scheduleSpace")
+        assert btn_m is not None
+        self.assertNotRegex(btn_m.group(0), r"\bhidden\b")
+        self.assertIn('aria-expanded="false"', btn_m.group(0))
+        self.assertIn('id="schedAskHubbotBtn"', space_html)
+        self.assertNotIn("schedHubBotSyncBtn", self.html)
+        self.assertIn('class="schedule-filter-tools"', space_html)
+        self.assertIn('id="schedActiveBotsToggle"', space_html)
+        self.assertIn('id="schedThemeFilter"', space_html)
+        self.assertIn('id="schedSearchInput"', space_html)
+
+        # Mobile <= 760px slim header & collapsible secondary filter CSS
+        self.assertIn(".schedule-head{padding:8px 10px;gap:6px}", mob_css)
+        self.assertIn(".schedule-title-copy h1{font-size:15px}", mob_css)
+        self.assertIn(".schedule-title-copy p{display:none}", mob_css)
+        self.assertIn("#schedMobileFilterBtn{display:inline-flex", mob_css)
+        self.assertIn(".schedule-space:not(.mobile-filters-open) #schedAskHubbotBtn{display:none}", mob_css)
+        self.assertIn(".schedule-space:not(.mobile-filters-open) .schedule-filter-tools{display:none}", mob_css)
+        self.assertIn(
+            ".sched-nav-btn,.sched-view-btn,.sched-action-btn,.sched-primary-btn,.sched-range-label{min-height:36px;padding:5px 8px;font-size:12px}",
+            mob_css,
+        )
+        self.assertIn(
+            ".sched-filter-chip{flex:0 0 auto;white-space:nowrap;min-height:32px;padding:5px 10px;font-size:12px}",
+            mob_css,
+        )
+
+        # Wiring hooks present in schedule dashboard JS
+        self.assertIn("wireScheduleMobileFilterToggle($('scheduleSpace'), $('schedMobileFilterBtn'), st)", self.html)
+        self.assertIn("syncScheduleMobileFiltersUi($('scheduleSpace'), $('schedMobileFilterBtn'), st)", self.html)
+
 
 class BotScheduleDashboardBehaviorTests(unittest.TestCase):
     @classmethod
@@ -1538,6 +1588,119 @@ console.log(JSON.stringify({
         self.assertEqual(res["gt"]["action"], "nav_topology")
         self.assertEqual(res["j"]["action"], "nav_next")
         self.assertIsNone(res["focused"]["action"])
+
+    def test_mobile_filter_toggle_click_and_active_count_badge(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const space = document.getElementById('scheduleSpace');
+const btn = document.getElementById('schedMobileFilterBtn');
+const badge = document.getElementById('schedMobileFilterBadge');
+const st = { themeFilter: '', searchQuery: '', activeBotsOnly: true, mobileFiltersOpen: false };
+const handle = wireScheduleMobileFilterToggle(space, btn, st);
+
+const initial = {
+  hasBtn: Boolean(btn),
+  hasHiddenAttr: btn ? btn.hasAttribute('hidden') : true,
+  hasAskHubbot: Boolean(document.getElementById('schedAskHubbotBtn')),
+  hasFilterTools: Boolean(space.querySelector('.schedule-filter-tools')),
+  openClass: space.classList.contains('mobile-filters-open'),
+  ariaExpanded: btn.getAttribute('aria-expanded'),
+  badgeHidden: badge.hidden,
+  badgeText: badge.textContent,
+  hasActiveCls: btn.classList.contains('has-active-filters'),
+};
+
+btn.click();
+const afterFirstClick = {
+  openClass: space.classList.contains('mobile-filters-open'),
+  ariaExpanded: btn.getAttribute('aria-expanded'),
+  stateOpen: st.mobileFiltersOpen,
+};
+
+btn.click();
+const afterSecondClick = {
+  openClass: space.classList.contains('mobile-filters-open'),
+  ariaExpanded: btn.getAttribute('aria-expanded'),
+  stateOpen: st.mobileFiltersOpen,
+};
+
+st.themeFilter = 'Shipmas 해커톤';
+const oneRes = handle.sync();
+const oneFilter = {
+  count: oneRes.activeCount,
+  badgeHidden: badge.hidden,
+  badgeText: badge.textContent,
+  hasActiveCls: btn.classList.contains('has-active-filters'),
+};
+
+st.searchQuery = 'API';
+const twoRes = handle.sync();
+const twoFilters = {
+  count: twoRes.activeCount,
+  badgeHidden: badge.hidden,
+  badgeText: badge.textContent,
+  hasActiveCls: btn.classList.contains('has-active-filters'),
+};
+
+st.themeFilter = '';
+st.searchQuery = '   ';
+const clearedRes = handle.sync();
+const cleared = {
+  count: clearedRes.activeCount,
+  badgeHidden: badge.hidden,
+  badgeText: badge.textContent,
+  hasActiveCls: btn.classList.contains('has-active-filters'),
+};
+
+console.log(JSON.stringify({
+  initial,
+  afterFirstClick,
+  afterSecondClick,
+  oneFilter,
+  twoFilters,
+  cleared,
+}));
+""",
+            extra_functions=(
+                "countScheduleSecondaryFilters",
+                "syncScheduleMobileFiltersUi",
+                "wireScheduleMobileFilterToggle",
+            ),
+        )
+        res = _run_bun_json(script)
+        self.assertTrue(res["initial"]["hasBtn"])
+        self.assertFalse(res["initial"]["hasHiddenAttr"])
+        self.assertTrue(res["initial"]["hasAskHubbot"])
+        self.assertTrue(res["initial"]["hasFilterTools"])
+        self.assertFalse(res["initial"]["openClass"])
+        self.assertEqual(res["initial"]["ariaExpanded"], "false")
+        self.assertTrue(res["initial"]["badgeHidden"])
+        self.assertEqual(res["initial"]["badgeText"], "")
+        self.assertFalse(res["initial"]["hasActiveCls"])
+
+        self.assertTrue(res["afterFirstClick"]["openClass"])
+        self.assertEqual(res["afterFirstClick"]["ariaExpanded"], "true")
+        self.assertTrue(res["afterFirstClick"]["stateOpen"])
+
+        self.assertFalse(res["afterSecondClick"]["openClass"])
+        self.assertEqual(res["afterSecondClick"]["ariaExpanded"], "false")
+        self.assertFalse(res["afterSecondClick"]["stateOpen"])
+
+        self.assertEqual(res["oneFilter"]["count"], 1)
+        self.assertFalse(res["oneFilter"]["badgeHidden"])
+        self.assertEqual(res["oneFilter"]["badgeText"], "1")
+        self.assertTrue(res["oneFilter"]["hasActiveCls"])
+
+        self.assertEqual(res["twoFilters"]["count"], 2)
+        self.assertFalse(res["twoFilters"]["badgeHidden"])
+        self.assertEqual(res["twoFilters"]["badgeText"], "2")
+        self.assertTrue(res["twoFilters"]["hasActiveCls"])
+
+        self.assertEqual(res["cleared"]["count"], 0)
+        self.assertTrue(res["cleared"]["badgeHidden"])
+        self.assertEqual(res["cleared"]["badgeText"], "")
+        self.assertFalse(res["cleared"]["hasActiveCls"])
 
 
 if __name__ == "__main__":

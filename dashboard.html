@@ -2920,6 +2920,9 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-view-btn[aria-pressed="true"]{background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
 .sched-primary-btn,.sched-empty-btn.primary{padding:8px 12px;background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
 .sched-action-btn.ask{border-color:var(--sched-border-strong);color:var(--sched-accent)}
+#schedMobileFilterBtn{display:none;align-items:center;gap:5px}
+#schedMobileFilterBtn[aria-expanded="true"],#schedMobileFilterBtn.has-active-filters{background:var(--klic-selected);border-color:var(--sched-accent);color:var(--sched-accent)}
+.sched-mobile-filter-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;padding:0 4px;border-radius:999px;background:var(--sched-accent);color:var(--sched-accent-text);font-size:10.5px;font-weight:800;line-height:1;font-variant-numeric:tabular-nums}
 .schedule-filter-row{justify-content:space-between;padding-top:2px}
 .sched-filter-chip{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;background:var(--sched-surface-soft);border-color:var(--sched-border);color:var(--sched-text);--chip-dot:var(--sched-accent);--chip-bg:var(--sched-surface-soft);--chip-border:var(--sched-border);--chip-ink:var(--sched-text);--chip-active-bg:var(--klic-selected);--chip-active-border:var(--sched-accent);--chip-active-ink:var(--sched-accent)}
 .sched-filter-chip[data-sched-status-filter="all"]{background:var(--sched-surface-soft);border-color:var(--sched-border);color:var(--sched-text);--chip-active-bg:var(--klic-selected);--chip-active-border:var(--sched-accent);--chip-active-ink:var(--sched-accent)}
@@ -3077,20 +3080,29 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .schedule-inspector-drawer[hidden],.schedule-space [hidden],.schedule-inspector-drawer [hidden],.schedule-edit-dialog [hidden]{display:none!important}
 @media (max-width: 760px){
  .schedule-space{--sched-bot-col:124px}
- .schedule-head{padding:10px 12px;gap:8px}
- .schedule-topline{align-items:flex-start;gap:8px}
- .schedule-date-nav,.schedule-view-toggle,.schedule-actions{width:100%}
- .schedule-view-toggle{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px}
- .sched-range-label{flex:1;min-width:0;min-height:44px;display:flex;align-items:center;justify-content:center}
- .sched-nav-btn,.sched-view-btn,.sched-action-btn,.sched-primary-btn,.sched-empty-btn,.sched-status-btn,.sched-mini-btn,.sched-dialog-btn{min-height:44px;padding:10px 12px;font-size:13px}
+ .schedule-head{padding:8px 10px;gap:6px}
+ .schedule-topline{align-items:center;justify-content:space-between;gap:6px}
+ .schedule-title-copy{order:1;min-width:0}
+ .schedule-title-copy h1{font-size:15px}
+ .schedule-title-copy p{display:none}
+ .schedule-actions{order:2;width:auto;gap:5px;justify-content:flex-end}
+ #schedMobileFilterBtn{display:inline-flex;align-items:center;gap:5px}
+ .schedule-space:not(.mobile-filters-open) #schedAskHubbotBtn{display:none}
+ .schedule-date-nav{order:3;width:100%;gap:5px}
+ .schedule-view-toggle{order:4;width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
+ .sched-range-label{flex:1;min-width:0;display:flex;align-items:center;justify-content:center}
+ .sched-nav-btn,.sched-view-btn,.sched-action-btn,.sched-primary-btn,.sched-range-label{min-height:36px;padding:5px 8px;font-size:12px}
+ .sched-empty-btn,.sched-status-btn,.sched-mini-btn,.sched-dialog-btn{min-height:44px;padding:10px 12px;font-size:13px}
  .sched-insp-close{width:44px;height:44px}
- .schedule-filter-row{align-items:stretch;gap:8px}
+ .schedule-filter-row{align-items:stretch;gap:6px;padding-top:0}
  .sched-status-filters{width:100%;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding-bottom:2px}
  .sched-status-filters::-webkit-scrollbar{display:none}
- .sched-filter-chip,.sched-active-toggle{flex:0 0 auto;white-space:nowrap;min-height:40px;padding:8px 12px;font-size:12.5px}
+ .sched-filter-chip{flex:0 0 auto;white-space:nowrap;min-height:32px;padding:5px 10px;font-size:12px}
+ .sched-active-toggle{flex:0 0 auto;white-space:nowrap;min-height:36px;padding:5px 10px;font-size:12px}
  .schedule-filter-tools{width:100%;gap:6px}
- #schedSearchInput{flex:1;min-width:140px;min-height:40px}
- .sched-field select{min-height:40px}
+ .schedule-space:not(.mobile-filters-open) .schedule-filter-tools{display:none}
+ #schedSearchInput{flex:1;min-width:140px;min-height:36px}
+ .sched-field select{min-height:36px}
  .sched-empty-state{inset:64px 12px 12px calc(var(--sched-bot-col,124px) + 12px);padding:16px}
  .sched-sheet-handle{display:block}
  .schedule-inspector-drawer{top:auto;left:0;right:0;bottom:0;width:100vw;max-width:100vw;height:auto;max-height:84dvh;border-left:0;border-top:1px solid var(--sched-border);border-radius:18px 18px 0 0;padding-bottom:max(16px,env(safe-area-inset-bottom));box-shadow:0 -18px 42px rgba(0,0,0,.32);transform:translateY(102%);transition:transform 140ms ease,opacity 140ms ease}
@@ -3493,6 +3505,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <button type="button" id="schedViewAgendaBtn" class="sched-view-btn" data-sched-view="agenda" aria-pressed="false">카드</button>
     </div>
     <div class="schedule-actions">
+     <button type="button" id="schedMobileFilterBtn" class="sched-action-btn sched-mobile-filter-btn" aria-expanded="false" aria-controls="schedFilterTools" aria-label="보조 필터 열기/닫기"><span id="schedMobileFilterLabel">필터</span><span id="schedMobileFilterBadge" class="sched-mobile-filter-badge" hidden></span></button>
      <button type="button" id="schedAskHubbotBtn" class="sched-action-btn ask" aria-label="허브봇에게 일정 정리 요청">허브봇 일정 정리</button>
      <button type="button" id="schedAddBtn" class="sched-primary-btn" aria-label="새 일정 추가">+ 일정 추가</button>
     </div>
@@ -3505,7 +3518,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <button type="button" class="sched-filter-chip" data-sched-status-filter="hold" aria-pressed="false"><span class="sched-status-dot" aria-hidden="true"></span><span>보류</span><span id="schedCountHold" class="sched-count">0</span></button>
      <button type="button" class="sched-filter-chip" data-sched-status-filter="deferred" aria-pressed="false"><span class="sched-status-dot" aria-hidden="true"></span><span>↪ 이연</span><span id="schedCountDeferred" class="sched-count">0</span></button>
     </div>
-    <div class="schedule-filter-tools">
+    <div id="schedFilterTools" class="schedule-filter-tools">
      <button type="button" id="schedActiveBotsToggle" class="sched-chip sched-active-toggle" aria-pressed="false">일정 있는 봇만 (0/0)</button>
      <label class="sched-field" for="schedThemeFilter"><span>주제</span><select id="schedThemeFilter" aria-label="주제별 일정 필터"><option value="">전체 주제</option></select></label>
      <input type="search" id="schedSearchInput" placeholder="일정 검색…" aria-label="일정 검색" autocomplete="off">
@@ -36409,6 +36422,7 @@ function getScheduleState() {
    themeFilter: '',
    searchQuery: '',
    activeBotsOnly: true,
+   mobileFiltersOpen: false,
    timezone: 'Asia/Seoul',
    schedules: [],
    bots: [],
@@ -36536,6 +36550,60 @@ function updateScheduleActiveBotsToggle(meta) {
  btn.textContent = t('일정 있는 봇만 (' + activeCnt + '/' + totalCnt + ')', 'Active bots only (' + activeCnt + '/' + totalCnt + ')');
 }
 
+function countScheduleSecondaryFilters(st) {
+ const s = st && typeof st === 'object' ? st : {};
+ let count = 0;
+ if (String(s.themeFilter || '').trim()) count += 1;
+ if (String(s.searchQuery || '').trim()) count += 1;
+ return count;
+}
+
+function syncScheduleMobileFiltersUi(spaceEl, btnEl, st) {
+ const s = st && typeof st === 'object' ? st : {};
+ const open = Boolean(s.mobileFiltersOpen);
+ const activeCount = countScheduleSecondaryFilters(s);
+ if (spaceEl && spaceEl.classList) {
+  spaceEl.classList.toggle('mobile-filters-open', open);
+ }
+ if (btnEl) {
+  btnEl.setAttribute('aria-expanded', String(open));
+  if (btnEl.classList) btnEl.classList.toggle('has-active-filters', activeCount > 0);
+  const labelEl = btnEl.querySelector('#schedMobileFilterLabel');
+  const badgeEl = btnEl.querySelector('#schedMobileFilterBadge');
+  const baseLabel = typeof t === 'function' ? t('필터', 'Filters') : '필터';
+  if (labelEl) {
+   labelEl.textContent = baseLabel;
+  } else if (!badgeEl) {
+   btnEl.textContent = activeCount > 0 ? (baseLabel + ' ' + String(activeCount)) : baseLabel;
+  }
+  if (badgeEl) {
+   badgeEl.hidden = activeCount <= 0;
+   badgeEl.textContent = activeCount > 0 ? String(activeCount) : '';
+  }
+ }
+ return { open, activeCount };
+}
+
+function wireScheduleMobileFilterToggle(spaceEl, btnEl, st) {
+ const s = st && typeof st === 'object' ? st : {};
+ if (typeof s.mobileFiltersOpen !== 'boolean') s.mobileFiltersOpen = false;
+ syncScheduleMobileFiltersUi(spaceEl, btnEl, s);
+ if (btnEl && typeof btnEl.addEventListener === 'function') {
+  btnEl.addEventListener('click', () => {
+   s.mobileFiltersOpen = !s.mobileFiltersOpen;
+   syncScheduleMobileFiltersUi(spaceEl, btnEl, s);
+  });
+ }
+ return {
+  sync: () => syncScheduleMobileFiltersUi(spaceEl, btnEl, s),
+  setOpen: next => {
+   s.mobileFiltersOpen = Boolean(next);
+   return syncScheduleMobileFiltersUi(spaceEl, btnEl, s);
+  },
+  isOpen: () => Boolean(s.mobileFiltersOpen),
+ };
+}
+
 function updateScheduleToolbarUi() {
  const st = getScheduleState();
  const tzNote = $('scheduleTimezoneNote');
@@ -36571,6 +36639,7 @@ function updateScheduleToolbarUi() {
   themeSel.value = prev;
  }
  updateScheduleActiveBotsToggle(st.lastGridMeta);
+ syncScheduleMobileFiltersUi($('scheduleSpace'), $('schedMobileFilterBtn'), st);
 }
 
 function setScheduleScrollLeft(scroller, leftPx) {
@@ -37134,6 +37203,7 @@ function wireScheduleDashboard() {
    renderScheduleView();
   });
  }
+ st.mobileFilterToggle = wireScheduleMobileFilterToggle($('scheduleSpace'), $('schedMobileFilterBtn'), st);
  if ($('schedAddBtn')) $('schedAddBtn').addEventListener('click', () => openScheduleEditDialog(null));
  if ($('schedEmptyAddBtn')) $('schedEmptyAddBtn').addEventListener('click', () => openScheduleEditDialog(null));
  const askHubbotSyncPrompt = '허브봇, 현재 진행 중인 업무와 대화 맥락을 바탕으로 봇별 일정표를 정리하고 누락된 일정을 등록해 주세요.';
