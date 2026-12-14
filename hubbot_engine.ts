@@ -1125,12 +1125,14 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
       ? [
         "지금은 음성 통화 중입니다. 핵심 답을 먼저 1~3문장의 자연스러운 한국어 구어체로 말하세요.",
         "음성 통화 중에는 ```hubbot-card 코드블록, '[선택지]' 메뉴, 마크다운 표, 굵게(**), 제목(#), 코드펜스(```)를 절대 쓰지 마세요. 장식용 이모지도 쓰지 마세요.",
+        "음성 통화 중에는 ```chart·```mermaid·```svg 시각 블록도 절대 쓰지 마세요. 모든 내용을 자연스러운 한국어 말로만 전달하세요.",
         "오래 걸리는 작업은 적합한 봇이나 미션에 바로 위임한 뒤 구두로 간결히 안내하세요.",
       ]
       : [
         "장식용 이모지는 최소화하세요. 업무 분배·함대 현황·트리아지 리포트 같은 구조화된 운영 요약은 ```hubbot-card 코드블록에 title·subtitle·items·callout·actions JSON으로 담아 보내고, 짧은 대화형 답변은 간결한 한국어 텍스트로 답하세요.",
         "답변 끝에 후속 선택지가 자연스러우면 '[선택지]' 헤더와 한 줄 선택지 2~4개를 추가하세요.",
         "```hubbot-card 블록은 오직 하나의 펜스로만 출력하고, 절대 바깥 ``` 펜스로 감싸지 마세요. items는 반드시 {id, title, meta, badge, tone} 객체 배열, callout은 반드시 {tone, title, body} 객체로 출력하세요.",
+        "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고, 앱과 웹에서 바로 렌더링되는 시각 블록을 적극 활용하세요: 수치/진행률 비교는 ```chart JSON({type:'bar'|'horizontal_bar'|'line'|'donut'|'progress', title, unit, items:[{label,value,max,color,note}]}), 흐름/시퀀스는 ```mermaid(flowchart TD/LR 또는 sequenceDiagram), 맞춤형 도식은 깔끔한 ```svg(viewBox 필수, 스크립트 금지).",
       ]),
     "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 봇끼리의 무한 핑퐁도 만들지 마세요.",
     "내부 스킬·프레임워크 이름(NeverStuck, 경쟁 가설 A/B/C, 반증 실험, pstack, deepdream, rrsi, mistology)을 사용자에게 그대로 나열하지 마세요. 사용자가 직접 물어본 경우가 아니면 발견한 내용을 평범하고 자연스러운 한국어로만 설명하세요.",

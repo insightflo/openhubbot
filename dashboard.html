@@ -480,6 +480,35 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .kt-diagram-img{display:block;max-width:100%;max-height:420px;width:auto;height:auto;cursor:zoom-in;border-radius:4px}
 .kt-diagram-status{font-size:11px;color:var(--muted);padding:12px 10px;text-align:center}
 .kt-diagram-card .kt-code-block{border:0;border-radius:0}
+/* --- Chat visual cards: sanitized SVG · charts · Mermaid (start) --- */
+.chat-visual-card{display:flex;flex-direction:column;max-width:100%;min-width:0;border-radius:10px;border:1px solid var(--kt-left-attach-border);background:rgba(128,128,128,.06);overflow:hidden}
+.kt-row.right .chat-visual-card{border-color:rgba(0,0,0,.16);background:rgba(0,0,0,.05)}
+.chat-visual-head{display:flex;align-items:center;gap:8px;padding:5px 9px;border-bottom:1px solid var(--kt-left-attach-border);background:rgba(128,128,128,.1)}
+.kt-row.right .chat-visual-head{border-bottom-color:rgba(0,0,0,.12);background:rgba(0,0,0,.07)}
+.chat-visual-badge{font:700 10px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.6px;text-transform:uppercase;color:var(--accent);opacity:.9;flex-shrink:0}
+.chat-visual-title{font-size:11.5px;font-weight:600;color:var(--text);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.chat-visual-acts{display:inline-flex;align-items:center;gap:4px;margin-left:auto;flex-shrink:0}
+.chat-visual-btn{padding:2px 7px;font-size:10.5px;line-height:1.25;border-radius:6px;border:1px solid var(--kt-left-attach-border);background:transparent;color:inherit}
+.chat-visual-btn:hover{border-color:var(--cyan);color:inherit}
+.kt-row.right .chat-visual-btn{border-color:rgba(0,0,0,.2)}
+.chat-visual-stage{display:flex;align-items:center;justify-content:center;overflow:auto;padding:10px;background:var(--inspector-bg);max-height:440px}
+:root[data-theme="light"] .chat-visual-stage{background:#ffffff}
+.chat-visual-stage svg{max-width:100%;height:auto}
+.chat-visual-stage .cv-empty{font-size:11px;color:var(--muted);padding:12px 10px;text-align:center}
+.chat-visual-card .kt-code-block{border:0;border-radius:0}
+.chat-visual-card text{fill:var(--text)}
+.cv-num{font-variant-numeric:tabular-nums}
+dialog#chatVisualLightbox{width:min(1100px,calc(100vw - 40px));max-width:100%;max-height:calc(100dvh - 48px);display:flex;flex-direction:column;padding:0;overflow:hidden}
+dialog#chatVisualLightbox[hidden]{display:none}
+.cv-lb-head{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--dialog-border)}
+.cv-lb-title{font-size:12.5px;font-weight:700;color:var(--text);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cv-lb-acts{display:inline-flex;align-items:center;gap:5px;margin-left:auto;flex-shrink:0}
+.cv-lb-acts button{padding:4px 9px;font-size:11px}
+.cv-lb-close{font-size:13px;line-height:1.1}
+.cv-lb-stage{overflow:auto;padding:18px;display:flex;align-items:center;justify-content:center;min-height:200px;background:var(--inspector-bg)}
+.cv-lb-zoom{transform-origin:center center;transition:transform .16s ease-out}
+.cv-lb-zoom svg{max-width:min(1000px,86vw);height:auto}
+/* --- Chat visual cards: sanitized SVG · charts · Mermaid (end) --- */
 .ktm-compose{position:relative;border-top:1px solid var(--kt-foot-border);background:var(--kt-foot-bg);padding:10px 14px 12px;display:grid;gap:7px;flex-shrink:0}
 .ktm-mention-menu{position:absolute;left:14px;right:14px;bottom:calc(100% + 6px);max-height:220px;overflow-y:auto;overscroll-behavior:contain;background:var(--inspector-bg);border:1px solid var(--border);border-radius:12px;box-shadow:var(--kt-shadow);padding:5px;z-index:20;display:grid;gap:2px}
 .ktm-mention-item{width:100%;display:flex;align-items:center;gap:8px;padding:7px 9px;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text);text-align:left;font-size:12.5px}
@@ -4759,6 +4788,18 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
    <button type="button" id="botAvSaveBtn" class="bot-av-primary-btn" aria-label="선택한 아바타 저장">저장</button>
   </div>
  </footer>
+</dialog>
+<dialog id="chatVisualLightbox" role="dialog" aria-modal="true" aria-label="시각 요소 크게 보기" hidden>
+ <div class="cv-lb-head">
+  <span id="chatVisualLightboxTitle" class="cv-lb-title">시각 요소</span>
+  <div class="cv-lb-acts">
+   <button type="button" id="chatVisualLbZoomIn" aria-label="확대">＋</button>
+   <button type="button" id="chatVisualLbZoomOut" aria-label="축소">－</button>
+   <button type="button" id="chatVisualLbZoomReset" aria-label="원본 크기로 되돌리기">1:1</button>
+   <button type="button" id="chatVisualLightboxClose" class="cv-lb-close" aria-label="닫기">✕</button>
+  </div>
+ </div>
+ <div id="chatVisualLightboxStage" class="cv-lb-stage"></div>
 </dialog>
 <script>
 (() => {
@@ -18365,8 +18406,9 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
     bubble.append(det);
    } else if (text(displayBody).trim()) {
     const foldMeta = typeof formatMessageFoldMeta === 'function' ? formatMessageFoldMeta(displayBody) : { shouldFold: false, readingLabel: '' };
+    const skipFoldForVisuals = typeof messageHasVisualBlocks === 'function' && messageHasVisualBlocks(displayBody);
     const bodyNode = renderMentionParagraph(displayBody, bubble);
-    if (foldMeta.shouldFold) {
+    if (foldMeta.shouldFold && !skipFoldForVisuals) {
      const foldWrap = el('div', 'kt-fold-wrap is-folded');
      foldWrap.append(bodyNode);
      const foldBar = el('div', 'kt-fold-bar');
@@ -20055,6 +20097,787 @@ function renderDiagramCard(kind, source) {
  });
  return card;
 }
+// --- Chat visual card: sanitized SVG · chart · Mermaid renderer (start) ---
+const CHAT_VISUAL_SVG_NS = 'http://www.w3.org/2000/svg';
+const CHAT_VISUAL_TAG_ALLOW = new Set(['svg','g','path','rect','circle','ellipse','line','polyline','polygon','text','tspan','defs','lineargradient','radialgradient','stop','marker','clippath','title','desc']);
+const CHAT_VISUAL_TAG_CANON = { lineargradient:'linearGradient', radialgradient:'radialGradient', clippath:'clipPath' };
+const CHAT_VISUAL_DROP_TAGS = new Set(['script','foreignobject','iframe','object','embed','style','a','image','use','animate','set','feimage','audio','video','link','meta','base','applet']);
+const CHAT_VISUAL_ATTR_ALLOW = new Set(['viewbox','width','height','d','x','y','x1','y1','x2','y2','cx','cy','r','rx','ry','points','fill','stroke','stroke-width','stroke-dasharray','stroke-linecap','stroke-linejoin','opacity','fill-opacity','stroke-opacity','transform','font-size','font-weight','font-family','text-anchor','dominant-baseline','dx','dy','offset','stop-color','stop-opacity','id','marker-end','marker-start','markerwidth','markerheight','refx','refy','orient','clip-path','preserveaspectratio','class']);
+const CHAT_VISUAL_ATTR_CANON = { viewbox:'viewBox', markerwidth:'markerWidth', markerheight:'markerHeight', refx:'refX', refy:'refY', preserveaspectratio:'preserveAspectRatio' };
+const CHAT_VISUAL_URL_ATTRS = { fill:1, stroke:1, 'clip-path':1, 'marker-end':1, 'marker-start':1 };
+const CHAT_VISUAL_BAD_VALUE_RE = /javascript\s*:|vbscript\s*:|data\s*:|https?\s*:|expression\s*\(/i;
+function cvCopySanitizedAttrs(srcNode, dstNode) {
+ const attrs = Array.prototype.slice.call(srcNode.attributes || []);
+ for (const attr of attrs) {
+  const name = String(attr.name || '').toLowerCase();
+  if (!CHAT_VISUAL_ATTR_ALLOW.has(name)) continue;
+  if (name.startsWith('on')) continue;
+  const value = text(attr.value == null ? '' : attr.value);
+  if (CHAT_VISUAL_BAD_VALUE_RE.test(value)) continue;
+  if (/^\s*url\s*\(/i.test(value)) {
+   if (!CHAT_VISUAL_URL_ATTRS[name]) continue;
+   if (!/^url\(#[A-Za-z0-9_-]+\)$/.test(value.trim())) continue;
+  }
+  const canonical = CHAT_VISUAL_ATTR_CANON[name] || name;
+  dstNode.setAttribute(canonical, value);
+ }
+}
+function cvRebuildSanitizedChildren(srcNode, dstNode) {
+ const children = Array.prototype.slice.call(srcNode.childNodes || []);
+ for (const child of children) {
+  if (child.nodeType === 3) {
+   const value = text(child.nodeValue == null ? (child.textContent || '') : child.nodeValue);
+   if (value.trim()) dstNode.append(document.createTextNode(value));
+   continue;
+  }
+  if (child.nodeType !== 1) continue;
+  const tag = String(child.tagName || '').toLowerCase().replace(/^.*:/, '');
+  if (CHAT_VISUAL_DROP_TAGS.has(tag)) continue;
+  if (!CHAT_VISUAL_TAG_ALLOW.has(tag)) continue;
+  const next = document.createElementNS(CHAT_VISUAL_SVG_NS, CHAT_VISUAL_TAG_CANON[tag] || tag);
+  cvCopySanitizedAttrs(child, next);
+  cvRebuildSanitizedChildren(child, next);
+  dstNode.append(next);
+ }
+}
+function renderSanitizedSvgElement(rawSvg) {
+ const src = text(rawSvg).trim();
+ if (!src || src.length > 250000) return null;
+ let doc = null;
+ try { doc = new DOMParser().parseFromString(src, 'image/svg+xml'); } catch { return null; }
+ if (!doc || !doc.documentElement) return null;
+ const root = doc.documentElement;
+ if (String(root.tagName || '').toLowerCase().replace(/^.*:/, '') !== 'svg') return null;
+ try {
+  if (typeof doc.querySelector === 'function' && doc.querySelector('parsererror')) return null;
+ } catch {}
+ const out = document.createElementNS(CHAT_VISUAL_SVG_NS, 'svg');
+ cvCopySanitizedAttrs(root, out);
+ cvRebuildSanitizedChildren(root, out);
+ if (!out.getAttribute('viewBox')) {
+  const w = parseFloat(out.getAttribute('width')) || 640;
+  const h = parseFloat(out.getAttribute('height')) || 360;
+  out.setAttribute('viewBox', '0 0 ' + w + ' ' + h);
+ }
+ if (!out.getAttribute('preserveAspectRatio')) out.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+ out.setAttribute('style', 'width:100%;max-width:100%;height:auto;display:block');
+ return out;
+}
+function cvSvg(tag, attrs, content) {
+ const node = document.createElementNS(CHAT_VISUAL_SVG_NS, tag);
+ if (attrs) {
+  for (const key of Object.keys(attrs)) {
+   if (attrs[key] != null) node.setAttribute(key, String(attrs[key]));
+  }
+ }
+ if (content != null) node.textContent = text(content);
+ return node;
+}
+function cvText(parent, x, y, str, attrs) {
+ const node = cvSvg('text', Object.assign({ x, y }, attrs || {}), str);
+ parent.append(node);
+ return node;
+}
+function cvTextWidth(str, fontSize) {
+ let units = 0;
+ for (const ch of text(str)) {
+  units += /[\u1100-\u115F\u2E80-\uA4CF\uAC00-\uD7A3\uF900-\uFAFF\uFE30-\uFE4F\uFF00-\uFF60]/.test(ch) ? 1.9 : 1;
+ }
+ return Math.ceil(units * fontSize * 0.62) + 6;
+}
+function cvClipText(str, maxWidth, fontSize) {
+ let out = text(str);
+ while (out.length > 1 && cvTextWidth(out, fontSize) > maxWidth) out = out.slice(0, -1);
+ return out === text(str) ? out : out + '…';
+}
+function cvFmtNum(value) {
+ const n = Number(value);
+ if (!Number.isFinite(n)) return '0';
+ const rounded = Math.round(Math.abs(n) * 100) / 100;
+ return (n < 0 ? '-' : '') + String(rounded);
+}
+function cvNiceMax(value) {
+ const v = Number(value);
+ if (!Number.isFinite(v) || v <= 0) return 1;
+ const mag = Math.pow(10, Math.floor(Math.log10(v)));
+ for (const step of [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) {
+  if (step * mag >= v) return step * mag;
+ }
+ return 10 * mag;
+}
+const CHAT_VISUAL_PALETTE = { blue:'var(--accent)', cyan:'var(--accent)', green:'var(--teal)', teal:'var(--teal)', amber:'var(--amber)', yellow:'var(--amber)', red:'var(--rose)', rose:'var(--rose)', purple:'var(--openbot-text)', violet:'var(--openbot-text)', gray:'var(--muted)', grey:'var(--muted)', slate:'var(--muted)' };
+function chatVisualColor(color, fallback) {
+ const c = text(color).trim().toLowerCase();
+ if (CHAT_VISUAL_PALETTE[c]) return CHAT_VISUAL_PALETTE[c];
+ if (/^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(c)) return c;
+ return fallback || 'var(--accent)';
+}
+const CHART_VISUAL_WIDTH = 640;
+function chatVisualChartSpec(source) {
+ let raw = null;
+ try { raw = JSON.parse(text(source)); } catch { return null; }
+ if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+ const type = String(raw.type || 'bar').trim().toLowerCase();
+ const items = [];
+ if (Array.isArray(raw.items)) {
+  for (const it of raw.items) {
+   if (it && typeof it === 'object' && !Array.isArray(it)) {
+    const value = Number(it.value);
+    const max = it.max == null ? null : Number(it.max);
+    items.push({ label: text(it.label), value: Number.isFinite(value) ? value : 0, max: Number.isFinite(max) ? max : null, color: text(it.color || ''), note: text(it.note || '') });
+   }
+  }
+ } else if (Array.isArray(raw.labels) && Array.isArray(raw.values)) {
+  raw.labels.forEach((label, idx) => {
+   const value = Number(raw.values[idx]);
+   const max = Array.isArray(raw.maxes) ? Number(raw.maxes[idx]) : (raw.max == null ? null : Number(raw.max));
+   items.push({ label: text(label), value: Number.isFinite(value) ? value : 0, max: Number.isFinite(max) ? max : null, color: text(Array.isArray(raw.colors) ? (raw.colors[idx] || '') : ''), note: '' });
+  });
+ } else if (Array.isArray(raw.series) && raw.series.length && Array.isArray(raw.series[0].data) && Array.isArray(raw.labels)) {
+  raw.labels.forEach((label, idx) => {
+   const value = Number(raw.series[0].data[idx]);
+   items.push({ label: text(label), value: Number.isFinite(value) ? value : 0, max: null, color: text(raw.series[0].color || ''), note: '' });
+  });
+ }
+ if (!items.length) return null;
+ if (!['bar','horizontal_bar','horizontal','line','area','donut','pie','progress'].includes(type)) return null;
+ return { type, title: text(raw.title || ''), subtitle: text(raw.subtitle || ''), unit: text(raw.unit || ''), items };
+}
+function cvChartHeaderTop(spec) {
+ if (spec.title && spec.subtitle) return 46;
+ if (spec.title) return 34;
+ return 14;
+}
+function cvDrawChartHeader(spec, root) {
+ if (spec.title) cvText(root, 16, 18, spec.title, { 'font-size': 13, 'font-weight': 700, fill: 'var(--text)' });
+ if (spec.subtitle) cvText(root, 16, 34, spec.subtitle, { 'font-size': 11, fill: 'var(--muted)' });
+}
+function cvSvgRoot(width, height) {
+ const root = cvSvg('svg', { viewBox: '0 0 ' + width + ' ' + height, preserveAspectRatio: 'xMidYMid meet', 'font-family': 'inherit' });
+ root.setAttribute('style', 'width:100%;max-width:100%;height:auto;display:block');
+ return root;
+}
+function cvRenderBarChart(spec) {
+ const items = spec.items;
+ const n = Math.max(items.length, 1);
+ const maxVal = cvNiceMax(Math.max.apply(null, items.map(it => Math.max(it.value, 0)).concat([0.0001])));
+ const padL = 56, padR = 14;
+ const padT = cvChartHeaderTop(spec);
+ const rowH = 32;
+ const plotH = n * rowH + 6;
+ const H = padT + plotH + 34;
+ const plotW = CHART_VISUAL_WIDTH - padL - padR;
+ const root = cvSvgRoot(CHART_VISUAL_WIDTH, H);
+ cvDrawChartHeader(spec, root);
+ const baseY = padT + plotH;
+ for (let g = 0; g <= 4; g++) {
+  const gy = baseY - plotH * g / 4;
+  root.append(cvSvg('line', { x1: padL, x2: CHART_VISUAL_WIDTH - padR, y1: gy, y2: gy, stroke: 'var(--border)', 'stroke-width': g === 0 ? 1.2 : 0.7, 'stroke-dasharray': g === 0 ? '' : '3 4' }));
+  cvText(root, padL - 6, gy + 3.5, cvFmtNum(maxVal * g / 4), { 'font-size': 10, 'text-anchor': 'end', fill: 'var(--muted)', class: 'cv-num' });
+ }
+ const slot = plotW / n;
+ const barW = Math.min(34, slot * 0.55);
+ items.forEach((it, idx) => {
+  const x = padL + slot * idx + (slot - barW) / 2;
+  const barH = Math.max(2, Math.max(it.value, 0) / maxVal * plotH);
+  const y = baseY - barH;
+  root.append(cvSvg('rect', { x, y, width: barW, height: barH, rx: 3, fill: chatVisualColor(it.color) }));
+  cvText(root, x + barW / 2, y - 5, cvFmtNum(it.value) + (spec.unit ? ' ' + spec.unit : ''), { 'font-size': 10.5, 'font-weight': 600, 'text-anchor': 'middle', fill: 'var(--text)', class: 'cv-num' });
+  const label = it.label || '';
+  const anchorX = x + barW / 2;
+  if (cvTextWidth(label, 10.5) > slot - 4) {
+   const node = cvText(root, anchorX, baseY + 14, label, { 'font-size': 10.5, 'text-anchor': 'end', fill: 'var(--soft)' });
+   node.setAttribute('transform', 'rotate(-30 ' + anchorX + ' ' + (baseY + 14) + ')');
+  } else {
+   cvText(root, anchorX, baseY + 15, label, { 'font-size': 10.5, 'text-anchor': 'middle', fill: 'var(--soft)' });
+  }
+ });
+ return root;
+}
+function cvRenderHorizontalBarChart(spec) {
+ const items = spec.items;
+ const n = items.length;
+ const maxVal = cvNiceMax(Math.max.apply(null, items.map(it => Math.max(it.value, 0)).concat([0.0001])));
+ const padL = 14, labelW = 148, valW = 86, padR = 12;
+ const barX = padL + labelW + 8;
+ const barEnd = CHART_VISUAL_WIDTH - valW - padR;
+ const trackW = Math.max(40, barEnd - barX);
+ const rowH = 26;
+ const padT = cvChartHeaderTop(spec);
+ const H = padT + n * rowH + 12;
+ const root = cvSvgRoot(CHART_VISUAL_WIDTH, H);
+ cvDrawChartHeader(spec, root);
+ items.forEach((it, idx) => {
+  const y = padT + idx * rowH;
+  const label = cvClipText(it.label || '', labelW, 11);
+  cvText(root, padL + labelW, y + 11, label, { 'font-size': 11, 'text-anchor': 'end', fill: 'var(--text)' });
+  root.append(cvSvg('rect', { x: barX, y: y + 2, width: trackW, height: 14, rx: 7, fill: 'var(--border)', opacity: 0.55 }));
+  const fillW = Math.max(3, Math.max(it.value, 0) / maxVal * trackW);
+  root.append(cvSvg('rect', { x: barX, y: y + 2, width: fillW, height: 14, rx: 7, fill: chatVisualColor(it.color) }));
+  cvText(root, barEnd + 8, y + 13, cvFmtNum(it.value) + (spec.unit ? ' ' + spec.unit : ''), { 'font-size': 10.5, 'text-anchor': 'start', fill: 'var(--text)', class: 'cv-num' });
+ });
+ return root;
+}
+function cvRenderLineChart(spec) {
+ const items = spec.items;
+ const n = items.length;
+ if (n < 1) return null;
+ const maxVal = cvNiceMax(Math.max.apply(null, items.map(it => Math.max(it.value, 0)).concat([0.0001])));
+ const padL = 50, padR = 14;
+ const padT = cvChartHeaderTop(spec);
+ const plotH = 168;
+ const xLabelH = 24;
+ const H = padT + plotH + xLabelH + 8;
+ const plotW = CHART_VISUAL_WIDTH - padL - padR;
+ const baseY = padT + plotH;
+ const root = cvSvgRoot(CHART_VISUAL_WIDTH, H);
+ cvDrawChartHeader(spec, root);
+ for (let g = 0; g <= 4; g++) {
+  const gy = baseY - plotH * g / 4;
+  root.append(cvSvg('line', { x1: padL, x2: CHART_VISUAL_WIDTH - padR, y1: gy, y2: gy, stroke: 'var(--border)', 'stroke-width': g === 0 ? 1.2 : 0.7, 'stroke-dasharray': g === 0 ? '' : '3 4' }));
+  cvText(root, padL - 6, gy + 3.5, cvFmtNum(maxVal * g / 4), { 'font-size': 10, 'text-anchor': 'end', fill: 'var(--muted)', class: 'cv-num' });
+ }
+ const xs = items.map((_, idx) => padL + (n === 1 ? plotW / 2 : plotW * idx / (n - 1)));
+ const ys = items.map(it => baseY - Math.max(it.value, 0) / maxVal * plotH);
+ const color = chatVisualColor(items[0].color);
+ const areaPts = [padL + ',' + baseY].concat(xs.map((x, idx) => x + ',' + ys[idx])).concat([xs[n - 1] + ',' + baseY]).join(' ');
+ root.append(cvSvg('polygon', { points: areaPts, fill: color, 'fill-opacity': 0.12 }));
+ root.append(cvSvg('polyline', { points: xs.map((x, idx) => x + ',' + ys[idx]).join(' '), fill: 'none', stroke: color, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+ items.forEach((it, idx) => {
+  root.append(cvSvg('circle', { cx: xs[idx], cy: ys[idx], r: 3, fill: color, stroke: 'var(--inspector-bg)', 'stroke-width': 1.5 }));
+  if (n <= 8) cvText(root, xs[idx], ys[idx] - 8, cvFmtNum(it.value) + (spec.unit ? ' ' + spec.unit : ''), { 'font-size': 10, 'text-anchor': 'middle', fill: 'var(--text)', class: 'cv-num' });
+  const label = it.label || '';
+  if (n > 6) {
+   const node = cvText(root, xs[idx], baseY + 14, label, { 'font-size': 10, 'text-anchor': 'end', fill: 'var(--soft)' });
+   node.setAttribute('transform', 'rotate(-30 ' + xs[idx] + ' ' + (baseY + 14) + ')');
+  } else {
+   cvText(root, xs[idx], baseY + 15, label, { 'font-size': 10.5, 'text-anchor': 'middle', fill: 'var(--soft)' });
+  }
+ });
+ return root;
+}
+function cvDonutArcPath(cx, cy, r, a0, a1) {
+ const x0 = (cx + r * Math.cos(a0)).toFixed(2);
+ const y0 = (cy + r * Math.sin(a0)).toFixed(2);
+ const x1 = (cx + r * Math.cos(a1)).toFixed(2);
+ const y1 = (cy + r * Math.sin(a1)).toFixed(2);
+ const large = (a1 - a0) > Math.PI ? 1 : 0;
+ return 'M ' + x0 + ' ' + y0 + ' A ' + r + ' ' + r + ' 0 ' + large + ' 1 ' + x1 + ' ' + y1;
+}
+function cvRenderDonutChart(spec) {
+ const items = spec.items.filter(it => Math.max(it.value, 0) > 0);
+ if (!items.length) return null;
+ const total = items.reduce((acc, it) => acc + Math.max(it.value, 0), 0) || 1;
+ const cx = 118, cy = cvChartHeaderTop(spec) + 86;
+ const r = 60, ringW = 20;
+ const legendX = 248, legendRowH = 24;
+ const legendTop = cvChartHeaderTop(spec) + 12;
+ const H = Math.max(cvChartHeaderTop(spec) + 190, legendTop + items.length * legendRowH + 16);
+ const root = cvSvgRoot(CHART_VISUAL_WIDTH, H);
+ cvDrawChartHeader(spec, root);
+ let angle = -Math.PI / 2;
+ const entries = [];
+ items.forEach(it => {
+  const frac = Math.max(it.value, 0) / total;
+  entries.push({ color: chatVisualColor(it.color), frac });
+ });
+ if (entries.length === 1) {
+  root.append(cvSvg('circle', { cx, cy, r, fill: 'none', stroke: entries[0].color, 'stroke-width': ringW }));
+ } else {
+  entries.forEach(entry => {
+   const a0 = angle;
+   const a1 = angle + entry.frac * Math.PI * 2;
+   angle = a1;
+   root.append(cvSvg('path', { d: cvDonutArcPath(cx, cy, r, a0, Math.min(a1, a0 + Math.PI * 1.9999)), fill: 'none', stroke: entry.color, 'stroke-width': ringW }));
+  });
+ }
+ cvText(root, cx, cy - 2, cvFmtNum(total) + (spec.unit ? ' ' + spec.unit : ''), { 'font-size': 16, 'font-weight': 700, 'text-anchor': 'middle', fill: 'var(--text)', class: 'cv-num' });
+ cvText(root, cx, cy + 14, t('전체', 'Total'), { 'font-size': 10, 'text-anchor': 'middle', fill: 'var(--muted)' });
+ entries.forEach((entry, idx) => {
+  const y = legendTop + idx * legendRowH;
+  root.append(cvSvg('rect', { x: legendX, y: y + 3, width: 10, height: 10, rx: 3, fill: entry.color }));
+  const it = items[idx];
+  const pct = Math.round(entry.frac * 1000) / 10;
+  cvText(root, legendX + 18, y + 12, cvClipText(it.label || '', 300, 11), { 'font-size': 11, fill: 'var(--text)' });
+  cvText(root, CHART_VISUAL_WIDTH - 14, y + 12, cvFmtNum(it.value) + (spec.unit ? ' ' + spec.unit : '') + ' · ' + pct + '%', { 'font-size': 11, 'text-anchor': 'end', fill: 'var(--soft)', class: 'cv-num' });
+ });
+ return root;
+}
+function cvRenderProgressChart(spec) {
+ const items = spec.items;
+ const padL = 14;
+ const trackW = CHART_VISUAL_WIDTH - padL * 2;
+ const rows = items.map(it => (it.note ? 56 : 42));
+ const padT = cvChartHeaderTop(spec);
+ const H = padT + rows.reduce((a, b) => a + b, 0) + 12;
+ const root = cvSvgRoot(CHART_VISUAL_WIDTH, H);
+ cvDrawChartHeader(spec, root);
+ let y = padT;
+ items.forEach((it, idx) => {
+  const maxVal = (it.max != null && Number.isFinite(it.max) && it.max > 0) ? it.max : 100;
+  const pct = Math.max(0, Math.min(100, Math.max(it.value, 0) / maxVal * 100));
+  cvText(root, padL, y + 11, it.label || '', { 'font-size': 11, fill: 'var(--text)' });
+  cvText(root, CHART_VISUAL_WIDTH - padL, y + 11, cvFmtNum(pct) + '%', { 'font-size': 11, 'font-weight': 700, 'text-anchor': 'end', fill: pct >= 100 ? 'var(--teal)' : 'var(--text)', class: 'cv-num' });
+  const trackY = y + 16;
+  root.append(cvSvg('rect', { x: padL, y: trackY, width: trackW, height: 10, rx: 5, fill: 'var(--border)', opacity: 0.55 }));
+  root.append(cvSvg('rect', { x: padL, y: trackY, width: Math.max(3, trackW * pct / 100), height: 10, rx: 5, fill: chatVisualColor(it.color, pct >= 100 ? 'var(--teal)' : 'var(--accent)') }));
+  if (it.note) cvText(root, padL, y + 40, cvClipText(it.note, trackW, 10), { 'font-size': 10, fill: 'var(--muted)' });
+  y += rows[idx];
+ });
+ return root;
+}
+function renderChartVisualSvg(jsonSource) {
+ const spec = chatVisualChartSpec(jsonSource);
+ if (!spec) return null;
+ if (spec.type === 'bar') return cvRenderBarChart(spec);
+ if (spec.type === 'horizontal_bar' || spec.type === 'horizontal') return cvRenderHorizontalBarChart(spec);
+ if (spec.type === 'line' || spec.type === 'area') return cvRenderLineChart(spec);
+ if (spec.type === 'donut' || spec.type === 'pie') return cvRenderDonutChart(spec);
+ if (spec.type === 'progress') return cvRenderProgressChart(spec);
+ return null;
+}
+const CV_MMD_ARROW_SOURCE = '-->|-\\.\\->|==>|->>|->|---|-\\.->';
+const CV_MMD_ARROW_RE = new RegExp(CV_MMD_ARROW_SOURCE);
+function cvMmdNormalizeLine(line) {
+ return text(line)
+  .replace(/--\s+([^-]*?)\s+-->/g, (match, label) => '-->|' + label.trim() + '|')
+  .replace(/-\.\s+([^.]*?)\s+\.->/g, (match, label) => '-.->|' + label.trim() + '|');
+}
+function cvMmdParseNodeToken(token) {
+ const raw = text(token).trim().replace(/^["']|["']$/g, '');
+ if (!raw) return null;
+ const base = /^([A-Za-z0-9_.-]+)/.exec(raw);
+ if (!base) return null;
+ const id = base[1];
+ const rest = raw.slice(id.length).trim();
+ if (!rest) return { id, label: id, shape: 'rect' };
+ const pill = /^\(\[(.+)\]\)$/.exec(rest);
+ if (pill) return { id, label: cvMmdCleanLabel(pill[1]) || id, shape: 'pill' };
+ const round = /^\((.+)\)$/.exec(rest);
+ if (round) return { id, label: cvMmdCleanLabel(round[1]) || id, shape: 'round' };
+ const diamond = /^\{(.+)\}$/.exec(rest);
+ if (diamond) return { id, label: cvMmdCleanLabel(diamond[1]) || id, shape: 'diamond' };
+ const rect = /^\[(.+)\]$/.exec(rest);
+ if (rect) return { id, label: cvMmdCleanLabel(rect[1]) || id, shape: 'rect' };
+ return { id, label: cvMmdCleanLabel(rest) || id, shape: 'rect' };
+}
+function cvMmdCleanLabel(label) {
+ return text(label).replace(/<br\s*\/?>/gi, '\n').replace(/^["']|["']$/g, '').trim();
+}
+function cvMmdRegisterNode(nodes, tok) {
+ if (!tok || nodes.has(tok.id)) return;
+ nodes.set(tok.id, { id: tok.id, label: tok.label, shape: tok.shape, w: 0, h: 0, x: 0, y: 0 });
+}
+function cvMmdStyle(arrow) {
+ if (arrow === '-.->') return 'dashed';
+ if (arrow === '==>' || arrow === '===>') return 'thick';
+ if (arrow === '---') return 'none';
+ return 'solid';
+}
+function cvMmdParseEdgeLine(line, nodes, edges) {
+ const s = cvMmdNormalizeLine(line);
+ const re = new RegExp(CV_MMD_ARROW_SOURCE, 'g');
+ const arrows = [];
+ let m;
+ while ((m = re.exec(s))) {
+  const arrow = { text: m[0], idx: m.index, end: m.index + m[0].length, label: '', end2: 0 };
+  const after = s.slice(arrow.end);
+  const labelMatch = /^\|([^|]*)\|/.exec(after);
+  if (labelMatch) { arrow.label = labelMatch[1].trim(); arrow.end2 = arrow.end + labelMatch[0].length; }
+  else arrow.end2 = arrow.end;
+  arrows.push(arrow);
+ }
+ if (!arrows.length) {
+  const tok = cvMmdParseNodeToken(s);
+  if (tok) cvMmdRegisterNode(nodes, tok);
+  return;
+ }
+ const parts = [];
+ let pos = 0;
+ for (const arrow of arrows) {
+  const nodePart = s.slice(pos, arrow.idx).trim();
+  if (nodePart) parts.push({ kind: 'node', text: nodePart });
+  parts.push({ kind: 'arrow', arrow });
+  pos = arrow.end2;
+ }
+ const tail = s.slice(pos).trim();
+ if (tail) parts.push({ kind: 'node', text: tail });
+ const tokens = parts.map(part => part.kind === 'node' ? cvMmdParseNodeToken(part.text) : null);
+ tokens.forEach(tok => { if (tok) cvMmdRegisterNode(nodes, tok); });
+ let pendingTok = null, pendingArrow = null;
+ parts.forEach((part, idx) => {
+  if (part.kind === 'arrow') { pendingArrow = part.arrow; return; }
+  const tok = tokens[idx];
+  if (!tok) return;
+  if (pendingTok && pendingArrow && pendingTok.id !== tok.id) {
+   edges.push({ from: pendingTok.id, to: tok.id, style: cvMmdStyle(pendingArrow.text), label: pendingArrow.label });
+  }
+  pendingTok = tok;
+  pendingArrow = null;
+ });
+}
+function cvParseMermaidFlowchart(source, dir) {
+ const nodes = new Map();
+ const edges = [];
+ for (const rawLine of text(source).split(/\r?\n/)) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith('%%')) continue;
+  if (/^(?:flowchart|graph|subgraph|end|classDef|class|style|click|direction|linkStyle|init|title)\b/i.test(line)) continue;
+  cvMmdParseEdgeLine(line, nodes, edges);
+ }
+ if (!nodes.size) return null;
+ return { nodes: Array.from(nodes.values()), edges, dir: dir || 'TD' };
+}
+function cvMmdDefsMarker() {
+ const defs = cvSvg('defs');
+ const marker = cvSvg('marker', { id: 'cv-mmd-arrow', viewBox: '0 0 10 10', refX: 9, refY: 5, markerWidth: 7, markerHeight: 7, orient: 'auto-start-reverse' });
+ marker.append(cvSvg('path', { d: 'M0,0 L10,5 L0,10 z', fill: 'var(--soft)' }));
+ defs.append(marker);
+ return defs;
+}
+function cvMmdNodeBox(node) {
+ const lines = text(node.label).split('\n');
+ let w = 0;
+ for (const line of lines) w = Math.max(w, cvTextWidth(line, 12));
+ node.lines = lines;
+ node.w = Math.max(58, w + 24);
+ node.h = Math.max(32, lines.length * 16 + 14);
+ if (node.shape === 'diamond') { node.w += 28; node.h += 16; }
+}
+function cvMmdDrawNode(root, node) {
+ const fill = 'var(--node-shell-bg)';
+ const stroke = 'var(--node-shell-stroke)';
+ if (node.shape === 'diamond') {
+  const cx = node.x + node.w / 2, cy = node.y + node.h / 2;
+  const pts = [
+   cx + ',' + node.y,
+   (node.x + node.w) + ',' + cy,
+   cx + ',' + (node.y + node.h),
+   node.x + ',' + cy,
+  ].join(' ');
+  root.append(cvSvg('polygon', { points: pts, fill, stroke, 'stroke-width': 1.4 }));
+ } else {
+  const rx = node.shape === 'pill' ? node.h / 2 : (node.shape === 'round' ? 14 : 8);
+  root.append(cvSvg('rect', { x: node.x, y: node.y, width: node.w, height: node.h, rx, fill, stroke, 'stroke-width': 1.4 }));
+ }
+ const startOffset = (node.h - node.lines.length * 16) / 2 + 12;
+ node.lines.forEach((line, idx) => {
+  cvText(root, node.x + node.w / 2, node.y + startOffset + idx * 16, line, { 'font-size': 12, 'text-anchor': 'middle', fill: 'var(--text)' });
+ });
+}
+function cvMmdEdgePath(a, b, dirLR) {
+ if (dirLR) {
+  const sx = a.x + a.w, sy = a.y + a.h / 2;
+  const tx = b.x, ty = b.y + b.h / 2;
+  const midX = sx + (tx - sx) / 2;
+  return { d: 'M' + sx + ' ' + sy + ' H' + midX + ' V' + ty + ' H' + tx, labelX: midX, labelY: (sy + ty) / 2 };
+ }
+ const sx = a.x + a.w / 2, sy = a.y + a.h;
+ const tx = b.x + b.w / 2, ty = b.y;
+ const midY = sy + (ty - sy) / 2;
+ return { d: 'M' + sx + ' ' + sy + ' V' + midY + ' H' + tx + ' V' + ty, labelX: (sx + tx) / 2, labelY: midY };
+}
+function cvRenderFlowchartSvg(parsed) {
+ const dirLR = /LR|RL/i.test(parsed.dir || '');
+ const nodes = parsed.nodes;
+ const byId = new Map(nodes.map(n => [n.id, n]));
+ nodes.forEach(cvMmdNodeBox);
+ const edges = parsed.edges.filter(e => byId.has(e.from) && byId.has(e.to));
+ const adj = new Map(), indeg = new Map();
+ nodes.forEach(n => { adj.set(n.id, []); indeg.set(n.id, 0); });
+ edges.forEach(e => { adj.get(e.from).push(e.to); indeg.set(e.to, indeg.get(e.to) + 1); });
+ const layer = new Map();
+ const queue = [];
+ nodes.forEach(n => { if (!indeg.get(n.id)) { layer.set(n.id, 0); queue.push(n.id); } });
+ const deg = new Map(indeg);
+ while (queue.length) {
+  const id = queue.shift();
+  for (const next of adj.get(id)) {
+   layer.set(next, Math.max(layer.get(next) || 0, (layer.get(id) || 0) + 1));
+   deg.set(next, deg.get(next) - 1);
+   if (deg.get(next) === 0) queue.push(next);
+ }
+ }
+ let fallbackLayer = 0;
+ nodes.forEach(n => { if (layer.has(n.id)) fallbackLayer = Math.max(fallbackLayer, layer.get(n.id)); });
+ fallbackLayer += 1;
+ nodes.forEach(n => { if (!layer.has(n.id)) layer.set(n.id, fallbackLayer); });
+ const layerCount = Math.max.apply(null, nodes.map(n => layer.get(n.id))) + 1;
+ const layers = Array.from({ length: layerCount }, () => []);
+ nodes.forEach(n => layers[layer.get(n.id)].push(n));
+ const margin = 16, gapNode = 26, gapLayer = 58;
+ let W, H;
+ if (dirLR) {
+  const colW = layers.map(ns => Math.max.apply(null, ns.map(nn => nn.w)));
+  const colH = layers.map(ns => ns.reduce((acc, nn) => acc + nn.h, 0) + Math.max(0, ns.length - 1) * gapNode);
+  W = margin * 2 + colW.reduce((a, b) => a + b, 0) + gapLayer * (layerCount - 1);
+  H = Math.max(150, Math.max.apply(null, colH) + margin * 2);
+  let x = margin;
+  layers.forEach((ns, li) => {
+   let y = (H - colH[li]) / 2;
+   ns.forEach(nn => { nn.x = x; nn.y = y; y += nn.h + gapNode; });
+   x += colW[li] + gapLayer;
+  });
+ } else {
+  const layerW = layers.map(ns => ns.reduce((acc, nn) => acc + nn.w, 0) + Math.max(0, ns.length - 1) * gapNode);
+  W = Math.max(220, Math.max.apply(null, layerW.concat([0])) + margin * 2);
+  let y = margin;
+  layers.forEach((ns, li) => {
+   let x = (W - layerW[li]) / 2;
+   ns.forEach(nn => { nn.x = x; nn.y = y; x += nn.w + gapNode; });
+   y += Math.max.apply(null, ns.map(nn => nn.h)) + gapLayer;
+  });
+  H = y - gapLayer + margin;
+ }
+ const root = cvSvgRoot(W, H);
+ root.append(cvMmdDefsMarker());
+ edges.forEach(e => {
+  const a = byId.get(e.from), b = byId.get(e.to);
+  const path = cvMmdEdgePath(a, b, dirLR);
+  const attrs = { d: path.d, fill: 'none', stroke: 'var(--soft)', 'stroke-width': e.style === 'thick' ? 2.4 : 1.6 };
+  if (e.style === 'dashed') attrs['stroke-dasharray'] = '5 5';
+  if (e.style !== 'none') attrs['marker-end'] = 'url(#cv-mmd-arrow)';
+  root.append(cvSvg('path', attrs));
+  if (e.label) {
+   const lw = cvTextWidth(e.label, 10.5) + 12;
+   root.append(cvSvg('rect', { x: path.labelX - lw / 2, y: path.labelY - 9, width: lw, height: 16, rx: 8, fill: 'var(--panel-card-head)', stroke: 'var(--border)', 'stroke-width': 0.8 }));
+   cvText(root, path.labelX, path.labelY + 3, e.label, { 'font-size': 10.5, 'text-anchor': 'middle', fill: 'var(--text)' });
+  }
+ });
+ nodes.forEach(n => cvMmdDrawNode(root, n));
+ return root;
+}
+function cvParseMermaidSequence(source) {
+ const participants = [];
+ const byKey = new Map();
+ const msgs = [];
+ const addParticipant = (key, label) => {
+  const k = text(key).trim();
+  if (!k || byKey.has(k)) return;
+  const p = { key: k, label: cvClipText(text(label || k), 120, 11), cx: 0 };
+  byKey.set(k, p);
+  participants.push(p);
+ };
+ for (const rawLine of text(source).split(/\r?\n/)) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith('%%')) continue;
+  if (/^(?:sequenceDiagram|sequence|autonumber|activate|deactivate|note|rect|end|alt|else|opt|loop|par|and|critical|option|break|participant actor)\b/i.test(line)) {
+   const pm = /^participant\s+([A-Za-z0-9_.-]+)(?:\s+as\s+([\s\S]+))?$/i.exec(line);
+   if (pm) addParticipant(pm[1], pm[2] || pm[1]);
+   continue;
+  }
+  const pm = /^participant\s+([A-Za-z0-9_.-]+)(?:\s+as\s+([\s\S]+))?$/i.exec(line);
+  if (pm) { addParticipant(pm[1], pm[2] || pm[1]); continue; }
+  const mm = /^([A-Za-z0-9_.]+)\s*(->>|-->>|->|-->|-\.)\s*([A-Za-z0-9_.]+)\s*:\s*([\s\S]+)$/.exec(line);
+  if (mm) {
+   addParticipant(mm[1]);
+   addParticipant(mm[3]);
+   msgs.push({ from: mm[1], to: mm[3], dashed: mm[2].startsWith('--') || mm[2] === '-.', text: cvClipText(text(mm[4]).replace(/<br\s*\/?>/gi, ' '), 460, 11) });
+  }
+ }
+ if (!participants.length || !msgs.length) return null;
+ return { participants, msgs };
+}
+function cvRenderSequenceSvg(parsed) {
+ const colW = 170, boxW = 130, boxH = 30, margin = 16;
+ const W = margin * 2 + colW * parsed.participants.length;
+ const headY = margin + 6;
+ const msgTop = headY + boxH + 28;
+ const msgGap = 38;
+ const H = msgTop + parsed.msgs.length * msgGap + 20;
+ const root = cvSvgRoot(W, H);
+ root.append(cvMmdDefsMarker());
+ parsed.participants.forEach((p, idx) => {
+  const x = margin + colW * idx + (colW - boxW) / 2;
+  p.cx = x + boxW / 2;
+  root.append(cvSvg('rect', { x, y: headY, width: boxW, height: boxH, rx: 8, fill: 'var(--node-shell-bg)', stroke: 'var(--node-shell-stroke)', 'stroke-width': 1.4 }));
+  cvText(root, p.cx, headY + 19, p.label, { 'font-size': 11, 'font-weight': 600, 'text-anchor': 'middle', fill: 'var(--text)' });
+  root.append(cvSvg('line', { x1: p.cx, x2: p.cx, y1: headY + boxH, y2: H - 12, stroke: 'var(--border)', 'stroke-width': 1, 'stroke-dasharray': '4 5' }));
+ });
+ const byKey = new Map(parsed.participants.map(p => [p.key, p]));
+ parsed.msgs.forEach((msg, idx) => {
+  const a = byKey.get(msg.from), b = byKey.get(msg.to);
+  if (!a || !b) return;
+  const y = msgTop + idx * msgGap;
+  const attrs = { stroke: 'var(--soft)', 'stroke-width': 1.5, 'marker-end': 'url(#cv-mmd-arrow)' };
+  if (msg.dashed) attrs['stroke-dasharray'] = '5 5';
+  if (a === b) {
+   root.append(cvSvg('path', Object.assign({ d: 'M' + a.cx + ' ' + y + ' h 28 v 16 h -28', fill: 'none' }, attrs)));
+   cvText(root, a.cx + 36, y + 11, msg.text, { 'font-size': 11, fill: 'var(--text)' });
+  } else {
+   root.append(cvSvg('line', Object.assign({ x1: a.cx, y1: y, x2: b.cx, y2: y }, attrs)));
+   cvText(root, (a.cx + b.cx) / 2, y - 6, msg.text, { 'font-size': 11, 'text-anchor': 'middle', fill: 'var(--text)' });
+  }
+ });
+ return root;
+}
+function renderMermaidVisualSvg(source) {
+ const src = text(source).trim();
+ if (!src || src.length > 60000) return null;
+ let header = '';
+ for (const rawLine of src.split(/\r?\n/)) {
+  const line = rawLine.trim();
+  if (!line || line.startsWith('%%')) continue;
+  header = line;
+  break;
+ }
+ if (/^(?:flowchart|graph)\b/i.test(header)) {
+  const dirMatch = /^(?:flowchart|graph)\s+([A-Za-z]{2})\b/i.exec(header);
+  const dir = dirMatch ? dirMatch[1].toUpperCase() : 'TD';
+  const parsed = cvParseMermaidFlowchart(src, dir);
+  return parsed ? cvRenderFlowchartSvg(parsed) : null;
+ }
+ if (/^(?:sequencediagram|sequence\b)/i.test(header)) {
+  const parsed = cvParseMermaidSequence(src);
+  return parsed ? cvRenderSequenceSvg(parsed) : null;
+ }
+ return null;
+}
+function messageHasVisualBlocks(rawText) {
+ const s = text(rawText);
+ if (!s) return false;
+ if (/```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\n/i.test(s)) return true;
+ if (/^\s*<svg[\s>]/im.test(s)) return true;
+ return false;
+}
+function stripChatVisualFencesForSpeech(rawText) {
+ return text(rawText)
+  .replace(/```[ \t]*(?:svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\n[\s\S]*?(?:\r?\n```|$)/gi, ' ');
+}
+const chatVisualLbState = { open: false, kind: '', source: '', title: '', lastFocus: null, scale: 1 };
+function chatVisualLightboxEl() { return document.getElementById('chatVisualLightbox'); }
+function setChatVisualLbScale(scale) {
+ chatVisualLbState.scale = scale;
+ const zoom = document.getElementById('chatVisualLightboxZoom');
+ if (zoom) zoom.setAttribute('style', 'transform:scale(' + scale + ')');
+}
+function closeChatVisualLightbox() {
+ const lb = chatVisualLightboxEl();
+ if (!lb) return;
+ lb.hidden = true;
+ chatVisualLbState.open = false;
+ try { if (typeof lb.close === 'function' && lb.open) lb.close(); } catch {}
+ const prev = chatVisualLbState.lastFocus;
+ if (prev && typeof prev.focus === 'function') { try { prev.focus(); } catch {} }
+ chatVisualLbState.lastFocus = null;
+}
+function openChatVisualLightbox(opts) {
+ wireChatVisualLightbox();
+ const lb = chatVisualLightboxEl();
+ if (!lb) return;
+ chatVisualLbState.kind = text(opts && opts.kind);
+ chatVisualLbState.source = text(opts && opts.source);
+ chatVisualLbState.title = text(opts && opts.title);
+ chatVisualLbState.lastFocus = document.activeElement || null;
+ const stage = document.getElementById('chatVisualLightboxStage');
+ if (stage) {
+  stage.replaceChildren();
+  const zoom = document.createElement('div');
+  zoom.id = 'chatVisualLightboxZoom';
+  zoom.className = 'cv-lb-zoom';
+  const svgNode = chatVisualLbState.kind === 'chart' ? renderChartVisualSvg(chatVisualLbState.source)
+   : (chatVisualLbState.kind === 'mermaid' ? renderMermaidVisualSvg(chatVisualLbState.source)
+   : renderSanitizedSvgElement(chatVisualLbState.source));
+  if (svgNode) zoom.append(svgNode);
+  else zoom.append(el('div', 'cv-empty', t('시각 요소를 표시할 수 없습니다.', 'Cannot render this visual.')));
+  stage.append(zoom);
+ }
+ const titleEl = document.getElementById('chatVisualLightboxTitle');
+ if (titleEl) titleEl.textContent = chatVisualLbState.title || (chatVisualLbState.kind === 'chart' ? t('차트', 'Chart') : (chatVisualLbState.kind === 'mermaid' ? t('다이어그램', 'Diagram') : 'SVG'));
+ setChatVisualLbScale(1);
+ lb.hidden = false;
+ chatVisualLbState.open = true;
+ try { if (typeof lb.showModal === 'function') lb.showModal(); } catch {}
+ const closeBtn = document.getElementById('chatVisualLightboxClose');
+ if (closeBtn && typeof closeBtn.focus === 'function') { try { closeBtn.focus(); } catch {} }
+}
+function wireChatVisualLightbox() {
+ const lb = chatVisualLightboxEl();
+ if (!lb || lb.dataset.cvLbInit === '1') return;
+ lb.dataset.cvLbInit = '1';
+ lb.addEventListener('click', event => { if (event.target === lb) closeChatVisualLightbox(); });
+ lb.addEventListener('cancel', event => { event.preventDefault(); closeChatVisualLightbox(); });
+ const closeBtn = document.getElementById('chatVisualLightboxClose');
+ if (closeBtn) closeBtn.addEventListener('click', () => closeChatVisualLightbox());
+ const zoomIn = document.getElementById('chatVisualLbZoomIn');
+ if (zoomIn) zoomIn.addEventListener('click', () => setChatVisualLbScale(Math.min(4, chatVisualLbState.scale * 1.25)));
+ const zoomOut = document.getElementById('chatVisualLbZoomOut');
+ if (zoomOut) zoomOut.addEventListener('click', () => setChatVisualLbScale(Math.max(0.4, chatVisualLbState.scale / 1.25)));
+ const zoomReset = document.getElementById('chatVisualLbZoomReset');
+ if (zoomReset) zoomReset.addEventListener('click', () => setChatVisualLbScale(1));
+ document.addEventListener('keydown', event => {
+  if (!chatVisualLbState.open) return;
+  if (event.key !== 'Escape' && event.key !== 'Esc') return;
+  event.preventDefault();
+  closeChatVisualLightbox();
+ });
+}
+function buildChatVisualCard(kind, source) {
+ const card = el('div', 'chat-visual-card');
+ const head = el('div', 'chat-visual-head');
+ const isChart = kind === 'chart';
+ const isMermaid = kind === 'mermaid' || kind === 'diagram';
+ const badgeLabel = isChart ? t('차트', 'Chart') : (isMermaid ? t('다이어그램', 'Diagram') : 'SVG');
+ head.append(el('span', 'chat-visual-badge', badgeLabel));
+ let title = '';
+ if (isChart) {
+  const spec = chatVisualChartSpec(source);
+  if (spec) title = spec.title;
+ }
+ if (title) head.append(el('span', 'chat-visual-title', title));
+ const acts = el('div', 'chat-visual-acts');
+ const codeBtn = el('button', 'chat-visual-btn', t('코드', 'Code'));
+ codeBtn.type = 'button';
+ codeBtn.setAttribute('aria-label', t('코드 보기', 'View code'));
+ codeBtn.title = t('코드 보기', 'View code');
+ const copyBtn = el('button', 'chat-visual-btn', t('복사', 'Copy'));
+ copyBtn.type = 'button';
+ copyBtn.setAttribute('aria-label', t('복사', 'Copy'));
+ copyBtn.title = t('복사', 'Copy');
+ const zoomBtn = el('button', 'chat-visual-btn', t('확대', 'Expand'));
+ zoomBtn.type = 'button';
+ zoomBtn.setAttribute('aria-label', t('확대', 'Expand'));
+ zoomBtn.title = t('확대', 'Expand');
+ acts.append(codeBtn, copyBtn, zoomBtn);
+ head.append(acts);
+ const stage = el('div', 'chat-visual-stage');
+ const pre = el('pre', 'kt-code-block');
+ pre.append(el('code', '', source));
+ pre.hidden = true;
+ card.append(head, stage, pre);
+ let svgNode = null;
+ try {
+  svgNode = isChart ? renderChartVisualSvg(source) : (isMermaid ? renderMermaidVisualSvg(source) : renderSanitizedSvgElement(source));
+ } catch { svgNode = null; }
+ if (svgNode) {
+  stage.append(svgNode);
+ } else {
+  stage.hidden = true;
+  pre.hidden = false;
+  codeBtn.hidden = true;
+  zoomBtn.hidden = true;
+  stage.append(el('div', 'cv-empty', t('렌더링할 수 없어 원본 코드를 표시합니다.', 'Cannot render — showing source.')));
+ }
+ let showingCode = false;
+ codeBtn.addEventListener('click', event => {
+  event.stopPropagation();
+  showingCode = !showingCode;
+  stage.hidden = showingCode;
+  pre.hidden = !showingCode;
+  codeBtn.textContent = showingCode ? t('보기', 'View') : t('코드', 'Code');
+ });
+ copyBtn.addEventListener('click', event => {
+  event.stopPropagation();
+  if (typeof copyPlainText === 'function') copyPlainText(source, copyBtn);
+ });
+ zoomBtn.addEventListener('click', event => {
+  event.stopPropagation();
+  openChatVisualLightbox({ kind: isChart ? 'chart' : (isMermaid ? 'mermaid' : 'svg'), source, title });
+ });
+ return card;
+}
+// --- Chat visual card: sanitized SVG · chart · Mermaid renderer (end) ---
+
 function renderMentionParagraph(rawText, bubbleEl = null) {
  const str = text(rawText);
  const lines = str.split(/\r?\n/);
@@ -20078,8 +20901,10 @@ function renderMentionParagraph(rawText, bubbleEl = null) {
    if (i < lines.length) i++;
    const content = codeLines.join('\n');
    const trimmedContent = content.trim();
-   if (fenceLang === 'mermaid') {
+   if (fenceLang === 'mermaid' || fenceLang === 'diagram') {
     blocks.push({type:'mermaid', content:trimmedContent});
+   } else if (fenceLang === 'chart' || fenceLang === 'hubbot-chart') {
+    blocks.push({type:'chart', content:trimmedContent});
    } else if (fenceLang === 'svg' || ((fenceLang === '' || fenceLang === 'xml' || fenceLang === 'html') && /^<svg[\s>]/i.test(trimmedContent) && /<\/svg>\s*$/i.test(trimmedContent))) {
     blocks.push({type:'svg', content:trimmedContent});
    } else {
@@ -20192,9 +21017,9 @@ function renderMentionParagraph(rawText, bubbleEl = null) {
    card.append(head, pre);
    if (jsonTreeWrap) card.append(jsonTreeWrap);
    root.append(card);
-  } else if (blk.type === 'svg' || blk.type === 'mermaid') {
+  } else if (blk.type === 'svg' || blk.type === 'mermaid' || blk.type === 'chart') {
    hasRichBlock = true;
-   root.append(renderDiagramCard(blk.type, blk.content));
+   root.append(buildChatVisualCard(blk.type === 'chart' ? 'chart' : (blk.type === 'svg' ? 'svg' : 'mermaid'), blk.content));
   } else if (blk.type === 'table') {
    hasRichBlock = true;
    const wrap = el('div','kt-table-wrap');
@@ -23920,7 +24745,7 @@ function handleAutoReadNewMessages(cfg, timeline, log, { skipSpeak = false } = {
 let activeTtsAbort = null;
 const ttsBlobCache = new Map();
 function cleanTextForChatSpeech(rawText) {
- let s = text(rawText);
+ let s = stripChatVisualFencesForSpeech(rawText);
  s = s.replace(/```[\s\S]*?```/g, ' ');
  s = s.split(/\n\s*\[(?:선택지|Choices)\]\s*\n/i)[0];
  s = s.replace(/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/g, '$1');
@@ -33621,6 +34446,7 @@ function wireChatQuickToolsBell() {
 }
 // --- Chat quick tools popover (bell) + header online badge (end) ---
 wireChatQuickToolsBell();
+wireChatVisualLightbox();
 
 hydrateKubaiIconSlots(document);
 setBoardMode(boardOpen, false);
