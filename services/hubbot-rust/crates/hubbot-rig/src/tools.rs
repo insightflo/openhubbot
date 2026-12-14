@@ -244,6 +244,58 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    ListBotSchedules {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<String>,
+    },
+    UpsertBotSchedule {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<i64>,
+        bot_id: String,
+        theme: String,
+        title: String,
+        why: String,
+        scheduled_at: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_min: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        room_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deferred_from: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        defer_reason: Option<String>,
+    },
+    UpdateBotScheduleStatus {
+        id: i64,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheduled_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        defer_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        why: Option<String>,
+    },
+    DeleteBotSchedule {
+        id: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
     ListRoutines,
     ListMemories,
     ListPendingApprovals,
@@ -497,6 +549,10 @@ impl HubBotAction {
             Self::SearchMessages { .. } => "search_messages",
             Self::FleetHealthAudit => "fleet_health_audit",
             Self::ListTasks { .. } => "list_tasks",
+            Self::ListBotSchedules { .. } => "list_bot_schedules",
+            Self::UpsertBotSchedule { .. } => "upsert_bot_schedule",
+            Self::UpdateBotScheduleStatus { .. } => "update_bot_schedule_status",
+            Self::DeleteBotSchedule { .. } => "delete_bot_schedule",
             Self::ListRoutines => "list_routines",
             Self::ListMemories => "list_memories",
             Self::ListPendingApprovals => "list_pending_approvals",
@@ -544,6 +600,9 @@ impl HubBotAction {
             | Self::SearchMessages { .. }
             | Self::FleetHealthAudit
             | Self::ListTasks { .. }
+            | Self::ListBotSchedules { .. }
+            | Self::UpsertBotSchedule { .. }
+            | Self::UpdateBotScheduleStatus { .. }
             | Self::ListRoutines
             | Self::ListMemories
             | Self::ListPendingApprovals
@@ -576,7 +635,8 @@ impl HubBotAction {
             | Self::CancelMission { .. }
             | Self::SaveSharedMemory { .. }
             | Self::UpdateRoom { .. }
-            | Self::DeleteRoom { .. } => ACTION_ROOM_OR_ROUTINE,
+            | Self::DeleteRoom { .. }
+            | Self::DeleteBotSchedule { .. } => ACTION_ROOM_OR_ROUTINE,
             Self::DecideApproval { .. } => ACTION_APPROVAL,
         }
     }
@@ -647,6 +707,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
             | "search_messages"
             | "fleet_health_audit"
             | "list_tasks"
+            | "list_bot_schedules"
             | "list_routines"
             | "list_memories"
             | "list_pending_approvals"
@@ -716,6 +777,68 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "limit": int_schema("최대 업무 수(1-500, 기본 200)"),
                 }),
                 &[],
+            ),
+        ),
+        tool_def(
+            "list_bot_schedules",
+            "봇 일정표를 조회합니다. 봇·상태·메인 주제·기간으로 필터링할 수 있습니다.",
+            schema_object(
+                json!({
+                    "bot_id": opt_str_schema("특정 봇 id/표시 이름"),
+                    "status": opt_str_schema("pending, done, hold, deferred 중 하나"),
+                    "theme": opt_str_schema("메인 주제 필터"),
+                    "from": opt_str_schema("조회 시작 ISO-8601 시각"),
+                    "to": opt_str_schema("조회 종료 ISO-8601 시각"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "upsert_bot_schedule",
+            "봇의 시간별 할 일을 일정표에 등록하거나 갱신합니다. 메인 주제(theme), 짧은 할 일(title), 왜 하는지(why), 실행 시각(scheduled_at)이 필수입니다.",
+            schema_object(
+                json!({
+                    "id": int_schema("기존 일정 ID(갱신 시)"),
+                    "bot_id": str_schema("일정을 수행할 실제 에이전트 봇 id/표시 이름"),
+                    "theme": str_schema("메인 주제"),
+                    "title": str_schema("짧은 할 일 제목"),
+                    "why": str_schema("왜 하는지(배경·목적)"),
+                    "scheduled_at": str_schema("실행 예정 ISO-8601 시각"),
+                    "duration_min": int_schema("예상 소요 시간(분)"),
+                    "status": opt_str_schema("pending, done, hold, deferred 중 하나(기본 pending)"),
+                    "details": opt_str_schema("추가 세부 사항"),
+                    "task_id": int_schema("연결된 업무 ID"),
+                    "room_id": opt_str_schema("연결된 방 ID"),
+                    "deferred_from": opt_str_schema("이연된 원래 시각"),
+                    "defer_reason": opt_str_schema("이연 사유"),
+                }),
+                &["bot_id", "theme", "title", "why", "scheduled_at"],
+            ),
+        ),
+        tool_def(
+            "update_bot_schedule_status",
+            "봇 일정의 상태(완료·미완료·보류·이연)와 필요한 메모를 갱신합니다.",
+            schema_object(
+                json!({
+                    "id": int_schema("일정 ID"),
+                    "status": str_schema("pending, done, hold, deferred 중 하나"),
+                    "scheduled_at": opt_str_schema("변경할 실행 예정 ISO-8601 시각"),
+                    "defer_reason": opt_str_schema("이연·보류 사유"),
+                    "details": opt_str_schema("추가 세부 사항"),
+                    "why": opt_str_schema("왜 하는지(배경·목적)"),
+                }),
+                &["id", "status"],
+            ),
+        ),
+        tool_def(
+            "delete_bot_schedule",
+            "봇 일정표에서 일정을 삭제합니다. 삭제는 확인이 필요합니다.",
+            schema_object(
+                json!({
+                    "id": int_schema("삭제할 일정 ID"),
+                    "reason": opt_str_schema("삭제 사유"),
+                }),
+                &["id"],
             ),
         ),
         tool_def(
@@ -1272,6 +1395,13 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             status: opt_string(args, "status"),
             limit: opt_u32(args, "limit"),
         }),
+        "list_bot_schedules" => Ok(HubBotAction::ListBotSchedules {
+            bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
+            status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
+            theme: opt_string(args, "theme"),
+            from: opt_string_any(args, &["from", "scheduled_from"]),
+            to: opt_string_any(args, &["to", "scheduled_to"]),
+        }),
         "list_routines" => Ok(HubBotAction::ListRoutines),
         "list_memories" => Ok(HubBotAction::ListMemories),
         "list_pending_approvals" => Ok(HubBotAction::ListPendingApprovals),
@@ -1417,6 +1547,33 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             source_message_id: opt_i64(args, "source_message_id"),
             ttl: opt_u32(args, "ttl").or_else(|| opt_u32(args, "ttl_hours")),
         }),
+        "upsert_bot_schedule" => Ok(HubBotAction::UpsertBotSchedule {
+            id: opt_i64(args, "id"),
+            bot_id: req_string(args, "bot_id", name)?,
+            theme: req_string(args, "theme", name)?,
+            title: req_string(args, "title", name)?,
+            why: req_string(args, "why", name)?,
+            scheduled_at: req_string(args, "scheduled_at", name)?,
+            duration_min: opt_i64(args, "duration_min"),
+            status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
+            details: opt_string_any(args, &["details", "description", "notes"]),
+            task_id: opt_i64(args, "task_id"),
+            room_id: opt_string(args, "room_id"),
+            deferred_from: opt_string(args, "deferred_from"),
+            defer_reason: opt_string(args, "defer_reason"),
+        }),
+        "update_bot_schedule_status" => Ok(HubBotAction::UpdateBotScheduleStatus {
+            id: req_i64(args, "id", name)?,
+            status: req_string(args, "status", name)?.to_ascii_lowercase(),
+            scheduled_at: opt_string(args, "scheduled_at"),
+            defer_reason: opt_string(args, "defer_reason"),
+            details: opt_string_any(args, &["details", "description", "notes"]),
+            why: opt_string(args, "why"),
+        }),
+        "delete_bot_schedule" => Ok(HubBotAction::DeleteBotSchedule {
+            id: req_i64(args, "id", name)?,
+            reason: opt_string(args, "reason"),
+        }),
         "update_hub_settings" => Ok(HubBotAction::UpdateHubSettings {
             auto_task_enabled: opt_bool(args, "auto_task_enabled"),
             auto_split_task_enabled: opt_bool(args, "auto_split_task_enabled"),
@@ -1476,6 +1633,14 @@ fn valid_task_status(status: &str) -> bool {
 
 fn valid_task_priority(priority: &str) -> bool {
     matches!(priority, "low" | "normal" | "high" | "urgent")
+}
+
+fn valid_bot_schedule_status(status: &str) -> bool {
+    matches!(status, "pending" | "done" | "hold" | "deferred")
+}
+
+fn valid_schedule_timestamp(value: &str) -> bool {
+    DateTime::parse_from_rfc3339(value.trim()).is_ok()
 }
 
 fn valid_schedule_kind(kind: &str) -> bool {
@@ -1667,6 +1832,41 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                 && nonblank(reason)
                 && ttl.is_none_or(|hours| hours > 0)
         }
+        HubBotAction::ListBotSchedules { .. } => true,
+        HubBotAction::UpsertBotSchedule {
+            id,
+            bot_id,
+            theme,
+            title,
+            why,
+            scheduled_at,
+            duration_min,
+            status,
+            task_id,
+            ..
+        } => {
+            id.is_none_or(positive_id)
+                && nonblank(bot_id)
+                && nonblank(theme)
+                && nonblank(title)
+                && nonblank(why)
+                && nonblank(scheduled_at)
+                && valid_schedule_timestamp(scheduled_at)
+                && duration_min.is_none_or(|minutes| minutes > 0)
+                && status.as_deref().is_none_or(valid_bot_schedule_status)
+                && task_id.is_none_or(positive_id)
+        }
+        HubBotAction::UpdateBotScheduleStatus {
+            id,
+            status,
+            scheduled_at,
+            ..
+        } => {
+            positive_id(*id)
+                && valid_bot_schedule_status(status)
+                && scheduled_at.as_deref().is_none_or(valid_schedule_timestamp)
+        }
+        HubBotAction::DeleteBotSchedule { id, .. } => positive_id(*id),
         HubBotAction::UpdateHubSettings {
             auto_task_enabled,
             auto_split_task_enabled,
@@ -2455,6 +2655,24 @@ fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
         }
         HubBotAction::FleetHealthAudit => "호스트·봇 인프라 건강을 감사합니다".to_owned(),
         HubBotAction::ListTasks { .. } => "업무 목록을 조회합니다".to_owned(),
+        HubBotAction::ListBotSchedules { .. } => "봇 일정표를 조회합니다".to_owned(),
+        HubBotAction::UpsertBotSchedule {
+            bot_id,
+            theme,
+            title,
+            ..
+        } => format!(
+            "{}의 일정 '{}'({})을(를) 일정표에 저장합니다",
+            peer_label_for(bot_id, peers),
+            clip_chars(title, 60),
+            clip_chars(theme, 40)
+        ),
+        HubBotAction::UpdateBotScheduleStatus { id, status, .. } => {
+            format!("봇 일정 #{id} 상태를 '{status}'(으)로 변경합니다")
+        }
+        HubBotAction::DeleteBotSchedule { id, .. } => {
+            format!("봇 일정 #{id}을(를) 일정표에서 삭제합니다")
+        }
         HubBotAction::ListRoutines => "예약 루틴 목록을 조회합니다".to_owned(),
         HubBotAction::ListMemories => "공유 운영 메모리를 조회합니다".to_owned(),
         HubBotAction::ListPendingApprovals => "대기 중인 승인 카드 목록을 조회합니다".to_owned(),
@@ -3030,6 +3248,100 @@ fn action_preview_lines_plain(
             lines.push("삭제 후 기존 메시지는 보존됩니다".to_owned());
         }
         HubBotAction::DecideApproval { .. } => {}
+        HubBotAction::ListBotSchedules {
+            bot_id,
+            status,
+            theme,
+            from,
+            to,
+        } => {
+            if let Some(bot_id) = bot_id {
+                lines.push(format!("봇: {}", peer_label_for(bot_id, peers)));
+            }
+            if let Some(status) = status {
+                lines.push(format!("상태: {status}"));
+            }
+            if let Some(theme) = theme {
+                lines.push(format!("주제: {}", clip_chars(theme, 80)));
+            }
+            if let Some(from) = from {
+                lines.push(format!("시작: {from}"));
+            }
+            if let Some(to) = to {
+                lines.push(format!("종료: {to}"));
+            }
+        }
+        HubBotAction::UpsertBotSchedule {
+            bot_id,
+            theme,
+            title,
+            why,
+            scheduled_at,
+            duration_min,
+            status,
+            details,
+            task_id,
+            room_id,
+            deferred_from,
+            defer_reason,
+            ..
+        } => {
+            lines.push(format!("봇: {}", peer_label_for(bot_id, peers)));
+            lines.push(format!("주제: {}", clip_chars(theme, 80)));
+            lines.push(format!("할 일: {}", clip_chars(title, 100)));
+            lines.push(format!("이유: {}", clip_chars(why, 120)));
+            lines.push(format!("예정 시각: {scheduled_at}"));
+            if let Some(duration_min) = duration_min {
+                lines.push(format!("예상 소요: {duration_min}분"));
+            }
+            if let Some(status) = status {
+                lines.push(format!("상태: {status}"));
+            }
+            if let Some(details) = details {
+                lines.push(format!("세부 사항: {}", clip_chars(details, 120)));
+            }
+            if let Some(task_id) = task_id {
+                lines.push(format!("연결 업무: #{task_id}"));
+            }
+            if let Some(room_id) = room_id {
+                lines.push(format!("연결 방: {room_id}"));
+            }
+            if let Some(deferred_from) = deferred_from {
+                lines.push(format!("이연 원래 시각: {deferred_from}"));
+            }
+            if let Some(defer_reason) = defer_reason {
+                lines.push(format!("이연 사유: {}", clip_chars(defer_reason, 120)));
+            }
+        }
+        HubBotAction::UpdateBotScheduleStatus {
+            id,
+            status,
+            scheduled_at,
+            defer_reason,
+            details,
+            why,
+        } => {
+            lines.push(format!("일정: #{id}"));
+            lines.push(format!("상태: {status}"));
+            if let Some(scheduled_at) = scheduled_at {
+                lines.push(format!("예정 시각: {scheduled_at}"));
+            }
+            if let Some(defer_reason) = defer_reason {
+                lines.push(format!("이연·보류 사유: {}", clip_chars(defer_reason, 120)));
+            }
+            if let Some(details) = details {
+                lines.push(format!("세부 사항: {}", clip_chars(details, 120)));
+            }
+            if let Some(why) = why {
+                lines.push(format!("이유: {}", clip_chars(why, 120)));
+            }
+        }
+        HubBotAction::DeleteBotSchedule { id, reason } => {
+            lines.push(format!("일정: #{id}"));
+            if let Some(reason) = reason {
+                lines.push(format!("삭제 사유: {}", clip_chars(reason, 120)));
+            }
+        }
         HubBotAction::UpsertDossier {
             summary,
             source_message_id,
@@ -3693,6 +4005,60 @@ fn alias_preflight_error(alias: &str) -> Option<String> {
     None
 }
 
+fn schedule_bot_target_error(target: &str, peers: &[PeerInfo]) -> Option<String> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return Some("일정을 등록할 실제 에이전트 봇을 지정해 주세요.".to_owned());
+    }
+    if needle.eq_ignore_ascii_case("openbot-host") {
+        return Some(
+            "서버·실행 환경 호스트(openbot-host)는 봇 일정표 대상이 아닙니다. 실제 에이전트 봇을 지정해 주세요."
+                .to_owned(),
+        );
+    }
+    if needle.eq_ignore_ascii_case("human") || needle.eq_ignore_ascii_case("dashboard") {
+        return Some(
+            "사람 계정은 봇 일정표 대상이 아닙니다. 실제 에이전트 봇을 지정해 주세요.".to_owned(),
+        );
+    }
+    let Some(peer) = resolve_peer(needle, peers) else {
+        return Some(format!(
+            "일정표에 등록할 실제 에이전트 봇 '{needle}'을(를) 찾을 수 없습니다."
+        ));
+    };
+    match classify_peer_info(peer) {
+        TARGET_HOST => Some(format!(
+            "서버·실행 환경 호스트({})는 봇 일정표 대상이 아닙니다. 실제 에이전트 봇을 지정해 주세요.",
+            peer.display_label()
+        )),
+        TARGET_HUMAN => Some(format!(
+            "사람 계정({})은(는) 봇 일정표 대상이 아닙니다. 실제 에이전트 봇을 지정해 주세요.",
+            peer.display_label()
+        )),
+        TARGET_HUBBOT => Some(
+            "허브봇 자신은 봇 일정표 대상이 아닙니다. 실제 에이전트 봇을 지정해 주세요.".to_owned(),
+        ),
+        TARGET_AGENT_BOT => None,
+        _ => Some(format!(
+            "'{needle}'은(는) 일정표에 등록할 수 있는 실제 에이전트 봇이 아닙니다."
+        )),
+    }
+}
+
+fn resolve_schedule_bot_id(target: &str, peers: &[PeerInfo]) -> Result<String, String> {
+    if let Some(error) = schedule_bot_target_error(target, peers) {
+        return Err(error);
+    }
+    resolve_peer(target, peers)
+        .map(|peer| peer.id.clone())
+        .ok_or_else(|| {
+            format!(
+                "일정표에 등록할 봇 '{}'을(를) 찾을 수 없습니다.",
+                target.trim()
+            )
+        })
+}
+
 fn create_room_preflight_error(members: &[String], peers: &[PeerInfo]) -> Option<String> {
     if members.is_empty() {
         return Some("⛔ 그룹방 참여자를 1명 이상 지정해 주세요.".to_owned());
@@ -3800,6 +4166,9 @@ pub fn action_preflight_error(
     let peers = parse_peer_infos(&ctx.peers);
     match action {
         HubBotAction::CreateRoom { members, .. } => create_room_preflight_error(members, &peers),
+        HubBotAction::UpsertBotSchedule { bot_id, .. } => {
+            schedule_bot_target_error(bot_id, &peers).map(|error| format!("⛔ {error}"))
+        }
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
@@ -4163,6 +4532,135 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("업무 조회", error),
             }
         }
+        HubBotAction::ListBotSchedules {
+            bot_id,
+            status,
+            theme,
+            from,
+            to,
+        } => {
+            let mut query = Vec::new();
+            if let Some(target) = bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                let resolved = resolve_peer(target, &peers)
+                    .map(|peer| peer.id.clone())
+                    .unwrap_or_else(|| target.to_owned());
+                query.push(("bot_id".to_owned(), resolved));
+            }
+            for (key, value) in [
+                ("status", status.as_ref()),
+                ("theme", theme.as_ref()),
+                ("from", from.as_ref()),
+                ("to", to.as_ref()),
+            ] {
+                if let Some(value) = value
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                {
+                    query.push((key.to_owned(), value.to_owned()));
+                }
+            }
+            match broker.list_schedules(&query).await {
+                Ok(value) => {
+                    let count = value
+                        .get("schedules")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .or_else(|| value.as_array().map(Vec::len))
+                        .unwrap_or(0);
+                    ActionExecutionResult::success(
+                        format!("봇 일정 {count}건을 확인했습니다."),
+                        value,
+                    )
+                }
+                Err(error) => broker_error("봇 일정 조회", error),
+            }
+        }
+        HubBotAction::UpsertBotSchedule {
+            id,
+            bot_id,
+            theme,
+            title,
+            why,
+            scheduled_at,
+            duration_min,
+            status,
+            details,
+            task_id,
+            room_id,
+            deferred_from,
+            defer_reason,
+        } => {
+            let resolved_bot = match resolve_schedule_bot_id(bot_id, &peers) {
+                Ok(resolved) => resolved,
+                Err(error) => return ActionExecutionResult::failure(error),
+            };
+            let mut payload = Map::new();
+            if let Some(id) = id {
+                payload.insert("id".to_owned(), json!(id));
+            }
+            payload.insert("bot_id".to_owned(), json!(resolved_bot));
+            payload.insert("theme".to_owned(), json!(theme));
+            payload.insert("title".to_owned(), json!(title));
+            payload.insert("why".to_owned(), json!(why));
+            payload.insert("scheduled_at".to_owned(), json!(scheduled_at));
+            if let Some(duration_min) = duration_min {
+                payload.insert("duration_min".to_owned(), json!(duration_min));
+            }
+            if let Some(status) = status {
+                payload.insert("status".to_owned(), json!(status.to_ascii_lowercase()));
+            }
+            put_opt_string(&mut payload, "details", details.as_ref());
+            if let Some(task_id) = task_id {
+                payload.insert("task_id".to_owned(), json!(task_id));
+            }
+            put_opt_string(&mut payload, "room_id", room_id.as_ref());
+            put_opt_string(&mut payload, "deferred_from", deferred_from.as_ref());
+            put_opt_string(&mut payload, "defer_reason", defer_reason.as_ref());
+            match broker.upsert_schedule(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "{}의 일정 '{}'을(를) 일정표에 저장했습니다.",
+                        peer_label_for(bot_id, &peers),
+                        clip_chars(title, 60)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("봇 일정 저장", error),
+            }
+        }
+        HubBotAction::UpdateBotScheduleStatus {
+            id,
+            status,
+            scheduled_at,
+            defer_reason,
+            details,
+            why,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("status".to_owned(), json!(status.to_ascii_lowercase()));
+            put_opt_string(&mut payload, "scheduled_at", scheduled_at.as_ref());
+            put_opt_string(&mut payload, "defer_reason", defer_reason.as_ref());
+            put_opt_string(&mut payload, "details", details.as_ref());
+            put_opt_string(&mut payload, "why", why.as_ref());
+            match broker.update_schedule(*id, &Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!("봇 일정 #{id} 상태를 '{status}'(으)로 변경했습니다."),
+                    value,
+                ),
+                Err(error) => broker_error("봇 일정 상태 변경", error),
+            }
+        }
+        HubBotAction::DeleteBotSchedule { id, .. } => match broker.delete_schedule(*id).await {
+            Ok(value) => ActionExecutionResult::success(
+                format!("봇 일정 #{id}을(를) 일정표에서 삭제했습니다."),
+                value,
+            ),
+            Err(error) => broker_error("봇 일정 삭제", error),
+        },
         HubBotAction::ListRoutines => match broker.list_routines().await {
             Ok(routines) => ActionExecutionResult::success(
                 format!("예약 루틴 {}개를 확인했습니다.", routines.len()),
@@ -6506,6 +7004,457 @@ mod tests {
         assert_eq!(body["auto_hide_completed"], true);
         assert!(body.get("auto_task_enabled").is_none());
         assert!(body.get("hide_completed_rooms").is_none());
+    }
+
+    fn schedule_upsert_action(bot_id: &str) -> HubBotAction {
+        HubBotAction::UpsertBotSchedule {
+            id: None,
+            bot_id: bot_id.to_owned(),
+            theme: "관제".to_owned(),
+            title: "시간별 상태 점검".to_owned(),
+            why: "정시 보고 누락을 막기 위해".to_owned(),
+            scheduled_at: "2026-03-01T10:00:00Z".to_owned(),
+            duration_min: Some(30),
+            status: None,
+            details: None,
+            task_id: None,
+            room_id: None,
+            deferred_from: None,
+            defer_reason: None,
+        }
+    }
+
+    #[test]
+    fn schedule_tools_parse_round_trip_and_definitions_are_exposed() {
+        let list = parse_tool_call(
+            "list_bot_schedules",
+            &json!({"bot_id": "헌터", "status": "PENDING", "theme": "관제", "from": "2026-03-01T00:00:00Z", "to": "2026-03-02T00:00:00Z"}),
+        )
+        .expect("list parse");
+        match list {
+            HubBotAction::ListBotSchedules {
+                bot_id,
+                status,
+                theme,
+                from,
+                to,
+            } => {
+                assert_eq!(bot_id.as_deref(), Some("헌터"));
+                assert_eq!(status.as_deref(), Some("pending"));
+                assert_eq!(theme.as_deref(), Some("관제"));
+                assert_eq!(from.as_deref(), Some("2026-03-01T00:00:00Z"));
+                assert_eq!(to.as_deref(), Some("2026-03-02T00:00:00Z"));
+            }
+            other => panic!("unexpected action: {}", other.tool_name()),
+        }
+
+        let upsert = parse_tool_call(
+            "upsert_bot_schedule",
+            &json!({
+                "bot_id": "헌터",
+                "theme": "관제",
+                "title": "정시 상태 점검",
+                "why": "보고 누락 방지",
+                "scheduled_at": "2026-03-01T10:00:00Z",
+                "duration_min": 45,
+                "status": "HOLD",
+                "details": "세부",
+                "task_id": 7,
+                "room_id": "room-1",
+                "deferred_from": "2026-03-01T09:00:00Z",
+                "defer_reason": "선행 작업 지연"
+            }),
+        )
+        .expect("upsert parse");
+        match upsert {
+            HubBotAction::UpsertBotSchedule {
+                bot_id,
+                status,
+                duration_min,
+                task_id,
+                defer_reason,
+                ..
+            } => {
+                assert_eq!(bot_id, "헌터");
+                assert_eq!(status.as_deref(), Some("hold"));
+                assert_eq!(duration_min, Some(45));
+                assert_eq!(task_id, Some(7));
+                assert_eq!(defer_reason.as_deref(), Some("선행 작업 지연"));
+            }
+            other => panic!("unexpected action: {}", other.tool_name()),
+        }
+
+        let update = parse_tool_call(
+            "update_bot_schedule_status",
+            &json!({"id": 12, "status": "DEFERRED", "defer_reason": "의존 작업 지연", "scheduled_at": "2026-03-01T12:00:00Z"}),
+        )
+        .expect("update parse");
+        match update {
+            HubBotAction::UpdateBotScheduleStatus {
+                id,
+                status,
+                defer_reason,
+                ..
+            } => {
+                assert_eq!(id, 12);
+                assert_eq!(status, "deferred");
+                assert_eq!(defer_reason.as_deref(), Some("의존 작업 지연"));
+            }
+            other => panic!("unexpected action: {}", other.tool_name()),
+        }
+
+        let delete = parse_tool_call(
+            "delete_bot_schedule",
+            &json!({"id": 12, "reason": "중복 등록"}),
+        )
+        .expect("delete parse");
+        match delete {
+            HubBotAction::DeleteBotSchedule { id, reason } => {
+                assert_eq!(id, 12);
+                assert_eq!(reason.as_deref(), Some("중복 등록"));
+            }
+            other => panic!("unexpected action: {}", other.tool_name()),
+        }
+
+        // Serde tagged round-trips keep the snake_case type tags stable.
+        for action in [
+            schedule_upsert_action("bot-1"),
+            HubBotAction::ListBotSchedules {
+                bot_id: None,
+                status: None,
+                theme: None,
+                from: None,
+                to: None,
+            },
+            HubBotAction::UpdateBotScheduleStatus {
+                id: 3,
+                status: "done".to_owned(),
+                scheduled_at: None,
+                defer_reason: None,
+                details: None,
+                why: None,
+            },
+            HubBotAction::DeleteBotSchedule {
+                id: 3,
+                reason: None,
+            },
+        ] {
+            let value = serde_json::to_value(&action).expect("serialize");
+            let round: HubBotAction = serde_json::from_value(value).expect("deserialize");
+            assert_eq!(round.tool_name(), action.tool_name());
+        }
+
+        let defs = hubbot_tool_definitions();
+        for (name, required) in [
+            ("list_bot_schedules", vec![]),
+            (
+                "upsert_bot_schedule",
+                vec!["bot_id", "theme", "title", "why", "scheduled_at"],
+            ),
+            ("update_bot_schedule_status", vec!["id", "status"]),
+            ("delete_bot_schedule", vec!["id"]),
+        ] {
+            let def = defs
+                .iter()
+                .find(|def| def.name == name)
+                .unwrap_or_else(|| panic!("missing tool def {name}"));
+            let required_json: Vec<&str> = def.parameters["required"]
+                .as_array()
+                .expect("required array")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(required_json, required, "{name} required");
+        }
+    }
+
+    #[test]
+    fn upsert_bot_schedule_rejects_missing_why_invalid_status_and_bad_timestamp() {
+        let missing_why = parse_tool_call(
+            "upsert_bot_schedule",
+            &json!({
+                "bot_id": "헌터",
+                "theme": "관제",
+                "title": "점검",
+                "scheduled_at": "2026-03-01T10:00:00Z"
+            }),
+        );
+        assert!(missing_why.is_err(), "missing why must fail parsing");
+
+        for bad_status in ["blocked", "완료", ""] {
+            let mut action = schedule_upsert_action("bot-1");
+            if let HubBotAction::UpsertBotSchedule { status, .. } = &mut action {
+                *status = Some(bad_status.to_owned());
+            }
+            assert_eq!(
+                evaluate_interactive(&action, &peers(), false, false),
+                DECISION_DENY,
+                "invalid upsert status {bad_status:?} must be denied"
+            );
+            let update = HubBotAction::UpdateBotScheduleStatus {
+                id: 3,
+                status: bad_status.to_owned(),
+                scheduled_at: None,
+                defer_reason: None,
+                details: None,
+                why: None,
+            };
+            assert_eq!(
+                evaluate_interactive(&update, &peers(), false, false),
+                DECISION_DENY,
+                "invalid update status {bad_status:?} must be denied"
+            );
+        }
+
+        let mut bad_time = schedule_upsert_action("bot-1");
+        if let HubBotAction::UpsertBotSchedule { scheduled_at, .. } = &mut bad_time {
+            *scheduled_at = "내일 아침".to_owned();
+        }
+        assert_eq!(
+            evaluate_interactive(&bad_time, &peers(), false, false),
+            DECISION_DENY,
+            "non ISO-8601 scheduled_at must be denied"
+        );
+
+        let mut blank_why = schedule_upsert_action("bot-1");
+        if let HubBotAction::UpsertBotSchedule { why, .. } = &mut blank_why {
+            *why = "   ".to_owned();
+        }
+        assert_eq!(
+            evaluate_interactive(&blank_why, &peers(), false, false),
+            DECISION_DENY,
+            "blank why must be denied"
+        );
+    }
+
+    #[test]
+    fn upsert_bot_schedule_preflight_refuses_host_human_hubbot_and_unknown_targets() {
+        let ctx = context();
+        for (target, needle) in [
+            ("openbot-host", "호스트"),
+            ("맥 호스트", "호스트"),
+            ("human", "사람 계정"),
+            ("대표", "사람 계정"),
+            ("hubbot", "허브봇 자신"),
+            ("missing-bot", "찾을 수 없습니다"),
+        ] {
+            let action = schedule_upsert_action(target);
+            let error = action_preflight_error(&action, &ctx, "human")
+                .unwrap_or_else(|| panic!("target {target} must be refused"));
+            assert!(
+                error.contains(needle),
+                "target {target} refusal should mention {needle}: {error}"
+            );
+        }
+        for target in ["bot-1", "헌터", "Hunter", "bot-2"] {
+            let action = schedule_upsert_action(target);
+            assert!(
+                action_preflight_error(&action, &ctx, "human").is_none(),
+                "valid bot target {target} must pass preflight"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_actions_follow_safe_autoexec_and_delete_confirmation_policy() {
+        let peers = peers();
+        for action in [
+            schedule_upsert_action("bot-1"),
+            HubBotAction::UpdateBotScheduleStatus {
+                id: 3,
+                status: "done".to_owned(),
+                scheduled_at: None,
+                defer_reason: None,
+                details: None,
+                why: None,
+            },
+        ] {
+            assert_eq!(
+                evaluate_interactive(&action, &peers, true, false),
+                DECISION_ALLOW,
+                "{} must auto-execute without confirmation",
+                action.tool_name()
+            );
+            assert_eq!(
+                evaluate_unattended(&action, &peers, false),
+                DECISION_ALLOW,
+                "{} must stay allowed unattended",
+                action.tool_name()
+            );
+        }
+        assert_eq!(
+            evaluate_interactive(
+                &HubBotAction::ListBotSchedules {
+                    bot_id: None,
+                    status: None,
+                    theme: None,
+                    from: None,
+                    to: None,
+                },
+                &peers,
+                true,
+                false
+            ),
+            DECISION_ALLOW
+        );
+
+        let delete = HubBotAction::DeleteBotSchedule {
+            id: 3,
+            reason: Some("중복 등록".to_owned()),
+        };
+        assert_interactive_confirmation_ladder(&delete, &peers);
+        assert_eq!(
+            evaluate_unattended(&delete, &peers, false),
+            DECISION_DENY,
+            "delete must be denied in unattended routines"
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_list_bot_schedules_with_filters() {
+        let (client, server) = client_and_server(|_| {
+            (
+                200,
+                json!({"schedules": [{"id": 9, "title": "정시 점검"}], "count": 1}),
+            )
+        })
+        .await;
+        let action = HubBotAction::ListBotSchedules {
+            bot_id: Some("bot-1".to_owned()),
+            status: Some("pending".to_owned()),
+            theme: Some("관제".to_owned()),
+            from: Some("2026-03-01T00:00:00Z".to_owned()),
+            to: Some("2026-03-02T00:00:00Z".to_owned()),
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("1건"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert!(requests[0].path.starts_with("/api/schedules?"));
+        for needle in [
+            "bot_id=bot-1",
+            "status=pending",
+            "theme=",
+            "from=2026-03-01",
+            "to=2026-03-02",
+        ] {
+            assert!(
+                requests[0].path.contains(needle),
+                "query missing {needle}: {}",
+                requests[0].path
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn executes_upsert_bot_schedule_resolving_display_name() {
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "schedule": {"id": 21}}))).await;
+        let action = HubBotAction::UpsertBotSchedule {
+            id: None,
+            bot_id: "헌터".to_owned(),
+            theme: "관제".to_owned(),
+            title: "정시 상태 점검".to_owned(),
+            why: "보고 누락 방지".to_owned(),
+            scheduled_at: "2026-03-01T10:00:00Z".to_owned(),
+            duration_min: Some(45),
+            status: Some("pending".to_owned()),
+            details: Some("브리핑 포함".to_owned()),
+            task_id: Some(7),
+            room_id: Some("room-1".to_owned()),
+            deferred_from: None,
+            defer_reason: None,
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("일정표에 저장했습니다"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/api/schedules");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("upsert body");
+        assert_eq!(
+            body["bot_id"], "bot-1",
+            "display name must resolve to peer id"
+        );
+        assert_eq!(body["theme"], "관제");
+        assert_eq!(body["title"], "정시 상태 점검");
+        assert_eq!(body["why"], "보고 누락 방지");
+        assert_eq!(body["scheduled_at"], "2026-03-01T10:00:00Z");
+        assert_eq!(body["duration_min"], 45);
+        assert_eq!(body["status"], "pending");
+        assert_eq!(body["details"], "브리핑 포함");
+        assert_eq!(body["task_id"], 7);
+        assert_eq!(body["room_id"], "room-1");
+    }
+
+    #[tokio::test]
+    async fn executes_upsert_bot_schedule_refuses_host_target_before_http() {
+        let (client, server) = client_and_server(|_| (201, json!({"ok": true}))).await;
+        let action = schedule_upsert_action("openbot-host");
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(!result.ok, "host target must fail before any HTTP call");
+        assert!(result.message.contains("호스트"));
+        assert!(
+            server.requests().is_empty(),
+            "no HTTP request may be issued for a refused target"
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_update_bot_schedule_status_with_defer_reason() {
+        let (client, server) = client_and_server(|_| {
+            (
+                200,
+                json!({"ok": true, "schedule": {"id": 12, "status": "deferred"}}),
+            )
+        })
+        .await;
+        let action = HubBotAction::UpdateBotScheduleStatus {
+            id: 12,
+            status: "deferred".to_owned(),
+            scheduled_at: Some("2026-03-01T12:00:00Z".to_owned()),
+            defer_reason: Some("선행 작업 지연".to_owned()),
+            details: Some("오후로 이동".to_owned()),
+            why: None,
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("deferred"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "PATCH");
+        assert_eq!(requests[0].path, "/api/schedules/12");
+        let body: Value = serde_json::from_str(&requests[0].body).expect("update body");
+        assert_eq!(body["status"], "deferred");
+        assert_eq!(body["scheduled_at"], "2026-03-01T12:00:00Z");
+        assert_eq!(body["defer_reason"], "선행 작업 지연");
+        assert_eq!(body["details"], "오후로 이동");
+        assert!(body.get("why").is_none());
+    }
+
+    #[tokio::test]
+    async fn executes_delete_bot_schedule_with_delete_method() {
+        let (client, server) =
+            client_and_server(|_| (200, json!({"ok": true, "deleted": 1}))).await;
+        let action = HubBotAction::DeleteBotSchedule {
+            id: 12,
+            reason: Some("중복 등록".to_owned()),
+        };
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("삭제했습니다"));
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "DELETE");
+        assert_eq!(requests[0].path, "/api/schedules/12");
     }
 
     #[test]

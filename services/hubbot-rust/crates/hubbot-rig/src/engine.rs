@@ -27,7 +27,7 @@ use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, action_live_preflight_error,
     action_preview_lines_with_context, action_summary_with_context, denial_message,
     evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions,
-    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
+    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_peer,
     resolve_requester_display_label, resolve_room_display_label,
 };
 use chrono::DateTime;
@@ -468,6 +468,82 @@ fn format_pending_approvals_context_block(
     out
 }
 
+/// Compact `[현재 봇 일정표 요약]` prompt block (up to 15 rows) so HubBot
+/// sees the live bot schedule board on Round 0 without extra tool calls.
+/// Bot ids resolve against known peers so the model reads display names,
+/// never raw identifiers.
+fn format_bot_schedules_context_block(schedules: &[Value], peers: &[PeerInfo]) -> String {
+    if schedules.is_empty() {
+        return String::new();
+    }
+    fn field(entry: &Value, keys: &[&str]) -> String {
+        keys.iter()
+            .find_map(|key| {
+                entry
+                    .get(*key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default()
+    }
+    let mut out = String::from("[현재 봇 일정표 요약]");
+    for entry in schedules.iter().take(15) {
+        let id = entry
+            .get("id")
+            .and_then(Value::as_i64)
+            .map(|id| format!("#{id}"))
+            .unwrap_or_else(|| "(id 없음)".to_owned());
+        let status = {
+            let raw = field(entry, &["status"]);
+            if raw.is_empty() {
+                "pending".to_owned()
+            } else {
+                raw
+            }
+        };
+        let scheduled_at = {
+            let raw = field(entry, &["scheduled_at"]);
+            if raw.is_empty() {
+                "시각 미정".to_owned()
+            } else {
+                raw
+            }
+        };
+        let bot = match field(
+            entry,
+            &["bot_name", "bot_display_name", "bot_alias", "agent_name"],
+        ) {
+            explicit if !explicit.is_empty() => explicit,
+            _ => {
+                let raw = field(entry, &["bot_id", "peer_id"]);
+                if raw.is_empty() {
+                    "봇 미지정".to_owned()
+                } else {
+                    resolve_peer(&raw, peers)
+                        .map(|peer| peer.display_label())
+                        .unwrap_or(raw)
+                }
+            }
+        };
+        let theme = clip_chars(&field(entry, &["theme"]), 30);
+        let title = clip_chars(&field(entry, &["title"]), 50);
+        let why = {
+            let raw = field(entry, &["why"]);
+            if raw.is_empty() {
+                "이유 미기록".to_owned()
+            } else {
+                clip_chars(&raw, 60)
+            }
+        };
+        out.push_str(&format!(
+            "\n- [{id}][{status}][{scheduled_at}] {bot} | {theme} :: {title} — {why}"
+        ));
+    }
+    out
+}
+
 fn action_identity(action: &HubBotAction) -> String {
     serde_json::to_string(action).unwrap_or_else(|_| action.tool_name().to_owned())
 }
@@ -523,6 +599,7 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::FleetHealthAudit
             | HubBotAction::OpsSelfAudit
             | HubBotAction::ListTasks { .. }
+            | HubBotAction::ListBotSchedules { .. }
             | HubBotAction::ListRoutines
             | HubBotAction::ListMemories
             | HubBotAction::ListPendingApprovals
@@ -2669,6 +2746,7 @@ impl HubBotEngine {
                 peers,
                 &context.rooms,
             ),
+            bot_schedules_block: format_bot_schedules_context_block(&context.schedules, peers),
             current_time_block: context.formatted_current_time_block(),
         })
     }
@@ -2883,7 +2961,7 @@ fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> H
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n3. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n4. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n5. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 보고에 예정된 작업·마일스톤·완료·보류·이연이 언급되면 upsert_bot_schedule/update_bot_schedule_status로 일정표를 최신화하세요. 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수입니다.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
@@ -6130,6 +6208,13 @@ mod tests {
                 bot_id: None,
                 status: None,
                 limit: None,
+            },
+            HubBotAction::ListBotSchedules {
+                bot_id: None,
+                status: None,
+                theme: None,
+                from: None,
+                to: None,
             },
             HubBotAction::ListRoutines,
             HubBotAction::ListMemories,

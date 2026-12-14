@@ -50,6 +50,8 @@ pub struct BrokerContext {
     #[serde(default)]
     pub tasks: Vec<Value>,
     #[serde(default)]
+    pub schedules: Vec<Value>,
+    #[serde(default)]
     pub rooms: Vec<Value>,
     #[serde(default)]
     pub memories: Vec<Value>,
@@ -84,6 +86,7 @@ struct RawBrokerContext {
     mode: String,
     peers: Vec<Value>,
     tasks: Vec<Value>,
+    schedules: Vec<Value>,
     rooms: Vec<Value>,
     memories: Vec<Value>,
     skills: Vec<Value>,
@@ -130,6 +133,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             mode: raw.mode,
             peers: raw.peers,
             tasks: raw.tasks,
+            schedules: raw.schedules,
             rooms: raw.rooms,
             memories: raw.memories,
             skills: raw.skills,
@@ -153,6 +157,7 @@ impl Default for BrokerContext {
             mode: String::new(),
             peers: Vec::new(),
             tasks: Vec::new(),
+            schedules: Vec::new(),
             rooms: Vec::new(),
             memories: Vec::new(),
             skills: Vec::new(),
@@ -440,6 +445,35 @@ impl BrokerClient {
             query.push(("assignee", assignee.to_owned()));
         }
         self.send_json::<BrokerTaskList>(self.request(Method::GET, "/api/tasks").query(&query))
+            .await
+    }
+
+    /// List bot schedule rows using the broker's schedule query contract.
+    ///
+    /// `query` is passed through as URL query pairs (`from`, `to`, `bot_id`,
+    /// `status`, `theme`, `q`, `limit`) so the broker remains the schema owner.
+    pub async fn list_schedules(&self, query: &[(String, String)]) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::GET, "/api/schedules").query(query))
+            .await
+    }
+
+    /// Create or upsert one bot schedule row.
+    pub async fn upsert_schedule(&self, payload: &Value) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/schedules", payload).await
+    }
+
+    /// Patch one bot schedule row by numeric id.
+    pub async fn update_schedule(&self, id: i64, payload: &Value) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::PATCH, &format!("/api/schedules/{id}"))
+                .json(payload),
+        )
+        .await
+    }
+
+    /// Delete one bot schedule row by numeric id.
+    pub async fn delete_schedule(&self, id: i64) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::DELETE, &format!("/api/schedules/{id}")))
             .await
     }
 
@@ -830,6 +864,7 @@ mod tests {
                     "mode":"autonomous",
                     "peers":[{"id":"bot-1"}],
                     "tasks":[{"id":1}],
+                    "schedules":[{"id":7,"bot_id":"bot-1","theme":"해커톤"}],
                     "rooms":[{"id":"all"}],
                     "memories":[{"id":2}],
                     "skills":[{"id":"skill"}],
@@ -845,6 +880,8 @@ mod tests {
         assert_eq!(context.mode, "autonomous");
         assert_eq!(context.config.canonical_provider(), "zai");
         assert_eq!(context.peers.len(), 1);
+        assert_eq!(context.schedules.len(), 1);
+        assert_eq!(context.schedules[0]["theme"], "해커톤");
         assert_eq!(context.briefing["summary"], "ok");
         let recorded = server.requests();
         assert_eq!(recorded.len(), 1);
@@ -1039,6 +1076,120 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_schedules_sends_filters_as_query_pairs() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            (
+                200,
+                json!({"ok": true, "schedules": [{"id": 7, "title": "API Key 수령"}]}),
+            )
+        })
+        .await;
+
+        let list = client
+            .list_schedules(&[
+                ("bot_id".to_owned(), "bot-1".to_owned()),
+                ("status".to_owned(), "pending".to_owned()),
+                ("theme".to_owned(), "Shipmas 해커톤".to_owned()),
+                ("from".to_owned(), "2026-12-14T00:00:00Z".to_owned()),
+                ("to".to_owned(), "2026-12-15T00:00:00Z".to_owned()),
+            ])
+            .await
+            .expect("list schedules");
+        assert_eq!(list["schedules"][0]["id"], 7);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].path.starts_with("/api/schedules?"));
+        for needle in [
+            "bot_id=bot-1",
+            "status=pending",
+            "theme=Shipmas",
+            "from=2026-12-14T00%3A00%3A00Z",
+            "to=2026-12-15T00%3A00%3A00Z",
+        ] {
+            assert!(
+                requests[0].path.contains(needle),
+                "query missing {needle}: {}",
+                requests[0].path
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upsert_schedule_posts_payload_to_collection_route() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/schedules");
+            (
+                200,
+                json!({"ok": true, "schedule": {"id": 7, "title": "API Key 수령"}}),
+            )
+        })
+        .await;
+
+        let create = json!({
+            "bot_id": "bot-1",
+            "theme": "Shipmas 해커톤",
+            "title": "API Key 수령",
+            "why": "제출 파이프라인 추론 호출에 필요",
+            "scheduled_at": "2026-12-14T06:00:00.000Z"
+        });
+        let upserted = client
+            .upsert_schedule(&create)
+            .await
+            .expect("upsert schedule");
+        assert_eq!(upserted["schedule"]["id"], 7);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let post_body: Value = serde_json::from_str(&requests[0].body).expect("post body");
+        assert_eq!(post_body, create);
+    }
+
+    #[tokio::test]
+    async fn update_schedule_patches_payload_to_id_route() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "PATCH");
+            assert_eq!(request.path, "/api/schedules/7");
+            (
+                200,
+                json!({"ok": true, "schedule": {"id": 7, "status": "deferred"}}),
+            )
+        })
+        .await;
+
+        let patch = json!({"status": "deferred", "defer_reason": "키 발급 지연"});
+        let updated = client
+            .update_schedule(7, &patch)
+            .await
+            .expect("update schedule");
+        assert_eq!(updated["schedule"]["status"], "deferred");
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let patch_body: Value = serde_json::from_str(&requests[0].body).expect("patch body");
+        assert_eq!(patch_body, patch);
+    }
+
+    #[tokio::test]
+    async fn delete_schedule_uses_delete_method_on_id_route() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "DELETE");
+            assert_eq!(request.path, "/api/schedules/7");
+            (200, json!({"ok": true, "deleted_id": 7}))
+        })
+        .await;
+
+        let deleted = client.delete_schedule(7).await.expect("delete schedule");
+        assert_eq!(deleted["deleted_id"], 7);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].body, "");
+    }
+
+    #[tokio::test]
     async fn status_errors_are_redacted() {
         let secret = TOKEN;
         let (client, _server) = client_and_server(move |_| {
@@ -1065,6 +1216,7 @@ mod tests {
                     "pending_approvals": [{"id": 7, "title": "배포 승인"}],
                     "hub_settings": {"auto_task_enabled": false},
                     "dossiers": [{"id": 12, "kind": "dossier", "scope": "payments"}],
+                    "schedules": [{"id": 7, "bot_id": "bot-1", "theme": "Shipmas 해커톤"}],
                     "memories": [{"id": 2, "kind": "suppression"}],
                 }),
             )
@@ -1077,6 +1229,8 @@ mod tests {
         assert_eq!(context.hub_settings["auto_task_enabled"], false);
         assert_eq!(context.dossiers.len(), 1);
         assert_eq!(context.dossiers[0]["scope"], "payments");
+        assert_eq!(context.schedules.len(), 1);
+        assert_eq!(context.schedules[0]["theme"], "Shipmas 해커톤");
         assert_eq!(context.memories[0]["kind"], "suppression");
         assert_eq!(server.requests().len(), 1);
 
@@ -1088,6 +1242,7 @@ mod tests {
         assert!(legacy_context.pending_approvals.is_empty());
         assert_eq!(legacy_context.hub_settings, Value::Null);
         assert!(legacy_context.dossiers.is_empty());
+        assert!(legacy_context.schedules.is_empty());
     }
 
     #[tokio::test]
