@@ -299,7 +299,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     if input.voice_call {
         lines.extend([
             "지금은 음성 통화 중입니다. 핵심 답을 먼저 1~3문장의 자연스러운 한국어 구어체로만 말하세요.".to_owned(),
-            "음성 통화 중에는 ```hubbot-card JSON 코드블록, [선택지] 메뉴, 마크다운 표, 굵게, 제목, 코드펜스를 절대 사용하지 마세요.".to_owned(),
+            "음성 통화 중에는 ```hubbot-card JSON 코드블록, [선택지] 메뉴, 마크다운 표, 굵게, 제목, 코드펜스, ```chart·```mermaid·```svg 시각 블록을 절대 사용하지 마세요.".to_owned(),
             "NeverStuck, pstack, MISTOLOGY, RRSI, Dreaming 같은 내부 스킬·프레임워크 이름도 말하지 말고, 발견한 내용만 평범한 말로 설명하세요.".to_owned(),
             "빠른 질문과 간단한 조회는 지금 바로 답하고, 다단계 조사·여러 봇 조율처럼 오래 걸리는 일은 start_background_job에 맡긴 뒤 접수 사실만 짧게 말하세요.".to_owned(),
         ]);
@@ -318,6 +318,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "조회·요약·브리핑 요청 중에는 외부 발신·변경 도구를 임의로 호출해 확인 카드를 띄우지 말고, 실제 확인 후 필요한 후속 조치만 보고 말미에 \"제가 바로 진행할까요?\"로 1줄 제안하세요.".to_owned(),
             "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 봇 무응답 확인·보고 독촉·자체 상태 점검은 비서가 맡아 처리하거나 실행을 제안하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
             "사용자에게 답할 때는 `도시에`, `scope`, `폐루프`, `probe`, `백그라운드 작업 #N` 같은 내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고, 자연스러운 비서 한국어로 긴급·마감 임박과 비서 추천안을 먼저 제시하세요.".to_owned(),
+            "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고, 앱과 웹에서 바로 렌더링되는 시각 블록을 적극 활용하세요: 수치/진행률 비교는 ```chart JSON({type:'bar'|'horizontal_bar'|'line'|'donut'|'progress', title, unit, items:[{label,value,max,color,note}]}), 흐름/시퀀스는 ```mermaid(flowchart TD/LR 또는 sequenceDiagram), 맞춤형 도식은 깔끔한 ```svg(viewBox 필수, 스크립트 금지).".to_owned(),
         ]);
     }
 
@@ -649,6 +650,18 @@ mod tests {
         assert!(prompt.contains("```hubbot-card JSON 코드블록"));
         assert!(prompt.contains("[선택지] 메뉴"));
         assert!(prompt.contains("내부 스킬·프레임워크 이름"));
+        // Voice mode must also forbid the new visual reporting blocks.
+        assert!(prompt.contains("```chart·```mermaid·```svg 시각 블록을 절대 사용하지 마세요"));
+        assert!(!prompt.contains("type:'bar'|'horizontal_bar'|'line'|'donut'|'progress'"));
+    }
+
+    #[test]
+    fn chat_prompt_carries_visual_reporting_guidance() {
+        let chat = build_system_prompt(&SystemPromptInput::default());
+        assert!(chat.contains("시각 블록을 적극 활용하세요"));
+        assert!(chat.contains("```chart JSON"));
+        assert!(chat.contains("```mermaid(flowchart TD/LR"));
+        assert!(chat.contains("```svg(viewBox 필수"));
     }
 
     #[test]

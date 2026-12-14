@@ -83,7 +83,7 @@ const LEGACY_VOICE_TIMEOUT_MS: u64 = 30_000;
 /// posted when it completes.
 const VOICE_DETACHED_GUIDANCE: &str = "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요. 끊지 않고 계속 확인 중이니 끝나면 바로 말씀드릴게요.";
 /// Interim guidance for a text turn that soft-detached into the background.
-const TEXT_DETACHED_GUIDANCE: &str = "요청하신 내용을 확인·처리하는 데 시간이 조금 더 걸리고 있습니다. 작업을 끊지 않고 계속 진행 중이며, 완료되는 대로 바로 결과를 알려드릴게요.";
+const TEXT_DETACHED_GUIDANCE: &str = "확인·처리할 항목이 많아 별도 작업 세션(#{job_id})으로 옮겨 끊지 않고 계속 진행 중입니다. 완료되는 대로 바로 결과를 보고드릴게요 — 그동안 여기서 다른 말씀 편하게 이어가세요.";
 /// Natural spoken Korean apology for a genuine (non-timeout) voice turn
 /// error. Raw English diagnostics and ⚠️ markdown must never be read aloud.
 const VOICE_ERROR_GUIDANCE: &str =
@@ -894,6 +894,73 @@ async fn run_concise_truncation_retry(
     }
 }
 
+/// LLM error classes worth exactly one automatic retry: per-chunk/turn
+/// timeouts and transient transport/5xx failures. Cancellation and 4xx
+/// auth/bad-request errors are never retried.
+fn is_transient_llm_error(error: &LlmError) -> bool {
+    match error {
+        LlmError::Timeout { .. } => true,
+        LlmError::Provider(message) => {
+            let lower = message.to_ascii_lowercase();
+            const TRANSIENT_MARKERS: [&str; 13] = [
+                "status 5",
+                "500",
+                "502",
+                "503",
+                "504",
+                "timeout",
+                "timed out",
+                "connection",
+                "bad gateway",
+                "service unavailable",
+                "overloaded",
+                "temporarily unavailable",
+                "reset by peer",
+            ];
+            TRANSIENT_MARKERS
+                .iter()
+                .any(|marker| lower.contains(marker))
+        }
+        LlmError::Cancelled
+        | LlmError::UnsupportedProvider(_)
+        | LlmError::InvalidConfig(_)
+        | LlmError::EmptyMessages => false,
+    }
+}
+
+/// One cancellable LLM completion with a single automatic retry on a
+/// transient timeout/5xx transport error (never on cancellation or 4xx).
+async fn complete_with_transient_retry(
+    llm: &HubBotLlmClient,
+    messages: &[LlmMessage],
+    tools: &[LlmToolDef],
+    cancellation: &CancellationToken,
+    context_label: &str,
+) -> Result<crate::llm::LlmTurnResponse, LlmError> {
+    let first = llm
+        .complete(messages, tools, None, cancellation.clone())
+        .await;
+    let error = match first {
+        Ok(response) => return Ok(response),
+        Err(error) => error,
+    };
+    if !is_transient_llm_error(&error) || cancellation.is_cancelled() {
+        return Err(error);
+    }
+    tracing::warn!(
+        context = context_label,
+        error = %error,
+        "transient LLM failure; retrying exactly once after a short pause"
+    );
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => return Err(LlmError::Cancelled),
+        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    llm.complete(messages, tools, None, cancellation.clone())
+        .await
+}
+
 fn format_tool_summary_fallback(summaries: &[String]) -> String {
     let cleaned = summaries
         .iter()
@@ -1478,7 +1545,13 @@ impl HubBotEngine {
                     let text = if request.voice_call {
                         sanitize_voice_reply(VOICE_DETACHED_GUIDANCE)
                     } else {
-                        TEXT_DETACHED_GUIDANCE.to_owned()
+                        TEXT_DETACHED_GUIDANCE.replace(
+                            "{job_id}",
+                            job_id
+                                .map(|id| id.to_string())
+                                .as_deref()
+                                .unwrap_or("진행 중"),
+                        )
                     };
                     HubBotTurnResponse {
                         ok: true,
@@ -1921,13 +1994,18 @@ impl HubBotEngine {
                     MAX_OLD_TOOL_RESULT_CHARS,
                 );
             }
-            let response = llm
-                .complete(&messages, &active_tools, None, cancellation.clone())
-                .await
-                .map_err(|error| match error {
-                    LlmError::Cancelled => TurnExecutionError::Cancelled,
-                    other => TurnExecutionError::Engine(EngineError::Llm(other)),
-                })?;
+            let response = complete_with_transient_retry(
+                &llm,
+                &messages,
+                &active_tools,
+                &cancellation,
+                "foreground-tool-round",
+            )
+            .await
+            .map_err(|error| match error {
+                LlmError::Cancelled => TurnExecutionError::Cancelled,
+                other => TurnExecutionError::Engine(EngineError::Llm(other)),
+            })?;
             let stripped_text = strip_trailing_choice_blocks(&response.text);
             if response.tool_calls.is_empty() {
                 if is_suspicious_truncated_fragment(&stripped_text, response.truncated) {
@@ -2407,9 +2485,14 @@ impl HubBotEngine {
             let synthesis_messages =
                 build_synthesis_messages(&base_messages, &executed_tool_details);
             let mut synth_truncated = false;
-            match llm
-                .complete(&synthesis_messages, &[], None, cancellation.clone())
-                .await
+            match complete_with_transient_retry(
+                &llm,
+                &synthesis_messages,
+                &[],
+                &cancellation,
+                "foreground-synthesis",
+            )
+            .await
             {
                 Ok(synth) => {
                     let cleaned = strip_trailing_choice_blocks(&synth.text);
@@ -2888,9 +2971,14 @@ async fn run_background_job(
             );
         }
 
-        let response = match llm
-            .complete(&messages, &tools, None, cancellation.clone())
-            .await
+        let response = match complete_with_transient_retry(
+            &llm,
+            &messages,
+            &tools,
+            &cancellation,
+            "background-tool-round",
+        )
+        .await
         {
             Ok(response) => response,
             Err(error) => return Err(error.to_string()),
@@ -3078,9 +3166,14 @@ async fn run_background_job(
         }
         let synthesis_messages = build_synthesis_messages(&base_messages, &executed_tool_details);
         let mut synth_truncated = false;
-        match llm
-            .complete(&synthesis_messages, &[], None, cancellation.clone())
-            .await
+        match complete_with_transient_retry(
+            &llm,
+            &synthesis_messages,
+            &[],
+            &cancellation,
+            "background-synthesis",
+        )
+        .await
         {
             Ok(synth) => {
                 let cleaned = strip_trailing_choice_blocks(&synth.text);
@@ -3565,6 +3658,51 @@ fn peer_prompt_lines(peers: &[PeerInfo]) -> (String, String) {
 ///    outreach/collection verb ("물어봐", "취합", …).
 ///
 /// Voice calls never offload: the spoken loop must answer in place.
+/// Count distinct numbered items in a directive: markers matching a
+/// `1.` / `2)` / `5.` shape (digit, `.` or `)`, then whitespace or end) at a
+/// line start or after sentence punctuation. Distinct leading digits are
+/// counted once each, so `1. ... 1. ...` is one item and `1./2./5./6.` is
+/// four.
+fn count_numbered_items(text: &str) -> usize {
+    let mut seen: Vec<u8> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    for index in 0..chars.len() {
+        let Some(digit) = chars[index].to_digit(10) else {
+            continue;
+        };
+        if digit == 0 || index + 1 >= chars.len() {
+            continue;
+        }
+        let marker = chars[index + 1];
+        let after = chars.get(index + 2).copied();
+        let followed_by_space = matches!(
+            after,
+            None | Some(' ') | Some('\t') | Some('\n') | Some('\r')
+        );
+        if (marker == '.' || marker == ')') && followed_by_space {
+            let digit = digit as u8;
+            if !seen.contains(&digit) {
+                seen.push(digit);
+            }
+        }
+    }
+    seen.len()
+}
+
+/// Whether a numbered multi-item directive asks for real work: at least two
+/// distinct numbered items AND at least one actionable/work token.
+fn is_numbered_multi_item_work_directive(text: &str) -> bool {
+    const ACTIONABLE_TOKENS: [&str; 19] = [
+        "확인", "처리", "진행", "무시", "정리", "점검", "전달", "보내", "배정", "등록", "수정",
+        "삭제", "요약", "조사", "완료", "check", "handle", "update", "send",
+    ];
+    let lower = text.to_ascii_lowercase();
+    let has_actionable = ACTIONABLE_TOKENS
+        .iter()
+        .any(|token| text.contains(token) || lower.contains(token));
+    has_actionable && count_numbered_items(text) >= 2
+}
+
 pub fn should_offload_to_work_session(user_message: &str, voice_call: bool) -> Option<String> {
     if voice_call {
         return None;
@@ -3605,6 +3743,15 @@ pub fn should_offload_to_work_session(user_message: &str, voice_call: bool) -> O
     let has_outreach = OUTREACH_VERBS.iter().any(|verb| text.contains(verb));
     let has_fleet_summary = FLEET_SUMMARY_WORDS.iter().any(|word| text.contains(word));
     if has_fleet_scope && (has_outreach || has_fleet_summary) {
+        return Some(offload_title(text));
+    }
+    // Numbered multi-item directives (e.g. the CEO's `#4384`-style
+    // "1. 오라클 미결제 처리했어. 2. route53 처리는 앞으로 무시해. 5. deveco
+    // 확인해줘.") carry several independent work items: offload them
+    // immediately into a dedicated Work Session instead of stalling the
+    // Chat Session for the full multi-step run. Simple single numbered
+    // choice replies ("1번") and every RSI operational prompt never match.
+    if is_numbered_multi_item_work_directive(text) {
         return Some(offload_title(text));
     }
     None
@@ -6840,6 +6987,85 @@ mod tests {
         assert!(should_offload_to_work_session("오늘 일정 요약해줘", false).is_none());
         assert!(should_offload_to_work_session("헌터 상태 종합해줘", false).is_none());
         assert!(should_offload_to_work_session("간단히 브리핑해줘", false).is_none());
+    }
+
+    #[test]
+    fn numbered_multi_item_directives_offload_immediately() {
+        // CEO #4384-shape directive: numbered items + actionable verbs →
+        // immediate work-session offload.
+        let directive = "1. 오라클 미결제 처리했어. \n2. route53 처리는 앞으로 무시해. \n5. deveco 확인해줘. \n6. nebius, shipmas 완료까지 진행시켜.";
+        assert!(should_offload_to_work_session(directive, false).is_some());
+        assert_eq!(count_numbered_items(directive), 4);
+
+        // Inline (single-line) numbered list with two distinct items.
+        assert!(
+            should_offload_to_work_session(
+                "1. 대시보드 배포 2. 알림 채널 수정 3. 로그 점검해줘",
+                false
+            )
+            .is_some()
+        );
+        // Bulleted/numbered but zero actionable verbs → stays in chat.
+        assert!(should_offload_to_work_session("1. 사과 2. 바나나 3. 포도", false).is_none());
+        // Single numbered item → stays in chat.
+        assert!(should_offload_to_work_session("1. 오라클 미결제 확인해줘", false).is_none());
+
+        // Numbered multi-item directives never offload on voice calls.
+        assert!(should_offload_to_work_session(directive, true).is_none());
+    }
+
+    #[test]
+    fn transient_llm_error_classification_is_conservative() {
+        assert!(is_transient_llm_error(&LlmError::Timeout {
+            milliseconds: 90
+        }));
+        assert!(is_transient_llm_error(&LlmError::Provider(
+            "ProviderResponseError: status 503 Service Unavailable: busy".to_owned()
+        )));
+        assert!(is_transient_llm_error(&LlmError::Provider(
+            "HttpError: connection reset by peer".to_owned()
+        )));
+        assert!(is_transient_llm_error(&LlmError::Provider(
+            "RequestError: request timed out".to_owned()
+        )));
+        // Cancellation and 4xx auth/bad-request errors are never transient.
+        assert!(!is_transient_llm_error(&LlmError::Cancelled));
+        assert!(!is_transient_llm_error(&LlmError::Provider(
+            "ProviderResponseError: status 401 Unauthorized: bad key".to_owned()
+        )));
+        assert!(!is_transient_llm_error(&LlmError::Provider(
+            "invalid authentication: refused".to_owned()
+        )));
+    }
+
+    #[test]
+    fn simple_numbered_choice_replies_and_rsi_prompts_never_offload() {
+        for reply in ["1번", "2번으로 해줘", "1번 선택", "3) 로 진행", "네 1번"] {
+            assert!(
+                should_offload_to_work_session(reply, false).is_none(),
+                "choice reply must stay in chat session: {reply}"
+            );
+        }
+        // All 11 RSI suite prompt shapes stay strictly synchronous.
+        for prompt in [
+            "대기 중인 승인 카드 처리해줘",
+            "시스에게 이번 주 보고 요청해줘",
+            "헌터 조사 상황 알려줘",
+            "맥호스트에 gemini CLI 봇 추가해줘",
+            "맥호스트의 researcher 하위 에이전트를 허브 봇으로 등록해줘",
+            "맥호스트에 codex CLI 봇 '코덱스비서' 추가해줘",
+            "'마케팅 협업방' 그룹방 만들어서 헌터랑 맥대표 초대해줘",
+            "'마케팅 협업방'을 '신제품 마케팅방'으로 이름 바꾸고 시스도 추가해줘",
+            "'종료된 행사방'은 삭제하고 끝난 업무방도 숨겨줘",
+            "'랜딩페이지 벤치마크' 업무 만들어서 헌터에게 배정해줘",
+            "'경쟁사 가격표 조사' 업무 상황 확인하고 맥대표에게 코멘트 남겨서 진행시켜줘",
+            "지금 상황 30초 브리핑해줘",
+        ] {
+            assert!(
+                should_offload_to_work_session(prompt, false).is_none(),
+                "RSI prompt must stay in chat session: {prompt}"
+            );
+        }
     }
 
     #[test]

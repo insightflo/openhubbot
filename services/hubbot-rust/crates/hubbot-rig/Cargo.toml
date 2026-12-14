@@ -9,6 +9,7 @@ license.workspace = true
 default = []
 
 [dependencies]
+futures.workspace = true
 hubbot-policy-core.workspace = true
 rig-core.workspace = true
 rig-typesafeai.workspace = true
