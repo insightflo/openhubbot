@@ -4178,7 +4178,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     memories: hubBotOps.listMemories(true).filter((m) => !dossierIds.has(m.id)),
     skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
     routines: hubBotRoutines.listRoutines({ includeRuns: false }),
-    schedules: compactInternalBotSchedules(25),
+    schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     briefing: hubBotOps.computeBriefing(),
     recent_messages: recentDirectHubBotMessages(),
     // Additive mighty-ops context keys (strictly optional for older clients).
@@ -8261,31 +8261,51 @@ function botSchedulesSummary(): Record<string, unknown> {
   };
 }
 
-function compactInternalBotSchedules(limit = 25): Array<Record<string, unknown>> {
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT = 8;
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULE_BOT_NAME_MAX_CHARS = 40;
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULE_THEME_MAX_CHARS = 30;
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULE_TITLE_MAX_CHARS = 50;
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULE_WHY_MAX_CHARS = 60;
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULE_DETAILS_MAX_CHARS = 40;
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULE_DEFER_REASON_MAX_CHARS = 40;
+const HUBBOT_INTERNAL_CONTEXT_SCHEDULES_MAX_BYTES = 2000;
+
+function compactInternalBotSchedules(limit = HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT): Array<Record<string, unknown>> {
   const rows = db.query(
     `SELECT * FROM bot_schedules
      WHERE status != 'done'
      ORDER BY scheduled_at ASC, id ASC
      LIMIT ?`,
-  ).all(Math.max(1, Math.min(25, Math.round(limit)))) as BotScheduleRow[];
+  ).all(Math.max(1, Math.min(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT, Math.round(limit)))) as BotScheduleRow[];
   const peers = botSchedulePeerViews();
-  return rows.map((row) => {
+  const compact: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
     const peer = peers.find((entry) => entry.id === row.bot_id);
-    return {
+    const entry: Record<string, unknown> = {
       id: row.id,
       bot_id: row.bot_id,
-      bot_name: botSchedulePeerName(peer, row.bot_id),
-      theme: row.theme,
-      title: row.title,
-      why: clipTaskSnippet(row.why, 240),
-      details: clipTaskSnippet(row.details, 300),
+      bot_name: clipTaskSnippet(botSchedulePeerName(peer, row.bot_id), HUBBOT_INTERNAL_CONTEXT_SCHEDULE_BOT_NAME_MAX_CHARS),
+      theme: clipTaskSnippet(row.theme, HUBBOT_INTERNAL_CONTEXT_SCHEDULE_THEME_MAX_CHARS),
+      title: clipTaskSnippet(row.title, HUBBOT_INTERNAL_CONTEXT_SCHEDULE_TITLE_MAX_CHARS),
+      why: clipTaskSnippet(row.why, HUBBOT_INTERNAL_CONTEXT_SCHEDULE_WHY_MAX_CHARS),
+      details: clipTaskSnippet(row.details, HUBBOT_INTERNAL_CONTEXT_SCHEDULE_DETAILS_MAX_CHARS),
       scheduled_at: row.scheduled_at,
       duration_min: row.duration_min,
       status: row.status,
-      defer_reason: row.defer_reason,
+      defer_reason: row.defer_reason
+        ? clipTaskSnippet(row.defer_reason, HUBBOT_INTERNAL_CONTEXT_SCHEDULE_DEFER_REASON_MAX_CHARS)
+        : "",
       task_id: row.task_id,
     };
-  });
+    if (
+      compact.length > 0 &&
+      Buffer.byteLength(JSON.stringify([...compact, entry]), "utf8") > HUBBOT_INTERNAL_CONTEXT_SCHEDULES_MAX_BYTES
+    ) {
+      break;
+    }
+    compact.push(entry);
+  }
+  return compact;
 }
 
 function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
