@@ -19,6 +19,7 @@ import (
 	"github.com/insightflo/peers-bridge/internal/config"
 	"github.com/insightflo/peers-bridge/internal/connect/transcripts"
 	"github.com/insightflo/peers-bridge/internal/hub"
+	"github.com/insightflo/peers-bridge/internal/textutil"
 )
 
 const (
@@ -52,6 +53,9 @@ const (
 	// herdrMinPostWaitTranscriptPolls requires at least this many transcript
 	// poll cycles in postWaitMode before settling empty.
 	herdrMinPostWaitTranscriptPolls = 4
+
+	herdrMaxAgentFieldLength = 128
+	herdrMaxHostAgentSpecs   = 200
 )
 
 var herdrBackoffSchedule = []time.Duration{
@@ -134,6 +138,7 @@ type HcTerminal struct {
 	Cwd     string
 	Agent   string
 	Parent  string
+	Where   string
 }
 
 // HcRunnerInterface is the minimal contract required by HerdrAgent and
@@ -194,6 +199,7 @@ func (h HcRunner) List(ctx context.Context) ([]HcTerminal, error) {
 			Cwd:     strv(m, "cwd"),
 			Agent:   strv(m, "agent", "cli"),
 			Parent:  strv(m, "parent"),
+			Where:   strv(m, "where"),
 		})
 	}
 	return out2, nil
@@ -296,6 +302,62 @@ func IsLiveTerminal(t HcTerminal) bool { return strings.EqualFold(t.State, "live
 func IsBusyTerminal(t HcTerminal) bool {
 	s := strings.ToLower(t.Status)
 	return s == "working" || s == "running" || s == "busy"
+}
+
+var herdrDiscoverableAIAgents = map[string]struct{}{
+	"antigravity": {},
+	"agy":         {},
+	"claude":      {},
+	"codex":       {},
+	"pi":          {},
+	"gemini":      {},
+	"devin":       {},
+	"opencode":    {},
+}
+
+// IsDiscoverableHerdrTerminal reports whether t is a live, local, top-level
+// interactive AI CLI terminal eligible for dynamic host discovery.
+func IsDiscoverableHerdrTerminal(t HcTerminal) bool {
+	if !IsLiveTerminal(t) {
+		return false
+	}
+	addr := strings.TrimSpace(t.Address)
+	if addr == "" || strings.Contains(addr, "/") {
+		return false
+	}
+	if strings.TrimSpace(t.Parent) != "" {
+		return false
+	}
+	_, ok := herdrDiscoverableAIAgents[strings.ToLower(strings.TrimSpace(t.Agent))]
+	return ok
+}
+
+func discoverHerdrAgentName(t HcTerminal) string {
+	addr := strings.TrimSpace(t.Address)
+	name := strings.TrimSpace(t.Name)
+	if name == "" {
+		if cwd := strings.TrimSpace(t.Cwd); cwd != "" {
+			base := filepath.Base(cwd)
+			if base != "" && base != "." && base != "/" {
+				name = base
+			}
+		}
+	}
+	if name == "" {
+		name = addr
+	}
+	if addr != "" && !strings.Contains(strings.ToLower(name), strings.ToLower(addr)) {
+		name = fmt.Sprintf("%s (%s)", name, addr)
+	}
+	return textutil.TruncateRunes(name, herdrMaxAgentFieldLength)
+}
+
+func herdrCLINameForAgent(agent string) string {
+	a := strings.ToLower(strings.TrimSpace(agent))
+	if a == "" || a == "antigravity" {
+		return "agy"
+	}
+	return a
 }
 
 func isHerdrHumanMessage(m hub.Message) bool {
@@ -2623,6 +2685,211 @@ func LoadHerdrHostConfig(path string) (*HerdrHostConfig, error) {
 	return cfg, nil
 }
 
+func herdrSessionMatchKey(s HerdrHostSessionConfig) string {
+	if term := strings.TrimSpace(s.Terminal); term != "" {
+		return strings.ToLower(term)
+	}
+	return strings.ToLower(strings.TrimSpace(s.Alias))
+}
+
+func herdrRawEntriesContain(entries []json.RawMessage, sess HerdrHostSessionConfig) (bool, error) {
+	wantKey := herdrSessionMatchKey(sess)
+	for i, raw := range entries {
+		existing, err := parseHerdrSessionEntry(raw, i)
+		if err != nil {
+			return false, err
+		}
+		if herdrSessionMatchKey(existing) == wantKey {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// upsertHerdrHostConfigSession atomically appends sess to a Herdr host config
+// file if no entry with the same terminal (or fallback alias, case-insensitive)
+// already exists. It preserves symlinks, all 3 LoadHerdrHostConfig JSON shapes
+// (top-level array, object with "sessions", object with "agents"), and unknown
+// top-level keys, and never overwrites an unparseable file.
+func upsertHerdrHostConfigSession(path string, sess HerdrHostSessionConfig) error {
+	rawPath := strings.TrimSpace(path)
+	if rawPath == "" {
+		return errors.New("herdr config path is empty")
+	}
+	sess.Alias = strings.TrimSpace(sess.Alias)
+	sess.Terminal = strings.TrimSpace(sess.Terminal)
+	sess.Summary = strings.TrimSpace(sess.Summary)
+	sess.CLI = strings.TrimSpace(sess.CLI)
+	sess.Cwd = strings.TrimSpace(sess.Cwd)
+	sess.ConversationID = strings.TrimSpace(sess.ConversationID)
+	sess.PeerID = strings.TrimSpace(sess.PeerID)
+	if sess.Alias == "" {
+		sess.Alias = sess.Terminal
+	}
+	if sess.Terminal == "" {
+		sess.Terminal = sess.Alias
+	}
+	if sess.Terminal == "" {
+		return errors.New("herdr session requires terminal or alias")
+	}
+
+	targetPath := config.ExpandPath(rawPath)
+	if resolved, err := filepath.EvalSymlinks(targetPath); err == nil {
+		targetPath = resolved
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("resolve herdr config path: %w", err)
+	} else if fi, lerr := os.Lstat(targetPath); lerr == nil && fi.Mode()&os.ModeSymlink != 0 {
+		if linkTarget, rerr := os.Readlink(targetPath); rerr == nil {
+			if !filepath.IsAbs(linkTarget) {
+				linkTarget = filepath.Join(filepath.Dir(targetPath), linkTarget)
+			}
+			targetPath = linkTarget
+		}
+	}
+
+	var outBytes []byte
+	data, readErr := os.ReadFile(targetPath)
+	if readErr != nil {
+		if !errors.Is(readErr, os.ErrNotExist) {
+			return fmt.Errorf("read herdr config: %w", readErr)
+		}
+		if err := config.SecureDir(filepath.Dir(targetPath)); err != nil {
+			return fmt.Errorf("create herdr config dir: %w", err)
+		}
+		doc := struct {
+			Sessions []HerdrHostSessionConfig `json:"sessions"`
+		}{
+			Sessions: []HerdrHostSessionConfig{sess},
+		}
+		var merr error
+		outBytes, merr = json.MarshalIndent(doc, "", "  ")
+		if merr != nil {
+			return merr
+		}
+	} else {
+		trimmed := bytes.TrimSpace(data)
+		if len(trimmed) == 0 {
+			return errors.New("parse herdr config: file is empty")
+		}
+		rawSess, merr := json.Marshal(sess)
+		if merr != nil {
+			return merr
+		}
+		switch trimmed[0] {
+		case '[':
+			var arr []json.RawMessage
+			if err := json.Unmarshal(trimmed, &arr); err != nil {
+				return fmt.Errorf("parse herdr config array: %w", err)
+			}
+			dup, err := herdrRawEntriesContain(arr, sess)
+			if err != nil {
+				return fmt.Errorf("parse herdr config array entries: %w", err)
+			}
+			if dup {
+				return nil
+			}
+			arr = append(arr, json.RawMessage(rawSess))
+			outBytes, merr = json.MarshalIndent(arr, "", "  ")
+			if merr != nil {
+				return merr
+			}
+		case '{':
+			var obj map[string]json.RawMessage
+			if err := json.Unmarshal(trimmed, &obj); err != nil {
+				return fmt.Errorf("parse herdr config object: %w", err)
+			}
+			var sessionsArr []json.RawMessage
+			hasSessions := false
+			if rawSessions, ok := obj["sessions"]; ok {
+				hasSessions = true
+				if bytes.Equal(bytes.TrimSpace(rawSessions), []byte("null")) {
+					return errors.New(`parse herdr config: "sessions" must be a JSON array`)
+				}
+				if err := json.Unmarshal(rawSessions, &sessionsArr); err != nil {
+					return fmt.Errorf(`parse herdr config "sessions": %w`, err)
+				}
+			}
+			var agentsArr []json.RawMessage
+			hasAgents := false
+			if rawAgents, ok := obj["agents"]; ok {
+				hasAgents = true
+				if bytes.Equal(bytes.TrimSpace(rawAgents), []byte("null")) {
+					return errors.New(`parse herdr config: "agents" must be a JSON array`)
+				}
+				if err := json.Unmarshal(rawAgents, &agentsArr); err != nil {
+					return fmt.Errorf(`parse herdr config "agents": %w`, err)
+				}
+			}
+			targetKey := "sessions"
+			var targetList []json.RawMessage
+			switch {
+			case hasSessions && len(sessionsArr) > 0:
+				targetKey = "sessions"
+				targetList = sessionsArr
+			case hasAgents && len(agentsArr) > 0:
+				targetKey = "agents"
+				targetList = agentsArr
+			default:
+				targetKey = "sessions"
+				targetList = sessionsArr
+			}
+			dup, err := herdrRawEntriesContain(targetList, sess)
+			if err != nil {
+				return fmt.Errorf("parse herdr config %q entries: %w", targetKey, err)
+			}
+			if dup {
+				return nil
+			}
+			targetList = append(targetList, json.RawMessage(rawSess))
+			encodedList, err := json.Marshal(targetList)
+			if err != nil {
+				return err
+			}
+			obj[targetKey] = json.RawMessage(encodedList)
+			outBytes, merr = json.MarshalIndent(obj, "", "  ")
+			if merr != nil {
+				return merr
+			}
+		default:
+			return errors.New("parse herdr config: top-level JSON must be an object or array")
+		}
+	}
+
+	outBytes = append(outBytes, '\n')
+	dir := filepath.Dir(targetPath)
+	tmp, err := os.CreateTemp(dir, ".herdr-sessions-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(outBytes); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
 // HerdrHostOptions holds optional production settings for RunHerdrHost.
 type HerdrHostOptions struct {
 	AgyRunner         AgyRunner
@@ -2644,6 +2911,7 @@ type HerdrHostOptions struct {
 	WakeNowFn         func() time.Time
 	WakeMonoFn        func() time.Duration
 	OnWake            func(jump time.Duration)
+	ConfigPath        string
 }
 
 // HerdrHostOption configures RunHerdrHost without breaking 8-arg callers.
@@ -2714,6 +2982,12 @@ func WithHerdrWakeWatch(checkInterval, jumpThreshold time.Duration, nowFn func()
 		o.WakeNowFn = nowFn
 		o.WakeMonoFn = monoFn
 		o.OnWake = onWake
+	}
+}
+
+func WithHerdrConfigPath(path string) HerdrHostOption {
+	return func(o *HerdrHostOptions) {
+		o.ConfigPath = strings.TrimSpace(path)
 	}
 }
 
@@ -2826,7 +3100,176 @@ type herdrManagedChild struct {
 	daemon  *Daemon
 }
 
-func syncHerdrSessionStatuses(ctx context.Context, runner HcRunnerInterface, store *HerdrStateStore, children []*herdrManagedChild) {
+func buildHerdrHostAgentSpecs(managed []*herdrManagedChild, terminals []HcTerminal) []hub.AgentSpec {
+	specs := make([]hub.AgentSpec, 0, len(managed)+len(terminals))
+	seen := make(map[string]struct{}, len(managed)*2+len(terminals))
+
+	for _, ch := range managed {
+		if ch == nil {
+			continue
+		}
+		id := strings.TrimSpace(ch.agentID)
+		if id == "" {
+			continue
+		}
+		lowID := strings.ToLower(id)
+		if _, dup := seen[lowID]; dup {
+			continue
+		}
+		seen[lowID] = struct{}{}
+		if s := strings.ToLower(strings.TrimSpace(ch.slugID)); s != "" {
+			seen[s] = struct{}{}
+		}
+		if term := strings.ToLower(strings.TrimSpace(ch.sess.Terminal)); term != "" {
+			seen[term] = struct{}{}
+		}
+		name := strings.TrimSpace(ch.sess.Alias)
+		if name == "" {
+			name = id
+		}
+		specs = append(specs, hub.AgentSpec{ID: id, Name: name})
+		if len(specs) >= herdrMaxHostAgentSpecs {
+			return specs
+		}
+	}
+
+	for _, t := range terminals {
+		if !IsDiscoverableHerdrTerminal(t) {
+			continue
+		}
+		addr := strings.TrimSpace(t.Address)
+		lowAddr := strings.ToLower(addr)
+		if _, dup := seen[lowAddr]; dup {
+			continue
+		}
+		seen[lowAddr] = struct{}{}
+		specs = append(specs, hub.AgentSpec{
+			ID:   textutil.TruncateRunes(addr, herdrMaxAgentFieldLength),
+			Name: discoverHerdrAgentName(t),
+		})
+		if len(specs) >= herdrMaxHostAgentSpecs {
+			break
+		}
+	}
+
+	return specs
+}
+
+func resolveUniqueHerdrAlias(preferred string, term HcTerminal, agentID string, managed []*herdrManagedChild) string {
+	used := make(map[string]struct{}, len(managed))
+	for _, ch := range managed {
+		if ch == nil {
+			continue
+		}
+		if al := strings.ToLower(strings.TrimSpace(ch.sess.Alias)); al != "" {
+			used[al] = struct{}{}
+		}
+	}
+	isTaken := func(cand string) bool {
+		_, ok := used[strings.ToLower(strings.TrimSpace(cand))]
+		return ok
+	}
+
+	aid := strings.TrimSpace(agentID)
+	cand := strings.TrimSpace(preferred)
+	if cand == "" || isTaken(cand) {
+		cand = strings.TrimSpace(discoverHerdrAgentName(term))
+	}
+	if cand == "" {
+		cand = aid
+	}
+	if !isTaken(cand) {
+		return cand
+	}
+
+	base := cand
+	if aid != "" && !strings.Contains(strings.ToLower(base), strings.ToLower(aid)) {
+		next := fmt.Sprintf("%s (%s)", base, aid)
+		if !isTaken(next) {
+			return next
+		}
+	}
+	for n := 2; ; n++ {
+		next := fmt.Sprintf("%s (%s-%d)", base, aid, n)
+		if !isTaken(next) {
+			return next
+		}
+	}
+}
+
+func buildHerdrManagedChild(
+	base *hub.Client,
+	herdrStateDir string,
+	hostID string,
+	sess HerdrHostSessionConfig,
+	agentID string,
+	slugID string,
+	live bool,
+	runner HcRunnerInterface,
+	replyWait, poll, hb time.Duration,
+	hooks HostHooks,
+	o HerdrHostOptions,
+) *herdrManagedChild {
+	child := base.Clone()
+	child.Name = sess.Alias
+	child.Kind = "openbot"
+	child.Role = ""
+	child.HostID = hostID
+	child.AgentID = agentID
+	child.PID = 0
+	child.Summary = EffectiveHerdrSummary(sess.Summary, sess.Terminal, live)
+	child.StateDir = filepath.Join(herdrStateDir, "children", agentID)
+
+	ag := &HerdrAgent{
+		Hub:              child,
+		Runner:           runner,
+		Terminal:         sess.Terminal,
+		Alias:            sess.Alias,
+		CLI:              sess.CLI,
+		Cwd:              sess.Cwd,
+		ConversationID:   sess.ConversationID,
+		Summary:          sess.Summary,
+		AgyRunner:        o.AgyRunner,
+		BusyPolicy:       o.BusyPolicy,
+		QueueAck:         o.QueueAck,
+		CoalesceSec:      o.CoalesceSec,
+		AttachmentsDir:   o.AttachmentsDir,
+		ReplyWait:        replyWait,
+		Transcripts:      o.Transcripts,
+		ReplyRefiner:     o.ReplyRefiner,
+		ScreenActivityFn: o.ScreenActivityFn,
+		LiveStatusFn:     o.LiveStatusFn,
+		Activity:         o.Activity,
+		Logger:           o.Logger,
+	}
+	WireHerdrTranscriptDefaults(ag)
+	var handler Handler = ag
+	if hooks.WrapHandler != nil {
+		handler = hooks.WrapHandler(child, handler, false)
+	}
+	d := NewDaemon(child, handler)
+	d.SkipRegisterIfOnline = true
+	d.SkipUnregisterOnExit = true
+	if o.Logger != nil {
+		d.Logger = o.Logger
+	}
+	if hooks.WireDaemon != nil {
+		hooks.WireDaemon(child, d)
+	}
+	d.PollInterval = poll
+	d.HeartbeatInterval = hb
+
+	return &herdrManagedChild{
+		sess:    sess,
+		agentID: agentID,
+		slugID:  slugID,
+		client:  child,
+		agent:   ag,
+		daemon:  d,
+	}
+}
+
+func syncHerdrSessionStatuses(ctx context.Context, runner HcRunnerInterface, store *HerdrStateStore, children []*herdrManagedChild) ([]HcTerminal, bool) {
 	var terminals []HcTerminal
 	hasList := false
 	if lister, ok := runner.(HcLister); ok {
@@ -2891,6 +3334,7 @@ func syncHerdrSessionStatuses(ctx context.Context, runner HcRunnerInterface, sto
 			ch.agent.safeSetActivity(ctx, "idle", "", false)
 		}
 	}
+	return terminals, hasList
 }
 
 // RunHerdrHost supervises the Herdr openbot-host group and one child Daemon
@@ -2941,10 +3385,58 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 	herdrStateDir := config.ExpandPath(strings.TrimSpace(base.StateDir))
 	store := NewHerdrStateStore(herdrStateDir)
 
-	specs := make([]hub.AgentSpec, 0, len(cfg.Sessions))
+	var termsMu sync.Mutex
+	latestTerminals := map[string]HcTerminal{}
+	var latestTerminalSlice []HcTerminal
+	setLatestTerminals := func(list []HcTerminal) {
+		nextMap := make(map[string]HcTerminal, len(list))
+		nextSlice := make([]HcTerminal, len(list))
+		copy(nextSlice, list)
+		for _, t := range list {
+			if addr := strings.ToLower(strings.TrimSpace(t.Address)); addr != "" {
+				nextMap[addr] = t
+			}
+		}
+		termsMu.Lock()
+		latestTerminals = nextMap
+		latestTerminalSlice = nextSlice
+		termsMu.Unlock()
+	}
+	getLatestTerminal := func(agentID string) (HcTerminal, bool) {
+		key := strings.ToLower(strings.TrimSpace(agentID))
+		if key == "" {
+			return HcTerminal{}, false
+		}
+		termsMu.Lock()
+		t, ok := latestTerminals[key]
+		termsMu.Unlock()
+		return t, ok
+	}
+	snapshotTerminals := func() []HcTerminal {
+		termsMu.Lock()
+		defer termsMu.Unlock()
+		out := make([]HcTerminal, len(latestTerminalSlice))
+		copy(out, latestTerminalSlice)
+		return out
+	}
+
+	var initialTerms []HcTerminal
+	if lister, ok := runner.(HcLister); ok {
+		if list, lerr := lister.List(ctx); lerr == nil {
+			initialTerms = list
+			setLatestTerminals(list)
+		}
+	}
+
+	initialManaged := make([]*herdrManagedChild, 0, len(cfg.Sessions))
 	for i, sess := range cfg.Sessions {
 		agentID := herdrAgentIDForSession(sess, i)
-		specs = append(specs, hub.AgentSpec{ID: agentID, Name: sess.Alias})
+		slugID := slug(sess.Terminal, fmt.Sprintf("terminal-%d", i+1))
+		initialManaged = append(initialManaged, &herdrManagedChild{
+			sess:    sess,
+			agentID: agentID,
+			slugID:  slugID,
+		})
 	}
 
 	host := base.Clone()
@@ -2952,7 +3444,7 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 	host.Kind = "openbot-host"
 	host.Role = ""
 	host.Summary = hostSummary
-	host.Agents = specs
+	host.SetAgents(buildHerdrHostAgentSpecs(initialManaged, initialTerms))
 	host.PID = 0
 	host.StateDir = filepath.Join(herdrStateDir, "host")
 
@@ -2978,15 +3470,20 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 
 	existingPeers, _ := host.ListPeers(ctx)
 
-	var initialTerms []HcTerminal
-	if lister, ok := runner.(HcLister); ok {
-		initialTerms, _ = lister.List(ctx)
+	var childrenMu sync.Mutex
+	children := make([]*herdrManagedChild, 0, len(cfg.Sessions))
+	pendingAdopt := map[string]struct{}{}
+	snapshotChildren := func() []*herdrManagedChild {
+		childrenMu.Lock()
+		defer childrenMu.Unlock()
+		out := make([]*herdrManagedChild, len(children))
+		copy(out, children)
+		return out
 	}
 
-	children := make([]*herdrManagedChild, 0, len(cfg.Sessions))
 	for idx, sess := range cfg.Sessions {
-		agentID := specs[idx].ID
-		slugID := slug(sess.Terminal, fmt.Sprintf("terminal-%d", idx+1))
+		agentID := initialManaged[idx].agentID
+		slugID := initialManaged[idx].slugID
 		live := false
 		if len(initialTerms) > 0 {
 			if t, ok := findTerminalInSlice(initialTerms, sess.Terminal); ok {
@@ -2998,74 +3495,193 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 			}
 		}
 
-		child := base.Clone()
-		child.Name = sess.Alias
-		child.Kind = "openbot"
-		child.Role = ""
-		child.HostID = getHostID()
-		child.AgentID = agentID
-		child.PID = 0
-		child.Summary = EffectiveHerdrSummary(sess.Summary, sess.Terminal, live)
-		child.StateDir = filepath.Join(herdrStateDir, "children", agentID)
-
-		ag := &HerdrAgent{
-			Hub:              child,
-			Runner:           runner,
-			Terminal:         sess.Terminal,
-			Alias:            sess.Alias,
-			CLI:              sess.CLI,
-			Cwd:              sess.Cwd,
-			ConversationID:   sess.ConversationID,
-			Summary:          sess.Summary,
-			AgyRunner:        o.AgyRunner,
-			BusyPolicy:       o.BusyPolicy,
-			QueueAck:         o.QueueAck,
-			CoalesceSec:      o.CoalesceSec,
-			AttachmentsDir:   o.AttachmentsDir,
-			ReplyWait:        replyWait,
-			Transcripts:      o.Transcripts,
-			ReplyRefiner:     o.ReplyRefiner,
-			ScreenActivityFn: o.ScreenActivityFn,
-			LiveStatusFn:     o.LiveStatusFn,
-			Activity:         o.Activity,
-			Logger:           o.Logger,
-		}
-		WireHerdrTranscriptDefaults(ag)
-		var handler Handler = ag
-		if hooks.WrapHandler != nil {
-			handler = hooks.WrapHandler(child, handler, false)
-		}
-		d := NewDaemon(child, handler)
-		d.SkipRegisterIfOnline = true
-		d.SkipUnregisterOnExit = true
-		if o.Logger != nil {
-			d.Logger = o.Logger
-		}
-		if hooks.WireDaemon != nil {
-			hooks.WireDaemon(child, d)
-		}
-		d.PollInterval = poll
-		d.HeartbeatInterval = hb
+		ch := buildHerdrManagedChild(
+			base, herdrStateDir, getHostID(),
+			sess, agentID, slugID, live,
+			runner, replyWait, poll, hb, hooks, o,
+		)
 
 		// Reclaim existing child peer via ListPeers/store + Heartbeat before starting daemon.
-		if reclaimedID := reclaimHerdrChildPeer(ctx, child, store, sess, getHostID(), agentID, slugID, existingPeers); reclaimedID != "" {
-			ag.safeSetSummary(ctx, live)
+		if reclaimedID := reclaimHerdrChildPeer(ctx, ch.client, store, sess, getHostID(), agentID, slugID, existingPeers); reclaimedID != "" {
+			ch.agent.safeSetSummary(ctx, live)
 		}
 
-		children = append(children, &herdrManagedChild{
-			sess:    sess,
-			agentID: agentID,
-			slugID:  slugID,
-			client:  child,
-			agent:   ag,
-			daemon:  d,
-		})
+		children = append(children, ch)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	var wg sync.WaitGroup
+	var configWriteMu sync.Mutex
+
+	startChildSupervisor := func(ch *herdrManagedChild, allowEagerRegister bool) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for attempt := 0; ; attempt++ {
+				if runCtx.Err() != nil {
+					return
+				}
+				if allowEagerRegister {
+					// Ensure newly registered child peer IDs are persisted immediately
+					// into HerdrStateStore before entering the long-lived daemon loop.
+					if attempt > 0 && ch.client.PeerID() == "" {
+						if peers, lerr := host.ListPeers(runCtx); lerr == nil {
+							reclaimHerdrChildPeer(runCtx, ch.client, store, ch.sess, getHostID(), ch.agentID, ch.slugID, peers)
+						}
+					}
+					if ch.client.PeerID() == "" {
+						ch.client.HostID = getHostID()
+						if newID, rerr := ch.client.Register(runCtx); rerr == nil && strings.TrimSpace(newID) != "" {
+							_ = store.SetPeerID(ch.sess.Alias, newID, ch.sess.Terminal)
+						} else if rerr != nil {
+							if o.Logger != nil && runCtx.Err() == nil {
+								o.Logger(fmt.Sprintf("[herdr:%s] register failed (%v); retrying", ch.sess.Alias, rerr))
+							}
+							if !herdrBackoffWait(runCtx, attempt) {
+								return
+							}
+							continue
+						}
+					}
+				}
+
+				err := ch.daemon.Run(runCtx)
+				if curID := ch.client.PeerID(); curID != "" {
+					_ = store.SetPeerID(ch.sess.Alias, curID, ch.sess.Terminal)
+				}
+				if runCtx.Err() != nil {
+					return
+				}
+				if err != nil {
+					if o.Logger != nil {
+						o.Logger(fmt.Sprintf("[herdr:%s] daemon exited (%v); retrying", ch.sess.Alias, err))
+					}
+					if hub.IsHTTPStatus(err, 410) {
+						return
+					}
+				}
+				if !herdrBackoffWait(runCtx, attempt) {
+					return
+				}
+			}
+		}()
+	}
+
+	isDuplicateChildLocked := func(peerID, lowAgentID string) bool {
+		for _, ch := range children {
+			if ch == nil {
+				continue
+			}
+			if ch.client != nil && strings.TrimSpace(ch.client.PeerID()) == peerID {
+				return true
+			}
+			if strings.ToLower(strings.TrimSpace(ch.agentID)) == lowAgentID {
+				return true
+			}
+			if strings.ToLower(strings.TrimSpace(ch.slugID)) == lowAgentID {
+				return true
+			}
+		}
+		return false
+	}
+
+	reconcileHerdrServedPeers := func(ctx context.Context, servedPeers []hub.ServedPeer) {
+		seenPass := make(map[string]struct{}, len(servedPeers))
+		for _, sp := range servedPeers {
+			peerID := strings.TrimSpace(sp.ID)
+			agentID := strings.TrimSpace(sp.AgentID)
+			if peerID == "" || agentID == "" ||
+				strings.Contains(agentID, "/") || strings.Contains(agentID, "\\") ||
+				agentID == "." || agentID == ".." {
+				continue
+			}
+			lowAgentID := strings.ToLower(agentID)
+			if _, dup := seenPass[lowAgentID]; dup {
+				continue
+			}
+			seenPass[lowAgentID] = struct{}{}
+
+			func(sp hub.ServedPeer, peerID, agentID, lowAgentID string) {
+				childrenMu.Lock()
+				if ctx.Err() != nil || isDuplicateChildLocked(peerID, lowAgentID) {
+					childrenMu.Unlock()
+					return
+				}
+				if _, busy := pendingAdopt[lowAgentID]; busy {
+					childrenMu.Unlock()
+					return
+				}
+				pendingAdopt[lowAgentID] = struct{}{}
+				childrenMu.Unlock()
+
+				defer func() {
+					childrenMu.Lock()
+					delete(pendingAdopt, lowAgentID)
+					childrenMu.Unlock()
+				}()
+
+				term, found := getLatestTerminal(agentID)
+				if !found && runner != nil {
+					if t, err := runner.Find(ctx, agentID); err == nil {
+						term = t
+						found = true
+					}
+				}
+				if !found || !IsLiveTerminal(term) {
+					return
+				}
+				termAddr := strings.TrimSpace(term.Address)
+				if termAddr != "" && strings.Contains(termAddr, "/") {
+					return
+				}
+				if termAddr == "" {
+					term.Address = agentID
+				}
+
+				alias := resolveUniqueHerdrAlias(sp.Alias, term, agentID, snapshotChildren())
+				sess := HerdrHostSessionConfig{
+					Alias:    alias,
+					Terminal: agentID,
+					CLI:      herdrCLINameForAgent(term.Agent),
+					Cwd:      strings.TrimSpace(term.Cwd),
+				}
+				slugID := slug(agentID, agentID)
+				ch := buildHerdrManagedChild(
+					base, herdrStateDir, getHostID(),
+					sess, agentID, slugID, true,
+					runner, replyWait, poll, hb, hooks, o,
+				)
+				if err := ch.client.SavePeerID(peerID); err != nil && o.Logger != nil {
+					o.Logger(fmt.Sprintf("[herdr-host:%s] save dynamic peer_id for %s failed: %v", hostName, agentID, err))
+				}
+				if err := store.SetPeerID(alias, peerID, agentID); err != nil && o.Logger != nil {
+					o.Logger(fmt.Sprintf("[herdr-host:%s] persist dynamic state for %s failed: %v", hostName, agentID, err))
+				}
+
+				childrenMu.Lock()
+				if ctx.Err() != nil || isDuplicateChildLocked(peerID, lowAgentID) {
+					childrenMu.Unlock()
+					return
+				}
+				children = append(children, ch)
+				startChildSupervisor(ch, false)
+				childrenMu.Unlock()
+
+				host.SetAgents(buildHerdrHostAgentSpecs(snapshotChildren(), snapshotTerminals()))
+
+				if o.ConfigPath != "" {
+					configWriteMu.Lock()
+					perr := upsertHerdrHostConfigSession(o.ConfigPath, sess)
+					configWriteMu.Unlock()
+					if perr != nil && o.Logger != nil {
+						o.Logger(fmt.Sprintf("[herdr-host:%s] persist adopted session %s to %s failed: %v", hostName, agentID, o.ConfigPath, perr))
+					}
+				}
+			}(sp, peerID, agentID, lowAgentID)
+		}
+	}
 
 	hostHeartbeatOnce := func() {
 		curID := getHostID()
@@ -3099,6 +3715,9 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 				hooks.UpdateRequest()
 			}
 		}
+		if resp != nil && len(resp.ServedPeers) > 0 {
+			reconcileHerdrServedPeers(runCtx, resp.ServedPeers)
+		}
 	}
 
 	hostWakeCh := make(chan time.Duration, 1)
@@ -3114,7 +3733,7 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 			case hostWakeCh <- jump:
 			default:
 			}
-			for _, ch := range children {
+			for _, ch := range snapshotChildren() {
 				ch.daemon.TriggerWake(jump)
 			}
 			if o.OnWake != nil {
@@ -3133,21 +3752,27 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 		defer hbTicker.Stop()
 		defer syncTicker.Stop()
 		defer bgTicker.Stop()
+		syncStatusesAndDiscovery := func() {
+			if terms, ok := syncHerdrSessionStatuses(runCtx, runner, store, snapshotChildren()); ok {
+				setLatestTerminals(terms)
+				host.SetAgents(buildHerdrHostAgentSpecs(snapshotChildren(), terms))
+			}
+		}
 		for {
 			select {
 			case <-runCtx.Done():
 				return
 			case <-hostWakeCh:
 				hostHeartbeatOnce()
-				syncHerdrSessionStatuses(runCtx, runner, store, children)
+				syncStatusesAndDiscovery()
 				hbTicker.Reset(hb)
 				syncTicker.Reset(o.StatusSyncSec)
 			case <-hbTicker.C:
 				hostHeartbeatOnce()
 			case <-syncTicker.C:
-				syncHerdrSessionStatuses(runCtx, runner, store, children)
+				syncStatusesAndDiscovery()
 			case <-bgTicker.C:
-				for _, ch := range children {
+				for _, ch := range snapshotChildren() {
 					if ch.agent.HasBackgroundWatch() {
 						ch.agent.PollBackgroundFollowup(runCtx)
 					}
@@ -3156,60 +3781,16 @@ func RunHerdrHost(ctx context.Context, base *hub.Client, cfg *HerdrHostConfig, r
 		}
 	}()
 
-	// Launch one resilient supervisor goroutine per child session with bounded backoff.
-	for _, ch := range children {
-		ch := ch
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for attempt := 0; ; attempt++ {
-				if runCtx.Err() != nil {
-					return
-				}
-				// Ensure newly registered child peer IDs are persisted immediately
-				// into HerdrStateStore before entering the long-lived daemon loop.
-				if attempt > 0 && ch.client.PeerID() == "" {
-					if peers, lerr := host.ListPeers(runCtx); lerr == nil {
-						reclaimHerdrChildPeer(runCtx, ch.client, store, ch.sess, getHostID(), ch.agentID, ch.slugID, peers)
-					}
-				}
-				if ch.client.PeerID() == "" {
-					ch.client.HostID = getHostID()
-					if newID, rerr := ch.client.Register(runCtx); rerr == nil && strings.TrimSpace(newID) != "" {
-						_ = store.SetPeerID(ch.sess.Alias, newID, ch.sess.Terminal)
-					} else if rerr != nil {
-						if o.Logger != nil && runCtx.Err() == nil {
-							o.Logger(fmt.Sprintf("[herdr:%s] register failed (%v); retrying", ch.sess.Alias, rerr))
-						}
-						if !herdrBackoffWait(runCtx, attempt) {
-							return
-						}
-						continue
-					}
-				}
-
-				err := ch.daemon.Run(runCtx)
-				if curID := ch.client.PeerID(); curID != "" {
-					_ = store.SetPeerID(ch.sess.Alias, curID, ch.sess.Terminal)
-				}
-				if runCtx.Err() != nil {
-					return
-				}
-				if err != nil {
-					if o.Logger != nil {
-						o.Logger(fmt.Sprintf("[herdr:%s] daemon exited (%v); retrying", ch.sess.Alias, err))
-					}
-					if hub.IsHTTPStatus(err, 410) {
-						return
-					}
-				}
-				if !herdrBackoffWait(runCtx, attempt) {
-					return
-				}
-			}
-		}()
+	// Launch one resilient supervisor goroutine per initial child session with bounded backoff.
+	for _, ch := range snapshotChildren() {
+		startChildSupervisor(ch, true)
 	}
 
 	wg.Wait()
+	for _, ch := range snapshotChildren() {
+		if curID := ch.client.PeerID(); curID != "" && curID != store.GetPeerID(ch.sess.Alias) {
+			_ = store.SetPeerID(ch.sess.Alias, curID, ch.sess.Terminal)
+		}
+	}
 	return nil
 }

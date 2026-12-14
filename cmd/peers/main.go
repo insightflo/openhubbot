@@ -1869,6 +1869,9 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 				connect.WithHerdrActivityStreamer(activity),
 				connect.WithHerdrLogger(func(msg string) { fmt.Fprintln(os.Stderr, msg) }),
 			}
+			if strings.TrimSpace(*configPath) != "" {
+				herdrOpts = append(herdrOpts, connect.WithHerdrConfigPath(config.ExpandPath(*configPath)))
+			}
 			if err := connect.RunHerdrHost(ctx, herdrHC, cfgHost, connect.NewHcRunner(herdrFlags.hcBin), replyTimeout, pollDur, hbDur, hooks, herdrOpts...); err != nil {
 				fatalf("connect herdr host: %v", err)
 			}
