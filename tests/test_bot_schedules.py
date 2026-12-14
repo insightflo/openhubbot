@@ -591,8 +591,11 @@ class BotScheduleSseAndInternalContextTests(BotScheduleTestCase):
         self.assertEqual(compact["bot_name"], "StreamBot")
         self.assertEqual(compact["status"], "deferred")
         self.assertEqual(compact["defer_reason"], "SSE 이연 확인")
-        self.assertLessEqual(len(compact["why"]), 240)
-        self.assertLessEqual(len(compact["details"]), 300)
+        self.assertLessEqual(len(compact["why"]), 60)
+        self.assertLessEqual(len(compact["details"]), 40)
+        self.assertLessEqual(len(compact["theme"]), 30)
+        self.assertLessEqual(len(compact["title"]), 50)
+        self.assertLessEqual(len(compact["defer_reason"]), 40)
         self.assertNotIn("end_at", compact)
         self.assertNotIn("created_at", compact)
 
@@ -604,6 +607,62 @@ class BotScheduleSseAndInternalContextTests(BotScheduleTestCase):
             "DELETE removed schedule",
         )
         self.assertIsNone(summary["updated_at"])
+
+    def test_internal_context_schedules_enforces_diet_byte_budget(self) -> None:
+        bot_id = self.create_peer("DietBot")
+
+        # (a) Single row with very long Korean fields still fits within char & byte budgets.
+        single = self.create_schedule(
+            bot_id,
+            theme="테마" * 100,
+            title="제목" * 150,
+            why="이유" * 150,
+            details="상세" * 150,
+            status="deferred",
+            defer_reason="지연" * 100,
+            scheduled_at="2027-01-15T06:00:00Z",
+        )
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        self.assertEqual(len(context["schedules"]), 1)
+        compact = context["schedules"][0]
+        self.assertEqual(set(compact.keys()), COMPACT_CONTEXT_SCHEDULE_KEYS)
+        self.assertLessEqual(len(compact["bot_name"]), 40)
+        self.assertLessEqual(len(compact["theme"]), 30)
+        self.assertLessEqual(len(compact["title"]), 50)
+        self.assertLessEqual(len(compact["why"]), 60)
+        self.assertLessEqual(len(compact["details"]), 40)
+        self.assertLessEqual(len(compact["defer_reason"]), 40)
+        self.assertLessEqual(
+            len(json.dumps(context["schedules"], ensure_ascii=False).encode("utf-8")),
+            2000,
+        )
+
+        status, payload = self.request("DELETE", f"/api/schedules/{single['id']}")
+        self.assertEqual(status, 200, payload)
+
+        # (b) 15 Korean schedules are capped at <= 8 entries and <= 2000 UTF-8 bytes.
+        for idx in range(15):
+            self.create_schedule(
+                bot_id,
+                theme=f"한국어테마{idx:02d}_" + ("가나다" * 20),
+                title=f"한국어일정제목{idx:02d}_" + ("라마바" * 30),
+                why=f"한국어선행이유{idx:02d}_" + ("사아자" * 30),
+                details=f"한국어상세내용{idx:02d}_" + ("차카타" * 30),
+                status="deferred" if idx % 2 == 0 else "pending",
+                defer_reason=(f"지연사유{idx:02d}_" + ("파하" * 30)) if idx % 2 == 0 else "",
+                scheduled_at=f"2027-01-15T{6 + idx:02d}:00:00Z",
+            )
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        schedules = context["schedules"]
+        self.assertGreaterEqual(len(schedules), 1)
+        self.assertLessEqual(len(schedules), 8)
+        self.assertLessEqual(
+            len(json.dumps(schedules, ensure_ascii=False).encode("utf-8")),
+            2000,
+        )
 
 
 if __name__ == "__main__":
