@@ -45,6 +45,7 @@ COLUMN_0_FUNCTIONS = (
     "createSchedulePanHandler",
     "renderScheduleInspectorContent",
     "renderScheduleTimelineGrid",
+    "renderScheduleAgendaList",
 )
 
 
@@ -408,6 +409,8 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
             "schedRangeLabel",
             "schedViewDayBtn",
             "schedViewWeekBtn",
+            "schedViewAgendaBtn",
+            "schedAgendaView",
             "schedAskHubbotBtn",
             "schedAddBtn",
             "schedActiveBotsToggle",
@@ -468,6 +471,71 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
             extracted = _extract_top_level_function(self.html, fn_name)
             self.assertTrue(extracted.startswith(f"function {fn_name}("))
             self.assertTrue(extracted.endswith("}"))
+
+    def test_mobile_web_responsive_schedule_css_markup_and_wiring(self) -> None:
+        css_start = self.html.index(":root{\n --sched-accent:")
+        css_end = self.html.index("</style>", css_start)
+        sched_css = self.html[css_start:css_end]
+
+        # Zone C GPU banned checks inside schedule CSS
+        self.assertNotIn("will-change", sched_css)
+        self.assertNotIn("blur(", sched_css)
+        self.assertNotIn("linear-gradient", sched_css)
+        self.assertNotIn("radial-gradient", sched_css)
+        self.assertNotIn("transition: all", sched_css)
+        self.assertNotIn("transition:all", sched_css)
+
+        # Native touch momentum + CSS var bot-col offset
+        self.assertIn("touch-action:pan-x pan-y", sched_css)
+        self.assertIn("--sched-bot-col:196px", sched_css)
+        self.assertIn("var(--sched-bot-col,196px)", sched_css)
+
+        # Mobile <= 760px responsive block
+        mob_idx = sched_css.index("@media (max-width: 760px){")
+        mob_css = sched_css[mob_idx:]
+        self.assertIn("--sched-bot-col:124px", mob_css)
+        self.assertIn("env(safe-area-inset-bottom)", mob_css)
+        self.assertIn(".sched-status-filters{", mob_css)
+        self.assertIn("flex-wrap:nowrap", mob_css)
+        self.assertIn("overflow-x:auto", mob_css)
+        self.assertIn("scrollbar-width:none", mob_css)
+        self.assertIn("max-height:84dvh", mob_css)
+        self.assertIn("max-height:92dvh", mob_css)
+        self.assertIn("border-radius:18px 18px 0 0", mob_css)
+        self.assertIn("transform:translateY(102%)", mob_css)
+        self.assertIn("transition:transform 140ms ease,opacity 140ms ease", mob_css)
+        self.assertIn(".schedule-inspector-drawer.is-open{transform:translateY(0)", mob_css)
+
+        # Markup invariants: sched-view-btn class on #schedViewAgendaBtn, no nested section/aside/dialog
+        self.assertIn(
+            'id="schedViewAgendaBtn" class="sched-view-btn" data-sched-view="agenda" aria-pressed="false"',
+            self.html,
+        )
+        self.assertIn('id="schedAgendaView" class="sched-agenda-view"', self.html)
+        space_m = re.search(r'<section id="scheduleSpace"[\s\S]*?</section>', self.html)
+        drawer_m = re.search(r'<aside id="scheduleInspectorDrawer"[\s\S]*?</aside>', self.html)
+        dialog_m = re.search(r'<dialog id="scheduleEditDialog"[\s\S]*?</dialog>', self.html)
+        self.assertIsNotNone(space_m)
+        self.assertIsNotNone(drawer_m)
+        self.assertIsNotNone(dialog_m)
+        assert space_m is not None and drawer_m is not None and dialog_m is not None
+        self.assertEqual(space_m.group(0).count("<section"), 1)
+        self.assertEqual(drawer_m.group(0).count("<aside"), 1)
+        self.assertEqual(dialog_m.group(0).count("<dialog"), 1)
+        self.assertIn('id="schedAgendaView"', space_m.group(0))
+        self.assertIn('id="schedEmptyState"', space_m.group(0))
+
+        # Pan handler keeps exactly 1 touch guard (not duplicated)
+        pan_fn = _extract_top_level_function(self.html, "createSchedulePanHandler")
+        self.assertEqual(pan_fn.count("ev.pointerType === 'touch'"), 1)
+
+        # Wiring invariants: agenda mode hides timeline & now-line, syncs 3 view buttons, defaults narrow viewport
+        self.assertIn("if ($('schedViewAgendaBtn')) $('schedViewAgendaBtn').setAttribute('aria-pressed', String(st.viewMode === 'agenda'));", self.html)
+        self.assertIn("if (st.viewMode === 'agenda') {", self.html)
+        self.assertIn("if (timelineScroll) timelineScroll.hidden = true;", self.html)
+        self.assertIn("if (nowLine) nowLine.hidden = true;", self.html)
+        self.assertIn("if (agendaView) agendaView.hidden = false;", self.html)
+        self.assertIn("if (!st.userPickedView && typeof window !== 'undefined' && window.innerWidth <= 760)", self.html)
 
 
 class BotScheduleDashboardBehaviorTests(unittest.TestCase):
@@ -908,6 +976,188 @@ console.log(JSON.stringify({
         self.assertFalse(res["clickDefaultPreventedAfterSmallMove"])
         self.assertEqual(res["clicksAfterSmallMove"], 2)
         self.assertEqual(res["scrollAfterShiftWheel"], 680)
+
+    def test_create_schedule_pan_handler_skips_touch_pointer_for_native_scroll(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const scroller = document.getElementById('schedTimelineScroll');
+const card = document.createElement('button');
+card.type = 'button';
+card.className = 'sched-card';
+let cardClicks = 0;
+scroller.appendChild(card);
+scroller.scrollLeft = 400;
+
+let now = 2000;
+const handler = createSchedulePanHandler(scroller, { nowFn: () => now, thresholdPx: 5, suppressClickMs: 220 });
+card.addEventListener('click', () => {
+  if (handler.isClickSuppressed()) return;
+  cardClicks += 1;
+});
+
+const fire = (target, type, props) => {
+  const ev = new page.window.Event(type, { bubbles: true, cancelable: true });
+  Object.assign(ev, props || {});
+  target.dispatchEvent(ev);
+  return ev;
+};
+
+// Touch gesture: ignored by custom mouse panner so native touch scroll takes over
+fire(card, 'pointerdown', { button: 0, pointerType: 'touch', clientX: 250 });
+fire(scroller, 'pointermove', { pointerType: 'touch', clientX: 120 });
+const touchPanning = scroller.classList.contains('is-panning');
+const touchDragging = handler.isDragging();
+const scrollAfterTouch = scroller.scrollLeft;
+fire(scroller, 'pointerup', { pointerType: 'touch', clientX: 120 });
+const suppressedAfterTouch = handler.isClickSuppressed();
+fire(card, 'click', {});
+const clicksAfterTouch = cardClicks;
+
+// Mouse drag still works cleanly afterwards
+fire(card, 'pointerdown', { button: 0, pointerType: 'mouse', clientX: 250 });
+fire(scroller, 'pointermove', { pointerType: 'mouse', clientX: 180 });
+const scrollAfterMouse = scroller.scrollLeft;
+fire(scroller, 'pointerup', { pointerType: 'mouse', clientX: 180 });
+
+handler.destroy();
+console.log(JSON.stringify({
+  touchPanning,
+  touchDragging,
+  scrollAfterTouch,
+  suppressedAfterTouch,
+  clicksAfterTouch,
+  scrollAfterMouse,
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertFalse(res["touchPanning"])
+        self.assertFalse(res["touchDragging"])
+        self.assertEqual(res["scrollAfterTouch"], 400)
+        self.assertFalse(res["suppressedAfterTouch"])
+        self.assertEqual(res["clicksAfterTouch"], 1)
+        self.assertEqual(res["scrollAfterMouse"], 470)
+
+    def test_render_schedule_agenda_list_groups_by_day_cards_select_and_empty_state(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [
+  { id: 'hunter', alias: '헌터', status: 'online' },
+  { id: 'sera', alias: '세라', status: 'offline' },
+];
+const schedules = [
+  { id: 'ag-prev', bot_id: 'sera', theme: '전날 점검', title: '야간 로그 백업', why: '디스크 용량 확보 필수', scheduled_at: '2026-12-13T12:00:00Z', duration_min: 60, status: 'done' }, // 12/13 21:00-22:00 KST
+  { id: 'ag-now1', bot_id: 'hunter', theme: 'Shipmas 해커톤', title: 'API Key 수령', why: '실시간 결제 연동 테스트 필수', scheduled_at: '2026-12-14T01:00:00Z', duration_min: 60, status: 'pending' }, // 12/14 10:00-11:00 KST
+  { id: 'ag-now2', bot_id: 'hunter', theme: 'Shipmas 해커톤', title: '배포 검증', why: '무중단 전환 최종 확인', scheduled_at: '2026-12-14T04:30:00Z', duration_min: 90, status: 'deferred', defer_reason: '키 발급 지연' }, // 12/14 13:30-15:00 KST
+  { id: 'ag-next', bot_id: 'sera', theme: '정기 점검', title: '알림 튜닝', why: '오탐 알림 비율 축소', scheduled_at: '2026-12-15T00:00:00Z', duration_min: 45, status: 'hold' }, // 12/15 09:00-09:45 KST
+  { id: 'ag-out', bot_id: 'hunter', theme: '범위 외', title: '다음 주 일정', why: '3일 창 바깥', scheduled_at: '2026-12-20T01:00:00Z', duration_min: 60, status: 'pending' },
+];
+const agenda = document.getElementById('schedAgendaView');
+const selected = [];
+const emptyEvents = [];
+const meta = renderScheduleAgendaList(
+  agenda,
+  { timezone: 'Asia/Seoul', bots, schedules },
+  { anchorDate: '2026-12-14T02:00:00Z', nowMs: Date.parse('2026-12-14T02:30:00Z'), selectedId: 'ag-now2' },
+  { onSelect: (item, btn) => selected.push({ id: item.id, tag: btn.tagName }) }
+);
+
+const days = Array.from(agenda.querySelectorAll('.sched-agenda-day')).map(d => ({
+  key: d.getAttribute('data-day-key'),
+  headText: d.querySelector('.sched-agenda-day-head')?.textContent || '',
+  hasTodayPill: Boolean(d.querySelector('.sched-agenda-today-pill')),
+  cardIds: Array.from(d.querySelectorAll('.sched-agenda-card')).map(c => c.getAttribute('data-schedule-id')),
+}));
+
+const cards = Object.fromEntries(Array.from(agenda.querySelectorAll('.sched-agenda-card')).map(c => [
+  c.getAttribute('data-schedule-id'),
+  {
+    cls: c.className,
+    pressed: c.getAttribute('aria-pressed'),
+    time: c.querySelector('.sched-agenda-time')?.textContent || '',
+    bot: c.querySelector('.sched-agenda-bot')?.textContent || '',
+    hasDot: Boolean(c.querySelector('.sched-card-status-dot')),
+    theme: c.querySelector('.sched-agenda-theme')?.textContent || '',
+    title: c.querySelector('.sched-agenda-title')?.textContent || '',
+    why: c.querySelector('.sched-agenda-why')?.textContent || '',
+    deferredMark: c.querySelector('.sched-agenda-deferred')?.textContent || '',
+  },
+]));
+
+agenda.querySelector('.sched-agenda-card[data-schedule-id="ag-now1"]').click();
+
+// Empty state (Option b): dynamic .sched-agenda-empty inside #schedAgendaView, #schedEmptyState untouched
+const emptyMeta = renderScheduleAgendaList(
+  agenda,
+  { timezone: 'Asia/Seoul', bots, schedules: [] },
+  { anchorDate: '2026-12-14T02:00:00Z', nowMs: Date.parse('2026-12-14T02:30:00Z') },
+  {
+    onEmptyFill: () => emptyEvents.push('fill'),
+    onEmptyAdd: () => emptyEvents.push('add'),
+  }
+);
+const emptyBox = agenda.querySelector('.sched-agenda-empty');
+const fillBtn = agenda.querySelector('[data-sched-agenda-action="fill"]');
+const addBtn = agenda.querySelector('[data-sched-agenda-action="add"]');
+if (fillBtn) fillBtn.click();
+if (addBtn) addBtn.click();
+const timelineEmptyStillInsideScroller = Boolean(document.querySelector('#schedTimelineScroll #schedEmptyState'));
+const timelineEmptyStillHidden = document.getElementById('schedEmptyState').hidden;
+
+console.log(JSON.stringify({
+  meta,
+  days,
+  cards,
+  selected,
+  emptyMeta,
+  hasEmptyBox: Boolean(emptyBox),
+  fillText: fillBtn ? fillBtn.textContent : '',
+  addText: addBtn ? addBtn.textContent : '',
+  emptyEvents,
+  timelineEmptyStillInsideScroller,
+  timelineEmptyStillHidden,
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["meta"]["renderedCards"], 4)
+        self.assertEqual(res["meta"]["dayCount"], 3)
+        self.assertEqual(res["meta"]["viewMode"], "agenda")
+        self.assertEqual([d["key"] for d in res["days"]], ["2026-12-13", "2026-12-14", "2026-12-15"])
+        self.assertFalse(res["days"][0]["hasTodayPill"])
+        self.assertTrue(res["days"][1]["hasTodayPill"])
+        self.assertIn("2026-12-14 (월)", res["days"][1]["headText"])
+        self.assertIn("오늘", res["days"][1]["headText"])
+        self.assertFalse(res["days"][2]["hasTodayPill"])
+        self.assertEqual(res["days"][1]["cardIds"], ["ag-now1", "ag-now2"])
+
+        cards = res["cards"]
+        self.assertNotIn("ag-out", cards)
+        self.assertEqual(cards["ag-now1"]["time"], "10:00–11:00")
+        self.assertEqual(cards["ag-now1"]["bot"], "헌터")
+        self.assertTrue(cards["ag-now1"]["hasDot"])
+        self.assertEqual(cards["ag-now1"]["theme"], "Shipmas 해커톤")
+        self.assertEqual(cards["ag-now1"]["title"], "API Key 수령")
+        self.assertEqual(cards["ag-now1"]["why"], "실시간 결제 연동 테스트 필수")
+        self.assertEqual(cards["ag-now1"]["deferredMark"], "")
+        self.assertIn("sched-st-pending", cards["ag-now1"]["cls"])
+
+        self.assertEqual(cards["ag-now2"]["time"], "13:30–15:00")
+        self.assertEqual(cards["ag-now2"]["deferredMark"], "↪")
+        self.assertIn("sched-st-deferred", cards["ag-now2"]["cls"])
+        self.assertIn("is-selected", cards["ag-now2"]["cls"])
+        self.assertEqual(cards["ag-now2"]["pressed"], "true")
+
+        self.assertEqual(res["selected"], [{"id": "ag-now1", "tag": "BUTTON"}])
+        self.assertEqual(res["emptyMeta"]["renderedCards"], 0)
+        self.assertTrue(res["hasEmptyBox"])
+        self.assertIn("허브봇", res["fillText"])
+        self.assertIn("직접 일정 추가", res["addText"])
+        self.assertEqual(res["emptyEvents"], ["fill", "add"])
+        self.assertTrue(res["timelineEmptyStillInsideScroller"])
+        self.assertTrue(res["timelineEmptyStillHidden"])
 
     def test_hubbot_stalled_tasks_chip_popover_and_actions(self) -> None:
         bar_start = self.html.index('<div id="hubbotNeedsYouBar"')
