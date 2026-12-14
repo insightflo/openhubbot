@@ -599,6 +599,76 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("wireScheduleMobileFilterToggle($('scheduleSpace'), $('schedMobileFilterBtn'), st)", self.html)
         self.assertIn("syncScheduleMobileFiltersUi($('scheduleSpace'), $('schedMobileFilterBtn'), st)", self.html)
 
+    def test_style02_chamfer_css_tokens_reduced_motion_and_zero_banned_styles(self) -> None:
+        css_start = self.html.index(":root{\n --sched-accent:")
+        css_end = self.html.index("</style>", css_start)
+        sched_css = self.html[css_start:css_end]
+
+        m_sched_dark = re.search(r":root\{([^}]+)\}", sched_css)
+        m_sched_light = re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css)
+        self.assertIsNotNone(m_sched_dark)
+        self.assertIsNotNone(m_sched_light)
+        assert m_sched_dark is not None and m_sched_light is not None
+        dark_vars = _parse_root_vars(m_sched_dark.group(1))
+        light_vars = _parse_root_vars(m_sched_light.group(1))
+
+        self.assertEqual(dark_vars.get("--sched-card-bg"), "#172132")
+        self.assertEqual(dark_vars.get("--sched-card-stroke"), "#31425c")
+        self.assertEqual(dark_vars.get("--sched-card-tri"), "#475569")
+        self.assertEqual(light_vars.get("--sched-card-bg"), "#ffffff")
+        self.assertEqual(light_vars.get("--sched-card-stroke"), "#cbd5e1")
+        self.assertEqual(light_vars.get("--sched-card-tri"), "#cbd5e1")
+
+        for required_css in (
+            ".sched-chamfer-svg{",
+            ".sched-chamfer-bg{",
+            ".sched-chamfer-hover{",
+            ".sched-chamfer-tri{",
+            ".sched-chamfer-tri-active{",
+            ".sched-radar-ring{",
+            "@keyframes schedRadarPulse{",
+            ".sched-time-axis-cell.is-today .sched-axis-today-pill{",
+            "min-width:24px;height:24px;padding:0 6px;border-radius:999px",
+        ):
+            with self.subTest(required_css=required_css):
+                self.assertIn(required_css, sched_css)
+
+        # Reduced-motion disables chamfer transitions and radar pulse animation
+        rm_idx = sched_css.index("@media (prefers-reduced-motion: reduce){")
+        rm_css = sched_css[rm_idx:]
+        self.assertIn(".schedule-inspector-drawer{transition:none!important}", rm_css)
+        self.assertIn(".sched-radar-ring{animation:none!important}", rm_css)
+        self.assertIn(".sched-chamfer-hover", rm_css)
+        self.assertIn(".sched-chamfer-tri-active", rm_css)
+
+        # Zero banned CSS tokens anywhere in schedule CSS slice
+        for banned in ("linear-gradient", "radial-gradient", "will-change", "blur(", "backdrop-filter", "transition: all", "transition:all"):
+            with self.subTest(banned_css=banned):
+                self.assertNotIn(banned, sched_css)
+
+        # Every transition in schedule CSS animates ONLY transform and/or opacity with duration <= 150ms
+        for m in re.finditer(r"transition\s*:\s*([^;}]+)", sched_css):
+            tr = m.group(1).strip()
+            if tr.startswith("none"):
+                continue
+            tr_no_parens = re.sub(r"\([^)]*\)", "", tr)
+            for seg in tr_no_parens.split(","):
+                prop = seg.strip().split()[0]
+                self.assertIn(prop, ("transform", "opacity"), f"Disallowed transition property in schedule CSS: {tr}")
+            for ms in re.finditer(r"(\d+)ms", tr):
+                self.assertLessEqual(int(ms.group(1)), 150)
+
+        # SVG builder functions use createElementNS + setAttribute('class', ...) and zero forbidden tokens
+        for fn_name in ("buildScheduleCardElement", "renderScheduleAgendaList"):
+            fn_src = _extract_top_level_function(self.html, fn_name)
+            with self.subTest(fn=fn_name):
+                self.assertIn("createElementNS(", fn_src)
+                self.assertIn("http://www.w3.org/2000/svg", fn_src)
+                self.assertIn("setAttribute('class', 'sched-chamfer-svg')", fn_src)
+                self.assertNotIn("chamferSvg.className", fn_src)
+                for bad in FORBIDDEN_TOKENS:
+                    self.assertNotIn(bad, fn_src)
+
 
 class BotScheduleDashboardBehaviorTests(unittest.TestCase):
     @classmethod
@@ -1701,6 +1771,228 @@ console.log(JSON.stringify({
         self.assertTrue(res["cleared"]["badgeHidden"])
         self.assertEqual(res["cleared"]["badgeText"], "")
         self.assertFalse(res["cleared"]["hasActiveCls"])
+
+    def test_style02_chamfer_svg_geometry_radar_ring_timeline_and_agenda(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const space = document.getElementById('scheduleSpace');
+const bots = [
+  { id: 'mac', alias: '맥대표', role: 'openbot', online: true },
+  { id: 'subs', alias: '섭스', role: 'openbot', online: true },
+];
+const schedules = [
+  {
+    id: 'ch-day-1',
+    bot_id: 'mac',
+    theme: '아침 브리핑',
+    title: '아침 브리핑 (매일 09:40 루틴)',
+    why: '정기 루틴 점검',
+    scheduled_at: '2026-12-15T00:40:00Z', // 09:40 KST
+    duration_min: 60,
+    status: 'pending',
+  },
+  {
+    id: 'ch-day-2',
+    bot_id: 'subs',
+    theme: '구독·결제 관리',
+    title: '구독 메일 스캔 루틴',
+    why: '결제 이상 조기 감지',
+    scheduled_at: '2026-12-15T00:00:00Z', // 09:00 KST
+    duration_min: 120,
+    status: 'done',
+  },
+];
+
+// 1. Timeline Day view
+renderScheduleTimelineGrid(
+  space,
+  { bots, schedules, timezone: 'Asia/Seoul' },
+  { viewMode: 'day', anchorDate: '2026-12-15T00:00:00Z', nowMs: Date.parse('2026-12-15T00:15:00Z'), selectedId: 'ch-day-2' },
+  {}
+);
+
+const inspectCard = c => {
+  const svg = c.querySelector('.sched-chamfer-svg');
+  const bg = c.querySelector('.sched-chamfer-bg');
+  const hv = c.querySelector('.sched-chamfer-hover');
+  const tri = c.querySelector('.sched-chamfer-tri');
+  const triAct = c.querySelector('.sched-chamfer-tri-active');
+  const radar = c.querySelector('.sched-card-status-dot .sched-radar-ring');
+  return {
+    id: c.getAttribute('data-schedule-id'),
+    width: parseFloat(c.style.width || '0'),
+    height: parseFloat(c.style.height || '0'),
+    svgTag: svg ? svg.tagName.toLowerCase() : null,
+    svgAriaHidden: svg ? svg.getAttribute('aria-hidden') : null,
+    viewBox: svg ? svg.getAttribute('viewBox') : null,
+    preserveAspectRatio: svg ? svg.getAttribute('preserveAspectRatio') : null,
+    bgD: bg ? bg.getAttribute('d') : null,
+    hoverD: hv ? hv.getAttribute('d') : null,
+    bgVectorEffect: bg ? bg.getAttribute('vector-effect') : null,
+    triPts: tri ? tri.getAttribute('points') : null,
+    triActPts: triAct ? triAct.getAttribute('points') : null,
+    hasRadar: Boolean(radar),
+    radarAriaHidden: radar ? radar.getAttribute('aria-hidden') : null,
+  };
+};
+
+const dayCards = Object.fromEntries(
+  Array.from(space.querySelectorAll('#schedGrid .sched-card')).map(c => [c.getAttribute('data-schedule-id'), inspectCard(c)])
+);
+const todayAxisCell = space.querySelector('#schedTimeAxis .sched-time-axis-cell.is-today');
+const todayAxisPill = todayAxisCell ? todayAxisCell.querySelector('.sched-axis-today-pill') : null;
+
+// 2. Timeline Week view
+renderScheduleTimelineGrid(
+  space,
+  { bots, schedules, timezone: 'Asia/Seoul' },
+  { viewMode: 'week', anchorDate: '2026-12-15T00:00:00Z', nowMs: Date.parse('2026-12-15T00:15:00Z'), selectedId: 'ch-day-1' },
+  {}
+);
+const weekCard = inspectCard(space.querySelector('#schedGrid .sched-card[data-schedule-id="ch-day-1"]'));
+
+// 3. Direct buildScheduleCardElement with string width only (no widthPx)
+const directEl = buildScheduleCardElement(
+  schedules[0],
+  { left: '10px', width: '240px', top: '8px', height: '56px', timeLabel: '09:40' },
+  null,
+  null
+);
+const directCard = inspectCard(directEl);
+
+// 4. Agenda view (without ResizeObserver first, then with mocked ResizeObserver)
+const agendaEl = document.getElementById('schedAgendaView');
+renderScheduleAgendaList(
+  agendaEl,
+  { bots, schedules, timezone: 'Asia/Seoul' },
+  { anchorDate: '2026-12-15T00:00:00Z', nowMs: Date.parse('2026-12-15T00:15:00Z'), selectedId: 'ch-day-2' },
+  {}
+);
+const agendaInitial = inspectCard(agendaEl.querySelector('.sched-agenda-card[data-schedule-id="ch-day-2"]'));
+
+let roDisconnected = 0;
+let roCallback = null;
+const observedEls = [];
+globalThis.ResizeObserver = class MockResizeObserver {
+  constructor(cb) { roCallback = cb; }
+  observe(el) { observedEls.push(el); }
+  disconnect() { roDisconnected += 1; }
+};
+renderScheduleAgendaList(
+  agendaEl,
+  { bots, schedules, timezone: 'Asia/Seoul' },
+  { anchorDate: '2026-12-15T00:00:00Z', nowMs: Date.parse('2026-12-15T00:15:00Z'), selectedId: 'ch-day-2' },
+  {}
+);
+const targetAgendaCard = agendaEl.querySelector('.sched-agenda-card[data-schedule-id="ch-day-2"]');
+roCallback([{ target: targetAgendaCard, borderBoxSize: [{ inlineSize: 380, blockSize: 84 }] }]);
+const agendaResized = inspectCard(targetAgendaCard);
+
+// Re-render must cleanly disconnect prior ResizeObserver
+renderScheduleAgendaList(
+  agendaEl,
+  { bots, schedules, timezone: 'Asia/Seoul' },
+  { anchorDate: '2026-12-15T00:00:00Z', nowMs: Date.parse('2026-12-15T00:15:00Z'), selectedId: 'ch-day-2' },
+  {}
+);
+
+console.log(JSON.stringify({
+  dayCards,
+  todayAxisText: todayAxisCell ? todayAxisCell.textContent : '',
+  todayAxisPillText: todayAxisPill ? todayAxisPill.textContent : '',
+  weekCard,
+  directCard,
+  agendaInitial,
+  agendaResized,
+  roObservedCount: observedEls.length,
+  roDisconnected,
+}));
+""",
+        )
+        res = _run_bun_json(script)
+
+        def expected_chamfer(w: int, h: int) -> tuple[str, str]:
+            def fmt(val: float) -> str:
+                rounded = round(val, 2)
+                return str(int(rounded)) if rounded == int(rounded) else f"{rounded:g}"
+
+            d = (
+                f"M 7.75 0.75 "
+                f"L {fmt(w - 10.75)} 0.75 "
+                f"L {fmt(w - 0.75)} 10.75 "
+                f"L {fmt(w - 0.75)} {fmt(h - 7.75)} "
+                f"Q {fmt(w - 0.75)} {fmt(h - 0.75)} {fmt(w - 7.75)} {fmt(h - 0.75)} "
+                f"L 7.75 {fmt(h - 0.75)} "
+                f"Q 0.75 {fmt(h - 0.75)} 0.75 {fmt(h - 7.75)} "
+                f"L 0.75 7.75 "
+                f"Q 0.75 0.75 7.75 0.75 Z"
+            )
+            pts = f"{fmt(w - 7)},0.75 {fmt(w - 0.75)},0.75 {fmt(w - 0.75)},7"
+            return d, pts
+
+        # Day view timeline cards match exact computed widths & 56px height
+        for cid in ("ch-day-1", "ch-day-2"):
+            card = res["dayCards"][cid]
+            w = int(card["width"])
+            h = int(card["height"])
+            self.assertEqual(h, 56)
+            self.assertEqual(card["svgTag"], "svg")
+            self.assertEqual(card["svgAriaHidden"], "true")
+            self.assertEqual(card["viewBox"], f"0 0 {w} 56")
+            exp_d, exp_pts = expected_chamfer(w, 56)
+            self.assertEqual(card["bgD"], exp_d)
+            self.assertEqual(card["hoverD"], exp_d)
+            self.assertEqual(card["triPts"], exp_pts)
+            self.assertEqual(card["triActPts"], exp_pts)
+            self.assertTrue(card["hasRadar"])
+            self.assertEqual(card["radarAriaHidden"], "true")
+
+        # 120m card must be wider than 60m card and have distinct chamfer geometry
+        self.assertGreater(res["dayCards"]["ch-day-2"]["width"], res["dayCards"]["ch-day-1"]["width"])
+        self.assertNotEqual(res["dayCards"]["ch-day-2"]["bgD"], res["dayCards"]["ch-day-1"]["bgD"])
+
+        # Today axis pill wraps label cleanly
+        self.assertEqual(res["todayAxisPillText"], "09:00")
+        self.assertEqual(res["todayAxisText"], "09:00")
+
+        # Week view card (230 - 12 = 218px x 56px)
+        wk = res["weekCard"]
+        self.assertEqual(wk["viewBox"], "0 0 218 56")
+        wk_d, wk_pts = expected_chamfer(218, 56)
+        self.assertEqual(wk["bgD"], wk_d)
+        self.assertEqual(wk["triPts"], wk_pts)
+        self.assertTrue(wk["hasRadar"])
+
+        # Direct call with string width '240px' parses W=240 cleanly
+        dc = res["directCard"]
+        self.assertEqual(dc["viewBox"], "0 0 240 56")
+        dc_d, dc_pts = expected_chamfer(240, 56)
+        self.assertEqual(dc["bgD"], dc_d)
+        self.assertEqual(dc["triPts"], dc_pts)
+
+        # Agenda initial (320x76 + non-scaling-stroke + radar ring)
+        ag0 = res["agendaInitial"]
+        self.assertEqual(ag0["viewBox"], "0 0 320 76")
+        self.assertEqual(ag0["preserveAspectRatio"], "none")
+        self.assertEqual(ag0["bgVectorEffect"], "non-scaling-stroke")
+        ag0_d, ag0_pts = expected_chamfer(320, 76)
+        self.assertEqual(ag0["bgD"], ag0_d)
+        self.assertEqual(ag0["hoverD"], ag0_d)
+        self.assertEqual(ag0["triPts"], ag0_pts)
+        self.assertEqual(ag0["triActPts"], ag0_pts)
+        self.assertTrue(ag0["hasRadar"])
+
+        # Agenda ResizeObserver updates viewBox + chamfer path + triangle points and disconnects on re-render
+        ag1 = res["agendaResized"]
+        self.assertEqual(ag1["viewBox"], "0 0 380 84")
+        ag1_d, ag1_pts = expected_chamfer(380, 84)
+        self.assertEqual(ag1["bgD"], ag1_d)
+        self.assertEqual(ag1["hoverD"], ag1_d)
+        self.assertEqual(ag1["triPts"], ag1_pts)
+        self.assertEqual(ag1["triActPts"], ag1_pts)
+        self.assertGreaterEqual(res["roObservedCount"], 2)
+        self.assertGreaterEqual(res["roDisconnected"], 1)
 
 
 if __name__ == "__main__":
