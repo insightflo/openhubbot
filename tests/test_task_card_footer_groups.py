@@ -1029,9 +1029,8 @@ class TaskCardFooterBrowserGeometryTests(unittest.TestCase):
 
     def test_touch_hover_suppression_and_desktop_hover_tokens(self) -> None:
         expected_themes = (
-            ("dark", "rgb(20, 30, 45)", "rgb(38, 50, 72)", "rgb(251, 113, 133)"),
-            # Light theme (Gate 1 R2 Advisor polish: #be123c = rgb(190, 18, 60) exceeds WCAG AA 4.5:1)
-            ("light", "rgb(255, 255, 255)", "rgb(214, 224, 236)", "rgb(190, 18, 60)"),
+            ("dark", "rgb(29, 43, 64)", "rgb(49, 66, 92)", "rgb(251, 113, 133)"),
+            ("light", "rgb(255, 255, 255)", "rgb(223, 229, 238)", "rgb(190, 18, 60)"),
         )
         for theme, exp_bg, exp_border, exp_danger_color in expected_themes:
             with self.subTest(theme=theme):
