@@ -272,6 +272,157 @@ class _KlicStatusToken {
   final Color solidInk;
 }
 
+const double _kChamferSize = 10.0;
+const double _kChamferRadius = 7.0;
+const double _kChamferStrokeWidth = 1.15;
+const double _kChamferActiveStrokeWidth = 1.5;
+
+/// Builds the Style 02 Chamfered Bot Module silhouette:
+/// 10dp top-right diagonal chamfer + 7dp rounded other three corners, safely
+/// clamped for narrow/short cards and optionally inset for crisp stroke draws.
+Path _buildChamferCardPath(
+  Size size, {
+  double inset = 0.0,
+}) {
+  final left = inset;
+  final top = inset;
+  final right = math.max(left, size.width - inset);
+  final bottom = math.max(top, size.height - inset);
+  final w = right - left;
+  final h = bottom - top;
+  if (w <= 0 || h <= 0) {
+    return Path();
+  }
+  final c = math.min(_kChamferSize, math.min(w / 2, h / 2));
+  final r = math.min(_kChamferRadius, math.min(w / 2, h / 2));
+
+  return Path()
+    ..moveTo(left + r, top)
+    ..lineTo(right - c, top)
+    ..lineTo(right, top + c)
+    ..lineTo(right, bottom - r)
+    ..arcToPoint(
+      Offset(right - r, bottom),
+      radius: Radius.circular(r),
+    )
+    ..lineTo(left + r, bottom)
+    ..arcToPoint(
+      Offset(left, bottom - r),
+      radius: Radius.circular(r),
+    )
+    ..lineTo(left, top + r)
+    ..arcToPoint(
+      Offset(left + r, top),
+      radius: Radius.circular(r),
+    )
+    ..close();
+}
+
+/// Clips card content and [InkWell] ripples to the Style 02 chamfered polygon.
+class _ChamferCardClipper extends CustomClipper<Path> {
+  const _ChamferCardClipper();
+
+  @override
+  Path getClip(Size size) => _buildChamferCardPath(size);
+
+  @override
+  bool shouldReclip(covariant _ChamferCardClipper oldClipper) => false;
+}
+
+enum _ChamferPaintLayer { background, foreground }
+
+/// Paints Style 02 Chamfered Bot Module surfaces:
+/// - [background]: subtle elevation shadow (outside [ClipPath]) + card fill
+/// - [foreground]: inset chamfer border stroke + 3dp-gap top-right corner triangle
+class _ChamferCardPainter extends CustomPainter {
+  const _ChamferCardPainter({
+    required this.fillColor,
+    required this.strokeColor,
+    required this.accentColor,
+    required this.cornerColor,
+    required this.shadowColor,
+    required this.isActive,
+    required this.layer,
+  });
+
+  final Color fillColor;
+  final Color strokeColor;
+  final Color accentColor;
+  final Color cornerColor;
+  final Color shadowColor;
+  final bool isActive;
+  final _ChamferPaintLayer layer;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    if (size.width <= 0 || size.height <= 0) return;
+
+    if (layer == _ChamferPaintLayer.background) {
+      final outerPath = _buildChamferCardPath(size);
+      canvas.drawShadow(
+        outerPath,
+        shadowColor,
+        isActive ? 3.0 : 1.5,
+        false,
+      );
+      final fillPaint = Paint()
+        ..color = fillColor
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true;
+      canvas.drawPath(outerPath, fillPaint);
+      return;
+    }
+
+    final effectiveStrokeWidth = isActive
+        ? _kChamferActiveStrokeWidth
+        : _kChamferStrokeWidth;
+    final strokePath = _buildChamferCardPath(
+      size,
+      inset: effectiveStrokeWidth / 2,
+    );
+    final strokePaint = Paint()
+      ..color = isActive ? accentColor : strokeColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = effectiveStrokeWidth
+      ..strokeJoin = StrokeJoin.round
+      ..isAntiAlias = true;
+    canvas.drawPath(strokePath, strokePaint);
+
+    // Top-right 3dp-gap corner triangle accent:
+    // (w - 10 + 3, 0.75), (w - 0.75, 0.75), (w - 0.75, 10 - 3) for standard cards
+    final c = math.min(_kChamferSize, math.min(size.width / 2, size.height / 2));
+    final gap = math.min(3.0, c * 0.35);
+    const edgeInset = 0.75;
+    final triLeft = size.width - c + gap;
+    final triRight = size.width - edgeInset;
+    final triTop = edgeInset;
+    final triBottom = c - gap;
+    if (triRight > triLeft && triBottom > triTop) {
+      final triPath = Path()
+        ..moveTo(triLeft, triTop)
+        ..lineTo(triRight, triTop)
+        ..lineTo(triRight, triBottom)
+        ..close();
+      final triPaint = Paint()
+        ..color = isActive ? accentColor : cornerColor
+        ..style = PaintingStyle.fill
+        ..isAntiAlias = true;
+      canvas.drawPath(triPath, triPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _ChamferCardPainter oldDelegate) {
+    return oldDelegate.fillColor != fillColor ||
+        oldDelegate.strokeColor != strokeColor ||
+        oldDelegate.accentColor != accentColor ||
+        oldDelegate.cornerColor != cornerColor ||
+        oldDelegate.shadowColor != shadowColor ||
+        oldDelegate.isActive != isActive ||
+        oldDelegate.layer != layer;
+  }
+}
+
 String _statusLabel(AppStrings s, String status) => switch (status) {
   'pending' => s.t('미완료', 'Pending'),
   'done' => s.t('완료', 'Done'),
@@ -344,6 +495,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   bool _onlyScheduledBots = true;
   String _searchQuery = '';
   String? _userViewOverride; // 'cards' | 'timeline' | null (adaptive default)
+  int? _inspectedScheduleId;
   bool _pendingTimelineAutoScroll = true;
   bool _autoScrollCallbackScheduled = false;
 
@@ -879,30 +1031,149 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     );
   }
 
-  Future<void> _openInspector(BotScheduleItem item) async {
-    final s = AppStrings.of(context, widget.controller);
-    await showModalBottomSheet<void>(
-      context: context,
-      isScrollControlled: true,
-      useSafeArea: true,
-      backgroundColor: Colors.transparent,
-      builder: (sheetCtx) => _BotScheduleInspectorSheet(
-        controller: widget.controller,
-        initialItem: item,
-        onEditRequested: (current) {
-          Navigator.of(sheetCtx).pop();
-          _openCreateEditSheet(existing: current);
-        },
-        onDeleted: () {
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text(s.t('일정을 삭제했습니다.', 'Schedule deleted.')),
+  bool _isScheduleActive(BotScheduleItem item) {
+    if (_inspectedScheduleId == item.id) return true;
+    if (item.status != 'pending') return false;
+    final start = DateTime.tryParse(item.scheduledAt)?.toUtc();
+    if (start == null) return false;
+    final durMin = item.durationMin.clamp(15, 1440);
+    final parsedEnd = DateTime.tryParse(item.endAt)?.toUtc();
+    final end = (parsedEnd != null && parsedEnd.isAfter(start))
+        ? parsedEnd
+        : start.add(Duration(minutes: durMin));
+    final nowUtc = _now.toUtc();
+    return !nowUtc.isBefore(start) && nowUtc.isBefore(end);
+  }
+
+  Widget _buildStatusRadarDot(
+    Color accentColor, {
+    required bool isActive,
+  }) {
+    return SizedBox(
+      width: 10,
+      height: 10,
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          shape: BoxShape.circle,
+          color: accentColor.withValues(alpha: isActive ? 0.28 : 0.20),
+          border: Border.all(
+            color: accentColor.withValues(alpha: isActive ? 0.55 : 0.24),
+            width: 1.0,
+          ),
+          boxShadow: isActive
+              ? [
+                  BoxShadow(
+                    color: accentColor.withValues(alpha: 0.24),
+                    spreadRadius: 1.5,
+                    blurRadius: 2.5,
+                  ),
+                ]
+              : null,
+        ),
+        child: Center(
+          child: Container(
+            width: 5,
+            height: 5,
+            decoration: BoxDecoration(
+              shape: BoxShape.circle,
+              color: accentColor,
             ),
-          );
-        },
+          ),
+        ),
       ),
     );
+  }
+
+  Widget _buildChamferSurface({
+    required Key chamferKey,
+    required Key tapKey,
+    required _KlicPalette p,
+    required _KlicStatusToken token,
+    required bool isActive,
+    required VoidCallback onTap,
+    required Widget child,
+  }) {
+    final fillColor = p.panel; // #FFFFFF Light / #172132 Dark
+    final strokeColor = p.isDark
+        ? const Color(0xFF31425C)
+        : const Color(0xFFCBD5E1);
+    final baseCorner = p.isDark
+        ? const Color(0xFF475569)
+        : const Color(0xFFCBD5E1);
+    final cornerColor = Color.lerp(
+      baseCorner,
+      token.accent,
+      p.isDark ? 0.55 : 0.45,
+    )!;
+    final shadowColor = p.isDark
+        ? Colors.black.withValues(alpha: isActive ? 0.55 : 0.35)
+        : const Color(0xFF0F172A).withValues(alpha: isActive ? 0.20 : 0.12);
+
+    return CustomPaint(
+      key: chamferKey,
+      painter: _ChamferCardPainter(
+        fillColor: fillColor,
+        strokeColor: strokeColor,
+        accentColor: token.accent,
+        cornerColor: cornerColor,
+        shadowColor: shadowColor,
+        isActive: isActive,
+        layer: _ChamferPaintLayer.background,
+      ),
+      foregroundPainter: _ChamferCardPainter(
+        fillColor: fillColor,
+        strokeColor: strokeColor,
+        accentColor: token.accent,
+        cornerColor: cornerColor,
+        shadowColor: shadowColor,
+        isActive: isActive,
+        layer: _ChamferPaintLayer.foreground,
+      ),
+      child: ClipPath(
+        clipper: const _ChamferCardClipper(),
+        child: Material(
+          type: MaterialType.transparency,
+          child: InkWell(
+            key: tapKey,
+            onTap: onTap,
+            child: child,
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _openInspector(BotScheduleItem item) async {
+    final s = AppStrings.of(context, widget.controller);
+    setState(() => _inspectedScheduleId = item.id);
+    try {
+      await showModalBottomSheet<void>(
+        context: context,
+        isScrollControlled: true,
+        useSafeArea: true,
+        backgroundColor: Colors.transparent,
+        builder: (sheetCtx) => _BotScheduleInspectorSheet(
+          controller: widget.controller,
+          initialItem: item,
+          onEditRequested: (current) {
+            Navigator.of(sheetCtx).pop();
+            _openCreateEditSheet(existing: current);
+          },
+          onDeleted: () {
+            if (!mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(
+                content: Text(s.t('일정을 삭제했습니다.', 'Schedule deleted.')),
+              ),
+            );
+          },
+        ),
+      );
+    } finally {
+      if (mounted && _inspectedScheduleId == item.id) {
+        setState(() => _inspectedScheduleId = null);
+      }
+    }
   }
 
   Future<void> _openCreateEditSheet({BotScheduleItem? existing}) async {
@@ -1760,224 +2031,226 @@ class _BotScheduleViewState extends State<BotScheduleView> {
         itemCount: visibleItems.length,
         separatorBuilder: (_, _) => const SizedBox(height: 10),
         itemBuilder: (context, index) {
-          return _buildScheduleCard(p: p, s: s, item: visibleItems[index]);
+          return _buildAgendaCard(p: p, s: s, item: visibleItems[index]);
         },
       ),
     );
   }
 
-  Widget _buildScheduleCard({
+  Widget _buildAgendaCard({
     required _KlicPalette p,
     required AppStrings s,
     required BotScheduleItem item,
   }) {
     final token = p.statusToken(item.status);
+    final isActive = _isScheduleActive(item);
     final startLocal = item.scheduledAtLocal;
     final today = _startOfDay(_now);
     final showDateTag =
         startLocal != null && !_isSameCalendarDay(startLocal, today);
 
-    return Material(
-      color: p.panel,
-      borderRadius: BorderRadius.circular(14),
-      clipBehavior: Clip.antiAlias,
-      child: InkWell(
-        key: ValueKey('schedule-card-${item.id}'),
-        onTap: () => _openInspector(item),
-        child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(14),
-            border: Border.all(color: p.border),
-          ),
-          child: IntrinsicHeight(
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Container(
-                  width: 3.5,
-                  color: token.accent,
-                ),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Row(
-                                children: [
-                                  Flexible(
-                                    child: Text(
-                                      _formatTimeRange(item),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: TextStyle(
-                                        fontSize: 12,
-                                        fontWeight: FontWeight.w700,
-                                        color: p.ink,
-                                        fontFeatures: const [
-                                          FontFeature.tabularFigures(),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                  if (showDateTag) ...[
-                                    const SizedBox(width: 6),
-                                    Flexible(
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(
-                                          horizontal: 6,
-                                          vertical: 2,
-                                        ),
-                                        decoration: BoxDecoration(
-                                          color: p.soft,
-                                          borderRadius: BorderRadius.circular(
-                                            6,
-                                          ),
-                                          border: Border.all(color: p.border),
-                                        ),
-                                        child: Text(
-                                          _formatDateShort(s, startLocal),
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 10.5,
-                                            fontWeight: FontWeight.w600,
-                                            color: p.muted,
-                                            fontFeatures: const [
-                                              FontFeature.tabularFigures(),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ],
-                                ],
-                              ),
-                            ),
-                            const SizedBox(width: 6),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 8,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: token.bg,
-                                borderRadius: BorderRadius.circular(999),
-                                border: Border.all(color: token.border),
-                              ),
-                              child: Text(
-                                '${item.isDeferred ? '↪ ' : ''}${_statusLabel(s, item.status)}',
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 10.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: token.fg,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                        const SizedBox(height: 6),
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                item.theme,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w600,
-                                  color: p.muted,
-                                ),
-                              ),
-                            ),
-                            const SizedBox(width: 8),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: p.soft,
-                                borderRadius: BorderRadius.circular(6),
-                              ),
-                              child: Row(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Container(
-                                    width: 6,
-                                    height: 6,
-                                    decoration: BoxDecoration(
-                                      shape: BoxShape.circle,
-                                      color: item.botStatus == 'online'
-                                          ? const Color(0xFF10B981)
-                                          : p.muted.withValues(alpha: 0.5),
-                                    ),
-                                  ),
-                                  const SizedBox(width: 4),
-                                  Text(
-                                    item.botName,
+    return _buildChamferSurface(
+      chamferKey: ValueKey('schedule-card-chamfer-${item.id}'),
+      tapKey: ValueKey('schedule-card-${item.id}'),
+      p: p,
+      token: token,
+      isActive: isActive,
+      onTap: () => _openInspector(item),
+      child: IntrinsicHeight(
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(
+              width: 3.5,
+              color: token.accent,
+            ),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: Row(
+                        children: [
+                          _buildStatusRadarDot(
+                            token.accent,
+                            isActive: isActive,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Row(
+                              children: [
+                                Flexible(
+                                  child: Text(
+                                    _formatTimeRange(item),
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w600,
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w700,
                                       color: p.ink,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                if (showDateTag) ...[
+                                  const SizedBox(width: 6),
+                                  Flexible(
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 6,
+                                        vertical: 2,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: p.soft,
+                                        borderRadius: BorderRadius.circular(
+                                          6,
+                                        ),
+                                        border: Border.all(color: p.border),
+                                      ),
+                                      child: Text(
+                                        _formatDateShort(s, startLocal),
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: TextStyle(
+                                          fontSize: 10.5,
+                                          fontWeight: FontWeight.w600,
+                                          color: p.muted,
+                                          fontFeatures: const [
+                                            FontFeature.tabularFigures(),
+                                          ],
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ],
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: token.bg,
+                              borderRadius: BorderRadius.circular(999),
+                              border: Border.all(color: token.border),
+                            ),
+                            child: Text(
+                              '${item.isDeferred ? '↪ ' : ''}${_statusLabel(s, item.status)}',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: token.fg,
                               ),
                             ),
-                          ],
-                        ),
-                        const SizedBox(height: 4),
-                        Text(
-                          item.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w800,
-                            color: p.ink,
-                            height: 1.25,
+                          ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            item.theme,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w600,
+                              color: p.muted,
+                            ),
                           ),
                         ),
-                        if (item.why.trim().isNotEmpty) ...[
-                          const SizedBox(height: 6),
-                          Row(
-                            crossAxisAlignment: CrossAxisAlignment.center,
+                        const SizedBox(width: 8),
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: p.soft,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
                             children: [
-                              Icon(
-                                Icons.lightbulb_outline_rounded,
-                                size: 13.5,
-                                color: p.accent,
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: item.botStatus == 'online'
+                                      ? const Color(0xFF10B981)
+                                      : p.muted.withValues(alpha: 0.5),
+                                ),
                               ),
                               const SizedBox(width: 4),
-                              Expanded(
-                                child: Text(
-                                  item.why,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    color: p.muted,
-                                    height: 1.3,
-                                  ),
+                              Text(
+                                item.botName,
+                                style: TextStyle(
+                                  fontSize: 11,
+                                  fontWeight: FontWeight.w600,
+                                  color: p.ink,
                                 ),
                               ),
                             ],
                           ),
-                        ],
+                        ),
                       ],
                     ),
-                  ),
+                    const SizedBox(height: 4),
+                    Text(
+                      item.title,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w800,
+                        color: p.ink,
+                        height: 1.25,
+                      ),
+                    ),
+                    if (item.why.trim().isNotEmpty) ...[
+                      const SizedBox(height: 6),
+                      Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.lightbulb_outline_rounded,
+                            size: 13.5,
+                            color: p.accent,
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              item.why,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 12,
+                                color: p.muted,
+                                height: 1.3,
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                  ],
                 ),
-              ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
@@ -2373,6 +2646,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   }) {
     final item = slot.item;
     final token = p.statusToken(item.status);
+    final isActive = _isScheduleActive(item);
     final rawLeft = ((slot.startMs - startEpochMs) / 3600000.0) * hourWidth;
     final rawRight = ((slot.endMs - startEpochMs) / 3600000.0) * hourWidth;
     final clampedLeft =
@@ -2387,77 +2661,78 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       top: top,
       width: cardWidth,
       height: cardHeight,
-      child: Material(
-        color: p.panel,
-        borderRadius: BorderRadius.circular(10),
-        clipBehavior: Clip.antiAlias,
-        child: InkWell(
-          key: ValueKey('schedule-timeline-card-${item.id}'),
-          onTap: () => _openInspector(item),
-          child: Container(
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(10),
-              border: Border.all(color: token.border, width: 1.1),
-            ),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Container(width: 3, color: token.accent),
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.fromLTRB(7, 4, 7, 4),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        Row(
-                          children: [
-                            Expanded(
-                              child: Text(
-                                item.theme,
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
-                                style: TextStyle(
-                                  fontSize: 9.5,
-                                  fontWeight: FontWeight.w600,
-                                  height: 1.1,
-                                  color: p.muted,
-                                ),
+      child: _buildChamferSurface(
+        chamferKey: ValueKey('schedule-timeline-chamfer-${item.id}'),
+        tapKey: ValueKey('schedule-timeline-card-${item.id}'),
+        p: p,
+        token: token,
+        isActive: isActive,
+        onTap: () => _openInspector(item),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Container(width: 3, color: token.accent),
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(7, 4, 7, 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 5),
+                      child: Row(
+                        children: [
+                          _buildStatusRadarDot(
+                            token.accent,
+                            isActive: isActive,
+                          ),
+                          const SizedBox(width: 4),
+                          Expanded(
+                            child: Text(
+                              item.theme,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 9.5,
+                                fontWeight: FontWeight.w600,
+                                height: 1.1,
+                                color: p.muted,
                               ),
-                            ),
-                            if (item.isDeferred)
-                              Text(
-                                '↪',
-                                style: TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w800,
-                                  height: 1.1,
-                                  color: token.fg,
-                                ),
-                              ),
-                          ],
-                        ),
-                        const SizedBox(height: 1.5),
-                        Flexible(
-                          child: Text(
-                            item.title,
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11,
-                              fontWeight: FontWeight.w700,
-                              color: p.ink,
-                              height: 1.12,
                             ),
                           ),
-                        ),
-                      ],
+                          if (item.isDeferred)
+                            Text(
+                              '↪',
+                              style: TextStyle(
+                                fontSize: 10,
+                                fontWeight: FontWeight.w800,
+                                height: 1.1,
+                                color: token.fg,
+                              ),
+                            ),
+                        ],
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 1.5),
+                    Flexible(
+                      child: Text(
+                        item.title,
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w700,
+                          color: p.ink,
+                          height: 1.12,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ],
+              ),
             ),
-          ),
+          ],
         ),
       ),
     );
