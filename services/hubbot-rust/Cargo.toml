@@ -9,6 +9,7 @@ version = "0.1.0"
 license = "MIT"
 
 [workspace.dependencies]
+futures = "0.3"
 hubbot-policy-core = { path = "crates/hubbot-policy-core" }
 rig-core = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }
 rig-typesafeai = { version = "0.47.2", default-features = false, features = ["reqwest", "rustls"] }

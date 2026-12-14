@@ -1,5 +1,6 @@
 use crate::config::{HubBotConfig, canonical_provider_id};
 use crate::redact::SecretRedactor;
+use futures::StreamExt;
 use rig_core::completion::{CompletionRequest, CompletionResponse, FinishReason, ToolDefinition};
 use rig_core::error::ProviderError;
 use rig_core::message::{
@@ -10,6 +11,7 @@ use rig_core::providers::anthropic::AnthropicConfig;
 use rig_core::providers::gemini::GeminiConfig;
 use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::wire::{OPENAI, OpenAIConfig, ZAI_CODING};
+use rig_core::streaming::CompletionStream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -17,7 +19,11 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
-const DEFAULT_TURN_TIMEOUT: Duration = Duration::from_secs(120);
+const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const DEFAULT_NON_STREAM_TIMEOUT: Duration = Duration::from_secs(600);
+const ENV_STREAMING: &str = "HUBBOT_LLM_STREAMING";
+const ENV_IDLE_TIMEOUT_SECS: &str = "HUBBOT_LLM_IDLE_TIMEOUT_SECS";
+const ENV_TIMEOUT_SECS: &str = "HUBBOT_LLM_TIMEOUT_SECS";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4_096;
 const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
@@ -218,6 +224,8 @@ pub struct HubBotLlmClient {
     base_url: String,
     credential: String,
     timeout: Duration,
+    streaming: bool,
+    idle_timeout: Duration,
     redactor: Arc<SecretRedactor>,
 }
 
@@ -278,6 +286,8 @@ impl HubBotLlmClient {
             base_url,
             credential,
             timeout,
+            streaming: false,
+            idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             redactor,
         })
     }
@@ -300,18 +310,37 @@ impl HubBotLlmClient {
         } else {
             credential
         };
-        Self::new(
+        Ok(Self::new(
             config.canonical_provider(),
             config.model.clone(),
             config.base_url.clone(),
             credential,
-            DEFAULT_TURN_TIMEOUT,
-        )
+            env_secs(ENV_TIMEOUT_SECS).unwrap_or(DEFAULT_NON_STREAM_TIMEOUT),
+        )?
+        .with_streaming(streaming_from_env_and_endpoint(
+            &config.canonical_provider(),
+            &config.base_url,
+        ))
+        .with_idle_timeout(env_secs(ENV_IDLE_TIMEOUT_SECS).unwrap_or(DEFAULT_STREAM_IDLE_TIMEOUT)))
     }
 
-    /// Override the per-turn timeout.
+    /// Override the per-turn (non-streaming) timeout. `Duration::ZERO`
+    /// disables the wall-clock cutoff entirely (unlimited).
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// Enable or disable SSE streaming completions.
+    pub fn with_streaming(mut self, streaming: bool) -> Self {
+        self.streaming = streaming;
+        self
+    }
+
+    /// Override the per-chunk streaming idle timeout. `Duration::ZERO`
+    /// disables the idle cutoff entirely (unlimited).
+    pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
         self
     }
 
@@ -329,6 +358,11 @@ impl HubBotLlmClient {
     /// cancellation aborts the underlying HTTP request; each call takes its
     /// own [`CancellationToken`], so independent work sessions never share a
     /// cancellation lifecycle accidentally.
+    /// Run one completion turn, streaming or not depending on
+    /// configuration. Streaming turns apply a per-chunk idle timeout (every
+    /// received chunk resets it, so an actively thinking/streaming model is
+    /// never cut off by a wall clock); non-streaming turns apply the
+    /// configured total timeout, or none at all when it is zero.
     pub async fn complete(
         &self,
         messages: &[LlmMessage],
@@ -340,13 +374,27 @@ impl HubBotLlmClient {
             return Err(LlmError::Cancelled);
         }
         let request = self.build_request(messages, tools, max_tokens)?;
+        if self.streaming {
+            return self.call_provider_streaming(request, &cancellation).await;
+        }
         let call = self.call_provider(request);
+        if self.timeout.is_zero() {
+            let outcome = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(LlmError::Cancelled),
+                outcome = call => outcome
+                    .map(|response| self.convert_response(response))
+                    .map_err(|error| self.provider_error(error)),
+            };
+            return outcome;
+        }
+        let timeout = self.timeout;
         let result = tokio::select! {
             biased;
             _ = cancellation.cancelled() => Err(LlmError::Cancelled),
-            outcome = tokio::time::timeout(self.timeout, call) => {
+            outcome = tokio::time::timeout(timeout, call) => {
                 match outcome {
-                    Err(_) => Err(LlmError::Timeout { milliseconds: self.timeout.as_millis() as u64 }),
+                    Err(_) => Err(LlmError::Timeout { milliseconds: timeout.as_millis() as u64 }),
                     Ok(Err(error)) => Err(self.provider_error(error)),
                     Ok(Ok(response)) => Ok(self.convert_response(response)),
                 }
@@ -452,6 +500,119 @@ impl HubBotLlmClient {
         }
     }
 
+    /// Streamed completion loop: each received chunk resets the idle timer,
+    /// so there is no wall-clock limit while the model is actively
+    /// streaming. A stall longer than `idle_timeout` (when nonzero) fails
+    /// with [`LlmError::Timeout`]; cancellation aborts mid-stream.
+    async fn call_provider_streaming(
+        &self,
+        request: CompletionRequest,
+        cancellation: &CancellationToken,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let mut stream = self.open_provider_stream(request)?;
+        loop {
+            let next = if self.idle_timeout.is_zero() {
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(LlmError::Cancelled),
+                    item = stream.next() => item,
+                }
+            } else {
+                let idle_timeout = self.idle_timeout;
+                tokio::select! {
+                    biased;
+                    _ = cancellation.cancelled() => return Err(LlmError::Cancelled),
+                    outcome = tokio::time::timeout(idle_timeout, stream.next()) => {
+                        match outcome {
+                            Ok(item) => item,
+                            Err(_) => {
+                                return Err(LlmError::Timeout {
+                                    milliseconds: idle_timeout.as_millis() as u64,
+                                })
+                            }
+                        }
+                    }
+                }
+            };
+            match next {
+                // End of stream: fold the streamed reply into a response.
+                None => break,
+                // Any chunk (text, reasoning, usage event, …) resets the timer
+                // simply by arriving: the next loop iteration re-arms it.
+                Some(Ok(_item)) => continue,
+                Some(Err(error)) => return Err(self.provider_error(error)),
+            }
+        }
+        let response = stream
+            .finish()
+            .await
+            .map_err(|error| self.provider_error(error))?;
+        Ok(self.convert_response(response))
+    }
+
+    /// Open a provider stream. `Model::stream` returns its initial error
+    /// synchronously; later failures arrive in-band as the stream's last
+    /// item.
+    fn open_provider_stream(
+        &self,
+        request: CompletionRequest,
+    ) -> Result<CompletionStream, LlmError> {
+        match self.kind {
+            ProviderKind::OpenAiCompatible => {
+                let dialect = if self.provider == "zai" {
+                    &ZAI_CODING
+                } else {
+                    &OPENAI
+                };
+                let mut config = OpenAIConfig::with_key(dialect, self.credential.clone());
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(self.base_url.clone());
+                }
+                config
+                    .client()
+                    .chat(self.model.clone())
+                    .stream(request)
+                    .map_err(|error| self.provider_error(error))
+            }
+            ProviderKind::Anthropic => {
+                let mut config = AnthropicConfig::new(self.credential.clone());
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(&self.base_url);
+                }
+                config
+                    .client()
+                    .completion(self.model.clone())
+                    .stream(request)
+                    .map_err(|error| self.provider_error(error))
+            }
+            ProviderKind::Gemini => {
+                let mut config = GeminiConfig::new(self.credential.clone());
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(self.base_url.clone());
+                }
+                config
+                    .client()
+                    .completion(self.model.clone())
+                    .stream(request)
+                    .map_err(|error| self.provider_error(error))
+            }
+            ProviderKind::Ollama => {
+                let mut config = OllamaConfig::new();
+                if !self.base_url.is_empty() {
+                    config = config.with_base_url(ollama_root_url(&self.base_url));
+                }
+                if !self.credential.trim().is_empty() {
+                    config = config.with_api_key(self.credential.clone());
+                }
+                config
+                    .client()
+                    .completion(self.model.clone())
+                    .stream(request)
+                    .map_err(|error| self.provider_error(error))
+            }
+        }
+    }
+
     fn convert_response(&self, response: CompletionResponse) -> LlmTurnResponse {
         let mut text = String::new();
         let mut tool_calls = Vec::new();
@@ -490,12 +651,61 @@ fn ollama_root_url(base_url: &str) -> String {
     trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_owned()
 }
 
+/// Whether a base URL points at a loopback (mock/local) endpoint.
+fn is_loopback_endpoint(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    if trimmed.is_empty() {
+        // Empty means the provider default (a local ocx-proxy or Ollama).
+        return true;
+    }
+    let host = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed)
+        .split(['/', ':'])
+        .find(|part| !part.is_empty())
+        .unwrap_or_default();
+    host.eq_ignore_ascii_case("localhost")
+        || host == "127.0.0.1"
+        || host == "[::1]"
+        || host == "::1"
+}
+
+/// Streaming default for `from_config`: real remote endpoints stream;
+/// loopback mock servers (and Ollama) stay non-streaming for full JSON-mock
+/// compatibility, unless `HUBBOT_LLM_STREAMING=1` forces streaming on.
+fn streaming_from_env_and_endpoint(provider: &str, base_url: &str) -> bool {
+    if std::env::var(ENV_STREAMING)
+        .map(|value| value.trim() == "1")
+        .unwrap_or(false)
+    {
+        return true;
+    }
+    if provider == "ollama" {
+        return false;
+    }
+    !is_loopback_endpoint(base_url)
+}
+
+/// Parse an unsigned-seconds env override; invalid values are ignored with a
+/// warning. `0` is honored (it disables the timeout).
+fn env_secs(name: &str) -> Option<Duration> {
+    let raw = std::env::var(name).ok()?;
+    match raw.trim().parse::<u64>() {
+        Ok(secs) => Some(Duration::from_secs(secs)),
+        Err(error) => {
+            tracing::warn!(env = name, %error, "ignoring invalid duration override");
+            None
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::MockHttpServer;
     use serde_json::json;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::task::JoinHandle;
 
@@ -980,5 +1190,178 @@ mod tests {
             .expect("normal response");
         assert_eq!(normal.text, "루틴이 정상 실행되었습니다.");
         assert!(!normal.truncated);
+    }
+
+    /// Raw SSE mock server: emits `data:` frames on `POST
+    /// /v1/chat/completions` according to `script` — one (delay-before,
+    /// frame) pair at a time — then either stalls forever (`stall = true`)
+    /// or closes the connection.
+    async fn start_sse_server(
+        script: Vec<(Duration, String)>,
+        stall: bool,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let script = script.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 8192];
+                    // Drain the request head + body, then stream SSE frames.
+                    let _ = socket.read(&mut buf).await;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for (delay, frame) in script {
+                        tokio::time::sleep(delay).await;
+                        let event = format!("data: {frame}\n\n");
+                        if socket.write_all(event.as_bytes()).await.is_err() {
+                            return;
+                        }
+                    }
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}/v1"), task)
+    }
+
+    fn sse_chunk(content: &str, finish_reason: Value) -> String {
+        json!({
+            "id":"chatcmpl-stream",
+            "object":"chat.completion.chunk",
+            "created":0,
+            "model":"glm-5.3",
+            "choices":[{
+                "index":0,
+                "delta":{"content":content},
+                "finish_reason":finish_reason
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn streaming_succeeds_past_idle_timeout_while_chunks_arrive() {
+        // 5 chunks spaced 120ms apart (600ms total, well past one 260ms
+        // idle window): every arriving chunk must reset the idle timer, so
+        // the streamed reply completes with zero wall-clock cutoff.
+        let pieces = ["허", "브", "봇", " 정", "상"];
+        let mut script = Vec::new();
+        for (index, piece) in pieces.iter().enumerate() {
+            let finish = if index + 1 == pieces.len() {
+                Value::String("stop".to_owned())
+            } else {
+                Value::Null
+            };
+            script.push((Duration::from_millis(120), sse_chunk(piece, finish)));
+        }
+        script.push((Duration::ZERO, "[DONE]".to_owned()));
+        let (base_url, server_task) = start_sse_server(script, false).await;
+        let client = openai_client(base_url, Duration::from_secs(30))
+            .with_streaming(true)
+            .with_idle_timeout(Duration::from_millis(260));
+        let response = client
+            .complete(
+                &[LlmMessage::user("상태 스트리밍으로 알려줘")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("streamed completion");
+        assert_eq!(response.text, "허브봇 정상");
+        assert!(!response.truncated);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_aborts_on_true_idle_stall() {
+        // Headers + one chunk, then a permanent stall: the 150ms idle timeout
+        // must abort the call quickly with LlmError::Timeout.
+        let script = vec![(Duration::from_millis(10), sse_chunk("시", Value::Null))];
+        let (base_url, server_task) = start_sse_server(script, true).await;
+        let client = openai_client(base_url, Duration::from_secs(30))
+            .with_streaming(true)
+            .with_idle_timeout(Duration::from_millis(150));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user(" stall")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("idle stall must time out");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn streaming_respects_cancellation_token() {
+        // A long idle window, but the token cancels mid-stream: the call
+        // must end immediately with LlmError::Cancelled.
+        let script = vec![(Duration::from_millis(10), sse_chunk("가", Value::Null))];
+        let (base_url, server_task) = start_sse_server(script, true).await;
+        let client = openai_client(base_url, Duration::from_secs(30))
+            .with_streaming(true)
+            .with_idle_timeout(Duration::from_secs(30));
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            cancel.cancel();
+        });
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(&[LlmMessage::user("cancel mid-stream")], &[], None, token)
+            .await
+            .expect_err("cancelled mid-stream");
+        assert_eq!(error, LlmError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_disables_non_streaming_cutoff() {
+        // Duration::ZERO means unlimited: a normal (non-streaming) call
+        // completes cleanly with no wall-clock cutoff in play at all.
+        let server = MockHttpServer::start(|_| {
+            (
+                200,
+                json!({
+                    "id":"chatcmpl-zero-timeout",
+                    "object":"chat.completion",
+                    "created":0,
+                    "model":"glm-5.3",
+                    "choices":[{
+                        "index":0,
+                        "message":{"role":"assistant","content":"무한한 대기 후 정상 완료."},
+                        "finish_reason":"stop"
+                    }],
+                    "usage":{"prompt_tokens":5,"completion_tokens":6,"total_tokens":11}
+                }),
+            )
+        })
+        .await;
+        let client = openai_client(server.url("/v1"), Duration::ZERO);
+        let response = client
+            .complete(
+                &[LlmMessage::user("천천히 답해도 돼")],
+                &[],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("unlimited-timeout completion");
+        assert_eq!(response.text, "무한한 대기 후 정상 완료.");
     }
 }
