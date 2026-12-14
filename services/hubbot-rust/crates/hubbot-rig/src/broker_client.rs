@@ -7,14 +7,39 @@ use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
 
+/// Current wall-clock context reported by the broker for the signed-in user.
+///
+/// All fields are additive and default-empty so older broker payloads keep
+/// deserializing; the engine falls back to UTC when `formatted` is missing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurrentTimeContext {
+    #[serde(default)]
+    pub iso_utc: String,
+    #[serde(default)]
+    pub timezone: String,
+    #[serde(default)]
+    pub local_date: String,
+    #[serde(default)]
+    pub local_time: String,
+    #[serde(default)]
+    pub weekday: String,
+    #[serde(default)]
+    pub utc_offset: String,
+    #[serde(default)]
+    pub formatted: String,
+}
+
 const DEFAULT_BROKER_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Typed context bundle exposed by the Bun broker for HubBot's internal use.
 ///
 /// Resource rows intentionally remain JSON values: the Bun broker is the
 /// authoritative schema owner and evolves those row shapes independently.
-/// The top-level contract itself is fixed and typed.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// The top-level contract itself is fixed and typed. `user_timezone` and
+/// `resolved_timezone` are lifted out of the broker's nested `config` object
+/// at deserialization time so they survive without re-schemaing
+/// [`HubBotConfig`].
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BrokerContext {
     #[serde(default)]
     pub config: HubBotConfig,
@@ -42,6 +67,83 @@ pub struct BrokerContext {
     pub hub_settings: Value,
     #[serde(default)]
     pub dossiers: Vec<Value>,
+    #[serde(default)]
+    pub current_time: Option<CurrentTimeContext>,
+    #[serde(default)]
+    pub user_timezone: String,
+    #[serde(default)]
+    pub resolved_timezone: String,
+}
+
+/// Deserialization shadow capturing the nested `config.user_timezone` /
+/// `config.resolved_timezone` strings before the config object is typed.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct RawBrokerContext {
+    config: Value,
+    mode: String,
+    peers: Vec<Value>,
+    tasks: Vec<Value>,
+    rooms: Vec<Value>,
+    memories: Vec<Value>,
+    skills: Vec<Value>,
+    routines: Vec<Value>,
+    briefing: Value,
+    recent_messages: Vec<Value>,
+    pending_approvals: Vec<Value>,
+    hub_settings: Value,
+    dossiers: Vec<Value>,
+    current_time: Option<CurrentTimeContext>,
+    user_timezone: String,
+    resolved_timezone: String,
+}
+
+fn config_timezone(config: &Value, key: &str) -> Option<String> {
+    config
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+impl<'de> Deserialize<'de> for BrokerContext {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = RawBrokerContext::deserialize(deserializer)?;
+        let config = serde_json::from_value::<HubBotConfig>(raw.config.clone())
+            .map_err(serde::de::Error::custom)?;
+        let user_timezone = if raw.user_timezone.trim().is_empty() {
+            config_timezone(&raw.config, "user_timezone").unwrap_or_default()
+        } else {
+            raw.user_timezone
+        };
+        let resolved_timezone = if raw.resolved_timezone.trim().is_empty() {
+            config_timezone(&raw.config, "resolved_timezone").unwrap_or_default()
+        } else {
+            raw.resolved_timezone
+        };
+        Ok(Self {
+            config,
+            mode: raw.mode,
+            peers: raw.peers,
+            tasks: raw.tasks,
+            rooms: raw.rooms,
+            memories: raw.memories,
+            skills: raw.skills,
+            routines: raw.routines,
+            briefing: raw.briefing,
+            recent_messages: raw.recent_messages,
+            pending_approvals: raw.pending_approvals,
+            hub_settings: raw.hub_settings,
+            dossiers: raw.dossiers,
+            current_time: raw.current_time,
+            user_timezone,
+            resolved_timezone,
+        })
+    }
 }
 
 impl Default for BrokerContext {
@@ -60,7 +162,49 @@ impl Default for BrokerContext {
             pending_approvals: Vec::new(),
             hub_settings: Value::Null,
             dossiers: Vec::new(),
+            current_time: None,
+            user_timezone: String::new(),
+            resolved_timezone: String::new(),
         }
+    }
+}
+
+impl BrokerContext {
+    /// Prompt block anchoring every date/time interpretation on the user's
+    /// current local time. Prefers the broker's formatted current-time
+    /// string; otherwise falls back to a clean UTC timestamp so no
+    /// region-specific assumption is ever hardcoded.
+    pub fn formatted_current_time_block(&self) -> String {
+        if let Some(ct) = &self.current_time
+            && !ct.formatted.trim().is_empty()
+        {
+            return format!(
+                "[현재 기준 시각] {} — 모든 UTC 기록과 과거 메모의 '오늘/내일'은 반드시 이 사용자 기준 시각·날짜로 환산해 해석·보고하세요.",
+                ct.formatted.trim()
+            );
+        }
+        let utc_str = chrono::Utc::now().format("%Y-%m-%d (%a) %H:%M UTC (+00:00)");
+        format!(
+            "[현재 기준 시각] {utc_str} — 모든 기록과 상대 날짜('오늘/내일')는 이 기준 시각으로 환산해 해석·보고하세요."
+        )
+    }
+
+    /// The most specific non-empty user timezone available: the broker's
+    /// current-time timezone, the resolved config timezone, then the raw
+    /// user-configured timezone. `None` when nothing is known.
+    pub fn effective_user_timezone(&self) -> Option<String> {
+        [
+            self.current_time
+                .as_ref()
+                .map(|ct| ct.timezone.as_str())
+                .unwrap_or_default(),
+            self.resolved_timezone.as_str(),
+            self.user_timezone.as_str(),
+        ]
+        .into_iter()
+        .map(str::trim)
+        .find(|timezone| !timezone.is_empty())
+        .map(str::to_owned)
     }
 }
 
@@ -1191,5 +1335,63 @@ mod tests {
             BrokerClient::new("https://example.com", TOKEN),
             Err(BrokerError::NonLoopbackBaseUrl)
         ));
+    }
+
+    #[test]
+    fn current_time_block_prefers_broker_formatted_time_and_falls_back_to_utc() {
+        let with_time = serde_json::from_value::<BrokerContext>(json!({
+            "config": {},
+            "current_time": {
+                "iso_utc": "2026-02-03T01:02:03Z",
+                "timezone": "America/New_York",
+                "formatted": "2026-02-02 (Mon) 20:02 EST (-05:00)"
+            }
+        }))
+        .expect("context with current_time");
+        let block = with_time.formatted_current_time_block();
+        assert!(block.starts_with("[현재 기준 시각] 2026-02-02 (Mon) 20:02 EST (-05:00)"));
+        assert!(block.contains("사용자 기준 시각"));
+
+        let without_time =
+            serde_json::from_value::<BrokerContext>(json!({"config": {}})).expect("context");
+        let fallback = without_time.formatted_current_time_block();
+        assert!(fallback.starts_with("[현재 기준 시각] "));
+        assert!(fallback.contains(" UTC (+00:00) "));
+        assert!(!fallback.contains("Asia/Seoul"));
+        assert!(!fallback.contains("사용자 기준 시각·날짜"));
+    }
+
+    #[test]
+    fn effective_user_timezone_prefers_current_time_then_resolved_then_user() {
+        let from_current_time = serde_json::from_value::<BrokerContext>(json!({
+            "config": {"user_timezone": "Europe/Berlin", "resolved_timezone": "Europe/Berlin"},
+            "current_time": {"timezone": "America/New_York", "formatted": "now"}
+        }))
+        .expect("context");
+        assert_eq!(
+            from_current_time.effective_user_timezone(),
+            Some("America/New_York".to_owned())
+        );
+
+        let from_config = serde_json::from_value::<BrokerContext>(json!({
+            "config": {"user_timezone": "Europe/Berlin", "resolved_timezone": "Europe/Paris"}
+        }))
+        .expect("context");
+        assert_eq!(
+            from_config.effective_user_timezone(),
+            Some("Europe/Paris".to_owned())
+        );
+
+        let user_only = serde_json::from_value::<BrokerContext>(json!({
+            "config": {"user_timezone": "Europe/Berlin"}
+        }))
+        .expect("context");
+        assert_eq!(
+            user_only.effective_user_timezone(),
+            Some("Europe/Berlin".to_owned())
+        );
+
+        let empty = BrokerContext::default();
+        assert_eq!(empty.effective_user_timezone(), None);
     }
 }

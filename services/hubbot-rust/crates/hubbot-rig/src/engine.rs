@@ -2566,6 +2566,7 @@ impl HubBotEngine {
                 peers,
                 &context.rooms,
             ),
+            current_time_block: context.formatted_current_time_block(),
         })
     }
 
@@ -3596,9 +3597,14 @@ pub fn should_offload_to_work_session(user_message: &str, voice_call: bool) -> O
         "돌며",
         "순회",
     ];
+    /// Fleet-wide summary/collection words. These offload ONLY when a
+    /// fleet-scope word is also present, so a single-bot "헌터 상태 종합해줘"
+    /// or a plain "간단히 브리핑해줘" never leaves the ChatSession.
+    const FLEET_SUMMARY_WORDS: [&str; 3] = ["종합", "전수", "일괄"];
     let has_fleet_scope = FLEET_SCOPE_WORDS.iter().any(|word| text.contains(word));
     let has_outreach = OUTREACH_VERBS.iter().any(|verb| text.contains(verb));
-    if has_fleet_scope && has_outreach {
+    let has_fleet_summary = FLEET_SUMMARY_WORDS.iter().any(|word| text.contains(word));
+    if has_fleet_scope && (has_outreach || has_fleet_summary) {
         return Some(offload_title(text));
     }
     None
@@ -6818,6 +6824,22 @@ mod tests {
         // outreach without fleet scope.
         assert!(should_offload_to_work_session("전체 봇 상태 알려줘", false).is_none());
         assert!(should_offload_to_work_session("시스에게 상황 물어봐줘", false).is_none());
+
+        // Fleet-wide summary words (종합/전수/일괄) offload ONLY together with
+        // a fleet-scope word.
+        assert!(
+            should_offload_to_work_session(
+                "오늘 아침에 전체 봇에서 실행되고 보고된 것들 종합해서 말해줘.",
+                false
+            )
+            .is_some()
+        );
+        assert!(
+            should_offload_to_work_session("모든 봇 결과 일괄 정리해서 알려줘", false).is_some()
+        );
+        assert!(should_offload_to_work_session("오늘 일정 요약해줘", false).is_none());
+        assert!(should_offload_to_work_session("헌터 상태 종합해줘", false).is_none());
+        assert!(should_offload_to_work_session("간단히 브리핑해줘", false).is_none());
     }
 
     #[test]
