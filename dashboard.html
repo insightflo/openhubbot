@@ -2834,6 +2834,10 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  --sched-today-tint:rgba(145,182,255,.11);
  --sched-card-bg:#172132;
  --sched-card-selected:#20365c;
+ --sched-card-stroke:#31425c;
+ --sched-card-tri:#475569;
+ --sched-card-shadow:rgba(2,6,23,.32);
+ --sched-card-hover-shadow:rgba(2,6,23,.48);
  --sched-danger:#fb7185;
  --sched-danger-bg:rgba(251,113,133,.14);
  --sched-status-pending:#60a5fa;
@@ -2881,6 +2885,10 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  --sched-today-tint:rgba(36,95,194,.09);
  --sched-card-bg:#ffffff;
  --sched-card-selected:#eaf0fb;
+ --sched-card-stroke:#cbd5e1;
+ --sched-card-tri:#cbd5e1;
+ --sched-card-shadow:rgba(15,23,42,.06);
+ --sched-card-hover-shadow:rgba(15,23,42,.12);
  --sched-danger:#be123c;
  --sched-danger-bg:rgba(190,18,60,.10);
  --sched-status-pending:#245fc2;
@@ -2960,12 +2968,13 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-day-band{grid-row:1;display:flex;align-items:center;padding:0 8px;border-bottom:1px solid var(--sched-grid-line);border-left:2px solid var(--sched-border-strong);background:var(--sched-axis-bg)}
 .sched-day-band:first-child{border-left:0}
 .sched-day-band.is-today-day{background:var(--sched-today-tint)}
-.sched-day-badge{position:sticky;left:calc(var(--sched-bot-col,196px) + 10px);display:inline-flex;align-items:center;gap:5px;padding:1px 8px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:750;color:var(--sched-soft);white-space:nowrap;font-variant-numeric:tabular-nums}
+.sched-day-badge{position:sticky;left:calc(var(--sched-bot-col,196px) + 10px);display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:750;color:var(--sched-soft);white-space:nowrap;font-variant-numeric:tabular-nums}
 .sched-day-band.is-today-day .sched-day-badge{background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
 .sched-time-axis-cell{display:flex;align-items:center;justify-content:flex-start;padding:0 8px;border-right:1px solid var(--sched-grid-line);font-size:11px;font-weight:700;color:var(--sched-muted);white-space:nowrap}
 .sched-timeline-frame[data-sched-view="day"] .sched-time-axis-cell{grid-row:2}
 .sched-time-axis-cell.is-workhour{background:var(--sched-work-tint);color:var(--sched-soft)}
 .sched-time-axis-cell.is-today{background:var(--sched-today-tint);color:var(--sched-text)}
+.sched-time-axis-cell.is-today .sched-axis-today-pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:var(--sched-accent);color:var(--sched-accent-text);font-weight:750}
 .sched-time-axis-cell.is-day-boundary{border-left:2px solid var(--sched-border-strong);color:var(--sched-text);font-weight:800}
 .sched-time-axis-cell.is-peek-day{opacity:.72;background:var(--sched-weekend-tint)}
 .sched-bot-rows{position:sticky;left:0;z-index:5;grid-column:1;grid-row:2;background:var(--sched-resource-bg);border-right:1px solid var(--sched-border)}
@@ -2973,7 +2982,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-bot-row-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
 .sched-bot-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:700}
 .sched-bot-meta{font-size:11px;color:var(--sched-muted)}
-.sched-bot-count{margin-left:auto;padding:2px 6px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:10.5px;font-weight:750;color:var(--sched-muted)}
+.sched-bot-count{margin-left:auto;display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:0 6px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:750;color:var(--sched-soft);flex:0 0 auto}
 .sched-grid{position:relative;grid-column:2;grid-row:2;min-height:100%}
 .sched-grid-row{position:relative;min-height:74px;border-bottom:1px solid var(--sched-grid-line)}
 .sched-grid-row.is-workhour{background:var(--sched-work-tint)}
@@ -2982,19 +2991,30 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-slot.is-peek-day{background:var(--sched-weekend-tint)}
 .sched-now-line{position:absolute;top:52px;bottom:0;width:2px;background:var(--sched-danger);z-index:7;pointer-events:none}
 .sched-now-pill{position:sticky;top:58px;display:inline-block;margin-left:4px;padding:3px 7px;border-radius:999px;background:var(--sched-danger);color:#fff;font-size:10.5px;font-weight:800;box-shadow:0 4px 14px rgba(0,0,0,.25)}
-.sched-card{position:absolute;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:3px;height:56px;min-height:56px;padding:5px 8px 5px 10px;border:1px solid var(--card-border,var(--sched-border));border-radius:8px;background:var(--sched-card-bg);color:var(--sched-text);text-align:left;font:inherit;cursor:pointer;overflow:hidden;box-shadow:inset 3px 0 0 var(--card-status,var(--sched-accent)),var(--klic-shadow-sm)}
-.sched-card:hover{border-color:var(--card-status,var(--sched-accent))}
-.sched-card.is-selected{background:var(--sched-card-selected);border-color:var(--card-status,var(--sched-accent));box-shadow:inset 3px 0 0 var(--card-status,var(--sched-accent)),0 0 0 2px var(--card-border,var(--sched-border-strong))}
-.sched-card-head{display:flex;align-items:center;gap:5px;min-width:0;line-height:1.2;flex:0 0 auto}
-.sched-card-status-dot{width:6px;height:6px;border-radius:999px;background:var(--card-status,var(--sched-accent));flex:0 0 auto}
+.sched-card{position:absolute;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:2px;height:56px;min-height:56px;padding:5px 14px 4px 11px;border:0;border-radius:0;background:transparent;color:var(--sched-text);text-align:left;font:inherit;cursor:pointer;overflow:hidden;filter:drop-shadow(0 1px 2px var(--sched-card-shadow));transition:transform 140ms cubic-bezier(0.22,1,0.36,1)}
+.sched-card:hover{transform:translateY(-2px);filter:drop-shadow(0 8px 16px var(--sched-card-hover-shadow))}
+.sched-card.is-selected{filter:drop-shadow(0 4px 10px var(--sched-card-hover-shadow))}
+.sched-chamfer-svg{position:absolute;inset:0;width:100%;height:100%;pointer-events:none;z-index:0;display:block;overflow:visible}
+.sched-chamfer-bg{fill:var(--sched-card-bg);stroke:var(--sched-card-stroke);stroke-width:1.15}
+.sched-card.is-selected .sched-chamfer-bg,.sched-agenda-card.is-selected .sched-chamfer-bg{fill:var(--sched-card-selected)}
+.sched-chamfer-hover{fill:none;stroke:var(--sched-card-accent,var(--card-status,var(--sched-accent)));stroke-width:1.55;opacity:0;transition:opacity 140ms ease}
+.sched-card:hover .sched-chamfer-hover,.sched-card.is-selected .sched-chamfer-hover,.sched-agenda-card:hover .sched-chamfer-hover,.sched-agenda-card.is-selected .sched-chamfer-hover{opacity:1}
+.sched-chamfer-tri{fill:var(--sched-card-tri)}
+.sched-chamfer-tri-active{fill:var(--sched-card-accent,var(--card-status,var(--sched-accent)));opacity:0;transition:opacity 140ms ease}
+.sched-card:hover .sched-chamfer-tri-active,.sched-card.is-selected .sched-chamfer-tri-active,.sched-agenda-card:hover .sched-chamfer-tri-active,.sched-agenda-card.is-selected .sched-chamfer-tri-active{opacity:1}
+.sched-card-head{position:relative;z-index:1;display:flex;align-items:center;gap:5px;min-width:0;line-height:1.2;flex:0 0 auto}
+.sched-card-status-dot{position:relative;display:inline-block;width:6px;height:6px;border-radius:999px;background:var(--sched-card-accent,var(--card-status,var(--sched-accent)));flex:0 0 auto}
+.sched-radar-ring{position:absolute;inset:0;border-radius:999px;border:1.5px solid var(--sched-card-accent,var(--card-status,var(--sched-accent)));opacity:0;pointer-events:none;box-sizing:border-box}
+.sched-card:hover .sched-radar-ring,.sched-card.is-selected .sched-radar-ring,.sched-agenda-card:hover .sched-radar-ring,.sched-agenda-card.is-selected .sched-radar-ring{animation:schedRadarPulse 1.4s cubic-bezier(0,0,0.2,1) infinite}
+@keyframes schedRadarPulse{0%{transform:scale(1);opacity:.75}100%{transform:scale(2.6);opacity:0}}
 .sched-card-time{flex:0 0 auto;font-size:10.5px;font-weight:750;color:var(--sched-soft)}
 .sched-card-theme{flex:1 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:10.5px;font-weight:600;color:var(--sched-muted)}
-.sched-card-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:12.5px;font-weight:600;line-height:1.3;word-break:keep-all;color:var(--sched-text)}
+.sched-card-title{position:relative;z-index:1;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:12.5px;font-weight:650;line-height:1.25;word-break:keep-all;color:var(--sched-text)}
 .sched-card-deferred{flex:0 0 auto;font-size:11px;color:var(--sched-status-deferred);font-weight:800}
-.sched-st-pending{--card-status:var(--sched-status-pending);--card-border:var(--sched-status-pending-border)}
-.sched-st-done{--card-status:var(--sched-status-done);--card-border:var(--sched-status-done-border)}
-.sched-st-hold{--card-status:var(--sched-status-hold);--card-border:var(--sched-status-hold-border)}
-.sched-st-deferred{--card-status:var(--sched-status-deferred);--card-border:var(--sched-status-deferred-border)}
+.sched-st-pending{--card-status:var(--sched-status-pending);--card-border:var(--sched-status-pending-border);--sched-card-accent:var(--sched-status-pending)}
+.sched-st-done{--card-status:var(--sched-status-done);--card-border:var(--sched-status-done-border);--sched-card-accent:var(--sched-status-done)}
+.sched-st-hold{--card-status:var(--sched-status-hold);--card-border:var(--sched-status-hold-border);--sched-card-accent:var(--sched-status-hold)}
+.sched-st-deferred{--card-status:var(--sched-status-deferred);--card-border:var(--sched-status-deferred-border);--sched-card-accent:var(--sched-status-deferred)}
 .sched-empty-state{position:absolute;inset:72px 24px 24px calc(var(--sched-bot-col,196px) + 24px);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;border:1px dashed var(--sched-border);border-radius:14px;background:var(--sched-surface-soft);text-align:center;padding:24px;z-index:4}
 .sched-empty-state h2{margin:0;font-size:15px;color:var(--sched-text)}
 .sched-empty-state p{margin:0;max-width:440px;font-size:12.5px;line-height:1.5;color:var(--sched-muted)}
@@ -3007,17 +3027,17 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-agenda-today-pill{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;background:var(--sched-accent);color:var(--sched-accent-text);font-size:10.5px;font-weight:800}
 .sched-agenda-day-count{font-size:11px;font-weight:750;color:var(--sched-muted);font-variant-numeric:tabular-nums}
 .sched-agenda-list{display:flex;flex-direction:column;gap:8px}
-.sched-agenda-card{width:100%;display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:11px 12px 11px 14px;border:1px solid var(--card-border,var(--sched-border));border-radius:12px;background:var(--sched-card-bg);color:var(--sched-text);text-align:left;font:inherit;cursor:pointer;box-shadow:inset 3px 0 0 var(--card-status,var(--sched-accent)),var(--klic-shadow-sm);min-height:56px}
-.sched-agenda-card:hover{border-color:var(--card-status,var(--sched-accent))}
-.sched-agenda-card.is-selected{background:var(--sched-card-selected);border-color:var(--card-status,var(--sched-accent));box-shadow:inset 3px 0 0 var(--card-status,var(--sched-accent)),0 0 0 2px var(--card-border,var(--sched-border-strong))}
+.sched-agenda-card{position:relative;width:100%;display:flex;flex-direction:column;align-items:stretch;gap:6px;padding:11px 16px 11px 14px;border:0;border-radius:0;background:transparent;color:var(--sched-text);text-align:left;font:inherit;cursor:pointer;overflow:hidden;min-height:56px;filter:drop-shadow(0 1px 2px var(--sched-card-shadow));transition:transform 140ms cubic-bezier(0.22,1,0.36,1)}
+.sched-agenda-card:hover{transform:translateY(-2px);filter:drop-shadow(0 6px 14px var(--sched-card-hover-shadow))}
+.sched-agenda-card.is-selected{filter:drop-shadow(0 4px 10px var(--sched-card-hover-shadow))}
 .sched-agenda-card:focus-visible{outline:2px solid var(--sched-focus);outline-offset:2px}
-.sched-agenda-card-top{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.sched-agenda-card-top{position:relative;z-index:1;display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
 .sched-agenda-time{font-size:11.5px;font-weight:750;color:var(--sched-soft);font-variant-numeric:tabular-nums}
 .sched-agenda-bot{display:inline-flex;align-items:center;gap:5px;padding:2px 7px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:700;color:var(--sched-text)}
 .sched-agenda-theme{display:inline-flex;align-items:center;padding:2px 7px;border-radius:999px;background:var(--sched-today-tint);border:1px solid var(--sched-border-strong);font-size:11px;font-weight:700;color:var(--sched-accent);max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sched-agenda-deferred{margin-left:auto;font-size:11.5px;font-weight:800;color:var(--sched-status-deferred)}
-.sched-agenda-title{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:14px;font-weight:750;line-height:1.35;word-break:keep-all;color:var(--sched-text)}
-.sched-agenda-why{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1.4;color:var(--sched-muted)}
+.sched-agenda-title{position:relative;z-index:1;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:14px;font-weight:750;line-height:1.35;word-break:keep-all;color:var(--sched-text)}
+.sched-agenda-why{position:relative;z-index:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;line-height:1.4;color:var(--sched-muted)}
 .sched-agenda-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;margin:20px 0;padding:24px 18px;border:1px dashed var(--sched-border);border-radius:14px;background:var(--sched-surface-soft);text-align:center}
 .sched-agenda-empty h2{margin:0;font-size:15px;color:var(--sched-text)}
 .sched-agenda-empty p{margin:0;max-width:420px;font-size:12.5px;line-height:1.5;color:var(--sched-muted)}
@@ -3113,6 +3133,8 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 }
 @media (prefers-reduced-motion: reduce){
  .schedule-inspector-drawer{transition:none!important}
+ .sched-card,.sched-agenda-card,.sched-chamfer-hover,.sched-chamfer-tri-active{transition:none!important}
+ .sched-radar-ring{animation:none!important}
 }
 </style>
 </head>
@@ -35344,11 +35366,64 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
   if (layout.height != null) btn.style.height = typeof layout.height === 'number' ? (layout.height + 'px') : String(layout.height);
  }
  btn.style.zIndex = '2';
+ const svgNs = 'http://www.w3.org/2000/svg';
+ const parsedW = layout && typeof layout === 'object'
+  ? (Number.isFinite(Number(layout.widthPx)) ? Number(layout.widthPx) : (typeof layout.width === 'string' && layout.width.endsWith('px') ? parseFloat(layout.width) : NaN))
+  : NaN;
+ const parsedH = layout && typeof layout === 'object'
+  ? (Number.isFinite(Number(layout.heightPx)) ? Number(layout.heightPx) : (typeof layout.height === 'string' && layout.height.endsWith('px') ? parseFloat(layout.height) : (typeof layout.height === 'number' ? layout.height : NaN)))
+  : NaN;
+ const cardW = Number.isFinite(parsedW) && parsedW >= 24 ? Math.round(parsedW * 100) / 100 : 180;
+ const cardH = Number.isFinite(parsedH) && parsedH >= 24 ? Math.round(parsedH * 100) / 100 : 56;
+ const c = 10;
+ const r = 7;
+ const pad = 0.75;
+ const gap = 3;
+ const fmt = n => String(Math.round(n * 100) / 100);
+ const chamferD = [
+  'M ' + fmt(pad + r) + ' ' + fmt(pad),
+  'L ' + fmt(cardW - pad - c) + ' ' + fmt(pad),
+  'L ' + fmt(cardW - pad) + ' ' + fmt(pad + c),
+  'L ' + fmt(cardW - pad) + ' ' + fmt(cardH - pad - r),
+  'Q ' + fmt(cardW - pad) + ' ' + fmt(cardH - pad) + ' ' + fmt(cardW - pad - r) + ' ' + fmt(cardH - pad),
+  'L ' + fmt(pad + r) + ' ' + fmt(cardH - pad),
+  'Q ' + fmt(pad) + ' ' + fmt(cardH - pad) + ' ' + fmt(pad) + ' ' + fmt(cardH - pad - r),
+  'L ' + fmt(pad) + ' ' + fmt(pad + r),
+  'Q ' + fmt(pad) + ' ' + fmt(pad) + ' ' + fmt(pad + r) + ' ' + fmt(pad),
+  'Z',
+ ].join(' ');
+ const triPts = fmt(cardW - c + gap) + ',' + fmt(pad) + ' ' + fmt(cardW - pad) + ',' + fmt(pad) + ' ' + fmt(cardW - pad) + ',' + fmt(c - gap);
+ const chamferSvg = doc.createElementNS(svgNs, 'svg');
+ chamferSvg.setAttribute('class', 'sched-chamfer-svg');
+ chamferSvg.setAttribute('aria-hidden', 'true');
+ chamferSvg.setAttribute('viewBox', '0 0 ' + fmt(cardW) + ' ' + fmt(cardH));
+ chamferSvg.setAttribute('preserveAspectRatio', 'none');
+ const bgPath = doc.createElementNS(svgNs, 'path');
+ bgPath.setAttribute('class', 'sched-chamfer-bg');
+ bgPath.setAttribute('d', chamferD);
+ const hoverPath = doc.createElementNS(svgNs, 'path');
+ hoverPath.setAttribute('class', 'sched-chamfer-hover');
+ hoverPath.setAttribute('d', chamferD);
+ const triIdle = doc.createElementNS(svgNs, 'polygon');
+ triIdle.setAttribute('class', 'sched-chamfer-tri');
+ triIdle.setAttribute('points', triPts);
+ const triActive = doc.createElementNS(svgNs, 'polygon');
+ triActive.setAttribute('class', 'sched-chamfer-tri-active');
+ triActive.setAttribute('points', triPts);
+ chamferSvg.appendChild(bgPath);
+ chamferSvg.appendChild(hoverPath);
+ chamferSvg.appendChild(triIdle);
+ chamferSvg.appendChild(triActive);
+ btn.appendChild(chamferSvg);
  const head = doc.createElement('span');
  head.className = 'sched-card-head';
  const dot = doc.createElement('span');
  dot.className = 'sched-card-status-dot';
  dot.setAttribute('aria-hidden', 'true');
+ const radar = doc.createElement('span');
+ radar.className = 'sched-radar-ring';
+ radar.setAttribute('aria-hidden', 'true');
+ dot.appendChild(radar);
  head.appendChild(dot);
  if (themeText) {
   const themeSpan = doc.createElement('span');
@@ -35900,7 +35975,14 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
     cell.setAttribute('data-day-boundary', '1');
     cell.setAttribute('data-day-badge', col.badgeText);
    }
-   cell.textContent = col.label;
+   if (col.isToday) {
+    const todayPill = doc.createElement('span');
+    todayPill.className = 'sched-axis-today-pill';
+    todayPill.textContent = col.label;
+    cell.appendChild(todayPill);
+   } else {
+    cell.textContent = col.label;
+   }
    axisEl.appendChild(cell);
   }
  }
@@ -36058,8 +36140,10 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
        {
         left: leftPx + 'px',
         width: widthPx + 'px',
+        widthPx,
         top: topPx + 'px',
         height: CARD_HEIGHT + 'px',
+        heightPx: CARD_HEIGHT,
         timeLabel: formatHm(item.startMs),
         tooltip: buildCardTooltip(item),
        },
@@ -36084,13 +36168,16 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
      const leftPx = Math.max(2, Math.min(rawLeftPx, maxLeftPx));
      const widthPx = Math.max(40, Math.min(desiredWidthPx, stripWidthPx - leftPx - 4));
      const topPx = 8 + (Number(item.lane) || 0) * LANE_PITCH;
+     const roundedWidthPx = Math.round(widthPx);
      const card = buildScheduleCardElement(
       item,
       {
        left: Math.round(leftPx) + 'px',
-       width: Math.round(widthPx) + 'px',
+       width: roundedWidthPx + 'px',
+       widthPx: roundedWidthPx,
        top: topPx + 'px',
        height: CARD_HEIGHT + 'px',
+       heightPx: CARD_HEIGHT,
        timeLabel: formatHm(item.startMs),
        tooltip: buildCardTooltip(item),
       },
@@ -36259,6 +36346,10 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
  prepared.sort((a, b) => (a.startMs - b.startMs) || (a.endMs - b.endMs) || String(a.item.id || '').localeCompare(String(b.item.id || '')));
  const totalBotCount = botMap.size;
  const activeBotCount = activeBotIds.size;
+ if (targetEl._schedChamferRO && typeof targetEl._schedChamferRO.disconnect === 'function') {
+  targetEl._schedChamferRO.disconnect();
+  targetEl._schedChamferRO = null;
+ }
  targetEl.replaceChildren();
  if (!prepared.length) {
   const emptyBox = doc.createElement('div');
@@ -36298,6 +36389,56 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
  }
  const dayKeys = [];
  let renderedCards = 0;
+ const svgNs = 'http://www.w3.org/2000/svg';
+ const buildAgendaChamferGeom = (rawW, rawH) => {
+  const w = Math.max(24, Math.round((Number(rawW) || 320) * 100) / 100);
+  const h = Math.max(24, Math.round((Number(rawH) || 76) * 100) / 100);
+  const c = 10;
+  const r = 7;
+  const pad = 0.75;
+  const gap = 3;
+  const fmt = n => String(Math.round(n * 100) / 100);
+  const d = [
+   'M ' + fmt(pad + r) + ' ' + fmt(pad),
+   'L ' + fmt(w - pad - c) + ' ' + fmt(pad),
+   'L ' + fmt(w - pad) + ' ' + fmt(pad + c),
+   'L ' + fmt(w - pad) + ' ' + fmt(h - pad - r),
+   'Q ' + fmt(w - pad) + ' ' + fmt(h - pad) + ' ' + fmt(w - pad - r) + ' ' + fmt(h - pad),
+   'L ' + fmt(pad + r) + ' ' + fmt(h - pad),
+   'Q ' + fmt(pad) + ' ' + fmt(h - pad) + ' ' + fmt(pad) + ' ' + fmt(h - pad - r),
+   'L ' + fmt(pad) + ' ' + fmt(pad + r),
+   'Q ' + fmt(pad) + ' ' + fmt(pad) + ' ' + fmt(pad + r) + ' ' + fmt(pad),
+   'Z',
+  ].join(' ');
+  const pts = fmt(w - c + gap) + ',' + fmt(pad) + ' ' + fmt(w - pad) + ',' + fmt(pad) + ' ' + fmt(w - pad) + ',' + fmt(c - gap);
+  return { w: fmt(w), h: fmt(h), d, pts };
+ };
+ const defaultAgendaGeom = buildAgendaChamferGeom(320, 76);
+ const agendaRo = typeof ResizeObserver === 'function'
+  ? new ResizeObserver(entries => {
+   for (const entry of entries) {
+    const el = entry && entry.target;
+    if (!el || typeof el.querySelector !== 'function') continue;
+    const svgEl = el.querySelector('.sched-chamfer-svg');
+    if (!svgEl) continue;
+    const box = entry && entry.borderBoxSize && entry.borderBoxSize[0];
+    const bw = Math.round(box ? box.inlineSize : (el.offsetWidth || (entry && entry.contentRect ? entry.contentRect.width : 0)));
+    const bh = Math.round(box ? box.blockSize : (el.offsetHeight || (entry && entry.contentRect ? entry.contentRect.height : 0)));
+    if (bw < 24 || bh < 24) continue;
+    const g = buildAgendaChamferGeom(bw, bh);
+    svgEl.setAttribute('viewBox', '0 0 ' + g.w + ' ' + g.h);
+    const bgP = svgEl.querySelector('.sched-chamfer-bg');
+    const hvP = svgEl.querySelector('.sched-chamfer-hover');
+    const trI = svgEl.querySelector('.sched-chamfer-tri');
+    const trA = svgEl.querySelector('.sched-chamfer-tri-active');
+    if (bgP) bgP.setAttribute('d', g.d);
+    if (hvP) hvP.setAttribute('d', g.d);
+    if (trI) trI.setAttribute('points', g.pts);
+    if (trA) trA.setAttribute('points', g.pts);
+   }
+  })
+  : null;
+ if (agendaRo) targetEl._schedChamferRO = agendaRo;
  for (const band of dayBands) {
   if (!band.items.length) continue;
   dayKeys.push(band.dayKey);
@@ -36348,6 +36489,30 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
    if (titleText) ariaParts.push(titleText);
    ariaParts.push(statusLabels[status] || status);
    btn.setAttribute('aria-label', ariaParts.join(' · '));
+   const chamferSvg = doc.createElementNS(svgNs, 'svg');
+   chamferSvg.setAttribute('class', 'sched-chamfer-svg');
+   chamferSvg.setAttribute('aria-hidden', 'true');
+   chamferSvg.setAttribute('viewBox', '0 0 ' + defaultAgendaGeom.w + ' ' + defaultAgendaGeom.h);
+   chamferSvg.setAttribute('preserveAspectRatio', 'none');
+   const bgPath = doc.createElementNS(svgNs, 'path');
+   bgPath.setAttribute('class', 'sched-chamfer-bg');
+   bgPath.setAttribute('d', defaultAgendaGeom.d);
+   bgPath.setAttribute('vector-effect', 'non-scaling-stroke');
+   const hoverPath = doc.createElementNS(svgNs, 'path');
+   hoverPath.setAttribute('class', 'sched-chamfer-hover');
+   hoverPath.setAttribute('d', defaultAgendaGeom.d);
+   hoverPath.setAttribute('vector-effect', 'non-scaling-stroke');
+   const triIdle = doc.createElementNS(svgNs, 'polygon');
+   triIdle.setAttribute('class', 'sched-chamfer-tri');
+   triIdle.setAttribute('points', defaultAgendaGeom.pts);
+   const triActive = doc.createElementNS(svgNs, 'polygon');
+   triActive.setAttribute('class', 'sched-chamfer-tri-active');
+   triActive.setAttribute('points', defaultAgendaGeom.pts);
+   chamferSvg.appendChild(bgPath);
+   chamferSvg.appendChild(hoverPath);
+   chamferSvg.appendChild(triIdle);
+   chamferSvg.appendChild(triActive);
+   btn.appendChild(chamferSvg);
    const topRow = doc.createElement('span');
    topRow.className = 'sched-agenda-card-top';
    const timeEl = doc.createElement('span');
@@ -36359,6 +36524,10 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
    const dot = doc.createElement('span');
    dot.className = 'sched-card-status-dot';
    dot.setAttribute('aria-hidden', 'true');
+   const radar = doc.createElement('span');
+   radar.className = 'sched-radar-ring';
+   radar.setAttribute('aria-hidden', 'true');
+   dot.appendChild(radar);
    const botNameSpan = doc.createElement('span');
    botNameSpan.textContent = botLabel;
    botBadge.appendChild(dot);
@@ -36393,6 +36562,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
     if (typeof cb.onSelect === 'function') cb.onSelect(item, btn);
    });
    listEl.appendChild(btn);
+   if (agendaRo) agendaRo.observe(btn);
    renderedCards += 1;
   }
   groupEl.appendChild(listEl);
