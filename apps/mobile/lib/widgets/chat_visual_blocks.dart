@@ -383,32 +383,73 @@ MermaidEdgeStyle? _matchEdgeStyle(String token) {
   }
 }
 
+String _stripMatchingOuterQuotes(String value) {
+  final trimmed = value.trim();
+  if (trimmed.length >= 2) {
+    final first = trimmed[0];
+    final last = trimmed[trimmed.length - 1];
+    if ((first == '"' || first == "'") && first == last) {
+      return trimmed.substring(1, trimmed.length - 1).trim();
+    }
+  }
+  return trimmed;
+}
+
+String _stripNodeClassSuffix(String value) =>
+    value.replaceFirst(RegExp(r':::[A-Za-z0-9_.-]+\s*$'), '').trim();
+
 MermaidNodeShape _shapeFromBrackets(String inner) {
-  if (inner.startsWith('([') && inner.endsWith('])')) {
-    return MermaidNodeShape.pill;
-  }
-  if (inner.startsWith('[') && inner.endsWith(']')) {
-    return MermaidNodeShape.box;
-  }
-  if (inner.startsWith('(') && inner.endsWith(')')) {
+  final s = inner.trim();
+  if (s.startsWith('((') && s.endsWith('))')) {
     return MermaidNodeShape.round;
   }
-  if (inner.startsWith('{') && inner.endsWith('}')) {
+  if (s.startsWith('[[') && s.endsWith(']]')) {
+    return MermaidNodeShape.box;
+  }
+  if (s.startsWith('{{') && s.endsWith('}}')) {
+    return MermaidNodeShape.diamond;
+  }
+  if (s.startsWith('([') && s.endsWith('])')) {
+    return MermaidNodeShape.pill;
+  }
+  if (s.startsWith('[(') && s.endsWith(')]')) {
+    return MermaidNodeShape.box;
+  }
+  if (s.startsWith('[') && s.endsWith(']')) {
+    return MermaidNodeShape.box;
+  }
+  if (s.startsWith('(') && s.endsWith(')')) {
+    return MermaidNodeShape.round;
+  }
+  if (s.startsWith('{') && s.endsWith('}')) {
     return MermaidNodeShape.diamond;
   }
   return MermaidNodeShape.bare;
 }
 
 String _stripShape(String inner) {
-  for (final open in ['([', '[', '(', '{']) {
-    if (inner.startsWith(open)) {
-      final close = open.split('').reversed.join();
-      if (inner.endsWith(close) && inner.length >= open.length + close.length) {
-        return inner.substring(open.length, inner.length - close.length);
-      }
+  final s = inner.trim();
+  for (final pair in [
+    ('((', '))'),
+    ('[[', ']]'),
+    ('{{', '}}'),
+    ('([', '])'),
+    ('[(', ')]'),
+    ('[', ']'),
+    ('(', ')'),
+    ('{', '}'),
+  ]) {
+    final open = pair.$1;
+    final close = pair.$2;
+    if (s.startsWith(open) &&
+        s.endsWith(close) &&
+        s.length >= open.length + close.length) {
+      return _stripMatchingOuterQuotes(
+        s.substring(open.length, s.length - close.length),
+      );
     }
   }
-  return inner;
+  return _stripMatchingOuterQuotes(s);
 }
 
 /// Parses a Mermaid flowchart/graph or sequenceDiagram. Returns null when the
@@ -442,8 +483,9 @@ MermaidDiagram? parseMermaidDiagram(String source) {
 }
 
 (String, String) _splitNodeSpec(String s) {
-  final m = RegExp(r'^([\w\-]+)\s*(.*)$').firstMatch(s.trim());
-  if (m == null) return (s.trim(), s.trim());
+  final cleaned = _stripNodeClassSuffix(s);
+  final m = RegExp(r'^([\w\-]+)\s*(.*)$').firstMatch(cleaned);
+  if (m == null) return (cleaned, cleaned);
   final id = m.group(1)!;
   final inner = m.group(2)!.trim();
   return (id, inner.isEmpty ? id : inner);
@@ -455,12 +497,14 @@ MermaidDiagram? _parseFlowchart(Iterable<String> bodyLines) {
     final id = rawId.toLowerCase();
     final existing = diagram.nodesById[id];
     if (existing != null) return existing;
+    final cleanInner = _stripNodeClassSuffix(inner);
+    final stripped = _stripShape(cleanInner).trim();
     final n = MermaidNode(
       id: id,
-      label: _stripShape(inner).trim().isEmpty ? id : _stripShape(inner).trim(),
-      shape: _stripShape(inner).trim().isEmpty
+      label: stripped.isEmpty ? id : stripped,
+      shape: stripped.isEmpty
           ? MermaidNodeShape.bare
-          : _shapeFromBrackets(inner),
+          : _shapeFromBrackets(cleanInner),
       index: diagram.nodes.length,
     );
     diagram.nodesById[id] = n;
@@ -471,6 +515,13 @@ MermaidDiagram? _parseFlowchart(Iterable<String> bodyLines) {
   for (final rawLine in bodyLines) {
     final line = rawLine.trim();
     if (line.isEmpty) continue;
+    if (line.toLowerCase() == 'end' ||
+        RegExp(
+          r'^(?:classDef|class|style|linkStyle|click|direction|subgraph)\b',
+          caseSensitive: false,
+        ).hasMatch(line)) {
+      continue;
+    }
     // Canonicalize inline edge-label forms (`-- text -->`, `-. text .->`,
     // `== text ==>`) into the pipe form `-->|text|`.
     final canon = line
