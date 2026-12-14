@@ -8387,6 +8387,8 @@ function botScheduleToPublic(row: BotScheduleRow, peers?: HubBotPeerView[]): Rec
     updated_by: row.updated_by,
     created_at: row.created_at,
     updated_at: row.updated_at,
+    last_wakeup_at: row.last_wakeup_at ?? null,
+    wakeup_count: Number.isFinite(Number(row.wakeup_count)) ? Number(row.wakeup_count) : 0,
   };
 }
 
