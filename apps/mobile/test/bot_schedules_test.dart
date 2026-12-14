@@ -35,6 +35,8 @@ Map<String, dynamic> _schedulePayload({
   int? taskId,
   String? roomId,
   String updatedAt = '2026-12-14T09:00:00Z',
+  String? lastWakeupAt,
+  int? wakeupCount,
 }) {
   final start =
       scheduledAt ??
@@ -67,6 +69,8 @@ Map<String, dynamic> _schedulePayload({
     'updated_by': 'hubbot',
     'created_at': '2026-12-14T08:00:00Z',
     'updated_at': updatedAt,
+    'last_wakeup_at': ?lastWakeupAt,
+    'wakeup_count': ?wakeupCount,
   };
 }
 
@@ -426,6 +430,59 @@ void main() {
       });
       expect(withoutSummary.schedulesSummary, isNull);
     });
+
+    test(
+      'BotScheduleItem parses wakeup fields safely when present, absent, or malformed, and preserves in copyWith',
+      () {
+        // 1) Present wakeup fields
+        final woken = BotScheduleItem.fromJson(
+          _schedulePayload(
+            id: 21,
+            lastWakeupAt: '2026-12-14T08:30:00Z',
+            wakeupCount: 2,
+          ),
+        );
+        expect(woken.lastWakeupAt, '2026-12-14T08:30:00Z');
+        expect(woken.lastWakeupAtLocal, isNotNull);
+        expect(woken.wakeupCount, 2);
+        expect(woken.toJson()['last_wakeup_at'], '2026-12-14T08:30:00Z');
+        expect(woken.toJson()['wakeup_count'], 2);
+
+        // copyWith preserves by default, updates explicitly, and clears lastWakeupAt
+        final unchanged = woken.copyWith(title: 'Renamed');
+        expect(unchanged.lastWakeupAt, '2026-12-14T08:30:00Z');
+        expect(unchanged.wakeupCount, 2);
+
+        final incremented = woken.copyWith(
+          lastWakeupAt: '2026-12-14T09:00:00Z',
+          wakeupCount: 3,
+        );
+        expect(incremented.lastWakeupAt, '2026-12-14T09:00:00Z');
+        expect(incremented.wakeupCount, 3);
+
+        final cleared = woken.copyWith(clearLastWakeupAt: true, wakeupCount: 0);
+        expect(cleared.lastWakeupAt, isNull);
+        expect(cleared.wakeupCount, 0);
+
+        // 2) Missing wakeup fields (older server compatibility)
+        final legacyJson = _schedulePayload(id: 22);
+        expect(legacyJson.containsKey('last_wakeup_at'), isFalse);
+        expect(legacyJson.containsKey('wakeup_count'), isFalse);
+        final legacy = BotScheduleItem.fromJson(legacyJson);
+        expect(legacy.lastWakeupAt, isNull);
+        expect(legacy.lastWakeupAtLocal, isNull);
+        expect(legacy.wakeupCount, 0);
+
+        // 3) Empty / negative edge values clamped cleanly
+        final edge = BotScheduleItem.fromJson(<String, dynamic>{
+          ..._schedulePayload(id: 23),
+          'last_wakeup_at': '   ',
+          'wakeup_count': -4,
+        });
+        expect(edge.lastWakeupAt, isNull);
+        expect(edge.wakeupCount, 0);
+      },
+    );
   });
 
   group('HubApiClient /api/schedules CRUD', () {
@@ -561,6 +618,18 @@ void main() {
       expect(initial.counts.done, greaterThanOrEqualTo(1));
       expect(initial.counts.hold, greaterThanOrEqualTo(1));
       expect(initial.counts.deferred, greaterThanOrEqualTo(1));
+      expect(
+        initial.schedules.any(
+          (s) => s.wakeupCount > 0 && s.lastWakeupAt != null,
+        ),
+        isTrue,
+      );
+      expect(
+        initial.schedules.any(
+          (s) => s.wakeupCount == 0 && s.lastWakeupAt == null,
+        ),
+        isTrue,
+      );
 
       final created = await demo.createBotSchedule(
         botId: 'scout',
@@ -735,6 +804,8 @@ void main() {
                   why: '경고 0건 보장',
                   scheduledAt: today14.toIso8601String(),
                   status: 'done',
+                  lastWakeupAt: '2026-12-14T08:30:00Z',
+                  wakeupCount: 2,
                 ),
               ),
               BotScheduleItem.fromJson(
@@ -1023,6 +1094,110 @@ void main() {
           );
           expect(tester.takeException(), isNull);
         }
+      },
+    );
+
+    testWidgets(
+      'Inspector sheet renders auto-wakeup history (formatted timestamp + count with tabularFigures) and unwoken fallback in KO & EN',
+      (tester) async {
+        final expectedLocal = DateTime.parse('2026-12-14T08:30:00Z').toLocal();
+        String pad2(int n) => n.toString().padLeft(2, '0');
+        final expectedStamp =
+            '${expectedLocal.year}-${pad2(expectedLocal.month)}-${pad2(expectedLocal.day)} '
+            '${pad2(expectedLocal.hour)}:${pad2(expectedLocal.minute)}';
+
+        // 1) Korean locale: woken card #3 & unwoken card #1
+        await mountBoardWithSchedules(
+          tester,
+          size: const Size(390, 844),
+          lang: AppLanguage.ko,
+        );
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        // Card #3 has wakeupCount: 2 & lastWakeupAt: 2026-12-14T08:30:00Z
+        final card3 = find.byKey(const ValueKey('schedule-card-3'));
+        await tester.ensureVisible(card3);
+        await tester.tap(card3);
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('schedule-inspector-wakeup-row')),
+          findsOneWidget,
+        );
+        expect(find.text('자동 깨우기'), findsOneWidget);
+        final wokenTextWidget = tester.widget<Text>(
+          find.byKey(const ValueKey('schedule-inspector-wakeup-value')),
+        );
+        expect(wokenTextWidget.data, contains(expectedStamp));
+        expect(wokenTextWidget.data, contains('총 2회'));
+        expect(
+          wokenTextWidget.style?.fontFeatures,
+          contains(const FontFeature.tabularFigures()),
+        );
+
+        // Close sheet and inspect unwoken card #1 (wakeupCount: 0)
+        await tester.tap(find.byTooltip('닫기'));
+        await tester.pumpAndSettle();
+
+        final card1 = find.byKey(const ValueKey('schedule-card-1'));
+        await tester.ensureVisible(card1);
+        await tester.tap(card1);
+        await tester.pumpAndSettle();
+
+        expect(find.text('자동 깨우기'), findsOneWidget);
+        final unwokenTextWidget = tester.widget<Text>(
+          find.byKey(const ValueKey('schedule-inspector-wakeup-value')),
+        );
+        expect(unwokenTextWidget.data, '미발송');
+        expect(tester.takeException(), isNull);
+
+        // 2) English locale at 360x640 textScale 1.3 (zero overflow check)
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await mountBoardWithSchedules(
+          tester,
+          size: const Size(360, 640),
+          textScale: 1.3,
+          lang: AppLanguage.en,
+        );
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        final enCard1 = find.byKey(const ValueKey('schedule-card-1'));
+        await tester.ensureVisible(enCard1);
+        await tester.tap(enCard1);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Auto-wakeup'), findsOneWidget);
+        final enUnwoken = tester.widget<Text>(
+          find.byKey(const ValueKey('schedule-inspector-wakeup-value')),
+        );
+        expect(enUnwoken.data, 'None');
+        expect(tester.takeException(), isNull);
+
+        await tester.tap(find.byTooltip('Close'));
+        await tester.pumpAndSettle();
+
+        final enCard3 = find.byKey(const ValueKey('schedule-card-3'));
+        await tester.scrollUntilVisible(
+          enCard3,
+          200,
+          scrollable: find.descendant(
+            of: find.byKey(const ValueKey('schedule-card-list')),
+            matching: find.byType(Scrollable),
+          ),
+        );
+        await tester.tap(enCard3);
+        await tester.pumpAndSettle();
+
+        expect(find.text('Auto-wakeup'), findsOneWidget);
+        final enWoken = tester.widget<Text>(
+          find.byKey(const ValueKey('schedule-inspector-wakeup-value')),
+        );
+        expect(enWoken.data, contains(expectedStamp));
+        expect(enWoken.data, contains('2x'));
+        expect(tester.takeException(), isNull);
       },
     );
   });
