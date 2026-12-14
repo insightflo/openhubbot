@@ -84,6 +84,8 @@ INTERNAL_CONTEXT_KEYS = {
     "pending_approvals",
     "hub_settings",
     "dossiers",
+    # v0.8.31 user-timezone context key.
+    "current_time",
 }
 
 
@@ -636,6 +638,9 @@ class RustInternalEndpointTests(HubBotRustProxyTestCase):
         self.assertEqual(set(context.keys()), INTERNAL_CONTEXT_KEYS)
         self.assertIsInstance(context["config"], dict)
         self.assertIsInstance(context["mode"], str)
+        self.assertIsInstance(context["current_time"], dict)
+        self.assertTrue(context["current_time"]["timezone"])
+        self.assertTrue(context["current_time"]["formatted"])
         self.assertTrue(any(peer.get("id") == human for peer in context["peers"]))
 
         status, api_context = self.request("GET", "/api/hubbot/internal/context")
