@@ -49,7 +49,7 @@ except ImportError:  # pragma: no cover - optional standalone fallback
         return ""
 
 USER_AGENT = "herdr-bridge/1.0"
-BRIDGE_VERSION = "0.8.35"
+BRIDGE_VERSION = "0.8.36"
 BRIDGE_ADAPTER = "herdr_bridge.py"
 DEFAULT_BROKER_URL = "http://127.0.0.1:7899"
 
