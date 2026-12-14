@@ -5713,9 +5713,27 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
   const routineRunRoute = /^\/routines\/(\d+)\/run$/.exec(sub);
   if (method === "POST" && routineRunRoute) {
     // Empty/absent body is valid: Cloudflare can deliver a bodyless chunked POST.
-    await readOptionalJsonObject(req);
+    const body = await readOptionalJsonObject(req);
     const routineId = Number(routineRunRoute[1]);
     try {
+      if (body.async === true) {
+        const routine = hubBotRoutines.getRoutine(routineId);
+        if (!routine) {
+          throw new HubBotRoutinesError(`루틴 #${routineId}을(를) 찾을 수 없습니다.`, 404, "not_found");
+        }
+        if (hubBotRoutineInFlight.has(routineId)) {
+          throw new HubBotRoutinesError(`루틴 #${routineId}이(가) 이미 실행 중입니다.`, 409, "already_running");
+        }
+        // executeAndRecordHubBotRoutine adds routineId to hubBotRoutineInFlight
+        // synchronously before its first await, preventing concurrent double-runs.
+        void executeAndRecordHubBotRoutine(routineId, "manual").catch((error) => {
+          console.error(`[hubbot] async manual routine #${routineId} failed:`, error);
+        });
+        return Response.json(
+          { ok: true, queued: true, routine_id: routineId, title: routine.title },
+          { status: 202 },
+        );
+      }
       const result = await executeAndRecordHubBotRoutine(routineId, "manual");
       return Response.json({ ok: true, routine: result.routine, run: result.run });
     } catch (error) {

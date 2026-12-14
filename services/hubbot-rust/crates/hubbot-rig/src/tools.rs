@@ -5424,10 +5424,34 @@ pub async fn execute_broker_action_with_jobs(
         }
         HubBotAction::RunRoutineNow { routine_id } => {
             match broker.run_routine_now(*routine_id).await {
-                Ok(value) => ActionExecutionResult::success(
-                    format!("루틴 #{routine_id}을(를) 즉시 실행했습니다."),
-                    value,
-                ),
+                Ok(value) => {
+                    let message = if value
+                        .get("queued")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false)
+                    {
+                        let id = value
+                            .get("routine_id")
+                            .and_then(Value::as_i64)
+                            .unwrap_or(*routine_id);
+                        let title = value
+                            .get("title")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|title| !title.is_empty());
+                        match title {
+                            Some(title) => format!(
+                                "루틴 #{id} ({title}) 실행을 백그라운드에서 시작했습니다. 완료 결과는 루틴 실행 기록(및 알림 정책에 따라 대화방)에서 확인할 수 있습니다."
+                            ),
+                            None => format!(
+                                "루틴 #{id} 실행을 백그라운드에서 시작했습니다. 완료 결과는 루틴 실행 기록(및 알림 정책에 따라 대화방)에서 확인할 수 있습니다."
+                            ),
+                        }
+                    } else {
+                        format!("루틴 #{routine_id}을(를) 즉시 실행했습니다.")
+                    };
+                    ActionExecutionResult::success(message, value)
+                }
                 Err(error) => broker_error("루틴 즉시 실행", error),
             }
         }
@@ -8667,5 +8691,90 @@ mod tests {
             result.message
         );
         assert_eq!(server.requests()[0].body, "{}");
+    }
+
+    #[tokio::test]
+    async fn executes_run_routine_now_formats_queued_202_responses() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/routines/4/run");
+            let body: Value = serde_json::from_str(&request.body).expect("async body");
+            assert_eq!(body, json!({"async": true}));
+            (
+                202,
+                json!({
+                    "ok": true,
+                    "queued": true,
+                    "routine_id": 4,
+                    "title": "아침 브리핑",
+                }),
+            )
+        })
+        .await;
+        let result = execute_broker_action(
+            &HubBotAction::RunRoutineNow { routine_id: 4 },
+            &client,
+            &coo_context(),
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(
+            result.message,
+            "루틴 #4 (아침 브리핑) 실행을 백그라운드에서 시작했습니다. 완료 결과는 루틴 실행 기록(및 알림 정책에 따라 대화방)에서 확인할 수 있습니다."
+        );
+        assert_eq!(server.requests().len(), 1);
+
+        let (client_no_title, _server_no_title) = client_and_server(|_| {
+            (
+                202,
+                json!({
+                    "ok": true,
+                    "queued": true,
+                    "routine_id": 4,
+                    "title": "   ",
+                }),
+            )
+        })
+        .await;
+        let result_no_title = execute_broker_action(
+            &HubBotAction::RunRoutineNow { routine_id: 4 },
+            &client_no_title,
+            &coo_context(),
+            "human",
+        )
+        .await;
+        assert!(result_no_title.ok, "{}", result_no_title.message);
+        assert_eq!(
+            result_no_title.message,
+            "루틴 #4 실행을 백그라운드에서 시작했습니다. 완료 결과는 루틴 실행 기록(및 알림 정책에 따라 대화방)에서 확인할 수 있습니다."
+        );
+    }
+
+    #[tokio::test]
+    async fn executes_run_routine_now_preserves_legacy_sync_response_formatting() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/routines/4/run");
+            (
+                200,
+                json!({
+                    "ok": true,
+                    "routine": {"id": 4, "title": "아침 브리핑"},
+                    "run": {"status": "ok"},
+                }),
+            )
+        })
+        .await;
+        let result = execute_broker_action(
+            &HubBotAction::RunRoutineNow { routine_id: 4 },
+            &client,
+            &coo_context(),
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.message, "루틴 #4을(를) 즉시 실행했습니다.");
+        assert_eq!(server.requests().len(), 1);
     }
 }

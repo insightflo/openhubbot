@@ -170,9 +170,14 @@ def _openai_text(text: str) -> dict[str, Any]:
 class MockLLMServer:
     """Minimal OpenAI-compatible server for deterministic autonomous turns."""
 
-    def __init__(self, responses: list[dict[str, Any]] | None = None) -> None:
+    def __init__(
+        self,
+        responses: list[dict[str, Any]] | None = None,
+        on_request: Callable[[dict[str, Any]], None] | None = None,
+    ) -> None:
         self.responses = list(responses or [])
         self.requests: list[dict[str, Any]] = []
+        self.on_request = on_request
         self.lock = threading.Lock()
         outer = self
 
@@ -190,6 +195,8 @@ class MockLLMServer:
                 with outer.lock:
                     outer.requests.append(body)
                     payload = outer.responses.pop(0) if outer.responses else _openai_text("확인했습니다.")
+                if outer.on_request is not None:
+                    outer.on_request(body)
                 encoded = json.dumps(payload).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -710,6 +717,82 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         status, body = self.request("POST", f"/api/hubbot/routines/{routine['id']}/run", {})
         self.assertEqual(status, 200, body)
         self.assertEqual(body["run"]["trigger"], "manual")
+
+    def test_manual_run_async_opt_in_returns_202_guards_inflight_and_completes(self) -> None:
+        human = self.create_peer("Owner", "human")
+        self.assertIsNotNone(human)
+        routine = self.create_routine(
+            {
+                "title": "비동기 점검",
+                "prompt": "느린 LLM 응답으로 백그라운드 실행을 검증해줘",
+                "notify_policy": "always",
+            }
+        )
+        llm_started = threading.Event()
+        llm_release = threading.Event()
+
+        def slow_llm(_req: dict[str, Any]) -> None:
+            llm_started.set()
+            llm_release.wait(timeout=5.0)
+
+        mock = MockLLMServer(
+            responses=[_openai_text("비동기 루틴 점검 완료: 정상 상태입니다.")],
+            on_request=slow_llm,
+        )
+        self.use_mock_llm(mock)
+
+        try:
+            # 1) Nonexistent ID fails synchronously with 404 before queueing.
+            missing_status, missing_body = self.request(
+                "POST", "/api/hubbot/routines/999999/run", {"async": True}
+            )
+            self.assertEqual(missing_status, 404, missing_body)
+            self.assertFalse(missing_body["ok"])
+            self.assertEqual(missing_body["error"], "not_found")
+
+            # 2) Valid routine with {"async": true} returns 202 immediately while LLM is blocked.
+            t0 = time.monotonic()
+            status, body = self.request(
+                "POST", f"/api/hubbot/routines/{routine['id']}/run", {"async": True}
+            )
+            elapsed = time.monotonic() - t0
+            self.assertEqual(status, 202, body)
+            self.assertEqual(
+                body,
+                {
+                    "ok": True,
+                    "queued": True,
+                    "routine_id": routine["id"],
+                    "title": "비동기 점검",
+                },
+            )
+            self.assertLess(elapsed, 2.0, f"async run should return immediately, took {elapsed:.2f}s")
+
+            # 3) While the slow LLM turn is in-flight, a concurrent run is rejected with 409.
+            self.assertTrue(llm_started.wait(timeout=5.0), "background routine never called mock LLM")
+            dup_status, dup_body = self.request(
+                "POST", f"/api/hubbot/routines/{routine['id']}/run", {"async": True}
+            )
+            self.assertEqual(dup_status, 409, dup_body)
+            self.assertFalse(dup_body["ok"])
+            self.assertEqual(dup_body["error"], "already_running")
+        finally:
+            llm_release.set()
+
+        # 4) Once released, background execution finishes and persists last_status == "ok".
+        def completed() -> dict[str, Any] | None:
+            entry = {item["id"]: item for item in self.list_routines()}.get(routine["id"])
+            if entry and entry["run_count"] == 1 and entry["last_status"] == "ok":
+                return entry
+            return None
+
+        finished = _wait_for(completed, timeout=10.0, description="async routine completion")
+        self.assertEqual(finished["last_status"], "ok")
+        self.assertIn("비동기 루틴 점검 완료", finished["last_summary"])
+        reports = [message for message in self.messages() if message.get("text", "").startswith("⏰")]
+        self.assertEqual(len(reports), 1, reports)
+        self.assertIn("**[루틴 · 비동기 점검]**", reports[0]["text"])
+        self.assertIn("비동기 루틴 점검 완료", reports[0]["text"])
 
 
 class RoutineSchedulerTests(HubBotRoutinesTestCase):
