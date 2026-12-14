@@ -836,5 +836,205 @@ class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
         self.assertEqual(payload["room_id"], peer_room)
 
 
+class ManualInspectionRegressionTests(HubBotRustProxyTestCase):
+    """Manual '지금 점검' must include stalled/watch items from scan.briefing
+    even when fresh_alerts is empty due to cooldowns or non-alert watch items,
+    and must only emit '현재 경보 신호 없음' when both alerts and briefing
+    watch signals are empty.
+    """
+
+    def _rust_turns(self) -> list[dict[str, Any]]:
+        with self.rust.lock:
+            return [req for req in self.rust.requests if req.get("path") == "/internal/turn"]
+
+    def _create_stalled_task_49(self, bot_id: str, title: str = "DevEco Code 배포 점검") -> None:
+        status, payload = self.request(
+            "POST",
+            "/api/tasks",
+            {
+                "title": title,
+                "description": "수동 점검 회귀 테스트용 멈춤 업무",
+                "assignees": [bot_id],
+                "status": "in_progress",
+                "dispatch": False,
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        created_id = int(payload["task"]["id"])
+        self.sqlite_exec(
+            "UPDATE tasks SET id = 49, room_id = 'task:49', updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+            (created_id,),
+        )
+
+    def test_manual_inspection_includes_stalled_task_under_cooldown_and_due_soon_with_empty_fresh_alerts(self) -> None:
+        self.create_peer("Owner", "human")
+        bot_id = self.create_peer("Min")
+        self.use_mock_llm(MockLLMServer(responses=[_openai_text("unused bun fallback")]))
+        self._create_stalled_task_49(bot_id)
+
+        # Stamp cooldown on stalled:49 and prove a non-forced scan has fresh_alerts == []
+        # while briefing.stalled_tasks still holds Task #49.
+        status, first_scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": False, "record_cooldowns": True},
+        )
+        self.assertEqual(status, 200, first_scan)
+        status, cooled_scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": False},
+        )
+        self.assertEqual(status, 200, cooled_scan)
+        self.assertEqual(cooled_scan["fresh_alerts"], [])
+        self.assertEqual([t["id"] for t in cooled_scan["briefing"]["stalled_tasks"]], [49])
+
+        # Trigger manual '지금 점검' (force=True) while stalled:49 is in cooldown.
+        self.rust.turn_payload = {"ok": True, "text": "#49 DevEco Code 배포 점검 업무가 멈춰 있습니다."}
+        before_turns = len(self._rust_turns())
+        status, manual_scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True, "force": True},
+        )
+        self.assertEqual(status, 200, manual_scan)
+        self.assertTrue(manual_scan["delegated_to_background"])
+
+        turn = _wait_for(
+            lambda: (
+                self._rust_turns()[before_turns]
+                if len(self._rust_turns()) > before_turns
+                else None
+            ),
+            timeout=10.0,
+            description="Rust /internal/turn for manual inspection with stalled task #49",
+        )
+        prompt = str(turn["body"].get("text") or "")
+        self.assertIn("[멈춤 의심 업무] #49 DevEco Code 배포 점검", prompt)
+        self.assertIn("Min", prompt)
+        self.assertIn("분 무응답", prompt)
+        self.assertIn("task:49", prompt)
+        self.assertNotIn("현재 경보 신호 없음", prompt)
+        # Clean dedup: #49 is emitted once (not duplicated between briefing & fresh_alerts).
+        self.assertEqual(prompt.count("#49"), 1, prompt)
+
+        # Wait until the manual inspection reply lands so hubBotWatchdogTriageInFlight releases.
+        _wait_for(
+            lambda: any(
+                m.get("from_id") == "hubbot" and "#49 DevEco Code" in str(m.get("text") or "")
+                for m in self.messages()
+            ),
+            timeout=10.0,
+            description="manual inspection reply for #49",
+        )
+
+        # Now close #49 and create ONLY a due-soon task: collectAlertKeys does not
+        # emit a fresh_alert for due_soon_tasks, so scan.fresh_alerts is literally []
+        # even with force=True, yet the manual inspection prompt MUST still include it.
+        self.sqlite_exec("UPDATE tasks SET status = 'done' WHERE id = 49")
+        due_soon_iso = time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() + 3 * 3600))
+        status, due_payload = self.request(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "긴급 마감 보고",
+                "description": "3시간 내 제출",
+                "assignees": [bot_id],
+                "status": "in_progress",
+                "due_at": due_soon_iso,
+                "dispatch": False,
+            },
+        )
+        self.assertEqual(status, 201, due_payload)
+        due_task_id = int(due_payload["task"]["id"])
+
+        self.rust.turn_payload = {"ok": True, "text": "마감 임박 업무 확인 완료."}
+        before_turns = len(self._rust_turns())
+        status, due_scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True, "force": True},
+        )
+        self.assertEqual(status, 200, due_scan)
+        self.assertEqual(due_scan["fresh_alerts"], [])
+        self.assertTrue(due_scan["briefing"].get("due_soon_tasks"), due_scan["briefing"])
+
+        due_turn = _wait_for(
+            lambda: (
+                self._rust_turns()[before_turns]
+                if len(self._rust_turns()) > before_turns
+                else None
+            ),
+            timeout=10.0,
+            description="Rust /internal/turn for manual inspection with empty fresh_alerts + due_soon_tasks",
+        )
+        due_prompt = str(due_turn["body"].get("text") or "")
+        self.assertIn(f"[마감 임박 업무] #{due_task_id} 긴급 마감 보고", due_prompt)
+        self.assertNotIn("현재 경보 신호 없음", due_prompt)
+
+        _wait_for(
+            lambda: any(
+                m.get("from_id") == "hubbot" and "마감 임박 업무 확인 완료" in str(m.get("text") or "")
+                for m in self.messages()
+            ),
+            timeout=10.0,
+            description="manual inspection reply for due-soon task",
+        )
+
+        # When BOTH fresh_alerts AND all briefing watch arrays are empty, emit '현재 경보 신호 없음'.
+        self.sqlite_exec("UPDATE tasks SET status = 'done' WHERE id = ?", (due_task_id,))
+        self.rust.turn_payload = {"ok": True, "text": "모든 봇과 업무가 정상입니다."}
+        before_turns = len(self._rust_turns())
+        status, clean_scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True, "force": True},
+        )
+        self.assertEqual(status, 200, clean_scan)
+        self.assertEqual(clean_scan["fresh_alerts"], [])
+        clean_turn = _wait_for(
+            lambda: (
+                self._rust_turns()[before_turns]
+                if len(self._rust_turns()) > before_turns
+                else None
+            ),
+            timeout=10.0,
+            description="Rust /internal/turn for clean manual inspection",
+        )
+        self.assertIn("현재 경보 신호 없음", str(clean_turn["body"].get("text") or ""))
+
+    def test_manual_inspection_rust_fallback_passes_combined_signals_to_bun(self) -> None:
+        self.create_peer("Owner", "human")
+        bot_id = self.create_peer("Min")
+        mock_llm = MockLLMServer(responses=[_openai_text("백업 점검 완료: #49 확인 필요")])
+        self.use_mock_llm(mock_llm)
+        self._create_stalled_task_49(bot_id)
+        self.rust.turn_status = 500
+        self.rust.turn_payload = {"ok": False, "error": "boom"}
+
+        status, scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True, "force": True},
+        )
+        self.assertEqual(status, 200, scan)
+
+        llm_req = _wait_for(
+            lambda: mock_llm.requests[0] if mock_llm.requests else None,
+            timeout=10.0,
+            description="Bun fallback LLM call for manual inspection",
+        )
+        user_messages = [
+            str(m.get("content") or "")
+            for m in (llm_req["body"].get("messages") or [])
+            if m.get("role") == "user"
+        ]
+        joined = "\n".join(user_messages)
+        self.assertIn("#49", joined)
+        self.assertIn("DevEco Code 배포 점검", joined)
+        self.assertIn("Min", joined)
+        self.assertIn("task:49", joined)
+
+
 if __name__ == "__main__":
     unittest.main()

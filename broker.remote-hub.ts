@@ -4047,27 +4047,33 @@ const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES = 12;
 const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS = 320;
 const HUBBOT_INTERNAL_CONTEXT_DONE_TASKS = 5;
 const HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS = 280;
+const HUBBOT_INTERNAL_CONTEXT_DONE_TASK_DESCRIPTION_MAX_CHARS = 120;
 /** Context diet: cap on `task.updates` history shipped to Rust HubBot. */
 const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATES_KEEP = 2;
-const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS = 200;
-const HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS = 280;
+const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS = 160;
+const HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS = 160;
+const HUBBOT_INTERNAL_CONTEXT_DONE_LATEST_UPDATE_MAX_CHARS = 120;
+const HUBBOT_INTERNAL_CONTEXT_PEER_SUMMARY_MAX_CHARS = 80;
+const HUBBOT_INTERNAL_CONTEXT_MEMORY_RULE_MAX_CHARS = 200;
+const HUBBOT_INTERNAL_CONTEXT_ROUTINE_PROMPT_MAX_CHARS = 300;
+const HUBBOT_INTERNAL_CONTEXT_ROUTINE_SUMMARY_MAX_CHARS = 180;
 
 /**
  * Last {@link HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES} `direct:hubbot`
- * messages (newest-first, text clipped, attachment blobs omitted). Replaces
- * the previous 100-message global cross-room dump (~70KB) with a ~2KB
- * cold-start history that still gives Rust HubBot exactly the room it needs
- * when `request.history` is empty. Heavy unused attachment blobs stay out.
+ * messages (newest-first, text clipped, attachment blobs omitted, null/empty
+ * optional fields omitted). Replaces the previous 100-message global
+ * cross-room dump (~70KB) with a compact cold-start history that still gives
+ * Rust HubBot exactly the room it needs when `request.history` is empty.
  */
 type SlimContextMessage = {
   id: number;
-  room_id: string | null;
+  room_id?: string;
   from_id: string;
-  from_alias: string | null;
+  from_alias?: string;
   to_id: string;
   text: string;
   sent_at: string;
-  reply_to_id: number | null;
+  reply_to_id?: number;
 };
 
 function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES): SlimContextMessage[] {
@@ -4075,63 +4081,219 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
   const rows = db.query(
     `${messageProjection} WHERE m.room_id = ? ORDER BY m.id DESC LIMIT ?`,
   ).all(HUBBOT_ROOM_ID, safeLimit) as MessageRow[];
-  return rows.map((row) => ({
-    id: row.id,
-    room_id: row.room_id,
-    from_id: row.from_id,
-    from_alias: row.from_alias,
-    to_id: row.to_id,
-    text: clipTaskSnippet(normalizeLiteralNewlines(row.text ?? ""), HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS),
-    sent_at: row.sent_at,
-    reply_to_id: row.reply_to_id,
-  }));
+  return rows.map((row) => {
+    const entry: SlimContextMessage = {
+      id: row.id,
+      from_id: row.from_id,
+      to_id: row.to_id,
+      text: clipTaskSnippet(normalizeLiteralNewlines(row.text ?? ""), HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS),
+      sent_at: row.sent_at,
+    };
+    if (typeof row.room_id === "string" && row.room_id.trim()) entry.room_id = row.room_id;
+    if (typeof row.from_alias === "string" && row.from_alias.trim()) entry.from_alias = row.from_alias;
+    if (row.reply_to_id !== null && row.reply_to_id !== undefined) entry.reply_to_id = row.reply_to_id;
+    return entry;
+  });
 }
 
-/** Clips any long text-ish field of a shipped update entry in place. */
-function clipContextTaskUpdateEntry(entry: TaskUpdateEntry): TaskUpdateEntry {
-  const source = entry as TaskUpdateEntry & Partial<Record<"message" | "summary" | "detail", unknown>>;
+/**
+ * Context diet for internal-context peers:
+ * - Drops Rust-unused `managed` and `is_host_container`.
+ * - Preserves numeric `active_tasks` / `unanswered_count` (never emits `null`
+ *   for Rust `i64` fields).
+ * - Omits `null`/`""` optional string fields and clips `summary <= 80` chars.
+ */
+function slimInternalContextPeers(): Array<Record<string, unknown>> {
+  const peers = hubBotHostObject.listPeers() as Array<
+    HubBotPeerView & { last_seen?: string | number | null; activity_updated_at?: string | number | null }
+  >;
+  const optStringKeys = [
+    "alias",
+    "display_name",
+    "agent_name",
+    "name",
+    "kind",
+    "role",
+    "peer_category",
+    "host_id",
+    "host_name",
+    "activity",
+    "activity_detail",
+    "backend_status",
+    "backend_error",
+  ] as const;
+  return peers.map((peer) => {
+    const slim: Record<string, unknown> = {
+      id: peer.id,
+      status: peer.status,
+      active_tasks: Number.isFinite(peer.active_tasks) ? peer.active_tasks : 0,
+      unanswered_count: Number.isFinite(peer.unanswered_count) ? peer.unanswered_count : 0,
+    };
+    for (const key of optStringKeys) {
+      const value = peer[key];
+      if (typeof value !== "string" || !value.trim()) continue;
+      if (key === "name" && (value === peer.display_name || value === peer.agent_name || value === peer.alias)) {
+        continue;
+      }
+      slim[key] = value;
+    }
+    if (typeof peer.summary === "string" && peer.summary.trim()) {
+      slim.summary = clipTaskSnippet(peer.summary, HUBBOT_INTERNAL_CONTEXT_PEER_SUMMARY_MAX_CHARS);
+    }
+    if ((typeof peer.last_seen === "string" && peer.last_seen.trim()) || (typeof peer.last_seen === "number" && Number.isFinite(peer.last_seen))) {
+      slim.last_seen = peer.last_seen;
+    }
+    if (
+      (typeof peer.activity_updated_at === "string" && peer.activity_updated_at.trim()) ||
+      (typeof peer.activity_updated_at === "number" && Number.isFinite(peer.activity_updated_at))
+    ) {
+      slim.activity_updated_at = peer.activity_updated_at;
+    }
+    return slim;
+  });
+}
+
+/**
+ * Context diet for internal-context memories and dossiers: projects each row
+ * strictly to the fields consumed by Rust `collect_memory_candidate` and
+ * internal tests, omitting null/empty optional fields and clipping `rule` to
+ * match Rust's 200-char prompt render cap.
+ */
+function slimInternalContextMemory(row: SharedMemoryCard): Record<string, unknown> {
+  const slim: Record<string, unknown> = {
+    id: row.id,
+    kind: row.kind ?? "rule",
+    title: row.title ?? "",
+    rule: clipTaskSnippet(row.rule ?? "", HUBBOT_INTERNAL_CONTEXT_MEMORY_RULE_MAX_CHARS),
+    verified: Boolean(row.verified),
+    active: Boolean(row.active),
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+  if (typeof row.scope === "string" && row.scope.trim()) slim.scope = row.scope;
+  if (row.expires_at !== null && row.expires_at !== undefined) slim.expires_at = row.expires_at;
+  if (row.superseded_by !== null && row.superseded_by !== undefined) slim.superseded_by = row.superseded_by;
+  if (row.source_message_id !== null && row.source_message_id !== undefined) {
+    slim.source_message_id = row.source_message_id;
+  }
+  return slim;
+}
+
+/**
+ * Context diet for internal-context routines: preserves `recent_runs: []` and
+ * status metadata, omits null/empty optional string fields, and clips `prompt`
+ * and `last_summary`.
+ */
+function slimInternalContextRoutine(routine: HubBotRoutinePublic): Record<string, unknown> {
+  const slim: Record<string, unknown> = {
+    id: routine.id,
+    title: routine.title,
+    prompt: clipTaskSnippet(routine.prompt ?? "", HUBBOT_INTERNAL_CONTEXT_ROUTINE_PROMPT_MAX_CHARS),
+    schedule_kind: routine.schedule_kind,
+    interval_minutes: routine.interval_minutes,
+    days_of_week: routine.days_of_week,
+    timezone: routine.timezone,
+    notify_policy: routine.notify_policy,
+    allow_bot_outreach: routine.allow_bot_outreach,
+    enabled: routine.enabled,
+    next_run_at: routine.next_run_at,
+    last_run_at: routine.last_run_at,
+    last_status: routine.last_status,
+    run_count: routine.run_count,
+    consecutive_failures: routine.consecutive_failures,
+    created_at: routine.created_at,
+    updated_at: routine.updated_at,
+    recent_runs: [],
+  };
+  if (typeof routine.time_of_day === "string" && routine.time_of_day.trim()) slim.time_of_day = routine.time_of_day;
+  if (typeof routine.quiet_hours_start === "string" && routine.quiet_hours_start.trim()) {
+    slim.quiet_hours_start = routine.quiet_hours_start;
+  }
+  if (typeof routine.quiet_hours_end === "string" && routine.quiet_hours_end.trim()) {
+    slim.quiet_hours_end = routine.quiet_hours_end;
+  }
+  if (typeof routine.last_summary === "string" && routine.last_summary.trim()) {
+    slim.last_summary = clipTaskSnippet(routine.last_summary, HUBBOT_INTERNAL_CONTEXT_ROUTINE_SUMMARY_MAX_CHARS);
+  }
+  return slim;
+}
+
+/** Clips any long text-ish field of a shipped update entry without mutating input. */
+function clipContextTaskUpdateEntry(entry: TaskUpdateEntry): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
   const clipOwn = (value: unknown): unknown =>
     typeof value === "string" && value.length > HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS
       ? clipTaskSnippet(value, HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS)
       : value;
-  if (source.message !== undefined) source.message = clipOwn(source.message);
-  if (source.summary !== undefined) source.summary = clipOwn(source.summary);
-  if (source.detail !== undefined) source.detail = clipOwn(source.detail);
-  return {
-    ...entry,
-    text: clipTaskSnippet(entry.text ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS),
-  };
+  for (const [key, value] of Object.entries(entry as unknown as Record<string, unknown>)) {
+    if (value === null || value === undefined || value === "") continue;
+    if (key === "text" || key === "message" || key === "summary" || key === "detail") {
+      out[key] = clipOwn(value);
+    } else {
+      out[key] = value;
+    }
+  }
+  out.text = clipTaskSnippet(entry.text ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS);
+  return out;
 }
 
-/** Context diet: every non-done task + the newest N done tasks, clipped. */
-function slimInternalContextTasks(): TaskPublic[] {
+/** Context diet: every non-done task + the newest N done tasks, clipped & null-trimmed. */
+function slimInternalContextTasks(): Array<Record<string, unknown>> {
   const all = listTasks(500);
   // `listTasks` orders done tasks last, newest-first inside the group.
   const open = all.filter((task) => task.status !== "done");
   const done = all.filter((task) => task.status === "done").slice(0, HUBBOT_INTERNAL_CONTEXT_DONE_TASKS);
-  const clipTask = (task: TaskPublic): TaskPublic => {
-    const updates = Array.isArray(task.updates)
-      ? task.updates.slice(-HUBBOT_INTERNAL_CONTEXT_TASK_UPDATES_KEEP).map(clipContextTaskUpdateEntry)
-      : task.updates;
+  const clipTask = (task: TaskPublic): Record<string, unknown> => {
+    const isDone = task.status === "done";
+    const descMax = isDone
+      ? HUBBOT_INTERNAL_CONTEXT_DONE_TASK_DESCRIPTION_MAX_CHARS
+      : HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS;
+    const latestMax = isDone
+      ? HUBBOT_INTERNAL_CONTEXT_DONE_LATEST_UPDATE_MAX_CHARS
+      : HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS;
+    const updates = isDone
+      ? []
+      : (Array.isArray(task.updates)
+        ? task.updates.slice(-HUBBOT_INTERNAL_CONTEXT_TASK_UPDATES_KEEP).map(clipContextTaskUpdateEntry)
+        : []);
     const rawLatest: unknown = (task as TaskPublic & { latest_update?: unknown }).latest_update;
-    let latestUpdate: unknown = rawLatest;
-    if (typeof rawLatest === "string") {
-      latestUpdate = clipTaskSnippet(rawLatest, HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS);
+    let latestUpdate: unknown = undefined;
+    if (typeof rawLatest === "string" && rawLatest.trim()) {
+      latestUpdate = clipTaskSnippet(rawLatest, latestMax);
     } else if (rawLatest && typeof rawLatest === "object") {
       const shaped = { ...(rawLatest as Record<string, unknown>) };
       for (const key of ["text", "summary"]) {
         if (typeof shaped[key] === "string") {
-          shaped[key] = clipTaskSnippet(shaped[key] as string, HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS);
+          shaped[key] = clipTaskSnippet(shaped[key] as string, latestMax);
         }
       }
       latestUpdate = shaped;
     }
-    return {
-      ...task,
-      description: clipTaskSnippet(task.description ?? "", HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS),
+    const slim: Record<string, unknown> = {
+      id: task.id,
+      title: task.title,
+      description: clipTaskSnippet(task.description ?? "", descMax),
+      status: task.status,
+      assignees: task.assignees,
+      responded: task.responded,
       updates,
-      latest_update: latestUpdate as TaskPublic["latest_update"],
+      auto_created: task.auto_created,
+      priority: task.priority,
+      created_at: task.created_at,
+      updated_at: task.updated_at,
     };
+    if (typeof task.room_id === "string" && task.room_id.trim()) slim.room_id = task.room_id;
+    if (task.source_message_id !== null && task.source_message_id !== undefined) {
+      slim.source_message_id = task.source_message_id;
+    }
+    if (task.latest_message_id !== null && task.latest_message_id !== undefined) {
+      slim.latest_message_id = task.latest_message_id;
+    }
+    if (latestUpdate !== undefined) slim.latest_update = latestUpdate;
+    if (typeof task.created_by === "string" && task.created_by.trim()) slim.created_by = task.created_by;
+    if (typeof task.due_at === "string" && task.due_at.trim()) slim.due_at = task.due_at;
+    if (typeof task.completed_at === "string" && task.completed_at.trim()) slim.completed_at = task.completed_at;
+    return slim;
   };
   return [...open, ...done].map(clipTask);
 }
@@ -4161,8 +4323,16 @@ function buildHubBotInternalContext(): Record<string, unknown> {
   // Dossier rows (dossier/fact) are serialized exactly once, under `dossiers` —
   // never twice. The Rust engine chains memories+dossiers, so an ID appearing
   // in both would be double-fed to the model.
-  const dossiers = hubBotOps.listDossierMemories();
-  const dossierIds = new Set(dossiers.map((d) => d.id));
+  const rawDossiers = hubBotOps.listDossierMemories();
+  const dossierIds = new Set(rawDossiers.map((d) => d.id));
+  const dossiers = rawDossiers.map(slimInternalContextMemory);
+  const memories = hubBotOps
+    .listMemories(true)
+    .filter((m) => !dossierIds.has(m.id))
+    .map(slimInternalContextMemory);
+  const routines = hubBotRoutines
+    .listRoutines({ includeRuns: false })
+    .map(slimInternalContextRoutine);
   const publicConfig = publicHubBotConfig(hubBotSettingStore);
   return {
     config: {
@@ -4172,12 +4342,12 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     },
     current_time: buildHubBotCurrentTimeContext(resolveHubBotUserTimeZone(config.user_timezone)),
     mode: deriveHubBotMode(config),
-    peers: hubBotHostObject.listPeers(),
+    peers: slimInternalContextPeers(),
     tasks: slimInternalContextTasks(),
     rooms: listInternalContextRooms(),
-    memories: hubBotOps.listMemories(true).filter((m) => !dossierIds.has(m.id)),
+    memories,
     skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
-    routines: hubBotRoutines.listRoutines({ includeRuns: false }),
+    routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     briefing: hubBotOps.computeBriefing(),
     recent_messages: recentDirectHubBotMessages(),
@@ -5114,6 +5284,144 @@ function hubBotRoutinesErrorResponse(error: unknown): Response {
   throw error;
 }
 
+type ManualHubBotInspectionScan = {
+  fresh_alerts?: Array<{ key: string; line: string }>;
+  briefing: {
+    summary: string;
+    stalled_tasks?: Array<{
+      id: number;
+      title: string;
+      room_id?: string | null;
+      assignee_names?: string[];
+      idle_minutes: number;
+    }>;
+    degraded_bots?: Array<{
+      id: string;
+      name?: string;
+      status?: string;
+      backend_error?: string;
+    }>;
+    unanswered_rooms?: Array<{
+      peer_id: string;
+      peer_name?: string;
+      room_id: string;
+      count?: number;
+      oldest_minutes: number;
+    }>;
+    due_soon_tasks?: Array<{
+      id: number;
+      title: string;
+      room_id?: string | null;
+      assignee_names?: string[];
+      hours_remaining?: number;
+      overdue?: boolean;
+    }>;
+    pending_approvals?: Array<{
+      id: number;
+      title?: string;
+      summary?: string;
+      peer_id?: string;
+      peer_name?: string;
+      requester_alias?: string;
+      age_minutes?: number;
+    }>;
+  };
+};
+
+/**
+ * Combines explicit watch signals extracted from `scan.briefing` with any
+ * remaining `scan.fresh_alerts` (deduped by key and line).
+ *
+ * Manual inspections ("지금 점검") must surface every currently stalled task,
+ * degraded bot, unanswered room, due-soon task, and pending approval even when
+ * `scan.fresh_alerts` is empty due to alert cooldowns.
+ */
+function collectManualInspectionSignals(
+  scan: ManualHubBotInspectionScan,
+): Array<{ key: string; line: string }> {
+  const combined: Array<{ key: string; line: string }> = [];
+  const seenKeys = new Set<string>();
+  const seenLines = new Set<string>();
+  const push = (key: string, line: string): void => {
+    const cleanKey = key.trim();
+    const cleanLine = line.trim();
+    if (!cleanLine) return;
+    if (cleanKey && seenKeys.has(cleanKey)) return;
+    if (seenLines.has(cleanLine)) return;
+    if (cleanKey) seenKeys.add(cleanKey);
+    seenLines.add(cleanLine);
+    combined.push({ key: cleanKey, line: cleanLine });
+  };
+
+  const briefing = scan.briefing;
+  for (const task of briefing.stalled_tasks ?? []) {
+    const assignees = (task.assignee_names ?? []).map((name) => String(name ?? "").trim()).filter(Boolean);
+    const roomId = typeof task.room_id === "string" ? task.room_id.trim() : "";
+    const roomSuffix = roomId ? `, 방: ${roomId}` : "";
+    push(
+      `stalled:${task.id}`,
+      `- [멈춤 의심 업무] #${task.id} ${task.title} (담당: ${assignees.join(", ") || "미지정"}, ${task.idle_minutes}분 무응답${roomSuffix})`,
+    );
+  }
+  for (const bot of briefing.degraded_bots ?? []) {
+    const label = String(bot.name ?? bot.id ?? "").trim() || "봇";
+    const reason = String(bot.backend_error ?? bot.status ?? "backend degraded").trim() || "backend degraded";
+    push(`degraded:${bot.id}`, `- [봇 이상] ${label} (${reason})`);
+  }
+  for (const room of briefing.unanswered_rooms ?? []) {
+    const peerLabelText = String(room.peer_name ?? room.peer_id ?? "").trim() || "봇";
+    const rawRoomId = String(room.room_id ?? "").trim();
+    const roomLabel = rawRoomId.startsWith("direct:") ? "1:1 대화" : (rawRoomId || "대화방");
+    const countPart = typeof room.count === "number" && Number.isFinite(room.count) && room.count > 0
+      ? `${room.count}건, `
+      : "";
+    push(
+      `unanswered:${room.peer_id}:${rawRoomId}`,
+      `- [미응답 대화] ${peerLabelText} · ${roomLabel} (${countPart}${room.oldest_minutes}분 경과)`,
+    );
+  }
+  for (const task of briefing.due_soon_tasks ?? []) {
+    const assignees = (task.assignee_names ?? []).map((name) => String(name ?? "").trim()).filter(Boolean);
+    const timing = task.overdue
+      ? "마감 초과"
+      : (typeof task.hours_remaining === "number" && Number.isFinite(task.hours_remaining)
+        ? `${task.hours_remaining}시간 남음`
+        : "마감 임박");
+    const assigneePart = assignees.length ? `, 담당: ${assignees.join(", ")}` : "";
+    push(
+      `due_soon:${task.id}`,
+      `- [마감 임박 업무] #${task.id} ${task.title} (${timing}${assigneePart})`,
+    );
+  }
+  for (const approval of briefing.pending_approvals ?? []) {
+    const summary = String(approval.title ?? approval.summary ?? "").trim() || "승인 요청";
+    const requester = String(approval.peer_name ?? approval.requester_alias ?? approval.peer_id ?? "미지정").trim() || "미지정";
+    const agePart = typeof approval.age_minutes === "number" && Number.isFinite(approval.age_minutes)
+      ? `, ${approval.age_minutes}분 경과`
+      : "";
+    push(
+      `approval:${approval.id}`,
+      `- [승인 대기] #${approval.id} ${summary} (요청자: ${requester}${agePart})`,
+    );
+  }
+  for (const alert of scan.fresh_alerts ?? []) {
+    push(String(alert?.key ?? ""), String(alert?.line ?? ""));
+  }
+  return combined;
+}
+
+/** Pure prompt builder for manual ("지금 점검") inspection turns. */
+function buildManualInspectionPrompt(scan: ManualHubBotInspectionScan): string {
+  const watchLines = collectManualInspectionSignals(scan).map((signal) => signal.line).filter(Boolean);
+  return [
+    "사용자가 '지금 점검' 버튼을 눌렀습니다. 아래 브리핑과 신호를 확인하고, 필요하면 도구로 멈춤 의심 업무와 대화방을 점검한 뒤 결과를 자연스러운 한국어로 간결하게 보고하세요.",
+    "[SILENT]로 답하지 말고, 이상이 없으면 모든 봇과 업무가 정상이라고 알려주세요.",
+    "",
+    `브리핑 요약: ${scan.briefing.summary}`,
+    ...(watchLines.length ? ["", ...watchLines] : ["", "현재 경보 신호 없음"]),
+  ].join("\n");
+}
+
 /**
  * User-requested ("지금 점검") inspection via the Rust HubBot brain.
  *
@@ -5124,21 +5432,15 @@ function hubBotRoutinesErrorResponse(error: unknown): Response {
  * engine's `forceReport` path guarantees a real (never [SILENT]) report.
  */
 async function runManualHubBotInspection(
-  scan: { fresh_alerts: Array<{ key: string; line: string }>; briefing: { summary: string } },
+  scan: ManualHubBotInspectionScan,
   config: ReturnType<typeof loadHubBotConfig>,
 ): Promise<void> {
   const sender = db.query(
     "SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC LIMIT 1",
   ).get() as { id: string } | null;
   const senderId = sender?.id ?? "dashboard";
-  const alertLines = (scan.fresh_alerts ?? []).map((alert) => alert.line).filter(Boolean);
-  const prompt = [
-    "사용자가 '지금 점검' 버튼을 눌렀습니다. 아래 브리핑과 신호를 확인하고, 필요하면 도구로 멈춤 의심 업무와 대화방을 점검한 뒤 결과를 자연스러운 한국어로 간결하게 보고하세요.",
-    "[SILENT]로 답하지 말고, 이상이 없으면 모든 봇과 업무가 정상이라고 알려주세요.",
-    "",
-    `브리핑 요약: ${scan.briefing.summary}`,
-    ...(alertLines.length ? ["", ...alertLines] : ["", "현재 경보 신호 없음"]),
-  ].join("\n");
+  const combinedSignals = collectManualInspectionSignals(scan);
+  const prompt = buildManualInspectionPrompt(scan);
   try {
     const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown }>("POST", "/internal/turn", {
       sender_id: senderId,
@@ -5169,7 +5471,7 @@ async function runManualHubBotInspection(
   }
   await hubBotEngine.evaluateBackgroundWatchdog({
     config,
-    signals: scan.fresh_alerts,
+    signals: combinedSignals,
     briefingSummary: scan.briefing.summary,
     forceReport: true,
   });
@@ -5217,7 +5519,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
             // `forceReport` guarantees a real report instead of [SILENT].
             void hubBotEngine.evaluateBackgroundWatchdog({
               config,
-              signals: scan.fresh_alerts,
+              signals: manualInspect ? collectManualInspectionSignals(scan) : scan.fresh_alerts,
               briefingSummary: scan.briefing.summary,
               forceReport: manualInspect,
             }).catch(() => {
