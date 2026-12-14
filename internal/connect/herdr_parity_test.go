@@ -1465,3 +1465,670 @@ func TestHerdrTranscriptWiringEndToEndAndLocalUserGuard(t *testing.T) {
 		t.Fatalf("TUI fallback reply = %v, want %q", sent, "Clean TUI fallback answer.")
 	}
 }
+
+func TestIsDiscoverableHerdrTerminalAndHelpers(t *testing.T) {
+	allowed := []string{"antigravity", "agy", "claude", "codex", "pi", "gemini", "devin", "opencode", " Antigravity ", "CLAUDE"}
+	for _, agent := range allowed {
+		term := HcTerminal{Address: "t66m", State: "live", Agent: agent}
+		if !IsDiscoverableHerdrTerminal(term) {
+			t.Fatalf("expected agent %q to be discoverable", agent)
+		}
+	}
+
+	rejected := []struct {
+		name string
+		term HcTerminal
+	}{
+		{name: "zsh", term: HcTerminal{Address: "t1", State: "live", Agent: "zsh"}},
+		{name: "bash", term: HcTerminal{Address: "t2", State: "live", Agent: "bash"}},
+		{name: "python3", term: HcTerminal{Address: "t3", State: "live", Agent: "python3"}},
+		{name: "dg", term: HcTerminal{Address: "t4", State: "live", Agent: "dg"}},
+		{name: "empty agent", term: HcTerminal{Address: "t5", State: "live", Agent: ""}},
+		{name: "spawned worker with parent", term: HcTerminal{Address: "t6", State: "live", Agent: "agy", Parent: "t155"}},
+		{name: "closed terminal", term: HcTerminal{Address: "t7", State: "closed", Agent: "claude"}},
+		{name: "empty state", term: HcTerminal{Address: "t8", State: "", Agent: "codex"}},
+		{name: "remote windows", term: HcTerminal{Address: "windows/t3", State: "live", Agent: "claude"}},
+		{name: "remote instabox", term: HcTerminal{Address: "instabox/t1", State: "live", Agent: "antigravity"}},
+		{name: "empty address", term: HcTerminal{Address: "   ", State: "live", Agent: "agy"}},
+	}
+	for _, tc := range rejected {
+		if IsDiscoverableHerdrTerminal(tc.term) {
+			t.Fatalf("expected %s (%+v) to be rejected", tc.name, tc.term)
+		}
+	}
+
+	if got := discoverHerdrAgentName(HcTerminal{Address: "t66m", Name: "peers-lead"}); got != "peers-lead (t66m)" {
+		t.Fatalf("discoverHerdrAgentName(named) = %q, want %q", got, "peers-lead (t66m)")
+	}
+	if got := discoverHerdrAgentName(HcTerminal{Address: "t66m", Name: "peers-lead (t66m)"}); got != "peers-lead (t66m)" {
+		t.Fatalf("discoverHerdrAgentName(already includes addr) = %q", got)
+	}
+	if got := discoverHerdrAgentName(HcTerminal{Address: "t66m", Cwd: "/proj/peers_team"}); got != "peers_team (t66m)" {
+		t.Fatalf("discoverHerdrAgentName(cwd) = %q, want %q", got, "peers_team (t66m)")
+	}
+	if got := discoverHerdrAgentName(HcTerminal{Address: "t66m", Cwd: "/"}); got != "t66m" {
+		t.Fatalf("discoverHerdrAgentName(root cwd) = %q, want %q", got, "t66m")
+	}
+	if got := discoverHerdrAgentName(HcTerminal{Address: "t66m", Cwd: "."}); got != "t66m" {
+		t.Fatalf("discoverHerdrAgentName(dot cwd) = %q, want %q", got, "t66m")
+	}
+	longName := strings.Repeat("가", 150)
+	if got := discoverHerdrAgentName(HcTerminal{Address: "t66m", Name: longName}); len([]rune(got)) != 128 {
+		t.Fatalf("discoverHerdrAgentName(long) rune len = %d, want 128", len([]rune(got)))
+	}
+
+	if got := herdrCLINameForAgent("antigravity"); got != "agy" {
+		t.Fatalf("herdrCLINameForAgent(antigravity) = %q, want agy", got)
+	}
+	if got := herdrCLINameForAgent(" Claude "); got != "claude" {
+		t.Fatalf("herdrCLINameForAgent(Claude) = %q, want claude", got)
+	}
+	if got := herdrCLINameForAgent(""); got != "agy" {
+		t.Fatalf("herdrCLINameForAgent(empty) = %q, want agy", got)
+	}
+
+	// buildHerdrHostAgentSpecs: managed first, deduplicated case-insensitively, capped at 200.
+	managed := []*herdrManagedChild{
+		{sess: HerdrHostSessionConfig{Alias: "Alpha", Terminal: "t155"}, agentID: "t155", slugID: "t155"},
+	}
+	terms := []HcTerminal{
+		{Address: "T155", State: "live", Agent: "agy", Name: "dup-managed"},
+		{Address: "t66m", State: "live", Agent: "antigravity", Cwd: "/proj/peers_team"},
+		{Address: "T66M", State: "live", Agent: "antigravity", Cwd: "/proj/peers_team"},
+		{Address: "t-zsh", State: "live", Agent: "zsh"},
+	}
+	specs := buildHerdrHostAgentSpecs(managed, terms)
+	if len(specs) != 2 || specs[0].ID != "t155" || specs[0].Name != "Alpha" || specs[1].ID != "t66m" || specs[1].Name != "peers_team (t66m)" {
+		t.Fatalf("unexpected specs = %+v", specs)
+	}
+
+	// Cap at 200.
+	many := make([]HcTerminal, 0, 220)
+	for i := 0; i < 220; i++ {
+		many = append(many, HcTerminal{Address: fmt.Sprintf("t%03d", i), State: "live", Agent: "claude"})
+	}
+	if capped := buildHerdrHostAgentSpecs(managed, many); len(capped) != 200 {
+		t.Fatalf("capped specs len = %d, want 200", len(capped))
+	}
+
+	// Alias collision resolution.
+	colliding := resolveUniqueHerdrAlias(
+		"Alpha",
+		HcTerminal{Address: "t66m", Name: "Alpha"},
+		"t66m",
+		managed,
+	)
+	if colliding != "Alpha (t66m)" {
+		t.Fatalf("resolveUniqueHerdrAlias(collision) = %q, want %q", colliding, "Alpha (t66m)")
+	}
+	managed2 := append(managed, &herdrManagedChild{sess: HerdrHostSessionConfig{Alias: "Alpha (t66m)", Terminal: "other"}, agentID: "other"})
+	colliding2 := resolveUniqueHerdrAlias(
+		"Alpha",
+		HcTerminal{Address: "t66m", Name: "Alpha"},
+		"t66m",
+		managed2,
+	)
+	if colliding2 == "Alpha" || colliding2 == "Alpha (t66m)" || !strings.Contains(colliding2, "t66m") {
+		t.Fatalf("resolveUniqueHerdrAlias(double collision) = %q", colliding2)
+	}
+}
+
+func TestUpsertHerdrHostConfigSessionMultiFormatSafetyAndSymlink(t *testing.T) {
+	t.Run("object sessions format preserves unknown keys and dedupes strings and objects", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "herdr-sessions.json")
+		initial := `{
+  "host_name": "Herdr-Mac",
+  "custom_flag": true,
+  "sessions": [
+    "t100",
+    {"alias": "Alpha", "terminal": "t155", "cli": "agy"}
+  ]
+}
+`
+		if err := os.WriteFile(p, []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+
+		// Duplicate against bare string (case-insensitive) -> no-op.
+		if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "DupStr", Terminal: "T100", CLI: "claude"}); err != nil {
+			t.Fatal(err)
+		}
+		// Duplicate against object terminal (case-insensitive) -> no-op.
+		if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "DupObj", Terminal: "T155", CLI: "agy"}); err != nil {
+			t.Fatal(err)
+		}
+		// New session -> appended.
+		if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "PeersLead", Terminal: "t66m", CLI: "agy", Cwd: "/proj/peers_team"}); err != nil {
+			t.Fatal(err)
+		}
+
+		if runtime.GOOS != "windows" {
+			st, err := os.Stat(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if st.Mode().Perm() != 0600 {
+				t.Fatalf("mode = %o, want 0600", st.Mode().Perm())
+			}
+		}
+
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(b, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if raw["host_name"] != "Herdr-Mac" || raw["custom_flag"] != true {
+			t.Fatalf("unknown keys clobbered: %s", string(b))
+		}
+		loaded, err := LoadHerdrHostConfig(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(loaded.Sessions) != 3 ||
+			loaded.Sessions[0].Terminal != "t100" ||
+			loaded.Sessions[1].Terminal != "t155" ||
+			loaded.Sessions[2].Terminal != "t66m" ||
+			loaded.Sessions[2].Alias != "PeersLead" ||
+			loaded.Sessions[2].Cwd != "/proj/peers_team" {
+			t.Fatalf("loaded sessions mismatch: %+v", loaded.Sessions)
+		}
+	})
+
+	t.Run("object agents format preserves agents key without shadowing", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "herdr-agents.json")
+		initial := `{
+  "host_name": "Herdr-Agents",
+  "agents": [
+    {"alias": "Alpha", "terminal": "t155", "cli": "agy"}
+  ]
+}
+`
+		if err := os.WriteFile(p, []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "Beta", Terminal: "t66m", CLI: "claude"}); err != nil {
+			t.Fatal(err)
+		}
+		// Dedupe in agents list.
+		if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "BetaDup", Terminal: "T66M", CLI: "claude"}); err != nil {
+			t.Fatal(err)
+		}
+
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var raw map[string]any
+		if err := json.Unmarshal(b, &raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, hasSessions := raw["sessions"]; hasSessions {
+			t.Fatalf("unexpected sessions key created on agents-shaped config: %s", string(b))
+		}
+		loaded, err := LoadHerdrHostConfig(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(loaded.Sessions) != 2 || loaded.Sessions[0].Terminal != "t155" || loaded.Sessions[1].Terminal != "t66m" {
+			t.Fatalf("agents-format reload mismatch: %+v", loaded.Sessions)
+		}
+	})
+
+	t.Run("top-level array format preserved and deduped", func(t *testing.T) {
+		p := filepath.Join(t.TempDir(), "herdr-array.json")
+		initial := `["t155", {"alias": "Beta", "terminal": "t200"}]`
+		if err := os.WriteFile(p, []byte(initial), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "Dup", Terminal: "t155"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "Gamma", Terminal: "t66m", CLI: "codex"}); err != nil {
+			t.Fatal(err)
+		}
+
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		trimmed := strings.TrimSpace(string(b))
+		if !strings.HasPrefix(trimmed, "[") {
+			t.Fatalf("expected top-level array preserved, got:\n%s", trimmed)
+		}
+		loaded, err := LoadHerdrHostConfig(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(loaded.Sessions) != 3 || loaded.Sessions[2].Terminal != "t66m" || loaded.Sessions[2].CLI != "codex" {
+			t.Fatalf("array-format reload mismatch: %+v", loaded.Sessions)
+		}
+	})
+
+	t.Run("invalid JSON and non-array sessions/agents do not overwrite file", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{name: "broken json", body: `{"host_name": "Broken", "sessions": [`},
+			{name: "sessions not array", body: `{"host_name": "Bad", "sessions": "oops"}`},
+			{name: "agents not array", body: `{"host_name": "Bad", "agents": 123}`},
+			{name: "sessions null", body: `{"host_name": "Bad", "sessions": null}`},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := filepath.Join(t.TempDir(), "bad.json")
+				if err := os.WriteFile(p, []byte(tc.body), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := upsertHerdrHostConfigSession(p, HerdrHostSessionConfig{Alias: "New", Terminal: "t66m"}); err == nil {
+					t.Fatalf("expected error for %s, got nil", tc.name)
+				}
+				after, err := os.ReadFile(p)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if string(after) != tc.body {
+					t.Fatalf("file overwritten on error: got %q, want %q", string(after), tc.body)
+				}
+			})
+		}
+	})
+
+	t.Run("preserves symlink and creates missing file", func(t *testing.T) {
+		if runtime.GOOS != "windows" {
+			realDir := t.TempDir()
+			linkDir := t.TempDir()
+			realPath := filepath.Join(realDir, "real-sessions.json")
+			linkPath := filepath.Join(linkDir, "herdr-sessions.json")
+			if err := os.WriteFile(realPath, []byte(`{"host_name":"LinkHost","sessions":[{"alias":"Alpha","terminal":"t155"}]}`), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(realPath, linkPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := upsertHerdrHostConfigSession(linkPath, HerdrHostSessionConfig{Alias: "Lead", Terminal: "t66m", CLI: "agy"}); err != nil {
+				t.Fatal(err)
+			}
+			fi, err := os.Lstat(linkPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if fi.Mode()&os.ModeSymlink == 0 {
+				t.Fatalf("symlink was replaced by regular file")
+			}
+			loaded, err := LoadHerdrHostConfig(realPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(loaded.Sessions) != 2 || loaded.Sessions[1].Terminal != "t66m" {
+				t.Fatalf("real symlink target not updated: %+v", loaded.Sessions)
+			}
+		}
+
+		// Missing file creates {"sessions":[...]}.
+		missingPath := filepath.Join(t.TempDir(), "nested", "new-sessions.json")
+		if err := upsertHerdrHostConfigSession(missingPath, HerdrHostSessionConfig{Alias: "Fresh", Terminal: "t66m", CLI: "agy"}); err != nil {
+			t.Fatal(err)
+		}
+		loaded, err := LoadHerdrHostConfig(missingPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(loaded.Sessions) != 1 || loaded.Sessions[0].Terminal != "t66m" || loaded.Sessions[0].Alias != "Fresh" {
+			t.Fatalf("created missing config mismatch: %+v", loaded.Sessions)
+		}
+	})
+}
+
+type dynamicDiscoveryHcRunner struct {
+	mu        sync.Mutex
+	terminals []HcTerminal
+	reads     map[string]int
+	sends     map[string][]string
+	replies   map[string]string
+}
+
+func (r *dynamicDiscoveryHcRunner) List(context.Context) ([]HcTerminal, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]HcTerminal(nil), r.terminals...), nil
+}
+
+func (r *dynamicDiscoveryHcRunner) Find(_ context.Context, ref string) (HcTerminal, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if t, ok := findTerminalInSlice(r.terminals, ref); ok {
+		return t, nil
+	}
+	return HcTerminal{}, errors.New("terminal not found")
+}
+
+func (r *dynamicDiscoveryHcRunner) Read(_ context.Context, terminal string, _ int) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.reads == nil {
+		r.reads = map[string]int{}
+	}
+	r.reads[terminal]++
+	if r.reads[terminal] == 1 {
+		return "❯ ", nil
+	}
+	if rep, ok := r.replies[terminal]; ok {
+		return rep, nil
+	}
+	return "❯ ", nil
+}
+
+func (r *dynamicDiscoveryHcRunner) Send(_ context.Context, terminal, prompt string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sends == nil {
+		r.sends = map[string][]string{}
+	}
+	r.sends[terminal] = append(r.sends[terminal], prompt)
+	return nil
+}
+
+func TestRunHerdrHostDynamicDiscoveryAndServedPeersAdoption(t *testing.T) {
+	stateDir := t.TempDir()
+	cfgPath := filepath.Join(t.TempDir(), "herdr-sessions.json")
+	initialCfgJSON := `{
+  "host_name": "Herdr-Mac",
+  "host_summary": "Mac host",
+  "extra_keep": "preserved",
+  "sessions": [
+    {"alias": "Alpha", "terminal": "t155", "summary": "Main session", "cli": "agy"}
+  ]
+}
+`
+	if err := os.WriteFile(cfgPath, []byte(initialCfgJSON), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadHerdrHostConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var hostRegisterAgents []hub.AgentSpec
+	var hostHeartbeatAgents [][]hub.AgentSpec
+	registerAgentIDs := []string{}
+	registerPeerIDs := []string{}
+	dynamicHeartbeats := 0
+	deliveredDynMsg := false
+	sentMessages := map[string][]string{}
+	replyReceivedCh := make(chan struct{}, 1)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/register":
+			var body struct {
+				Kind    string          `json:"kind"`
+				PeerID  string          `json:"peer_id"`
+				AgentID string          `json:"agent_id"`
+				Agents  []hub.AgentSpec `json:"agents"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			if body.Kind == "openbot-host" {
+				hostRegisterAgents = append([]hub.AgentSpec(nil), body.Agents...)
+				mu.Unlock()
+				fmt.Fprint(w, `{"id":"host-1"}`)
+				return
+			}
+			registerAgentIDs = append(registerAgentIDs, body.AgentID)
+			registerPeerIDs = append(registerPeerIDs, body.PeerID)
+			mu.Unlock()
+			if body.AgentID == "t155" {
+				fmt.Fprint(w, `{"id":"peer-t155"}`)
+				return
+			}
+			fmt.Fprintf(w, `{"id":"unexpected-reg-%s"}`, body.AgentID)
+		case "/list-peers":
+			fmt.Fprint(w, `{"peers":[]}`)
+		case "/heartbeat":
+			var body struct {
+				ID     string          `json:"id"`
+				Agents []hub.AgentSpec `json:"agents"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			if body.ID == "host-1" {
+				hostHeartbeatAgents = append(hostHeartbeatAgents, append([]hub.AgentSpec(nil), body.Agents...))
+				mu.Unlock()
+				fmt.Fprint(w, `{
+					"ok": true,
+					"served_peers": [
+						{"id": "new-peer-1", "alias": "peers-team 리드", "agent_id": "t66m"},
+						{"id": "new-peer-1-dup", "alias": "dup", "agent_id": "T66M"},
+						{"id": "remote-peer-1", "alias": "RemoteWin", "agent_id": "windows/t3"},
+						{"id": "closed-peer-1", "alias": "ClosedCodex", "agent_id": "t-closed"}
+					]
+				}`)
+				return
+			}
+			if body.ID == "new-peer-1" {
+				dynamicHeartbeats++
+			}
+			mu.Unlock()
+			fmt.Fprint(w, `{"ok":true}`)
+		case "/poll-messages":
+			var body struct {
+				ID string `json:"id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			peerID := body.ID
+			if peerID == "" {
+				peerID = r.URL.Query().Get("peer_id")
+			}
+			if peerID == "" {
+				peerID = r.URL.Query().Get("id")
+			}
+			mu.Lock()
+			sendDyn := peerID == "new-peer-1" && !deliveredDynMsg
+			if sendDyn {
+				deliveredDynMsg = true
+			}
+			mu.Unlock()
+			if sendDyn {
+				fmt.Fprint(w, `{"messages":[{"id":901,"from_id":"human","from_alias":"CEO","from_role":"human","room_id":"room-dyn","text":"hello dynamic"}]}`)
+				return
+			}
+			fmt.Fprint(w, `{"messages":[]}`)
+		case "/send-message":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			fromID := fmt.Sprint(body["from_id"])
+			text := fmt.Sprint(body["text"])
+			mu.Lock()
+			sentMessages[fromID] = append(sentMessages[fromID], text)
+			mu.Unlock()
+			if fromID == "new-peer-1" {
+				select {
+				case replyReceivedCh <- struct{}{}:
+				default:
+				}
+			}
+			fmt.Fprint(w, `{"ok":true}`)
+		case "/events":
+			w.Header().Set("Content-Type", "text/event-stream")
+			flusher, _ := w.(http.Flusher)
+			fmt.Fprint(w, ": ok\n\n")
+			if flusher != nil {
+				flusher.Flush()
+			}
+			<-r.Context().Done()
+		default:
+			fmt.Fprint(w, `{"ok":true}`)
+		}
+	}))
+	defer ts.Close()
+
+	runner := &dynamicDiscoveryHcRunner{
+		terminals: []HcTerminal{
+			{Address: "t155", Name: "Alpha", Status: "idle", State: "live", Agent: "agy", Cwd: "/proj/alpha"},
+			{Address: "t66m", Name: "", Status: "idle", State: "live", Agent: "antigravity", Cwd: "/proj/peers_team", Where: "local"},
+			{Address: "t155-sub", Name: "Worker1", Status: "working", State: "live", Agent: "agy", Parent: "t155"},
+			{Address: "t-zsh", Name: "Shell", Status: "idle", State: "live", Agent: "zsh", Cwd: "/proj/shell"},
+			{Address: "windows/t3", Name: "RemoteClaude", Status: "idle", State: "live", Agent: "claude"},
+			{Address: "t-closed", Name: "OldCodex", Status: "idle", State: "closed", Agent: "codex"},
+		},
+		replies: map[string]string{
+			"t66m": "❯ [peers-bridge · CEO] hello dynamic\nDynamic terminal reply!",
+		},
+	}
+
+	base := hub.New(config.Config{BrokerURL: ts.URL, BrokerAuth: "tok", Name: "Herdr-Mac", StateDir: stateDir})
+
+	var hookMu sync.Mutex
+	wiredAgents := map[string]*hub.Client{}
+	wrappedAgents := map[string]bool{}
+	hooks := HostHooks{
+		WireDaemon: func(child *hub.Client, _ *Daemon) {
+			hookMu.Lock()
+			wiredAgents[child.AgentID] = child
+			hookMu.Unlock()
+		},
+		WrapHandler: func(child *hub.Client, h Handler, _ bool) Handler {
+			hookMu.Lock()
+			wrappedAgents[child.AgentID] = true
+			hookMu.Unlock()
+			return h
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- RunHerdrHost(
+			ctx, base, cfg, runner,
+			3*time.Second, 40*time.Millisecond, 40*time.Millisecond,
+			hooks,
+			WithHerdrStatusSyncInterval(40*time.Millisecond),
+			WithHerdrConfigPath(cfgPath),
+		)
+	}()
+
+	select {
+	case <-replyReceivedCh:
+	case <-time.After(5 * time.Second):
+		cancel()
+		<-done
+		t.Fatal("timed out waiting for dynamically adopted child new-peer-1 to reply")
+	}
+
+	// Give the config persistence a brief beat (it runs right after adoption) before stopping.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if loaded, lerr := LoadHerdrHostConfig(cfgPath); lerr == nil && len(loaded.Sessions) >= 2 {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("RunHerdrHost err = %v", err)
+	}
+
+	// (a) Verify initial host /register agents included configured t155 + discovered t66m,
+	//     and excluded zsh, parent-tagged worker, remote, and closed terminals.
+	mu.Lock()
+	regAgents := append([]hub.AgentSpec(nil), hostRegisterAgents...)
+	hbAgentsList := append([][]hub.AgentSpec(nil), hostHeartbeatAgents...)
+	regIDs := append([]string(nil), registerAgentIDs...)
+	dynHBs := dynamicHeartbeats
+	dynReplies := append([]string(nil), sentMessages["new-peer-1"]...)
+	mu.Unlock()
+
+	findSpec := func(list []hub.AgentSpec, id string) (hub.AgentSpec, bool) {
+		for _, sp := range list {
+			if sp.ID == id {
+				return sp, true
+			}
+		}
+		return hub.AgentSpec{}, false
+	}
+	if _, ok := findSpec(regAgents, "t155"); !ok {
+		t.Fatalf("host /register agents missing configured t155: %+v", regAgents)
+	}
+	if sp, ok := findSpec(regAgents, "t66m"); !ok || sp.Name != "peers_team (t66m)" {
+		t.Fatalf("host /register agents missing discovered t66m: %+v", regAgents)
+	}
+	for _, excluded := range []string{"t155-sub", "t-zsh", "windows/t3", "t-closed"} {
+		if _, ok := findSpec(regAgents, excluded); ok {
+			t.Fatalf("host /register agents unexpectedly included %s: %+v", excluded, regAgents)
+		}
+	}
+	if len(hbAgentsList) == 0 {
+		t.Fatalf("expected at least one host /heartbeat with agents")
+	}
+
+	// (b) Zero /register calls for new-peer-1 / t66m (or remote/closed).
+	for _, aid := range regIDs {
+		if aid == "t66m" || aid == "windows/t3" || aid == "t-closed" {
+			t.Fatalf("unexpected /register call for dynamically adopted or rejected agent_id=%q (all=%v)", aid, regIDs)
+		}
+	}
+	if dynHBs == 0 {
+		t.Fatalf("expected heartbeat calls for adopted new-peer-1")
+	}
+
+	// (c) Verify dynamic child received message 901, sent prompt to t66m, and replied.
+	if len(dynReplies) == 0 || dynReplies[0] != "Dynamic terminal reply!" {
+		t.Fatalf("new-peer-1 replies = %v, want [Dynamic terminal reply!]", dynReplies)
+	}
+	runner.mu.Lock()
+	t66mSends := append([]string(nil), runner.sends["t66m"]...)
+	runner.mu.Unlock()
+	if len(t66mSends) == 0 || !strings.Contains(t66mSends[0], "hello dynamic") {
+		t.Fatalf("expected prompt sent to t66m, got %v", t66mSends)
+	}
+
+	// (d) Verify hooks ran identically on dynamic child t66m.
+	hookMu.Lock()
+	dynClient := wiredAgents["t66m"]
+	dynWrapped := wrappedAgents["t66m"]
+	hookMu.Unlock()
+	if dynClient == nil || !dynWrapped {
+		t.Fatalf("expected WireDaemon and WrapHandler to run for dynamic child t66m (client=%v wrapped=%v)", dynClient, dynWrapped)
+	}
+	if dynClient.Kind != "openbot" || dynClient.Role != "" || dynClient.AgentID != "t66m" || dynClient.HostID != "host-1" {
+		t.Fatalf("dynamic child metadata mismatch: kind=%q role=%q agent_id=%q host_id=%q", dynClient.Kind, dynClient.Role, dynClient.AgentID, dynClient.HostID)
+	}
+
+	// (e) Verify HerdrStateStore saved new-peer-1 and state.json isolation holds.
+	store := NewHerdrStateStore(stateDir)
+	if got := store.GetPeerID("peers-team 리드"); got != "new-peer-1" {
+		t.Fatalf("store.GetPeerID(peers-team 리드) = %q, want new-peer-1 (snap=%+v)", got, store.Snapshot())
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, "children", "t66m", "state.json")); err != nil {
+		t.Fatalf("dynamic child subdir state.json missing: %v", err)
+	}
+
+	// (f) Verify herdr-sessions.json atomically appended t66m while preserving Alpha and unknown keys.
+	cfgBytes, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rawCfg map[string]any
+	if err := json.Unmarshal(cfgBytes, &rawCfg); err != nil {
+		t.Fatal(err)
+	}
+	if rawCfg["extra_keep"] != "preserved" {
+		t.Fatalf("unknown key extra_keep lost: %s", string(cfgBytes))
+	}
+	reloadedCfg, err := LoadHerdrHostConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reloadedCfg.Sessions) != 2 ||
+		reloadedCfg.Sessions[0].Alias != "Alpha" || reloadedCfg.Sessions[0].Terminal != "t155" ||
+		reloadedCfg.Sessions[1].Alias != "peers-team 리드" || reloadedCfg.Sessions[1].Terminal != "t66m" ||
+		reloadedCfg.Sessions[1].CLI != "agy" || reloadedCfg.Sessions[1].Cwd != "/proj/peers_team" {
+		t.Fatalf("reloaded herdr-sessions.json mismatch: %+v", reloadedCfg.Sessions)
+	}
+}
