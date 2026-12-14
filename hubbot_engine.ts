@@ -13,8 +13,10 @@
 import {
   HUBBOT_LLM_TIMEOUT_DEFAULT_MS,
   HUBBOT_VOICE_LLM_TIMEOUT_MS,
+  buildHubBotCurrentTimeContext,
   callHubBotLLM,
   deriveHubBotMode,
+  resolveHubBotUserTimeZone,
   type HubBotConfig,
   type HubBotLLMMessage,
   type HubBotMode,
@@ -155,6 +157,20 @@ export const HUBBOT_DEFAULT_GUIDELINES: readonly HubBotDefaultGuideline[] = [
     title: "인프라 자가 진단 및 결정 폐루프",
     rule: "구버전 호스트·오프라인·폭주 봇은 인프라 감사(fleet_health_audit)로 먼저 확인해 업데이트·중단·재연결을 제안하고, 봇 보고에 사람 결정이 필요하면 승인·결정 카드(create_decision_card)로 수거해 결정 즉시 해당 봇과 방에 회신한다.",
     tags: ["operations", "fleet", "decisions", "default:proactive_fleet_and_decision_loop"],
+  },
+  {
+    id: "executive_time_and_tone",
+    category: "executive",
+    title: "사용자 시간대 기준·비서실장 어조",
+    rule: "모든 날짜·시각과 '오늘/내일'은 사용자 설정 시간대(current_time) 기준으로 환산하고, 도시에·scope·폐루프·probe 같은 내부 개발 용어 대신 자연스러운 비서 한국어로 마감 임박과 추천안을 먼저 보고한다.",
+    tags: ["executive", "timezone", "tone", "default:executive_time_and_tone"],
+  },
+  {
+    id: "secretary_action_boundary",
+    category: "executive",
+    title: "비서 자율 처리와 사용자 결정 경계",
+    rule: "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 봇 무응답 확인·보고 독촉·자체 점검은 비서가 맡아 처리하거나 제안한다. 조회·브리핑 요청 중 임의로 발신 확인 카드를 띄우지 않는다.",
+    tags: ["executive", "boundary", "delegation", "default:secretary_action_boundary"],
   },
 ];
 
@@ -1072,6 +1088,7 @@ export interface HubBotSystemPromptInput {
   activeMemories?: string;
   skillSection?: string;
   systemPromptExtra?: string;
+  currentTime?: { formatted: string; timezone: string };
 }
 
 /**
@@ -1085,8 +1102,12 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
   const activeMemories = (input.activeMemories ?? "").trim();
   const skillSection = (input.skillSection ?? "").trim();
   const peerSections = input.peerSections ?? null;
+  const currentTime = input.currentTime && input.currentTime.formatted ? input.currentTime : null;
   return [
     "당신은 peers 브릿지 허브의 내장 운영 비서 '허브봇'입니다.",
+    ...(currentTime
+      ? [`[현재 기준 시각] ${currentTime.formatted} — 모든 UTC 기록과 과거 메모의 '오늘/내일'은 이 사용자 기준 시각으로 환산해 보고하세요.`]
+      : []),
     "한국어로 간결하고 실행 중심으로 답하세요. 이모지를 적절히 사용하세요.",
     "도구를 사용해 실제 브로커 상태를 확인하고, 업무 배정/재배치/재연결/미응답 정리를 실행할 수 있습니다.",
     "읽기 도구는 즉시 실행하세요. 변경 도구는 반드시 실제 도구 호출로 실행하고, 확인이 필요한 경우 시스템이 자동으로 미리보기를 반환합니다.",
@@ -4258,6 +4279,7 @@ export class HubBotEngine {
       activeMemories,
       skillSection,
       systemPromptExtra: config.system_prompt_extra,
+      currentTime: buildHubBotCurrentTimeContext(resolveHubBotUserTimeZone(config.user_timezone)),
     });
   }
 

@@ -41,14 +41,22 @@ GUIDELINE_IDS = {
     "room_evidence_first",
     "scheduled_routine_ownership",
     "proactive_fleet_and_decision_loop",
+    "executive_time_and_tone",
+    "secretary_action_boundary",
 }
-# v3 catalog: the 3 new COO guidelines ride the same `default:<id>` tag scheme.
+# v4 catalog: the 2 new Executive Secretary guidelines ride the same `default:<id>` tag scheme.
+EXECUTIVE_GUIDELINE_IDS = {
+    "executive_time_and_tone",
+    "secretary_action_boundary",
+}
+# The 3 COO guidelines from the v3 catalog keep riding the same tag scheme.
 COO_GUIDELINE_IDS = {
     "room_evidence_first",
     "scheduled_routine_ownership",
     "proactive_fleet_and_decision_loop",
 }
-SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v3"
+SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v4"
+LEGACY_V3_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v3"
 LEGACY_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v2"
 
 SYSTEM_PROMPT_ENGINE_SCRIPT = """
@@ -111,8 +119,8 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
             self.assertIn(f"default:{guideline['id']}", guideline["tags"])
         self.assertIsInstance(prompt, str)
         self.assertTrue(prompt.strip())
-        # The compact block stays bounded (11 guidelines incl. the 3 COO rules).
-        self.assertLessEqual(len(prompt), 1400)
+        # The compact block stays bounded (13 guidelines incl. the COO + executive rules).
+        self.assertLessEqual(len(prompt), 1700)
         # Both envelope readers see the defaults.
         config = payload.get("config") or {}
         self.assertEqual(config.get("default_guidelines"), guidelines)
@@ -247,9 +255,39 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         # The compact default-guidelines block keeps its bounded public contract.
         defaults = out["defaults"]
         self.assertTrue(defaults.strip())
-        self.assertLessEqual(len(defaults), 1400)
+        self.assertLessEqual(len(defaults), 1700)
         self.assert_public(prompt)
         self.assert_public(defaults)
+
+    def test_v3_to_v4_upgrade_adds_only_two_new_rules(self) -> None:
+        """A hub already seeded by v3 upgrades to v4 with only the 2 new rules."""
+        # Simulate the legacy v3 hub: 11 guidelines + the v3 marker (no v4 marker).
+        self.sqlite_exec("DELETE FROM hub_settings WHERE key = ?", (SEED_MARKER_KEY,))
+        self.sqlite_exec("DELETE FROM hub_settings WHERE key = ?", (LEGACY_V3_SEED_MARKER_KEY,))
+        # Remove the 2 executive rules to emulate a pure v3 state.
+        for memory in list(self.memories()):
+            tags = set(memory["tags"])
+            if tags & {f"default:{gid}" for gid in EXECUTIVE_GUIDELINE_IDS}:
+                self.sqlite_exec("DELETE FROM hubbot_memories WHERE id = ?", (memory["id"],))
+        self.assertEqual(len(self.memories()), SEEDED_DEFAULT_GUIDELINE_COUNT - 2)
+        self.sqlite_exec(
+            "INSERT OR REPLACE INTO hub_settings (key, value) VALUES (?, ?)",
+            (LEGACY_V3_SEED_MARKER_KEY, "1"),
+        )
+
+        self.restart_broker()
+
+        # The v4 marker is set and exactly the 2 new rules were added — no duplicates.
+        self.assertEqual(self.seed_marker(), "1")
+        after = self.memories()
+        self.assertEqual(len(after), SEEDED_DEFAULT_GUIDELINE_COUNT)
+        titles = [m["title"] for m in after]
+        self.assertEqual(len(titles), len(set(titles)))
+        seeded_executive_tags = {
+            tag for m in after for tag in m["tags"]
+            if tag in {f"default:{gid}" for gid in EXECUTIVE_GUIDELINE_IDS}
+        }
+        self.assertEqual(seeded_executive_tags, {f"default:{gid}" for gid in EXECUTIVE_GUIDELINE_IDS})
 
     def test_seed_defaults_is_idempotent(self) -> None:
         # Startup already seeded everything: a manual call is a pure no-op.

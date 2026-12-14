@@ -152,6 +152,39 @@ class HubBotOpsStaticTests(unittest.TestCase):
             with self.subTest(token=token):
                 self.assertIn(token, self.html)
 
+    def test_user_timezone_control_dom_and_ordering(self) -> None:
+        for token in (
+            'id="hubbotUserTimezone"',
+            'name="user_timezone"',
+            'list="hubbotTimezoneOptions"',
+            'id="hubbotTimezoneOptions"',
+            'id="hubbotDetectTimezoneBtn"',
+            'value="Asia/Seoul"',
+            'value="America/New_York"',
+            "userTimezone: $('hubbotUserTimezone')",
+            "user_timezone: text(v.userTimezone).trim()",
+            "cfg.resolved_timezone",
+            "hubBotRoutineTimezoneValue",
+            "$('hubbotDetectTimezoneBtn')",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.html)
+        panel = _extract_between(self.html, 'id="hubbotPanelOps"', 'id="hubbotDecisionSection"')
+        self.assertIn('id="hubbotStallMinutesHint"', panel)
+        self.assertIn('id="hubbotUserTimezone"', panel)
+        self.assertIn('id="hubbotDetectTimezoneBtn"', panel)
+        self.assertLess(
+            self.html.index('id="hubbotStallMinutesHint"'),
+            self.html.index('id="hubbotUserTimezone"'),
+        )
+        self.assertLess(
+            self.html.index('id="hubbotUserTimezone"'),
+            self.html.index('id="hubbotDecisionSection"'),
+        )
+        # Zero innerHTML/eval anywhere in the document.
+        for forbidden in FORBIDDEN_HTML_WRITERS + FORBIDDEN_EVAL:
+            self.assertNotIn(forbidden, self.html)
+
     def test_memories_tab_form_and_crud_wiring(self) -> None:
         for token in (
             'id="hubbotMemTitle"',

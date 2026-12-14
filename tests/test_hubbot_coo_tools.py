@@ -18,7 +18,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import tests.test_hubbot_ops as hub_broker_ops
-from tests.test_hubbot_guidelines import COO_GUIDELINE_IDS, LEGACY_SEED_MARKER_KEY, SEED_MARKER_KEY
+from tests.test_hubbot_guidelines import (
+    COO_GUIDELINE_IDS,
+    EXECUTIVE_GUIDELINE_IDS,
+    LEGACY_SEED_MARKER_KEY,
+    SEED_MARKER_KEY,
+)
 from tests.test_hubbot_ops import (
     HubBotOpsTestCase,
     MockLLMServer,
@@ -947,8 +952,8 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
         self.assertNotIn("상한 루틴 11", titles)
 
 
-class GuidelinesV3CooTests(HubBotCooToolsTestCase):
-    def test_v3_upgrade_adds_only_three_coo_guidelines_and_snapshot_keys_stay_fixed(self) -> None:
+class GuidelinesV4UpgradeTests(HubBotCooToolsTestCase):
+    def test_v4_upgrade_adds_only_new_coo_and_executive_guidelines_and_snapshot_keys_stay_fixed(self) -> None:
         seeded = sorted(
             (
                 memory
@@ -962,7 +967,7 @@ class GuidelinesV3CooTests(HubBotCooToolsTestCase):
         self.assertEqual(len(v2_rows), 8)
 
         # Simulate an already-running v2 hub: exactly the original 8 rows exist,
-        # the legacy v2 marker is set, and the v3 marker is absent.
+        # the legacy v2 marker is set, and the v4 marker is absent.
         self.sqlite_exec("DELETE FROM hubbot_memories")
         self.sqlite_exec("DELETE FROM hub_settings WHERE key IN (?, ?)", (SEED_MARKER_KEY, LEGACY_SEED_MARKER_KEY))
         original_ids: list[int] = []
@@ -991,17 +996,17 @@ class GuidelinesV3CooTests(HubBotCooToolsTestCase):
         for memory_id in original_ids:
             self.assertIn(memory_id, upgraded_ids)
         new_rows = [memory for memory in upgraded if int(memory["id"]) not in original_ids]
-        self.assertEqual(len(new_rows), 3, new_rows)
+        self.assertEqual(len(new_rows), 5, new_rows)
         new_default_ids = {
             next((str(tag).split(":", 1)[1] for tag in memory.get("tags") or [] if str(tag).startswith("default:")), "")
             for memory in new_rows
         }
-        self.assertEqual(new_default_ids, COO_GUIDELINE_IDS)
+        self.assertEqual(new_default_ids, COO_GUIDELINE_IDS | EXECUTIVE_GUIDELINE_IDS)
         self.assertEqual(len({memory["title"] for memory in upgraded}), SEEDED_DEFAULT_GUIDELINE_COUNT)
         marker = self.sqlite_one("SELECT value FROM hub_settings WHERE key = ?", (SEED_MARKER_KEY,))
         self.assertEqual(marker, ("1",))
 
-        # Re-running the seeder explicitly is still idempotent: no 12th row and
+        # Re-running the seeder explicitly is still idempotent: no 14th row and
         # no duplicate title/default tag is ever created.
         status, seed_payload = self.request("POST", "/api/hubbot/memories/seed-defaults", {})
         self.assertEqual(status, 200, seed_payload)

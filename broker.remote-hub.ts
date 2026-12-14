@@ -35,6 +35,7 @@ import { dirname, join, posix, resolve } from "node:path";
 import {
   HubBotAuthController,
   HubBotStoreError,
+  buildHubBotCurrentTimeContext,
   clampDecisionConfidenceThreshold,
   deleteHubBotConfig,
   deriveHubBotMode,
@@ -43,9 +44,11 @@ import {
   normalizeDecisionMode,
   normalizeHubBotBaseUrl,
   normalizeHubBotProviderId,
+  normalizeOptionalIanaTimeZone,
   publicHubBotConfig,
   publicHubBotProviders,
   redactSecrets,
+  resolveHubBotUserTimeZone,
   saveHubBotConfig,
   testHubBotConnection,
   validateHubBotUrl,
@@ -2631,7 +2634,10 @@ const hubBotHostObject: HubBotHost = {
     return hubBotRoutines.listRoutines({ includeRuns: false });
   },
   createRoutine(input: CreateHubBotRoutineInput) {
-    const routine = hubBotRoutines.createRoutine(input);
+    const explicitUserTz = normalizeOptionalIanaTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)
+      || normalizeOptionalIanaTimeZone(process.env.HUBBOT_TIMEZONE)
+      || undefined;
+    const routine = hubBotRoutines.createRoutine(input, Date.now(), explicitUserTz);
     broadcastSnapshot();
     return routine;
   },
@@ -3400,7 +3406,7 @@ const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore);
 hubBotOps.setSkillsManager(hubBotSkills);
 
 /** `hub_settings` marker of the one-time startup auto-seed (v3 catalog). */
-const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v3";
+const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v4";
 
 /**
  * Idempotently seeds the public default operating guidelines. Only missing
@@ -4069,8 +4075,14 @@ function buildHubBotInternalContext(): Record<string, unknown> {
   // in both would be double-fed to the model.
   const dossiers = hubBotOps.listDossierMemories();
   const dossierIds = new Set(dossiers.map((d) => d.id));
+  const publicConfig = publicHubBotConfig(hubBotSettingStore);
   return {
-    config: publicHubBotConfig(hubBotSettingStore),
+    config: {
+      ...publicConfig,
+      user_timezone: config.user_timezone,
+      resolved_timezone: resolveHubBotUserTimeZone(config.user_timezone),
+    },
+    current_time: buildHubBotCurrentTimeContext(resolveHubBotUserTimeZone(config.user_timezone)),
     mode: deriveHubBotMode(config),
     peers: hubBotHostObject.listPeers(),
     tasks: slimInternalContextTasks(),
@@ -4827,6 +4839,10 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       const validation = validateHubBotUrl(patch.oauth_refresh_url, { provider });
       if (!validation.ok) throw new RequestValidationError(`oauth_refresh_url rejected: ${validation.error}`);
     }
+    const rawTz = patch.user_timezone !== undefined ? patch.user_timezone : patch.timezone;
+    if (typeof rawTz === "string" && rawTz.trim() !== "" && !normalizeOptionalIanaTimeZone(rawTz)) {
+      return Response.json({ ok: false, error: "invalid_timezone" }, { status: 400 });
+    }
     const decisionPatch = resolveDecisionConfigPatch(patch, loadHubBotConfig(hubBotSettingStore));
     saveHubBotConfig(hubBotSettingStore, {
       ...(provider ? { provider } : {}),
@@ -4841,6 +4857,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.proactive_watchdog === "boolean" ? { proactive_watchdog: patch.proactive_watchdog } : {}),
       ...(typeof patch.stall_threshold_minutes === "number" ? { stall_threshold_minutes: patch.stall_threshold_minutes } : {}),
       ...(typeof patch.system_prompt_extra === "string" ? { system_prompt_extra: patch.system_prompt_extra } : {}),
+      ...(typeof rawTz === "string" ? { user_timezone: normalizeOptionalIanaTimeZone(rawTz) } : {}),
       ...(patch.clear_api_key === true ? { clear_api_key: true } : {}),
       ...(patch.clear_oauth_token === true ? { clear_oauth_token: true } : {}),
       ...decisionPatch,
@@ -5249,7 +5266,14 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
     if (method === "POST") {
       const body = await readJsonObject(req, { allowEmpty: true });
       try {
-        const routine = hubBotRoutines.createRoutine(body as CreateHubBotRoutineInput);
+        const explicitUserTz = normalizeOptionalIanaTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)
+          || normalizeOptionalIanaTimeZone(process.env.HUBBOT_TIMEZONE)
+          || undefined;
+        const routine = hubBotRoutines.createRoutine(
+          body as CreateHubBotRoutineInput,
+          Date.now(),
+          explicitUserTz,
+        );
         broadcastSnapshot();
         return Response.json({ ok: true, routine }, { status: 201 });
       } catch (error) {

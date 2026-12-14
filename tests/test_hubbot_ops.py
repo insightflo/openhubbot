@@ -31,10 +31,10 @@ OPS_PATH = REPO_ROOT / "hubbot_ops.ts"
 TOKEN = "test-hubbot-ops-token"
 
 # The broker idempotently auto-seeds the public default operating guidelines once
-# at startup (`hub_settings.hubbot_default_guidelines_seeded_v3`).
-# v3 = the 8 v2 guidelines + 3 COO guidelines (room evidence first, routine
-# ownership, fleet audit & decision loop).
-SEEDED_DEFAULT_GUIDELINE_COUNT = 11
+# at startup (`hub_settings.hubbot_default_guidelines_seeded_v4`).
+# v4 = the 11 v3 guidelines + 2 Executive Secretary guidelines (user timezone &
+# tone, secretary action boundary).
+SEEDED_DEFAULT_GUIDELINE_COUNT = 13
 
 MOCK_CLI_STATUS_JSON = json.dumps(
     {
@@ -226,7 +226,7 @@ class HubBotOpsTestCase(unittest.TestCase):
                 "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
             }
         )
-        for key in ("HUBBOT_PROVIDER", "HUBBOT_AUTH_TYPE", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY"):
+        for key in ("HUBBOT_PROVIDER", "HUBBOT_AUTH_TYPE", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY", "HUBBOT_TIMEZONE"):
             self.env.pop(key, None)
         self.env.update(self.env_overrides)
         # Deterministic single-turn behavior for every legacy test: no rapid
@@ -509,6 +509,39 @@ class SnapshotAndConfigTests(HubBotOpsTestCase):
     def test_dockerfile_copies_hubbot_ops_module(self) -> None:
         lines = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
         self.assertIn("hubbot_ops.ts", lines[4])
+
+
+class UserTimezoneConfigTests(HubBotOpsTestCase):
+    def test_user_timezone_persists_and_resolves(self) -> None:
+        # Default: unconfigured (auto).
+        status, payload = self.request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"].get("user_timezone", ""), "")
+
+        # A valid IANA timezone persists and updates resolved_timezone.
+        status, payload = self.put_config({"user_timezone": "America/New_York"})
+        self.assertEqual(status, 200, payload)
+        config = payload["config"]
+        self.assertEqual(config["user_timezone"], "America/New_York")
+        self.assertEqual(config["resolved_timezone"], "America/New_York")
+
+        # The internal context carries the resolved current_time for the engine.
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        current_time = context.get("current_time") or {}
+        self.assertEqual(current_time.get("timezone"), "America/New_York")
+        self.assertTrue(str(current_time.get("formatted", "")).strip())
+        self.assertEqual((context.get("config") or {}).get("user_timezone"), "America/New_York")
+
+        # An invalid non-empty timezone is rejected with 400.
+        status, bad = self.put_config({"user_timezone": "Mars/Olympus"})
+        self.assertEqual(status, 400, bad)
+        self.assertEqual(bad.get("error"), "invalid_timezone")
+
+        # Empty string resets to auto.
+        status, payload = self.put_config({"user_timezone": ""})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["config"]["user_timezone"], "")
 
 
 class BriefingTests(HubBotOpsTestCase):
