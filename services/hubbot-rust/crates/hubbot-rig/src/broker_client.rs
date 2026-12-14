@@ -30,6 +30,7 @@ pub struct CurrentTimeContext {
 }
 
 const DEFAULT_BROKER_TIMEOUT: Duration = Duration::from_secs(10);
+const ROUTINE_RUN_BROKER_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Typed context bundle exposed by the Bun broker for HubBot's internal use.
 ///
@@ -273,6 +274,7 @@ pub struct BrokerClient {
     base_url: String,
     token: String,
     redactor: Arc<SecretRedactor>,
+    routine_run_timeout: Duration,
 }
 
 impl BrokerClient {
@@ -301,7 +303,14 @@ impl BrokerClient {
             base_url,
             token,
             redactor,
+            routine_run_timeout: ROUTINE_RUN_BROKER_TIMEOUT,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_routine_run_timeout(mut self, timeout: Duration) -> Self {
+        self.routine_run_timeout = timeout;
+        self
     }
 
     /// The configured loopback broker base URL.
@@ -716,9 +725,21 @@ impl BrokerClient {
     }
 
     /// Execute one routine immediately.
+    ///
+    /// Requests opt-in async execution (`{"async": true}`) so modern brokers
+    /// acknowledge immediately with HTTP 202 and run the LLM turn in the
+    /// background, while also applying a 300s per-request timeout override as
+    /// defense-in-depth when talking to older brokers that run synchronously.
     pub async fn run_routine_now(&self, routine_id: i64) -> Result<Value, BrokerError> {
-        self.post_empty(&format!("/api/hubbot/routines/{routine_id}/run"))
-            .await
+        self.send_json(
+            self.request(
+                Method::POST,
+                &format!("/api/hubbot/routines/{routine_id}/run"),
+            )
+            .json(&serde_json::json!({ "async": true }))
+            .timeout(self.routine_run_timeout),
+        )
+        .await
     }
 
     /// Save one shared memory/guideline card.
@@ -1548,5 +1569,155 @@ mod tests {
 
         let empty = BrokerContext::default();
         assert_eq!(empty.effective_user_timezone(), None);
+    }
+
+    #[tokio::test]
+    async fn run_routine_now_overrides_short_client_timeout_and_handles_202_and_200() {
+        use std::sync::Mutex;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind delayed listener");
+        let addr = listener.local_addr().expect("delayed listener addr");
+        let recorded_bodies = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let seen = Arc::clone(&recorded_bodies);
+        let run_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = Arc::clone(&run_calls);
+
+        let server_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let seen = Arc::clone(&seen);
+                let calls = Arc::clone(&calls);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 4096];
+                    let mut raw = Vec::new();
+                    let mut header_end = None;
+                    for _ in 0..32 {
+                        let Ok(read) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..read]);
+                        header_end = raw.windows(4).position(|window| window == b"\r\n\r\n");
+                        if let Some(end) = header_end {
+                            let head = String::from_utf8_lossy(&raw[..end]);
+                            let content_len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (k, v) = line.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let Some(end) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                    let mut parts = head.lines().next().unwrap_or_default().split_whitespace();
+                    let method = parts.next().unwrap_or_default().to_owned();
+                    let path = parts.next().unwrap_or_default().to_owned();
+                    let body = String::from_utf8_lossy(&raw[end + 4..]).to_string();
+                    seen.lock()
+                        .expect("recorded lock")
+                        .push((method.clone(), path.clone(), body));
+
+                    // Delay longer than the 50ms client default timeout.
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+
+                    let (status, reason, payload) = if path == "/api/hubbot/routines/4/run" {
+                        let attempt = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        if attempt == 0 {
+                            (
+                                202,
+                                "Accepted",
+                                json!({
+                                    "ok": true,
+                                    "queued": true,
+                                    "routine_id": 4,
+                                    "title": "아침 브리핑",
+                                }),
+                            )
+                        } else {
+                            (
+                                200,
+                                "OK",
+                                json!({
+                                    "ok": true,
+                                    "routine": {"id": 4, "title": "아침 브리핑"},
+                                    "run": {"status": "ok"},
+                                }),
+                            )
+                        }
+                    } else {
+                        (200, "OK", json!({"routines": []}))
+                    };
+                    let body_str = serde_json::to_string(&payload).expect("serialize");
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body_str}",
+                        body_str.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+
+        let short_http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(50))
+            .build()
+            .expect("short client");
+        let client = BrokerClient::with_client(format!("http://{addr}"), TOKEN, short_http)
+            .expect("broker client")
+            .with_routine_run_timeout(Duration::from_secs(2));
+
+        // Regular calls inherit the 50ms default timeout and fail against the 150ms server.
+        assert!(matches!(
+            client.list_routines().await,
+            Err(BrokerError::Transport(_))
+        ));
+
+        // run_routine_now overrides the client default timeout, sends {"async": true},
+        // and accepts both 202 queued and 200 legacy synchronous responses.
+        let queued = client
+            .run_routine_now(4)
+            .await
+            .expect("202 queued run should succeed past 50ms client default");
+        assert_eq!(queued["ok"], json!(true));
+        assert_eq!(queued["queued"], json!(true));
+        assert_eq!(queued["routine_id"], json!(4));
+        assert_eq!(queued["title"], json!("아침 브리핑"));
+
+        let legacy_sync = client
+            .run_routine_now(4)
+            .await
+            .expect("200 sync run should succeed past 50ms client default");
+        assert_eq!(legacy_sync["ok"], json!(true));
+        assert_eq!(legacy_sync["run"]["status"], json!("ok"));
+
+        let run_requests: Vec<Value> = recorded_bodies
+            .lock()
+            .expect("recorded lock")
+            .iter()
+            .filter(|(method, path, _)| method == "POST" && path == "/api/hubbot/routines/4/run")
+            .map(|(_, _, body)| serde_json::from_str(body).expect("run body json"))
+            .collect();
+        assert_eq!(run_requests.len(), 2);
+        for req_body in run_requests {
+            assert_eq!(req_body, json!({"async": true}));
+        }
+
+        server_task.abort();
     }
 }
