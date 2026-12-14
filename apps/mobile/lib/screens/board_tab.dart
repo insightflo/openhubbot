@@ -12,6 +12,7 @@ import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
 import '../widgets/kubai_icon.dart';
 import '../widgets/kubai_menu.dart';
+import 'bot_schedule_view.dart';
 import 'chat_room_screen.dart';
 
 const String _kBoardViewPrefKey = 'peers_bridge.boardView';
@@ -314,15 +315,21 @@ class _SavedBoardPreset {
 }
 
 class BoardTab extends StatefulWidget {
-  const BoardTab({super.key, required this.controller});
+  const BoardTab({
+    super.key,
+    required this.controller,
+    this.enableScheduleLiveTimer = true,
+  });
 
   final HubController controller;
+  final bool enableScheduleLiveTimer;
 
   @override
   State<BoardTab> createState() => _BoardTabState();
 }
 
 class _BoardTabState extends State<BoardTab> {
+  String _boardMode = 'tasks';
   String _statusFilter = 'all';
   String _priorityFilter = 'all';
   bool _highPriorityOnly = false;
@@ -1353,12 +1360,180 @@ class _BoardTabState extends State<BoardTab> {
             _assigneeFilter == null);
     final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final allTasks = widget.controller.tasks;
+    final pendingSchedules = widget.controller.schedulesSummary?.pending ?? 0;
+
+    final modeSwitchBar = Padding(
+      padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
+      child: Container(
+        decoration: BoxDecoration(
+          color: isDark ? AppColors.darkPanel : AppColors.lightBg,
+          borderRadius: BorderRadius.circular(AppRadius.sm),
+          border: Border.all(
+            color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+          ),
+        ),
+        padding: const EdgeInsets.all(2),
+        child: Row(
+          children: [
+            Expanded(
+              child: Semantics(
+                button: true,
+                selected: _boardMode == 'tasks',
+                label: s.t('업무 현황판', 'Task Board'),
+                child: Material(
+                  color: _boardMode == 'tasks'
+                      ? (isDark ? AppColors.darkCard : AppColors.lightCard)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(AppRadius.xs),
+                  child: InkWell(
+                    key: const ValueKey('board-mode-tasks-btn'),
+                    borderRadius: BorderRadius.circular(AppRadius.xs),
+                    onTap: () {
+                      if (_boardMode != 'tasks') {
+                        setState(() => _boardMode = 'tasks');
+                      }
+                    },
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 32),
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          child: Text(
+                            s.t('업무', 'Tasks'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 12.5,
+                              fontWeight: _boardMode == 'tasks'
+                                  ? FontWeight.w800
+                                  : FontWeight.w600,
+                              color: _boardMode == 'tasks'
+                                  ? accentFg
+                                  : cs.onSurface.withValues(alpha: 0.72),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            const SizedBox(width: 2),
+            Expanded(
+              child: Semantics(
+                button: true,
+                selected: _boardMode == 'schedule',
+                label: s.t('봇 일정표', 'Bot Schedule'),
+                child: Material(
+                  color: _boardMode == 'schedule'
+                      ? (isDark ? AppColors.darkCard : AppColors.lightCard)
+                      : Colors.transparent,
+                  borderRadius: BorderRadius.circular(AppRadius.xs),
+                  child: InkWell(
+                    key: const ValueKey('board-mode-schedule-btn'),
+                    borderRadius: BorderRadius.circular(AppRadius.xs),
+                    onTap: () {
+                      if (_boardMode != 'schedule') {
+                        setState(() => _boardMode = 'schedule');
+                      }
+                    },
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(minHeight: 32),
+                      child: Center(
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 8,
+                            vertical: 4,
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            mainAxisAlignment: MainAxisAlignment.center,
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  s.t('일정', 'Schedule'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: _boardMode == 'schedule'
+                                        ? FontWeight.w800
+                                        : FontWeight.w600,
+                                    color: _boardMode == 'schedule'
+                                        ? accentFg
+                                        : cs.onSurface.withValues(alpha: 0.72),
+                                  ),
+                                ),
+                              ),
+                              if (pendingSchedules > 0) ...[
+                                const SizedBox(width: 5),
+                                Container(
+                                  key: const ValueKey(
+                                    'board-mode-schedule-badge',
+                                  ),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: accentFg.withValues(alpha: 0.16),
+                                    borderRadius: BorderRadius.circular(999),
+                                  ),
+                                  child: Text(
+                                    '$pendingSchedules',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      fontSize: 10.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: accentFg,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (_boardMode == 'schedule') {
+      return Scaffold(
+        body: Column(
+          children: [
+            modeSwitchBar,
+            Expanded(
+              child: BotScheduleView(
+                controller: widget.controller,
+                enableLiveNowTimer: widget.enableScheduleLiveTimer,
+              ),
+            ),
+          ],
+        ),
+      );
+    }
 
     return Scaffold(
       body: Column(
         children: [
+          modeSwitchBar,
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 6, 10, 2),
+            padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
             child: Row(
               children: [
                 Expanded(
@@ -1762,7 +1937,7 @@ class _BoardTabState extends State<BoardTab> {
             ),
           ),
           SizedBox(
-            height: 40,
+            height: 36,
             child: ListView(
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 14),

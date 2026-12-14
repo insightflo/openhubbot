@@ -166,6 +166,7 @@ class DemoHubApiClient extends HubApiClient {
   final List<ChatRoomInfo> _rooms = <ChatRoomInfo>[];
   final List<ChatMessage> _messages = <ChatMessage>[];
   final List<TaskItem> _tasks = <TaskItem>[];
+  final List<BotScheduleItem> _botSchedules = <BotScheduleItem>[];
   final Set<String> _hiddenTaskRoomIds = <String>{};
   bool _autoHideCompletedTaskRooms = false;
   final List<HumanApproval> _approvals = <HumanApproval>[];
@@ -207,6 +208,7 @@ class DemoHubApiClient extends HubApiClient {
 
   int _nextMessageId = 1;
   int _nextTaskId = 1;
+  int _nextScheduleId = 1;
   int _nextApprovalId = 1;
   int _nextRoomSeq = 1;
   int _nextPeerSeq = 1;
@@ -1029,6 +1031,186 @@ class DemoHubApiClient extends HubApiClient {
         ],
       ),
     ]);
+
+    _seedInitialBotSchedules();
+  }
+
+  void _seedInitialBotSchedules() {
+    final now = DateTime.now();
+    final todayBase = DateTime(now.year, now.month, now.day, 10, 0);
+    String isoAt(DateTime dt) => dt.toUtc().toIso8601String();
+
+    final t1Start = todayBase;
+    final t1End = t1Start.add(const Duration(minutes: 60));
+    final t2Start = todayBase.add(const Duration(minutes: 30));
+    final t2End = t2Start.add(const Duration(minutes: 60));
+    final t3Start = todayBase.add(const Duration(hours: 3));
+    final t3End = t3Start.add(const Duration(minutes: 90));
+    final t4Start = todayBase.add(const Duration(hours: 5));
+    final t4End = t4Start.add(const Duration(minutes: 60));
+    final t5OldStart = todayBase.add(const Duration(hours: 2));
+    final t5Start = todayBase.add(const Duration(days: 1, hours: 1));
+    final t5End = t5Start.add(const Duration(minutes: 60));
+
+    _botSchedules.addAll(<BotScheduleItem>[
+      BotScheduleItem(
+        id: _nextScheduleId++,
+        botId: 'scout',
+        botName: 'Scout',
+        botStatus: 'online',
+        botActivity: 'idle',
+        theme: _t('Shipmas 해커톤', 'Shipmas Hackathon'),
+        title: _t('API Key 수령 및 환경 점검', 'Collect API keys & verify env'),
+        why: _t(
+          '오후 통합 테스트 전 파트너 API 키와 쿼터를 확정해야 빌더가 막히지 않음',
+          'Confirm partner API keys and quotas before afternoon integration tests',
+        ),
+        details: _t(
+          '키 발급 후 테스트 엔드포인트 200 응답까지 확인합니다.',
+          'Verify a 200 response from the staging endpoint after key issuance.',
+        ),
+        scheduledAt: isoAt(t1Start),
+        endAt: isoAt(t1End),
+        durationMin: 60,
+        status: 'pending',
+        source: 'hubbot',
+        createdBy: 'hubbot',
+        updatedBy: 'hubbot',
+        createdAt: _isoOffset(const Duration(hours: -3)),
+        updatedAt: _isoOffset(const Duration(minutes: -20)),
+      ),
+      BotScheduleItem(
+        id: _nextScheduleId++,
+        botId: 'scout',
+        botName: 'Scout',
+        botStatus: 'online',
+        botActivity: 'idle',
+        theme: _t('Shipmas 해커톤', 'Shipmas Hackathon'),
+        title: _t('경쟁사 데모 영상 요약', 'Summarize competitor demo videos'),
+        why: _t(
+          '발표 차별화 포인트를 잡기 위해 핵심 플로우 3가지를 비교 정리',
+          'Compare three core user flows to sharpen our pitch differentiation',
+        ),
+        scheduledAt: isoAt(t2Start),
+        endAt: isoAt(t2End),
+        durationMin: 60,
+        status: 'hold',
+        source: 'hubbot',
+        createdBy: 'hubbot',
+        updatedBy: 'hubbot',
+        createdAt: _isoOffset(const Duration(hours: -2)),
+        updatedAt: _isoOffset(const Duration(minutes: -15)),
+      ),
+      BotScheduleItem(
+        id: _nextScheduleId++,
+        botId: 'builder',
+        botName: 'Builder',
+        botStatus: 'online',
+        botActivity: 'working',
+        theme: _t('v$kAppVersion 릴리스', 'v$kAppVersion Release'),
+        title: _t('재전송 큐 통합 테스트 실행', 'Run delivery queue integration tests'),
+        why: _t(
+          '오프라인 복구 시 메시지 유실이 없는지 배포 전 회귀 검증 필수',
+          'Verify zero message loss during offline recovery before release',
+        ),
+        details: _t(
+          '시나리오 5건 전체 통과 후 결과 로그를 현황판에 첨부합니다.',
+          'Attach the full 5-scenario test report to the board after completion.',
+        ),
+        scheduledAt: isoAt(t3Start),
+        endAt: isoAt(t3End),
+        durationMin: 90,
+        status: 'pending',
+        taskId: 1,
+        roomId: 'direct:builder',
+        source: 'hubbot',
+        createdBy: 'hubbot',
+        updatedBy: 'hubbot',
+        createdAt: _isoOffset(const Duration(hours: -2)),
+        updatedAt: _isoOffset(const Duration(minutes: -10)),
+      ),
+      BotScheduleItem(
+        id: _nextScheduleId++,
+        botId: 'reviewer',
+        botName: 'Reviewer',
+        botStatus: 'online',
+        botActivity: 'idle',
+        theme: _t('품질 게이트', 'Quality Gate'),
+        title: _t('정적 분석 및 보안 체크 마감', 'Finish static analysis & security audit'),
+        why: _t(
+          '스토어 제출 전 경고 0건과 권한 누락 여부를 최종 보증',
+          'Guarantee zero analyzer warnings and clean permissions before submission',
+        ),
+        scheduledAt: isoAt(t4Start),
+        endAt: isoAt(t4End),
+        durationMin: 60,
+        status: 'done',
+        source: 'hubbot',
+        createdBy: 'hubbot',
+        updatedBy: 'reviewer',
+        createdAt: _isoOffset(const Duration(hours: -5)),
+        updatedAt: _isoOffset(const Duration(minutes: -25)),
+      ),
+      BotScheduleItem(
+        id: _nextScheduleId++,
+        botId: 'builder',
+        botName: 'Builder',
+        botStatus: 'online',
+        botActivity: 'working',
+        theme: _t('v$kAppVersion 릴리스', 'v$kAppVersion Release'),
+        title: _t('스토어 스크린샷 다크모드 캡처', 'Capture dark-mode store screenshots'),
+        why: _t(
+          '최종 UI 패치 머지 이후에 캡처해야 재작업을 피할 수 있음',
+          'Wait until the final UI polish merges to avoid re-shooting screenshots',
+        ),
+        scheduledAt: isoAt(t5Start),
+        endAt: isoAt(t5End),
+        durationMin: 60,
+        status: 'deferred',
+        deferredFrom: isoAt(t5OldStart),
+        deferReason: _t(
+          '다크 테마 대비 조정 PR 머지 대기',
+          'Waiting for dark-theme contrast PR merge',
+        ),
+        source: 'human',
+        createdBy: 'human',
+        updatedBy: 'human',
+        createdAt: _isoOffset(const Duration(hours: -4)),
+        updatedAt: _isoOffset(const Duration(minutes: -5)),
+      ),
+    ]);
+  }
+
+  BotSchedulesSummary _computeBotSchedulesSummary() {
+    var pending = 0;
+    var done = 0;
+    var hold = 0;
+    var deferred = 0;
+    String? latestUpdated;
+    for (final s in _botSchedules) {
+      switch (s.status) {
+        case 'done':
+          done++;
+        case 'hold':
+          hold++;
+        case 'deferred':
+          deferred++;
+        default:
+          pending++;
+      }
+      if (s.updatedAt.isNotEmpty &&
+          (latestUpdated == null || s.updatedAt.compareTo(latestUpdated) > 0)) {
+        latestUpdated = s.updatedAt;
+      }
+    }
+    return BotSchedulesSummary(
+      total: _botSchedules.length,
+      pending: pending,
+      done: done,
+      hold: hold,
+      deferred: deferred,
+      updatedAt: latestUpdated,
+    );
   }
 
   /// Seeds the multi-choice and cancelled approval fixtures used when
@@ -1204,6 +1386,7 @@ class DemoHubApiClient extends HubApiClient {
       approvals: List<HumanApproval>.unmodifiable(_approvals),
       pendingApprovalsCount: _approvals.where((a) => a.isPending).length,
       hubbot: _hubBotInfo,
+      schedulesSummary: _computeBotSchedulesSummary(),
     );
   }
 
@@ -1309,6 +1492,8 @@ class DemoHubApiClient extends HubApiClient {
       'auto_task_enabled': snap.autoTaskEnabled,
       'approvals': snap.approvals.map((a) => a.toJson()).toList(),
       'pending_approvals_count': snap.pendingApprovalsCount,
+      if (snap.schedulesSummary != null)
+        'schedules_summary': snap.schedulesSummary!.toJson(),
       if (snap.hubbot != null)
         'hubbot': <String, dynamic>{
           'id': snap.hubbot!.id,
@@ -3851,6 +4036,310 @@ class DemoHubApiClient extends HubApiClient {
   @override
   Future<void> deleteTask(int taskId) async {
     _tasks.removeWhere((t) => t.id == taskId);
+    _emitSnapshot();
+  }
+
+  List<BotScheduleBotLane> _assignableScheduleBots() {
+    final bots = _peers
+        .where((p) => !p.isHuman && p.kind != 'openbot-host')
+        .map(
+          (p) => BotScheduleBotLane(
+            id: p.id,
+            name: p.label,
+            status: p.isOnline ? 'online' : 'offline',
+            activity: p.activity,
+            role: p.role ?? 'bot',
+            hostId: p.hostId,
+          ),
+        )
+        .toList();
+    bots.sort((a, b) {
+      final onlineDelta = (a.isOnline ? 0 : 1) - (b.isOnline ? 0 : 1);
+      if (onlineDelta != 0) return onlineDelta;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return bots;
+  }
+
+  @override
+  Future<BotSchedulesResponse> fetchBotSchedules({
+    String? from,
+    String? to,
+    String? botId,
+    String? status,
+    String? theme,
+    String? query,
+    int? limit,
+  }) async {
+    final fromMs = from != null && from.trim().isNotEmpty
+        ? DateTime.tryParse(from.trim())?.millisecondsSinceEpoch
+        : null;
+    final toMs = to != null && to.trim().isNotEmpty
+        ? DateTime.tryParse(to.trim())?.millisecondsSinceEpoch
+        : null;
+    final botNeedle = botId?.trim() ?? '';
+    final themeNeedle = theme?.trim().toLowerCase() ?? '';
+    final queryNeedle = query?.trim().toLowerCase() ?? '';
+    final statusNeedle = status?.trim().toLowerCase() ?? '';
+
+    final sorted = List<BotScheduleItem>.from(_botSchedules)
+      ..sort((a, b) {
+        final cmp = a.scheduledAt.compareTo(b.scheduledAt);
+        return cmp != 0 ? cmp : a.id.compareTo(b.id);
+      });
+
+    final baseRows = sorted.where((row) {
+      if (botNeedle.isNotEmpty && row.botId != botNeedle) return false;
+      if (themeNeedle.isNotEmpty &&
+          !row.theme.toLowerCase().contains(themeNeedle)) {
+        return false;
+      }
+      if (queryNeedle.isNotEmpty) {
+        final haystack =
+            '${row.theme}\n${row.title}\n${row.why}\n${row.details}'
+                .toLowerCase();
+        if (!haystack.contains(queryNeedle)) return false;
+      }
+      if (fromMs != null || toMs != null) {
+        final start = DateTime.tryParse(row.scheduledAt);
+        if (start != null) {
+          final startMs = start.millisecondsSinceEpoch;
+          final endMs = startMs + row.durationMin * 60000;
+          if (fromMs != null && endMs < fromMs) return false;
+          if (toMs != null && startMs > toMs) return false;
+        }
+      }
+      return true;
+    }).toList();
+
+    var pending = 0;
+    var done = 0;
+    var hold = 0;
+    var deferred = 0;
+    for (final row in baseRows) {
+      switch (row.status) {
+        case 'done':
+          done++;
+        case 'hold':
+          hold++;
+        case 'deferred':
+          deferred++;
+        default:
+          pending++;
+      }
+    }
+    final counts = BotSchedulesSummary(
+      total: baseRows.length,
+      pending: pending,
+      done: done,
+      hold: hold,
+      deferred: deferred,
+      updatedAt: _computeBotSchedulesSummary().updatedAt,
+    );
+
+    final visible =
+        (statusNeedle.isEmpty || statusNeedle == 'all'
+                ? baseRows
+                : baseRows.where((r) => r.status == statusNeedle).toList())
+            .take(limit != null && limit > 0 ? limit : 200)
+            .toList();
+
+    final themes = baseRows
+        .map((r) => r.theme)
+        .where((t) => t.isNotEmpty)
+        .toSet()
+        .toList()
+      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+
+    return BotSchedulesResponse(
+      ok: true,
+      timezone: 'Asia/Seoul',
+      schedules: List<BotScheduleItem>.unmodifiable(visible),
+      bots: List<BotScheduleBotLane>.unmodifiable(_assignableScheduleBots()),
+      counts: counts,
+      themes: List<String>.unmodifiable(themes),
+    );
+  }
+
+  @override
+  Future<BotScheduleItem> createBotSchedule({
+    int? id,
+    required String botId,
+    required String theme,
+    required String title,
+    required String why,
+    required String scheduledAt,
+    int durationMin = 60,
+    String status = 'pending',
+    String details = '',
+    String? deferredFrom,
+    String deferReason = '',
+    int? taskId,
+    String? roomId,
+    String source = 'human',
+    String createdBy = 'human',
+    String updatedBy = 'human',
+  }) async {
+    if (theme.trim().isEmpty || title.trim().isEmpty || why.trim().isEmpty) {
+      throw HubApiException(
+        'theme, title, and why are required',
+        statusCode: 400,
+      );
+    }
+    if (id != null) {
+      final existingIdx = _botSchedules.indexWhere((s) => s.id == id);
+      if (existingIdx >= 0) {
+        return updateBotSchedule(
+          id,
+          botId: botId,
+          theme: theme,
+          title: title,
+          why: why,
+          details: details,
+          scheduledAt: scheduledAt,
+          durationMin: durationMin,
+          status: status,
+          deferredFrom: deferredFrom,
+          deferReason: deferReason,
+          taskId: taskId,
+          roomId: roomId,
+          updatedBy: updatedBy,
+        );
+      }
+    }
+    final cleanBotId = botId.trim();
+    final peer = _peerById(cleanBotId);
+    final now = _nowIso();
+    final cleanDuration = durationMin.clamp(15, 1440);
+    final parsedStart = DateTime.tryParse(scheduledAt.trim()) ?? DateTime.now();
+    final normStart = parsedStart.toUtc().toIso8601String();
+    final normEnd = parsedStart
+        .toUtc()
+        .add(Duration(minutes: cleanDuration))
+        .toIso8601String();
+    final item = BotScheduleItem(
+      id: _nextScheduleId++,
+      botId: cleanBotId,
+      botName: peer?.label ?? cleanBotId,
+      botStatus: peer?.status ?? 'offline',
+      botActivity: peer?.activity ?? 'idle',
+      theme: theme.trim(),
+      title: title.trim(),
+      why: why.trim(),
+      details: details.trim(),
+      scheduledAt: normStart,
+      endAt: normEnd,
+      durationMin: cleanDuration,
+      status: normalizeBotScheduleStatus(status),
+      deferredFrom: deferredFrom?.trim().isNotEmpty == true
+          ? deferredFrom!.trim()
+          : null,
+      deferReason: deferReason.trim(),
+      taskId: taskId,
+      roomId: roomId?.trim().isNotEmpty == true ? roomId!.trim() : null,
+      source: source,
+      createdBy: createdBy,
+      updatedBy: updatedBy,
+      createdAt: now,
+      updatedAt: now,
+    );
+    _botSchedules.add(item);
+    _emitSnapshot();
+    return item;
+  }
+
+  @override
+  Future<BotScheduleItem> updateBotSchedule(
+    int scheduleId, {
+    String? botId,
+    String? theme,
+    String? title,
+    String? why,
+    String? details,
+    String? scheduledAt,
+    int? durationMin,
+    String? status,
+    String? deferredFrom,
+    bool clearDeferredFrom = false,
+    String? deferReason,
+    int? taskId,
+    String? roomId,
+    String updatedBy = 'human',
+  }) async {
+    final idx = _botSchedules.indexWhere((s) => s.id == scheduleId);
+    if (idx < 0) {
+      throw HubApiException('Schedule not found: $scheduleId', statusCode: 404);
+    }
+    final existing = _botSchedules[idx];
+    final nextBotId = botId != null && botId.trim().isNotEmpty
+        ? botId.trim()
+        : existing.botId;
+    final peer = _peerById(nextBotId);
+    final nextDuration = (durationMin ?? existing.durationMin).clamp(15, 1440);
+    final nextStatus = status != null
+        ? normalizeBotScheduleStatus(status, fallback: existing.status)
+        : existing.status;
+    final nextScheduledAt = scheduledAt != null && scheduledAt.trim().isNotEmpty
+        ? (DateTime.tryParse(scheduledAt.trim())?.toUtc().toIso8601String() ??
+              scheduledAt.trim())
+        : existing.scheduledAt;
+    final parsedStart = DateTime.tryParse(nextScheduledAt);
+    final nextEndAt = parsedStart != null
+        ? parsedStart
+              .toUtc()
+              .add(Duration(minutes: nextDuration))
+              .toIso8601String()
+        : existing.endAt;
+
+    String? nextDeferredFrom = clearDeferredFrom
+        ? null
+        : (deferredFrom ?? existing.deferredFrom);
+    if (!clearDeferredFrom &&
+        deferredFrom == null &&
+        nextStatus == 'deferred' &&
+        scheduledAt != null &&
+        nextScheduledAt != existing.scheduledAt) {
+      nextDeferredFrom = existing.scheduledAt;
+    }
+
+    final updated = existing.copyWith(
+      botId: nextBotId,
+      botName: peer?.label ?? nextBotId,
+      botStatus: peer?.status ?? existing.botStatus,
+      botActivity: peer?.activity ?? existing.botActivity,
+      theme: theme != null ? theme.trim() : existing.theme,
+      title: title != null ? title.trim() : existing.title,
+      why: why != null ? why.trim() : existing.why,
+      details: details != null ? details.trim() : existing.details,
+      scheduledAt: nextScheduledAt,
+      endAt: nextEndAt,
+      durationMin: nextDuration,
+      status: nextStatus,
+      deferredFrom: nextDeferredFrom,
+      clearDeferredFrom: clearDeferredFrom,
+      deferReason: deferReason != null
+          ? deferReason.trim()
+          : existing.deferReason,
+      taskId: taskId ?? existing.taskId,
+      roomId: roomId != null
+          ? (roomId.trim().isEmpty ? null : roomId.trim())
+          : existing.roomId,
+      clearRoomId: roomId != null && roomId.trim().isEmpty,
+      updatedBy: updatedBy,
+      updatedAt: _nowIso(),
+    );
+    _botSchedules[idx] = updated;
+    _emitSnapshot();
+    return updated;
+  }
+
+  @override
+  Future<void> deleteBotSchedule(int scheduleId) async {
+    final before = _botSchedules.length;
+    _botSchedules.removeWhere((s) => s.id == scheduleId);
+    if (_botSchedules.length == before) {
+      throw HubApiException('Schedule not found: $scheduleId', statusCode: 404);
+    }
     _emitSnapshot();
   }
 
