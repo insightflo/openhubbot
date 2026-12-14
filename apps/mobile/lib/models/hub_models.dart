@@ -4543,6 +4543,7 @@ class HubSnapshot {
     this.approvals = const [],
     this.pendingApprovalsCount = 0,
     this.hubbot,
+    this.schedulesSummary,
   });
 
   final List<PeerInfo> peers;
@@ -4556,6 +4557,10 @@ class HubSnapshot {
 
   /// Built-in HubBot descriptor. `null` on older hubs that omit `hubbot`.
   final HubBotInfo? hubbot;
+
+  /// Compact summary of bot schedules from `snapshot.schedules_summary`.
+  /// Optional & nullable so older hubs and test fixtures remain compatible.
+  final BotSchedulesSummary? schedulesSummary;
 
   factory HubSnapshot.fromJson(Map<String, dynamic> json) {
     final rawPeers = (json['peers'] as List? ?? const [])
@@ -4600,6 +4605,7 @@ class HubSnapshot {
         .toList();
     final pendingFromJson = (json['pending_approvals_count'] as num?)?.toInt();
     final rawHubBot = json['hubbot'];
+    final rawSchedulesSummary = json['schedules_summary'];
     return HubSnapshot(
       peers: peers,
       recentMessages: recentMessages,
@@ -4612,6 +4618,9 @@ class HubSnapshot {
           pendingFromJson ?? approvals.where((a) => a.isPending).length,
       hubbot: rawHubBot is Map<String, dynamic>
           ? HubBotInfo.fromJson(rawHubBot)
+          : null,
+      schedulesSummary: rawSchedulesSummary is Map<String, dynamic>
+          ? BotSchedulesSummary.fromJson(rawSchedulesSummary)
           : null,
     );
   }
@@ -5419,4 +5428,377 @@ int _intOr(dynamic value, int fallback) {
     if (asNum != null) return asNum.toInt();
   }
   return fallback;
+}
+
+/// Canonical status values for `/api/schedules`.
+const List<String> kBotScheduleStatuses = <String>[
+  'pending',
+  'done',
+  'hold',
+  'deferred',
+];
+
+String normalizeBotScheduleStatus(String? raw, {String fallback = 'pending'}) {
+  final v = (raw ?? '').trim().toLowerCase();
+  if (kBotScheduleStatuses.contains(v)) return v;
+  return fallback;
+}
+
+class BotScheduleItem {
+  const BotScheduleItem({
+    required this.id,
+    required this.botId,
+    required this.botName,
+    this.botStatus = 'offline',
+    this.botActivity = 'idle',
+    required this.theme,
+    required this.title,
+    required this.why,
+    this.details = '',
+    required this.scheduledAt,
+    this.endAt = '',
+    this.durationMin = 60,
+    this.status = 'pending',
+    this.deferredFrom,
+    this.deferReason = '',
+    this.taskId,
+    this.roomId,
+    this.source = 'hubbot',
+    this.createdBy = 'hubbot',
+    this.updatedBy = 'hubbot',
+    this.createdAt = '',
+    this.updatedAt = '',
+  });
+
+  final int id;
+  final String botId;
+  final String botName;
+  final String botStatus;
+  final String botActivity;
+  final String theme;
+  final String title;
+  final String why;
+  final String details;
+  final String scheduledAt;
+  final String endAt;
+  final int durationMin;
+  final String status;
+  final String? deferredFrom;
+  final String deferReason;
+  final int? taskId;
+  final String? roomId;
+  final String source;
+  final String createdBy;
+  final String updatedBy;
+  final String createdAt;
+  final String updatedAt;
+
+  bool get isDeferred => status == 'deferred';
+
+  DateTime? get scheduledAtLocal => DateTime.tryParse(scheduledAt)?.toLocal();
+
+  DateTime? get endAtLocal {
+    final parsedEnd = DateTime.tryParse(endAt)?.toLocal();
+    if (parsedEnd != null) return parsedEnd;
+    final start = scheduledAtLocal;
+    if (start == null) return null;
+    return start.add(Duration(minutes: durationMin.clamp(15, 1440)));
+  }
+
+  DateTime? get deferredFromLocal {
+    final raw = deferredFrom;
+    if (raw == null || raw.trim().isEmpty) return null;
+    return DateTime.tryParse(raw)?.toLocal();
+  }
+
+  BotScheduleItem copyWith({
+    int? id,
+    String? botId,
+    String? botName,
+    String? botStatus,
+    String? botActivity,
+    String? theme,
+    String? title,
+    String? why,
+    String? details,
+    String? scheduledAt,
+    String? endAt,
+    int? durationMin,
+    String? status,
+    String? deferredFrom,
+    bool clearDeferredFrom = false,
+    String? deferReason,
+    int? taskId,
+    bool clearTaskId = false,
+    String? roomId,
+    bool clearRoomId = false,
+    String? source,
+    String? createdBy,
+    String? updatedBy,
+    String? createdAt,
+    String? updatedAt,
+  }) {
+    return BotScheduleItem(
+      id: id ?? this.id,
+      botId: botId ?? this.botId,
+      botName: botName ?? this.botName,
+      botStatus: botStatus ?? this.botStatus,
+      botActivity: botActivity ?? this.botActivity,
+      theme: theme ?? this.theme,
+      title: title ?? this.title,
+      why: why ?? this.why,
+      details: details ?? this.details,
+      scheduledAt: scheduledAt ?? this.scheduledAt,
+      endAt: endAt ?? this.endAt,
+      durationMin: durationMin ?? this.durationMin,
+      status: status ?? this.status,
+      deferredFrom: clearDeferredFrom
+          ? null
+          : (deferredFrom ?? this.deferredFrom),
+      deferReason: deferReason ?? this.deferReason,
+      taskId: clearTaskId ? null : (taskId ?? this.taskId),
+      roomId: clearRoomId ? null : (roomId ?? this.roomId),
+      source: source ?? this.source,
+      createdBy: createdBy ?? this.createdBy,
+      updatedBy: updatedBy ?? this.updatedBy,
+      createdAt: createdAt ?? this.createdAt,
+      updatedAt: updatedAt ?? this.updatedAt,
+    );
+  }
+
+  factory BotScheduleItem.fromJson(Map<String, dynamic> json) {
+    final botId = (json['bot_id'] ?? '').toString().trim();
+    final rawBotName = (json['bot_name'] ?? '').toString().trim();
+    final scheduledAt = (json['scheduled_at'] ?? '').toString().trim();
+    final durationMin = _intOr(json['duration_min'], 60).clamp(15, 1440);
+    var endAt = (json['end_at'] ?? '').toString().trim();
+    if (endAt.isEmpty && scheduledAt.isNotEmpty) {
+      final parsed = DateTime.tryParse(scheduledAt);
+      if (parsed != null) {
+        endAt = parsed
+            .toUtc()
+            .add(Duration(minutes: durationMin))
+            .toIso8601String();
+      }
+    }
+    final rawDeferredFrom = json['deferred_from']?.toString().trim();
+    final rawRoomId = json['room_id']?.toString().trim();
+    final rawTaskId = json['task_id'];
+    int? parsedTaskId;
+    if (rawTaskId != null) {
+      final t = _intOr(rawTaskId, 0);
+      if (t > 0) parsedTaskId = t;
+    }
+    return BotScheduleItem(
+      id: _intOr(json['id'], 0),
+      botId: botId,
+      botName: rawBotName.isNotEmpty ? rawBotName : botId,
+      botStatus: (json['bot_status'] ?? 'offline').toString().trim(),
+      botActivity: (json['bot_activity'] ?? 'idle').toString().trim(),
+      theme: (json['theme'] ?? '').toString().trim(),
+      title: (json['title'] ?? '').toString().trim(),
+      why: (json['why'] ?? '').toString().trim(),
+      details: (json['details'] ?? '').toString(),
+      scheduledAt: scheduledAt,
+      endAt: endAt,
+      durationMin: durationMin,
+      status: normalizeBotScheduleStatus(json['status']?.toString()),
+      deferredFrom: rawDeferredFrom != null && rawDeferredFrom.isNotEmpty
+          ? rawDeferredFrom
+          : null,
+      deferReason: (json['defer_reason'] ?? '').toString(),
+      taskId: parsedTaskId,
+      roomId: rawRoomId != null && rawRoomId.isNotEmpty ? rawRoomId : null,
+      source: (json['source'] ?? 'hubbot').toString().trim(),
+      createdBy: (json['created_by'] ?? 'hubbot').toString().trim(),
+      updatedBy: (json['updated_by'] ?? 'hubbot').toString().trim(),
+      createdAt: (json['created_at'] ?? '').toString(),
+      updatedAt: (json['updated_at'] ?? '').toString(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'bot_id': botId,
+    'bot_name': botName,
+    'bot_status': botStatus,
+    'bot_activity': botActivity,
+    'theme': theme,
+    'title': title,
+    'why': why,
+    'details': details,
+    'scheduled_at': scheduledAt,
+    'end_at': endAt,
+    'duration_min': durationMin,
+    'status': status,
+    'deferred_from': deferredFrom,
+    'defer_reason': deferReason,
+    'task_id': taskId,
+    'room_id': roomId,
+    'source': source,
+    'created_by': createdBy,
+    'updated_by': updatedBy,
+    'created_at': createdAt,
+    'updated_at': updatedAt,
+  };
+}
+
+class BotScheduleBotLane {
+  const BotScheduleBotLane({
+    required this.id,
+    required this.name,
+    this.status = 'offline',
+    this.activity = 'idle',
+    this.role = 'bot',
+    this.hostId,
+  });
+
+  final String id;
+  final String name;
+  final String status;
+  final String activity;
+  final String role;
+  final String? hostId;
+
+  bool get isOnline => status.toLowerCase() == 'online';
+
+  factory BotScheduleBotLane.fromJson(Map<String, dynamic> json) {
+    final id = (json['id'] ?? '').toString().trim();
+    final rawName = (json['name'] ?? '').toString().trim();
+    final rawHostId = json['host_id']?.toString().trim();
+    return BotScheduleBotLane(
+      id: id,
+      name: rawName.isNotEmpty ? rawName : id,
+      status: (json['status'] ?? 'offline').toString().trim(),
+      activity: (json['activity'] ?? 'idle').toString().trim(),
+      role: (json['role'] ?? 'bot').toString().trim(),
+      hostId: rawHostId != null && rawHostId.isNotEmpty ? rawHostId : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'id': id,
+    'name': name,
+    'status': status,
+    'activity': activity,
+    'role': role,
+    'host_id': hostId,
+  };
+}
+
+class BotSchedulesSummary {
+  const BotSchedulesSummary({
+    this.total = 0,
+    this.pending = 0,
+    this.done = 0,
+    this.hold = 0,
+    this.deferred = 0,
+    this.updatedAt,
+  });
+
+  const BotSchedulesSummary.empty()
+    : total = 0,
+      pending = 0,
+      done = 0,
+      hold = 0,
+      deferred = 0,
+      updatedAt = null;
+
+  final int total;
+  final int pending;
+  final int done;
+  final int hold;
+  final int deferred;
+  final String? updatedAt;
+
+  int countForStatus(String status) => switch (status) {
+    'all' => total,
+    'pending' => pending,
+    'done' => done,
+    'hold' => hold,
+    'deferred' => deferred,
+    _ => 0,
+  };
+
+  factory BotSchedulesSummary.fromJson(Map<String, dynamic> json) {
+    final pending = _intOr(json['pending'], 0);
+    final done = _intOr(json['done'], 0);
+    final hold = _intOr(json['hold'], 0);
+    final deferred = _intOr(json['deferred'], 0);
+    final total = json.containsKey('total')
+        ? _intOr(json['total'], pending + done + hold + deferred)
+        : pending + done + hold + deferred;
+    final rawUpdated = json['updated_at']?.toString().trim();
+    return BotSchedulesSummary(
+      total: total,
+      pending: pending,
+      done: done,
+      hold: hold,
+      deferred: deferred,
+      updatedAt: rawUpdated != null && rawUpdated.isNotEmpty
+          ? rawUpdated
+          : null,
+    );
+  }
+
+  Map<String, dynamic> toJson() => <String, dynamic>{
+    'total': total,
+    'pending': pending,
+    'done': done,
+    'hold': hold,
+    'deferred': deferred,
+    'updated_at': updatedAt,
+  };
+}
+
+class BotSchedulesResponse {
+  const BotSchedulesResponse({
+    this.ok = true,
+    this.timezone = 'Asia/Seoul',
+    this.schedules = const <BotScheduleItem>[],
+    this.bots = const <BotScheduleBotLane>[],
+    this.counts = const BotSchedulesSummary.empty(),
+    this.themes = const <String>[],
+  });
+
+  final bool ok;
+  final String timezone;
+  final List<BotScheduleItem> schedules;
+  final List<BotScheduleBotLane> bots;
+  final BotSchedulesSummary counts;
+  final List<String> themes;
+
+  factory BotSchedulesResponse.fromJson(Map<String, dynamic> json) {
+    final schedules = (json['schedules'] as List? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(BotScheduleItem.fromJson)
+        .toList();
+    final bots = (json['bots'] as List? ?? const [])
+        .whereType<Map<String, dynamic>>()
+        .map(BotScheduleBotLane.fromJson)
+        .toList();
+    final rawCounts = json['counts'];
+    final counts = rawCounts is Map<String, dynamic>
+        ? BotSchedulesSummary.fromJson(rawCounts)
+        : BotSchedulesSummary(
+            total: schedules.length,
+            pending: schedules.where((s) => s.status == 'pending').length,
+            done: schedules.where((s) => s.status == 'done').length,
+            hold: schedules.where((s) => s.status == 'hold').length,
+            deferred: schedules.where((s) => s.status == 'deferred').length,
+          );
+    final themes = (json['themes'] as List? ?? const [])
+        .map((e) => e.toString().trim())
+        .where((e) => e.isNotEmpty)
+        .toList();
+    final rawTz = (json['timezone'] ?? 'Asia/Seoul').toString().trim();
+    return BotSchedulesResponse(
+      ok: _boolOr(json['ok'], true),
+      timezone: rawTz.isNotEmpty ? rawTz : 'Asia/Seoul',
+      schedules: List<BotScheduleItem>.unmodifiable(schedules),
+      bots: List<BotScheduleBotLane>.unmodifiable(bots),
+      counts: counts,
+      themes: List<String>.unmodifiable(themes),
+    );
+  }
 }

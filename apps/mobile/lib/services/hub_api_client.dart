@@ -2129,6 +2129,142 @@ class HubApiClient {
     await _requestJson('DELETE', '/api/tasks/$taskId');
   }
 
+  /// Queries `GET /api/schedules` with optional date range and facet filters.
+  Future<BotSchedulesResponse> fetchBotSchedules({
+    String? from,
+    String? to,
+    String? botId,
+    String? status,
+    String? theme,
+    String? query,
+    int? limit,
+  }) async {
+    final params = <String, String>{};
+    if (from != null && from.trim().isNotEmpty) params['from'] = from.trim();
+    if (to != null && to.trim().isNotEmpty) params['to'] = to.trim();
+    if (botId != null && botId.trim().isNotEmpty) {
+      params['bot_id'] = botId.trim();
+    }
+    if (status != null &&
+        status.trim().isNotEmpty &&
+        status.trim().toLowerCase() != 'all') {
+      params['status'] = status.trim().toLowerCase();
+    }
+    if (theme != null && theme.trim().isNotEmpty) {
+      params['theme'] = theme.trim();
+    }
+    if (query != null && query.trim().isNotEmpty) params['q'] = query.trim();
+    if (limit != null && limit > 0) params['limit'] = limit.toString();
+
+    final data = await _requestJson(
+      'GET',
+      '/api/schedules',
+      query: params.isEmpty ? null : params,
+    );
+    return BotSchedulesResponse.fromJson(data);
+  }
+
+  /// Creates (or upserts when [id] is provided) a bot schedule via
+  /// `POST /api/schedules`.
+  Future<BotScheduleItem> createBotSchedule({
+    int? id,
+    required String botId,
+    required String theme,
+    required String title,
+    required String why,
+    required String scheduledAt,
+    int durationMin = 60,
+    String status = 'pending',
+    String details = '',
+    String? deferredFrom,
+    String deferReason = '',
+    int? taskId,
+    String? roomId,
+    String source = 'human',
+    String createdBy = 'human',
+    String updatedBy = 'human',
+  }) async {
+    final trimmedRoomId = roomId?.trim();
+    final trimmedDeferredFrom = deferredFrom?.trim();
+    final body = <String, dynamic>{
+      'id': ?id,
+      'bot_id': botId.trim(),
+      'theme': theme.trim(),
+      'title': title.trim(),
+      'why': why.trim(),
+      'scheduled_at': scheduledAt.trim(),
+      'duration_min': durationMin.clamp(15, 1440),
+      'status': normalizeBotScheduleStatus(status),
+      if (details.trim().isNotEmpty) 'details': details.trim(),
+      if (trimmedDeferredFrom != null && trimmedDeferredFrom.isNotEmpty)
+        'deferred_from': trimmedDeferredFrom,
+      if (deferReason.trim().isNotEmpty) 'defer_reason': deferReason.trim(),
+      'task_id': ?taskId,
+      if (trimmedRoomId != null && trimmedRoomId.isNotEmpty)
+        'room_id': trimmedRoomId,
+      'source': source,
+      'created_by': createdBy,
+      'updated_by': updatedBy,
+    };
+    final data = await _requestJson('POST', '/api/schedules', body: body);
+    final raw = data['schedule'];
+    return BotScheduleItem.fromJson(
+      raw is Map<String, dynamic> ? raw : data,
+    );
+  }
+
+  /// Updates an existing bot schedule via `PATCH /api/schedules/:id`.
+  Future<BotScheduleItem> updateBotSchedule(
+    int scheduleId, {
+    String? botId,
+    String? theme,
+    String? title,
+    String? why,
+    String? details,
+    String? scheduledAt,
+    int? durationMin,
+    String? status,
+    String? deferredFrom,
+    bool clearDeferredFrom = false,
+    String? deferReason,
+    int? taskId,
+    String? roomId,
+    String updatedBy = 'human',
+  }) async {
+    final body = <String, dynamic>{
+      if (botId != null) 'bot_id': botId.trim(),
+      if (theme != null) 'theme': theme.trim(),
+      if (title != null) 'title': title.trim(),
+      if (why != null) 'why': why.trim(),
+      'details': ?details,
+      if (scheduledAt != null) 'scheduled_at': scheduledAt.trim(),
+      if (durationMin != null) 'duration_min': durationMin.clamp(15, 1440),
+      if (status != null) 'status': normalizeBotScheduleStatus(status),
+      if (clearDeferredFrom)
+        'deferred_from': null
+      else if (deferredFrom != null)
+        'deferred_from': deferredFrom.trim(),
+      'defer_reason': ?deferReason,
+      'task_id': ?taskId,
+      if (roomId != null) 'room_id': roomId.trim(),
+      'updated_by': updatedBy,
+    };
+    final data = await _requestJson(
+      'PATCH',
+      '/api/schedules/$scheduleId',
+      body: body,
+    );
+    final raw = data['schedule'];
+    return BotScheduleItem.fromJson(
+      raw is Map<String, dynamic> ? raw : data,
+    );
+  }
+
+  /// Deletes a bot schedule via `DELETE /api/schedules/:id`.
+  Future<void> deleteBotSchedule(int scheduleId) async {
+    await _requestJson('DELETE', '/api/schedules/$scheduleId');
+  }
+
   /// Ensures a dedicated task topic room (`task:<id>`) exists for [taskId]
   /// via `POST /api/tasks/<id>/room`. Returns `null` on 404/405 when talking
   /// to older hubs that do not yet expose this endpoint.

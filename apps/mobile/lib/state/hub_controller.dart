@@ -502,6 +502,37 @@ class HubController extends ChangeNotifier {
   Map<String, int> _taskCounts = const {};
   Map<String, int> get taskCounts => _taskCounts;
 
+  BotSchedulesSummary? _schedulesSummary;
+  BotSchedulesSummary? get schedulesSummary => _schedulesSummary;
+
+  List<BotScheduleItem> _botSchedules = const <BotScheduleItem>[];
+  List<BotScheduleItem> get botSchedules => _botSchedules;
+
+  List<BotScheduleBotLane> _botScheduleBots = const <BotScheduleBotLane>[];
+  List<BotScheduleBotLane> get botScheduleBots => _botScheduleBots;
+
+  BotSchedulesSummary _botScheduleCounts = const BotSchedulesSummary.empty();
+  BotSchedulesSummary get botScheduleCounts => _botScheduleCounts;
+
+  List<String> _botScheduleThemes = const <String>[];
+  List<String> get botScheduleThemes => _botScheduleThemes;
+
+  String _botScheduleTimezone = 'Asia/Seoul';
+  String get botScheduleTimezone => _botScheduleTimezone;
+
+  bool _botSchedulesLoading = false;
+  bool get botSchedulesLoading => _botSchedulesLoading;
+
+  bool _botSchedulesLoaded = false;
+  bool get botSchedulesLoaded => _botSchedulesLoaded;
+
+  String? _botSchedulesError;
+  String? get botSchedulesError => _botSchedulesError;
+
+  bool _botScheduleRefreshInFlight = false;
+  String? _lastScheduleFrom;
+  String? _lastScheduleTo;
+
   bool _autoTaskEnabled = false;
   bool get autoTaskEnabled => _autoTaskEnabled;
 
@@ -2420,6 +2451,7 @@ class HubController extends ChangeNotifier {
     _tasks = const [];
     _approvals = const [];
     _taskCounts = const {};
+    _resetBotScheduleState();
     _roomMessages.clear();
     _roomHasMore.clear();
     _roomNextBeforeId.clear();
@@ -3960,6 +3992,7 @@ class HubController extends ChangeNotifier {
     _hubBotAuthFlow = null;
     _hubBotWelcomeRequested = false;
     _approvals = const [];
+    _resetBotScheduleState();
     notifyListeners();
 
     try {
@@ -4267,6 +4300,21 @@ class HubController extends ChangeNotifier {
     _taskCounts = snap.taskCounts;
     _autoTaskEnabled = snap.autoTaskEnabled;
     _hubbot = snap.hubbot;
+    final prevScheduleUpdatedAt = _schedulesSummary?.updatedAt;
+    _schedulesSummary = snap.schedulesSummary;
+    final nextScheduleUpdatedAt = snap.schedulesSummary?.updatedAt;
+    if (_botSchedulesLoaded &&
+        snap.schedulesSummary != null &&
+        nextScheduleUpdatedAt != prevScheduleUpdatedAt &&
+        !_botScheduleRefreshInFlight) {
+      unawaited(
+        loadBotSchedules(
+          from: _lastScheduleFrom,
+          to: _lastScheduleTo,
+          silent: true,
+        ),
+      );
+    }
 
     if (!_hasSeededNotifBaseline) {
       for (final m in snap.recentMessages) {
@@ -5216,6 +5264,278 @@ class HubController extends ChangeNotifier {
     if (c == null) return;
     await c.deleteTask(taskId);
     await refresh();
+  }
+
+  void _resetBotScheduleState() {
+    _schedulesSummary = null;
+    _botSchedules = const <BotScheduleItem>[];
+    _botScheduleBots = const <BotScheduleBotLane>[];
+    _botScheduleCounts = const BotSchedulesSummary.empty();
+    _botScheduleThemes = const <String>[];
+    _botScheduleTimezone = 'Asia/Seoul';
+    _botSchedulesLoading = false;
+    _botSchedulesLoaded = false;
+    _botSchedulesError = null;
+    _botScheduleRefreshInFlight = false;
+    _lastScheduleFrom = null;
+    _lastScheduleTo = null;
+  }
+
+  BotSchedulesSummary _recountLocalSchedules(
+    List<BotScheduleItem> items, {
+    String? updatedAt,
+  }) {
+    var pending = 0;
+    var done = 0;
+    var hold = 0;
+    var deferred = 0;
+    for (final s in items) {
+      switch (s.status) {
+        case 'done':
+          done++;
+        case 'hold':
+          hold++;
+        case 'deferred':
+          deferred++;
+        default:
+          pending++;
+      }
+    }
+    return BotSchedulesSummary(
+      total: items.length,
+      pending: pending,
+      done: done,
+      hold: hold,
+      deferred: deferred,
+      updatedAt: updatedAt ?? _schedulesSummary?.updatedAt,
+    );
+  }
+
+  /// Fetches `/api/schedules` for the active hub.
+  ///
+  /// When [silent] is true (e.g. triggered by an SSE `schedules_summary`
+  /// change), existing data stays visible without flashing a loading state.
+  Future<BotSchedulesResponse?> loadBotSchedules({
+    String? from,
+    String? to,
+    String? botId,
+    String? status,
+    String? theme,
+    String? query,
+    int? limit,
+    bool silent = false,
+  }) async {
+    final c = _client;
+    if (c == null) return null;
+    final epoch = _connectionEpoch;
+    _lastScheduleFrom = from;
+    _lastScheduleTo = to;
+    _botScheduleRefreshInFlight = true;
+    if (!silent) {
+      _botSchedulesLoading = true;
+      _botSchedulesError = null;
+      notifyListeners();
+    }
+    try {
+      final resp = await c.fetchBotSchedules(
+        from: from,
+        to: to,
+        botId: botId,
+        status: status,
+        theme: theme,
+        query: query,
+        limit: limit,
+      );
+      if (epoch != _connectionEpoch) return null;
+      _botSchedules = resp.schedules;
+      _botScheduleBots = resp.bots;
+      _botScheduleCounts = resp.counts;
+      _botScheduleThemes = resp.themes;
+      _botScheduleTimezone = resp.timezone;
+      _botSchedulesLoaded = true;
+      _botSchedulesError = null;
+      return resp;
+    } catch (e) {
+      if (epoch != _connectionEpoch) return null;
+      if (!silent) {
+        _botSchedulesError = e is HubApiException ? e.message : e.toString();
+      }
+      return null;
+    } finally {
+      if (epoch == _connectionEpoch) {
+        _botScheduleRefreshInFlight = false;
+        if (!silent) {
+          _botSchedulesLoading = false;
+        }
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<BotScheduleItem> createBotSchedule({
+    int? id,
+    required String botId,
+    required String theme,
+    required String title,
+    required String why,
+    required String scheduledAt,
+    int durationMin = 60,
+    String status = 'pending',
+    String details = '',
+    String? deferredFrom,
+    String deferReason = '',
+    int? taskId,
+    String? roomId,
+    String source = 'human',
+    String createdBy = 'human',
+    String updatedBy = 'human',
+  }) async {
+    final c = _client;
+    if (c == null) {
+      throw HubApiException(
+        strings.t('허브에 연결되지 않았습니다.', 'Not connected to hub.'),
+      );
+    }
+    final created = await c.createBotSchedule(
+      id: id,
+      botId: botId,
+      theme: theme,
+      title: title,
+      why: why,
+      scheduledAt: scheduledAt,
+      durationMin: durationMin,
+      status: status,
+      details: details,
+      deferredFrom: deferredFrom,
+      deferReason: deferReason,
+      taskId: taskId,
+      roomId: roomId,
+      source: source,
+      createdBy: createdBy,
+      updatedBy: updatedBy,
+    );
+    final next = List<BotScheduleItem>.from(_botSchedules);
+    final idx = next.indexWhere((s) => s.id == created.id);
+    if (idx >= 0) {
+      next[idx] = created;
+    } else {
+      next.add(created);
+    }
+    next.sort((a, b) {
+      final cmp = a.scheduledAt.compareTo(b.scheduledAt);
+      return cmp != 0 ? cmp : a.id.compareTo(b.id);
+    });
+    _botSchedules = List<BotScheduleItem>.unmodifiable(next);
+    _botScheduleCounts = _recountLocalSchedules(
+      next,
+      updatedAt: created.updatedAt,
+    );
+    final themeSet = <String>{..._botScheduleThemes};
+    if (created.theme.trim().isNotEmpty) themeSet.add(created.theme.trim());
+    _botScheduleThemes = List<String>.unmodifiable(
+      themeSet.toList()
+        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())),
+    );
+    _botSchedulesLoaded = true;
+    notifyListeners();
+    if (_botSchedulesLoaded && !_botScheduleRefreshInFlight) {
+      unawaited(
+        loadBotSchedules(
+          from: _lastScheduleFrom,
+          to: _lastScheduleTo,
+          silent: true,
+        ),
+      );
+    }
+    return created;
+  }
+
+  Future<BotScheduleItem> updateBotSchedule(
+    int scheduleId, {
+    String? botId,
+    String? theme,
+    String? title,
+    String? why,
+    String? details,
+    String? scheduledAt,
+    int? durationMin,
+    String? status,
+    String? deferredFrom,
+    bool clearDeferredFrom = false,
+    String? deferReason,
+    int? taskId,
+    String? roomId,
+    String updatedBy = 'human',
+  }) async {
+    final c = _client;
+    if (c == null) {
+      throw HubApiException(
+        strings.t('허브에 연결되지 않았습니다.', 'Not connected to hub.'),
+      );
+    }
+    final updated = await c.updateBotSchedule(
+      scheduleId,
+      botId: botId,
+      theme: theme,
+      title: title,
+      why: why,
+      details: details,
+      scheduledAt: scheduledAt,
+      durationMin: durationMin,
+      status: status,
+      deferredFrom: deferredFrom,
+      clearDeferredFrom: clearDeferredFrom,
+      deferReason: deferReason,
+      taskId: taskId,
+      roomId: roomId,
+      updatedBy: updatedBy,
+    );
+    final next = List<BotScheduleItem>.from(_botSchedules);
+    final idx = next.indexWhere((s) => s.id == updated.id);
+    if (idx >= 0) {
+      next[idx] = updated;
+    } else {
+      next.add(updated);
+    }
+    next.sort((a, b) {
+      final cmp = a.scheduledAt.compareTo(b.scheduledAt);
+      return cmp != 0 ? cmp : a.id.compareTo(b.id);
+    });
+    _botSchedules = List<BotScheduleItem>.unmodifiable(next);
+    _botScheduleCounts = _recountLocalSchedules(
+      next,
+      updatedAt: updated.updatedAt,
+    );
+    notifyListeners();
+    if (_botSchedulesLoaded && !_botScheduleRefreshInFlight) {
+      unawaited(
+        loadBotSchedules(
+          from: _lastScheduleFrom,
+          to: _lastScheduleTo,
+          silent: true,
+        ),
+      );
+    }
+    return updated;
+  }
+
+  Future<void> deleteBotSchedule(int scheduleId) async {
+    final c = _client;
+    if (c == null) return;
+    await c.deleteBotSchedule(scheduleId);
+    final next = _botSchedules.where((s) => s.id != scheduleId).toList();
+    _botSchedules = List<BotScheduleItem>.unmodifiable(next);
+    _botScheduleCounts = _recountLocalSchedules(next);
+    notifyListeners();
+    if (_botSchedulesLoaded && !_botScheduleRefreshInFlight) {
+      unawaited(
+        loadBotSchedules(
+          from: _lastScheduleFrom,
+          to: _lastScheduleTo,
+          silent: true,
+        ),
+      );
+    }
   }
 
   /// Ensures and resolves the dedicated topic room (`task:<id>`) for [task].
