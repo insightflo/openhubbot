@@ -93,6 +93,7 @@ import {
   type HubBotPeerView,
   type HubBotRoomInfo,
   type HubBotRoomMessageView,
+  type HubBotScheduleInfo,
 } from "./hubbot_engine";
 import {
   HubBotOps,
@@ -2654,6 +2655,93 @@ const hubBotHostObject: HubBotHost = {
   async runRoutineNow(id: number) {
     return await executeAndRecordHubBotRoutine(id, "manual");
   },
+  // -- bot time-block schedules ------------------------------------------
+  listBotSchedules(input) {
+    const limitRaw = Number(input?.limit ?? 50);
+    const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(500, limitRaw) : 50;
+    let payload: Record<string, unknown>;
+    try {
+      payload = queryBotSchedules({
+        ...(input?.bot_id ? { bot_id: input.bot_id } : {}),
+        status: input?.status ?? "all",
+        ...(input?.theme ? { theme: input.theme } : {}),
+        ...(input?.q ? { q: input.q } : {}),
+        limit,
+      });
+    } catch {
+      return [];
+    }
+    let schedules = (payload.schedules ?? []) as Array<Record<string, unknown>>;
+    if (!input?.status && input?.include_done !== true) {
+      schedules = schedules.filter((schedule) => schedule.status !== "done");
+    }
+    return schedules.slice(0, limit) as HubBotScheduleInfo[];
+  },
+  async upsertBotSchedule(input) {
+    try {
+      const body: Record<string, unknown> = {};
+      for (const key of [
+        "id", "bot_id", "theme", "title", "why", "details", "scheduled_at", "duration_min", "status",
+        "deferred_from", "defer_reason", "task_id", "room_id",
+      ] as const) {
+        if ((input as Record<string, unknown>)[key] !== undefined) body[key] = (input as Record<string, unknown>)[key];
+      }
+      body.created_by = HUBBOT_ID;
+      body.updated_by = HUBBOT_ID;
+      const result = upsertBotSchedule(body);
+      broadcastSnapshot();
+      const schedule = botScheduleToPublic(result.row);
+      const botName = String(schedule.bot_name ?? result.row.bot_id);
+      return {
+        ok: true,
+        message: result.created
+          ? `🗓️ ${botName}의 일정 #${result.row.id} "${clipTaskSnippet(result.row.title, 80)}"을(를) 등록했습니다. (${result.row.scheduled_at.slice(0, 16).replace("T", " ")}, ${result.row.duration_min}분)`
+          : `🗓️ 일정 #${result.row.id} "${clipTaskSnippet(result.row.title, 80)}"을(를) 수정했습니다.`,
+        data: { schedule, created: result.created },
+      };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : "봇 일정을 저장하지 못했습니다." };
+    }
+  },
+  async updateBotScheduleStatus(input) {
+    try {
+      const id = Number(input.schedule_id);
+      if (!Number.isInteger(id) || id <= 0) return { ok: false, message: "일정 번호가 올바르지 않습니다." };
+      const existing = getBotScheduleRow(id);
+      if (!existing) return { ok: false, message: `일정 #${id}을(를) 찾을 수 없습니다.` };
+      const body: Record<string, unknown> = { status: input.status, updated_by: HUBBOT_ID };
+      for (const key of ["scheduled_at", "deferred_from", "defer_reason"] as const) {
+        if ((input as Record<string, unknown>)[key] !== undefined) body[key] = (input as Record<string, unknown>)[key];
+      }
+      const row = updateBotScheduleRow(existing, body);
+      broadcastSnapshot();
+      const statusLabel = row.status === "done" ? "완료" : row.status === "hold" ? "보류" : row.status === "deferred" ? "이연" : "미완료";
+      return {
+        ok: true,
+        message: `🗓️ 일정 #${row.id} "${clipTaskSnippet(row.title, 80)}" 상태를 ${statusLabel}(으)로 변경했습니다.${row.deferred_from ? ` (원래 시각 ${row.deferred_from.slice(0, 16).replace("T", " ")})` : ""}`,
+        data: { schedule: botScheduleToPublic(row) },
+      };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : "봇 일정 상태를 변경하지 못했습니다." };
+    }
+  },
+  async deleteBotSchedule(input) {
+    try {
+      const id = Number(input.schedule_id);
+      if (!Number.isInteger(id) || id <= 0) return { ok: false, message: "일정 번호가 올바르지 않습니다." };
+      const existing = getBotScheduleRow(id);
+      if (!existing) return { ok: false, message: `일정 #${id}을(를) 찾을 수 없습니다.` };
+      const deleted = handleDeleteBotSchedule(id);
+      if (!deleted) return { ok: false, message: `일정 #${id}을(를) 찾을 수 없습니다.` };
+      return {
+        ok: true,
+        message: `🗑️ 일정 #${id} "${clipTaskSnippet(existing.title, 80)}"을(를) 삭제했습니다.`,
+        data: { deleted_id: id },
+      };
+    } catch (error) {
+      return { ok: false, message: error instanceof Error ? error.message : "봇 일정을 삭제하지 못했습니다." };
+    }
+  },
   listGroupRooms() {
     return listChatRooms()
       .filter((room) => room.id.startsWith("grp:"))
@@ -4090,6 +4178,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     memories: hubBotOps.listMemories(true).filter((m) => !dossierIds.has(m.id)),
     skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
     routines: hubBotRoutines.listRoutines({ includeRuns: false }),
+    schedules: compactInternalBotSchedules(25),
     briefing: hubBotOps.computeBriefing(),
     recent_messages: recentDirectHubBotMessages(),
     // Additive mighty-ops context keys (strictly optional for older clients).
@@ -6216,6 +6305,33 @@ if (!hasColumn("tasks", "due_at")) {
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)");
 
+// --- Bot Schedules (time-blocked agent timeline) ---
+db.run(`
+  CREATE TABLE IF NOT EXISTS bot_schedules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    theme TEXT NOT NULL,
+    title TEXT NOT NULL,
+    why TEXT NOT NULL DEFAULT '',
+    details TEXT NOT NULL DEFAULT '',
+    scheduled_at TEXT NOT NULL,
+    duration_min INTEGER NOT NULL DEFAULT 60,
+    status TEXT NOT NULL DEFAULT 'pending',
+    deferred_from TEXT,
+    defer_reason TEXT NOT NULL DEFAULT '',
+    task_id INTEGER,
+    room_id TEXT,
+    source TEXT NOT NULL DEFAULT 'hubbot',
+    created_by TEXT NOT NULL DEFAULT 'hubbot',
+    updated_by TEXT NOT NULL DEFAULT 'hubbot',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_time ON bot_schedules(scheduled_at)");
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot_time ON bot_schedules(bot_id, scheduled_at)");
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_status ON bot_schedules(status)");
+
 db.run(`
   CREATE TABLE IF NOT EXISTS human_approvals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -7737,6 +7853,464 @@ function handleDeleteTask(rawId: string | number): { ok: true; id: number } {
   db.run("UPDATE chat_rooms SET deleted = 1, updated_at = ? WHERE id = ?", [now, `task:${id}`]);
   broadcastSnapshot();
   return { ok: true, id };
+}
+
+type BotScheduleStatus = "pending" | "done" | "hold" | "deferred";
+const BOT_SCHEDULE_STATUSES = new Set<BotScheduleStatus>(["pending", "done", "hold", "deferred"]);
+const BOT_SCHEDULE_ASSIGNMENT_ERROR = "실제 에이전트 봇만 일정에 배정할 수 있습니다";
+
+interface BotScheduleRow {
+  id: number;
+  bot_id: string;
+  theme: string;
+  title: string;
+  why: string;
+  details: string;
+  scheduled_at: string;
+  duration_min: number;
+  status: BotScheduleStatus;
+  deferred_from: string | null;
+  defer_reason: string;
+  task_id: number | null;
+  room_id: string | null;
+  source: string;
+  created_by: string;
+  updated_by: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function hasOwnKey(body: Record<string, unknown>, key: string): boolean {
+  return Object.prototype.hasOwnProperty.call(body, key);
+}
+
+function requiredBotScheduleText(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new RequestValidationError(`${field} must not be empty`);
+  }
+  return value.trim();
+}
+
+function optionalBotScheduleText(value: unknown, field: string): string {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") throw new RequestValidationError(`${field} must be a string`);
+  return value.trim();
+}
+
+function normalizeBotScheduleTimestamp(value: unknown, field = "scheduled_at"): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new RequestValidationError(`${field} must be a valid ISO-8601 timestamp`);
+  }
+  const raw = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}t/i.test(raw)) {
+    throw new RequestValidationError(`${field} must be a valid ISO-8601 timestamp`);
+  }
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) {
+    throw new RequestValidationError(`${field} must be a valid ISO-8601 timestamp`);
+  }
+  return new Date(ms).toISOString();
+}
+
+function normalizeNullableBotScheduleTimestamp(value: unknown, field: string): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value === "string" && !value.trim()) return null;
+  return normalizeBotScheduleTimestamp(value, field);
+}
+
+function normalizeBotScheduleDuration(value: unknown, fallback = 60): number {
+  if (value === undefined || value === null || value === "") return fallback;
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(numeric) || numeric < 15 || numeric > 1440) {
+    throw new RequestValidationError("duration_min must be an integer between 15 and 1440");
+  }
+  return numeric;
+}
+
+function normalizeBotScheduleStatus(value: unknown, fallback: BotScheduleStatus = "pending"): BotScheduleStatus {
+  if (value === undefined || value === null || value === "") return fallback;
+  const status = String(value).trim().toLowerCase() as BotScheduleStatus;
+  if (!BOT_SCHEDULE_STATUSES.has(status)) {
+    throw new RequestValidationError("status must be one of: pending, done, hold, deferred");
+  }
+  return status;
+}
+
+function normalizeOptionalPositiveInteger(value: unknown, field: string): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(numeric) || numeric <= 0) {
+    throw new RequestValidationError(`${field} must be a positive integer`);
+  }
+  return numeric;
+}
+
+function normalizeBotScheduleRoomId(value: unknown): string | null {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string") throw new RequestValidationError("room_id must be a string");
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, 160) : null;
+}
+
+function botSchedulePeerViews(): HubBotPeerView[] {
+  return buildHubBotPeerViews(
+    dashboardPeers() as unknown as Array<Record<string, unknown>>,
+    listTasks(500),
+  );
+}
+
+function rejectInvalidScheduleBot(): never {
+  throw new RequestValidationError(BOT_SCHEDULE_ASSIGNMENT_ERROR);
+}
+
+function assertAssignableScheduleBot(peer: PeerWithAlias): PeerWithAlias {
+  const view = {
+    id: peer.id,
+    alias: peer.alias ?? null,
+    kind: peer.kind ?? null,
+    role: peer.role ?? null,
+    host_id: peer.host_id ?? null,
+    summary: peer.summary ?? null,
+  } as HubBotPeerView;
+  if (!isAssignableWorkerBot(view)) rejectInvalidScheduleBot();
+  return peer;
+}
+
+function scheduleViewMatchesTarget(peer: HubBotPeerView, target: string): boolean {
+  const needle = target.trim().toLowerCase();
+  if (!needle) return false;
+  return [peer.id, peer.alias, peer.display_name, peer.agent_name, peer.name]
+    .some((value) => (value ?? "").trim().toLowerCase() === needle);
+}
+
+function resolveBotScheduleBot(raw: unknown): PeerWithAlias {
+  if (typeof raw !== "string" || !raw.trim()) {
+    throw new RequestValidationError("bot_id must not be empty");
+  }
+  const needle = raw.trim();
+  const direct = resolvePeer(needle);
+  if (direct) return assertAssignableScheduleBot(direct);
+
+  let resolved: PeerWithAlias | null = null;
+  try {
+    resolved = resolveRecipient(needle);
+  } catch {
+    resolved = null;
+  }
+  if (resolved) return assertAssignableScheduleBot(resolved);
+
+  const matches = botSchedulePeerViews().filter((peer) => scheduleViewMatchesTarget(peer, needle));
+  if (!matches.length) {
+    throw new RequestValidationError("bot_id must resolve to an assignable agent bot");
+  }
+  for (const match of matches) {
+    if (!isAssignableWorkerBot(match)) rejectInvalidScheduleBot();
+  }
+  const online = matches.filter((peer) => peer.status === "online");
+  const chosen = matches.length === 1 ? matches[0] : (online.length === 1 ? online[0] : null);
+  if (!chosen) {
+    throw new RequestValidationError("bot_id is ambiguous; use the exact peer id");
+  }
+  const peer = getPeer(chosen.id);
+  if (!peer) throw new RequestValidationError("bot_id must resolve to an assignable agent bot");
+  return assertAssignableScheduleBot(peer);
+}
+
+function getBotScheduleRow(id: number): BotScheduleRow | null {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  return db.query("SELECT * FROM bot_schedules WHERE id = ?").get(id) as BotScheduleRow | null;
+}
+
+function botScheduleEndAt(row: Pick<BotScheduleRow, "scheduled_at" | "duration_min">): string {
+  const start = Date.parse(row.scheduled_at);
+  const duration = Number.isFinite(row.duration_min) ? row.duration_min : 60;
+  return new Date((Number.isFinite(start) ? start : 0) + duration * 60_000).toISOString();
+}
+
+function botSchedulePeerName(peer: HubBotPeerView | undefined, fallback: string): string {
+  if (!peer) return fallback;
+  return resolvePeerLabel(peer) || peer.alias || peer.display_name || peer.agent_name || peer.id || fallback;
+}
+
+function botScheduleToPublic(row: BotScheduleRow, peers?: HubBotPeerView[]): Record<string, unknown> {
+  const peerList = peers ?? botSchedulePeerViews();
+  const peer = peerList.find((entry) => entry.id === row.bot_id);
+  return {
+    id: row.id,
+    bot_id: row.bot_id,
+    bot_name: botSchedulePeerName(peer, row.bot_id),
+    bot_status: peer?.status ?? "offline",
+    bot_activity: peer?.activity ?? "idle",
+    theme: row.theme,
+    title: row.title,
+    why: row.why,
+    details: row.details,
+    scheduled_at: row.scheduled_at,
+    end_at: botScheduleEndAt(row),
+    duration_min: row.duration_min,
+    status: row.status,
+    deferred_from: row.deferred_from,
+    defer_reason: row.defer_reason,
+    task_id: row.task_id,
+    room_id: row.room_id,
+    source: row.source,
+    created_by: row.created_by,
+    updated_by: row.updated_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+function assignableBotScheduleBots(): Array<Record<string, unknown>> {
+  return botSchedulePeerViews()
+    .filter((peer) => isAssignableWorkerBot(peer))
+    .map((peer) => ({
+      id: peer.id,
+      name: botSchedulePeerName(peer, peer.id),
+      status: peer.status === "offline" ? "offline" : "online",
+      activity: peer.activity ?? "idle",
+      role: peer.role ?? "bot",
+      host_id: peer.host_id ?? null,
+    }))
+    .sort((a, b) => {
+      const onlineDelta = (a.status === "online" ? 0 : 1) - (b.status === "online" ? 0 : 1);
+      if (onlineDelta) return onlineDelta;
+      const byName = String(a.name).localeCompare(String(b.name), undefined, { sensitivity: "base" });
+      return byName || String(a.id).localeCompare(String(b.id));
+    });
+}
+
+function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
+  const bot = resolveBotScheduleBot(body.bot_id);
+  const theme = requiredBotScheduleText(body.theme, "theme");
+  const title = requiredBotScheduleText(body.title, "title");
+  const why = requiredBotScheduleText(body.why, "why");
+  const details = optionalBotScheduleText(body.details, "details");
+  const scheduledAt = normalizeBotScheduleTimestamp(body.scheduled_at);
+  const durationMin = normalizeBotScheduleDuration(body.duration_min, 60);
+  const status = normalizeBotScheduleStatus(body.status, "pending");
+  const deferredFrom = normalizeNullableBotScheduleTimestamp(body.deferred_from, "deferred_from");
+  const deferReason = optionalBotScheduleText(body.defer_reason, "defer_reason");
+  const taskId = normalizeOptionalPositiveInteger(body.task_id, "task_id");
+  const roomId = normalizeBotScheduleRoomId(body.room_id);
+  const source = optionalBotScheduleText(body.source, "source") || "hubbot";
+  const createdBy = optionalBotScheduleText(body.created_by, "created_by") || "hubbot";
+  const updatedBy = optionalBotScheduleText(body.updated_by, "updated_by") || createdBy;
+  const now = new Date().toISOString();
+  const result = db.run(
+    `INSERT INTO bot_schedules (
+      bot_id, theme, title, why, details, scheduled_at, duration_min, status,
+      deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
+  );
+  const row = getBotScheduleRow(Number(result.lastInsertRowid));
+  if (!row) throw new Error("failed to insert bot schedule");
+  return row;
+}
+
+function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unknown>): BotScheduleRow {
+  let botId = existing.bot_id;
+  if (hasOwnKey(body, "bot_id")) botId = resolveBotScheduleBot(body.bot_id).id;
+  let theme = existing.theme;
+  if (hasOwnKey(body, "theme")) theme = requiredBotScheduleText(body.theme, "theme");
+  let title = existing.title;
+  if (hasOwnKey(body, "title")) title = requiredBotScheduleText(body.title, "title");
+  let why = existing.why;
+  if (hasOwnKey(body, "why")) why = requiredBotScheduleText(body.why, "why");
+  let details = existing.details;
+  if (hasOwnKey(body, "details")) details = optionalBotScheduleText(body.details, "details");
+  let scheduledAt = existing.scheduled_at;
+  const scheduledAtTouched = hasOwnKey(body, "scheduled_at");
+  if (scheduledAtTouched) scheduledAt = normalizeBotScheduleTimestamp(body.scheduled_at);
+  let durationMin = existing.duration_min;
+  if (hasOwnKey(body, "duration_min")) durationMin = normalizeBotScheduleDuration(body.duration_min, existing.duration_min);
+  let status = existing.status;
+  if (hasOwnKey(body, "status")) status = normalizeBotScheduleStatus(body.status, existing.status);
+  const deferredFromTouched = hasOwnKey(body, "deferred_from");
+  let deferredFrom = existing.deferred_from;
+  if (deferredFromTouched) deferredFrom = normalizeNullableBotScheduleTimestamp(body.deferred_from, "deferred_from");
+  let deferReason = existing.defer_reason;
+  if (hasOwnKey(body, "defer_reason")) deferReason = optionalBotScheduleText(body.defer_reason, "defer_reason");
+  let taskId = existing.task_id;
+  if (hasOwnKey(body, "task_id")) taskId = normalizeOptionalPositiveInteger(body.task_id, "task_id");
+  let roomId = existing.room_id;
+  if (hasOwnKey(body, "room_id")) roomId = normalizeBotScheduleRoomId(body.room_id);
+  let updatedBy = existing.updated_by;
+  if (hasOwnKey(body, "updated_by")) updatedBy = requiredBotScheduleText(body.updated_by, "updated_by");
+
+  if (!deferredFromTouched && status === "deferred" && scheduledAtTouched && scheduledAt !== existing.scheduled_at) {
+    deferredFrom = existing.scheduled_at;
+  }
+
+  db.run(
+    `UPDATE bot_schedules SET
+      bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
+      deferred_from = ?, defer_reason = ?, task_id = ?, room_id = ?, updated_by = ?, updated_at = ?
+    WHERE id = ?`,
+    [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, new Date().toISOString(), existing.id],
+  );
+  const row = getBotScheduleRow(existing.id);
+  if (!row) throw new Error("failed to update bot schedule");
+  return row;
+}
+
+function normalizeBotScheduleId(value: unknown, field = "id"): number | null {
+  if (value === undefined || value === null || value === "") return null;
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(numeric) || numeric <= 0) {
+    throw new RequestValidationError(`${field} must be a positive integer`);
+  }
+  return numeric;
+}
+
+function upsertBotSchedule(body: Record<string, unknown>): { row: BotScheduleRow; created: boolean } {
+  const id = normalizeBotScheduleId(body.id, "id");
+  const existing = id ? getBotScheduleRow(id) : null;
+  if (existing) return { row: updateBotScheduleRow(existing, body), created: false };
+  return { row: insertBotSchedule(body), created: true };
+}
+
+function parseScheduleRangeTimestamp(raw: string | null, field: "from" | "to"): number | null {
+  if (raw === null || !raw.trim()) return null;
+  return Date.parse(normalizeBotScheduleTimestamp(raw, field));
+}
+
+function botScheduleCounts(rows: BotScheduleRow[]): Record<string, number> {
+  const counts: Record<string, number> = { total: rows.length, pending: 0, done: 0, hold: 0, deferred: 0 };
+  for (const row of rows) counts[row.status] = (counts[row.status] ?? 0) + 1;
+  return counts;
+}
+
+function queryBotSchedules(input: {
+  from?: unknown;
+  to?: unknown;
+  bot_id?: unknown;
+  status?: unknown;
+  theme?: unknown;
+  q?: unknown;
+  limit?: unknown;
+}): Record<string, unknown> {
+  const fromMs = typeof input.from === "string" ? parseScheduleRangeTimestamp(input.from, "from") : null;
+  const toMs = typeof input.to === "string" ? parseScheduleRangeTimestamp(input.to, "to") : null;
+  let botId = "";
+  if (typeof input.bot_id === "string" && input.bot_id.trim()) {
+    botId = resolveBotScheduleBot(input.bot_id).id;
+  } else if (input.bot_id !== undefined && input.bot_id !== null && input.bot_id !== "") {
+    throw new RequestValidationError("bot_id must be a string");
+  }
+  const rawStatus = typeof input.status === "string" ? input.status.trim().toLowerCase() : "";
+  const status = !rawStatus || rawStatus === "all" ? "all" : normalizeBotScheduleStatus(rawStatus);
+  const themeNeedle = typeof input.theme === "string" ? input.theme.trim().toLowerCase() : "";
+  const queryNeedle = typeof input.q === "string" ? input.q.trim().toLowerCase() : "";
+  let limit = 200;
+  if (input.limit !== undefined && input.limit !== null && input.limit !== "") {
+    const numeric = typeof input.limit === "number" ? input.limit : Number(input.limit);
+    if (!Number.isInteger(numeric) || numeric <= 0) throw new RequestValidationError("limit must be a positive integer");
+    limit = Math.min(500, numeric);
+  }
+
+  const rows = db.query("SELECT * FROM bot_schedules ORDER BY scheduled_at ASC, id ASC").all() as BotScheduleRow[];
+  const baseRows = rows.filter((row) => {
+    if (botId && row.bot_id !== botId) return false;
+    if (themeNeedle && !row.theme.toLowerCase().includes(themeNeedle)) return false;
+    if (queryNeedle) {
+      const haystack = `${row.theme}\n${row.title}\n${row.why}\n${row.details}`.toLowerCase();
+      if (!haystack.includes(queryNeedle)) return false;
+    }
+    if (fromMs !== null || toMs !== null) {
+      const startMs = Date.parse(row.scheduled_at);
+      const endMs = startMs + row.duration_min * 60_000;
+      if (fromMs !== null && endMs < fromMs) return false;
+      if (toMs !== null && startMs > toMs) return false;
+    }
+    return true;
+  });
+  const visibleRows = (status === "all" ? baseRows : baseRows.filter((row) => row.status === status)).slice(0, limit);
+  const peers = botSchedulePeerViews();
+  const themes = Array.from(new Set(baseRows.map((row) => row.theme).filter(Boolean)))
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  const timezone = resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone);
+  return {
+    ok: true,
+    timezone,
+    schedules: visibleRows.map((row) => botScheduleToPublic(row, peers)),
+    bots: assignableBotScheduleBots(),
+    counts: botScheduleCounts(baseRows),
+    themes,
+  };
+}
+
+function botSchedulesSummary(): Record<string, unknown> {
+  const row = db.query(`SELECT COUNT(*) AS total,
+    COALESCE(SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END), 0) AS pending,
+    COALESCE(SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END), 0) AS done,
+    COALESCE(SUM(CASE WHEN status = 'hold' THEN 1 ELSE 0 END), 0) AS hold,
+    COALESCE(SUM(CASE WHEN status = 'deferred' THEN 1 ELSE 0 END), 0) AS deferred,
+    MAX(updated_at) AS updated_at
+    FROM bot_schedules`).get() as {
+      total: number; pending: number; done: number; hold: number; deferred: number; updated_at: string | null;
+    } | null;
+  return {
+    total: Number(row?.total ?? 0) || 0,
+    pending: Number(row?.pending ?? 0) || 0,
+    done: Number(row?.done ?? 0) || 0,
+    hold: Number(row?.hold ?? 0) || 0,
+    deferred: Number(row?.deferred ?? 0) || 0,
+    updated_at: row?.updated_at ?? null,
+  };
+}
+
+function compactInternalBotSchedules(limit = 25): Array<Record<string, unknown>> {
+  const rows = db.query(
+    `SELECT * FROM bot_schedules
+     WHERE status != 'done'
+     ORDER BY scheduled_at ASC, id ASC
+     LIMIT ?`,
+  ).all(Math.max(1, Math.min(25, Math.round(limit)))) as BotScheduleRow[];
+  const peers = botSchedulePeerViews();
+  return rows.map((row) => {
+    const peer = peers.find((entry) => entry.id === row.bot_id);
+    return {
+      id: row.id,
+      bot_id: row.bot_id,
+      bot_name: botSchedulePeerName(peer, row.bot_id),
+      theme: row.theme,
+      title: row.title,
+      why: clipTaskSnippet(row.why, 240),
+      details: clipTaskSnippet(row.details, 300),
+      scheduled_at: row.scheduled_at,
+      duration_min: row.duration_min,
+      status: row.status,
+      defer_reason: row.defer_reason,
+      task_id: row.task_id,
+    };
+  });
+}
+
+function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
+  const result = upsertBotSchedule(body);
+  broadcastSnapshot();
+  return {
+    payload: { ok: true, schedule: botScheduleToPublic(result.row) },
+    status: result.created ? 201 : 200,
+  };
+}
+
+function handlePatchBotSchedule(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+  const existing = getBotScheduleRow(id);
+  if (!existing) return null;
+  const row = updateBotScheduleRow(existing, body);
+  broadcastSnapshot();
+  return { ok: true, schedule: botScheduleToPublic(row) };
+}
+
+function handleDeleteBotSchedule(id: number): { ok: true; deleted_id: number } | null {
+  if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("id must be a positive integer");
+  const result = db.run("DELETE FROM bot_schedules WHERE id = ?", [id]);
+  if (result.changes === 0) return null;
+  broadcastSnapshot();
+  return { ok: true, deleted_id: id };
 }
 
 type SplitContextMode = "recent" | "from_message" | "selected" | "none";
@@ -12480,6 +13054,7 @@ function snapshot() {
     rooms: listChatRooms(),
     tasks,
     task_counts: taskCounts(),
+    schedules_summary: botSchedulesSummary(),
     auto_task_enabled: isAutoTaskEnabled(),
     auto_split_task_enabled: isAutoSplitTaskEnabled(),
     approvals: listHumanApprovals(50),
@@ -17298,6 +17873,16 @@ async function route(req: Request, url: URL): Promise<Response> {
             auto_split_task_enabled: isAutoSplitTaskEnabled(),
           });
         }
+        case "/api/schedules":
+          return Response.json(queryBotSchedules({
+            from: url.searchParams.get("from"),
+            to: url.searchParams.get("to"),
+            bot_id: url.searchParams.get("bot_id"),
+            status: url.searchParams.get("status"),
+            theme: url.searchParams.get("theme"),
+            q: url.searchParams.get("q"),
+            limit: url.searchParams.get("limit"),
+          }), { headers: { "Cache-Control": "no-store" } });
         case "/api/approvals": {
           const requested = Number(url.searchParams.get("limit") ?? "50");
           const statusFilter = (url.searchParams.get("status") ?? "all").trim().toLowerCase();
@@ -17541,6 +18126,12 @@ async function route(req: Request, url: URL): Promise<Response> {
     const taskRoute = /^\/api\/tasks\/(\d+)$/.exec(path);
     const taskFollowupRoute = /^\/api\/tasks\/(\d+)\/followup$/.exec(path);
     const taskRoomRoute = /^\/api\/tasks\/(\d+)\/room$/.exec(path);
+    const scheduleRoute = /^\/api\/schedules\/(\d+)$/.exec(path);
+    if (method === "DELETE" && scheduleRoute) {
+      const result = handleDeleteBotSchedule(Number(scheduleRoute[1]));
+      if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      return Response.json(result);
+    }
     if (method === "DELETE" && taskRoute) {
       return Response.json(handleDeleteTask(Number(taskRoute[1])));
     }
@@ -17619,6 +18210,11 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (method === "PATCH" && taskRoute) {
         return Response.json(handlePatchTask(Number(taskRoute[1]), body));
       }
+      if (method === "PATCH" && scheduleRoute) {
+        const result = handlePatchBotSchedule(Number(scheduleRoute[1]), body);
+        if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+        return Response.json(result);
+      }
       if (method === "PATCH" && path === "/api/settings") {
         let updated = false;
         const result: Record<string, unknown> = { ok: true };
@@ -17638,6 +18234,10 @@ async function route(req: Request, url: URL): Promise<Response> {
           return Response.json(createManagedPeer(body), { status: 201 });
         case "/api/rooms":
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
+        case "/api/schedules": {
+          const result = handlePostBotSchedule(body);
+          return Response.json(result.payload, { status: result.status });
+        }
         case "/api/tasks":
           return Response.json(handleCreateTask(body), { status: 201 });
         case "/api/tasks/split-from-room":

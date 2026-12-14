@@ -1,0 +1,610 @@
+"""Offline end-to-end tests for the bot schedule broker API (Track 1).
+
+Covers the additive SQLite-backed `/api/schedules` REST surface, validation and
+alias safety, deferral bookkeeping, SSE snapshot summaries, and the compact
+HubBot internal-context schedule projection. Everything runs against a real
+local Bun broker subprocess with an isolated temporary database; no external
+network access is used.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import queue
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import threading
+import time
+import unittest
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
+TOKEN = "test-bot-schedules-token"
+
+T1 = "2027-01-15T06:00:00Z"
+T1_NORMALIZED = "2027-01-15T06:00:00.000Z"
+T1_END = "2027-01-15T07:00:00.000Z"
+T2 = "2027-01-15T07:15:00Z"
+T3 = "2027-01-15T08:00:00Z"
+T1_DEFERRED = "2027-01-15T09:30:00Z"
+T1_DEFERRED_NORMALIZED = "2027-01-15T09:30:00.000Z"
+
+SCHEDULE_KEYS = {
+    "id",
+    "bot_id",
+    "bot_name",
+    "bot_status",
+    "bot_activity",
+    "theme",
+    "title",
+    "why",
+    "details",
+    "scheduled_at",
+    "end_at",
+    "duration_min",
+    "status",
+    "deferred_from",
+    "defer_reason",
+    "task_id",
+    "room_id",
+    "source",
+    "created_by",
+    "updated_by",
+    "created_at",
+    "updated_at",
+}
+
+COMPACT_CONTEXT_SCHEDULE_KEYS = {
+    "id",
+    "bot_id",
+    "bot_name",
+    "theme",
+    "title",
+    "why",
+    "details",
+    "scheduled_at",
+    "duration_min",
+    "status",
+    "defer_reason",
+    "task_id",
+}
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _wait_for(predicate: Callable[[], Any], timeout: float = 10.0, interval: float = 0.05, description: str = "condition"):
+    deadline = time.time() + timeout
+    last_error: Exception | None = None
+    while time.time() < deadline:
+        try:
+            result = predicate()
+            if result:
+                return result
+        except Exception as exc:  # noqa: BLE001 - retry loop
+            last_error = exc
+        time.sleep(interval)
+    raise AssertionError(f"timed out waiting for {description}: {last_error}")
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class SSEClient:
+    """Small threaded SSE reader so assertions never block the test runner."""
+
+    def __init__(self, url: str) -> None:
+        self.resp = urllib.request.urlopen(url, timeout=5.0)
+        self.events: queue.Queue[tuple[str, dict[str, Any]]] = queue.Queue()
+        self._closed = False
+        self._thread = threading.Thread(target=self._reader, daemon=True)
+        self._thread.start()
+
+    def _reader(self) -> None:
+        event_name = ""
+        data_lines: list[str] = []
+        try:
+            while not self._closed:
+                raw = self.resp.readline()
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not line:
+                    if event_name or data_lines:
+                        raw_data = "\n".join(data_lines)
+                        try:
+                            payload = json.loads(raw_data) if raw_data else {}
+                        except json.JSONDecodeError:
+                            payload = {"raw": raw_data}
+                        self.events.put((event_name or "message", payload))
+                    event_name = ""
+                    data_lines = []
+                    continue
+                if line.startswith(":"):
+                    continue
+                if line.startswith("event:"):
+                    event_name = line[6:].strip()
+                elif line.startswith("data:"):
+                    data_lines.append(line[5:].lstrip())
+        except Exception:
+            pass
+
+    def next_event(self, timeout: float = 4.0) -> tuple[str, dict[str, Any]]:
+        return self.events.get(timeout=timeout)
+
+    def close(self) -> None:
+        self._closed = True
+        try:
+            self.resp.close()
+        except Exception:
+            pass
+
+
+class BotScheduleTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.db_path = self.root / "peers.db"
+        self.port = _free_port()
+        self.base = f"http://127.0.0.1:{self.port}"
+        self.streams: list[SSEClient] = []
+        env = os.environ.copy()
+        env.update(
+            {
+                "CLAUDE_PEERS_PORT": str(self.port),
+                "CLAUDE_PEERS_HOST": "127.0.0.1",
+                "CLAUDE_PEERS_DB": str(self.db_path),
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "PEERS_UNANSWERED_THRESHOLD_MS": "1",
+                "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
+                "HUBBOT_ROUTINE_INTERVAL_MS": "0",
+            }
+        )
+        for key in (
+            "HUBBOT_PROVIDER",
+            "HUBBOT_AUTH_TYPE",
+            "HUBBOT_MODEL",
+            "HUBBOT_BASE_URL",
+            "HUBBOT_API_KEY",
+            "HUBBOT_RUNTIME",
+            "HUBBOT_RUST_URL",
+            "HUBBOT_RUST_TIMEOUT_MS",
+        ):
+            env.pop(key, None)
+        self.broker = subprocess.Popen(
+            ["bun", str(BROKER_PATH)],
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            _wait_for(self._health_ok, timeout=10.0, description="broker health")
+        except Exception:
+            self._stop_broker()
+            raise
+
+    def tearDown(self) -> None:
+        for stream in self.streams:
+            stream.close()
+        self._stop_broker()
+        self.tmp.cleanup()
+
+    def _stop_broker(self) -> None:
+        if getattr(self, "broker", None) is not None and self.broker.poll() is None:
+            self.broker.terminate()
+            try:
+                self.broker.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                self.broker.kill()
+                self.broker.wait(timeout=2)
+
+    def _health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.base}/health", timeout=0.4) as resp:
+                return resp.status == 200
+        except Exception:
+            return False
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        *,
+        token: str | None = TOKEN,
+    ) -> tuple[int, dict[str, Any]]:
+        headers: dict[str, str] = {}
+        if token is not None:
+            headers["Authorization"] = f"Bearer {token}"
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            status = exc.code
+            exc.close()
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return status, payload
+
+    def sqlite_exec(self, sql: str, params: tuple[Any, ...] = ()) -> None:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.execute(sql, params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def sqlite_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[Any]:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+
+    def create_peer(self, alias: str, role: str = "bot", **extra: Any) -> str:
+        status, payload = self.request(
+            "POST",
+            "/api/peers",
+            {"alias": alias, "kind": "peer", "role": role, "summary": f"{alias} test peer", **extra},
+        )
+        self.assertEqual(status, 201, payload)
+        peer_id = str(payload["id"])
+        if role != "human":
+            self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id = ?", (peer_id,))
+        return peer_id
+
+    def insert_raw_peer(self, peer_id: str, alias: str, *, kind: str, role: str = "bot") -> str:
+        now = _now_iso()
+        self.sqlite_exec(
+            "INSERT INTO peers (id, alias, alias_key, pid, cwd, summary, role, managed, status, registered_at, last_seen, kind, host_id, agent_id) "
+            "VALUES (?, ?, ?, 0, '', ?, ?, 1, 'online', ?, ?, ?, NULL, NULL)",
+            (peer_id, alias, alias.lower(), f"{alias} raw test peer", role, now, now, kind),
+        )
+        return peer_id
+
+    def schedule_body(self, bot_id: str, **overrides: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "bot_id": bot_id,
+            "theme": "Shipmas 해커톤",
+            "title": "API Key 수령",
+            "why": "제출 파이프라인 추론 호출에 Nebius API 키가 필수여서 사전 수령 필요",
+            "details": "운영자에게 키를 받아 제출 봇 환경 변수에 넣는다.",
+            "scheduled_at": T1,
+            "duration_min": 60,
+        }
+        body.update(overrides)
+        return body
+
+    def create_schedule(self, bot_id: str, **overrides: Any) -> dict[str, Any]:
+        status, payload = self.request("POST", "/api/schedules", self.schedule_body(bot_id, **overrides))
+        self.assertEqual(status, 201, payload)
+        self.assertTrue(payload["ok"])
+        return payload["schedule"]
+
+    def get_schedules(self, **params: Any) -> dict[str, Any]:
+        query = urllib.parse.urlencode({key: value for key, value in params.items() if value is not None})
+        status, payload = self.request("GET", f"/api/schedules{'?' + query if query else ''}")
+        self.assertEqual(status, 200, payload)
+        return payload
+
+    def open_stream(self) -> SSEClient:
+        stream = SSEClient(f"{self.base}/api/stream?token={urllib.parse.quote(TOKEN)}")
+        self.streams.append(stream)
+        return stream
+
+    def wait_summary(self, stream: SSEClient, predicate: Callable[[dict[str, Any]], bool], description: str) -> dict[str, Any]:
+        deadline = time.time() + 5.0
+        last_error: Exception | None = None
+        while time.time() < deadline:
+            try:
+                event, payload = stream.next_event(timeout=max(0.1, deadline - time.time()))
+                if event == "snapshot" and predicate(payload.get("schedules_summary") or {}):
+                    return payload["schedules_summary"]
+            except queue.Empty as exc:
+                last_error = exc
+                break
+        raise AssertionError(f"timed out waiting for SSE schedules_summary: {description}: {last_error}")
+
+
+class BotScheduleCreateValidationTests(BotScheduleTestCase):
+    def test_post_create_upsert_alias_resolution_and_validation(self) -> None:
+        bot_id = self.create_peer("HackAlias")
+        human_id = self.create_peer("Owner", "human")
+        host_id = self.insert_raw_peer("hostbox-test", "HostBox", kind="openbot-host", role="openbot")
+
+        for method, path, body in (
+            ("GET", "/api/schedules", None),
+            ("POST", "/api/schedules", self.schedule_body(bot_id)),
+        ):
+            status, payload = self.request(method, path, body, token=None)
+            self.assertEqual(status, 401, payload)
+
+        created = self.create_schedule(bot_id)
+        self.assertEqual(set(created.keys()), SCHEDULE_KEYS)
+        self.assertEqual(created["bot_id"], bot_id)
+        self.assertEqual(created["bot_name"], "HackAlias")
+        self.assertEqual(created["scheduled_at"], T1_NORMALIZED)
+        self.assertEqual(created["end_at"], T1_END)
+        self.assertEqual(created["duration_min"], 60)
+        self.assertEqual(created["status"], "pending")
+        self.assertIsNone(created["deferred_from"])
+        self.assertEqual(created["source"], "hubbot")
+
+        # Alias/display-name resolution writes the canonical peer id, never the alias string.
+        by_alias = self.create_schedule(
+            "HackAlias",
+            title="별명 해석 확인",
+            scheduled_at="2027-01-15T06:30:00+09:00",
+        )
+        self.assertEqual(by_alias["bot_id"], bot_id)
+        self.assertNotEqual(by_alias["bot_id"], "HackAlias")
+        self.assertEqual(by_alias["scheduled_at"], "2027-01-14T21:30:00.000Z")
+
+        # A numeric id in POST is the upsert path: HTTP 200, same row, updated fields.
+        upsert_body = self.schedule_body(
+            bot_id,
+            id=created["id"],
+            title="API Key 수령·검증",
+            status="hold",
+            details="키 수령 후 실제 추론 호출까지 확인한다.",
+        )
+        status, payload = self.request("POST", "/api/schedules", upsert_body)
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["schedule"]["id"], created["id"])
+        self.assertEqual(payload["schedule"]["title"], "API Key 수령·검증")
+        self.assertEqual(payload["schedule"]["status"], "hold")
+        self.assertEqual(payload["schedule"]["details"], "키 수령 후 실제 추론 호출까지 확인한다.")
+
+        rows = self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")
+        self.assertEqual(rows[0][0], 2)
+
+        base = self.schedule_body(bot_id)
+        for missing in ("bot_id", "theme", "title", "why", "scheduled_at"):
+            with self.subTest(missing=missing):
+                body = dict(base)
+                body.pop(missing)
+                status, payload = self.request("POST", "/api/schedules", body)
+                self.assertEqual(status, 400, payload)
+                self.assertEqual(payload["error"], "invalid_request")
+
+        for field, value in (
+            ("status", "cancelled"),
+            ("duration_min", 14),
+            ("duration_min", 1441),
+            ("scheduled_at", "not-a-date"),
+        ):
+            with self.subTest(field=field, value=value):
+                body = dict(base, **{field: value})
+                status, payload = self.request("POST", "/api/schedules", body)
+                self.assertEqual(status, 400, payload)
+
+        for rejected in (host_id, "HostBox", human_id, "Owner"):
+            with self.subTest(rejected=rejected):
+                status, payload = self.request("POST", "/api/schedules", self.schedule_body(rejected))
+                self.assertEqual(status, 400, payload)
+                self.assertIn("실제 에이전트 봇만 일정에 배정할 수 있습니다", payload.get("message", ""))
+
+
+class BotScheduleQueryTests(BotScheduleTestCase):
+    def test_get_filters_response_shape_counts_themes_and_bot_lanes(self) -> None:
+        bot_one = self.create_peer("AlphaBot")
+        bot_two = self.create_peer("BetaBot")
+        human_id = self.create_peer("Owner", "human")
+        host_id = self.insert_raw_peer("hostbox-test", "HostBox", kind="openbot-host", role="openbot")
+        hubbot_clone = self.insert_raw_peer("hubbot-clone", "HubbotClone", kind="hubbot", role="bot")
+
+        first = self.create_schedule(bot_one)
+        second = self.create_schedule(
+            bot_one,
+            title="제출 검증",
+            why="최종 제출 전 API 응답과 artifact를 함께 검증해야 함",
+            details="beta 검증 메모",
+            scheduled_at=T2,
+            duration_min=30,
+            status="done",
+        )
+        third = self.create_schedule(
+            bot_two,
+            theme="운영 점검",
+            title="배포 상태 확인",
+            why="운영 배포 후 오류율과 지연을 확인해야 함",
+            details="gamma 운영 메모",
+            scheduled_at=T3,
+            status="hold",
+        )
+
+        payload = self.get_schedules()
+        self.assertEqual(set(payload.keys()), {"ok", "timezone", "schedules", "bots", "counts", "themes"})
+        self.assertTrue(payload["ok"])
+        self.assertIsInstance(payload["timezone"], str)
+        self.assertTrue(payload["timezone"])
+        self.assertEqual([row["id"] for row in payload["schedules"]], [first["id"], second["id"], third["id"]])
+        self.assertEqual(payload["counts"], {"total": 3, "pending": 1, "done": 1, "hold": 1, "deferred": 0})
+        self.assertEqual(payload["themes"], ["Shipmas 해커톤", "운영 점검"])
+        self.assertTrue(all(set(row.keys()) == SCHEDULE_KEYS for row in payload["schedules"]))
+
+        bot_lane_ids = {bot["id"] for bot in payload["bots"]}
+        self.assertIn(bot_one, bot_lane_ids)
+        self.assertIn(bot_two, bot_lane_ids)
+        self.assertNotIn(human_id, bot_lane_ids)
+        self.assertNotIn(host_id, bot_lane_ids)
+        self.assertNotIn(hubbot_clone, bot_lane_ids)
+        self.assertNotIn("hubbot", bot_lane_ids)
+        for lane in payload["bots"]:
+            self.assertEqual(set(lane.keys()), {"id", "name", "status", "activity", "role", "host_id"})
+        statuses = [bot["status"] for bot in payload["bots"]]
+        self.assertEqual(statuses, sorted(statuses, key=lambda value: 0 if value == "online" else 1))
+
+        by_bot = self.get_schedules(bot_id="AlphaBot")
+        self.assertEqual({row["id"] for row in by_bot["schedules"]}, {first["id"], second["id"]})
+        self.assertTrue(all(row["bot_id"] == bot_one for row in by_bot["schedules"]))
+        self.assertEqual(by_bot["counts"]["total"], 2)
+
+        by_status = self.get_schedules(status="done")
+        self.assertEqual([row["id"] for row in by_status["schedules"]], [second["id"]])
+        # Counts intentionally remain tab counters after non-status filters.
+        self.assertEqual(by_status["counts"], {"total": 3, "pending": 1, "done": 1, "hold": 1, "deferred": 0})
+
+        by_theme = self.get_schedules(theme="shipmas")
+        self.assertEqual({row["id"] for row in by_theme["schedules"]}, {first["id"], second["id"]})
+
+        by_query = self.get_schedules(q="nebius")
+        self.assertEqual([row["id"] for row in by_query["schedules"]], [first["id"]])
+
+        overlap = self.get_schedules(**{"from": "2027-01-15T06:30:00Z", "to": "2027-01-15T07:30:00Z"})
+        self.assertEqual({row["id"] for row in overlap["schedules"]}, {first["id"], second["id"]})
+
+        outside = self.get_schedules(**{"from": "2027-01-16T00:00:00Z"})
+        self.assertEqual(outside["schedules"], [])
+        self.assertEqual(outside["counts"]["total"], 0)
+
+        limited = self.get_schedules(limit=1)
+        self.assertEqual(len(limited["schedules"]), 1)
+        self.assertEqual(limited["schedules"][0]["id"], first["id"])
+
+        status, payload = self.request("GET", "/api/schedules?status=cancelled")
+        self.assertEqual(status, 400, payload)
+        status, payload = self.request("GET", "/api/schedules?from=not-a-date")
+        self.assertEqual(status, 400, payload)
+
+
+class BotSchedulePatchDeleteTests(BotScheduleTestCase):
+    def test_patch_status_changes_and_automatic_deferred_from_history(self) -> None:
+        bot_id = self.create_peer("PatchBot")
+        created = self.create_schedule(bot_id)
+
+        status, payload = self.request("PATCH", f"/api/schedules/{created['id']}", {"status": "hold"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["schedule"]["status"], "hold")
+        self.assertIsNone(payload["schedule"]["deferred_from"])
+
+        status, payload = self.request(
+            "PATCH",
+            f"/api/schedules/{created['id']}",
+            {
+                "status": "deferred",
+                "scheduled_at": T1_DEFERRED,
+                "defer_reason": "API 키 발급이 지연되어 3시간 30분 뒤로 이동",
+            },
+        )
+        self.assertEqual(status, 200, payload)
+        schedule = payload["schedule"]
+        self.assertEqual(schedule["status"], "deferred")
+        self.assertEqual(schedule["scheduled_at"], T1_DEFERRED_NORMALIZED)
+        self.assertEqual(schedule["deferred_from"], T1_NORMALIZED)
+        self.assertEqual(schedule["defer_reason"], "API 키 발급이 지연되어 3시간 30분 뒤로 이동")
+
+        # deferred -> done keeps the original deferral history unless explicitly cleared.
+        status, payload = self.request("PATCH", f"/api/schedules/{created['id']}", {"status": "done", "updated_by": "tester"})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["schedule"]["status"], "done")
+        self.assertEqual(payload["schedule"]["deferred_from"], T1_NORMALIZED)
+        self.assertEqual(payload["schedule"]["updated_by"], "tester")
+
+        status, payload = self.request("PATCH", f"/api/schedules/{created['id']}", {"status": "invalid"})
+        self.assertEqual(status, 400, payload)
+        status, payload = self.request("PATCH", "/api/schedules/99999", {"status": "done"})
+        self.assertEqual(status, 404, payload)
+
+    def test_delete_schedule_and_second_delete_404(self) -> None:
+        bot_id = self.create_peer("DeleteBot")
+        created = self.create_schedule(bot_id)
+
+        status, payload = self.request("DELETE", f"/api/schedules/{created['id']}")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload, {"ok": True, "deleted_id": created["id"]})
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE id = ?", (created["id"],))[0][0], 0)
+
+        status, payload = self.request("DELETE", f"/api/schedules/{created['id']}")
+        self.assertEqual(status, 404, payload)
+
+
+class BotScheduleSseAndInternalContextTests(BotScheduleTestCase):
+    def test_sse_summary_mutations_and_compact_internal_context(self) -> None:
+        bot_id = self.create_peer("StreamBot")
+        stream = self.open_stream()
+        event, initial = stream.next_event()
+        self.assertEqual(event, "snapshot")
+        self.assertEqual(
+            initial["schedules_summary"],
+            {"total": 0, "pending": 0, "done": 0, "hold": 0, "deferred": 0, "updated_at": None},
+        )
+
+        long_why = "이유" * 180
+        long_details = "상세" * 190
+        created = self.create_schedule(bot_id, why=long_why, details=long_details)
+        summary = self.wait_summary(
+            stream,
+            lambda row: row.get("total") == 1 and row.get("pending") == 1,
+            "POST created pending schedule",
+        )
+        self.assertEqual(summary["done"], 0)
+        self.assertTrue(summary["updated_at"])
+
+        status, payload = self.request(
+            "PATCH",
+            f"/api/schedules/{created['id']}",
+            {"status": "deferred", "scheduled_at": T1_DEFERRED, "defer_reason": "SSE 이연 확인"},
+        )
+        self.assertEqual(status, 200, payload)
+        summary = self.wait_summary(
+            stream,
+            lambda row: row.get("total") == 1 and row.get("deferred") == 1 and row.get("pending") == 0,
+            "PATCH deferred schedule",
+        )
+        self.assertTrue(summary["updated_at"])
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        self.assertIn("schedules", context)
+        self.assertEqual(len(context["schedules"]), 1)
+        compact = context["schedules"][0]
+        self.assertEqual(set(compact.keys()), COMPACT_CONTEXT_SCHEDULE_KEYS)
+        self.assertEqual(compact["id"], created["id"])
+        self.assertEqual(compact["bot_id"], bot_id)
+        self.assertEqual(compact["bot_name"], "StreamBot")
+        self.assertEqual(compact["status"], "deferred")
+        self.assertEqual(compact["defer_reason"], "SSE 이연 확인")
+        self.assertLessEqual(len(compact["why"]), 240)
+        self.assertLessEqual(len(compact["details"]), 300)
+        self.assertNotIn("end_at", compact)
+        self.assertNotIn("created_at", compact)
+
+        status, payload = self.request("DELETE", f"/api/schedules/{created['id']}")
+        self.assertEqual(status, 200, payload)
+        summary = self.wait_summary(
+            stream,
+            lambda row: row.get("total") == 0 and row.get("deferred") == 0,
+            "DELETE removed schedule",
+        )
+        self.assertIsNone(summary["updated_at"])
+
+
+if __name__ == "__main__":
+    unittest.main()
