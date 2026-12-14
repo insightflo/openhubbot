@@ -3740,6 +3740,17 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
    <label class="hubbot-toggle-row" for="hubbotProactiveWatchdog"><span><strong id="hubbotProactiveWatchdogLabel">능동 멈춤·장애 감지</strong><br><span class="hubbot-key-hint">허브봇이 스스로 멈춘 업무와 끊긴 봇을 찾아 대화방에 알립니다.</span></span><input id="hubbotProactiveWatchdog" name="proactive_watchdog" type="checkbox" checked></label>
    <label class="hubbot-toggle-row" for="hubbotStallMinutes"><span><strong id="hubbotStallMinutesLabel">멈춤 감지 기준 (분)</strong><br><span class="hubbot-key-hint">이 시간 동안 진짜 변화가 없으면 멈춘 업무로 판단합니다. 5~240분 사이로 설정하세요.</span></span><input id="hubbotStallMinutes" class="hubbot-stall-input" name="stall_threshold_minutes" type="number" min="5" max="240" step="5" value="15" inputmode="numeric" aria-describedby="hubbotStallMinutesHint"></label>
    <span id="hubbotStallMinutesHint" class="hubbot-key-hint">기본값은 15분입니다.</span>
+   <label class="hubbot-toggle-row" for="hubbotUserTimezone"><span><strong id="hubbotUserTimezoneLabel">사용자 시간대 (IANA)</strong><br><span class="hubbot-key-hint">허브봇 보고·마감 계산 기준 시간대입니다. 비우면 자동(브라우저/허브 기본)으로 맞춥니다.</span></span><input id="hubbotUserTimezone" name="user_timezone" type="text" list="hubbotTimezoneOptions" autocomplete="off" placeholder="자동 (브라우저/허브 기본)"></label>
+   <datalist id="hubbotTimezoneOptions">
+     <option value="Asia/Seoul"></option>
+     <option value="Asia/Tokyo"></option>
+     <option value="America/Los_Angeles"></option>
+     <option value="America/New_York"></option>
+     <option value="Europe/London"></option>
+     <option value="Europe/Berlin"></option>
+     <option value="UTC"></option>
+   </datalist>
+   <button type="button" id="hubbotDetectTimezoneBtn" class="ghost sm">내 시간대 감지</button>
    <section id="hubbotDecisionSection" class="hubbot-decision" role="group" aria-labelledby="hubbotDecisionTitle">
     <div class="hubbot-decision-head"><strong id="hubbotDecisionTitle" class="hubbot-card-title">빠른 판단(디시전) 모델 (선택)</strong><span id="hubbotDecisionProviderBadge" class="hubbot-decision-badge">출력 토큰 0 · 네이티브 디시전</span></div>
     <p class="hubbot-card-note" id="hubbotDecisionIntro">짧은 분류만 빠른 모델이 먼저 처리해 응답을 빠르게 만듭니다. 관찰 모드는 실제 응답을 바꾸지 않고 속도·절감만 측정합니다.</p>
@@ -30267,6 +30278,7 @@ function buildHubBotConfigPayload(values = {}, existing = {}) {
   proactive_watchdog: v.proactiveWatchdog !== false,
   stall_threshold_minutes: hubBotClampStallMinutes(v.stallThresholdMinutes),
   system_prompt_extra: text(v.systemPromptExtra).trim(),
+  user_timezone: text(v.userTimezone).trim(),
  };
  if (isOauth) {
   payload.auth_type = 'subscription';
@@ -31037,6 +31049,7 @@ function syncHubBotDialog() {
  if ($('hubbotProactiveWatchdog')) $('hubbotProactiveWatchdog').checked = hubBotWatchdogEnabled(cfg);
  if ($('hubbotStallMinutes')) $('hubbotStallMinutes').value = String(hubBotClampStallMinutes(cfg.stall_threshold_minutes));
  if ($('hubbotSystemPromptExtra')) $('hubbotSystemPromptExtra').value = text(cfg.system_prompt_extra);
+ if ($('hubbotUserTimezone')) $('hubbotUserTimezone').value = text(cfg.user_timezone);
  const keyHint = $('hubbotApiKeyHint');
  if (keyHint) {
   const hint = text(cfg.api_key_hint).trim();
@@ -31268,6 +31281,7 @@ function collectHubBotConfigFormValues() {
   proactiveWatchdog: $('hubbotProactiveWatchdog') ? Boolean($('hubbotProactiveWatchdog').checked) : true,
   stallThresholdMinutes: $('hubbotStallMinutes') ? $('hubbotStallMinutes').value : 15,
   systemPromptExtra: $('hubbotSystemPromptExtra') ? $('hubbotSystemPromptExtra').value : '',
+  userTimezone: $('hubbotUserTimezone') ? $('hubbotUserTimezone').value : '',
  };
 }
 async function saveHubBotConfig() {
@@ -32308,10 +32322,15 @@ function hubBotClampRoutineInterval(value) {
 }
 function hubBotRoutineTimezoneValue() {
  try {
+  const cfg = hubBotConfigCache && typeof hubBotConfigCache === 'object' ? hubBotConfigCache : {};
+  const configured = text(cfg.user_timezone).trim() || text(cfg.resolved_timezone).trim();
+  if (configured) return configured;
+ } catch {}
+ try {
   const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
   if (zone) return text(zone).trim();
  } catch {}
- return 'Asia/Seoul';
+ return 'UTC';
 }
 function normalizeHubBotRoutine(raw, fallbackId = '') {
  const src = hubBotPlainObject(raw) || {};
@@ -33281,6 +33300,14 @@ for (const id of HUBBOT_TAB_IDS) {
  });
 }
 if ($('hubbotSettingsForm')) $('hubbotSettingsForm').addEventListener('submit', event => { event.preventDefault(); void saveHubBotConfig(); });
+if ($('hubbotDetectTimezoneBtn')) $('hubbotDetectTimezoneBtn').addEventListener('click', () => {
+ const input = $('hubbotUserTimezone');
+ if (!input) return;
+ try {
+  const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  if (zone) input.value = text(zone).trim();
+ } catch {}
+});
 if ($('hubbotTestBtn')) $('hubbotTestBtn').addEventListener('click', () => { void testHubBotConnection(); });
 if ($('hubbotDecisionMode')) $('hubbotDecisionMode').addEventListener('change', syncHubBotDecisionModeUi);
 if ($('hubbotDecisionProvider')) $('hubbotDecisionProvider').addEventListener('change', applyHubBotDecisionProviderDefaults);

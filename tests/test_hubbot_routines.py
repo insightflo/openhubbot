@@ -547,6 +547,27 @@ class RoutineCrudTests(HubBotRoutinesTestCase):
         self.assertEqual(status, 200, body)
         self.assertEqual(body["deleted_id"], routine["id"])
 
+    def test_routine_inherits_configured_user_timezone(self) -> None:
+        # Unconfigured: legacy Asia/Seoul fallback stays intact.
+        routine = self.create_routine({"title": "기본 시간대", "prompt": "점검"})
+        self.assertEqual(routine["timezone"], "Asia/Seoul")
+
+        # Once the user configures a timezone, omitted routine timezones inherit it.
+        status, body = self.request("PUT", "/api/hubbot/config", {"user_timezone": "America/New_York"})
+        self.assertEqual(status, 200, body)
+        inherited = self.create_routine({"title": "상속 시간대", "prompt": "점검", "schedule_kind": "daily", "time_of_day": "09:00"})
+        self.assertEqual(inherited["timezone"], "America/New_York")
+
+        # An explicit routine timezone still wins over the user default.
+        explicit = self.create_routine({"title": "명시 시간대", "prompt": "점검", "timezone": "Europe/Berlin"})
+        self.assertEqual(explicit["timezone"], "Europe/Berlin")
+
+        # Reset to auto: back to the legacy fallback.
+        status, body = self.request("PUT", "/api/hubbot/config", {"user_timezone": ""})
+        self.assertEqual(status, 200, body)
+        reset = self.create_routine({"title": "리셋 시간대", "prompt": "점검"})
+        self.assertEqual(reset["timezone"], "Asia/Seoul")
+
     def test_snapshot_contract_gets_no_new_hubbot_keys(self) -> None:
         self.create_routine({"title": "스냅샷 점검", "prompt": "스냅샷 키 확인"})
         status, payload = self.request("GET", "/api/snapshot")

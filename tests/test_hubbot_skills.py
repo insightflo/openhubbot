@@ -31,9 +31,13 @@ DEFAULT_SKILLS = {
     "room_intel",
     "fleet_guard",
     "deadline_loop",
+    "executive_briefing",
+    "delegation_boundary",
+    "proactive_followthrough",
 }
 
 COO_SKILLS = {"room_intel", "fleet_guard", "deadline_loop"}
+EXECUTIVE_SKILLS = {"executive_briefing", "delegation_boundary", "proactive_followthrough"}
 
 # One distinctive marker per built-in skill: the marker must appear inside the
 # generated prompt section, otherwise the skill was silently truncated away.
@@ -46,6 +50,9 @@ SKILL_PROMPT_MARKERS = {
     "room_intel": "list_rooms·read_room_messages·search_messages",
     "fleet_guard": "fleet_health_audit",
     "deadline_loop": "create_routine",
+    "executive_briefing": "executive_briefing: 보고는 항상 사용자 현재 시간대",
+    "delegation_boundary": "delegation_boundary: 사용자 액션에는 본인인증",
+    "proactive_followthrough": "proactive_followthrough: 오늘·24시간 내 마감",
 }
 
 SKILL_SECTION_HEADER = "[활성 운영 스킬]"
@@ -483,7 +490,7 @@ class Stage1SkillCommandTests(HubBotOpsTestCase):
 
 
 class PromptSectionBudgetTests(unittest.TestCase):
-    """All 8 built-in skills must render inside `PROMPT_SECTION_MAX_CHARS`.
+    """All 11 built-in skills must render inside `PROMPT_SECTION_MAX_CHARS`.
 
     `buildActiveSkillPromptSection()` used to `break` silently once the budget ran
     out, so adding skills dropped the tail of the pack with no error. This is the
@@ -496,14 +503,14 @@ class PromptSectionBudgetTests(unittest.TestCase):
         )
         return _run_bun_script(script)
 
-    def test_all_eight_default_skills_fit_without_silent_truncation(self) -> None:
+    def test_all_default_skills_fit_without_silent_truncation(self) -> None:
         out = self._section()
         self.assertEqual(set(out["ids"]), DEFAULT_SKILLS)
         self.assertEqual(set(out["enabled"]), DEFAULT_SKILLS)
         self.assertGreaterEqual(out["max"], 2400)
         self.assertEqual(
             sorted(out["categories"][-3:]),
-            ["coordination", "governance", "operations"],
+            ["executive", "executive", "executive"],
         )
 
         section = out["section"]
@@ -524,7 +531,7 @@ class PromptSectionBudgetTests(unittest.TestCase):
 
 
 class SkillPromptInjectionTests(HubBotOpsTestCase):
-    """The engine must ship the full 8-skill section to the model prompt."""
+    """The engine must ship the full 11-skill section to the model prompt."""
 
     def test_engine_system_prompt_carries_all_eight_skills(self) -> None:
         status, listed = self.request("GET", "/api/hubbot/skills")

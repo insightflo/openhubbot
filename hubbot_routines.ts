@@ -267,9 +267,9 @@ export function isValidTimeZone(value: unknown): boolean {
   }
 }
 
-/** Valid IANA zone, else the safe `Asia/Seoul` fallback (never throws). */
-export function normalizeTimeZone(value: unknown): string {
-  return isValidTimeZone(value) ? String(value).trim() : HUBBOT_ROUTINE_DEFAULT_TIMEZONE;
+/** Valid IANA zone, else the fallback (default `Asia/Seoul`; never throws). */
+export function normalizeTimeZone(value: unknown, fallback: string = HUBBOT_ROUTINE_DEFAULT_TIMEZONE): string {
+  return isValidTimeZone(value) ? String(value).trim() : fallback;
 }
 
 export function normalizeScheduleKind(value: unknown): HubBotRoutineScheduleKind {
@@ -738,7 +738,11 @@ export class HubBotRoutinesStore {
 
   // -- writes ------------------------------------------------------------
 
-  createRoutine(input: CreateHubBotRoutineInput, now: number = Date.now()): HubBotRoutinePublic {
+  createRoutine(
+    input: CreateHubBotRoutineInput,
+    now: number = Date.now(),
+    defaultTimezone?: string,
+  ): HubBotRoutinePublic {
     const stamp = Number.isFinite(now) ? now : Date.now();
     const title = requireText(input.title, "title", HUBBOT_ROUTINE_TITLE_MAX);
     const prompt = requireText(input.prompt, "prompt", HUBBOT_ROUTINE_PROMPT_MAX);
@@ -749,7 +753,7 @@ export class HubBotRoutinesStore {
     const days = scheduleKind === "weekly"
       ? (parsedDays ?? [...HUBBOT_ROUTINE_DEFAULT_WEEKDAYS])
       : (parsedDays ?? []);
-    const timezone = normalizeTimeZone(input.timezone);
+    const timezone = normalizeTimeZone(input.timezone, defaultTimezone || HUBBOT_ROUTINE_DEFAULT_TIMEZONE);
     const notifyPolicy = requireNotifyPolicy(input.notify_policy);
     const allowOutreach = asBoolean(input.allow_bot_outreach, true);
     const quietStart = requireQuietHours(input.quiet_hours_start);

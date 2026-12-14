@@ -388,6 +388,8 @@ export interface HubBotConfig {
   proactive_watchdog: boolean;
   stall_threshold_minutes: number;
   system_prompt_extra: string;
+  /** User IANA timezone ("" = auto). */
+  user_timezone: string;
   /** 2-tier decision model (additive; `off` by default). */
   decision_mode: HubBotDecisionMode;
   decision_provider: string;
@@ -413,6 +415,8 @@ export interface HubBotPublicConfig {
   proactive_watchdog: boolean;
   stall_threshold_minutes: number;
   system_prompt_extra: string;
+  user_timezone: string;
+  resolved_timezone: string;
   configured: boolean;
   decision_mode: HubBotDecisionMode;
   /** Always synchronized with `decision_mode !== "off"`. */
@@ -437,6 +441,7 @@ interface StoredHubBotConfig {
   proactive_watchdog?: boolean;
   stall_threshold_minutes?: number;
   system_prompt_extra?: string;
+  user_timezone?: string;
   decision_mode?: string;
   decision_provider?: string;
   decision_model?: string;
@@ -615,6 +620,95 @@ function normalizeAuthType(value: unknown): HubBotAuthType | null {
   return value === "none" || value === "api_key" || value === "subscription" ? value : null;
 }
 
+// ---------------------------------------------------------------------------
+// User IANA timezone helpers
+// ---------------------------------------------------------------------------
+
+/** Returns a trimmed IANA timezone if valid, else "" (never throws; "" = auto). */
+export function normalizeOptionalIanaTimeZone(raw: unknown): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return "";
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: value });
+    return value;
+  } catch {
+    return "";
+  }
+}
+
+/** Resolves the effective user timezone: configured -> env -> system -> UTC. */
+export function resolveHubBotUserTimeZone(configured?: string | null): string {
+  const fromConfig = normalizeOptionalIanaTimeZone(configured);
+  if (fromConfig) return fromConfig;
+  const fromEnv = normalizeOptionalIanaTimeZone(process.env.HUBBOT_TIMEZONE);
+  if (fromEnv) return fromEnv;
+  try {
+    const system = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    const fromSystem = normalizeOptionalIanaTimeZone(system);
+    if (fromSystem) return fromSystem;
+  } catch { /* ignore */ }
+  return "UTC";
+}
+
+/** Pure Intl-based current-time context for the user's timezone. */
+export function buildHubBotCurrentTimeContext(
+  timeZone: string,
+  nowMs = Date.now(),
+): {
+  iso_utc: string;
+  timezone: string;
+  local_date: string;
+  local_time: string;
+  weekday: string;
+  utc_offset: string;
+  formatted: string;
+} {
+  const tz = normalizeOptionalIanaTimeZone(timeZone) || "UTC";
+  const d = new Date(nowMs);
+  const dateFmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const timeFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    weekday: "short",
+  });
+  const parts = timeFmt.formatToParts(d);
+  const part = (type: string): string =>
+    parts.find((p) => p.type === type)?.value ?? "";
+  const localDate = dateFmt.format(d);
+  const localTime = `${part("hour")}:${part("minute")}`;
+  const weekday = part("weekday");
+  // Compute UTC offset (minutes) for the timezone at nowMs.
+  const tzOffsetFmt = new Intl.DateTimeFormat("en-US", {
+    timeZone: tz,
+    timeZoneName: "longOffset",
+  });
+  const tzName = tzOffsetFmt.formatToParts(d).find((p) => p.type === "timeZoneName")?.value ?? "GMT+0";
+  let utcOffset = "UTC+00:00";
+  const offsetMatch = /^GMT([+-])(\d{1,2})(?::?(\d{2}))?$/.exec(tzName);
+  if (offsetMatch) {
+    const sign = offsetMatch[1] === "-" ? "-" : "+";
+    const hh = offsetMatch[2].padStart(2, "0");
+    const mm = (offsetMatch[3] ?? "00").padStart(2, "0");
+    utcOffset = `UTC${sign}${hh}:${mm}`;
+  }
+  return {
+    iso_utc: d.toISOString(),
+    timezone: tz,
+    local_date: localDate,
+    local_time: localTime,
+    weekday,
+    utc_offset: utcOffset,
+    formatted: `${weekday} ${localDate} ${localTime} (${utcOffset})`,
+  };
+}
+
 export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
   const env = process.env;
   const stored = readStoredConfig(host);
@@ -652,6 +746,7 @@ export function loadHubBotConfig(host: HubBotSettingStore): HubBotConfig {
       stored.stall_threshold_minutes ?? env.HUBBOT_STALL_THRESHOLD_MINUTES,
     ),
     system_prompt_extra: asTrimmedString(stored.system_prompt_extra).slice(0, 4000),
+    user_timezone: normalizeOptionalIanaTimeZone(stored.user_timezone ?? env.HUBBOT_TIMEZONE),
     decision_mode: normalizeDecisionMode(stored.decision_mode),
     decision_provider: normalizeDecisionProviderSlug(stored.decision_provider),
     decision_model: asTrimmedString(stored.decision_model).slice(0, 120),
@@ -682,6 +777,10 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
       : {}),
     ...(typeof patch.system_prompt_extra === "string"
       ? { system_prompt_extra: patch.system_prompt_extra.trim().slice(0, 4000) }
+      : {}),
+    // Additive user IANA timezone ("" resets to auto).
+    ...(typeof patch.user_timezone === "string"
+      ? { user_timezone: normalizeOptionalIanaTimeZone(patch.user_timezone) }
       : {}),
     // Additive 2-tier decision model fields (independent of the main brain).
     ...(patch.decision_mode !== undefined ? { decision_mode: normalizeDecisionMode(patch.decision_mode) } : {}),
@@ -780,6 +879,7 @@ export function saveHubBotConfig(host: HubBotSettingStore, patch: Partial<HubBot
     proactive_watchdog: next.proactive_watchdog,
     stall_threshold_minutes: clampStallThresholdMinutes(next.stall_threshold_minutes),
     system_prompt_extra: next.system_prompt_extra,
+    ...(next.user_timezone ? { user_timezone: next.user_timezone } : {}),
     decision_mode: normalizeDecisionMode(next.decision_mode),
     decision_provider: normalizeDecisionProviderSlug(next.decision_provider),
     decision_model: next.decision_model,
@@ -841,6 +941,8 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     proactive_watchdog: config.proactive_watchdog,
     stall_threshold_minutes: config.stall_threshold_minutes,
     system_prompt_extra: config.system_prompt_extra,
+    user_timezone: config.user_timezone,
+    resolved_timezone: resolveHubBotUserTimeZone(config.user_timezone),
     configured,
     decision_mode: config.decision_mode,
     decision_enabled: config.decision_mode !== "off",
