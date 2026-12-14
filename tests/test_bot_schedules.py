@@ -61,6 +61,8 @@ SCHEDULE_KEYS = {
     "updated_by",
     "created_at",
     "updated_at",
+    "last_wakeup_at",
+    "wakeup_count",
 }
 
 COMPACT_CONTEXT_SCHEDULE_KEYS = {
@@ -599,6 +601,8 @@ class BotScheduleSseAndInternalContextTests(BotScheduleTestCase):
         self.assertLessEqual(len(compact["defer_reason"]), 40)
         self.assertNotIn("end_at", compact)
         self.assertNotIn("created_at", compact)
+        self.assertNotIn("last_wakeup_at", compact)
+        self.assertNotIn("wakeup_count", compact)
 
         status, payload = self.request("DELETE", f"/api/schedules/{created['id']}")
         self.assertEqual(status, 200, payload)
@@ -714,6 +718,13 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
             scheduled_at=due_iso,
         )
 
+        # Public GET before sweep exposes default unwoken history fields.
+        before_listing = self.get_schedules(bot_id=bot_id)
+        self.assertEqual(len(before_listing["schedules"]), 1)
+        self.assertEqual(set(before_listing["schedules"][0].keys()), SCHEDULE_KEYS)
+        self.assertIsNone(before_listing["schedules"][0]["last_wakeup_at"])
+        self.assertEqual(before_listing["schedules"][0]["wakeup_count"], 0)
+
         status, sweep = self.request("POST", "/api/schedules/wakeup-sweep", {"now": sweep_now})
         self.assertEqual(status, 200, sweep)
         self.assertTrue(sweep["ok"])
@@ -761,15 +772,23 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(status, 200, room_payload)
         self.assertTrue(any(m["id"] == woken["message_id"] for m in room_payload.get("messages", [])))
 
-        # Persistence columns updated without polluting public exact-key projections.
+        # Persistence columns updated and exposed on public GET, while compact context still excludes them.
         last_wake, count = self._wakeup_row_state(sched["id"])
         self.assertEqual(last_wake, sweep_now)
         self.assertEqual(count, 1)
         listing = self.get_schedules(bot_id=bot_id)
         self.assertEqual(len(listing["schedules"]), 1)
         self.assertEqual(set(listing["schedules"][0].keys()), SCHEDULE_KEYS)
-        self.assertNotIn("last_wakeup_at", listing["schedules"][0])
-        self.assertNotIn("wakeup_count", listing["schedules"][0])
+        self.assertEqual(listing["schedules"][0]["last_wakeup_at"], sweep_now)
+        self.assertEqual(listing["schedules"][0]["wakeup_count"], 1)
+
+        status, compact_ctx = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, compact_ctx)
+        self.assertEqual(len(compact_ctx["schedules"]), 1)
+        compact_entry = compact_ctx["schedules"][0]
+        self.assertEqual(set(compact_entry.keys()), COMPACT_CONTEXT_SCHEDULE_KEYS)
+        self.assertNotIn("last_wakeup_at", compact_entry)
+        self.assertNotIn("wakeup_count", compact_entry)
 
         # Immediate re-sweep within cooldown skips with `schedule_cooldown` and sends nothing.
         status, resweep = self.request("POST", "/api/schedules/wakeup-sweep", {"now": resweep_now})
