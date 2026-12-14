@@ -31,6 +31,7 @@ import { createHash } from "node:crypto";
 
 import {
   HUBBOT_DECISION_CONFIDENCE_DEFAULT,
+  anthropicMessagesEndpoint,
   normalizeDecisionMode,
   clampDecisionConfidenceThreshold,
   normalizeHubBotBaseUrl,
@@ -1238,7 +1239,7 @@ export async function runHubBotDecision(input: HubBotDecisionRunInput): Promise<
         )
         : spec.api_style === "anthropic_json"
           ? await postDecisionJson(
-            joinDecisionUrl(resolved.baseUrl, "messages"),
+            anthropicMessagesEndpoint(resolved.baseUrl),
             {
               model,
               max_tokens: 180,

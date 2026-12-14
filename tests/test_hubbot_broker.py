@@ -706,6 +706,39 @@ class AutonomousLLMTests(HubBotBrokerTestCase):
         self.assertIn("assistant", roles)
         self.assertIn("user", roles)
 
+    def test_anthropic_base_url_resolution_matches_rig_core(self) -> None:
+        mock = self.start_mock("anthropic")
+        cases = (
+            ("openscale_prefix", f"{mock.base_url}/anthropic", "/anthropic/v1/messages"),
+            ("openscale_trailing_slash", f"{mock.base_url}/anthropic/", "/anthropic/v1/messages"),
+            ("versionless_root", mock.base_url, "/v1/messages"),
+            ("already_versioned", f"{mock.base_url}/anthropic/v1", "/anthropic/v1/messages"),
+            ("full_endpoint", f"{mock.base_url}/anthropic/v1/messages", "/anthropic/v1/messages"),
+            ("bare_messages_suffix", f"{mock.base_url}/anthropic/messages", "/anthropic/v1/messages"),
+        )
+        for label, base_url, expected_path in cases:
+            with self.subTest(case=label, base_url=base_url):
+                mock.requests.clear()
+                status, payload = self.request(
+                    "POST",
+                    "/api/hubbot/test",
+                    {
+                        "provider": "anthropic",
+                        "base_url": base_url,
+                        "model": "claude-test",
+                        "api_key": "sk-ant-local-test-key-123456",
+                    },
+                )
+                self.assertEqual(status, 200, payload)
+                self.assertTrue(payload.get("ok"), payload)
+                self.assertEqual(len(mock.requests), 1)
+                req = mock.requests[0]
+                self.assertEqual(req["path"], expected_path)
+                self.assertNotIn("/v1/v1", req["path"])
+                self.assertNotEqual(req["path"], "/anthropic/messages")
+                self.assertEqual(req["headers"].get("x-api-key"), "sk-ant-local-test-key-123456")
+                self.assertEqual(req["headers"].get("anthropic-version"), "2023-06-01")
+
 
 class HostEnvironmentSeparationTests(HubBotBrokerTestCase):
     """Stage-1 + prompt must separate server·host runtimes from agent bots."""

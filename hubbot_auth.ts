@@ -1646,6 +1646,24 @@ function joinUrl(base: string, path: string): string {
   return `${base.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
 }
 
+/**
+ * Resolves an Anthropic API base URL to its `/v1/messages` endpoint, matching
+ * `rig-core`'s `providers/anthropic/wire.rs::normalize_base_url`:
+ * trims trailing slashes, strips a single trailing `/v1/messages`, `/messages`,
+ * or `/v1` suffix (case-sensitive, first match wins), then joins `v1/messages`.
+ */
+export function anthropicMessagesEndpoint(baseUrl: string): string {
+  const trimmed = (baseUrl ?? "").trim().replace(/\/+$/, "");
+  let stripped = trimmed;
+  for (const suffix of ["/v1/messages", "/messages", "/v1"]) {
+    if (stripped.endsWith(suffix)) {
+      stripped = stripped.slice(0, -suffix.length);
+      break;
+    }
+  }
+  return joinUrl(stripped, "v1/messages");
+}
+
 function parseOpenAIToolCalls(raw: unknown): HubBotToolCall[] {
   if (!Array.isArray(raw)) return [];
   return raw.map((entry, index) => {
@@ -1758,7 +1776,7 @@ export async function callHubBotLLM(
       if (config.api_key) headers["x-api-key"] = config.api_key;
       else if (config.oauth_token) headers.Authorization = `Bearer ${config.oauth_token}`;
       const response = await fetchWithTimeout(
-        joinUrl(validation.url!, "messages"),
+        anthropicMessagesEndpoint(validation.url!),
         {
           method: "POST",
           headers,

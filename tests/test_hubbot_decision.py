@@ -827,9 +827,40 @@ class ActiveModeDecisionTests(HubBotDecisionTestCase):
         self.assertEqual(payload["api_style"], "anthropic_json")
         self.assertEqual(payload["intent"], "bot_status")
         first = anthropic.requests[0]
-        self.assertTrue(first["path"].endswith("/messages"))
+        self.assertEqual(first["path"], "/v1/messages")
+        self.assertNotIn("/v1/v1", first["path"])
         self.assertEqual(first["headers"].get("x-api-key"), "sk-ant-haiku-key-123456")
         self.assertEqual(first["headers"].get("anthropic-version"), "2023-06-01")
+
+    def test_anthropic_adapter_base_url_resolution(self) -> None:
+        response = {"content": [{"type": "text", "text": json.dumps({"intent": "bot_status", "local_prob": 0.8})}]}
+        anthropic = self.start_mock(responses=[response] * 6)
+        cases = (
+            ("openscale_prefix", f"{anthropic.base_url}/anthropic", "/anthropic/v1/messages"),
+            ("versionless_root", anthropic.base_url, "/v1/messages"),
+            ("root_v1", f"{anthropic.base_url}/v1", "/v1/messages"),
+            ("openscale_v1", f"{anthropic.base_url}/anthropic/v1", "/anthropic/v1/messages"),
+            ("openscale_v1_messages", f"{anthropic.base_url}/anthropic/v1/messages", "/anthropic/v1/messages"),
+            ("openscale_messages", f"{anthropic.base_url}/anthropic/messages", "/anthropic/v1/messages"),
+        )
+        for label, base_url, expected_path in cases:
+            with self.subTest(case=label, base_url=base_url):
+                anthropic.requests.clear()
+                self.put_decision(
+                    decision_mode="on",
+                    decision_provider="anthropic-haiku",
+                    decision_base_url=base_url,
+                    decision_api_key="sk-ant-haiku-key-123456",
+                )
+                status, payload = self.request("POST", "/api/hubbot/decision/test", {})
+                self.assertEqual(status, 200, payload)
+                self.assertTrue(payload["ok"], payload)
+                self.assertEqual(payload["api_style"], "anthropic_json")
+                self.assertEqual(len(anthropic.requests), 1)
+                req = anthropic.requests[0]
+                self.assertEqual(req["path"], expected_path)
+                self.assertNotIn("/v1/v1", req["path"])
+                self.assertNotEqual(req["path"], "/anthropic/messages")
 
     def test_local_systemone_adapters_are_keyless_with_zero_output_tokens(self) -> None:
         # Ollaya's exact live `/v1/systemone` response shape.
