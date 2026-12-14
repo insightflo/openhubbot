@@ -132,7 +132,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "현재 사용자 시간대 기준으로 긴급·오늘 마감 → 사용자만 결정할 3건 이내(각 건 추천안 1줄) → 비서가 처리할 일 순으로 압축 보고하고 내부 개발 용어를 숨깁니다.",
-    prompt: "executive_briefing: 보고는 항상 사용자 현재 시간대(current_time) 기준으로 환산하고, [긴급·오늘 마감 → 사용자만 결정할 3건 이내(추천안 1줄 포함) → 내가 처리할 일 → 참고] 순으로 간결히 정리한다. 도시에·scope·폐루프·probe·백그라운드 작업 #N·무분별한 #메시지ID 나열을 금지하고 자연스러운 비서 어조로 답한다.",
+    prompt: "executive_briefing: 보고는 항상 사용자 현재 시간대(current_time) 기준으로 환산하고, [긴급·오늘 마감 → 사용자만 결정할 3건 이내(추천안 1줄 포함) → 내가 처리할 일 → 참고] 순으로 간결히 정리한다. 수치·진행률·비교·흐름·구조 보고에는 ```chart(bar/line/donut/progress JSON)·```mermaid·```svg 시각 블록을 적극 활용하되, 도시에·scope·폐루프·probe·백그라운드 작업 #N·무분별한 #메시지ID 나열은 금지한다.",
   },
   {
     id: "delegation_boundary",
