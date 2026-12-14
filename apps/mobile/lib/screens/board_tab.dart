@@ -1404,7 +1404,7 @@ class _BoardTabState extends State<BoardTab> {
                       }
                     },
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 40),
+                      constraints: BoxConstraints(minHeight: inline ? 40 : 38),
                       child: Center(
                         child: Padding(
                           padding: EdgeInsets.symmetric(
@@ -1458,7 +1458,7 @@ class _BoardTabState extends State<BoardTab> {
                       }
                     },
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 40),
+                      constraints: BoxConstraints(minHeight: inline ? 40 : 38),
                       child: Center(
                         child: Padding(
                           padding: EdgeInsets.symmetric(
@@ -1530,19 +1530,10 @@ class _BoardTabState extends State<BoardTab> {
 
     if (_boardMode == 'schedule') {
       return Scaffold(
-        body: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
-              child: buildModeSwitch(inline: false),
-            ),
-            Expanded(
-              child: BotScheduleView(
-                controller: widget.controller,
-                enableLiveNowTimer: widget.enableScheduleLiveTimer,
-              ),
-            ),
-          ],
+        body: BotScheduleView(
+          controller: widget.controller,
+          enableLiveNowTimer: widget.enableScheduleLiveTimer,
+          leadingModeSwitch: buildModeSwitch(inline: false),
         ),
       );
     }

@@ -742,6 +742,8 @@ void main() {
       ThemeMode themeMode = ThemeMode.light,
       double textScale = 1.0,
       AppLanguage lang = AppLanguage.ko,
+      List<BotScheduleBotLane> extraBots = const [],
+      bool emptySchedules = false,
     }) async {
       SharedPreferences.setMockInitialValues({});
       tester.view.physicalSize = size;
@@ -769,67 +771,74 @@ void main() {
         defaultLanguage: lang,
         clientFactory: (_) {
           fake = _FakeScheduleHubClient(
-            schedules: [
-              BotScheduleItem.fromJson(
-                _schedulePayload(
-                  id: 1,
-                  botId: 'scout',
-                  botName: 'Scout',
-                  theme: 'Shipmas 해커톤',
-                  title: 'API Key 수령',
-                  why: '오후 통합 테스트 전 파트너 키 확보 필수',
-                  scheduledAt: today10.toIso8601String(),
-                  status: 'pending',
-                ),
+            schedules: emptySchedules
+                ? const []
+                : [
+                    BotScheduleItem.fromJson(
+                      _schedulePayload(
+                        id: 1,
+                        botId: 'scout',
+                        botName: 'Scout',
+                        theme: 'Shipmas 해커톤',
+                        title: 'API Key 수령',
+                        why: '오후 통합 테스트 전 파트너 키 확보 필수',
+                        scheduledAt: today10.toIso8601String(),
+                        status: 'pending',
+                      ),
+                    ),
+                    BotScheduleItem.fromJson(
+                      _schedulePayload(
+                        id: 2,
+                        botId: 'scout',
+                        botName: 'Scout',
+                        theme: 'Shipmas 해커톤',
+                        title: '경쟁사 리서치 정리',
+                        why: '발표 차별화 포인트 정리 목적',
+                        scheduledAt: today1030.toIso8601String(),
+                        status: 'hold',
+                      ),
+                    ),
+                    BotScheduleItem.fromJson(
+                      _schedulePayload(
+                        id: 3,
+                        botId: 'builder',
+                        botName: 'Builder',
+                        theme: '품질 게이트',
+                        title: '정적 분석 완료',
+                        why: '경고 0건 보장',
+                        scheduledAt: today14.toIso8601String(),
+                        status: 'done',
+                        lastWakeupAt: '2026-12-14T08:30:00Z',
+                        wakeupCount: 2,
+                      ),
+                    ),
+                    BotScheduleItem.fromJson(
+                      _schedulePayload(
+                        id: 4,
+                        botId: 'builder',
+                        botName: 'Builder',
+                        theme: '릴리스 준비',
+                        title: '스토어 캡처',
+                        why: '최종 UI 패치 머지 이후 캡처 필요',
+                        scheduledAt: tomorrow11.toIso8601String(),
+                        status: 'deferred',
+                        deferredFrom: today14.toIso8601String(),
+                        deferReason: '다크모드 대비 패치 대기',
+                      ),
+                    ),
+                  ],
+            bots: [
+              const BotScheduleBotLane(
+                id: 'scout',
+                name: 'Scout',
+                status: 'online',
               ),
-              BotScheduleItem.fromJson(
-                _schedulePayload(
-                  id: 2,
-                  botId: 'scout',
-                  botName: 'Scout',
-                  theme: 'Shipmas 해커톤',
-                  title: '경쟁사 리서치 정리',
-                  why: '발표 차별화 포인트 정리 목적',
-                  scheduledAt: today1030.toIso8601String(),
-                  status: 'hold',
-                ),
-              ),
-              BotScheduleItem.fromJson(
-                _schedulePayload(
-                  id: 3,
-                  botId: 'builder',
-                  botName: 'Builder',
-                  theme: '품질 게이트',
-                  title: '정적 분석 완료',
-                  why: '경고 0건 보장',
-                  scheduledAt: today14.toIso8601String(),
-                  status: 'done',
-                  lastWakeupAt: '2026-12-14T08:30:00Z',
-                  wakeupCount: 2,
-                ),
-              ),
-              BotScheduleItem.fromJson(
-                _schedulePayload(
-                  id: 4,
-                  botId: 'builder',
-                  botName: 'Builder',
-                  theme: '릴리스 준비',
-                  title: '스토어 캡처',
-                  why: '최종 UI 패치 머지 이후 캡처 필요',
-                  scheduledAt: tomorrow11.toIso8601String(),
-                  status: 'deferred',
-                  deferredFrom: today14.toIso8601String(),
-                  deferReason: '다크모드 대비 패치 대기',
-                ),
-              ),
-            ],
-            bots: const [
-              BotScheduleBotLane(id: 'scout', name: 'Scout', status: 'online'),
-              BotScheduleBotLane(
+              const BotScheduleBotLane(
                 id: 'builder',
                 name: 'Builder',
                 status: 'online',
               ),
+              ...extraBots,
             ],
           );
           return fake;
@@ -1198,6 +1207,308 @@ void main() {
         expect(enWoken.data, contains(expectedStamp));
         expect(enWoken.data, contains('2x'));
         expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Compact mobile header <= 130dp on 390x844, single mode switch across widths, 48x48 FAB with unique heroTag, and >= 40dp toggle hit area',
+      (tester) async {
+        // 1) Phone 390x844
+        await mountBoardWithSchedules(tester, size: const Size(390, 844));
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        // Mode switch buttons render exactly once
+        expect(
+          find.byKey(const ValueKey('board-mode-schedule-btn')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('board-mode-tasks-btn')),
+          findsOneWidget,
+        );
+
+        // C7: Header height above schedule-card-list <= 130dp
+        final headerHeight =
+            tester
+                .getTopLeft(find.byKey(const ValueKey('schedule-card-list')))
+                .dy -
+            tester
+                .getTopLeft(find.byKey(const ValueKey('bot-schedule-view')))
+                .dy;
+        expect(headerHeight, lessThanOrEqualTo(130.0));
+
+        // C8: View toggle segments >= 40dp tall
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('schedule-view-cards-btn')))
+              .height,
+          greaterThanOrEqualTo(40.0),
+        );
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('schedule-view-timeline-btn')))
+              .height,
+          greaterThanOrEqualTo(40.0),
+        );
+
+        // C3: Compact 48x48 FAB with unique heroTag 'schedule-add-fab'
+        final addFinder = find.byKey(const ValueKey('schedule-add-btn'));
+        expect(addFinder, findsOneWidget);
+        expect(tester.getSize(addFinder), const Size(48.0, 48.0));
+        final fab = tester.widget<FloatingActionButton>(addFinder);
+        expect(fab.heroTag, 'schedule-add-fab');
+
+        // 2) Wide 900x700: mode switch still renders exactly once
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await mountBoardWithSchedules(tester, size: const Size(900, 700));
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('board-mode-schedule-btn')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('board-mode-tasks-btn')),
+          findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'Filter bottom sheet toggles active-bots default, theme, search, badge count, reset, and empty-day timeline fallback',
+      (tester) async {
+        await mountBoardWithSchedules(
+          tester,
+          size: const Size(390, 844),
+          extraBots: const [
+            BotScheduleBotLane(
+              id: 'hermes',
+              name: 'paperwork 리드 Hermes Long Name',
+              status: 'offline',
+            ),
+          ],
+        );
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        // Switch to timeline: active-bots-only default hides 0-schedule hermes
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-view-timeline-btn')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-bot-scout')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-bot-builder')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-bot-hermes')),
+          findsNothing,
+        );
+        expect(find.byKey(const ValueKey('schedule-filter-badge')), findsNothing);
+
+        // Open filter bottom sheet
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-filter-sheet-btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('schedule-filter-sheet')),
+          findsOneWidget,
+        );
+
+        // 1) Toggle active bots off -> hermes appears & badge = 1
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-active-bots-only-chip')),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-bot-hermes')),
+          findsOneWidget,
+        );
+
+        // 2) Select theme chip -> badge = 2
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-theme-chip-Shipmas 해커톤')),
+        );
+        await tester.pumpAndSettle();
+
+        // 3) Enter search query -> badge = 3
+        await tester.enterText(
+          find.byKey(const ValueKey('schedule-search-field')),
+          'API Key',
+        );
+        await tester.pumpAndSettle();
+
+        // Close sheet and verify badge shows 3
+        await tester.tap(find.text('적용'));
+        await tester.pumpAndSettle();
+        final badgeText = tester.widget<Text>(
+          find.descendant(
+            of: find.byKey(const ValueKey('schedule-filter-badge')),
+            matching: find.byType(Text),
+          ),
+        );
+        expect(badgeText.data, '3');
+
+        // Reopen sheet and tap Reset -> restores _onlyScheduledBots = true
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-filter-sheet-btn')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-filter-reset-btn')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('적용'));
+        await tester.pumpAndSettle();
+
+        expect(find.byKey(const ValueKey('schedule-filter-badge')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-bot-hermes')),
+          findsNothing,
+        );
+
+        // C6: 0 schedules -> cards view keeps empty state, timeline falls back to all bots
+        await tester.pumpWidget(const SizedBox.shrink());
+        await tester.pump();
+        await mountBoardWithSchedules(
+          tester,
+          size: const Size(390, 844),
+          emptySchedules: true,
+        );
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('schedule-empty-state')),
+          findsOneWidget,
+        );
+
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-view-timeline-btn')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-view')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-bot-scout')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('schedule-timeline-bot-builder')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'Timeline auto-scrolls to Now - 1h on entry and Today tap without fighting manual scroll',
+      (tester) async {
+        await mountBoardWithSchedules(tester, size: const Size(390, 844));
+        await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-view-timeline-btn')),
+        );
+        await tester.pumpAndSettle();
+
+        final hScroll = tester.widget<SingleChildScrollView>(
+          find.byKey(const ValueKey('schedule-timeline-horizontal-scroll')),
+        );
+        final ctrl = hScroll.controller!;
+        expect(ctrl.hasClients, isTrue);
+        final initialOffset = ctrl.offset;
+        expect(initialOffset, greaterThan(0.0));
+
+        // Simulate user scroll to 120.0 -> unrelated rebuild must not fight it
+        ctrl.jumpTo(120.0);
+        await tester.pump();
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-status-chip-pending')),
+        );
+        await tester.pumpAndSettle();
+        expect(ctrl.offset, closeTo(120.0, 0.5));
+
+        // Tapping Today re-centers timeline around Now - 1h
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-date-today-btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(ctrl.offset, greaterThan(1000.0));
+      },
+    );
+
+    testWidgets(
+      'Zero RenderFlex overflow in Timeline and Filter sheet at 360x640 textScale 1.3 (KO & EN, Light & Dark)',
+      (tester) async {
+        for (final lang in const [AppLanguage.ko, AppLanguage.en]) {
+          for (final themeMode in const [ThemeMode.light, ThemeMode.dark]) {
+            await tester.pumpWidget(const SizedBox.shrink());
+            await tester.pump();
+            await mountBoardWithSchedules(
+              tester,
+              size: const Size(360, 640),
+              textScale: 1.3,
+              lang: lang,
+              themeMode: themeMode,
+              extraBots: const [
+                BotScheduleBotLane(
+                  id: 'paperwork',
+                  name: 'paperwork 리드',
+                  status: 'online',
+                ),
+              ],
+            );
+            expect(tester.takeException(), isNull);
+
+            await tester.tap(
+              find.byKey(const ValueKey('board-mode-schedule-btn')),
+            );
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('schedule-card-list')),
+              findsOneWidget,
+            );
+            expect(tester.takeException(), isNull);
+
+            await tester.tap(
+              find.byKey(const ValueKey('schedule-view-timeline-btn')),
+            );
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('schedule-timeline-view')),
+              findsOneWidget,
+            );
+            expect(
+              find.byKey(const ValueKey('schedule-timeline-card-1')),
+              findsOneWidget,
+            );
+            expect(tester.takeException(), isNull);
+
+            await tester.tap(
+              find.byKey(const ValueKey('schedule-filter-sheet-btn')),
+            );
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('schedule-filter-sheet')),
+              findsOneWidget,
+            );
+            expect(tester.takeException(), isNull);
+          }
+        }
       },
     );
   });

@@ -318,6 +318,7 @@ class BotScheduleView extends StatefulWidget {
     super.key,
     required this.controller,
     this.enableLiveNowTimer = true,
+    this.leadingModeSwitch,
   });
 
   final HubController controller;
@@ -325,6 +326,10 @@ class BotScheduleView extends StatefulWidget {
   /// When false (e.g. in widget tests), skips starting the 1-minute live `Now`
   /// indicator periodic timer so `pumpAndSettle` never encounters stray timers.
   final bool enableLiveNowTimer;
+
+  /// Optional mode switcher (e.g. `[업무 | 일정]`) rendered inline in the
+  /// compact top header bar so phone layouts avoid stacking an extra chrome row.
+  final Widget? leadingModeSwitch;
 
   @override
   State<BotScheduleView> createState() => _BotScheduleViewState();
@@ -336,14 +341,20 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   DateTime? _selectedDay;
   String _statusFilter = 'all';
   String? _themeFilter;
-  bool _onlyScheduledBots = false;
-  bool _searchVisible = false;
+  bool _onlyScheduledBots = true;
   String _searchQuery = '';
   String? _userViewOverride; // 'cards' | 'timeline' | null (adaptive default)
+  bool _pendingTimelineAutoScroll = true;
+  bool _autoScrollCallbackScheduled = false;
 
   final TextEditingController _searchCtrl = TextEditingController();
   final ScrollController _timelineHorizontalCtrl = ScrollController();
   Timer? _nowTimer;
+
+  int get _activeFilterCount =>
+      (!_onlyScheduledBots ? 1 : 0) +
+      (_themeFilter != null ? 1 : 0) +
+      (_searchQuery.trim().isNotEmpty ? 1 : 0);
 
   @override
   void initState() {
@@ -412,6 +423,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       _now = DateTime.now();
       _anchorDay = today;
       _selectedDay = null;
+      _pendingTimelineAutoScroll = true;
     });
     _fetchWindow();
   }
@@ -509,6 +521,31 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     );
   }
 
+  void _scheduleTimelineAutoScroll({
+    required DateTime timelineStart,
+    required int totalHours,
+    required double hourWidth,
+  }) {
+    if (!_pendingTimelineAutoScroll || _autoScrollCallbackScheduled) return;
+    _autoScrollCallbackScheduled = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      _autoScrollCallbackScheduled = false;
+      if (!mounted || !_pendingTimelineAutoScroll) return;
+      if (!_timelineHorizontalCtrl.hasClients) return;
+      final maxScroll = _timelineHorizontalCtrl.position.maxScrollExtent;
+      final maxScrollHours = hourWidth > 0
+          ? maxScroll / hourWidth
+          : totalHours.toDouble();
+      final rawHours = (_now.difference(timelineStart).inMinutes / 60.0) - 1.0;
+      final target = (rawHours.clamp(0.0, maxScrollHours) * hourWidth).clamp(
+        0.0,
+        maxScroll,
+      );
+      _timelineHorizontalCtrl.jumpTo(target);
+      _pendingTimelineAutoScroll = false;
+    });
+  }
+
   void _scrollTimelineToDay(
     DateTime day,
     DateTime timelineStart,
@@ -522,6 +559,323 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       target.clamp(0.0, maxScroll),
       duration: const Duration(milliseconds: 260),
       curve: Curves.easeOutCubic,
+    );
+  }
+
+  Future<void> _openFilterSheet(List<String> themes) async {
+    final p = _KlicPalette.of(context);
+    final s = AppStrings.of(context, widget.controller);
+    await showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      useSafeArea: true,
+      backgroundColor: Colors.transparent,
+      builder: (sheetCtx) {
+        return StatefulBuilder(
+          builder: (sheetCtx, setSheetState) {
+            final activeCount = _activeFilterCount;
+            void updateFilters(VoidCallback fn) {
+              setState(fn);
+              setSheetState(() {});
+            }
+
+            return Padding(
+              padding: EdgeInsets.only(
+                bottom: MediaQuery.of(sheetCtx).viewInsets.bottom,
+              ),
+              child: Container(
+                key: const ValueKey('schedule-filter-sheet'),
+                decoration: BoxDecoration(
+                  color: p.panel,
+                  borderRadius: const BorderRadius.vertical(
+                    top: Radius.circular(20),
+                  ),
+                  border: Border(top: BorderSide(color: p.border)),
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: SingleChildScrollView(
+                    padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        Center(
+                          child: Container(
+                            width: 36,
+                            height: 4,
+                            decoration: BoxDecoration(
+                              color: p.border,
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 10),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                s.t('일정 필터 및 검색', 'Schedule filters & search'),
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 16,
+                                  fontWeight: FontWeight.w800,
+                                  color: p.ink,
+                                ),
+                              ),
+                            ),
+                            if (activeCount > 0)
+                              TextButton(
+                                key: const ValueKey(
+                                  'schedule-filter-reset-btn',
+                                ),
+                                style: TextButton.styleFrom(
+                                  minimumSize: const Size(48, 40),
+                                  foregroundColor: p.accent,
+                                ),
+                                onPressed: () {
+                                  updateFilters(() {
+                                    _onlyScheduledBots = true;
+                                    _themeFilter = null;
+                                    _searchQuery = '';
+                                    _searchCtrl.clear();
+                                  });
+                                },
+                                child: Text(
+                                  s.t('초기화', 'Reset'),
+                                  style: const TextStyle(
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
+                              ),
+                            IconButton(
+                              tooltip: s.t('닫기', 'Close'),
+                              onPressed: () => Navigator.of(sheetCtx).pop(),
+                              icon: Icon(Icons.close_rounded, color: p.muted),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        TextField(
+                          key: const ValueKey('schedule-search-field'),
+                          controller: _searchCtrl,
+                          onChanged: (v) => updateFilters(() {
+                            _searchQuery = v;
+                          }),
+                          style: TextStyle(color: p.ink, fontSize: 13.5),
+                          decoration: InputDecoration(
+                            isDense: true,
+                            filled: true,
+                            fillColor: p.soft,
+                            hintText: s.t(
+                              '주제·제목·왜 하는가·봇 검색…',
+                              'Search theme, title, why, bot…',
+                            ),
+                            hintStyle: TextStyle(color: p.muted, fontSize: 13),
+                            prefixIcon: Icon(
+                              Icons.search_rounded,
+                              size: 18,
+                              color: p.muted,
+                            ),
+                            suffixIcon: _searchQuery.isNotEmpty
+                                ? IconButton(
+                                    tooltip: s.t('검색 지우기', 'Clear search'),
+                                    onPressed: () {
+                                      _searchCtrl.clear();
+                                      updateFilters(() => _searchQuery = '');
+                                    },
+                                    icon: Icon(
+                                      Icons.close_rounded,
+                                      size: 18,
+                                      color: p.muted,
+                                    ),
+                                  )
+                                : null,
+                            border: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide(color: p.border),
+                            ),
+                            enabledBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide(color: p.border),
+                            ),
+                            focusedBorder: OutlineInputBorder(
+                              borderRadius: BorderRadius.circular(10),
+                              borderSide: BorderSide(
+                                color: p.accent,
+                                width: 1.4,
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 12),
+                        Material(
+                          color: _onlyScheduledBots ? p.selected : p.soft,
+                          borderRadius: BorderRadius.circular(12),
+                          child: InkWell(
+                            key: const ValueKey(
+                              'schedule-active-bots-only-chip',
+                            ),
+                            borderRadius: BorderRadius.circular(12),
+                            onTap: () => updateFilters(() {
+                              _onlyScheduledBots = !_onlyScheduledBots;
+                            }),
+                            child: Container(
+                              constraints: const BoxConstraints(minHeight: 48),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 8,
+                              ),
+                              decoration: BoxDecoration(
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(
+                                  color: _onlyScheduledBots
+                                      ? p.accent.withValues(alpha: 0.45)
+                                      : p.border,
+                                ),
+                              ),
+                              child: Row(
+                                children: [
+                                  Icon(
+                                    _onlyScheduledBots
+                                        ? Icons.check_circle_rounded
+                                        : Icons.filter_list_rounded,
+                                    size: 18,
+                                    color: _onlyScheduledBots
+                                        ? p.accent
+                                        : p.muted,
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      mainAxisSize: MainAxisSize.min,
+                                      children: [
+                                        Text(
+                                          s.t('일정 있는 봇만', 'Active bots only'),
+                                          style: TextStyle(
+                                            fontSize: 13.5,
+                                            fontWeight: FontWeight.w700,
+                                            color: _onlyScheduledBots
+                                                ? p.accent
+                                                : p.ink,
+                                          ),
+                                        ),
+                                        Text(
+                                          s.t(
+                                            '타임라인에서 일정이 없는 빈 봇을 숨깁니다',
+                                            'Hide bots with 0 schedules on timeline',
+                                          ),
+                                          style: TextStyle(
+                                            fontSize: 11.5,
+                                            color: p.muted,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  IgnorePointer(
+                                    child: Switch.adaptive(
+                                      value: _onlyScheduledBots,
+                                      activeTrackColor: p.accent,
+                                      onChanged: (_) {},
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          s.t('주제 필터', 'Theme filter'),
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.muted,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          key: const ValueKey('schedule-theme-filter-btn'),
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            ChoiceChip(
+                              key: const ValueKey('schedule-theme-chip-all'),
+                              label: Text(s.t('모든 주제', 'All themes')),
+                              selected: _themeFilter == null,
+                              selectedColor: p.accent,
+                              backgroundColor: p.soft,
+                              side: BorderSide(
+                                color: _themeFilter == null
+                                    ? p.accent
+                                    : p.border,
+                              ),
+                              labelStyle: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: _themeFilter == null
+                                    ? p.accentInk
+                                    : p.ink,
+                              ),
+                              onSelected: (_) => updateFilters(() {
+                                _themeFilter = null;
+                              }),
+                            ),
+                            for (final th in themes)
+                              ChoiceChip(
+                                key: ValueKey('schedule-theme-chip-$th'),
+                                label: Text(th),
+                                selected: _themeFilter == th,
+                                selectedColor: p.accent,
+                                backgroundColor: p.soft,
+                                side: BorderSide(
+                                  color: _themeFilter == th
+                                      ? p.accent
+                                      : p.border,
+                                ),
+                                labelStyle: TextStyle(
+                                  fontSize: 12,
+                                  fontWeight: FontWeight.w700,
+                                  color: _themeFilter == th
+                                      ? p.accentInk
+                                      : p.ink,
+                                ),
+                                onSelected: (_) => updateFilters(() {
+                                  _themeFilter = _themeFilter == th ? null : th;
+                                }),
+                              ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        FilledButton(
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(double.infinity, 44),
+                            backgroundColor: p.accent,
+                            foregroundColor: p.accentInk,
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(10),
+                            ),
+                          ),
+                          onPressed: () => Navigator.of(sheetCtx).pop(),
+                          child: Text(
+                            s.t('적용', 'Done'),
+                            style: const TextStyle(fontWeight: FontWeight.w700),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+            );
+          },
+        );
+      },
     );
   }
 
@@ -605,21 +959,46 @@ class _BotScheduleViewState extends State<BotScheduleView> {
 
             final allBots = _effectiveBots();
             final scheduledBotIds = visibleItems.map((e) => e.botId).toSet();
-            final displayBots = _onlyScheduledBots
+            final filteredBots = _onlyScheduledBots
                 ? allBots.where((b) => scheduledBotIds.contains(b.id)).toList()
                 : allBots;
+            final displayBots = filteredBots.isEmpty ? allBots : filteredBots;
 
             final timelineStart = _anchorDay.subtract(const Duration(days: 1));
             const timelineDays = 4;
             final hourWidth = isWide ? 180.0 : 140.0;
             final botColWidth = isWide ? 164.0 : 112.0;
 
-            return Container(
+            return Scaffold(
               key: const ValueKey('bot-schedule-view'),
-              color: p.ground,
-              child: Column(
+              backgroundColor: p.ground,
+              floatingActionButton: SizedBox(
+                width: 48,
+                height: 48,
+                child: FloatingActionButton(
+                  heroTag: 'schedule-add-fab',
+                  key: const ValueKey('schedule-add-btn'),
+                  tooltip: s.t('일정 추가', 'Add schedule'),
+                  backgroundColor: p.accent,
+                  foregroundColor: p.accentInk,
+                  elevation: 3,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(14),
+                  ),
+                  onPressed: () => _openCreateEditSheet(),
+                  child: const Icon(Icons.add_rounded, size: 22),
+                ),
+              ),
+              body: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
+                  _buildTopRow(
+                    p: p,
+                    s: s,
+                    isWide: isWide,
+                    isTimeline: isTimeline,
+                    themes: widget.controller.botScheduleThemes,
+                  ),
                   _buildDateStripBar(
                     p: p,
                     s: s,
@@ -628,13 +1007,6 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                     hourWidth: hourWidth,
                   ),
                   _buildStatusFilterRow(p: p, s: s, counts: counts),
-                  _buildControlsRow(
-                    p: p,
-                    s: s,
-                    isTimeline: isTimeline,
-                    themes: widget.controller.botScheduleThemes,
-                  ),
-                  if (_searchVisible) _buildSearchInputRow(p: p, s: s),
                   Divider(height: 1, thickness: 1, color: p.border),
                   Expanded(
                     child: _buildBody(
@@ -656,6 +1028,229 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           },
         );
       },
+    );
+  }
+
+  Widget _buildTopRow({
+    required _KlicPalette p,
+    required AppStrings s,
+    required bool isWide,
+    required bool isTimeline,
+    required List<String> themes,
+  }) {
+    final activeFilters = _activeFilterCount;
+    final viewToggle = Container(
+      padding: const EdgeInsets.all(1),
+      decoration: BoxDecoration(
+        color: p.soft,
+        borderRadius: BorderRadius.circular(10),
+        border: Border.all(color: p.border),
+      ),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Semantics(
+            button: true,
+            selected: !isTimeline,
+            label: s.t('일정 카드 보기', 'Schedule card view'),
+            child: Tooltip(
+              message: s.t('일정 카드 보기', 'Schedule card view'),
+              child: Material(
+                color: !isTimeline ? p.accent : Colors.transparent,
+                borderRadius: BorderRadius.circular(8),
+                child: InkWell(
+                  key: const ValueKey('schedule-view-cards-btn'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () => setState(() => _userViewOverride = 'cards'),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: isWide ? 68 : 34,
+                      minHeight: 40,
+                    ),
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isWide ? 10 : 7,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.view_agenda_outlined,
+                            size: 16,
+                            color: !isTimeline ? p.accentInk : p.muted,
+                          ),
+                          if (isWide) ...[
+                            const SizedBox(width: 4),
+                            Text(
+                              s.t('카드', 'Cards'),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: !isTimeline ? p.accentInk : p.ink,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Semantics(
+            button: true,
+            selected: isTimeline,
+            label: s.t('일정 타임라인 보기', 'Schedule timeline view'),
+            child: Tooltip(
+              message: s.t('일정 타임라인 보기', 'Schedule timeline view'),
+              child: Material(
+                color: isTimeline ? p.accent : Colors.transparent,
+                borderRadius: BorderRadius.circular(8),
+                child: InkWell(
+                  key: const ValueKey('schedule-view-timeline-btn'),
+                  borderRadius: BorderRadius.circular(8),
+                  onTap: () {
+                    setState(() {
+                      final wasTimeline = isTimeline;
+                      _userViewOverride = 'timeline';
+                      if (!wasTimeline) {
+                        _pendingTimelineAutoScroll = true;
+                      }
+                    });
+                  },
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(
+                      minWidth: isWide ? 82 : 34,
+                      minHeight: 40,
+                    ),
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: isWide ? 10 : 7,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.view_timeline_outlined,
+                            size: 16,
+                            color: isTimeline ? p.accentInk : p.muted,
+                          ),
+                          if (isWide) ...[
+                            const SizedBox(width: 4),
+                            Text(
+                              s.t('타임라인', 'Timeline'),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w700,
+                                color: isTimeline ? p.accentInk : p.ink,
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+
+    final filterBtn = Semantics(
+      button: true,
+      label: activeFilters > 0
+          ? s.t('필터 및 검색 ($activeFilters개 적용됨)', 'Filters & search ($activeFilters active)')
+          : s.t('필터 및 검색', 'Filters & search'),
+      child: Tooltip(
+        message: s.t('필터 및 검색', 'Filters & search'),
+        child: Material(
+          color: activeFilters > 0 ? p.selected : p.soft,
+          borderRadius: BorderRadius.circular(10),
+          child: InkWell(
+            key: const ValueKey('schedule-filter-sheet-btn'),
+            borderRadius: BorderRadius.circular(10),
+            onTap: () => _openFilterSheet(themes),
+            child: Container(
+              width: 42,
+              height: 44,
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(
+                  color: activeFilters > 0
+                      ? p.accent.withValues(alpha: 0.55)
+                      : p.border,
+                ),
+              ),
+              child: Stack(
+                alignment: Alignment.center,
+                children: [
+                  Icon(
+                    Icons.tune_rounded,
+                    size: 18,
+                    color: activeFilters > 0 ? p.accent : p.ink,
+                  ),
+                  if (activeFilters > 0)
+                    Positioned(
+                      top: 4,
+                      right: 4,
+                      child: Container(
+                        key: const ValueKey('schedule-filter-badge'),
+                        constraints: const BoxConstraints(
+                          minWidth: 15,
+                          minHeight: 15,
+                        ),
+                        padding: const EdgeInsets.symmetric(horizontal: 3),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: p.accent,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          '$activeFilters',
+                          textScaler: TextScaler.noScaling,
+                          style: TextStyle(
+                            fontSize: 9.5,
+                            fontWeight: FontWeight.w800,
+                            color: p.accentInk,
+                            height: 1.0,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    return Container(
+      color: p.panel,
+      padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
+      child: Row(
+        children: [
+          if (widget.leadingModeSwitch != null) ...[
+            if (isWide) ...[
+              SizedBox(width: 220, child: widget.leadingModeSwitch!),
+              const Spacer(),
+            ] else ...[
+              Expanded(child: widget.leadingModeSwitch!),
+              const SizedBox(width: 6),
+            ],
+          ] else
+            const Spacer(),
+          viewToggle,
+          const SizedBox(width: 6),
+          filterBtn,
+        ],
+      ),
     );
   }
 
@@ -681,70 +1276,82 @@ class _BotScheduleViewState extends State<BotScheduleView> {
 
     return Container(
       color: p.panel,
-      padding: const EdgeInsets.fromLTRB(8, 6, 8, 4),
-      child: Row(
-        children: [
-          Semantics(
-            button: true,
-            label: s.t('이전 날짜로 이동', 'Previous day'),
-            child: IconButton(
-              key: const ValueKey('schedule-date-prev-btn'),
-              style: IconButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                padding: EdgeInsets.zero,
+      padding: const EdgeInsets.fromLTRB(6, 1, 10, 1),
+      child: SizedBox(
+        height: 32,
+        child: Row(
+          children: [
+            Semantics(
+              button: true,
+              label: s.t('이전 날짜로 이동', 'Previous day'),
+              child: IconButton(
+                key: const ValueKey('schedule-date-prev-btn'),
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(30, 32),
+                  fixedSize: const Size(30, 32),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                tooltip: s.t('이전 날', 'Previous day'),
+                onPressed: () => _shiftAnchorDays(-1),
+                icon: Icon(Icons.chevron_left_rounded, color: p.ink, size: 19),
               ),
-              tooltip: s.t('이전 날', 'Previous day'),
-              onPressed: () => _shiftAnchorDays(-1),
-              icon: Icon(Icons.chevron_left_rounded, color: p.ink, size: 22),
             ),
-          ),
-          Semantics(
-            button: true,
-            label: s.t('오늘로 이동', 'Jump to today'),
-            child: TextButton(
-              key: const ValueKey('schedule-date-today-btn'),
-              style: TextButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                padding: const EdgeInsets.symmetric(horizontal: 10),
-                foregroundColor: p.accent,
-                backgroundColor: p.selected,
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(10),
-                  side: BorderSide(color: p.accent.withValues(alpha: 0.28)),
+            Semantics(
+              button: true,
+              label: s.t('오늘로 이동', 'Jump to today'),
+              child: TextButton(
+                key: const ValueKey('schedule-date-today-btn'),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(38, 30),
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 0,
+                  ),
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  foregroundColor: p.accent,
+                  backgroundColor: p.selected,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(8),
+                    side: BorderSide(color: p.accent.withValues(alpha: 0.28)),
+                  ),
+                ),
+                onPressed: _jumpToToday,
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text(
+                    s.t('오늘', 'Today'),
+                    maxLines: 1,
+                    style: const TextStyle(
+                      fontSize: 11.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
                 ),
               ),
-              onPressed: _jumpToToday,
-              child: Text(
-                s.t('오늘', 'Today'),
-                style: const TextStyle(
-                  fontSize: 12.5,
-                  fontWeight: FontWeight.w700,
+            ),
+            Semantics(
+              button: true,
+              label: s.t('다음 날짜로 이동', 'Next day'),
+              child: IconButton(
+                key: const ValueKey('schedule-date-next-btn'),
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(30, 32),
+                  fixedSize: const Size(30, 32),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
+                tooltip: s.t('다음 날', 'Next day'),
+                onPressed: () => _shiftAnchorDays(1),
+                icon: Icon(Icons.chevron_right_rounded, color: p.ink, size: 19),
               ),
             ),
-          ),
-          Semantics(
-            button: true,
-            label: s.t('다음 날짜로 이동', 'Next day'),
-            child: IconButton(
-              key: const ValueKey('schedule-date-next-btn'),
-              style: IconButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                padding: EdgeInsets.zero,
-              ),
-              tooltip: s.t('다음 날', 'Next day'),
-              onPressed: () => _shiftAnchorDays(1),
-              icon: Icon(Icons.chevron_right_rounded, color: p.ink, size: 22),
-            ),
-          ),
-          const SizedBox(width: 4),
-          Expanded(
-            child: SizedBox(
-              height: 56,
+            const SizedBox(width: 4),
+            Expanded(
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 itemCount: days.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 6),
+                separatorBuilder: (_, _) => const SizedBox(width: 5),
                 itemBuilder: (context, index) {
                   final day = days[index];
                   final isToday = _isSameCalendarDay(day, today);
@@ -754,10 +1361,10 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                   final dayKey = '${day.year}-${day.month}-${day.day}';
                   final hasItems = daysWithItems.contains(dayKey);
                   final diffToday = day.difference(today).inDays;
-                  final label = switch (diffToday) {
-                    -1 => s.t('어제', 'Yest'),
-                    0 => s.t('오늘', 'Today'),
-                    1 => s.t('내일', 'Tmrw'),
+                  final pillLabel = switch (diffToday) {
+                    -1 => s.t('어제 ${day.day}', 'Yest ${day.day}'),
+                    0 => s.t('오늘 ${day.day}', 'Today ${day.day}'),
+                    1 => s.t('내일 ${day.day}', 'Tmrw ${day.day}'),
                     _ => '${day.month}/${day.day}',
                   };
 
@@ -766,7 +1373,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                       key: ValueKey(
                         'schedule-day-pill-${day.year}-${_pad2(day.month)}-${_pad2(day.day)}',
                       ),
-                      borderRadius: BorderRadius.circular(10),
+                      borderRadius: BorderRadius.circular(8),
                       onTap: () {
                         setState(() {
                           if (_selectedDay != null &&
@@ -780,84 +1387,55 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                           _scrollTimelineToDay(day, timelineStart, hourWidth);
                         }
                       },
-                      child: ConstrainedBox(
-                        constraints: const BoxConstraints(
-                          minWidth: 52,
-                          minHeight: 44,
-                        ),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 3,
-                          ),
-                          decoration: BoxDecoration(
+                      child: Container(
+                        height: 30,
+                        padding: const EdgeInsets.symmetric(horizontal: 9),
+                        alignment: Alignment.center,
+                        decoration: BoxDecoration(
+                          color: isSelected
+                              ? p.accent
+                              : (isToday ? p.selected : p.soft),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(
                             color: isSelected
                                 ? p.accent
-                                : (isToday ? p.selected : p.soft),
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(
-                              color: isSelected
-                                  ? p.accent
-                                  : (isToday
-                                        ? p.accent.withValues(alpha: 0.45)
-                                        : p.border),
-                            ),
+                                : (isToday
+                                      ? p.accent.withValues(alpha: 0.45)
+                                      : p.border),
                           ),
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                Text(
-                                  label,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    fontWeight: FontWeight.w700,
-                                    color: isSelected
-                                        ? p.accentInk
-                                        : (isToday ? p.accent : p.ink),
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                  ),
-                                ),
-                                const SizedBox(height: 1),
-                                Row(
-                                  mainAxisSize: MainAxisSize.min,
-                                  children: [
-                                    Text(
-                                      '${day.day}',
-                                      style: TextStyle(
-                                        fontSize: 10.5,
-                                        fontWeight: FontWeight.w600,
-                                        color: isSelected
-                                            ? p.accentInk.withValues(alpha: 0.9)
-                                            : p.muted,
-                                        fontFeatures: const [
-                                          FontFeature.tabularFigures(),
-                                        ],
-                                      ),
-                                    ),
-                                    if (hasItems) ...[
-                                      const SizedBox(width: 3),
-                                      Container(
-                                        width: 5,
-                                        height: 5,
-                                        decoration: BoxDecoration(
-                                          shape: BoxShape.circle,
-                                          color: isSelected
-                                              ? p.accentInk
-                                              : p.accent,
-                                        ),
-                                      ),
-                                    ],
+                        ),
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(
+                                pillLabel,
+                                maxLines: 1,
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w700,
+                                  height: 1.1,
+                                  color: isSelected
+                                      ? p.accentInk
+                                      : (isToday ? p.accent : p.ink),
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
                                   ],
                                 ),
+                              ),
+                              if (hasItems) ...[
+                                const SizedBox(width: 4),
+                                Container(
+                                  width: 5,
+                                  height: 5,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    color: isSelected ? p.accentInk : p.accent,
+                                  ),
+                                ),
                               ],
-                            ),
+                            ],
                           ),
                         ),
                       ),
@@ -866,8 +1444,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                 },
               ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }
@@ -880,13 +1458,13 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     const statuses = <String>['all', 'pending', 'done', 'hold', 'deferred'];
     return Container(
       color: p.panel,
-      padding: const EdgeInsets.fromLTRB(12, 2, 12, 6),
+      padding: const EdgeInsets.fromLTRB(10, 1, 10, 3),
       child: SizedBox(
-        height: 48,
+        height: 34,
         child: ListView.separated(
           scrollDirection: Axis.horizontal,
           itemCount: statuses.length,
-          separatorBuilder: (_, _) => const SizedBox(width: 8),
+          separatorBuilder: (_, _) => const SizedBox(width: 6),
           itemBuilder: (context, idx) {
             final status = statuses[idx];
             final token = p.statusToken(status);
@@ -905,57 +1483,62 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                   borderRadius: BorderRadius.circular(999),
                   onTap: () => setState(() => _statusFilter = status),
                   child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 40),
+                    constraints: const BoxConstraints(minHeight: 28),
                     child: Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
+                        horizontal: 9,
+                        vertical: 3,
                       ),
                       decoration: BoxDecoration(
                         color: selected ? token.solidFill : token.bg,
                         borderRadius: BorderRadius.circular(999),
                         border: Border.all(
                           color: selected ? token.solidFill : token.border,
-                          width: 1.1,
+                          width: 1.0,
                         ),
                       ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (status != 'all') ...[
-                            Container(
-                              width: 7,
-                              height: 7,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                color: selected ? token.solidInk : token.accent,
+                      child: FittedBox(
+                        fit: BoxFit.scaleDown,
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (status != 'all') ...[
+                              Container(
+                                width: 6,
+                                height: 6,
+                                decoration: BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  color: selected
+                                      ? token.solidInk
+                                      : token.accent,
+                                ),
+                              ),
+                              const SizedBox(width: 5),
+                            ],
+                            Text(
+                              '$prefix$label',
+                              style: TextStyle(
+                                fontSize: 11.5,
+                                fontWeight: FontWeight.w700,
+                                color: selected ? token.solidInk : token.fg,
                               ),
                             ),
-                            const SizedBox(width: 6),
+                            const SizedBox(width: 4),
+                            Text(
+                              '$count',
+                              style: TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w800,
+                                color: selected
+                                    ? token.solidInk
+                                    : token.fg.withValues(alpha: 0.9),
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                              ),
+                            ),
                           ],
-                          Text(
-                            '$prefix$label',
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: FontWeight.w700,
-                              color: selected ? token.solidInk : token.fg,
-                            ),
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            '$count',
-                            style: TextStyle(
-                              fontSize: 12,
-                              fontWeight: FontWeight.w800,
-                              color: selected
-                                  ? token.solidInk
-                                  : token.fg.withValues(alpha: 0.9),
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                            ),
-                          ),
-                        ],
+                        ),
                       ),
                     ),
                   ),
@@ -963,342 +1546,6 @@ class _BotScheduleViewState extends State<BotScheduleView> {
               ),
             );
           },
-        ),
-      ),
-    );
-  }
-
-  Widget _buildControlsRow({
-    required _KlicPalette p,
-    required AppStrings s,
-    required bool isTimeline,
-    required List<String> themes,
-  }) {
-    return Container(
-      color: p.panel,
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: SizedBox(
-        height: 48,
-        child: ListView(
-          scrollDirection: Axis.horizontal,
-          children: [
-            // View switcher (Cards | Timeline) with distinct keys & tooltips
-            Center(
-              child: Container(
-                height: 40,
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  color: p.soft,
-                  borderRadius: BorderRadius.circular(10),
-                  border: Border.all(color: p.border),
-                ),
-                child: Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Tooltip(
-                      message: s.t('일정 카드 보기', 'Schedule card view'),
-                      child: InkWell(
-                        key: const ValueKey('schedule-view-cards-btn'),
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: () =>
-                            setState(() => _userViewOverride = 'cards'),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: !isTimeline ? p.accent : Colors.transparent,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.view_agenda_outlined,
-                                size: 15,
-                                color: !isTimeline ? p.accentInk : p.muted,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                s.t('카드', 'Cards'),
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: !isTimeline ? p.accentInk : p.ink,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                    Tooltip(
-                      message: s.t('일정 타임라인 보기', 'Schedule timeline view'),
-                      child: InkWell(
-                        key: const ValueKey('schedule-view-timeline-btn'),
-                        borderRadius: BorderRadius.circular(8),
-                        onTap: () =>
-                            setState(() => _userViewOverride = 'timeline'),
-                        child: Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 10,
-                            vertical: 6,
-                          ),
-                          decoration: BoxDecoration(
-                            color: isTimeline ? p.accent : Colors.transparent,
-                            borderRadius: BorderRadius.circular(8),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                Icons.view_timeline_outlined,
-                                size: 15,
-                                color: isTimeline ? p.accentInk : p.muted,
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                s.t('타임라인', 'Timeline'),
-                                style: TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                  color: isTimeline ? p.accentInk : p.ink,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            // Add button
-            Center(
-              child: FilledButton.icon(
-                key: const ValueKey('schedule-add-btn'),
-                style: FilledButton.styleFrom(
-                  minimumSize: const Size(48, 42),
-                  padding: const EdgeInsets.symmetric(horizontal: 12),
-                  backgroundColor: p.accent,
-                  foregroundColor: p.accentInk,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                  ),
-                ),
-                onPressed: () => _openCreateEditSheet(),
-                icon: const Icon(Icons.add_rounded, size: 18),
-                label: Text(
-                  s.t('추가', 'Add'),
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            // Active bots only toggle
-            Center(
-              child: InkWell(
-                key: const ValueKey('schedule-active-bots-only-chip'),
-                borderRadius: BorderRadius.circular(10),
-                onTap: () => setState(
-                  () => _onlyScheduledBots = !_onlyScheduledBots,
-                ),
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 40),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _onlyScheduledBots ? p.selected : p.soft,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: _onlyScheduledBots
-                          ? p.accent.withValues(alpha: 0.5)
-                          : p.border,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        _onlyScheduledBots
-                            ? Icons.check_circle_rounded
-                            : Icons.filter_list_rounded,
-                        size: 15,
-                        color: _onlyScheduledBots ? p.accent : p.muted,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        s.t('일정 있는 봇만', 'Active bots'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: _onlyScheduledBots ? p.accent : p.ink,
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            // Theme filter menu
-            Center(
-              child: PopupMenuButton<String?>(
-                key: const ValueKey('schedule-theme-filter-btn'),
-                tooltip: s.t('주제 필터', 'Theme filter'),
-                onSelected: (value) {
-                  setState(() {
-                    _themeFilter = (value == null || value.isEmpty)
-                        ? null
-                        : value;
-                  });
-                },
-                itemBuilder: (_) => <PopupMenuEntry<String?>>[
-                  PopupMenuItem<String?>(
-                    value: '',
-                    child: Text(s.t('모든 주제', 'All themes')),
-                  ),
-                  for (final th in themes)
-                    PopupMenuItem<String?>(
-                      value: th,
-                      child: Text(th),
-                    ),
-                ],
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 40),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 10,
-                    vertical: 6,
-                  ),
-                  decoration: BoxDecoration(
-                    color: _themeFilter != null ? p.selected : p.soft,
-                    borderRadius: BorderRadius.circular(10),
-                    border: Border.all(
-                      color: _themeFilter != null
-                          ? p.accent.withValues(alpha: 0.5)
-                          : p.border,
-                    ),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(
-                        Icons.sell_outlined,
-                        size: 14,
-                        color: _themeFilter != null ? p.accent : p.muted,
-                      ),
-                      const SizedBox(width: 5),
-                      Text(
-                        _themeFilter ?? s.t('주제', 'Theme'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          color: _themeFilter != null ? p.accent : p.ink,
-                        ),
-                      ),
-                      const SizedBox(width: 2),
-                      Icon(
-                        Icons.arrow_drop_down_rounded,
-                        size: 18,
-                        color: p.muted,
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            const SizedBox(width: 8),
-            // Search toggle
-            Center(
-              child: IconButton(
-                key: const ValueKey('schedule-search-toggle-btn'),
-                style: IconButton.styleFrom(
-                  minimumSize: const Size(48, 48),
-                  backgroundColor: _searchVisible ? p.selected : p.soft,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(10),
-                    side: BorderSide(
-                      color: _searchVisible
-                          ? p.accent.withValues(alpha: 0.5)
-                          : p.border,
-                    ),
-                  ),
-                ),
-                tooltip: s.t('일정 검색', 'Search schedules'),
-                onPressed: () {
-                  setState(() {
-                    _searchVisible = !_searchVisible;
-                    if (!_searchVisible) {
-                      _searchQuery = '';
-                      _searchCtrl.clear();
-                    }
-                  });
-                },
-                icon: Icon(
-                  _searchVisible ? Icons.close_rounded : Icons.search_rounded,
-                  size: 18,
-                  color: _searchVisible ? p.accent : p.ink,
-                ),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-  }
-
-  Widget _buildSearchInputRow({
-    required _KlicPalette p,
-    required AppStrings s,
-  }) {
-    return Container(
-      color: p.panel,
-      padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-      child: TextField(
-        key: const ValueKey('schedule-search-field'),
-        controller: _searchCtrl,
-        onChanged: (v) => setState(() => _searchQuery = v),
-        style: TextStyle(color: p.ink, fontSize: 13.5),
-        decoration: InputDecoration(
-          isDense: true,
-          filled: true,
-          fillColor: p.soft,
-          hintText: s.t(
-            '주제·제목·왜 하는가·봇 검색…',
-            'Search theme, title, why, bot…',
-          ),
-          hintStyle: TextStyle(color: p.muted, fontSize: 13),
-          prefixIcon: Icon(Icons.search_rounded, size: 18, color: p.muted),
-          suffixIcon: _searchQuery.isNotEmpty
-              ? IconButton(
-                  tooltip: s.t('검색 지우기', 'Clear search'),
-                  onPressed: () {
-                    _searchCtrl.clear();
-                    setState(() => _searchQuery = '');
-                  },
-                  icon: Icon(Icons.close_rounded, size: 18, color: p.muted),
-                )
-              : null,
-          border: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: BorderSide(color: p.border),
-          ),
-          enabledBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: BorderSide(color: p.border),
-          ),
-          focusedBorder: OutlineInputBorder(
-            borderRadius: BorderRadius.circular(10),
-            borderSide: BorderSide(color: p.accent, width: 1.4),
-          ),
         ),
       ),
     );
@@ -1408,7 +1655,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
         _selectedDay != null;
     return Center(
       child: SingleChildScrollView(
-        padding: const EdgeInsets.all(24),
+        padding: const EdgeInsets.fromLTRB(24, 24, 24, 88),
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 420),
           child: Container(
@@ -1468,6 +1715,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                             _statusFilter = 'all';
                             _themeFilter = null;
                             _selectedDay = null;
+                            _onlyScheduledBots = true;
                             _searchQuery = '';
                             _searchCtrl.clear();
                           });
@@ -1508,7 +1756,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       onRefresh: () => _fetchWindow(),
       child: ListView.separated(
         key: const ValueKey('schedule-card-list'),
-        padding: const EdgeInsets.fromLTRB(12, 12, 12, 24),
+        padding: const EdgeInsets.fromLTRB(12, 10, 12, 76),
         itemCount: visibleItems.length,
         separatorBuilder: (_, _) => const SizedBox(height: 10),
         itemBuilder: (context, index) {
@@ -1751,10 +1999,16 @@ class _BotScheduleViewState extends State<BotScheduleView> {
 
     final totalHours = timelineDays * 24;
     final totalTimelineWidth = totalHours * hourWidth;
-    const double headerHeight = 46;
-    const double cardHeight = 68;
+    const double headerHeight = 34;
+    const double cardHeight = 64;
     const double laneGap = 6;
-    const double rowVertPad = 10;
+    const double rowVertPad = 6;
+
+    _scheduleTimelineAutoScroll(
+      timelineStart: timelineStart,
+      totalHours: totalHours,
+      hourWidth: hourWidth,
+    );
 
     final startEpochMs = timelineStart.toUtc().millisecondsSinceEpoch;
     final endEpochMs = timelineStart
@@ -1779,7 +2033,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           rowVertPad * 2 +
           packed.laneCount * cardHeight +
           (packed.laneCount - 1) * laneGap;
-      rowHeights[bot.id] = math.max(88.0, computed);
+      rowHeights[bot.id] = math.max(76.0, computed);
     }
 
     final nowMs = _now.toUtc().millisecondsSinceEpoch;
@@ -1791,6 +2045,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     // horizontal timeline inside Expanded (zero unbounded-height errors).
     return SingleChildScrollView(
       key: const ValueKey('schedule-timeline-view'),
+      padding: const EdgeInsets.only(bottom: 76),
       child: Row(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
@@ -1802,7 +2057,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
               children: [
                 Container(
                   height: headerHeight,
-                  padding: const EdgeInsets.symmetric(horizontal: 10),
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
                   alignment: Alignment.centerLeft,
                   decoration: BoxDecoration(
                     color: p.soft,
@@ -1816,7 +2071,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
-                      fontSize: 12,
+                      fontSize: 11.5,
                       fontWeight: FontWeight.w700,
                       color: p.muted,
                       fontFeatures: const [FontFeature.tabularFigures()],
@@ -1828,8 +2083,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                     key: ValueKey('schedule-timeline-bot-${bot.id}'),
                     height: rowHeights[bot.id]!,
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 8,
+                      horizontal: 8,
+                      vertical: 6,
                     ),
                     decoration: BoxDecoration(
                       color: p.panel,
@@ -1845,8 +2100,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                         Row(
                           children: [
                             Container(
-                              width: 8,
-                              height: 8,
+                              width: 7,
+                              height: 7,
                               decoration: BoxDecoration(
                                 shape: BoxShape.circle,
                                 color: bot.isOnline
@@ -1854,22 +2109,23 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                                     : p.muted.withValues(alpha: 0.45),
                               ),
                             ),
-                            const SizedBox(width: 6),
+                            const SizedBox(width: 5),
                             Expanded(
                               child: Text(
                                 bot.name,
-                                maxLines: 2,
+                                maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 12.5,
+                                  fontSize: 12,
                                   fontWeight: FontWeight.w700,
+                                  height: 1.15,
                                   color: p.ink,
                                 ),
                               ),
                             ),
                           ],
                         ),
-                        const SizedBox(height: 4),
+                        const SizedBox(height: 3),
                         Text(
                           s.t(
                             '${packedByBot[bot.id]!.slots.length}건',
@@ -1878,7 +2134,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 11,
+                            fontSize: 10.5,
+                            height: 1.15,
                             color: p.muted,
                             fontFeatures: const [FontFeature.tabularFigures()],
                           ),
@@ -1984,7 +2241,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   }) {
     return Container(
       width: hourWidth,
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 4),
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+      alignment: Alignment.centerLeft,
       decoration: BoxDecoration(
         border: Border(
           left: BorderSide(
@@ -1996,28 +2254,32 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           bottom: BorderSide(color: p.border),
         ),
       ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisAlignment: MainAxisAlignment.center,
+      child: Row(
         children: [
-          if (isMidnight)
-            Text(
-              _formatDateShort(s, dt),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 10.5,
-                fontWeight: FontWeight.w800,
-                color: p.accent,
-                fontFeatures: const [FontFeature.tabularFigures()],
+          if (isMidnight) ...[
+            Flexible(
+              child: Text(
+                _formatDateShort(s, dt),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 10.5,
+                  fontWeight: FontWeight.w800,
+                  height: 1.1,
+                  color: p.accent,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
               ),
             ),
+            const SizedBox(width: 4),
+          ],
           Text(
             '${_pad2(dt.hour)}:00',
             maxLines: 1,
             style: TextStyle(
-              fontSize: 11,
+              fontSize: 10.5,
               fontWeight: FontWeight.w600,
+              height: 1.1,
               color: p.muted,
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
@@ -2143,7 +2405,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                 Container(width: 3, color: token.accent),
                 Expanded(
                   child: Padding(
-                    padding: const EdgeInsets.fromLTRB(7, 5, 7, 5),
+                    padding: const EdgeInsets.fromLTRB(7, 4, 7, 4),
                     child: Column(
                       crossAxisAlignment: CrossAxisAlignment.start,
                       mainAxisAlignment: MainAxisAlignment.center,
@@ -2156,8 +2418,9 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                                 maxLines: 1,
                                 overflow: TextOverflow.ellipsis,
                                 style: TextStyle(
-                                  fontSize: 10,
+                                  fontSize: 9.5,
                                   fontWeight: FontWeight.w600,
+                                  height: 1.1,
                                   color: p.muted,
                                 ),
                               ),
@@ -2166,23 +2429,26 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                               Text(
                                 '↪',
                                 style: TextStyle(
-                                  fontSize: 11,
+                                  fontSize: 10,
                                   fontWeight: FontWeight.w800,
+                                  height: 1.1,
                                   color: token.fg,
                                 ),
                               ),
                           ],
                         ),
-                        const SizedBox(height: 2),
-                        Text(
-                          item.title,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          style: TextStyle(
-                            fontSize: 11.5,
-                            fontWeight: FontWeight.w700,
-                            color: p.ink,
-                            height: 1.15,
+                        const SizedBox(height: 1.5),
+                        Flexible(
+                          child: Text(
+                            item.title,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              color: p.ink,
+                              height: 1.12,
+                            ),
                           ),
                         ),
                       ],
