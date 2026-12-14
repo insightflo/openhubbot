@@ -2009,6 +2009,9 @@ class DemoHubApiClient extends HubApiClient {
     final provider = (body['provider'] ?? _hubBotConfig.provider).toString();
     final configured =
         provider.trim().isNotEmpty || body['configured'] == true;
+    final userTimezone = (body['user_timezone'] ?? _hubBotConfig.userTimezone)
+        .toString()
+        .trim();
     _hubBotConfig = HubBotConfig(
       configured: configured,
       mode: mode,
@@ -2060,6 +2063,8 @@ class DemoHubApiClient extends HubApiClient {
               _hubBotConfig.decisionConfidenceThreshold,
       decisionProviders: _hubBotConfig.decisionProviders,
       decisionStats: _hubBotDecisionStats,
+      userTimezone: userTimezone,
+      resolvedTimezone: userTimezone.isNotEmpty ? userTimezone : 'UTC',
       updatedAt: _nowIso(),
     );
     _hubBotInfo = HubBotInfo(

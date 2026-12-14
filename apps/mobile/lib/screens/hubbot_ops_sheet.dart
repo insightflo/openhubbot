@@ -1559,6 +1559,10 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
   }
 
   Map<String, dynamic> _routinePayload(String title, String prompt) {
+    final cfg = _controller.hubBotConfig;
+    final tz = cfg.userTimezone.trim().isNotEmpty
+        ? cfg.userTimezone.trim()
+        : cfg.resolvedTimezone.trim();
     final days = _routineDays.toList()..sort();
     return <String, dynamic>{
       'title': title,
@@ -1571,6 +1575,9 @@ class _HubBotOpsSheetState extends State<HubBotOpsSheet> {
       if (_routineKind == 'weekly') 'days_of_week': days,
       'notify_policy': _routineNotifyPolicy,
       'allow_bot_outreach': _routineAllowOutreach,
+      // New routines inherit the user's saved timezone when set; otherwise
+      // the hub keeps its own default (legacy behavior preserved).
+      if (tz.isNotEmpty) 'timezone': tz,
     };
   }
 
