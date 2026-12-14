@@ -20,6 +20,7 @@ The behavior tests run the dashboard JS under Bun with a real DOM (linkedom).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -139,6 +140,9 @@ def _linkedom_path() -> Path | None:
         ROOT / "node_modules" / "linkedom",
         Path.home() / ".bun" / "install" / "global" / "node_modules" / "linkedom",
     ]
+    bun_install = os.environ.get("BUN_INSTALL")
+    if bun_install:
+        candidates.append(Path(os.environ["BUN_INSTALL"]) / "install" / "global" / "node_modules" / "linkedom")
     for cand in candidates:
         if (cand / "esm" / "index.js").exists():
             return cand
@@ -196,7 +200,8 @@ def _run_bun_json(js_body: str) -> dict:
 def _harness(body: str, extra_functions: tuple[str, ...] = ()) -> str:
     html = DASHBOARD_PATH.read_text(encoding="utf-8")
     linkedom = _linkedom_path()
-    assert linkedom is not None, "linkedom is required"
+    if linkedom is None:
+        raise unittest.SkipTest("linkedom is required for chat visual behavior tests")
     parts = [
         f"import {{ DOMParser, parseHTML }} from '{(linkedom / 'esm' / 'index.js').as_posix()}';",
         "const page = parseHTML('<!doctype html><html><body>' + " + json.dumps(_extract_lightbox_markup(html)) + " + '</body></html>');",
