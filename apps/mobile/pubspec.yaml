@@ -1,7 +1,7 @@
 name: peers_bridge_mobile
 description: "peers-bridge mobile companion app — 1-click cloud deploy onboarding, multi-agent chat, task board, and alerts."
 publish_to: 'none'
-version: 0.8.32+114
+version: 0.8.33+115
 
 environment:
   sdk: ^3.10.7
