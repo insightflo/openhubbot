@@ -725,6 +725,244 @@ class InternalContextDietTests(MightyOpsTestCase):
             self.assertIn(dossier["kind"], ("dossier", "fact"))
             self.assertTrue(dossier["active"])
 
+    def test_context_diet_loaded_hub_stays_well_under_50kb(self) -> None:
+        """A realistic loaded hub (28 peers, 14 dossiers, 15 active memories,
+        9 tasks, 12 direct messages, 3 routines, 15 schedules) must stay well
+        under 50KB on /api/hubbot/internal/context while preserving every
+        essential field and leaving all public endpoints untouched.
+        """
+        human = self.create_peer("OwnerLoaded", "human")
+        bots: list[str] = []
+        long_summary = "Representative agent worker handling production ops, deployment checks, and incident triage across services. " * 2
+        for i in range(27):
+            bot_id = self.create_peer(f"WorkerBot{i:02d}")
+            summary = f"{i:02d} {long_summary}" if i < 6 else f"worker-{i:02d} ops agent"
+            self.sqlite_exec(
+                "UPDATE peers SET summary = ?, managed = 1 WHERE id = ?",
+                (summary, bot_id),
+            )
+            bots.append(bot_id)
+
+        long_rule = "허브 운영 핵심 기준 및 상세 체크리스트: 배포 전 빌드/테스트 확인 후 간결하게 보고하고 이상 징후는 즉시 공유한다. " * 5
+        dossier_ids: list[int] = []
+        for i in range(14):
+            kind = "dossier" if i % 2 == 0 else "fact"
+            rule = f"브리프#{i:02d} {long_rule}" if i < 4 else f"WorkerBot{i:02d} owns service-{i:02d} (deploy window 02:00 KST, slack quiet)."
+            card = self.create_memory(
+                f"Bot{i:02d} brief",
+                rule,
+                kind=kind,
+                scope=f"bot:worker-{i:02d}",
+                tags=["ops", f"tag-{i}"],
+                evidence="evidence-payload-" + "e" * 120,
+                source_bot="worker-bot",
+                source_message_id=1000 + i,
+            )
+            dossier_ids.append(card["id"])
+
+        # Clear default seeded rows so the hub has exactly 15 active memories
+        # (matching the 15-memory loaded-hub budget), including oversized ones.
+        self.sqlite_exec("DELETE FROM hubbot_memories WHERE source_bot = 'hubbot-default'")
+        memory_ids: list[int] = []
+        for i in range(15):
+            kind = ("canon", "rule", "mistake")[i % 3]
+            rule = f"규칙#{i:02d} {long_rule}" if i < 4 else f"Rule #{i:02d}: keep status reports concise and verify before deploy."
+            card = self.create_memory(
+                f"Ops Rule {i:02d}",
+                rule,
+                kind=kind,
+                scope="global" if i % 2 == 0 else "",
+                tags=["policy", f"mem-{i}"],
+                evidence="rule-evidence-" + "v" * 120,
+                source_bot="hubbot-user",
+            )
+            memory_ids.append(card["id"])
+
+        long_desc = "로디드 허브 컨텍스트 다이어트 검증용 상세 업무 설명입니다. " * 16
+        task_ids: list[int] = []
+        for i in range(9):
+            status = "in_progress" if i < 5 else "done"
+            desc = f"업무#{i:02d} {long_desc}" if i < 2 else f"Task #{i:02d}: verify rollout metrics and confirm worker health."
+            task = self.create_task(
+                f"Ops Task {i:02d}",
+                [bots[i % len(bots)]],
+                status=status,
+                description=desc,
+                dispatch=False,
+            )
+            updates = [
+                {
+                    "at": "2026-12-01T00:00:00.000Z",
+                    "by": bots[i % len(bots)],
+                    "kind": "note",
+                    "text": (f"진행 로그 {j} " + "status-check-" * 25) if i < 2 else f"update {j}: step passed",
+                }
+                for j in range(4)
+            ]
+            latest = (f"최신요약#{i} " + "summary-" * 40) if i < 2 else f"latest: task {i:02d} ok"
+            self.sqlite_exec(
+                "UPDATE tasks SET updates_json = ?, latest_update = ? WHERE id = ?",
+                (json.dumps(updates, ensure_ascii=False), latest, task["id"]),
+            )
+            task_ids.append(task["id"])
+
+        for i in range(12):
+            text = (f"직접 대화 메시지 {i:02d} " + "context-check-" * 40) if i >= 10 else f"direct chat message #{i:02d}: check fleet status"
+            self.insert_message(
+                human if i % 2 == 0 else "hubbot",
+                "hubbot" if i % 2 == 0 else human,
+                text,
+                "direct:hubbot",
+                from_alias="OwnerLoaded" if i % 2 == 0 else None,
+            )
+
+        long_prompt = "Check all worker bots, stalled tasks, and pending approvals every hour and report concisely. " * 8
+        long_routine_summary = "Previous hourly routine check summary: all workers healthy and tasks progressing normally. " * 5
+        routine_ids: list[int] = []
+        for i in range(3):
+            status, body = self.request(
+                "POST",
+                "/api/hubbot/routines",
+                {
+                    "title": f"Routine {i}",
+                    "prompt": f"Routine#{i} {long_prompt}" if i == 0 else f"Routine #{i}: check worker health.",
+                    "schedule_kind": "interval",
+                    "interval_minutes": 60,
+                },
+            )
+            self.assertEqual(status, 201, body)
+            rid = body["routine"]["id"]
+            routine_ids.append(rid)
+            if i == 0:
+                self.sqlite_exec(
+                    "UPDATE hubbot_routines SET last_summary = ? WHERE id = ?",
+                    (long_routine_summary, rid),
+                )
+
+        for i in range(15):
+            status, sched_body = self.request(
+                "POST",
+                "/api/schedules",
+                {
+                    "bot_id": bots[i % len(bots)],
+                    "theme": f"테마 {i:02d} 프로젝트 운영 점검",
+                    "title": f"일정 작업 {i:02d} 배포 파이프라인 최종 검증 및 보고",
+                    "why": "릴리스 일정 준수를 위해 사전 점검과 결과 공유가 필수적으로 필요합니다.",
+                    "details": "담당 봇이 빌드와 테스트 결과를 확인하고 허브봇에 보고합니다.",
+                    "scheduled_at": f"2026-12-20T{i % 24:02d}:00:00.000Z",
+                    "duration_min": 60,
+                },
+            )
+            self.assertEqual(status, 201, sched_body)
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+
+        payload_bytes = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLess(payload_bytes, 50_000, f"internal/context bloated: {payload_bytes}B")
+        self.assertLess(payload_bytes, 65_536)
+
+        # Gate-1 #1: empty top-level arrays remain present.
+        self.assertEqual(context["pending_approvals"], [])
+
+        # Gate-1 #4: peers drop managed/is_host_container, keep numeric counters,
+        # omit null/empty optional string fields, and clip summary <= 80.
+        self.assertEqual(len(context["peers"]), 28)
+        for peer in context["peers"]:
+            self.assertNotIn("managed", peer)
+            self.assertNotIn("is_host_container", peer)
+            self.assertIsInstance(peer["active_tasks"], int)
+            self.assertIsInstance(peer["unanswered_count"], int)
+            for opt_key in (
+                "alias",
+                "display_name",
+                "agent_name",
+                "host_id",
+                "host_name",
+                "activity",
+                "activity_detail",
+                "backend_status",
+                "backend_error",
+                "summary",
+                "last_seen",
+                "activity_updated_at",
+            ):
+                if opt_key in peer:
+                    self.assertNotEqual(peer[opt_key], None, (opt_key, peer))
+                    self.assertNotEqual(peer[opt_key], "", (opt_key, peer))
+            if "summary" in peer:
+                self.assertLessEqual(len(peer["summary"]), 80, peer["summary"])
+
+        # Gate-1 #5: dossiers & memories keep exact Rust/test fields, drop bloat, clip rule <= 200.
+        self.assertEqual(len(context["dossiers"]), 14)
+        self.assertEqual(len(context["memories"]), 15)
+        bloat_keys = {"tags", "evidence", "source_bot", "coupled_tags", "hit_count", "last_used_at"}
+        for bucket in (context["dossiers"], context["memories"]):
+            for row in bucket:
+                self.assertTrue(bloat_keys.isdisjoint(row.keys()), row)
+                for req_key in ("id", "kind", "title", "rule", "verified", "active", "created_at", "updated_at"):
+                    self.assertIn(req_key, row, row)
+                self.assertLessEqual(len(row["rule"]), 200, row["rule"])
+                for opt_key in ("scope", "expires_at", "superseded_by", "source_message_id"):
+                    if opt_key in row:
+                        self.assertNotEqual(row[opt_key], None, (opt_key, row))
+                        self.assertNotEqual(row[opt_key], "", (opt_key, row))
+
+        # Gate-1 #3: in-progress task description stays >= 275 & <= 280 for oversized task,
+        # updates <= 160, nulls omitted.
+        self.assertEqual(len(context["tasks"]), 9)
+        open_tasks = [t for t in context["tasks"] if t["status"] == "in_progress"]
+        self.assertEqual(len(open_tasks), 5)
+        oversized_open = next(t for t in open_tasks if t["id"] == task_ids[0])
+        self.assertGreaterEqual(len(oversized_open["description"]), 275)
+        self.assertLessEqual(len(oversized_open["description"]), 280)
+        for task in open_tasks:
+            self.assertLessEqual(len(task["description"]), 280)
+            self.assertNotIn("completed_at", task)
+            self.assertNotIn("due_at", task)
+            self.assertLessEqual(len(task["updates"]), 2)
+            for entry in task["updates"]:
+                self.assertLessEqual(len(entry["text"]), 160, entry["text"])
+
+        # Gate-1 #2 & #6: routines keep recent_runs=[], omit empty optionals, clip prompt/last_summary.
+        self.assertEqual(len(context["routines"]), 3)
+        for routine in context["routines"]:
+            self.assertEqual(routine["recent_runs"], [])
+            self.assertLessEqual(len(routine["prompt"]), 300)
+            if "last_summary" in routine:
+                self.assertTrue(routine["last_summary"])
+                self.assertLessEqual(len(routine["last_summary"]), 180)
+            self.assertNotIn("quiet_hours_start", routine)
+            self.assertNotIn("quiet_hours_end", routine)
+
+        # Gate-1 #6: recent_messages omit null/empty from_alias & reply_to_id, clip text <= 320.
+        self.assertEqual(len(context["recent_messages"]), 12)
+        for message in context["recent_messages"]:
+            self.assertLessEqual(len(message["text"]), 320)
+            if "from_alias" in message:
+                self.assertTrue(message["from_alias"])
+            if "reply_to_id" in message:
+                self.assertIsNotNone(message["reply_to_id"])
+
+        # Schedules stay dieted <= 2000B.
+        schedules_bytes = len(json.dumps(context["schedules"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        self.assertLessEqual(schedules_bytes, 2000)
+
+        # Public endpoints remain completely untouched (full rule/tags/description/prompt intact).
+        public_memories = {m["id"]: m for m in self.user_memories()}
+        sample_dossier = public_memories[dossier_ids[0]]
+        self.assertGreater(len(sample_dossier["rule"]), 200)
+        self.assertIn("tags", sample_dossier)
+        self.assertIn("evidence", sample_dossier)
+        status, tasks_pub = self.request("GET", "/api/tasks")
+        self.assertEqual(status, 200, tasks_pub)
+        sample_task = next(t for t in tasks_pub["tasks"] if t["id"] == task_ids[0])
+        self.assertGreater(len(sample_task["description"]), 280)
+        status, routines_pub = self.request("GET", "/api/hubbot/routines")
+        self.assertEqual(status, 200, routines_pub)
+        sample_routine = next(r for r in routines_pub["routines"] if r["id"] == routine_ids[0])
+        self.assertGreater(len(sample_routine["prompt"]), 300)
+
 
 class RoomMessageSearchTests(MightyOpsTestCase):
     """GET /api/hubbot/rooms/search: FTS5 multi-word + filters + Korean fallback."""
