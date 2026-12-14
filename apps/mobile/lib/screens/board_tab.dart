@@ -1362,9 +1362,19 @@ class _BoardTabState extends State<BoardTab> {
     final allTasks = widget.controller.tasks;
     final pendingSchedules = widget.controller.schedulesSummary?.pending ?? 0;
 
-    final modeSwitchBar = Padding(
-      padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
-      child: Container(
+    final taskSummaryText = hasActiveFilter
+        ? s.t(
+            '업무 ${sortedTasks.length}/${allTasks.length}건',
+            '${sortedTasks.length}/${allTasks.length} tasks',
+          )
+        : s.t(
+            '업무 ${sortedTasks.length}건',
+            '${sortedTasks.length} tasks',
+          );
+
+    Widget buildModeSwitch({required bool inline}) {
+      final hPad = inline ? 6.0 : 8.0;
+      return Container(
         decoration: BoxDecoration(
           color: isDark ? AppColors.darkPanel : AppColors.lightBg,
           borderRadius: BorderRadius.circular(AppRadius.sm),
@@ -1394,15 +1404,18 @@ class _BoardTabState extends State<BoardTab> {
                       }
                     },
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 32),
+                      constraints: const BoxConstraints(minHeight: 40),
                       child: Center(
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: hPad,
                             vertical: 4,
                           ),
                           child: Text(
-                            s.t('업무', 'Tasks'),
+                            inline ? taskSummaryText : s.t('업무', 'Tasks'),
+                            key: inline
+                                ? const Key('board-task-summary-label')
+                                : null,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
@@ -1410,6 +1423,9 @@ class _BoardTabState extends State<BoardTab> {
                               fontWeight: _boardMode == 'tasks'
                                   ? FontWeight.w800
                                   : FontWeight.w600,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
                               color: _boardMode == 'tasks'
                                   ? accentFg
                                   : cs.onSurface.withValues(alpha: 0.72),
@@ -1442,11 +1458,11 @@ class _BoardTabState extends State<BoardTab> {
                       }
                     },
                     child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 32),
+                      constraints: const BoxConstraints(minHeight: 40),
                       child: Center(
                         child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
+                          padding: EdgeInsets.symmetric(
+                            horizontal: hPad,
                             vertical: 4,
                           ),
                           child: Row(
@@ -1470,13 +1486,13 @@ class _BoardTabState extends State<BoardTab> {
                                 ),
                               ),
                               if (pendingSchedules > 0) ...[
-                                const SizedBox(width: 5),
+                                SizedBox(width: inline ? 3 : 5),
                                 Container(
                                   key: const ValueKey(
                                     'board-mode-schedule-badge',
                                   ),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
+                                  padding: EdgeInsets.symmetric(
+                                    horizontal: inline ? 5 : 6,
                                     vertical: 1,
                                   ),
                                   decoration: BoxDecoration(
@@ -1509,14 +1525,17 @@ class _BoardTabState extends State<BoardTab> {
             ),
           ],
         ),
-      ),
-    );
+      );
+    }
 
     if (_boardMode == 'schedule') {
       return Scaffold(
         body: Column(
           children: [
-            modeSwitchBar,
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 0),
+              child: buildModeSwitch(inline: false),
+            ),
             Expanded(
               child: BotScheduleView(
                 controller: widget.controller,
@@ -1531,35 +1550,11 @@ class _BoardTabState extends State<BoardTab> {
     return Scaffold(
       body: Column(
         children: [
-          modeSwitchBar,
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 0, 10, 0),
+            padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
             child: Row(
               children: [
-                Expanded(
-                  child: Padding(
-                    padding: const EdgeInsets.only(left: 4, right: 4),
-                    child: Text(
-                      hasActiveFilter
-                          ? s.t(
-                              '업무 ${sortedTasks.length}/${allTasks.length}건',
-                              '${sortedTasks.length}/${allTasks.length} tasks',
-                            )
-                          : s.t(
-                              '업무 ${sortedTasks.length}건',
-                              '${sortedTasks.length} tasks',
-                            ),
-                      key: const Key('board-task-summary-label'),
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(
-                        fontSize: 13.5,
-                        fontWeight: FontWeight.w700,
-                        fontFeatures: [FontFeature.tabularFigures()],
-                      ),
-                    ),
-                  ),
-                ),
+                Expanded(child: buildModeSwitch(inline: true)),
                 const SizedBox(width: 2),
                 Semantics(
                   button: true,
