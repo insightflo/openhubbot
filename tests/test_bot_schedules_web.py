@@ -52,6 +52,32 @@ def _extract_scripts(html: str) -> list[str]:
     return [m.group(1) for m in re.finditer(r"<script\b[^>]*>([\s\S]*?)</script>", html, re.IGNORECASE)]
 
 
+def _parse_hex(color_str: str) -> tuple[int, int, int]:
+    h = color_str.strip().lstrip("#")
+    if len(h) != 6:
+        raise AssertionError(f"Expected 6-digit hex color, got {color_str!r}")
+    return (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+
+
+def _contrast(fg: tuple[int, int, int], bg: tuple[int, int, int]) -> float:
+    def _lum(rgb: tuple[int, int, int]) -> float:
+        def _ch(c: int) -> float:
+            s = c / 255.0
+            return s / 12.92 if s <= 0.04045 else ((s + 0.055) / 1.055) ** 2.4
+
+        return 0.2126 * _ch(rgb[0]) + 0.7152 * _ch(rgb[1]) + 0.0722 * _ch(rgb[2])
+
+    l1, l2 = sorted((_lum(fg), _lum(bg)), reverse=True)
+    return (l1 + 0.05) / (l2 + 0.05)
+
+
+def _parse_root_vars(rule_body: str) -> dict[str, str]:
+    return {
+        m.group(1): m.group(2).strip()
+        for m in re.finditer(r"(--[a-z0-9-]+)\s*:\s*([^;]+)", rule_body, re.IGNORECASE)
+    }
+
+
 def _extract_top_level_function(html: str, name: str) -> str:
     lines = html.split("\n")
     starts = [i for i, line in enumerate(lines) if line.startswith(f"function {name}(")]
@@ -170,6 +196,205 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("--sched-status-deferred:", sched_css)
         self.assertIn(':root[data-theme="light"]', sched_css)
         self.assertIn("prefers-reduced-motion: reduce", sched_css)
+
+    def test_schedule_filter_chips_semantic_status_colors_and_wcag_aa_contrast(self) -> None:
+        css_start = self.html.index(":root{\n --sched-accent:")
+        css_end = self.html.index("</style>", css_start)
+        sched_css = self.html[css_start:css_end]
+
+        m_sched_dark = re.search(r":root\{([^}]+)\}", sched_css)
+        m_sched_light = re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css)
+        self.assertIsNotNone(m_sched_dark, "missing dark schedule :root token block")
+        self.assertIsNotNone(m_sched_light, "missing light schedule :root token block")
+        assert m_sched_dark is not None and m_sched_light is not None
+        sched_dark = _parse_root_vars(m_sched_dark.group(1))
+        sched_light = _parse_root_vars(m_sched_light.group(1))
+
+        # Every status chip binds idle & active [aria-pressed="true"] rules to --sched-status-{st}* tokens
+        for st in ("pending", "done", "hold", "deferred"):
+            idle_sel = f'.sched-filter-chip[data-sched-status-filter="{st}"]'
+            m_idle = re.search(rf"{re.escape(idle_sel)}\{{([^}}]+)\}}", sched_css)
+            self.assertIsNotNone(m_idle, f"Missing idle rule for {idle_sel}")
+            assert m_idle is not None
+            idle_body = m_idle.group(1)
+            self.assertIn(f"background:var(--sched-status-{st}-bg)", idle_body)
+            self.assertIn(f"border-color:var(--sched-status-{st}-border)", idle_body)
+            self.assertIn(f"color:var(--sched-status-{st}-ink)", idle_body)
+            self.assertIn(f"--chip-dot:var(--sched-status-{st})", idle_body)
+
+            act_sel = f'{idle_sel}[aria-pressed="true"]'
+            m_act = re.search(rf"{re.escape(act_sel)}\{{([^}}]+)\}}", sched_css)
+            self.assertIsNotNone(m_act, f"Missing active rule for {act_sel}")
+            assert m_act is not None
+            act_body = m_act.group(1)
+            self.assertIn(f"background:var(--sched-status-{st})", act_body)
+            self.assertIn(f"border-color:var(--sched-status-{st})", act_body)
+            self.assertIn(f"color:var(--sched-status-{st}-active-ink)", act_body)
+
+            for theme, vmap in (("dark", sched_dark), ("light", sched_light)):
+                with self.subTest(theme=theme, status=st):
+                    idle_ratio = _contrast(
+                        _parse_hex(vmap[f"--sched-status-{st}-ink"]),
+                        _parse_hex(vmap[f"--sched-status-{st}-bg"]),
+                    )
+                    self.assertGreaterEqual(
+                        idle_ratio,
+                        4.5,
+                        f"{theme} idle {st} chip contrast {idle_ratio:.2f}:1 < 4.5:1",
+                    )
+                    active_ratio = _contrast(
+                        _parse_hex(vmap[f"--sched-status-{st}-active-ink"]),
+                        _parse_hex(vmap[f"--sched-status-{st}"]),
+                    )
+                    self.assertGreaterEqual(
+                        active_ratio,
+                        4.5,
+                        f"{theme} active {st} chip contrast {active_ratio:.2f}:1 < 4.5:1",
+                    )
+                    dot_ratio = _contrast(
+                        _parse_hex(vmap[f"--sched-status-{st}"]),
+                        _parse_hex(vmap[f"--sched-status-{st}-bg"]),
+                    )
+                    self.assertGreaterEqual(
+                        dot_ratio,
+                        3.0,
+                        f"{theme} {st} dot contrast {dot_ratio:.2f}:1 < 3.0:1",
+                    )
+
+        # Neutral 'all' chip & #schedActiveBotsToggle use KLIC selected cobalt active state
+        m_all_act = re.search(
+            r'\.sched-filter-chip\[data-sched-status-filter="all"\]\[aria-pressed="true"\]\{([^}]+)\}',
+            sched_css,
+        )
+        self.assertIsNotNone(m_all_act)
+        assert m_all_act is not None
+        self.assertIn("background:var(--klic-selected)", m_all_act.group(1))
+        self.assertIn("color:var(--sched-accent)", m_all_act.group(1))
+
+        m_toggle_act = re.search(r'\.sched-active-toggle\[aria-pressed="true"\]\{([^}]+)\}', sched_css)
+        self.assertIsNotNone(m_toggle_act)
+        assert m_toggle_act is not None
+        self.assertIn("background:var(--klic-selected)", m_toggle_act.group(1))
+        self.assertIn("color:var(--sched-accent)", m_toggle_act.group(1))
+
+        # Zone C GPU rule: ZERO transitions on background/color/border/filter/all in schedule CSS
+        for m in re.finditer(r"transition\s*:\s*([^;}]+)", sched_css):
+            tr = m.group(1).strip()
+            if tr.startswith("none"):
+                continue
+            self.assertNotRegex(
+                tr,
+                r"\b(all|background|color|border|filter|width|height|left|right|top|bottom|margin|padding)\b",
+            )
+            for ms in re.finditer(r"(\d+)ms", tr):
+                self.assertLessEqual(int(ms.group(1)), 150)
+
+    def test_klic_design_system_tokens_typography_and_wcag_aa_contrast(self) -> None:
+        style_m = re.search(r"<style>([\s\S]*?)</style>", self.html, re.IGNORECASE)
+        self.assertIsNotNone(style_m)
+        assert style_m is not None
+        css = style_m.group(1)
+
+        m_dark = re.search(r":root\{([^}]+)\}", css)
+        m_light = re.search(r':root\[data-theme="light"\]\{([^}]+)\}', css)
+        self.assertIsNotNone(m_dark)
+        self.assertIsNotNone(m_light)
+        assert m_dark is not None and m_light is not None
+        dark = _parse_root_vars(m_dark.group(1))
+        light = _parse_root_vars(m_light.group(1))
+
+        expected_light = {
+            "--bg": "#fbfcfe",
+            "--panel": "#ffffff",
+            "--card": "#ffffff",
+            "--panel-2": "#f5f7fb",
+            "--klic-soft": "#f5f7fb",
+            "--klic-selected": "#eaf0fb",
+            "--klic-grid": "#dce4f0",
+            "--text": "#132c46",
+            "--muted": "#52657b",
+            "--soft": "#334d68",
+            "--border": "#dfe5ee",
+            "--accent": "#245fc2",
+            "--klic-primary-ink": "#ffffff",
+            "--kt-bg": "#b2c7d9",
+        }
+        for tok, val in expected_light.items():
+            with self.subTest(light_token=tok):
+                self.assertEqual(light.get(tok), val)
+
+        expected_dark = {
+            "--bg": "#101722",
+            "--panel": "#172132",
+            "--card": "#172132",
+            "--panel-2": "#1d2b40",
+            "--klic-soft": "#1d2b40",
+            "--klic-selected": "#20365c",
+            "--klic-grid": "#30435f",
+            "--text": "#e8eef8",
+            "--muted": "#a8b6cc",
+            "--soft": "#c2d0e4",
+            "--border": "#31425c",
+            "--accent": "#91b6ff",
+            "--klic-primary-ink": "#132c46",
+            "--r-card": "18px",
+            "--r-dialog": "24px",
+            "--r-sheet": "26px",
+        }
+        for tok, val in expected_dark.items():
+            with self.subTest(dark_token=tok):
+                self.assertEqual(dark.get(tok), val)
+
+        # KLIC typography & shadows
+        for font_name in ('"Inter"', '"Pretendard"', '"Noto Sans KR"'):
+            self.assertIn(font_name, dark.get("--font-sans", ""))
+        self.assertIn("font:13px/1.5 var(--font-sans)", css)
+        for vmap in (dark, light):
+            self.assertIn("--klic-shadow", vmap)
+            self.assertIn("--klic-shadow-sm", vmap)
+
+        # WCAG AA >= 4.5:1 on KLIC accents, inks, and surfaces in both themes
+        for theme, vmap in (("dark", dark), ("light", light)):
+            pairs = (
+                ("--text", "--bg"),
+                ("--text", "--panel"),
+                ("--text", "--panel-2"),
+                ("--text", "--klic-selected"),
+                ("--soft", "--panel"),
+                ("--soft", "--panel-2"),
+                ("--muted", "--panel"),
+                ("--muted", "--panel-2"),
+                ("--accent", "--panel"),
+                ("--accent", "--klic-selected"),
+                ("--klic-primary-ink", "--accent"),
+            )
+            for fg_tok, bg_tok in pairs:
+                with self.subTest(theme=theme, fg=fg_tok, bg=bg_tok):
+                    ratio = _contrast(_parse_hex(vmap[fg_tok]), _parse_hex(vmap[bg_tok]))
+                    self.assertGreaterEqual(
+                        ratio,
+                        4.5,
+                        f"{theme} {fg_tok}({vmap[fg_tok]}) on {bg_tok}({vmap[bg_tok]}) = {ratio:.2f}:1 < 4.5:1",
+                    )
+
+        # Schedule KLIC accent parity & primary ink contrast
+        css_start = self.html.index(":root{\n --sched-accent:")
+        sched_css = self.html[css_start : self.html.index("</style>", css_start)]
+        sched_dark = _parse_root_vars(re.search(r":root\{([^}]+)\}", sched_css).group(1))
+        sched_light = _parse_root_vars(re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css).group(1))
+        self.assertEqual(sched_dark["--sched-accent"], "#91b6ff")
+        self.assertEqual(sched_dark["--sched-accent-text"], "#132c46")
+        self.assertEqual(sched_light["--sched-accent"], "#245fc2")
+        self.assertEqual(sched_light["--sched-accent-text"], "#ffffff")
+        for theme, smap, rmap in (("dark", sched_dark, dark), ("light", sched_light, light)):
+            self.assertGreaterEqual(
+                _contrast(_parse_hex(smap["--sched-accent-text"]), _parse_hex(smap["--sched-accent"])),
+                4.5,
+            )
+            self.assertGreaterEqual(
+                _contrast(_parse_hex(smap["--sched-accent"]), _parse_hex(rmap["--klic-selected"])),
+                4.5,
+            )
 
     def test_required_schedule_dom_ids_aria_and_wiring_hooks(self) -> None:
         required_ids = (
