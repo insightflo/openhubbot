@@ -47,7 +47,10 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: usize = 5;
-const MAX_HISTORY_MESSAGES: usize = 16;
+const MAX_HISTORY_MESSAGES: usize = 24;
+const HISTORY_USER_COALESCE_WINDOW_MS: u64 = 20_000;
+const HISTORY_USER_COALESCE_MAX_FRAGMENTS: usize = 6;
+const HISTORY_MESSAGE_MAX_CHARS: usize = 1_500;
 
 /// One uncached read-only call deferred from a round's action loop for
 /// concurrent execution: the original call slots, the action, and its
@@ -2961,7 +2964,7 @@ fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> H
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 보고에 예정된 작업·마일스톤·완료·보류·이연이 언급되면 upsert_bot_schedule/update_bot_schedule_status로 일정표를 최신화하세요. 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수입니다.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 보고에 예정된 작업·마일스톤·완료·보류·이연이 언급되면 upsert_bot_schedule/update_bot_schedule_status로 일정표를 최신화하세요. 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수입니다.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
@@ -3979,8 +3982,16 @@ fn neutralize_history_execution_boilerplate(text: &str) -> String {
     clip_chars(&outcomes.join("\n"), MAX_NEUTRALIZED_CHARS)
 }
 
+struct HistoryRow {
+    idx: usize,
+    id: Option<i64>,
+    text: String,
+    is_assistant: bool,
+    sent_at: Option<u64>,
+}
+
 fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
-    let mut filtered: Vec<(usize, Option<i64>, String, bool)> = rows
+    let mut filtered: Vec<HistoryRow> = rows
         .iter()
         .enumerate()
         .filter(|(_, row)| is_hubbot_history_row(row))
@@ -3995,45 +4006,80 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
             if text.is_empty() {
                 return None;
             }
-            Some((
+            Some(HistoryRow {
                 idx,
-                row_numeric_id(row),
+                id: row_numeric_id(row),
                 text,
-                history_row_is_assistant(row),
-            ))
+                is_assistant: history_row_is_assistant(row),
+                sent_at: memory_row_timestamp(row.get("sent_at")),
+            })
         })
         .collect();
-    if filtered.iter().any(|(_, id, _, _)| id.is_some()) {
-        filtered.sort_by_key(|(idx, id, _, _)| (id.is_some(), id.unwrap_or(0), *idx));
+    if filtered.iter().any(|row| row.id.is_some()) {
+        filtered.sort_by_key(|row| (row.id.is_some(), row.id.unwrap_or(0), row.idx));
     }
     // Pair-drop intermediate confirmation prompts together with the bare
     // user acknowledgement (or cancellation) that immediately follows, over
     // the FULL ordered rows and BEFORE the window slice, so a window-edge
     // orphan ack is dropped too. Any other kept row resets the pairing.
-    let mut kept: Vec<(&str, bool)> = Vec::with_capacity(filtered.len());
+    let mut kept: Vec<(&str, bool, Option<u64>)> = Vec::with_capacity(filtered.len());
     let mut prev_was_conf_prompt = false;
-    for (_, _, text, is_assistant) in &filtered {
+    for row in &filtered {
         // Automated work-session system rows never pollute ChatSession
         // history: completion cards and interim detach notices are plumbing,
         // not conversation.
-        if *is_assistant && is_work_session_system_row(text) {
+        if row.is_assistant && is_work_session_system_row(&row.text) {
             prev_was_conf_prompt = false;
             continue;
         }
-        if *is_assistant && is_history_confirmation_prompt(text) {
+        if row.is_assistant && is_history_confirmation_prompt(&row.text) {
             prev_was_conf_prompt = true;
             continue;
         }
-        if !*is_assistant && prev_was_conf_prompt && (is_confirm_text(text) || is_cancel_text(text))
+        if !row.is_assistant
+            && prev_was_conf_prompt
+            && (is_confirm_text(&row.text) || is_cancel_text(&row.text))
         {
             prev_was_conf_prompt = false;
             continue;
         }
-        kept.push((text.as_str(), *is_assistant));
+        kept.push((row.text.as_str(), row.is_assistant, row.sent_at));
         prev_was_conf_prompt = false;
     }
-    let start = kept.len().saturating_sub(MAX_HISTORY_MESSAGES);
-    kept[start..]
+    // Coalesce consecutive User STT fragments within 20s (up to 6 fragments
+    // per turn) BEFORE slicing to MAX_HISTORY_MESSAGES so rapid split voice
+    // turns do not evict earlier context. Rows lacking `sent_at` are never
+    // merged so synthetic fixtures without timestamps stay unaffected.
+    let mut coalesced: Vec<(String, bool)> = Vec::with_capacity(kept.len());
+    let mut last_user_ts: Option<u64> = None;
+    let mut merged_user_fragments: usize = 0;
+    for (text, is_assistant, sent_at) in kept {
+        if is_assistant {
+            coalesced.push((text.to_owned(), true));
+            last_user_ts = None;
+            merged_user_fragments = 0;
+            continue;
+        }
+        let can_merge = match (last_user_ts, sent_at) {
+            (Some(prev_ts), Some(curr_ts)) => {
+                merged_user_fragments < HISTORY_USER_COALESCE_MAX_FRAGMENTS
+                    && curr_ts.abs_diff(prev_ts) <= HISTORY_USER_COALESCE_WINDOW_MS
+            }
+            _ => false,
+        };
+        if let (true, Some((prev_text, false))) = (can_merge, coalesced.last_mut()) {
+            prev_text.push('\n');
+            prev_text.push_str(text);
+            last_user_ts = sent_at;
+            merged_user_fragments += 1;
+            continue;
+        }
+        coalesced.push((text.to_owned(), false));
+        last_user_ts = sent_at;
+        merged_user_fragments = 1;
+    }
+    let start = coalesced.len().saturating_sub(MAX_HISTORY_MESSAGES);
+    coalesced[start..]
         .iter()
         .map(|(text, is_assistant)| {
             // Assistant execution-batch rows are neutralized so no
@@ -4043,9 +4089,9 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
             let owned = if *is_assistant {
                 neutralize_history_execution_boilerplate(text)
             } else {
-                (*text).to_owned()
+                text.clone()
             };
-            let clipped = clip_chars(&owned, 1_500);
+            let clipped = clip_chars(&owned, HISTORY_MESSAGE_MAX_CHARS);
             if *is_assistant {
                 LlmMessage::assistant(clipped)
             } else {
@@ -5072,7 +5118,7 @@ mod tests {
             json!({"id": 998, "room_id": "grp:ops", "from_id": "human", "text": "그룹방 누수"}),
             json!({"id": 997, "room_id": "task:42", "from_id": "bot2", "text": "업무방 누수"}),
         ];
-        for id in (1..=20).rev() {
+        for id in (1..=28).rev() {
             desc_rows.push(json!({
                 "id": id,
                 "room_id": HUBBOT_ROOM_ID,
@@ -5081,12 +5127,12 @@ mod tests {
             }));
         }
         let parsed = history_messages(&desc_rows);
-        assert_eq!(parsed.len(), 16);
+        assert_eq!(parsed.len(), 24);
         assert_eq!(parsed[0].content, "hubbot-msg-5");
         assert_eq!(parsed[0].role, crate::llm::LlmRole::User);
         assert_eq!(parsed[1].content, "hubbot-msg-6");
         assert_eq!(parsed[1].role, crate::llm::LlmRole::Assistant);
-        assert_eq!(parsed[15].content, "hubbot-msg-20");
+        assert_eq!(parsed[23].content, "hubbot-msg-28");
         assert!(parsed.iter().all(|msg| !msg.content.contains("누수")));
 
         // Verify role-tagged recentHubBotHistory rows preserve assistant/user roles.
@@ -6065,10 +6111,11 @@ mod tests {
 
     #[test]
     fn history_messages_drops_window_edge_orphan_ack() {
-        // 16 fillers, then a confirmation prompt whose card falls outside the
-        // 16-row window, then a bare ack. Pair-drop runs BEFORE the window
-        // slice, so the orphan trailing ack must disappear too.
-        let mut rows: Vec<Value> = (1..=16)
+        // MAX_HISTORY_MESSAGES (24) fillers, then a confirmation prompt whose
+        // card falls outside the 24-row window, then a bare ack. Pair-drop
+        // runs BEFORE the window slice, so the orphan trailing ack must
+        // disappear too.
+        let mut rows: Vec<Value> = (1..=MAX_HISTORY_MESSAGES)
             .map(|id| hubbot_row("user", &format!("filler-{id}")))
             .collect();
         rows.push(hubbot_row(
@@ -6077,12 +6124,141 @@ mod tests {
         ));
         rows.push(hubbot_row("user", "확인"));
         let parsed = history_messages(&rows);
-        assert_eq!(parsed.len(), 16, "{parsed:?}");
-        assert_eq!(parsed[15].content, "filler-16");
+        assert_eq!(parsed.len(), MAX_HISTORY_MESSAGES, "{parsed:?}");
+        assert_eq!(
+            parsed[MAX_HISTORY_MESSAGES - 1].content,
+            format!("filler-{MAX_HISTORY_MESSAGES}")
+        );
         assert!(
             !parsed.iter().any(|msg| msg.content == "확인"),
             "orphan bare ack must be dropped: {parsed:?}"
         );
+    }
+
+    #[test]
+    fn history_messages_coalesces_rapid_user_stt_fragments_before_window_slice() {
+        // 23 earlier turns + 3 rapid STT user fragments within 8s = 26 raw rows.
+        // Because coalescing runs BEFORE the 24-message window slice, the 3
+        // fragments collapse into 1 User message and turn #1 is NOT evicted.
+        let mut rows: Vec<Value> = (1..=23)
+            .map(|id| {
+                json!({
+                    "id": id,
+                    "role": if id % 2 == 0 { "assistant" } else { "user" },
+                    "content": format!("turn-{id}"),
+                    "sent_at": format!("2026-12-15T08:00:{:02}Z", id)
+                })
+            })
+            .collect();
+        // Force turn-23 to be assistant-preceded or distinct by spacing >20s
+        // before the STT burst so turn-23 stays separate from the burst.
+        rows.push(json!({
+            "id": 24,
+            "role": "user",
+            "content": "첫 번째 음성 조각",
+            "sent_at": "2026-12-15T08:05:00Z"
+        }));
+        rows.push(json!({
+            "id": 25,
+            "role": "user",
+            "content": "두 번째 음성 조각",
+            "sent_at": "2026-12-15T08:05:04Z"
+        }));
+        rows.push(json!({
+            "id": 26,
+            "role": "user",
+            "content": "세 번째 음성 조각",
+            "sent_at": "2026-12-15T08:05:08Z"
+        }));
+
+        let parsed = history_messages(&rows);
+        assert_eq!(parsed.len(), 24, "{parsed:?}");
+        assert_eq!(parsed[0].content, "turn-1");
+        assert_eq!(parsed[22].content, "turn-23");
+        assert_eq!(parsed[23].role, crate::llm::LlmRole::User);
+        assert_eq!(
+            parsed[23].content,
+            "첫 번째 음성 조각\n두 번째 음성 조각\n세 번째 음성 조각"
+        );
+
+        // Numeric epoch ms timestamps also coalesce and respect the 6-fragment cap.
+        let burst: Vec<Value> = (1..=7)
+            .map(|i| {
+                json!({
+                    "id": i,
+                    "role": "user",
+                    "content": format!("frag-{i}"),
+                    "sent_at": 1_700_000_000_000u64 + (i as u64) * 2_000
+                })
+            })
+            .collect();
+        let burst_parsed = history_messages(&burst);
+        assert_eq!(burst_parsed.len(), 2, "{burst_parsed:?}");
+        assert_eq!(
+            burst_parsed[0].content,
+            "frag-1\nfrag-2\nfrag-3\nfrag-4\nfrag-5\nfrag-6"
+        );
+        assert_eq!(burst_parsed[1].content, "frag-7");
+    }
+
+    #[test]
+    fn history_messages_does_not_coalesce_user_rows_over_20s_or_missing_timestamps() {
+        // >20s apart must NOT merge; exact 20s boundary DOES merge.
+        let spaced = vec![
+            json!({"id": 1, "role": "user", "content": "먼저 말함", "sent_at": "2026-12-15T08:10:00Z"}),
+            json!({"id": 2, "role": "user", "content": "20초 경계", "sent_at": "2026-12-15T08:10:20Z"}),
+            json!({"id": 3, "role": "user", "content": "21초 뒤", "sent_at": "2026-12-15T08:10:41Z"}),
+        ];
+        let parsed_spaced = history_messages(&spaced);
+        assert_eq!(parsed_spaced.len(), 2, "{parsed_spaced:?}");
+        assert_eq!(parsed_spaced[0].content, "먼저 말함\n20초 경계");
+        assert_eq!(parsed_spaced[1].content, "21초 뒤");
+
+        // Missing `sent_at` on either row must NOT merge.
+        let missing_ts = vec![
+            json!({"id": 1, "role": "user", "content": "타임스탬프 없음 1"}),
+            json!({"id": 2, "role": "user", "content": "타임스탬프 없음 2"}),
+            json!({"id": 3, "role": "user", "content": "타임스탬프 있음", "sent_at": "2026-12-15T08:10:00Z"}),
+            json!({"id": 4, "role": "user", "content": "다시 없음"}),
+        ];
+        let parsed_missing = history_messages(&missing_ts);
+        assert_eq!(parsed_missing.len(), 4, "{parsed_missing:?}");
+        assert_eq!(parsed_missing[0].content, "타임스탬프 없음 1");
+        assert_eq!(parsed_missing[1].content, "타임스탬프 없음 2");
+        assert_eq!(parsed_missing[2].content, "타임스탬프 있음");
+        assert_eq!(parsed_missing[3].content, "다시 없음");
+    }
+
+    #[test]
+    fn history_messages_clamps_coalesced_user_text_to_1500_chars() {
+        let chunk_a = "가".repeat(700);
+        let chunk_b = "나".repeat(700);
+        let chunk_c = "다".repeat(700);
+        let rows = vec![
+            json!({"id": 1, "role": "user", "content": chunk_a, "sent_at": "2026-12-15T08:20:00Z"}),
+            json!({"id": 2, "role": "user", "content": chunk_b, "sent_at": "2026-12-15T08:20:03Z"}),
+            json!({"id": 3, "role": "user", "content": chunk_c, "sent_at": "2026-12-15T08:20:06Z"}),
+        ];
+        let parsed = history_messages(&rows);
+        assert_eq!(parsed.len(), 1, "{parsed:?}");
+        assert!(parsed[0].content.contains('\n'));
+        assert!(parsed[0].content.ends_with('…'));
+        assert_eq!(parsed[0].content.chars().count(), 1_501);
+    }
+
+    #[test]
+    fn bot_report_digestion_job_input_includes_contradiction_supersession_rule() {
+        let reports = vec![BotReportInput {
+            bot_id: "bot-alpha".to_owned(),
+            bot_name: "알파봇".to_owned(),
+            text: "플랫폼 제약으로 기존 자동 전송 규칙은 실행 불가입니다.".to_owned(),
+            room_id: Some("direct:bot-alpha".to_owned()),
+            report_message_id: Some(777),
+        }];
+        let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
+        assert!(job_input.prompt.contains("7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요."));
+        assert!(!job_input.prompt.contains("delete_shared_memory"));
+        assert!(!job_input.prompt.contains("save_shared_memory"));
     }
 
     #[test]
