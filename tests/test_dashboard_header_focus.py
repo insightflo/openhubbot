@@ -16,6 +16,7 @@ DASHBOARD_PATH = ROOT / "dashboard.html"
 CORE_TOP_ACTION_IDS = [
     "openMessenger",
     "toggleBoard",
+    "toggleSchedule",
     "newPeer",
     "cmdPaletteBtn",
     "globalSearchBtn",
@@ -270,7 +271,7 @@ class DashboardHeaderFocusTests(unittest.TestCase):
 
     def test_top_actions_decluttered_to_core_controls_and_single_primary_cta(self) -> None:
         top_ids = [b.get("id", "") for b in self.parsed.top_bar_buttons]
-        self.assertLessEqual(len(top_ids), 7, f"Expected <= 7 direct top-bar controls, got {len(top_ids)}: {top_ids}")
+        self.assertLessEqual(len(top_ids), 8, f"Expected <= 8 direct top-bar controls, got {len(top_ids)}: {top_ids}")
         self.assertEqual(top_ids, CORE_TOP_ACTION_IDS)
 
         # Single visual focal hierarchy: ONLY #newPeer has .primary in top bar

@@ -418,7 +418,7 @@ class KubaiGlobalWebStaticTests(unittest.TestCase):
         # Audit .topline buttons: inline Kubai line-duo SVGs + explicit aria-label
         top_audit = _SurfaceButtonAudit()
         top_audit.feed(surfaces["topline"])
-        for bid in ("openMessenger", "toggleBoard", "newPeer", "globalSearchBtn", "moreToolsBtn", "mobileMenuBtn"):
+        for bid in ("openMessenger", "toggleBoard", "toggleSchedule", "newPeer", "globalSearchBtn", "moreToolsBtn", "mobileMenuBtn"):
             with self.subTest(topline_btn=bid):
                 btn = top_audit.buttons[bid]
                 self.assertTrue(btn["attrs"].get("aria-label", "").strip())
