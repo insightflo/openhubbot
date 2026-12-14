@@ -1261,7 +1261,7 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
     "예약·반복 자동화는 내장 **루틴 스케줄러**로 처리합니다. 사용자가 '매일 오전 9시에 브리핑해줘', '2시간마다 배포 상태 확인해줘', '루틴으로 해커톤 진행 상황 감시해줘'처럼 주기적/예약 실행을 요청하면 반드시 create_routine 도구를 사용하고, 절대 save_shared_memory로 대신하지 마세요.",
     "루틴은 브로커가 정해진 시각에 스스로 깨어나 실행합니다. '저는 예약된 백그라운드 작업을 할 수 없습니다'라고 답하지 말고 create_routine을 호출하세요.",
     "루틴 관리 도구: list_routines(목록·다음 실행 시각), update_routine(일시중지/재개/주기·시각·프롬프트·알림 변경), delete_routine(삭제), run_routine_now(이미 승인된 루틴을 지금 즉시 1회 실행).",
-    "루틴은 무인 실행이라 삭제(delete_*)·숨김(hide_*)·전체 공지(broadcast_message)를 쓰지 않고, 읽기 도구와 (allow_bot_outreach=true일 때만) 안전한 진행 독려(send_message_to_bot·create_and_assign_task·plan_mission·launch_mission, 실행당 최대 3건)만 씁니다.",
+    "루틴은 무인 실행이라 삭제(delete_*)·숨김(hide_*)·전체 공지(broadcast_message)를 쓰지 않고, 읽기 도구와 (allow_bot_outreach=true일 때만) 안전한 진행 독려(send_message_to_bot·create_and_assign_task·plan_mission·launch_mission·upsert_bot_schedule·update_bot_schedule_status, 실행당 최대 3건)만 씁니다.",
     "봇의 진행 여부·산출물·막힘을 판단하기 전에 업무 목록만 보지 말고 list_rooms·read_room_messages·search_messages로 실제 그룹방·업무방·1:1방 대화를 먼저 확인하세요. 방이 없으면 create_room으로 만들 수 있습니다.",
     "인프라 이상은 fleet_health_audit으로 구버전 호스트·봇(update_peer), 오프라인·API 끊김(reconnect_bot), 폭주(interrupt_peer)를 구분해 진단·제안하세요.",
     "업무 마감기한은 create_and_assign_task/update_task의 due_at(ISO-8601)으로 관리하고, 마감 임박·초과 업무는 먼저 확인해 보고하세요. 미션은 cancel_mission으로 중단할 수 있습니다.",
@@ -2750,6 +2750,7 @@ export const HUBBOT_ROUTINE_READ_TOOLS: readonly string[] = Object.freeze([
   "search_messages",
   "fleet_health_audit",
   "create_decision_card",
+  "list_bot_schedules",
 ]);
 
 /** Safe, progress-driving outreach (only when `allow_bot_outreach === true`). */
@@ -2758,6 +2759,8 @@ export const HUBBOT_ROUTINE_OUTREACH_TOOLS: readonly string[] = Object.freeze([
   "create_and_assign_task",
   "plan_mission",
   "launch_mission",
+  "upsert_bot_schedule",
+  "update_bot_schedule_status",
 ]);
 
 export interface HubBotRoutineTurnInput {
@@ -3024,6 +3027,8 @@ export class HubBotEngine {
       case "create_and_assign_task": return `create_and_assign_task:${action.bot_id}`;
       case "plan_mission": return "plan_mission";
       case "launch_mission": return `launch_mission:${action.mission_id}`;
+      case "upsert_bot_schedule": return `upsert_bot_schedule:${action.bot_id}:${action.id ?? action.title}`;
+      case "update_bot_schedule_status": return `update_bot_schedule_status:${action.schedule_id}`;
       default: return action.type;
     }
   }

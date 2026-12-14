@@ -147,6 +147,9 @@ class MockRustSidecar:
                         payload = dict(outer.bot_report_payload)
                     self._json(status, payload)
                     return
+                if parsed.path == "/internal/turn":
+                    self._json(200, {"ok": True, "text": "확인했습니다."})
+                    return
                 self._json(404, {"ok": False, "error": "not_found"})
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -456,7 +459,7 @@ class InternalContextDietTests(MightyOpsTestCase):
         # Hide 40 of the 44 completed task rooms.
         status, payload = self.request("PUT", "/api/rooms/hidden", {"hidden_room_ids": done_rooms[:40]})
         self.assertEqual(status, 200, payload)
-        # 100 cross-room messages (noise) + 15 direct:hubbot messages (signal).
+        # 100 cross-room messages (noise) + 28 direct:hubbot messages (signal).
         self.sqlite_many(
             "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id) "
             "VALUES (?, ?, ?, ?, 1, NULL, 'peer', NULL, ?, NULL)",
@@ -467,7 +470,7 @@ class InternalContextDietTests(MightyOpsTestCase):
                 for i in range(100)
             ],
         )
-        for i in range(14):
+        for i in range(27):
             self.insert_message(human, "hubbot", f"직접 대화 {i}", "direct:hubbot")
         # The newest direct:hubbot message carries an oversized text body.
         self.insert_message(human, "hubbot", "긴 직접 메시지 " + "x" * 600, "direct:hubbot")
@@ -485,10 +488,10 @@ class InternalContextDietTests(MightyOpsTestCase):
         status, context = self.request("GET", "/api/hubbot/internal/context")
         self.assertEqual(status, 200, context)
 
-        # recent_messages: ONLY the last 12 direct:hubbot messages, clipped.
+        # recent_messages: ONLY the last 24 direct:hubbot messages, clipped.
         recent = context["recent_messages"]
         self.assertTrue(recent)
-        self.assertLessEqual(len(recent), 12)
+        self.assertEqual(len(recent), 24)
         self.assertTrue(all(m.get("room_id") == "direct:hubbot" for m in recent), recent)
         for message in recent:
             self.assertLessEqual(len(str(message.get("text", ""))), 320, message)
@@ -499,11 +502,11 @@ class InternalContextDietTests(MightyOpsTestCase):
         for message in recent:
             self.assertNotIn("noise message", str(message.get("text", "")))
             self.assertNotIn("noise reply", str(message.get("text", "")))
-        # Exactly the last 12 of the 15 direct messages (ids, newest-first).
+        # Exactly the last 24 of the 28 direct messages (ids, newest-first).
         last_ids = [
             int(row[0])
             for row in self.sqlite_all(
-                "SELECT id FROM messages WHERE room_id = 'direct:hubbot' ORDER BY id DESC LIMIT 12"
+                "SELECT id FROM messages WHERE room_id = 'direct:hubbot' ORDER BY id DESC LIMIT 24"
             )
         ]
         self.assertEqual([m["id"] for m in recent], last_ids)
@@ -727,7 +730,7 @@ class InternalContextDietTests(MightyOpsTestCase):
 
     def test_context_diet_loaded_hub_stays_well_under_50kb(self) -> None:
         """A realistic loaded hub (28 peers, 14 dossiers, 15 active memories,
-        9 tasks, 12 direct messages, 3 routines, 15 schedules) must stay well
+        9 tasks, 24 direct messages, 3 routines, 15 schedules) must stay well
         under 50KB on /api/hubbot/internal/context while preserving every
         essential field and leaving all public endpoints untouched.
         """
@@ -806,8 +809,8 @@ class InternalContextDietTests(MightyOpsTestCase):
             )
             task_ids.append(task["id"])
 
-        for i in range(12):
-            text = (f"직접 대화 메시지 {i:02d} " + "context-check-" * 40) if i >= 10 else f"direct chat message #{i:02d}: check fleet status"
+        for i in range(24):
+            text = (f"직접 대화 메시지 {i:02d} " + "context-check-" * 40) if i >= 22 else f"direct chat message #{i:02d}: check fleet status"
             self.insert_message(
                 human if i % 2 == 0 else "hubbot",
                 "hubbot" if i % 2 == 0 else human,
@@ -936,7 +939,7 @@ class InternalContextDietTests(MightyOpsTestCase):
             self.assertNotIn("quiet_hours_end", routine)
 
         # Gate-1 #6: recent_messages omit null/empty from_alias & reply_to_id, clip text <= 320.
-        self.assertEqual(len(context["recent_messages"]), 12)
+        self.assertEqual(len(context["recent_messages"]), 24)
         for message in context["recent_messages"]:
             self.assertLessEqual(len(message["text"]), 320)
             if "from_alias" in message:
@@ -962,6 +965,42 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertEqual(status, 200, routines_pub)
         sample_routine = next(r for r in routines_pub["routines"] if r["id"] == routine_ids[0])
         self.assertGreater(len(sample_routine["prompt"]), 300)
+
+    def test_recent_direct_messages_excludes_transient_fillers_before_slicing_24(self) -> None:
+        human = self.create_peer("OwnerFiller", "human")
+        fillers = [
+            "확인·처리할 항목이 많아 별도 작업 세션(#41)으로 이어서 진행할게요.",
+            "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요.",
+            "작업을 끊지 않고 계속 진행 중입니다.",
+            "끊지 않고 계속 확인 중이에요.",
+        ]
+        # Insert 26 genuine messages interleaved with 8 transient filler rows.
+        for i in range(26):
+            self.insert_message(
+                human if i % 2 == 0 else "hubbot",
+                "hubbot" if i % 2 == 0 else human,
+                f"실제 대화 메시지 #{i:02d}",
+                "direct:hubbot",
+            )
+            if i >= 18:
+                self.insert_message("hubbot", human, fillers[i % len(fillers)], "direct:hubbot")
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        recent = context["recent_messages"]
+        self.assertEqual(len(recent), 24)
+        for message in recent:
+            for marker in (
+                "확인·처리할 항목이 많아 별도 작업 세션",
+                "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요",
+                "작업을 끊지 않고 계속 진행 중",
+                "끊지 않고 계속 확인 중",
+            ):
+                self.assertNotIn(marker, message["text"])
+        # Because fillers were excluded BEFORE slicing, all 24 slots carry genuine
+        # messages #25 down to #02 (newest-first).
+        self.assertEqual(recent[0]["text"], "실제 대화 메시지 #25")
+        self.assertEqual(recent[-1]["text"], "실제 대화 메시지 #02")
 
 
 class RoomMessageSearchTests(MightyOpsTestCase):
@@ -1582,6 +1621,58 @@ class BotReportDigestionTests(MightyOpsTestCase):
         )
         self.assertEqual(len(relay), 1)
         self.assertIn("완료했습니다", relay[0]["text"])
+
+    def test_rust_turn_history_sends_24_clean_entries_with_id_and_sent_at(self) -> None:
+        human = self.create_peer("ceo", role="human")
+        fillers = [
+            "확인·처리할 항목이 많아 별도 작업 세션(#77)으로 이어서 진행할게요.",
+            "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요.",
+            "작업을 끊지 않고 계속 진행 중입니다.",
+            "끊지 않고 계속 확인 중입니다.",
+        ]
+        # Seed 25 genuine messages interleaved with transient fillers.
+        for i in range(25):
+            self.insert_message(
+                human if i % 2 == 0 else "hubbot",
+                "hubbot" if i % 2 == 0 else human,
+                f"히스토리 본문 #{i:02d}",
+                "direct:hubbot",
+            )
+            if i >= 17:
+                self.insert_message("hubbot", human, fillers[i % len(fillers)], "direct:hubbot")
+
+        status, sent = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": human, "to_id": "hubbot", "room_id": "direct:hubbot", "text": "지금 상태 알려줘"},
+        )
+        self.assertEqual(status, 201, sent)
+
+        turns = _wait_for(
+            lambda: self.rust.received("POST", "/internal/turn"),
+            timeout=5.0,
+            description="Rust /internal/turn history payload",
+        )
+        history = turns[0]["body"]["history"]
+        self.assertEqual(len(history), 24, history)
+        # Chronological order (oldest -> newest), ending with the just-sent prompt.
+        ids = [entry["id"] for entry in history]
+        self.assertEqual(ids, sorted(ids))
+        self.assertEqual(history[-1]["content"], "지금 상태 알려줘")
+        self.assertEqual(history[0]["content"], "히스토리 본문 #02")
+        for entry in history:
+            self.assertIsInstance(entry.get("id"), int)
+            self.assertGreater(entry["id"], 0)
+            self.assertIsInstance(entry.get("sent_at"), str)
+            self.assertTrue(entry["sent_at"].strip())
+            self.assertIn(entry.get("role"), ("user", "assistant"))
+            for marker in (
+                "확인·처리할 항목이 많아 별도 작업 세션",
+                "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요",
+                "작업을 끊지 않고 계속 진행 중",
+                "끊지 않고 계속 확인 중",
+            ):
+                self.assertNotIn(marker, entry["content"])
 
 
 class BunRuntimeWithSidecarTests(MightyOpsTestCase):

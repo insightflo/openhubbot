@@ -712,6 +712,166 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         contents = " ".join(str(message.get("content") or "") for message in tool_messages)
         self.assertIn("허용되지 않습니다", contents)
 
+    def test_readonly_routine_can_list_bot_schedules_but_cannot_mutate_or_delete(self) -> None:
+        self.create_peer("Owner", "human")
+        bot = self.create_peer("SchedBot")
+        st, created = self.request(
+            "POST",
+            "/api/schedules",
+            {
+                "bot_id": bot,
+                "theme": "릴리스",
+                "title": "정기 배포 점검",
+                "why": "장애 예방",
+                "scheduled_at": "2026-12-20T09:00:00.000Z",
+                "duration_min": 30,
+            },
+        )
+        self.assertEqual(st, 201, created)
+        schedule_id = int(created["schedule"]["id"])
+
+        routine = self.create_routine(
+            {
+                "title": "일정 읽기 전용 점검",
+                "prompt": "봇 일정을 조회하고 변경은 하지 마세요",
+                "allow_bot_outreach": False,
+            }
+        )
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_calls(
+                    [
+                        ("call_list", "list_bot_schedules", {"bot_id": bot}),
+                        (
+                            "call_upsert",
+                            "upsert_bot_schedule",
+                            {
+                                "bot_id": bot,
+                                "theme": "릴리스",
+                                "title": "무단 일정 등록",
+                                "why": "테스트",
+                                "scheduled_at": "2026-12-20T11:00:00.000Z",
+                            },
+                        ),
+                        ("call_delete", "delete_bot_schedule", {"schedule_id": schedule_id}),
+                    ]
+                ),
+                _openai_text("봇 일정 1건을 확인했습니다."),
+            ]
+        )
+        self.use_mock_llm(mock)
+
+        status, body = self.run_routine(routine["id"])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["run"]["status"], "ok")
+        self.assertIn("list_bot_schedules", body["run"]["actions"])
+        self.assertFalse(any(a.startswith("upsert_bot_schedule") for a in body["run"]["actions"]))
+        self.assertFalse(any(a.startswith("delete_bot_schedule") for a in body["run"]["actions"]))
+
+        tool_by_id = {
+            msg.get("tool_call_id"): json.loads(str(msg.get("content") or "{}"))
+            for msg in (mock.requests[-1].get("messages") or [])
+            if msg.get("role") == "tool"
+        }
+        self.assertTrue(tool_by_id["call_list"]["ok"], tool_by_id["call_list"])
+        self.assertIn("정기 배포 점검", str(tool_by_id["call_list"].get("message")))
+        self.assertFalse(tool_by_id["call_upsert"]["ok"], tool_by_id["call_upsert"])
+        self.assertIn("허용되지 않습니다", str(tool_by_id["call_upsert"].get("error")))
+        self.assertFalse(tool_by_id["call_delete"]["ok"], tool_by_id["call_delete"])
+        self.assertIn("허용되지 않습니다", str(tool_by_id["call_delete"].get("error")))
+
+        # Schedule list still contains only the original schedule.
+        st_list, sched_list = self.request("GET", "/api/schedules")
+        self.assertEqual(st_list, 200, sched_list)
+        self.assertEqual([int(s["id"]) for s in sched_list["schedules"]], [schedule_id])
+
+    def test_outreach_routine_can_list_upsert_and_update_bot_schedules_while_delete_stays_blocked(self) -> None:
+        self.create_peer("Owner", "human")
+        bot = self.create_peer("SchedBot")
+        st, created = self.request(
+            "POST",
+            "/api/schedules",
+            {
+                "bot_id": bot,
+                "theme": "모니터링",
+                "title": "기존 장애 점검",
+                "why": "운영 안정성",
+                "scheduled_at": "2026-12-20T09:00:00.000Z",
+                "duration_min": 45,
+            },
+        )
+        self.assertEqual(st, 201, created)
+        existing_id = int(created["schedule"]["id"])
+
+        routine = self.create_routine(
+            {
+                "title": "일정 자동 조정",
+                "prompt": "봇 일정을 확인하고 새 일정을 등록 및 상태 갱신해줘",
+                "allow_bot_outreach": True,
+            }
+        )
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_calls(
+                    [
+                        ("call_list", "list_bot_schedules", {"bot_id": bot}),
+                        (
+                            "call_upsert",
+                            "upsert_bot_schedule",
+                            {
+                                "bot_id": bot,
+                                "theme": "배포",
+                                "title": "야간 카나리 검증",
+                                "why": "릴리스 사전 점검",
+                                "scheduled_at": "2026-12-20T14:00:00.000Z",
+                                "duration_min": 30,
+                            },
+                        ),
+                        (
+                            "call_status",
+                            "update_bot_schedule_status",
+                            {
+                                "schedule_id": existing_id,
+                                "status": "hold",
+                            },
+                        ),
+                        ("call_delete", "delete_bot_schedule", {"schedule_id": existing_id}),
+                    ]
+                ),
+                _openai_text("봇 일정을 갱신하고 야간 카나리 검증을 등록했습니다."),
+            ]
+        )
+        self.use_mock_llm(mock)
+
+        status, body = self.run_routine(routine["id"])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["run"]["status"], "ok")
+        actions = body["run"]["actions"]
+        self.assertIn("list_bot_schedules", actions)
+        self.assertIn(f"upsert_bot_schedule:{bot}:야간 카나리 검증", actions)
+        self.assertIn(f"update_bot_schedule_status:{existing_id}", actions)
+        self.assertFalse(any(a.startswith("delete_bot_schedule") for a in actions))
+
+        tool_by_id = {
+            msg.get("tool_call_id"): json.loads(str(msg.get("content") or "{}"))
+            for msg in (mock.requests[-1].get("messages") or [])
+            if msg.get("role") == "tool"
+        }
+        self.assertTrue(tool_by_id["call_list"]["ok"], tool_by_id["call_list"])
+        self.assertTrue(tool_by_id["call_upsert"]["ok"], tool_by_id["call_upsert"])
+        self.assertTrue(tool_by_id["call_status"]["ok"], tool_by_id["call_status"])
+        self.assertFalse(tool_by_id["call_delete"]["ok"], tool_by_id["call_delete"])
+        self.assertIn("허용되지 않습니다", str(tool_by_id["call_delete"].get("error")))
+
+        # DB reflects the created schedule and updated status, and original row was NOT deleted.
+        st_list, sched_list = self.request("GET", "/api/schedules")
+        self.assertEqual(st_list, 200, sched_list)
+        by_title = {s["title"]: s for s in sched_list["schedules"]}
+        self.assertIn("기존 장애 점검", by_title)
+        self.assertEqual(by_title["기존 장애 점검"]["status"], "hold")
+        self.assertIn("야간 카나리 검증", by_title)
+        self.assertEqual(by_title["야간 카나리 검증"]["bot_id"], bot)
+
     def test_manual_run_accepts_explicit_json_body(self) -> None:
         routine = self.create_routine({"title": "본문 허용", "prompt": "본문 있는 실행"})
         status, body = self.request("POST", f"/api/hubbot/routines/{routine['id']}/run", {})
