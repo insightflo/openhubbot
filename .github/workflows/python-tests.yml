@@ -32,6 +32,9 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
 
+      - name: Install linkedom for web DOM behavior tests
+        run: bun install -g linkedom && test -d "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/linkedom"
+
       - name: Install pytest
         run: python -m pip install --upgrade pip pytest
 
