@@ -21,7 +21,8 @@ pub struct HubBotBuiltinSkill {
     pub prompt: &'static str,
 }
 
-/// The eight built-in COO skills in stable registry order.
+/// The eleven built-in skills (eight COO skills plus three executive
+/// secretary skills) in stable registry order.
 pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
     HubBotBuiltinSkill {
         id: "pstack",
@@ -95,6 +96,33 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
         summary: "정기 감시 요청은 예약 루틴으로 등록하고, 마감 임박 업무와 봇의 결정 요청을 승인 카드로 수거해 결정 즉시 해당 봇에 회신합니다.",
         prompt: "정기 감시·반복 보고는 create_routine으로 예약하고, 마감(due_at) 임박 업무와 봇 보고의 결정 필요 항목은 선택지형 승인 카드로 올려 사람 결정 즉시 해당 봇·그룹방에 전달해 작업을 재개시킨다.",
     },
+    HubBotBuiltinSkill {
+        id: "executive_briefing",
+        name: "Executive Briefing (임원 브리핑·의사결정 정리)",
+        category: "executive",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "현재 사용자 시간대 기준으로 긴급·오늘 마감 → 사용자만 결정할 3건 이내(각 건 추천안 1줄) → 비서가 처리할 일 순으로 압축 보고하고 내부 개발 용어를 숨깁니다.",
+        prompt: "executive_briefing: 보고는 항상 사용자 현재 시간대(current_time) 기준으로 환산하고, [긴급·오늘 마감 → 사용자만 결정할 3건 이내(추천안 1줄 포함) → 내가 처리할 일 → 참고] 순으로 간결히 정리한다. 도시에·scope·폐루프·probe·백그라운드 작업 #N·무분별한 #메시지ID 나열을 금지하고 자연스러운 비서 어조로 답한다.",
+    },
+    HubBotBuiltinSkill {
+        id: "delegation_boundary",
+        name: "Delegation Boundary (비서 자율 vs 사용자 결정 경계)",
+        category: "executive",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "외부 인증·결제·계정/토큰·최종 방향 결정만 사용자에게 올리고, 봇 무응답 확인·보고 독촉·자체 상태 점검은 비서가 맡아 처리하거나 실행을 제안합니다.",
+        prompt: "delegation_boundary: 사용자 액션에는 본인인증·결제·토큰·계정·최종 의사결정만 올린다. 봇 무응답 핑·보고 독촉·자체 점검(ops_self_audit)·중복 기억 정리는 절대 사용자에게 떠넘기지 말고 직접 확인하거나 '제가 바로 진행할까요?'로 제안한다. 조회·요약 요청 중 임의로 발신 확인 카드를 끼워 넣지 않는다.",
+    },
+    HubBotBuiltinSkill {
+        id: "proactive_followthrough",
+        name: "Proactive Follow-through (마감 선제 챙김·선호 기억)",
+        category: "executive",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "당일·D-1 마감을 최상단으로 끌어올리고, 과거 경보·메모는 현재 실시간 상태와 대조해 이미 해결된 항목을 자동 제외하며 사용자 선호를 일관되게 지킵니다.",
+        prompt: "proactive_followthrough: 오늘·24시간 내 마감(due_at·메모 마감)은 보고 최상단에 강조하고, 과거 메모의 '오늘/내일'은 작성 시각 대비 현재 사용자 날짜로 재계산한다. 이미 해결·반영된 과거 경보나 승인 건은 최신 방 대화·ops_self_audit와 대조해 제외하고 사용자 선호·금지사항을 반복 질문하지 않는다.",
+    },
 ];
 
 fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
@@ -113,7 +141,7 @@ fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
 
 /// Render the compact active-skills prompt section within its hard character
 /// budget. An empty `enabled_ids` slice means the deployment never stored an
-/// explicit selection, so all eight built-ins are enabled by default.
+/// explicit selection, so all eleven built-ins are enabled by default.
 pub fn render_active_skills_section(enabled_ids: &[String]) -> String {
     let enabled = skill_ids_default_or_requested(enabled_ids);
     if enabled.is_empty() {
@@ -146,8 +174,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_contains_exactly_the_eight_coo_skills() {
-        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 8);
+    fn registry_contains_exactly_the_eleven_builtin_skills() {
+        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 11);
         let ids = HUBBOT_BUILTIN_SKILLS
             .iter()
             .map(|skill| skill.id)
@@ -162,13 +190,61 @@ mod tests {
                 "rrsi",
                 "room_intel",
                 "fleet_guard",
-                "deadline_loop"
+                "deadline_loop",
+                "executive_briefing",
+                "delegation_boundary",
+                "proactive_followthrough"
+            ]
+        );
+        let executive = HUBBOT_BUILTIN_SKILLS
+            .iter()
+            .filter(|skill| skill.category == "executive")
+            .map(|skill| skill.id)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            executive,
+            vec![
+                "executive_briefing",
+                "delegation_boundary",
+                "proactive_followthrough"
             ]
         );
     }
 
     #[test]
-    fn empty_enabled_list_defaults_to_all_eight_within_budget() {
+    fn executive_skills_carry_exact_markers_and_licensing() {
+        for skill in HUBBOT_BUILTIN_SKILLS
+            .iter()
+            .filter(|skill| skill.category == "executive")
+        {
+            assert_eq!(skill.license, "Apache-2.0");
+            assert_eq!(
+                skill.source_url,
+                "https://github.com/insightflo/peers-bridge"
+            );
+        }
+        assert!(
+            HUBBOT_BUILTIN_SKILLS
+                .iter()
+                .any(|skill| skill.id == "executive_briefing"
+                    && skill.prompt.contains("current_time"))
+        );
+        assert!(
+            HUBBOT_BUILTIN_SKILLS
+                .iter()
+                .any(|skill| skill.id == "delegation_boundary"
+                    && skill.prompt.contains("제가 바로 진행할까요?"))
+        );
+        assert!(
+            HUBBOT_BUILTIN_SKILLS
+                .iter()
+                .any(|skill| skill.id == "proactive_followthrough"
+                    && skill.prompt.contains("재계산한다"))
+        );
+    }
+
+    #[test]
+    fn empty_enabled_list_defaults_to_all_eleven_within_budget() {
         let rendered = render_active_skills_section(&[]);
         assert!(rendered.starts_with("[활성 운영 스킬]"));
         assert!(rendered.chars().count() <= PROMPT_SECTION_MAX_CHARS);

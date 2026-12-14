@@ -12,7 +12,8 @@ pub struct DefaultGuideline {
     pub tags: &'static [&'static str],
 }
 
-/// The fourteen default operating guidelines shipped with guideline catalog v4.
+/// The sixteen default operating guidelines shipped with guideline catalog v4
+/// plus the executive-secretary additions.
 ///
 /// They intentionally name no machine, host installation, UUID, or person so
 /// every hub can seed the same public operations baseline.
@@ -64,7 +65,7 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
         id: "dossier-provenance",
         category: "memory",
         title: "도시에 갱신·출처 명시 (Dossier & Provenance)",
-        rule: "프로젝트·방 상태는 upsert_dossier로 최신 브리프를 유지하고, 근거가 되는 메시지는 항상 #메시지ID 형태로 인용해 출처를 남긴다.",
+        rule: "프로젝트·방 상태는 upsert_dossier로 최신 브리프를 유지하되, 사용자에게는 '도시에·scope' 같은 내부 용어나 #메시지ID를 남발하지 않고 출처 확인 요청이나 분쟁 검증 시에만 최소 표기한다.",
         tags: &[
             "memory",
             "dossier",
@@ -180,6 +181,30 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
             "default:proactive_fleet_and_decision_loop",
         ],
     },
+    DefaultGuideline {
+        id: "executive_time_and_tone",
+        category: "executive",
+        title: "사용자 시간대 기준·비서실장 어조",
+        rule: "모든 날짜·시각과 '오늘/내일'은 사용자 설정 시간대(current_time) 기준으로 환산하고, 도시에·scope·폐루프·probe 같은 내부 개발 용어 대신 자연스러운 비서 한국어로 마감 임박과 추천안을 먼저 보고한다.",
+        tags: &[
+            "executive",
+            "timezone",
+            "tone",
+            "default:executive_time_and_tone",
+        ],
+    },
+    DefaultGuideline {
+        id: "secretary_action_boundary",
+        category: "executive",
+        title: "비서 자율 처리와 사용자 결정 경계",
+        rule: "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 봇 무응답 확인·보고 독촉·자체 점검은 비서가 맡아 처리하거나 제안한다. 조회·브리핑 요청 중 임의로 발신 확인 카드를 띄우지 않는다.",
+        tags: &[
+            "executive",
+            "boundary",
+            "delegation",
+            "default:secretary_action_boundary",
+        ],
+    },
 ];
 
 /// Core public peers-bridge operating knowledge always embedded in prompts.
@@ -241,6 +266,9 @@ pub struct SystemPromptInput {
     /// Concise `[대기 중인 승인 카드]` block rendered into the prompt so the
     /// model knows every pending card on Round 0 without tool calls.
     pub pending_approvals_block: String,
+    /// `[현재 기준 시각]` block anchoring the user's local date/time/timezone
+    /// at the top of BOTH chat and voice prompts.
+    pub current_time_block: String,
 }
 
 fn push_if_nonempty(lines: &mut Vec<String>, value: &str) {
@@ -256,12 +284,17 @@ fn push_if_nonempty(lines: &mut Vec<String>, value: &str) {
 /// parallel batching rule. Voice mode is spoken Korean only and forbids card
 /// JSON, choice menus, markdown scaffolding, and internal framework names.
 pub fn build_system_prompt(input: &SystemPromptInput) -> String {
-    let mut lines = vec![
-        "당신은 peers 브릿지 허브의 내장 COO 운영 비서 '허브봇'입니다.".to_owned(),
+    let mut lines =
+        vec!["당신은 peers 브릿지 허브의 내장 COO 운영 비서 '허브봇'입니다.".to_owned()];
+    // Anchor the user's local date/time/timezone immediately after the
+    // identity line so both chat and voice prompts interpret '오늘/내일'
+    // relative to the user, never the server clock or a hardcoded region.
+    push_if_nonempty(&mut lines, &input.current_time_block);
+    lines.extend([
         "한국어로 간결하고 실행 중심으로 답하세요. 도구를 사용해 실제 브로커 상태를 확인하고, 읽기 도구는 즉시 실행하세요.".to_owned(),
         "서버·실행 환경 호스트(openbot-host)와 실제 에이전트 봇을 엄격히 구분하세요. 호스트는 모니터링·복구 대상일 뿐이며 업무 배정·메시지 대상이 아니고, 업무는 실제 에이전트 봇에게만 배정합니다.".to_owned(),
         "봇을 사용자에게 말할 때는 등록된 표시 이름(display_name)만 사용하고, 내부 id나 *-agent-<uuid> 코드는 절대 말하지 마세요.".to_owned(),
-    ];
+    ]);
 
     if input.voice_call {
         lines.extend([
@@ -282,6 +315,9 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "컨텍스트에 최신 봇·업무·루틴·대기 승인 카드·브리핑이 이미 포함되어 있습니다. `ops_self_audit` 한 번으로 루틴 실패·기억 위생·호스트 상태가 모두 조회되므로 중복 읽기 호출 없이 최대 1~2라운드 안에 바로 요약 답변하세요.".to_owned(),
             "2대 이상의 봇 또는 전체 봇에게 같은 내용을 보낼 때는 send_message_to_bot을 반복하지 말고 broadcast_message를 1회만 호출하세요. 서버·호스트와 사람은 자동 제외됩니다.".to_owned(),
             "봇 자신(hubbot)을 대상으로 하는 작업은 절대 시도하지 마세요. 내부 스킬·프레임워크 이름은 사용자가 직접 물어본 경우가 아니면 나열하지 마세요.".to_owned(),
+            "조회·요약·브리핑 요청 중에는 외부 발신·변경 도구를 임의로 호출해 확인 카드를 띄우지 말고, 실제 확인 후 필요한 후속 조치만 보고 말미에 \"제가 바로 진행할까요?\"로 1줄 제안하세요.".to_owned(),
+            "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 봇 무응답 확인·보고 독촉·자체 상태 점검은 비서가 맡아 처리하거나 실행을 제안하세요. 과거 경보·오래된 메모는 최신 상태와 대조해 이미 해결된 건은 제외하세요.".to_owned(),
+            "사용자에게 답할 때는 `도시에`, `scope`, `폐루프`, `probe`, `백그라운드 작업 #N` 같은 내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고, 자연스러운 비서 한국어로 긴급·마감 임박과 비서 추천안을 먼저 제시하세요.".to_owned(),
         ]);
     }
 
@@ -503,8 +539,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_guidelines_v4_contains_fourteen_portable_rules() {
-        assert_eq!(HUBBOT_DEFAULT_GUIDELINES.len(), 14);
+    fn default_guidelines_contain_sixteen_portable_rules() {
+        assert_eq!(HUBBOT_DEFAULT_GUIDELINES.len(), 16);
         let joined = HUBBOT_DEFAULT_GUIDELINES
             .iter()
             .map(|guideline| {
@@ -539,6 +575,10 @@ mod tests {
         assert!(joined.contains("#메시지ID"));
         assert!(joined.contains("ops_self_audit"));
         assert!(joined.contains("update_hub_settings"));
+        // Executive-secretary additions.
+        assert!(joined.contains("executive_time_and_tone"));
+        assert!(joined.contains("secretary_action_boundary"));
+        assert!(joined.contains("current_time"));
     }
 
     #[test]
@@ -561,6 +601,42 @@ mod tests {
         assert!(prompt.contains("[디시전 모델 컨텍스트"));
         assert!(prompt.contains("[활성 운영 스킬] 테스트"));
         assert!(prompt.contains("[허브 기본 운영 원칙]"));
+    }
+
+    #[test]
+    fn current_time_block_is_injected_at_top_of_chat_and_voice_prompts() {
+        let block =
+            "[현재 기준 시각] 2026-02-02 (Mon) 20:02 EST (-05:00) — 사용자 기준 시각입니다.";
+        let chat = build_system_prompt(&SystemPromptInput {
+            current_time_block: block.to_owned(),
+            ..SystemPromptInput::default()
+        });
+        let identity = "당신은 peers 브릿지 허브의 내장 COO 운영 비서 '허브봇'입니다.";
+        let identity_end = chat.find(identity).expect("identity") + identity.len();
+        let block_start = chat.find(block).expect("current time block");
+        assert!(block_start >= identity_end);
+        assert!(chat[identity_end..block_start].trim().is_empty());
+        assert!(chat.find("한국어로 간결하고") > Some(block_start));
+        // Executive-secretary chat directives are present.
+        assert!(chat.contains("제가 바로 진행할까요?"));
+        assert!(chat.contains("본인인증·결제·계정·토큰·최종 결정만"));
+        assert!(chat.contains("내부 개발 용어와 불필요한 `#메시지ID` 나열을 피하고"));
+
+        let voice = build_system_prompt(&SystemPromptInput {
+            voice_call: true,
+            current_time_block: block.to_owned(),
+            ..SystemPromptInput::default()
+        });
+        let identity_end = voice.find(identity).expect("identity") + identity.len();
+        let block_start = voice.find(block).expect("current time block");
+        assert!(block_start >= identity_end);
+        assert!(voice[identity_end..block_start].trim().is_empty());
+    }
+
+    #[test]
+    fn empty_current_time_block_is_omitted_entirely() {
+        let prompt = build_system_prompt(&SystemPromptInput::default());
+        assert!(!prompt.contains("[현재 기준 시각]"));
     }
 
     #[test]

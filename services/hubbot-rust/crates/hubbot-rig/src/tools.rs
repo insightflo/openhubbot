@@ -4845,6 +4845,17 @@ pub async fn execute_broker_action_with_jobs(
             quiet_hours_start,
             quiet_hours_end,
         } => {
+            // Timezone resolution: an explicit non-empty arg wins; otherwise
+            // fall back to the user's effective timezone from the broker
+            // context. When neither exists the field is omitted entirely so
+            // the broker applies its own hub/user default — never a
+            // hardcoded region.
+            let effective_timezone = timezone
+                .as_deref()
+                .map(str::trim)
+                .filter(|tz| !tz.is_empty())
+                .map(str::to_owned)
+                .or_else(|| ctx.effective_user_timezone());
             let payload = routine_payload(RoutinePayloadFields {
                 title: Some(title),
                 prompt: Some(prompt),
@@ -4852,7 +4863,7 @@ pub async fn execute_broker_action_with_jobs(
                 interval_minutes: *interval_minutes,
                 time_of_day: time_of_day.as_ref(),
                 days_of_week: days_of_week.as_deref(),
-                timezone: timezone.as_ref(),
+                timezone: effective_timezone.as_ref(),
                 notify_policy: notify_policy.as_ref(),
                 allow_bot_outreach: *allow_bot_outreach,
                 quiet_hours_start: quiet_hours_start.as_ref(),
@@ -6125,6 +6136,60 @@ mod tests {
         assert_eq!(body["quiet_hours_start"], "22:00");
         assert_eq!(body["quiet_hours_end"], "07:00");
         assert!(body.get("interval_minutes").is_none());
+    }
+
+    #[tokio::test]
+    async fn create_routine_timezone_falls_back_to_context_and_is_omitted_without_one() {
+        let routine_action = || {
+            parse_tool_call(
+                "create_routine",
+                &json!({
+                    "title": "아침 점검",
+                    "prompt": "상태 점검",
+                    "schedule_kind": "daily",
+                    "time_of_day": "09:00"
+                }),
+            )
+            .expect("routine action")
+        };
+
+        // No explicit arg and no context timezone: the field is omitted so
+        // the broker applies its own default — never a hardcoded region.
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 1}}))).await;
+        let result = execute_broker_action(&routine_action(), &client, &context(), "human").await;
+        assert!(result.ok, "{}", result.message);
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+        assert!(body.get("timezone").is_none());
+
+        // No explicit arg, but the context knows the user's timezone.
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 2}}))).await;
+        let mut ctx = context();
+        ctx.user_timezone = "America/New_York".to_owned();
+        let result = execute_broker_action(&routine_action(), &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+        assert_eq!(body["timezone"], "America/New_York");
+
+        // An explicit arg always wins over the context timezone.
+        let action = parse_tool_call(
+            "create_routine",
+            &json!({
+                "title": "저녁 점검",
+                "prompt": "상태 점검",
+                "schedule_kind": "daily",
+                "time_of_day": "20:00",
+                "timezone": "Europe/Berlin"
+            }),
+        )
+        .expect("routine action");
+        let (client, server) =
+            client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 3}}))).await;
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+        assert_eq!(body["timezone"], "Europe/Berlin");
     }
 
     #[tokio::test]
