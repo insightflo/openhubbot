@@ -20443,16 +20443,33 @@ function cvMmdNormalizeLine(line) {
   .replace(/--\s+([^-]*?)\s+-->/g, (match, label) => '-->|' + label.trim() + '|')
   .replace(/-\.\s+([^.]*?)\s+\.->/g, (match, label) => '-.->|' + label.trim() + '|');
 }
+function cvMmdStripOuterQuotes(value) {
+ const s = text(value).trim();
+ if (s.length >= 2) {
+  const first = s.charAt(0), last = s.charAt(s.length - 1);
+  if ((first === '"' || first === "'") && first === last) return s.slice(1, -1).trim();
+ }
+ return s;
+}
 function cvMmdParseNodeToken(token) {
- const raw = text(token).trim().replace(/^["']|["']$/g, '');
+ let raw = text(token).trim().replace(/:::[A-Za-z0-9_.-]+\s*$/, '').trim();
+ raw = cvMmdStripOuterQuotes(raw).replace(/:::[A-Za-z0-9_.-]+\s*$/, '').trim();
  if (!raw) return null;
  const base = /^([A-Za-z0-9_.-]+)/.exec(raw);
  if (!base) return null;
  const id = base[1];
  const rest = raw.slice(id.length).trim();
  if (!rest) return { id, label: id, shape: 'rect' };
- const pill = /^\(\[(.+)\]\)$/.exec(rest);
- if (pill) return { id, label: cvMmdCleanLabel(pill[1]) || id, shape: 'pill' };
+ const circle = /^\(\(([\s\S]+)\)\)$/.exec(rest);
+ if (circle) return { id, label: cvMmdCleanLabel(circle[1]) || id, shape: 'round' };
+ const subroutine = /^\[\[([\s\S]+)\]\]$/.exec(rest);
+ if (subroutine) return { id, label: cvMmdCleanLabel(subroutine[1]) || id, shape: 'rect' };
+ const hexagon = /^\{\{([\s\S]+)\}\}$/.exec(rest);
+ if (hexagon) return { id, label: cvMmdCleanLabel(hexagon[1]) || id, shape: 'diamond' };
+ const stadium = /^\(\[([\s\S]+)\]\)$/.exec(rest);
+ if (stadium) return { id, label: cvMmdCleanLabel(stadium[1]) || id, shape: 'pill' };
+ const cylinder = /^\[\(([\s\S]+)\)\]$/.exec(rest);
+ if (cylinder) return { id, label: cvMmdCleanLabel(cylinder[1]) || id, shape: 'rect' };
  const round = /^\((.+)\)$/.exec(rest);
  if (round) return { id, label: cvMmdCleanLabel(round[1]) || id, shape: 'round' };
  const diamond = /^\{(.+)\}$/.exec(rest);
@@ -20462,7 +20479,7 @@ function cvMmdParseNodeToken(token) {
  return { id, label: cvMmdCleanLabel(rest) || id, shape: 'rect' };
 }
 function cvMmdCleanLabel(label) {
- return text(label).replace(/<br\s*\/?>/gi, '\n').replace(/^["']|["']$/g, '').trim();
+ return cvMmdStripOuterQuotes(text(label).replace(/<br\s*\/?>/gi, '\n'));
 }
 function cvMmdRegisterNode(nodes, tok) {
  if (!tok || nodes.has(tok.id)) return;

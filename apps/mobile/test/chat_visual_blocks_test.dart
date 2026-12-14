@@ -243,6 +243,69 @@ graph TD
       expect(d.edges[2].style, MermaidEdgeStyle.plain);
     });
 
+    test('parses live 4513 double-delimiter labels and skips directives', () {
+      final d = parseMermaidDiagram('''
+flowchart TD
+  CEO(("대표님")) --> HUB["허브봇 · 운영 총괄"]
+  HUB -.-> SB1["PiPi · 뮤즈2"]
+  classDef off fill:#1f2937,stroke:#475569,color:#e5e7eb
+  class PXH,PB,SB2 off
+''');
+      expect(d, isNotNull);
+      expect(d!.nodes.length, 3);
+      expect(d.nodesById.keys, isNot(contains('classdef')));
+      expect(d.nodesById.keys, isNot(contains('class')));
+      expect(d.nodesById['ceo']!.label, '대표님');
+      expect(d.nodesById['ceo']!.shape, MermaidNodeShape.round);
+      expect(d.nodesById['hub']!.label, '허브봇 · 운영 총괄');
+      expect(d.nodesById['sb1']!.label, 'PiPi · 뮤즈2');
+      expect(d.edges.length, 2);
+      expect(d.edges[1].style, MermaidEdgeStyle.dashed);
+    });
+
+    test('parses double-delimiter shapes, quotes, and class suffixes', () {
+      final d = parseMermaidDiagram('''
+flowchart TD
+  C(("원")):::hot --> SUB[['서브루틴']]
+  SUB --> HEX{{"육각"}}
+  HEX --> STD(["경기장"])
+  STD --> CYL[("실린더")]:::cold
+  ALONE["독립"]:::cold
+''');
+      expect(d, isNotNull);
+      expect(d!.nodes.length, 6);
+      expect(d.nodesById['c']!.label, '원');
+      expect(d.nodesById['c']!.shape, MermaidNodeShape.round);
+      expect(d.nodesById['sub']!.label, '서브루틴');
+      expect(d.nodesById['sub']!.shape, MermaidNodeShape.box);
+      expect(d.nodesById['hex']!.label, '육각');
+      expect(d.nodesById['hex']!.shape, MermaidNodeShape.diamond);
+      expect(d.nodesById['std']!.label, '경기장');
+      expect(d.nodesById['std']!.shape, MermaidNodeShape.pill);
+      expect(d.nodesById['cyl']!.label, '실린더');
+      expect(d.nodesById['cyl']!.shape, MermaidNodeShape.box);
+      expect(d.nodesById['alone']!.label, '독립');
+      expect(d.nodes.any((n) => n.label.contains(':::')), isFalse);
+    });
+
+    test('skips every flowchart directive family as floating nodes', () {
+      final d = parseMermaidDiagram('''
+flowchart TD
+  A --> B
+  classDef off fill:#1f2937
+  class A,B off
+  style A fill:#ffffff
+  linkStyle 0 stroke:#ffffff
+  click A callback
+  direction TB
+  subgraph inner
+  end
+''');
+      expect(d, isNotNull);
+      expect(d!.nodes.length, 2);
+      expect(d.nodes.map((n) => n.id), containsAll(<String>['a', 'b']));
+    });
+
     test('parses sequenceDiagram with participants and message styles', () {
       final d = parseMermaidDiagram(_sequenceSrc);
       expect(d, isNotNull);

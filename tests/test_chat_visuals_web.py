@@ -133,6 +133,13 @@ MERMAID_SEQ = (
     "S-->>U: 응답 반환\n"
     "U->S: 확인"
 )
+MERMAID_LIVE_4513 = (
+    "flowchart TD\n"
+    "CEO((\"대표님\")) --> HUB[\"허브봇 · 운영 총괄\"]\n"
+    "HUB -.-> SB1[\"PiPi · 뮤즈2\"]\n"
+    "classDef off fill:#1f2937,stroke:#475569,color:#e5e7eb\n"
+    "class PXH,PB,SB2 off"
+)
 
 
 def _linkedom_path() -> Path | None:
@@ -605,6 +612,45 @@ class ChatVisualMermaidNodeTests(unittest.TestCase):
 
     def test_cyclic_flowchart_still_renders(self) -> None:
         self.assertEqual(self.result["cycle"], "ok")
+
+    def test_live_4513_double_delim_quoted_labels_and_directives(self) -> None:
+        result = _run_bun_json(
+            _harness(
+                "const svg = renderMermaidVisualSvg(" + json.dumps(MERMAID_LIVE_4513, ensure_ascii=False) + ");\n"
+                "const nodes = flat(serialize(svg), []);\n"
+                "console.log(JSON.stringify({"
+                " texts: nodes.filter(n => n.tag === 'TEXT').map(n => n.text),"
+                " nodeRects: nodes.filter(n => n.tag === 'RECT').length,"
+                " edgePaths: nodes.filter(n => n.tag === 'PATH' && n.attrs['marker-end'] === 'url(#cv-mmd-arrow)').length"
+                " }));"
+            )
+        )
+        texts = result["texts"]
+        self.assertIn("대표님", texts)
+        self.assertIn("허브봇 · 운영 총괄", texts)
+        self.assertIn("PiPi · 뮤즈2", texts)
+        self.assertNotIn("(\"대표님\")", texts)
+        self.assertNotIn("\"허브봇 · 운영 총괄\"", texts)
+        self.assertFalse(any(t.startswith("classDef") or t.startswith("class ") for t in texts))
+        self.assertEqual(result["nodeRects"], 3)
+        self.assertEqual(result["edgePaths"], 2)
+
+    def test_double_delimiter_shapes_and_class_suffixes_are_cleaned(self) -> None:
+        source = (
+            "flowchart TD\n"
+            "C((\"원\")):::hot --> SUB[['서브루틴']]\n"
+            "SUB --> HEX{{\"육각\"}}\n"
+            "HEX --> STD([\"경기장\"])\n"
+            "STD --> CYL[(\"실린더\")]:::cold"
+        )
+        result = _run_bun_json(
+            _harness(
+                "const svg = renderMermaidVisualSvg(" + json.dumps(source, ensure_ascii=False) + ");\n"
+                "const nodes = flat(serialize(svg), []);\n"
+                "console.log(JSON.stringify({ texts: nodes.filter(n => n.tag === 'TEXT').map(n => n.text) }));"
+            )
+        )
+        self.assertEqual(result["texts"], ["원", "서브루틴", "육각", "경기장", "실린더"])
 
     def test_cjk_labels_get_wide_node_boxes(self) -> None:
         result = _run_bun_json(
