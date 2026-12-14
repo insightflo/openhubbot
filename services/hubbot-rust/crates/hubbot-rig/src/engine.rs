@@ -501,6 +501,18 @@ fn friendly_detached_error_message(error: &TurnExecutionError) -> String {
         }
     }
 }
+
+fn detached_turn_job_outcome(outcome: &TurnExecutionResult) -> crate::jobs::JobExecutionResult {
+    match outcome {
+        Ok(output) => Ok(if output.text.trim().is_empty() {
+            "foreground turn completed without immediate text".to_owned()
+        } else {
+            clip_chars(&output.text, 3000)
+        }),
+        Err(error) => Err(friendly_detached_error_message(error)),
+    }
+}
+
 fn is_read_only_action(action: &HubBotAction) -> bool {
     matches!(
         action,
@@ -1410,9 +1422,10 @@ impl HubBotEngine {
             return HubBotTurnResponse::fallback();
         }
 
-        // Chat/work session split: an explicit background delegation or a
-        // fleet-wide survey/outreach request skips the ChatSession LLM loop
-        // entirely. A dedicated WorkSession is spawned immediately and the
+        // Chat/work session split: an explicit background delegation, fleet-wide
+        // survey/outreach request, or numbered multi-item directive still runs
+        // through the interactive turn engine, but the foreground chat guard is
+        // released immediately and the work is adopted as a detached turn. The
         // broker gets an instant acknowledgement (< 50ms, no LLM wait), so
         // subsequent chat messages are never blocked behind the work.
         if self.chat_work_split_enabled
@@ -1421,7 +1434,19 @@ impl HubBotEngine {
             let input = HubBotJobInput::background(title.clone(), request.text.clone())
                 .from_room(HUBBOT_ROOM_ID)
                 .requested_by(request.sender_id.clone());
-            match self.spawn_background_job_with_config(input, request.config.clone()) {
+            let token = CancellationToken::new();
+            let entered_work_phase = Arc::new(AtomicBool::new(false));
+            let engine = self.clone();
+            let worker_request = request.clone();
+            let worker_token = token.clone();
+            let worker_entered = Arc::clone(&entered_work_phase);
+            let handle = tokio::spawn(async move {
+                let outcome = engine
+                    .execute_turn_request(worker_request, worker_token, worker_entered)
+                    .await;
+                detached_turn_job_outcome(&outcome)
+            });
+            match self.pool.register_detached(input, token.clone(), handle) {
                 Ok(job) => {
                     let ack = format!(
                         "확인했어요 — 별도 작업 세션(#{job_id}: {title})에서 바로 처리할게요. \
@@ -1431,9 +1456,10 @@ impl HubBotEngine {
                     tracing::info!(
                         job_id = job.id,
                         sender = %request.sender_id,
-                        "chat turn offloaded into dedicated work session"
+                        "chat turn offloaded as interactive detached turn"
                     );
                     self.record_chat_turn(&request, &ack);
+                    foreground_guard.exit_foreground_turn();
                     return HubBotTurnResponse {
                         ok: true,
                         text: ack,
@@ -1444,9 +1470,10 @@ impl HubBotEngine {
                     };
                 }
                 Err(error) => {
+                    token.cancel();
                     tracing::warn!(
                         error = %error,
-                        "failed to offload chat turn into work session; answering in chat session"
+                        "failed to register offloaded chat turn; answering in chat session"
                     );
                 }
             }
@@ -1470,14 +1497,7 @@ impl HubBotEngine {
                 .execute_turn_request(worker_request, worker_token, worker_entered)
                 .await;
             worker_completed.store(true, Ordering::SeqCst);
-            let job_outcome = match &outcome {
-                Ok(output) => Ok(if output.text.trim().is_empty() {
-                    "foreground turn completed without immediate text".to_owned()
-                } else {
-                    clip_chars(&output.text, 3000)
-                }),
-                Err(error) => Err(friendly_detached_error_message(error)),
-            };
+            let job_outcome = detached_turn_job_outcome(&outcome);
             let _ = result_tx.send(outcome);
             job_outcome
         });
@@ -7178,8 +7198,8 @@ mod tests {
         assert!(chat.last_user_preview.contains("전체 봇 상태 점검"));
         assert!(chat.last_reply_preview.contains("별도 작업 세션"));
 
-        // A real dedicated WorkSession runs to completion and posts the
-        // clean work completion card into direct:hubbot.
+        // The detached interactive turn runs to completion and posts its final
+        // answer into direct:hubbot.
         timeout(Duration::from_secs(3), async {
             loop {
                 if engine
@@ -7197,12 +7217,16 @@ mod tests {
         .expect("offloaded job settles");
         let job = engine.pool().get_job(job_id).expect("job").expect("job");
         assert_eq!(job.status, HubBotJobStatus::Completed);
+        assert_eq!(job.kind, HubBotJobKind::DetachedTurn);
+        // An offloaded user turn is detached plumbing, so the report is the
+        // model's final answer itself rather than an unattended background-job
+        // completion card.
         timeout(Duration::from_secs(3), async {
             loop {
                 if broker.requests().iter().any(|request| {
                     request.method == "POST"
                         && request.path == "/api/hubbot/internal/post"
-                        && request.body.contains("📋 [작업 완료 · ")
+                        && request.body.contains("백그라운드 작업 최종 결과 요약")
                 }) {
                     break;
                 }
@@ -7210,7 +7234,169 @@ mod tests {
             }
         })
         .await
-        .expect("clean work completion card posted");
+        .expect("detached final answer posted");
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert!(
+            posts
+                .iter()
+                .all(|request| !request.body.contains("📋 [작업 완료")),
+            "detached user turns must not use unattended work cards: {posts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn offloaded_numbered_multi_item_turn_keeps_interactive_permissions() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-11", "text": "deveco 진행 상황을 확인해줘"}),
+                        )]),
+                    )
+                } else {
+                    (
+                        200,
+                        openai_response_text("이 세션에서 봇 직접 발신이 정책 차단 상태입니다"),
+                    )
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "mode": "chat",
+                        "peers": [
+                            {"id": "human", "role": "human", "status": "online"},
+                            {"id": "bot-11", "role": "bot", "status": "online"}
+                        ],
+                        "rooms": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 88}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+
+        let directive =
+            "1. 오라클 미결제 처리했어.\n2. deveco 확인하고 맥대표에게 진행 지시 보내줘.";
+        assert!(should_offload_to_work_session(directive, false).is_some());
+        let started = std::time::Instant::now();
+        let response = engine
+            .handle_turn(turn_request(directive, test_config(&llm.url("/v1"))))
+            .await;
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "offload ack must stay instant (<50ms), took {:?}",
+            started.elapsed()
+        );
+        assert!(response.ok, "offload response: {response:?}");
+        assert!(response.detached);
+        assert!(!response.staged);
+        let job_id = response.job_id.expect("offloaded job id");
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if engine
+                    .pool()
+                    .get_job(job_id)
+                    .expect("job")
+                    .is_some_and(|job| job.is_terminal())
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("offloaded user turn settles");
+        let job = engine.pool().get_job(job_id).expect("job").expect("job");
+        assert_eq!(job.status, HubBotJobStatus::Completed);
+        assert_eq!(job.kind, HubBotJobKind::DetachedTurn);
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if broker.requests().iter().any(|request| {
+                    request.method == "POST" && request.path == "/api/hubbot/internal/post"
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("detached interactive report posted");
+        let report = broker
+            .requests()
+            .into_iter()
+            .find(|request| request.path == "/api/hubbot/internal/post")
+            .expect("detached report request");
+        assert!(
+            report.body.contains("🔎 실행 전 확인이 필요합니다"),
+            "interactive user permissions must stage confirmation, got: {}",
+            report.body
+        );
+        assert!(
+            !report.body.contains("정책 차단") && !report.body.contains("⛔"),
+            "unattended BackgroundJob policy denial must not appear: {}",
+            report.body
+        );
+        assert!(
+            broker
+                .requests()
+                .iter()
+                .all(|request| request.path != "/api/messages"),
+            "staged outreach must wait for the CEO's confirmation"
+        );
+
+        let confirmation = engine
+            .handle_turn(turn_request("확인", test_config(&llm.url("/v1"))))
+            .await;
+        assert!(confirmation.ok, "confirmation response: {confirmation:?}");
+        assert!(
+            confirmation.text.contains("실행했습니다"),
+            "staged batch must execute after confirmation: {}",
+            confirmation.text
+        );
+        assert!(
+            broker.requests().iter().any(|request| {
+                request.method == "POST"
+                    && request.path == "/api/messages"
+                    && request.body.contains("bot-11")
+                    && request.body.contains("deveco 진행 상황을 확인해줘")
+            }),
+            "confirmed safe outreach must be sent to the target bot"
+        );
     }
 
     #[tokio::test]
