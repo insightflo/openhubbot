@@ -598,6 +598,11 @@ export interface HubBotHost {
   updateRoutine?(id: number, patch: UpdateHubBotRoutineInput): HubBotRoutinePublic;
   deleteRoutine?(id: number): boolean;
   runRoutineNow?(id: number): Promise<{ routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic }>;
+  // -- bot time-block schedules -----------------------------------------
+  listBotSchedules?(input?: HubBotScheduleListInput): HubBotScheduleInfo[];
+  upsertBotSchedule?(input: HubBotScheduleUpsertInput): Promise<HubBotActionResult> | HubBotActionResult;
+  updateBotScheduleStatus?(input: HubBotScheduleStatusUpdateInput): Promise<HubBotActionResult> | HubBotActionResult;
+  deleteBotSchedule?(input: { schedule_id: number }): Promise<HubBotActionResult> | HubBotActionResult;
   /** Group chat rooms (`grp:*`) so routines can inspect shared team rooms. */
   listGroupRooms?(): Array<{ id: string; name: string; members: string[] }>;
   // -- COO room intel ----------------------------------------------------
@@ -731,6 +736,91 @@ function hubBotDueAtToolInput(value: unknown): string | null | undefined {
   return typeof value === "string" ? value : String(value);
 }
 
+export type HubBotScheduleStatus = "pending" | "done" | "hold" | "deferred";
+export type HubBotScheduleStatusFilter = HubBotScheduleStatus | "all";
+export const HUBBOT_SCHEDULE_STATUSES: readonly HubBotScheduleStatus[] = Object.freeze([
+  "pending",
+  "done",
+  "hold",
+  "deferred",
+]);
+
+export interface HubBotScheduleInfo {
+  id: number;
+  bot_id: string;
+  bot_name?: string;
+  bot_status?: string;
+  bot_activity?: string;
+  theme: string;
+  title: string;
+  why: string;
+  details?: string;
+  scheduled_at: string;
+  end_at?: string;
+  duration_min: number;
+  status: HubBotScheduleStatus;
+  deferred_from?: string | null;
+  defer_reason?: string;
+  task_id?: number | null;
+  room_id?: string | null;
+  source?: string;
+  created_by?: string;
+  updated_by?: string;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface HubBotScheduleListInput {
+  bot_id?: string | null;
+  status?: HubBotScheduleStatusFilter | null;
+  theme?: string | null;
+  q?: string | null;
+  limit?: number | null;
+  include_done?: boolean;
+}
+
+export interface HubBotScheduleUpsertInput {
+  id?: number | null;
+  bot_id?: string;
+  theme?: string;
+  title?: string;
+  why?: string;
+  details?: string;
+  scheduled_at?: string;
+  duration_min?: number;
+  status?: HubBotScheduleStatus;
+  deferred_from?: string | null;
+  defer_reason?: string;
+  task_id?: number | null;
+  room_id?: string | null;
+}
+
+export interface HubBotScheduleStatusUpdateInput {
+  schedule_id: number;
+  status: HubBotScheduleStatus;
+  scheduled_at?: string;
+  deferred_from?: string | null;
+  defer_reason?: string;
+}
+
+function normalizeHubBotScheduleStatus(value: unknown): HubBotScheduleStatus | null {
+  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
+  return (HUBBOT_SCHEDULE_STATUSES as readonly string[]).includes(raw) ? raw as HubBotScheduleStatus : null;
+}
+
+function isValidHubBotScheduleTimestamp(value: unknown): boolean {
+  if (typeof value !== "string" || !value.trim()) return false;
+  const raw = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}t/i.test(raw)) return false;
+  return Number.isFinite(Date.parse(raw));
+}
+
+function isValidHubBotScheduleDuration(value: unknown): boolean {
+  if (value === undefined || value === null || value === "") return true;
+  const numeric = typeof value === "number" ? value : Number(value);
+  return Number.isInteger(numeric) && numeric >= 15 && numeric <= 1440;
+}
+
 export type HubBotAction =
   | { type: "get_fleet_status" }
   | { type: "list_tasks"; bot_id?: string | null; status?: HubBotTaskStatusFilter | null; limit?: number | null }
@@ -799,6 +889,41 @@ export type HubBotAction =
     }
   | { type: "delete_routine"; routine_id: number }
   | { type: "run_routine_now"; routine_id: number }
+  // -- bot time-block schedules ------------------------------------------
+  | {
+      type: "list_bot_schedules";
+      bot_id?: string | null;
+      status?: HubBotScheduleStatusFilter | null;
+      theme?: string | null;
+      q?: string | null;
+      limit?: number | null;
+      include_done?: boolean;
+    }
+  | {
+      type: "upsert_bot_schedule";
+      id?: number | null;
+      bot_id: string;
+      theme: string;
+      title: string;
+      why: string;
+      details?: string;
+      scheduled_at: string;
+      duration_min?: number;
+      status?: HubBotScheduleStatus;
+      deferred_from?: string | null;
+      defer_reason?: string;
+      task_id?: number | null;
+      room_id?: string | null;
+    }
+  | {
+      type: "update_bot_schedule_status";
+      schedule_id: number;
+      status: HubBotScheduleStatus;
+      scheduled_at?: string;
+      deferred_from?: string | null;
+      defer_reason?: string;
+    }
+  | { type: "delete_bot_schedule"; schedule_id: number }
   // -- COO room intel ----------------------------------------------------
   | { type: "list_rooms"; kind?: string | null; q?: string | null }
   | { type: "read_room_messages"; room_id?: string | null; peer?: string | null; limit?: number | null }
@@ -833,6 +958,7 @@ const READ_ACTIONS = new Set([
   "diagnose_stuck_task",
   "list_routines",
   "run_routine_now",
+  "list_bot_schedules",
   // COO read tools run immediately in chat AND autonomous routines.
   "list_rooms",
   "read_room_messages",
@@ -860,6 +986,9 @@ const MUTATING_ACTIONS = new Set([
   "create_routine",
   "update_routine",
   "delete_routine",
+  "upsert_bot_schedule",
+  "update_bot_schedule_status",
+  "delete_bot_schedule",
   "create_room",
   "update_peer",
   "interrupt_peer",
@@ -953,6 +1082,23 @@ export function evaluateHubBotAction(
   if (action.type === "update_routine" && (!Number.isInteger(action.routine_id) || action.routine_id <= 0)) return "deny";
   if (action.type === "delete_routine" && (!Number.isInteger(action.routine_id) || action.routine_id <= 0)) return "deny";
   if (action.type === "run_routine_now" && (!Number.isInteger(action.routine_id) || action.routine_id <= 0)) return "deny";
+  if (action.type === "upsert_bot_schedule") {
+    if (!action.bot_id?.trim() || !action.theme?.trim() || !action.title?.trim() || !action.why?.trim()) return "deny";
+    if (!isValidHubBotScheduleTimestamp(action.scheduled_at)) return "deny";
+    if (!isValidHubBotScheduleDuration(action.duration_min)) return "deny";
+    if (action.status !== undefined && !normalizeHubBotScheduleStatus(action.status)) return "deny";
+    if (action.id !== undefined && action.id !== null && (!Number.isInteger(action.id) || action.id <= 0)) return "deny";
+    if (host) {
+      const peer = host.listPeers().find((entry) => peerMatchesHubBotTarget(entry, action.bot_id));
+      if (!peer || !isAssignableWorkerBot(peer)) return "deny";
+    }
+  }
+  if (action.type === "update_bot_schedule_status") {
+    if (!Number.isInteger(action.schedule_id) || action.schedule_id <= 0) return "deny";
+    if (!normalizeHubBotScheduleStatus(action.status)) return "deny";
+    if (action.scheduled_at !== undefined && !isValidHubBotScheduleTimestamp(action.scheduled_at)) return "deny";
+  }
+  if (action.type === "delete_bot_schedule" && (!Number.isInteger(action.schedule_id) || action.schedule_id <= 0)) return "deny";
   if (action.type === "create_room") {
     if (!action.name?.trim()) return "deny";
     if (!Array.isArray(action.members) || !action.members.some((member) => (member ?? "").trim())) return "deny";
@@ -1531,6 +1677,72 @@ export const HUBBOT_TOOLS: readonly HubBotToolSpec[] = [
     },
   },
   {
+    name: "list_bot_schedules",
+    description: "봇별 시간대 일정(주제·할 일·이유·상태)을 조회합니다. 봇 id/표시 이름, 상태, 주제, 검색어로 좁힐 수 있습니다.",
+    parameters: {
+      type: "object",
+      properties: {
+        bot_id: { type: "string", description: "봇 id·별명·표시 이름 (선택)" },
+        status: { type: "string", enum: ["all", "pending", "done", "hold", "deferred"], description: "일정 상태 필터 (기본 진행 중심)" },
+        theme: { type: "string", description: "메인 주제 부분일치 (선택)" },
+        q: { type: "string", description: "주제·제목·이유·상세 검색어 (선택)" },
+        limit: { type: "number", description: "최대 결과 수 (기본 50, 최대 500)" },
+        include_done: { type: "boolean", description: "완료 일정도 포함할지 여부 (기본 false)" },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "upsert_bot_schedule",
+    description: "봇의 시간대 일정을 만들거나(id가 있으면) 수정합니다. 주제·짧은 제목·왜 하는지(why)·시작 시각은 필수입니다. 실행 전 확인 설정이 켜져 있으면 먼저 미리보기를 반환합니다.",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "number", description: "수정할 일정 번호 (선택, 없으면 새로 생성)" },
+        bot_id: { type: "string", description: "실제 에이전트 봇 id·별명·표시 이름" },
+        theme: { type: "string", description: "메인 주제 (예: Shipmas 해커톤)" },
+        title: { type: "string", description: "시간대 할 일의 짧은 제목" },
+        why: { type: "string", description: "왜 이 일정이 필요한지 목적·배경" },
+        details: { type: "string", description: "추가 상세 메모 (선택)" },
+        scheduled_at: { type: "string", description: "시작 시각 ISO-8601" },
+        duration_min: { type: "number", description: "소요 시간(분, 15~1440, 기본 60)" },
+        status: { type: "string", enum: ["pending", "done", "hold", "deferred"], description: "일정 상태 (기본 pending)" },
+        deferred_from: { type: "string", description: "이연 전 원래 시각 ISO-8601 (선택)" },
+        defer_reason: { type: "string", description: "이연 사유 (선택)" },
+        task_id: { type: "number", description: "연결된 업무 번호 (선택)" },
+        room_id: { type: "string", description: "연결된 채팅방 id (선택)" },
+      },
+      required: ["bot_id", "theme", "title", "why", "scheduled_at"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "update_bot_schedule_status",
+    description: "기존 봇 일정의 상태를 완료/미완료/보류/이연으로 바꿉니다. 이연할 때 새 scheduled_at을 주면 원래 시각이 자동으로 deferred_from에 기록됩니다. 실행 전 확인 설정이 켜져 있으면 먼저 미리보기를 반환합니다.",
+    parameters: {
+      type: "object",
+      properties: {
+        schedule_id: { type: "number", description: "일정 번호" },
+        status: { type: "string", enum: ["pending", "done", "hold", "deferred"], description: "새 상태" },
+        scheduled_at: { type: "string", description: "이연된 새 시작 시각 ISO-8601 (선택)" },
+        deferred_from: { type: "string", description: "이연 전 원래 시각 ISO-8601 (선택)" },
+        defer_reason: { type: "string", description: "이연 사유 (선택)" },
+      },
+      required: ["schedule_id", "status"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "delete_bot_schedule",
+    description: "봇 시간대 일정을 삭제합니다. 실행 전 확인 설정이 켜져 있으면 먼저 미리보기를 반환합니다.",
+    parameters: {
+      type: "object",
+      properties: { schedule_id: { type: "number", description: "일정 번호" } },
+      required: ["schedule_id"],
+      additionalProperties: false,
+    },
+  },
+  {
     name: "list_rooms",
     description: "허브의 활성 채팅방(그룹방 grp:* · 업무방 task:*) 목록과 멤버·최근 갱신 시각을 조회합니다. kind(grp/task/all)와 q(이름·id 부분일치)로 좁힐 수 있습니다.",
     parameters: {
@@ -1793,6 +2005,53 @@ function actionFromToolCall(name: string, rawArguments: string): HubBotAction | 
     }
     case "delete_routine": return { type: "delete_routine", routine_id: num("routine_id") };
     case "run_routine_now": return { type: "run_routine_now", routine_id: num("routine_id") };
+    case "list_bot_schedules": {
+      const rawStatus = str("status").toLowerCase();
+      return {
+        type: "list_bot_schedules",
+        bot_id: str("bot_id") || str("peer") || null,
+        status: rawStatus === "all" ? "all" : normalizeHubBotScheduleStatus(rawStatus),
+        theme: str("theme") || null,
+        q: str("q") || str("query") || null,
+        limit: num("limit") > 0 ? num("limit") : null,
+        include_done: args.include_done === true,
+      };
+    }
+    case "upsert_bot_schedule": {
+      const rawStatus = str("status").toLowerCase();
+      const normalizedStatus = normalizeHubBotScheduleStatus(rawStatus);
+      const action: HubBotAction = {
+        type: "upsert_bot_schedule",
+        bot_id: str("bot_id") || str("peer"),
+        theme: str("theme"),
+        title: str("title"),
+        why: str("why") || str("reason"),
+        details: str("details"),
+        scheduled_at: str("scheduled_at") || str("start_at") || str("starts_at"),
+        ...(args.duration_min !== undefined ? { duration_min: num("duration_min") } : {}),
+        ...(rawStatus ? { status: (normalizedStatus ?? rawStatus) as HubBotScheduleStatus } : {}),
+        ...(str("defer_reason") ? { defer_reason: str("defer_reason") } : {}),
+        ...(str("room_id") ? { room_id: str("room_id") } : {}),
+      };
+      if (num("id") > 0) action.id = num("id");
+      if (str("deferred_from")) action.deferred_from = str("deferred_from");
+      if (num("task_id") > 0) action.task_id = num("task_id");
+      return action;
+    }
+    case "update_bot_schedule_status": {
+      const rawStatus = str("status").toLowerCase();
+      const normalizedStatus = normalizeHubBotScheduleStatus(rawStatus);
+      const action: HubBotAction = {
+        type: "update_bot_schedule_status",
+        schedule_id: num("schedule_id") || num("id"),
+        status: (normalizedStatus ?? rawStatus) as HubBotScheduleStatus,
+        ...(str("scheduled_at") ? { scheduled_at: str("scheduled_at") } : {}),
+        ...(str("defer_reason") ? { defer_reason: str("defer_reason") } : {}),
+      };
+      if (str("deferred_from")) action.deferred_from = str("deferred_from");
+      return action;
+    }
+    case "delete_bot_schedule": return { type: "delete_bot_schedule", schedule_id: num("schedule_id") || num("id") };
     case "list_rooms": return { type: "list_rooms", kind: str("kind") || null, q: str("q") || null };
     case "read_room_messages": return {
       type: "read_room_messages",
@@ -3209,6 +3468,36 @@ export class HubBotEngine {
     return lines.join("\n");
   }
 
+  private formatBotSchedules(schedules: HubBotScheduleInfo[]): string {
+    if (!schedules.length) {
+      return [
+        "🗓️ 조건에 맞는 봇 일정이 없습니다.",
+        "",
+        choicesBlock(["봇 일정 등록", "봇 현황 보여줘", "업무 목록", "루틴 목록"]),
+      ].join("\n");
+    }
+    const statusLabel: Record<string, string> = {
+      pending: "미완료",
+      done: "완료",
+      hold: "보류",
+      deferred: "이연",
+    };
+    const lines = [`🗓️ **봇 일정 ${schedules.length}건**`, ""];
+    for (const schedule of schedules.slice(0, 20)) {
+      const botName = schedule.bot_name || this.labelForId(schedule.bot_id) || schedule.bot_id;
+      const when = (schedule.scheduled_at ?? "").slice(0, 16).replace("T", " ");
+      const label = statusLabel[schedule.status] ?? schedule.status;
+      lines.push(`• [${label}] ${when} **${clip(botName, 30)}** — ${clip(schedule.title, 70)}`);
+      lines.push(`  · 주제 ${clip(schedule.theme, 70)} · ${schedule.duration_min}분 · 이유: ${clip(schedule.why, 140)}`);
+      if (schedule.status === "deferred" && schedule.defer_reason) {
+        lines.push(`  · 이연 사유: ${clip(schedule.defer_reason, 140)}`);
+      }
+    }
+    if (schedules.length > 20) lines.push(`… 외 ${schedules.length - 20}건`);
+    lines.push("", choicesBlock(["봇 일정 등록", "일정 상태 변경", "봇 현황 보여줘", "업무 목록"]));
+    return lines.join("\n");
+  }
+
   private formatRoutines(): string {
     const routines = this.host.listRoutines?.() ?? [];
     if (!routines.length) {
@@ -3432,6 +3721,19 @@ export class HubBotEngine {
       if (action.enabled !== undefined) lines.push(`• 상태: ${action.enabled ? "재개" : "일시중지"}`);
     } else if (action.type === "delete_routine") {
       lines.push(`• 루틴 #${action.routine_id} 삭제 (실행 이력도 함께 삭제)`);
+    } else if (action.type === "upsert_bot_schedule") {
+      lines.push(`• 일정: ${clip(action.title, 100)}${action.id ? ` (#${action.id} 수정)` : " (새 등록)"}`);
+      lines.push(`• 담당: ${this.labelForId(action.bot_id)}`);
+      lines.push(`• 주제: ${clip(action.theme, 100)}`);
+      lines.push(`• 시각: ${clip(action.scheduled_at, 40)} · ${action.duration_min ?? 60}분`);
+      lines.push(`• 이유: ${clip(action.why, 160)}`);
+      if (action.details) lines.push(`• 상세: ${clip(action.details, 160)}`);
+    } else if (action.type === "update_bot_schedule_status") {
+      lines.push(`• 일정 #${action.schedule_id} 상태: ${action.status}`);
+      if (action.scheduled_at) lines.push(`• 새 시각: ${clip(action.scheduled_at, 40)}`);
+      if (action.defer_reason) lines.push(`• 이연 사유: ${clip(action.defer_reason, 160)}`);
+    } else if (action.type === "delete_bot_schedule") {
+      lines.push(`• 일정 #${action.schedule_id} 삭제`);
     } else if (action.type === "create_room") {
       lines.push(`• 방 이름: ${clip(action.name, 60)}`);
       if (action.id) lines.push(`• 방 id: ${clip(action.id, 60)}`);
@@ -3573,6 +3875,10 @@ export class HubBotEngine {
       case "update_routine": return `루틴 #${action.routine_id} 수정`;
       case "delete_routine": return `루틴 #${action.routine_id} 삭제`;
       case "run_routine_now": return `루틴 #${action.routine_id} 지금 실행`;
+      case "list_bot_schedules": return "봇 일정 조회";
+      case "upsert_bot_schedule": return `${action.id ? `일정 #${action.id} 수정` : "봇 일정 등록"}: "${clip(action.title, 70)}" → ${this.labelForId(action.bot_id)}`;
+      case "update_bot_schedule_status": return `일정 #${action.schedule_id} 상태 변경 → ${action.status}`;
+      case "delete_bot_schedule": return `일정 #${action.schedule_id} 삭제`;
       case "create_room": return `그룹방 생성: "${clip(action.name, 60)}" · 멤버 ${action.members.length}명`;
       case "update_peer": return `${this.labelForId(action.peer_id)} 원격 업데이트 요청`;
       case "interrupt_peer": return `${this.labelForId(action.peer_id)} 중단 요청${action.reason ? ` (${clip(action.reason, 40)})` : ""}`;
@@ -3758,6 +4064,51 @@ export class HubBotEngine {
         } catch (error) {
           return { ok: false, message: error instanceof Error ? error.message : "루틴을 실행하지 못했습니다." };
         }
+      }
+      case "list_bot_schedules": {
+        if (!this.host.listBotSchedules) return { ok: false, message: "봇 일정표 기능을 사용할 수 없습니다." };
+        const input = {
+          ...(action.bot_id ? { bot_id: action.bot_id } : {}),
+          ...(action.status ? { status: action.status } : {}),
+          ...(action.theme ? { theme: action.theme } : {}),
+          ...(action.q ? { q: action.q } : {}),
+          ...(action.limit ? { limit: action.limit } : {}),
+          ...(action.include_done ? { include_done: true } : {}),
+        };
+        const schedules = this.host.listBotSchedules(input);
+        return { ok: true, message: this.formatBotSchedules(schedules), data: { schedules } };
+      }
+      case "upsert_bot_schedule": {
+        if (!this.host.upsertBotSchedule) return { ok: false, message: "봇 일정표 기능을 사용할 수 없습니다." };
+        return await this.host.upsertBotSchedule({
+          ...(action.id ? { id: action.id } : {}),
+          bot_id: action.bot_id,
+          theme: action.theme,
+          title: action.title,
+          why: action.why,
+          ...(action.details ? { details: action.details } : {}),
+          scheduled_at: action.scheduled_at,
+          ...(action.duration_min !== undefined ? { duration_min: action.duration_min } : {}),
+          ...(action.status ? { status: action.status } : {}),
+          ...(action.deferred_from !== undefined ? { deferred_from: action.deferred_from } : {}),
+          ...(action.defer_reason ? { defer_reason: action.defer_reason } : {}),
+          ...(action.task_id !== undefined && action.task_id !== null ? { task_id: action.task_id } : {}),
+          ...(action.room_id ? { room_id: action.room_id } : {}),
+        });
+      }
+      case "update_bot_schedule_status": {
+        if (!this.host.updateBotScheduleStatus) return { ok: false, message: "봇 일정표 기능을 사용할 수 없습니다." };
+        return await this.host.updateBotScheduleStatus({
+          schedule_id: action.schedule_id,
+          status: action.status,
+          ...(action.scheduled_at ? { scheduled_at: action.scheduled_at } : {}),
+          ...(action.deferred_from !== undefined ? { deferred_from: action.deferred_from } : {}),
+          ...(action.defer_reason ? { defer_reason: action.defer_reason } : {}),
+        });
+      }
+      case "delete_bot_schedule": {
+        if (!this.host.deleteBotSchedule) return { ok: false, message: "봇 일정표 기능을 사용할 수 없습니다." };
+        return await this.host.deleteBotSchedule({ schedule_id: action.schedule_id });
       }
       case "list_rooms":
         if (!this.host.listRooms) return { ok: false, message: "채팅방 조회 기능을 사용할 수 없습니다." };

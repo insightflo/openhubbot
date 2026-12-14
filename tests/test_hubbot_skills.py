@@ -527,10 +527,9 @@ class PromptSectionBudgetTests(unittest.TestCase):
 
     def test_default_budget_has_headroom_for_future_skills(self) -> None:
         out = self._section()
-        # 0.65 (was 0.6): the executive_briefing prompt gained the mandated
-        # ```chart/```mermaid/```svg visual-block guidance (section 1419 -> 1496 chars,
-        # still far below the 2400 hard cap).
-        self.assertLess(len(out["section"]), out["max"] * 0.65, out["length"])
+        # 0.70 (was 0.65): proactive_followthrough gained the schedule-management
+        # sentence (1496 + 103 = 1599 <= 1680), still below the 2400 hard cap.
+        self.assertLess(len(out["section"]), out["max"] * 0.70, out["length"])
 
 
 class SkillPromptInjectionTests(HubBotOpsTestCase):
