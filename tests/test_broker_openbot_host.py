@@ -521,6 +521,198 @@ class BrokerOpenBotHostTests(unittest.TestCase):
             self.assertTrue((resp.headers.get("Content-Disposition") or "").startswith("inline;"))
             self.assertEqual(b"234567", resp.read())
 
+    def _register_self_child(
+        self,
+        host_id: str,
+        agent_id: str = "alpha",
+        alias: str = "peers-bridge 리드",
+        *,
+        peer_id: str | None = None,
+        bridge_mode: str = "cloud",
+        summary: str = "herdr child",
+        expected_status: int = 200,
+    ) -> dict:
+        body: dict = {
+            "pid": 0,
+            "logical_name": alias,
+            "cwd": "/tmp/child",
+            "summary": summary,
+            "kind": "openbot",
+            "host_id": host_id,
+            "agent_id": agent_id,
+            "bridge_mode": bridge_mode,
+        }
+        if peer_id is not None:
+            body["peer_id"] = peer_id
+        return self.post("/register", body, expected_status=expected_status)
+
+    def test_self_registered_host_child_is_managed_and_survives_unregister(self) -> None:
+        host_id = self.register_host(alias="Herdr-Mac")
+        child = self._register_self_child(host_id, agent_id="alpha", alias="peers-bridge 리드")
+        child_id = child["id"]
+
+        # (a) Self-registered host child is created with managed == 1.
+        stored = self.peers()[child_id]
+        self.assertEqual(1, stored["managed"])
+        self.assertEqual("openbot", stored["kind"])
+        self.assertEqual(host_id, stored["host_id"])
+        self.assertEqual("alpha", stored["agent_id"])
+
+        # Rename via dashboard so alias_custom == 1, then /unregister the child.
+        self.request("PATCH", f"/api/peers/{child_id}", {"alias": "peers 리드"})
+        self.post("/unregister", {"id": child_id, "bridge_mode": "cloud"})
+
+        # (b) /unregister transitions to offline instead of deleting the row,
+        # preserving both id and custom alias.
+        after_unreg = self.peers()
+        self.assertIn(child_id, after_unreg)
+        self.assertEqual("offline", after_unreg[child_id]["status"])
+        self.assertEqual("peers 리드", after_unreg[child_id]["alias"])
+        self.assertEqual(1, after_unreg[child_id]["alias_custom"])
+
+    def test_host_child_reregister_without_peer_id_adopts_by_host_and_agent_preserving_custom_alias(self) -> None:
+        host_id = self.register_host(alias="Herdr-Mac")
+        child = self._register_self_child(
+            host_id,
+            agent_id="alpha",
+            alias="peers-bridge 리드",
+            summary="cloud custom summary",
+        )
+        child_id = child["id"]
+        self.request("PATCH", f"/api/peers/{child_id}", {"alias": "peers 리드"})
+
+        # (c) Re-/register WITHOUT peer_id after custom rename (cloud mode):
+        # must adopt the EXACT same id, preserve custom alias & cloud summary, and not 409.
+        adopted = self._register_self_child(
+            host_id,
+            agent_id="alpha",
+            alias="peers-bridge 리드",
+            peer_id=None,
+            bridge_mode="cloud",
+            summary="default summary",
+        )
+        self.assertEqual(child_id, adopted["id"])
+        self.assertEqual("peers 리드", adopted["alias"])
+        peers = self.peers()
+        self.assertEqual(1, sum(1 for p in peers.values() if p["kind"] == "openbot"))
+        self.assertEqual("peers 리드", peers[child_id]["alias"])
+        self.assertEqual(1, peers[child_id]["alias_custom"])
+        self.assertEqual("cloud custom summary", peers[child_id]["summary"])
+        self.assertEqual("online", peers[child_id]["status"])
+
+        # Non-cloud online reconnect must fall through to 409 rather than creating duplicates.
+        self._register_self_child(
+            host_id,
+            agent_id="alpha",
+            alias="peers 리드",
+            peer_id=None,
+            bridge_mode="local",
+            expected_status=409,
+        )
+
+    def test_host_child_adoption_deterministically_prefers_alias_custom_then_latest_last_seen(self) -> None:
+        host_id = self.register_host(alias="Herdr-Mac")
+        custom_child = self._register_self_child(host_id, agent_id="alpha", alias="orig-alpha")
+        self.request("PATCH", f"/api/peers/{custom_child['id']}", {"alias": "peers 리드"})
+
+        # Seed a second managed duplicate row sharing (host_id, agent_id) with a NEWER
+        # last_seen but alias_custom = 0, and verify alias_custom=1 wins.
+        dup_id = "dupchild1"
+        with sqlite3.connect(self.db_path) as db:
+            db.execute(
+                "UPDATE peers SET last_seen = '2026-01-01T00:00:00.000Z' WHERE id = ?",
+                (custom_child["id"],),
+            )
+            db.execute(
+                """INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen,
+                   alias, alias_key, alias_custom, managed, role, status, kind, host_id, agent_id)
+                   VALUES (?, 0, '/tmp/dup', '', '2026-02-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z',
+                           'dup-alpha', 'dup-alpha', 0, 1, 'openbot', 'offline', 'openbot', ?, 'alpha')""",
+                (dup_id, host_id),
+            )
+
+        # (d.1) alias_custom=1 wins over newer last_seen with alias_custom=0.
+        picked = self._register_self_child(host_id, agent_id="alpha", alias="orig-alpha", bridge_mode="cloud")
+        self.assertEqual(custom_child["id"], picked["id"])
+        self.assertEqual("peers 리드", picked["alias"])
+
+        # (d.2) When both candidates have equal alias_custom, latest last_seen wins.
+        with sqlite3.connect(self.db_path) as db:
+            db.execute(
+                "UPDATE peers SET alias_custom = 1, last_seen = '2099-06-01T00:00:00.000Z' WHERE id = ?",
+                (dup_id,),
+            )
+            db.execute(
+                "UPDATE peers SET last_seen = '2026-01-01T00:00:00.000Z' WHERE id = ?",
+                (custom_child["id"],),
+            )
+        picked_latest = self._register_self_child(host_id, agent_id="alpha", alias="orig-alpha", bridge_mode="cloud")
+        self.assertEqual(dup_id, picked_latest["id"])
+        self.assertEqual("dup-alpha", picked_latest["alias"])
+
+    def test_host_offline_child_offline_reconnect_preserves_child_id_and_custom_alias(self) -> None:
+        host_id = self.register_host(alias="Herdr-Mac")
+        child = self._register_self_child(host_id, agent_id="beta", alias="t155 런타임 리드")
+        child_id = child["id"]
+        self.request("PATCH", f"/api/peers/{child_id}", {"alias": "paperwork 리드"})
+
+        # (e) Host goes offline -> child goes offline -> host & child reconnect.
+        self.post("/unregister", {"id": host_id})
+        peers = self.peers()
+        self.assertEqual("offline", peers[host_id]["status"])
+        self.assertEqual("offline", peers[child_id]["status"])
+        self.assertEqual("paperwork 리드", peers[child_id]["alias"])
+
+        self.assertEqual(host_id, self.register_host(alias="Herdr-Mac"))
+        reconnected = self._register_self_child(
+            host_id,
+            agent_id="beta",
+            alias="t155 런타임 리드",
+            peer_id=child_id,
+            bridge_mode="cloud",
+        )
+        self.assertEqual(child_id, reconnected["id"])
+        self.assertEqual("paperwork 리드", reconnected["alias"])
+        peers = self.peers()
+        self.assertEqual("online", peers[child_id]["status"])
+        self.assertEqual("paperwork 리드", peers[child_id]["alias"])
+
+    def test_legacy_managed_zero_host_child_migrated_on_startup_and_adopts_without_409(self) -> None:
+        # Exact production incident path: a legacy self-registered host child row
+        # stored with managed=0 is backfilled to managed=1 by startup migration,
+        # so re-registering with peer_id=saved adopts the exact same id with no 409.
+        host_id = self.register_host(alias="Herdr-Mac")
+        legacy_id = "uoo2sp7p"
+        with sqlite3.connect(self.db_path) as db:
+            db.execute(
+                """INSERT INTO peers (id, pid, cwd, summary, registered_at, last_seen,
+                   alias, alias_key, alias_custom, managed, role, status, kind, host_id, agent_id)
+                   VALUES (?, 0, '/tmp/legacy', 'legacy summary', '2026-12-14T00:00:00.000Z',
+                           '2026-12-15T00:00:00.000Z', 'peers 리드', 'peers 리드', 1, 0,
+                           'openbot', 'online', 'openbot', ?, 'alpha')""",
+                (legacy_id, host_id),
+            )
+
+        # Restart broker to trigger startup idempotent migration.
+        self._stop_broker()
+        self._start_broker()
+
+        with sqlite3.connect(self.db_path) as db:
+            migrated = db.execute("SELECT managed FROM peers WHERE id = ?", (legacy_id,)).fetchone()[0]
+        self.assertEqual(1, migrated)
+
+        adopted = self._register_self_child(
+            host_id,
+            agent_id="alpha",
+            alias="peers-bridge 리드",
+            peer_id=legacy_id,
+            bridge_mode="cloud",
+            expected_status=200,
+        )
+        self.assertEqual(legacy_id, adopted["id"])
+        self.assertEqual("peers 리드", adopted["alias"])
+        self.assertEqual("online", self.peers()[legacy_id]["status"])
+
 
 if __name__ == "__main__":
     unittest.main()
