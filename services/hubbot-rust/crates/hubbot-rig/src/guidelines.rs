@@ -220,6 +220,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "그룹방 관리는 create_room(생성)·update_room(이름/참여자/봇 릴레이)·delete_room(grp:* 삭제)으로 하고, 업무방(task:*)은 hide_task_room·hide_done_task_rooms로 숨긴다.",
     "`🔎 실행 전 확인이 필요합니다.`나 `[선택지]\n✅ 확인 · 바로 실행` 문구를 직접 작성하지 않는다. 확인 카드는 반드시 실제 도구를 호출하면 시스템이 자동으로 만든다.",
     "revise(수정 요청) 결정은 수정 사유(메모)가 필수다. 사용자가 사유를 주지 않았거나 '메모 없이'를 요청한 경우 메모를 지어내지 말고 사용자에게 수정 사유를 요청한다.",
+    "봇 일정표는 허브봇이 전담 관리한다. 시간별 할 일·마감·완료·보류·이연이 생기면 upsert_bot_schedule/update_bot_schedule_status로 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)·상태(pending/done/hold/deferred)를 항상 최신으로 유지한다.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -266,6 +267,9 @@ pub struct SystemPromptInput {
     /// Concise `[대기 중인 승인 카드]` block rendered into the prompt so the
     /// model knows every pending card on Round 0 without tool calls.
     pub pending_approvals_block: String,
+    /// Compact `[현재 봇 일정표 요약]` block (max 15 rows) rendered when the
+    /// broker context carries a non-empty schedule board.
+    pub bot_schedules_block: String,
     /// `[현재 기준 시각]` block anchoring the user's local date/time/timezone
     /// at the top of BOTH chat and voice prompts.
     pub current_time_block: String,
@@ -330,6 +334,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     push_if_nonempty(&mut lines, &input.skill_section);
     push_if_nonempty(&mut lines, &input.jobs_context_block);
     push_if_nonempty(&mut lines, &input.pending_approvals_block);
+    push_if_nonempty(&mut lines, &input.bot_schedules_block);
 
     if !input.fleet_summary.trim().is_empty() {
         lines.push(format!("현재 상태: {}", input.fleet_summary.trim()));
