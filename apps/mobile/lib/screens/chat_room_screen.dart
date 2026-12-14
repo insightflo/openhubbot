@@ -20,6 +20,7 @@ import '../services/voice_service.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
+import '../widgets/chat_visual_blocks.dart';
 import '../widgets/bot_avatar.dart';
 import '../widgets/bot_voice_picker_sheet.dart';
 import '../widgets/hub_auth_sheet.dart';
@@ -55,7 +56,7 @@ List<String> splitChatTextForTts(
   int firstMax = 110,
   int chunkMax = 240,
 }) {
-  var s = rawText.replaceAll(RegExp(r'```[\s\S]*?```'), ' ');
+  var s = stripVisualBlocksForTts(rawText).replaceAll(RegExp(r'```[\s\S]*?```'), ' ');
   s = s
       .split(RegExp(r'\n\s*\[(?:선택지|Choices)\]\s*\n', caseSensitive: false))
       .first;
@@ -11813,7 +11814,33 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                                       ] else if (displayText
                                           .trim()
                                           .isNotEmpty) ...[
-                                        if (displayText.trim().length >
+                                        if (hasChatVisualBlocks(displayText)) ...[
+                                          ChatVisualSegmentsView(
+                                            text: displayText,
+                                            isDark: isDark,
+                                            proseBuilder: (prose) =>
+                                                _ChatMessageRichBody(
+                                              text: prose,
+                                              baseStyle: TextStyle(
+                                                fontSize: 13.5,
+                                                height: 1.44,
+                                                color: bubbleFg,
+                                              ),
+                                              isDark: isDark,
+                                              isMine: isMine,
+                                              onOpenLink: (url, label) =>
+                                                  _openMarkdownLink(
+                                                    url,
+                                                    label: label,
+                                                  ),
+                                              onExpandCode: (code, lang) =>
+                                                  _openCodeArtifactSheet(
+                                                    code: code,
+                                                    language: lang,
+                                                  ),
+                                            ),
+                                          ),
+                                        ] else if (displayText.trim().length >
                                             _kAutoCollapseCharLimit) ...[
                                           Builder(
                                             builder: (_) {
