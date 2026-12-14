@@ -1029,4 +1029,158 @@ void main() {
       expect(tester.takeException(), isNull);
     });
   });
+
+  group('HubBot user timezone', () {
+    test('HubBotConfig parses user_timezone & resolved_timezone and '
+        'defaults to empty', () {
+      final withTz = HubBotConfig.fromJson({
+        ..._configPayload(),
+        'user_timezone': 'America/New_York',
+        'resolved_timezone': 'America/New_York',
+      });
+      expect(withTz.userTimezone, 'America/New_York');
+      expect(withTz.resolvedTimezone, 'America/New_York');
+
+      final withoutTz = HubBotConfig.fromJson(_configPayload());
+      expect(withoutTz.userTimezone, '');
+      expect(withoutTz.resolvedTimezone, '');
+
+      final fallback = HubBotConfig.empty();
+      expect(fallback.userTimezone, '');
+      expect(fallback.resolvedTimezone, '');
+    });
+
+    test('HubBotConfig.copyWith preserves & updates timezone fields', () {
+      final base = HubBotConfig.fromJson({
+        ..._configPayload(),
+        'user_timezone': 'Asia/Seoul',
+        'resolved_timezone': 'Asia/Seoul',
+      });
+
+      // Omitted -> preserved.
+      final preserved = base.copyWith();
+      expect(preserved.userTimezone, 'Asia/Seoul');
+      expect(preserved.resolvedTimezone, 'Asia/Seoul');
+
+      // Provided -> updated.
+      final updated = base.copyWith(
+        userTimezone: 'Europe/London',
+        resolvedTimezone: 'Europe/London',
+      );
+      expect(updated.userTimezone, 'Europe/London');
+      expect(updated.resolvedTimezone, 'Europe/London');
+
+      // Explicit '' resets both to auto.
+      final reset = updated.copyWith(
+        userTimezone: '',
+        resolvedTimezone: '',
+      );
+      expect(reset.userTimezone, '');
+      expect(reset.resolvedTimezone, '');
+
+      // Unrelated fields survive the copy.
+      expect(reset.stallThresholdMinutes, base.stallThresholdMinutes);
+      expect(reset.systemPrompt, base.systemPrompt);
+    });
+
+    testWidgets('settings sheet chip selection saves user_timezone', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await tester.pumpWidget(
+        _scaledApp(HubBotSettingsSheet(controller: controller)),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+
+      await tester.tap(find.text('운영 옵션').first);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 80));
+
+      final tzField = find.byKey(const Key('hubbot-user-timezone-field'));
+      expect(tzField, findsOneWidget);
+      expect(find.text('사용자 시간대 (IANA Timezone)'), findsOneWidget);
+
+      final nyChip = find.widgetWithText(ActionChip, 'America/New_York');
+      await tester.ensureVisible(nyChip);
+      await tester.pump();
+      await tester.tap(nyChip);
+      await tester.pump();
+      expect(find.widgetWithText(TextField, 'America/New_York'), findsOneWidget);
+
+      final saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
+      await tester.ensureVisible(saveBtn);
+      await tester.pump();
+      await tester.tap(saveBtn);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(fake.configPuts, hasLength(1));
+      expect(fake.configPuts.single['user_timezone'], 'America/New_York');
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('timezone field + chips stay overflow-safe at 360x640 @1.3x '
+        'in light and dark themes', (tester) async {
+      tester.view.physicalSize = const Size(360, 640);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      for (final dark in [false, true]) {
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: dark ? buildDarkTheme() : buildLightTheme(),
+            home: MediaQuery(
+              data: const MediaQueryData(
+                size: Size(360, 640),
+                textScaler: TextScaler.linear(1.3),
+              ),
+              child: Scaffold(
+                body: HubBotSettingsSheet(controller: controller),
+              ),
+            ),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        await tester.tap(find.text('운영 옵션').first);
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 80));
+
+        final tzField = find.byKey(const Key('hubbot-user-timezone-field'));
+        final utcChip = find.widgetWithText(ActionChip, 'UTC');
+        await tester.ensureVisible(tzField);
+        await tester.pump();
+        await tester.ensureVisible(utcChip);
+        await tester.pump();
+        await tester.tap(utcChip);
+        await tester.pump();
+        expect(
+          find.widgetWithText(TextField, 'UTC'),
+          dark ? findsOneWidget : findsOneWidget,
+        );
+        expect(tester.takeException(), isNull);
+      }
+    });
+  });
 }

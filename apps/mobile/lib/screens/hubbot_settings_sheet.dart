@@ -197,6 +197,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   late final TextEditingController _systemPromptCtrl;
   late final TextEditingController _codeCtrl;
   late final TextEditingController _stallThresholdCtrl;
+  late final TextEditingController _userTimezoneCtrl;
   late final TextEditingController _decisionModelCtrl;
   late final TextEditingController _decisionBaseUrlCtrl;
   late final TextEditingController _decisionApiKeyCtrl;
@@ -265,6 +266,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _systemPromptCtrl = TextEditingController();
     _codeCtrl = TextEditingController();
     _stallThresholdCtrl = TextEditingController();
+    _userTimezoneCtrl = TextEditingController();
     _decisionModelCtrl = TextEditingController();
     _decisionBaseUrlCtrl = TextEditingController();
     _decisionApiKeyCtrl = TextEditingController();
@@ -288,6 +290,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     _systemPromptCtrl.dispose();
     _codeCtrl.dispose();
     _stallThresholdCtrl.dispose();
+    _userTimezoneCtrl.dispose();
     _decisionModelCtrl.dispose();
     _decisionBaseUrlCtrl.dispose();
     _decisionApiKeyCtrl.dispose();
@@ -660,6 +663,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     }
     if (_userEditedFields) return;
     _stallThresholdCtrl.text = '${cfg.stallThresholdMinutes}';
+    _userTimezoneCtrl.text = cfg.userTimezone;
     _baseUrlCtrl.text = cfg.baseUrl;
     _modelCtrl.text = cfg.model;
     if (providerId == 'ocx-proxy') _applyOcxProxyDefaults();
@@ -950,6 +954,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         'auto_welcome': _autoWelcome,
         'proactive_watchdog': _proactiveWatchdog,
         'stall_threshold_minutes': _stallThresholdMinutes(),
+        'user_timezone': _userTimezoneCtrl.text.trim(),
         'system_prompt_extra': _systemPromptCtrl.text.trim(),
         // Optional 2-tier decision model (`off` | `shadow` | `on`). Older hubs
         // ignore the additive fields and simply keep decision_mode `off`.
@@ -1911,6 +1916,7 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   ) {
     final skills = _controller.hubBotSkills;
     final defaultGuidelines = _controller.hubBotConfig.defaultGuidelines;
+    final resolvedTimezone = _controller.hubBotConfig.resolvedTimezone;
     return Column(
       key: const ValueKey('hubbot-pane-options'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -2059,6 +2065,54 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
             ),
             isDense: true,
           ),
+        ),
+        TextField(
+          key: const Key('hubbot-user-timezone-field'),
+          controller: _userTimezoneCtrl,
+          enabled: !_busy,
+          scrollPadding: const EdgeInsets.only(bottom: 72),
+          onChanged: (_) => _userEditedFields = true,
+          decoration: InputDecoration(
+            labelText: s.t('사용자 시간대 (IANA Timezone)', 'User timezone (IANA)'),
+            hintText: s.t(
+              '자동 (${resolvedTimezone.isNotEmpty ? resolvedTimezone : '허브 기본'})',
+              'Auto (${resolvedTimezone.isNotEmpty ? resolvedTimezone : 'hub default'})',
+            ),
+            helperText: s.t(
+              '비워두면 허브/기기 기본 시간대를 사용합니다 (예: Asia/Seoul, America/New_York, UTC)',
+              'Leave empty to use the hub/device default (e.g. Asia/Seoul, America/New_York, UTC)',
+            ),
+            isDense: true,
+          ),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 6,
+          runSpacing: 6,
+          children: [
+            for (final preset in const <String>[
+              '자동',
+              'Asia/Seoul',
+              'Asia/Tokyo',
+              'America/New_York',
+              'America/Los_Angeles',
+              'Europe/London',
+              'UTC',
+            ])
+              ActionChip(
+                label: Text(preset, style: const TextStyle(fontSize: 11.5)),
+                visualDensity: VisualDensity.compact,
+                materialTapTargetSize: MaterialTapTargetSize.padded,
+                onPressed: _busy
+                    ? null
+                    : () {
+                        setState(() {
+                          _userTimezoneCtrl.text = preset == '자동' ? '' : preset;
+                          _userEditedFields = true;
+                        });
+                      },
+              ),
+          ],
         ),
         const SizedBox(height: 8),
         if (defaultGuidelines.isNotEmpty) ...[

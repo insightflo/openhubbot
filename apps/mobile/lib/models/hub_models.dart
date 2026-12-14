@@ -2390,6 +2390,8 @@ class HubBotConfig {
     this.decisionConfidenceThreshold = 0.70,
     this.decisionProviders = kFallbackHubBotDecisionProviders,
     this.decisionStats = const HubBotDecisionStats.empty(),
+    this.userTimezone = '',
+    this.resolvedTimezone = '',
   });
 
   const HubBotConfig.empty() : this();
@@ -2467,6 +2469,55 @@ class HubBotConfig {
 
   /// Privacy-safe observed decision telemetry (`decision_stats`).
   final HubBotDecisionStats decisionStats;
+
+  /// User-preferred IANA timezone (`user_timezone`); empty means auto.
+  final String userTimezone;
+
+  /// Timezone the hub actually resolved (`resolved_timezone`); empty when
+  /// older hubs do not report one.
+  final String resolvedTimezone;
+
+  /// Additive copy helper: preserves every field and only swaps the two
+  /// timezone strings when explicitly provided (`''` resets to auto).
+  HubBotConfig copyWith({String? userTimezone, String? resolvedTimezone}) {
+    return HubBotConfig(
+      configured: configured,
+      mode: mode,
+      provider: provider,
+      authType: authType,
+      model: model,
+      baseUrl: baseUrl,
+      apiKeySet: apiKeySet,
+      apiKeyHint: apiKeyHint,
+      oauthTokenSet: oauthTokenSet,
+      oauthTokenHint: oauthTokenHint,
+      oauthRefreshUrl: oauthRefreshUrl,
+      confirmBeforeAction: confirmBeforeAction,
+      autoWelcome: autoWelcome,
+      systemPrompt: systemPrompt,
+      updateMode: updateMode,
+      providers: providers,
+      cliStatus: cliStatus,
+      authFlow: authFlow,
+      updatedAt: updatedAt,
+      proactiveWatchdog: proactiveWatchdog,
+      stallThresholdMinutes: stallThresholdMinutes,
+      defaultGuidelines: defaultGuidelines,
+      defaultSystemPrompt: defaultSystemPrompt,
+      decisionMode: decisionMode,
+      decisionEnabled: decisionEnabled,
+      decisionProvider: decisionProvider,
+      decisionModel: decisionModel,
+      decisionBaseUrl: decisionBaseUrl,
+      hasDecisionApiKey: hasDecisionApiKey,
+      decisionApiKeyHint: decisionApiKeyHint,
+      decisionConfidenceThreshold: decisionConfidenceThreshold,
+      decisionProviders: decisionProviders,
+      decisionStats: decisionStats,
+      userTimezone: userTimezone ?? this.userTimezone,
+      resolvedTimezone: resolvedTimezone ?? this.resolvedTimezone,
+    );
+  }
 
   bool get isAutonomous => mode.trim().toLowerCase() == 'autonomous';
 
@@ -2652,6 +2703,14 @@ class HubBotConfig {
       decisionStats: HubBotDecisionStats.parse(
         json['decision_stats'] ?? raw['decision_stats'],
       ),
+      userTimezone:
+          _stringOrNull(raw['user_timezone']) ??
+          _stringOrNull(json['user_timezone']) ??
+          '',
+      resolvedTimezone:
+          _stringOrNull(raw['resolved_timezone']) ??
+          _stringOrNull(json['resolved_timezone']) ??
+          '',
     );
   }
 }
