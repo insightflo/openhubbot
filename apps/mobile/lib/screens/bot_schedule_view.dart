@@ -2375,6 +2375,23 @@ class _BotScheduleInspectorSheetState
         final startLocal = item.scheduledAtLocal;
         final endLocal = item.endAtLocal;
         final deferredFromLocal = item.deferredFromLocal;
+        final lastWakeupLocal = item.lastWakeupAtLocal;
+        final hasWakeup = item.wakeupCount > 0 || lastWakeupLocal != null;
+        final String wakeupValue;
+        if (!hasWakeup) {
+          wakeupValue = s.t('미발송', 'None');
+        } else if (lastWakeupLocal != null && item.wakeupCount > 0) {
+          final formatted = _formatDateTimeFull(s, lastWakeupLocal);
+          wakeupValue = s.t(
+            '마지막 $formatted · 총 ${item.wakeupCount}회',
+            'Last $formatted · ${item.wakeupCount}x',
+          );
+        } else if (lastWakeupLocal != null) {
+          final formatted = _formatDateTimeFull(s, lastWakeupLocal);
+          wakeupValue = s.t('마지막 $formatted', 'Last $formatted');
+        } else {
+          wakeupValue = s.t('총 ${item.wakeupCount}회', '${item.wakeupCount}x');
+        }
 
         return Align(
           alignment: Alignment.bottomCenter,
@@ -2502,12 +2519,17 @@ class _BotScheduleInspectorSheetState
                                   color: p.accent,
                                 ),
                                 const SizedBox(width: 6),
-                                Text(
-                                  s.t('왜 하는가 (배경/목적)', 'Why (Background / Goal)'),
-                                  style: TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w800,
-                                    color: p.accent,
+                                Expanded(
+                                  child: Text(
+                                    s.t(
+                                      '왜 하는가 (배경/목적)',
+                                      'Why (Background / Goal)',
+                                    ),
+                                    style: TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      color: p.accent,
+                                    ),
                                   ),
                                 ),
                               ],
@@ -2738,6 +2760,20 @@ class _BotScheduleInspectorSheetState
                                   ? '${_formatDateTimeFull(s, startLocal)} – ${endLocal != null ? _formatHm(endLocal) : ''} (${item.durationMin}${s.t('분', 'm')})'
                                   : item.scheduledAt,
                             ),
+                            const SizedBox(height: 8),
+                            _metaRow(
+                              rowKey: const ValueKey(
+                                'schedule-inspector-wakeup-row',
+                              ),
+                              valueKey: const ValueKey(
+                                'schedule-inspector-wakeup-value',
+                              ),
+                              p: p,
+                              icon: Icons.notifications_active_outlined,
+                              label: s.t('자동 깨우기', 'Auto-wakeup'),
+                              value: wakeupValue,
+                              mutedValue: !hasWakeup,
+                            ),
                             if (deferredFromLocal != null ||
                                 item.deferReason.trim().isNotEmpty) ...[
                               const SizedBox(height: 8),
@@ -2865,18 +2901,22 @@ class _BotScheduleInspectorSheetState
   }
 
   Widget _metaRow({
+    Key? rowKey,
+    Key? valueKey,
     required _KlicPalette p,
     required IconData icon,
     required String label,
     required String value,
+    bool mutedValue = false,
   }) {
     return Row(
+      key: rowKey,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
         Icon(icon, size: 16, color: p.muted),
         const SizedBox(width: 8),
         SizedBox(
-          width: 68,
+          width: 76,
           child: Text(
             label,
             style: TextStyle(
@@ -2886,13 +2926,15 @@ class _BotScheduleInspectorSheetState
             ),
           ),
         ),
+        const SizedBox(width: 4),
         Expanded(
           child: Text(
             value,
+            key: valueKey,
             style: TextStyle(
               fontSize: 12.5,
               fontWeight: FontWeight.w600,
-              color: p.ink,
+              color: mutedValue ? p.muted : p.ink,
               fontFeatures: const [FontFeature.tabularFigures()],
             ),
           ),

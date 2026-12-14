@@ -5468,6 +5468,8 @@ class BotScheduleItem {
     this.updatedBy = 'hubbot',
     this.createdAt = '',
     this.updatedAt = '',
+    this.lastWakeupAt,
+    this.wakeupCount = 0,
   });
 
   final int id;
@@ -5492,6 +5494,8 @@ class BotScheduleItem {
   final String updatedBy;
   final String createdAt;
   final String updatedAt;
+  final String? lastWakeupAt;
+  final int wakeupCount;
 
   bool get isDeferred => status == 'deferred';
 
@@ -5507,6 +5511,12 @@ class BotScheduleItem {
 
   DateTime? get deferredFromLocal {
     final raw = deferredFrom;
+    if (raw == null || raw.trim().isEmpty) return null;
+    return DateTime.tryParse(raw)?.toLocal();
+  }
+
+  DateTime? get lastWakeupAtLocal {
+    final raw = lastWakeupAt;
     if (raw == null || raw.trim().isEmpty) return null;
     return DateTime.tryParse(raw)?.toLocal();
   }
@@ -5537,6 +5547,9 @@ class BotScheduleItem {
     String? updatedBy,
     String? createdAt,
     String? updatedAt,
+    String? lastWakeupAt,
+    bool clearLastWakeupAt = false,
+    int? wakeupCount,
   }) {
     return BotScheduleItem(
       id: id ?? this.id,
@@ -5563,6 +5576,10 @@ class BotScheduleItem {
       updatedBy: updatedBy ?? this.updatedBy,
       createdAt: createdAt ?? this.createdAt,
       updatedAt: updatedAt ?? this.updatedAt,
+      lastWakeupAt: clearLastWakeupAt
+          ? null
+          : (lastWakeupAt ?? this.lastWakeupAt),
+      wakeupCount: wakeupCount ?? this.wakeupCount,
     );
   }
 
@@ -5583,6 +5600,9 @@ class BotScheduleItem {
     }
     final rawDeferredFrom = json['deferred_from']?.toString().trim();
     final rawRoomId = json['room_id']?.toString().trim();
+    final rawLastWakeupAt = json['last_wakeup_at']?.toString().trim();
+    final rawWakeupCount = _intOr(json['wakeup_count'], 0);
+    final wakeupCount = rawWakeupCount < 0 ? 0 : rawWakeupCount;
     final rawTaskId = json['task_id'];
     int? parsedTaskId;
     if (rawTaskId != null) {
@@ -5614,6 +5634,10 @@ class BotScheduleItem {
       updatedBy: (json['updated_by'] ?? 'hubbot').toString().trim(),
       createdAt: (json['created_at'] ?? '').toString(),
       updatedAt: (json['updated_at'] ?? '').toString(),
+      lastWakeupAt: rawLastWakeupAt != null && rawLastWakeupAt.isNotEmpty
+          ? rawLastWakeupAt
+          : null,
+      wakeupCount: wakeupCount,
     );
   }
 
@@ -5640,6 +5664,8 @@ class BotScheduleItem {
     'updated_by': updatedBy,
     'created_at': createdAt,
     'updated_at': updatedAt,
+    'last_wakeup_at': lastWakeupAt,
+    'wakeup_count': wakeupCount,
   };
 }
 

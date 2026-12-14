@@ -1128,6 +1128,8 @@ class DemoHubApiClient extends HubApiClient {
         updatedBy: 'hubbot',
         createdAt: _isoOffset(const Duration(hours: -2)),
         updatedAt: _isoOffset(const Duration(minutes: -10)),
+        lastWakeupAt: _isoOffset(const Duration(minutes: -12)),
+        wakeupCount: 1,
       ),
       BotScheduleItem(
         id: _nextScheduleId++,
