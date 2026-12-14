@@ -564,6 +564,57 @@ class InternalContextDietTests(MightyOpsTestCase):
                 status, payload = self.request("GET", path, token=None)
                 self.assertEqual(status, 401, payload)
 
+    def test_context_slims_skills_and_routines_payloads(self) -> None:
+        fixture = self._fixture()
+
+        # A routine with a recorded run so nested run history exists in the DB.
+        status, body = self.request(
+            "POST",
+            "/api/hubbot/routines",
+            {
+                "title": "루틴 다이어트 검증",
+                "prompt": "매시간 상태를 점검해줘",
+                "schedule_kind": "interval",
+                "interval_minutes": 30,
+            },
+        )
+        self.assertEqual(status, 201, body)
+        routine_id = body["routine"]["id"]
+        status, run_body = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertIn(status, (200, 202), run_body)
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+
+        # skills: compact {id, enabled} pairs only — no prompt/summary/source_url bloat.
+        internal_skills = context["skills"]
+        self.assertTrue(internal_skills)
+        for skill in internal_skills:
+            self.assertEqual(set(skill.keys()), {"id", "enabled"}, skill)
+        self.assertTrue(all(isinstance(skill["enabled"], bool) for skill in internal_skills))
+
+        # /api/hubbot/skills keeps the full metadata contract untouched.
+        status, skills_payload = self.request("GET", "/api/hubbot/skills")
+        self.assertEqual(status, 200, skills_payload)
+        public_skills = {skill["id"]: skill for skill in skills_payload["skills"]}
+        self.assertEqual({skill["id"] for skill in internal_skills}, set(public_skills))
+        for skill_id, public_skill in public_skills.items():
+            self.assertTrue(public_skill.get("prompt"), public_skill)
+            self.assertTrue(public_skill.get("summary"), public_skill)
+            self.assertTrue(public_skill.get("source_url"), public_skill)
+
+        # routines: no nested recent_runs history, but top-level status metadata survives.
+        routines = {routine["id"]: routine for routine in context["routines"]}
+        self.assertIn(routine_id, routines)
+        for routine in routines.values():
+            self.assertIn("last_status", routine)
+            self.assertIn("consecutive_failures", routine)
+            self.assertEqual(routine["recent_runs"], [], routine)
+
+        # The enabled flags in the internal payload match the public registry.
+        for skill in internal_skills:
+            self.assertEqual(skill["enabled"], public_skills[skill["id"]]["enabled"])
+
     def test_context_trims_task_updates_and_inactive_memories(self) -> None:
         """task.updates history and inactive memories never bloat the payload."""
         human = self.create_peer("Owner2", "human")
