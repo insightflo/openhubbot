@@ -431,6 +431,8 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
             "schedInspTitle",
             "schedInspWhyBox",
             "schedInspWhy",
+            "schedInspWakeupLabel",
+            "schedInspWakeup",
             "schedDeferForm",
             "schedDeferAt",
             "schedDeferReason",
@@ -465,6 +467,16 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(true, false);", self.html)
         self.assertIn('id="hubbotNeedsYouStalledBtn"', self.html)
         self.assertIn('id="hubbotStalledPopover"', self.html)
+        self.assertIn("setTxt('#schedInspWakeupLabel', '자동 깨우기', 'Auto-wakeup');", self.html)
+
+        drawer_m = re.search(r'<aside id="scheduleInspectorDrawer"[\s\S]*?</aside>', self.html)
+        self.assertIsNotNone(drawer_m)
+        assert drawer_m is not None
+        drawer_html = drawer_m.group(0)
+        self.assertEqual(drawer_html.count("<aside"), 1)
+        self.assertEqual(drawer_html.count("</aside>"), 1)
+        self.assertIn('id="schedInspWakeupLabel"', drawer_html)
+        self.assertIn('id="schedInspWakeup" class="sched-meta-value sched-time is-muted"', drawer_html)
 
         # Verify all pure functions extract cleanly at column 0
         for fn_name in COLUMN_0_FUNCTIONS:
@@ -1366,6 +1378,144 @@ console.log(JSON.stringify({
         self.assertEqual(res["events"][0], {"type": "status", "id": "sc-99", "st": "done"})
         self.assertEqual(res["events"][1]["type"], "defer")
         self.assertEqual(res["events"][1]["patch"]["defer_reason"], "일정 재조정")
+
+    def test_render_schedule_inspector_content_wakeup_history_woken_and_unwoken(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [{ id: 'hunter', alias: '헌터' }];
+const base = {
+  id: 'sc-wh',
+  bot_id: 'hunter',
+  theme: 'Shipmas 해커톤',
+  title: '자동 깨우기 점검',
+  why: '예정 시각 알림 이력 검증',
+  scheduled_at: '2026-12-14T01:00:00Z',
+  duration_min: 60,
+  status: 'pending',
+};
+
+const wokenMeta = renderScheduleInspectorContent(
+  { ...base, last_wakeup_at: '2026-12-14T01:05:00Z', wakeup_count: 2 },
+  bots,
+  'Asia/Seoul',
+  {}
+);
+const wokenEl = document.getElementById('schedInspWakeup');
+const wokenLabel = document.getElementById('schedInspWakeupLabel').textContent;
+const wokenText = wokenEl.textContent;
+const wokenMuted = wokenEl.classList.contains('is-muted');
+
+const unwokenMeta = renderScheduleInspectorContent(
+  { ...base, last_wakeup_at: null, wakeup_count: 0 },
+  bots,
+  'Asia/Seoul',
+  {}
+);
+const unwokenText = wokenEl.textContent;
+const unwokenMuted = wokenEl.classList.contains('is-muted');
+
+const countOnlyMeta = renderScheduleInspectorContent(
+  { ...base, last_wakeup_at: null, wakeup_count: 3 },
+  bots,
+  'Asia/Seoul',
+  {}
+);
+const countOnlyText = wokenEl.textContent;
+const countOnlyMuted = wokenEl.classList.contains('is-muted');
+
+const tsOnlyMeta = renderScheduleInspectorContent(
+  { ...base, last_wakeup_at: '2026-12-14T01:05:00Z', wakeup_count: 0 },
+  bots,
+  'Asia/Seoul',
+  {}
+);
+const tsOnlyText = wokenEl.textContent;
+
+console.log(JSON.stringify({
+  wokenMeta,
+  wokenLabel,
+  wokenText,
+  wokenMuted,
+  unwokenMeta,
+  unwokenText,
+  unwokenMuted,
+  countOnlyMeta,
+  countOnlyText,
+  countOnlyMuted,
+  tsOnlyMeta,
+  tsOnlyText,
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["wokenLabel"], "자동 깨우기")
+        self.assertTrue(res["wokenMeta"]["hasWakeup"])
+        self.assertEqual(res["wokenMeta"]["wakeupCount"], 2)
+        self.assertTrue(res["wokenText"].startswith("마지막 "))
+        self.assertIn("10:05", res["wokenText"])
+        self.assertIn("· 총 2회", res["wokenText"])
+        self.assertFalse(res["wokenMuted"])
+
+        self.assertFalse(res["unwokenMeta"]["hasWakeup"])
+        self.assertEqual(res["unwokenMeta"]["wakeupCount"], 0)
+        self.assertEqual(res["unwokenText"], "미발송")
+        self.assertTrue(res["unwokenMuted"])
+
+        self.assertTrue(res["countOnlyMeta"]["hasWakeup"])
+        self.assertEqual(res["countOnlyText"], "총 3회")
+        self.assertFalse(res["countOnlyMuted"])
+
+        self.assertTrue(res["tsOnlyMeta"]["hasWakeup"])
+        self.assertTrue(res["tsOnlyText"].startswith("마지막 "))
+        self.assertIn("10:05", res["tsOnlyText"])
+        self.assertNotIn("회", res["tsOnlyText"])
+
+        # EN locale check
+        en_script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [{ id: 'hunter', alias: 'Hunter' }];
+const base = {
+  id: 'sc-wh-en',
+  bot_id: 'hunter',
+  theme: 'Shipmas',
+  title: 'Wakeup check',
+  why: 'Verify EN wakeup rendering',
+  scheduled_at: '2026-12-14T01:00:00Z',
+  duration_min: 60,
+  status: 'pending',
+};
+renderScheduleInspectorContent(
+  { ...base, last_wakeup_at: '2026-12-14T01:05:00Z', wakeup_count: 2 },
+  bots,
+  'Asia/Seoul',
+  {}
+);
+const wokenEl = document.getElementById('schedInspWakeup');
+const enLabel = document.getElementById('schedInspWakeupLabel').textContent;
+const enWokenText = wokenEl.textContent;
+const enWokenMuted = wokenEl.classList.contains('is-muted');
+
+renderScheduleInspectorContent(
+  { ...base, last_wakeup_at: null, wakeup_count: 0 },
+  bots,
+  'Asia/Seoul',
+  {}
+);
+const enUnwokenText = wokenEl.textContent;
+const enUnwokenMuted = wokenEl.classList.contains('is-muted');
+console.log(JSON.stringify({ enLabel, enWokenText, enWokenMuted, enUnwokenText, enUnwokenMuted }));
+""",
+        ).replace("const t = (ko, en) => ko;", "const t = (ko, en) => en;", 1)
+        en_res = _run_bun_json(en_script)
+        self.assertEqual(en_res["enLabel"], "Auto-wakeup")
+        self.assertTrue(en_res["enWokenText"].startswith("Last "))
+        self.assertIn("10:05", en_res["enWokenText"])
+        self.assertIn("· 2x", en_res["enWokenText"])
+        self.assertFalse(en_res["enWokenMuted"])
+        self.assertEqual(en_res["enUnwokenText"], "None")
+        self.assertTrue(en_res["enUnwokenMuted"])
 
     def test_handle_linear_shortcut_gs_preserves_existing_chords(self) -> None:
         script = _build_bun_harness(
