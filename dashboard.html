@@ -3050,6 +3050,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-meta-row{display:grid;grid-template-columns:104px 1fr;gap:9px;align-items:start;padding:8px 0;border-bottom:1px solid var(--sched-grid-line)}
 .sched-meta-row dt{font-size:11px;font-weight:750;color:var(--sched-muted)}
 .sched-meta-row dd{margin:0;min-width:0;font-size:12px;line-height:1.45;color:var(--sched-text);overflow-wrap:anywhere}
+.sched-meta-value.is-muted{color:var(--sched-muted)}
 .sched-meta-inline{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
 .sched-defer-history{margin:0;padding-left:18px;font-size:12px;color:var(--sched-soft)}
 .sched-defer-history li+li{margin-top:4px}
@@ -3572,6 +3573,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <div class="sched-meta-row"><dt>대화방</dt><dd><span class="sched-meta-inline"><span id="schedInspRoomId" class="sched-meta-value">—</span><button type="button" id="schedInspRoomJumpBtn" class="sched-mini-btn">방 열기</button></span></dd></div>
      <div class="sched-meta-row"><dt>관리</dt><dd><span id="schedInspManagedBy" class="sched-meta-value">—</span></dd></div>
      <div class="sched-meta-row"><dt>마지막 수정</dt><dd><span id="schedInspUpdatedAt" class="sched-meta-value sched-time">—</span></dd></div>
+     <div class="sched-meta-row"><dt id="schedInspWakeupLabel">자동 깨우기</dt><dd><span id="schedInspWakeup" class="sched-meta-value sched-time is-muted">미발송</span></dd></div>
     </dl>
    </section>
    <section class="sched-insp-section" aria-labelledby="schedInspDeferHistoryLabel">
@@ -15071,6 +15073,7 @@ function applyStaticLang() {
  setTxt('#openMessengerLabel', '대화방', 'Chat');
  setTxt('#toggleBoardLabel', '현황판', 'Board');
  setTxt('#toggleScheduleLabel', '일정', 'Schedule');
+ setTxt('#schedInspWakeupLabel', '자동 깨우기', 'Auto-wakeup');
  setTxt('#boardBackBtn .kub-lbl', '토폴로지', 'Topology');
  setTxt('#boardTitleText .kub-lbl', '업무 현황판', 'Task Board');
  setTxt('#boardAutoLabel', '모든 대화 자동 (끄면 /일·/task만)', 'Auto-track all (off: /task only)');
@@ -35478,14 +35481,15 @@ function createSchedulePanHandler(scroller, opts) {
 function renderScheduleInspectorContent(item, bots, tz, callbacks) {
  const cb = callbacks && typeof callbacks === 'object' ? callbacks : {};
  const root = cb.root || (typeof document !== 'undefined' ? document : null);
- if (!root || !item) return { status: 'pending', hasDeferHistory: false };
+ if (!root || !item) return { status: 'pending', hasDeferHistory: false, wakeupCount: 0, hasWakeup: false };
+ const _t = typeof t === 'function' ? t : (ko) => ko;
  const byId = id => (typeof root.getElementById === 'function' ? root.getElementById(id) : root.querySelector('#' + id));
  const safeTz = tz || 'Asia/Seoul';
  const formatDateTime = iso => {
   const ms = Date.parse(iso);
   if (!Number.isFinite(ms)) return '—';
   try {
-   return new Intl.DateTimeFormat('ko-KR', {
+   return new Intl.DateTimeFormat(_t('ko-KR', 'en-US'), {
     timeZone: safeTz,
     year: 'numeric',
     month: '2-digit',
@@ -35580,6 +35584,30 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
  }
  const updatedEl = byId('schedInspUpdatedAt');
  if (updatedEl) updatedEl.textContent = item.updated_at ? formatDateTime(item.updated_at) : '—';
+ const wakeupLabelEl = byId('schedInspWakeupLabel');
+ if (wakeupLabelEl) wakeupLabelEl.textContent = _t('자동 깨우기', 'Auto-wakeup');
+ const wakeupEl = byId('schedInspWakeup');
+ const wakeupRawCount = Number(item.wakeup_count);
+ const wakeupCount = Number.isFinite(wakeupRawCount) && wakeupRawCount > 0 ? Math.floor(wakeupRawCount) : 0;
+ const lastWakeupRaw = item.last_wakeup_at == null ? '' : String(item.last_wakeup_at).trim();
+ const hasLastWakeup = Boolean(lastWakeupRaw && Number.isFinite(Date.parse(lastWakeupRaw)));
+ const hasWakeup = wakeupCount > 0 || hasLastWakeup;
+ if (wakeupEl) {
+  if (hasWakeup) {
+   const formattedWakeup = hasLastWakeup ? formatDateTime(lastWakeupRaw) : '';
+   if (formattedWakeup && wakeupCount > 0) {
+    wakeupEl.textContent = _t('마지막 ' + formattedWakeup + ' · 총 ' + wakeupCount + '회', 'Last ' + formattedWakeup + ' · ' + wakeupCount + 'x');
+   } else if (formattedWakeup) {
+    wakeupEl.textContent = _t('마지막 ' + formattedWakeup, 'Last ' + formattedWakeup);
+   } else {
+    wakeupEl.textContent = _t('총 ' + wakeupCount + '회', wakeupCount + 'x');
+   }
+   if (wakeupEl.classList) wakeupEl.classList.remove('is-muted');
+  } else {
+   wakeupEl.textContent = _t('미발송', 'None');
+   if (wakeupEl.classList) wakeupEl.classList.add('is-muted');
+  }
+ }
  const detailsEl = byId('schedInspDetails');
  if (detailsEl) {
   const det = String(item.details == null ? '' : item.details).trim();
@@ -35659,7 +35687,7 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
  if (followupBtn) followupBtn.onclick = () => { if (typeof cb.onFollowup === 'function') cb.onFollowup(item); };
  const deleteBtn = byId('schedInspDeleteBtn');
  if (deleteBtn) deleteBtn.onclick = () => { if (typeof cb.onDelete === 'function') cb.onDelete(item); };
- return { status, hasDeferHistory };
+ return { status, hasDeferHistory, wakeupCount, hasWakeup };
 }
 
 function renderScheduleTimelineGrid(container, data, state, callbacks) {
