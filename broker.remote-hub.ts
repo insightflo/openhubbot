@@ -6633,6 +6633,13 @@ db.run(`
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_time ON bot_schedules(scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot_time ON bot_schedules(bot_id, scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_status ON bot_schedules(status)");
+// Internal schedule auto-wakeup bookkeeping (never emitted in public exact-key projections).
+if (!hasColumn("bot_schedules", "last_wakeup_at")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_at TEXT");
+}
+if (!hasColumn("bot_schedules", "wakeup_count")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN wakeup_count INTEGER NOT NULL DEFAULT 0");
+}
 
 db.run(`
   CREATE TABLE IF NOT EXISTS human_approvals (
@@ -8180,6 +8187,8 @@ interface BotScheduleRow {
   updated_by: string;
   created_at: string;
   updated_at: string;
+  last_wakeup_at?: string | null;
+  wakeup_count?: number;
 }
 
 function hasOwnKey(body: Record<string, unknown>, key: string): boolean {
@@ -8633,6 +8642,293 @@ function handleDeleteBotSchedule(id: number): { ok: true; deleted_id: number } |
   if (result.changes === 0) return null;
   broadcastSnapshot();
   return { ok: true, deleted_id: id };
+}
+
+const DEFAULT_SCHEDULE_WAKEUP_INTERVAL_MS = 60_000;
+const DEFAULT_SCHEDULE_WAKEUP_COOLDOWN_MS = 30 * 60_000;
+const DEFAULT_SCHEDULE_WAKEUP_BOT_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_SCHEDULE_WAKEUP_LOOKBACK_MS = 24 * 60 * 60_000;
+const DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT = 3;
+
+function parseNonNegativeEnvNumber(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw.trim());
+  return Number.isFinite(value) && value >= 0 ? value : fallback;
+}
+
+function parseNonNegativeEnvInt(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw.trim());
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
+}
+
+function isScheduleAutoWakeupEnabled(): boolean {
+  const raw = (process.env.PEERS_SCHEDULE_AUTO_WAKEUP ?? "").trim().toLowerCase();
+  return raw !== "0" && raw !== "false";
+}
+
+function resolveBotScheduleWakeupRoomId(row: Pick<BotScheduleRow, "bot_id" | "room_id">): string {
+  const candidate = typeof row.room_id === "string" ? row.room_id.trim() : "";
+  if (
+    candidate
+    && (candidate.startsWith("task:") || candidate.startsWith("direct:"))
+    && candidate.toLowerCase() !== HUBBOT_ROOM_ID
+  ) {
+    return candidate;
+  }
+  return `direct:${row.bot_id}`;
+}
+
+function formatBotScheduleWakeupTime(iso: string, timeZone: string): string {
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return iso;
+  try {
+    const formatted = new Intl.DateTimeFormat("ko-KR", {
+      timeZone,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(date);
+    return `${formatted} (${timeZone})`;
+  } catch {
+    return iso;
+  }
+}
+
+function buildBotScheduleWakeupText(row: BotScheduleRow, timeZone: string): string {
+  const lines = [
+    "[일정 자동 깨우기]",
+    `• 메인 주제: ${row.theme}`,
+    `• 할 일: ${row.title}`,
+    `• 왜 하는가: ${row.why}`,
+    `• 예정 시각: ${formatBotScheduleWakeupTime(row.scheduled_at, timeZone)}`,
+  ];
+  const details = (row.details ?? "").trim();
+  if (details) {
+    lines.push(`• 상세: ${details}`);
+  }
+  lines.push("예정된 일정 시각이 되었습니다. 지금 바로 작업을 시작하거나, 진행이 어렵다면 보류/이연 사유를 보고해 주세요.");
+  return lines.join("\n");
+}
+
+interface BotScheduleAutoWakeupOptions {
+  now?: unknown;
+  bot_id?: unknown;
+  force?: unknown;
+}
+
+interface BotScheduleAutoWakeupWokenEntry {
+  schedule_id: number;
+  bot_id: string;
+  message_id: number | null;
+  room_id: string;
+  wakeup_count: number;
+  theme: string;
+  title: string;
+}
+
+interface BotScheduleAutoWakeupSkippedEntry {
+  schedule_id: number;
+  bot_id: string;
+  reason: string;
+}
+
+interface BotScheduleAutoWakeupResult {
+  ok: true;
+  checked: number;
+  woken: BotScheduleAutoWakeupWokenEntry[];
+  skipped: BotScheduleAutoWakeupSkippedEntry[];
+}
+
+function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): BotScheduleAutoWakeupResult {
+  const nowIso = opts?.now !== undefined && opts?.now !== null && opts?.now !== ""
+    ? normalizeBotScheduleTimestamp(opts.now, "now")
+    : new Date().toISOString();
+  const nowMs = Date.parse(nowIso);
+
+  let force = false;
+  if (opts?.force !== undefined && opts?.force !== null) {
+    if (typeof opts.force !== "boolean") {
+      throw new RequestValidationError("force must be a boolean");
+    }
+    force = opts.force;
+  }
+
+  let botFilterId = "";
+  if (opts?.bot_id !== undefined && opts?.bot_id !== null && opts?.bot_id !== "") {
+    if (typeof opts.bot_id !== "string") {
+      throw new RequestValidationError("bot_id must be a string");
+    }
+    const trimmed = opts.bot_id.trim();
+    if (trimmed) {
+      const resolved = resolvePeer(trimmed);
+      botFilterId = resolved ? resolved.id : trimmed;
+    }
+  }
+
+  const cooldownMs = parseNonNegativeEnvNumber(
+    "PEERS_SCHEDULE_WAKEUP_COOLDOWN_MS",
+    DEFAULT_SCHEDULE_WAKEUP_COOLDOWN_MS,
+  );
+  const botCooldownMs = parseNonNegativeEnvNumber(
+    "PEERS_SCHEDULE_WAKEUP_BOT_COOLDOWN_MS",
+    DEFAULT_SCHEDULE_WAKEUP_BOT_COOLDOWN_MS,
+  );
+  const lookbackMs = parseNonNegativeEnvNumber(
+    "PEERS_SCHEDULE_WAKEUP_LOOKBACK_MS",
+    DEFAULT_SCHEDULE_WAKEUP_LOOKBACK_MS,
+  );
+  const maxCount = parseNonNegativeEnvInt(
+    "PEERS_SCHEDULE_WAKEUP_MAX_COUNT",
+    DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT,
+  );
+
+  const lookbackCutoffIso = new Date(nowMs - lookbackMs).toISOString();
+  const allDueRows = db.query(
+    `SELECT * FROM bot_schedules
+     WHERE status = 'pending' AND scheduled_at <= ? AND scheduled_at >= ?
+     ORDER BY scheduled_at ASC, id ASC`,
+  ).all(nowIso, lookbackCutoffIso) as BotScheduleRow[];
+  const rows = botFilterId ? allDueRows.filter((row) => row.bot_id === botFilterId) : allDueRows;
+
+  const botLastWakeRows = db.query(
+    `SELECT bot_id, MAX(last_wakeup_at) AS last_wakeup_at
+     FROM bot_schedules
+     WHERE last_wakeup_at IS NOT NULL AND last_wakeup_at != ''
+     GROUP BY bot_id`,
+  ).all() as Array<{ bot_id: string; last_wakeup_at: string | null }>;
+  const botLastWakeMsByBot = new Map<string, number>();
+  for (const entry of botLastWakeRows) {
+    if (!entry.last_wakeup_at) continue;
+    const ms = Date.parse(entry.last_wakeup_at);
+    if (Number.isFinite(ms)) botLastWakeMsByBot.set(entry.bot_id, ms);
+  }
+  const wokenBotsInSweep = new Set<string>();
+  const timezone = resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone);
+
+  const woken: BotScheduleAutoWakeupWokenEntry[] = [];
+  const skipped: BotScheduleAutoWakeupSkippedEntry[] = [];
+
+  for (const row of rows) {
+    if (row.bot_id === HUBBOT_ID) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_not_assignable" });
+      continue;
+    }
+
+    const peer = getPeer(row.bot_id);
+    if (!peer) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_offline" });
+      continue;
+    }
+
+    const peerRole = (peer.role ?? "").toLowerCase();
+    const peerView = {
+      id: peer.id,
+      alias: peer.alias ?? null,
+      kind: peer.kind ?? null,
+      role: peer.role ?? null,
+      host_id: peer.host_id ?? null,
+      summary: peer.summary ?? null,
+    } as HubBotPeerView;
+    if (peer.kind === "openbot-host" || peerRole === "human" || !isAssignableWorkerBot(peerView)) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_not_assignable" });
+      continue;
+    }
+
+    if (peer.status === "offline") {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_offline" });
+      continue;
+    }
+
+    const busyWorking = peer.activity === "working" && !isActivityStale(peer.activity, peer.activity_updated_at, nowMs);
+    const busyWaiting = peer.activity === "waiting" && !isActivityStale(peer.activity, peer.activity_updated_at, nowMs);
+    if (busyWorking || busyWaiting) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_busy" });
+      continue;
+    }
+
+    const currentWakeupCount = Number(row.wakeup_count ?? 0) || 0;
+    if (!force && currentWakeupCount >= maxCount) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "max_wakeups_reached" });
+      continue;
+    }
+
+    const lastWakeMs = row.last_wakeup_at ? Date.parse(row.last_wakeup_at) : NaN;
+    if (!force && cooldownMs > 0 && Number.isFinite(lastWakeMs) && nowMs - lastWakeMs < cooldownMs) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "schedule_cooldown" });
+      continue;
+    }
+
+    if (!force) {
+      const prevBotWakeMs = botLastWakeMsByBot.get(row.bot_id);
+      const inBotCooldown = wokenBotsInSweep.has(row.bot_id)
+        || (botCooldownMs > 0 && prevBotWakeMs !== undefined && nowMs - prevBotWakeMs < botCooldownMs);
+      if (inBotCooldown) {
+        skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_cooldown" });
+        continue;
+      }
+    }
+
+    const targetRoomId = resolveBotScheduleWakeupRoomId(row);
+    const text = buildBotScheduleWakeupText(row, timezone);
+    let sendRes: ReturnType<typeof handleSendMessage> | null = null;
+    try {
+      sendRes = handleSendMessage({
+        from_id: HUBBOT_ID,
+        to_id: row.bot_id,
+        text,
+        room_id: targetRoomId,
+        proactive: true,
+      });
+    } catch (error) {
+      const errMsg = error instanceof Error ? error.message : String(error ?? "unknown_error");
+      skipped.push({
+        schedule_id: row.id,
+        bot_id: row.bot_id,
+        reason: `send_failed:${errMsg.slice(0, 120)}`,
+      });
+      continue;
+    }
+
+    if (!sendRes || !sendRes.ok) {
+      const errMsg = sendRes?.error ? String(sendRes.error) : "unknown_error";
+      skipped.push({
+        schedule_id: row.id,
+        bot_id: row.bot_id,
+        reason: `send_failed:${errMsg.slice(0, 120)}`,
+      });
+      continue;
+    }
+
+    const nextWakeupCount = currentWakeupCount + 1;
+    db.run(
+      "UPDATE bot_schedules SET last_wakeup_at = ?, wakeup_count = COALESCE(wakeup_count, 0) + 1 WHERE id = ?",
+      [nowIso, row.id],
+    );
+    wokenBotsInSweep.add(row.bot_id);
+    botLastWakeMsByBot.set(row.bot_id, nowMs);
+    woken.push({
+      schedule_id: row.id,
+      bot_id: row.bot_id,
+      message_id: sendRes.message_id ?? null,
+      room_id: sendRes.room_id ?? targetRoomId,
+      wakeup_count: nextWakeupCount,
+      theme: row.theme,
+      title: row.title,
+    });
+  }
+
+  return {
+    ok: true,
+    checked: rows.length,
+    woken,
+    skipped,
+  };
 }
 
 type SplitContextMode = "recent" | "from_message" | "selected" | "none";
@@ -17972,6 +18268,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isHubBotOptionalBodyPost = method === "POST" &&
     /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
+  const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
   if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&
       !(isTaskRoomOpen && !contentType) && !(isPeerUpdatePost && !contentType) &&
@@ -17980,6 +18277,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       !(isTelephonyOptionalBodyPost && !contentType) &&
       !(isHubBotOptionalBodyPost && !contentType) &&
       !(isHiddenTaskRoomsOptionalBodyPost && !contentType) &&
+      !(isScheduleWakeupSweepOptionalBodyPost && !contentType) &&
       !contentType.startsWith("application/json")) {
     return Response.json({ error: "unsupported_media_type" }, { status: 415 });
   }
@@ -18503,6 +18801,30 @@ async function route(req: Request, url: URL): Promise<Response> {
         payload = parsed as Record<string, unknown>;
       }
       return handleCancelHumanApproval(Number(approvalCancelRoute[1]), payload, req);
+    }
+    if (method === "POST" && path === "/api/schedules/wakeup-sweep") {
+      const rawBody = await req.text();
+      let payload: Record<string, unknown> = {};
+      if (rawBody.trim()) {
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawBody);
+        } catch {
+          throw new RequestValidationError("Expected a JSON object");
+        }
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          throw new RequestValidationError("Expected a JSON object");
+        }
+        payload = parsed as Record<string, unknown>;
+      }
+      return Response.json(
+        runBotScheduleAutoWakeupSweep({
+          now: payload.now,
+          bot_id: payload.bot_id,
+          force: payload.force,
+        }),
+        { headers: { "Cache-Control": "no-store" } },
+      );
     }
     if (path.startsWith("/api/hubbot/")) {
       return await handleHubBotRoute(req, url, path, method);
@@ -19079,6 +19401,31 @@ const hubBotRoutineTimer = HUBBOT_ROUTINE_INTERVAL_MS > 0
   ? setInterval(runHubBotRoutineTick, HUBBOT_ROUTINE_INTERVAL_MS)
   : null;
 
+// Schedule auto-wakeup engine: `PEERS_SCHEDULE_WAKEUP_INTERVAL_MS=0` or
+// `PEERS_SCHEDULE_AUTO_WAKEUP=0|false` disables the background sweep timer.
+const PEERS_SCHEDULE_WAKEUP_INTERVAL_MS = parseNonNegativeEnvNumber(
+  "PEERS_SCHEDULE_WAKEUP_INTERVAL_MS",
+  DEFAULT_SCHEDULE_WAKEUP_INTERVAL_MS,
+);
+let botScheduleWakeupTickInFlight = false;
+
+function runBotScheduleAutoWakeupTick(): void {
+  if (botScheduleWakeupTickInFlight) return;
+  if (!isScheduleAutoWakeupEnabled()) return;
+  botScheduleWakeupTickInFlight = true;
+  try {
+    runBotScheduleAutoWakeupSweep();
+  } catch {
+    /* Fail-quiet: background schedule auto-wakeup failures must never break the broker. */
+  } finally {
+    botScheduleWakeupTickInFlight = false;
+  }
+}
+
+const botScheduleWakeupTimer = PEERS_SCHEDULE_WAKEUP_INTERVAL_MS > 0 && isScheduleAutoWakeupEnabled()
+  ? setInterval(runBotScheduleAutoWakeupTick, PEERS_SCHEDULE_WAKEUP_INTERVAL_MS)
+  : null;
+
 function requestUrl(req: Request): URL {
   try {
     return new URL(req.url);
@@ -19124,6 +19471,7 @@ function shutdownBroker(): void {
   clearInterval(gcAttachmentsTimer);
   if (hubBotWatchdogTimer) clearInterval(hubBotWatchdogTimer);
   if (hubBotRoutineTimer) clearInterval(hubBotRoutineTimer);
+  if (botScheduleWakeupTimer) clearInterval(botScheduleWakeupTimer);
   for (const timer of wakeRetryTimers.values()) clearTimeout(timer);
   wakeRetryTimers.clear();
   try {
