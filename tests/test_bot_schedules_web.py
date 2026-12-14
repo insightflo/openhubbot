@@ -42,6 +42,7 @@ COLUMN_0_FUNCTIONS = (
     "filterScheduleItems",
     "validateScheduleDraft",
     "buildScheduleCardElement",
+    "createSchedulePanHandler",
     "renderScheduleInspectorContent",
     "renderScheduleTimelineGrid",
 )
@@ -184,6 +185,7 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
             "schedViewWeekBtn",
             "schedAskHubbotBtn",
             "schedAddBtn",
+            "schedActiveBotsToggle",
             "schedThemeFilter",
             "schedSearchInput",
             "schedTimeAxis",
@@ -233,8 +235,10 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         self.assertIn("onScheduleSnapshotUpdate(displayed)", self.html)
         self.assertIn("if (k === 's') return { action: 'nav_schedule', nextChord: null };", self.html)
         self.assertIn("if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(true, false);", self.html)
+        self.assertIn('id="hubbotNeedsYouStalledBtn"', self.html)
+        self.assertIn('id="hubbotStalledPopover"', self.html)
 
-        # Verify all 6 pure functions extract cleanly at column 0
+        # Verify all pure functions extract cleanly at column 0
         for fn_name in COLUMN_0_FUNCTIONS:
             extracted = _extract_top_level_function(self.html, fn_name)
             self.assertTrue(extracted.startswith(f"function {fn_name}("))
@@ -425,7 +429,7 @@ console.log(JSON.stringify({
 """,
         )
         res = _run_bun_json(script)
-        self.assertEqual(res["axisCellsDay"], 24)
+        self.assertEqual(res["axisCellsDay"], 72)
         self.assertEqual(res["dayMeta"]["renderedCards"], 4)
         # Bots with schedules first, then online, then offline
         self.assertEqual(res["botRowOrder"], ["bot-busy", "bot-idle-on", "bot-idle-off"])
@@ -442,11 +446,378 @@ console.log(JSON.stringify({
         self.assertFalse(res["nowHiddenDay"])
         self.assertEqual(res["nowPillDay"], "11:30")  # 02:30Z == 11:30 Asia/Seoul
         self.assertTrue(res["emptyHiddenWithCards"])
-        self.assertEqual(res["axisCellsWeek"], 7)
+        self.assertEqual(res["axisCellsWeek"], 9)
         self.assertEqual(res["frameViewWeek"], "week")
         self.assertEqual(res["emptyMeta"]["renderedCards"], 0)
         self.assertFalse(res["emptyHiddenWhenEmpty"])
         self.assertTrue(res["hasEmptyFillCta"])
+
+    def test_pack_schedule_lanes_min_visual_min_stacks_adjacent_30min_cards(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const items = [
+  { id: 'a1', bot_id: 'bot-a', scheduled_at: '2026-12-14T08:00:00Z', duration_min: 30 }, // 17:00 KST
+  { id: 'a2', bot_id: 'bot-a', scheduled_at: '2026-12-14T08:30:00Z', duration_min: 30 }, // 17:30 KST
+  { id: 'a3', bot_id: 'bot-a', scheduled_at: '2026-12-14T09:00:00Z', duration_min: 30 }, // 18:00 KST
+];
+const packedVisual = Object.fromEntries(packScheduleLanes(items, { minVisualMin: 52 }).map(p => [p.id, p]));
+const packedDefault = Object.fromEntries(packScheduleLanes(items).map(p => [p.id, p]));
+console.log(JSON.stringify({ packedVisual, packedDefault }));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["packedVisual"]["a1"]["lane"], 0)
+        self.assertEqual(res["packedVisual"]["a2"]["lane"], 1)
+        self.assertEqual(res["packedVisual"]["a3"]["lane"], 0)
+        self.assertEqual(res["packedVisual"]["a1"]["laneCount"], 2)
+        # Default (no minVisualMin) preserves 100% backward-compatible sequential lane reuse
+        self.assertEqual(res["packedDefault"]["a1"]["lane"], 0)
+        self.assertEqual(res["packedDefault"]["a2"]["lane"], 0)
+        self.assertEqual(res["packedDefault"]["a1"]["laneCount"], 1)
+
+    def test_multiday_continuous_day_strip_boundaries_cards_2line_and_tooltip(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [{ id: 'hunter', alias: '헌터', status: 'online', role: 'dev' }];
+const schedules = [
+  { id: 'yday', bot_id: 'hunter', theme: '전날 점검', title: '어제 야간 배치 모니터링', why: '전날 데이터 확인', scheduled_at: '2026-12-13T12:00:00Z', duration_min: 60, status: 'done' }, // 12/13 21:00 KST
+  { id: 'tday', bot_id: 'hunter', theme: 'Shipmas 해커톤', title: '실시간 결제 연동 API 키 발급 및 테스트', why: '데모 필수', scheduled_at: '2026-12-14T01:00:00Z', duration_min: 60, status: 'pending' }, // 12/14 10:00 KST
+  { id: 'tmrw', bot_id: 'hunter', theme: '내일 일정', title: '최종 제출 전 성능 회귀 점검', why: '안정성 확보', scheduled_at: '2026-12-15T00:00:00Z', duration_min: 60, status: 'hold' }, // 12/15 09:00 KST
+  { id: 'edge', bot_id: 'hunter', theme: '야간 경계', title: '자정 직전 마감 백업', why: '오버플로우 방지 검증', scheduled_at: '2026-12-15T14:30:00Z', duration_min: 30, status: 'pending' }, // 12/15 23:30 KST
+];
+const space = document.getElementById('scheduleSpace');
+const meta = renderScheduleTimelineGrid(
+  space,
+  { timezone: 'Asia/Seoul', bots, schedules },
+  { viewMode: 'day', anchorDate: '2026-12-14T02:00:00Z', nowMs: Date.parse('2026-12-14T02:30:00Z') },
+  {}
+);
+const axis = space.querySelector('#schedTimeAxis');
+const frame = space.querySelector('.sched-timeline-frame');
+const dayBands = Array.from(axis.querySelectorAll('.sched-day-band')).map(el => ({
+  key: el.getAttribute('data-day-key'),
+  boundary: el.getAttribute('data-day-boundary'),
+  text: el.textContent,
+}));
+const boundaryAxisCells = axis.querySelectorAll('.sched-time-axis-cell[data-day-boundary="1"]').length;
+const boundarySlots = space.querySelectorAll('#schedGrid .sched-slot[data-day-boundary="1"]').length;
+const totalSlots = space.querySelectorAll('#schedGrid .sched-slot').length;
+const cards = Object.fromEntries(Array.from(space.querySelectorAll('#schedGrid .sched-card')).map(c => [
+  c.getAttribute('data-schedule-id'),
+  {
+    left: parseFloat(c.style.left),
+    width: parseFloat(c.style.width),
+    height: parseFloat(c.style.height),
+    titleAttr: c.title,
+    timeText: c.querySelector('.sched-card-time')?.textContent || '',
+    themeText: c.querySelector('.sched-card-theme')?.textContent || '',
+    titleText: c.querySelector('.sched-card-title')?.textContent || '',
+  },
+]));
+console.log(JSON.stringify({
+  meta,
+  axisGridCols: axis.style.gridTemplateColumns,
+  frameMinWidth: frame.style.minWidth,
+  dayBands,
+  boundaryAxisCells,
+  boundarySlots,
+  totalSlots,
+  cards,
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["totalSlots"], 72)
+        self.assertEqual(res["axisGridCols"], "repeat(72, 180px)")
+        self.assertEqual(res["frameMinWidth"], "13156px")
+        self.assertEqual(len(res["dayBands"]), 3)
+        self.assertEqual([b["key"] for b in res["dayBands"]], ["2026-12-13", "2026-12-14", "2026-12-15"])
+        self.assertIn("오늘", res["dayBands"][1]["text"])
+        self.assertEqual(res["boundaryAxisCells"], 3)
+        self.assertEqual(res["boundarySlots"], 2)  # midnight dividers between day0/day1 and day1/day2
+        cards = res["cards"]
+        self.assertEqual(set(cards.keys()), {"yday", "tday", "tmrw", "edge"})
+        self.assertLess(cards["yday"]["left"], cards["tday"]["left"])
+        self.assertLess(cards["tday"]["left"], cards["tmrw"]["left"])
+        self.assertLessEqual(cards["edge"]["left"] + cards["edge"]["width"], 12960)
+        self.assertEqual(cards["tday"]["height"], 56)
+        self.assertEqual(cards["tday"]["timeText"], "10:00")
+        self.assertEqual(cards["tday"]["themeText"], "Shipmas 해커톤")
+        self.assertIn("실시간 결제 연동", cards["tday"]["titleText"])
+        self.assertIn("[Shipmas 해커톤]", cards["tday"]["titleAttr"])
+        self.assertIn("10:00–11:00", cards["tday"]["titleAttr"])
+        self.assertIn("미완료", cards["tday"]["titleAttr"])
+
+    def test_active_bots_only_toggle_filters_empty_bots_with_empty_fallback(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [
+  { id: 'bot-busy', alias: '헌터', status: 'online' },
+  { id: 'bot-idle-1', alias: '세라', status: 'online' },
+  { id: 'bot-idle-2', alias: '미라', status: 'offline' },
+];
+const schedules = [
+  { id: 's1', bot_id: 'bot-busy', theme: '개발', title: '테스트 작성', why: '품질 확보', scheduled_at: '2026-12-14T01:00:00Z', duration_min: 60, status: 'pending' },
+];
+const space = document.getElementById('scheduleSpace');
+const activeOnlyMeta = renderScheduleTimelineGrid(
+  space,
+  { timezone: 'Asia/Seoul', bots, schedules },
+  { viewMode: 'day', anchorDate: '2026-12-14T02:00:00Z', activeBotsOnly: true },
+  {}
+);
+const activeOnlyRows = Array.from(space.querySelectorAll('#schedBotRows .sched-bot-row')).map(n => n.getAttribute('data-bot-id'));
+
+const allMeta = renderScheduleTimelineGrid(
+  space,
+  { timezone: 'Asia/Seoul', bots, schedules },
+  { viewMode: 'day', anchorDate: '2026-12-14T02:00:00Z', activeBotsOnly: false },
+  {}
+);
+const allRows = Array.from(space.querySelectorAll('#schedBotRows .sched-bot-row')).map(n => n.getAttribute('data-bot-id'));
+
+const emptyFallbackMeta = renderScheduleTimelineGrid(
+  space,
+  { timezone: 'Asia/Seoul', bots, schedules: [] },
+  { viewMode: 'day', anchorDate: '2026-12-14T02:00:00Z', activeBotsOnly: true },
+  {}
+);
+const emptyFallbackRows = Array.from(space.querySelectorAll('#schedBotRows .sched-bot-row')).map(n => n.getAttribute('data-bot-id'));
+console.log(JSON.stringify({ activeOnlyMeta, activeOnlyRows, allMeta, allRows, emptyFallbackMeta, emptyFallbackRows }));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["activeOnlyRows"], ["bot-busy"])
+        self.assertEqual(res["activeOnlyMeta"]["activeBotCount"], 1)
+        self.assertEqual(res["activeOnlyMeta"]["totalBotCount"], 3)
+        self.assertEqual(len(res["allRows"]), 3)
+        self.assertEqual(len(res["emptyFallbackRows"]), 3)
+
+    def test_create_schedule_pan_handler_drag_suppresses_click_and_small_move_allows_click(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const scroller = document.getElementById('schedTimelineScroll');
+const card = document.createElement('button');
+card.type = 'button';
+card.className = 'sched-card';
+let cardClicks = 0;
+scroller.appendChild(card);
+scroller.scrollLeft = 500;
+
+let now = 1000;
+const handler = createSchedulePanHandler(scroller, { nowFn: () => now, thresholdPx: 5, suppressClickMs: 220 });
+card.addEventListener('click', () => {
+  if (handler.isClickSuppressed()) return;
+  cardClicks += 1;
+});
+
+const fire = (target, type, props) => {
+  const ev = new page.window.Event(type, { bubbles: true, cancelable: true });
+  Object.assign(ev, props || {});
+  target.dispatchEvent(ev);
+  return ev;
+};
+
+// 1) Real drag (> 5px): pans scrollLeft, adds is-panning, suppresses click right after mouseup
+fire(card, 'pointerdown', { button: 0, pointerType: 'mouse', clientX: 200 });
+fire(scroller, 'pointermove', { clientX: 140 });
+const panningDuringDrag = scroller.classList.contains('is-panning');
+const scrollAfterDrag = scroller.scrollLeft;
+fire(scroller, 'pointerup', { clientX: 140 });
+const panningAfterDrag = scroller.classList.contains('is-panning');
+const suppressedImmediately = handler.isClickSuppressed();
+const clickEvDuringSuppress = fire(card, 'click', {});
+const clicksWhileSuppressed = cardClicks;
+
+// 2) After suppression window expires, normal click works
+now += 250;
+const clickEvAfterWindow = fire(card, 'click', {});
+const clicksAfterWindow = cardClicks;
+
+// 3) Tiny pointer jitter (<= 5px): never pans, does NOT suppress click
+fire(card, 'pointerdown', { button: 0, pointerType: 'mouse', clientX: 300 });
+fire(scroller, 'pointermove', { clientX: 297 });
+const panningOnSmallMove = scroller.classList.contains('is-panning');
+fire(scroller, 'pointerup', { clientX: 297 });
+const suppressedOnSmallMove = handler.isClickSuppressed();
+const clickEvAfterSmallMove = fire(card, 'click', {});
+const clicksAfterSmallMove = cardClicks;
+
+// 4) Shift + Wheel pans horizontally
+fire(scroller, 'wheel', { shiftKey: true, deltaY: 120, deltaX: 0 });
+const scrollAfterShiftWheel = scroller.scrollLeft;
+
+handler.destroy();
+console.log(JSON.stringify({
+  panningDuringDrag,
+  scrollAfterDrag,
+  panningAfterDrag,
+  suppressedImmediately,
+  clickDefaultPreventedDuringSuppress: clickEvDuringSuppress.defaultPrevented,
+  clicksWhileSuppressed,
+  clickDefaultPreventedAfterWindow: clickEvAfterWindow.defaultPrevented,
+  clicksAfterWindow,
+  panningOnSmallMove,
+  suppressedOnSmallMove,
+  clickDefaultPreventedAfterSmallMove: clickEvAfterSmallMove.defaultPrevented,
+  clicksAfterSmallMove,
+  scrollAfterShiftWheel,
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertTrue(res["panningDuringDrag"])
+        self.assertEqual(res["scrollAfterDrag"], 560)
+        self.assertFalse(res["panningAfterDrag"])
+        self.assertTrue(res["suppressedImmediately"])
+        self.assertTrue(res["clickDefaultPreventedDuringSuppress"])
+        self.assertEqual(res["clicksWhileSuppressed"], 0)
+        self.assertFalse(res["clickDefaultPreventedAfterWindow"])
+        self.assertEqual(res["clicksAfterWindow"], 1)
+        self.assertFalse(res["panningOnSmallMove"])
+        self.assertFalse(res["suppressedOnSmallMove"])
+        self.assertFalse(res["clickDefaultPreventedAfterSmallMove"])
+        self.assertEqual(res["clicksAfterSmallMove"], 2)
+        self.assertEqual(res["scrollAfterShiftWheel"], 680)
+
+    def test_hubbot_stalled_tasks_chip_popover_and_actions(self) -> None:
+        bar_start = self.html.index('<div id="hubbotNeedsYouBar"')
+        bar_end = self.html.index('<div class="ktm-log-wrap">', bar_start)
+        bar_markup = self.html[bar_start:bar_end]
+        linkedom = _linkedom_path()
+        if linkedom is None:
+            self.skipTest("linkedom is required for HubBot Needs-You behavior tests")
+        fn_names = (
+            "hubBotPlainObject",
+            "hubBotCount",
+            "normalizeHubBotBriefing",
+            "hubBotBriefingSummaryText",
+            "closeHubBotStalledPopover",
+            "renderHubBotStalledPopover",
+            "hubBotStalledPopoverCallbacks",
+            "renderHubBotNeedsYouBar",
+        )
+        parts = [
+            f"import {{ parseHTML }} from '{(linkedom / 'esm' / 'index.js').as_posix()}';",
+            "const page = parseHTML('<!doctype html><html><body>' + " + json.dumps(bar_markup) + " + '</body></html>');",
+            "const document = page.document;",
+            "globalThis.document = document;",
+            "const $ = id => document.getElementById(id);",
+            "const t = (ko, en) => ko;",
+            "const text = value => value == null ? '' : String(value);",
+            "const setKubBtnLabel = (idOrEl, lbl) => { const el = typeof idOrEl === 'string' ? $(idOrEl) : idOrEl; if (!el) return; const s = el.querySelector('.kub-lbl'); if (s) s.textContent = lbl; else el.textContent = lbl; };",
+            "const syncChatQuickToolsBellDot = () => {};",
+            "const hubBotNeedsBarVisible = () => true;",
+            "const hubBotSnapshotNumber = () => 0;",
+            "const hubBotMemoriesCache = [];",
+            "const hubBotMissionsCache = [];",
+            "const hubBotRoutinesCache = [];",
+            "const inspected = [];",
+            "const openedRooms = [];",
+            "const openTaskInspector = (id, btn) => inspected.push({ id, hasBtn: Boolean(btn) });",
+            "const openMessengerRoom = (roomId, opts) => openedRooms.push({ roomId, opts });",
+            "let hubBotBriefingCache = null;",
+        ]
+        for fn in fn_names:
+            parts.append(_extract_top_level_function(self.html, fn))
+        parts.append(r"""
+const numericBriefing = normalizeHubBotBriefing({ stalled_tasks: 1, needs_you_count: 1 });
+const fullBriefing = normalizeHubBotBriefing({
+  needs_you_count: 1,
+  stalled_tasks: [
+    { id: 49, title: '결제 Webhook 타임아웃 복구', room_id: 'task:49', assignee_names: ['헌터', '세라'], idle_minutes: 42 },
+  ],
+});
+hubBotBriefingCache = fullBriefing;
+renderHubBotNeedsYouBar();
+
+const stalledBtn = $('hubbotNeedsYouStalledBtn');
+const popover = $('hubbotStalledPopover');
+
+// Wire click toggle & Esc close identically to dashboard
+stalledBtn.addEventListener('click', () => {
+  if (!popover.hidden) { closeHubBotStalledPopover(false); return; }
+  const b = normalizeHubBotBriefing(hubBotBriefingCache || {});
+  renderHubBotStalledPopover(popover, b.stalled_task_items, hubBotStalledPopoverCallbacks());
+  popover.hidden = false;
+  stalledBtn.setAttribute('aria-expanded', 'true');
+});
+document.addEventListener('keydown', ev => {
+  if ((ev.key === 'Escape' || ev.key === 'Esc') && !popover.hidden) closeHubBotStalledPopover(true);
+});
+
+const btnHiddenBefore = stalledBtn.hidden;
+const btnText = stalledBtn.textContent.trim();
+const btnTitle = stalledBtn.title;
+const popHiddenInitial = popover.hidden;
+
+// Click chip -> reveals task #49 details
+stalledBtn.click();
+const popHiddenAfterOpen = popover.hidden;
+const ariaExpandedOpen = stalledBtn.getAttribute('aria-expanded');
+const popText = popover.textContent;
+
+// Click "업무 보기" -> calls openTaskInspector(49, btn) and closes popover
+popover.querySelector('[data-stalled-action="inspect"]').click();
+const popHiddenAfterInspect = popover.hidden;
+
+// Re-open & click "대화방" -> calls openMessengerRoom('task:49', { explicitJump: true })
+stalledBtn.click();
+popover.querySelector('[data-stalled-action="room"]').click();
+const popHiddenAfterRoom = popover.hidden;
+
+// Re-open & press Escape -> closes popover
+stalledBtn.click();
+const escEv = new page.window.Event('keydown', { bubbles: true, cancelable: true });
+escEv.key = 'Escape';
+document.dispatchEvent(escEv);
+const popHiddenAfterEsc = popover.hidden;
+const ariaExpandedAfterEsc = stalledBtn.getAttribute('aria-expanded');
+
+console.log(JSON.stringify({
+  numericItems: numericBriefing.stalled_task_items,
+  fullItems: fullBriefing.stalled_task_items,
+  btnHiddenBefore,
+  btnText,
+  btnTitle,
+  popHiddenInitial,
+  popHiddenAfterOpen,
+  ariaExpandedOpen,
+  popText,
+  popHiddenAfterInspect,
+  popHiddenAfterRoom,
+  popHiddenAfterEsc,
+  ariaExpandedAfterEsc,
+  inspected,
+  openedRooms,
+}));
+""")
+        res = _run_bun_json("\n\n".join(parts))
+        self.assertEqual(res["numericItems"], [])
+        self.assertEqual(len(res["fullItems"]), 1)
+        self.assertEqual(res["fullItems"][0]["id"], 49)
+        self.assertEqual(res["fullItems"][0]["assignee_names"], ["헌터", "세라"])
+        self.assertEqual(res["fullItems"][0]["idle_minutes"], 42)
+        self.assertFalse(res["btnHiddenBefore"])
+        self.assertEqual(res["btnText"], "멈춘 업무 1")
+        self.assertIn("결제 Webhook 타임아웃 복구", res["btnTitle"])
+        self.assertTrue(res["popHiddenInitial"])
+        self.assertFalse(res["popHiddenAfterOpen"])
+        self.assertEqual(res["ariaExpandedOpen"], "true")
+        self.assertIn("#49", res["popText"])
+        self.assertIn("결제 Webhook 타임아웃 복구", res["popText"])
+        self.assertIn("헌터, 세라", res["popText"])
+        self.assertIn("42분 무응답", res["popText"])
+        self.assertTrue(res["popHiddenAfterInspect"])
+        self.assertEqual(res["inspected"], [{"id": 49, "hasBtn": True}])
+        self.assertTrue(res["popHiddenAfterRoom"])
+        self.assertEqual(res["openedRooms"], [{"roomId": "task:49", "opts": {"explicitJump": True}}])
+        self.assertTrue(res["popHiddenAfterEsc"])
+        self.assertEqual(res["ariaExpandedAfterEsc"], "false")
 
     def test_render_schedule_inspector_content_why_deferral_and_status_switcher(self) -> None:
         script = _build_bun_harness(
