@@ -153,7 +153,10 @@ class DashboardUxR1StaticAndA11yTests(unittest.TestCase):
 
         # Unread divider snapshot MUST happen BEFORE markIncomingRead(raw)
         rm_start = self.html.index("function renderMessengerMain(")
-        rm_block = self.html[rm_start : rm_start + 8000]
+        rm_end = self.html.find("\nfunction ", rm_start + 1)
+        if rm_end == -1:
+            rm_end = len(self.html)
+        rm_block = self.html[rm_start:rm_end]
         snap_idx = rm_block.index("computeFirstUnreadMessageId(")
         mark_idx = rm_block.index("markIncomingRead(raw)")
         self.assertLess(snap_idx, mark_idx)
