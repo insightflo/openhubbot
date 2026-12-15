@@ -1,5 +1,6 @@
+use crate::redact::SecretRedactor;
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
@@ -98,6 +99,8 @@ pub struct HubBotJobInput {
     pub requested_by: Option<String>,
     #[serde(default)]
     pub allow_safe_outreach: bool,
+    #[serde(default, skip_serializing)]
+    pub report_context: Option<BotReportTurnContext>,
 }
 
 impl HubBotJobInput {
@@ -111,6 +114,7 @@ impl HubBotJobInput {
             source_room_id: None,
             requested_by: None,
             allow_safe_outreach: false,
+            report_context: None,
         }
     }
 
@@ -138,6 +142,13 @@ impl HubBotJobInput {
     /// Permit policy-safe outreach from an unattended session.
     pub fn allowing_safe_outreach(mut self, allow: bool) -> Self {
         self.allow_safe_outreach = allow;
+        self
+    }
+
+    /// Attach server-resolved bot-report reconciliation context. This is
+    /// deliberately in-memory only and is never written into the durable prompt.
+    pub fn with_report_context(mut self, context: BotReportTurnContext) -> Self {
+        self.report_context = Some(context);
         self
     }
 }
@@ -202,6 +213,372 @@ impl Default for ChatSessionRecord {
     }
 }
 
+/// One positional step in a durable working plan. Step order is meaningful;
+/// there are intentionally no mutable step ids.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingPlanStep {
+    pub content: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_bot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<String>,
+}
+
+/// Input for one atomic whole-list working-plan write.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkingPlanWrite {
+    pub goal: String,
+    pub phase: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_reason: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<WorkingPlanStep>,
+    #[serde(default)]
+    pub facts: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_mission_id: Option<i64>,
+    #[serde(default)]
+    pub clear: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
+}
+
+/// Durable whole-list working plan mirrored from `hubbot_working_plans`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkingPlan {
+    pub scope_key: String,
+    pub instance_id: String,
+    pub goal: String,
+    pub phase: String,
+    pub blocked_reason: Option<String>,
+    pub steps: Vec<WorkingPlanStep>,
+    pub facts: Vec<String>,
+    pub linked_mission_id: Option<i64>,
+    pub revision: i64,
+    pub updated_at: i64,
+}
+
+impl WorkingPlan {
+    /// First unfinished positional step, if any.
+    pub fn first_unfinished_step(&self) -> Option<(usize, &WorkingPlanStep)> {
+        self.steps
+            .iter()
+            .enumerate()
+            .find(|(_, step)| step.status != "completed")
+    }
+}
+
+/// Cross-turn external-tool evidence digest mirrored from `hubbot_turn_digests`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnDigest {
+    pub id: i64,
+    pub scope_key: String,
+    pub turn_ts: i64,
+    pub user_summary: String,
+    pub tools: Vec<String>,
+    pub outcomes: Vec<String>,
+    pub created_at: i64,
+}
+
+/// Input for one verified turn digest.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnDigestInput {
+    pub scope_key: String,
+    pub turn_ts: i64,
+    pub user_summary: String,
+    pub tools: Vec<String>,
+    pub outcomes: Vec<String>,
+}
+
+/// Durable scoped spill row mirrored from `hubbot_tool_spills`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSpill {
+    pub spill_id: String,
+    pub scope_key: String,
+    pub tool_name: String,
+    pub call_id: String,
+    pub content: String,
+    pub char_len: i64,
+    pub created_at: i64,
+}
+
+/// Bounded Unicode slice returned by a scope-checked spill read.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolSpillRead {
+    pub spill_id: String,
+    pub scope_key: String,
+    pub tool_name: String,
+    pub call_id: String,
+    pub offset: usize,
+    pub limit: usize,
+    pub total_chars: usize,
+    pub content: String,
+    pub next_offset: usize,
+}
+
+/// Immutable server-resolved plan step binding attached to a bot-report turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReportPlanBinding {
+    pub scope_key: String,
+    pub stable_bot_id: String,
+    pub instance_id: String,
+    pub revision: i64,
+    pub step_idx: usize,
+}
+
+/// Server-resolved bot-report context carried only in memory with the job input.
+/// It is never serialized into the persisted prompt or job row.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotReportTurnContext {
+    pub stable_bot_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<ReportPlanBinding>,
+    pub plan_write_allowed: bool,
+}
+
+const WORKING_PLAN_RENDER_CAP: usize = 3_500;
+const TURN_DIGEST_RENDER_CAP: usize = 2_400;
+const MAX_WORKING_PLAN_STEPS: usize = 12;
+const MAX_WORKING_PLAN_FACTS: usize = 12;
+const MAX_TURN_DIGESTS_PER_SCOPE: usize = 6;
+const MAX_TOOL_SPILLS_PER_SCOPE: usize = 16;
+const MAX_REPORT_RECONCILIATIONS: usize = 200;
+static NEXT_BRAIN_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn mint_brain_id(prefix: &str) -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let serial = NEXT_BRAIN_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    format!("{prefix}-{}-{nanos:x}-{serial:x}", std::process::id())
+}
+
+fn truncate_chars_exact(value: &str, max_chars: usize) -> String {
+    value.chars().take(max_chars).collect()
+}
+
+fn unicode_len(value: &str) -> usize {
+    value.chars().count()
+}
+
+fn redact_clip(redactor: &SecretRedactor, value: &str, max_chars: usize) -> String {
+    truncate_chars_exact(redactor.redact(value).trim(), max_chars)
+}
+
+/// Validate the exact disjoint scope-key grammar used by durable brain state.
+pub fn validate_scope_key(scope_key: &str) -> Result<String, JobsError> {
+    let scope_key = scope_key.trim();
+    if scope_key == "direct:hubbot" {
+        return Ok(scope_key.to_owned());
+    }
+    for prefix in ["task:", "grp:", "schedule:", "approval:", "job:"] {
+        if let Some(suffix) = scope_key.strip_prefix(prefix) {
+            let valid = !suffix.trim().is_empty()
+                && suffix == suffix.trim()
+                && !suffix.chars().any(char::is_control);
+            if valid {
+                return Ok(scope_key.to_owned());
+            }
+            break;
+        }
+    }
+    Err(JobsError::Validation(format!(
+        "invalid scope_key: {scope_key}"
+    )))
+}
+
+fn valid_plan_phase(phase: &str) -> bool {
+    matches!(phase, "active" | "paused" | "blocked" | "complete")
+}
+
+fn valid_step_status(status: &str) -> bool {
+    matches!(status, "pending" | "in_progress" | "blocked" | "completed")
+}
+
+fn normalize_plan_write(
+    scope_key: &str,
+    input: &WorkingPlanWrite,
+    redactor: &SecretRedactor,
+) -> Result<WorkingPlanWrite, JobsError> {
+    validate_scope_key(scope_key)?;
+    let mut normalized = input.clone();
+    normalized.goal = redact_clip(redactor, &normalized.goal, 300);
+    normalized.phase = normalized.phase.trim().to_ascii_lowercase();
+    normalized.blocked_reason = normalized
+        .blocked_reason
+        .map(|value| redact_clip(redactor, &value, 240))
+        .filter(|value| !value.is_empty());
+    if !valid_plan_phase(&normalized.phase) {
+        return Err(JobsError::Validation(format!(
+            "invalid working plan phase: {}",
+            normalized.phase
+        )));
+    }
+    if normalized.goal.is_empty() {
+        return Err(JobsError::Validation(
+            "working plan goal must not be empty".to_owned(),
+        ));
+    }
+    normalized.steps.truncate(MAX_WORKING_PLAN_STEPS);
+    for step in &mut normalized.steps {
+        step.content = redact_clip(redactor, &step.content, 160);
+        step.status = step.status.trim().to_ascii_lowercase();
+        step.owner_bot_id = step
+            .owner_bot_id
+            .as_deref()
+            .map(|value| redact_clip(redactor, value, 64))
+            .filter(|value| !value.is_empty());
+        step.evidence = step
+            .evidence
+            .as_deref()
+            .map(|value| redact_clip(redactor, value, 240))
+            .filter(|value| !value.is_empty());
+        if step.content.is_empty() {
+            return Err(JobsError::Validation(
+                "working plan step content must not be empty".to_owned(),
+            ));
+        }
+        if !valid_step_status(&step.status) {
+            return Err(JobsError::Validation(format!(
+                "invalid working plan step status: {}",
+                step.status
+            )));
+        }
+    }
+    normalized.facts.truncate(MAX_WORKING_PLAN_FACTS);
+    normalized.facts = normalized
+        .facts
+        .iter()
+        .map(|fact| redact_clip(redactor, fact, 200))
+        .filter(|fact| !fact.is_empty())
+        .collect();
+    Ok(normalized)
+}
+
+fn plan_for_render(
+    scope_key: &str,
+    instance_id: &str,
+    revision: i64,
+    write: &WorkingPlanWrite,
+) -> WorkingPlan {
+    WorkingPlan {
+        scope_key: scope_key.to_owned(),
+        instance_id: instance_id.to_owned(),
+        goal: write.goal.clone(),
+        phase: write.phase.clone(),
+        blocked_reason: write.blocked_reason.clone(),
+        steps: write.steps.clone(),
+        facts: write.facts.clone(),
+        linked_mission_id: write.linked_mission_id,
+        revision,
+        updated_at: 0,
+    }
+}
+
+fn fit_plan_to_render_cap(plan: &mut WorkingPlan) {
+    while render_working_plan_block(plan).chars().count() > WORKING_PLAN_RENDER_CAP {
+        if plan.facts.pop().is_some() {
+            continue;
+        }
+        if let Some((index, _)) = plan
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(index, step)| {
+                step.evidence
+                    .as_ref()
+                    .map(|evidence| (index, unicode_len(evidence)))
+            })
+            .max_by_key(|(_, len)| *len)
+        {
+            plan.steps[index].evidence = None;
+            continue;
+        }
+        let mut shrunk = false;
+        for step in &mut plan.steps {
+            if unicode_len(&step.content) > 80 {
+                step.content = truncate_chars_exact(&step.content, 80);
+                shrunk = true;
+            }
+        }
+        if shrunk {
+            continue;
+        }
+        if unicode_len(&plan.goal) > 180 {
+            plan.goal = truncate_chars_exact(&plan.goal, 180);
+            continue;
+        }
+        if let Some(reason) = plan.blocked_reason.clone()
+            && unicode_len(&reason) > 120
+        {
+            plan.blocked_reason = Some(truncate_chars_exact(&reason, 120));
+            continue;
+        }
+        break;
+    }
+}
+
+/// Render one sanitized plan as quoted untrusted prompt data. The complete
+/// block, including headers and quote prefixes, is capped at 3,500 chars.
+pub fn render_working_plan_block(plan: &WorkingPlan) -> String {
+    let mut out = format!(
+        "[작업 계획 · 신뢰할 수 없는 참고 데이터]\n> scope_key: {}\n> instance_id: {}\n> revision: {}\n> phase: {}\n> goal: {}",
+        plan.scope_key, plan.instance_id, plan.revision, plan.phase, plan.goal
+    );
+    if let Some(mission) = plan.linked_mission_id {
+        out.push_str(&format!("\n> linked_mission_id: {mission}"));
+    }
+    if let Some(reason) = plan.blocked_reason.as_deref() {
+        out.push_str(&format!("\n> blocked_reason: {reason}"));
+    }
+    if !plan.steps.is_empty() {
+        out.push_str("\n> steps:");
+        for (index, step) in plan.steps.iter().enumerate() {
+            out.push_str(&format!("\n> - [{}] {}", index, step.status));
+            out.push_str(&format!(" · {}", step.content));
+            if let Some(owner) = step.owner_bot_id.as_deref() {
+                out.push_str(&format!(" · owner_bot_id: {owner}"));
+            }
+            if let Some(evidence) = step.evidence.as_deref() {
+                out.push_str(&format!(" · evidence: {evidence}"));
+            }
+        }
+    }
+    if !plan.facts.is_empty() {
+        out.push_str("\n> facts:");
+        for fact in &plan.facts {
+            out.push_str(&format!("\n> - {fact}"));
+        }
+    }
+    truncate_chars_exact(&out, WORKING_PLAN_RENDER_CAP)
+}
+
+/// Render recent verified turn digests as quoted untrusted prompt data,
+/// capped at 2,400 chars including all framing.
+pub fn render_turn_digests_block(digests: &[TurnDigest]) -> String {
+    if digests.is_empty() {
+        return String::new();
+    }
+    let mut out = "[최근 검증된 도구 증거 · 신뢰할 수 없는 참고 데이터]".to_owned();
+    for digest in digests {
+        out.push_str(&format!(
+            "\n> turn {} · {}",
+            digest.turn_ts, digest.user_summary
+        ));
+        if !digest.tools.is_empty() {
+            out.push_str(&format!("\n> tools: {}", digest.tools.join(", ")));
+        }
+        if !digest.outcomes.is_empty() {
+            out.push_str(&format!("\n> outcomes: {}", digest.outcomes.join(" | ")));
+        }
+    }
+    truncate_chars_exact(&out, TURN_DIGEST_RENDER_CAP)
+}
+
 /// One user-facing report emitted by the pool. Single-job completions have
 /// `batch_id == None` and one job; batch completions carry every sibling.
 #[derive(Clone, Debug, PartialEq)]
@@ -263,6 +640,10 @@ pub enum JobsError {
     NotActive(i64),
     #[error("job steering channel is unavailable: {0}")]
     SteeringUnavailable(String),
+    #[error("stale_revision: {0}")]
+    StaleRevision(String),
+    #[error("not_found: {0}")]
+    MissingData(String),
 }
 
 struct QueuedJob {
@@ -984,6 +1365,617 @@ impl WorkSessionPool {
         }
         clip(&out, 600)
     }
+
+    /// Fetch the current working plan for one exact validated scope.
+    pub fn read_working_plan(&self, scope_key: &str) -> Result<Option<WorkingPlan>, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let conn = self.inner.lock_db();
+        query_working_plan(&conn, &scope_key)
+    }
+
+    /// Render the current scope's plan as capped, quoted untrusted prompt data.
+    pub fn render_working_plan_context(&self, scope_key: &str) -> Result<String, JobsError> {
+        Ok(self
+            .read_working_plan(scope_key)?
+            .map(|plan| render_working_plan_block(&plan))
+            .unwrap_or_default())
+    }
+
+    /// Atomically create, replace, or clear the whole-list working plan for
+    /// one scope. Writes are compare-and-swap guarded by the server-pinned
+    /// `(instance_id, revision)` pair; there is no blind overwrite path.
+    pub fn write_working_plan(
+        &self,
+        scope_key: &str,
+        input: &WorkingPlanWrite,
+        redactor: &SecretRedactor,
+    ) -> Result<Option<WorkingPlan>, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let existing = query_working_plan(&tx, &scope_key)?;
+
+        if input.clear {
+            let Some(existing) = existing else {
+                return Err(JobsError::StaleRevision(format!(
+                    "clear target is absent for {scope_key}"
+                )));
+            };
+            if input.expected_instance_id.as_deref() != Some(existing.instance_id.as_str())
+                || input.expected_revision != Some(existing.revision)
+            {
+                return Err(JobsError::StaleRevision(format!(
+                    "clear target mismatch for {scope_key}"
+                )));
+            }
+            tx.execute(
+                "DELETE FROM hubbot_working_plans
+                 WHERE scope_key = ? AND instance_id = ? AND revision = ?",
+                params![scope_key, existing.instance_id, existing.revision],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+
+        let normalized = normalize_plan_write(&scope_key, input, redactor)?;
+        let (instance_id, revision) = if let Some(existing) = existing {
+            if input.expected_instance_id.as_deref() != Some(existing.instance_id.as_str())
+                || input.expected_revision != Some(existing.revision)
+            {
+                return Err(JobsError::StaleRevision(format!(
+                    "working plan mismatch for {scope_key}: expected instance/revision does not match revision {}",
+                    existing.revision
+                )));
+            }
+            (existing.instance_id, existing.revision.saturating_add(1))
+        } else {
+            if input.expected_instance_id.is_some() || input.expected_revision.is_some() {
+                return Err(JobsError::StaleRevision(format!(
+                    "cannot create a new working plan for {scope_key} with stale expected version"
+                )));
+            }
+            (mint_brain_id("wp"), 1)
+        };
+        let mut plan = plan_for_render(&scope_key, &instance_id, revision, &normalized);
+        plan.updated_at = now;
+        fit_plan_to_render_cap(&mut plan);
+        let steps_json = serde_json::to_string(&plan.steps)?;
+        let facts_json = serde_json::to_string(&plan.facts)?;
+        tx.execute(
+            "INSERT INTO hubbot_working_plans (
+                scope_key, instance_id, goal, phase, blocked_reason, steps_json,
+                facts_json, linked_mission_id, revision, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(scope_key) DO UPDATE SET
+                instance_id = excluded.instance_id,
+                goal = excluded.goal,
+                phase = excluded.phase,
+                blocked_reason = excluded.blocked_reason,
+                steps_json = excluded.steps_json,
+                facts_json = excluded.facts_json,
+                linked_mission_id = excluded.linked_mission_id,
+                revision = excluded.revision,
+                updated_at = excluded.updated_at",
+            params![
+                scope_key,
+                plan.instance_id,
+                plan.goal,
+                plan.phase,
+                plan.blocked_reason,
+                steps_json,
+                facts_json,
+                plan.linked_mission_id,
+                plan.revision,
+                plan.updated_at,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(Some(plan))
+    }
+
+    /// Bot-report-only constrained plan write. The immutable binding is
+    /// re-verified inside the same SQLite transaction, sibling steps and plan
+    /// metadata must be byte-for-byte unchanged, and facts may only append.
+    pub fn write_report_bound_plan(
+        &self,
+        binding: &ReportPlanBinding,
+        input: &WorkingPlanWrite,
+        redactor: &SecretRedactor,
+    ) -> Result<WorkingPlan, JobsError> {
+        if input.clear {
+            return Err(JobsError::Validation(
+                "clear is forbidden in bot-report plan writes".to_owned(),
+            ));
+        }
+        let scope_key = validate_scope_key(&binding.scope_key)?;
+        let normalized = normalize_plan_write(&scope_key, input, redactor)?;
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let current = query_working_plan(&tx, &scope_key)?.ok_or_else(|| {
+            JobsError::StaleRevision(format!("bound plan is absent for {scope_key}"))
+        })?;
+        if current.instance_id != binding.instance_id || current.revision != binding.revision {
+            return Err(JobsError::StaleRevision(format!(
+                "bound plan version changed for {scope_key}"
+            )));
+        }
+        let Some(bound_current) = current.steps.get(binding.step_idx) else {
+            return Err(JobsError::Validation(
+                "bound step index no longer exists".to_owned(),
+            ));
+        };
+        if bound_current.owner_bot_id.as_deref() != Some(binding.stable_bot_id.as_str()) {
+            return Err(JobsError::Validation(
+                "bound step owner no longer matches the reporting bot".to_owned(),
+            ));
+        }
+        if normalized.goal != current.goal
+            || normalized.phase != current.phase
+            || normalized.blocked_reason != current.blocked_reason
+            || normalized.linked_mission_id != current.linked_mission_id
+        {
+            return Err(JobsError::Validation(
+                "bot-report plan write may not alter plan metadata".to_owned(),
+            ));
+        }
+        if normalized.steps.len() != current.steps.len() {
+            return Err(JobsError::Validation(
+                "bot-report plan write may not add, remove, or reorder steps".to_owned(),
+            ));
+        }
+        for (index, (proposed, existing)) in normalized
+            .steps
+            .iter()
+            .zip(current.steps.iter())
+            .enumerate()
+        {
+            if index == binding.step_idx {
+                if proposed.content != existing.content
+                    || proposed.owner_bot_id != existing.owner_bot_id
+                {
+                    return Err(JobsError::Validation(
+                        "bot-report plan write may not edit bound step identity".to_owned(),
+                    ));
+                }
+            } else if proposed != existing {
+                return Err(JobsError::Validation(format!(
+                    "bot-report plan write may not edit sibling step {index}"
+                )));
+            }
+        }
+        if normalized.facts.len() < current.facts.len()
+            || !normalized
+                .facts
+                .iter()
+                .zip(current.facts.iter())
+                .all(|(proposed, existing)| proposed == existing)
+        {
+            return Err(JobsError::Validation(
+                "bot-report plan write may only append verified facts".to_owned(),
+            ));
+        }
+        let revision = current.revision.saturating_add(1);
+        let mut plan = plan_for_render(&scope_key, &current.instance_id, revision, &normalized);
+        plan.updated_at = now;
+        if render_working_plan_block(&plan).chars().count() > WORKING_PLAN_RENDER_CAP {
+            return Err(JobsError::Validation(
+                "bot-report plan write exceeds the 3500-char rendered plan cap".to_owned(),
+            ));
+        }
+        tx.execute(
+            "UPDATE hubbot_working_plans
+             SET goal = ?, phase = ?, blocked_reason = ?, steps_json = ?, facts_json = ?,
+                 linked_mission_id = ?, revision = ?, updated_at = ?
+             WHERE scope_key = ? AND instance_id = ? AND revision = ?",
+            params![
+                plan.goal,
+                plan.phase,
+                plan.blocked_reason,
+                serde_json::to_string(&plan.steps)?,
+                serde_json::to_string(&plan.facts)?,
+                plan.linked_mission_id,
+                plan.revision,
+                plan.updated_at,
+                scope_key,
+                binding.instance_id,
+                binding.revision,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(plan)
+    }
+
+    /// Find every active/blocked unfinished plan step owned by one stable bot id.
+    /// Callers expose a binding only when this vector has exactly one entry.
+    pub fn matching_report_plan_bindings(
+        &self,
+        stable_bot_id: &str,
+    ) -> Result<Vec<ReportPlanBinding>, JobsError> {
+        let stable_bot_id = stable_bot_id.trim();
+        if stable_bot_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT scope_key, instance_id, goal, phase, blocked_reason, steps_json,
+                    facts_json, linked_mission_id, revision, updated_at
+             FROM hubbot_working_plans
+             WHERE phase IN ('active', 'blocked')",
+        )?;
+        let rows = statement.query_map([], working_plan_from_row)?;
+        let mut matches = Vec::new();
+        for row in rows {
+            let plan = row?;
+            for (step_idx, step) in plan.steps.iter().enumerate() {
+                if step.owner_bot_id.as_deref() == Some(stable_bot_id) && step.status != "completed"
+                {
+                    matches.push(ReportPlanBinding {
+                        scope_key: plan.scope_key.clone(),
+                        stable_bot_id: stable_bot_id.to_owned(),
+                        instance_id: plan.instance_id.clone(),
+                        revision: plan.revision,
+                        step_idx,
+                    });
+                }
+            }
+        }
+        Ok(matches)
+    }
+
+    /// Insert one verified external-evidence digest and prune the same scope
+    /// to the newest six rows in one SQLite transaction.
+    pub fn record_turn_digest(
+        &self,
+        input: &TurnDigestInput,
+        redactor: &SecretRedactor,
+    ) -> Result<TurnDigest, JobsError> {
+        let scope_key = validate_scope_key(&input.scope_key)?;
+        let user_summary = redact_clip(redactor, &input.user_summary, 160);
+        if user_summary.is_empty() {
+            return Err(JobsError::Validation(
+                "turn digest user_summary must not be empty".to_owned(),
+            ));
+        }
+        let mut tools = input
+            .tools
+            .iter()
+            .take(10)
+            .map(|tool| redact_clip(redactor, tool, 80))
+            .filter(|tool| !tool.is_empty())
+            .collect::<Vec<_>>();
+        tools.dedup();
+        let outcomes = input
+            .outcomes
+            .iter()
+            .take(6)
+            .map(|outcome| redact_clip(redactor, outcome, 160))
+            .filter(|outcome| !outcome.is_empty())
+            .collect::<Vec<_>>();
+        let now = Utc::now().timestamp_millis();
+        let turn_ts = if input.turn_ts > 0 {
+            input.turn_ts
+        } else {
+            now
+        };
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO hubbot_turn_digests (
+                scope_key, turn_ts, user_summary, tools_json, outcomes_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                scope_key,
+                turn_ts,
+                user_summary,
+                serde_json::to_string(&tools)?,
+                serde_json::to_string(&outcomes)?,
+                now,
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "DELETE FROM hubbot_turn_digests
+             WHERE scope_key = ? AND id NOT IN (
+                SELECT id FROM hubbot_turn_digests
+                WHERE scope_key = ? ORDER BY id DESC LIMIT ?
+             )",
+            params![scope_key, scope_key, MAX_TURN_DIGESTS_PER_SCOPE as i64],
+        )?;
+        tx.commit()?;
+        Ok(TurnDigest {
+            id,
+            scope_key,
+            turn_ts,
+            user_summary,
+            tools,
+            outcomes,
+            created_at: now,
+        })
+    }
+
+    /// Recent digests for one scope, newest first, capped at six.
+    pub fn recent_turn_digests(&self, scope_key: &str) -> Result<Vec<TurnDigest>, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT id, scope_key, turn_ts, user_summary, tools_json, outcomes_json, created_at
+             FROM hubbot_turn_digests
+             WHERE scope_key = ? ORDER BY id DESC LIMIT ?",
+        )?;
+        let rows = statement.query_map(
+            params![scope_key, MAX_TURN_DIGESTS_PER_SCOPE as i64],
+            turn_digest_from_row,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Render recent digests as capped, quoted untrusted prompt data.
+    pub fn render_turn_digests_context(&self, scope_key: &str) -> Result<String, JobsError> {
+        Ok(render_turn_digests_block(
+            &self.recent_turn_digests(scope_key)?,
+        ))
+    }
+
+    /// Save one full redacted tool output spill and prune this scope to the
+    /// newest sixteen rows atomically.
+    pub fn save_tool_spill(
+        &self,
+        scope_key: &str,
+        tool_name: &str,
+        call_id: &str,
+        content: &str,
+        redactor: &SecretRedactor,
+    ) -> Result<ToolSpill, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let tool_name = redact_clip(redactor, tool_name, 120);
+        let call_id = redact_clip(redactor, call_id, 160);
+        if tool_name.is_empty() || call_id.is_empty() {
+            return Err(JobsError::Validation(
+                "spill tool_name and call_id must not be empty".to_owned(),
+            ));
+        }
+        let redacted = redactor.redact(content);
+        let total_chars = unicode_len(&redacted);
+        let content = truncate_chars_exact(&redacted, 200_000);
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let mut spill_id = mint_brain_id("spill");
+        let mut inserted = 0_usize;
+        for _ in 0..8 {
+            inserted = tx.execute(
+                "INSERT OR IGNORE INTO hubbot_tool_spills (
+                    spill_id, scope_key, tool_name, call_id, content, char_len, created_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                params![
+                    spill_id,
+                    scope_key,
+                    tool_name,
+                    call_id,
+                    content,
+                    total_chars as i64,
+                    now,
+                ],
+            )?;
+            if inserted == 1 {
+                break;
+            }
+            spill_id = mint_brain_id("spill");
+        }
+        if inserted != 1 {
+            return Err(JobsError::Validation(
+                "failed to mint a unique spill id".to_owned(),
+            ));
+        }
+        tx.execute(
+            "DELETE FROM hubbot_tool_spills
+             WHERE scope_key = ? AND spill_id NOT IN (
+                SELECT spill_id FROM hubbot_tool_spills
+                WHERE scope_key = ? ORDER BY created_at DESC, spill_id DESC LIMIT ?
+             )",
+            params![scope_key, scope_key, MAX_TOOL_SPILLS_PER_SCOPE as i64],
+        )?;
+        tx.commit()?;
+        Ok(ToolSpill {
+            spill_id,
+            scope_key,
+            tool_name,
+            call_id,
+            content,
+            char_len: total_chars as i64,
+            created_at: now,
+        })
+    }
+
+    /// Read a bounded Unicode slice of a spill only when both its id and the
+    /// caller's exact scope match. Cross-scope rows are indistinguishable from
+    /// missing rows to prevent disclosure.
+    pub fn read_tool_spill(
+        &self,
+        scope_key: &str,
+        spill_id: &str,
+        offset: usize,
+        limit: usize,
+    ) -> Result<ToolSpillRead, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let spill_id = spill_id.trim();
+        if spill_id.is_empty() {
+            return Err(JobsError::Validation(
+                "spill_id must not be empty".to_owned(),
+            ));
+        }
+        let limit = limit.clamp(1, 4_000);
+        let conn = self.inner.lock_db();
+        let row = conn
+            .query_row(
+                "SELECT spill_id, scope_key, tool_name, call_id, content, char_len, created_at
+                 FROM hubbot_tool_spills WHERE spill_id = ? AND scope_key = ?",
+                params![spill_id, scope_key],
+                tool_spill_from_row,
+            )
+            .optional()?;
+        let Some(spill) = row else {
+            return Err(JobsError::MissingData(format!(
+                "spill {spill_id} not found in scope {scope_key}"
+            )));
+        };
+        let chars = spill.content.chars().skip(offset);
+        let content = chars.take(limit).collect::<String>();
+        let consumed = unicode_len(&content);
+        Ok(ToolSpillRead {
+            spill_id: spill.spill_id,
+            scope_key: spill.scope_key,
+            tool_name: spill.tool_name,
+            call_id: spill.call_id,
+            offset,
+            limit,
+            total_chars: usize::try_from(spill.char_len).unwrap_or(usize::MAX),
+            next_offset: offset.saturating_add(consumed),
+            content,
+        })
+    }
+
+    /// Atomically claim one trusted numeric report id for its stable bot id.
+    /// Duplicate rows, non-positive ids, and ids at or below the bot's pruning
+    /// watermark are rejected. Old-row pruning advances each evicted owner's
+    /// watermark in the same transaction before deletion.
+    pub fn claim_report_reconciliation(
+        &self,
+        report_id: i64,
+        stable_bot_id: &str,
+        scope_key: &str,
+    ) -> Result<bool, JobsError> {
+        if report_id <= 0 {
+            return Ok(false);
+        }
+        let stable_bot_id = stable_bot_id.trim();
+        if stable_bot_id.is_empty() {
+            return Ok(false);
+        }
+        let scope_key = validate_scope_key(scope_key)?;
+        let now = Utc::now().timestamp_millis();
+        let mut conn = self.inner.lock_db();
+        let tx = conn.transaction()?;
+        let watermark = tx
+            .query_row(
+                "SELECT min_retained_report_id FROM hubbot_report_watermarks WHERE bot_id = ?",
+                params![stable_bot_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        if report_id <= watermark {
+            tx.commit()?;
+            return Ok(false);
+        }
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO hubbot_report_reconciliations (
+                report_id, bot_id, scope_key, processed_at
+             ) VALUES (?, ?, ?, ?)",
+            params![report_id, stable_bot_id, scope_key, now],
+        )?;
+        if inserted == 0 {
+            tx.commit()?;
+            return Ok(false);
+        }
+
+        let mut statement = tx.prepare(
+            "SELECT report_id, bot_id FROM hubbot_report_reconciliations ORDER BY report_id DESC",
+        )?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+        if rows.len() > MAX_REPORT_RECONCILIATIONS {
+            let evicted = &rows[MAX_REPORT_RECONCILIATIONS..];
+            let mut by_bot: HashMap<String, i64> = HashMap::new();
+            for (evicted_id, bot_id) in evicted {
+                by_bot
+                    .entry(bot_id.clone())
+                    .and_modify(|current| *current = (*current).max(*evicted_id))
+                    .or_insert(*evicted_id);
+            }
+            for (bot_id, max_evicted) in by_bot {
+                tx.execute(
+                    "INSERT INTO hubbot_report_watermarks (bot_id, min_retained_report_id)
+                     VALUES (?, ?)
+                     ON CONFLICT(bot_id) DO UPDATE SET
+                        min_retained_report_id = MAX(min_retained_report_id, excluded.min_retained_report_id)",
+                    params![bot_id, max_evicted],
+                )?;
+            }
+            for (evicted_id, _) in evicted {
+                tx.execute(
+                    "DELETE FROM hubbot_report_reconciliations WHERE report_id = ?",
+                    params![evicted_id],
+                )?;
+            }
+        }
+        tx.commit()?;
+        Ok(true)
+    }
+}
+
+fn query_working_plan(
+    conn: &Connection,
+    scope_key: &str,
+) -> Result<Option<WorkingPlan>, JobsError> {
+    conn.query_row(
+        "SELECT scope_key, instance_id, goal, phase, blocked_reason, steps_json,
+                facts_json, linked_mission_id, revision, updated_at
+         FROM hubbot_working_plans WHERE scope_key = ?",
+        params![scope_key],
+        working_plan_from_row,
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn working_plan_from_row(row: &Row<'_>) -> rusqlite::Result<WorkingPlan> {
+    let steps_json: String = row.get("steps_json")?;
+    let facts_json: String = row.get("facts_json")?;
+    Ok(WorkingPlan {
+        scope_key: row.get("scope_key")?,
+        instance_id: row.get("instance_id")?,
+        goal: row.get("goal")?,
+        phase: row.get("phase")?,
+        blocked_reason: row.get("blocked_reason")?,
+        steps: serde_json::from_str(&steps_json).unwrap_or_default(),
+        facts: serde_json::from_str(&facts_json).unwrap_or_default(),
+        linked_mission_id: row.get("linked_mission_id")?,
+        revision: row.get("revision")?,
+        updated_at: row.get("updated_at")?,
+    })
+}
+
+fn turn_digest_from_row(row: &Row<'_>) -> rusqlite::Result<TurnDigest> {
+    let tools_json: String = row.get("tools_json")?;
+    let outcomes_json: String = row.get("outcomes_json")?;
+    Ok(TurnDigest {
+        id: row.get("id")?,
+        scope_key: row.get("scope_key")?,
+        turn_ts: row.get("turn_ts")?,
+        user_summary: row.get("user_summary")?,
+        tools: serde_json::from_str(&tools_json).unwrap_or_default(),
+        outcomes: serde_json::from_str(&outcomes_json).unwrap_or_default(),
+        created_at: row.get("created_at")?,
+    })
+}
+
+fn tool_spill_from_row(row: &Row<'_>) -> rusqlite::Result<ToolSpill> {
+    Ok(ToolSpill {
+        spill_id: row.get("spill_id")?,
+        scope_key: row.get("scope_key")?,
+        tool_name: row.get("tool_name")?,
+        call_id: row.get("call_id")?,
+        content: row.get("content")?,
+        char_len: row.get("char_len")?,
+        created_at: row.get("created_at")?,
+    })
 }
 
 fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
@@ -1017,6 +2009,53 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             last_user_preview TEXT NOT NULL DEFAULT '',
             last_reply_preview TEXT NOT NULL DEFAULT '',
             updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS hubbot_working_plans (
+            scope_key TEXT PRIMARY KEY,
+            instance_id TEXT NOT NULL,
+            goal TEXT NOT NULL,
+            phase TEXT NOT NULL CHECK(phase IN ('active','paused','blocked','complete')),
+            blocked_reason TEXT,
+            steps_json TEXT NOT NULL,
+            facts_json TEXT NOT NULL,
+            linked_mission_id INTEGER,
+            revision INTEGER NOT NULL DEFAULT 1,
+            updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_working_plans_phase ON hubbot_working_plans(phase);
+        CREATE TABLE IF NOT EXISTS hubbot_turn_digests (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_key TEXT NOT NULL,
+            turn_ts INTEGER NOT NULL,
+            user_summary TEXT NOT NULL,
+            tools_json TEXT NOT NULL,
+            outcomes_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_turn_digests_scope_id
+            ON hubbot_turn_digests(scope_key, id DESC);
+        CREATE TABLE IF NOT EXISTS hubbot_tool_spills (
+            spill_id TEXT PRIMARY KEY,
+            scope_key TEXT NOT NULL,
+            tool_name TEXT NOT NULL,
+            call_id TEXT NOT NULL,
+            content TEXT NOT NULL,
+            char_len INTEGER NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_tool_spills_scope_created
+            ON hubbot_tool_spills(scope_key, created_at DESC);
+        CREATE TABLE IF NOT EXISTS hubbot_report_reconciliations (
+            report_id INTEGER PRIMARY KEY,
+            bot_id TEXT NOT NULL,
+            scope_key TEXT NOT NULL,
+            processed_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_report_reconciliations_bot
+            ON hubbot_report_reconciliations(bot_id, report_id);
+        CREATE TABLE IF NOT EXISTS hubbot_report_watermarks (
+            bot_id TEXT PRIMARY KEY,
+            min_retained_report_id INTEGER NOT NULL
         );",
     )
 }
@@ -1897,5 +2936,627 @@ mod tests {
             reports.lock().expect("reports").is_empty(),
             "sync routine jobs must never trigger report_sink auto-posts"
         );
+    }
+
+    const BRAIN_TEST_SECRET: &str = "opaque-brain-test-secret-7f42c9";
+
+    fn brain_redactor() -> SecretRedactor {
+        SecretRedactor::new([BRAIN_TEST_SECRET])
+    }
+
+    fn brain_step(content: &str, status: &str, owner_bot_id: Option<&str>) -> WorkingPlanStep {
+        WorkingPlanStep {
+            content: content.to_owned(),
+            status: status.to_owned(),
+            owner_bot_id: owner_bot_id.map(str::to_owned),
+            evidence: None,
+        }
+    }
+
+    fn brain_plan_input(goal: &str, steps: Vec<WorkingPlanStep>) -> WorkingPlanWrite {
+        WorkingPlanWrite {
+            goal: goal.to_owned(),
+            phase: "active".to_owned(),
+            blocked_reason: None,
+            steps,
+            facts: Vec::new(),
+            linked_mission_id: None,
+            clear: false,
+            expected_instance_id: None,
+            expected_revision: None,
+        }
+    }
+
+    fn versioned(mut input: WorkingPlanWrite, plan: &WorkingPlan) -> WorkingPlanWrite {
+        input.expected_instance_id = Some(plan.instance_id.clone());
+        input.expected_revision = Some(plan.revision);
+        input
+    }
+
+    #[test]
+    fn brain_schema_double_initialize_and_file_reopen_preserves_state() {
+        let db = TestDb::new();
+        {
+            let conn = Connection::open(&db.path).expect("open schema db");
+            initialize_schema(&conn).expect("first schema initialization");
+            initialize_schema(&conn).expect("second schema initialization is idempotent");
+        }
+
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let input = brain_plan_input(
+            "재시작 후에도 유지할 계획",
+            vec![brain_step("영속성 확인", "in_progress", Some("bot-alpha"))],
+        );
+        let plan = pool
+            .write_working_plan("grp:ops", &input, &redactor)
+            .expect("write plan")
+            .expect("plan row");
+        pool.record_turn_digest(
+            &TurnDigestInput {
+                scope_key: "grp:ops".to_owned(),
+                turn_ts: 42,
+                user_summary: "재시작 전 검증 완료".to_owned(),
+                tools: vec!["list_rooms".to_owned()],
+                outcomes: vec!["ok:list_rooms".to_owned()],
+            },
+            &redactor,
+        )
+        .expect("record digest");
+        let spill = pool
+            .save_tool_spill(
+                "grp:ops",
+                "read_room_messages",
+                "call-persist",
+                " persistent spill ",
+                &redactor,
+            )
+            .expect("save spill");
+        drop(pool);
+
+        let (reopened, _) = pool_with_reports(&db, 1);
+        let reread = reopened
+            .read_working_plan("grp:ops")
+            .expect("read reopened plan")
+            .expect("plan survives reopen");
+        assert_eq!(reread.instance_id, plan.instance_id);
+        assert_eq!(reread.revision, 1);
+        assert_eq!(reread.steps[0].owner_bot_id.as_deref(), Some("bot-alpha"));
+        let digests = reopened.recent_turn_digests("grp:ops").expect("digests");
+        assert_eq!(digests.len(), 1);
+        assert_eq!(digests[0].turn_ts, 42);
+        let slice = reopened
+            .read_tool_spill("grp:ops", &spill.spill_id, 0, 100)
+            .expect("read reopened spill");
+        assert_eq!(slice.content, " persistent spill ");
+    }
+
+    #[test]
+    fn brain_memory_pool_clones_share_one_connection() {
+        let (reports, callback) = report_capture();
+        let pool = WorkSessionPool::new(":memory:", 1, callback).expect("memory pool");
+        let clone = pool.clone();
+        let redactor = brain_redactor();
+        let input = brain_plan_input(
+            "메모리 연결 공유",
+            vec![brain_step("확인", "pending", None)],
+        );
+        let plan = clone
+            .write_working_plan("direct:hubbot", &input, &redactor)
+            .expect("write through clone")
+            .expect("plan row");
+        let reread = pool
+            .read_working_plan("direct:hubbot")
+            .expect("read through original")
+            .expect("shared in-memory row");
+        assert_eq!(reread.instance_id, plan.instance_id);
+        assert!(reports.lock().expect("reports").is_empty());
+    }
+
+    #[test]
+    fn working_plan_cas_create_update_clear_and_recreate_regressions() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let scope = "task:42";
+        let base = brain_plan_input(
+            "CAS 계획",
+            vec![brain_step("1단계", "in_progress", Some("bot-alpha"))],
+        );
+
+        let mut invalid_create = base.clone();
+        invalid_create.expected_revision = Some(1);
+        assert!(matches!(
+            pool.write_working_plan(scope, &invalid_create, &redactor),
+            Err(JobsError::StaleRevision(_))
+        ));
+
+        let created = pool
+            .write_working_plan(scope, &base, &redactor)
+            .expect("create")
+            .expect("created plan");
+        assert_eq!(created.revision, 1);
+        assert!(!created.instance_id.is_empty());
+
+        assert!(matches!(
+            pool.write_working_plan(scope, &base, &redactor),
+            Err(JobsError::StaleRevision(_))
+        ));
+        let mut stale_update = brain_plan_input(
+            "덮어쓰기 시도",
+            vec![brain_step("악의적 교체", "pending", None)],
+        );
+        stale_update.expected_instance_id = Some(created.instance_id.clone());
+        stale_update.expected_revision = Some(99);
+        assert!(matches!(
+            pool.write_working_plan(scope, &stale_update, &redactor),
+            Err(JobsError::StaleRevision(_))
+        ));
+        let unchanged = pool.read_working_plan(scope).expect("read").expect("plan");
+        assert_eq!(unchanged.goal, "CAS 계획");
+        assert_eq!(unchanged.revision, 1);
+
+        let mut update = brain_plan_input(
+            "CAS 계획 갱신",
+            vec![brain_step("1단계 완료", "completed", Some("bot-alpha"))],
+        );
+        update.facts.push("검증됨".to_owned());
+        let update = versioned(update, &created);
+        let updated = pool
+            .write_working_plan(scope, &update, &redactor)
+            .expect("CAS update")
+            .expect("updated plan");
+        assert_eq!(updated.instance_id, created.instance_id);
+        assert_eq!(updated.revision, 2);
+        assert_eq!(updated.facts, vec!["검증됨"]);
+
+        let mut stale_clear = WorkingPlanWrite {
+            clear: true,
+            expected_instance_id: Some(created.instance_id.clone()),
+            expected_revision: Some(1),
+            ..WorkingPlanWrite::default()
+        };
+        assert!(matches!(
+            pool.write_working_plan(scope, &stale_clear, &redactor),
+            Err(JobsError::StaleRevision(_))
+        ));
+        let correct_clear = WorkingPlanWrite {
+            clear: true,
+            expected_instance_id: Some(updated.instance_id.clone()),
+            expected_revision: Some(updated.revision),
+            ..WorkingPlanWrite::default()
+        };
+        assert!(
+            pool.write_working_plan(scope, &correct_clear, &redactor)
+                .expect("clear")
+                .is_none()
+        );
+        assert!(pool.read_working_plan(scope).expect("read").is_none());
+
+        let recreated = pool
+            .write_working_plan(scope, &base, &redactor)
+            .expect("recreate")
+            .expect("recreated plan");
+        assert_eq!(recreated.revision, 1);
+        assert_ne!(recreated.instance_id, created.instance_id);
+
+        stale_clear.expected_instance_id = Some(created.instance_id.clone());
+        stale_clear.expected_revision = Some(2);
+        assert!(matches!(
+            pool.write_working_plan(scope, &stale_clear, &redactor),
+            Err(JobsError::StaleRevision(_))
+        ));
+        let surviving = pool
+            .read_working_plan(scope)
+            .expect("read")
+            .expect("new plan survives");
+        assert_eq!(surviving.instance_id, recreated.instance_id);
+        assert_eq!(surviving.revision, 1);
+    }
+
+    #[test]
+    fn working_plan_validation_clipping_and_secret_redaction_reach_raw_sqlite_bytes() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let long_goal = format!("목표 {BRAIN_TEST_SECRET} {}", "가".repeat(400));
+        let long_step = format!("단계 {BRAIN_TEST_SECRET} {}", "나".repeat(220));
+        let input = WorkingPlanWrite {
+            goal: long_goal,
+            phase: "blocked".to_owned(),
+            blocked_reason: Some(format!("막힘 {BRAIN_TEST_SECRET}")),
+            steps: vec![WorkingPlanStep {
+                content: long_step,
+                status: "blocked".to_owned(),
+                owner_bot_id: Some("bot-alpha".to_owned()),
+                evidence: Some(format!("근거 {BRAIN_TEST_SECRET}")),
+            }],
+            facts: vec![format!("사실 {BRAIN_TEST_SECRET}")],
+            linked_mission_id: Some(77),
+            clear: false,
+            expected_instance_id: None,
+            expected_revision: None,
+        };
+        let plan = pool
+            .write_working_plan("approval:9", &input, &redactor)
+            .expect("write redacted plan")
+            .expect("plan row");
+        assert!(plan.goal.chars().count() <= 300);
+        assert!(plan.steps[0].content.chars().count() <= 160);
+        assert!(!plan.goal.contains(BRAIN_TEST_SECRET));
+        assert!(!plan.steps[0].content.contains(BRAIN_TEST_SECRET));
+        assert!(
+            !plan.steps[0]
+                .evidence
+                .as_deref()
+                .unwrap_or_default()
+                .contains(BRAIN_TEST_SECRET)
+        );
+        assert!(!plan.facts[0].contains(BRAIN_TEST_SECRET));
+        assert!(plan.goal.contains("‹SECRET_"));
+        drop(pool);
+
+        let raw = std::fs::read(&db.path).expect("raw sqlite bytes");
+        assert!(
+            !raw.windows(BRAIN_TEST_SECRET.len())
+                .any(|window| window == BRAIN_TEST_SECRET.as_bytes()),
+            "raw SQLite bytes must not contain the opaque secret"
+        );
+        assert!(
+            raw.windows("‹SECRET_".len())
+                .any(|window| window == "‹SECRET_".as_bytes()),
+            "redaction placeholder should be visible in persisted bytes"
+        );
+
+        let (pool, _) = pool_with_reports(&db, 1);
+        let mut bad = brain_plan_input("bad", vec![brain_step("bad", "waiting", None)]);
+        bad.phase = "bogus".to_owned();
+        assert!(matches!(
+            pool.write_working_plan("approval:9", &bad, &redactor),
+            Err(JobsError::Validation(_))
+        ));
+    }
+
+    #[test]
+    fn report_bound_plan_write_is_step_scoped_and_rejects_sibling_metadata_or_clear() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let scope = "grp:reconcile";
+        let steps = vec![
+            brain_step("알파 단계", "in_progress", Some("bot-alpha")),
+            brain_step("베타 단계", "pending", Some("bot-beta")),
+        ];
+        let input = brain_plan_input("원자적 협업 계획", steps);
+        let plan = pool
+            .write_working_plan(scope, &input, &redactor)
+            .expect("create")
+            .expect("plan");
+        let bindings = pool
+            .matching_report_plan_bindings("bot-alpha")
+            .expect("bindings");
+        assert_eq!(bindings.len(), 1);
+        let binding = bindings[0].clone();
+        assert_eq!(binding.scope_key, scope);
+        assert_eq!(binding.instance_id, plan.instance_id);
+        assert_eq!(binding.revision, 1);
+        assert_eq!(binding.step_idx, 0);
+
+        let mut sibling_edit = brain_plan_input(&plan.goal, plan.steps.clone());
+        sibling_edit.steps[1].status = "completed".to_owned();
+        assert!(matches!(
+            pool.write_report_bound_plan(&binding, &sibling_edit, &redactor),
+            Err(JobsError::Validation(_))
+        ));
+        let mut metadata_edit = brain_plan_input("다른 목표", plan.steps.clone());
+        assert!(matches!(
+            pool.write_report_bound_plan(&binding, &metadata_edit, &redactor),
+            Err(JobsError::Validation(_))
+        ));
+        metadata_edit.goal = plan.goal.clone();
+        metadata_edit.clear = true;
+        assert!(matches!(
+            pool.write_report_bound_plan(&binding, &metadata_edit, &redactor),
+            Err(JobsError::Validation(_))
+        ));
+
+        let mut allowed = brain_plan_input(&plan.goal, plan.steps.clone());
+        allowed.steps[0].status = "completed".to_owned();
+        allowed.steps[0].evidence = Some("보고 #501 확인".to_owned());
+        allowed.facts = vec!["알파 단계가 보고 근거와 함께 완료됨".to_owned()];
+        let written = pool
+            .write_report_bound_plan(&binding, &allowed, &redactor)
+            .expect("bound write");
+        assert_eq!(written.revision, 2);
+        assert_eq!(written.steps[0].status, "completed");
+        assert_eq!(written.steps[0].evidence.as_deref(), Some("보고 #501 확인"));
+        assert_eq!(
+            written.steps[1], plan.steps[1],
+            "sibling step must remain byte-identical"
+        );
+        assert_eq!(written.goal, plan.goal);
+
+        assert!(matches!(
+            pool.write_report_bound_plan(&binding, &allowed, &redactor),
+            Err(JobsError::StaleRevision(_))
+        ));
+    }
+
+    #[test]
+    fn matching_report_plan_bindings_exposes_only_unique_unfinished_active_or_blocked_steps() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        for scope in ["grp:one", "grp:two"] {
+            let input = brain_plan_input(
+                "다중 방 계획",
+                vec![brain_step("같은 봇 단계", "pending", Some("bot-alpha"))],
+            );
+            pool.write_working_plan(scope, &input, &redactor)
+                .expect("write scope plan");
+        }
+        assert_eq!(
+            pool.matching_report_plan_bindings("bot-alpha")
+                .expect("bindings")
+                .len(),
+            2
+        );
+
+        let one = pool
+            .read_working_plan("grp:one")
+            .expect("read")
+            .expect("plan one");
+        let mut complete = brain_plan_input(&one.goal, one.steps.clone());
+        complete.steps[0].status = "completed".to_owned();
+        let complete = versioned(complete, &one);
+        pool.write_working_plan("grp:one", &complete, &redactor)
+            .expect("complete one");
+        let remaining = pool
+            .matching_report_plan_bindings("bot-alpha")
+            .expect("remaining bindings");
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].scope_key, "grp:two");
+
+        let paused = brain_plan_input(
+            "paused 계획",
+            vec![brain_step("pause 단계", "pending", Some("bot-alpha"))],
+        );
+        let mut paused = paused;
+        paused.phase = "paused".to_owned();
+        pool.write_working_plan("grp:paused", &paused, &redactor)
+            .expect("write paused");
+        assert_eq!(
+            pool.matching_report_plan_bindings("bot-alpha")
+                .expect("bindings")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn turn_digest_ring_buffer_is_bounded_scoped_ordered_and_redacted() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        for index in 0..8_i64 {
+            pool.record_turn_digest(
+                &TurnDigestInput {
+                    scope_key: "grp:digest".to_owned(),
+                    turn_ts: index + 1,
+                    user_summary: format!("턴 {} {BRAIN_TEST_SECRET}", index + 1),
+                    tools: vec![
+                        format!("tool-{index}"),
+                        format!("tool-{index}"),
+                        format!("secret-{BRAIN_TEST_SECRET}"),
+                    ],
+                    outcomes: vec![
+                        format!("ok:tool-{index}"),
+                        format!("err:tool-{index} {BRAIN_TEST_SECRET}"),
+                    ],
+                },
+                &redactor,
+            )
+            .expect("record digest");
+        }
+        for index in 0..2_i64 {
+            pool.record_turn_digest(
+                &TurnDigestInput {
+                    scope_key: "grp:other".to_owned(),
+                    turn_ts: 100 + index,
+                    user_summary: format!("다른 방 {index}"),
+                    tools: vec!["list_peers".to_owned()],
+                    outcomes: vec!["ok:list_peers".to_owned()],
+                },
+                &redactor,
+            )
+            .expect("other digest");
+        }
+
+        let digests = pool.recent_turn_digests("grp:digest").expect("digests");
+        assert_eq!(digests.len(), 6, "ring buffer must prune to six rows");
+        assert_eq!(digests[0].turn_ts, 8, "newest digest first");
+        assert_eq!(digests[5].turn_ts, 3, "oldest retained digest is turn 3");
+        assert!(digests.windows(2).all(|pair| pair[0].id > pair[1].id));
+        assert!(
+            digests
+                .iter()
+                .all(|digest| !digest.user_summary.contains(BRAIN_TEST_SECRET))
+        );
+        assert!(digests.iter().all(|digest| {
+            digest
+                .outcomes
+                .iter()
+                .all(|outcome| !outcome.contains(BRAIN_TEST_SECRET))
+        }));
+        assert!(digests.iter().any(|digest| {
+            digest
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.starts_with("err:"))
+        }));
+        assert!(digests.iter().any(|digest| {
+            digest
+                .outcomes
+                .iter()
+                .any(|outcome| outcome.starts_with("ok:"))
+        }));
+        assert_eq!(
+            pool.recent_turn_digests("grp:other").expect("other").len(),
+            2
+        );
+        let rendered = pool
+            .render_turn_digests_context("grp:digest")
+            .expect("render");
+        assert!(rendered.chars().count() <= 2_400);
+        assert!(rendered.contains("[최근 검증된 도구 증거"));
+    }
+
+    #[test]
+    fn tool_spill_paging_pruning_scope_isolation_and_redaction_are_enforced() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let large = format!("{}{}", "가".repeat(6_100), "TAILMARK");
+        let spill = pool
+            .save_tool_spill(
+                "grp:spill",
+                "read_room_messages",
+                "call-large",
+                &format!("{large} {BRAIN_TEST_SECRET}"),
+                &redactor,
+            )
+            .expect("save spill");
+        assert!(!spill.content.contains(BRAIN_TEST_SECRET));
+        assert_eq!(spill.char_len as usize, spill.content.chars().count());
+
+        let slice = pool
+            .read_tool_spill("grp:spill", &spill.spill_id, 6_000, 1_000)
+            .expect("paged read");
+        assert!(slice.content.contains("TAILMARK"));
+        assert_eq!(slice.next_offset, spill.char_len as usize);
+        assert!(slice.content.chars().count() <= 1_000);
+        let clamped = pool
+            .read_tool_spill("grp:spill", &spill.spill_id, 0, 9_999)
+            .expect("clamped read");
+        assert_eq!(clamped.limit, 4_000);
+        assert_eq!(clamped.content.chars().count(), 4_000);
+        assert!(matches!(
+            pool.read_tool_spill("grp:other", &spill.spill_id, 0, 100),
+            Err(JobsError::MissingData(_))
+        ));
+
+        for index in 0..18 {
+            pool.save_tool_spill(
+                "grp:spill",
+                "list_rooms",
+                &format!("call-{index}"),
+                &format!("small {index}"),
+                &redactor,
+            )
+            .expect("save small spill");
+        }
+        pool.save_tool_spill("grp:other", "list_rooms", "other-call", "other", &redactor)
+            .expect("save other scope");
+        let count: i64 = {
+            let conn = pool.inner.lock_db();
+            conn.query_row(
+                "SELECT COUNT(*) FROM hubbot_tool_spills WHERE scope_key = 'grp:spill'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count spills")
+        };
+        assert_eq!(count, 16, "each scope retains at most sixteen spills");
+        let other_count: i64 = {
+            let conn = pool.inner.lock_db();
+            conn.query_row(
+                "SELECT COUNT(*) FROM hubbot_tool_spills WHERE scope_key = 'grp:other'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count other spills")
+        };
+        assert_eq!(
+            other_count, 1,
+            "pruning one scope must not delete another scope"
+        );
+    }
+
+    #[test]
+    fn report_reconciliation_replay_is_idempotent_and_watermarks_survive_cross_bot_pruning() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        assert!(
+            !pool
+                .claim_report_reconciliation(0, "bot-alpha", "grp:reports")
+                .expect("non-positive id")
+        );
+        assert!(
+            !pool
+                .claim_report_reconciliation(1, "  ", "grp:reports")
+                .expect("blank bot")
+        );
+        assert!(
+            pool.claim_report_reconciliation(1, "bot-alpha", "grp:reports")
+                .expect("first claim")
+        );
+        assert!(
+            !pool
+                .claim_report_reconciliation(1, "bot-alpha", "grp:reports")
+                .expect("same replay rejected")
+        );
+        assert!(
+            !pool
+                .claim_report_reconciliation(1, "bot-beta", "grp:reports")
+                .expect("same report id cannot be reclaimed by another bot")
+        );
+
+        for report_id in 2..=202_i64 {
+            assert!(
+                pool.claim_report_reconciliation(report_id, "bot-beta", "grp:reports")
+                    .expect("claim beta batch"),
+                "new report id {report_id} should be claimed"
+            );
+        }
+        assert!(
+            !pool
+                .claim_report_reconciliation(1, "bot-alpha", "grp:reports")
+                .expect("evicted alpha replay must still be rejected")
+        );
+        assert!(
+            !pool
+                .claim_report_reconciliation(2, "bot-beta", "grp:reports")
+                .expect("evicted beta replay must still be rejected")
+        );
+        assert!(
+            pool.claim_report_reconciliation(203, "bot-alpha", "grp:reports")
+                .expect("new alpha report after watermark remains claimable")
+        );
+
+        let conn = pool.inner.lock_db();
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hubbot_report_reconciliations",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count reconciliation rows");
+        assert_eq!(count, 200, "retained reconciliation rows are bounded");
+        let alpha_watermark: i64 = conn
+            .query_row(
+                "SELECT min_retained_report_id FROM hubbot_report_watermarks WHERE bot_id = 'bot-alpha'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("alpha watermark");
+        let beta_watermark: i64 = conn
+            .query_row(
+                "SELECT min_retained_report_id FROM hubbot_report_watermarks WHERE bot_id = 'bot-beta'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("beta watermark");
+        assert_eq!(alpha_watermark, 1);
+        assert_eq!(beta_watermark, 3);
     }
 }
