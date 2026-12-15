@@ -1217,6 +1217,131 @@ const out = {};
   };
 }
 
+{
+  const env = makeEnv();
+  env.db.run("CREATE TABLE hubbot_mission_effects_audit (id INTEGER UNIQUE)");
+  env.db.run("INSERT INTO hubbot_mission_effects_audit(id) VALUES (1)");
+  env.db.run(`CREATE TRIGGER audit_unique_on_reservation_insert BEFORE INSERT ON hubbot_mission_effects
+    WHEN NEW.step_index = 1 AND NEW.attempt = 1 AND NEW.status = 'reserved'
+    BEGIN INSERT INTO hubbot_mission_effects_audit(id) VALUES (1); END`);
+  const mission = env.ops.createMission({
+    goal: "reservation trigger unique failure mission",
+    steps: [missionStep("insert fragile step", "do it", "bot-a")],
+  });
+  const realRun = env.db.run.bind(env.db);
+  const realQuery = env.db.query.bind(env.db);
+  let reservationAttempts = 0;
+  let rollbackSeen = false;
+  env.db.query = (sql, ...args) => {
+    if (typeof sql === "string" && sql.includes("INSERT INTO hubbot_mission_effects")) {
+      reservationAttempts += 1;
+    }
+    return realQuery(sql, ...args);
+  };
+  env.db.run = (sql, ...args) => {
+    const result = realRun(sql, ...args);
+    const statement = typeof sql === "string" ? sql.trim().toUpperCase() : "";
+    if (!rollbackSeen && statement === "ROLLBACK") {
+      rollbackSeen = true;
+      realRun("UPDATE hubbot_mission_effects_audit SET id = 2 WHERE id = 1");
+    }
+    return result;
+  };
+  let errorCode = "";
+  let errorMessage = "";
+  try {
+    env.ops.launchMission(mission.id);
+  } catch (error) {
+    errorCode = String(error?.code || "");
+    errorMessage = String(error?.message || error);
+  }
+  env.db.run = realRun;
+  env.db.query = realQuery;
+  const current = env.ops.getMission(mission.id);
+  const effects = env.ops.listMissionEffects(mission.id);
+  out.reservationInsertUnique = {
+    errorCode,
+    errorMessage,
+    reservationAttempts,
+    rollbackSeen,
+    stepStatus: current.steps[0].status,
+    attempt: current.steps[0].attempt,
+    taskId: current.steps[0].task_id,
+    failedEffects: effects.filter((row) => row.status === "failed").length,
+    failedAttempt: effects.find((row) => row.status === "failed")?.attempt || 0,
+    committedEffects: effects.filter((row) => row.status === "committed").length,
+    ...env.counts(),
+  };
+}
+
+{
+  const env = makeEnv();
+  const mission = env.ops.createMission({
+    goal: "rebinding unique failure mission",
+    steps: [missionStep("rebind fragile step", "do it", "bot-a")],
+  });
+  const key = `mission:${mission.id}:step:1:attempt:1`;
+  env.db.run(
+    `INSERT INTO hubbot_mission_effects
+     (mission_id, step_index, attempt, effect_type, idempotency_key, task_id, status, evidence_summary, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [mission.id, 1, 1, "launch", key, 42, "committed", "", new Date().toISOString()],
+  );
+  env.db.run("CREATE TABLE local_audit (id INTEGER PRIMARY KEY UNIQUE)");
+  env.db.run("INSERT INTO local_audit(id) VALUES (1)");
+  env.db.run(`CREATE TRIGGER audit_unique_on_mission_rebind BEFORE UPDATE ON hubbot_missions
+    WHEN NEW.id = ${mission.id}
+    BEGIN INSERT INTO local_audit(id) VALUES (1); END`);
+  const realRun = env.db.run.bind(env.db);
+  const realQuery = env.db.query.bind(env.db);
+  let reservationAttempts = 0;
+  let saveAttempts = 0;
+  let rollbackSeen = false;
+  env.db.query = (sql, ...args) => {
+    if (typeof sql === "string" && sql.includes("INSERT INTO hubbot_mission_effects")) {
+      reservationAttempts += 1;
+    }
+    return realQuery(sql, ...args);
+  };
+  env.db.run = (sql, ...args) => {
+    const statement = typeof sql === "string" ? sql.trim().toUpperCase() : "";
+    if (statement.startsWith("UPDATE HUBBOT_MISSIONS")) saveAttempts += 1;
+    const result = realRun(sql, ...args);
+    if (!rollbackSeen && statement === "ROLLBACK") {
+      rollbackSeen = true;
+      realRun("UPDATE local_audit SET id = 2 WHERE id = 1");
+    }
+    return result;
+  };
+  let errorCode = "";
+  let errorMessage = "";
+  try {
+    env.ops.launchMission(mission.id);
+  } catch (error) {
+    errorCode = String(error?.code || "");
+    errorMessage = String(error?.message || error);
+  }
+  env.db.run = realRun;
+  env.db.query = realQuery;
+  const current = env.ops.getMission(mission.id);
+  const effects = env.ops.listMissionEffects(mission.id);
+  out.rebindingUnique = {
+    errorCode,
+    errorMessage,
+    reservationAttempts,
+    saveAttempts,
+    rollbackSeen,
+    stepStatus: current.steps[0].status,
+    attempt: current.steps[0].attempt,
+    taskId: current.steps[0].task_id,
+    effectCount: effects.length,
+    committedEffects: effects.filter((row) => row.status === "committed").length,
+    committedTaskId: effects.find((row) => row.status === "committed")?.task_id || null,
+    failedEffects: effects.filter((row) => row.status === "failed").length,
+    ...env.counts(),
+  };
+}
+
 // A competing successful claim interleaves strictly after the failed attempt's
 // ROLLBACK and before the loser opens its failure-persistence transaction.
 {
@@ -1489,6 +1614,40 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         self.assertEqual(unique["retryAttempt"], 2, unique)
         self.assertIsNotNone(unique["retryTaskId"], unique)
         self.assertEqual(unique["retryCommittedEffects"], 1, unique)
+
+    def test_direct_ops_reservation_insert_trigger_unique_is_not_retried(self) -> None:
+        out = self._run_direct_harness()
+        case = out["reservationInsertUnique"]
+        self.assertEqual(case["errorCode"], "mission_partial_launch_failed", case)
+        self.assertIn("UNIQUE constraint failed: hubbot_mission_effects_audit.id", case["errorMessage"], case)
+        self.assertTrue(case["rollbackSeen"], case)
+        self.assertEqual(case["reservationAttempts"], 1, case)
+        self.assertEqual(case["stepStatus"], "blocked", case)
+        self.assertEqual(case["attempt"], 1, case)
+        self.assertIsNone(case["taskId"], case)
+        self.assertEqual(case["failedEffects"], 1, case)
+        self.assertEqual(case["failedAttempt"], 1, case)
+        self.assertEqual(case["committedEffects"], 0, case)
+        self.assertEqual(case["createCount"], 0, case)
+        self.assertEqual(case["flushCount"], 0, case)
+
+    def test_direct_ops_committed_rebind_update_unique_is_not_retried(self) -> None:
+        out = self._run_direct_harness()
+        case = out["rebindingUnique"]
+        self.assertEqual(case["errorCode"], "mission_partial_launch_failed", case)
+        self.assertIn("UNIQUE constraint failed: local_audit.id", case["errorMessage"], case)
+        self.assertTrue(case["rollbackSeen"], case)
+        self.assertEqual(case["reservationAttempts"], 0, case)
+        self.assertEqual(case["saveAttempts"], 1, case)
+        self.assertEqual(case["stepStatus"], "pending", case)
+        self.assertEqual(case["attempt"], 0, case)
+        self.assertIsNone(case["taskId"], case)
+        self.assertEqual(case["effectCount"], 1, case)
+        self.assertEqual(case["committedEffects"], 1, case)
+        self.assertEqual(case["committedTaskId"], 42, case)
+        self.assertEqual(case["failedEffects"], 0, case)
+        self.assertEqual(case["createCount"], 0, case)
+        self.assertEqual(case["flushCount"], 0, case)
 
     def test_direct_ops_multiline_instruction_prefix_is_preserved(self) -> None:
         out = self._run_direct_harness()

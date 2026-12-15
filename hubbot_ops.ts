@@ -698,6 +698,13 @@ class HubBotMissionDispatchExecutionError extends Error {
   }
 }
 
+class HubBotMissionEffectReservationConflict extends Error {
+  constructor(readonly key: string) {
+    super(`mission effect reservation conflict: ${key}`);
+    this.name = "HubBotMissionEffectReservationConflict";
+  }
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error ?? "unknown error");
 }
@@ -717,10 +724,6 @@ function safeBroadcastSnapshot(host: HubBotOpsHost, operation: string): void {
   } catch (error) {
     console.warn(`[hubbot] post-commit snapshot broadcast failed during ${operation}: ${errorMessage(error)}`);
   }
-}
-
-function isUniqueConstraintError(error: unknown): boolean {
-  return errorMessage(error).toUpperCase().includes("UNIQUE");
 }
 
 function assertValidMissionStepGraph(steps: readonly HubBotMissionStep[]): void {
@@ -1968,6 +1971,28 @@ export class HubBotOps {
     );
   }
 
+  private insertReservedEffect(input: {
+    mission_id: number;
+    step_index: number;
+    attempt: number;
+    effect_type: string;
+    idempotency_key: string;
+  }): { id: number } | null {
+    return this.db.query(
+      `INSERT INTO hubbot_mission_effects
+       (mission_id, step_index, attempt, effect_type, idempotency_key, task_id, status, evidence_summary, created_at)
+       VALUES (?, ?, ?, ?, ?, NULL, 'reserved', '', ?)
+       ON CONFLICT(idempotency_key) DO NOTHING RETURNING id`,
+    ).get(
+      input.mission_id,
+      input.step_index,
+      input.attempt,
+      input.effect_type,
+      input.idempotency_key,
+      new Date().toISOString(),
+    ) as { id: number } | null;
+  }
+
   private hasOpenReservedEffect(missionId: number, stepIndex: number): boolean {
     const row = this.db.query(
       "SELECT id FROM hubbot_mission_effects WHERE mission_id = ? AND step_index = ? AND status = 'reserved' LIMIT 1",
@@ -1994,8 +2019,7 @@ export class HubBotOps {
     let committed: HubBotMission | null = null;
     let committedAttempt = 0;
     let claimedAttempt = 0;
-    let reservationInserted = false;
-    let reservationKey = "";
+    let rebindingAttempt = 0;
     try {
       const dispatchWork = () => {
         const mission = this.loadMission(missionId);
@@ -2018,7 +2042,6 @@ export class HubBotOps {
         const nextAttempt = step.attempt + 1;
         committedAttempt = nextAttempt;
         const key = this.effectKey(mission.id, step.index, nextAttempt);
-        reservationKey = key;
         const existing = this.getEffectByKey(key);
         if (existing) {
           if (existing.status === "committed" && existing.task_id != null) {
@@ -2031,6 +2054,7 @@ export class HubBotOps {
               step.latest_update = "업무 생성·발송됨";
               mission.status = "running";
               mission.updated_at = Date.now();
+              rebindingAttempt = existing.attempt;
               this.saveMission(mission);
             }
             committed = mission;
@@ -2039,15 +2063,18 @@ export class HubBotOps {
           throw new HubBotOpsError(`mission step ${stepIndex} dispatch is already claimed`, 409, "mission_effect_conflict");
         }
         claimedAttempt = nextAttempt;
-        this.insertEffect({
+        const insertedRow = this.insertReservedEffect({
           mission_id: mission.id,
           step_index: step.index,
           attempt: nextAttempt,
           effect_type: effectType,
           idempotency_key: key,
-          status: "reserved",
         });
-        reservationInserted = true;
+        if (!insertedRow) {
+          const competing = this.getEffectByKey(key);
+          if (competing) throw new HubBotMissionEffectReservationConflict(key);
+          throw new HubBotMissionDispatchExecutionError(`mission step ${stepIndex} reservation insert failed`, nextAttempt);
+        }
         let created: { task_id: number; room_id: string; flushNotifications?: () => void };
         try {
           created = this.host.createMissionTask({
@@ -2070,32 +2097,20 @@ export class HubBotOps {
         mission.status = "running";
         mission.updated_at = Date.now();
         this.saveMission(mission);
-        const effect = this.getEffectByKey(key);
-        if (effect) {
-          this.db.run(
-            "UPDATE hubbot_mission_effects SET status = 'committed', task_id = ? WHERE id = ? AND status = 'reserved'",
-            [created.task_id, effect.id],
-          );
-        }
+        this.db.run(
+          "UPDATE hubbot_mission_effects SET status = 'committed', task_id = ? WHERE id = ? AND status = 'reserved'",
+          [created.task_id, insertedRow.id],
+        );
         flushNotifications = created.flushNotifications;
         committed = mission;
       };
       this.tx(dispatchWork);
     } catch (error) {
-      const errMsg = errorMessage(error);
-      let reservationKeyExists = false;
-      if (reservationKey) {
-        try {
-          reservationKeyExists = Boolean(this.getEffectByKey(reservationKey));
-        } catch {
-          reservationKeyExists = false;
-        }
-      }
-      const verifiedReservationConflict = !reservationInserted
-        && isUniqueConstraintError(error)
-        && (errMsg.toUpperCase().includes("HUBBOT_MISSION_EFFECTS") || reservationKeyExists);
-      if (!recovering && verifiedReservationConflict) {
+      if (!recovering && error instanceof HubBotMissionEffectReservationConflict) {
         return this.dispatchStepAttempt(missionId, stepIndex, effectType, input, true);
+      }
+      if (rebindingAttempt > 0 && !(error instanceof HubBotMissionDispatchExecutionError)) {
+        throw new HubBotMissionDispatchExecutionError(errorMessage(error), rebindingAttempt);
       }
       if (claimedAttempt > 0 && !(error instanceof HubBotMissionDispatchExecutionError)) {
         throw new HubBotMissionDispatchExecutionError(errorMessage(error), claimedAttempt);
