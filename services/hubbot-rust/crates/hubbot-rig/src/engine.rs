@@ -1132,78 +1132,151 @@ fn is_completed_result_verb(word: &str) -> bool {
 }
 
 fn checking_main_body_words(body: &str) -> Vec<&str> {
-    let subordinate_start = ["whether", "if"]
-        .iter()
-        .filter_map(|word| find_ascii_word(body, word))
-        .min()
-        .unwrap_or(body.len());
+    let subordinate_start = [
+        "whether", "if", "why", "how", "what", "when", "where", "which", "who", "whose", "whom",
+    ]
+    .iter()
+    .filter_map(|word| find_ascii_word(body, word))
+    .min()
+    .unwrap_or(body.len());
     ascii_words(&body[..subordinate_start]).collect()
 }
 
 fn checking_word_has_predicate_position(words: &[&str], index: usize) -> bool {
-    if index == 0 || words[index - 1] == "to" {
+    const TRANSPARENT_ADVERBS: &[&str] = &[
+        "recently",
+        "already",
+        "still",
+        "currently",
+        "newly",
+        "just",
+        "never",
+        "also",
+        "only",
+        "really",
+        "actually",
+        "apparently",
+        "clearly",
+        "immediately",
+        "quickly",
+        "directly",
+        "repeatedly",
+        "consistently",
+        "previously",
+        "possibly",
+        "potentially",
+        "likely",
+        "partially",
+        "completely",
+        "fully",
+        "nearly",
+        "almost",
+        "silently",
+    ];
+    const NON_PREDICATE_LEADERS: &[&str] = &[
+        "to",
+        "the",
+        "a",
+        "an",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "your",
+        "our",
+        "their",
+        "its",
+        "his",
+        "her",
+        "some",
+        "any",
+        "no",
+        "each",
+        "every",
+        "all",
+        "both",
+        "such",
+        "for",
+        "of",
+        "in",
+        "on",
+        "at",
+        "by",
+        "with",
+        "from",
+        "about",
+        "into",
+        "over",
+        "under",
+        "after",
+        "before",
+        "during",
+        "through",
+        "without",
+        "between",
+        "against",
+        "regarding",
+        "around",
+        "across",
+        "among",
+    ];
+    if index == 0 {
         return false;
     }
-    !matches!(
-        words[index - 1],
-        "the"
-            | "a"
-            | "an"
-            | "this"
-            | "that"
-            | "these"
-            | "those"
-            | "my"
-            | "your"
-            | "our"
-            | "their"
-            | "its"
-            | "his"
-            | "her"
-            | "some"
-            | "any"
-            | "no"
-            | "each"
-            | "every"
-            | "all"
-            | "both"
-            | "such"
-            | "for"
-            | "of"
-            | "in"
-            | "on"
-            | "at"
-            | "by"
-            | "with"
-            | "from"
-            | "about"
-            | "into"
-            | "over"
-            | "under"
-            | "after"
-            | "before"
-            | "during"
-            | "through"
-            | "without"
-            | "between"
-            | "against"
-            | "regarding"
-            | "around"
-            | "across"
-            | "among"
-            | "still"
-            | "currently"
-            | "newly"
-            | "recently"
-            | "already"
-            | "previously"
-            | "possibly"
-            | "potentially"
-            | "likely"
-    )
+    let mut previous_index = index - 1;
+    while TRANSPARENT_ADVERBS.contains(&words[previous_index]) {
+        if previous_index == 0 {
+            return false;
+        }
+        previous_index -= 1;
+    }
+    !NON_PREDICATE_LEADERS.contains(&words[previous_index])
 }
 
 fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bool {
+    const PREDICATE_OBJECT_OPENERS: &[&str] = &[
+        "the",
+        "a",
+        "an",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "your",
+        "our",
+        "their",
+        "its",
+        "his",
+        "her",
+        "it",
+        "them",
+        "us",
+        "me",
+        "no",
+        "none",
+        "nothing",
+        "everything",
+        "something",
+        "all",
+        "both",
+        "some",
+        "any",
+        "each",
+        "every",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "zero",
+    ];
     const PREDICATE_FOLLOWERS: &[&str] = &[
         "to",
         "with",
@@ -1211,11 +1284,18 @@ fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bo
         "in",
         "at",
         "for",
-        "because",
-        "due",
+        "by",
+        "from",
+        "into",
+        "out",
+        "up",
+        "down",
+        "over",
         "after",
         "before",
         "during",
+        "because",
+        "due",
         "and",
         "but",
         "while",
@@ -1225,6 +1305,10 @@ fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bo
         "immediately",
         "silently",
         "repeatedly",
+        "early",
+        "late",
+        "cleanly",
+        "entirely",
     ];
     const STATUS_ADJECTIVE_PARTICIPLES: &[&str] = &[
         "delayed",
@@ -1262,7 +1346,16 @@ fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bo
     if word != "failed" && !STATUS_ADJECTIVE_PARTICIPLES.contains(&word) {
         return true;
     }
-    index + 1 == words.len() || PREDICATE_FOLLOWERS.contains(&words[index + 1])
+    if index + 1 == words.len() {
+        return true;
+    }
+    let next_word = words[index + 1];
+    PREDICATE_OBJECT_OPENERS.contains(&next_word)
+        || next_word
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_digit())
+        || PREDICATE_FOLLOWERS.contains(&next_word)
 }
 
 fn checking_has_finite_predicate(body: &str) -> bool {
@@ -1302,6 +1395,12 @@ fn checking_has_proposal_or_progress_cue(body: &str) -> bool {
         "if",
         "for",
         "why",
+        "how",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
     ];
     PROGRESS_OR_INTENT_MARKERS
         .iter()
@@ -8665,6 +8764,12 @@ mod tests {
             "Checking for delayed jobs now.",
             "Checking on failed jobs now.",
             "Checking bot failed jobs now.",
+            "Checking recently failed jobs now.",
+            "Checking for recently delayed jobs now.",
+            "Checking why the job failed...",
+            "Checking what broke now.",
+            "Checking which jobs stalled...",
+            "Checking how the bot responded...",
             "Checking failed jobs now...",
             "Checking failed jobs now…",
             "Checking the logs.",
@@ -8688,6 +8793,8 @@ mod tests {
             "Checking the logs uncovered no errors.",
             "Checking the logs surfaced no errors.",
             "Checking the logs detected no errors.",
+            "Checking the logs recently uncovered three errors.",
+            "Checking the logs blocked the deployment.",
         ] {
             assert!(
                 !is_unexecuted_english_narration(finding, korean_prompt),
@@ -9130,6 +9237,7 @@ mod tests {
         for narration in [
             "Checking for delayed jobs now.",
             "Checking failed jobs now...",
+            "Checking why the job failed...",
         ] {
             let llm = MockHttpServer::start(move |_| (200, openai_response_text(narration))).await;
             let llm_url = llm.url("/v1");
@@ -9475,6 +9583,7 @@ mod tests {
             "Checking for delayed jobs now.",
             "Checking failed jobs now...",
             "Checking the logs.",
+            "Checking why the job failed...",
             "Let me check whether the booking is confirmed.",
         ] {
             let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
@@ -9499,6 +9608,8 @@ mod tests {
             "Checking for errors is complete.",
             "Checking the logs found three errors.",
             "Checking the logs uncovered no errors.",
+            "Checking the logs recently uncovered three errors.",
+            "Checking the logs blocked the deployment.",
             "Let me check the logs. I found three errors.",
         ] {
             let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
