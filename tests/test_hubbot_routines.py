@@ -238,7 +238,15 @@ class HubBotRoutinesTestCase(unittest.TestCase):
                 "HUBBOT_ROUTINE_INTERVAL_MS": "0",
             }
         )
-        for key in ("HUBBOT_PROVIDER", "HUBBOT_AUTH_TYPE", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY"):
+        for key in (
+            "HUBBOT_PROVIDER",
+            "HUBBOT_AUTH_TYPE",
+            "HUBBOT_MODEL",
+            "HUBBOT_BASE_URL",
+            "HUBBOT_API_KEY",
+            "HUBBOT_RUNTIME",
+            "HUBBOT_RUST_SCHEDULER",
+        ):
             self.env.pop(key, None)
         self.env.update(self.env_overrides)
         self.broker = subprocess.Popen(
@@ -1118,6 +1126,58 @@ class RoutineSchedulerTests(HubBotRoutinesTestCase):
         self.assertEqual(runs[0], 1)
         # A silent scheduled tick never posts anything into the operator chat.
         self.assertFalse(any(message.get("text", "").startswith("⏰") for message in self.messages()))
+
+
+class RoutineSchedulerNonAutonomousRegressionTests(HubBotRoutinesTestCase):
+    """Gate 1 r1 Fix #1/#5: non-autonomous mode must NOT stall Bun ticks even when Rust calls claim-due."""
+
+    env_overrides = {
+        "HUBBOT_RUNTIME": "rust",
+        "HUBBOT_RUST_SCHEDULER": "1",
+        "HUBBOT_ROUTINE_INTERVAL_MS": "250",
+    }
+
+    def test_non_autonomous_mode_does_not_stall_routines_after_rust_claim_due(self) -> None:
+        self.create_peer("SchedBot")
+        # No autonomous LLM configured -> mode is non-autonomous.
+        status, claim = self.request(
+            "POST",
+            "/api/hubbot/internal/routines/claim-due",
+            {"max_concurrency": 2},
+        )
+        self.assertEqual(status, 200, claim)
+        self.assertTrue(claim["ok"])
+        self.assertNotEqual(claim["mode"], "autonomous")
+        self.assertEqual(claim["routines"], [])
+
+        routine = self.create_routine(
+            {
+                "title": "비자율 모드 점검",
+                "prompt": "상태를 점검해줘",
+                "schedule_kind": "interval",
+                "interval_minutes": 10,
+                "notify_policy": "changes_only",
+            }
+        )
+        past = int(time.time() * 1000) - 60_000
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", (past, routine["id"]))
+
+        # Even though HUBBOT_RUNTIME=rust and claim-due was called within startup grace,
+        # non-autonomous mode must NOT yield or stall Bun's scheduler timer.
+        def fired() -> Any:
+            row = self.sqlite_one(
+                "SELECT run_count, last_status FROM hubbot_routines WHERE id = ?",
+                (routine["id"],),
+            )
+            return row if row and row[0] >= 1 else None
+
+        run_count, last_status = _wait_for(
+            fired,
+            timeout=10.0,
+            description="non-autonomous scheduled routine run without stalling",
+        )
+        self.assertEqual(run_count, 1)
+        self.assertEqual(last_status, "silent")
 
 
 SCHEDULE_MATH_SCRIPT = """

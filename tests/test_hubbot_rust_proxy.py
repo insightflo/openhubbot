@@ -187,6 +187,10 @@ class MockRustHubBotServer:
             "job_id": 101,
         }
         self.routine_delay_s = 0.0
+        self.routine_run_gates: list[tuple[threading.Event, threading.Event]] = []
+        self.gate_timeouts: list[int] = []
+        self.routine_run_threads: list[threading.Thread] = []
+        self.routine_run_count = 0
         self.lock = threading.Lock()
         outer = self
 
@@ -255,9 +259,21 @@ class MockRustHubBotServer:
 
                 if parsed.path == "/internal/routine-run":
                     with outer.lock:
+                        outer.routine_run_count += 1
+                        routine_run_ordinal = outer.routine_run_count
+                        outer.routine_run_threads.append(threading.current_thread())
                         status = outer.routine_status
                         payload = dict(outer.routine_payload)
                         delay_s = outer.routine_delay_s
+                        gates = list(outer.routine_run_gates)
+                    if routine_run_ordinal <= len(gates):
+                        in_flight, release = gates[routine_run_ordinal - 1]
+                        in_flight.set()
+                        released = release.wait(timeout=10.0)
+                        if not released:
+                            outer.gate_timeouts.append(routine_run_ordinal)
+                            self._json(500, {"ok": False, "error": "test_gate_timeout"})
+                            return
                     if delay_s > 0:
                         time.sleep(delay_s)
                     self._json(status, payload)
@@ -331,9 +347,11 @@ class HubBotRustProxyTestCase(unittest.TestCase):
             "HUBBOT_BASE_URL",
             "HUBBOT_API_KEY",
             "HUBBOT_RUNTIME",
+            "HUBBOT_RUST_SCHEDULER",
             "HUBBOT_RUST_URL",
             "HUBBOT_RUST_TIMEOUT_MS",
             "HUBBOT_RUST_ROUTINE_TIMEOUT_MS",
+            "HUBBOT_ROUTINE_INFLIGHT_LEASE_MS",
         ):
             self.env.pop(key, None)
         if self.rust is not None:
@@ -1267,6 +1285,464 @@ class RustRoutineProxyTests(HubBotRustProxyTestCase):
         self.assertIn("중복 방지를 위해 재실행 생략", server_err["run"]["summary"])
         self.assertEqual(mock.requests, [], "unknown 5xx must NOT fall back to Bun")
         self.assertEqual(self._routine_reports(), [])
+
+    def test_internal_claim_due_and_record_run_auth_mode_inflight_and_404(self) -> None:
+        self.create_peer("Owner", "human")
+        routine_id = self._create_routine(title="내부 스케줄 계약 점검")
+        past = int(time.time() * 1000) - 60_000
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", (past, routine_id))
+
+        # 1. Auth check: missing or wrong bearer token must be rejected with 401.
+        for bad_token in (None, "wrong-token"):
+            st_claim, _ = self.request(
+                "POST",
+                "/api/hubbot/internal/routines/claim-due",
+                {"max_concurrency": 2},
+                token=bad_token,
+            )
+            self.assertEqual(st_claim, 401)
+            st_rec, _ = self.request(
+                "POST",
+                f"/api/hubbot/internal/routines/{routine_id}/record-run",
+                {"trigger": "schedule", "status": "ok", "notified": False, "actions": [], "summary": ""},
+                token=bad_token,
+            )
+            self.assertEqual(st_rec, 401)
+
+        # 2. Non-autonomous mode (no LLM configured) returns empty without claiming or advancing next_run_at.
+        st, non_auto = self.request(
+            "POST",
+            "/api/hubbot/internal/routines/claim-due",
+            {"max_concurrency": 2},
+        )
+        self.assertEqual(st, 200, non_auto)
+        self.assertTrue(non_auto["ok"])
+        self.assertNotEqual(non_auto["mode"], "autonomous")
+        self.assertEqual(non_auto["routines"], [])
+        row_before = self.sqlite_one("SELECT next_run_at FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row_before[0], past, "non-autonomous claim-due must not advance next_run_at")
+
+        # 3. Autonomous mode claims due routine atomically, blocks concurrent manual /run with 409,
+        #    and releases + persists history on record-run.
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        st, claimed = self.request(
+            "POST",
+            "/api/hubbot/internal/routines/claim-due",
+            {"max_concurrency": 2},
+        )
+        self.assertEqual(st, 200, claimed)
+        self.assertTrue(claimed["ok"])
+        self.assertEqual(claimed["mode"], "autonomous")
+        self.assertEqual(len(claimed["routines"]), 1, claimed)
+        self.assertEqual(claimed["routines"][0]["id"], routine_id)
+        self.assertEqual(claimed["config"]["provider"], "ollama")
+
+        row_claimed = self.sqlite_one("SELECT next_run_at FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertGreater(row_claimed[0], past, "claim-due must atomically advance next_run_at")
+
+        # Second claim returns empty (no double claim).
+        st2, second_claim = self.request(
+            "POST",
+            "/api/hubbot/internal/routines/claim-due",
+            {"max_concurrency": 2},
+        )
+        self.assertEqual(st2, 200, second_claim)
+        self.assertEqual(second_claim["routines"], [])
+
+        # Concurrent manual /run (sync and async) must be rejected with 409 while claimed by Rust.
+        st_sync, err_sync = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_sync, 409, err_sync)
+        self.assertEqual(err_sync.get("error"), "already_running")
+        st_async, err_async = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
+        self.assertEqual(st_async, 409, err_async)
+        self.assertEqual(err_async.get("error"), "already_running")
+
+        # record-run persists run history and releases the in-flight lock.
+        claim_token = str(claimed["claim_tokens"][str(routine_id)])
+        self.assertTrue(claim_token, claimed)
+        now_ms = int(time.time() * 1000)
+        st_rec, saved = self.request(
+            "POST",
+            f"/api/hubbot/internal/routines/{routine_id}/record-run",
+            {
+                "trigger": "schedule",
+                "status": "ok",
+                "notified": True,
+                "actions": ["list_missions", "diagnose_stuck_task"],
+                "summary": "Rust 스케줄러 실행 완료",
+                "started_at": now_ms - 500,
+                "finished_at": now_ms,
+                "claim_token": claim_token,
+            },
+        )
+        self.assertEqual(st_rec, 200, saved)
+        self.assertTrue(saved["ok"])
+        self.assertEqual(saved["run"]["status"], "ok")
+        self.assertTrue(saved["run"]["notified"])
+        self.assertEqual(saved["run"]["actions"], ["list_missions", "diagnose_stuck_task"])
+        self.assertEqual(saved["routine"]["run_count"], 1)
+
+        # In-flight lock released -> manual /run now succeeds (200 via Rust proxy).
+        st_after, after_run = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_after, 200, after_run)
+        self.assertEqual(after_run["routine"]["run_count"], 2)
+
+        # Deleted / unknown routine ID returns clean 404 (never 500).
+        st_404, body_404 = self.request(
+            "POST",
+            "/api/hubbot/internal/routines/999999/record-run",
+            {"trigger": "schedule", "status": "ok", "notified": False, "actions": [], "summary": "missing"},
+        )
+        self.assertEqual(st_404, 404, body_404)
+        self.assertFalse(body_404["ok"])
+        self.assertEqual(body_404["error"], "not_found")
+
+
+class RustRoutineClaimLeaseTests(HubBotRustProxyTestCase):
+    """Regression tests for per-claim leases, renewal, and idempotent record-run."""
+
+    env_overrides = {
+        # Scale the 15-minute production lease down so the test can pass the
+        # original expiry window in about a second while exercising the same logic.
+        "HUBBOT_ROUTINE_INFLIGHT_LEASE_MS": "1500",
+    }
+
+    def _create_due_routine(self, title: str = "리스 안전 점검") -> int:
+        status, payload = self.request(
+            "POST",
+            "/api/hubbot/routines",
+            {
+                "title": title,
+                "prompt": "상태를 점검해줘",
+                "schedule_kind": "daily",
+                "time_of_day": "09:00",
+                "notify_policy": "changes_only",
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        routine_id = int(payload["routine"]["id"])
+        past = int(time.time() * 1000) - 60_000
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", (past, routine_id))
+        return routine_id
+
+    def _claim_one(self, routine_id: int) -> str:
+        status, claimed = self.request(
+            "POST",
+            "/api/hubbot/internal/routines/claim-due",
+            {"max_concurrency": 1},
+        )
+        self.assertEqual(status, 200, claimed)
+        self.assertEqual([row["id"] for row in claimed["routines"]], [routine_id], claimed)
+        token = str(claimed.get("claim_tokens", {}).get(str(routine_id), ""))
+        self.assertTrue(token, claimed)
+        return token
+
+    def _record(self, routine_id: int, token: str, summary: str = "완료") -> tuple[int, dict[str, Any]]:
+        now_ms = int(time.time() * 1000)
+        return self.request(
+            "POST",
+            f"/api/hubbot/internal/routines/{routine_id}/record-run",
+            {
+                "trigger": "schedule",
+                "status": "ok",
+                "notified": False,
+                "actions": [],
+                "summary": summary,
+                "started_at": now_ms - 100,
+                "finished_at": now_ms,
+                "claim_token": token,
+            },
+        )
+
+    def _raw_record_request(self, routine_id: int, raw_body: bytes) -> tuple[int, dict[str, Any]]:
+        req = urllib.request.Request(
+            f"{self.base}/api/hubbot/internal/routines/{routine_id}/record-run",
+            data=raw_body,
+            headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                status = resp.status
+        except urllib.error.HTTPError as exc:
+            raw = exc.read().decode("utf-8", errors="replace")
+            status = exc.code
+            exc.close()
+        try:
+            payload = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            payload = {"raw": raw}
+        return status, payload
+
+    def test_lease_renewal_keeps_manual_run_409_past_original_expiry(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("must not execute while lease renewed")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+        token = self._claim_one(routine_id)
+
+        time.sleep(0.5)
+        st, heartbeat = self.request(
+            "POST",
+            "/api/hubbot/internal/routines/claim-due",
+            {"max_concurrency": 0, "renew_claim_tokens": [token]},
+        )
+        self.assertEqual(st, 200, heartbeat)
+        self.assertEqual(heartbeat["routines"], [])
+        self.assertEqual(heartbeat["claim_tokens"], {})
+
+        # The scaled original lease (1.5s from the first claim) has now elapsed,
+        # but the renewal at +0.5s keeps the claim active for another slice.
+        time.sleep(1.15)
+        st_run, manual = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_run, 409, manual)
+        self.assertEqual(manual.get("error"), "already_running")
+        self.assertEqual(mock.requests, [])
+
+        st_rec, saved = self._record(routine_id, token)
+        self.assertEqual(st_rec, 200, saved)
+
+    def test_record_run_claim_token_dedup_stale_retry_and_invalid_json(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+        token1 = self._claim_one(routine_id)
+
+        st1, first = self._record(routine_id, token1, "첫 번째 기록")
+        self.assertEqual(st1, 200, first)
+        self.assertTrue(first["ok"])
+        self.assertNotIn("deduplicated", first)
+        st2, duplicate = self._record(routine_id, token1, "중복 재시도")
+        self.assertEqual(st2, 200, duplicate)
+        self.assertTrue(duplicate["ok"])
+        self.assertTrue(duplicate.get("deduplicated"), duplicate)
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 1)
+        count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine_id,))
+        self.assertEqual(count[0], 1)
+
+        # Start a newer claimed run. A stale completion for token1 must not
+        # release token2's lock or write another run row.
+        past = int(time.time() * 1000) - 60_000
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", (past, routine_id))
+        token2 = self._claim_one(routine_id)
+        self.assertNotEqual(token1, token2)
+        st_stale, stale = self._record(routine_id, token1, "늦게 도착한 stale 기록")
+        self.assertEqual(st_stale, 409, stale)
+        self.assertEqual(stale.get("error"), "stale_claim_token")
+        st_manual, manual = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_manual, 409, manual)
+        self.assertEqual(manual.get("error"), "already_running")
+
+        # Malformed JSON is a clean 400 and also leaves the newer claim intact.
+        st_bad, bad = self._raw_record_request(routine_id, b'{"claim_token":')
+        self.assertEqual(st_bad, 400, bad)
+        self.assertEqual(bad.get("error"), "invalid_json")
+        st_manual2, manual2 = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_manual2, 409, manual2)
+
+        st_final, final = self._record(routine_id, token2, "새 실행 기록")
+        self.assertEqual(st_final, 200, final)
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 2)
+        count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine_id,))
+        self.assertEqual(count[0], 2)
+
+    def test_blank_record_run_body_rejected_and_keeps_live_claim(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+        token = self._claim_one(routine_id)
+
+        for blank in (b"", b"   \n\t  "):
+            st_blank, blank_body = self._raw_record_request(routine_id, blank)
+            self.assertEqual(st_blank, 400, blank_body)
+            self.assertEqual(blank_body.get("error"), "invalid_json")
+            self.assertEqual(blank_body.get("message"), "Expected non-empty JSON object body.")
+
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 0, "blank record-run must not write run history")
+        count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine_id,))
+        self.assertEqual(count[0], 0)
+
+        # Live claim survives blank-body attempts: manual /run is still blocked.
+        st_manual, manual = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_manual, 409, manual)
+        self.assertEqual(manual.get("error"), "already_running")
+
+        st_rec, saved = self._record(routine_id, token)
+        self.assertEqual(st_rec, 200, saved)
+
+    def test_tokenless_record_run_rejected_and_keeps_live_claim(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+        token = self._claim_one(routine_id)
+
+        st_tokenless, tokenless = self._raw_record_request(routine_id, b'{"status": "ok"}')
+        self.assertEqual(st_tokenless, 409, tokenless)
+        self.assertEqual(tokenless.get("error"), "stale_claim_token")
+        self.assertEqual(tokenless.get("message"), "Active claim token is required and must match.")
+
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 0, "tokenless record-run must not write run history")
+        count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine_id,))
+        self.assertEqual(count[0], 0)
+
+        # Tokenless attempt must not release the live claim's lock.
+        st_manual, manual = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_manual, 409, manual)
+        self.assertEqual(manual.get("error"), "already_running")
+
+        st_rec, saved = self._record(routine_id, token)
+        self.assertEqual(st_rec, 200, saved)
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 1)
+
+    def test_expired_manual_run_finally_does_not_release_newer_run_lock(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+
+        a_in_flight = threading.Event()
+        a_release = threading.Event()
+        b_in_flight = threading.Event()
+        b_release = threading.Event()
+        self.rust.routine_run_gates = [
+            (a_in_flight, a_release),
+            (b_in_flight, b_release),
+        ]
+        gate_timeouts = self.rust.gate_timeouts
+
+        try:
+            st_a, queued_a = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
+            self.assertEqual(st_a, 202, queued_a)
+            self.assertTrue(a_in_flight.wait(timeout=10), "run A must reach the mock Rust server")
+
+            queued_b: dict[str, Any] | None = None
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                st_b, queued_b = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
+                if st_b == 202:
+                    break
+                self.assertEqual(st_b, 409, queued_b)
+                self.assertEqual(queued_b.get("error"), "already_running")
+                time.sleep(0.05)
+            else:
+                self.fail(f"run B was not admitted after run A's lease expired: {queued_b}")
+            self.assertTrue(b_in_flight.wait(timeout=10), "run B must reach the mock Rust server")
+
+            a_release.set()
+            a_thread = self.rust.routine_run_threads[0]
+            a_thread.join(timeout=10)
+            self.assertFalse(a_thread.is_alive(), "run A mock response thread must finish")
+            _wait_for(
+                lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 1,
+                timeout=10.0,
+                description="run A recorded",
+            )
+            st_barrier, barrier = self.request("GET", "/api/hubbot/routines")
+            self.assertEqual(st_barrier, 200, barrier)
+
+            st_c, err_c = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+            self.assertEqual(st_c, 409, err_c)
+            self.assertEqual(err_c.get("error"), "already_running")
+
+            b_release.set()
+            b_thread = self.rust.routine_run_threads[1]
+            b_thread.join(timeout=10)
+            self.assertFalse(b_thread.is_alive(), "run B mock response thread must finish")
+            _wait_for(
+                lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 2,
+                timeout=10.0,
+                description="run B recorded",
+            )
+            self.assertEqual(gate_timeouts, [])
+            self.assertEqual(len(self.rust.received("POST", "/internal/routine-run")), 2)
+            final_row = self.sqlite_one(
+                "SELECT run_count, last_status FROM hubbot_routines WHERE id = ?",
+                (routine_id,),
+            )
+            self.assertEqual(final_row, (2, "ok"))
+        finally:
+            a_release.set()
+            b_release.set()
+
+
+class RustSchedulerYieldTests(HubBotRustProxyTestCase):
+    """Verify Bun timer yields when HUBBOT_RUNTIME=rust has a fresh Rust claim-due heartbeat."""
+
+    env_overrides = {
+        "HUBBOT_ROUTINE_INTERVAL_MS": "250",
+        "HUBBOT_RUST_SCHEDULER": "1",
+    }
+
+    def test_bun_scheduler_yields_while_rust_heartbeat_is_fresh_zero_double_fire(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("bun timer must yield")])
+        self.use_mock_llm(mock)
+
+        # Refresh Rust scheduler heartbeat in autonomous mode.
+        st, hb = self.request("POST", "/api/hubbot/internal/routines/claim-due", {"max_concurrency": 2})
+        self.assertEqual(st, 200, hb)
+        self.assertEqual(hb["mode"], "autonomous")
+
+        # Create a due routine and wait across several 250ms Bun ticks.
+        st_create, created = self.request(
+            "POST",
+            "/api/hubbot/routines",
+            {
+                "title": "무중복 스케줄 루틴",
+                "prompt": "점검해줘",
+                "schedule_kind": "interval",
+                "interval_minutes": 10,
+                "notify_policy": "changes_only",
+            },
+        )
+        self.assertEqual(st_create, 201, created)
+        routine_id = int(created["routine"]["id"])
+        past = int(time.time() * 1000) - 60_000
+        self.sqlite_exec("UPDATE hubbot_routines SET next_run_at = ? WHERE id = ?", (past, routine_id))
+
+        time.sleep(1.2)
+        # Bun timer MUST have yielded -> zero runs, zero Bun LLM calls, zero /internal/routine-run calls.
+        row = self.sqlite_one("SELECT run_count, next_run_at FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 0, "Bun timer must yield while Rust scheduler heartbeat is fresh")
+        self.assertEqual(row[1], past, "Bun timer must not claim due routine while Rust owns scheduler")
+        self.assertEqual(mock.requests, [])
+        self.assertEqual(self.rust.received("POST", "/internal/routine-run"), [])
+
+        # Rust scheduler claims the due routine once and records it cleanly (zero double-fire).
+        st_claim, claimed = self.request("POST", "/api/hubbot/internal/routines/claim-due", {"max_concurrency": 2})
+        self.assertEqual(st_claim, 200, claimed)
+        self.assertEqual([r["id"] for r in claimed["routines"]], [routine_id])
+
+        now_ms = int(time.time() * 1000)
+        st_rec, saved = self.request(
+            "POST",
+            f"/api/hubbot/internal/routines/{routine_id}/record-run",
+            {
+                "trigger": "schedule",
+                "status": "silent",
+                "notified": False,
+                "actions": [],
+                "summary": "변경 사항 없음",
+                "started_at": now_ms - 100,
+                "finished_at": now_ms,
+                "claim_token": str(claimed["claim_tokens"][str(routine_id)]),
+            },
+        )
+        self.assertEqual(st_rec, 200, saved)
+        time.sleep(0.8)
+        row_after = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row_after[0], 1, "routine must execute exactly once with zero double-fire")
+        self.assertEqual(mock.requests, [])
 
 
 if __name__ == "__main__":

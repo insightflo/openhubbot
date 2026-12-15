@@ -3191,7 +3191,45 @@ const hubBotEngine = new HubBotEngine(hubBotHostObject);
 
 // Per-routine in-flight guard: a manual run and a scheduler tick (or two
 // overlapping ticks) can never execute the same routine at the same time.
+const HUBBOT_ROUTINE_INFLIGHT_LEASE_MS = parseNonNegativeEnvNumber(
+  "HUBBOT_ROUTINE_INFLIGHT_LEASE_MS",
+  15 * 60_000, // max 600s timeout + 5m margin for record-run retries
+);
+const HUBBOT_ROUTINE_COMPLETED_CLAIM_TTL_MS = 15 * 60_000;
+const HUBBOT_ROUTINE_COMPLETED_CLAIM_MAX = 256;
+const HUBBOT_RUST_SCHEDULER_STALE_MS = 90_000;
+const HUBBOT_RUST_SCHEDULER_STARTUP_GRACE_MS = 45_000;
+const brokerStartedAt = Date.now();
+let lastRustRoutineSchedulerHeartbeatAt = 0;
 const hubBotRoutineInFlight = new Set<number>();
+const hubBotRoutineInFlightClaims = new Map<number, { token: string; since: number }>();
+const hubBotCompletedRoutineClaims = new Map<string, { routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic; recordedAt: number }>();
+
+function releaseExpiredHubBotRoutineInFlight(nowMs = Date.now()): void {
+  for (const [id, claim] of hubBotRoutineInFlightClaims.entries()) {
+    if (nowMs - claim.since > HUBBOT_ROUTINE_INFLIGHT_LEASE_MS) {
+      hubBotRoutineInFlight.delete(id);
+      hubBotRoutineInFlightClaims.delete(id);
+    }
+  }
+}
+
+function pruneCompletedHubBotRoutineClaims(nowMs = Date.now()): void {
+  for (const [token, entry] of hubBotCompletedRoutineClaims.entries()) {
+    if (nowMs - entry.recordedAt > HUBBOT_ROUTINE_COMPLETED_CLAIM_TTL_MS) {
+      hubBotCompletedRoutineClaims.delete(token);
+    }
+  }
+  while (hubBotCompletedRoutineClaims.size > HUBBOT_ROUTINE_COMPLETED_CLAIM_MAX) {
+    const oldest = hubBotCompletedRoutineClaims.keys().next();
+    if (oldest.done) break;
+    hubBotCompletedRoutineClaims.delete(oldest.value);
+  }
+}
+
+function isRustRoutineSchedulerEnabled(): boolean {
+  return hubBotRuntime() === "rust" && (process.env.HUBBOT_RUST_SCHEDULER ?? "1").trim() !== "0";
+}
 
 /**
  * Executes ONE scheduled routine and persists the outcome.
@@ -3206,11 +3244,14 @@ async function executeAndRecordHubBotRoutine(
 ): Promise<{ routine: HubBotRoutinePublic; run: HubBotRoutineRunPublic }> {
   const routine = hubBotRoutines.getRoutine(id);
   if (!routine) throw new HubBotRoutinesError(`루틴 #${id}을(를) 찾을 수 없습니다.`, 404, "not_found");
+  const startedAt = Date.now();
+  releaseExpiredHubBotRoutineInFlight(startedAt);
   if (hubBotRoutineInFlight.has(id)) {
     throw new HubBotRoutinesError(`루틴 #${id}이(가) 이미 실행 중입니다.`, 409, "already_running");
   }
+  const claimToken = crypto.randomUUID();
   hubBotRoutineInFlight.add(id);
-  const startedAt = Date.now();
+  hubBotRoutineInFlightClaims.set(id, { token: claimToken, since: startedAt });
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     let outcome: { status: "ok" | "silent" | "error"; notified: boolean; actions: string[]; summary: string };
@@ -3303,7 +3344,10 @@ async function executeAndRecordHubBotRoutine(
     broadcastSnapshot();
     return saved;
   } finally {
-    hubBotRoutineInFlight.delete(id);
+    if (hubBotRoutineInFlightClaims.get(id)?.token === claimToken) {
+      hubBotRoutineInFlight.delete(id);
+      hubBotRoutineInFlightClaims.delete(id);
+    }
   }
 }
 
@@ -5267,6 +5311,158 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
   if (method === "POST" && sub === "/internal/settings") {
     return await handleHubBotInternalSettingsRoute(req);
   }
+  if (method === "POST" && sub === "/internal/routines/claim-due") {
+    const body = await readOptionalJsonObject(req);
+    const config = loadHubBotConfig(hubBotSettingStore);
+    const mode = deriveHubBotMode(config);
+    if (mode !== "autonomous") {
+      // Only autonomous mode lets Rust own scheduled ticks; in non-autonomous
+      // mode we neither refresh the Rust heartbeat nor claim routines so Bun's
+      // local timer continues executing without stalling.
+      return Response.json(
+        { ok: true, mode, routines: [], claim_tokens: {}, config },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+    const now = Date.now();
+    lastRustRoutineSchedulerHeartbeatAt = now;
+    releaseExpiredHubBotRoutineInFlight(now);
+
+    const renewTokens = Array.isArray(body.renew_claim_tokens)
+      ? body.renew_claim_tokens.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : [];
+    if (renewTokens.length > 0) {
+      const renewSet = new Set(renewTokens);
+      for (const entry of hubBotRoutineInFlightClaims.values()) {
+        if (renewSet.has(entry.token)) {
+          entry.since = now;
+        }
+      }
+    }
+
+    const rawMax = Number(body.max_concurrency);
+    const truncatedMax = Math.trunc(rawMax);
+    const maxConcurrency = Number.isFinite(rawMax)
+      ? (truncatedMax > 0 ? Math.max(1, Math.min(4, truncatedMax)) : 0)
+      : HUBBOT_ROUTINE_MAX_CONCURRENCY;
+    if (maxConcurrency === 0) {
+      return Response.json(
+        { ok: true, mode, routines: [], claim_tokens: {}, config },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
+
+    const due = hubBotRoutines.claimDueRoutines(now, maxConcurrency);
+    // Skipping an already-in-flight ID after claimDueRoutines matches existing
+    // Bun tick behavior (which catches & swallows the 409).
+    const claimed: HubBotRoutinePublic[] = [];
+    const claimTokens: Record<string, string> = {};
+    for (const routine of due) {
+      if (hubBotRoutineInFlight.has(routine.id)) continue;
+      const claimToken = crypto.randomUUID();
+      hubBotRoutineInFlight.add(routine.id);
+      hubBotRoutineInFlightClaims.set(routine.id, { token: claimToken, since: now });
+      claimTokens[String(routine.id)] = claimToken;
+      claimed.push(routine);
+    }
+    return Response.json(
+      { ok: true, mode, routines: claimed, claim_tokens: claimTokens, config },
+      { headers: { "Cache-Control": "no-store" } },
+    );
+  }
+  const internalRoutineRecordRoute = /^\/internal\/routines\/(\d+)\/record-run$/.exec(sub);
+  if (method === "POST" && internalRoutineRecordRoute) {
+    const routineId = Number(internalRoutineRecordRoute[1]);
+    let body: Record<string, unknown>;
+    try {
+      const rawBody = await req.text();
+      if (rawBody.trim().length === 0) {
+        return Response.json(
+          { ok: false, error: "invalid_json", message: "Expected non-empty JSON object body." },
+          { status: 400 },
+        );
+      }
+      const parsed: unknown = JSON.parse(rawBody);
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("json body must be an object");
+      }
+      body = parsed as Record<string, unknown>;
+    } catch {
+      return Response.json(
+        { ok: false, error: "invalid_json", message: "요청 본문이 유효한 JSON 객체가 아닙니다." },
+        { status: 400 },
+      );
+    }
+
+    const claimToken = typeof body.claim_token === "string" ? body.claim_token.trim() : "";
+    pruneCompletedHubBotRoutineClaims();
+    const activeClaim = hubBotRoutineInFlightClaims.get(routineId);
+    if (activeClaim && (claimToken === "" || activeClaim.token !== claimToken)) {
+      return Response.json(
+        { ok: false, error: "stale_claim_token", message: "Active claim token is required and must match." },
+        { status: 409 },
+      );
+    }
+    if (claimToken !== "") {
+      const cached = hubBotCompletedRoutineClaims.get(claimToken);
+      if (cached) {
+        return Response.json({ ok: true, deduplicated: true, routine: cached.routine, run: cached.run });
+      }
+    }
+
+    const rawStatus = typeof body.status === "string" ? body.status.trim() : "";
+    const status: "ok" | "silent" | "error" =
+      rawStatus === "ok" || rawStatus === "silent" || rawStatus === "error"
+        ? rawStatus
+        : "error";
+    const rawTrigger = typeof body.trigger === "string" ? body.trigger.trim() : "";
+    const trigger: "schedule" | "manual" =
+      rawTrigger === "manual" || rawTrigger === "schedule" ? rawTrigger : "schedule";
+    const notified = Boolean(body.notified);
+    const actions = Array.isArray(body.actions)
+      ? body.actions.filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+      : [];
+    const summary = typeof body.summary === "string" ? body.summary : "";
+    const now = Date.now();
+    const rawStarted = Number(body.started_at);
+    const startedAt = Number.isFinite(rawStarted) && rawStarted > 0 ? Math.trunc(rawStarted) : now;
+    const rawFinished = Number(body.finished_at);
+    const finishedAt = Number.isFinite(rawFinished) && rawFinished > 0 ? Math.trunc(rawFinished) : now;
+    try {
+      const saved = hubBotRoutines.recordRunResult(routineId, {
+        trigger,
+        status,
+        notified,
+        actions,
+        summary,
+        started_at: startedAt,
+        finished_at: finishedAt,
+      });
+      if (claimToken !== "") {
+        hubBotCompletedRoutineClaims.set(claimToken, {
+          routine: saved.routine,
+          run: saved.run,
+          recordedAt: Date.now(),
+        });
+        pruneCompletedHubBotRoutineClaims();
+      }
+      broadcastSnapshot();
+      return Response.json({ ok: true, routine: saved.routine, run: saved.run });
+    } catch (error) {
+      if (error instanceof HubBotRoutinesError) {
+        return Response.json(
+          { ok: false, error: error.code, message: error.message },
+          { status: error.status },
+        );
+      }
+      throw error;
+    } finally {
+      if (claimToken !== "" && hubBotRoutineInFlightClaims.get(routineId)?.token === claimToken) {
+        hubBotRoutineInFlight.delete(routineId);
+        hubBotRoutineInFlightClaims.delete(routineId);
+      }
+    }
+  }
   if (method === "GET" && sub === "/rooms/search") {
     return handleHubBotRoomMessageSearchRoute(url);
   }
@@ -5914,6 +6110,7 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
         if (!routine) {
           throw new HubBotRoutinesError(`루틴 #${routineId}을(를) 찾을 수 없습니다.`, 404, "not_found");
         }
+        releaseExpiredHubBotRoutineInFlight();
         if (hubBotRoutineInFlight.has(routineId)) {
           throw new HubBotRoutinesError(`루틴 #${routineId}이(가) 이미 실행 중입니다.`, 409, "already_running");
         }
@@ -18500,6 +18697,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && path === "/hubbot/internal/post") ||
     (method === "GET" && path === "/hubbot/internal/self-audit") ||
     (method === "POST" && path === "/hubbot/internal/settings") ||
+    (method === "POST" && path === "/hubbot/internal/routines/claim-due") ||
+    (method === "POST" && /^\/hubbot\/internal\/routines\/\d+\/record-run$/.test(path)) ||
     (method === "GET" && path === "/hubbot/rooms/search") ||
     (method === "GET" && path === "/hubbot/memories/search") ||
     (method === "GET" && path === "/hubbot/auth/status") ||
@@ -19721,6 +19920,21 @@ let hubBotRoutineTickInFlight = false;
  */
 function runHubBotRoutineTick(): void {
   if (hubBotRoutineTickInFlight) return;
+  if (
+    isRustRoutineSchedulerEnabled()
+    && deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous"
+  ) {
+    const now = Date.now();
+    const rustHeartbeatFresh =
+      lastRustRoutineSchedulerHeartbeatAt > 0
+      && now - lastRustRoutineSchedulerHeartbeatAt < HUBBOT_RUST_SCHEDULER_STALE_MS;
+    const withinStartupGrace =
+      lastRustRoutineSchedulerHeartbeatAt === 0
+      && now - brokerStartedAt < HUBBOT_RUST_SCHEDULER_STARTUP_GRACE_MS;
+    if (rustHeartbeatFresh || withinStartupGrace) {
+      return;
+    }
+  }
   let due: HubBotRoutinePublic[] = [];
   try {
     due = hubBotRoutines.claimDueRoutines(Date.now(), HUBBOT_ROUTINE_MAX_CONCURRENCY);

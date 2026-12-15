@@ -245,6 +245,23 @@ pub struct BrokerTaskList {
     pub auto_task_enabled: bool,
 }
 
+/// Response from `POST /api/hubbot/internal/routines/claim-due`.
+///
+/// Does not derive `Eq` because [`HubBotConfig`] contains `f64` fields.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClaimDueRoutinesResponse {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub routines: Vec<Value>,
+    #[serde(default)]
+    pub claim_tokens: std::collections::HashMap<String, String>,
+    #[serde(default)]
+    pub config: Option<HubBotConfig>,
+}
+
 /// Broker transport, HTTP-status, and JSON decoding failures.
 ///
 /// All text stored in this error type has already passed through the client's
@@ -738,6 +755,67 @@ impl BrokerClient {
             )
             .json(&serde_json::json!({ "async": true }))
             .timeout(self.routine_run_timeout),
+        )
+        .await
+    }
+
+    /// List HubBot missions (`GET /api/hubbot/missions`).
+    pub async fn list_missions(&self) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::GET, "/api/hubbot/missions"))
+            .await
+    }
+
+    /// Create a draft HubBot mission (`POST /api/hubbot/missions`).
+    pub async fn create_mission(&self, body: &Value) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(Method::POST, "/api/hubbot/missions")
+                .json(body),
+        )
+        .await
+    }
+
+    /// Launch a draft HubBot mission (`POST /api/hubbot/missions/{mission_id}/launch`).
+    pub async fn launch_mission(&self, mission_id: i64) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(
+                Method::POST,
+                &format!("/api/hubbot/missions/{mission_id}/launch"),
+            )
+            .json(&serde_json::json!({})),
+        )
+        .await
+    }
+
+    /// Atomically claim due scheduled routines from the broker
+    /// (`POST /api/hubbot/internal/routines/claim-due`).
+    pub async fn claim_due_routines(
+        &self,
+        max_concurrency: usize,
+        renew_claim_tokens: &[String],
+    ) -> Result<ClaimDueRoutinesResponse, BrokerError> {
+        self.send_json::<ClaimDueRoutinesResponse>(
+            self.request(Method::POST, "/api/hubbot/internal/routines/claim-due")
+                .json(&serde_json::json!({
+                    "max_concurrency": max_concurrency,
+                    "renew_claim_tokens": renew_claim_tokens,
+                })),
+        )
+        .await
+    }
+
+    /// Record the outcome of a Rust-executed scheduled routine run
+    /// (`POST /api/hubbot/internal/routines/{routine_id}/record-run`).
+    pub async fn record_routine_run(
+        &self,
+        routine_id: i64,
+        body: &Value,
+    ) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(
+                Method::POST,
+                &format!("/api/hubbot/internal/routines/{routine_id}/record-run"),
+            )
+            .json(body),
         )
         .await
     }
@@ -1719,5 +1797,132 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn mission_and_scheduler_endpoints_send_json_bodies_and_decode_responses() {
+        let server = MockHttpServer::start(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/hubbot/missions") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "missions": [{"id": 7, "title": "배포 점검", "status": "draft"}]
+                    }),
+                ),
+                ("POST", "/api/hubbot/missions") => (
+                    201,
+                    json!({
+                        "ok": true,
+                        "mission": {"id": 8, "title": "새 미션", "status": "draft", "steps": []}
+                    }),
+                ),
+                ("POST", "/api/hubbot/missions/8/launch") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mission": {"id": 8, "title": "새 미션", "status": "running"}
+                    }),
+                ),
+                ("POST", "/api/hubbot/internal/routines/claim-due") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mode": "autonomous",
+                        "routines": [{"id": 11, "title": "정기 점검"}],
+                        "claim_tokens": {"11": "claim-token-11"},
+                        "config": {"provider": "openai", "model": "gpt-test", "temperature": 0.2}
+                    }),
+                ),
+                ("POST", "/api/hubbot/internal/routines/11/record-run") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "routine": {"id": 11, "run_count": 1},
+                        "run": {"status": "ok", "notified": true}
+                    }),
+                ),
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            }
+        })
+        .await;
+
+        let client = BrokerClient::new(&server.base_url, TOKEN).expect("broker client");
+
+        let listed = client.list_missions().await.expect("list_missions");
+        assert_eq!(listed["missions"][0]["id"], json!(7));
+
+        let created = client
+            .create_mission(&json!({"goal": "서비스 점검", "auto_plan": true}))
+            .await
+            .expect("create_mission");
+        assert_eq!(created["mission"]["id"], json!(8));
+
+        let launched = client.launch_mission(8).await.expect("launch_mission");
+        assert_eq!(launched["mission"]["status"], json!("running"));
+
+        let claimed = client
+            .claim_due_routines(2, &["renew-token".to_owned()])
+            .await
+            .expect("claim_due_routines");
+        assert!(claimed.ok);
+        assert_eq!(claimed.mode, "autonomous");
+        assert_eq!(claimed.routines.len(), 1);
+        assert_eq!(claimed.routines[0]["id"], json!(11));
+        assert_eq!(
+            claimed.claim_tokens.get("11").map(String::as_str),
+            Some("claim-token-11")
+        );
+        assert_eq!(
+            claimed.config.as_ref().map(|c| c.model.as_str()),
+            Some("gpt-test")
+        );
+
+        let recorded = client
+            .record_routine_run(
+                11,
+                &json!({
+                    "trigger": "schedule",
+                    "status": "ok",
+                    "notified": true,
+                    "actions": ["list_missions"],
+                    "summary": "완료",
+                    "started_at": 1000,
+                    "finished_at": 2000
+                }),
+            )
+            .await
+            .expect("record_routine_run");
+        assert_eq!(recorded["ok"], json!(true));
+        assert_eq!(recorded["run"]["status"], json!("ok"));
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 5);
+        for post_req in &reqs[1..] {
+            assert_eq!(post_req.method, "POST");
+            assert!(
+                post_req
+                    .headers
+                    .get("content-type")
+                    .is_some_and(|ct| ct.contains("application/json")),
+                "expected application/json header on {}: {:?}",
+                post_req.path,
+                post_req.headers
+            );
+            assert!(
+                serde_json::from_str::<Value>(&post_req.body).is_ok(),
+                "expected valid JSON body on {}: {}",
+                post_req.path,
+                post_req.body
+            );
+        }
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[2].body).expect("launch json"),
+            json!({})
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[3].body).expect("claim json"),
+            json!({"max_concurrency": 2, "renew_claim_tokens": ["renew-token"]})
+        );
     }
 }
