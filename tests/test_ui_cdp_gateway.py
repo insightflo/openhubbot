@@ -857,8 +857,12 @@ class UiCdpGatewayTest(unittest.TestCase):
             '--user-data-dir=' + cls.tempdir.name,
             '--remote-debugging-pipe',
         ]
-        if platform.system().lower() == 'linux':
-            args.append('--no-sandbox')
+        is_linux = platform.system().lower() == 'linux'
+        if is_linux:
+            args.extend(['--no-sandbox', '--disable-dev-shm-usage'])
+        chrome_env = os.environ.copy()
+        if is_linux:
+            chrome_env['DBUS_SESSION_BUS_ADDRESS'] = 'disabled:'
         p2c_r, p2c_w = os.pipe()
         c2p_r, c2p_w = os.pipe()
         cls.chrome_proc = subprocess.Popen(
@@ -867,6 +871,7 @@ class UiCdpGatewayTest(unittest.TestCase):
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
+            env=chrome_env,
         )
         os.close(p2c_r)
         os.close(c2p_w)
@@ -974,11 +979,11 @@ class UiCdpGatewayTest(unittest.TestCase):
 
     @classmethod
     def boot_page(cls, surface, width, theme, lang):
-        browser_context = cls.cdp.command('Target.createBrowserContext', timeout=8)
+        browser_context = cls.cdp.command('Target.createBrowserContext', timeout=25)
         context_id = browser_context.get('browserContextId')
-        target = cls.cdp.command('Target.createTarget', {'url': 'about:blank', 'browserContextId': context_id}, timeout=8)
+        target = cls.cdp.command('Target.createTarget', {'url': 'about:blank', 'browserContextId': context_id}, timeout=25)
         target_id = target.get('targetId')
-        attached = cls.cdp.command('Target.attachToTarget', {'targetId': target_id, 'flatten': True}, timeout=8)
+        attached = cls.cdp.command('Target.attachToTarget', {'targetId': target_id, 'flatten': True}, timeout=25)
         session_id = attached.get('sessionId')
         cls.cdp.command('Runtime.enable', session_id=session_id, timeout=8)
         cls.cdp.command('Page.enable', session_id=session_id, timeout=8)

@@ -707,8 +707,12 @@ function launchChrome(userDataDir) {
       `--user-data-dir=${userDataDir}`,
       'about:blank',
     ];
-    if (process.platform === 'linux') args.push('--no-sandbox');
-    const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const env = Object.assign({}, process.env);
+    if (process.platform === 'linux') {
+      args.push('--no-sandbox', '--disable-dev-shm-usage');
+      env.DBUS_SESSION_BUS_ADDRESS = 'disabled:';
+    }
+    const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'], env });
     let stderr = '';
     const timer = setTimeout(() => {
       try { proc.kill('SIGKILL'); } catch {}
@@ -1041,6 +1045,10 @@ function setupExpression(theme) {
       deviceScaleFactor: 1,
       mobile: true,
     }, sessionId);
+    await cdp.send('Emulation.setTouchEmulationEnabled', {
+      enabled: true,
+      maxTouchPoints: 5,
+    }, sessionId);
     await cdp.send('Page.navigate', { url: htmlUrl }, sessionId);
     for (let i = 0; i < 40; i++) {
       const ready = await evalExpr('document.readyState === "complete" && !!document.getElementById("ktmLog")');
@@ -1066,7 +1074,13 @@ function setupExpression(theme) {
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
     }
     async function tap(x, y) {
-      await cdp.send('Input.synthesizeTapGesture', { x, y, tapCount: 1 }, sessionId);
+      await cdp.send('Input.synthesizeTapGesture', {
+        x,
+        y,
+        tapCount: 1,
+        duration: 50,
+        gestureSourceType: 'touch',
+      }, sessionId);
     }
     async function setupTheme(theme) {
       await mouseMove(2, 2);
