@@ -3139,6 +3139,30 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  .sched-card,.sched-agenda-card,.sched-chamfer-hover,.sched-chamfer-tri-active{transition:none!important}
  .sched-radar-ring{animation:none!important}
 }
+
+.ceo-inbox-launch{position:relative;display:inline-flex;align-items:center;gap:6px}
+.ceo-inbox-drawer{position:fixed;top:0;right:0;bottom:0;z-index:calc(var(--z-drawer) + 3);width:min(480px,100vw);display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--border);box-shadow:-22px 0 58px rgba(0,0,0,.42);color:var(--text);transform:translateX(103%);opacity:0;pointer-events:none;transition:transform .18s ease,opacity .18s ease}
+.ceo-inbox-drawer.is-open{transform:translateX(0);opacity:1;pointer-events:auto}
+.ceo-inbox-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:16px 18px 12px;border-bottom:1px solid var(--border);background:var(--chrome-bg)}
+.ceo-inbox-title{margin:0;font-size:18px;line-height:1.25;font-weight:800;letter-spacing:-.25px}
+.ceo-inbox-sub{margin:4px 0 0;font-size:12px;color:var(--muted)}
+.ceo-inbox-close{width:32px;height:32px;padding:0;border-radius:999px;font-size:19px;flex:0 0 auto}
+.ceo-inbox-tabs{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);background:var(--panel-2)}
+.ceo-inbox-tab{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px;min-width:0;padding:8px 5px;border-radius:10px;font-size:11.5px;line-height:1.15}
+.ceo-inbox-tab[aria-selected="true"]{background:var(--tab-active-bg);border-color:var(--tab-active-border);color:var(--text)}
+.ceo-inbox-tab-count{min-width:20px;padding:1px 6px;border-radius:999px;background:var(--pills-bg);font-size:10.5px;font-weight:800;font-variant-numeric:tabular-nums}
+.ceo-inbox-list{flex:1;min-height:0;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:10px}
+.ceo-inbox-item{width:100%;display:flex;flex-direction:column;align-items:stretch;gap:7px;padding:12px;border:1px solid var(--card-border);border-radius:13px;background:var(--card);color:var(--text);text-align:left}
+.ceo-inbox-item:hover{border-color:var(--accent);background:var(--card-selected-bg)}
+.ceo-inbox-item-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.ceo-inbox-item-title{margin:0;font-size:13.5px;font-weight:750;line-height:1.35;overflow-wrap:anywhere}
+.ceo-inbox-chip{flex:0 0 auto;padding:2px 7px;border-radius:999px;border:1px solid var(--border);font-size:10px;font-weight:800;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.ceo-inbox-item-meta{display:flex;flex-wrap:wrap;gap:6px 10px;font-size:11.5px;color:var(--muted)}
+.ceo-inbox-item-preview{margin:0;font-size:12px;line-height:1.45;color:var(--soft);overflow-wrap:anywhere}
+.ceo-inbox-empty{margin:28px 10px;padding:24px 14px;border:1px dashed var(--border);border-radius:14px;color:var(--muted);text-align:center;line-height:1.5}
+.ceo-inbox-status{padding:8px 14px;border-top:1px solid var(--border);min-height:32px;font-size:11.5px;color:var(--muted);background:var(--chrome-bg)}
+.ceo-inbox-drawer .kt-approval-card{margin:0}
+@media(max-width:560px){.ceo-inbox-drawer{width:100vw}.ceo-inbox-tabs{gap:4px;padding:8px}.ceo-inbox-tab{font-size:10.5px}}
 </style>
 </head>
 <body>
@@ -3149,6 +3173,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   <nav class="pills group" aria-label="Peer visibility" id="viewFilters"><button type="button" data-filter="all" aria-pressed="true">All</button><button type="button" data-filter="online" aria-pressed="false">Online</button><button type="button" data-filter="offline" aria-pressed="false">Offline</button><button type="button" data-filter="managed" aria-pressed="false">Managed</button></nav>
   <div class="group top-actions">
    <button type="button" id="openMessenger" class="chat-launch mob-primary" aria-label="대화방 열기" data-tip-ko="대화방" data-tip-en="Chat"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="kub-ico-spark"><path class="ktm-ico-duo" d="M21 12a8.5 8.5 0 0 1-12.5 7.5L4 21l1.4-4.2A8.5 8.5 0 1 1 21 12z" fill="currentColor" fill-opacity="0.14"/><path d="M9 11.5h6M9 14.5h3.8"/></g></svg><span id="openMessengerLabel" class="btn-lbl kub-lbl">대화방</span><span id="messengerUnread" class="unread-dot" hidden>0</span></button>
+   <button type="button" id="openCeoInboxBtn" class="ceo-inbox-launch mob-primary" aria-controls="ceoInboxDrawer" aria-expanded="false"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path class="ktm-ico-duo" d="M4 5.5h16v10l-3 4H7l-3-4v-10z" fill="currentColor" fill-opacity="0.14"/><path d="M4 5.5h16v10l-3 4H7l-3-4v-10z"/><path d="M4 12.5h4l1.5 2h5l1.5-2h4"/><path d="M8 8.5h8"/></svg><span id="openCeoInboxLabel" class="btn-lbl kub-lbl"></span><span id="ceoInboxBadge" class="unread-dot" hidden>0</span></button>
    <button type="button" id="toggleBoard" class="board-launch mob-primary" aria-pressed="false" aria-label="업무 현황판 열기" title="업무 현황판 열기" data-tip-ko="업무 현황판" data-tip-en="Task Board"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="ktm-ico-check"><rect class="ktm-ico-duo" x="3.5" y="4" width="17" height="16" rx="2.5" fill="currentColor" fill-opacity="0.14"/><path d="M9 4v16M15 4v16M6.2 8.5h.1M12 8.5h.1M17.8 8.5h.1"/></g></svg><span id="toggleBoardLabel" class="btn-lbl kub-lbl">현황판</span><span id="boardReviewBadge" class="unread-dot" hidden>0</span></button>
    <button type="button" id="toggleSchedule" class="schedule-launch mob-primary" aria-pressed="false" aria-label="봇 일정표 열기" title="봇 일정표 열기" data-tip-ko="봇 일정표" data-tip-en="Bot Schedule"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="ktm-ico-calendar"><rect class="ktm-ico-duo" x="3.5" y="4.5" width="17" height="16" rx="2.5" fill="currentColor" fill-opacity="0.14"/><path d="M8 2.8v3.4M16 2.8v3.4M4.5 9.5h15M8 13h2.2M13.8 13H16M8 16.4h2.2M13.8 16.4H16"/></g></svg><span id="toggleScheduleLabel" class="btn-lbl kub-lbl">일정</span><span id="schedulePendingBadge" class="unread-dot" hidden>0</span></button>
    <button type="button" id="newPeer" class="primary mob-primary" aria-label="새 봇 추가" data-tip-ko="새 봇 추가" data-tip-en="Add Bot"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><g class="kub-ico-plus"><circle class="ktm-ico-duo" cx="12" cy="12" r="8.5" fill="currentColor" fill-opacity="0.14"/><path d="M12 8v8M8 12h8"/></g></svg><span id="newPeerLabel" class="btn-lbl kub-lbl">새 봇</span></button>
@@ -5296,6 +5321,24 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  </div>
  <div id="chatVisualLightboxStage" class="cv-lb-stage"></div>
 </dialog>
+<aside id="ceoInboxDrawer" class="ceo-inbox-drawer" role="dialog" aria-modal="false" aria-labelledby="ceoInboxTitle" hidden>
+ <header class="ceo-inbox-head">
+  <div>
+   <h2 id="ceoInboxTitle" class="ceo-inbox-title"></h2>
+   <p id="ceoInboxSub" class="ceo-inbox-sub"></p>
+  </div>
+  <button type="button" id="ceoInboxClose" class="ceo-inbox-close">×</button>
+ </header>
+ <div id="ceoInboxTabs" class="ceo-inbox-tabs" role="tablist">
+  <button type="button" id="ceoInboxTabDecide" class="ceo-inbox-tab" data-lane="decide" role="tab" aria-selected="true"><span class="ceo-inbox-tab-label"></span><span id="ceoInboxCountDecide" class="ceo-inbox-tab-count">0</span></button>
+  <button type="button" id="ceoInboxTabUnblock" class="ceo-inbox-tab" data-lane="unblock" role="tab" aria-selected="false"><span class="ceo-inbox-tab-label"></span><span id="ceoInboxCountUnblock" class="ceo-inbox-tab-count">0</span></button>
+  <button type="button" id="ceoInboxTabRespond" class="ceo-inbox-tab" data-lane="respond" role="tab" aria-selected="false"><span class="ceo-inbox-tab-label"></span><span id="ceoInboxCountRespond" class="ceo-inbox-tab-count">0</span></button>
+  <button type="button" id="ceoInboxTabActivity" class="ceo-inbox-tab" data-lane="activity" role="tab" aria-selected="false"><span class="ceo-inbox-tab-label"></span><span id="ceoInboxCountActivity" class="ceo-inbox-tab-count">0</span></button>
+ </div>
+ <div id="ceoInboxList" class="ceo-inbox-list"></div>
+ <div id="ceoInboxEmpty" class="ceo-inbox-empty" hidden></div>
+ <div id="ceoInboxStatus" class="ceo-inbox-status" role="status" aria-live="polite"></div>
+</aside>
 <script>
 (() => {
 'use strict';
@@ -10610,6 +10653,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
  } catch (error) {
   if (error && error.status === 409) {
    try { await refresh(); } catch {}
+   try { await refreshCeoInbox(); } catch {}
    return;
   }
   status('ktmStatus', error && error.message ? error.message : String(error));
@@ -10618,6 +10662,7 @@ async function submitApprovalDecision(ap, decision, note = '', card = null, sele
   return;
  }
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
+ try { await refreshCeoInbox(); } catch {}
 }
 async function submitApprovalCancel(ap, card = null) {
  if (!ap || ap.id == null) return;
@@ -10633,6 +10678,7 @@ async function submitApprovalCancel(ap, card = null) {
  } catch (error) {
   if (error && error.status === 409) {
    try { await refresh(); } catch {}
+   try { await refreshCeoInbox(); } catch {}
    return;
   }
   status('ktmStatus', error && error.message ? error.message : String(error));
@@ -10641,6 +10687,7 @@ async function submitApprovalCancel(ap, card = null) {
   return;
  }
  try { await refresh(); } catch (error) { status('ktmStatus', error && error.message ? error.message : String(error)); }
+ try { await refreshCeoInbox(); } catch {}
 }
 function renderApprovalCard(ap) {
  if (!ap || typeof ap !== 'object') return null;
@@ -11160,7 +11207,7 @@ function connect(epoch) {
  let hasOpenedStream = false;
  let wasDisconnected = false;
  stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return; if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch).catch(error => { if (epoch === generation) status('globalError', error.message); }); };
- stream.addEventListener('snapshot', event => { if (epoch !== generation || source !== stream) return; try { accept(JSON.parse(event.data)); status('globalError', ''); } catch { status('globalError', 'Could not read a broker snapshot. Waiting for the next update.'); } });
+ stream.addEventListener('snapshot', event => { if (epoch !== generation || source !== stream) return; try { accept(JSON.parse(event.data)); scheduleCeoInboxRefresh(); status('globalError', ''); } catch { status('globalError', 'Could not read a broker snapshot. Waiting for the next update.'); } });
  stream.addEventListener('message', event => {
   if (epoch !== generation || source !== stream) return;
   try {
@@ -15114,6 +15161,8 @@ function applyStaticLang() {
   setTokenInputVisibility($('tokenInput'), $('tokenInputRevealBtn'), $('tokenInput').type === 'text', lang);
  }
  setTxt('#openMessengerLabel', '대화방', 'Chat');
+ setTxt('#openCeoInboxLabel', '인박스', 'Inbox');
+ if (typeof renderCeoInbox === 'function') renderCeoInbox();
  setTxt('#toggleBoardLabel', '현황판', 'Board');
  setTxt('#toggleScheduleLabel', '일정', 'Schedule');
  setTxt('#schedInspWakeupLabel', '자동 깨우기', 'Auto-wakeup');
@@ -17287,6 +17336,398 @@ function syncOsAppBadge(count) {
   }
  } catch {}
 }
+const ceoInboxState = {
+ lane: 'decide',
+ data: null,
+ loading: false,
+ open: false,
+ refreshTimer: null,
+ refreshInFlight: null,
+};
+function ceoInboxViewerId() {
+ const me = typeof mePeer === 'function' ? mePeer() : null;
+ return me && me.id ? String(me.id) : '';
+}
+function ceoInboxFmtTime(iso) {
+ const raw = text(iso).trim();
+ if (!raw) return '';
+ const date = new Date(raw);
+ if (!Number.isFinite(date.getTime())) return raw;
+ try {
+  return date.toLocaleString(lang === 'en' ? 'en-US' : 'ko-KR', {month:'short', day:'numeric', hour:'2-digit', minute:'2-digit'});
+ } catch {
+  return raw;
+ }
+}
+function updateCeoInboxBadge(counts) {
+ const badge = $('ceoInboxBadge');
+ if (!badge) return;
+ const total = num(counts && counts.total_action);
+ badge.hidden = total === 0;
+ badge.textContent = total > 99 ? '99+' : String(total);
+ badge.title = total > 0 ? t('결정·막힘·회신 필요 ' + total + '건', total + ' decisions, blockers, or replies need attention') : '';
+ const btn = $('openCeoInboxBtn');
+ if (btn) btn.setAttribute('aria-label', total > 0 ? t('인박스 열기 (확인 필요 ' + total + '건)', 'Open Inbox (' + total + ' need attention)') : t('인박스 열기', 'Open Inbox'));
+}
+function syncCeoInboxText() {
+ const title = $('ceoInboxTitle');
+ if (title) title.textContent = t('인박스', 'Inbox');
+ const sub = $('ceoInboxSub');
+ if (sub) sub.textContent = t('결정부터 먼저, 필요한 행동만 모았습니다.', 'Decision-first: only what needs action.');
+ const label = $('openCeoInboxLabel');
+ if (label) label.textContent = t('인박스', 'Inbox');
+ const btn = $('openCeoInboxBtn');
+ if (btn) {
+  btn.setAttribute('aria-label', t('인박스 열기', 'Open Inbox'));
+  btn.title = t('인박스 열기', 'Open Inbox');
+ }
+ const close = $('ceoInboxClose');
+ if (close) {
+  close.setAttribute('aria-label', t('인박스 닫기', 'Close Inbox'));
+  close.title = t('인박스 닫기', 'Close Inbox');
+ }
+ const lanes = {
+  decide: t('결정', 'Decide'),
+  unblock: t('막힘', 'Unblock'),
+  respond: t('회신', 'Respond'),
+  activity: t('활동', 'Activity'),
+ };
+ for (const [lane, labelText] of Object.entries(lanes)) {
+  const tab = document.querySelector('#ceoInboxTabs .ceo-inbox-tab[data-lane="' + lane + '"]');
+  const labelNode = tab ? tab.querySelector('.ceo-inbox-tab-label') : null;
+  if (labelNode) labelNode.textContent = labelText;
+  if (tab) tab.setAttribute('aria-label', labelText);
+ }
+}
+function ceoInboxCounts() {
+ const counts = ceoInboxState.data && ceoInboxState.data.counts ? ceoInboxState.data.counts : {};
+ return {
+  decide: num(counts.decide),
+  unblock: num(counts.unblock),
+  respond: num(counts.respond),
+  activity: num(counts.activity),
+  total_action: num(counts.total_action),
+ };
+}
+function renderCeoInboxTabs() {
+ const counts = ceoInboxCounts();
+ const countNodes = {
+  decide: $('ceoInboxCountDecide'),
+  unblock: $('ceoInboxCountUnblock'),
+  respond: $('ceoInboxCountRespond'),
+  activity: $('ceoInboxCountActivity'),
+ };
+ for (const [lane, node] of Object.entries(countNodes)) {
+  if (node) node.textContent = String(counts[lane] || 0);
+ }
+ for (const tab of document.querySelectorAll('#ceoInboxTabs .ceo-inbox-tab')) {
+  const selected = tab.getAttribute('data-lane') === ceoInboxState.lane;
+  tab.setAttribute('aria-selected', String(selected));
+ }
+}
+function ceoInboxReasonLabel(reason) {
+ if (reason === 'review') return t('확인 필요', 'Needs review');
+ if (reason === 'overdue') return t('기한 지남', 'Overdue');
+ if (reason === 'wakeup_max_reached') return t('자동 깨우기 한도', 'Wakeup limit reached');
+ return text(reason || '');
+}
+function ceoInboxItemButton(item, kindLabel, metaParts, preview) {
+ const btn = el('button', 'ceo-inbox-item');
+ btn.type = 'button';
+ const top = el('div', 'ceo-inbox-item-top');
+ top.append(el('h3', 'ceo-inbox-item-title', item && item.title ? item.title : kindLabel), el('span', 'ceo-inbox-chip', kindLabel));
+ btn.append(top);
+ const meta = el('div', 'ceo-inbox-item-meta');
+ for (const part of metaParts) {
+  if (!part) continue;
+  meta.append(el('span', '', part));
+ }
+ if (meta.childNodes.length) btn.append(meta);
+ if (preview) btn.append(el('p', 'ceo-inbox-item-preview', preview));
+ return btn;
+}
+function closeCeoInboxDrawer(restoreFocus = true) {
+ const drawer = $('ceoInboxDrawer');
+ const btn = $('openCeoInboxBtn');
+ ceoInboxState.open = false;
+ if (drawer) {
+  drawer.classList.remove('is-open');
+  drawer.hidden = true;
+ }
+ if (btn) btn.setAttribute('aria-expanded', 'false');
+ if (restoreFocus && btn) btn.focus();
+}
+async function openCeoInboxTask(item) {
+ if (!item || item.id == null) return;
+ const itemId = String(item.id);
+ let task = boardTasks().find(row => String(row && row.id) === itemId) || null;
+ if (!task) {
+  let resp = null;
+  try {
+   resp = await api('/api/tasks/' + encodeURIComponent(itemId));
+  } catch {
+   resp = null;
+  }
+  if (resp && resp.task && String(resp.task.id) === itemId) {
+   task = resp.task;
+   if (displayed && typeof displayed === 'object') {
+    const rows = Array.isArray(displayed.tasks) ? displayed.tasks : [];
+    if (!rows.some(row => String(row && row.id) === itemId)) {
+     displayed = {...displayed, tasks: [...rows, task]};
+    }
+   }
+  }
+ }
+ if (!task) {
+  if (typeof showToast === 'function') showToast(t('업무를 불러올 수 없습니다.', 'Task is unavailable.'), 'warn');
+  return;
+ }
+ if (inspectorTaskId != null && Number(inspectorTaskId) !== Number(task.id)) closeTaskInspector(false);
+ ceoInboxPinnedTask = task;
+ closeCeoInboxDrawer(false);
+ if (typeof setBoardMode === 'function') setBoardMode(true);
+ if (typeof focusBoardTask === 'function') {
+  focusBoardTask(item.id);
+  requestAnimationFrame(() => { if (typeof openTaskInspector === 'function') openTaskInspector(item.id); });
+ }
+}
+async function openCeoInboxSchedule(item) {
+ if (!item || item.id == null) return;
+ const itemId = String(item.id);
+ let resp = null;
+ try {
+  resp = await api('/api/schedules/' + encodeURIComponent(itemId));
+ } catch {
+  resp = null;
+ }
+ const exact = resp && resp.schedule && String(resp.schedule.id) === itemId ? resp.schedule : null;
+ if (!exact) {
+  if (typeof showToast === 'function') showToast(t('일정을 불러올 수 없습니다.', 'Schedule is unavailable.'), 'warn');
+  return;
+ }
+ const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+ if (st) {
+  if (Array.isArray(resp.bots)) {
+   st.bots = resp.bots;
+   if (typeof populateScheduleEditOptions === 'function') populateScheduleEditOptions();
+  }
+  if (!Array.isArray(resp.bots) && !(Array.isArray(st.bots) && st.bots.length) && typeof loadSchedules === 'function') {
+   await loadSchedules({ silent: true });
+  }
+ }
+ closeCeoInboxDrawer(false);
+ if (typeof openScheduleInspector === 'function') openScheduleInspector(exact);
+}
+function openCeoInboxRespond(item) {
+ closeCeoInboxDrawer(false);
+ if (!item) return;
+ const roomId = text(item.room_id).trim() || (item.peer_id ? 'direct:' + item.peer_id : 'all');
+ openMessengerRoom(roomId);
+}
+function openCeoInboxActivity(item) {
+ if (!item) return;
+ if (item.kind === 'task') {
+  return openCeoInboxTask(item);
+ }
+ closeCeoInboxDrawer(false);
+ const roomId = text(item.room_id).trim();
+ if (roomId) openMessengerRoom(roomId);
+}
+function ceoInboxApprovalDrafts() {
+ if (!(ceoInboxState.approvalDrafts instanceof Map)) ceoInboxState.approvalDrafts = new Map();
+ return ceoInboxState.approvalDrafts;
+}
+function captureCeoInboxApprovalDrafts() {
+ const drafts = ceoInboxApprovalDrafts();
+ const list = $('ceoInboxList');
+ if (!list || ceoInboxState.lane !== 'decide') return drafts;
+ for (const card of list.querySelectorAll('.kt-approval-card')) {
+  const id = text(card && card.dataset ? card.dataset.approvalId : '').trim();
+  if (!id) continue;
+  const editor = card.querySelector('.kt-approval-note-editor');
+  const input = card.querySelector('.kt-approval-note-input');
+  const noteOpen = Boolean(editor && !editor.hidden);
+  const noteValue = input ? String(input.value || '') : '';
+  const hadFocus = Boolean(input && document.activeElement === input);
+  const previous = drafts.get(id);
+  if (!noteOpen && !noteValue && !hadFocus && !previous) continue;
+  drafts.set(id, {
+   noteOpen,
+   noteValue,
+   hadFocus,
+   selectionStart: hadFocus && input && typeof input.selectionStart === 'number' ? input.selectionStart : null,
+   selectionEnd: hadFocus && input && typeof input.selectionEnd === 'number' ? input.selectionEnd : null,
+  });
+ }
+ return drafts;
+}
+function restoreCeoInboxApprovalDrafts() {
+ const list = $('ceoInboxList');
+ if (!list || ceoInboxState.lane !== 'decide') return;
+ const drafts = ceoInboxApprovalDrafts();
+ const cards = [...list.querySelectorAll('.kt-approval-card')];
+ const renderedIds = new Set(cards.map(card => text(card && card.dataset ? card.dataset.approvalId : '').trim()).filter(Boolean));
+ for (const id of drafts.keys()) {
+  if (!renderedIds.has(id)) drafts.delete(id);
+ }
+ for (const card of cards) {
+  const id = text(card && card.dataset ? card.dataset.approvalId : '').trim();
+  const draft = id ? drafts.get(id) : null;
+  if (!draft) continue;
+  const editor = card.querySelector('.kt-approval-note-editor');
+  const input = card.querySelector('.kt-approval-note-input');
+  if (!editor || !input) continue;
+  if (draft.noteOpen) editor.hidden = false;
+  if (draft.noteValue) input.value = draft.noteValue;
+  if (draft.hadFocus) {
+   const selectionStart = typeof draft.selectionStart === 'number' ? draft.selectionStart : null;
+   const selectionEnd = typeof draft.selectionEnd === 'number' ? draft.selectionEnd : selectionStart;
+   requestAnimationFrame(() => {
+    input.focus();
+    if (selectionStart !== null && typeof input.setSelectionRange === 'function') {
+     input.setSelectionRange(selectionStart, selectionEnd);
+    }
+   });
+  }
+ }
+}
+function renderCeoInboxItems() {
+ const list = $('ceoInboxList');
+ const empty = $('ceoInboxEmpty');
+ if (!list) return;
+ captureCeoInboxApprovalDrafts();
+ list.replaceChildren();
+ const data = ceoInboxState.data || {};
+ const lane = ceoInboxState.lane;
+ const items = Array.isArray(data[lane]) ? data[lane] : [];
+ if (empty) {
+  empty.hidden = items.length > 0;
+  empty.textContent = ceoInboxState.loading
+   ? t('인박스를 불러오는 중…', 'Loading inbox…')
+   : t('이 항목에는 필요한 행동이 없습니다.', 'No action needed in this lane.');
+ }
+ for (const item of items) {
+  if (!item || typeof item !== 'object') continue;
+  if (lane === 'decide') {
+   const card = renderApprovalCard({...item, status: item.status || 'pending'});
+   if (card) list.append(card);
+   continue;
+  }
+  if (lane === 'unblock') {
+   const kindLabel = item.kind === 'schedule' ? t('일정', 'Schedule') : t('업무', 'Task');
+   const btn = ceoInboxItemButton(item, kindLabel, [
+    item.owner_alias || item.owner_id,
+    ceoInboxReasonLabel(item.reason),
+    item.due_at ? ceoInboxFmtTime(item.due_at) : '',
+   ], '');
+   btn.addEventListener('click', () => {
+    if (item.kind === 'schedule') void openCeoInboxSchedule(item);
+    else void openCeoInboxTask(item);
+   });
+   list.append(btn);
+   continue;
+  }
+  if (lane === 'respond') {
+   const btn = ceoInboxItemButton(item, t('회신', 'Respond'), [
+    item.peer_alias || item.peer_id,
+    num(item.count) > 1 ? t(num(item.count) + '건', num(item.count) + ' messages') : '',
+    item.oldest_sent_at ? ceoInboxFmtTime(item.oldest_sent_at) : '',
+   ], item.preview || '');
+   btn.addEventListener('click', () => openCeoInboxRespond(item));
+   list.append(btn);
+   continue;
+  }
+  const kindLabel = item.kind === 'task' ? t('업무 완료', 'Task done') : t('승인 결과', 'Approval result');
+  const actor = item.actor_alias || item.actor_id || item.owner_alias || item.owner_id || item.requester_alias || item.requester_id || '';
+  const btn = ceoInboxItemButton(item, kindLabel, [
+   actor,
+   item.status,
+   item.at ? ceoInboxFmtTime(item.at) : '',
+  ], '');
+  btn.addEventListener('click', () => openCeoInboxActivity(item));
+  list.append(btn);
+ }
+ restoreCeoInboxApprovalDrafts();
+}
+function renderCeoInbox() {
+ syncCeoInboxText();
+ renderCeoInboxTabs();
+ renderCeoInboxItems();
+ updateCeoInboxBadge(ceoInboxCounts());
+ const statusNode = $('ceoInboxStatus');
+ if (statusNode) {
+  const generated = ceoInboxState.data && ceoInboxState.data.generated_at;
+  statusNode.textContent = ceoInboxState.loading
+   ? t('최신 인박스 확인 중…', 'Checking the latest inbox…')
+   : (generated ? t('업데이트 ', 'Updated ') + ceoInboxFmtTime(generated) : '');
+ }
+}
+async function refreshCeoInbox({ silent = false } = {}) {
+ if (ceoInboxState.refreshInFlight) return ceoInboxState.refreshInFlight;
+ const hasRenderedData = ceoInboxState.data != null;
+ ceoInboxState.loading = true;
+ if (!silent || !hasRenderedData) {
+  renderCeoInbox();
+ } else {
+  renderCeoInboxTabs();
+  updateCeoInboxBadge(ceoInboxCounts());
+ }
+ const params = new URLSearchParams();
+ params.set('limit', '50');
+ const viewerId = ceoInboxViewerId();
+ if (viewerId) params.set('viewer_id', viewerId);
+ const promise = api('/api/inbox?' + params.toString()).then(data => {
+  ceoInboxState.data = data && typeof data === 'object' ? data : null;
+ }).catch(() => {
+  if (!ceoInboxState.data) updateCeoInboxBadge({total_action: 0});
+ }).finally(() => {
+  ceoInboxState.loading = false;
+  ceoInboxState.refreshInFlight = null;
+  renderCeoInbox();
+ });
+ ceoInboxState.refreshInFlight = promise;
+ return promise;
+}
+function scheduleCeoInboxRefresh(delay = 220) {
+ if (ceoInboxState.refreshTimer) clearTimeout(ceoInboxState.refreshTimer);
+ ceoInboxState.refreshTimer = setTimeout(() => {
+  ceoInboxState.refreshTimer = null;
+  void refreshCeoInbox({ silent: true });
+ }, delay);
+}
+function openCeoInboxDrawer() {
+ const drawer = $('ceoInboxDrawer');
+ const btn = $('openCeoInboxBtn');
+ if (!drawer) return;
+ ceoInboxState.open = true;
+ syncCeoInboxText();
+ drawer.hidden = false;
+ requestAnimationFrame(() => { if (ceoInboxState.open) drawer.classList.add('is-open'); });
+ if (btn) btn.setAttribute('aria-expanded', 'true');
+ void refreshCeoInbox();
+}
+function initCeoInbox() {
+ syncCeoInboxText();
+ renderCeoInbox();
+ const btn = $('openCeoInboxBtn');
+ if (btn) btn.addEventListener('click', () => {
+  if (ceoInboxState.open) closeCeoInboxDrawer();
+  else openCeoInboxDrawer();
+ });
+ const close = $('ceoInboxClose');
+ if (close) close.addEventListener('click', () => closeCeoInboxDrawer());
+ for (const tab of document.querySelectorAll('#ceoInboxTabs .ceo-inbox-tab')) {
+  tab.addEventListener('click', () => {
+   ceoInboxState.lane = tab.getAttribute('data-lane') || 'decide';
+   renderCeoInbox();
+  });
+ }
+ document.addEventListener('keydown', event => {
+  if (event.key === 'Escape' && ceoInboxState.open) closeCeoInboxDrawer();
+ });
+ scheduleCeoInboxRefresh(0);
+}
+initCeoInbox();
 function updateUnreadBadge() {
  const badge = $('messengerUnread');
  const unreadCount = unreadForMe(displayed ? displayed.recent_messages : []).length;
@@ -23054,6 +23495,7 @@ const selectedTaskIds = createBulkSelectionState();
 let draggedTaskId = null;
 let lastDragEndAt = 0;
 let inspectorTaskId = null;
+let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
 const expandedTaskLogs = new Set();
 let openFollowupTaskId = null;
@@ -23223,6 +23665,7 @@ function closeTaskInspector(restoreFocus = true) {
  const drawer = $('taskInspectorDrawer');
  const prevFocus = inspectorReturnFocus;
  inspectorTaskId = null;
+ ceoInboxPinnedTask = null;
  inspectorReturnFocus = null;
  if (drawer) {
   drawer.classList.remove('open');
@@ -23235,7 +23678,10 @@ function closeTaskInspector(restoreFocus = true) {
 function renderTaskInspectorIfOpen() {
  const drawer = $('taskInspectorDrawer');
  if (!drawer || inspectorTaskId == null) return;
- const tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
+ let tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
+ if (tk) {
+  if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(inspectorTaskId)) ceoInboxPinnedTask = tk;
+ } else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(inspectorTaskId)) tk = ceoInboxPinnedTask;
  if (!tk) { closeTaskInspector(false); return; }
  const peerById = new Map(peers().map(p => [p.id, p]));
  if ($('taskInspectorHeading')) $('taskInspectorHeading').textContent = t('업무 #' + tk.id + ' 상세', 'Task #' + tk.id + ' Details');
@@ -23309,7 +23755,9 @@ function renderTaskInspectorIfOpen() {
 }
 function openTaskInspector(taskId, triggerEl = null) {
  const tid = Number(taskId);
- const tk = boardTasks().find(x => Number(x.id) === tid);
+ let tk = boardTasks().find(x => Number(x.id) === tid);
+ if (tk) ceoInboxPinnedTask = tk;
+ else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) tk = ceoInboxPinnedTask;
  const drawer = $('taskInspectorDrawer');
  if (!tk || !drawer) return;
  inspectorTaskId = tid;
@@ -23944,6 +24392,7 @@ function renderBoard() {
    delBtn.disabled = true;
    try {
     await api('/api/tasks/' + tk.id, {method:'DELETE'});
+    if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(tk.id)) ceoInboxPinnedTask = null;
     if (openFollowupTaskId === tk.id) openFollowupTaskId = null;
     if (activeRoomId === 'task:' + tk.id) activeRoomId = 'all';
     await refresh();
@@ -24242,7 +24691,7 @@ if ($('taskInspectorForm')) {
 if ($('taskInspectorDeleteBtn')) {
  $('taskInspectorDeleteBtn').addEventListener('click', async () => {
   const tid = Number($('taskInspectorId').value);
-  const tk = boardTasks().find(x => Number(x.id) === tid);
+  const tk = boardTasks().find(x => Number(x.id) === tid) || (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid ? ceoInboxPinnedTask : null);
   if (!tk) return;
   const confirmed = window.confirm(t(
    '업무 #' + tid + ' "' + text(tk.title) + '"을(를) 삭제할까요?',
@@ -24253,6 +24702,7 @@ if ($('taskInspectorDeleteBtn')) {
   if (delBtn) delBtn.disabled = true;
   try {
    await api('/api/tasks/' + tid, { method: 'DELETE' });
+   if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) ceoInboxPinnedTask = null;
    selectedTaskIds.setSelected(tid, false);
    if (activeRoomId === 'task:' + tid) activeRoomId = 'all';
    closeTaskInspector(true);
@@ -24313,6 +24763,7 @@ async function runBoardBulkOp(opKind, payload) {
   ids.forEach((id, idx) => {
    if (settled[idx] && settled[idx].status === 'fulfilled') {
     selectedTaskIds.setSelected(id, false);
+    if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
     if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
     if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'all';
    }

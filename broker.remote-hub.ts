@@ -7636,6 +7636,260 @@ function countPendingApprovals(): number {
   return Number(row?.n ?? 0) || 0;
 }
 
+function ceoInboxLimit(raw: string | null): number {
+  const requested = raw === null || raw.trim() === "" ? 50 : Number(raw);
+  if (!Number.isInteger(requested)) return 50;
+  return Math.max(1, Math.min(200, requested));
+}
+
+function ceoInboxPeerAlias(peerId: string): string {
+  if (!peerId) return "";
+  const row = db.query("SELECT alias, summary FROM peers WHERE id = ?").get(peerId) as { alias: string | null; summary: string | null } | null;
+  return (row?.alias ?? "").trim() || (row?.summary ?? "").trim() || peerId;
+}
+
+function ceoInboxAgeMs(createdAt: string): number {
+  const createdMs = Date.parse(createdAt);
+  return Number.isFinite(createdMs) ? Math.max(0, Date.now() - createdMs) : 0;
+}
+
+function ceoInboxRelayRoomId(messageId: number | null): string {
+  if (!Number.isInteger(messageId) || Number(messageId) <= 0) return "";
+  const row = db.query("SELECT room_id FROM messages WHERE id = ?").get(messageId) as { room_id: string | null } | null;
+  return (row?.room_id ?? "").trim();
+}
+
+function buildCeoInbox(rawLimit: string | null, rawViewerId: string | null) {
+  const limit = ceoInboxLimit(rawLimit);
+  const viewerId = (rawViewerId ?? "").trim();
+  const generatedAt = new Date().toISOString();
+  const nowIso = generatedAt;
+
+  const decideWhereParts = ["status = 'pending'"];
+  const decideParams: unknown[] = [];
+  if (viewerId) {
+    decideWhereParts.push("(target_human_id = '' OR target_human_id = ?)");
+    decideParams.push(viewerId);
+  }
+  const decideWhere = `WHERE ${decideWhereParts.join(" AND ")}`;
+  const decideCountRow = db.query(
+    `SELECT COUNT(*) AS n FROM human_approvals ${decideWhere}`,
+  ).get(...decideParams) as { n: number } | null;
+  const exactPendingCount = Number(decideCountRow?.n ?? 0) || 0;
+  const decideRows = db.query(
+    `SELECT * FROM human_approvals ${decideWhere} ORDER BY id ASC LIMIT ?`,
+  ).all(...decideParams, limit) as HumanApprovalRow[];
+  const decide = decideRows.map((row) => {
+    const approval = toHumanApproval(row);
+    const relayRoomId = ceoInboxRelayRoomId(approval.relay_message_id);
+    return {
+      key: `approval:${approval.id}`,
+      id: approval.id,
+      title: approval.title,
+      summary: approval.summary,
+      requester_id: approval.requester_id,
+      requester_alias: approval.requester_alias,
+      target_human_id: approval.target_human_id,
+      room_id: relayRoomId || approval.source_room_id,
+      source_room_id: approval.source_room_id,
+      source_message_id: approval.source_message_id,
+      relay_message_id: approval.relay_message_id,
+      options: approval.options,
+      status: approval.status,
+      source_room_label: approval.source_room_label,
+      created_at: approval.created_at,
+      age_ms: ceoInboxAgeMs(approval.created_at),
+    };
+  });
+
+  const overdueTaskRows = db.query(
+    `SELECT * FROM tasks
+     WHERE status = 'review'
+        OR (status IN ('queued', 'in_progress') AND due_at IS NOT NULL AND due_at != '' AND due_at < ?)
+     ORDER BY updated_at ASC, id ASC
+     LIMIT ?`,
+  ).all(nowIso, limit) as TaskRow[];
+  const wakeupMaxCount = parseNonNegativeEnvInt(
+    "PEERS_SCHEDULE_WAKEUP_MAX_COUNT",
+    DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT,
+  );
+  const wakeupScheduleRows = db.query(
+    `SELECT * FROM bot_schedules
+     WHERE status = 'pending' AND COALESCE(wakeup_count, 0) >= ?
+     ORDER BY updated_at ASC, id ASC
+     LIMIT ?`,
+  ).all(wakeupMaxCount, limit) as BotScheduleRow[];
+  const unblockTasks = overdueTaskRows.map((row) => {
+    let assignees: string[] = [];
+    try {
+      const parsed = JSON.parse(row.assignees_json || "[]");
+      if (Array.isArray(parsed)) assignees = parsed.map((entry) => String(entry)).filter(Boolean);
+    } catch {}
+    const ownerId = assignees[0] || row.created_by || "";
+    return {
+      key: `task:${row.id}`,
+      kind: "task",
+      id: row.id,
+      title: row.title,
+      owner_id: ownerId,
+      owner_alias: ceoInboxPeerAlias(ownerId),
+      room_id: row.room_id,
+      reason: row.status === "review" ? "review" : "overdue",
+      due_at: typeof row.due_at === "string" && row.due_at.trim() ? row.due_at.trim() : null,
+      updated_at: row.updated_at,
+    };
+  });
+  const unblockSchedules = wakeupScheduleRows.map((row) => ({
+    key: `schedule:${row.id}`,
+    kind: "schedule",
+    id: row.id,
+    title: row.title,
+    owner_id: row.bot_id,
+    owner_alias: ceoInboxPeerAlias(row.bot_id),
+    room_id: row.room_id,
+    reason: "wakeup_max_reached",
+    due_at: row.scheduled_at,
+    updated_at: row.updated_at,
+  }));
+  const unblock = [...unblockTasks, ...unblockSchedules]
+    .sort((a, b) => String(a.updated_at ?? "").localeCompare(String(b.updated_at ?? "")) || a.key.localeCompare(b.key))
+    .slice(0, limit);
+
+  const pendingMessageIds = new Set<number>();
+  const pendingMessageRows = db.query(
+    "SELECT source_message_id, relay_message_id FROM human_approvals WHERE status = 'pending'",
+  ).all() as Array<{ source_message_id: number | null; relay_message_id: number | null }>;
+  for (const row of pendingMessageRows) {
+    if (Number.isInteger(row.source_message_id)) pendingMessageIds.add(Number(row.source_message_id));
+    if (Number.isInteger(row.relay_message_id)) pendingMessageIds.add(Number(row.relay_message_id));
+  }
+  const humanIds = viewerId
+    ? [viewerId]
+    : (db.query("SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY id").all() as Array<{ id: string }>).map((row) => row.id);
+  const respond: Array<{
+    key: string;
+    peer_id: string;
+    peer_alias: string;
+    room_id: string;
+    count: number;
+    oldest_message_id: number;
+    oldest_sent_at: string;
+    preview: string;
+  }> = [];
+  if (humanIds.length) {
+    const humanPlaceholders = humanIds.map(() => "?").join(", ");
+    const messageRows = db.query(
+      `SELECT id, from_id, to_id, text, sent_at, COALESCE(room_id, '') AS room_id
+       FROM messages
+       WHERE to_id IN (${humanPlaceholders})
+         AND from_id != to_id
+         AND replied_at IS NULL
+         AND unanswered_cleared_at IS NULL
+       ORDER BY sent_at ASC, id ASC
+       LIMIT 5000`,
+    ).all(...humanIds) as Array<{ id: number; from_id: string; to_id: string; text: string; sent_at: string; room_id: string }>;
+    const groups = new Map<string, {
+      key: string;
+      peer_id: string;
+      peer_alias: string;
+      room_id: string;
+      count: number;
+      oldest_message_id: number;
+      oldest_sent_at: string;
+      preview: string;
+    }>();
+    for (const row of messageRows) {
+      if (pendingMessageIds.has(row.id)) continue;
+      const roomId = (row.room_id ?? "").trim();
+      const key = `respond:${row.from_id}:${roomId}`;
+      let group = groups.get(key);
+      if (!group) {
+        group = {
+          key,
+          peer_id: row.from_id,
+          peer_alias: ceoInboxPeerAlias(row.from_id),
+          room_id: roomId,
+          count: 0,
+          oldest_message_id: row.id,
+          oldest_sent_at: row.sent_at,
+          preview: row.text.slice(0, 240),
+        };
+        groups.set(key, group);
+      }
+      group.count += 1;
+      group.preview = row.text.slice(0, 240);
+    }
+    respond.push(...[...groups.values()].slice(0, limit));
+  }
+
+  const decidedApprovalRows = db.query(
+    `SELECT * FROM human_approvals
+     WHERE status != 'pending'
+     ORDER BY COALESCE(decided_at, created_at) DESC, id DESC
+     LIMIT 20`,
+  ).all() as HumanApprovalRow[];
+  const completedTaskRows = db.query(
+    `SELECT * FROM tasks
+     WHERE status = 'done'
+     ORDER BY COALESCE(completed_at, updated_at) DESC, id DESC
+     LIMIT 10`,
+  ).all() as TaskRow[];
+  const activityEntries = [
+    ...decidedApprovalRows.map((row) => {
+      const approval = toHumanApproval(row);
+      const at = approval.decided_at || approval.created_at;
+      return {
+        key: `activity:approval:${approval.id}`,
+        kind: "approval",
+        id: approval.id,
+        title: approval.title,
+        status: approval.status,
+        actor_id: approval.requester_id,
+        actor_alias: approval.requester_alias,
+        room_id: ceoInboxRelayRoomId(approval.relay_message_id) || approval.source_room_id,
+        at,
+        sort_ms: Date.parse(at) || 0,
+      };
+    }),
+    ...completedTaskRows.map((row) => {
+      const at = row.completed_at || row.updated_at;
+      return {
+        key: `activity:task:${row.id}`,
+        kind: "task",
+        id: row.id,
+        title: row.title,
+        status: row.status,
+        actor_id: row.created_by,
+        actor_alias: ceoInboxPeerAlias(row.created_by),
+        room_id: row.room_id,
+        at,
+        sort_ms: Date.parse(at) || 0,
+      };
+    }),
+  ];
+  const activity = activityEntries
+    .sort((a, b) => b.sort_ms - a.sort_ms)
+    .slice(0, limit)
+    .map(({ sort_ms: _sortMs, ...entry }) => entry);
+
+  const counts = {
+    decide: exactPendingCount,
+    unblock: unblock.length,
+    respond: respond.length,
+    activity: activity.length,
+    total_action: exactPendingCount + unblock.length + respond.length,
+  };
+  return {
+    ok: true,
+    generated_at: generatedAt,
+    counts,
+    decide,
+    unblock,
+    respond,
+    activity,
+  };
+}
+
 function validateApprovalTextFields(titleRaw: unknown, summaryRaw: unknown): { title: string; summary: string } {
   if (typeof titleRaw !== "string" || !titleRaw.trim()) {
     throw new RequestValidationError("title must be a non-empty string");
@@ -19029,10 +19283,12 @@ async function route(req: Request, url: URL): Promise<Response> {
   const clientDirectAlias = (
     (method === "GET" && (path === "/bundle/manifest" || /^\/bundle\/[^/]+$/.test(path))) ||
     ((method === "GET" || method === "POST") && path === "/approvals") ||
+    (method === "GET" && path === "/inbox") ||
     (method === "POST" && /^\/approvals\/\d+\/cancel$/.test(path)) ||
     (method === "POST" && /^\/peers\/[^/]+\/interrupt$/.test(path)) ||
     (method === "POST" && /^\/peers\/[^/]+\/reconnect$/.test(path)) ||
-    (method === "GET" && path === "/tasks") ||
+    (method === "GET" && (path === "/tasks" || /^\/tasks\/\d+$/.test(path))) ||
+    (method === "GET" && /^\/schedules\/\d+$/.test(path)) ||
     (method === "POST" && path === "/tasks/split-from-room") ||
     ((method === "GET" || method === "PUT") && path === "/rooms/hidden") ||
     (method === "POST" && path === "/rooms/hide-completed") ||
@@ -19085,12 +19341,18 @@ async function route(req: Request, url: URL): Promise<Response> {
   if (clientDirectAlias) {
     if (path === "/bundle/manifest" || path.startsWith("/bundle/")) {
       path = `/api/bundle/${path.slice("/bundle/".length)}`;
+    } else if (path === "/inbox") {
+      path = "/api/inbox";
     } else if (path === "/approvals") {
       path = "/api/approvals";
     } else if (/^\/approvals\/\d+\/cancel$/.test(path)) {
       path = `/api${path}`;
     } else if (path === "/tasks") {
       path = "/api/tasks";
+    } else if (/^\/tasks\/\d+$/.test(path)) {
+      path = `/api${path}`;
+    } else if (/^\/schedules\/\d+$/.test(path)) {
+      path = `/api${path}`;
     } else if (path === "/tasks/split-from-room") {
       path = "/api/tasks/split-from-room";
     } else if (path === "/ack-messages") {
@@ -19398,6 +19660,11 @@ async function route(req: Request, url: URL): Promise<Response> {
             q: url.searchParams.get("q"),
             limit: url.searchParams.get("limit"),
           }), { headers: { "Cache-Control": "no-store" } });
+        case "/api/inbox":
+          return Response.json(buildCeoInbox(
+            url.searchParams.get("limit"),
+            url.searchParams.get("viewer_id"),
+          ), { headers: { "Cache-Control": "no-store" } });
         case "/api/approvals": {
           const requested = Number(url.searchParams.get("limit") ?? "50");
           const statusFilter = (url.searchParams.get("status") ?? "all").trim().toLowerCase();
@@ -19642,6 +19909,19 @@ async function route(req: Request, url: URL): Promise<Response> {
     const taskFollowupRoute = /^\/api\/tasks\/(\d+)\/followup$/.exec(path);
     const taskRoomRoute = /^\/api\/tasks\/(\d+)\/room$/.exec(path);
     const scheduleRoute = /^\/api\/schedules\/(\d+)$/.exec(path);
+    if (method === "GET" && taskRoute) {
+      const row = getTaskById(Number(taskRoute[1]));
+      if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      return Response.json({ ok: true, task: toTaskPublic(row) }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "GET" && scheduleRoute) {
+      const row = getBotScheduleRow(Number(scheduleRoute[1]));
+      if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      return Response.json(
+        { ok: true, schedule: botScheduleToPublic(row), bots: assignableBotScheduleBots() },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
     if (method === "DELETE" && scheduleRoute) {
       const result = handleDeleteBotSchedule(Number(scheduleRoute[1]));
       if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
