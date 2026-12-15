@@ -872,6 +872,124 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertIn("야간 카나리 검증", by_title)
         self.assertEqual(by_title["야간 카나리 검증"]["bot_id"], bot)
 
+    def test_multi_round_routine_persists_schedule_status_and_details(self) -> None:
+        self.create_peer("Owner", "human")
+        bot = self.create_peer("DetailBot")
+        st, created = self.request(
+            "POST",
+            "/api/schedules",
+            {
+                "bot_id": bot,
+                "theme": "릴리스",
+                "title": "배포 체크리스트",
+                "why": "릴리스 품질 보장",
+                "details": "초기 상세",
+                "scheduled_at": "2026-12-20T09:00:00.000Z",
+                "duration_min": 30,
+            },
+        )
+        self.assertEqual(st, 201, created)
+        schedule_id = int(created["schedule"]["id"])
+        # Seed a bot message in direct:<bot> so read_room_messages has real content.
+        self.sqlite_exec(
+            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id) "
+            "VALUES (?, 'hubbot', 'PR #99 병합 및 카나리 통과 완료', ?, 1, 'DetailBot', 'peer', NULL, ?, NULL)",
+            (bot, "2026-12-20T09:10:00.000Z", f"direct:{bot}"),
+        )
+
+        routine = self.create_routine(
+            {
+                "title": "다회전 일정 마감 점검",
+                "prompt": "일정을 조회하고 봇 방을 읽고 검색한 뒤 완료 상태와 상세를 갱신해 마크다운 표로 보고하세요",
+                "allow_bot_outreach": True,
+                "notify_policy": "always",
+            }
+        )
+        # 4 tool rounds (> old cap of 3) + final text report = 5 LLM calls.
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_call("c1", "list_bot_schedules", {"bot_id": bot}),
+                _openai_tool_call("c2", "read_room_messages", {"peer": bot, "limit": 10}),
+                _openai_tool_call("c3", "search_messages", {"query": "PR #99"}),
+                _openai_tool_call(
+                    "c4",
+                    "update_bot_schedule_status",
+                    {
+                        "schedule_id": schedule_id,
+                        "status": "done",
+                        "details": "PR #99 병합 및 카나리 통과 확인 완료",
+                    },
+                ),
+                _openai_text(
+                    "| 일정 | 상태 | 요약 |\n|---|---|---|\n| 배포 체크리스트 | done | PR #99 통과 |"
+                ),
+            ]
+        )
+        self.use_mock_llm(mock)
+
+        status, body = self.run_routine(routine["id"])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["run"]["status"], "ok")
+        self.assertTrue(body["run"]["notified"])
+        self.assertEqual(len(mock.requests), 5)
+        self.assertIn(f"update_bot_schedule_status:{schedule_id}", body["run"]["actions"])
+        self.assertIn("PR #99 통과", body["run"]["summary"])
+        # Verify updated system prompt permits a markdown table when routine prompt requests one.
+        sys_prompt = mock.requests[0]["messages"][0]["content"]
+        self.assertIn("루틴 지시에 표 형식이 명시된 경우에만 간결한 마크다운 표 1개를 허용합니다.", sys_prompt)
+
+        # Verify both status="done" AND updated details persisted in SQLite.
+        st_list, sched_list = self.request("GET", "/api/schedules")
+        self.assertEqual(st_list, 200, sched_list)
+        matched = [s for s in sched_list["schedules"] if int(s["id"]) == schedule_id]
+        self.assertEqual(len(matched), 1)
+        self.assertEqual(matched[0]["status"], "done")
+        self.assertEqual(matched[0]["details"], "PR #99 병합 및 카나리 통과 확인 완료")
+
+    def test_routine_tool_round_cap_runs_final_synthesis_round(self) -> None:
+        self.create_peer("Owner", "human")
+        bot = self.create_peer("CapBot")
+        routine = self.create_routine(
+            {
+                "title": "도구 상한 합성 검증",
+                "prompt": "모든 상태를 확인하고 요약해줘",
+                "allow_bot_outreach": True,
+                "notify_policy": "always",
+            }
+        )
+        # 8 tool-call rounds hit HUBBOT_ROUTINE_MAX_TOOL_ROUNDS (= 8),
+        # followed by a 9th tool-less synthesis response.
+        tool_rounds = [
+            _openai_tool_call(f"cap_{idx}", "list_bot_schedules", {"bot_id": bot})
+            for idx in range(8)
+        ]
+        mock = MockLLMServer(
+            responses=[
+                *tool_rounds,
+                _openai_text("8회 조회 결과: CapBot 대기 일정 0건, 특이사항을 요약 보고합니다."),
+            ]
+        )
+        self.use_mock_llm(mock)
+
+        status, body = self.run_routine(routine["id"])
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["run"]["status"], "ok")
+        self.assertTrue(body["run"]["notified"])
+        self.assertEqual(len(mock.requests), 9)
+        self.assertNotIn("변경 사항 없음", body["run"]["summary"])
+        self.assertIn("8회 조회 결과", body["run"]["summary"])
+
+        # Final synthesis call must have no tools and carry the synthesis user instruction.
+        final_req = mock.requests[-1]
+        self.assertFalse(final_req.get("tools"), f"expected tool-less final call, got {final_req.get('tools')}")
+        self.assertEqual(final_req["messages"][-1]["role"], "user")
+        self.assertIn("도구 조회와 일정 갱신이 완료되었습니다.", final_req["messages"][-1]["content"])
+
+        reports = [message for message in self.messages() if message.get("text", "").startswith("⏰")]
+        self.assertEqual(len(reports), 1, reports)
+        self.assertIn("8회 조회 결과", reports[0]["text"])
+        self.assertNotIn("변경 사항 없음", reports[0]["text"])
+
     def test_manual_run_accepts_explicit_json_body(self) -> None:
         routine = self.create_routine({"title": "본문 허용", "prompt": "본문 있는 실행"})
         status, body = self.request("POST", f"/api/hubbot/routines/{routine['id']}/run", {})

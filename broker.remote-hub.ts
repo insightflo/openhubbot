@@ -2713,6 +2713,9 @@ const hubBotHostObject: HubBotHost = {
       for (const key of ["scheduled_at", "deferred_from", "defer_reason"] as const) {
         if ((input as Record<string, unknown>)[key] !== undefined) body[key] = (input as Record<string, unknown>)[key];
       }
+      if (typeof input.details === "string") {
+        body.details = input.details;
+      }
       const row = updateBotScheduleRow(existing, body);
       broadcastSnapshot();
       const statusLabel = row.status === "done" ? "완료" : row.status === "hold" ? "보류" : row.status === "deferred" ? "이연" : "미완료";
@@ -4642,12 +4645,14 @@ async function processHubBotBotReport(input: {
     const report = (input.text ?? "").trim();
     if (!report) return;
     if (hubBotRuntime() === "rust") {
+      const config = loadHubBotConfig(hubBotSettingStore);
       const rustResult = await callRustHubBot<{ digested?: unknown }>("POST", "/internal/bot-report", {
         bot_id: input.botId,
         bot_name: input.botName,
         text: report,
         report_message_id: input.reportMessageId,
         room_id: input.roomId ?? null,
+        config,
       }, { timeoutMs: hubBotRustTimeoutMs(5_000) });
       if (
         rustResult.ok
@@ -8596,10 +8601,58 @@ function normalizeBotScheduleId(value: unknown, field = "id"): number | null {
   return numeric;
 }
 
+const BOT_SCHEDULE_DEDUP_WINDOW_MS = 6 * 60 * 60_000;
+
+function normalizeBotScheduleKeyPart(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function findMatchingActiveBotSchedule(
+  botId: string,
+  normTheme: string,
+  normTitle: string,
+  scheduledAtMs: number,
+): BotScheduleRow | null {
+  if (!botId || !normTheme || !normTitle || !Number.isFinite(scheduledAtMs)) return null;
+  const candidates = db.query(
+    `SELECT * FROM bot_schedules
+     WHERE bot_id = ? AND status IN ('pending', 'hold', 'deferred')
+     ORDER BY id ASC`,
+  ).all(botId) as BotScheduleRow[];
+  for (const row of candidates) {
+    if (normalizeBotScheduleKeyPart(row.theme) !== normTheme) continue;
+    if (normalizeBotScheduleKeyPart(row.title) !== normTitle) continue;
+    const rowMs = Date.parse(row.scheduled_at);
+    if (!Number.isFinite(rowMs)) continue;
+    if (Math.abs(rowMs - scheduledAtMs) <= BOT_SCHEDULE_DEDUP_WINDOW_MS) {
+      return row;
+    }
+  }
+  return null;
+}
+
 function upsertBotSchedule(body: Record<string, unknown>): { row: BotScheduleRow; created: boolean } {
   const id = normalizeBotScheduleId(body.id, "id");
   const existing = id ? getBotScheduleRow(id) : null;
   if (existing) return { row: updateBotScheduleRow(existing, body), created: false };
+  if (id === null) {
+    const bot = resolveBotScheduleBot(body.bot_id);
+    const theme = requiredBotScheduleText(body.theme, "theme");
+    const title = requiredBotScheduleText(body.title, "title");
+    requiredBotScheduleText(body.why, "why");
+    const scheduledAt = normalizeBotScheduleTimestamp(body.scheduled_at);
+    const scheduledAtMs = Date.parse(scheduledAt);
+    const matched = findMatchingActiveBotSchedule(
+      bot.id,
+      normalizeBotScheduleKeyPart(theme),
+      normalizeBotScheduleKeyPart(title),
+      scheduledAtMs,
+    );
+    if (matched) {
+      return { row: updateBotScheduleRow(matched, body), created: false };
+    }
+  }
   return { row: insertBotSchedule(body), created: true };
 }
 
@@ -8768,6 +8821,7 @@ function handleDeleteBotSchedule(id: number): { ok: true; deleted_id: number } |
 const DEFAULT_SCHEDULE_WAKEUP_INTERVAL_MS = 60_000;
 const DEFAULT_SCHEDULE_WAKEUP_COOLDOWN_MS = 30 * 60_000;
 const DEFAULT_SCHEDULE_WAKEUP_BOT_COOLDOWN_MS = 10 * 60_000;
+const DEFAULT_SCHEDULE_WAKEUP_DUPLICATE_TOPIC_COOLDOWN_MS = 60 * 60_000;
 const DEFAULT_SCHEDULE_WAKEUP_LOOKBACK_MS = 24 * 60 * 60_000;
 const DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT = 3;
 
@@ -8823,7 +8877,7 @@ function formatBotScheduleWakeupTime(iso: string, timeZone: string): string {
 
 function buildBotScheduleWakeupText(row: BotScheduleRow, timeZone: string): string {
   const lines = [
-    "[일정 자동 깨우기]",
+    `[일정 자동 깨우기] (#${row.id})`,
     `• 메인 주제: ${row.theme}`,
     `• 할 일: ${row.title}`,
     `• 왜 하는가: ${row.why}`,
@@ -8900,6 +8954,10 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     "PEERS_SCHEDULE_WAKEUP_BOT_COOLDOWN_MS",
     DEFAULT_SCHEDULE_WAKEUP_BOT_COOLDOWN_MS,
   );
+  const duplicateTopicCooldownMs = parseNonNegativeEnvNumber(
+    "PEERS_SCHEDULE_WAKEUP_DUPLICATE_TOPIC_COOLDOWN_MS",
+    DEFAULT_SCHEDULE_WAKEUP_DUPLICATE_TOPIC_COOLDOWN_MS,
+  );
   const lookbackMs = parseNonNegativeEnvNumber(
     "PEERS_SCHEDULE_WAKEUP_LOOKBACK_MS",
     DEFAULT_SCHEDULE_WAKEUP_LOOKBACK_MS,
@@ -8928,6 +8986,28 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     if (!entry.last_wakeup_at) continue;
     const ms = Date.parse(entry.last_wakeup_at);
     if (Number.isFinite(ms)) botLastWakeMsByBot.set(entry.bot_id, ms);
+  }
+  const recentTopicWakeRows = db.query(
+    `SELECT id, bot_id, theme, title, last_wakeup_at
+     FROM bot_schedules
+     WHERE last_wakeup_at IS NOT NULL AND last_wakeup_at != ''`,
+  ).all() as Array<{ id: number; bot_id: string; theme: string; title: string; last_wakeup_at: string | null }>;
+  const recentTopicWakesByKey = new Map<string, Array<{ id: number; wakeMs: number }>>();
+  const recordTopicWake = (botId: string, theme: string, title: string, scheduleId: number, wakeMs: number): void => {
+    const normTheme = normalizeBotScheduleKeyPart(theme);
+    const normTitle = normalizeBotScheduleKeyPart(title);
+    if (!normTheme || !normTitle || !Number.isFinite(wakeMs)) return;
+    const key = `${botId}\0${normTheme}\0${normTitle}`;
+    const list = recentTopicWakesByKey.get(key);
+    if (list) list.push({ id: scheduleId, wakeMs });
+    else recentTopicWakesByKey.set(key, [{ id: scheduleId, wakeMs }]);
+  };
+  for (const entry of recentTopicWakeRows) {
+    if (!entry.last_wakeup_at) continue;
+    const ms = Date.parse(entry.last_wakeup_at);
+    if (Number.isFinite(ms)) {
+      recordTopicWake(entry.bot_id, entry.theme, entry.title, entry.id, ms);
+    }
   }
   const wokenBotsInSweep = new Set<string>();
   const timezone = resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone);
@@ -8979,10 +9059,44 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       continue;
     }
 
+    const targetRoomId = resolveBotScheduleWakeupRoomId(row);
     const lastWakeMs = row.last_wakeup_at ? Date.parse(row.last_wakeup_at) : NaN;
+    if (!force && currentWakeupCount >= 1 && Number.isFinite(lastWakeMs)) {
+      const lastWakeIso = new Date(lastWakeMs).toISOString();
+      const replyRows = db.query(
+        `SELECT sent_at FROM messages
+         WHERE from_id = ? AND (room_id = ? OR to_id = ?) AND sent_at > ?
+         LIMIT 5`,
+      ).all(row.bot_id, targetRoomId, HUBBOT_ID, lastWakeIso) as Array<{ sent_at: string }>;
+      const hasReplied = replyRows.some((msg) => {
+        const msgMs = Date.parse(msg.sent_at);
+        return Number.isFinite(msgMs) ? msgMs > lastWakeMs : msg.sent_at > lastWakeIso;
+      });
+      if (hasReplied) {
+        skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "already_replied" });
+        continue;
+      }
+    }
+
     if (!force && cooldownMs > 0 && Number.isFinite(lastWakeMs) && nowMs - lastWakeMs < cooldownMs) {
       skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "schedule_cooldown" });
       continue;
+    }
+
+    if (!force && duplicateTopicCooldownMs > 0) {
+      const normTheme = normalizeBotScheduleKeyPart(row.theme);
+      const normTitle = normalizeBotScheduleKeyPart(row.title);
+      if (normTheme && normTitle) {
+        const topicKey = `${row.bot_id}\0${normTheme}\0${normTitle}`;
+        const peersWithSameTopic = recentTopicWakesByKey.get(topicKey) ?? [];
+        const hasRecentDuplicateWake = peersWithSameTopic.some(
+          (other) => other.id !== row.id && nowMs - other.wakeMs >= 0 && nowMs - other.wakeMs < duplicateTopicCooldownMs,
+        );
+        if (hasRecentDuplicateWake) {
+          skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "duplicate_topic_cooldown" });
+          continue;
+        }
+      }
     }
 
     if (!force) {
@@ -8995,7 +9109,6 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       }
     }
 
-    const targetRoomId = resolveBotScheduleWakeupRoomId(row);
     const text = buildBotScheduleWakeupText(row, timezone);
     let sendRes: ReturnType<typeof handleSendMessage> | null = null;
     try {
@@ -9033,6 +9146,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     );
     wokenBotsInSweep.add(row.bot_id);
     botLastWakeMsByBot.set(row.bot_id, nowMs);
+    recordTopicWake(row.bot_id, row.theme, row.title, row.id, nowMs);
     woken.push({
       schedule_id: row.id,
       bot_id: row.bot_id,
