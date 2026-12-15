@@ -413,6 +413,87 @@ class BotScheduleCreateValidationTests(BotScheduleTestCase):
                 self.assertEqual(status, 400, payload)
                 self.assertIn("실제 에이전트 봇만 일정에 배정할 수 있습니다", payload.get("message", ""))
 
+    def test_post_natural_key_idempotent_dedup_within_six_hours(self) -> None:
+        bot_id = self.create_peer("DedupBot")
+        base_dt = datetime(2027, 3, 1, 9, 0, 0, tzinfo=timezone.utc)
+        t0 = base_dt.strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        t_plus_2h = (base_dt + timedelta(hours=2)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        t_plus_7h = (base_dt + timedelta(hours=7)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+        first = self.create_schedule(
+            bot_id,
+            theme="Shipmas 해커톤",
+            title="API Key 수령",
+            why="최초 이유",
+            details="최초 메모",
+            scheduled_at=t0,
+        )
+
+        # Second POST without id for same (bot_id, theme, title) with extra whitespace/case
+        # within ±6h must update the existing active row (HTTP 200) instead of inserting a duplicate.
+        status, updated = self.request(
+            "POST",
+            "/api/schedules",
+            self.schedule_body(
+                bot_id,
+                theme="  shipmas   해커톤 ",
+                title=" api   key   수령 ",
+                why="갱신된 이유",
+                details="중복 없이 업데이트됨",
+                scheduled_at=t_plus_2h,
+            ),
+        )
+        self.assertEqual(status, 200, updated)
+        self.assertTrue(updated["ok"])
+        self.assertEqual(updated["schedule"]["id"], first["id"])
+        self.assertEqual(updated["schedule"]["why"], "갱신된 이유")
+        self.assertEqual(updated["schedule"]["details"], "중복 없이 업데이트됨")
+        self.assertEqual(updated["schedule"]["scheduled_at"], t_plus_2h)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0], 1)
+
+        # Different title within ±6h creates a new row (HTTP 201).
+        diff_title = self.create_schedule(
+            bot_id,
+            theme="Shipmas 해커톤",
+            title="API Key 검증",
+            scheduled_at=t_plus_2h,
+        )
+        self.assertNotEqual(diff_title["id"], first["id"])
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0], 2)
+
+        # Same (bot_id, theme, title) outside ±6h (>6h from updated t_plus_2h -> +9h from base) creates a new row (HTTP 201).
+        t_far = (base_dt + timedelta(hours=9)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+        far_row = self.create_schedule(
+            bot_id,
+            theme="Shipmas 해커톤",
+            title="API Key 수령",
+            scheduled_at=t_far,
+        )
+        self.assertNotEqual(far_row["id"], first["id"])
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0], 3)
+
+        # If the matching row is marked `done`, a new POST within ±6h creates a fresh row (HTTP 201).
+        st_patch, _ = self.request("PATCH", f"/api/schedules/{first['id']}", {"status": "done"})
+        self.assertEqual(st_patch, 200)
+        after_done = self.create_schedule(
+            bot_id,
+            theme="Shipmas 해커톤",
+            title="API Key 수령",
+            scheduled_at=t_plus_2h,
+        )
+        self.assertNotIn(after_done["id"], {first["id"], diff_title["id"], far_row["id"]})
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0], 4)
+
+        # Different theme with same title within ±6h also creates a new row (HTTP 201).
+        diff_theme = self.create_schedule(
+            bot_id,
+            theme="운영 점검",
+            title="API Key 수령",
+            scheduled_at=t_plus_7h,
+        )
+        self.assertNotIn(diff_theme["id"], {first["id"], diff_title["id"], far_row["id"], after_done["id"]})
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0], 5)
+
 
 class BotScheduleQueryTests(BotScheduleTestCase):
     def test_get_filters_response_shape_counts_themes_and_bot_lanes(self) -> None:
@@ -762,6 +843,7 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(msg["from_id"], "hubbot")
         self.assertEqual(msg["room_id"], f"direct:{bot_id}")
         self.assertIn("[일정 자동 깨우기]", msg["text"])
+        self.assertIn(f"[일정 자동 깨우기] (#{sched['id']})", msg["text"])
         self.assertIn("자율 실행 엔진", msg["text"])
         self.assertIn("데모 환경 점검", msg["text"])
         self.assertIn("발표 직전 추론 API 지연 여부를 확인해야 장애를 막을 수 있음", msg["text"])
@@ -1025,6 +1107,122 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(len(sw7["woken"]), 1)
         self.assertEqual(sw7["woken"][0]["wakeup_count"], 4)
         self.assertEqual(self._wakeup_row_state(s1["id"]), (t6, 4))
+
+    def test_already_replied_skips_rewake_after_bot_answers(self) -> None:
+        bot_id = self.create_peer("ReplyAwareBot")
+        base_dt = datetime(2027, 2, 5, 6, 0, 0, tzinfo=timezone.utc)
+        due_iso = self._iso(base_dt)
+        t_before_wake = self._iso(base_dt + timedelta(minutes=2))
+        t_wake1 = self._iso(base_dt + timedelta(minutes=5))
+        t_bot_reply = self._iso(base_dt + timedelta(minutes=7))
+        t_after_cooldown = self._iso(base_dt + timedelta(minutes=45))
+
+        sched = self.create_schedule(
+            bot_id,
+            theme="응답 감지",
+            title="상태 보고",
+            scheduled_at=due_iso,
+        )
+
+        # A bot message sent BEFORE wakeup #1 must NOT block wakeup #1 or #2.
+        self.sqlite_exec(
+            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id) "
+            "VALUES (?, 'hubbot', '깨우기 이전 메시지', ?, 1, 'ReplyAwareBot', 'peer', NULL, ?, NULL)",
+            (bot_id, t_before_wake, f"direct:{bot_id}"),
+        )
+
+        # Wake #1 succeeds and includes (#<id>) in wakeup text.
+        status, sw1 = self.request("POST", "/api/schedules/wakeup-sweep", {"now": t_wake1})
+        self.assertEqual(status, 200, sw1)
+        self.assertEqual(len(sw1["woken"]), 1)
+        self.assertEqual(sw1["woken"][0]["schedule_id"], sched["id"])
+        msgs1 = self._poll_messages(bot_id)
+        self.assertEqual(len(msgs1), 1)
+        self.assertIn(f"[일정 자동 깨우기] (#{sched['id']})", msgs1[0]["text"])
+
+        # Bot replies after last_wakeup_at in its direct room.
+        self.sqlite_exec(
+            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id) "
+            "VALUES (?, 'hubbot', '작업 완료했습니다!', ?, 1, 'ReplyAwareBot', 'peer', NULL, ?, NULL)",
+            (bot_id, t_bot_reply, f"direct:{bot_id}"),
+        )
+
+        # Next sweep after 30m cooldown must skip with `already_replied` (no 2nd wakeup).
+        status, sw2 = self.request("POST", "/api/schedules/wakeup-sweep", {"now": t_after_cooldown})
+        self.assertEqual(status, 200, sw2)
+        self.assertEqual(sw2["woken"], [])
+        self.assertEqual(
+            sw2["skipped"],
+            [{"schedule_id": sched["id"], "bot_id": bot_id, "reason": "already_replied"}],
+        )
+        self.assertEqual(self._poll_messages(bot_id), [])
+        self.assertEqual(self._wakeup_row_state(sched["id"]), (t_wake1, 1))
+
+        # force=True still bypasses `already_replied`.
+        status, sw_force = self.request(
+            "POST",
+            "/api/schedules/wakeup-sweep",
+            {"now": t_after_cooldown, "force": True},
+        )
+        self.assertEqual(status, 200, sw_force)
+        self.assertEqual(len(sw_force["woken"]), 1)
+        self.assertEqual(sw_force["woken"][0]["wakeup_count"], 2)
+
+    def test_duplicate_topic_cooldown_blocks_duplicate_rows_but_never_self(self) -> None:
+        bot_id = self.create_peer("DupTopicBot")
+        base_dt = datetime(2027, 2, 6, 8, 0, 0, tzinfo=timezone.utc)
+        due1 = self._iso(base_dt)
+        due2 = self._iso(base_dt + timedelta(minutes=2))
+
+        # Seed two pre-existing pending rows for the same bot with identical normalized (theme, title).
+        r1 = self.create_schedule(
+            bot_id,
+            theme="Shipmas 해커톤",
+            title="최종 제출 점검",
+            scheduled_at=due1,
+        )
+        self.sqlite_exec(
+            "INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, "
+            "deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at) "
+            "VALUES (?, '  shipmas   해커톤 ', '최종   제출   점검', '중복 테스트', '', ?, 60, 'pending', "
+            "NULL, '', NULL, NULL, 'hubbot', 'hubbot', 'hubbot', ?, ?)",
+            (bot_id, due2, due2, due2),
+        )
+        r2_id = int(self.sqlite_all("SELECT MAX(id) FROM bot_schedules")[0][0])
+        self.assertNotEqual(r2_id, r1["id"])
+
+        # Sweep 1 at +5m: wakes r1, skips r2 with `duplicate_topic_cooldown`.
+        t1 = self._iso(base_dt + timedelta(minutes=5))
+        status, sw1 = self.request("POST", "/api/schedules/wakeup-sweep", {"now": t1})
+        self.assertEqual(status, 200, sw1)
+        self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [r1["id"]])
+        self.assertEqual(
+            sw1["skipped"],
+            [{"schedule_id": r2_id, "bot_id": bot_id, "reason": "duplicate_topic_cooldown"}],
+        )
+
+        # Sweep 2 at +20m (past 10m bot_cooldown, inside 60m duplicate_topic_cooldown):
+        # r1 skips with schedule_cooldown, r2 STILL skips with duplicate_topic_cooldown (not woken 10m apart!).
+        t2 = self._iso(base_dt + timedelta(minutes=20))
+        status, sw2 = self.request("POST", "/api/schedules/wakeup-sweep", {"now": t2})
+        self.assertEqual(status, 200, sw2)
+        self.assertEqual(sw2["woken"], [])
+        self.assertEqual(
+            {e["schedule_id"]: e["reason"] for e in sw2["skipped"]},
+            {r1["id"]: "schedule_cooldown", r2_id: "duplicate_topic_cooldown"},
+        )
+
+        # Sweep 3 at +40m (35m after t1: past 30m schedule_cooldown, still inside 60m window):
+        # r1 must NOT block itself (Gate 1: other.id !== row.id) -> r1 wakes #2 while r2 stays blocked!
+        t3 = self._iso(base_dt + timedelta(minutes=40))
+        status, sw3 = self.request("POST", "/api/schedules/wakeup-sweep", {"now": t3})
+        self.assertEqual(status, 200, sw3)
+        self.assertEqual([w["schedule_id"] for w in sw3["woken"]], [r1["id"]])
+        self.assertEqual(sw3["woken"][0]["wakeup_count"], 2)
+        self.assertEqual(
+            sw3["skipped"],
+            [{"schedule_id": r2_id, "bot_id": bot_id, "reason": "duplicate_topic_cooldown"}],
+        )
 
 
 if __name__ == "__main__":

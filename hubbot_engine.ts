@@ -801,6 +801,7 @@ export interface HubBotScheduleStatusUpdateInput {
   scheduled_at?: string;
   deferred_from?: string | null;
   defer_reason?: string;
+  details?: string;
 }
 
 function normalizeHubBotScheduleStatus(value: unknown): HubBotScheduleStatus | null {
@@ -922,6 +923,7 @@ export type HubBotAction =
       scheduled_at?: string;
       deferred_from?: string | null;
       defer_reason?: string;
+      details?: string;
     }
   | { type: "delete_bot_schedule"; schedule_id: number }
   // -- COO room intel ----------------------------------------------------
@@ -1727,6 +1729,7 @@ export const HUBBOT_TOOLS: readonly HubBotToolSpec[] = [
         scheduled_at: { type: "string", description: "이연된 새 시작 시각 ISO-8601 (선택)" },
         deferred_from: { type: "string", description: "이연 전 원래 시각 ISO-8601 (선택)" },
         defer_reason: { type: "string", description: "이연 사유 (선택)" },
+        details: { type: "string", description: "업데이트할 상세 메모 (선택)" },
       },
       required: ["schedule_id", "status"],
       additionalProperties: false,
@@ -2047,6 +2050,7 @@ function actionFromToolCall(name: string, rawArguments: string): HubBotAction | 
         status: (normalizedStatus ?? rawStatus) as HubBotScheduleStatus,
         ...(str("scheduled_at") ? { scheduled_at: str("scheduled_at") } : {}),
         ...(str("defer_reason") ? { defer_reason: str("defer_reason") } : {}),
+        ...(typeof args.details === "string" ? { details: args.details.trim() } : {}),
       };
       if (str("deferred_from")) action.deferred_from = str("deferred_from");
       return action;
@@ -2730,7 +2734,7 @@ export interface HubBotTurnResult {
 
 // -- Scheduled autonomous routines ------------------------------------------
 
-export const HUBBOT_ROUTINE_MAX_TOOL_ROUNDS = 3;
+export const HUBBOT_ROUTINE_MAX_TOOL_ROUNDS = 8;
 export const HUBBOT_ROUTINE_MAX_OUTREACH = 3;
 
 /** Read tools an unattended routine tick may execute without confirmation. */
@@ -2966,7 +2970,7 @@ export class HubBotEngine {
       notifyPolicy === "always"
         ? "• 이 루틴은 항상 보고합니다. 변화가 없으면 '변경 사항 없음' 한 줄로만 답하세요."
         : "• 보고할 변화가 없으면 `[SILENT]` 한 줄만 답하세요 (채팅에 게시되지 않습니다).",
-      "• ```hubbot-card 코드블록, [선택지], 마크다운 표는 쓰지 마세요.",
+      "• ```hubbot-card 코드블록과 [선택지]는 쓰지 마세요. 루틴 지시에 표 형식이 명시된 경우에만 간결한 마크다운 표 1개를 허용합니다.",
     ].filter((line, index, all) => line !== "" || (index > 0 && all[index - 1] !== "")).join("\n");
   }
 
@@ -3047,6 +3051,7 @@ export class HubBotEngine {
     const actions: string[] = [];
     let outreachCount = 0;
     let finalText = "";
+    let exhaustedToolRounds = true;
     for (let round = 0; round < HUBBOT_ROUTINE_MAX_TOOL_ROUNDS; round += 1) {
       const result = await callHubBotLLM(input.config, messages, [...tools], {
         ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}),
@@ -3061,6 +3066,7 @@ export class HubBotEngine {
       }
       if (!result.tool_calls.length) {
         finalText = result.content ?? "";
+        exhaustedToolRounds = false;
         break;
       }
       messages.push({ role: "assistant", content: result.content, tool_calls: result.tool_calls });
@@ -3100,6 +3106,29 @@ export class HubBotEngine {
         if (action.type === "send_message_to_bot" && execution.ok) outreachCount += 1;
         respond({ ok: execution.ok, message: execution.message, data: execution.data ?? {} });
       }
+    }
+    if (exhaustedToolRounds && !finalText.trim()) {
+      const synthesis = await callHubBotLLM(
+        input.config,
+        [
+          ...messages,
+          {
+            role: "user",
+            content: "도구 조회와 일정 갱신이 완료되었습니다. 위 실행 결과를 바탕으로 간결한 최종 보고를 작성하세요. 변경이 없으면 [SILENT]만 출력하세요.",
+          },
+        ],
+        [],
+        { ...(input.timeoutMs ? { timeoutMs: input.timeoutMs } : {}) },
+      );
+      if (!synthesis.ok) {
+        return {
+          status: "error",
+          notified: false,
+          actions,
+          summary: clip(synthesis.error ?? "LLM call failed", 400),
+        };
+      }
+      finalText = synthesis.content ?? "";
     }
     const cleaned = this.cleanRoutineReply(finalText);
     const verdict = parseWatchdogBackgroundVerdict(cleaned);
@@ -3737,6 +3766,7 @@ export class HubBotEngine {
       lines.push(`• 일정 #${action.schedule_id} 상태: ${action.status}`);
       if (action.scheduled_at) lines.push(`• 새 시각: ${clip(action.scheduled_at, 40)}`);
       if (action.defer_reason) lines.push(`• 이연 사유: ${clip(action.defer_reason, 160)}`);
+      if (action.details) lines.push(`• 상세: ${clip(action.details, 160)}`);
     } else if (action.type === "delete_bot_schedule") {
       lines.push(`• 일정 #${action.schedule_id} 삭제`);
     } else if (action.type === "create_room") {
@@ -4109,6 +4139,7 @@ export class HubBotEngine {
           ...(action.scheduled_at ? { scheduled_at: action.scheduled_at } : {}),
           ...(action.deferred_from !== undefined ? { deferred_from: action.deferred_from } : {}),
           ...(action.defer_reason ? { defer_reason: action.defer_reason } : {}),
+          ...(action.details !== undefined ? { details: action.details } : {}),
         });
       }
       case "delete_bot_schedule": {

@@ -1583,6 +1583,9 @@ class BotReportDigestionTests(MightyOpsTestCase):
         self.assertEqual(body["text"], "Task #6은 80% 진행 중입니다.")
         self.assertEqual(body["room_id"], f"direct:{bot}")
         self.assertIsInstance(body["report_message_id"], int)
+        self.assertIsInstance(body.get("config"), dict, body)
+        self.assertIn("provider", body["config"])
+        self.assertIn("model", body["config"])
 
         # Give the deferred relay path ample time to (wrongly) fire.
         time.sleep(0.75)
