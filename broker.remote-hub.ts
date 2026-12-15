@@ -21577,11 +21577,15 @@ async function handleTelephonyWebhook(req: Request): Promise<Response> {
     });
   }
 
-  const providerEventId = firstTelephonyString(payload, ["event_id", "call_id"], 160);
-  const deliveryKey = providerEventId
-    ? `event:${providerEventId}`
-    : `hash:${createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex")}`;
-  const priorDelivery = db.query("SELECT message_id FROM telephony_delivery_dedup WHERE delivery_key = ?").get(deliveryKey) as { message_id: number | null } | null;
+  const explicitProviderEventId = firstTelephonyString(payload, ["event_id", "provider_event_id"], 160);
+  const externalCallId = firstTelephonyString(payload, ["external_call_id", "call_id"], 160);
+  const captureCallKey = externalCallId || explicitProviderEventId;
+  const deliveryKey = effective.save_call_transcripts === true && explicitProviderEventId
+    ? `${eventType}:${explicitProviderEventId}`
+    : null;
+  const priorDelivery = deliveryKey
+    ? db.query("SELECT message_id FROM telephony_delivery_dedup WHERE delivery_key = ?").get(deliveryKey) as { message_id: number | null } | null
+    : null;
   let messageId: number;
   if (priorDelivery) {
     messageId = Number(priorDelivery.message_id ?? 0);
@@ -21601,16 +21605,18 @@ async function handleTelephonyWebhook(req: Request): Promise<Response> {
       roomId,
       formattedSummary,
     });
-    db.run(
-      "INSERT OR IGNORE INTO telephony_delivery_dedup (delivery_key, message_id, created_at) VALUES (?, ?, ?)",
-      [deliveryKey, messageId, new Date().toISOString()],
-    );
+    if (deliveryKey) {
+      db.run(
+        "INSERT OR IGNORE INTO telephony_delivery_dedup (delivery_key, message_id, created_at) VALUES (?, ?, ?)",
+        [deliveryKey, messageId, new Date().toISOString()],
+      );
+    }
   }
 
   // Transcript capture is deliberately independent of the user-facing delivery:
   // a capture retry never redelivers the summary, and a capture failure never
   // changes the legacy webhook response. Structured segments win over plain text.
-  if (!priorDelivery && effective.save_call_transcripts === true && eventType === "call_completed" && providerEventId && roomId !== "all") {
+  if (effective.save_call_transcripts === true && eventType === "call_completed" && captureCallKey && roomId !== "all") {
     try {
       const structured = Array.isArray(payload.segments) ? payload.segments : null;
       const plainTranscript = typeof payload.transcript === "string" ? payload.transcript.trim() : "";
@@ -21632,7 +21638,7 @@ async function handleTelephonyWebhook(req: Request): Promise<Response> {
         const endedAt = new Date().toISOString();
         const startedAt = durationSec !== null ? new Date(Date.parse(endedAt) - Math.round(durationSec * 1000)).toISOString() : endedAt;
         saveVoiceTranscriptPayload({
-          call_key: providerEventId,
+          call_key: captureCallKey,
           room_id: roomId,
           source: "telephony",
           provenance: structured ? "verbatim" : "transcribe_plain",

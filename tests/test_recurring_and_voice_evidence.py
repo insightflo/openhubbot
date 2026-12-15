@@ -1121,6 +1121,123 @@ class TestVoiceTranscripts(BrokerTestCase):
 
 
 # ---------------------------------------------------------------------------
+# A10 — telephony webhook dedup regressions
+# ---------------------------------------------------------------------------
+
+
+class TestTelephonyWebhookDedupRegression(BrokerTestCase):
+    def telephony_body(self, **overrides: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "event_type": "call_completed",
+            "direction": "inbound",
+            "phone": "010-1234-5678",
+            "duration_sec": 83,
+            "summary": "Caller asked whether the maintenance window is confirmed.",
+        }
+        body.update(overrides)
+        return body
+
+    def post_webhook(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        return self.request("POST", "/api/webhooks/telephony", body)
+
+    def enable_transcript_capture(self) -> None:
+        status, payload = self.request(
+            "PUT",
+            "/api/telephony/config",
+            {"enabled": True, "save_call_transcripts": True},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["save_call_transcripts"])
+
+    def room_message_count(self, room_id: str) -> int:
+        return int(self.sqlite_all("SELECT COUNT(*) FROM messages WHERE room_id = ?", (room_id,))[0][0])
+
+    def test_default_identical_payloads_without_event_id_both_deliver(self) -> None:
+        cases = (
+            ("call_missed", {"summary": "Missed call follow-up needed"}),
+            ("sms_received", {"summary": "same short SMS text", "duration_sec": None}),
+        )
+        for event_type, overrides in cases:
+            with self.subTest(event_type=event_type):
+                body = self.telephony_body(event_type=event_type, **overrides)
+                status, first = self.post_webhook(body)
+                self.assertEqual(status, 200, first)
+                status, second = self.post_webhook(body)
+                self.assertEqual(status, 200, second)
+                self.assertNotEqual(first["message_id"], second["message_id"])
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM telephony_delivery_dedup")[0][0], 0)
+
+    def test_call_started_and_completed_with_same_call_id_both_deliver(self) -> None:
+        started = self.telephony_body(event_type="call_started", call_id="call-shared-001", duration_sec=None)
+        completed = self.telephony_body(event_type="call_completed", call_id="call-shared-001")
+        status, first = self.post_webhook(started)
+        self.assertEqual(status, 200, first)
+        status, second = self.post_webhook(completed)
+        self.assertEqual(status, 200, second)
+        self.assertNotEqual(first["message_id"], second["message_id"])
+
+        self.enable_transcript_capture()
+        repeated_completed = self.telephony_body(event_type="call_completed", call_id="call-shared-001")
+        status, third = self.post_webhook(repeated_completed)
+        self.assertEqual(status, 200, third)
+        status, fourth = self.post_webhook(repeated_completed)
+        self.assertEqual(status, 200, fourth)
+        self.assertNotEqual(third["message_id"], fourth["message_id"])
+
+        explicit_started = self.telephony_body(
+            event_type="call_started",
+            call_id="call-shared-001",
+            provider_event_id="provider-event-shared-001",
+            duration_sec=None,
+        )
+        explicit_completed = self.telephony_body(
+            event_type="call_completed",
+            call_id="call-shared-001",
+            provider_event_id="provider-event-shared-001",
+        )
+        status, fifth = self.post_webhook(explicit_started)
+        self.assertEqual(status, 200, fifth)
+        status, sixth = self.post_webhook(explicit_completed)
+        self.assertEqual(status, 200, sixth)
+        self.assertNotEqual(fifth["message_id"], sixth["message_id"])
+
+    def test_optin_explicit_event_retry_does_not_duplicate_summary_or_transcript(self) -> None:
+        bot = self.create_peer("telephonycapturebot")
+        room = self.create_room("grp:telephonycapture", members=[bot])
+        self.enable_transcript_capture()
+        body = self.telephony_body(
+            event_type="call_completed",
+            event_id="telephony-event-complete-001",
+            call_id="telephony-call-001",
+            room_id=room,
+        )
+        before = self.room_message_count(room)
+        status, first = self.post_webhook(body)
+        self.assertEqual(status, 200, first)
+        self.assertEqual(self.room_message_count(room), before + 1)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM call_transcripts")[0][0], 0)
+
+        retry_body = {**body, "transcript": "배포 전에 로그 확인해줘. 작업 만들어줘: 통화 후속 정리"}
+        status, retry = self.post_webhook(retry_body)
+        self.assertEqual(status, 200, retry)
+        self.assertEqual(retry["message_id"], first["message_id"])
+        self.assertEqual(self.room_message_count(room), before + 1)
+
+        status, repeated_retry = self.post_webhook(retry_body)
+        self.assertEqual(status, 200, repeated_retry)
+        self.assertEqual(repeated_retry["message_id"], first["message_id"])
+        self.assertEqual(self.room_message_count(room), before + 1)
+
+        rows = self.sqlite_all(
+            "SELECT call_key, room_id, source FROM call_transcripts WHERE source = 'telephony'"
+        )
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][0], "telephony-call-001")
+        self.assertEqual(rows[0][1], room)
+
+
+# ---------------------------------------------------------------------------
 # A10 — LiveKit worker unit tests (stubs pattern)
 # ---------------------------------------------------------------------------
 
