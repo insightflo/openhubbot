@@ -63,6 +63,10 @@ SCHEDULE_KEYS = {
     "updated_at",
     "last_wakeup_at",
     "wakeup_count",
+    "last_wakeup_message_id",
+    "last_wakeup_reply_message_id",
+    "last_wakeup_skip_reason",
+    "last_wakeup_skip_at",
 }
 
 COMPACT_CONTEXT_SCHEDULE_KEYS = {
@@ -774,6 +778,105 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(len(rows), 1)
         return rows[0][0], int(rows[0][1])
 
+    def _schedule_row(self, schedule_id: int) -> sqlite3.Row:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            row = conn.execute("SELECT * FROM bot_schedules WHERE id = ?", (schedule_id,)).fetchone()
+            self.assertIsNotNone(row)
+            return row
+        finally:
+            conn.close()
+
+    def _attempt_rows(self, schedule_id: int) -> list[sqlite3.Row]:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            return conn.execute(
+                "SELECT * FROM bot_schedule_wake_attempts WHERE schedule_id = ? ORDER BY id ASC",
+                (schedule_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    def _message_row(self, message_id: int) -> sqlite3.Row:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            row = conn.execute("SELECT * FROM messages WHERE id = ?", (message_id,)).fetchone()
+            self.assertIsNotNone(row)
+            return row
+        finally:
+            conn.close()
+
+    def _insert_bot_report(
+        self,
+        bot_id: str,
+        text: str,
+        sent_at: str,
+        *,
+        room_id: str | None = None,
+        reply_to_id: int | None = None,
+        reply_to_inferred: int | None = None,
+        reply_to_suppressed: int | None = None,
+        source_room_id: str | None = None,
+    ) -> int:
+        self.sqlite_exec(
+            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id, "
+            "reply_to_inferred, reply_to_suppressed, source_room_id) "
+            "VALUES (?, 'hubbot', ?, ?, 1, ?, 'peer', NULL, ?, ?, ?, ?, ?)",
+            (
+                bot_id,
+                text,
+                sent_at,
+                bot_id,
+                room_id or f"direct:{bot_id}",
+                reply_to_id,
+                reply_to_inferred,
+                reply_to_suppressed,
+                source_room_id,
+            ),
+        )
+        return int(self.sqlite_all("SELECT MAX(id) FROM messages")[0][0])
+
+    def _insert_legacy_woken_schedule(
+        self,
+        bot_id: str,
+        *,
+        title: str,
+        scheduled_at: str,
+        last_wakeup_at: str,
+        wakeup_count: int = 1,
+        room_id: str | None = None,
+        status: str = "pending",
+    ) -> int:
+        self.sqlite_exec(
+            "INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, "
+            "deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at, "
+            "last_wakeup_at, wakeup_count) "
+            "VALUES (?, 'legacy', ?, 'legacy why', '', ?, 60, ?, NULL, '', NULL, ?, 'hubbot', 'hubbot', 'hubbot', ?, ?, ?, ?)",
+            (bot_id, title, scheduled_at, status, room_id, scheduled_at, scheduled_at, last_wakeup_at, wakeup_count),
+        )
+        return int(self.sqlite_all("SELECT MAX(id) FROM bot_schedules")[0][0])
+
+    def _insert_task(self, title: str, status: str) -> int:
+        now = _now_iso()
+        self.sqlite_exec(
+            "INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_message_id, "
+            "latest_message_id, latest_update, created_by, auto_created, priority, created_at, updated_at, completed_at) "
+            "VALUES (?, '', ?, '[]', '[]', '[]', NULL, NULL, NULL, '', 'dashboard', 0, 'normal', ?, ?, NULL)",
+            (title, status, now, now),
+        )
+        return int(self.sqlite_all("SELECT MAX(id) FROM tasks")[0][0])
+
+    def _sweep(self, now: str, **extra: Any) -> dict[str, Any]:
+        status, payload = self.request("POST", "/api/schedules/wakeup-sweep", {"now": now, **extra})
+        self.assertEqual(status, 200, payload)
+        return payload
+
     def test_idle_due_wakeup_delivers_sse_and_enforces_schedule_cooldown(self) -> None:
         bot_id = self.create_peer("WakeIdleBot")
         base_dt = datetime(2027, 2, 1, 6, 0, 0, tzinfo=timezone.utc)
@@ -1158,6 +1261,18 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(self._poll_messages(bot_id), [])
         self.assertEqual(self._wakeup_row_state(sched["id"]), (t_wake1, 1))
 
+        # A SECOND normal sweep before force must remain authoritatively `already_replied`
+        # from the persisted reply pointer (no new wake, no counter mutation).
+        status, sw2b = self.request("POST", "/api/schedules/wakeup-sweep", {"now": t_after_cooldown})
+        self.assertEqual(status, 200, sw2b)
+        self.assertEqual(sw2b["woken"], [])
+        self.assertEqual(
+            sw2b["skipped"],
+            [{"schedule_id": sched["id"], "bot_id": bot_id, "reason": "already_replied"}],
+        )
+        self.assertEqual(self._poll_messages(bot_id), [])
+        self.assertEqual(self._wakeup_row_state(sched["id"]), (t_wake1, 1))
+
         # force=True still bypasses `already_replied`.
         status, sw_force = self.request(
             "POST",
@@ -1167,6 +1282,515 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertEqual(status, 200, sw_force)
         self.assertEqual(len(sw_force["woken"]), 1)
         self.assertEqual(sw_force["woken"][0]["wakeup_count"], 2)
+
+    def _assert_legacy_backfill_neither_order(self, *, reverse: bool) -> None:
+        bot_id = self.create_peer("LegacyBackfillBotA" if not reverse else "LegacyBackfillBotB")
+        base_dt = datetime(2027, 3, 1, 6, 0, 0, tzinfo=timezone.utc)
+        legacy_wake = self._iso(base_dt + timedelta(minutes=5))
+        report_at = self._iso(base_dt + timedelta(minutes=6))
+        sweep_at = self._iso(base_dt + timedelta(minutes=40))
+        first_due = self._iso(base_dt)
+        second_due = self._iso(base_dt + timedelta(minutes=1))
+        a_due, b_due = (second_due, first_due) if reverse else (first_due, second_due)
+        a_id = self._insert_legacy_woken_schedule(bot_id, title="legacy A", scheduled_at=a_due, last_wakeup_at=legacy_wake)
+        b_id = self._insert_legacy_woken_schedule(bot_id, title="legacy B", scheduled_at=b_due, last_wakeup_at=legacy_wake)
+        first_id, second_id = (b_id, a_id) if reverse else (a_id, b_id)
+        self.assertEqual(self._attempt_rows(a_id), [])
+        self.assertEqual(self._attempt_rows(b_id), [])
+
+        report_id = self._insert_bot_report(bot_id, "태그 없는 모호한 보고", report_at)
+        sweep = self._sweep(sweep_at)
+        self.assertEqual([w["schedule_id"] for w in sweep["woken"]], [first_id])
+        self.assertEqual(
+            sweep["skipped"],
+            [{"schedule_id": second_id, "bot_id": bot_id, "reason": "bot_cooldown"}],
+        )
+        for schedule_id in (a_id, b_id):
+            row = self._schedule_row(schedule_id)
+            self.assertIsNone(row["last_wakeup_reply_message_id"])
+            attempts = self._attempt_rows(schedule_id)
+            self.assertGreaterEqual(len(attempts), 1)
+            self.assertTrue(any(a["woken_at"] == legacy_wake for a in attempts))
+            self.assertTrue(all(a["reply_message_id"] is None for a in attempts))
+        self.assertEqual(
+            self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_wake_attempts WHERE reply_message_id = ?", (report_id,))[0][0],
+            0,
+        )
+
+    def test_legacy_backfill_ambiguity_neither_credited_a_then_b(self) -> None:
+        self._assert_legacy_backfill_neither_order(reverse=False)
+
+    def test_legacy_backfill_ambiguity_neither_credited_b_then_a(self) -> None:
+        self._assert_legacy_backfill_neither_order(reverse=True)
+
+    def test_hold_resume_immutable_ambiguity_blocks_untagged_claim(self) -> None:
+        bot_id = self.create_peer("ImmutableAmbiguityBot")
+        base_dt = datetime(2027, 3, 2, 6, 0, 0, tzinfo=timezone.utc)
+        due_a = self._iso(base_dt)
+        due_b = self._iso(base_dt + timedelta(minutes=1))
+        t_wake_a = self._iso(base_dt + timedelta(minutes=5))
+        t_wake_b = self._iso(base_dt + timedelta(minutes=16))
+        t_report = self._iso(base_dt + timedelta(minutes=17))
+        t_check = self._iso(base_dt + timedelta(minutes=25))
+
+        sched_a = self.create_schedule(bot_id, title="불변 A", scheduled_at=due_a)
+        sched_b = self.create_schedule(bot_id, title="불변 B", scheduled_at=due_b)
+        sw1 = self._sweep(t_wake_a)
+        self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [sched_a["id"]])
+        sw2 = self._sweep(t_wake_b)
+        self.assertEqual([w["schedule_id"] for w in sw2["woken"]], [sched_b["id"]])
+        report_id = self._insert_bot_report(bot_id, "어느 일정인지 알 수 없는 보고", t_report)
+
+        status, _ = self.request("PATCH", f"/api/schedules/{sched_a['id']}", {"status": "hold"})
+        self.assertEqual(status, 200)
+        sw3 = self._sweep(t_check)
+        self.assertEqual(sw3["woken"], [])
+        self.assertEqual(
+            sw3["skipped"],
+            [{"schedule_id": sched_b["id"], "bot_id": bot_id, "reason": "schedule_cooldown"}],
+        )
+        row_b = self._schedule_row(sched_b["id"])
+        self.assertIsNone(row_b["last_wakeup_reply_message_id"])
+        self.assertEqual(
+            self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_wake_attempts WHERE reply_message_id = ?", (report_id,))[0][0],
+            0,
+        )
+
+    def test_consumed_reply_survives_rearm_hold_and_resume_without_rearm(self) -> None:
+        bot_id = self.create_peer("ConsumedReplyBot")
+        base_dt = datetime(2027, 3, 3, 6, 0, 0, tzinfo=timezone.utc)
+        due_b = self._iso(base_dt)
+        t_wake_b = self._iso(base_dt + timedelta(minutes=5))
+        t_report = self._iso(base_dt + timedelta(minutes=6))
+        t_claim = self._iso(base_dt + timedelta(minutes=10))
+        sched_b = self.create_schedule(bot_id, title="소비된 응답 B", scheduled_at=due_b)
+        sw1 = self._sweep(t_wake_b)
+        self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [sched_b["id"]])
+        report_id = self._insert_bot_report(bot_id, "B의 단일 깨우기에 대한 보고", t_report)
+        sw2 = self._sweep(t_claim)
+        self.assertEqual(
+            sw2["skipped"],
+            [{"schedule_id": sched_b["id"], "bot_id": bot_id, "reason": "already_replied"}],
+        )
+        self.assertEqual(self._schedule_row(sched_b["id"])["last_wakeup_reply_message_id"], report_id)
+        self.assertEqual(self._attempt_rows(sched_b["id"])[-1]["reply_message_id"], report_id)
+        self.assertIsNotNone(self._attempt_rows(sched_b["id"])[-1]["replied_at"])
+
+        rearm_at = self._iso(base_dt + timedelta(minutes=20))
+        status, payload = self.request(
+            "PATCH",
+            f"/api/schedules/{sched_b['id']}",
+            {"status": "pending", "scheduled_at": rearm_at, "re_arm": True},
+        )
+        self.assertEqual(status, 200, payload)
+        row_b = self._schedule_row(sched_b["id"])
+        self.assertEqual(row_b["wakeup_count"], 0)
+        self.assertIsNone(row_b["last_wakeup_at"])
+        self.assertIsNone(row_b["last_wakeup_reply_message_id"])
+        self.assertEqual(self._attempt_rows(sched_b["id"])[-1]["reply_message_id"], report_id)
+        status, _ = self.request("PATCH", f"/api/schedules/{sched_b['id']}", {"status": "hold"})
+        self.assertEqual(status, 200)
+
+        # A is a legacy resume candidate whose immutable attempt is backfilled only at
+        # the next sweep; even then, message 103-like report_id is permanently claimed.
+        legacy_wake_a = self._iso(base_dt + timedelta(minutes=4))
+        due_a = self._iso(base_dt + timedelta(minutes=2))
+        sched_a_id = self._insert_legacy_woken_schedule(
+            bot_id,
+            title="재개 A",
+            scheduled_at=due_a,
+            last_wakeup_at=legacy_wake_a,
+            status="hold",
+        )
+        status, _ = self.request("PATCH", f"/api/schedules/{sched_a_id}", {"status": "pending"})
+        self.assertEqual(status, 200)
+        t_resume = self._iso(base_dt + timedelta(minutes=45))
+        sw3 = self._sweep(t_resume)
+        self.assertIn(sched_a_id, [w["schedule_id"] for w in sw3["woken"]])
+        row_a = self._schedule_row(sched_a_id)
+        self.assertIsNone(row_a["last_wakeup_reply_message_id"])
+        self.assertEqual(
+            self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_wake_attempts WHERE reply_message_id = ?", (report_id,))[0][0],
+            1,
+        )
+
+    def _assert_replied_at_counterexample_order(self, *, reverse: bool) -> None:
+        bot_id = self.create_peer("CutoffBotBA" if reverse else "CutoffBotAB")
+        base_dt = datetime(2027, 3, 4, 0, 0, 0, tzinfo=timezone.utc)
+        first_due = self._iso(base_dt)
+        second_due = self._iso(base_dt + timedelta(minutes=1))
+        a_due, b_due = (second_due, first_due) if reverse else (first_due, second_due)
+        wake_a = self._iso(base_dt + timedelta(minutes=5))
+        wake_b = self._iso(base_dt + timedelta(minutes=6))
+        tagged_at = self._iso(base_dt + timedelta(minutes=6, seconds=30))
+        untagged_at = self._iso(base_dt + timedelta(minutes=7))
+        first_sweep_at = self._iso(base_dt + timedelta(minutes=8))
+        claim_sweep_at = self._iso(base_dt + timedelta(minutes=9))
+        repeat_sweep_at = self._iso(base_dt + timedelta(minutes=10))
+
+        a_id = self._insert_legacy_woken_schedule(bot_id, title="cutoff A", scheduled_at=a_due, last_wakeup_at=wake_a)
+        b_id = self._insert_legacy_woken_schedule(bot_id, title="cutoff B", scheduled_at=b_due, last_wakeup_at=wake_b)
+        tagged_id = self._insert_bot_report(bot_id, f"태그된 진행 보고 (#{a_id})", tagged_at)
+        untagged_id = self._insert_bot_report(bot_id, "태그 없는 모호한 후속 보고", untagged_at)
+
+        status, _ = self.request("PATCH", f"/api/schedules/{a_id}", {"status": "hold"})
+        self.assertEqual(status, 200)
+        first = self._sweep(first_sweep_at)
+        self.assertEqual(first["woken"], [])
+        self.assertEqual(
+            first["skipped"],
+            [{"schedule_id": b_id, "bot_id": bot_id, "reason": "schedule_cooldown"}],
+        )
+        self.assertIsNone(self._schedule_row(a_id)["last_wakeup_reply_message_id"])
+        self.assertIsNone(self._schedule_row(b_id)["last_wakeup_reply_message_id"])
+
+        status, _ = self.request("PATCH", f"/api/schedules/{a_id}", {"status": "pending"})
+        self.assertEqual(status, 200)
+        claim = self._sweep(claim_sweep_at)
+        self.assertEqual(claim["woken"], [])
+        claim_by_id = {entry["schedule_id"]: entry["reason"] for entry in claim["skipped"]}
+        self.assertEqual(claim_by_id, {a_id: "already_replied", b_id: "schedule_cooldown"})
+        self.assertEqual(self._schedule_row(a_id)["last_wakeup_reply_message_id"], tagged_id)
+        self.assertIsNone(self._schedule_row(b_id)["last_wakeup_reply_message_id"])
+
+        repeat = self._sweep(repeat_sweep_at)
+        self.assertEqual(repeat["woken"], [])
+        repeat_by_id = {entry["schedule_id"]: entry["reason"] for entry in repeat["skipped"]}
+        self.assertEqual(repeat_by_id, {a_id: "already_replied", b_id: "schedule_cooldown"})
+        self.assertIsNone(self._schedule_row(b_id)["last_wakeup_reply_message_id"])
+        self.assertEqual(
+            self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_wake_attempts WHERE reply_message_id = ?", (tagged_id,))[0][0],
+            1,
+        )
+        self.assertEqual(
+            self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_wake_attempts WHERE reply_message_id = ?", (untagged_id,))[0][0],
+            0,
+        )
+
+    def test_replied_at_counterexample_a_then_b_repeat_sweep(self) -> None:
+        self._assert_replied_at_counterexample_order(reverse=False)
+
+    def test_replied_at_counterexample_b_then_a_repeat_sweep(self) -> None:
+        self._assert_replied_at_counterexample_order(reverse=True)
+
+    def test_real_post_messages_tag_and_inferred_parent_are_isolated(self) -> None:
+        bot_a = self.create_peer("RealPostTagA")
+        bot_b = self.create_peer("RealPostInferB")
+        now = datetime.now(timezone.utc)
+        due = self._iso(now - timedelta(minutes=2))
+        wake_now = self._iso(now - timedelta(seconds=2))
+        sched_a = self.create_schedule(bot_a, title="실제 POST 태그 A", scheduled_at=due)
+        sched_b = self.create_schedule(bot_b, title="실제 POST 추론 B", scheduled_at=due)
+        sw1 = self._sweep(wake_now)
+        self.assertEqual({w["schedule_id"] for w in sw1["woken"]}, {sched_a["id"], sched_b["id"]})
+        wake_a_id = self._schedule_row(sched_a["id"])["last_wakeup_message_id"]
+        wake_b_id = self._schedule_row(sched_b["id"])["last_wakeup_message_id"]
+        self.assertIsNotNone(wake_a_id)
+        self.assertIsNotNone(wake_b_id)
+
+        status, post_a = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_a, "to_id": "hubbot", "text": f"A 일정 완료 보고 (#{sched_a['id']})"},
+        )
+        self.assertEqual(status, 201, post_a)
+        self.assertEqual(post_a.get("accepted_as"), "bot_report")
+        status, post_b = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_b, "to_id": "hubbot", "text": "B 일정 완료 보고"},
+        )
+        self.assertEqual(status, 201, post_b)
+        self.assertEqual(post_b.get("accepted_as"), "bot_report")
+
+        msg_a = self._message_row(int(post_a["id"]))
+        msg_b = self._message_row(int(post_b["id"]))
+        self.assertEqual(msg_a["reply_to_id"], wake_a_id)
+        self.assertEqual(msg_a["reply_to_inferred"], 1)
+        self.assertEqual(msg_b["reply_to_id"], wake_b_id)
+        self.assertEqual(msg_b["reply_to_inferred"], 1)
+
+        after = self._iso(datetime.now(timezone.utc) + timedelta(minutes=31))
+        sw2 = self._sweep(after)
+        self.assertEqual(sw2["woken"], [])
+        by_id = {entry["schedule_id"]: entry["reason"] for entry in sw2["skipped"]}
+        self.assertEqual(by_id.get(sched_a["id"]), "already_replied")
+        self.assertEqual(by_id.get(sched_b["id"]), "already_replied")
+        self.assertEqual(self._schedule_row(sched_a["id"])["last_wakeup_reply_message_id"], int(post_a["id"]))
+        self.assertEqual(self._schedule_row(sched_b["id"])["last_wakeup_reply_message_id"], int(post_b["id"]))
+
+    def test_real_post_messages_source_room_and_suppressed_reply_provenance(self) -> None:
+        bot_id = self.create_peer("ProvenanceBot")
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": bot_id,
+                "to_id": "hubbot",
+                "text": "선행 outreach가 없는 능동 보고",
+                "room_id": "task:99",
+                "reply_to_id": 999999,
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_proactive_report")
+        row = self._message_row(int(payload["id"]))
+        self.assertEqual(row["room_id"], f"direct:{bot_id}")
+        self.assertEqual(row["source_room_id"], "task:99")
+        self.assertIsNone(row["reply_to_id"])
+        self.assertEqual(row["reply_to_inferred"], 0)
+        self.assertEqual(row["reply_to_suppressed"], 1)
+
+    def test_real_post_bot_to_human_tagged_and_quoted_messages_do_not_correlate(self) -> None:
+        bot_id = self.create_peer("BotToHumanIsolationBot")
+        human_id = self.create_peer("IsolationHuman", "human")
+        now = datetime.now(timezone.utc)
+        due = self._iso(now - timedelta(minutes=2))
+        wake_now = self._iso(now - timedelta(seconds=2))
+        sched = self.create_schedule(bot_id, title="사람에게만 보고", scheduled_at=due)
+        sw1 = self._sweep(wake_now)
+        self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [sched["id"]])
+        wake_id = self._schedule_row(sched["id"])["last_wakeup_message_id"]
+        self.assertIsNotNone(wake_id)
+
+        for body in (
+            {"from_id": bot_id, "to_id": human_id, "text": f"사람에게 보낸 태그 보고 (#{sched['id']})"},
+            {"from_id": bot_id, "to_id": human_id, "text": "사람에게 보낸 인용 보고", "reply_to_id": wake_id},
+        ):
+            status, payload = self.request("POST", "/api/messages", body)
+            self.assertEqual(status, 201, payload)
+
+        after = self._iso(datetime.now(timezone.utc) + timedelta(minutes=31))
+        sw2 = self._sweep(after)
+        self.assertEqual([w["schedule_id"] for w in sw2["woken"]], [sched["id"]])
+        row = self._schedule_row(sched["id"])
+        self.assertIsNone(row["last_wakeup_reply_message_id"])
+        self.assertEqual(row["wakeup_count"], 2)
+
+    def test_rejected_prefix_pagination_and_exact_quote_beats_earlier_weak_match(self) -> None:
+        bot_id = self.create_peer("PagedCorrelationBot")
+        base_dt = datetime(2027, 4, 2, 6, 0, 0, tzinfo=timezone.utc)
+        due = self._iso(base_dt)
+        t_wake = self._iso(base_dt + timedelta(minutes=5))
+        sched = self.create_schedule(bot_id, title="페이지네이션 상관관계", scheduled_at=due)
+        other = self.create_schedule(bot_id, title="다른 일정 태그", scheduled_at=self._iso(base_dt + timedelta(days=1)))
+        sw1 = self._sweep(t_wake)
+        self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [sched["id"]])
+        wake_id = self._schedule_row(sched["id"])["last_wakeup_message_id"]
+        self.assertIsNotNone(wake_id)
+
+        weak_id = self._insert_bot_report(bot_id, "이른 약한 fallback 후보", self._iso(base_dt + timedelta(minutes=6)))
+        for idx in range(60):
+            self._insert_bot_report(
+                bot_id,
+                f"다른 일정을 가리키는 거절 prefix {idx:02d} (#{other['id']})",
+                self._iso(base_dt + timedelta(minutes=7, seconds=idx)),
+                reply_to_id=wake_id,
+                reply_to_inferred=0,
+                reply_to_suppressed=0,
+            )
+        exact_id = self._insert_bot_report(
+            bot_id,
+            "정확한 부모 인용 완료 보고",
+            self._iso(base_dt + timedelta(minutes=9)),
+            reply_to_id=wake_id,
+            reply_to_inferred=0,
+            reply_to_suppressed=0,
+        )
+        self.assertLess(weak_id, exact_id)
+
+        sw2 = self._sweep(self._iso(base_dt + timedelta(minutes=40)))
+        self.assertEqual(
+            sw2["skipped"],
+            [{"schedule_id": sched["id"], "bot_id": bot_id, "reason": "already_replied"}],
+        )
+        self.assertEqual(self._schedule_row(sched["id"])["last_wakeup_reply_message_id"], exact_id)
+        self.assertEqual(self._attempt_rows(sched["id"])[-1]["reply_message_id"], exact_id)
+
+    def test_parent_done_guard_precedes_offline_busy_and_force_bypasses(self) -> None:
+        base_dt = datetime(2027, 4, 3, 6, 0, 0, tzinfo=timezone.utc)
+        due = self._iso(base_dt)
+        sweep_at = self._iso(base_dt + timedelta(minutes=5))
+        online_bot = self.create_peer("ParentDoneOnline")
+        offline_bot = self.create_peer("ParentDoneOffline")
+        busy_bot = self.create_peer("ParentDoneBusy")
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (offline_bot,))
+        self.sqlite_exec(
+            "UPDATE peers SET activity = 'working', activity_detail = 'busy', activity_updated_at = ? WHERE id = ?",
+            (sweep_at, busy_bot),
+        )
+        done_task = self._insert_task("finished parent", "done")
+        cancelled_task = self._insert_task("legacy cancelled parent", "cancelled")
+        sched_online = self.create_schedule(online_bot, title="online done parent", scheduled_at=due, task_id=done_task)
+        sched_offline = self.create_schedule(offline_bot, title="offline done parent", scheduled_at=due, task_id=done_task)
+        sched_busy = self.create_schedule(busy_bot, title="busy cancelled parent", scheduled_at=due, task_id=cancelled_task)
+
+        sweep = self._sweep(sweep_at)
+        self.assertEqual(sweep["woken"], [])
+        by_id = {entry["schedule_id"]: entry["reason"] for entry in sweep["skipped"]}
+        self.assertEqual(by_id[sched_online["id"]], "parent_done")
+        self.assertEqual(by_id[sched_offline["id"]], "parent_done")
+        self.assertEqual(by_id[sched_busy["id"]], "parent_done")
+        for sched in (sched_online, sched_offline, sched_busy):
+            row = self._schedule_row(sched["id"])
+            self.assertEqual(row["last_wakeup_skip_reason"], "parent_done")
+            self.assertEqual(row["last_wakeup_skip_at"], sweep_at)
+
+        forced = self._sweep(sweep_at, force=True, bot_id=online_bot)
+        self.assertEqual([w["schedule_id"] for w in forced["woken"]], [sched_online["id"]])
+        row = self._schedule_row(sched_online["id"])
+        self.assertEqual(row["wakeup_count"], 1)
+        self.assertIsNone(row["last_wakeup_skip_reason"])
+
+    def test_skip_persistence_force_vs_normal_and_send_failed_after_success(self) -> None:
+        base_dt = datetime(2027, 4, 4, 6, 0, 0, tzinfo=timezone.utc)
+        due = self._iso(base_dt)
+        sweep_at = self._iso(base_dt + timedelta(minutes=5))
+        offline_bot = self.create_peer("SkipPersistOffline")
+        self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (offline_bot,))
+        offline_sched = self.create_schedule(offline_bot, title="offline skip persistence", scheduled_at=due)
+
+        forced = self._sweep(sweep_at, force=True, bot_id=offline_bot)
+        self.assertEqual(forced["skipped"], [{"schedule_id": offline_sched["id"], "bot_id": offline_bot, "reason": "bot_offline"}])
+        row = self._schedule_row(offline_sched["id"])
+        self.assertIsNone(row["last_wakeup_skip_reason"])
+        self.assertIsNone(row["last_wakeup_skip_at"])
+
+        normal = self._sweep(sweep_at, bot_id=offline_bot)
+        self.assertEqual(normal["skipped"], [{"schedule_id": offline_sched["id"], "bot_id": offline_bot, "reason": "bot_offline"}])
+        row = self._schedule_row(offline_sched["id"])
+        self.assertEqual(row["last_wakeup_skip_reason"], "bot_offline")
+        self.assertEqual(row["last_wakeup_skip_at"], sweep_at)
+        self.assertIsNone(row["last_wakeup_at"])
+        self.assertEqual(row["wakeup_count"], 0)
+
+        send_bot = self.create_peer("SendFailureBot")
+        send_sched = self.create_schedule(send_bot, title="send failure persistence", scheduled_at=due)
+        first = self._sweep(sweep_at, bot_id=send_bot)
+        self.assertEqual([w["schedule_id"] for w in first["woken"]], [send_sched["id"]])
+        self.sqlite_exec("UPDATE peers SET muted = 1 WHERE id = ?", (send_bot,))
+        later = self._iso(base_dt + timedelta(minutes=40))
+        second = self._sweep(later, bot_id=send_bot)
+        self.assertEqual(len(second["skipped"]), 1)
+        self.assertEqual(second["skipped"][0]["schedule_id"], send_sched["id"])
+        self.assertTrue(second["skipped"][0]["reason"].startswith("send_failed:"), second["skipped"])
+        row = self._schedule_row(send_sched["id"])
+        self.assertTrue(str(row["last_wakeup_skip_reason"]).startswith("send_failed:"))
+        self.assertEqual(row["last_wakeup_skip_at"], later)
+        self.assertEqual(row["last_wakeup_at"], sweep_at)
+        self.assertEqual(row["wakeup_count"], 1)
+
+    def test_already_replied_is_checked_before_max_wakeups_reached(self) -> None:
+        bot_id = self.create_peer("AlreadyBeforeMaxBot")
+        base_dt = datetime(2027, 4, 5, 6, 0, 0, tzinfo=timezone.utc)
+        due = self._iso(base_dt)
+        last_wake = self._iso(base_dt + timedelta(minutes=5))
+        sched_id = self._insert_legacy_woken_schedule(
+            bot_id,
+            title="max-count replied schedule",
+            scheduled_at=due,
+            last_wakeup_at=last_wake,
+            wakeup_count=3,
+        )
+        report_id = self._insert_bot_report(bot_id, "최대 횟수 전에 도착한 완료 보고", self._iso(base_dt + timedelta(minutes=6)))
+        sweep = self._sweep(self._iso(base_dt + timedelta(minutes=40)))
+        self.assertEqual(sweep["woken"], [])
+        self.assertEqual(sweep["skipped"], [{"schedule_id": sched_id, "bot_id": bot_id, "reason": "already_replied"}])
+        row = self._schedule_row(sched_id)
+        self.assertEqual(row["last_wakeup_reply_message_id"], report_id)
+        self.assertEqual(row["wakeup_count"], 3)
+        self.assertEqual(row["last_wakeup_at"], last_wake)
+
+    def test_re_arm_validation_matrix_patch_post_id_natural_key_and_fresh_insert(self) -> None:
+        bot_id = self.create_peer("RearmMatrixBot")
+        sched = self.create_schedule(bot_id, title="re-arm matrix", scheduled_at=T1)
+
+        def seed_wake_metadata() -> None:
+            self.sqlite_exec(
+                "UPDATE bot_schedules SET wakeup_count = 2, last_wakeup_at = ?, last_wakeup_message_id = 111, "
+                "last_wakeup_reply_message_id = 222, last_wakeup_skip_reason = 'schedule_cooldown', last_wakeup_skip_at = ? WHERE id = ?",
+                (T1_NORMALIZED, T1_NORMALIZED, sched["id"]),
+            )
+
+        def assert_metadata_preserved() -> None:
+            row = self._schedule_row(sched["id"])
+            self.assertEqual(row["wakeup_count"], 2)
+            self.assertEqual(row["last_wakeup_at"], T1_NORMALIZED)
+            self.assertEqual(row["last_wakeup_message_id"], 111)
+            self.assertEqual(row["last_wakeup_reply_message_id"], 222)
+
+        def assert_metadata_reset() -> None:
+            row = self._schedule_row(sched["id"])
+            self.assertEqual(row["wakeup_count"], 0)
+            self.assertIsNone(row["last_wakeup_at"])
+            self.assertIsNone(row["last_wakeup_message_id"])
+            self.assertIsNone(row["last_wakeup_reply_message_id"])
+            self.assertIsNone(row["last_wakeup_skip_reason"])
+            self.assertIsNone(row["last_wakeup_skip_at"])
+
+        seed_wake_metadata()
+        status, payload = self.request("PATCH", f"/api/schedules/{sched['id']}", {"re_arm": "yes"})
+        self.assertEqual(status, 400, payload)
+        self.assertIn("re_arm must be a boolean", str(payload))
+        assert_metadata_preserved()
+
+        status, payload = self.request("PATCH", f"/api/schedules/{sched['id']}", {"status": "hold", "re_arm": True})
+        self.assertEqual(status, 400, payload)
+        self.assertIn("re_arm requires status='pending'", str(payload))
+        assert_metadata_preserved()
+
+        status, payload = self.request("PATCH", f"/api/schedules/{sched['id']}", {"re_arm": False, "details": "false preserves"})
+        self.assertEqual(status, 200, payload)
+        assert_metadata_preserved()
+
+        status, payload = self.request("PATCH", f"/api/schedules/{sched['id']}", {"status": "pending", "re_arm": True})
+        self.assertEqual(status, 200, payload)
+        assert_metadata_reset()
+
+        seed_wake_metadata()
+        status, payload = self.request("POST", "/api/schedules", {"id": sched["id"], "re_arm": 1})
+        self.assertEqual(status, 400, payload)
+        assert_metadata_preserved()
+        status, payload = self.request("POST", "/api/schedules", {"id": sched["id"], "status": "pending", "re_arm": True})
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["schedule"]["id"], sched["id"])
+        assert_metadata_reset()
+
+        seed_wake_metadata()
+        natural_body = self.schedule_body(
+            bot_id,
+            theme=sched["theme"],
+            title=sched["title"],
+            why=sched["why"],
+            scheduled_at=sched["scheduled_at"],
+            status="pending",
+            re_arm=True,
+        )
+        status, payload = self.request("POST", "/api/schedules", natural_body)
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["schedule"]["id"], sched["id"])
+        assert_metadata_reset()
+
+        seed_wake_metadata()
+        invalid_natural = dict(natural_body)
+        invalid_natural["status"] = "deferred"
+        invalid_natural["re_arm"] = True
+        status, payload = self.request("POST", "/api/schedules", invalid_natural)
+        self.assertEqual(status, 400, payload)
+        assert_metadata_preserved()
+
+        fresh = self.schedule_body(bot_id, title="fresh re-arm insert", scheduled_at=T2, re_arm=True)
+        status, payload = self.request("POST", "/api/schedules", fresh)
+        self.assertEqual(status, 201, payload)
+        self.assertNotEqual(payload["schedule"]["id"], sched["id"])
+
+        invalid_fresh = self.schedule_body(bot_id, title="invalid fresh re-arm", scheduled_at=T3, status="deferred", re_arm=True)
+        status, payload = self.request("POST", "/api/schedules", invalid_fresh)
+        self.assertEqual(status, 400, payload)
+        self.assertEqual(
+            self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE title = 'invalid fresh re-arm'")[0][0],
+            0,
+        )
 
     def test_duplicate_topic_cooldown_blocks_duplicate_rows_but_never_self(self) -> None:
         bot_id = self.create_peer("DupTopicBot")

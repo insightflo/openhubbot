@@ -3075,6 +3075,9 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-meta-row dd{margin:0;min-width:0;font-size:12px;line-height:1.45;color:var(--sched-text);overflow-wrap:anywhere}
 .sched-meta-value.is-muted{color:var(--sched-muted)}
 .sched-meta-inline{display:flex;align-items:center;gap:7px;flex-wrap:wrap}
+.sched-defer-rearm{display:flex!important;align-items:center;gap:7px;font-size:11.5px;font-weight:700;color:var(--sched-muted)}
+.sched-defer-rearm input{width:auto;margin:0}
+.sched-wakeup-reply-badge{display:inline-flex;align-items:center;border:1px solid var(--sched-border);border-radius:999px;padding:1px 6px;font-size:10.5px;font-weight:800;color:var(--sched-accent);background:var(--sched-surface-raised)}
 .sched-defer-history{margin:0;padding-left:18px;font-size:12px;color:var(--sched-soft)}
 .sched-defer-history li+li{margin-top:4px}
 .sched-insp-details{margin:0;font-size:12.5px;line-height:1.55;color:var(--sched-soft);white-space:pre-wrap;text-wrap:pretty}
@@ -3596,6 +3599,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <form id="schedDeferForm" class="sched-defer-form" hidden>
      <label for="schedDeferAt">새 일정 시각<input type="datetime-local" id="schedDeferAt" name="scheduled_at" required></label>
      <label for="schedDeferReason">이연 사유<textarea id="schedDeferReason" name="defer_reason" rows="3" maxlength="1000" required></textarea></label>
+     <label for="schedDeferRearm" class="sched-defer-rearm"><input type="checkbox" id="schedDeferRearm" name="re_arm"><span id="schedDeferRearmText" data-i18n="schedule.defer.rearm">깨우기 이력을 지우고 재무장</span></label>
      <button type="submit" id="schedDeferSubmit" class="sched-dialog-btn primary">이연 저장</button>
     </form>
    </section>
@@ -3608,7 +3612,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <div class="sched-meta-row"><dt>대화방</dt><dd><span class="sched-meta-inline"><span id="schedInspRoomId" class="sched-meta-value">—</span><button type="button" id="schedInspRoomJumpBtn" class="sched-mini-btn">방 열기</button></span></dd></div>
      <div class="sched-meta-row"><dt>관리</dt><dd><span id="schedInspManagedBy" class="sched-meta-value">—</span></dd></div>
      <div class="sched-meta-row"><dt>마지막 수정</dt><dd><span id="schedInspUpdatedAt" class="sched-meta-value sched-time">—</span></dd></div>
-     <div class="sched-meta-row"><dt id="schedInspWakeupLabel">자동 깨우기</dt><dd><span id="schedInspWakeup" class="sched-meta-value sched-time is-muted">미발송</span></dd></div>
+     <div class="sched-meta-row"><dt id="schedInspWakeupLabel">자동 깨우기</dt><dd><span class="sched-meta-inline"><span id="schedInspWakeup" class="sched-meta-value sched-time is-muted">미발송</span><span id="schedInspWakeupSkip" class="sched-meta-value is-muted" hidden></span></span></dd></div>
     </dl>
    </section>
    <section class="sched-insp-section" aria-labelledby="schedInspDeferHistoryLabel">
@@ -5305,6 +5309,10 @@ try {
 document.documentElement.lang = lang;
 const t = (ko, en) => lang === 'en' ? en : ko;
 const I18N = Object.freeze({
+ 'schedule.defer.rearm': {
+  ko: '깨우기 이력을 지우고 재무장',
+  en: 'Clear wake history and re-arm',
+ },
  'chat.history.footer': {
   ko: '전체 대화기록 (읽기 전용) · 새 지시는 전체 대화방이나 개별 봇 방에서 보내세요.',
   en: 'All History (read-only) · Send new commands from All Room, a group, or a 1:1 bot chat.',
@@ -35696,6 +35704,53 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
    if (wakeupEl.classList) wakeupEl.classList.add('is-muted');
   }
  }
+ const wakeupSkipEl = byId('schedInspWakeupSkip');
+ if (wakeupSkipEl) {
+  const skipDoc = wakeupSkipEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
+  if (typeof wakeupSkipEl.replaceChildren === 'function') wakeupSkipEl.replaceChildren();
+  else wakeupSkipEl.textContent = '';
+  const skipReasonRaw = item.last_wakeup_skip_reason == null ? '' : String(item.last_wakeup_skip_reason).trim();
+  const skipAtRaw = item.last_wakeup_skip_at == null ? '' : String(item.last_wakeup_skip_at).trim();
+  const replyMessageId = Number(item.last_wakeup_reply_message_id);
+  const hasReplyBadge = Number.isInteger(replyMessageId) && replyMessageId > 0;
+  const skipReasonLabel = reason => {
+   if (reason.indexOf('send_failed:') === 0) {
+    return _t('전송 실패', 'Send failed') + ': ' + reason.slice('send_failed:'.length);
+   }
+   const labels = {
+    bot_not_assignable: _t('배정 불가 봇', 'Bot not assignable'),
+    bot_offline: _t('봇 오프라인', 'Bot offline'),
+    bot_busy: _t('봇 작업 중', 'Bot busy'),
+    parent_done: _t('연결 작업 종료', 'Parent task finished'),
+    max_wakeups_reached: _t('최대 깨우기 도달', 'Max wakeups reached'),
+    already_replied: _t('이미 응답함', 'Already replied'),
+    schedule_cooldown: _t('일정 쿨다운', 'Schedule cooldown'),
+    duplicate_topic_cooldown: _t('중복 주제 쿨다운', 'Duplicate topic cooldown'),
+    bot_cooldown: _t('봇 쿨다운', 'Bot cooldown'),
+   };
+   return labels[reason] || (_t('알 수 없는 사유', 'Unknown reason') + (reason ? ': ' + reason : ''));
+  };
+  if (!skipReasonRaw && !hasReplyBadge) {
+   wakeupSkipEl.hidden = true;
+   if (wakeupSkipEl.classList) wakeupSkipEl.classList.add('is-muted');
+  } else {
+   wakeupSkipEl.hidden = false;
+   if (wakeupSkipEl.classList) wakeupSkipEl.classList.remove('is-muted');
+   if (skipReasonRaw && skipDoc) {
+    let skipText = _t('건너뜀: ', 'Skipped: ') + skipReasonLabel(skipReasonRaw);
+    if (skipAtRaw && Number.isFinite(Date.parse(skipAtRaw))) skipText += ' · ' + formatDateTime(skipAtRaw);
+    const reasonNode = skipDoc.createElement('span');
+    reasonNode.textContent = skipText;
+    wakeupSkipEl.appendChild(reasonNode);
+   }
+   if (hasReplyBadge && skipDoc) {
+    const badge = skipDoc.createElement('span');
+    badge.className = 'sched-wakeup-reply-badge';
+    badge.textContent = '#' + String(replyMessageId);
+    wakeupSkipEl.appendChild(badge);
+   }
+  }
+ }
  const detailsEl = byId('schedInspDetails');
  if (detailsEl) {
   const det = String(item.details == null ? '' : item.details).trim();
@@ -35731,6 +35786,14 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
  const deferForm = byId('schedDeferForm');
  const deferAtInput = byId('schedDeferAt');
  const deferReasonInput = byId('schedDeferReason');
+ const deferRearmInput = byId('schedDeferRearm');
+ if (deferRearmInput) {
+  const itemKey = String(item.id);
+  if (!deferRearmInput.dataset || deferRearmInput.dataset.scheduleId !== itemKey) {
+   deferRearmInput.checked = false;
+   if (deferRearmInput.dataset) deferRearmInput.dataset.scheduleId = itemKey;
+  }
+ }
  if (deferForm) {
   deferForm.hidden = !cb.keepDeferFormOpen;
   deferForm.onsubmit = event => {
@@ -35741,7 +35804,8 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
    const parsed = Date.parse(nextAtRaw);
    if (!Number.isFinite(parsed)) return;
    if (typeof cb.onDeferSubmit === 'function') {
-    cb.onDeferSubmit(item, { scheduled_at: new Date(parsed).toISOString(), defer_reason: nextReason });
+    const reArm = Boolean(deferRearmInput && deferRearmInput.checked);
+    cb.onDeferSubmit(item, { scheduled_at: new Date(parsed).toISOString(), defer_reason: nextReason, ...(reArm ? { re_arm: true } : {}) });
    }
   };
  }
@@ -36932,16 +36996,18 @@ function buildScheduleInspectorCallbacks(keepDeferFormOpen = false) {
   },
   onDeferSubmit: async (targetItem, patch) => {
    try {
+    const reArm = patch && patch.re_arm === true;
     const resp = await api('/api/schedules/' + encodeURIComponent(String(targetItem.id)), {
      method: 'PATCH',
      body: JSON.stringify({
-      status: 'deferred',
+      status: reArm ? 'pending' : 'deferred',
       scheduled_at: patch.scheduled_at,
       defer_reason: patch.defer_reason,
+      ...(reArm ? { re_arm: true } : {}),
       updated_by: 'human',
      }),
     });
-    if (typeof showToast === 'function') showToast(t('일정을 이연했습니다.', 'Schedule deferred.'), 'success');
+    if (typeof showToast === 'function') showToast(reArm ? t('일정을 재무장했습니다.', 'Schedule re-armed.') : t('일정을 이연했습니다.', 'Schedule deferred.'), 'success');
     await loadSchedules({ silent: true });
     if (resp && resp.schedule) openScheduleInspector(resp.schedule);
    } catch (err) {
@@ -36999,6 +37065,11 @@ function openScheduleInspector(item, triggerEl = null) {
  st.selectedId = String(item.id);
  st.inspectorOpen = true;
  if (triggerEl) st.returnFocusEl = triggerEl;
+ const deferRearmInput = $('schedDeferRearm');
+ if (deferRearmInput) {
+  deferRearmInput.checked = false;
+  if (deferRearmInput.dataset) deferRearmInput.dataset.scheduleId = String(item.id);
+ }
  drawer.hidden = false;
  requestAnimationFrame(() => { if (st.inspectorOpen) drawer.classList.add('is-open'); });
  renderScheduleInspectorContent(item, st.bots, st.timezone, buildScheduleInspectorCallbacks(false));

@@ -3763,6 +3763,7 @@ function handleHubBotSendMessage(input: {
   text: string;
   attachments: AttachmentRef[];
   reply_to_id: number | null;
+  source_room_id?: string | null;
   voice_call?: boolean;
 }): {
   ok: boolean;
@@ -3777,6 +3778,9 @@ function handleHubBotSendMessage(input: {
     return { ok: false, error: "hubbot_virtual_peer: HubBot cannot message itself" };
   }
   const human = input.from_id === "dashboard" || (input.from_role ?? "").toLowerCase() === "human";
+  const sourceRoomId = typeof input.source_room_id === "string" && input.source_room_id.trim()
+    ? input.source_room_id.trim()
+    : null;
   const text = (input.text ?? "").trim();
   if (!text) return { ok: false, error: "text must not be empty" };
   if (!human) {
@@ -3791,6 +3795,8 @@ function handleHubBotSendMessage(input: {
     input.attachments,
     HUBBOT_ROOM_ID,
     input.reply_to_id,
+    null,
+    { source_room_id: sourceRoomId },
   );
   markMessageDelivered(id);
   broadcastDashboardMessage(id);
@@ -3857,6 +3863,7 @@ function handleHubBotBotReport(input: {
   text: string;
   attachments: AttachmentRef[];
   reply_to_id: number | null;
+  source_room_id?: string | null;
 }, text: string): {
   ok: boolean;
   error?: string;
@@ -3866,6 +3873,9 @@ function handleHubBotBotReport(input: {
   room_id?: string;
   accepted_as?: string;
 } {
+  const sourceRoomId = typeof input.source_room_id === "string" && input.source_room_id.trim()
+    ? input.source_room_id.trim()
+    : null;
   const outreach = resolveHubBotOutreach(input.from_id, input.reply_to_id);
   if (!outreach) {
     // Guard 1: Registered assignable agent bots only (no unknown senders,
@@ -3918,6 +3928,12 @@ function handleHubBotBotReport(input: {
       input.attachments,
       `direct:${input.from_id}`,
       null,
+      null,
+      {
+        reply_to_inferred: 0,
+        reply_to_suppressed: input.reply_to_id != null ? 1 : 0,
+        source_room_id: sourceRoomId,
+      },
     );
     markMessageDelivered(id);
     broadcastDashboardMessage(id);
@@ -3959,6 +3975,12 @@ function handleHubBotBotReport(input: {
     input.attachments,
     `direct:${input.from_id}`,
     input.reply_to_id ?? outreach.id,
+    null,
+    {
+      reply_to_inferred: input.reply_to_id == null && outreach != null ? 1 : 0,
+      reply_to_suppressed: 0,
+      source_room_id: sourceRoomId,
+    },
   );
   markMessageDelivered(id);
   if (outreach.id) {
@@ -6100,6 +6122,15 @@ if (!hasColumn("messages", "room_id")) {
 if (!hasColumn("messages", "reply_to_id")) {
   db.run("ALTER TABLE messages ADD COLUMN reply_to_id INTEGER");
 }
+if (!hasColumn("messages", "reply_to_inferred")) {
+  db.run("ALTER TABLE messages ADD COLUMN reply_to_inferred INTEGER");
+}
+if (!hasColumn("messages", "reply_to_suppressed")) {
+  db.run("ALTER TABLE messages ADD COLUMN reply_to_suppressed INTEGER");
+}
+if (!hasColumn("messages", "source_room_id")) {
+  db.run("ALTER TABLE messages ADD COLUMN source_room_id TEXT");
+}
 if (!hasColumn("messages", "replied_at")) {
   db.run("ALTER TABLE messages ADD COLUMN replied_at TEXT");
   db.run("UPDATE messages SET replied_at = sent_at WHERE delivered = 1");
@@ -6853,6 +6884,65 @@ if (!hasColumn("bot_schedules", "last_wakeup_at")) {
 if (!hasColumn("bot_schedules", "wakeup_count")) {
   db.run("ALTER TABLE bot_schedules ADD COLUMN wakeup_count INTEGER NOT NULL DEFAULT 0");
 }
+if (!hasColumn("bot_schedules", "last_wakeup_message_id")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_message_id INTEGER");
+}
+if (!hasColumn("bot_schedules", "last_wakeup_reply_message_id")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_reply_message_id INTEGER");
+}
+if (!hasColumn("bot_schedules", "last_wakeup_skip_reason")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_skip_reason TEXT");
+}
+if (!hasColumn("bot_schedules", "last_wakeup_skip_at")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_skip_at TEXT");
+}
+
+db.run(`
+  CREATE TABLE IF NOT EXISTS bot_schedule_wake_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    schedule_id INTEGER NOT NULL,
+    bot_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    message_id INTEGER,
+    woken_at TEXT NOT NULL,
+    reply_message_id INTEGER,
+    replied_at TEXT
+  )
+`);
+if (!hasColumn("bot_schedule_wake_attempts", "replied_at")) {
+  db.run("ALTER TABLE bot_schedule_wake_attempts ADD COLUMN replied_at TEXT");
+}
+db.run("CREATE INDEX IF NOT EXISTS idx_bswa_bot_room_time ON bot_schedule_wake_attempts(bot_id, room_id, woken_at, schedule_id)");
+db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_bswa_reply_msg ON bot_schedule_wake_attempts(reply_message_id) WHERE reply_message_id IS NOT NULL");
+
+function backfillBotScheduleWakeAttempts(): void {
+  const legacyRows = db.query(
+    `SELECT * FROM bot_schedules
+     WHERE COALESCE(wakeup_count, 0) >= 1
+       AND last_wakeup_at IS NOT NULL
+       AND last_wakeup_at != ''
+       AND NOT EXISTS (
+         SELECT 1 FROM bot_schedule_wake_attempts a WHERE a.schedule_id = bot_schedules.id
+       )
+     ORDER BY id ASC`,
+  ).all() as BotScheduleRow[];
+  for (const row of legacyRows) {
+    db.run(
+      `INSERT OR IGNORE INTO bot_schedule_wake_attempts
+       (schedule_id, bot_id, room_id, message_id, woken_at, reply_message_id, replied_at)
+       VALUES (?, ?, ?, ?, ?, ?, NULL)`,
+      [
+        row.id,
+        row.bot_id,
+        resolveBotScheduleWakeupRoomId(row),
+        row.last_wakeup_message_id ?? null,
+        row.last_wakeup_at,
+        row.last_wakeup_reply_message_id ?? null,
+      ],
+    );
+  }
+}
+backfillBotScheduleWakeAttempts();
 
 db.run(`
   CREATE TABLE IF NOT EXISTS human_approvals (
@@ -8402,10 +8492,28 @@ interface BotScheduleRow {
   updated_at: string;
   last_wakeup_at?: string | null;
   wakeup_count?: number;
+  last_wakeup_message_id?: number | null;
+  last_wakeup_reply_message_id?: number | null;
+  last_wakeup_skip_reason?: string | null;
+  last_wakeup_skip_at?: string | null;
 }
 
 function hasOwnKey(body: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(body, key);
+}
+
+function normalizeBotScheduleReArm(body: Record<string, unknown>): boolean {
+  if (!hasOwnKey(body, "re_arm")) return false;
+  if (typeof body.re_arm !== "boolean") {
+    throw new RequestValidationError("re_arm must be a boolean");
+  }
+  return body.re_arm;
+}
+
+function assertBotScheduleReArmAllowed(reArm: boolean, status: BotScheduleStatus): void {
+  if (reArm && status !== "pending") {
+    throw new RequestValidationError("re_arm requires status='pending'");
+  }
 }
 
 function requiredBotScheduleText(value: unknown, field: string): string {
@@ -8584,6 +8692,10 @@ function botScheduleToPublic(row: BotScheduleRow, peers?: HubBotPeerView[]): Rec
     updated_at: row.updated_at,
     last_wakeup_at: row.last_wakeup_at ?? null,
     wakeup_count: Number.isFinite(Number(row.wakeup_count)) ? Number(row.wakeup_count) : 0,
+    last_wakeup_message_id: row.last_wakeup_message_id ?? null,
+    last_wakeup_reply_message_id: row.last_wakeup_reply_message_id ?? null,
+    last_wakeup_skip_reason: row.last_wakeup_skip_reason ?? null,
+    last_wakeup_skip_at: row.last_wakeup_skip_at ?? null,
   };
 }
 
@@ -8615,6 +8727,8 @@ function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
   const scheduledAt = normalizeBotScheduleTimestamp(body.scheduled_at);
   const durationMin = normalizeBotScheduleDuration(body.duration_min, 60);
   const status = normalizeBotScheduleStatus(body.status, "pending");
+  const reArm = normalizeBotScheduleReArm(body);
+  assertBotScheduleReArmAllowed(reArm, status);
   const deferredFrom = normalizeNullableBotScheduleTimestamp(body.deferred_from, "deferred_from");
   const deferReason = optionalBotScheduleText(body.defer_reason, "defer_reason");
   const taskId = normalizeOptionalPositiveInteger(body.task_id, "task_id");
@@ -8653,6 +8767,8 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   if (hasOwnKey(body, "duration_min")) durationMin = normalizeBotScheduleDuration(body.duration_min, existing.duration_min);
   let status = existing.status;
   if (hasOwnKey(body, "status")) status = normalizeBotScheduleStatus(body.status, existing.status);
+  const reArm = normalizeBotScheduleReArm(body);
+  assertBotScheduleReArmAllowed(reArm, status);
   const deferredFromTouched = hasOwnKey(body, "deferred_from");
   let deferredFrom = existing.deferred_from;
   if (deferredFromTouched) deferredFrom = normalizeNullableBotScheduleTimestamp(body.deferred_from, "deferred_from");
@@ -8665,7 +8781,7 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   let updatedBy = existing.updated_by;
   if (hasOwnKey(body, "updated_by")) updatedBy = requiredBotScheduleText(body.updated_by, "updated_by");
 
-  if (!deferredFromTouched && status === "deferred" && scheduledAtTouched && scheduledAt !== existing.scheduled_at) {
+  if (!deferredFromTouched && (status === "deferred" || reArm) && scheduledAtTouched && scheduledAt !== existing.scheduled_at) {
     deferredFrom = existing.scheduled_at;
   }
 
@@ -8676,6 +8792,19 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
     WHERE id = ?`,
     [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, new Date().toISOString(), existing.id],
   );
+  if (reArm) {
+    db.run(
+      `UPDATE bot_schedules SET
+        wakeup_count = 0,
+        last_wakeup_at = NULL,
+        last_wakeup_message_id = NULL,
+        last_wakeup_reply_message_id = NULL,
+        last_wakeup_skip_reason = NULL,
+        last_wakeup_skip_at = NULL
+      WHERE id = ?`,
+      [existing.id],
+    );
+  }
   const row = getBotScheduleRow(existing.id);
   if (!row) throw new Error("failed to update bot schedule");
   return row;
@@ -9009,6 +9138,174 @@ interface BotScheduleAutoWakeupResult {
   skipped: BotScheduleAutoWakeupSkippedEntry[];
 }
 
+function extractScheduleTags(text: string): number[] {
+  if (typeof text !== "string" || !text) return [];
+  const tags = new Set<number>();
+  for (const match of text.matchAll(/\(#(\d+)\)/g)) {
+    const value = Number(match[1]);
+    if (Number.isInteger(value) && value > 0) tags.add(value);
+  }
+  return Array.from(tags);
+}
+
+type BotScheduleReplyCandidate = {
+  id: number;
+  text: string | null;
+  sent_at: string;
+  reply_to_id: number | null;
+  reply_to_inferred: number | null;
+  reply_to_suppressed: number | null;
+  room_id: string | null;
+  source_room_id: string | null;
+};
+
+function findBotScheduleCorrelatedReply(
+  row: BotScheduleRow,
+  targetRoomId: string,
+  lastWakeMs: number,
+  claimedReplyMessageIds: Set<number>,
+): BotScheduleReplyCandidate | null {
+  const lastWakeIso = new Date(lastWakeMs).toISOString();
+  const pageSize = 50;
+  const isAfterLastWake = (msg: BotScheduleReplyCandidate): boolean => {
+    const msgMs = Date.parse(msg.sent_at);
+    return Number.isFinite(msgMs) ? msgMs > lastWakeMs : msg.sent_at > lastWakeIso;
+  };
+  const isCommonValidCandidate = (msg: BotScheduleReplyCandidate): boolean => {
+    if (!isAfterLastWake(msg)) return false;
+    if (row.last_wakeup_message_id != null && msg.id <= row.last_wakeup_message_id) return false;
+    if (claimedReplyMessageIds.has(msg.id)) return false;
+    return true;
+  };
+
+  // Tier 1 — explicit parent quote. Cross-room replies are allowed because the
+  // parent message ID itself is the strong correlation signal.
+  if (row.last_wakeup_message_id != null) {
+    let cursorId = row.last_wakeup_message_id ?? 0;
+    while (true) {
+      const candidates = db.query(
+        `SELECT id, text, sent_at, reply_to_id, reply_to_inferred, reply_to_suppressed, room_id, source_room_id
+         FROM messages
+         WHERE from_id = ? AND to_id = ? AND reply_to_id = ?
+           AND COALESCE(reply_to_inferred, 0) = 0
+           AND COALESCE(reply_to_suppressed, 0) = 0
+           AND id > ?
+         ORDER BY id ASC LIMIT 50`,
+      ).all(row.bot_id, HUBBOT_ID, row.last_wakeup_message_id, cursorId) as BotScheduleReplyCandidate[];
+      if (candidates.length === 0) break;
+      for (const msg of candidates) {
+        if (!isCommonValidCandidate(msg)) continue;
+        const tags = extractScheduleTags(msg.text ?? "");
+        if (tags.every((tag) => tag === row.id)) return msg;
+      }
+      cursorId = candidates[candidates.length - 1].id;
+      if (candidates.length < pageSize) break;
+    }
+  }
+
+  // Tier 2 — unambiguous explicit schedule tag `(#<id>)`.
+  {
+    let cursorId = row.last_wakeup_message_id ?? 0;
+    while (true) {
+      const candidates = db.query(
+        `SELECT id, text, sent_at, reply_to_id, reply_to_inferred, reply_to_suppressed, room_id, source_room_id
+         FROM messages
+         WHERE from_id = ? AND to_id = ? AND sent_at > ? AND id > ? AND text LIKE ?
+         ORDER BY id ASC LIMIT 50`,
+      ).all(row.bot_id, HUBBOT_ID, lastWakeIso, cursorId, `%(\#${row.id})%`) as BotScheduleReplyCandidate[];
+      if (candidates.length === 0) break;
+      for (const msg of candidates) {
+        if (!isCommonValidCandidate(msg)) continue;
+        if ((msg.reply_to_id != null && !msg.reply_to_inferred) || msg.reply_to_suppressed === 1) continue;
+        const tags = extractScheduleTags(msg.text ?? "");
+        if (tags.length === 1 && tags[0] === row.id) return msg;
+      }
+      cursorId = candidates[candidates.length - 1].id;
+      if (candidates.length < pageSize) break;
+    }
+  }
+
+  // Tier 3 — same-room compatibility fallback, gated only by immutable wake
+  // attempt history. Live schedule status/display pointers are deliberately not
+  // joined here so hold/resume/re-arm can never rewrite historical ambiguity.
+  {
+    let cursorId = row.last_wakeup_message_id ?? 0;
+    while (true) {
+      const candidates = db.query(
+        `SELECT id, text, sent_at, reply_to_id, reply_to_inferred, reply_to_suppressed, room_id, source_room_id
+         FROM messages
+         WHERE from_id = ? AND to_id = ? AND room_id = ? AND sent_at > ? AND id > ?
+           AND (reply_to_id IS NULL OR COALESCE(reply_to_inferred, 0) = 1)
+           AND COALESCE(reply_to_suppressed, 0) = 0
+         ORDER BY id ASC LIMIT 50`,
+      ).all(row.bot_id, HUBBOT_ID, targetRoomId, lastWakeIso, cursorId) as BotScheduleReplyCandidate[];
+      if (candidates.length === 0) break;
+      for (const msg of candidates) {
+        if (!isCommonValidCandidate(msg)) continue;
+        if (extractScheduleTags(msg.text ?? "").length > 0) continue;
+        if (msg.source_room_id != null && msg.source_room_id !== targetRoomId) continue;
+        if (msg.reply_to_inferred === 1 && row.last_wakeup_message_id != null && msg.reply_to_id !== row.last_wakeup_message_id) continue;
+
+        const msgMs = Date.parse(msg.sent_at);
+        const attempts = db.query(
+          `SELECT schedule_id, woken_at, reply_message_id, replied_at
+           FROM bot_schedule_wake_attempts
+           WHERE bot_id = ? AND room_id = ?`,
+        ).all(row.bot_id, targetRoomId) as Array<{
+          schedule_id: number;
+          woken_at: string;
+          reply_message_id: number | null;
+          replied_at: string | null;
+        }>;
+        const eligibleScheduleIds = new Set<number>();
+        for (const attempt of attempts) {
+          const wokeMs = Date.parse(attempt.woken_at);
+          const strictlyBeforeMessage = Number.isFinite(wokeMs) && Number.isFinite(msgMs)
+            ? wokeMs < msgMs
+            : attempt.woken_at < msg.sent_at;
+          if (!strictlyBeforeMessage) continue;
+          const repliedMs = attempt.replied_at ? Date.parse(attempt.replied_at) : NaN;
+          const answeredStrictlyBeforeMessage = attempt.reply_message_id != null
+            && attempt.replied_at != null
+            && Number.isFinite(repliedMs)
+            && Number.isFinite(msgMs)
+            && repliedMs < msgMs;
+          if (answeredStrictlyBeforeMessage) continue;
+          eligibleScheduleIds.add(attempt.schedule_id);
+        }
+        if (eligibleScheduleIds.size === 1 && eligibleScheduleIds.has(row.id)) return msg;
+      }
+      cursorId = candidates[candidates.length - 1].id;
+      if (candidates.length < pageSize) break;
+    }
+  }
+
+  return null;
+}
+
+function claimBotScheduleWakeupReply(
+  row: BotScheduleRow,
+  matched: BotScheduleReplyCandidate,
+  nowIso: string,
+  claimedReplyMessageIds: Set<number>,
+): void {
+  claimedReplyMessageIds.add(matched.id);
+  db.run(
+    "UPDATE bot_schedules SET last_wakeup_reply_message_id = ? WHERE id = ?",
+    [matched.id, row.id],
+  );
+  db.run(
+    `UPDATE bot_schedule_wake_attempts
+     SET reply_message_id = ?, replied_at = COALESCE(replied_at, ?)
+     WHERE id = (
+       SELECT id FROM bot_schedule_wake_attempts
+       WHERE schedule_id = ?
+       ORDER BY id DESC LIMIT 1
+     ) AND reply_message_id IS NULL`,
+    [matched.id, nowIso, row.id],
+  );
+}
+
 function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): BotScheduleAutoWakeupResult {
   const nowIso = opts?.now !== undefined && opts?.now !== null && opts?.now !== ""
     ? normalizeBotScheduleTimestamp(opts.now, "now")
@@ -9055,6 +9352,22 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     "PEERS_SCHEDULE_WAKEUP_MAX_COUNT",
     DEFAULT_SCHEDULE_WAKEUP_MAX_COUNT,
   );
+
+  // Preserve legacy pre-migration wake state before any sweep writes. This also
+  // covers test-seeded rows inserted directly into bot_schedules after DB init.
+  backfillBotScheduleWakeAttempts();
+
+  const claimedReplyMessageIds = new Set<number>();
+  const claimedRows = db.query(
+    `SELECT reply_message_id AS id FROM bot_schedule_wake_attempts WHERE reply_message_id IS NOT NULL
+     UNION
+     SELECT last_wakeup_reply_message_id AS id FROM bot_schedules WHERE last_wakeup_reply_message_id IS NOT NULL`,
+  ).all() as Array<{ id: number | null }>;
+  for (const entry of claimedRows) {
+    if (typeof entry.id === "number" && Number.isInteger(entry.id) && entry.id > 0) {
+      claimedReplyMessageIds.add(entry.id);
+    }
+  }
 
   const lookbackCutoffIso = new Date(nowMs - lookbackMs).toISOString();
   const allDueRows = db.query(
@@ -9103,16 +9416,34 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
 
   const woken: BotScheduleAutoWakeupWokenEntry[] = [];
   const skipped: BotScheduleAutoWakeupSkippedEntry[] = [];
+  const recordSkip = (row: BotScheduleRow, reason: string): void => {
+    if (!force) {
+      db.run(
+        "UPDATE bot_schedules SET last_wakeup_skip_reason = ?, last_wakeup_skip_at = ? WHERE id = ?",
+        [reason, nowIso, row.id],
+      );
+    }
+    skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason });
+  };
 
   for (const row of rows) {
     if (row.bot_id === HUBBOT_ID) {
-      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_not_assignable" });
+      recordSkip(row, "bot_not_assignable");
       continue;
+    }
+
+    if (!force && row.task_id != null) {
+      const parentTask = db.query("SELECT status FROM tasks WHERE id = ?").get(row.task_id) as { status: string | null } | null;
+      const parentStatus = String(parentTask?.status ?? "").trim().toLowerCase();
+      if (parentStatus === "done" || parentStatus === "cancelled") {
+        recordSkip(row, "parent_done");
+        continue;
+      }
     }
 
     const peer = getPeer(row.bot_id);
     if (!peer) {
-      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_offline" });
+      recordSkip(row, "bot_offline");
       continue;
     }
 
@@ -9126,49 +9457,46 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       summary: peer.summary ?? null,
     } as HubBotPeerView;
     if (peer.kind === "openbot-host" || peerRole === "human" || !isAssignableWorkerBot(peerView)) {
-      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_not_assignable" });
+      recordSkip(row, "bot_not_assignable");
       continue;
     }
 
     if (peer.status === "offline") {
-      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_offline" });
+      recordSkip(row, "bot_offline");
       continue;
     }
 
     const busyWorking = peer.activity === "working" && !isActivityStale(peer.activity, peer.activity_updated_at, nowMs);
     const busyWaiting = peer.activity === "waiting" && !isActivityStale(peer.activity, peer.activity_updated_at, nowMs);
     if (busyWorking || busyWaiting) {
-      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_busy" });
+      recordSkip(row, "bot_busy");
       continue;
     }
 
     const currentWakeupCount = Number(row.wakeup_count ?? 0) || 0;
-    if (!force && currentWakeupCount >= maxCount) {
-      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "max_wakeups_reached" });
-      continue;
-    }
-
     const targetRoomId = resolveBotScheduleWakeupRoomId(row);
     const lastWakeMs = row.last_wakeup_at ? Date.parse(row.last_wakeup_at) : NaN;
+
     if (!force && currentWakeupCount >= 1 && Number.isFinite(lastWakeMs)) {
-      const lastWakeIso = new Date(lastWakeMs).toISOString();
-      const replyRows = db.query(
-        `SELECT sent_at FROM messages
-         WHERE from_id = ? AND (room_id = ? OR to_id = ?) AND sent_at > ?
-         LIMIT 5`,
-      ).all(row.bot_id, targetRoomId, HUBBOT_ID, lastWakeIso) as Array<{ sent_at: string }>;
-      const hasReplied = replyRows.some((msg) => {
-        const msgMs = Date.parse(msg.sent_at);
-        return Number.isFinite(msgMs) ? msgMs > lastWakeMs : msg.sent_at > lastWakeIso;
-      });
-      if (hasReplied) {
-        skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "already_replied" });
+      if (row.last_wakeup_reply_message_id != null) {
+        recordSkip(row, "already_replied");
+        continue;
+      }
+      const matched = findBotScheduleCorrelatedReply(row, targetRoomId, lastWakeMs, claimedReplyMessageIds);
+      if (matched) {
+        claimBotScheduleWakeupReply(row, matched, nowIso, claimedReplyMessageIds);
+        recordSkip(row, "already_replied");
         continue;
       }
     }
 
+    if (!force && currentWakeupCount >= maxCount) {
+      recordSkip(row, "max_wakeups_reached");
+      continue;
+    }
+
     if (!force && cooldownMs > 0 && Number.isFinite(lastWakeMs) && nowMs - lastWakeMs < cooldownMs) {
-      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "schedule_cooldown" });
+      recordSkip(row, "schedule_cooldown");
       continue;
     }
 
@@ -9182,7 +9510,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
           (other) => other.id !== row.id && nowMs - other.wakeMs >= 0 && nowMs - other.wakeMs < duplicateTopicCooldownMs,
         );
         if (hasRecentDuplicateWake) {
-          skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "duplicate_topic_cooldown" });
+          recordSkip(row, "duplicate_topic_cooldown");
           continue;
         }
       }
@@ -9193,7 +9521,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       const inBotCooldown = wokenBotsInSweep.has(row.bot_id)
         || (botCooldownMs > 0 && prevBotWakeMs !== undefined && nowMs - prevBotWakeMs < botCooldownMs);
       if (inBotCooldown) {
-        skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "bot_cooldown" });
+        recordSkip(row, "bot_cooldown");
         continue;
       }
     }
@@ -9210,28 +9538,34 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       });
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error ?? "unknown_error");
-      skipped.push({
-        schedule_id: row.id,
-        bot_id: row.bot_id,
-        reason: `send_failed:${errMsg.slice(0, 120)}`,
-      });
+      recordSkip(row, `send_failed:${errMsg.slice(0, 120)}`);
       continue;
     }
 
     if (!sendRes || !sendRes.ok) {
       const errMsg = sendRes?.error ? String(sendRes.error) : "unknown_error";
-      skipped.push({
-        schedule_id: row.id,
-        bot_id: row.bot_id,
-        reason: `send_failed:${errMsg.slice(0, 120)}`,
-      });
+      recordSkip(row, `send_failed:${errMsg.slice(0, 120)}`);
       continue;
     }
 
+    const wakeMessageId = sendRes.message_id ?? null;
     const nextWakeupCount = currentWakeupCount + 1;
     db.run(
-      "UPDATE bot_schedules SET last_wakeup_at = ?, wakeup_count = COALESCE(wakeup_count, 0) + 1 WHERE id = ?",
-      [nowIso, row.id],
+      `UPDATE bot_schedules SET
+        last_wakeup_at = ?,
+        wakeup_count = COALESCE(wakeup_count, 0) + 1,
+        last_wakeup_message_id = ?,
+        last_wakeup_reply_message_id = NULL,
+        last_wakeup_skip_reason = NULL,
+        last_wakeup_skip_at = NULL
+      WHERE id = ?`,
+      [nowIso, wakeMessageId, row.id],
+    );
+    db.run(
+      `INSERT INTO bot_schedule_wake_attempts
+       (schedule_id, bot_id, room_id, message_id, woken_at, reply_message_id, replied_at)
+       VALUES (?, ?, ?, ?, ?, NULL, NULL)`,
+      [row.id, row.bot_id, targetRoomId, wakeMessageId, nowIso],
     );
     wokenBotsInSweep.add(row.bot_id);
     botLastWakeMsByBot.set(row.bot_id, nowMs);
@@ -9239,7 +9573,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     woken.push({
       schedule_id: row.id,
       bot_id: row.bot_id,
-      message_id: sendRes.message_id ?? null,
+      message_id: wakeMessageId,
       room_id: sendRes.room_id ?? targetRoomId,
       wakeup_count: nextWakeupCount,
       theme: row.theme,
@@ -10763,12 +11097,28 @@ function toMessage(row: MessageRow): MessageWithAttachments {
 
 function insertMessageRow(fromId: string, toId: string, text: string, fromAlias: string | null,
   fromKind: string, attachments: AttachmentRef[], roomId: string | null = null,
-  replyToId: number | null = null, unansweredClearedAt: string | null = null): number {
+  replyToId: number | null = null, unansweredClearedAt: string | null = null,
+  provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null } | null = null): number {
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
   const inserted = insertMessage.run(fromId, toId, normalizedText, now, fromAlias, fromKind,
     attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt);
   const messageId = Number(inserted.lastInsertRowid);
+  if (provenance) {
+    db.run(
+      `UPDATE messages SET
+        reply_to_inferred = ?,
+        reply_to_suppressed = ?,
+        source_room_id = ?
+      WHERE id = ?`,
+      [
+        provenance.reply_to_inferred ?? null,
+        provenance.reply_to_suppressed ?? null,
+        provenance.source_room_id ?? null,
+        messageId,
+      ],
+    );
+  }
   if (fromKind !== "system") {
     if (replyToId != null) {
       const deliveryRes = db.run(
@@ -12848,6 +13198,7 @@ function handleSendMessage(
       text: body.text,
       attachments: resolveAttachmentIds(body.attachments),
       reply_to_id: replyToId,
+      source_room_id: hubBotRoomCandidate,
       voice_call: typeof rawBody.voice_call === "boolean" ? rawBody.voice_call : undefined,
     });
   }
@@ -12898,6 +13249,7 @@ function handleSendMessage(
       text: body.text,
       attachments: resolveAttachmentIds(body.attachments),
       reply_to_id: replyToId,
+      source_room_id: hubBotRoomCandidate,
       voice_call: typeof rawBody.voice_call === "boolean" ? rawBody.voice_call : undefined,
     });
   }
@@ -19287,6 +19639,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                 text: typeof body.text === "string" ? body.text : "",
                 attachments,
                 reply_to_id: replyToId,
+                source_room_id: roomId,
                 voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
               });
               if (!hubBotResult.ok) {
@@ -19396,6 +19749,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               text: typeof body.text === "string" ? body.text : "",
               attachments,
               reply_to_id: replyToId,
+              source_room_id: roomId,
               voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
             });
             if (!hubBotResult.ok) {
