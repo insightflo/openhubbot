@@ -1779,8 +1779,10 @@ class HubBotInfo {
     final ms = activityUpdatedAt;
     final iso = ms == null
         ? null
-        : DateTime.fromMillisecondsSinceEpoch(ms, isUtc: true)
-              .toIso8601String();
+        : DateTime.fromMillisecondsSinceEpoch(
+            ms,
+            isUtc: true,
+          ).toIso8601String();
     return PeerInfo(
       id: 'hubbot',
       kind: 'hubbot',
@@ -1900,9 +1902,7 @@ class HubBotSkill {
     if (raw is List) {
       for (final item in raw) {
         if (item is! Map) continue;
-        final skill = HubBotSkill.fromJson(
-          Map<String, dynamic>.from(item),
-        );
+        final skill = HubBotSkill.fromJson(Map<String, dynamic>.from(item));
         if (skill.id.isEmpty) continue;
         out.add(skill);
       }
@@ -1910,7 +1910,8 @@ class HubBotSkill {
     final enabled = enabledSkills?.where((s) => s.trim().isNotEmpty).toSet();
     if (enabled == null) return out;
     return [
-      for (final skill in out) skill.copyWith(enabled: enabled.contains(skill.id)),
+      for (final skill in out)
+        skill.copyWith(enabled: enabled.contains(skill.id)),
     ];
   }
 }
@@ -2015,7 +2016,8 @@ class HubBotEvolution {
 
   String get normalizedStatus => status.trim().toLowerCase();
 
-  bool get isProposed => normalizedStatus.isEmpty || normalizedStatus == 'proposed';
+  bool get isProposed =>
+      normalizedStatus.isEmpty || normalizedStatus == 'proposed';
 
   String get label => hypothesis.trim().isNotEmpty
       ? hypothesis.trim()
@@ -2034,9 +2036,7 @@ class HubBotEvolution {
       scoreAfter: (json['score_after'] as num?) ?? 0,
       status: _stringOrNull(json['status']) ?? 'proposed',
       criticNote: _stringOrNull(json['critic_note']) ?? '',
-      targetMemoryId: rawTarget == null
-          ? null
-          : _intOr(rawTarget, 0),
+      targetMemoryId: rawTarget == null ? null : _intOr(rawTarget, 0),
       createdAt: _stringOrNull(json['created_at']) ?? '',
       decidedAt: _stringOrNull(json['decided_at']) ?? '',
     );
@@ -2216,14 +2216,22 @@ class HubBotAuthFlow {
 
   bool get authorized {
     final s = status.trim().toLowerCase();
-    return s == 'authorized' || s == 'success' || s == 'complete' ||
-        s == 'completed' || s == 'ok' || s == 'connected';
+    return s == 'authorized' ||
+        s == 'success' ||
+        s == 'complete' ||
+        s == 'completed' ||
+        s == 'ok' ||
+        s == 'connected';
   }
 
   bool get failed {
     final s = status.trim().toLowerCase();
-    return s == 'error' || s == 'failed' || s == 'denied' ||
-        s == 'cancelled' || s == 'canceled' || s == 'expired';
+    return s == 'error' ||
+        s == 'failed' ||
+        s == 'denied' ||
+        s == 'cancelled' ||
+        s == 'canceled' ||
+        s == 'expired';
   }
 
   bool get needsCodeInput {
@@ -2581,9 +2589,7 @@ class HubBotConfig {
 
   factory HubBotConfig.fromJson(Map<String, dynamic> json) {
     final rawConfig = json['config'] ?? json['hubbot'];
-    final raw = rawConfig is Map
-        ? Map<String, dynamic>.from(rawConfig)
-        : json;
+    final raw = rawConfig is Map ? Map<String, dynamic>.from(rawConfig) : json;
 
     // Canonical broker GET /api/hubbot/config puts `providers` at the top
     // level next to `config`; older payloads nested it inside the config.
@@ -2633,12 +2639,11 @@ class HubBotConfig {
       raw['decision_mode'] ?? json['decision_mode'],
       legacyEnabled: raw['decision_enabled'] ?? json['decision_enabled'],
     );
-    final decisionThreshold =
-        _doubleOr(
-          raw['decision_confidence_threshold'] ??
-              json['decision_confidence_threshold'],
-          0.70,
-        ).clamp(0.40, 0.95).toDouble();
+    final decisionThreshold = _doubleOr(
+      raw['decision_confidence_threshold'] ??
+          json['decision_confidence_threshold'],
+      0.70,
+    ).clamp(0.40, 0.95).toDouble();
     return HubBotConfig(
       configured: raw['configured'] == true || mode == 'autonomous',
       mode: mode,
@@ -2672,7 +2677,8 @@ class HubBotConfig {
           ? HubBotAuthFlow.fromJson(Map<String, dynamic>.from(rawFlow))
           : null,
       updatedAt: _stringOrNull(raw['updated_at']) ?? '',
-      proactiveWatchdog: raw['proactive_watchdog'] != false &&
+      proactiveWatchdog:
+          raw['proactive_watchdog'] != false &&
           json['proactive_watchdog'] != false,
       stallThresholdMinutes: _intOr(
         raw['stall_threshold_minutes'] ?? json['stall_threshold_minutes'],
@@ -2694,7 +2700,8 @@ class HubBotConfig {
             raw['decision_base_url'] ?? json['decision_base_url'],
           ) ??
           '',
-      hasDecisionApiKey: raw['has_decision_api_key'] == true ||
+      hasDecisionApiKey:
+          raw['has_decision_api_key'] == true ||
           json['has_decision_api_key'] == true,
       decisionApiKeyHint:
           _stringOrNull(
@@ -2755,9 +2762,7 @@ class HubBotTestResult {
     return HubBotTestResult(
       ok: raw['ok'] == true || raw['success'] == true,
       message:
-          _stringOrNull(raw['message']) ??
-          _stringOrNull(raw['error']) ??
-          '',
+          _stringOrNull(raw['message']) ?? _stringOrNull(raw['error']) ?? '',
       provider: _stringOrNull(raw['provider']) ?? '',
       model: _stringOrNull(raw['model']) ?? '',
       latencyMs:
@@ -3409,7 +3414,10 @@ class HubBotBriefingApproval {
           _stringOrNull(json['peer_name']) ??
           _stringOrNull(json['requester_alias']) ??
           '',
-      roomId: _stringOrNull(json['room_id']) ?? _stringOrNull(json['source_room_id']) ?? '',
+      roomId:
+          _stringOrNull(json['room_id']) ??
+          _stringOrNull(json['source_room_id']) ??
+          '',
       ageMinutes: _intOr(json['age_minutes'], 0),
     );
   }
@@ -3447,7 +3455,10 @@ class HubBotBriefingStalledTask {
           _stringOrNull(json['summary']) ??
           _stringOrNull(json['label']) ??
           '',
-      roomId: _stringOrNull(json['room_id']) ?? _stringOrNull(json['source_room_id']) ?? '',
+      roomId:
+          _stringOrNull(json['room_id']) ??
+          _stringOrNull(json['source_room_id']) ??
+          '',
       assigneeNames: _briefingItems(json['assignee_names']),
       idleMinutes: _intOr(json['idle_minutes'], 0),
     );
@@ -3541,9 +3552,7 @@ class HubBotBriefing {
       postedToChat: raw['posted_to_chat'] == true,
       approvalItems: approvals,
       stalledTaskItems: stalledItems,
-      opsWatchCount: opsWatchDeclared >= 0
-          ? opsWatchDeclared
-          : opsWatchDerived,
+      opsWatchCount: opsWatchDeclared >= 0 ? opsWatchDeclared : opsWatchDerived,
       mode: _stringOrNull(raw['mode']) ?? '',
     );
   }
@@ -3554,9 +3563,9 @@ List<HubBotBriefingApproval> _parseBriefingApprovals(dynamic raw) {
   if (raw is List) {
     for (final item in raw) {
       if (item is Map) {
-        out.add(HubBotBriefingApproval.fromJson(
-          Map<String, dynamic>.from(item),
-        ));
+        out.add(
+          HubBotBriefingApproval.fromJson(Map<String, dynamic>.from(item)),
+        );
       }
     }
   }
@@ -3568,9 +3577,9 @@ List<HubBotBriefingStalledTask> _parseBriefingStalledTasks(dynamic raw) {
   if (raw is List) {
     for (final item in raw) {
       if (item is Map) {
-        out.add(HubBotBriefingStalledTask.fromJson(
-          Map<String, dynamic>.from(item),
-        ));
+        out.add(
+          HubBotBriefingStalledTask.fromJson(Map<String, dynamic>.from(item)),
+        );
       }
     }
   }
@@ -3775,10 +3784,7 @@ class HubBotMission {
   factory HubBotMission.fromJson(Map<String, dynamic> json) {
     return HubBotMission(
       id: _intOr(json['id'], 0),
-      goal:
-          _stringOrNull(json['goal']) ??
-          _stringOrNull(json['title']) ??
-          '',
+      goal: _stringOrNull(json['goal']) ?? _stringOrNull(json['title']) ?? '',
       status: _stringOrNull(json['status']) ?? 'planned',
       summary: _stringOrNull(json['summary']) ?? '',
       steps: HubBotMissionStep.parseAll(
@@ -4394,9 +4400,7 @@ class HubBotJob {
       'detached_turn' => en ? 'Detached turn' : '백그라운드 전환',
       'routine' => en ? 'Routine' : '루틴',
       'background' => en ? 'Background' : '백그라운드',
-      _ => kind.trim().isEmpty
-          ? (en ? 'Background' : '백그라운드')
-          : kind.trim(),
+      _ => kind.trim().isEmpty ? (en ? 'Background' : '백그라운드') : kind.trim(),
     };
   }
 
@@ -4549,6 +4553,7 @@ class HubSnapshot {
     this.pendingApprovalsCount = 0,
     this.hubbot,
     this.schedulesSummary,
+    this.eventSeq,
   });
 
   final List<PeerInfo> peers;
@@ -4566,6 +4571,10 @@ class HubSnapshot {
   /// Compact summary of bot schedules from `snapshot.schedules_summary`.
   /// Optional & nullable so older hubs and test fixtures remain compatible.
   final BotSchedulesSummary? schedulesSummary;
+
+  /// Monotonic server event watermark for versioned incremental SSE brokers.
+  /// `null` on legacy brokers that do not emit `event_seq`.
+  final int? eventSeq;
 
   factory HubSnapshot.fromJson(Map<String, dynamic> json) {
     final rawPeers = (json['peers'] as List? ?? const [])
@@ -4627,6 +4636,7 @@ class HubSnapshot {
       schedulesSummary: rawSchedulesSummary is Map<String, dynamic>
           ? BotSchedulesSummary.fromJson(rawSchedulesSummary)
           : null,
+      eventSeq: (json['event_seq'] as num?)?.toInt(),
     );
   }
 }
@@ -5068,9 +5078,13 @@ class MessagePage {
 }
 
 class SseEvent {
-  const SseEvent({required this.event, required this.data});
+  const SseEvent({required this.event, required this.data, this.id});
   final String event;
   final String data;
+
+  /// Optional WHATWG SSE resume ID. `null` means the frame had no `id:` field;
+  /// an empty string means the broker explicitly cleared the resume ID.
+  final String? id;
 
   Map<String, dynamic>? get jsonData {
     try {

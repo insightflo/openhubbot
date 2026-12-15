@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/workspace_route.dart';
 import '../services/hub_api_client.dart';
 import '../state/hub_controller.dart';
 
@@ -25,10 +26,7 @@ class PackedScheduleSlot {
 }
 
 class PackedScheduleResult {
-  const PackedScheduleResult({
-    required this.slots,
-    required this.laneCount,
-  });
+  const PackedScheduleResult({required this.slots, required this.laneCount});
 
   final List<PackedScheduleSlot> slots;
   final int laneCount;
@@ -96,6 +94,64 @@ PackedScheduleResult packScheduleLanes(List<BotScheduleItem> items) {
   return PackedScheduleResult(
     slots: List<PackedScheduleSlot>.unmodifiable(slots),
     laneCount: math.max(1, laneEndMs.length),
+  );
+}
+
+List<BotScheduleBotLane> assignableScheduleBots(HubController controller) {
+  final apiBots = controller.botScheduleBots;
+  if (apiBots.isNotEmpty) return List<BotScheduleBotLane>.from(apiBots);
+  final byId = <String, BotScheduleBotLane>{};
+  for (final peer in controller.peers) {
+    if (peer.isHuman || peer.kind == 'openbot-host') continue;
+    byId[peer.id] = BotScheduleBotLane(
+      id: peer.id,
+      name: peer.label,
+      status: peer.isOnline ? 'online' : 'offline',
+      activity: peer.activity,
+      role: peer.role ?? 'bot',
+      hostId: peer.hostId,
+    );
+  }
+  return byId.values.toList();
+}
+
+/// Public create-only timeblocking sheet used by both the schedule surface and
+/// task detail actions. It keeps task-linked defaults separate from the generic
+/// edit form contract and returns the saved schedule (or `null` when cancelled).
+Future<BotScheduleItem?> showBotScheduleCreateSheet(
+  BuildContext context, {
+  required HubController controller,
+  List<BotScheduleBotLane>? bots,
+  int? initialTaskId,
+  String? initialTitle,
+  String? initialTheme,
+  String? initialWhy,
+  String? initialBotId,
+  DateTime? initialDate,
+  String? roomId,
+}) {
+  final effectiveBots = bots != null && bots.isNotEmpty
+      ? bots
+      : assignableScheduleBots(controller);
+  final defaultStart =
+      initialDate ?? DateTime.now().add(const Duration(hours: 1));
+  return showModalBottomSheet<BotScheduleItem>(
+    context: context,
+    isScrollControlled: true,
+    useSafeArea: true,
+    backgroundColor: Colors.transparent,
+    builder: (_) => _BotScheduleFormSheet(
+      controller: controller,
+      bots: effectiveBots,
+      existingThemes: controller.botScheduleThemes,
+      initialDate: defaultStart,
+      initialTaskId: initialTaskId,
+      initialTitle: initialTitle,
+      initialTheme: initialTheme,
+      initialWhy: initialWhy,
+      initialBotId: initialBotId,
+      roomId: roomId,
+    ),
   );
 }
 
@@ -280,10 +336,7 @@ const double _kChamferActiveStrokeWidth = 1.5;
 /// Builds the Style 02 Chamfered Bot Module silhouette:
 /// 10dp top-right diagonal chamfer + 7dp rounded other three corners, safely
 /// clamped for narrow/short cards and optionally inset for crisp stroke draws.
-Path _buildChamferCardPath(
-  Size size, {
-  double inset = 0.0,
-}) {
+Path _buildChamferCardPath(Size size, {double inset = 0.0}) {
   final left = inset;
   final top = inset;
   final right = math.max(left, size.width - inset);
@@ -301,20 +354,11 @@ Path _buildChamferCardPath(
     ..lineTo(right - c, top)
     ..lineTo(right, top + c)
     ..lineTo(right, bottom - r)
-    ..arcToPoint(
-      Offset(right - r, bottom),
-      radius: Radius.circular(r),
-    )
+    ..arcToPoint(Offset(right - r, bottom), radius: Radius.circular(r))
     ..lineTo(left + r, bottom)
-    ..arcToPoint(
-      Offset(left, bottom - r),
-      radius: Radius.circular(r),
-    )
+    ..arcToPoint(Offset(left, bottom - r), radius: Radius.circular(r))
     ..lineTo(left, top + r)
-    ..arcToPoint(
-      Offset(left + r, top),
-      radius: Radius.circular(r),
-    )
+    ..arcToPoint(Offset(left + r, top), radius: Radius.circular(r))
     ..close();
 }
 
@@ -359,12 +403,7 @@ class _ChamferCardPainter extends CustomPainter {
 
     if (layer == _ChamferPaintLayer.background) {
       final outerPath = _buildChamferCardPath(size);
-      canvas.drawShadow(
-        outerPath,
-        shadowColor,
-        isActive ? 3.0 : 1.5,
-        false,
-      );
+      canvas.drawShadow(outerPath, shadowColor, isActive ? 3.0 : 1.5, false);
       final fillPaint = Paint()
         ..color = fillColor
         ..style = PaintingStyle.fill
@@ -390,7 +429,10 @@ class _ChamferCardPainter extends CustomPainter {
 
     // Top-right 3dp-gap corner triangle accent:
     // (w - 10 + 3, 0.75), (w - 0.75, 0.75), (w - 0.75, 10 - 3) for standard cards
-    final c = math.min(_kChamferSize, math.min(size.width / 2, size.height / 2));
+    final c = math.min(
+      _kChamferSize,
+      math.min(size.width / 2, size.height / 2),
+    );
     final gap = math.min(3.0, c * 0.35);
     const edgeInset = 0.75;
     final triLeft = size.width - c + gap;
@@ -470,6 +512,13 @@ class BotScheduleView extends StatefulWidget {
     required this.controller,
     this.enableLiveNowTimer = true,
     this.leadingModeSwitch,
+    this.routeDate,
+    this.routeStatus,
+    this.routeBotId,
+    this.routeQuery,
+    this.routeView,
+    this.routeScheduleId,
+    this.routeVersion = 0,
   });
 
   final HubController controller;
@@ -482,6 +531,17 @@ class BotScheduleView extends StatefulWidget {
   /// compact top header bar so phone layouts avoid stacking an extra chrome row.
   final Widget? leadingModeSwitch;
 
+  /// Optional one-shot workspace-route state. [routeVersion] changes even when
+  /// the same link is opened repeatedly, forcing [didUpdateWidget] to reapply
+  /// otherwise-identical scalar props.
+  final String? routeDate;
+  final String? routeStatus;
+  final String? routeBotId;
+  final String? routeQuery;
+  final String? routeView;
+  final int? routeScheduleId;
+  final int routeVersion;
+
   @override
   State<BotScheduleView> createState() => _BotScheduleViewState();
 }
@@ -492,6 +552,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   DateTime? _selectedDay;
   String _statusFilter = 'all';
   String? _themeFilter;
+  String? _botFilter;
   bool _onlyScheduledBots = true;
   String _searchQuery = '';
   String? _userViewOverride; // 'cards' | 'timeline' | null (adaptive default)
@@ -506,12 +567,14 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   int get _activeFilterCount =>
       (!_onlyScheduledBots ? 1 : 0) +
       (_themeFilter != null ? 1 : 0) +
+      (_botFilter != null ? 1 : 0) +
       (_searchQuery.trim().isNotEmpty ? 1 : 0);
 
   @override
   void initState() {
     super.initState();
     _anchorDay = _startOfDay(_now);
+    _applyRouteProps();
     if (widget.enableLiveNowTimer) {
       _nowTimer = Timer.periodic(const Duration(minutes: 1), (_) {
         if (!mounted) return;
@@ -520,7 +583,10 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     }
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
-      _fetchWindow();
+      unawaited(() async {
+        await _fetchWindow();
+        await _openRouteScheduleObjectIfNeeded();
+      }());
     });
   }
 
@@ -533,6 +599,84 @@ class _BotScheduleViewState extends State<BotScheduleView> {
         _fetchWindow();
       });
     }
+    if (oldWidget.routeVersion != widget.routeVersion ||
+        oldWidget.routeDate != widget.routeDate ||
+        oldWidget.routeStatus != widget.routeStatus ||
+        oldWidget.routeBotId != widget.routeBotId ||
+        oldWidget.routeQuery != widget.routeQuery ||
+        oldWidget.routeView != widget.routeView ||
+        oldWidget.routeScheduleId != widget.routeScheduleId) {
+      setState(_applyRouteProps);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted) return;
+        unawaited(() async {
+          await _fetchWindow();
+          await _openRouteScheduleObjectIfNeeded();
+        }());
+      });
+    }
+  }
+
+  DateTime? _parseRouteDate(String raw) {
+    final match = RegExp(r'^(\d{4})-(\d{2})-(\d{2})$').firstMatch(raw);
+    if (match == null) return null;
+    final year = int.tryParse(match.group(1)!);
+    final month = int.tryParse(match.group(2)!);
+    final day = int.tryParse(match.group(3)!);
+    if (year == null || month == null || day == null) return null;
+    final date = DateTime(year, month, day);
+    if (date.year != year || date.month != month || date.day != day) {
+      return null;
+    }
+    return date;
+  }
+
+  void _applyRouteProps() {
+    final parsedDate = widget.routeDate == null
+        ? null
+        : _parseRouteDate(widget.routeDate!);
+    if (parsedDate != null) {
+      _anchorDay = _startOfDay(parsedDate);
+      _selectedDay = _startOfDay(parsedDate);
+    }
+    if (widget.routeStatus != null) {
+      _statusFilter = widget.routeStatus!;
+    }
+    if (widget.routeBotId != null) {
+      _botFilter = widget.routeBotId;
+    }
+    if (widget.routeQuery != null) {
+      _searchQuery = widget.routeQuery!;
+      _searchCtrl.text = widget.routeQuery!;
+    }
+    if (widget.routeView != null &&
+        const {'cards', 'timeline'}.contains(widget.routeView)) {
+      _userViewOverride = widget.routeView;
+    }
+  }
+
+  Future<void> _openRouteScheduleObjectIfNeeded() async {
+    final scheduleId = widget.routeScheduleId;
+    if (scheduleId == null || !mounted) return;
+    BotScheduleItem? item;
+    for (final existing in widget.controller.botSchedules) {
+      if (existing.id == scheduleId) {
+        item = existing;
+        break;
+      }
+    }
+    // Deep links can point outside the currently fetched ±1/+6 day window.
+    // Resolve those directly through the object endpoint instead of treating
+    // them as absent.
+    if (item == null) {
+      try {
+        item = await widget.controller.client?.fetchBotSchedule(scheduleId);
+      } catch (_) {
+        item = null;
+      }
+    }
+    if (!mounted || item == null) return;
+    await _openInspector(item);
   }
 
   @override
@@ -582,9 +726,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
 
   List<BotScheduleBotLane> _effectiveBots() {
     final apiBots = widget.controller.botScheduleBots;
-    final byId = <String, BotScheduleBotLane>{
-      for (final b in apiBots) b.id: b,
-    };
+    final byId = <String, BotScheduleBotLane>{for (final b in apiBots) b.id: b};
     if (byId.isEmpty) {
       for (final p in widget.controller.peers) {
         if (p.isHuman || p.kind == 'openbot-host') continue;
@@ -622,6 +764,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     final q = _searchQuery.trim().toLowerCase();
     final themeNeedle = _themeFilter?.trim().toLowerCase() ?? '';
     return widget.controller.botSchedules.where((item) {
+      if (_botFilter != null && item.botId != _botFilter) return false;
       if (themeNeedle.isNotEmpty && item.theme.toLowerCase() != themeNeedle) {
         return false;
       }
@@ -1045,10 +1188,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     return !nowUtc.isBefore(start) && nowUtc.isBefore(end);
   }
 
-  Widget _buildStatusRadarDot(
-    Color accentColor, {
-    required bool isActive,
-  }) {
+  Widget _buildStatusRadarDot(Color accentColor, {required bool isActive}) {
     return SizedBox(
       width: 10,
       height: 10,
@@ -1133,11 +1273,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
         clipper: const _ChamferCardClipper(),
         child: Material(
           type: MaterialType.transparency,
-          child: InkWell(
-            key: tapKey,
-            onTap: onTap,
-            child: child,
-          ),
+          child: InkWell(key: tapKey, onTap: onTap, child: child),
         ),
       ),
     );
@@ -1162,9 +1298,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           onDeleted: () {
             if (!mounted) return;
             ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text(s.t('일정을 삭제했습니다.', 'Schedule deleted.')),
-              ),
+              SnackBar(content: Text(s.t('일정을 삭제했습니다.', 'Schedule deleted.'))),
             );
           },
         ),
@@ -1203,6 +1337,30 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     );
   }
 
+  String _currentScheduleLink() {
+    final date = _selectedDay ?? _anchorDay;
+    final dateText =
+        '${date.year.toString().padLeft(4, '0')}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+    return WorkspaceRoute.schedule(
+      date: dateText,
+      status: _statusFilter == 'all' ? null : _statusFilter,
+      botId: _botFilter,
+      query: _searchQuery.trim().isEmpty ? null : _searchQuery.trim(),
+      view: _userViewOverride,
+      scheduleId: _inspectedScheduleId,
+    ).serialize();
+  }
+
+  Future<void> _copyScheduleLink(AppStrings s) async {
+    await Clipboard.setData(ClipboardData(text: _currentScheduleLink()));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(s.t('일정 링크를 복사했습니다.', 'Schedule link copied.'))),
+      );
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = _KlicPalette.of(context);
@@ -1228,7 +1386,11 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                       .where((item) => item.status == _statusFilter)
                       .toList();
 
-            final allBots = _effectiveBots();
+            final allBots = _botFilter == null
+                ? _effectiveBots()
+                : _effectiveBots()
+                      .where((bot) => bot.id == _botFilter)
+                      .toList();
             final scheduledBotIds = visibleItems.map((e) => e.botId).toSet();
             final filteredBots = _onlyScheduledBots
                 ? allBots.where((b) => scheduledBotIds.contains(b.id)).toList()
@@ -1435,7 +1597,10 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     final filterBtn = Semantics(
       button: true,
       label: activeFilters > 0
-          ? s.t('필터 및 검색 ($activeFilters개 적용됨)', 'Filters & search ($activeFilters active)')
+          ? s.t(
+              '필터 및 검색 ($activeFilters개 적용됨)',
+              'Filters & search ($activeFilters active)',
+            )
           : s.t('필터 및 검색', 'Filters & search'),
       child: Tooltip(
         message: s.t('필터 및 검색', 'Filters & search'),
@@ -1520,6 +1685,31 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           viewToggle,
           const SizedBox(width: 6),
           filterBtn,
+          const SizedBox(width: 4),
+          PopupMenuButton<String>(
+            key: const ValueKey('schedule-overflow-menu'),
+            tooltip: s.t('일정 더보기', 'Schedule options'),
+            onSelected: (value) {
+              if (value == 'copy-link') unawaited(_copyScheduleLink(s));
+            },
+            itemBuilder: (_) => [
+              PopupMenuItem<String>(
+                key: const ValueKey('schedule-copy-link-item'),
+                value: 'copy-link',
+                child: Row(
+                  children: [
+                    Icon(Icons.link_rounded, size: 18, color: p.accent),
+                    const SizedBox(width: 10),
+                    Expanded(child: Text(s.t('링크 복사', 'Copy link'))),
+                  ],
+                ),
+              ),
+            ],
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              child: Icon(Icons.more_vert_rounded, size: 20, color: p.ink),
+            ),
+          ),
         ],
       ),
     );
@@ -1535,7 +1725,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     final today = _startOfDay(_now);
     final days = List<DateTime>.generate(
       7,
-      (i) => _anchorDay.subtract(const Duration(days: 1)).add(Duration(days: i)),
+      (i) =>
+          _anchorDay.subtract(const Duration(days: 1)).add(Duration(days: i)),
     );
     final daysWithItems = <String>{};
     for (final item in widget.controller.botSchedules) {
@@ -1836,9 +2027,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   }) {
     if (widget.controller.botSchedulesLoading &&
         !widget.controller.botSchedulesLoaded) {
-      return Center(
-        child: CircularProgressIndicator(color: p.accent),
-      );
+      return Center(child: CircularProgressIndicator(color: p.accent));
     }
 
     final error = widget.controller.botSchedulesError;
@@ -1915,13 +2104,11 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     return _buildCardListView(p: p, s: s, visibleItems: visibleItems);
   }
 
-  Widget _buildEmptyState({
-    required _KlicPalette p,
-    required AppStrings s,
-  }) {
+  Widget _buildEmptyState({required _KlicPalette p, required AppStrings s}) {
     final hasFilters =
         _statusFilter != 'all' ||
         _themeFilter != null ||
+        _botFilter != null ||
         _searchQuery.trim().isNotEmpty ||
         _selectedDay != null;
     return Center(
@@ -1948,10 +2135,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                           '조건에 맞는 봇 일정이 없습니다',
                           'No bot schedules match your filters',
                         )
-                      : s.t(
-                          '등록된 봇 일정이 아직 없습니다',
-                          'No bot schedules yet',
-                        ),
+                      : s.t('등록된 봇 일정이 아직 없습니다', 'No bot schedules yet'),
                   textAlign: TextAlign.center,
                   style: TextStyle(
                     fontSize: 15,
@@ -1985,6 +2169,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                           setState(() {
                             _statusFilter = 'all';
                             _themeFilter = null;
+                            _botFilter = null;
                             _selectedDay = null;
                             _onlyScheduledBots = true;
                             _searchQuery = '';
@@ -2060,10 +2245,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
         child: Row(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            Container(
-              width: 3.5,
-              color: token.accent,
-            ),
+            Container(width: 3.5, color: token.accent),
             Expanded(
               child: Padding(
                 padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
@@ -2107,9 +2289,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                                       ),
                                       decoration: BoxDecoration(
                                         color: p.soft,
-                                        borderRadius: BorderRadius.circular(
-                                          6,
-                                        ),
+                                        borderRadius: BorderRadius.circular(6),
                                         border: Border.all(color: p.border),
                                       ),
                                       child: Text(
@@ -2340,7 +2520,10 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                     ),
                   ),
                   child: Text(
-                    s.t('봇 (${displayBots.length})', 'Bots (${displayBots.length})'),
+                    s.t(
+                      '봇 (${displayBots.length})',
+                      'Bots (${displayBots.length})',
+                    ),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
@@ -2590,7 +2773,9 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                   width: hourWidth,
                   height: rowHeight,
                   decoration: BoxDecoration(
-                    color: (h ~/ 24).isEven ? p.ground : p.soft.withValues(alpha: 0.5),
+                    color: (h ~/ 24).isEven
+                        ? p.ground
+                        : p.soft.withValues(alpha: 0.5),
                     border: Border(
                       left: BorderSide(
                         color: h % 24 == 0
@@ -2649,8 +2834,9 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     final isActive = _isScheduleActive(item);
     final rawLeft = ((slot.startMs - startEpochMs) / 3600000.0) * hourWidth;
     final rawRight = ((slot.endMs - startEpochMs) / 3600000.0) * hourWidth;
-    final clampedLeft =
-        rawLeft.clamp(0.0, math.max(0.0, totalWidth - 96.0)).toDouble();
+    final clampedLeft = rawLeft
+        .clamp(0.0, math.max(0.0, totalWidth - 96.0))
+        .toDouble();
     final desiredWidth = math.max(96.0, rawRight - clampedLeft);
     final maxWidth = math.max(96.0, totalWidth - clampedLeft);
     final cardWidth = desiredWidth.clamp(96.0, maxWidth).toDouble();
@@ -2807,10 +2993,7 @@ class _BotScheduleInspectorSheetState
       _showDeferForm = false;
     });
     try {
-      await widget.controller.updateBotSchedule(
-        item.id,
-        status: targetStatus,
-      );
+      await widget.controller.updateBotSchedule(item.id, status: targetStatus);
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -2854,6 +3037,77 @@ class _BotScheduleInspectorSheetState
         setState(() => _saving = false);
       }
     }
+  }
+
+  Future<void> _applyQuickTimingUpdate(
+    BotScheduleItem item, {
+    int? shiftMinutes,
+    int? durationMin,
+  }) async {
+    final startLocal = item.scheduledAtLocal;
+    if (startLocal == null) return;
+    final shifted = shiftMinutes == null
+        ? startLocal
+        : startLocal.add(Duration(minutes: shiftMinutes));
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.controller.updateBotSchedule(
+        item.id,
+        scheduledAt: shifted.toUtc().toIso8601String(),
+        durationMin: durationMin ?? item.durationMin,
+      );
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is HubApiException ? e.message : e.toString();
+      final s = AppStrings.of(context, widget.controller);
+      setState(() => _error = message);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              s.t(
+                '일정 변경을 되돌렸습니다: $message',
+                'Schedule change rolled back: $message',
+              ),
+            ),
+          ),
+        );
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  Widget _quickTimingChip({
+    required Key key,
+    required String label,
+    required _KlicPalette p,
+    required VoidCallback onPressed,
+  }) {
+    return SizedBox(
+      height: 48,
+      child: OutlinedButton(
+        key: key,
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          foregroundColor: p.ink,
+          side: BorderSide(color: p.border),
+          padding: const EdgeInsets.symmetric(horizontal: 10),
+        ),
+        onPressed: _saving ? null : onPressed,
+        child: Text(
+          label,
+          maxLines: 1,
+          style: const TextStyle(
+            fontSize: 12,
+            fontFeatures: [FontFeature.tabularFigures()],
+          ),
+        ),
+      ),
+    );
   }
 
   Future<void> _confirmAndDelete(BotScheduleItem item) async {
@@ -3089,6 +3343,66 @@ class _BotScheduleInspectorSheetState
                         ),
                       ),
                       const SizedBox(height: 16),
+                      Text(
+                        s.t('시작 시간 빠르게 조정', 'Quick start shift'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: p.muted,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final shift in const [-15, 15, 30, 60])
+                            _quickTimingChip(
+                              key: ValueKey(
+                                'schedule-shift-${shift < 0 ? 'minus' : 'plus'}-${shift.abs()}',
+                              ),
+                              label: '${shift < 0 ? '-' : '+'}${shift.abs()}분',
+                              p: p,
+                              onPressed: () => unawaited(
+                                _applyQuickTimingUpdate(
+                                  item,
+                                  shiftMinutes: shift,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                      Text(
+                        s.t('소요 시간 빠르게 조정', 'Quick duration'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: p.muted,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final duration in const [30, 60, 90])
+                            _quickTimingChip(
+                              key: ValueKey(
+                                'schedule-inspector-duration-$duration',
+                              ),
+                              label: '$duration분',
+                              p: p,
+                              onPressed: () => unawaited(
+                                _applyQuickTimingUpdate(
+                                  item,
+                                  durationMin: duration,
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
                       // 1-tap 4-status switcher
                       Text(
                         s.t('상태 변경', 'Change status'),
@@ -3247,10 +3561,12 @@ class _BotScheduleInspectorSheetState
                                     ),
                                     style: FilledButton.styleFrom(
                                       minimumSize: const Size(48, 48),
-                                      backgroundColor:
-                                          p.statusToken('deferred').solidFill,
-                                      foregroundColor:
-                                          p.statusToken('deferred').solidInk,
+                                      backgroundColor: p
+                                          .statusToken('deferred')
+                                          .solidFill,
+                                      foregroundColor: p
+                                          .statusToken('deferred')
+                                          .solidInk,
                                     ),
                                     onPressed: _saving
                                         ? null
@@ -3349,7 +3665,9 @@ class _BotScheduleInspectorSheetState
                         children: [
                           Expanded(
                             child: OutlinedButton.icon(
-                              key: const ValueKey('schedule-inspector-edit-btn'),
+                              key: const ValueKey(
+                                'schedule-inspector-edit-btn',
+                              ),
                               style: OutlinedButton.styleFrom(
                                 minimumSize: const Size(48, 48),
                                 foregroundColor: p.ink,
@@ -3405,7 +3723,8 @@ class _BotScheduleInspectorSheetState
     required String status,
   }) {
     final token = p.statusToken(status);
-    final selected = item.status == status && !(status != 'deferred' && _showDeferForm);
+    final selected =
+        item.status == status && !(status != 'deferred' && _showDeferForm);
     final label = status == 'deferred'
         ? '↪ ${_statusLabel(s, status)}'
         : _statusLabel(s, status);
@@ -3493,6 +3812,12 @@ class _BotScheduleFormSheet extends StatefulWidget {
     required this.existingThemes,
     required this.initialDate,
     this.existing,
+    this.initialTaskId,
+    this.initialTitle,
+    this.initialTheme,
+    this.initialWhy,
+    this.initialBotId,
+    this.roomId,
   });
 
   final HubController controller;
@@ -3500,6 +3825,12 @@ class _BotScheduleFormSheet extends StatefulWidget {
   final List<String> existingThemes;
   final DateTime initialDate;
   final BotScheduleItem? existing;
+  final int? initialTaskId;
+  final String? initialTitle;
+  final String? initialTheme;
+  final String? initialWhy;
+  final String? initialBotId;
+  final String? roomId;
 
   @override
   State<_BotScheduleFormSheet> createState() => _BotScheduleFormSheetState();
@@ -3524,27 +3855,28 @@ class _BotScheduleFormSheetState extends State<_BotScheduleFormSheet> {
   void initState() {
     super.initState();
     final existing = widget.existing;
+    final requestedBotId = widget.initialBotId?.trim();
     _botId =
         existing?.botId ??
-        (widget.bots.isNotEmpty ? widget.bots.first.id : '');
-    _themeCtrl = TextEditingController(text: existing?.theme ?? '');
-    _titleCtrl = TextEditingController(text: existing?.title ?? '');
-    _whyCtrl = TextEditingController(text: existing?.why ?? '');
+        (requestedBotId != null && requestedBotId.isNotEmpty
+            ? requestedBotId
+            : (widget.bots.isNotEmpty ? widget.bots.first.id : ''));
+    _themeCtrl = TextEditingController(
+      text: existing?.theme ?? widget.initialTheme ?? '',
+    );
+    _titleCtrl = TextEditingController(
+      text: existing?.title ?? widget.initialTitle ?? '',
+    );
+    _whyCtrl = TextEditingController(
+      text: existing?.why ?? widget.initialWhy ?? '',
+    );
     _durationCtrl = TextEditingController(
       text: (existing?.durationMin ?? 60).toString(),
     );
     _deferReasonCtrl = TextEditingController(text: existing?.deferReason ?? '');
     _detailsCtrl = TextEditingController(text: existing?.details ?? '');
 
-    final baseDt =
-        existing?.scheduledAtLocal ??
-        DateTime(
-          widget.initialDate.year,
-          widget.initialDate.month,
-          widget.initialDate.day,
-          DateTime.now().hour + 1,
-          0,
-        );
+    final baseDt = existing?.scheduledAtLocal ?? widget.initialDate;
     _date = DateTime(baseDt.year, baseDt.month, baseDt.day);
     _time = TimeOfDay(hour: baseDt.hour, minute: baseDt.minute);
     _status = existing?.status ?? 'pending';
@@ -3559,6 +3891,35 @@ class _BotScheduleFormSheetState extends State<_BotScheduleFormSheet> {
     _deferReasonCtrl.dispose();
     _detailsCtrl.dispose();
     super.dispose();
+  }
+
+  void _setStartDateTime(DateTime value) {
+    setState(() {
+      _date = DateTime(value.year, value.month, value.day);
+      _time = TimeOfDay(hour: value.hour, minute: value.minute);
+    });
+  }
+
+  Widget _formQuickChip({
+    required Key key,
+    required String label,
+    required VoidCallback onPressed,
+    required _KlicPalette p,
+  }) {
+    return SizedBox(
+      height: 48,
+      child: OutlinedButton(
+        key: key,
+        style: OutlinedButton.styleFrom(
+          minimumSize: const Size(48, 48),
+          foregroundColor: p.ink,
+          side: BorderSide(color: p.border),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
+        ),
+        onPressed: onPressed,
+        child: Text(label, maxLines: 1),
+      ),
+    );
   }
 
   Future<void> _submit() async {
@@ -3608,6 +3969,8 @@ class _BotScheduleFormSheetState extends State<_BotScheduleFormSheet> {
               ? _deferReasonCtrl.text.trim()
               : '',
           details: _detailsCtrl.text.trim(),
+          taskId: widget.initialTaskId,
+          roomId: widget.roomId,
         );
       } else {
         saved = await widget.controller.updateBotSchedule(
@@ -3712,8 +4075,9 @@ class _BotScheduleFormSheetState extends State<_BotScheduleFormSheet> {
                     // Bot dropdown
                     DropdownButtonFormField<String>(
                       key: const ValueKey('schedule-form-bot-dropdown'),
-                      initialValue:
-                          botChoices.any((b) => b.id == _botId) ? _botId : null,
+                      initialValue: botChoices.any((b) => b.id == _botId)
+                          ? _botId
+                          : null,
                       decoration: InputDecoration(
                         labelText: s.t('담당 봇', 'Assigned bot'),
                         filled: true,
@@ -3819,6 +4183,58 @@ class _BotScheduleFormSheetState extends State<_BotScheduleFormSheet> {
                           : null,
                     ),
                     const SizedBox(height: 12),
+                    if (widget.existing == null) ...[
+                      Text(
+                        s.t('빠른 시작 시간', 'Quick start time'),
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w700,
+                          color: p.muted,
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          _formQuickChip(
+                            key: const ValueKey('schedule-preset-plus-30m'),
+                            label: s.t('+30분', '+30 min'),
+                            p: p,
+                            onPressed: () => _setStartDateTime(
+                              DateTime.now().add(const Duration(minutes: 30)),
+                            ),
+                          ),
+                          _formQuickChip(
+                            key: const ValueKey('schedule-preset-plus-1h'),
+                            label: s.t('+1시간', '+1 hour'),
+                            p: p,
+                            onPressed: () => _setStartDateTime(
+                              DateTime.now().add(const Duration(hours: 1)),
+                            ),
+                          ),
+                          _formQuickChip(
+                            key: const ValueKey('schedule-preset-tomorrow-9am'),
+                            label: s.t('내일 09:00', 'Tomorrow 09:00'),
+                            p: p,
+                            onPressed: () {
+                              final tomorrow = DateTime.now().add(
+                                const Duration(days: 1),
+                              );
+                              _setStartDateTime(
+                                DateTime(
+                                  tomorrow.year,
+                                  tomorrow.month,
+                                  tomorrow.day,
+                                  9,
+                                ),
+                              );
+                            },
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 12),
+                    ],
                     // Date & Time pickers
                     Row(
                       children: [
@@ -3882,59 +4298,49 @@ class _BotScheduleFormSheetState extends State<_BotScheduleFormSheet> {
                     ),
                     const SizedBox(height: 12),
                     // Duration
-                    Row(
+                    TextFormField(
+                      key: const ValueKey('schedule-form-duration-field'),
+                      controller: _durationCtrl,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      decoration: InputDecoration(
+                        labelText: s.t('소요 시간(분)', 'Duration (minutes)'),
+                        filled: true,
+                        fillColor: p.soft,
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(12),
+                        ),
+                      ),
+                      validator: (v) {
+                        final n = int.tryParse((v ?? '').trim());
+                        if (n == null || n < 15 || n > 1440) {
+                          return '15–1440';
+                        }
+                        return null;
+                      },
+                    ),
+                    const SizedBox(height: 8),
+                    Wrap(
+                      spacing: 6,
+                      runSpacing: 6,
                       children: [
-                        SizedBox(
-                          width: 120,
-                          child: TextFormField(
-                            key: const ValueKey('schedule-form-duration-field'),
-                            controller: _durationCtrl,
-                            keyboardType: TextInputType.number,
-                            inputFormatters: [
-                              FilteringTextInputFormatter.digitsOnly,
-                            ],
-                            decoration: InputDecoration(
-                              labelText: s.t('소요(분)', 'Min'),
-                              filled: true,
-                              fillColor: p.soft,
-                              border: OutlineInputBorder(
-                                borderRadius: BorderRadius.circular(12),
-                              ),
-                            ),
-                            validator: (v) {
-                              final n = int.tryParse((v ?? '').trim());
-                              if (n == null || n < 15 || n > 1440) {
-                                return '15–1440';
-                              }
-                              return null;
-                            },
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(
-                          child: Wrap(
-                            spacing: 6,
-                            runSpacing: 6,
-                            children: [
-                              for (final mins in const [30, 60, 90, 120])
-                                ChoiceChip(
-                                  label: Text(
-                                    '${mins}m',
-                                    style: const TextStyle(
-                                      fontSize: 12,
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                  selected: _durationCtrl.text.trim() == '$mins',
-                                  onSelected: (_) => setState(
-                                    () => _durationCtrl.text = '$mins',
-                                  ),
+                        for (final mins in const [15, 30, 60, 90, 120])
+                          SizedBox(
+                            height: 48,
+                            child: ChoiceChip(
+                              key: ValueKey('schedule-duration-$mins'),
+                              label: Text(
+                                '$mins분',
+                                style: const TextStyle(
+                                  fontSize: 12,
+                                  fontFeatures: [FontFeature.tabularFigures()],
                                 ),
-                            ],
+                              ),
+                              selected: _durationCtrl.text.trim() == '$mins',
+                              onSelected: (_) =>
+                                  setState(() => _durationCtrl.text = '$mins'),
+                            ),
                           ),
-                        ),
                       ],
                     ),
                     const SizedBox(height: 12),

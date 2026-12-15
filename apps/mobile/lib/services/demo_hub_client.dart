@@ -5326,6 +5326,7 @@ class DemoHubApiClient extends HubApiClient {
   @override
   Stream<SseEvent> connectSse({
     Duration idleTimeout = const Duration(seconds: 45),
+    String? lastEventId,
   }) {
     return Stream<SseEvent>.multi((controller) {
       if (_closed) {

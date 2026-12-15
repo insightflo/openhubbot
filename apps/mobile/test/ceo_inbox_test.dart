@@ -91,6 +91,7 @@ class _TestInboxClient extends HubApiClient {
   @override
   Stream<SseEvent> connectSse({
     Duration idleTimeout = const Duration(seconds: 45),
+    String? lastEventId,
   }) {
     return _sseEvents.stream;
   }
@@ -1203,9 +1204,7 @@ void main() {
               expect(inboxInAppBar, findsOneWidget);
               expect(reconnectInAppBar, findsOneWidget);
               expect(
-                tester
-                    .widget<IconButton>(reconnectInAppBar)
-                    .onPressed,
+                tester.widget<IconButton>(reconnectInAppBar).onPressed,
                 isNotNull,
                 reason: 'Reconnect must remain tappable at 360px',
               );

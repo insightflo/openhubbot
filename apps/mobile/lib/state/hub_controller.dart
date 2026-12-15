@@ -110,6 +110,20 @@ class OutboxItem {
   }
 }
 
+class _BufferedSseDelta {
+  const _BufferedSseDelta({required this.event, required this.payload});
+
+  final SseEvent event;
+  final Map<String, dynamic> payload;
+
+  int? get cursor {
+    final raw = payload['cursor'];
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+}
+
 class HubController extends ChangeNotifier {
   HubController({
     HubApiClient Function(HubProfile profile)? clientFactory,
@@ -542,8 +556,19 @@ class HubController extends ChangeNotifier {
   String? get botSchedulesError => _botSchedulesError;
 
   bool _botScheduleRefreshInFlight = false;
+  bool _pendingScheduleReload = false;
+  int _botScheduleLoadGen = 0;
+  int _botScheduleWindowGen = 0;
+  int _scheduleOperationSeq = 0;
   String? _lastScheduleFrom;
   String? _lastScheduleTo;
+
+  /// Last confirmed server schedule rows. `_botSchedules` is the derived,
+  /// immutable server base plus per-operation optimistic overlays.
+  List<BotScheduleItem> _serverBotSchedules = const <BotScheduleItem>[];
+  final Map<String, BotScheduleItem> _scheduleOverlays =
+      <String, BotScheduleItem>{};
+  final Map<int, Future<void>> _scheduleWriteQueues = <int, Future<void>>{};
 
   bool _autoTaskEnabled = false;
   bool get autoTaskEnabled => _autoTaskEnabled;
@@ -630,6 +655,20 @@ class HubController extends ChangeNotifier {
   int _reconnectAttempt = 0;
   int get reconnectAttempt => _reconnectAttempt;
   int _connectionEpoch = 0;
+
+  /// Opaque WHATWG SSE resume ID. This is intentionally separate from the
+  /// numeric delta cursor because brokers may use non-numeric event IDs.
+  String? _lastSseResumeId;
+  int? _lastDeltaCursor;
+  int _snapshotFetchGen = 0;
+  int _snapshotFetchInFlight = 0;
+  bool _deltaResyncInFlight = false;
+  bool _sseResumeHoldActive = false;
+  bool _hasPendingSseResumeId = false;
+  String? _pendingSseResumeId;
+  final List<_BufferedSseDelta> _bufferedSseDeltas = <_BufferedSseDelta>[];
+  bool _sseDeltaBufferOverflowed = false;
+  static const int _maxBufferedSseDeltas = 256;
   bool _foregroundPaused = false;
   bool get isForegroundPaused => _foregroundPaused;
   bool _resumeProbeInFlight = false;
@@ -2409,6 +2448,7 @@ class HubController extends ChangeNotifier {
     await _saveHubs();
     await _loadReadWatermarks(hubId);
     notifyListeners();
+    _resetSseVersionState();
     await connectActiveHub();
   }
 
@@ -2450,6 +2490,7 @@ class HubController extends ChangeNotifier {
       unawaited(_backgroundAlertService.stop());
     }
     _connectionEpoch++;
+    _resetSseVersionState();
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     _sseSub?.cancel();
@@ -3974,6 +4015,7 @@ class HubController extends ChangeNotifier {
     unawaited(_ensureNotificationPermissionOnce());
     await _syncBackgroundAlerts();
     final epoch = ++_connectionEpoch;
+    _resetSseVersionState();
     _reconnectTimer?.cancel();
     _sseSub?.cancel();
     _client?.close();
@@ -4017,10 +4059,10 @@ class HubController extends ChangeNotifier {
     notifyListeners();
 
     try {
-      final snap = await _client!.fetchSnapshot();
-      if (epoch != _connectionEpoch) return;
+      final snap = await _fetchSnapshotGuarded(_client!, epoch);
+      if (snap == null || epoch != _connectionEpoch) return;
       final prevState = _connectionState;
-      _applySnapshot(snap);
+      _applySnapshotAndReplayBufferedSseDeltas(snap, epoch);
       _connectionState = HubConnectionState.live;
       _reconnectAttempt = 0;
       notifyListeners();
@@ -4123,11 +4165,15 @@ class HubController extends ChangeNotifier {
       return;
     }
     final epoch = _connectionEpoch;
+    // Pull-to-refresh/manual resync is a full authoritative reset: stale SSE
+    // resume IDs and delta watermarks must never leak across the new snapshot.
+    _resetSseVersionState();
+    final fetchGen = _beginSnapshotFetch();
     try {
       final snap = await c.fetchSnapshot();
-      if (epoch != _connectionEpoch) return;
+      if (epoch != _connectionEpoch || fetchGen != _snapshotFetchGen) return;
       final prevState = _connectionState;
-      _applySnapshot(snap);
+      _applySnapshotAndReplayBufferedSseDeltas(snap, epoch);
       _lastError = null;
       if (_connectionState == HubConnectionState.error ||
           _connectionState == HubConnectionState.disconnected) {
@@ -4161,6 +4207,8 @@ class HubController extends ChangeNotifier {
         return;
       }
       notifyListeners();
+    } finally {
+      _endSnapshotFetch(fetchGen);
     }
   }
 
@@ -4245,84 +4293,473 @@ class HubController extends ChangeNotifier {
     }
   }
 
+  void _resetSseVersionState() {
+    _lastSseResumeId = null;
+    _lastDeltaCursor = null;
+    _snapshotFetchGen++;
+    _snapshotFetchInFlight = 0;
+    _deltaResyncInFlight = false;
+    _sseResumeHoldActive = false;
+    _hasPendingSseResumeId = false;
+    _pendingSseResumeId = null;
+    _bufferedSseDeltas.clear();
+    _sseDeltaBufferOverflowed = false;
+  }
+
+  void _holdSseResumeId() {
+    _sseResumeHoldActive = true;
+  }
+
+  void _noteSseResumeId(SseEvent event) {
+    final id = event.id;
+    if (id == null) return;
+    final next = id.isEmpty ? null : id;
+    if (_sseResumeHoldActive) {
+      _hasPendingSseResumeId = true;
+      _pendingSseResumeId = next;
+    } else {
+      _lastSseResumeId = next;
+    }
+  }
+
+  void _releaseSseResumeHold() {
+    if (_hasPendingSseResumeId) {
+      _lastSseResumeId = _pendingSseResumeId;
+    }
+    _hasPendingSseResumeId = false;
+    _pendingSseResumeId = null;
+    _sseResumeHoldActive = false;
+  }
+
+  int _beginSnapshotFetch() {
+    final fetchGen = ++_snapshotFetchGen;
+    _snapshotFetchInFlight++;
+    return fetchGen;
+  }
+
+  void _endSnapshotFetch(int fetchGen) {
+    // A reset/hub switch intentionally zeroes the in-flight count for stale
+    // fetches. Only the still-current generation may decrement the live count;
+    // otherwise an older overlapping request could erase a newer fetch's guard.
+    if (fetchGen != _snapshotFetchGen) return;
+    _snapshotFetchInFlight--;
+    if (_snapshotFetchInFlight < 0) _snapshotFetchInFlight = 0;
+  }
+
+  Future<HubSnapshot?> _fetchSnapshotGuarded(
+    HubApiClient client,
+    int epoch,
+  ) async {
+    final fetchGen = _beginSnapshotFetch();
+    try {
+      final snap = await client.fetchSnapshot();
+      if (epoch != _connectionEpoch || fetchGen != _snapshotFetchGen) {
+        return null;
+      }
+      return snap;
+    } finally {
+      _endSnapshotFetch(fetchGen);
+    }
+  }
+
+  /// Applies an authoritative REST snapshot, rebase the incremental SSE
+  /// watermark to the snapshot's server event sequence when present, then
+  /// replays only newer buffered deltas in cursor order.
+  void _applySnapshotAndReplayBufferedSseDeltas(HubSnapshot snap, int epoch) {
+    _applySnapshot(snap);
+    final eventSeq = snap.eventSeq;
+    if (eventSeq != null) {
+      _lastDeltaCursor = eventSeq;
+    }
+    _replayBufferedSseDeltas(epoch);
+  }
+
+  int? _intFromDeltaValue(dynamic raw) {
+    if (raw is num) return raw.toInt();
+    if (raw is String) return int.tryParse(raw.trim());
+    return null;
+  }
+
+  void _upsertTaskFromDelta(TaskItem task) {
+    final next = List<TaskItem>.from(_tasks);
+    final idx = next.indexWhere((row) => row.id == task.id);
+    if (idx >= 0) {
+      next[idx] = task;
+    } else {
+      next.add(task);
+    }
+    _tasks = List<TaskItem>.unmodifiable(next);
+  }
+
+  void _applyTaskPatchFromDelta(Map<String, dynamic> patch) {
+    final id = _intFromDeltaValue(patch['id']);
+    if (id == null || id <= 0) return;
+    TaskItem? base;
+    for (final row in _tasks) {
+      if (row.id == id) {
+        base = row;
+        break;
+      }
+    }
+    if (base == null) return;
+    final rawAssignees = patch['assignees'];
+    final rawResponded = patch['responded'];
+    final updated = base.copyWith(
+      title: patch['title']?.toString(),
+      description: patch['description']?.toString(),
+      status: patch['status']?.toString(),
+      priority: patch['priority']?.toString(),
+      assignees: rawAssignees is List
+          ? rawAssignees.map((e) => e.toString()).toList(growable: false)
+          : null,
+      responded: rawResponded is List
+          ? rawResponded.map((e) => e.toString()).toList(growable: false)
+          : null,
+      roomId: patch['room_id']?.toString(),
+      sourceMessageId: _intFromDeltaValue(patch['source_message_id']),
+      latestMessageId: _intFromDeltaValue(patch['latest_message_id']),
+      latestUpdate: patch['latest_update']?.toString(),
+      createdAt: patch['created_at']?.toString(),
+      updatedAt: patch['updated_at']?.toString(),
+      dueAt: patch['due_at']?.toString(),
+    );
+    _upsertTaskFromDelta(updated);
+  }
+
+  void _removeTaskFromDelta(int id) {
+    _tasks = List<TaskItem>.unmodifiable(
+      _tasks.where((row) => row.id != id).toList(growable: false),
+    );
+  }
+
+  void _applySchedulePatchFromDelta(Map<String, dynamic> patch) {
+    final id = _intFromDeltaValue(patch['id']);
+    if (id == null || id <= 0) return;
+    BotScheduleItem? base;
+    for (final row in _serverBotSchedules) {
+      if (row.id == id) {
+        base = row;
+        break;
+      }
+    }
+    base ??= _botSchedules.cast<BotScheduleItem?>().firstWhere(
+      (row) => row?.id == id,
+      orElse: () => null,
+    );
+    if (base == null) return;
+    final nextStart = patch['scheduled_at']?.toString() ?? base.scheduledAt;
+    final nextDuration =
+        _intFromDeltaValue(patch['duration_min']) ?? base.durationMin;
+    final updated = base.copyWith(
+      botId: patch['bot_id']?.toString(),
+      botName: patch['bot_name']?.toString(),
+      theme: patch['theme']?.toString(),
+      title: patch['title']?.toString(),
+      why: patch['why']?.toString(),
+      details: patch['details']?.toString(),
+      scheduledAt: patch['scheduled_at']?.toString(),
+      endAt: patch.containsKey('end_at')
+          ? patch['end_at']?.toString()
+          : _computedScheduleEndAt(nextStart, nextDuration),
+      durationMin: _intFromDeltaValue(patch['duration_min']),
+      status: patch['status']?.toString(),
+      deferredFrom: patch['deferred_from']?.toString(),
+      deferReason: patch['defer_reason']?.toString(),
+      taskId: _intFromDeltaValue(patch['task_id']),
+      roomId: patch['room_id']?.toString(),
+      updatedAt: patch['updated_at']?.toString(),
+    );
+    _upsertServerBotSchedule(updated);
+  }
+
+  void _applySseDeltaPayload(Map<String, dynamic> payload) {
+    final kind = (payload['kind'] ?? payload['entity'] ?? '')
+        .toString()
+        .trim()
+        .toLowerCase();
+    final op = (payload['op'] ?? 'upsert').toString().trim().toLowerCase();
+    final rawId = _intFromDeltaValue(payload['id']);
+    final isDelete = op == 'delete' || op == 'remove' || op == 'deleted';
+
+    if (kind == 'task' || kind == 'tasks') {
+      if (isDelete && rawId != null) {
+        _removeTaskFromDelta(rawId);
+      } else {
+        final rawTask = payload['task'] ?? payload['item'];
+        if (rawTask is Map) {
+          _upsertTaskFromDelta(
+            TaskItem.fromJson(Map<String, dynamic>.from(rawTask)),
+          );
+        } else if (payload['patch'] is Map) {
+          _applyTaskPatchFromDelta(
+            Map<String, dynamic>.from(payload['patch'] as Map),
+          );
+        } else if (rawId != null) {
+          _applyTaskPatchFromDelta(payload);
+        }
+      }
+    } else if (kind == 'schedule' || kind == 'schedules') {
+      if (isDelete && rawId != null) {
+        _removeServerBotSchedule(rawId);
+      } else {
+        final rawSchedule = payload['schedule'] ?? payload['item'];
+        if (rawSchedule is Map) {
+          _upsertServerBotSchedule(
+            BotScheduleItem.fromJson(Map<String, dynamic>.from(rawSchedule)),
+          );
+        } else if (payload['patch'] is Map) {
+          _applySchedulePatchFromDelta(
+            Map<String, dynamic>.from(payload['patch'] as Map),
+          );
+        } else if (rawId != null) {
+          _applySchedulePatchFromDelta(payload);
+        }
+      }
+      // Summary-only schedule mutations must explicitly refresh the visible
+      // schedule window; the summary itself is not row data.
+      if (_botSchedulesLoaded) {
+        if (_botScheduleRefreshInFlight) {
+          _pendingScheduleReload = true;
+        } else {
+          unawaited(
+            loadBotSchedules(
+              from: _lastScheduleFrom,
+              to: _lastScheduleTo,
+              silent: true,
+            ),
+          );
+        }
+      }
+    } else if (kind == 'message') {
+      final rawMessage =
+          payload['message'] ?? payload['item'] ?? payload['patch'];
+      if (isDelete && rawId != null) {
+        _removeCachedMessageById(rawId);
+      } else if (rawMessage is Map) {
+        final msg = ChatMessage.fromJson(Map<String, dynamic>.from(rawMessage));
+        if (msg.id > 0) _ingestMessages([msg], notifyOnNew: true);
+      }
+    }
+  }
+
+  void _bufferSseDelta(SseEvent event, Map<String, dynamic> payload) {
+    _holdSseResumeId();
+    if (_bufferedSseDeltas.length >= _maxBufferedSseDeltas) {
+      _sseDeltaBufferOverflowed = true;
+    } else {
+      _bufferedSseDeltas.add(_BufferedSseDelta(event: event, payload: payload));
+    }
+    _noteSseResumeId(event);
+  }
+
+  bool _isDuplicateDeltaCursor(int cursor) {
+    final applied = _lastDeltaCursor;
+    return applied != null && cursor <= applied;
+  }
+
+  void _handleDeltaSseEvent(
+    SseEvent event,
+    Map<String, dynamic> payload,
+    int epoch,
+  ) {
+    final cursor = _intFromDeltaValue(payload['cursor']);
+    if (cursor == null) {
+      // Malformed versioned frames are ignored but still resumable by their
+      // opaque SSE ID; they cannot establish a numeric delta watermark.
+      _noteSseResumeId(event);
+      return;
+    }
+    if (_isDuplicateDeltaCursor(cursor)) {
+      _noteSseResumeId(event);
+      return;
+    }
+
+    final contiguous = payload['contiguous'] == true;
+    final appliedCursor = _lastDeltaCursor;
+    final mustBuffer =
+        _snapshotFetchInFlight > 0 ||
+        _deltaResyncInFlight ||
+        _sseDeltaBufferOverflowed;
+    if (mustBuffer) {
+      _bufferSseDelta(event, payload);
+      return;
+    }
+    if (contiguous && appliedCursor != null && cursor > appliedCursor + 1) {
+      _bufferSseDelta(event, payload);
+      unawaited(_resyncSnapshotFromDeltaGap(epoch));
+      return;
+    }
+
+    _applySseDeltaPayload(payload);
+    _lastDeltaCursor = cursor;
+    _noteSseResumeId(event);
+    notifyListeners();
+    // A failed gap resync can leave newer frames buffered. When the missing
+    // frame later arrives through the live stream, immediately drain the buffer
+    // instead of waiting for another full snapshot.
+    if (_bufferedSseDeltas.isNotEmpty &&
+        _snapshotFetchInFlight == 0 &&
+        !_deltaResyncInFlight) {
+      _replayBufferedSseDeltas(epoch);
+    }
+  }
+
+  void _replayBufferedSseDeltas(int epoch) {
+    if (_bufferedSseDeltas.isEmpty) {
+      if (!_sseDeltaBufferOverflowed) _releaseSseResumeHold();
+      return;
+    }
+    final ordered = List<_BufferedSseDelta>.from(_bufferedSseDeltas)
+      ..sort((a, b) => (a.cursor ?? 0).compareTo(b.cursor ?? 0));
+    var replayed = false;
+    var blockedByGap = false;
+    for (final buffered in ordered) {
+      final cursor = buffered.cursor;
+      if (cursor == null) continue;
+      if (_isDuplicateDeltaCursor(cursor)) {
+        _noteSseResumeId(buffered.event);
+        continue;
+      }
+      final contiguous = buffered.payload['contiguous'] == true;
+      final appliedCursor = _lastDeltaCursor;
+      if (contiguous && appliedCursor != null && cursor > appliedCursor + 1) {
+        blockedByGap = true;
+        break;
+      }
+      _applySseDeltaPayload(buffered.payload);
+      _lastDeltaCursor = cursor;
+      _noteSseResumeId(buffered.event);
+      replayed = true;
+    }
+    _bufferedSseDeltas.clear();
+    if (_sseDeltaBufferOverflowed || blockedByGap) {
+      // The buffer cannot prove completeness. Keep the confirmed watermark and
+      // reconnect/refetch from it instead of pretending the catch-up applied.
+      _sseDeltaBufferOverflowed = false;
+      unawaited(_resyncSnapshotFromDeltaGap(epoch));
+      return;
+    }
+    _releaseSseResumeHold();
+    if (replayed) notifyListeners();
+  }
+
+  Future<void> _resyncSnapshotFromDeltaGap(int epoch) async {
+    if (_deltaResyncInFlight || epoch != _connectionEpoch) return;
+    final client = _client;
+    if (client == null) return;
+    _deltaResyncInFlight = true;
+    _holdSseResumeId();
+    var accepted = false;
+    try {
+      final snap = await _fetchSnapshotGuarded(client, epoch);
+      if (snap == null || epoch != _connectionEpoch) {
+        return;
+      }
+      accepted = true;
+      _deltaResyncInFlight = false;
+      _applySnapshotAndReplayBufferedSseDeltas(snap, epoch);
+      notifyListeners();
+    } catch (_) {
+      // A failed resync is not a confirmed watermark: neither the opaque
+      // resume ID nor the numeric cursor advances. Reconnect from the last
+      // confirmed state instead of marking refresh() completion as success.
+      if (epoch == _connectionEpoch) {
+        _scheduleReconnect(epoch);
+      }
+    } finally {
+      if (!accepted) _deltaResyncInFlight = false;
+    }
+  }
+
+  void _handleSseEvent(SseEvent event, int epoch) {
+    if (epoch != _connectionEpoch) return;
+    final prevState = _connectionState;
+    _connectionState = HubConnectionState.live;
+    _reconnectAttempt = 0;
+    if (prevState != HubConnectionState.live && _outboxItems.isNotEmpty) {
+      unawaited(flushOutbox());
+    }
+    final payload = event.jsonData;
+    if (payload == null) {
+      _noteSseResumeId(event);
+      return;
+    }
+    if (event.event == 'delta') {
+      _handleDeltaSseEvent(event, payload, epoch);
+      return;
+    }
+
+    if (event.event == 'snapshot') {
+      _applySnapshot(HubSnapshot.fromJson(payload));
+      notifyListeners();
+    } else if (event.event == 'message') {
+      final msg = ChatMessage.fromJson(payload);
+      if (msg.id > 0) {
+        _ingestMessages([msg], notifyOnNew: true);
+        notifyListeners();
+      }
+    } else if (event.event == 'message_deleted') {
+      final rawId = payload['id'] ?? payload['message_id'];
+      final id = rawId is num ? rawId.toInt() : null;
+      if (id != null) {
+        final rawRoomId = payload['room_id'];
+        if (rawRoomId is String && rawRoomId.trim().isNotEmpty) {
+          final roomKey = normalizeRoomId(rawRoomId);
+          final bucket = _roomMessages[roomKey];
+          if (bucket != null && bucket.any((m) => m.id == id)) {
+            _roomMessages[roomKey] = bucket.where((m) => m.id != id).toList();
+          }
+        } else {
+          _removeCachedMessageById(id);
+        }
+        notifyListeners();
+      }
+    } else if (event.event == 'message_delivered') {
+      final ids = <int>{};
+      final rawIds = payload['ids'];
+      if (rawIds is List) {
+        for (final raw in rawIds) {
+          if (raw is num) ids.add(raw.toInt());
+        }
+      }
+      final rawSingle = payload['id'] ?? payload['message_id'];
+      if (rawSingle is num) ids.add(rawSingle.toInt());
+      if (ids.isNotEmpty) {
+        _markCachedMessagesDelivered(ids);
+        notifyListeners();
+      }
+    }
+    _noteSseResumeId(event);
+  }
+
   void _startSse(int epoch) {
     final c = _client;
     if (c == null || epoch != _connectionEpoch || _foregroundPaused) return;
     _sseSub?.cancel();
-    _sseSub = c.connectSse().listen(
-      (event) {
-        if (epoch != _connectionEpoch) return;
-        final prevState = _connectionState;
-        _connectionState = HubConnectionState.live;
-        _reconnectAttempt = 0;
-        if (prevState != HubConnectionState.live && _outboxItems.isNotEmpty) {
-          unawaited(flushOutbox());
-        }
-        final payload = event.jsonData;
-        if (payload == null) return;
-        if (event.event == 'snapshot') {
-          _applySnapshot(HubSnapshot.fromJson(payload));
-          notifyListeners();
-        } else if (event.event == 'message') {
-          final msg = ChatMessage.fromJson(payload);
-          if (msg.id > 0) {
-            _ingestMessages([msg], notifyOnNew: true);
-            notifyListeners();
-          }
-        } else if (event.event == 'message_deleted') {
-          final rawId = payload['id'] ?? payload['message_id'];
-          final id = rawId is num ? rawId.toInt() : null;
-          if (id != null) {
-            final rawRoomId = payload['room_id'];
-            if (rawRoomId is String && rawRoomId.trim().isNotEmpty) {
-              final roomKey = normalizeRoomId(rawRoomId);
-              final bucket = _roomMessages[roomKey];
-              if (bucket != null && bucket.any((m) => m.id == id)) {
-                _roomMessages[roomKey] = bucket
-                    .where((m) => m.id != id)
-                    .toList();
-              }
-            } else {
-              _removeCachedMessageById(id);
+    _sseSub = c
+        .connectSse(lastEventId: _lastSseResumeId)
+        .listen(
+          (event) => _handleSseEvent(event, epoch),
+          onError: (Object err) {
+            if (epoch != _connectionEpoch) return;
+            _lastError = err is HubApiException ? err.message : err.toString();
+            _lastAuthGate = err is HubApiException
+                ? err.authGate
+                : AuthGateType.none;
+            if (err is HubApiException && err.isAuthGate) {
+              _reconnectTimer?.cancel();
+              _connectionState = HubConnectionState.error;
+              notifyListeners();
+              return;
             }
-            notifyListeners();
-          }
-        } else if (event.event == 'message_delivered') {
-          final ids = <int>{};
-          final rawIds = payload['ids'];
-          if (rawIds is List) {
-            for (final raw in rawIds) {
-              if (raw is num) ids.add(raw.toInt());
-            }
-          }
-          final rawSingle = payload['id'] ?? payload['message_id'];
-          if (rawSingle is num) ids.add(rawSingle.toInt());
-          if (ids.isNotEmpty) {
-            _markCachedMessagesDelivered(ids);
-            notifyListeners();
-          }
-        }
-      },
-      onError: (Object err) {
-        if (epoch != _connectionEpoch) return;
-        _lastError = err is HubApiException ? err.message : err.toString();
-        _lastAuthGate = err is HubApiException
-            ? err.authGate
-            : AuthGateType.none;
-        if (err is HubApiException && err.isAuthGate) {
-          _reconnectTimer?.cancel();
-          _connectionState = HubConnectionState.error;
-          notifyListeners();
-          return;
-        }
-        _scheduleReconnect(epoch);
-      },
-      onDone: () {
-        if (epoch != _connectionEpoch) return;
-        _scheduleReconnect(epoch);
-      },
-      cancelOnError: true,
-    );
+            _scheduleReconnect(epoch);
+          },
+          onDone: () {
+            if (epoch != _connectionEpoch) return;
+            _scheduleReconnect(epoch);
+          },
+          cancelOnError: true,
+        );
   }
 
   void _scheduleReconnect(int epoch) {
@@ -4348,9 +4785,11 @@ class HubController extends ChangeNotifier {
         return;
       }
       try {
-        final snap = await _client!.fetchSnapshot();
-        if (epoch != _connectionEpoch || _foregroundPaused) return;
-        _applySnapshot(snap);
+        final snap = await _fetchSnapshotGuarded(_client!, epoch);
+        if (snap == null || epoch != _connectionEpoch || _foregroundPaused) {
+          return;
+        }
+        _applySnapshotAndReplayBufferedSseDeltas(snap, epoch);
         _lastError = null;
         // Keep state in `reconnecting` until SSE actually delivers a valid
         // frame so a broken/redirected SSE stream never blinks LIVE<->retry.
@@ -4826,6 +5265,19 @@ class HubController extends ChangeNotifier {
 
     if (resolved.isNotEmpty) return resolved;
     return pool.where((b) => poolIds.contains(b.id)).map((b) => b.id).toList();
+  }
+
+  Future<List<HumanApproval>> refreshApprovals({String status = 'all'}) async {
+    final client = _client;
+    if (client == null || _disposed) return const <HumanApproval>[];
+    final epoch = _connectionEpoch;
+    final approvals = await client.fetchApprovals(status: status);
+    if (_disposed || epoch != _connectionEpoch || !identical(client, _client)) {
+      return const <HumanApproval>[];
+    }
+    _approvals = List<HumanApproval>.unmodifiable(approvals);
+    notifyListeners();
+    return approvals;
   }
 
   Future<HumanApproval> decideApproval(
@@ -5342,6 +5794,9 @@ class HubController extends ChangeNotifier {
 
   void _resetBotScheduleState() {
     _schedulesSummary = null;
+    _serverBotSchedules = const <BotScheduleItem>[];
+    _scheduleOverlays.clear();
+    _scheduleWriteQueues.clear();
     _botSchedules = const <BotScheduleItem>[];
     _botScheduleBots = const <BotScheduleBotLane>[];
     _botScheduleCounts = const BotSchedulesSummary.empty();
@@ -5351,6 +5806,9 @@ class HubController extends ChangeNotifier {
     _botSchedulesLoaded = false;
     _botSchedulesError = null;
     _botScheduleRefreshInFlight = false;
+    _pendingScheduleReload = false;
+    _botScheduleLoadGen++;
+    _botScheduleWindowGen++;
     _lastScheduleFrom = null;
     _lastScheduleTo = null;
   }
@@ -5385,6 +5843,121 @@ class HubController extends ChangeNotifier {
     );
   }
 
+  void _sortBotSchedules(List<BotScheduleItem> rows) {
+    rows.sort((a, b) {
+      final cmp = a.scheduledAt.compareTo(b.scheduledAt);
+      return cmp != 0 ? cmp : a.id.compareTo(b.id);
+    });
+  }
+
+  List<BotScheduleItem> _applyScheduleOverlays(
+    List<BotScheduleItem> serverRows,
+    Map<String, BotScheduleItem> overlays,
+  ) {
+    final rows = List<BotScheduleItem>.from(serverRows);
+    for (final overlay in overlays.values) {
+      final idx = rows.indexWhere((row) => row.id == overlay.id);
+      if (idx >= 0) {
+        rows[idx] = overlay;
+      } else {
+        rows.add(overlay);
+      }
+    }
+    _sortBotSchedules(rows);
+    return List<BotScheduleItem>.unmodifiable(rows);
+  }
+
+  void _rebuildBotScheduleView({String? updatedAt}) {
+    final rows = _applyScheduleOverlays(_serverBotSchedules, _scheduleOverlays);
+    _botSchedules = rows;
+    _botScheduleCounts = _recountLocalSchedules(rows, updatedAt: updatedAt);
+    final themes =
+        rows
+            .map((row) => row.theme.trim())
+            .where((theme) => theme.isNotEmpty)
+            .toSet()
+            .toList()
+          ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    _botScheduleThemes = List<String>.unmodifiable(themes);
+  }
+
+  void _replaceServerBotSchedules(
+    List<BotScheduleItem> rows, {
+    String? updatedAt,
+  }) {
+    final next = List<BotScheduleItem>.from(rows);
+    _sortBotSchedules(next);
+    _serverBotSchedules = List<BotScheduleItem>.unmodifiable(next);
+    _rebuildBotScheduleView(updatedAt: updatedAt);
+  }
+
+  void _upsertServerBotSchedule(BotScheduleItem item) {
+    final next = List<BotScheduleItem>.from(_serverBotSchedules);
+    final idx = next.indexWhere((row) => row.id == item.id);
+    if (idx >= 0) {
+      next[idx] = item;
+    } else {
+      next.add(item);
+    }
+    _sortBotSchedules(next);
+    _serverBotSchedules = List<BotScheduleItem>.unmodifiable(next);
+    _rebuildBotScheduleView(updatedAt: item.updatedAt);
+  }
+
+  void _removeServerBotSchedule(int scheduleId) {
+    final next = _serverBotSchedules
+        .where((row) => row.id != scheduleId)
+        .toList(growable: false);
+    _serverBotSchedules = List<BotScheduleItem>.unmodifiable(next);
+    _rebuildBotScheduleView();
+  }
+
+  String _computedScheduleEndAt(String scheduledAt, int durationMin) {
+    final start = DateTime.tryParse(scheduledAt);
+    if (start == null) return '';
+    return start
+        .toUtc()
+        .add(Duration(minutes: durationMin.clamp(15, 1440)))
+        .toIso8601String();
+  }
+
+  String _botDisplayNameForSchedule(String botId) {
+    for (final lane in _botScheduleBots) {
+      if (lane.id == botId) return lane.name;
+    }
+    for (final peer in _peers) {
+      if (peer.id == botId) {
+        final display = (peer.displayName ?? peer.alias ?? '').trim();
+        return display.isNotEmpty ? display : botId;
+      }
+    }
+    return botId;
+  }
+
+  Future<T> _serializeScheduleWrite<T>(
+    int scheduleId,
+    Future<T> Function() operation,
+  ) async {
+    final previous = _scheduleWriteQueues[scheduleId];
+    final completer = Completer<void>();
+    _scheduleWriteQueues[scheduleId] = completer.future;
+    if (previous != null) {
+      try {
+        await previous;
+      } catch (_) {
+        // A failed earlier write must not block a newer write for the same row.
+      }
+    }
+    try {
+      return await operation();
+    } finally {
+      completer.complete();
+      if (identical(_scheduleWriteQueues[scheduleId], completer.future)) {
+        _scheduleWriteQueues.remove(scheduleId);
+      }
+    }
+  }
+
   /// Fetches `/api/schedules` for the active hub.
   ///
   /// When [silent] is true (e.g. triggered by an SSE `schedules_summary`
@@ -5404,6 +5977,15 @@ class HubController extends ChangeNotifier {
     final epoch = _connectionEpoch;
     _lastScheduleFrom = from;
     _lastScheduleTo = to;
+    if (_botScheduleRefreshInFlight) {
+      // Never drop a second invalidation that arrives while a window load is
+      // in flight: queue one trailing reload using the latest window args.
+      _pendingScheduleReload = true;
+      return null;
+    }
+    final loadGen = ++_botScheduleLoadGen;
+    if (!silent) _botScheduleWindowGen++;
+    final windowGen = _botScheduleWindowGen;
     _botScheduleRefreshInFlight = true;
     if (!silent) {
       _botSchedulesLoading = true;
@@ -5420,11 +6002,23 @@ class HubController extends ChangeNotifier {
         query: query,
         limit: limit,
       );
-      if (epoch != _connectionEpoch) return null;
-      _botSchedules = resp.schedules;
+      final stale =
+          epoch != _connectionEpoch ||
+          loadGen != _botScheduleLoadGen ||
+          windowGen != _botScheduleWindowGen;
+      if (stale) return null;
+      _replaceServerBotSchedules(
+        resp.schedules,
+        updatedAt: resp.counts.updatedAt,
+      );
       _botScheduleBots = resp.bots;
-      _botScheduleCounts = resp.counts;
-      _botScheduleThemes = resp.themes;
+      if (resp.themes.isNotEmpty) {
+        final themeSet = <String>{..._botScheduleThemes, ...resp.themes};
+        _botScheduleThemes = List<String>.unmodifiable(
+          themeSet.toList()
+            ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())),
+        );
+      }
       _botScheduleTimezone = resp.timezone;
       _botSchedulesLoaded = true;
       _botSchedulesError = null;
@@ -5442,6 +6036,16 @@ class HubController extends ChangeNotifier {
           _botSchedulesLoading = false;
         }
         notifyListeners();
+        if (_pendingScheduleReload) {
+          _pendingScheduleReload = false;
+          unawaited(
+            loadBotSchedules(
+              from: _lastScheduleFrom,
+              to: _lastScheduleTo,
+              silent: true,
+            ),
+          );
+        }
       }
     }
   }
@@ -5470,16 +6074,24 @@ class HubController extends ChangeNotifier {
         strings.t('허브에 연결되지 않았습니다.', 'Not connected to hub.'),
       );
     }
-    final created = await c.createBotSchedule(
-      id: id,
+    final epoch = _connectionEpoch;
+    final windowGen = _botScheduleWindowGen;
+    final opSeq = ++_scheduleOperationSeq;
+    final operationId = 'create-$opSeq';
+    final tempId = -opSeq;
+    final nowIso = DateTime.now().toUtc().toIso8601String();
+    final optimistic = BotScheduleItem(
+      id: tempId,
       botId: botId,
+      botName: _botDisplayNameForSchedule(botId),
       theme: theme,
       title: title,
       why: why,
+      details: details,
       scheduledAt: scheduledAt,
+      endAt: _computedScheduleEndAt(scheduledAt, durationMin),
       durationMin: durationMin,
       status: status,
-      details: details,
       deferredFrom: deferredFrom,
       deferReason: deferReason,
       taskId: taskId,
@@ -5487,41 +6099,63 @@ class HubController extends ChangeNotifier {
       source: source,
       createdBy: createdBy,
       updatedBy: updatedBy,
+      createdAt: nowIso,
+      updatedAt: nowIso,
     );
-    final next = List<BotScheduleItem>.from(_botSchedules);
-    final idx = next.indexWhere((s) => s.id == created.id);
-    if (idx >= 0) {
-      next[idx] = created;
-    } else {
-      next.add(created);
-    }
-    next.sort((a, b) {
-      final cmp = a.scheduledAt.compareTo(b.scheduledAt);
-      return cmp != 0 ? cmp : a.id.compareTo(b.id);
-    });
-    _botSchedules = List<BotScheduleItem>.unmodifiable(next);
-    _botScheduleCounts = _recountLocalSchedules(
-      next,
-      updatedAt: created.updatedAt,
-    );
-    final themeSet = <String>{..._botScheduleThemes};
-    if (created.theme.trim().isNotEmpty) themeSet.add(created.theme.trim());
-    _botScheduleThemes = List<String>.unmodifiable(
-      themeSet.toList()
-        ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase())),
-    );
+    _scheduleOverlays[operationId] = optimistic;
+    _rebuildBotScheduleView(updatedAt: nowIso);
     _botSchedulesLoaded = true;
     notifyListeners();
-    if (_botSchedulesLoaded && !_botScheduleRefreshInFlight) {
-      unawaited(
-        loadBotSchedules(
-          from: _lastScheduleFrom,
-          to: _lastScheduleTo,
-          silent: true,
-        ),
+
+    bool stale() =>
+        epoch != _connectionEpoch || windowGen != _botScheduleWindowGen;
+    try {
+      final created = await c.createBotSchedule(
+        // The negative optimistic row ID is client-local only and is never
+        // forwarded to the broker. 200/201 upserts are reconciled solely by
+        // the authoritative `item.id` returned here.
+        id: id,
+        botId: botId,
+        theme: theme,
+        title: title,
+        why: why,
+        scheduledAt: scheduledAt,
+        durationMin: durationMin,
+        status: status,
+        details: details,
+        deferredFrom: deferredFrom,
+        deferReason: deferReason,
+        taskId: taskId,
+        roomId: roomId,
+        source: source,
+        createdBy: createdBy,
+        updatedBy: updatedBy,
       );
+      if (stale()) return created;
+      _scheduleOverlays.remove(operationId);
+      _upsertServerBotSchedule(created);
+      _botSchedulesLoaded = true;
+      notifyListeners();
+      if (!_botScheduleRefreshInFlight) {
+        unawaited(
+          loadBotSchedules(
+            from: _lastScheduleFrom,
+            to: _lastScheduleTo,
+            silent: true,
+          ),
+        );
+      }
+      return created;
+    } catch (_) {
+      if (!stale()) {
+        // Remove only this operation's overlay. Newer server rows that arrived
+        // through SSE/REST while the write was in flight remain authoritative.
+        _scheduleOverlays.remove(operationId);
+        _rebuildBotScheduleView();
+        notifyListeners();
+      }
+      rethrow;
     }
-    return created;
   }
 
   Future<BotScheduleItem> updateBotSchedule(
@@ -5540,66 +6174,105 @@ class HubController extends ChangeNotifier {
     int? taskId,
     String? roomId,
     String updatedBy = 'human',
-  }) async {
+  }) {
     final c = _client;
     if (c == null) {
       throw HubApiException(
         strings.t('허브에 연결되지 않았습니다.', 'Not connected to hub.'),
       );
     }
-    final updated = await c.updateBotSchedule(
-      scheduleId,
-      botId: botId,
-      theme: theme,
-      title: title,
-      why: why,
-      details: details,
-      scheduledAt: scheduledAt,
-      durationMin: durationMin,
-      status: status,
-      deferredFrom: deferredFrom,
-      clearDeferredFrom: clearDeferredFrom,
-      deferReason: deferReason,
-      taskId: taskId,
-      roomId: roomId,
-      updatedBy: updatedBy,
-    );
-    final next = List<BotScheduleItem>.from(_botSchedules);
-    final idx = next.indexWhere((s) => s.id == updated.id);
-    if (idx >= 0) {
-      next[idx] = updated;
-    } else {
-      next.add(updated);
-    }
-    next.sort((a, b) {
-      final cmp = a.scheduledAt.compareTo(b.scheduledAt);
-      return cmp != 0 ? cmp : a.id.compareTo(b.id);
+    return _serializeScheduleWrite(scheduleId, () async {
+      final epoch = _connectionEpoch;
+      final windowGen = _botScheduleWindowGen;
+      final opSeq = ++_scheduleOperationSeq;
+      final operationId = 'patch-$scheduleId-$opSeq';
+      BotScheduleItem? base;
+      for (final row in _botSchedules) {
+        if (row.id == scheduleId) {
+          base = row;
+          break;
+        }
+      }
+      if (base != null) {
+        final nextStart = scheduledAt ?? base.scheduledAt;
+        final nextDuration = durationMin ?? base.durationMin;
+        final overlay = base.copyWith(
+          botId: botId,
+          botName: botId != null ? _botDisplayNameForSchedule(botId) : null,
+          theme: theme,
+          title: title,
+          why: why,
+          details: details,
+          scheduledAt: scheduledAt,
+          endAt: _computedScheduleEndAt(nextStart, nextDuration),
+          durationMin: durationMin,
+          status: status,
+          deferredFrom: deferredFrom,
+          clearDeferredFrom: clearDeferredFrom,
+          deferReason: deferReason,
+          taskId: taskId,
+          roomId: roomId,
+          updatedBy: updatedBy,
+          updatedAt: DateTime.now().toUtc().toIso8601String(),
+        );
+        _scheduleOverlays[operationId] = overlay;
+        _rebuildBotScheduleView(updatedAt: overlay.updatedAt);
+        notifyListeners();
+      }
+
+      bool stale() =>
+          epoch != _connectionEpoch || windowGen != _botScheduleWindowGen;
+      try {
+        final updated = await c.updateBotSchedule(
+          scheduleId,
+          botId: botId,
+          theme: theme,
+          title: title,
+          why: why,
+          details: details,
+          scheduledAt: scheduledAt,
+          durationMin: durationMin,
+          status: status,
+          deferredFrom: deferredFrom,
+          clearDeferredFrom: clearDeferredFrom,
+          deferReason: deferReason,
+          taskId: taskId,
+          roomId: roomId,
+          updatedBy: updatedBy,
+        );
+        if (stale()) return updated;
+        _scheduleOverlays.remove(operationId);
+        _upsertServerBotSchedule(updated);
+        notifyListeners();
+        if (!_botScheduleRefreshInFlight) {
+          unawaited(
+            loadBotSchedules(
+              from: _lastScheduleFrom,
+              to: _lastScheduleTo,
+              silent: true,
+            ),
+          );
+        }
+        return updated;
+      } catch (_) {
+        if (!stale()) {
+          _scheduleOverlays.remove(operationId);
+          _rebuildBotScheduleView();
+          notifyListeners();
+        }
+        rethrow;
+      }
     });
-    _botSchedules = List<BotScheduleItem>.unmodifiable(next);
-    _botScheduleCounts = _recountLocalSchedules(
-      next,
-      updatedAt: updated.updatedAt,
-    );
-    notifyListeners();
-    if (_botSchedulesLoaded && !_botScheduleRefreshInFlight) {
-      unawaited(
-        loadBotSchedules(
-          from: _lastScheduleFrom,
-          to: _lastScheduleTo,
-          silent: true,
-        ),
-      );
-    }
-    return updated;
   }
 
   Future<void> deleteBotSchedule(int scheduleId) async {
     final c = _client;
     if (c == null) return;
+    final epoch = _connectionEpoch;
+    final windowGen = _botScheduleWindowGen;
     await c.deleteBotSchedule(scheduleId);
-    final next = _botSchedules.where((s) => s.id != scheduleId).toList();
-    _botSchedules = List<BotScheduleItem>.unmodifiable(next);
-    _botScheduleCounts = _recountLocalSchedules(next);
+    if (epoch != _connectionEpoch || windowGen != _botScheduleWindowGen) return;
+    _removeServerBotSchedule(scheduleId);
     notifyListeners();
     if (_botSchedulesLoaded && !_botScheduleRefreshInFlight) {
       unawaited(

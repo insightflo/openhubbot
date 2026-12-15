@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/workspace_route.dart';
 import '../state/hub_controller.dart';
 import '../theme/app_theme.dart';
 import '../widgets/app_sheet.dart';
@@ -24,6 +25,8 @@ const String _kTaskTemplatesPrefKey = 'peers_bridge.taskTemplates';
 enum _BoardSort { newest, priority, status }
 
 enum _BoardGroupBy { status, priority, assignee }
+
+enum _BoardOverflowAction { copyLink }
 
 /// A parsed Markdown checklist item extracted from a task description.
 class TaskChecklistItem {
@@ -319,11 +322,38 @@ class _SavedBoardPreset {
 }
 
 /// One-shot deep-link request consumed by [BoardTab].
+///
+/// The first two fields are the original pre-A11 contract; all filter and
+/// schedule route fields are optional additions so existing callers remain
+/// source-compatible.
 class BoardNavigationIntent {
-  const BoardNavigationIntent({this.taskId, this.openScheduleMode = false});
+  const BoardNavigationIntent({
+    this.taskId,
+    this.openScheduleMode = false,
+    this.status,
+    this.priority,
+    this.assignee,
+    this.query,
+    this.sort,
+    this.view,
+    this.scheduleDate,
+    this.scheduleBotId,
+    this.scheduleStatus,
+    this.scheduleId,
+  });
 
   final int? taskId;
   final bool openScheduleMode;
+  final String? status;
+  final String? priority;
+  final String? assignee;
+  final String? query;
+  final String? sort;
+  final String? view;
+  final String? scheduleDate;
+  final String? scheduleBotId;
+  final String? scheduleStatus;
+  final int? scheduleId;
 }
 
 class BoardTab extends StatefulWidget {
@@ -353,6 +383,15 @@ class _BoardTabState extends State<BoardTab> {
   String _hasSubtasksFilter = 'all';
   String _ageFilter = 'any';
   String _viewMode = 'board';
+  int _viewPreferenceVersion = 0;
+  String _queryFilter = '';
+  String? _scheduleRouteDate;
+  String? _scheduleRouteBotId;
+  String? _scheduleRouteStatus;
+  String? _scheduleRouteQuery;
+  String? _scheduleRouteView;
+  int? _scheduleRouteId;
+  int _scheduleRouteVersion = 0;
   _BoardGroupBy _groupBy = _BoardGroupBy.status;
   final Set<String> _collapsedLanes = <String>{};
   _BoardSort _sortBy = _BoardSort.newest;
@@ -387,41 +426,83 @@ class _BoardTabState extends State<BoardTab> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (!mounted) return;
       if (intent.openScheduleMode) {
-        if (_boardMode != 'schedule') {
-          setState(() => _boardMode = 'schedule');
-        }
+        setState(() {
+          _boardMode = 'schedule';
+          _scheduleRouteDate = intent.scheduleDate;
+          _scheduleRouteBotId = intent.scheduleBotId;
+          _scheduleRouteStatus = intent.scheduleStatus;
+          _scheduleRouteQuery = intent.query;
+          _scheduleRouteView = intent.view;
+          _scheduleRouteId = intent.scheduleId;
+          _scheduleRouteVersion++;
+        });
         return;
       }
-      final taskId = intent.taskId;
-      if (taskId == null) return;
-      if (_boardMode != 'tasks') {
-        setState(() => _boardMode = 'tasks');
-      }
-      TaskItem? match;
-      for (final task in widget.controller.tasks) {
-        if (task.id == taskId) {
-          match = task;
-          break;
+
+      setState(() {
+        _boardMode = 'tasks';
+        if (intent.status != null) _statusFilter = intent.status!;
+        if (intent.priority != null) {
+          _priorityFilter = intent.priority!;
+          _highPriorityOnly = intent.priority == 'high';
         }
+        if (intent.assignee != null) _assigneeFilter = intent.assignee;
+        if (intent.query != null) _queryFilter = intent.query!.trim();
+        if (intent.sort != null) {
+          for (final sort in _BoardSort.values) {
+            if (sort.name == intent.sort) {
+              _sortBy = sort;
+              break;
+            }
+          }
+        }
+        if (intent.view != null &&
+            const {'board', 'list', 'timeline'}.contains(intent.view)) {
+          _viewMode = intent.view!;
+          _viewPreferenceVersion++;
+        }
+      });
+
+      final taskId = intent.taskId;
+      if (taskId != null) unawaited(_openTaskFromIntent(taskId));
+    });
+  }
+
+  Future<void> _openTaskFromIntent(int taskId) async {
+    TaskItem? match;
+    for (final task in widget.controller.tasks) {
+      if (task.id == taskId) {
+        match = task;
+        break;
       }
-      if (match == null) {
-        final s = AppStrings.of(context, widget.controller);
-        ScaffoldMessenger.of(context)
-          ..hideCurrentSnackBar()
-          ..showSnackBar(
-            SnackBar(
-              content: Text(
-                s.t(
-                  '업무 #$taskId를 현재 스냅샷에서 찾을 수 없습니다.',
-                  'Task #$taskId was not found in the current snapshot.',
-                ),
+    }
+    // `#object=task:<id>` links can point outside the snapshot's current task
+    // window. Resolve those directly instead of falsely reporting absence.
+    if (match == null) {
+      try {
+        match = await widget.controller.client?.fetchTask(taskId);
+      } catch (_) {
+        match = null;
+      }
+    }
+    if (!mounted) return;
+    if (match == null) {
+      final s = AppStrings.of(context, widget.controller);
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              s.t(
+                '업무 #$taskId를 찾을 수 없습니다.',
+                'Task #$taskId could not be found.',
               ),
             ),
-          );
-        return;
-      }
-      unawaited(_showTaskDetailSheet(match));
-    });
+          ),
+        );
+      return;
+    }
+    unawaited(_showTaskDetailSheet(match));
   }
 
   @override
@@ -432,6 +513,7 @@ class _BoardTabState extends State<BoardTab> {
   }
 
   Future<void> _loadBoardPrefs() async {
+    final versionAtLoad = _viewPreferenceVersion;
     try {
       final prefs = await SharedPreferences.getInstance();
       final savedView = prefs.getString(_kBoardViewPrefKey);
@@ -450,9 +532,10 @@ class _BoardTabState extends State<BoardTab> {
       }
       if (!mounted) return;
       setState(() {
-        if (savedView == 'board' ||
-            savedView == 'list' ||
-            savedView == 'timeline') {
+        if (versionAtLoad == _viewPreferenceVersion &&
+            (savedView == 'board' ||
+                savedView == 'list' ||
+                savedView == 'timeline')) {
           _viewMode = savedView!;
         }
         if (savedGroupBy != null) {
@@ -477,6 +560,7 @@ class _BoardTabState extends State<BoardTab> {
       'list' => 'timeline',
       _ => 'board',
     };
+    _viewPreferenceVersion++;
     setState(() => _viewMode = next);
     try {
       final prefs = await SharedPreferences.getInstance();
@@ -1304,6 +1388,28 @@ class _BoardTabState extends State<BoardTab> {
     }
   }
 
+  String _currentBoardLink() {
+    return WorkspaceRoute.board(
+      status: _statusFilter == 'all' ? null : _statusFilter,
+      priority: _priorityFilter == 'all' ? null : _priorityFilter,
+      assignee: _assigneeFilter,
+      query: _queryFilter.trim().isEmpty ? null : _queryFilter.trim(),
+      sort: _sortBy == _BoardSort.newest ? null : _sortBy.name,
+      view: _viewMode == 'board' ? null : _viewMode,
+    ).serialize();
+  }
+
+  Future<void> _copyBoardLink(AppStrings s) async {
+    final link = _currentBoardLink();
+    await Clipboard.setData(ClipboardData(text: link));
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(content: Text(s.t('보드 링크를 복사했습니다.', 'Board link copied.'))),
+      );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -1339,7 +1445,7 @@ class _BoardTabState extends State<BoardTab> {
             assignee: _assigneeFilter,
             hasSubtasks: _hasSubtasksFilter,
             age: _ageFilter,
-            query: '',
+            query: _queryFilter.trim().toLowerCase(),
             now: now,
           ),
         )
@@ -1579,6 +1685,13 @@ class _BoardTabState extends State<BoardTab> {
           controller: widget.controller,
           enableLiveNowTimer: widget.enableScheduleLiveTimer,
           leadingModeSwitch: buildModeSwitch(inline: false),
+          routeDate: _scheduleRouteDate,
+          routeBotId: _scheduleRouteBotId,
+          routeStatus: _scheduleRouteStatus,
+          routeQuery: _scheduleRouteQuery,
+          routeView: _scheduleRouteView,
+          routeScheduleId: _scheduleRouteId,
+          routeVersion: _scheduleRouteVersion,
         ),
       );
     }
@@ -1778,6 +1891,42 @@ class _BoardTabState extends State<BoardTab> {
                       color: accentFg,
                     ),
                     onPressed: () => _exportFilteredMarkdown(s, sortedTasks),
+                  ),
+                ),
+                PopupMenuButton<_BoardOverflowAction>(
+                  key: const Key('board-overflow-menu'),
+                  tooltip: s.t('보드 더보기', 'Board options'),
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(AppRadius.md),
+                  ),
+                  onSelected: (value) {
+                    if (value == _BoardOverflowAction.copyLink) {
+                      unawaited(_copyBoardLink(s));
+                    }
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem<_BoardOverflowAction>(
+                      key: const Key('board-copy-link-item'),
+                      value: _BoardOverflowAction.copyLink,
+                      child: KubaiPopupMenuRow(
+                        icon: KubaiIconName.export,
+                        color: accentFg,
+                        label: s.t('링크 복사', 'Copy link'),
+                      ),
+                    ),
+                  ],
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(
+                      minWidth: 48,
+                      minHeight: 48,
+                    ),
+                    child: Center(
+                      child: KubaiDuoIcon(
+                        KubaiIconName.more,
+                        size: 20,
+                        color: accentFg,
+                      ),
+                    ),
                   ),
                 ),
               ],
@@ -4089,6 +4238,63 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
     }
   }
 
+  Future<void> _scheduleTask(TaskItem liveTask, AppStrings s) async {
+    final assignable = assignableScheduleBots(widget.controller);
+    final assignableIds = assignable.map((bot) => bot.id).toSet();
+    final intersectingIds = liveTask.assignees
+        .where(assignableIds.contains)
+        .toList(growable: false);
+    if (intersectingIds.isEmpty) {
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              s.t(
+                '일정을 예약할 수 있는 담당 봇이 없습니다.',
+                'No assigned bot can be scheduled.',
+              ),
+            ),
+          ),
+        );
+      return;
+    }
+    final scheduleBots = assignable
+        .where((bot) => intersectingIds.contains(bot.id))
+        .toList(growable: false);
+    final dueAt = DateTime.tryParse(liveTask.dueAt ?? '')?.toLocal();
+    final saved = await showBotScheduleCreateSheet(
+      context,
+      controller: widget.controller,
+      bots: scheduleBots,
+      initialTaskId: liveTask.id,
+      initialTitle: liveTask.title,
+      initialTheme: s.t('업무 #${liveTask.id}', 'Task #${liveTask.id}'),
+      initialWhy: liveTask.description.trim().isNotEmpty
+          ? liveTask.description.trim()
+          : s.t(
+              '업무 #${liveTask.id} 처리 시간을 확보합니다.',
+              'Reserve focus time for task #${liveTask.id}.',
+            ),
+      initialBotId: intersectingIds.first,
+      initialDate: dueAt ?? DateTime.now().add(const Duration(hours: 1)),
+      roomId: liveTask.roomId,
+    );
+    if (!mounted || saved == null) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          content: Text(
+            s.t(
+              '업무 #${liveTask.id} 일정을 예약했습니다.',
+              'Scheduled task #${liveTask.id}.',
+            ),
+          ),
+        ),
+      );
+  }
+
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context, widget.controller);
@@ -4290,6 +4496,22 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                           : () => _saveChanges(liveTask, s),
                       icon: const Icon(Icons.save_outlined, size: 18),
                       label: Text(s.t('변경사항 저장', 'Save Changes')),
+                    ),
+                    OutlinedButton.icon(
+                      key: const Key('task-detail-schedule-btn'),
+                      style: OutlinedButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                        visualDensity: VisualDensity.standard,
+                      ),
+                      onPressed: savedAssignees.isEmpty
+                          ? null
+                          : () => unawaited(_scheduleTask(liveTask, s)),
+                      icon: Icon(
+                        Icons.event_available_outlined,
+                        size: 17,
+                        color: accentFg,
+                      ),
+                      label: Text(s.t('일정 예약', 'Schedule')),
                     ),
                     if (sourceRoomId.isNotEmpty)
                       OutlinedButton.icon(
