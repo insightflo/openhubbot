@@ -22,6 +22,8 @@ use crate::jobs::{
 };
 use crate::llm::{
     HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
+    SharedUsageAccumulator, UsageReceipt, finish_shared_usage, new_shared_usage_accumulator,
+    record_shared_llm_response, record_shared_tool_calls,
 };
 use crate::redact::SecretRedactor;
 use crate::skills::render_active_skills_section;
@@ -44,7 +46,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
@@ -695,7 +697,7 @@ impl Default for RoutineRunRequest {
 }
 
 /// Outcome returned by the Rust sidecar for one routine run.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RoutineRunResponse {
     pub ok: bool,
     pub started: bool,
@@ -706,6 +708,8 @@ pub struct RoutineRunResponse {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<UsageReceipt>,
 }
 
 /// Per-bot coalescing state for bot-report digestion.
@@ -758,7 +762,7 @@ struct ForegroundSlot {
     token: CancellationToken,
     entered_work_phase: Arc<AtomicBool>,
     completed: Arc<AtomicBool>,
-    handle: Arc<Mutex<Option<JoinHandle<crate::jobs::JobExecutionResult>>>>,
+    handle: Arc<Mutex<Option<JoinHandle<crate::jobs::JobExecutionOutcome>>>>,
     sender_id: String,
     text: String,
 }
@@ -1063,15 +1067,19 @@ fn friendly_detached_error_message(error: &TurnExecutionError) -> String {
     }
 }
 
-fn detached_turn_job_outcome(outcome: &TurnExecutionResult) -> crate::jobs::JobExecutionResult {
-    match outcome {
+fn detached_turn_job_outcome(
+    outcome: &TurnExecutionResult,
+    receipt: Option<UsageReceipt>,
+) -> crate::jobs::JobExecutionOutcome {
+    let result = match outcome {
         Ok(output) => Ok(if output.text.trim().is_empty() {
             "foreground turn completed without immediate text".to_owned()
         } else {
             clip_chars(&output.text, 3000)
         }),
         Err(error) => Err(friendly_detached_error_message(error)),
-    }
+    };
+    crate::jobs::JobExecutionOutcome { result, receipt }
 }
 
 fn is_read_only_action(action: &HubBotAction) -> bool {
@@ -2650,6 +2658,7 @@ async fn run_concise_truncation_retry(
     executed_tool_details: &[String],
     cancellation: CancellationToken,
     context_label: &str,
+    usage: Option<&SharedUsageAccumulator>,
 ) -> Result<Option<String>, LlmError> {
     if cancellation.is_cancelled() {
         return Err(LlmError::Cancelled);
@@ -2657,6 +2666,9 @@ async fn run_concise_truncation_retry(
     let retry_messages = build_truncation_retry_messages(base_messages, executed_tool_details);
     match llm.complete(&retry_messages, &[], None, cancellation).await {
         Ok(retry) => {
+            if let Some(usage) = usage {
+                record_shared_llm_response(usage, &retry);
+            }
             let cleaned = strip_trailing_choice_blocks(&retry.text);
             if !cleaned.trim().is_empty()
                 && !is_suspicious_truncated_fragment(&cleaned, retry.truncated)
@@ -2726,12 +2738,18 @@ async fn complete_with_transient_retry(
     tools: &[LlmToolDef],
     cancellation: &CancellationToken,
     context_label: &str,
+    usage: Option<&SharedUsageAccumulator>,
 ) -> Result<crate::llm::LlmTurnResponse, LlmError> {
     let first = llm
         .complete(messages, tools, None, cancellation.clone())
         .await;
     let error = match first {
-        Ok(response) => return Ok(response),
+        Ok(response) => {
+            if let Some(usage) = usage {
+                record_shared_llm_response(usage, &response);
+            }
+            return Ok(response);
+        }
         Err(error) => error,
     };
     if !is_transient_llm_error(&error) || cancellation.is_cancelled() {
@@ -2747,8 +2765,13 @@ async fn complete_with_transient_retry(
         _ = cancellation.cancelled() => return Err(LlmError::Cancelled),
         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
     }
-    llm.complete(messages, tools, None, cancellation.clone())
-        .await
+    let response = llm
+        .complete(messages, tools, None, cancellation.clone())
+        .await?;
+    if let Some(usage) = usage {
+        record_shared_llm_response(usage, &response);
+    }
+    Ok(response)
 }
 
 fn format_tool_summary_fallback(summaries: &[String]) -> String {
@@ -3149,7 +3172,7 @@ impl HubBotEngine {
                 .await;
             let finished_at = Utc::now().timestamp_millis();
 
-            let record_body = json!({
+            let mut record_body = json!({
                 "trigger": "schedule",
                 "status": resp.status,
                 "notified": resp.notified,
@@ -3159,6 +3182,9 @@ impl HubBotEngine {
                 "finished_at": finished_at,
                 "claim_token": claim_token,
             });
+            if let Some(receipt) = &resp.receipt {
+                record_body["receipt"] = json!(receipt);
+            }
 
             let retry_delays_ms = [500_u64, 1_000_u64];
             let mut last_record_error: Option<String> = None;
@@ -3539,6 +3565,7 @@ impl HubBotEngine {
                 actions: Vec::new(),
                 summary: "LLM config unavailable".to_owned(),
                 job_id: None,
+                receipt: None,
             };
         };
 
@@ -3560,7 +3587,10 @@ impl HubBotEngine {
             .begin_sync_routine_job(job_input)
             .ok()
             .map(|job| job.id);
-        let mut job_guard = SyncRoutineJobGuard::new(self.pool.clone(), job_id);
+        let usage = new_shared_usage_accumulator();
+        let run_started = Instant::now();
+        let mut job_guard =
+            SyncRoutineJobGuard::new(self.pool.clone(), job_id, usage.clone(), run_started);
 
         let mut actions: Vec<String> = Vec::new();
         let cancellation = CancellationToken::new();
@@ -3609,6 +3639,7 @@ impl HubBotEngine {
                     &routine_tools,
                     &cancellation,
                     "routine-tool-round",
+                    Some(&usage),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -3713,6 +3744,7 @@ impl HubBotEngine {
                         });
                         continue;
                     }
+                    record_shared_tool_calls(&usage, 1);
                     let result = execute_broker_action_with_jobs(
                         &action,
                         &self.broker,
@@ -3750,6 +3782,7 @@ impl HubBotEngine {
                     &[],
                     &cancellation,
                     "routine-final-summary",
+                    Some(&usage),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -3764,7 +3797,8 @@ impl HubBotEngine {
             Ok(Ok(text)) => text,
             Ok(Err(error)) => {
                 let summary = clip_chars(&error, 400);
-                job_guard.finish(false, None, Some(&summary), None);
+                let receipt = job_guard.receipt();
+                job_guard.finish(false, None, Some(&summary), None, receipt.clone());
                 return RoutineRunResponse {
                     ok: false,
                     started: true,
@@ -3774,6 +3808,7 @@ impl HubBotEngine {
                     actions,
                     summary,
                     job_id,
+                    receipt: Some(receipt),
                 };
             }
             Err(_) => {
@@ -3785,7 +3820,8 @@ impl HubBotEngine {
                     ),
                     400,
                 );
-                job_guard.finish(false, None, Some(&summary), None);
+                let receipt = job_guard.receipt();
+                job_guard.finish(false, None, Some(&summary), None, receipt.clone());
                 return RoutineRunResponse {
                     ok: false,
                     started: true,
@@ -3795,6 +3831,7 @@ impl HubBotEngine {
                     actions,
                     summary,
                     job_id,
+                    receipt: Some(receipt),
                 };
             }
         };
@@ -3805,7 +3842,8 @@ impl HubBotEngine {
 
         if is_silent && meta.notify_policy != "always" {
             let summary = clip_chars(&format!("{} · 변경 사항 없음", meta.title), 400);
-            job_guard.finish(true, Some(&summary), None, None);
+            let receipt = job_guard.receipt();
+            job_guard.finish(true, Some(&summary), None, None, receipt.clone());
             return RoutineRunResponse {
                 ok: true,
                 started: true,
@@ -3815,6 +3853,7 @@ impl HubBotEngine {
                 actions,
                 summary,
                 job_id,
+                receipt: Some(receipt),
             };
         }
 
@@ -3866,7 +3905,14 @@ impl HubBotEngine {
         };
 
         let summary = clip_chars(&body, 400);
-        job_guard.finish(true, Some(&summary), None, reply_message_id);
+        let receipt = job_guard.receipt();
+        job_guard.finish(
+            true,
+            Some(&summary),
+            None,
+            reply_message_id,
+            receipt.clone(),
+        );
         RoutineRunResponse {
             ok: true,
             started: true,
@@ -3876,6 +3922,7 @@ impl HubBotEngine {
             actions,
             summary,
             job_id,
+            receipt: Some(receipt),
         }
     }
 
@@ -3946,11 +3993,21 @@ impl HubBotEngine {
             let worker_request = request.clone();
             let worker_token = token.clone();
             let worker_entered = Arc::clone(&entered_work_phase);
+            let usage = new_shared_usage_accumulator();
+            let worker_usage = usage.clone();
             let handle = tokio::spawn(async move {
+                let started = Instant::now();
                 let outcome = engine
-                    .execute_turn_request(worker_request, worker_token, worker_entered)
+                    .execute_turn_request(
+                        worker_request,
+                        worker_token,
+                        worker_entered,
+                        worker_usage.clone(),
+                    )
                     .await;
-                detached_turn_job_outcome(&outcome)
+                let receipt =
+                    finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
+                detached_turn_job_outcome(&outcome, Some(receipt))
             });
             match self.pool.register_detached(input, token.clone(), handle) {
                 Ok(job) => {
@@ -3998,12 +4055,21 @@ impl HubBotEngine {
         let worker_token = token.clone();
         let worker_entered = Arc::clone(&entered_work_phase);
         let worker_completed = Arc::clone(&completed);
+        let usage = new_shared_usage_accumulator();
+        let worker_usage = usage.clone();
         let handle = tokio::spawn(async move {
+            let started = Instant::now();
             let outcome = engine
-                .execute_turn_request(worker_request, worker_token, worker_entered)
+                .execute_turn_request(
+                    worker_request,
+                    worker_token,
+                    worker_entered,
+                    worker_usage.clone(),
+                )
                 .await;
             worker_completed.store(true, Ordering::SeqCst);
-            let job_outcome = detached_turn_job_outcome(&outcome);
+            let receipt = finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
+            let job_outcome = detached_turn_job_outcome(&outcome, Some(receipt));
             let _ = result_tx.send(outcome);
             job_outcome
         });
@@ -4241,12 +4307,13 @@ impl HubBotEngine {
         request: HubBotTurnRequest,
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
+        usage: SharedUsageAccumulator,
     ) -> TurnExecutionResult {
         // The soft progress-detach threshold is raced in handle_turn; the
         // turn itself is never aborted on a timer. Voice sanitization stays
         // here (not in the caller) so a detached turn's completion report is
         // always voice-sanitized before it is posted.
-        self.execute_turn_inner(request.clone(), cancellation, entered_work_phase)
+        self.execute_turn_inner(request.clone(), cancellation, entered_work_phase, usage)
             .await
             .map(|mut output| {
                 if request.voice_call {
@@ -4269,6 +4336,7 @@ impl HubBotEngine {
         request: HubBotTurnRequest,
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
+        usage: SharedUsageAccumulator,
     ) -> TurnExecutionResult {
         if cancellation.is_cancelled() {
             return Err(TurnExecutionError::Cancelled);
@@ -4316,6 +4384,7 @@ impl HubBotEngine {
             cancellation,
             entered_work_phase,
             false,
+            usage,
         )
         .await
     }
@@ -4546,6 +4615,7 @@ impl HubBotEngine {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn run_foreground_agent_loop(
         &self,
         request: &HubBotTurnRequest,
@@ -4554,6 +4624,7 @@ impl HubBotEngine {
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
         is_unattended_routine: bool,
+        usage: SharedUsageAccumulator,
     ) -> TurnExecutionResult {
         let peers = parse_peer_infos(&context.peers);
         let llm = self
@@ -4625,6 +4696,7 @@ impl HubBotEngine {
                 &active_tools,
                 &cancellation,
                 "foreground-tool-round",
+                Some(&usage),
             )
             .await
             .map_err(|error| match error {
@@ -4872,6 +4944,7 @@ impl HubBotEngine {
                         }
                         continue;
                     }
+                    record_shared_tool_calls(&usage, group_calls.len());
                     let result = execute_local_brain_action(
                         &action,
                         &self.pool,
@@ -5027,6 +5100,7 @@ impl HubBotEngine {
                             }
                             continue;
                         }
+                        record_shared_tool_calls(&usage, group_calls.len());
                         let result = execute_broker_action_with_jobs(
                             &action,
                             &self.broker,
@@ -5159,6 +5233,7 @@ impl HubBotEngine {
                 // summaries and logs stay stable regardless of completion order.
                 joined_reads.sort_by_key(|(order, _, _, _, _)| *order);
                 for (_, group_calls, action, read_key, result) in joined_reads {
+                    record_shared_tool_calls(&usage, group_calls.len());
                     round_read_executed = round_read_executed.saturating_add(1);
                     non_duplicate_non_confirm_count =
                         non_duplicate_non_confirm_count.saturating_add(1);
@@ -5308,6 +5383,7 @@ impl HubBotEngine {
                 &executed_tool_details,
                 cancellation.clone(),
                 "foreground",
+                Some(&usage),
             )
             .await
             .map_err(|error| match error {
@@ -5345,6 +5421,7 @@ impl HubBotEngine {
                 &[],
                 &cancellation,
                 "foreground-synthesis",
+                Some(&usage),
             )
             .await
             {
@@ -5375,6 +5452,7 @@ impl HubBotEngine {
                     &executed_tool_details,
                     cancellation.clone(),
                     "foreground-synthesis",
+                    Some(&usage),
                 )
                 .await
                 .map_err(|error| match error {
@@ -6038,8 +6116,36 @@ async fn run_background_job(
     runtime: BackgroundRuntime,
     job: HubBotJobRecord,
     cancellation: CancellationToken,
+    steering: mpsc::Receiver<String>,
+    report_context: Option<BotReportTurnContext>,
+) -> crate::jobs::JobExecutionOutcome {
+    let usage = new_shared_usage_accumulator();
+    let started = Instant::now();
+    let result = run_background_job_inner(
+        runtime,
+        job,
+        cancellation,
+        steering,
+        report_context,
+        usage.clone(),
+    )
+    .await;
+    crate::jobs::JobExecutionOutcome {
+        result,
+        receipt: Some(finish_shared_usage(
+            &usage,
+            started.elapsed().as_millis() as u64,
+        )),
+    }
+}
+
+async fn run_background_job_inner(
+    runtime: BackgroundRuntime,
+    job: HubBotJobRecord,
+    cancellation: CancellationToken,
     mut steering: mpsc::Receiver<String>,
     report_context: Option<BotReportTurnContext>,
+    usage: SharedUsageAccumulator,
 ) -> crate::jobs::JobExecutionResult {
     if cancellation.is_cancelled() {
         return Err("cancelled".to_owned());
@@ -6221,6 +6327,7 @@ async fn run_background_job(
             &tools,
             &cancellation,
             "background-tool-round",
+            Some(&usage),
         )
         .await
         {
@@ -6357,6 +6464,7 @@ async fn run_background_job(
                     }
                     continue;
                 }
+                record_shared_tool_calls(&usage, group_calls.len());
                 let result = execute_local_brain_action(
                     &action,
                     &runtime.pool,
@@ -6430,6 +6538,7 @@ async fn run_background_job(
                     }
                     continue;
                 }
+                record_shared_tool_calls(&usage, group_calls.len());
                 let result = execute_broker_action_with_jobs(
                     &action,
                     &runtime.broker,
@@ -6527,6 +6636,7 @@ async fn run_background_job(
             &executed_tool_details,
             cancellation.clone(),
             "background",
+            Some(&usage),
         )
         .await
         {
@@ -6560,6 +6670,7 @@ async fn run_background_job(
             &[],
             &cancellation,
             "background-synthesis",
+            Some(&usage),
         )
         .await
         {
@@ -6592,6 +6703,7 @@ async fn run_background_job(
                 &executed_tool_details,
                 cancellation.clone(),
                 "background-synthesis",
+                Some(&usage),
             )
             .await
             {
@@ -7583,11 +7695,27 @@ impl RoutineMeta {
 struct SyncRoutineJobGuard {
     pool: WorkSessionPool,
     job_id: Option<i64>,
+    usage: SharedUsageAccumulator,
+    started: Instant,
 }
 
 impl SyncRoutineJobGuard {
-    fn new(pool: WorkSessionPool, job_id: Option<i64>) -> Self {
-        Self { pool, job_id }
+    fn new(
+        pool: WorkSessionPool,
+        job_id: Option<i64>,
+        usage: SharedUsageAccumulator,
+        started: Instant,
+    ) -> Self {
+        Self {
+            pool,
+            job_id,
+            usage,
+            started,
+        }
+    }
+
+    fn receipt(&self) -> UsageReceipt {
+        finish_shared_usage(&self.usage, self.started.elapsed().as_millis() as u64)
     }
 
     fn finish(
@@ -7596,11 +7724,17 @@ impl SyncRoutineJobGuard {
         result_summary: Option<&str>,
         error: Option<&str>,
         reply_message_id: Option<i64>,
+        receipt: UsageReceipt,
     ) {
         if let Some(id) = self.job_id.take()
-            && let Err(err) =
-                self.pool
-                    .finish_sync_routine_job(id, ok, result_summary, error, reply_message_id)
+            && let Err(err) = self.pool.finish_sync_routine_job_with_receipt(
+                id,
+                ok,
+                result_summary,
+                error,
+                reply_message_id,
+                Some(receipt),
+            )
         {
             tracing::warn!(job_id = id, error = %err, "failed to finish sync routine job");
         }
@@ -7610,12 +7744,13 @@ impl SyncRoutineJobGuard {
 impl Drop for SyncRoutineJobGuard {
     fn drop(&mut self) {
         if let Some(id) = self.job_id.take() {
-            let _ = self.pool.finish_sync_routine_job(
+            let _ = self.pool.finish_sync_routine_job_with_receipt(
                 id,
                 false,
                 None,
                 Some("routine execution aborted before completion"),
                 None,
+                Some(self.receipt()),
             );
         }
     }
@@ -7838,6 +7973,54 @@ mod tests {
             "choices":[{"index":0,"message":{"role":"assistant","content":text},"finish_reason":finish_reason}],
             "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
         })
+    }
+
+    fn with_openai_usage(
+        mut response: Value,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    ) -> Value {
+        let mut usage = serde_json::Map::new();
+        if let Some(value) = input_tokens {
+            usage.insert("prompt_tokens".to_owned(), json!(value));
+        }
+        if let Some(value) = output_tokens {
+            usage.insert("completion_tokens".to_owned(), json!(value));
+        }
+        if let Some(value) = total_tokens {
+            usage.insert("total_tokens".to_owned(), json!(value));
+        }
+        response["usage"] = Value::Object(usage);
+        response
+    }
+
+    fn openai_response_text_with_usage(
+        text: &str,
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    ) -> Value {
+        with_openai_usage(
+            openai_response_text(text),
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        )
+    }
+
+    fn openai_response_tool_with_usage(
+        calls: &[(&str, Value)],
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        total_tokens: Option<u64>,
+    ) -> Value {
+        with_openai_usage(
+            openai_response_tool(calls),
+            input_tokens,
+            output_tokens,
+            total_tokens,
+        )
     }
 
     fn openai_response_tool(calls: &[(&str, Value)]) -> Value {
@@ -11175,6 +11358,19 @@ mod tests {
         .await
         .expect("background job completion");
         assert_eq!(llm.requests().len(), 2);
+        let record = engine
+            .pool()
+            .get_job(job.id)
+            .expect("job lookup")
+            .expect("completed job row");
+        let receipt = record
+            .receipt
+            .expect("background receipt includes concise retry usage");
+        assert_eq!(receipt.input_tokens, Some(2));
+        assert_eq!(receipt.output_tokens, Some(2));
+        assert_eq!(receipt.total_tokens, Some(4));
+        assert_eq!(receipt.cost_status, "unknown");
+        assert_eq!(receipt.cost_usd, None);
     }
 
     #[tokio::test]
@@ -12904,6 +13100,292 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn routine_usage_receipt_accumulates_multi_round_tokens_and_parallel_tool_calls() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                match llm_calls.fetch_add(1, Ordering::SeqCst) {
+                    // The declared total (10) is authoritative even though
+                    // input+output would only be 4. Two parallel tool calls in
+                    // this round must be counted as two executed calls.
+                    0 => (
+                        200,
+                        openai_response_tool_with_usage(
+                            &[("list_tasks", json!({})), ("list_memories", json!({}))],
+                            Some(3),
+                            Some(1),
+                            Some(10),
+                        ),
+                    ),
+                    // No declared total: the exact input+output fallback is 7.
+                    1 => (
+                        200,
+                        openai_response_tool_with_usage(
+                            &[("list_routines", json!({}))],
+                            Some(5),
+                            Some(2),
+                            None,
+                        ),
+                    ),
+                    // A provider-declared zero total is real data, not a missing
+                    // total, and preserves the accumulated 10 + 7 total.
+                    _ => (
+                        200,
+                        openai_response_text_with_usage(
+                            "누적 사용량 점검 완료",
+                            Some(0),
+                            Some(0),
+                            Some(0),
+                        ),
+                    ),
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else if request.method == "GET" && request.path.starts_with("/api/hubbot/memories") {
+                (200, json!({"memories": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/hubbot/routines") {
+                (200, json!({"routines": []}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 910}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    30,
+                    "사용량 점검",
+                    "여러 도구를 확인하고 보고해줘",
+                    "changes_only",
+                    false,
+                ),
+                trigger: "manual".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(resp.ok, "{resp:?}");
+        let receipt = resp.receipt.clone().expect("routine usage receipt");
+        assert_eq!(receipt.input_tokens, Some(8));
+        assert_eq!(receipt.output_tokens, Some(3));
+        assert_eq!(receipt.total_tokens, Some(17));
+        assert_eq!(receipt.tool_calls, 3);
+        assert_eq!(receipt.provider.as_deref(), Some("openai"));
+        assert_eq!(receipt.model.as_deref(), Some("test-model"));
+        assert_eq!(receipt.cost_status, "unknown");
+        assert_eq!(receipt.cost_usd, None);
+
+        let job = engine
+            .pool()
+            .get_job(resp.job_id.expect("routine job id"))
+            .expect("get routine job")
+            .expect("routine job row");
+        assert_eq!(job.status, HubBotJobStatus::Completed);
+        assert_eq!(job.receipt, Some(receipt));
+    }
+
+    #[tokio::test]
+    async fn routine_error_preserves_partial_usage_receipt_on_failed_job() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                if llm_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    (
+                        200,
+                        openai_response_tool_with_usage(
+                            &[("list_tasks", json!({}))],
+                            Some(7),
+                            Some(3),
+                            Some(10),
+                        ),
+                    )
+                } else {
+                    (
+                        400,
+                        json!({"error": {"message": "bad request after billed first round"}}),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    31,
+                    "부분 사용량 실패",
+                    "업무를 확인해줘",
+                    "changes_only",
+                    false,
+                ),
+                trigger: "manual".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(resp.status, "error");
+        let receipt = resp.receipt.clone().expect("partial usage receipt");
+        assert_eq!(receipt.input_tokens, Some(7));
+        assert_eq!(receipt.output_tokens, Some(3));
+        assert_eq!(receipt.total_tokens, Some(10));
+        assert_eq!(receipt.tool_calls, 1);
+
+        let job = engine
+            .pool()
+            .get_job(resp.job_id.expect("routine job id"))
+            .expect("get routine job")
+            .expect("routine job row");
+        assert_eq!(job.status, HubBotJobStatus::Failed);
+        assert_eq!(job.receipt, Some(receipt));
+    }
+
+    #[tokio::test]
+    async fn routine_timeout_preserves_partial_usage_receipt_on_failed_job() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        async fn read_http_request(socket: &mut TcpStream) -> bool {
+            let mut raw = Vec::<u8>::new();
+            let mut buf = [0_u8; 8192];
+            for _ in 0..64 {
+                let read = socket.read(&mut buf).await.unwrap_or(0);
+                if read == 0 {
+                    return false;
+                }
+                raw.extend_from_slice(&buf[..read]);
+                let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+                    continue;
+                };
+                let head = String::from_utf8_lossy(&raw[..end]);
+                let content_length = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if raw.len() >= end + 4 + content_length {
+                    return true;
+                }
+            }
+            false
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let first_response = serde_json::to_string(&openai_response_tool_with_usage(
+            &[("list_tasks", json!({}))],
+            Some(6),
+            Some(2),
+            Some(8),
+        ))
+        .expect("first response json");
+        let responded = Arc::new(AtomicUsize::new(0));
+        let llm_hang = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let first_response = first_response.clone();
+                let responded = Arc::clone(&responded);
+                tokio::spawn(async move {
+                    while read_http_request(&mut socket).await {
+                        // Only the first request across this test receives a
+                        // response; the follow-up round hangs until the routine's
+                        // internal deadline fires.
+                        if responded.fetch_add(1, Ordering::SeqCst) == 0 {
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                first_response.len(),
+                                first_response
+                            );
+                            let _ = socket.write_all(response.as_bytes()).await;
+                            let _ = socket.shutdown().await;
+                            break;
+                        }
+                        sleep(Duration::from_secs(5)).await;
+                    }
+                });
+            }
+        });
+
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn_with_budget(
+                RoutineRunRequest {
+                    routine: routine_fixture(
+                        32,
+                        "부분 사용량 타임아웃",
+                        "업무를 확인해줘",
+                        "changes_only",
+                        false,
+                    ),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("http://{addr}/v1"))),
+                    timeout_ms: Some(30_000),
+                },
+                Duration::from_millis(120),
+            )
+            .await;
+        llm_hang.abort();
+
+        assert!(!resp.ok, "{resp:?}");
+        assert_eq!(resp.status, "error");
+        assert!(resp.summary.contains("deadline exceeded"), "{resp:?}");
+        let receipt = resp.receipt.clone().expect("timeout partial usage receipt");
+        assert_eq!(receipt.input_tokens, Some(6));
+        assert_eq!(receipt.output_tokens, Some(2));
+        assert_eq!(receipt.total_tokens, Some(8));
+        assert_eq!(receipt.tool_calls, 1);
+
+        let job = engine
+            .pool()
+            .get_job(resp.job_id.expect("routine job id"))
+            .expect("get routine job")
+            .expect("routine job row");
+        assert_eq!(job.status, HubBotJobStatus::Failed);
+        assert_eq!(job.receipt, Some(receipt));
+    }
+
+    #[tokio::test]
     async fn routine_read_only_allows_list_schedules_and_blocks_outreach_and_destructive_tools() {
         // Phase 1 allowlist is a stricter subset of Bun (blocks create_and_assign_task,
         // mission tools, broadcast_message, delete_bot_schedule, etc.).
@@ -13801,6 +14283,18 @@ mod tests {
         assert_eq!(record_body["notified"], json!(true));
         assert!(record_body["started_at"].as_i64().is_some());
         assert!(record_body["finished_at"].as_i64().is_some());
+        let receipt = &record_body["receipt"];
+        assert!(
+            receipt.is_object(),
+            "scheduled record-run must include receipt: {record_body}"
+        );
+        assert!(
+            receipt["total_tokens"].as_u64().unwrap_or(0) > 0,
+            "scheduled receipt must carry nonzero usage: {receipt}"
+        );
+        assert_eq!(receipt["tool_calls"], json!(0));
+        assert_eq!(receipt["cost_status"], json!("unknown"));
+        assert!(receipt.get("cost_usd").is_some_and(Value::is_null));
 
         let claim_positions: Vec<usize> = reqs
             .iter()
@@ -13828,6 +14322,71 @@ mod tests {
         let first_claim_body: Value =
             serde_json::from_str(&reqs[claim_positions[0]].body).expect("first claim body");
         assert_eq!(first_claim_body["max_concurrency"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn run_routine_scheduler_tick_omits_receipt_when_execution_never_started() {
+        let claim_seq = Arc::new(AtomicUsize::new(0));
+        let broker_claim_seq = Arc::clone(&claim_seq);
+        let broker = MockHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/internal/routines/claim-due") => {
+                    if broker_claim_seq.fetch_add(1, Ordering::SeqCst) == 0 {
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "mode": "autonomous",
+                                "routines": [routine_fixture(22, "미설정 스케줄", "상태 확인", "changes_only", false)],
+                                "claim_tokens": {"22": "claim-token-22"},
+                                "config": {"provider": "none"}
+                            }),
+                        )
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "mode": "autonomous",
+                                "routines": [],
+                                "claim_tokens": {},
+                                "config": {"provider": "none"}
+                            }),
+                        )
+                    }
+                }
+                ("GET", "/api/hubbot/internal/context") => (
+                    200,
+                    json!({"config": {"provider": "none"}, "peers": []}),
+                ),
+                ("POST", "/api/hubbot/internal/routines/22/record-run") => (
+                    200,
+                    json!({"ok": true, "routine": {"id": 22}, "run": {"status": "error"}}),
+                ),
+                _ => (404, json!({"ok": false})),
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        engine.configure_routine_scheduler(true, 30_000);
+        let executed = engine.run_routine_scheduler_tick(1, 60_000).await;
+        assert_eq!(executed, 1);
+
+        let record_reqs: Vec<_> = broker
+            .requests()
+            .into_iter()
+            .filter(|r| {
+                r.method == "POST" && r.path == "/api/hubbot/internal/routines/22/record-run"
+            })
+            .collect();
+        assert_eq!(record_reqs.len(), 1);
+        let record_body: Value = serde_json::from_str(&record_reqs[0].body).expect("record body");
+        assert_eq!(record_body["status"], json!("error"));
+        assert!(
+            record_body.get("receipt").is_none(),
+            "receipt key must be omitted when execution never started: {record_body}"
+        );
     }
 
     #[tokio::test]

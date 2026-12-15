@@ -189,6 +189,259 @@ pub struct LlmTurnResponse {
     pub raw: Value,
 }
 
+/// Canonical usage receipt attached to routine and job execution records.
+///
+/// `cost_usd` is intentionally always serialized: JSON `null` is the explicit
+/// wire representation of an unknown cost, distinct from a valid free run whose
+/// known cost is exactly zero dollars.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UsageReceipt {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub tool_calls: u32,
+    pub duration_ms: u64,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub cost_usd: Option<f64>,
+    pub cost_status: String,
+}
+
+/// One provider round's raw usage facts before cross-round normalization.
+/// Current providers do not supply USD cost, so normal LLM calls leave both
+/// cost fields empty and therefore normalize to an explicit unknown cost.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct UsageRound {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub total_tokens: Option<u64>,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub cost_status: Option<String>,
+    pub cost_usd: Option<f64>,
+}
+
+impl UsageRound {
+    pub fn from_response(response: &LlmTurnResponse) -> Self {
+        Self {
+            input_tokens: response.input_tokens,
+            output_tokens: response.output_tokens,
+            total_tokens: response.total_tokens,
+            provider: Some(response.provider.clone()),
+            model: Some(response.model.clone()),
+            cost_status: None,
+            cost_usd: None,
+        }
+    }
+}
+
+/// Normalize one supplied cost pair. A dollar amount is valid only when the
+/// producer explicitly marks it `known` and the value is finite and nonnegative;
+/// every missing, negative, NaN/infinite, or contradictory pair becomes the
+/// explicit unknown representation.
+pub fn normalize_cost_pair(
+    cost_status: Option<&str>,
+    cost_usd: Option<f64>,
+) -> (String, Option<f64>) {
+    if cost_status.map(str::trim) == Some("known")
+        && cost_usd.is_some_and(|value| value.is_finite() && value >= 0.0)
+    {
+        ("known".to_owned(), cost_usd)
+    } else {
+        ("unknown".to_owned(), None)
+    }
+}
+
+/// Normalize the cost pair embedded in a receipt without altering token,
+/// duration, provider, model, or tool-count facts.
+pub fn normalize_usage_receipt(mut receipt: UsageReceipt) -> UsageReceipt {
+    let (cost_status, cost_usd) =
+        normalize_cost_pair(Some(receipt.cost_status.as_str()), receipt.cost_usd);
+    receipt.cost_status = cost_status;
+    receipt.cost_usd = cost_usd;
+    receipt
+}
+
+/// Cross-round usage accumulator. It deliberately keeps only checked exact
+/// sums: if any round leaves a token component unknown, the corresponding
+/// run-level total is unknown instead of an incomplete sum masquerading as a
+/// complete total.
+#[derive(Debug, Clone)]
+pub struct UsageAccumulator {
+    rounds: u64,
+    input_sum: u64,
+    input_seen: bool,
+    input_complete: bool,
+    output_sum: u64,
+    output_seen: bool,
+    output_complete: bool,
+    total_sum: u64,
+    total_seen: bool,
+    total_complete: bool,
+    tool_calls: u32,
+    provider: Option<String>,
+    model: Option<String>,
+    cost_sum: f64,
+    all_costs_known: bool,
+}
+
+impl Default for UsageAccumulator {
+    fn default() -> Self {
+        Self {
+            rounds: 0,
+            input_sum: 0,
+            input_seen: false,
+            input_complete: true,
+            output_sum: 0,
+            output_seen: false,
+            output_complete: true,
+            total_sum: 0,
+            total_seen: false,
+            total_complete: true,
+            tool_calls: 0,
+            provider: None,
+            model: None,
+            cost_sum: 0.0,
+            all_costs_known: true,
+        }
+    }
+}
+
+impl UsageAccumulator {
+    fn accumulate_exact(sum: &mut u64, seen: &mut bool, complete: &mut bool, value: Option<u64>) {
+        if let Some(value) = value {
+            *seen = true;
+            if let Some(next) = sum.checked_add(value) {
+                *sum = next;
+            } else {
+                *complete = false;
+            }
+        } else {
+            *complete = false;
+        }
+    }
+
+    /// Add one completed provider round. The provider-declared total is used
+    /// verbatim (including zero); input+output is only a fallback when the
+    /// provider omitted the total and both components are present.
+    pub fn record_round(&mut self, round: UsageRound) {
+        self.rounds = self.rounds.saturating_add(1);
+        Self::accumulate_exact(
+            &mut self.input_sum,
+            &mut self.input_seen,
+            &mut self.input_complete,
+            round.input_tokens,
+        );
+        Self::accumulate_exact(
+            &mut self.output_sum,
+            &mut self.output_seen,
+            &mut self.output_complete,
+            round.output_tokens,
+        );
+        let round_total =
+            round
+                .total_tokens
+                .or_else(|| match (round.input_tokens, round.output_tokens) {
+                    (Some(input), Some(output)) => input.checked_add(output),
+                    _ => None,
+                });
+        Self::accumulate_exact(
+            &mut self.total_sum,
+            &mut self.total_seen,
+            &mut self.total_complete,
+            round_total,
+        );
+        if let Some(provider) = round
+            .provider
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            self.provider = Some(provider);
+        }
+        if let Some(model) = round
+            .model
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            self.model = Some(model);
+        }
+
+        let (cost_status, cost_usd) =
+            normalize_cost_pair(round.cost_status.as_deref(), round.cost_usd);
+        if cost_status == "known"
+            && let Some(cost) = cost_usd
+        {
+            self.cost_sum += cost;
+        } else {
+            self.all_costs_known = false;
+        }
+    }
+
+    pub fn record_llm_response(&mut self, response: &LlmTurnResponse) {
+        self.record_round(UsageRound::from_response(response));
+    }
+
+    /// Count individually executed tool calls. Parallel calls are therefore
+    /// counted as parallel calls rather than collapsed into one tool round.
+    pub fn record_tool_calls(&mut self, count: usize) {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        self.tool_calls = self.tool_calls.saturating_add(count);
+    }
+
+    /// Build the wire receipt after measuring the entire run exactly once.
+    pub fn finish(&self, duration_ms: u64) -> UsageReceipt {
+        let (cost_status, cost_usd) = if self.rounds > 0
+            && self.all_costs_known
+            && self.cost_sum.is_finite()
+            && self.cost_sum >= 0.0
+        {
+            ("known".to_owned(), Some(self.cost_sum))
+        } else {
+            ("unknown".to_owned(), None)
+        };
+        normalize_usage_receipt(UsageReceipt {
+            input_tokens: (self.input_seen && self.input_complete).then_some(self.input_sum),
+            output_tokens: (self.output_seen && self.output_complete).then_some(self.output_sum),
+            total_tokens: (self.total_seen && self.total_complete).then_some(self.total_sum),
+            tool_calls: self.tool_calls,
+            duration_ms,
+            provider: self.provider.clone(),
+            model: self.model.clone(),
+            cost_usd,
+            cost_status,
+        })
+    }
+}
+
+pub type SharedUsageAccumulator = Arc<Mutex<UsageAccumulator>>;
+
+pub fn new_shared_usage_accumulator() -> SharedUsageAccumulator {
+    Arc::new(Mutex::new(UsageAccumulator::default()))
+}
+
+pub fn lock_usage_accumulator(
+    accumulator: &SharedUsageAccumulator,
+) -> std::sync::MutexGuard<'_, UsageAccumulator> {
+    accumulator
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+pub fn finish_shared_usage(accumulator: &SharedUsageAccumulator, duration_ms: u64) -> UsageReceipt {
+    lock_usage_accumulator(accumulator).finish(duration_ms)
+}
+
+pub fn record_shared_llm_response(
+    accumulator: &SharedUsageAccumulator,
+    response: &LlmTurnResponse,
+) {
+    lock_usage_accumulator(accumulator).record_llm_response(response);
+}
+
+pub fn record_shared_tool_calls(accumulator: &SharedUsageAccumulator, count: usize) {
+    lock_usage_accumulator(accumulator).record_tool_calls(count);
+}
+
 /// LLM construction, timeout, cancellation, transport, and decoding errors.
 /// Provider/error text stored here is secret-redacted before it is exposed.
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -4069,5 +4322,119 @@ mod tests {
             .await
             .expect("unlimited-timeout completion");
         assert_eq!(response.text, "무한한 대기 후 정상 완료.");
+    }
+
+    fn usage_round(
+        input: Option<u64>,
+        output: Option<u64>,
+        total: Option<u64>,
+        cost_status: Option<&str>,
+        cost_usd: Option<f64>,
+    ) -> UsageRound {
+        UsageRound {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: total,
+            provider: Some("openai".to_owned()),
+            model: Some("test-model".to_owned()),
+            cost_status: cost_status.map(str::to_owned),
+            cost_usd,
+        }
+    }
+
+    #[test]
+    fn usage_accumulator_sums_all_rounds_and_preserves_declared_and_zero_totals() {
+        let mut usage = UsageAccumulator::default();
+        // Declared total 20 is authoritative even though input+output is 12.
+        usage.record_round(usage_round(Some(8), Some(4), Some(20), None, None));
+        // Omitted total falls back to the checked input+output sum (7).
+        usage.record_round(usage_round(Some(5), Some(2), None, None, None));
+        // An explicit zero total is real data and must survive accumulation.
+        usage.record_round(usage_round(Some(0), Some(0), Some(0), None, None));
+        usage.record_tool_calls(3);
+
+        let receipt = usage.finish(42);
+        assert_eq!(receipt.input_tokens, Some(13));
+        assert_eq!(receipt.output_tokens, Some(6));
+        assert_eq!(receipt.total_tokens, Some(27));
+        assert_eq!(receipt.tool_calls, 3);
+        assert_eq!(receipt.duration_ms, 42);
+        assert_eq!(receipt.provider.as_deref(), Some("openai"));
+        assert_eq!(receipt.model.as_deref(), Some("test-model"));
+        assert_eq!(receipt.cost_status, "unknown");
+        assert_eq!(receipt.cost_usd, None);
+    }
+
+    #[test]
+    fn usage_accumulator_leaves_total_unknown_when_any_round_total_is_unknown() {
+        let mut usage = UsageAccumulator::default();
+        usage.record_round(usage_round(Some(4), Some(3), Some(9), None, None));
+        // Both components are not present, so no fallback total may be invented
+        // for this round; the run-level total is therefore unknown rather than
+        // an incomplete sum masquerading as a complete total.
+        usage.record_round(usage_round(None, Some(2), None, None, None));
+        let receipt = usage.finish(7);
+        assert_eq!(receipt.total_tokens, None);
+        assert_eq!(receipt.input_tokens, None);
+    }
+
+    #[test]
+    fn usage_cost_matrix_preserves_valid_known_costs_and_normalizes_contradictions() {
+        for (cost, expected) in [(0.0, 0.0), (1.25, 1.25)] {
+            let mut usage = UsageAccumulator::default();
+            usage.record_round(usage_round(
+                Some(1),
+                Some(1),
+                Some(2),
+                Some("known"),
+                Some(cost),
+            ));
+            let receipt = usage.finish(1);
+            assert_eq!(receipt.cost_status, "known");
+            assert_eq!(receipt.cost_usd, Some(expected));
+        }
+
+        for (status, cost) in [
+            (Some("unknown"), None),
+            (Some("unknown"), Some(0.0)),
+            (Some("unknown"), Some(1.5)),
+            (Some("known"), None),
+            (Some("known"), Some(-0.1)),
+            (Some("known"), Some(f64::NAN)),
+            (Some("known"), Some(f64::INFINITY)),
+            (None, Some(0.0)),
+            (None, None),
+        ] {
+            let mut usage = UsageAccumulator::default();
+            usage.record_round(usage_round(Some(1), Some(1), Some(2), status, cost));
+            let receipt = usage.finish(1);
+            assert_eq!(receipt.cost_status, "unknown", "{status:?}/{cost:?}");
+            assert_eq!(receipt.cost_usd, None, "{status:?}/{cost:?}");
+        }
+    }
+
+    #[test]
+    fn usage_cost_mixed_known_and_unknown_rounds_never_claims_known_total() {
+        let mut usage = UsageAccumulator::default();
+        usage.record_round(usage_round(
+            Some(1),
+            Some(1),
+            Some(2),
+            Some("known"),
+            Some(0.0),
+        ));
+        usage.record_round(usage_round(Some(1), Some(1), Some(2), None, None));
+        let receipt = usage.finish(1);
+        assert_eq!(receipt.cost_status, "unknown");
+        assert_eq!(receipt.cost_usd, None);
+    }
+
+    #[test]
+    fn usage_receipt_always_serializes_cost_usd_null_when_unknown() {
+        let receipt = UsageAccumulator::default().finish(3);
+        let wire = serde_json::to_value(&receipt).expect("serialize receipt");
+        assert!(wire.get("cost_usd").is_some());
+        assert!(wire["cost_usd"].is_null());
+        assert_eq!(wire["cost_status"], json!("unknown"));
     }
 }

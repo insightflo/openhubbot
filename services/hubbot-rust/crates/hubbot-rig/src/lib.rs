@@ -27,8 +27,13 @@ pub use guidelines::{
     SystemPromptInput, build_default_operating_guidelines_prompt, build_hubbot_core_ops_prompt,
     build_system_prompt, sanitize_voice_reply,
 };
-pub use jobs::{HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError, WorkSessionPool};
-pub use llm::{HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse};
+pub use jobs::{
+    HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobExecutionOutcome, JobExecutionResult,
+    JobsError, WorkSessionPool,
+};
+pub use llm::{
+    HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse, UsageReceipt,
+};
 pub use redact::SecretRedactor;
 pub use skills::{
     HUBBOT_BUILTIN_SKILLS, HubBotBuiltinSkill, PROMPT_SECTION_MAX_CHARS,
