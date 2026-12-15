@@ -6,7 +6,7 @@
 //! broker/tool execution in this crate's existing modules. This file only
 //! orchestrates those primitives into the foreground/background lifecycle.
 
-use crate::broker_client::{BrokerClient, BrokerContext};
+use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
 use crate::config::{
     DEFAULT_TEXT_SOFT_DETACH_MS, DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS, DEFAULT_VOICE_SOFT_DETACH_MS,
     chat_work_split_from_env, clamp_soft_detach_ms, text_soft_detach_ms_from_env,
@@ -30,7 +30,7 @@ use crate::tools::{
     is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_peer,
     resolve_requester_display_label, resolve_room_display_label,
 };
-use chrono::DateTime;
+use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
     DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, clamp_staged_batch,
 };
@@ -49,12 +49,17 @@ use tokio_util::sync::CancellationToken;
 const MAX_TOOL_ROUNDS: usize = 5;
 const MAX_ROUTINE_TOOL_ROUNDS: usize = 8;
 const HUBBOT_ROUTINE_MAX_OUTREACH: usize = 3;
+const HUBBOT_ROUTINE_MAX_PLAN_MISSIONS: usize = 1;
 const DEFAULT_ROUTINE_TIMEOUT_MS: u64 = 300_000;
 const ROUTINE_DEADLINE_SAFETY_MARGIN_MS: u64 = 10_000;
 const MIN_ROUTINE_INTERNAL_BUDGET_MS: u64 = 15_000;
-/// Phase 1 unattended routine read-only allowlist (a stricter subset of Bun's
-/// routine toolset: `create_and_assign_task` and mission tools remain blocked
-/// in Phase 1; TODO: evaluate Phase 2 parity).
+const ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT: Duration = Duration::from_secs(15);
+/// Phase 2 unattended routine read-only allowlist.
+///
+/// `list_missions` and `diagnose_stuck_task` are pure read/inspection tools.
+/// Destructive mutations (`create_and_assign_task` = `ACTION_TASK_MUTATION`,
+/// `launch_mission` = `ACTION_ROOM_OR_ROUTINE`) remain strictly excluded per
+/// the `hubbot-policy-core` Lean 4 theorem.
 const ROUTINE_READ_TOOLS: &[&str] = &[
     "list_peers",
     "list_tasks",
@@ -68,13 +73,20 @@ const ROUTINE_READ_TOOLS: &[&str] = &[
     "ops_self_audit",
     "create_decision_card",
     "list_bot_schedules",
+    "list_missions",
+    "diagnose_stuck_task",
 ];
-/// Phase 1 unattended routine outreach allowlist (enabled only when
-/// `routine.allow_bot_outreach == true`; still a stricter subset of Bun).
+/// Phase 2 unattended routine outreach allowlist (enabled only when
+/// `routine.allow_bot_outreach == true`).
+///
+/// `plan_mission` creates a draft mission plan only (no dispatch) and is capped
+/// at 1 per routine run; `create_and_assign_task` and `launch_mission` stay
+/// strictly excluded per `hubbot-policy-core`.
 const ROUTINE_OUTREACH_TOOLS: &[&str] = &[
     "send_message_to_bot",
     "upsert_bot_schedule",
     "update_bot_schedule_status",
+    "plan_mission",
 ];
 const MAX_HISTORY_MESSAGES: usize = 24;
 const HISTORY_USER_COALESCE_WINDOW_MS: u64 = 20_000;
@@ -681,6 +693,8 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::ListPendingApprovals
             | HubBotAction::ListBackgroundJobs { .. }
             | HubBotAction::ListHostCapabilities { .. }
+            | HubBotAction::ListMissions
+            | HubBotAction::DiagnoseStuckTask { .. }
     )
 }
 
@@ -1237,6 +1251,17 @@ impl JobActionHandler for EngineJobActionHandler {
     }
 }
 
+/// Live telemetry for the Rust-owned routine scheduler loop exposed on `/health`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineSchedulerStats {
+    pub enabled: bool,
+    pub interval_ms: u64,
+    pub ticks: u64,
+    pub runs_executed: u64,
+    pub last_tick_at: Option<String>,
+    pub last_error: Option<String>,
+}
+
 /// Two-session HubBot engine. Clones are cheap handles over shared state.
 #[derive(Clone)]
 pub struct HubBotEngine {
@@ -1257,6 +1282,7 @@ pub struct HubBotEngine {
     turn_counter: Arc<AtomicU64>,
     batch_counter: Arc<AtomicU64>,
     decision_stats: Arc<Mutex<DecisionTelemetry>>,
+    routine_scheduler_stats: Arc<Mutex<RoutineSchedulerStats>>,
     last_auth_config: Arc<Mutex<Option<HubBotConfig>>>,
 }
 
@@ -1307,6 +1333,7 @@ impl HubBotEngine {
             turn_counter: Arc::new(AtomicU64::new(1)),
             batch_counter: Arc::new(AtomicU64::new(1)),
             decision_stats: Arc::new(Mutex::new(DecisionTelemetry::default())),
+            routine_scheduler_stats: Arc::new(Mutex::new(RoutineSchedulerStats::default())),
             last_auth_config: Arc::new(Mutex::new(None)),
         }
     }
@@ -1373,6 +1400,132 @@ impl HubBotEngine {
     /// Aggregate privacy-safe decision telemetry.
     pub fn decision_stats(&self) -> DecisionTelemetry {
         lock_mutex(&self.decision_stats).clone()
+    }
+
+    /// Snapshot of the Rust routine scheduler telemetry exposed on `/health`.
+    pub fn routine_scheduler_stats(&self) -> RoutineSchedulerStats {
+        lock_mutex(&self.routine_scheduler_stats).clone()
+    }
+
+    /// Configure the reported enabled flag and tick interval for the background
+    /// routine scheduler loop.
+    pub fn configure_routine_scheduler(&self, enabled: bool, interval_ms: u64) {
+        let mut stats = lock_mutex(&self.routine_scheduler_stats);
+        stats.enabled = enabled;
+        stats.interval_ms = interval_ms;
+    }
+
+    /// Execute one Rust-owned routine scheduler tick: claim due routines from
+    /// the broker, execute them sequentially via [`Self::execute_routine_turn`],
+    /// and report each result back to `/api/hubbot/internal/routines/{id}/record-run`.
+    pub async fn run_routine_scheduler_tick(
+        &self,
+        max_concurrency: usize,
+        routine_timeout_ms: u64,
+    ) -> usize {
+        let claim = match self.broker.claim_due_routines(max_concurrency).await {
+            Ok(claim) => {
+                let mut stats = lock_mutex(&self.routine_scheduler_stats);
+                stats.ticks = stats.ticks.saturating_add(1);
+                stats.last_tick_at = Some(Utc::now().to_rfc3339());
+                stats.last_error = None;
+                claim
+            }
+            Err(error) => {
+                let err_text = error.to_string();
+                tracing::warn!(error = %err_text, "rust routine scheduler claim-due failed");
+                let mut stats = lock_mutex(&self.routine_scheduler_stats);
+                stats.ticks = stats.ticks.saturating_add(1);
+                stats.last_tick_at = Some(Utc::now().to_rfc3339());
+                stats.last_error = Some(err_text);
+                return 0;
+            }
+        };
+
+        if claim.mode != "autonomous" || claim.routines.is_empty() {
+            return 0;
+        }
+
+        let mut executed: usize = 0;
+        for routine in claim.routines {
+            let Some(routine_id) = routine.get("id").and_then(Value::as_i64) else {
+                continue;
+            };
+            let started_at = Utc::now().timestamp_millis();
+            let resp = self
+                .execute_routine_turn(RoutineRunRequest {
+                    routine,
+                    trigger: "schedule".to_owned(),
+                    config: claim.config.clone(),
+                    timeout_ms: Some(routine_timeout_ms),
+                })
+                .await;
+            let finished_at = Utc::now().timestamp_millis();
+
+            let record_body = json!({
+                "trigger": "schedule",
+                "status": resp.status,
+                "notified": resp.notified,
+                "actions": resp.actions,
+                "summary": resp.summary,
+                "started_at": started_at,
+                "finished_at": finished_at,
+            });
+
+            let retry_delays_ms = [500_u64, 1_000_u64];
+            let mut last_record_error: Option<String> = None;
+            for attempt in 0..=retry_delays_ms.len() {
+                match self
+                    .broker
+                    .record_routine_run(routine_id, &record_body)
+                    .await
+                {
+                    Ok(_) => {
+                        last_record_error = None;
+                        break;
+                    }
+                    Err(BrokerError::Status { status: 404, body }) => {
+                        tracing::warn!(
+                            routine_id,
+                            body = %body,
+                            "routine deleted before record-run could be stored"
+                        );
+                        last_record_error = None;
+                        break;
+                    }
+                    Err(error) => {
+                        let err_text = error.to_string();
+                        last_record_error = Some(err_text.clone());
+                        if let Some(&delay_ms) = retry_delays_ms.get(attempt) {
+                            tracing::warn!(
+                                routine_id,
+                                attempt = attempt + 1,
+                                delay_ms,
+                                error = %err_text,
+                                "record-run transient failure; retrying"
+                            );
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        }
+                    }
+                }
+            }
+
+            {
+                let mut stats = lock_mutex(&self.routine_scheduler_stats);
+                stats.runs_executed = stats.runs_executed.saturating_add(1);
+                if let Some(err_text) = last_record_error {
+                    tracing::error!(
+                        routine_id,
+                        error = %err_text,
+                        "failed to record routine run after retries"
+                    );
+                    stats.last_error = Some(err_text);
+                }
+            }
+            executed = executed.saturating_add(1);
+        }
+
+        executed
     }
 
     /// Number of currently retained bot report context entries.
@@ -1637,21 +1790,27 @@ impl HubBotEngine {
             .map(|job| job.id);
         let mut job_guard = SyncRoutineJobGuard::new(self.pool.clone(), job_id);
 
-        let context = self.broker.fetch_context().await.unwrap_or_default();
-        let peers = parse_peer_infos(&context.peers);
-        let routine_tools = routine_tool_definitions(meta.allow_bot_outreach);
-        let system_prompt = build_routine_system_prompt(&meta, &context, &peers);
-        let user_message = build_routine_user_message(&meta, &context, &peers);
-        let mut messages = vec![
-            LlmMessage::system(system_prompt),
-            LlmMessage::user(user_message),
-        ];
-
         let mut actions: Vec<String> = Vec::new();
         let cancellation = CancellationToken::new();
 
         let loop_result = tokio::time::timeout(budget, async {
+            let context_timeout = ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT.min(budget);
+            let context = tokio::time::timeout(context_timeout, self.broker.fetch_context())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .unwrap_or_default();
+            let peers = parse_peer_infos(&context.peers);
+            let routine_tools = routine_tool_definitions(meta.allow_bot_outreach);
+            let system_prompt = build_routine_system_prompt(&meta, &context, &peers);
+            let user_message = build_routine_user_message(&meta, &context, &peers);
+            let mut messages = vec![
+                LlmMessage::system(system_prompt),
+                LlmMessage::user(user_message),
+            ];
+
             let mut outreach_count: usize = 0;
+            let mut plan_mission_count: usize = 0;
             let mut final_text = String::new();
             let mut exhausted_tool_rounds = true;
 
@@ -1752,6 +1911,24 @@ impl HubBotEngine {
                         continue;
                     }
 
+                    if matches!(action, HubBotAction::PlanMission { .. })
+                        && plan_mission_count >= HUBBOT_ROUTINE_MAX_PLAN_MISSIONS
+                    {
+                        tool_results.push(LlmToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: json!({
+                                "ok": false,
+                                "error": format!(
+                                    "루틴 1회 실행당 미션 드래프트 생성(plan_mission)은 최대 {HUBBOT_ROUTINE_MAX_PLAN_MISSIONS}건입니다."
+                                ),
+                            })
+                            .to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+
                     let decision = evaluate_action(
                         &action,
                         &peers,
@@ -1786,6 +1963,9 @@ impl HubBotEngine {
                         actions.push(routine_action_key(&action));
                         if matches!(action, HubBotAction::SendMessageToBot { .. }) {
                             outreach_count = outreach_count.saturating_add(1);
+                        }
+                        if matches!(action, HubBotAction::PlanMission { .. }) {
+                            plan_mission_count = plan_mission_count.saturating_add(1);
                         }
                     }
                     let rendered = format_tool_result_for_llm(action.tool_name(), &result);
@@ -4691,9 +4871,12 @@ fn config_has_credentials(cfg: &HubBotConfig) -> bool {
         || !cfg.decision_api_key.trim().is_empty()
 }
 
-/// Strict Phase 1 routine tool allowlist (a stricter subset of Bun's routine
-/// toolset: `create_and_assign_task` and mission tools remain blocked in
-/// Phase 1; TODO: evaluate Phase 2 parity).
+/// Phase 2 unattended routine tool allowlist.
+///
+/// Allows read/inspection tools (`list_missions`, `diagnose_stuck_task`, etc.)
+/// and, when `allow_bot_outreach` is enabled, safe outreach + draft-only
+/// `plan_mission` (capped at 1/run). `create_and_assign_task` and
+/// `launch_mission` remain strictly excluded per `hubbot-policy-core`.
 fn is_routine_tool_allowed(tool_name: &str, allow_bot_outreach: bool) -> bool {
     let trimmed = tool_name.trim();
     if ROUTINE_READ_TOOLS.contains(&trimmed) {
@@ -4725,6 +4908,18 @@ fn routine_action_key(action: &HubBotAction) -> String {
         HubBotAction::UpdateBotScheduleStatus { id, .. } => {
             format!("update_bot_schedule_status:{id}")
         }
+        HubBotAction::PlanMission { title, goal, .. } => {
+            let label = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+                .unwrap_or(goal);
+            format!("plan_mission:{}", clip_chars(label, 40))
+        }
+        HubBotAction::DiagnoseStuckTask { task_id, .. } => match task_id {
+            Some(id) => format!("diagnose_stuck_task:{id}"),
+            None => "diagnose_stuck_task".to_owned(),
+        },
         other => other.tool_name().to_owned(),
     }
 }
@@ -4920,14 +5115,14 @@ fn build_routine_system_prompt(
 
     let outreach_rule = if meta.allow_bot_outreach {
         format!(
-            "• 봇 자동 실행(실행당 최대 {HUBBOT_ROUTINE_MAX_OUTREACH}건 메시지): {}",
+            "• 봇 자동 실행(봇 메시지 최대 {HUBBOT_ROUTINE_MAX_OUTREACH}건, 미션 드래프트 plan_mission 최대 {HUBBOT_ROUTINE_MAX_PLAN_MISSIONS}건): {}",
             ROUTINE_OUTREACH_TOOLS.join(", ")
         )
     } else {
         "• 봇 자동 실행: 금지됨 (읽기 도구만 사용)".to_owned()
     };
     sections.push(format!(
-        "[허용되는 도구 — Phase 1 무인 루틴 엄격 허용 목록]\n• 읽기 전용: {}\n{}\n• 금지: broadcast_message, delete_*, 루틴 생성/수정/삭제/재실행, 업무 생성/수정/재배정, 미션 도구, 방 삭제, 허브 설정 변경, 공유 기억 저장, 백그라운드 작업 시작/조작",
+        "[허용되는 도구 — 무인 루틴 정책 허용 목록]\n• 읽기 전용: {}\n{}\n• 금지: broadcast_message, delete_*, 루틴 생성/수정/삭제/재실행, 업무 생성/수정/재배정(create_and_assign_task 등), 미션 실행/취소(launch_mission/cancel_mission), 방 삭제, 허브 설정 변경, 공유 기억 저장, 백그라운드 작업 시작/조작",
         ROUTINE_READ_TOOLS.join(", "),
         outreach_rule,
     ));
@@ -7659,6 +7854,12 @@ mod tests {
             },
             HubBotAction::OpsSelfAudit,
             HubBotAction::ListHostCapabilities { host_id: None },
+            HubBotAction::ListMissions,
+            HubBotAction::DiagnoseStuckTask {
+                task_id: None,
+                bot_id: None,
+                query: None,
+            },
         ];
         for action in &read_actions {
             assert!(is_read_only_action(action), "{}", action.tool_name());
@@ -9634,5 +9835,287 @@ mod tests {
                 .any(|req| req.path == "/api/hubbot/internal/post"),
             "timed-out routine must not post to chat"
         );
+    }
+
+    #[tokio::test]
+    async fn routine_phase2_allowlist_permits_read_and_capped_plan_mission_while_blocking_launch_and_assign()
+     {
+        let read_defs: HashSet<String> = routine_tool_definitions(false)
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(read_defs.contains("list_missions"));
+        assert!(read_defs.contains("diagnose_stuck_task"));
+        assert!(
+            !read_defs.contains("plan_mission"),
+            "plan_mission requires allow_bot_outreach=true"
+        );
+        assert!(!read_defs.contains("launch_mission"));
+        assert!(!read_defs.contains("create_and_assign_task"));
+
+        let outreach_defs: HashSet<String> = routine_tool_definitions(true)
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(outreach_defs.contains("list_missions"));
+        assert!(outreach_defs.contains("diagnose_stuck_task"));
+        assert!(outreach_defs.contains("plan_mission"));
+        assert!(
+            !outreach_defs.contains("launch_mission"),
+            "launch_mission must remain strictly excluded in unattended routines"
+        );
+        assert!(
+            !outreach_defs.contains("create_and_assign_task"),
+            "create_and_assign_task must remain strictly excluded in unattended routines"
+        );
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let llm_step = Arc::clone(&step);
+        let llm = MockHttpServer::start(move |_| {
+            let current = llm_step.fetch_add(1, Ordering::SeqCst);
+            if current == 0 {
+                (
+                    200,
+                    openai_response_tool(&[
+                        ("list_missions", json!({})),
+                        ("diagnose_stuck_task", json!({"task_id": 10})),
+                        ("plan_mission", json!({"goal": "첫 번째 미션 드래프트"})),
+                        // 2nd plan_mission MUST be rejected by HUBBOT_ROUTINE_MAX_PLAN_MISSIONS = 1.
+                        ("plan_mission", json!({"goal": "두 번째 스팸 드래프트"})),
+                        // launch_mission & create_and_assign_task MUST be blocked.
+                        ("launch_mission", json!({"mission_id": 1})),
+                        (
+                            "create_and_assign_task",
+                            json!({"title": "금지 업무", "bot_id": "bot-1"}),
+                        ),
+                    ]),
+                )
+            } else {
+                (200, openai_response_text("미션·막힘 점검 완료"))
+            }
+        })
+        .await;
+
+        let broker = MockHttpServer::start(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/hubbot/internal/context") => (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [{"id": "bot-1", "name": "Alpha", "kind": "openbot", "role": "bot", "status": "offline"}],
+                        "pending_approvals": [],
+                    }),
+                ),
+                ("GET", "/api/hubbot/missions") => (200, json!({"ok": true, "missions": []})),
+                ("POST", "/api/hubbot/missions") => (
+                    201,
+                    json!({"ok": true, "mission": {"id": 51, "title": "첫 번째 미션 드래프트", "steps": []}}),
+                ),
+                ("GET", path) if path.starts_with("/api/tasks") => (
+                    200,
+                    json!({
+                        "tasks": [{"id": 10, "title": "멈춘 배포", "status": "in_progress", "assignees": ["bot-1"]}],
+                        "counts": {},
+                        "auto_task_enabled": true
+                    }),
+                ),
+                ("GET", path) if path.starts_with("/api/rooms/task%3A10") => {
+                    (200, json!({"messages": [], "has_more": false}))
+                }
+                ("POST", "/api/hubbot/internal/post") => {
+                    (200, json!({"ok": true, "message_id": 601}))
+                }
+                _ => (404, json!({"ok": false})),
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    8,
+                    "미션 점검 루틴",
+                    "미션과 막힌 업무 확인",
+                    "changes_only",
+                    true,
+                ),
+                trigger: "schedule".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(resp.status, "ok");
+        assert!(resp.actions.iter().any(|a| a == "list_missions"));
+        assert!(resp.actions.iter().any(|a| a == "diagnose_stuck_task:10"));
+        assert_eq!(
+            resp.actions
+                .iter()
+                .filter(|a| a.starts_with("plan_mission:"))
+                .count(),
+            1,
+            "plan_mission must be capped at 1 per routine run: {:?}",
+            resp.actions
+        );
+
+        let broker_reqs = broker.requests();
+        assert_eq!(
+            broker_reqs
+                .iter()
+                .filter(|req| req.method == "POST" && req.path == "/api/hubbot/missions")
+                .count(),
+            1,
+            "only one draft mission may be created per routine run"
+        );
+        assert!(
+            !broker_reqs.iter().any(|req| req.path.contains("/launch")),
+            "launch_mission must never reach broker from unattended routine"
+        );
+        assert!(
+            !broker_reqs
+                .iter()
+                .any(|req| req.method == "POST" && req.path == "/api/tasks"),
+            "create_and_assign_task must never reach broker from unattended routine"
+        );
+
+        let llm_reqs = llm.requests();
+        assert_eq!(llm_reqs.len(), 2);
+        assert!(
+            llm_reqs[1].body.contains("최대 1건"),
+            "2nd plan_mission must report cap error: {}",
+            llm_reqs[1].body
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_budget_enforced_even_when_fetch_context_hangs() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let hanging_broker = tokio::spawn(async move {
+            loop {
+                if let Ok((mut socket, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let mut buf = [0_u8; 2048];
+                        let _ = socket.read(&mut buf).await;
+                        sleep(Duration::from_secs(10)).await;
+                    });
+                }
+            }
+        });
+
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("fast llm"))).await;
+        let (engine, _dir) = test_engine(format!("http://{addr}")).await;
+        let started = std::time::Instant::now();
+        let resp = engine
+            .execute_routine_turn_with_budget(
+                RoutineRunRequest {
+                    routine: routine_fixture(
+                        9,
+                        "느린 컨텍스트 루틴",
+                        "점검",
+                        "changes_only",
+                        false,
+                    ),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&llm.url("/v1"))),
+                    timeout_ms: Some(30_000),
+                },
+                Duration::from_millis(120),
+            )
+            .await;
+        let elapsed = started.elapsed();
+        hanging_broker.abort();
+
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "hanging fetch_context must respect routine budget, took {elapsed:?}"
+        );
+        assert!(!resp.ok, "{resp:?}");
+        assert!(resp.started);
+        assert_eq!(resp.status, "error");
+        assert!(resp.summary.contains("deadline exceeded"), "{resp:?}");
+        let job_id = resp.job_id.expect("job_id");
+        let job = engine.pool().get_job(job_id).expect("get").expect("row");
+        assert_eq!(job.status, HubBotJobStatus::Failed);
+    }
+
+    #[tokio::test]
+    async fn run_routine_scheduler_tick_claims_executes_posts_once_and_records_run() {
+        let llm =
+            MockHttpServer::start(|_| (200, openai_response_text("스케줄러 정기 보고 완료"))).await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/internal/routines/claim-due") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mode": "autonomous",
+                        "routines": [routine_fixture(21, "자동 스케줄 점검", "상태 확인", "changes_only", false)],
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": "test-scheduler-secret"
+                        }
+                    }),
+                ),
+                ("GET", "/api/hubbot/internal/context") => (
+                    200,
+                    json!({"config": {}, "peers": [], "schedules": [], "memories": []}),
+                ),
+                ("POST", "/api/hubbot/internal/post") => {
+                    (200, json!({"ok": true, "message_id": 701}))
+                }
+                ("POST", "/api/hubbot/internal/routines/21/record-run") => (
+                    200,
+                    json!({"ok": true, "routine": {"id": 21, "run_count": 1}, "run": {"status": "ok"}}),
+                ),
+                _ => (404, json!({"ok": false})),
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        engine.configure_routine_scheduler(true, 30_000);
+        let executed = engine.run_routine_scheduler_tick(2, 60_000).await;
+        assert_eq!(executed, 1);
+
+        let stats = engine.routine_scheduler_stats();
+        assert!(stats.enabled);
+        assert_eq!(stats.interval_ms, 30_000);
+        assert_eq!(stats.ticks, 1);
+        assert_eq!(stats.runs_executed, 1);
+        assert!(stats.last_tick_at.is_some());
+        assert_eq!(stats.last_error, None);
+
+        let reqs = broker.requests();
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| r.method == "POST" && r.path == "/api/hubbot/internal/post")
+                .count(),
+            1,
+            "scheduled routine must post exactly once"
+        );
+        let record_reqs: Vec<_> = reqs
+            .iter()
+            .filter(|r| {
+                r.method == "POST" && r.path == "/api/hubbot/internal/routines/21/record-run"
+            })
+            .collect();
+        assert_eq!(record_reqs.len(), 1);
+        let record_body: Value = serde_json::from_str(&record_reqs[0].body).expect("record body");
+        assert_eq!(record_body["trigger"], json!("schedule"));
+        assert_eq!(record_body["status"], json!("ok"));
+        assert_eq!(record_body["notified"], json!(true));
+        assert!(record_body["started_at"].as_i64().is_some());
+        assert!(record_body["finished_at"].as_i64().is_some());
     }
 }

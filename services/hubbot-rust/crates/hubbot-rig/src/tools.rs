@@ -449,6 +449,27 @@ pub enum HubBotAction {
     CancelMission {
         mission_id: i64,
     },
+    ListMissions,
+    DiagnoseStuckTask {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+    },
+    PlanMission {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        goal: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        steps: Option<Vec<Value>>,
+        #[serde(default)]
+        auto_plan: bool,
+    },
+    LaunchMission {
+        mission_id: i64,
+    },
     SaveSharedMemory {
         title: String,
         rule: String,
@@ -577,6 +598,10 @@ impl HubBotAction {
             Self::DeleteRoutine { .. } => "delete_routine",
             Self::RunRoutineNow { .. } => "run_routine_now",
             Self::CancelMission { .. } => "cancel_mission",
+            Self::ListMissions => "list_missions",
+            Self::DiagnoseStuckTask { .. } => "diagnose_stuck_task",
+            Self::PlanMission { .. } => "plan_mission",
+            Self::LaunchMission { .. } => "launch_mission",
             Self::SaveSharedMemory { .. } => "save_shared_memory",
             Self::OpsSelfAudit => "ops_self_audit",
             Self::UpsertDossier { .. } => "upsert_dossier",
@@ -615,7 +640,10 @@ impl HubBotAction {
             | Self::UpsertDossier { .. }
             | Self::SuppressFalsePositive { .. }
             | Self::UpdateHubSettings { .. }
-            | Self::ListHostCapabilities { .. } => ACTION_READ,
+            | Self::ListHostCapabilities { .. }
+            | Self::ListMissions
+            | Self::DiagnoseStuckTask { .. }
+            | Self::PlanMission { .. } => ACTION_READ,
             Self::SendMessageToBot { .. } | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
             Self::CreateAndAssignTask { .. }
             | Self::UpdateTask { .. }
@@ -633,6 +661,7 @@ impl HubBotAction {
             | Self::DeleteRoutine { .. }
             | Self::RunRoutineNow { .. }
             | Self::CancelMission { .. }
+            | Self::LaunchMission { .. }
             | Self::SaveSharedMemory { .. }
             | Self::UpdateRoom { .. }
             | Self::DeleteRoom { .. }
@@ -714,6 +743,8 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
             | "list_background_jobs"
             | "ops_self_audit"
             | "list_host_capabilities"
+            | "list_missions"
+            | "diagnose_stuck_task"
     )
 }
 
@@ -1097,6 +1128,48 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
             "진행 중인 미션과 남은 단계를 취소합니다.",
             schema_object(
                 json!({"mission_id": int_schema("취소할 미션 ID")}),
+                &["mission_id"],
+            ),
+        ),
+        tool_def(
+            "list_missions",
+            "등록된 멀티스텝 미션 목록과 진행 상태를 조회합니다.",
+            schema_object(json!({}), &[]),
+        ),
+        tool_def(
+            "diagnose_stuck_task",
+            "막히거나 응답이 없는 업무의 원인(담당 봇 오프라인·승인 대기·최근 응답 없음·미배정·작업 중)을 진단합니다.",
+            schema_object(
+                json!({
+                    "task_id": int_schema("진단할 특정 업무 ID(선택)"),
+                    "bot_id": opt_str_schema("특정 담당 봇 id/표시 이름(선택)"),
+                    "query": opt_str_schema("업무 제목·설명·증상 검색어(선택)"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "plan_mission",
+            "멀티스텝 미션 드래프트(계획안)만 생성합니다. 실제 업무 배정·실행은 하지 않으며, 실행하려면 별도 launch_mission이 필요합니다.",
+            schema_object(
+                json!({
+                    "title": opt_str_schema("미션 제목(선택, 생략 시 goal에서 자동 생성)"),
+                    "goal": str_schema("미션 목표"),
+                    "steps": json!({
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "단계 목록(선택, 비어 있으면 auto_plan=true로 자동 계획)"
+                    }),
+                    "auto_plan": bool_schema("단계 자동 계획 여부(생략 또는 steps가 비어 있으면 true)"),
+                }),
+                &["goal"],
+            ),
+        ),
+        tool_def(
+            "launch_mission",
+            "드래프트 상태의 미션을 실제로 실행해 각 단계 업무를 담당 봇에게 배정·발송합니다.",
+            schema_object(
+                json!({"mission_id": int_schema("실행할 미션 ID")}),
                 &["mission_id"],
             ),
         ),
@@ -1524,6 +1597,32 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         "cancel_mission" => Ok(HubBotAction::CancelMission {
             mission_id: req_i64(args, "mission_id", name)?,
         }),
+        "list_missions" => Ok(HubBotAction::ListMissions),
+        "diagnose_stuck_task" => Ok(HubBotAction::DiagnoseStuckTask {
+            task_id: opt_i64(args, "task_id"),
+            bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
+            query: opt_string(args, "query"),
+        }),
+        "plan_mission" => {
+            let steps = args
+                .get("steps")
+                .and_then(Value::as_array)
+                .cloned()
+                .filter(|items| !items.is_empty());
+            let auto_plan = match opt_bool(args, "auto_plan") {
+                Some(flag) => flag || steps.is_none(),
+                None => steps.is_none(),
+            };
+            Ok(HubBotAction::PlanMission {
+                title: opt_string(args, "title"),
+                goal: req_string(args, "goal", name)?,
+                steps,
+                auto_plan,
+            })
+        }
+        "launch_mission" => Ok(HubBotAction::LaunchMission {
+            mission_id: req_i64(args, "mission_id", name)?,
+        }),
         "save_shared_memory" => Ok(HubBotAction::SaveSharedMemory {
             title: req_string(args, "title", name)?,
             rule: req_string(args, "rule", name)?,
@@ -1806,7 +1905,12 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::DeleteRoutine { routine_id } | HubBotAction::RunRoutineNow { routine_id } => {
             positive_id(*routine_id)
         }
-        HubBotAction::CancelMission { mission_id } => positive_id(*mission_id),
+        HubBotAction::CancelMission { mission_id } | HubBotAction::LaunchMission { mission_id } => {
+            positive_id(*mission_id)
+        }
+        HubBotAction::ListMissions => true,
+        HubBotAction::DiagnoseStuckTask { task_id, .. } => task_id.is_none_or(positive_id),
+        HubBotAction::PlanMission { goal, .. } => nonblank(goal),
         HubBotAction::SaveSharedMemory { title, rule, .. } => nonblank(title) && nonblank(rule),
         HubBotAction::UpsertDossier {
             scope,
@@ -2786,6 +2890,33 @@ fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
         HubBotAction::CancelMission { mission_id } => {
             format!("미션 #{mission_id}을(를) 취소합니다")
         }
+        HubBotAction::ListMissions => "미션 목록을 조회합니다".to_owned(),
+        HubBotAction::DiagnoseStuckTask {
+            task_id,
+            bot_id,
+            query,
+        } => {
+            if let Some(id) = task_id {
+                format!("업무 #{id}의 정체 원인을 진단합니다")
+            } else if let Some(bot) = bot_id {
+                format!("{}의 막힌 업무를 진단합니다", peer_label_for(bot, peers))
+            } else if let Some(q) = query {
+                format!("'{}' 관련 막힌 업무를 진단합니다", clip_chars(q, 40))
+            } else {
+                "진행 중·막힌 업무의 원인을 진단합니다".to_owned()
+            }
+        }
+        HubBotAction::PlanMission { title, goal, .. } => {
+            let label = title
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(goal);
+            format!("미션 드래프트 '{}'을(를) 계획합니다", clip_chars(label, 60))
+        }
+        HubBotAction::LaunchMission { mission_id } => {
+            format!("미션 #{mission_id}을(를) 시작합니다")
+        }
         HubBotAction::SaveSharedMemory { title, .. } => {
             format!(
                 "공유 운영 규칙 '{}'을(를) 저장합니다",
@@ -3386,6 +3517,23 @@ fn action_preview_lines_plain(
                 changes.push(format!("완료 업무방 숨김={value}"));
             }
             lines.push(format!("변경: {}", changes.join(" · ")));
+        }
+        HubBotAction::PlanMission {
+            goal,
+            steps,
+            auto_plan,
+            ..
+        } => {
+            lines.push(format!("목표: {}", clip_chars(goal, 120)));
+            if let Some(steps) = steps.as_ref().filter(|items| !items.is_empty()) {
+                lines.push(format!("단계 수: {}단계", steps.len()));
+            } else if *auto_plan {
+                lines.push("단계: 자동 계획(드래프트)".to_owned());
+            }
+        }
+        HubBotAction::LaunchMission { mission_id } => {
+            lines.push(format!("대상 미션: #{mission_id}"));
+            lines.push("드래프트 단계를 실제 봇 업무로 배정·발송합니다".to_owned());
         }
         _ => {}
     }
@@ -5456,6 +5604,121 @@ pub async fn execute_broker_action_with_jobs(
             }
         }
         HubBotAction::CancelMission { .. } => unavailable("미션 취소"),
+        HubBotAction::ListMissions => match broker.list_missions().await {
+            Ok(value) => {
+                let missions = value
+                    .get("missions")
+                    .and_then(Value::as_array)
+                    .or_else(|| value.as_array());
+                let count = missions.map_or(0, Vec::len);
+                let message = if count == 0 {
+                    "등록된 미션이 없습니다.".to_owned()
+                } else {
+                    let preview = missions
+                        .unwrap()
+                        .iter()
+                        .take(5)
+                        .map(|mission| {
+                            let id = mission
+                                .get("id")
+                                .and_then(Value::as_i64)
+                                .unwrap_or_default();
+                            let title = mission
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .unwrap_or("미션");
+                            let status = mission
+                                .get("status")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown");
+                            format!("#{id} {}({status})", clip_chars(title, 30))
+                        })
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("미션 {count}건을 확인했습니다: {preview}")
+                };
+                ActionExecutionResult::success(message, value)
+            }
+            Err(error) => broker_error("미션 목록 조회", error),
+        },
+        HubBotAction::DiagnoseStuckTask {
+            task_id,
+            bot_id,
+            query,
+        } => {
+            execute_diagnose_stuck_task(
+                *task_id,
+                bot_id.as_deref(),
+                query.as_deref(),
+                broker,
+                ctx,
+                &peers,
+            )
+            .await
+        }
+        HubBotAction::PlanMission {
+            title,
+            goal,
+            steps,
+            auto_plan,
+        } => {
+            let mut payload = Map::new();
+            if let Some(title) = title.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                payload.insert("title".to_owned(), json!(title));
+            }
+            payload.insert("goal".to_owned(), json!(goal));
+            if let Some(steps) = steps.as_ref().filter(|items| !items.is_empty()) {
+                payload.insert("steps".to_owned(), Value::Array(steps.clone()));
+            }
+            let effective_auto_plan = *auto_plan || steps.as_ref().is_none_or(Vec::is_empty);
+            payload.insert("auto_plan".to_owned(), json!(effective_auto_plan));
+            match broker.create_mission(&Value::Object(payload)).await {
+                Ok(value) => {
+                    let mission = value.get("mission").unwrap_or(&value);
+                    let id = mission.get("id").and_then(Value::as_i64);
+                    let resolved_title = mission
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .filter(|v| !v.trim().is_empty())
+                        .or_else(|| title.as_deref().filter(|v| !v.trim().is_empty()))
+                        .unwrap_or(goal);
+                    let step_count = mission
+                        .get("steps")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let id_label = id.map(|n| format!(" #{n}")).unwrap_or_default();
+                    ActionExecutionResult::success(
+                        format!(
+                            "미션 드래프트{id_label} '{}'({step_count}단계)을(를) 생성했습니다.",
+                            clip_chars(resolved_title, 60)
+                        ),
+                        value,
+                    )
+                }
+                Err(error) => broker_error("미션 드래프트 생성", error),
+            }
+        }
+        HubBotAction::LaunchMission { mission_id } => {
+            match broker.launch_mission(*mission_id).await {
+                Ok(value) => {
+                    let mission = value.get("mission").unwrap_or(&value);
+                    let title = mission
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    let msg = match title {
+                        Some(title) => format!(
+                            "미션 #{mission_id} '{}'을(를) 시작했습니다.",
+                            clip_chars(title, 60)
+                        ),
+                        None => format!("미션 #{mission_id}을(를) 시작했습니다."),
+                    };
+                    ActionExecutionResult::success(msg, value)
+                }
+                Err(error) => broker_error("미션 실행", error),
+            }
+        }
         HubBotAction::SaveSharedMemory {
             title,
             rule,
@@ -5605,6 +5868,312 @@ pub async fn execute_broker_action_with_jobs(
             }
         }
     }
+}
+
+fn task_assignee_ids(task: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    if let Some(arr) = task.get("assignees").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(id) = item
+                .as_str()
+                .or_else(|| item.get("id").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                && !ids
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(id))
+            {
+                ids.push(id.to_owned());
+            }
+        }
+    }
+    for key in ["assignee_id", "assignee", "bot_id"] {
+        if let Some(id) = task
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !ids
+                .iter()
+                .any(|existing: &String| existing.eq_ignore_ascii_case(id))
+        {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
+}
+
+fn stuck_cause_label_kr(cause: &str) -> &'static str {
+    match cause {
+        "unassigned" => "담당 봇 미배정",
+        "assignee_offline" => "담당 봇 오프라인",
+        "pending_approval" => "사람 승인 대기",
+        "no_recent_reply" => "최근 응답 없음",
+        "active_working" => "정상 작업 중",
+        _ => "확인 필요",
+    }
+}
+
+async fn execute_diagnose_stuck_task(
+    task_id: Option<i64>,
+    bot_id: Option<&str>,
+    query: Option<&str>,
+    broker: &BrokerClient,
+    ctx: &BrokerContext,
+    peers: &[PeerInfo],
+) -> ActionExecutionResult {
+    let task_list = match broker.list_tasks(Some(200), None, None).await {
+        Ok(list) => list,
+        Err(error) => return broker_error("막힌 업무 진단", error),
+    };
+
+    let bot_needle = bot_id.map(str::trim).filter(|value| !value.is_empty());
+    let resolved_bot_id =
+        bot_needle.and_then(|needle| resolve_peer(needle, peers).map(|p| p.id.as_str()));
+    let query_needle = query
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_lowercase);
+
+    let matched_tasks: Vec<&Value> = if let Some(target_id) = task_id {
+        task_list
+            .tasks
+            .iter()
+            .filter(|task| task.get("id").and_then(Value::as_i64) == Some(target_id))
+            .collect()
+    } else {
+        task_list
+            .tasks
+            .iter()
+            .filter(|task| {
+                let status = task
+                    .get("status")
+                    .and_then(Value::as_str)
+                    .unwrap_or("queued")
+                    .to_ascii_lowercase();
+                !matches!(status.as_str(), "done" | "cancelled" | "completed")
+            })
+            .filter(|task| {
+                let Some(raw_bot) = bot_needle else {
+                    return true;
+                };
+                let assignees = task_assignee_ids(task);
+                assignees.iter().any(|assignee| {
+                    assignee.eq_ignore_ascii_case(raw_bot)
+                        || resolved_bot_id.is_some_and(|id| assignee.eq_ignore_ascii_case(id))
+                        || resolve_peer(assignee, peers)
+                            .is_some_and(|peer| peer.matches_target(raw_bot))
+                })
+            })
+            .filter(|task| {
+                let Some(needle) = query_needle.as_deref() else {
+                    return true;
+                };
+                ["title", "description", "latest_update", "room_id"]
+                    .iter()
+                    .any(|field| {
+                        task.get(*field)
+                            .and_then(Value::as_str)
+                            .is_some_and(|value| value.to_lowercase().contains(needle))
+                    })
+            })
+            .take(5)
+            .collect()
+    };
+
+    if matched_tasks.is_empty() {
+        let msg = if let Some(target_id) = task_id {
+            format!("업무 #{target_id}을(를) 찾을 수 없습니다.")
+        } else {
+            "조건에 맞는 진행 중/막힌 업무가 없습니다.".to_owned()
+        };
+        return ActionExecutionResult::success(
+            msg,
+            json!({
+                "diagnoses": [],
+                "count": 0,
+                "task_id": task_id,
+                "bot_id": bot_id,
+                "query": query,
+            }),
+        );
+    }
+
+    let pending_approvals = pending_approval_entries(Some(ctx));
+    let now = Utc::now();
+    let stall_minutes = i64::from(ctx.config.stall_threshold_minutes.max(1));
+    let mut diagnoses = Vec::with_capacity(matched_tasks.len());
+    let mut summary_items = Vec::with_capacity(matched_tasks.len());
+
+    for task in matched_tasks {
+        let id = task.get("id").and_then(Value::as_i64).unwrap_or_default();
+        let title = task
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("업무")
+            .trim()
+            .to_owned();
+        let status = task
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("queued")
+            .to_owned();
+        let room_id = task
+            .get("room_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("task:{id}"));
+        let assignees = task_assignee_ids(task);
+
+        let mut any_offline = false;
+        let mut any_active_working = false;
+        let mut assignee_views = Vec::with_capacity(assignees.len());
+        for assignee_id in &assignees {
+            if let Some(peer) = resolve_peer(assignee_id, peers) {
+                let peer_status = peer.status.as_deref().unwrap_or("online");
+                let peer_activity = peer.activity.as_deref().unwrap_or("idle");
+                let offline = peer_status.eq_ignore_ascii_case("offline");
+                if offline {
+                    any_offline = true;
+                } else if peer_activity.eq_ignore_ascii_case("working") {
+                    any_active_working = true;
+                }
+                assignee_views.push(json!({
+                    "id": peer.id,
+                    "name": peer.display_label(),
+                    "status": peer_status,
+                    "activity": peer_activity,
+                    "activity_detail": peer.activity_detail,
+                    "backend_status": peer.backend_status,
+                    "last_seen": peer.last_seen,
+                }));
+            } else {
+                assignee_views.push(json!({
+                    "id": assignee_id,
+                    "name": assignee_id,
+                    "status": "unknown",
+                    "activity": "unknown",
+                }));
+            }
+        }
+
+        let messages = if id > 0 {
+            broker
+                .read_room_messages(&room_id, Some(12))
+                .await
+                .map(|page| page.messages)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        let task_tag = format!("#{id}");
+        let linked_approvals: Vec<Value> = pending_approvals
+            .iter()
+            .filter(|entry| {
+                let source_room = entry
+                    .get("source_room_id")
+                    .or_else(|| entry.get("room_id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let requester = entry
+                    .get("requester_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let card_title = entry
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let card_summary = entry
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                source_room.eq_ignore_ascii_case(&room_id)
+                    || assignees
+                        .iter()
+                        .any(|assignee| assignee.eq_ignore_ascii_case(requester))
+                    || (id > 0
+                        && (card_title.contains(&task_tag) || card_summary.contains(&task_tag)))
+            })
+            .map(|entry| pending_approval_view(entry, peers, &ctx.rooms))
+            .collect();
+
+        let last_message = messages.last();
+        let last_from_assignee = last_message
+            .and_then(|msg| msg.get("from_id").and_then(Value::as_str))
+            .is_some_and(|from_id| {
+                assignees
+                    .iter()
+                    .any(|assignee| assignee.eq_ignore_ascii_case(from_id))
+            });
+        let last_msg_age_minutes = last_message
+            .and_then(|msg| {
+                msg.get("sent_at")
+                    .or_else(|| msg.get("created_at"))
+                    .and_then(Value::as_str)
+            })
+            .and_then(|ts| parse_time(Some(ts)))
+            .map(|ts| (now - ts).num_minutes());
+        let no_recent_reply = messages.is_empty()
+            || !last_from_assignee
+            || last_msg_age_minutes.is_some_and(|minutes| minutes >= stall_minutes);
+
+        let mut causes: Vec<&'static str> = Vec::new();
+        if assignees.is_empty() {
+            causes.push("unassigned");
+        }
+        if any_offline {
+            causes.push("assignee_offline");
+        }
+        if !linked_approvals.is_empty() {
+            causes.push("pending_approval");
+        }
+        if any_active_working {
+            causes.push("active_working");
+        } else if !assignees.is_empty() && no_recent_reply {
+            causes.push("no_recent_reply");
+        }
+        if causes.is_empty() {
+            causes.push("no_recent_reply");
+        }
+        let primary_cause = causes[0];
+
+        summary_items.push(format!(
+            "#{id} {} ({})",
+            clip_chars(&title, 30),
+            stuck_cause_label_kr(primary_cause)
+        ));
+        diagnoses.push(json!({
+            "task_id": id,
+            "title": title,
+            "status": status,
+            "room_id": room_id,
+            "assignees": assignee_views,
+            "recent_message_count": messages.len(),
+            "last_message": last_message.map(|msg| message_hit(msg, peers)),
+            "last_message_age_minutes": last_msg_age_minutes,
+            "pending_approvals": linked_approvals,
+            "causes": causes,
+            "primary_cause": primary_cause,
+        }));
+    }
+
+    ActionExecutionResult::success(
+        format!(
+            "업무 {}건 진단 완료: {}",
+            diagnoses.len(),
+            summary_items.join(", ")
+        ),
+        json!({
+            "diagnoses": diagnoses,
+            "count": diagnoses.len(),
+            "task_id": task_id,
+            "bot_id": bot_id,
+            "query": query,
+        }),
+    )
 }
 
 #[cfg(test)]
@@ -8776,5 +9345,275 @@ mod tests {
         assert!(result.ok, "{}", result.message);
         assert_eq!(result.message, "루틴 #4을(를) 즉시 실행했습니다.");
         assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn mission_and_diagnose_tools_parse_and_enforce_policy() {
+        let defs = hubbot_tool_definitions();
+        for required in [
+            "list_missions",
+            "plan_mission",
+            "launch_mission",
+            "diagnose_stuck_task",
+        ] {
+            assert!(
+                defs.iter().any(|def| def.name == required),
+                "missing tool definition: {required}"
+            );
+        }
+
+        let list = parse_tool_call("list_missions", &json!({})).expect("list_missions");
+        assert_eq!(list.action_kind(), hubbot_policy_core::ACTION_READ);
+        assert!(super::is_read_only_inspection_tool("list_missions"));
+
+        let diag = parse_tool_call(
+            "diagnose_stuck_task",
+            &json!({"task_id": 12, "bot_id": "bot-1", "query": "배포"}),
+        )
+        .expect("diagnose_stuck_task");
+        assert_eq!(diag.action_kind(), hubbot_policy_core::ACTION_READ);
+        assert!(super::is_read_only_inspection_tool("diagnose_stuck_task"));
+
+        // Optional title: only goal is required; auto_plan defaults to true when steps omitted/empty.
+        let plan_no_title =
+            parse_tool_call("plan_mission", &json!({"goal": "서비스 배포 점검"})).expect("plan");
+        assert_eq!(plan_no_title.action_kind(), hubbot_policy_core::ACTION_READ);
+        assert!(!super::is_read_only_inspection_tool("plan_mission"));
+        assert_eq!(
+            plan_no_title,
+            HubBotAction::PlanMission {
+                title: None,
+                goal: "서비스 배포 점검".to_owned(),
+                steps: None,
+                auto_plan: true,
+            }
+        );
+
+        let plan_with_steps = parse_tool_call(
+            "plan_mission",
+            &json!({
+                "title": "배포 미션",
+                "goal": "릴리스 검증",
+                "steps": [{"title": "헬스 체크", "instruction": "확인"}]
+            }),
+        )
+        .expect("plan with steps");
+        assert_eq!(
+            plan_with_steps,
+            HubBotAction::PlanMission {
+                title: Some("배포 미션".to_owned()),
+                goal: "릴리스 검증".to_owned(),
+                steps: Some(vec![json!({"title": "헬스 체크", "instruction": "확인"})]),
+                auto_plan: false,
+            }
+        );
+
+        let launch =
+            parse_tool_call("launch_mission", &json!({"mission_id": 9})).expect("launch_mission");
+        assert_eq!(
+            launch.action_kind(),
+            hubbot_policy_core::ACTION_ROOM_OR_ROUTINE
+        );
+
+        let peers = peers();
+        // LaunchMission is strictly DENIED in unattended routines (even with allow_safe_outreach=true)
+        // and requires confirmation interactively when confirm_before_action=true.
+        assert_eq!(
+            evaluate_action(&launch, &peers, false, true, true, true),
+            DECISION_DENY
+        );
+        assert_eq!(
+            evaluate_action(&launch, &peers, true, false, false, true),
+            DECISION_REQUIRE_CONFIRMATION
+        );
+        assert_eq!(
+            evaluate_action(&launch, &peers, true, true, false, true),
+            DECISION_ALLOW
+        );
+
+        // Read/draft mission tools are allowed under policy.
+        for action in [&list, &diag, &plan_no_title] {
+            assert_eq!(
+                evaluate_action(action, &peers, false, true, true, true),
+                DECISION_ALLOW,
+                "{} must be allowed by policy",
+                action.tool_name()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn executes_list_plan_and_launch_mission_against_broker() {
+        let (client, server) =
+            client_and_server(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", "/api/hubbot/missions") => (
+                        200,
+                        json!({
+                            "ok": true,
+                            "missions": [
+                                {"id": 3, "title": "릴리스 점검", "status": "draft"}
+                            ]
+                        }),
+                    ),
+                    ("POST", "/api/hubbot/missions") => {
+                        let body: Value = serde_json::from_str(&request.body).expect("json body");
+                        assert!(
+                            body.get("title").is_none(),
+                            "title must be omitted when None so broker clips goal: {body}"
+                        );
+                        assert_eq!(body["goal"], json!("전체 봇 헬스 체크"));
+                        assert_eq!(body["auto_plan"], json!(true));
+                        (
+                            201,
+                            json!({
+                                "ok": true,
+                                "mission": {
+                                    "id": 14,
+                                    "title": "전체 봇 헬스 체크",
+                                    "status": "draft",
+                                    "steps": [{"index": 1, "title": "점검"}]
+                                }
+                            }),
+                        )
+                    }
+                    ("POST", "/api/hubbot/missions/14/launch") => {
+                        let body: Value = serde_json::from_str(&request.body).expect("launch body");
+                        assert_eq!(body, json!({}));
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "mission": {
+                                    "id": 14,
+                                    "title": "전체 봇 헬스 체크",
+                                    "status": "running"
+                                }
+                            }),
+                        )
+                    }
+                    _ => (404, json!({"ok": false})),
+                },
+            )
+            .await;
+
+        let ctx = BrokerContext {
+            peers: peer_rows(),
+            ..BrokerContext::default()
+        };
+
+        let listed =
+            execute_broker_action(&HubBotAction::ListMissions, &client, &ctx, "human").await;
+        assert!(listed.ok, "{}", listed.message);
+        assert!(listed.message.contains("미션 1건"));
+        assert!(listed.message.contains("#3"));
+
+        let planned = execute_broker_action(
+            &HubBotAction::PlanMission {
+                title: None,
+                goal: "전체 봇 헬스 체크".to_owned(),
+                steps: None,
+                auto_plan: true,
+            },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+        assert!(planned.ok, "{}", planned.message);
+        assert!(planned.message.contains("#14"));
+        assert!(planned.message.contains("1단계"));
+
+        let launched = execute_broker_action(
+            &HubBotAction::LaunchMission { mission_id: 14 },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+        assert!(launched.ok, "{}", launched.message);
+        assert!(launched.message.contains("미션 #14"));
+        assert_eq!(server.requests().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn executes_diagnose_stuck_task_classifies_causes_and_caps_at_five() {
+        let (client, _server) = client_and_server(|request| {
+            if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({
+                        "tasks": [
+                            {"id": 1, "title": "오프라인 담당 업무", "status": "in_progress", "assignees": ["bot-off"]},
+                            {"id": 2, "title": "승인 대기 업무", "status": "in_progress", "assignees": ["bot-idle"]},
+                            {"id": 3, "title": "응답 없는 업무", "status": "in_progress", "assignees": ["bot-idle"]},
+                            {"id": 4, "title": "미배정 업무", "status": "queued", "assignees": []},
+                            {"id": 5, "title": "정상 작업 업무", "status": "in_progress", "assignees": ["bot-work"]},
+                            {"id": 6, "title": "초과 6번째 업무", "status": "queued", "assignees": []},
+                            {"id": 7, "title": "완료 업무", "status": "done", "assignees": ["bot-off"]}
+                        ],
+                        "counts": {},
+                        "auto_task_enabled": true
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/rooms/task%3A") {
+                (
+                    200,
+                    json!({
+                        "messages": [
+                            {
+                                "id": 100,
+                                "room_id": "task:3",
+                                "from_id": "hubbot",
+                                "text": "진행 상황 알려주세요",
+                                "sent_at": "2026-01-01T00:00:00Z"
+                            }
+                        ],
+                        "has_more": false
+                    }),
+                )
+            } else {
+                (404, json!({"ok": false}))
+            }
+        })
+        .await;
+
+        let ctx = BrokerContext {
+            peers: vec![
+                json!({"id": "bot-off", "display_name": "오프봇", "kind": "openbot", "role": "bot", "status": "offline", "activity": "idle"}),
+                json!({"id": "bot-idle", "display_name": "아이들봇", "kind": "openbot", "role": "bot", "status": "online", "activity": "idle"}),
+                json!({"id": "bot-work", "display_name": "워킹봇", "kind": "openbot", "role": "bot", "status": "online", "activity": "working"}),
+            ],
+            pending_approvals: vec![json!({
+                "id": 99,
+                "title": "배포 승인",
+                "source_room_id": "task:2",
+                "status": "pending"
+            })],
+            ..BrokerContext::default()
+        };
+
+        let result = execute_broker_action(
+            &HubBotAction::DiagnoseStuckTask {
+                task_id: None,
+                bot_id: None,
+                query: None,
+            },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        let diagnoses = result.data["diagnoses"]
+            .as_array()
+            .expect("diagnoses array");
+        // Capped at top 5 open tasks (task #6 capped out, task #7 done excluded).
+        assert_eq!(diagnoses.len(), 5);
+        assert_eq!(diagnoses[0]["primary_cause"], json!("assignee_offline"));
+        assert_eq!(diagnoses[1]["primary_cause"], json!("pending_approval"));
+        assert_eq!(diagnoses[2]["primary_cause"], json!("no_recent_reply"));
+        assert_eq!(diagnoses[3]["primary_cause"], json!("unassigned"));
+        assert_eq!(diagnoses[4]["primary_cause"], json!("active_working"));
     }
 }

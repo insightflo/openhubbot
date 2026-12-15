@@ -17,7 +17,99 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing_subscriber::EnvFilter;
+
+const DEFAULT_RUST_ROUTINE_INTERVAL_MS: u64 = 30_000;
+const MIN_RUST_ROUTINE_INTERVAL_MS: u64 = 1_000;
+/// Strictly below the broker's 90_000ms `HUBBOT_RUST_SCHEDULER_STALE_MS` threshold
+/// so a healthy Rust scheduler can never flap with Bun failover.
+const MAX_RUST_ROUTINE_INTERVAL_MS: u64 = 60_000;
+const DEFAULT_RUST_ROUTINE_TIMEOUT_MS: u64 = 300_000;
+const MIN_RUST_ROUTINE_TIMEOUT_MS: u64 = 30_000;
+const MAX_RUST_ROUTINE_TIMEOUT_MS: u64 = 600_000;
+const RUST_ROUTINE_MAX_CONCURRENCY: usize = 2;
+
+fn parse_routine_interval_ms(raw: Option<&str>) -> u64 {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return DEFAULT_RUST_ROUTINE_INTERVAL_MS;
+    };
+    let Ok(parsed) = trimmed.parse::<u64>() else {
+        return DEFAULT_RUST_ROUTINE_INTERVAL_MS;
+    };
+    if parsed == 0 {
+        return 0;
+    }
+    parsed.clamp(MIN_RUST_ROUTINE_INTERVAL_MS, MAX_RUST_ROUTINE_INTERVAL_MS)
+}
+
+fn parse_routine_timeout_ms(raw: Option<&str>) -> u64 {
+    let Some(trimmed) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
+        return DEFAULT_RUST_ROUTINE_TIMEOUT_MS;
+    };
+    let Ok(parsed) = trimmed.parse::<u64>() else {
+        return DEFAULT_RUST_ROUTINE_TIMEOUT_MS;
+    };
+    parsed.clamp(MIN_RUST_ROUTINE_TIMEOUT_MS, MAX_RUST_ROUTINE_TIMEOUT_MS)
+}
+
+fn routine_interval_ms_from_env() -> u64 {
+    parse_routine_interval_ms(
+        std::env::var("HUBBOT_RUST_ROUTINE_INTERVAL_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn routine_timeout_ms_from_env() -> u64 {
+    parse_routine_timeout_ms(
+        std::env::var("HUBBOT_RUST_ROUTINE_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn spawn_routine_scheduler(
+    engine: Arc<HubBotEngine>,
+    interval_ms: u64,
+    routine_timeout_ms: u64,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let initial_delay = Duration::from_millis(interval_ms.min(5_000));
+        tokio::select! {
+            _ = tokio::time::sleep(initial_delay) => {}
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    return;
+                }
+            }
+        }
+        let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let executed = engine
+                        .run_routine_scheduler_tick(RUST_ROUTINE_MAX_CONCURRENCY, routine_timeout_ms)
+                        .await;
+                    if executed > 0 {
+                        tracing::info!(executed, "rust routine scheduler tick completed");
+                    }
+                }
+            }
+        }
+        tracing::info!("rust routine scheduler task stopped");
+    })
+}
 
 /// Shared application state for the sidecar router.
 #[derive(Clone)]
@@ -126,6 +218,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "chat_session": chat_session,
         "chat_work_split_enabled": state.engine.chat_work_split_enabled(),
         "decision_stats": state.engine.decision_stats(),
+        "routine_scheduler": state.engine.routine_scheduler_stats(),
     }))
 }
 
@@ -345,13 +438,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!(recovered, "recovered interrupted HubBot jobs");
     }
 
+    let routine_interval_ms = routine_interval_ms_from_env();
+    let routine_timeout_ms = routine_timeout_ms_from_env();
+    engine.configure_routine_scheduler(routine_interval_ms > 0, routine_interval_ms);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let scheduler_task = if routine_interval_ms > 0 {
+        tracing::info!(
+            interval_ms = routine_interval_ms,
+            timeout_ms = routine_timeout_ms,
+            "starting rust routine scheduler loop"
+        );
+        Some(spawn_routine_scheduler(
+            Arc::clone(&engine),
+            routine_interval_ms,
+            routine_timeout_ms,
+            shutdown_rx,
+        ))
+    } else {
+        tracing::info!("rust routine scheduler loop disabled (interval_ms=0)");
+        None
+    };
+
     let bind_addr: SocketAddr = env.bind_addr;
     let state = AppState::new(engine, env.hub_token);
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     tracing::info!(addr = %bind_addr, "peers-hubbot rust sidecar listening");
-    axum::serve(listener, build_router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await?;
+    let serve_result = axum::serve(listener, build_router(state))
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = shutdown_tx.send(true);
+        })
+        .await;
+    if let Some(handle) = scheduler_task {
+        let _ = handle.await;
+    }
+    serve_result?;
     tracing::info!("peers-hubbot rust sidecar stopped");
     Ok(())
 }
@@ -1228,6 +1350,83 @@ mod tests {
         assert_eq!(routine_job["kind"], "routine");
         assert_eq!(routine_job["status"], "completed");
         assert_eq!(routine_job["reply_message_id"], 912);
+        task.abort();
+    }
+
+    #[test]
+    fn routine_scheduler_env_parsers_clamp_safely() {
+        assert_eq!(parse_routine_interval_ms(None), 30_000);
+        assert_eq!(parse_routine_interval_ms(Some("")), 30_000);
+        assert_eq!(parse_routine_interval_ms(Some("invalid")), 30_000);
+        assert_eq!(parse_routine_interval_ms(Some("0")), 0);
+        assert_eq!(parse_routine_interval_ms(Some("250")), 1_000);
+        assert_eq!(parse_routine_interval_ms(Some("15000")), 15_000);
+        // Gate 1 r1 Fix #2: max interval clamped to 60_000ms (< 90_000ms stale threshold).
+        assert_eq!(parse_routine_interval_ms(Some("120000")), 60_000);
+        assert_eq!(parse_routine_interval_ms(Some("3600000")), 60_000);
+
+        assert_eq!(parse_routine_timeout_ms(None), 300_000);
+        assert_eq!(parse_routine_timeout_ms(Some("5000")), 30_000);
+        assert_eq!(parse_routine_timeout_ms(Some("120000")), 120_000);
+        assert_eq!(parse_routine_timeout_ms(Some("999999")), 600_000);
+    }
+
+    #[tokio::test]
+    async fn health_reports_routine_scheduler_stats_after_tick() {
+        let llm =
+            MockHttpServer::start(|_| MockResponse::json(openai_text("정기 점검 보고"))).await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/internal/routines/claim-due") => MockResponse::json(json!({
+                    "ok": true,
+                    "mode": "autonomous",
+                    "routines": [{
+                        "id": 31,
+                        "title": "헬스 스케줄 루틴",
+                        "prompt": "점검",
+                        "notify_policy": "changes_only",
+                        "allow_bot_outreach": false
+                    }],
+                    "config": config_json(&broker_llm_url),
+                })),
+                ("GET", "/api/hubbot/internal/context") => {
+                    MockResponse::json(broker_context(&broker_llm_url))
+                }
+                ("POST", "/api/hubbot/internal/post") => {
+                    MockResponse::json(json!({"ok": true, "message_id": 991}))
+                }
+                ("POST", "/api/hubbot/internal/routines/31/record-run") => MockResponse::json(
+                    json!({"ok": true, "routine": {"id": 31}, "run": {"status": "ok"}}),
+                ),
+                _ => MockResponse::json(json!({"ok": true})),
+            }
+        })
+        .await;
+
+        let dir = TestTempDir::new();
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        state.engine.configure_routine_scheduler(true, 30_000);
+        let executed = state.engine.run_routine_scheduler_tick(2, 60_000).await;
+        assert_eq!(executed, 1);
+
+        let (base, task) = start_app(state).await;
+        let http = client();
+        let health: Value = http
+            .get(format!("{base}/health"))
+            .send()
+            .await
+            .expect("health")
+            .json()
+            .await
+            .expect("health json");
+        assert_eq!(health["routine_scheduler"]["enabled"], true);
+        assert_eq!(health["routine_scheduler"]["interval_ms"], 30_000);
+        assert_eq!(health["routine_scheduler"]["ticks"], 1);
+        assert_eq!(health["routine_scheduler"]["runs_executed"], 1);
+        assert!(health["routine_scheduler"]["last_tick_at"].is_string());
+        assert!(health["routine_scheduler"]["last_error"].is_null());
         task.abort();
     }
 }
