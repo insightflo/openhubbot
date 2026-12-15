@@ -125,6 +125,7 @@ import {
   type CreateHubBotRoutineInput,
   type HubBotRoutinePublic,
   type HubBotRoutineRunPublic,
+  type RecordRoutineRunInput,
   type UpdateHubBotRoutineInput,
 } from "./hubbot_routines";
 
@@ -3994,6 +3995,120 @@ function isRustRoutineSchedulerEnabled(): boolean {
   return hubBotRuntime() === "rust" && (process.env.HUBBOT_RUST_SCHEDULER ?? "1").trim() !== "0";
 }
 
+type HubBotUsageReceiptInputPatch = Partial<Pick<
+  RecordRoutineRunInput,
+  "receipt" | "input_tokens" | "output_tokens" | "total_tokens" | "tool_calls" | "duration_ms" | "provider" | "model" | "cost_usd" | "cost_status"
+>>;
+
+const HUBBOT_USAGE_RECEIPT_FIELD_NAMES = [
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "tool_calls",
+  "duration_ms",
+  "provider",
+  "model",
+  "cost_usd",
+  "cost_status",
+] as const;
+
+/**
+ * Unpacks the canonical nested Rust `receipt` object while accepting the older
+ * flat wire shape. Ownership checks (rather than truthiness) intentionally keep
+ * explicit nulls so contradictory cost pairs are normalized to unknown instead
+ * of silently disappearing.
+ */
+function unpackHubBotUsageReceiptInput(source: unknown): HubBotUsageReceiptInputPatch {
+  if (!source || typeof source !== "object" || Array.isArray(source)) return {};
+  const record = source as Record<string, unknown>;
+  const nested = record.receipt && typeof record.receipt === "object" && !Array.isArray(record.receipt)
+    ? record.receipt as Record<string, unknown>
+    : null;
+  const malformedNested = record.receipt !== undefined && record.receipt !== null && nested === null;
+  const flatPresent = HUBBOT_USAGE_RECEIPT_FIELD_NAMES.some((field) => Object.prototype.hasOwnProperty.call(record, field));
+  if (!nested && !malformedNested && !flatPresent) return {};
+  const out: HubBotUsageReceiptInputPatch = {};
+  if (nested || malformedNested) out.receipt = record.receipt;
+  for (const field of HUBBOT_USAGE_RECEIPT_FIELD_NAMES) {
+    if (nested && Object.prototype.hasOwnProperty.call(nested, field)) {
+      out[field] = nested[field];
+    } else if (Object.prototype.hasOwnProperty.call(record, field)) {
+      out[field] = record[field];
+    }
+  }
+  return out;
+}
+
+type HubBotRoutineExecutionOutcome = {
+  status: "ok" | "silent" | "error";
+  notified: boolean;
+  actions: string[];
+  summary: string;
+} & HubBotUsageReceiptInputPatch;
+
+type PeerPresenceReason = {
+  kind: "approval" | "task" | "review";
+  id: number;
+  label_ko: string;
+  label_en: string;
+};
+
+type PendingPresenceApproval = {
+  id: number;
+  requester_id: string;
+  created_at: string;
+};
+
+type ActivePresenceTask = {
+  id: number;
+  status: string;
+  assignees_json: string;
+  updated_at: string;
+  assignees: string[];
+};
+
+/** Computes the durable S7 waiting reason for one real online agent peer. */
+function computePeerPresenceReason(
+  peer: { id: string; status?: string | null; activity?: string | null },
+  pendingApprovalsByRequester: Map<string, PendingPresenceApproval[]>,
+  activeTasksByAssignee: Map<string, ActivePresenceTask[]>,
+): PeerPresenceReason | null {
+  const approvals = pendingApprovalsByRequester.get(peer.id) ?? [];
+  if (approvals.length > 0) {
+    const approval = approvals.reduce((lowest, row) => row.id < lowest.id ? row : lowest, approvals[0]);
+    return {
+      kind: "approval",
+      id: approval.id,
+      label_ko: `연결됨 · 결정 #${approval.id} 대기`,
+      label_en: `Connected · Decision #${approval.id} pending`,
+    };
+  }
+  const tasks = activeTasksByAssignee.get(peer.id) ?? [];
+  if (peer.activity === "working") {
+    const inProgress = tasks.filter((task) => task.status === "in_progress");
+    if (inProgress.length > 0) {
+      const task = inProgress.reduce((lowest, row) => row.id < lowest.id ? row : lowest, inProgress[0]);
+      return {
+        kind: "task",
+        id: task.id,
+        label_ko: `작업 중 · 태스크 #${task.id}`,
+        label_en: `Working · Task #${task.id}`,
+      };
+    }
+  }
+  const review = tasks.filter((task) => task.status === "review");
+  if (review.length > 0) {
+    const task = review.reduce((lowest, row) => row.id < lowest.id ? row : lowest, review[0]);
+    return {
+      kind: "review",
+      id: task.id,
+      label_ko: `대기 · 태스크 #${task.id} 확인 필요`,
+      label_en: `Waiting · Task #${task.id} needs review`,
+    };
+  }
+  return null;
+}
+
 /**
  * Executes ONE scheduled routine and persists the outcome.
  *
@@ -4017,7 +4132,7 @@ async function executeAndRecordHubBotRoutine(
   hubBotRoutineInFlightClaims.set(id, { token: claimToken, since: startedAt });
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
-    let outcome: { status: "ok" | "silent" | "error"; notified: boolean; actions: string[]; summary: string };
+    let outcome: HubBotRoutineExecutionOutcome;
 
     if (hubBotRuntime() === "rust" && deriveHubBotMode(config) === "autonomous") {
       const routineTimeoutMs = hubBotRustRoutineTimeoutMs();
@@ -4030,6 +4145,7 @@ async function executeAndRecordHubBotRoutine(
         actions?: unknown;
         summary?: unknown;
         job_id?: unknown;
+        receipt?: unknown;
       }>(
         "POST",
         "/internal/routine-run",
@@ -4070,6 +4186,7 @@ async function executeAndRecordHubBotRoutine(
           notified: Boolean(data.notified),
           actions,
           summary,
+          ...unpackHubBotUsageReceiptInput(data),
         };
       } else if (isSafePreExecFallback) {
         // Case 2: Safe pre-execution fallback to Bun — Rust confirmed it never
@@ -4103,6 +4220,16 @@ async function executeAndRecordHubBotRoutine(
       summary: outcome.summary,
       started_at: startedAt,
       finished_at: Date.now(),
+      receipt: outcome.receipt,
+      input_tokens: outcome.input_tokens,
+      output_tokens: outcome.output_tokens,
+      total_tokens: outcome.total_tokens,
+      tool_calls: outcome.tool_calls,
+      duration_ms: outcome.duration_ms,
+      provider: outcome.provider,
+      model: outcome.model,
+      cost_usd: outcome.cost_usd,
+      cost_status: outcome.cost_status,
     });
     broadcastSnapshot();
     return saved;
@@ -6231,6 +6358,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
         summary,
         started_at: startedAt,
         finished_at: finishedAt,
+        ...unpackHubBotUsageReceiptInput(body),
       });
       if (claimToken !== "") {
         hubBotCompletedRoutineClaims.set(claimToken, {
@@ -16950,6 +17078,33 @@ function dashboardPeers() {
     agentNameMap.set(`${row.host_id}\0${row.agent_id}`, row.name);
   }
   applyUnansweredStats(peers);
+  const pendingApprovalRows = db.query(
+    `SELECT id, requester_id, created_at FROM human_approvals
+     WHERE status = 'pending' ORDER BY id ASC`,
+  ).all() as PendingPresenceApproval[];
+  const pendingApprovalsByRequester = new Map<string, PendingPresenceApproval[]>();
+  for (const approval of pendingApprovalRows) {
+    const requesterId = (approval.requester_id ?? "").trim();
+    if (!requesterId) continue;
+    const rows = pendingApprovalsByRequester.get(requesterId) ?? [];
+    rows.push(approval);
+    pendingApprovalsByRequester.set(requesterId, rows);
+  }
+  const activeTaskRows = (db.query(
+    `SELECT id, status, assignees_json, updated_at FROM tasks
+     WHERE status IN ('in_progress', 'review') ORDER BY id ASC`,
+  ).all() as Array<Omit<ActivePresenceTask, "assignees">>).map((task) => ({
+    ...task,
+    assignees: parseRoomMembersJson(task.assignees_json),
+  }));
+  const activeTasksByAssignee = new Map<string, ActivePresenceTask[]>();
+  for (const task of activeTaskRows) {
+    for (const assignee of task.assignees) {
+      const rows = activeTasksByAssignee.get(assignee) ?? [];
+      rows.push(task);
+      activeTasksByAssignee.set(assignee, rows);
+    }
+  }
   const mutedHosts = new Set(peers.filter((p) => p.kind === "openbot-host" && Boolean(p.muted)).map((p) => p.id));
   const peerById = new Map(peers.map((p) => [p.id, p]));
   const voiceCfg = getVoiceSttConfig();
@@ -17008,6 +17163,12 @@ function dashboardPeers() {
     if (peer.status !== "online" || (peer.activity && peer.activity !== "idle" && staleActivity)) {
       peer.activity = "idle";
       peer.activity_detail = "";
+    }
+    if (peer.status === "online" && isAssignableWorkerBot(peer as unknown as HubBotPeerView)) {
+      const reason = computePeerPresenceReason(peer, pendingApprovalsByRequester, activeTasksByAssignee);
+      if (reason) {
+        (peer as PeerWithAlias & { presence_reason?: PeerPresenceReason }).presence_reason = reason;
+      }
     }
   }
   const wakeRows = db.query(

@@ -57,6 +57,15 @@ export interface HubBotRoutineRunPublic {
   summary: string;
   started_at: number;
   finished_at: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  tool_calls: number | null;
+  duration_ms: number | null;
+  provider: string | null;
+  model: string | null;
+  cost_usd: number | null;
+  cost_status: string | null;
 }
 
 export interface HubBotRoutinePublic {
@@ -124,6 +133,16 @@ export interface RecordRoutineRunInput {
   summary?: string;
   started_at?: number;
   finished_at?: number;
+  receipt?: unknown;
+  input_tokens?: unknown;
+  output_tokens?: unknown;
+  total_tokens?: unknown;
+  tool_calls?: unknown;
+  duration_ms?: unknown;
+  provider?: unknown;
+  model?: unknown;
+  cost_usd?: unknown;
+  cost_status?: unknown;
 }
 
 /** The schedule subset `computeNextRunAt` needs (a routine row qualifies). */
@@ -182,7 +201,42 @@ interface HubBotRoutineRunRow {
   summary: string;
   started_at: number;
   finished_at: number;
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  tool_calls: number | null;
+  duration_ms: number | null;
+  provider: string | null;
+  model: string | null;
+  cost_usd: number | null;
+  cost_status: string | null;
 }
+
+interface NormalizedRoutineUsageReceipt {
+  input_tokens: number | null;
+  output_tokens: number | null;
+  total_tokens: number | null;
+  tool_calls: number | null;
+  duration_ms: number | null;
+  provider: string | null;
+  model: string | null;
+  cost_usd: number | null;
+  cost_status: string | null;
+}
+
+const HUBBOT_ROUTINE_USAGE_COLUMNS = Object.freeze([
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "tool_calls",
+  "duration_ms",
+  "provider",
+  "model",
+  "cost_usd",
+  "cost_status",
+] as const);
+
+const HUBBOT_ROUTINE_RUN_SELECT_COLUMNS = "id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at, input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status";
 
 // ---------------------------------------------------------------------------
 // Schema
@@ -227,6 +281,25 @@ export function ensureHubBotRoutinesSchema(db: Database): void {
       finished_at INTEGER NOT NULL
     )
   `);
+  const runColumns = new Set(
+    (db.query("PRAGMA table_info(hubbot_routine_runs)").all() as Array<{ name: string }>).map((row) => row.name),
+  );
+  const usageColumnTypes: Record<(typeof HUBBOT_ROUTINE_USAGE_COLUMNS)[number], string> = {
+    input_tokens: "INTEGER",
+    output_tokens: "INTEGER",
+    total_tokens: "INTEGER",
+    tool_calls: "INTEGER",
+    duration_ms: "INTEGER",
+    provider: "TEXT",
+    model: "TEXT",
+    cost_usd: "REAL",
+    cost_status: "TEXT",
+  };
+  for (const column of HUBBOT_ROUTINE_USAGE_COLUMNS) {
+    if (!runColumns.has(column)) {
+      db.run(`ALTER TABLE hubbot_routine_runs ADD COLUMN ${column} ${usageColumnTypes[column]}`);
+    }
+  }
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_routines_due ON hubbot_routines(enabled, next_run_at)");
   db.run(
     "CREATE INDEX IF NOT EXISTS idx_hubbot_routine_runs_routine ON hubbot_routine_runs(routine_id, finished_at DESC)",
@@ -789,6 +862,60 @@ function parseStoredActions(raw: string): string[] {
   }
 }
 
+function usageNonNegativeInteger(value: unknown): number | null {
+  const numeric = typeof value === "number" ? value : (typeof value === "string" && value.trim() !== "" ? Number(value) : Number.NaN);
+  if (!Number.isSafeInteger(numeric) || numeric < 0) return null;
+  return numeric;
+}
+
+function usageText(value: unknown): string | null {
+  return typeof value === "string" && value.trim() ? value.trim() : null;
+}
+
+function normalizeRoutineUsageReceipt(run: RecordRoutineRunInput): NormalizedRoutineUsageReceipt {
+  const nested = run.receipt && typeof run.receipt === "object" && !Array.isArray(run.receipt)
+    ? run.receipt as Record<string, unknown>
+    : null;
+  const malformedNested = run.receipt !== undefined && run.receipt !== null && nested === null;
+  const flatPresent = HUBBOT_ROUTINE_USAGE_COLUMNS.some((column) => {
+    const value = run[column];
+    return value !== undefined && value !== null && !(typeof value === "string" && value.trim() === "");
+  });
+  const present = nested !== null || malformedNested || flatPresent;
+  const source: Record<string, unknown> = nested ?? {};
+  const valueOf = (column: (typeof HUBBOT_ROUTINE_USAGE_COLUMNS)[number]): unknown =>
+    source[column] !== undefined ? source[column] : run[column];
+  if (!present) {
+    return {
+      input_tokens: null,
+      output_tokens: null,
+      total_tokens: null,
+      tool_calls: null,
+      duration_ms: null,
+      provider: null,
+      model: null,
+      cost_usd: null,
+      cost_status: null,
+    };
+  }
+  const rawCost = valueOf("cost_usd");
+  const costValue = typeof rawCost === "number" ? rawCost : (typeof rawCost === "string" && rawCost.trim() !== "" ? Number(rawCost) : Number.NaN);
+  const rawCostStatus = valueOf("cost_status");
+  const costStatus = typeof rawCostStatus === "string" ? rawCostStatus.trim().toLowerCase() : "";
+  const validKnownCost = costStatus === "known" && Number.isFinite(costValue) && costValue >= 0;
+  return {
+    input_tokens: usageNonNegativeInteger(valueOf("input_tokens")),
+    output_tokens: usageNonNegativeInteger(valueOf("output_tokens")),
+    total_tokens: usageNonNegativeInteger(valueOf("total_tokens")),
+    tool_calls: usageNonNegativeInteger(valueOf("tool_calls")),
+    duration_ms: usageNonNegativeInteger(valueOf("duration_ms")),
+    provider: usageText(valueOf("provider")),
+    model: usageText(valueOf("model")),
+    cost_usd: validKnownCost ? costValue : null,
+    cost_status: validKnownCost ? "known" : "unknown",
+  };
+}
+
 function rowToRunPublic(row: HubBotRoutineRunRow): HubBotRoutineRunPublic {
   return {
     id: row.id,
@@ -802,6 +929,15 @@ function rowToRunPublic(row: HubBotRoutineRunRow): HubBotRoutineRunPublic {
     summary: row.summary ?? "",
     started_at: Number(row.started_at) || 0,
     finished_at: Number(row.finished_at) || 0,
+    input_tokens: row.input_tokens == null ? null : Number(row.input_tokens),
+    output_tokens: row.output_tokens == null ? null : Number(row.output_tokens),
+    total_tokens: row.total_tokens == null ? null : Number(row.total_tokens),
+    tool_calls: row.tool_calls == null ? null : Number(row.tool_calls),
+    duration_ms: row.duration_ms == null ? null : Number(row.duration_ms),
+    provider: row.provider ?? null,
+    model: row.model ?? null,
+    cost_usd: row.cost_usd == null ? null : Number(row.cost_usd),
+    cost_status: row.cost_status ?? null,
   };
 }
 
@@ -824,7 +960,7 @@ export class HubBotRoutinesStore {
       Math.max(1, Math.round(Number.isFinite(limit) ? limit : HUBBOT_ROUTINE_KEEP_RUNS)),
     );
     const rows = this.db.query(
-      `SELECT id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at
+      `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
        FROM hubbot_routine_runs WHERE routine_id = ?
        ORDER BY finished_at DESC, id DESC LIMIT ?`,
     ).all(routineId, safeLimit) as HubBotRoutineRunRow[];
@@ -1115,9 +1251,12 @@ export class HubBotRoutinesStore {
     const actions = Array.isArray(run.actions)
       ? run.actions.filter((entry): entry is string => typeof entry === "string").slice(0, 20)
       : [];
+    const receipt = normalizeRoutineUsageReceipt(run);
     const inserted = this.db.run(
-      `INSERT INTO hubbot_routine_runs (routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO hubbot_routine_runs (
+        routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at,
+        input_tokens, output_tokens, total_tokens, tool_calls, duration_ms, provider, model, cost_usd, cost_status
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         numericId,
         trigger,
@@ -1127,6 +1266,15 @@ export class HubBotRoutinesStore {
         summary,
         startedAt,
         finishedAt,
+        receipt.input_tokens,
+        receipt.output_tokens,
+        receipt.total_tokens,
+        receipt.tool_calls,
+        receipt.duration_ms,
+        receipt.provider,
+        receipt.model,
+        receipt.cost_usd,
+        receipt.cost_status,
       ],
     );
     const runId = Number(inserted.lastInsertRowid);
@@ -1148,7 +1296,7 @@ export class HubBotRoutinesStore {
       [finishedAt, status, summary, failures, finishedAt, numericId],
     );
     const runRow = this.db.query(
-      `SELECT id, routine_id, trigger, status, notified, actions_json, summary, started_at, finished_at
+      `SELECT ${HUBBOT_ROUTINE_RUN_SELECT_COLUMNS}
        FROM hubbot_routine_runs WHERE id = ?`,
     ).get(runId) as HubBotRoutineRunRow;
     return {
