@@ -6814,6 +6814,9 @@ function normalizeChatRoomId(raw: unknown, allowEmpty = false): string {
   }
   if (typeof raw !== "string") throw new RequestValidationError("Room id must be a string");
   const trimmed = raw.trim();
+  if (parseObjectThreadRoomId(trimmed)) {
+    throw new RequestValidationError("schedule:<id> and approval:<id> object threads are reserved and cannot be edited as group rooms");
+  }
   if (!/^(?:grp:[A-Za-z0-9._-]{1,64}|task:[1-9]\d{0,15})$/.test(trimmed)) {
     throw new RequestValidationError("Room id must match grp:<alphanumeric> or task:<positive_int>");
   }
@@ -7070,6 +7073,9 @@ if (!hasColumn("tasks", "source_room_id")) {
 if (!hasColumn("tasks", "due_at")) {
   db.run("ALTER TABLE tasks ADD COLUMN due_at TEXT");
 }
+if (!hasColumn("tasks", "revision")) {
+  db.run("ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+}
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)");
 
 // --- Bot Schedules (time-blocked agent timeline) ---
@@ -7095,6 +7101,9 @@ db.run(`
     updated_at TEXT NOT NULL
   )
 `);
+if (!hasColumn("bot_schedules", "revision")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+}
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_time ON bot_schedules(scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot_time ON bot_schedules(bot_id, scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_status ON bot_schedules(status)");
@@ -7194,6 +7203,356 @@ if (!hasColumn("human_approvals", "options_json")) {
 if (!hasColumn("human_approvals", "selected_option")) {
   db.run("ALTER TABLE human_approvals ADD COLUMN selected_option TEXT");
 }
+if (!hasColumn("human_approvals", "revision")) {
+  db.run("ALTER TABLE human_approvals ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+}
+
+db.run(`
+  CREATE TABLE IF NOT EXISTS activity_events (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind TEXT NOT NULL,
+    object_key TEXT NOT NULL,
+    room_id TEXT,
+    actor_id TEXT,
+    revision INTEGER NOT NULL DEFAULT 1,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_activity_events_kind_seq ON activity_events(kind, seq)");
+db.run("CREATE INDEX IF NOT EXISTS idx_activity_events_object_seq ON activity_events(object_key, seq)");
+db.run("CREATE INDEX IF NOT EXISTS idx_activity_events_room_seq ON activity_events(room_id, seq)");
+
+db.run(`
+  CREATE TABLE IF NOT EXISTS device_cursors (
+    device_id TEXT PRIMARY KEY,
+    last_seq INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  )
+`);
+
+db.run(`
+  CREATE TABLE IF NOT EXISTS escalation_dispatches (
+    object_key TEXT NOT NULL,
+    revision INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    target_id TEXT NOT NULL,
+    dispatched_at TEXT NOT NULL,
+    PRIMARY KEY (object_key, revision, channel, target_id)
+  )
+`);
+
+interface ActivityEventRow {
+  seq: number;
+  kind: string;
+  object_key: string;
+  room_id: string | null;
+  actor_id: string | null;
+  revision: number;
+  summary: string;
+  payload_json: string;
+  created_at: string;
+}
+
+function insertActivityEvent(input: {
+  kind: string;
+  objectKey: string;
+  roomId?: string | null;
+  actorId?: string | null;
+  revision?: number | null;
+  summary: string;
+  payload?: Record<string, unknown>;
+}): number {
+  const revision = Number.isInteger(input.revision) && Number(input.revision) > 0 ? Number(input.revision) : 1;
+  const inserted = db.run(
+    `INSERT INTO activity_events (kind, object_key, room_id, actor_id, revision, summary, payload_json, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      input.kind,
+      input.objectKey,
+      input.roomId ?? null,
+      input.actorId ?? null,
+      revision,
+      input.summary.slice(0, 240),
+      JSON.stringify(input.payload ?? {}),
+      new Date().toISOString(),
+    ],
+  );
+  return Number(inserted.lastInsertRowid);
+}
+
+function latestActivitySeq(): number {
+  const row = db.query("SELECT COALESCE(MAX(seq), 0) AS latest_seq FROM activity_events").get() as { latest_seq: number } | null;
+  return Number(row?.latest_seq ?? 0) || 0;
+}
+
+function activityEventToPublic(row: ActivityEventRow): Record<string, unknown> {
+  let payload: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(row.payload_json || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) payload = parsed as Record<string, unknown>;
+  } catch {
+    payload = {};
+  }
+  return {
+    seq: row.seq,
+    kind: row.kind,
+    object_key: row.object_key,
+    room_id: row.room_id,
+    actor_id: row.actor_id,
+    revision: row.revision,
+    summary: row.summary,
+    payload,
+    created_at: row.created_at,
+  };
+}
+
+function parseNonNegativeIntegerCursor(raw: string | null, field: string): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) throw new RequestValidationError(`${field} must be a non-negative integer`);
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 0) throw new RequestValidationError(`${field} must be a non-negative integer`);
+  return value;
+}
+
+function normalizeDeviceCursorId(raw: string): string {
+  const decoded = decodeURIComponent(raw).trim();
+  if (!decoded || decoded.length > 128 || !/^[A-Za-z0-9._:-]+$/.test(decoded)) {
+    throw new RequestValidationError("deviceId must be a non-empty safe token of at most 128 characters");
+  }
+  return decoded;
+}
+
+function tryClaimEscalationDispatch(objectKey: string, revision: number, channel: string, targetId: string): boolean {
+  if (!objectKey || !Number.isInteger(revision) || revision <= 0 || !channel || !targetId) return false;
+  const result = db.run(
+    `INSERT OR IGNORE INTO escalation_dispatches (object_key, revision, channel, target_id, dispatched_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    [objectKey, revision, channel, targetId, new Date().toISOString()],
+  );
+  return Number(result.changes) === 1;
+}
+
+function countPushSubscriptions(): number {
+  const row = db.query("SELECT COUNT(*) AS n FROM push_subscriptions").get() as { n: number } | null;
+  return Number(row?.n ?? 0) || 0;
+}
+
+function parseObjectThreadRoomId(raw: unknown): { kind: "schedule" | "approval"; id: number } | null {
+  if (typeof raw !== "string") return null;
+  const match = /^(schedule|approval):([1-9]\d{0,15})$/.exec(raw.trim());
+  if (!match) return null;
+  const id = Number(match[2]);
+  if (!Number.isSafeInteger(id) || id <= 0) return null;
+  return { kind: match[1] as "schedule" | "approval", id };
+}
+
+function objectThreadKey(kind: "task" | "schedule" | "approval", id: number): string {
+  return `${kind}:${id}`;
+}
+
+function objectThreadHumanTargetId(): string {
+  return resolvePrimaryHumanRecipient().id || "dashboard";
+}
+
+function objectThreadWorkerView(peer: PeerWithAlias): HubBotPeerView {
+  return {
+    id: peer.id,
+    alias: peer.alias ?? null,
+    kind: peer.kind ?? null,
+    role: peer.role ?? null,
+    host_id: peer.host_id ?? null,
+    summary: peer.summary ?? null,
+  } as HubBotPeerView;
+}
+
+function isActiveObjectThreadWorker(peerId: string): boolean {
+  const peer = getPeer(peerId);
+  if (!peer || peer.status !== "online" || isPeerMuted(peer.id)) return false;
+  if ((peer.role ?? "").toLowerCase() === "human" || peer.kind === "openbot-host") return false;
+  return isAssignableWorkerBot(objectThreadWorkerView(peer));
+}
+
+interface ObjectThreadTargetInfo {
+  kind: "schedule" | "approval";
+  id: number;
+  roomId: string;
+  title: string;
+  objectTitle: string;
+  workerId: string;
+  workerActive: boolean;
+  targetPeerIds: string[];
+}
+
+function getObjectThreadTargetInfo(kind: "schedule" | "approval", id: number): ObjectThreadTargetInfo | null {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  const roomId = objectThreadKey(kind, id);
+  const humanId = objectThreadHumanTargetId();
+  if (kind === "schedule") {
+    const row = getBotScheduleRow(id);
+    if (!row) return null;
+    const workerId = (row.bot_id ?? "").trim();
+    const workerActive = Boolean(workerId && isActiveObjectThreadWorker(workerId));
+    const targetPeerIds: string[] = [];
+    if (workerActive) targetPeerIds.push(workerId);
+    if (humanId && !targetPeerIds.includes(humanId)) targetPeerIds.push(humanId);
+    const objectTitle = row.title || `일정 #${id}`;
+    return {
+      kind,
+      id,
+      roomId,
+      title: `🗓 일정 #${id} · ${objectTitle}`.slice(0, 96),
+      objectTitle,
+      workerId,
+      workerActive,
+      targetPeerIds,
+    };
+  }
+  const row = getHumanApproval(id);
+  if (!row) return null;
+  const workerId = (row.requester_id ?? "").trim();
+  const workerActive = Boolean(workerId && isActiveObjectThreadWorker(workerId));
+  const targetPeerIds: string[] = [];
+  if (workerId) targetPeerIds.push(workerId);
+  if (humanId && !targetPeerIds.includes(humanId)) targetPeerIds.push(humanId);
+  const objectTitle = row.title || `승인 #${id}`;
+  return {
+    kind,
+    id,
+    roomId,
+    title: `🔔 승인 #${id} · ${objectTitle}`.slice(0, 96),
+    objectTitle,
+    workerId,
+    workerActive,
+    targetPeerIds,
+  };
+}
+
+function ensureObjectThreadRoom(kind: "task" | "schedule" | "approval", id: number): Record<string, unknown> {
+  if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("id must be a positive integer");
+  if (kind === "task") {
+    const ensured = handleEnsureTaskRoom(id);
+    const assignees = Array.isArray(ensured.task.assignees) ? ensured.task.assignees : [];
+    const humanId = objectThreadHumanTargetId();
+    const targetPeerIds = [...assignees];
+    if (humanId && !targetPeerIds.includes(humanId)) targetPeerIds.push(humanId);
+    return {
+      ok: true,
+      room_id: ensured.room.id,
+      name: ensured.room.name,
+      kind,
+      id,
+      target_peer_ids: targetPeerIds,
+      room: ensured.room,
+      task: ensured.task,
+    };
+  }
+  const info = getObjectThreadTargetInfo(kind, id);
+  if (!info) throw new PeerNotFoundError(`${kind} ${id} not found`);
+  return {
+    ok: true,
+    room_id: info.roomId,
+    name: info.title,
+    kind,
+    id,
+    target_peer_ids: info.targetPeerIds,
+    worker_id: info.workerId,
+    worker_active: info.workerActive,
+  };
+}
+
+function isHumanObjectThreadSender(senderId: string, senderPeer?: { role?: string | null } | null): boolean {
+  if (senderId === "dashboard") return true;
+  return ((senderPeer?.role ?? getPeer(senderId)?.role ?? "").toLowerCase() === "human");
+}
+
+function resolveObjectThreadTargetId(rawTargetId: string): string {
+  const trimmed = rawTargetId.trim();
+  if (!trimmed) return "";
+  try {
+    return resolveRecipient(trimmed)?.id ?? resolvePeer(trimmed)?.id ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function planObjectThreadMessage(input: {
+  roomId: string | null;
+  requestedTargetIds: string[];
+  senderId: string;
+  senderPeer?: { role?: string | null } | null;
+}): { mode: "none" } | { mode: "send"; info: ObjectThreadTargetInfo; targetIds: string[] } | { mode: "note"; info: ObjectThreadTargetInfo; targetId: string } {
+  const objectRoom = parseObjectThreadRoomId(input.roomId);
+  if (!objectRoom) return { mode: "none" };
+  const info = getObjectThreadTargetInfo(objectRoom.kind, objectRoom.id);
+  if (!info) throw new PeerNotFoundError(`${objectRoom.kind} ${objectRoom.id} not found`);
+  const validBotId = info.workerActive ? info.workerId : "";
+  const humanTargetId = objectThreadHumanTargetId();
+  const humanSender = isHumanObjectThreadSender(input.senderId, input.senderPeer);
+  const requested = input.requestedTargetIds.map((raw) => raw.trim()).filter(Boolean);
+  const selected = new Set<string>();
+  let sawAssignedInactive = false;
+  let explicitValidTarget = false;
+  for (const raw of requested) {
+    if (parseObjectThreadRoomId(raw) || raw === input.roomId) continue;
+    if (/^(?:human|operator|owner|dashboard|me)$/i.test(raw)) {
+      selected.add(humanTargetId);
+      explicitValidTarget = true;
+      continue;
+    }
+    const resolvedId = resolveObjectThreadTargetId(raw);
+    if (!resolvedId) throw new PeerNotFoundError(`Peer ${raw} not found`);
+    if (validBotId && resolvedId === validBotId) {
+      selected.add(validBotId);
+      explicitValidTarget = true;
+      continue;
+    }
+    if (resolvedId === humanTargetId || resolvedId === "dashboard") {
+      selected.add(humanTargetId);
+      explicitValidTarget = true;
+      continue;
+    }
+    if (info.workerId && resolvedId === info.workerId) {
+      sawAssignedInactive = true;
+      continue;
+    }
+    throw new RequestValidationError("object_thread_target_invalid: target is not the current object owner");
+  }
+  if (explicitValidTarget && selected.size > 0) {
+    return { mode: "send", info, targetIds: [...selected] };
+  }
+  if (validBotId && !humanSender) {
+    return { mode: "send", info, targetIds: [humanTargetId] };
+  }
+  if (validBotId) {
+    return { mode: "send", info, targetIds: [validBotId] };
+  }
+  if (!humanSender) {
+    if (requested.length === 0 || sawAssignedInactive) {
+      return { mode: "send", info, targetIds: [humanTargetId] };
+    }
+    throw new RequestValidationError("object_thread_target_unavailable: no eligible assigned peer remains");
+  }
+  return { mode: "note", info, targetId: humanTargetId };
+}
+
+function insertObjectThreadActivityForMessage(messageId: number): void {
+  const row = db.query("SELECT id, room_id, from_id, text FROM messages WHERE id = ?").get(messageId) as
+    | { id: number; room_id: string | null; from_id: string; text: string }
+    | null;
+  const objectRoom = parseObjectThreadRoomId(row?.room_id);
+  if (!row || !objectRoom) return;
+  insertActivityEvent({
+    kind: objectRoom.kind,
+    objectKey: objectThreadKey(objectRoom.kind, objectRoom.id),
+    roomId: row.room_id,
+    actorId: row.from_id,
+    summary: row.text.replace(/\s+/g, " ").trim().slice(0, 180) || "객체 스레드 메시지",
+    payload: { action: "message", message_id: row.id },
+  });
+}
 
 type TaskStatus = "queued" | "in_progress" | "review" | "done";
 type TaskPriority = "low" | "normal" | "high";
@@ -7226,6 +7585,7 @@ interface TaskRow {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  revision?: number;
 }
 
 interface TaskPublic {
@@ -7462,6 +7822,7 @@ interface HumanApprovalRow {
   decided_by: string | null;
   created_at: string;
   decided_at: string | null;
+  revision?: number;
 }
 
 interface HumanApprovalPublic {
@@ -7482,6 +7843,7 @@ interface HumanApprovalPublic {
   decided_by: string | null;
   created_at: string;
   decided_at: string | null;
+  revision: number;
 }
 
 const HUMAN_APPROVAL_STATUSES = new Set<string>(["pending", "approved", "rejected", "revised", "cancelled"]);
@@ -7635,6 +7997,7 @@ function toHumanApproval(row: HumanApprovalRow): HumanApprovalPublic {
     decided_by: row.decided_by,
     created_at: row.created_at,
     decided_at: row.decided_at,
+    revision: Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
   };
 }
 
@@ -7963,26 +8326,38 @@ function insertHumanApprovalRecord(input: {
     ? sanitizeApprovalOptionList(input.options)
     : normalizeApprovalOptions(null, input.title, input.summary);
   const now = new Date().toISOString();
-  const inserted = db.run(
-    `INSERT INTO human_approvals (
-      requester_id, requester_alias, target_human_id, source_room_id, source_room_label,
-      source_message_id, relay_message_id, title, summary, options_json, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
-    [
-      input.requester.id,
-      input.requester.alias ?? input.requester.id,
-      input.targetHumanId,
-      input.sourceRoomId ?? null,
-      approvalRoomLabel(input.sourceRoomId ?? null),
-      input.sourceMessageId ?? null,
-      input.relayMessageId ?? null,
-      input.title,
-      input.summary,
-      JSON.stringify(options),
-      now,
-    ],
-  );
-  const approval = getHumanApproval(Number(inserted.lastInsertRowid));
+  const approval = db.transaction(() => {
+    const inserted = db.run(
+      `INSERT INTO human_approvals (
+        requester_id, requester_alias, target_human_id, source_room_id, source_room_label,
+        source_message_id, relay_message_id, title, summary, options_json, status, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      [
+        input.requester.id,
+        input.requester.alias ?? input.requester.id,
+        input.targetHumanId,
+        input.sourceRoomId ?? null,
+        approvalRoomLabel(input.sourceRoomId ?? null),
+        input.sourceMessageId ?? null,
+        input.relayMessageId ?? null,
+        input.title,
+        input.summary,
+        JSON.stringify(options),
+        now,
+      ],
+    );
+    const approvalId = Number(inserted.lastInsertRowid);
+    insertActivityEvent({
+      kind: "approval",
+      objectKey: objectThreadKey("approval", approvalId),
+      roomId: objectThreadKey("approval", approvalId),
+      actorId: input.requester.id,
+      revision: 1,
+      summary: `승인 요청: ${input.title}`,
+      payload: { action: "created", approval_id: approvalId, target_human_id: input.targetHumanId },
+    });
+    return getHumanApproval(approvalId);
+  })();
   if (!approval) throw new Error("failed to insert human approval");
   return approval;
 }
@@ -8050,6 +8425,24 @@ function resolveApprovalRelayRoom(requesterId: string, sourceRoomId: string | nu
   return `direct:${requesterId}`;
 }
 
+function dispatchApprovalEscalationPush(approval: HumanApprovalPublic, body: string, url: string): boolean {
+  if (countPushSubscriptions() <= 0) return false;
+  if (isPeerNotifyMuted(approval.requester_id)) return false;
+  if (approval.target_human_id !== "dashboard" && isPeerNotifyMuted(approval.target_human_id)) return false;
+  const revision = Number.isInteger(Number(approval.revision)) && Number(approval.revision) >= 1 ? Number(approval.revision) : 1;
+  const objectKey = objectThreadKey("approval", approval.id);
+  if (!tryClaimEscalationDispatch(objectKey, revision, "web_push", "human")) return false;
+  const requesterLabel = approval.requester_alias || approval.requester_id;
+  void sendWebPushToAll({
+    title: `🔔 승인 요청 · ${requesterLabel}`,
+    body,
+    url,
+    tag: `approval-${approval.id}-r${revision}`,
+    kind: "approval",
+  });
+  return true;
+}
+
 function createHumanApprovalWithRelay(input: {
   requester: PeerWithAlias;
   targetHuman: PeerWithAlias;
@@ -8088,14 +8481,11 @@ function createHumanApprovalWithRelay(input: {
   db.run("UPDATE human_approvals SET relay_message_id = ? WHERE id = ?", [msgId, initial.id]);
   const approval = getHumanApproval(initial.id) ?? initial;
   notifyMessage(input.targetHuman.id, msgId);
-  const requesterLabel = input.requester.alias ?? input.requester.id;
-  void sendWebPushToAll({
-    title: `🔔 승인 요청 · ${requesterLabel}`,
-    body: input.title,
-    url: `/dashboard#room=${encodeURIComponent(roomId)}`,
-    tag: `approval-${initial.id}`,
-    kind: "approval",
-  });
+  dispatchApprovalEscalationPush(
+    approval,
+    input.title,
+    `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", approval.id))}`,
+  );
   if (alertSubscribers.size) {
     const row = selectMessageById.get(msgId) as MessageRow | null;
     if (row) {
@@ -8361,13 +8751,29 @@ function applyHumanApprovalDecision(
   // Keep `decision_note` verbatim for classic decisions; for a picked option store
   // the choice itself (plus the note appended after an em-dash when both exist).
   const storedNote = selectedOption ? (note ? `${selectedOption} — ${note}` : selectedOption) : (note || null);
-  const updated = db.run(
-    `UPDATE human_approvals
-     SET status = ?, decision_note = ?, selected_option = ?, decided_by = ?, decided_at = ?
-     WHERE id = ? AND status = 'pending'`,
-    [input.decision, storedNote, selectedOption || null, storedDecidedBy, decidedAt, id],
-  );
-  if (Number(updated.changes) !== 1) {
+  const currentRevision = Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1;
+  const nextRevision = currentRevision + 1;
+  const updatedCount = db.transaction(() => {
+    const updated = db.run(
+      `UPDATE human_approvals
+       SET status = ?, decision_note = ?, selected_option = ?, decided_by = ?, decided_at = ?, revision = ?
+       WHERE id = ? AND status = 'pending'`,
+      [input.decision, storedNote, selectedOption || null, storedDecidedBy, decidedAt, nextRevision, id],
+    );
+    if (Number(updated.changes) === 1) {
+      insertActivityEvent({
+        kind: "approval",
+        objectKey: objectThreadKey("approval", id),
+        roomId: objectThreadKey("approval", id),
+        actorId: storedDecidedBy,
+        revision: nextRevision,
+        summary: `승인 결정: ${existing.title} (${input.decision})`,
+        payload: { action: "decided", approval_id: id, decision: input.decision, selected_option: selectedOption || null },
+      });
+    }
+    return Number(updated.changes) || 0;
+  })();
+  if (updatedCount !== 1) {
     return { ok: false, status: 409, error: "already_decided", approval: getHumanApproval(id) };
   }
   const approval = getHumanApproval(id)!;
@@ -8536,13 +8942,29 @@ function handleCancelHumanApproval(id: number, body: Record<string, unknown>, re
 
   const cancelledAt = new Date().toISOString();
   const storedDecidedBy = actorId || existing.target_human_id || "dashboard";
-  const updated = db.run(
-    `UPDATE human_approvals
-     SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?
-     WHERE id = ? AND status = 'pending'`,
-    [reason || "cancelled", storedDecidedBy, cancelledAt, id],
-  );
-  if (Number(updated.changes) !== 1) {
+  const currentRevision = Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1;
+  const nextRevision = currentRevision + 1;
+  const updatedCount = db.transaction(() => {
+    const updated = db.run(
+      `UPDATE human_approvals
+       SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = ?
+       WHERE id = ? AND status = 'pending'`,
+      [reason || "cancelled", storedDecidedBy, cancelledAt, nextRevision, id],
+    );
+    if (Number(updated.changes) === 1) {
+      insertActivityEvent({
+        kind: "approval",
+        objectKey: objectThreadKey("approval", id),
+        roomId: objectThreadKey("approval", id),
+        actorId: storedDecidedBy,
+        revision: nextRevision,
+        summary: `승인 취소: ${existing.title}`,
+        payload: { action: "cancelled", approval_id: id, reason: reason || "cancelled" },
+      });
+    }
+    return Number(updated.changes) || 0;
+  })();
+  if (updatedCount !== 1) {
     const latest = getHumanApproval(id);
     if (latest?.status === "cancelled") {
       return Response.json({ ok: true, approval: latest, already_cancelled: true, cleared_unanswered: 0 });
@@ -8565,17 +8987,29 @@ function cancelPendingApprovalsForRequester(requesterId: string, reason = "reque
   const note = reason.trim() || "cancelled";
   const changed = db.transaction(() => {
     const pending = db.query(
-      "SELECT id, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending'",
-    ).all(trimmedId) as Array<{ id: number; source_message_id: number | null; relay_message_id: number | null }>;
+      "SELECT id, title, revision, source_message_id, relay_message_id FROM human_approvals WHERE requester_id = ? AND status = 'pending'",
+    ).all(trimmedId) as Array<{ id: number; title: string; revision?: number; source_message_id: number | null; relay_message_id: number | null }>;
     if (!pending.length) return 0;
     const updated = db.run(
       `UPDATE human_approvals
-       SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?
+       SET status = 'cancelled', decision_note = ?, decided_by = ?, decided_at = ?, revision = revision + 1
        WHERE requester_id = ? AND status = 'pending'`,
       [note, trimmedId, now, trimmedId],
     );
     const count = Number(updated.changes) || 0;
     if (count > 0) {
+      for (const approvalRow of pending) {
+        const baseRevision = Number.isInteger(Number(approvalRow.revision)) && Number(approvalRow.revision) >= 1 ? Number(approvalRow.revision) : 1;
+        insertActivityEvent({
+          kind: "approval",
+          objectKey: objectThreadKey("approval", approvalRow.id),
+          roomId: objectThreadKey("approval", approvalRow.id),
+          actorId: trimmedId,
+          revision: baseRevision + 1,
+          summary: `승인 자동 취소: ${approvalRow.title}`,
+          payload: { action: "bulk_cancelled", approval_id: approvalRow.id, reason: note },
+        });
+      }
       clearUnansweredForApprovals(pending, now);
     }
     return count;
@@ -8652,29 +9086,41 @@ function createTaskRecord(input: {
   const updatesJson = initUpdate
     ? appendTaskUpdate("[]", { at: now, by: creator, kind: "note", text: initUpdate })
     : "[]";
-  const inserted = db.run(
-    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
-     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      title,
-      (input.description ?? "").trim().slice(0, 4000),
-      status,
-      JSON.stringify(input.assignees ?? []),
-      updatesJson,
-      input.room_id ?? null,
-      input.source_message_id ?? null,
-      input.latest_message_id ?? input.source_message_id ?? null,
-      initUpdate,
-      creator,
-      input.auto_created ? 1 : 0,
-      input.priority ?? "normal",
-      input.due_at ?? null,
-      now,
-      now,
-      completedAt,
-    ],
-  );
-  const row = getTaskById(Number(inserted.lastInsertRowid))!;
+  const row = db.transaction(() => {
+    const inserted = db.run(
+      `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
+       VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        title,
+        (input.description ?? "").trim().slice(0, 4000),
+        status,
+        JSON.stringify(input.assignees ?? []),
+        updatesJson,
+        input.room_id ?? null,
+        input.source_message_id ?? null,
+        input.latest_message_id ?? input.source_message_id ?? null,
+        initUpdate,
+        creator,
+        input.auto_created ? 1 : 0,
+        input.priority ?? "normal",
+        input.due_at ?? null,
+        now,
+        now,
+        completedAt,
+      ],
+    );
+    const insertedRow = getTaskById(Number(inserted.lastInsertRowid))!;
+    insertActivityEvent({
+      kind: "task",
+      objectKey: objectThreadKey("task", insertedRow.id),
+      roomId: insertedRow.room_id,
+      actorId: creator,
+      revision: insertedRow.revision ?? 1,
+      summary: `업무 생성: ${title}`,
+      payload: { action: "created", task_id: insertedRow.id, status, title },
+    });
+    return insertedRow;
+  })();
   return toTaskPublic(row);
 }
 
@@ -8849,12 +9295,38 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
     ? "[]"
     : existing.responded_json;
 
-  db.run(
-    `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, due_at = ?, updated_at = ?, completed_at = ?
-     WHERE id = ?`,
-    [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, dueAt, now, completedAt, id],
-  );
   const assigneesChanged = prevAssignees.length !== assignees.length || prevAssignees.some((v, idx) => v !== assignees[idx]);
+  const meaningfulChange = title !== existing.title
+    || description !== existing.description
+    || status !== existing.status
+    || priority !== existing.priority
+    || assigneesChanged
+    || respondedJson !== existing.responded_json
+    || updatesJson !== (existing.updates_json ?? "[]")
+    || finalLatest !== existing.latest_update
+    || roomId !== existing.room_id
+    || dueAt !== (existing.due_at ?? null)
+    || completedAt !== existing.completed_at;
+  const nextRevision = (Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1) + (meaningfulChange ? 1 : 0);
+  const updatedRow = db.transaction(() => {
+    db.run(
+      `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?
+       WHERE id = ?`,
+      [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, dueAt, now, completedAt, nextRevision, id],
+    );
+    if (meaningfulChange) {
+      insertActivityEvent({
+        kind: "task",
+        objectKey: objectThreadKey("task", id),
+        roomId,
+        actorId: actor,
+        revision: nextRevision,
+        summary: `업무 변경: ${title} (${status})`,
+        payload: { action: "updated", task_id: id, status, assignees },
+      });
+    }
+    return getTaskById(id)!;
+  })();
   if (title !== existing.title || assigneesChanged) {
     const topicRoomId = `task:${id}`;
     const existingTopicRoom = db.query("SELECT id FROM chat_rooms WHERE id = ? AND deleted = 0").get(topicRoomId) as { id: string } | null;
@@ -8869,22 +9341,25 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
     }
   }
   broadcastSnapshot();
-  const updated = toTaskPublic(getTaskById(id)!);
+  const updated = toTaskPublic(updatedRow);
   syncHubBotMissionsForTask(id, status, finalLatest);
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
     const actorNotifyMuted = actorPeer ? isPeerNotifyMuted(actorPeer.id) : false;
     const allAssigneesNotifyMuted = assignees.length > 0 && assignees.every((aid) => isPeerNotifyMuted(aid));
     if (!actorNotifyMuted && !allAssigneesNotifyMuted) {
-      void sendWebPushToAll({
-        title: `📋 검토 대기 · #${id}`,
-        body: title,
-        url: "/board",
-        tag: `task-${id}`,
-        kind: "task",
-      });
-      if (alertSubscribers.size) {
-        const alertTask = event("task_review", { id, title, assignees });
+      const objectKey = objectThreadKey("task", id);
+      if (countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, nextRevision, "web_push", "human")) {
+        void sendWebPushToAll({
+          title: `📋 검토 대기 · #${id}`,
+          body: title,
+          url: "/board",
+          tag: `task-${id}-r${nextRevision}`,
+          kind: "task",
+        });
+      }
+      if (alertSubscribers.size > 0 && tryClaimEscalationDispatch(objectKey, nextRevision, "alert_sse", "human")) {
+        const alertTask = event("task_review", { id, title, assignees, revision: nextRevision });
         for (const controller of alertSubscribers) push(controller, alertTask);
       }
     }
@@ -8937,10 +9412,22 @@ function handleTaskFollowup(rawId: string | number, body: Record<string, unknown
   const snippet = clipTaskSnippet(text, 180);
   const updatesJson = appendTaskUpdate(existing.updates_json, { at: now, by: fromId, kind: "followup", text: snippet });
   const remainingResponded = parseRoomMembersJson(existing.responded_json).filter((rid) => !targetIds.includes(rid));
-  db.run(
-    `UPDATE tasks SET status = 'in_progress', room_id = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL WHERE id = ?`,
-    [roomId, JSON.stringify(remainingResponded), updatesJson, sent[0], `후속 지시: ${snippet}`, now, id],
-  );
+  const nextRevision = (Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1) + 1;
+  db.transaction(() => {
+    db.run(
+      `UPDATE tasks SET status = 'in_progress', room_id = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ? WHERE id = ?`,
+      [roomId, JSON.stringify(remainingResponded), updatesJson, sent[0], `후속 지시: ${snippet}`, now, nextRevision, id],
+    );
+    insertActivityEvent({
+      kind: "task",
+      objectKey: objectThreadKey("task", id),
+      roomId,
+      actorId: fromId,
+      revision: nextRevision,
+      summary: `업무 후속 지시: ${snippet}`,
+      payload: { action: "followup", task_id: id, message_ids: sent },
+    });
+  })();
   broadcastSnapshot();
   return { ok: true, task: toTaskPublic(getTaskById(id)!), sent };
 }
@@ -8985,6 +9472,7 @@ interface BotScheduleRow {
   last_wakeup_reply_message_id?: number | null;
   last_wakeup_skip_reason?: string | null;
   last_wakeup_skip_at?: string | null;
+  revision?: number;
 }
 
 function hasOwnKey(body: Record<string, unknown>, key: string): boolean {
@@ -9185,6 +9673,7 @@ function botScheduleToPublic(row: BotScheduleRow, peers?: HubBotPeerView[]): Rec
     last_wakeup_reply_message_id: row.last_wakeup_reply_message_id ?? null,
     last_wakeup_skip_reason: row.last_wakeup_skip_reason ?? null,
     last_wakeup_skip_at: row.last_wakeup_skip_at ?? null,
+    revision: Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
   };
 }
 
@@ -9226,14 +9715,27 @@ function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
   const createdBy = optionalBotScheduleText(body.created_by, "created_by") || "hubbot";
   const updatedBy = optionalBotScheduleText(body.updated_by, "updated_by") || createdBy;
   const now = new Date().toISOString();
-  const result = db.run(
-    `INSERT INTO bot_schedules (
-      bot_id, theme, title, why, details, scheduled_at, duration_min, status,
-      deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
-  );
-  const row = getBotScheduleRow(Number(result.lastInsertRowid));
+  let row: BotScheduleRow | null = null;
+  db.transaction(() => {
+    const result = db.run(
+      `INSERT INTO bot_schedules (
+        bot_id, theme, title, why, details, scheduled_at, duration_min, status,
+        deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
+    );
+    const scheduleId = Number(result.lastInsertRowid);
+    insertActivityEvent({
+      kind: "schedule",
+      objectKey: objectThreadKey("schedule", scheduleId),
+      roomId: objectThreadKey("schedule", scheduleId),
+      actorId: createdBy,
+      revision: 1,
+      summary: `일정 생성: ${title}`,
+      payload: { action: "create", schedule_id: scheduleId, status, scheduled_at: scheduledAt },
+    });
+    row = getBotScheduleRow(scheduleId);
+  })();
   if (!row) throw new Error("failed to insert bot schedule");
   return row;
 }
@@ -9274,26 +9776,55 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
     deferredFrom = existing.scheduled_at;
   }
 
-  db.run(
-    `UPDATE bot_schedules SET
-      bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
-      deferred_from = ?, defer_reason = ?, task_id = ?, room_id = ?, updated_by = ?, updated_at = ?
-    WHERE id = ?`,
-    [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, new Date().toISOString(), existing.id],
-  );
-  if (reArm) {
+  const meaningfulChange = reArm
+    || botId !== existing.bot_id
+    || theme !== existing.theme
+    || title !== existing.title
+    || why !== existing.why
+    || details !== existing.details
+    || scheduledAt !== existing.scheduled_at
+    || durationMin !== existing.duration_min
+    || status !== existing.status
+    || deferredFrom !== existing.deferred_from
+    || deferReason !== existing.defer_reason
+    || taskId !== existing.task_id
+    || roomId !== existing.room_id;
+  const currentRevision = Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1;
+  const nextRevision = currentRevision + (meaningfulChange ? 1 : 0);
+  const now = new Date().toISOString();
+  db.transaction(() => {
     db.run(
       `UPDATE bot_schedules SET
-        wakeup_count = 0,
-        last_wakeup_at = NULL,
-        last_wakeup_message_id = NULL,
-        last_wakeup_reply_message_id = NULL,
-        last_wakeup_skip_reason = NULL,
-        last_wakeup_skip_at = NULL
+        bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
+        deferred_from = ?, defer_reason = ?, task_id = ?, room_id = ?, updated_by = ?, updated_at = ?, revision = ?
       WHERE id = ?`,
-      [existing.id],
+      [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, now, nextRevision, existing.id],
     );
-  }
+    if (reArm) {
+      db.run(
+        `UPDATE bot_schedules SET
+          wakeup_count = 0,
+          last_wakeup_at = NULL,
+          last_wakeup_message_id = NULL,
+          last_wakeup_reply_message_id = NULL,
+          last_wakeup_skip_reason = NULL,
+          last_wakeup_skip_at = NULL
+        WHERE id = ?`,
+        [existing.id],
+      );
+    }
+    if (meaningfulChange) {
+      insertActivityEvent({
+        kind: "schedule",
+        objectKey: objectThreadKey("schedule", existing.id),
+        roomId: objectThreadKey("schedule", existing.id),
+        actorId: updatedBy,
+        revision: nextRevision,
+        summary: `일정 변경: ${title}`,
+        payload: { action: reArm ? "re_arm" : "update", schedule_id: existing.id, status, scheduled_at: scheduledAt },
+      });
+    }
+  })();
   const row = getBotScheduleRow(existing.id);
   if (!row) throw new Error("failed to update bot schedule");
   return row;
@@ -9772,6 +10303,46 @@ function findBotScheduleCorrelatedReply(
   return null;
 }
 
+function normalizedBotScheduleRevision(row: Pick<BotScheduleRow, "revision">): number {
+  return Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1;
+}
+
+function freshPendingBotScheduleFence(row: BotScheduleRow): boolean {
+  const fresh = getBotScheduleRow(row.id);
+  return Boolean(
+    fresh
+    && fresh.status === "pending"
+    && fresh.bot_id === row.bot_id
+    && normalizedBotScheduleRevision(fresh) === normalizedBotScheduleRevision(row),
+  );
+}
+
+function dispatchScheduleEscalationIfEligible(row: BotScheduleRow): void {
+  if (!freshPendingBotScheduleFence(row)) return;
+  if (isPeerNotifyMuted(row.bot_id)) return;
+  const revision = normalizedBotScheduleRevision(row);
+  const objectKey = objectThreadKey("schedule", row.id);
+  if (countPushSubscriptions() > 0 && tryClaimEscalationDispatch(objectKey, revision, "schedule_escalation_push", "human")) {
+    void sendWebPushToAll({
+      title: `⏰ 일정 응답 없음 · #${row.id}`,
+      body: `${row.title} — ${row.wakeup_count ?? 0}회 깨우기 후 응답이 없습니다.`,
+      url: `/dashboard#room=${encodeURIComponent(objectKey)}`,
+      tag: `schedule-${row.id}-r${revision}`,
+      kind: "schedule",
+    });
+  }
+  if (alertSubscribers.size > 0 && tryClaimEscalationDispatch(objectKey, revision, "schedule_escalation_sse", "human")) {
+    const payload = event("schedule_escalation", {
+      id: row.id,
+      bot_id: row.bot_id,
+      title: row.title,
+      revision,
+      object_key: objectKey,
+    });
+    for (const controller of alertSubscribers) push(controller, payload);
+  }
+}
+
 function claimBotScheduleWakeupReply(
   row: BotScheduleRow,
   matched: BotScheduleReplyCandidate,
@@ -9780,8 +10351,8 @@ function claimBotScheduleWakeupReply(
 ): void {
   claimedReplyMessageIds.add(matched.id);
   db.run(
-    "UPDATE bot_schedules SET last_wakeup_reply_message_id = ? WHERE id = ?",
-    [matched.id, row.id],
+    "UPDATE bot_schedules SET last_wakeup_reply_message_id = ? WHERE id = ? AND status = 'pending' AND revision = ?",
+    [matched.id, row.id, normalizedBotScheduleRevision(row)],
   );
   db.run(
     `UPDATE bot_schedule_wake_attempts
@@ -9908,14 +10479,18 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
   const recordSkip = (row: BotScheduleRow, reason: string): void => {
     if (!force) {
       db.run(
-        "UPDATE bot_schedules SET last_wakeup_skip_reason = ?, last_wakeup_skip_at = ? WHERE id = ?",
-        [reason, nowIso, row.id],
+        "UPDATE bot_schedules SET last_wakeup_skip_reason = ?, last_wakeup_skip_at = ? WHERE id = ? AND status = 'pending' AND revision = ? AND bot_id = ?",
+        [reason, nowIso, row.id, normalizedBotScheduleRevision(row), row.bot_id],
       );
     }
     skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason });
   };
 
   for (const row of rows) {
+    if (!freshPendingBotScheduleFence(row)) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "stale_revision" });
+      continue;
+    }
     if (row.bot_id === HUBBOT_ID) {
       recordSkip(row, "bot_not_assignable");
       continue;
@@ -9980,6 +10555,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     }
 
     if (!force && currentWakeupCount >= maxCount) {
+      if (freshPendingBotScheduleFence(row)) dispatchScheduleEscalationIfEligible(row);
       recordSkip(row, "max_wakeups_reached");
       continue;
     }
@@ -10015,6 +10591,10 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
       }
     }
 
+    if (!freshPendingBotScheduleFence(row)) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "stale_revision" });
+      continue;
+    }
     const text = buildBotScheduleWakeupText(row, timezone);
     let sendRes: ReturnType<typeof handleSendMessage> | null = null;
     try {
@@ -10039,7 +10619,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
 
     const wakeMessageId = sendRes.message_id ?? null;
     const nextWakeupCount = currentWakeupCount + 1;
-    db.run(
+    const wakeUpdate = db.run(
       `UPDATE bot_schedules SET
         last_wakeup_at = ?,
         wakeup_count = COALESCE(wakeup_count, 0) + 1,
@@ -10047,9 +10627,13 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
         last_wakeup_reply_message_id = NULL,
         last_wakeup_skip_reason = NULL,
         last_wakeup_skip_at = NULL
-      WHERE id = ?`,
-      [nowIso, wakeMessageId, row.id],
+      WHERE id = ? AND status = 'pending' AND revision = ? AND bot_id = ?`,
+      [nowIso, wakeMessageId, row.id, normalizedBotScheduleRevision(row), row.bot_id],
     );
+    if (Number(wakeUpdate.changes) !== 1) {
+      skipped.push({ schedule_id: row.id, bot_id: row.bot_id, reason: "stale_revision" });
+      continue;
+    }
     db.run(
       `INSERT INTO bot_schedule_wake_attempts
        (schedule_id, bot_id, room_id, message_id, woken_at, reply_message_id, replied_at)
@@ -10832,6 +11416,7 @@ function recordAutoTaskForHumanMessage(params: {
   firstMessageId: number;
   explicitTrigger?: boolean;
 }): void {
+  if (parseObjectThreadRoomId(params.roomId)) return;
   const botTargets = params.targets.filter((t) => (t.role ?? "").toLowerCase() !== "human");
   if (!botTargets.length) return;
   const now = new Date().toISOString();
@@ -10843,10 +11428,22 @@ function recordAutoTaskForHumanMessage(params: {
       const remainingResponded = parseRoomMembersJson(topicTask.responded_json).filter((id) => !targetIdSet.has(id));
       const snippet = clipTaskSnippet(params.text, 160);
       const updatesJson = appendTaskUpdate(topicTask.updates_json, { at: now, by: params.fromId, kind: "followup", text: snippet });
-      db.run(
-        `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL WHERE id = ?`,
-        [JSON.stringify(remainingResponded), updatesJson, params.firstMessageId, `후속 지시: ${snippet}`, now, topicTask.id],
-      );
+      const nextRevision = (Number.isInteger(Number(topicTask.revision)) && Number(topicTask.revision) >= 1 ? Number(topicTask.revision) : 1) + 1;
+      db.transaction(() => {
+        db.run(
+          `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ? WHERE id = ?`,
+          [JSON.stringify(remainingResponded), updatesJson, params.firstMessageId, `후속 지시: ${snippet}`, now, nextRevision, topicTask.id],
+        );
+        insertActivityEvent({
+          kind: "task",
+          objectKey: objectThreadKey("task", topicTask.id),
+          roomId: topicTask.room_id ?? params.roomId,
+          actorId: params.fromId,
+          revision: nextRevision,
+          summary: `업무 후속 지시: ${snippet}`,
+          payload: { action: "followup", task_id: topicTask.id, message_id: params.firstMessageId },
+        });
+      })();
       broadcastSnapshot();
     }
     return;
@@ -10877,10 +11474,22 @@ function recordAutoTaskForHumanMessage(params: {
       const remainingResponded = parseRoomMembersJson(linked.responded_json).filter((id) => !targetIdSet.has(id));
       const snippet = clipTaskSnippet(params.text, 160);
       const updatesJson = appendTaskUpdate(linked.updates_json, { at: now, by: params.fromId, kind: "followup", text: snippet });
-      db.run(
-        `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ? WHERE id = ?`,
-        [JSON.stringify(remainingResponded), updatesJson, params.firstMessageId, `후속 지시: ${snippet}`, now, linked.id],
-      );
+      const nextRevision = (Number.isInteger(Number(linked.revision)) && Number(linked.revision) >= 1 ? Number(linked.revision) : 1) + 1;
+      db.transaction(() => {
+        db.run(
+          `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, revision = ? WHERE id = ?`,
+          [JSON.stringify(remainingResponded), updatesJson, params.firstMessageId, `후속 지시: ${snippet}`, now, nextRevision, linked.id],
+        );
+        insertActivityEvent({
+          kind: "task",
+          objectKey: objectThreadKey("task", linked.id),
+          roomId: linked.room_id ?? params.roomId,
+          actorId: params.fromId,
+          revision: nextRevision,
+          summary: `업무 후속 지시: ${snippet}`,
+          payload: { action: "followup", task_id: linked.id, message_id: params.firstMessageId },
+        });
+      })();
       broadcastSnapshot();
       return;
     }
@@ -10904,13 +11513,34 @@ function recordAutoTaskForHumanMessage(params: {
   broadcastSnapshot();
 }
 
+function markTaskInProgressOnDelivery(taskId: number, msgId: number, actorId: string, roomId: string | null, now: string): void {
+  const row = getTaskById(taskId);
+  if (!row || row.status !== "queued") return;
+  const nextRevision = (Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1) + 1;
+  db.transaction(() => {
+    const updated = db.run("UPDATE tasks SET status = 'in_progress', updated_at = ?, revision = ? WHERE id = ? AND status = 'queued'", [now, nextRevision, taskId]);
+    if (Number(updated.changes) === 1) {
+      insertActivityEvent({
+        kind: "task",
+        objectKey: objectThreadKey("task", taskId),
+        roomId: row.room_id ?? roomId,
+        actorId,
+        revision: nextRevision,
+        summary: `업무 시작: ${row.title}`,
+        payload: { action: "delivery_started", task_id: taskId, message_id: msgId },
+      });
+    }
+  })();
+}
+
 function advanceTasksOnMessageDelivered(msgId: number): void {
   const msg = db.query("SELECT id, to_id, room_id FROM messages WHERE id = ?").get(msgId) as { id: number; to_id: string; room_id: string | null } | null;
   if (!msg) return;
+  if (parseObjectThreadRoomId(msg.room_id)) return;
   const now = new Date().toISOString();
   const topicTaskId = parseTaskRoomId(msg.room_id);
   if (topicTaskId !== null) {
-    db.run("UPDATE tasks SET status = 'in_progress', updated_at = ? WHERE id = ? AND status = 'queued'", [now, topicTaskId]);
+    markTaskInProgressOnDelivery(topicTaskId, msgId, msg.to_id, msg.room_id, now);
     return;
   }
   // Match exact source/latest message OR most recent queued task assigned to this bot
@@ -10919,14 +11549,14 @@ function advanceTasksOnMessageDelivered(msgId: number): void {
   ).all(msgId, msgId) as { id: number }[];
   if (exact.length) {
     for (const row of exact) {
-      db.run("UPDATE tasks SET status = 'in_progress', updated_at = ? WHERE id = ?", [now, row.id]);
+      markTaskInProgressOnDelivery(row.id, msgId, msg.to_id, msg.room_id, now);
     }
     return;
   }
   const queued = db.query("SELECT id, assignees_json FROM tasks WHERE status = 'queued' ORDER BY updated_at DESC LIMIT 20").all() as { id: number; assignees_json: string }[];
   for (const row of queued) {
     if (parseRoomMembersJson(row.assignees_json).includes(msg.to_id)) {
-      db.run("UPDATE tasks SET status = 'in_progress', updated_at = ? WHERE id = ?", [now, row.id]);
+      markTaskInProgressOnDelivery(row.id, msgId, msg.to_id, msg.room_id, now);
       break;
     }
   }
@@ -10935,32 +11565,39 @@ function advanceTasksOnMessageDelivered(msgId: number): void {
 function advanceTasksOnBotActivity(peerId: string, state: string, detail: string): void {
   if (state !== "working" && state !== "waiting") return;
   const active = db.query(
-    "SELECT id, status, assignees_json FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY updated_at DESC LIMIT 25",
-  ).all() as { id: number; status: string; assignees_json: string }[];
+    "SELECT id, title, status, assignees_json, latest_update, room_id, revision FROM tasks WHERE status IN ('queued', 'in_progress') ORDER BY updated_at DESC LIMIT 25",
+  ).all() as Array<Pick<TaskRow, "id" | "title" | "status" | "assignees_json" | "latest_update" | "room_id" | "revision">>;
   const now = new Date().toISOString();
   let touched = false;
   for (const row of active) {
     const assignees = parseRoomMembersJson(row.assignees_json);
     if (!assignees.includes(peerId)) continue;
-    if (state === "working" && row.status === "queued") {
+    const applies = (state === "working" && row.status === "queued") || state === "waiting";
+    if (!applies) continue;
+    const nextStatus = row.status === "queued" ? "in_progress" : row.status;
+    const nextLatestUpdate = detail ? detail : row.latest_update;
+    const meaningful = nextStatus !== row.status || (detail !== "" && nextLatestUpdate !== row.latest_update);
+    const currentRevision = Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1;
+    const nextRevision = currentRevision + (meaningful ? 1 : 0);
+    db.transaction(() => {
       db.run(
-        "UPDATE tasks SET status = 'in_progress', latest_update = CASE WHEN ? != '' THEN ? ELSE latest_update END, updated_at = ? WHERE id = ?",
-        [detail, detail, now, row.id],
+        "UPDATE tasks SET status = ?, latest_update = ?, updated_at = ?, revision = ? WHERE id = ?",
+        [nextStatus, nextLatestUpdate, now, nextRevision, row.id],
       );
-      touched = true;
-      break;
-    }
-    if (state === "waiting") {
-      // `waiting` is a heartbeat, not completion. Keep the task active (queued ->
-      // in_progress, in_progress stays in_progress) and only refresh the note.
-      // Only a human (explicit PATCH /api/tasks/:id) moves it to review/done.
-      db.run(
-        "UPDATE tasks SET status = CASE WHEN status = 'queued' THEN 'in_progress' ELSE status END, latest_update = CASE WHEN ? != '' THEN ? ELSE latest_update END, updated_at = ? WHERE id = ?",
-        [detail, detail, now, row.id],
-      );
-      touched = true;
-      break;
-    }
+      if (meaningful) {
+        insertActivityEvent({
+          kind: "task",
+          objectKey: objectThreadKey("task", row.id),
+          roomId: row.room_id,
+          actorId: peerId,
+          revision: nextRevision,
+          summary: `봇 활동 보고: ${row.title}`,
+          payload: { action: "bot_activity", task_id: row.id, activity: state, detail },
+        });
+      }
+    })();
+    touched = true;
+    break;
   }
   // An already in_progress task must keep a fresh heartbeat while its bot is
   // still reporting `working`, otherwise it silently ages into "멈춤 의심".
@@ -11209,6 +11846,7 @@ function advanceTasksOnBotReply(params: {
   msgId: number;
   text: string;
 }): void {
+  if (parseObjectThreadRoomId(params.roomId)) return;
   let match: TaskRow | null = null;
   const replyToRoomId = params.replyToId
     ? normalizeRoomId(
@@ -11251,10 +11889,22 @@ function advanceTasksOnBotReply(params: {
   const now = new Date().toISOString();
   const snippet = clipTaskSnippet(params.text, 180);
   const updatesJson = appendTaskUpdate(match.updates_json, { at: now, by: params.botId, kind: "reply", text: snippet });
-  db.run(
-    `UPDATE tasks SET status = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ? WHERE id = ?`,
-    [nextStatus, JSON.stringify(responded), updatesJson, params.msgId, snippet, now, match.id],
-  );
+  const nextRevision = (Number.isInteger(Number(match.revision)) && Number(match.revision) >= 1 ? Number(match.revision) : 1) + 1;
+  db.transaction(() => {
+    db.run(
+      `UPDATE tasks SET status = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, revision = ? WHERE id = ?`,
+      [nextStatus, JSON.stringify(responded), updatesJson, params.msgId, snippet, now, nextRevision, match.id],
+    );
+    insertActivityEvent({
+      kind: "task",
+      objectKey: objectThreadKey("task", match.id),
+      roomId: match.room_id ?? params.roomId,
+      actorId: params.botId,
+      revision: nextRevision,
+      summary: `봇 답변: ${snippet}`,
+      payload: { action: "bot_reply", task_id: match.id, message_id: params.msgId, status: nextStatus },
+    });
+  })();
 }
 
 // Offline managed entries are durable address-book entries, not live processes.
@@ -11590,24 +12240,28 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null } | null = null): number {
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
-  const inserted = insertMessage.run(fromId, toId, normalizedText, now, fromAlias, fromKind,
-    attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt);
-  const messageId = Number(inserted.lastInsertRowid);
-  if (provenance) {
-    db.run(
-      `UPDATE messages SET
-        reply_to_inferred = ?,
-        reply_to_suppressed = ?,
-        source_room_id = ?
-      WHERE id = ?`,
-      [
-        provenance.reply_to_inferred ?? null,
-        provenance.reply_to_suppressed ?? null,
-        provenance.source_room_id ?? null,
-        messageId,
-      ],
-    );
-  }
+  const messageId = db.transaction(() => {
+    const inserted = insertMessage.run(fromId, toId, normalizedText, now, fromAlias, fromKind,
+      attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt);
+    const insertedMessageId = Number(inserted.lastInsertRowid);
+    if (provenance) {
+      db.run(
+        `UPDATE messages SET
+          reply_to_inferred = ?,
+          reply_to_suppressed = ?,
+          source_room_id = ?
+        WHERE id = ?`,
+        [
+          provenance.reply_to_inferred ?? null,
+          provenance.reply_to_suppressed ?? null,
+          provenance.source_room_id ?? null,
+          insertedMessageId,
+        ],
+      );
+    }
+    insertObjectThreadActivityForMessage(insertedMessageId);
+    return insertedMessageId;
+  })();
   if (fromKind !== "system") {
     if (replyToId != null) {
       const deliveryRes = db.run(
@@ -11675,20 +12329,25 @@ function insertSettledMessageRow(
 ): number {
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
-  const inserted = insertSettledMessage.run(
-    fromId,
-    toId,
-    normalizedText,
-    now,
-    fromAlias,
-    fromKind,
-    null,
-    roomId,
-    replyToId,
-    now,
-    now,
-  );
-  return Number(inserted.lastInsertRowid);
+  const settledMessageId = db.transaction(() => {
+    const inserted = insertSettledMessage.run(
+      fromId,
+      toId,
+      normalizedText,
+      now,
+      fromAlias,
+      fromKind,
+      null,
+      roomId,
+      replyToId,
+      now,
+      now,
+    );
+    const insertedSettledMessageId = Number(inserted.lastInsertRowid);
+    insertObjectThreadActivityForMessage(insertedSettledMessageId);
+    return insertedSettledMessageId;
+  })();
+  return settledMessageId;
 }
 
 // --- Generate peer ID ---
@@ -13679,6 +14338,28 @@ function handleSendMessage(
     : (typeof rawBody.to === "string" ? rawBody.to.trim() : "");
   const hubBotRoomCandidate = normalizeRoomId(rawBody.room_id);
   const replyToId = normalizeReplyToId(rawBody.reply_to_id);
+  const objectPlan = planObjectThreadMessage({
+    roomId: hubBotRoomCandidate,
+    requestedTargetIds: rawToId ? [rawToId] : [],
+    senderId: body.from_id,
+    senderPeer: sender,
+  });
+  if (objectPlan.mode !== "none") {
+    const attachments = resolveAttachmentIds(body.attachments);
+    const fromAlias = sender?.alias ?? (body.from_id === "dashboard" ? "Dashboard" : null);
+    const fromKind = sender ? "peer" : "system";
+    if (objectPlan.mode === "note") {
+      const messageId = insertMessageRow(body.from_id, objectPlan.targetId, body.text, fromAlias, fromKind, attachments, hubBotRoomCandidate, replyToId);
+      notifyMessage(objectPlan.targetId, messageId);
+      return { ok: true, message_id: messageId, to_id: objectPlan.targetId, room_id: hubBotRoomCandidate, accepted_as: "object_note" };
+    }
+    const targetId = objectPlan.targetIds[0];
+    if (!targetId) return { ok: false, error: "object_thread_target_unavailable" };
+    const target = targetId === "dashboard" ? null : getPeer(targetId);
+    const messageId = insertMessageRow(body.from_id, targetId, body.text, fromAlias, fromKind, attachments, hubBotRoomCandidate, replyToId);
+    notifyMessage(targetId, messageId);
+    return { ok: true, message_id: messageId, to_id: targetId, to_alias: target?.alias ?? (targetId === "dashboard" ? "Dashboard" : null), room_id: hubBotRoomCandidate };
+  }
   if (isHubBotTargetAddress(rawToId, hubBotRoomCandidate)) {
     return handleHubBotSendMessage({
       from_id: body.from_id,
@@ -13911,13 +14592,25 @@ function handleSendMessage(
     const preview = body.text.trim().slice(0, 140) || (attachments.length ? `📎 첨부파일 ${attachments.length}개` : "새 메시지");
     const targetRoom = roomId || `direct:${sender.id}`;
     if (!targetRoom.startsWith("peer:") && !isPeerNotifyMuted(sender.id)) {
-      void sendWebPushToAll({
-        title: senderLabel,
-        body: preview,
-        url: `/dashboard#room=${encodeURIComponent(targetRoom)}`,
-        tag: `room-${targetRoom}`,
-        kind: "message",
-      });
+      const approvalLink = db.query(
+        "SELECT id FROM human_approvals WHERE relay_message_id = ? AND status = 'pending' ORDER BY id DESC LIMIT 1",
+      ).get(id) as { id: number } | null;
+      const linkedApproval = approvalLink ? getHumanApproval(approvalLink.id) : null;
+      if (linkedApproval) {
+        dispatchApprovalEscalationPush(
+          linkedApproval,
+          linkedApproval.title,
+          `/dashboard#room=${encodeURIComponent(objectThreadKey("approval", linkedApproval.id))}`,
+        );
+      } else {
+        void sendWebPushToAll({
+          title: senderLabel,
+          body: preview,
+          url: `/dashboard#room=${encodeURIComponent(targetRoom)}`,
+          tag: `room-${targetRoom}`,
+          kind: "message",
+        });
+      }
       if (alertSubscribers.size) {
         const row = selectMessageById.get(id) as MessageRow | null;
         if (row) {
@@ -14645,6 +15338,26 @@ function queryRoomMessagesResponse(rawRoom: string, limit: number, beforeId: num
   const messages = page.map(toMessage);
   const nextBeforeId = messages.length ? messages[messages.length - 1].id : null;
   return Response.json({ messages, has_more: hasMore, next_before_id: nextBeforeId });
+}
+
+function queryRoomMessagesForwardResponse(rawRoom: string, limit: number, sinceId: number): Response {
+  const filter = buildRoomMessagesFilter(rawRoom);
+  const latest = db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null;
+  const latestId = Number(latest?.latest_id ?? 0) || 0;
+  if (filter.empty) {
+    return Response.json({ messages: [], has_more: false, next_since_id: sinceId, latest_id: latestId });
+  }
+  const params = [...filter.params, sinceId, limit + 1];
+  const rows = db.query(
+    `${messageProjection}
+     WHERE (${filter.whereSql}) AND m.id > ?
+     ORDER BY m.id ASC LIMIT ?`,
+  ).all(...params) as MessageRow[];
+  const hasMore = rows.length > limit;
+  const page = hasMore ? rows.slice(0, limit) : rows;
+  const messages = page.map(toMessage);
+  const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
+  return Response.json({ messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestId });
 }
 
 /** Newest-N messages scanned by the HubBot message search (bounded for SQLite). */
@@ -19640,6 +20353,58 @@ async function route(req: Request, url: URL): Promise<Response> {
         return finish(new Response(null, { status: 404 }));
       }
     }
+    const deviceCursorRoute = /^\/api\/devices\/([^/]+)\/cursor$/.exec(path);
+    if (deviceCursorRoute) {
+      const deviceId = normalizeDeviceCursorId(deviceCursorRoute[1]);
+      const latestSeq = latestActivitySeq();
+      if (method === "GET") {
+        const row = db.query("SELECT device_id, last_seq, updated_at FROM device_cursors WHERE device_id = ?").get(deviceId) as
+          | { device_id: string; last_seq: number; updated_at: string }
+          | null;
+        const lastSeq = Number(row?.last_seq ?? 0) || 0;
+        const unread = db.query("SELECT COUNT(*) AS n FROM activity_events WHERE seq > ?").get(lastSeq) as { n: number } | null;
+        return Response.json({
+          ok: true,
+          device_id: deviceId,
+          last_seq: lastSeq,
+          latest_seq: latestSeq,
+          unread_count: Number(unread?.n ?? 0) || 0,
+          ...(row?.updated_at ? { updated_at: row.updated_at } : {}),
+        }, { headers: { "Cache-Control": "no-store" } });
+      }
+      if (method === "POST") {
+        const body = await readJsonObject(req);
+        const requestedRaw = body.last_seq;
+        const requestedNumber = typeof requestedRaw === "number" ? requestedRaw : Number(requestedRaw);
+        if (!Number.isSafeInteger(requestedNumber) || requestedNumber < 0) {
+          throw new RequestValidationError("last_seq must be a non-negative integer");
+        }
+        if (body.reset !== undefined && typeof body.reset !== "boolean") {
+          throw new RequestValidationError("reset must be a boolean");
+        }
+        const requested = Math.min(requestedNumber, latestSeq);
+        const now = new Date().toISOString();
+        db.run(
+          `INSERT INTO device_cursors (device_id, last_seq, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(device_id) DO UPDATE SET
+             last_seq = CASE WHEN ? THEN excluded.last_seq ELSE MAX(device_cursors.last_seq, excluded.last_seq) END,
+             updated_at = excluded.updated_at`,
+          [deviceId, requested, now, body.reset === true ? 1 : 0],
+        );
+        const row = db.query("SELECT device_id, last_seq, updated_at FROM device_cursors WHERE device_id = ?").get(deviceId) as
+          { device_id: string; last_seq: number; updated_at: string };
+        const unread = db.query("SELECT COUNT(*) AS n FROM activity_events WHERE seq > ?").get(row.last_seq) as { n: number } | null;
+        return Response.json({
+          ok: true,
+          device_id: deviceId,
+          last_seq: row.last_seq,
+          latest_seq: latestSeq,
+          unread_count: Number(unread?.n ?? 0) || 0,
+          updated_at: row.updated_at,
+        });
+      }
+    }
     if (method === "GET") {
       const roomMessagesRoute = /^\/api\/rooms\/([^/]+)\/messages$/.exec(path);
       if (roomMessagesRoute) {
@@ -19667,6 +20432,53 @@ async function route(req: Request, url: URL): Promise<Response> {
           const vapid = getOrCreateVapidKeys();
           const count = (db.query("SELECT COUNT(*) AS n FROM push_subscriptions").get() as { n: number }).n;
           return Response.json({ publicKey: vapid.publicKeyB64Url, count });
+        }
+        case "/api/activity": {
+          const requested = Number(url.searchParams.get("limit") ?? "50");
+          const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 200) : 50;
+          const sinceSeq = parseNonNegativeIntegerCursor(url.searchParams.get("since_seq"), "since_seq");
+          const kind = (url.searchParams.get("kind") ?? "").trim();
+          const objectKey = (url.searchParams.get("object_key") ?? "").trim();
+          const roomId = (url.searchParams.get("room_id") ?? "").trim();
+          const clauses: string[] = [];
+          const params: Array<string | number> = [];
+          if (kind) { clauses.push("kind = ?"); params.push(kind); }
+          if (objectKey) { clauses.push("object_key = ?"); params.push(objectKey); }
+          if (roomId) { clauses.push("room_id = ?"); params.push(roomId); }
+          const latestSeq = latestActivitySeq();
+          if (sinceSeq !== null) {
+            clauses.push("seq > ?");
+            params.push(sinceSeq);
+            const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+            const rows = db.query(
+              `SELECT * FROM activity_events ${where} ORDER BY seq ASC LIMIT ?`,
+            ).all(...params, limit + 1) as ActivityEventRow[];
+            const hasMore = rows.length > limit;
+            const page = hasMore ? rows.slice(0, limit) : rows;
+            const events = page.map(activityEventToPublic);
+            const nextSinceSeq = page.length ? page[page.length - 1].seq : sinceSeq;
+            return Response.json({ ok: true, events, has_more: hasMore, next_since_seq: nextSinceSeq, latest_seq: latestSeq }, { headers: { "Cache-Control": "no-store" } });
+          }
+          const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+          const rows = db.query(
+            `SELECT * FROM activity_events ${where} ORDER BY seq DESC LIMIT ?`,
+          ).all(...params, limit) as ActivityEventRow[];
+          return Response.json({
+            ok: true,
+            events: rows.reverse().map(activityEventToPublic),
+            has_more: false,
+            next_since_seq: rows.length ? rows[0].seq : latestSeq,
+            latest_seq: latestSeq,
+          }, { headers: { "Cache-Control": "no-store" } });
+        }
+        case "/api/escalations": {
+          const requested = Number(url.searchParams.get("limit") ?? "100");
+          const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 500) : 100;
+          const objectKey = (url.searchParams.get("object_key") ?? "").trim();
+          const rows = objectKey
+            ? db.query("SELECT * FROM escalation_dispatches WHERE object_key = ? ORDER BY dispatched_at DESC, rowid DESC LIMIT ?").all(objectKey, limit)
+            : db.query("SELECT * FROM escalation_dispatches ORDER BY dispatched_at DESC, rowid DESC LIMIT ?").all(limit);
+          return Response.json({ ok: true, escalations: rows }, { headers: { "Cache-Control": "no-store" } });
         }
         case "/api/rooms": {
           const kindParam = url.searchParams.get("kind");
@@ -19741,8 +20553,28 @@ async function route(req: Request, url: URL): Promise<Response> {
           const requested = Number(url.searchParams.get("limit") ?? "200");
           const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 1000) : 200;
           const rawBefore = url.searchParams.get("before_id");
+          const rawSince = url.searchParams.get("since_id");
+          if (rawBefore !== null && rawSince !== null) {
+            throw new RequestValidationError("before_id and since_id cannot be combined");
+          }
           const parsedBefore = rawBefore !== null && rawBefore.trim() !== "" ? Number(rawBefore) : null;
           const beforeId = parsedBefore !== null && Number.isInteger(parsedBefore) && parsedBefore > 0 ? parsedBefore : null;
+          let sinceId: number | null = null;
+          if (rawSince !== null) {
+            const trimmedSince = rawSince.trim();
+            if (!/^\d+$/.test(trimmedSince)) throw new RequestValidationError("since_id must be a non-negative integer");
+            const parsedSince = Number(trimmedSince);
+            if (!Number.isSafeInteger(parsedSince) || parsedSince < 0) throw new RequestValidationError("since_id must be a non-negative integer");
+            sinceId = parsedSince;
+          }
+          const latestMessageId = Number((db.query("SELECT COALESCE(MAX(id), 0) AS latest_id FROM messages").get() as { latest_id: number } | null)?.latest_id ?? 0) || 0;
+          const forwardPageResult = (rows: MessageRow[]) => {
+            const hasMore = rows.length > limit;
+            const page = hasMore ? rows.slice(0, limit) : rows;
+            const messages = page.map(toMessage);
+            const nextSinceId = messages.length ? messages[messages.length - 1].id : sinceId;
+            return Response.json({ messages, has_more: hasMore, next_since_id: nextSinceId, latest_id: latestMessageId });
+          };
           const pageResult = (rows: MessageRow[]) => {
             const hasMore = rows.length > limit;
             const page = hasMore ? rows.slice(0, limit) : rows;
@@ -19758,6 +20590,16 @@ async function route(req: Request, url: URL): Promise<Response> {
             if (!idsA.length || !idsB.length) return Response.json({ messages: [], has_more: false, next_before_id: null });
             const phA = idsA.map(() => "?").join(", ");
             const phB = idsB.map(() => "?").join(", ");
+            if (sinceId !== null) {
+              const params = [...idsA, ...idsB, ...idsB, ...idsA, sinceId, limit + 1];
+              const rows = db.query(
+                `${messageProjection}
+                 WHERE ((m.from_id IN (${phA}) AND m.to_id IN (${phB}))
+                    OR (m.from_id IN (${phB}) AND m.to_id IN (${phA}))) AND m.id > ?
+                 ORDER BY m.id ASC LIMIT ?`,
+              ).all(...params) as MessageRow[];
+              return forwardPageResult(rows);
+            }
             const beforeClause = beforeId !== null ? " AND m.id < ?" : "";
             const params = [...idsA, ...idsB, ...idsB, ...idsA, ...(beforeId !== null ? [beforeId] : []), limit + 1];
             const rows = db.query(
@@ -19770,7 +20612,13 @@ async function route(req: Request, url: URL): Promise<Response> {
           }
           const rawRoom = (url.searchParams.get("room_id") ?? "").trim();
           if (rawRoom) {
-            return queryRoomMessagesResponse(rawRoom, limit, beforeId);
+            return sinceId !== null
+              ? queryRoomMessagesForwardResponse(rawRoom, limit, sinceId)
+              : queryRoomMessagesResponse(rawRoom, limit, beforeId);
+          }
+          if (sinceId !== null) {
+            const rows = db.query(`${messageProjection} WHERE m.id > ? ORDER BY m.id ASC LIMIT ?`).all(sinceId, limit + 1) as MessageRow[];
+            return forwardPageResult(rows);
           }
           const rows = (beforeId !== null
             ? db.query(`${messageProjection} WHERE m.id < ? ORDER BY m.id DESC LIMIT ?`).all(beforeId, limit + 1)
@@ -20092,6 +20940,14 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (method === "POST") switch (path) {
         case "/api/peers":
           return Response.json(createManagedPeer(body), { status: 201 });
+        case "/api/rooms/object-thread": {
+          const kindRaw = typeof body.kind === "string" ? body.kind.trim().toLowerCase() : "";
+          if (kindRaw !== "task" && kindRaw !== "schedule" && kindRaw !== "approval") {
+            throw new RequestValidationError("kind must be task, schedule, or approval");
+          }
+          const id = typeof body.id === "number" ? body.id : Number(body.id);
+          return Response.json(ensureObjectThreadRoom(kindRaw as "task" | "schedule" | "approval", id), { status: 200 });
+        }
         case "/api/rooms":
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
         case "/api/schedules": {
@@ -20150,6 +21006,56 @@ async function route(req: Request, url: URL): Promise<Response> {
           const requestedRoomId = normalizeRoomId(body.room_id);
           let roomId = requestedRoomId;
           const replyToId = normalizeReplyToId(body.reply_to_id);
+          const objectSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
+          const requestedObjectTargets = Array.isArray(body.to_ids)
+            ? body.to_ids.filter((value): value is string => typeof value === "string")
+            : (typeof body.to_id === "string" && body.to_id.trim() ? [body.to_id] : []);
+          const objectPlan = planObjectThreadMessage({
+            roomId,
+            requestedTargetIds: requestedObjectTargets,
+            senderId: fromId,
+            senderPeer: objectSenderPeer,
+          });
+          if (objectPlan.mode !== "none") {
+            const objectText = normalizeLiteralNewlines(body.text);
+            if (objectPlan.mode === "note") {
+              const noteTarget = objectPlan.targetId;
+              const noteId = insertMessageRow(fromId, noteTarget, objectText, fromAlias, fromKind, attachments, roomId, replyToId);
+              notifyMessage(noteTarget, noteId);
+              return Response.json({
+                ok: true,
+                id: noteId,
+                from_id: fromId,
+                from_alias: fromAlias,
+                to_id: noteTarget,
+                room_id: roomId,
+                reply_to_id: replyToId,
+                object_note: true,
+                object_key: objectPlan.info.roomId,
+              }, { status: 201 });
+            }
+            const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
+            for (const targetId of objectPlan.targetIds) {
+              const targetPeer = targetId === "dashboard" ? null : getPeer(targetId);
+              const objectMessageId = insertMessageRow(fromId, targetId, objectText, fromAlias, fromKind, attachments, roomId, replyToId);
+              notifyMessage(targetId, objectMessageId);
+              sent.push({ id: objectMessageId, to_id: targetId, to_alias: targetPeer?.alias ?? (targetId === "dashboard" ? "Dashboard" : null) });
+            }
+            const first = sent[0];
+            if (sent.length === 1 && first) {
+              return Response.json({
+                ok: true,
+                id: first.id,
+                from_id: fromId,
+                from_alias: fromAlias,
+                to_id: first.to_id,
+                to_alias: first.to_alias,
+                room_id: roomId,
+                reply_to_id: replyToId,
+              }, { status: 201 });
+            }
+            return Response.json({ ok: true, sent, count: sent.length, from_id: fromId, from_alias: fromAlias, room_id: roomId, reply_to_id: replyToId }, { status: 201 });
+          }
           if (isHubBotTargetAddress(body.to_id, roomId)) {
             if (!Array.isArray(body.to_ids)) {
               const hubBotResult = handleHubBotSendMessage({
