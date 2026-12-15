@@ -823,6 +823,7 @@ console.log(JSON.stringify(results));
         return "\n\n".join([
             "const calls = { api: [], toast: [], board: [], focus: [], inspector: [], scheduleInspector: [], loadSchedules: 0 };",
             "let displayed = { tasks: [] };",
+            "let inspectorTaskId = null;",
             "let ceoInboxPinnedTask = null;",
             "const ceoInboxState = { open: true };",
             "const $ = () => null;",
@@ -882,7 +883,7 @@ results.scheduleDirect = {
 await reset();
 scheduleReply = {
  schedule: { id: 56, bot_id: 'bot-b', theme: 'fallback theme', title: 'fallback bot schedule', why: 'why', details: '', scheduled_at: '2026-12-16T02:00:00Z', duration_min: 30, status: 'pending' },
- bots: [],
+ bots: undefined,
 };
 await openCeoInboxSchedule({ id: 56, kind: 'schedule' });
 results.scheduleBotsFallback = {
@@ -954,6 +955,7 @@ class MiniClassList {
  add(...names) { const values = this._values(); for (const name of names) values.add(name); this._write(values); }
  remove(...names) { const values = this._values(); for (const name of names) values.delete(name); this._write(values); }
  contains(name) { return this._values().has(name); }
+ toggle(name, force) { const values = this._values(); const next = force === undefined ? !values.has(name) : Boolean(force); if (next) values.add(name); else values.delete(name); this._write(values); return next; }
 }
 class MiniNode {
  constructor(tag, ownerDocument) {
@@ -997,7 +999,7 @@ class MiniNode {
  querySelector() { return null; }
 }
 class MiniDocument {
- constructor() { this.activeElement = null; }
+ constructor() { this.activeElement = null; this.body = this.createElement('body'); }
  createElement(tag) { return new MiniNode(tag, this); }
  createTextNode(value) { return { textContent: String(value), parentNode: null }; }
 }
@@ -1044,6 +1046,18 @@ let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
 let lastKnownPendingApprovalIds = null;
 let activeRoomId = 'all';
+let boardOpen = false;
+let scheduleOpen = false;
+let boardAssigneeFilter = '';
+let boardHighOnly = false;
+let boardUnassignedOnly = false;
+let boardHideDone = false;
+let boardStatusFilter = '';
+let boardSearchQuery = '';
+let boardMobileStatus = '';
+let boardMobilePicked = false;
+let boardGroupBy = 'status';
+let boardViewMode = 'board';
 const ceoInboxState = { open: true };
 const selectedTaskIds = { setSelected() {} };
 globalThis.window = { confirm: () => true };
@@ -1054,7 +1068,11 @@ function playNotificationChime() {}
 function syncRecentMessagesIntoRoomCache() {}
 function syncServerRooms() {}
 function ensureHiddenTaskRoomPrefsLoaded() {}
-function render() { renderTaskInspectorIfOpen(); }
+function render() { if (boardOpen) renderBoard(); else renderTaskInspectorIfOpen(); }
+function renderBoard() { renderTaskInspectorIfOpen(); }
+function updateBoardBadge() {}
+function setScheduleMode() {}
+function markOnboardingMilestone() {}
 function boardTasks() { return displayed && Array.isArray(displayed.tasks) ? displayed.tasks : []; }
 function peers() { return []; }
 function botPeers() { return []; }
@@ -1065,8 +1083,6 @@ function localHourMinute() { return ''; }
 function relative() { return ''; }
 function canSubmitTaskFollowup() { return false; }
 function showToast(message, kind) { calls.toast.push({ message, kind }); }
-function setBoardMode() { calls.board.push(true); }
-function focusBoardTask(id) { calls.focus.push(Number(id)); }
 async function refresh() {}
 """,
             self._sources([
@@ -1075,6 +1091,8 @@ async function refresh() {}
                 "openCeoInboxTask",
                 "openCeoInboxActivity",
                 "openCeoInboxSchedule",
+                "setBoardMode",
+                "focusBoardTask",
                 "closeTaskInspector",
                 "renderTaskInspectorIfOpen",
                 "openTaskInspector",
@@ -1120,7 +1138,17 @@ async function resetTaskScenario() {
  inspectorTaskId = null;
  ceoInboxPinnedTask = null;
  inspectorReturnFocus = null;
+ lastKnownPendingApprovalIds = null;
  activeRoomId = 'all';
+ boardOpen = false;
+ boardAssigneeFilter = '';
+ boardHighOnly = false;
+ boardUnassignedOnly = false;
+ boardHideDone = false;
+ boardStatusFilter = '';
+ boardSearchQuery = '';
+ boardMobileStatus = '';
+ boardMobilePicked = false;
  $('taskInspectorDrawer').hidden = true;
  $('taskInspectorDrawer').classList.remove('open');
  $('taskInspectorId').value = '';
@@ -1129,6 +1157,10 @@ async function resetTaskScenario() {
 }
 async function exerciseOffSnapshotLink(kind) {
  await resetTaskScenario();
+ displayed = { tasks: [{ id: 2, title: 'already open task', status: 'in_progress', priority: 'normal', assignees: ['botA'], updates: [] }] };
+ openTaskInspector(2);
+ drainFrames();
+ const alreadyOpen = inspectorState();
  const item = { id: 1, kind: 'task', title: 'inbox task' };
  if (kind === 'unblock') await openCeoInboxTask(item);
  else await openCeoInboxActivity(item);
@@ -1145,15 +1177,18 @@ async function exerciseOffSnapshotLink(kind) {
  const freshSnapshot = inspectorState();
  closeTaskInspector(false);
  const afterClose = inspectorState();
- return { queuedFrames, beforeFrame, drainedToOpen, afterFrame, afterPostOpenSnapshot, freshSnapshot, afterClose };
+ return { alreadyOpen, queuedFrames, beforeFrame, drainedToOpen, afterFrame, afterPostOpenSnapshot, freshSnapshot, afterClose };
 }
 async function exerciseDelete() {
  await resetTaskScenario();
  await openCeoInboxTask({ id: 1, kind: 'task', title: 'inbox task' });
  drainFrames();
+ accept(cappedSnapshot());
+ const snapshotHasTask1 = boardTasks().some(row => Number(row.id) === 1);
  const beforeDelete = inspectorState();
  await $('taskInspectorDeleteBtn').click();
  return {
+  snapshotHasTask1,
   beforeDelete,
   afterDelete: inspectorState(),
   deleteCalls: calls.api.filter(row => row.method === 'DELETE').map(row => row.path),
@@ -1176,6 +1211,22 @@ results.schedule = {
  loadSchedules: calls.loadSchedules,
  openedBot: calls.scheduleInspector[0] && calls.scheduleInspector[0].bot_id,
 };
+scheduleState.bots = [{ id: 'botA', alias: 'Bot A' }];
+populateScheduleEditOptions();
+const staleEmptyBotOptionValues = $('schedEditBot').childNodes.map(row => row.value);
+scheduleReply = {
+ schedule: { id: 56, bot_id: 'botA', theme: 'ops', title: 'empty bot list schedule', why: 'why', details: '', scheduled_at: '2026-12-16T03:00:00Z', duration_min: 30, status: 'pending' },
+ bots: [],
+};
+const loadSchedulesBeforeEmpty = calls.loadSchedules;
+await openCeoInboxSchedule({ id: 56, kind: 'schedule', title: 'empty bot list inbox schedule' });
+results.emptyBots = {
+ staleOptionValues: staleEmptyBotOptionValues,
+ stateBots: scheduleState.bots.map(row => row.id),
+ optionValues: $('schedEditBot').childNodes.map(row => row.value),
+ loadSchedulesDelta: calls.loadSchedules - loadSchedulesBeforeEmpty,
+ openedId: calls.scheduleInspector[calls.scheduleInspector.length - 1] && calls.scheduleInspector[calls.scheduleInspector.length - 1].id,
+};
 results.unblock = await exerciseOffSnapshotLink('unblock');
 results.activity = await exerciseOffSnapshotLink('activity');
 results.deleteCase = await exerciseDelete();
@@ -1195,14 +1246,27 @@ console.log(JSON.stringify(results));
         self.assertEqual(result["openedBot"], "botB")
         self.assertEqual(result["loadSchedules"], 0)
 
-    def test_off_snapshot_inbox_tasks_survive_intervening_snapshots_until_close_or_delete(self) -> None:
+    def test_empty_schedule_bot_response_clears_stale_cache(self) -> None:
+        result = _run_bun_json(self._build_gate3_r2_harness())["emptyBots"]
+        self.assertIn("botA", result["staleOptionValues"])
+        self.assertEqual(result["stateBots"], [])
+        self.assertNotIn("botA", result["optionValues"])
+        self.assertEqual(result["optionValues"], [""])
+        self.assertEqual(result["loadSchedulesDelta"], 0)
+        self.assertEqual(result["openedId"], 56)
+
+    def test_off_snapshot_inbox_tasks_open_while_another_inspector_is_already_open(self) -> None:
         result = _run_bun_json(self._build_gate3_r2_harness())
         for lane in ("unblock", "activity"):
             with self.subTest(lane=lane):
                 scenario = result[lane]
+                self.assertEqual(scenario["alreadyOpen"]["inspectorTaskId"], 2)
+                self.assertEqual(scenario["alreadyOpen"]["pinId"], 2)
+                self.assertTrue(scenario["alreadyOpen"]["open"])
                 self.assertGreaterEqual(scenario["queuedFrames"], 1)
                 self.assertIsNone(scenario["beforeFrame"]["inspectorTaskId"])
                 self.assertEqual(scenario["beforeFrame"]["pinId"], 1)
+                self.assertTrue(scenario["beforeFrame"]["hidden"])
                 self.assertGreaterEqual(scenario["drainedToOpen"], 2)
                 self.assertEqual(scenario["afterFrame"]["inspectorTaskId"], 1)
                 self.assertFalse(scenario["afterFrame"]["hidden"])
@@ -1214,11 +1278,16 @@ console.log(JSON.stringify(results));
                 self.assertIsNone(scenario["afterClose"]["inspectorTaskId"])
                 self.assertIsNone(scenario["afterClose"]["pinId"])
 
+    def test_off_snapshot_pinned_task_delete_survives_capped_snapshot(self) -> None:
+        result = _run_bun_json(self._build_gate3_r2_harness())
         delete_case = result["deleteCase"]
+        self.assertFalse(delete_case["snapshotHasTask1"])
         self.assertEqual(delete_case["beforeDelete"]["inspectorTaskId"], 1)
+        self.assertTrue(delete_case["beforeDelete"]["open"])
         self.assertEqual(delete_case["deleteCalls"], ["/api/tasks/1"])
         self.assertIsNone(delete_case["afterDelete"]["inspectorTaskId"])
         self.assertIsNone(delete_case["afterDelete"]["pinId"])
+        self.assertTrue(delete_case["afterDelete"]["hidden"])
 
         delete_calls = list(re.finditer(r"api\('/api/tasks/'[\s\S]{0,80}?method:\s*'DELETE'", self.html))
         self.assertGreaterEqual(len(delete_calls), 3)

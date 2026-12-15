@@ -17474,6 +17474,7 @@ async function openCeoInboxTask(item) {
   if (typeof showToast === 'function') showToast(t('업무를 불러올 수 없습니다.', 'Task is unavailable.'), 'warn');
   return;
  }
+ if (inspectorTaskId != null && Number(inspectorTaskId) !== Number(task.id)) closeTaskInspector(false);
  ceoInboxPinnedTask = task;
  closeCeoInboxDrawer(false);
  if (typeof setBoardMode === 'function') setBoardMode(true);
@@ -17498,11 +17499,11 @@ async function openCeoInboxSchedule(item) {
  }
  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
  if (st) {
-  if (Array.isArray(resp.bots) && resp.bots.length) {
+  if (Array.isArray(resp.bots)) {
    st.bots = resp.bots;
    if (typeof populateScheduleEditOptions === 'function') populateScheduleEditOptions();
   }
-  if (!(Array.isArray(st.bots) && st.bots.length) && typeof loadSchedules === 'function') {
+  if (!Array.isArray(resp.bots) && !(Array.isArray(st.bots) && st.bots.length) && typeof loadSchedules === 'function') {
    await loadSchedules({ silent: true });
   }
  }
@@ -23670,8 +23671,9 @@ function renderTaskInspectorIfOpen() {
  const drawer = $('taskInspectorDrawer');
  if (!drawer || inspectorTaskId == null) return;
  let tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
- if (tk) ceoInboxPinnedTask = tk;
- else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(inspectorTaskId)) tk = ceoInboxPinnedTask;
+ if (tk) {
+  if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(inspectorTaskId)) ceoInboxPinnedTask = tk;
+ } else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(inspectorTaskId)) tk = ceoInboxPinnedTask;
  if (!tk) { closeTaskInspector(false); return; }
  const peerById = new Map(peers().map(p => [p.id, p]));
  if ($('taskInspectorHeading')) $('taskInspectorHeading').textContent = t('업무 #' + tk.id + ' 상세', 'Task #' + tk.id + ' Details');
@@ -24681,7 +24683,7 @@ if ($('taskInspectorForm')) {
 if ($('taskInspectorDeleteBtn')) {
  $('taskInspectorDeleteBtn').addEventListener('click', async () => {
   const tid = Number($('taskInspectorId').value);
-  const tk = boardTasks().find(x => Number(x.id) === tid);
+  const tk = boardTasks().find(x => Number(x.id) === tid) || (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid ? ceoInboxPinnedTask : null);
   if (!tk) return;
   const confirmed = window.confirm(t(
    '업무 #' + tid + ' "' + text(tk.title) + '"을(를) 삭제할까요?',
