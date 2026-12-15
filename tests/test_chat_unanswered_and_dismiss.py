@@ -1272,6 +1272,69 @@ class ChatMobileBubbleGeometryBrowserTests(unittest.TestCase):
                 self.assertLessEqual(incoming["bubbleHeight"], 120, incoming)
                 self.assertLessEqual(incoming["scrollWidth"], incoming["clientWidth"] + 1)
 
+                rows = ("badged", "control", "incoming")
+                expected_targets = ["badged:clear"] + [
+                    f"{row}:react-{idx}" for row in rows for idx in range(4)
+                ]
+                self.assertEqual(len(expected_targets), 13)
+
+                def assert_no_control_overlap(acts: dict, label: str) -> None:
+                    self.assertFalse(acts["sameRowUnansIntersects"], f"{label}: {acts}")
+                    self.assertFalse(acts["sameRowReactIntersects"], f"{label}: {acts}")
+
+                def assert_revealed_acts(acts: dict, label: str) -> None:
+                    rect = acts["rect"]
+                    self.assertEqual(acts["opacity"], "1", f"{label}: {acts}")
+                    self.assertEqual(acts["pointerEvents"], "auto", f"{label}: {acts}")
+                    self.assertTrue(acts["insideHorizontalViewport"], f"{label}: {acts}")
+                    self.assertGreaterEqual(rect["left"], 0, f"{label}: {acts}")
+                    self.assertLessEqual(rect["right"], 360, f"{label}: {acts}")
+                    self.assertGreaterEqual(rect["top"], 0, f"{label}: {acts}")
+                    assert_no_control_overlap(acts, label)
+
+                reveal = data["reveal"]
+                self.assertEqual(set(reveal["hover"]), set(rows))
+                self.assertEqual(set(reveal["focus"]), set(rows))
+                self.assertEqual(set(reveal["tts"]), {"badged", "control"})
+                self.assertEqual(set(reveal["sticky"]), {"badged"})
+                for row in rows:
+                    assert_revealed_acts(reveal["hover"][row], f"{theme}/hover/{row}")
+                    assert_revealed_acts(reveal["focus"][row], f"{theme}/focus/{row}")
+                for row in ("badged", "control"):
+                    assert_revealed_acts(reveal["tts"][row], f"{theme}/tts/{row}")
+                assert_revealed_acts(reveal["sticky"]["badged"], f"{theme}/sticky/badged")
+
+                paths = data["paths"]
+                self.assertEqual(set(paths), {"mouse", "keyboard", "coldTap", "stickyTap"})
+                for path_name in ("mouse", "keyboard", "coldTap", "stickyTap"):
+                    path_results = paths[path_name]
+                    self.assertCountEqual(path_results.keys(), expected_targets, f"{theme}/{path_name}")
+                    for probe_id in expected_targets:
+                        label = f"{theme}/{path_name}/{probe_id}"
+                        result = path_results[probe_id]
+                        info = result["info"]
+                        self.assertTrue(info["exists"], f"{label}: {info}")
+                        self.assertTrue(info["hitIsTarget"], f"{label}: {info}")
+                        self.assertEqual(info["hitProbeId"], probe_id, f"{label}: {info}")
+                        self.assertNotIn("kt-act-btn", info["hitClassName"], f"{label}: {info}")
+                        assert_no_control_overlap(info["acts"], label)
+
+                        clicks = result["clicks"]
+                        if path_name == "keyboard":
+                            self.assertEqual(info["activeProbeId"], probe_id, f"{label}: {info}")
+                            self.assertEqual(clicks, [], f"{label}: {clicks}")
+                        else:
+                            self.assertEqual(len(clicks), 1, f"{label}: {clicks}")
+                            self.assertEqual(clicks[0]["probeId"], probe_id, f"{label}: {clicks}")
+                            expected_class = "kt-unans-clear-btn" if probe_id.endswith(":clear") else "kt-react-chip"
+                            self.assertIn(expected_class, clicks[0]["className"], f"{label}: {clicks}")
+
+                        if "after" in result:
+                            after = result["after"]
+                            self.assertTrue(after["hitIsTarget"], f"{label}/after: {after}")
+                            self.assertEqual(after["hitProbeId"], probe_id, f"{label}/after: {after}")
+                            assert_no_control_overlap(after["acts"], f"{label}/after")
+
 
 if __name__ == "__main__":
     unittest.main()
