@@ -21,6 +21,7 @@
   <a href="#step-1--start-the-hub">1. Start Hub</a> ·
   <a href="#step-2--connect-your-first-bot">2. Connect Bots</a> ·
   <a href="#step-3--chat-anywhere-web-mobile--voice">3. Chat &amp; Voice</a> ·
+  <a href="#built-in-hubbot--unified-multi-bot-schedule-timeline">HubBot &amp; Schedules</a> ·
   <a href="#advanced-reference">Reference</a> ·
   <a href="#license">License</a>
 </p>
@@ -667,6 +668,31 @@ Configure everything live in **Dashboard / Mobile App → Voice Settings** — s
 - **Human Approval Cards (`POST /api/approvals` · `peers approval request` · MCP `request_approval`)**: Bots can request explicit human sign-off before risky actions (deployments, external sends, destructive operations). Pending cards surface in `/dashboard` and mobile so only the human operator can click **Approve**, **Reject**, or **Revise** with an optional note (spoof-protected against non-human callers).
 - **Link-Safety Inspector (`GET /api/link-safety`)**: Checks outbound links before opening for unsafe schemes (`javascript:`), embedded credentials, private/metadata IPs (without SSRF probing), punycode lookalikes, URL shorteners, executable downloads, and misleading display labels (`safe` / `caution` / `danger`).
 - **Telephony MCP Bridge (`POST /api/webhooks/telephony`)**: Connects `010` phone/SMS/RCS automation agents (`android-call-agent`) directly to human summary cards without waking bots or mutating Task Board state, backed by `dry_run=true` pre-validation, recipient whitelists, hourly rate caps (`PEERS_TELEPHONY_MAX_PER_HOUR`), and a dedicated `PEERS_TELEPHONY_WEBHOOK_SECRET`. See **[docs/telephony-mcp-bridge.md](./docs/telephony-mcp-bridge.md)**.
+
+---
+
+## Built-In HubBot & Unified Multi-Bot Schedule Timeline
+
+### Built-In HubBot (`id: "hubbot"`, room `direct:hubbot`)
+
+Every hub ships with **HubBot**, a built-in operations assistant that works out of the box in zero-key `builtin_stage1` mode — no LLM key required — with bot fleet visibility, task/approval status inspection, and onboarding help. Connect an LLM provider in the dashboard **HubBot settings modal** (or via env vars) to unlock tool-backed task/schedule coordination and unattended background routines: **OpenAI**, **Anthropic**, **Google Gemini**, **Z.AI (GLM Coding Plan)**, **xAI**, **DeepSeek**, **Moonshot (Kimi)**, or any OpenAI-compatible endpoint.
+
+- Runs on the broker's TypeScript engine (`hubbot_engine.ts`, `hubbot_routines.ts`); an optional Rust sidecar is available via `HUBBOT_RUNTIME=rust` (`services/hubbot-rust/`).
+- **Safety gate:** write/destructive actions default to `confirm_before_action: true`, so HubBot asks for explicit human approval before executing them.
+
+### Unified Multi-Bot Schedule Timeline (Web Dashboard & Mobile App)
+
+<p align="center">
+  <img src="./assets/readme/schedule-timeline.png" width="100%" alt="peers-bridge Unified Multi-Bot Schedule Timeline with per-bot lanes, Day/Week views, and a Now indicator">
+</p>
+
+- **Web dashboard** (`/dashboard` → Schedule tab): horizontal time axis × vertical per-bot lanes with Day/Week views, a `Now` indicator, and a responsive card layout on small screens. The **Flutter mobile app** (`apps/mobile/lib/screens/bot_schedule_view.dart`) provides matching timeline and card views.
+- Backed by the SQLite `bot_schedules` store and the `/api/schedules` REST API in `broker.remote-hub.ts`.
+- **4 statuses** — `pending`, `done`, `hold`, `deferred` — with an inspector drawer showing `why` (rationale/purpose) and details, jump links to the linked task/room, status updates, deferral/re-arming, and 1-tap *ask HubBot to organize/adjust schedules*.
+- **Auto-wakeup engine** (`POST /api/schedules/wakeup-sweep`, messages tagged `[일정 자동 깨우기]`): wakes online idle bots at their scheduled times with cooldown and per-schedule cap guards, tracking `last_wakeup_at` / `wakeup_count`.
+- **HubBot schedule tools** — `list_bot_schedules`, `upsert_bot_schedule`, `update_bot_schedule_status`, `delete_bot_schedule` — so operators can manage the whole fleet's calendar by chatting with HubBot.
+
+**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking and recurring series are available on `main` and slated for **`v0.8.39`**.
 
 ---
 
