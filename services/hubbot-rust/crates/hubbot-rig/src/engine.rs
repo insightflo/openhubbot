@@ -1092,6 +1092,16 @@ fn is_completed_result_verb(word: &str) -> bool {
         "verified",
         "determined",
         "finished",
+        "uncovered",
+        "passed",
+        "crashed",
+        "matched",
+        "contained",
+        "indicated",
+        "stated",
+        "said",
+        "meant",
+        "failed",
         "finds",
         "shows",
         "returns",
@@ -1118,8 +1128,7 @@ fn is_completed_result_verb(word: &str) -> bool {
         "says",
         "means",
     ];
-    COMPLETED_FINDING_VERBS.contains(&word)
-        || (word.len() > 3 && word.ends_with("ed") && word != "failed")
+    COMPLETED_FINDING_VERBS.contains(&word) || (word.len() > 3 && word.ends_with("ed"))
 }
 
 fn checking_main_body_words(body: &str) -> Vec<&str> {
@@ -1159,14 +1168,101 @@ fn checking_word_has_predicate_position(words: &[&str], index: usize) -> bool {
             | "all"
             | "both"
             | "such"
+            | "for"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "by"
+            | "with"
+            | "from"
+            | "about"
+            | "into"
+            | "over"
+            | "under"
+            | "after"
+            | "before"
+            | "during"
+            | "through"
+            | "without"
+            | "between"
+            | "against"
+            | "regarding"
+            | "around"
+            | "across"
+            | "among"
+            | "still"
+            | "currently"
+            | "newly"
+            | "recently"
+            | "already"
+            | "previously"
+            | "possibly"
+            | "potentially"
+            | "likely"
     )
 }
 
-fn checking_has_completed_finding_clause(body: &str) -> bool {
-    let words = checking_main_body_words(body);
-    words.iter().enumerate().any(|(index, word)| {
-        is_completed_result_verb(word) && checking_word_has_predicate_position(&words, index)
-    })
+fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bool {
+    const PREDICATE_FOLLOWERS: &[&str] = &[
+        "to",
+        "with",
+        "on",
+        "in",
+        "at",
+        "for",
+        "because",
+        "due",
+        "after",
+        "before",
+        "during",
+        "and",
+        "but",
+        "while",
+        "when",
+        "again",
+        "completely",
+        "immediately",
+        "silently",
+        "repeatedly",
+    ];
+    const STATUS_ADJECTIVE_PARTICIPLES: &[&str] = &[
+        "delayed",
+        "blocked",
+        "stalled",
+        "queued",
+        "scheduled",
+        "missed",
+        "expired",
+        "orphaned",
+        "corrupted",
+        "dropped",
+        "cancelled",
+        "canceled",
+        "paused",
+        "stopped",
+        "rejected",
+        "denied",
+        "skipped",
+        "deferred",
+        "archived",
+        "cached",
+        "pinned",
+        "attached",
+        "linked",
+        "muted",
+        "unanswered",
+        "unresolved",
+        "unfinished",
+    ];
+    if !checking_word_has_predicate_position(words, index) {
+        return false;
+    }
+    let word = words[index];
+    if word != "failed" && !STATUS_ADJECTIVE_PARTICIPLES.contains(&word) {
+        return true;
+    }
+    index + 1 == words.len() || PREDICATE_FOLLOWERS.contains(&words[index + 1])
 }
 
 fn checking_has_finite_predicate(body: &str) -> bool {
@@ -1182,7 +1278,7 @@ fn checking_has_finite_predicate(body: &str) -> bool {
         }
         FINITE_STATUS_VERBS.contains(word)
             || (is_completed_result_verb(word)
-                && checking_word_has_predicate_position(&words, index))
+                && checking_completed_verb_has_predicate_use(&words, index))
     })
 }
 
@@ -1222,16 +1318,16 @@ fn checking_sentence_is_narration_proposal(candidate: &str) -> bool {
         return false;
     }
     let body = candidate["checking".len()..].trim_start();
+    if checking_has_finite_predicate(body) {
+        return false;
+    }
     if candidate.ends_with("...") || candidate.ends_with('…') || candidate.ends_with('?') {
         return true;
-    }
-    if checking_has_completed_finding_clause(body) {
-        return false;
     }
     if checking_has_proposal_or_progress_cue(body) {
         return true;
     }
-    ascii_words(body).next().is_some() && !checking_has_finite_predicate(body)
+    ascii_words(body).next().is_some()
 }
 
 fn sentence_is_english_narration_proposal(sentence: &str) -> bool {
@@ -8566,6 +8662,9 @@ mod tests {
             "예약 상태를 확인해줘"
         ));
         for narration in [
+            "Checking for delayed jobs now.",
+            "Checking on failed jobs now.",
+            "Checking bot failed jobs now.",
             "Checking failed jobs now...",
             "Checking failed jobs now…",
             "Checking the logs.",
@@ -8580,6 +8679,10 @@ mod tests {
             );
         }
         for finding in [
+            "Checking the logs failed.",
+            "Checking the logs failed to connect.",
+            "Checking the logs found three errors...",
+            "Checking for errors is complete.",
             "Checking the logs found three errors.",
             "Checking the logs showed no errors.",
             "Checking the logs uncovered no errors.",
@@ -9024,67 +9127,70 @@ mod tests {
 
     #[tokio::test]
     async fn background_repeated_checking_progress_narration_fails_without_completion_post() {
-        let llm =
-            MockHttpServer::start(|_| (200, openai_response_text("Checking failed jobs now...")))
-                .await;
-        let llm_url = llm.url("/v1");
-        let broker_llm_url = llm_url.clone();
-        let broker = MockHttpServer::start(move |request| {
-            if request.path == "/api/hubbot/internal/context" {
-                (
-                    200,
-                    json!({
-                        "config": {
-                            "provider": "openai",
-                            "auth_type": "api_key",
-                            "model": "test-model",
-                            "base_url": broker_llm_url,
-                            "api_key": ""
-                        },
-                        "peers": [],
-                        "recent_messages": []
-                    }),
+        for narration in [
+            "Checking for delayed jobs now.",
+            "Checking failed jobs now...",
+        ] {
+            let llm = MockHttpServer::start(move |_| (200, openai_response_text(narration))).await;
+            let llm_url = llm.url("/v1");
+            let broker_llm_url = llm_url.clone();
+            let broker = MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    (
+                        200,
+                        json!({
+                            "config": {
+                                "provider": "openai",
+                                "auth_type": "api_key",
+                                "model": "test-model",
+                                "base_url": broker_llm_url,
+                                "api_key": ""
+                            },
+                            "peers": [],
+                            "recent_messages": []
+                        }),
+                    )
+                } else if request.path == "/api/hubbot/internal/post" {
+                    (200, json!({"ok": true, "message_id": 991}))
+                } else {
+                    (200, json!({"ok": true}))
+                }
+            })
+            .await;
+            let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+            let job = engine
+                .spawn_background_job_with_config(
+                    HubBotJobInput::background("점검", "실패한 작업을 확인해줘"),
+                    test_config(&llm_url),
                 )
-            } else if request.path == "/api/hubbot/internal/post" {
-                (200, json!({"ok": true, "message_id": 991}))
-            } else {
-                (200, json!({"ok": true}))
-            }
-        })
-        .await;
-        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-        let job = engine
-            .spawn_background_job_with_config(
-                HubBotJobInput::background("점검", "실패한 작업을 확인해줘"),
-                test_config(&llm_url),
-            )
-            .expect("spawn job");
-        let record = wait_for_terminal_job(&engine, job.id).await;
-        assert_eq!(record.status, HubBotJobStatus::Failed);
-        assert!(
-            record
-                .error
-                .as_deref()
-                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
-            "repeated checking progress narration must fail with the narration error: {record:?}"
-        );
-        assert!(
-            record.result_summary.is_none(),
-            "repeated checking progress narration must not retain a success summary: {record:?}"
-        );
-        assert_eq!(llm.requests().len(), 2);
-        sleep(Duration::from_millis(100)).await;
-        let posts = broker
-            .requests()
-            .into_iter()
-            .filter(|request| request.path == "/api/hubbot/internal/post")
-            .collect::<Vec<_>>();
-        assert!(
-            posts
-                .iter()
-                .all(|request| !request.body.contains("📋 [작업 완료")),
-            "repeated checking progress narration must never produce a completion post: {posts:?}"
-        );
+                .expect("spawn job");
+            let record = wait_for_terminal_job(&engine, job.id).await;
+            assert_eq!(record.status, HubBotJobStatus::Failed);
+            assert!(
+                record
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+                "repeated checking progress narration must fail with the narration error: {record:?}"
+            );
+            assert!(
+                record.result_summary.is_none(),
+                "repeated checking progress narration must not retain a success summary: {record:?}"
+            );
+            assert_eq!(llm.requests().len(), 2);
+            sleep(Duration::from_millis(100)).await;
+            let posts = broker
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/api/hubbot/internal/post")
+                .collect::<Vec<_>>();
+            assert!(
+                posts
+                    .iter()
+                    .all(|request| !request.body.contains("📋 [작업 완료")),
+                "repeated checking progress narration must never produce a completion post: {posts:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9366,7 +9472,9 @@ mod tests {
     async fn background_final_synthesis_blocks_check_proposals() {
         for synthesis in [
             "Checking whether the booking is confirmed?",
+            "Checking for delayed jobs now.",
             "Checking failed jobs now...",
+            "Checking the logs.",
             "Let me check whether the booking is confirmed.",
         ] {
             let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
@@ -9386,6 +9494,9 @@ mod tests {
     #[tokio::test]
     async fn background_final_synthesis_preserves_completed_findings() {
         for synthesis in [
+            "Checking the logs failed.",
+            "Checking the logs found three errors...",
+            "Checking for errors is complete.",
             "Checking the logs found three errors.",
             "Checking the logs uncovered no errors.",
             "Let me check the logs. I found three errors.",
