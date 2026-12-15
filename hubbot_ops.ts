@@ -1994,6 +1994,8 @@ export class HubBotOps {
     let committed: HubBotMission | null = null;
     let committedAttempt = 0;
     let claimedAttempt = 0;
+    let reservationInserted = false;
+    let reservationKey = "";
     try {
       const dispatchWork = () => {
         const mission = this.loadMission(missionId);
@@ -2016,6 +2018,7 @@ export class HubBotOps {
         const nextAttempt = step.attempt + 1;
         committedAttempt = nextAttempt;
         const key = this.effectKey(mission.id, step.index, nextAttempt);
+        reservationKey = key;
         const existing = this.getEffectByKey(key);
         if (existing) {
           if (existing.status === "committed" && existing.task_id != null) {
@@ -2044,6 +2047,7 @@ export class HubBotOps {
           idempotency_key: key,
           status: "reserved",
         });
+        reservationInserted = true;
         let created: { task_id: number; room_id: string; flushNotifications?: () => void };
         try {
           created = this.host.createMissionTask({
@@ -2078,7 +2082,19 @@ export class HubBotOps {
       };
       this.tx(dispatchWork);
     } catch (error) {
-      if (!recovering && isUniqueConstraintError(error)) {
+      const errMsg = errorMessage(error);
+      let reservationKeyExists = false;
+      if (reservationKey) {
+        try {
+          reservationKeyExists = Boolean(this.getEffectByKey(reservationKey));
+        } catch {
+          reservationKeyExists = false;
+        }
+      }
+      const verifiedReservationConflict = !reservationInserted
+        && isUniqueConstraintError(error)
+        && (errMsg.toUpperCase().includes("HUBBOT_MISSION_EFFECTS") || reservationKeyExists);
+      if (!recovering && verifiedReservationConflict) {
         return this.dispatchStepAttempt(missionId, stepIndex, effectType, input, true);
       }
       if (claimedAttempt > 0 && !(error instanceof HubBotMissionDispatchExecutionError)) {
@@ -2145,7 +2161,7 @@ export class HubBotOps {
       .map((dep) => byIndex.get(dep))
       .filter((entry): entry is HubBotMissionStep => Boolean(entry));
     if (!deps.length) return base;
-    const cappedBase = clip(base, MISSION_STEP_INSTRUCTION_MAX);
+    const cappedBase = base.length > MISSION_STEP_INSTRUCTION_MAX ? base.slice(0, MISSION_STEP_INSTRUCTION_MAX) : base;
     const header = "\n[선행 단계 결과]";
     const labels = deps.map((dep) => `\n- ${dep.index}. ${clip(dep.title, 80)}: `);
     const fixedOverhead = cappedBase.length + header.length + labels.reduce((sum, label) => sum + label.length, 0);

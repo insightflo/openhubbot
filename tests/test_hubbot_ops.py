@@ -1167,6 +1167,161 @@ const out = {};
   };
 }
 
+// A UNIQUE failure in an unrelated table after the reservation insert is a genuine
+// pre-commit failure, not a reservation-key collision worth a silent retry.
+{
+  const env = makeEnv();
+  env.db.run("CREATE TABLE local_audit (id INTEGER PRIMARY KEY UNIQUE)");
+  env.db.run("INSERT INTO local_audit(id) VALUES (1)");
+  env.db.run(`CREATE TRIGGER unrelated_unique_on_effect_commit BEFORE UPDATE OF status ON hubbot_mission_effects
+    WHEN NEW.step_index = 1 AND NEW.task_id = 1 AND NEW.status = 'committed'
+    BEGIN INSERT INTO local_audit(id) VALUES (1); END`);
+  const mission = env.ops.createMission({
+    goal: "unrelated unique failure mission",
+    steps: [missionStep("fragile unique step", "do it", "bot-a")],
+  });
+  let errorCode = "";
+  let errorMessage = "";
+  try {
+    env.ops.launchMission(mission.id);
+  } catch (error) {
+    errorCode = String(error?.code || "");
+    errorMessage = String(error?.message || error);
+  }
+  const first = env.ops.getMission(mission.id);
+  const firstEffects = env.ops.listMissionEffects(mission.id);
+  const firstCounts = env.counts();
+  let retryError = "";
+  let retried = null;
+  try {
+    retried = env.ops.retryMissionStep(mission.id, { step_index: 1 });
+  } catch (error) {
+    retryError = String(error?.code || error?.message || error);
+  }
+  const retryEffects = env.ops.listMissionEffects(mission.id);
+  out.unrelatedUnique = {
+    errorCode,
+    errorMessage,
+    firstStepStatus: first.steps[0].status,
+    firstAttempt: first.steps[0].attempt,
+    firstTaskId: first.steps[0].task_id,
+    firstFailedEffects: firstEffects.filter((row) => row.status === "failed").length,
+    firstFailedAttempt: firstEffects.find((row) => row.status === "failed")?.attempt || 0,
+    firstCreateCount: firstCounts.createCount,
+    firstFlushCount: firstCounts.flushCount,
+    retryError,
+    retryStatus: retried?.steps?.[0]?.status || "",
+    retryAttempt: retried?.steps?.[0]?.attempt || 0,
+    retryTaskId: retried?.steps?.[0]?.task_id || null,
+    retryCommittedEffects: retryEffects.filter((row) => row.status === "committed" && row.attempt === 2).length,
+  };
+}
+
+// A competing successful claim interleaves strictly after the failed attempt's
+// ROLLBACK and before the loser opens its failure-persistence transaction.
+{
+  const env = makeEnv();
+  env.db.run(`CREATE TRIGGER fail_rollback_boundary_commit BEFORE UPDATE OF status ON hubbot_mission_effects
+    WHEN NEW.step_index = 1 AND NEW.status = 'committed'
+    BEGIN SELECT RAISE(ABORT, 'rollback boundary boom'); END`);
+  const mission = env.ops.createMission({
+    goal: "rollback boundary race",
+    steps: [missionStep("raced step", "do it", "bot-a")],
+  });
+  const realRun = env.db.run.bind(env.db);
+  let interleaved = false;
+  let winnerLaunchError = "";
+  let winnerSnapshot = null;
+  let winnerEffects = [];
+  let winnerCompleted = false;
+  let failureTxAfterWinner = false;
+  env.db.run = (sql, ...args) => {
+    const result = realRun(sql, ...args);
+    const statement = typeof sql === "string" ? sql.trim().toUpperCase() : "";
+    if (!interleaved && statement === "ROLLBACK") {
+      interleaved = true;
+      realRun("DROP TRIGGER IF EXISTS fail_rollback_boundary_commit");
+      try {
+        env.ops.launchMission(mission.id);
+      } catch (error) {
+        winnerLaunchError = String(error?.code || error?.message || error);
+      }
+      winnerSnapshot = env.ops.getMission(mission.id);
+      winnerEffects = env.ops.listMissionEffects(mission.id);
+      winnerCompleted = true;
+    } else if (winnerCompleted && statement === "BEGIN IMMEDIATE" && !failureTxAfterWinner) {
+      failureTxAfterWinner = true;
+    }
+    return result;
+  };
+  let errorCode = "";
+  try {
+    env.ops.launchMission(mission.id);
+  } catch (error) {
+    errorCode = String(error?.code || "");
+  }
+  env.db.run = realRun;
+  const final = env.ops.getMission(mission.id);
+  const finalEffects = env.ops.listMissionEffects(mission.id);
+  out.rollbackRace = {
+    interleaved,
+    winnerLaunchError,
+    errorCode,
+    failureTxAfterWinner,
+    unchanged: JSON.stringify(final) === JSON.stringify(winnerSnapshot),
+    winnerVersion: winnerSnapshot?.version || 0,
+    finalVersion: final.version,
+    winnerStepStatus: winnerSnapshot?.steps?.[0]?.status || "",
+    finalStepStatus: final.steps[0].status,
+    winnerTaskId: winnerSnapshot?.steps?.[0]?.task_id || null,
+    finalTaskId: final.steps[0].task_id,
+    winnerEffectCount: winnerEffects.length,
+    winnerCommittedEffects: winnerEffects.filter((row) => row.status === "committed").length,
+    winnerEffectTaskId: winnerEffects.find((row) => row.status === "committed")?.task_id || null,
+    finalEffectCount: finalEffects.length,
+    loserFailedEffects: finalEffects.filter((row) => row.status === "failed").length,
+    ...env.counts(),
+  };
+}
+
+// Dependent-step instructions keep their exact multiline and whitespace prefix
+// on both the automatic handoff path and an explicit retry.
+function multilineReport(description) {
+  const prefix = "Copy exactly:\nfirst line\n  second   line";
+  const header = "\n[선행 단계 결과]";
+  return {
+    prefix: description.slice(0, prefix.length),
+    prefixPreserved: description.slice(0, prefix.length) === prefix
+      && description.slice(prefix.length, prefix.length + header.length) === header,
+  };
+}
+function runMultilineMission(failJoinHandoff) {
+  let joinFailureUsed = false;
+  const env = makeEnv({
+    failCreate: (input) => {
+      if (!failJoinHandoff || joinFailureUsed || input.title !== "join step") return false;
+      joinFailureUsed = true;
+      return true;
+    },
+  });
+  const mission = env.ops.createMission({
+    goal: "multiline join",
+    steps: [
+      missionStep("parent step", "parent instruction", "bot-a"),
+      missionStep("join step", "Copy exactly:\nfirst line\n  second   line", "bot-c", [1]),
+    ],
+  });
+  env.ops.launchMission(mission.id);
+  const launched = env.ops.getMission(mission.id);
+  env.ops.syncForTask(launched.steps[0].task_id, "done", "parent evidence");
+  if (failJoinHandoff) {
+    env.ops.retryMissionStep(mission.id, { step_index: 2 });
+  }
+  const joinCreate = env.created.find((entry) => entry.title === "join step");
+  return multilineReport(joinCreate?.description || "");
+}
+out.multiline = { handoff: runMultilineMission(false), retry: runMultilineMission(true) };
+
 // Wide joins reserve equal evidence budget for every predecessor on both handoff and retry.
 function wideReport(description) {
   return {
@@ -1261,9 +1416,12 @@ class MissionDagEffectTests(HubBotOpsTestCase):
         self.assertIsNotNone(row)
         return list(json.loads(row[0]))
 
-    def test_direct_ops_concurrency_failure_broadcast_and_wide_join_contracts(self) -> None:
+    def _run_direct_harness(self) -> dict[str, Any]:
         script = MISSION_DAG_DIRECT_HARNESS_SCRIPT.replace("__OPS_PATH__", json.dumps(OPS_PATH.resolve().as_uri()))
-        out = _run_bun_script(script, timeout=60.0)
+        return _run_bun_script(script, timeout=60.0)
+
+    def test_direct_ops_concurrency_failure_broadcast_and_wide_join_contracts(self) -> None:
+        out = self._run_direct_harness()
 
         cas = out["cas"]
         self.assertTrue(cas["interleaved"], cas)
@@ -1313,6 +1471,54 @@ class MissionDagEffectTests(HubBotOpsTestCase):
             report = out["wide"][mode]
             self.assertLessEqual(report["length"], 3900, (mode, report))
             self.assertTrue(all(report["markers"]), (mode, report))
+
+    def test_direct_ops_unrelated_unique_is_not_silent_reservation_retry(self) -> None:
+        out = self._run_direct_harness()
+        unique = out["unrelatedUnique"]
+        self.assertEqual(unique["errorCode"], "mission_partial_launch_failed", unique)
+        self.assertIn("UNIQUE constraint failed: local_audit.id", unique["errorMessage"], unique)
+        self.assertEqual(unique["firstStepStatus"], "blocked", unique)
+        self.assertEqual(unique["firstAttempt"], 1, unique)
+        self.assertIsNone(unique["firstTaskId"], unique)
+        self.assertEqual(unique["firstFailedEffects"], 1, unique)
+        self.assertEqual(unique["firstFailedAttempt"], 1, unique)
+        self.assertEqual(unique["firstCreateCount"], 1, unique)
+        self.assertEqual(unique["firstFlushCount"], 0, unique)
+        self.assertEqual(unique["retryError"], "", unique)
+        self.assertEqual(unique["retryStatus"], "in_progress", unique)
+        self.assertEqual(unique["retryAttempt"], 2, unique)
+        self.assertIsNotNone(unique["retryTaskId"], unique)
+        self.assertEqual(unique["retryCommittedEffects"], 1, unique)
+
+    def test_direct_ops_multiline_instruction_prefix_is_preserved(self) -> None:
+        out = self._run_direct_harness()
+        expected = "Copy exactly:\nfirst line\n  second   line"
+        for mode in ("handoff", "retry"):
+            report = out["multiline"][mode]
+            self.assertEqual(report["prefix"], expected, (mode, report))
+            self.assertTrue(report["prefixPreserved"], (mode, report))
+
+    def test_direct_ops_rollback_boundary_winner_race(self) -> None:
+        out = self._run_direct_harness()
+        race = out["rollbackRace"]
+        self.assertTrue(race["interleaved"], race)
+        self.assertEqual(race["winnerLaunchError"], "", race)
+        self.assertEqual(race["errorCode"], "mission_partial_launch_failed", race)
+        self.assertTrue(race["failureTxAfterWinner"], race)
+        self.assertTrue(race["unchanged"], race)
+        self.assertGreater(race["winnerVersion"], 0, race)
+        self.assertEqual(race["finalVersion"], race["winnerVersion"], race)
+        self.assertEqual(race["winnerStepStatus"], "in_progress", race)
+        self.assertEqual(race["finalStepStatus"], "in_progress", race)
+        self.assertIsNotNone(race["winnerTaskId"], race)
+        self.assertEqual(race["finalTaskId"], race["winnerTaskId"], race)
+        self.assertEqual(race["winnerEffectCount"], 1, race)
+        self.assertEqual(race["winnerCommittedEffects"], 1, race)
+        self.assertEqual(race["winnerEffectTaskId"], race["winnerTaskId"], race)
+        self.assertEqual(race["finalEffectCount"], 1, race)
+        self.assertEqual(race["loserFailedEffects"], 0, race)
+        # Exactly one flush is the winner's post-commit flush; the rolled-back loser never flushes.
+        self.assertEqual(race["flushCount"], 1, race)
 
     def test_fanout_join_handoff_completion_and_effects(self) -> None:
         bots = self._bots()
