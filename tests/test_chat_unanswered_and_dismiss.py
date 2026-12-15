@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -23,6 +24,36 @@ def _extract_section(html: str, start_marker: str, end_marker: str) -> str:
     start = html.index(start_marker)
     end = html.index(end_marker, start)
     return html[start:end]
+
+
+def _extract_styles(html: str) -> list[str]:
+    return [m.group(1) for m in re.finditer(r"<style\b[^>]*>([\s\S]*?)</style>", html, re.IGNORECASE)]
+
+
+def _extract_messenger_dialog_html(html: str) -> str:
+    m = re.search(r'<dialog\s+id="messengerDialog"[^>]*>[\s\S]*?</dialog>', html, re.IGNORECASE)
+    if m is None:
+        raise AssertionError('Could not find <dialog id="messengerDialog"> in dashboard.html')
+    return m.group(0)
+
+
+def _find_chrome_binary() -> str | None:
+    env_bin = os.environ.get("CHROME_BIN") or os.environ.get("CHROMIUM_BIN")
+    if env_bin and Path(env_bin).is_file():
+        return env_bin
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        shutil.which("google-chrome"),
+        shutil.which("google-chrome-stable"),
+        shutil.which("chromium"),
+        shutil.which("chromium-browser"),
+    ]
+    for cand in candidates:
+        if cand and Path(cand).is_file():
+            return str(cand)
+    return None
 
 
 class _ButtonCollector(HTMLParser):
@@ -92,7 +123,7 @@ class ChatUnansweredAndDismissStaticTests(unittest.TestCase):
         cls.buttons_by_id = parser.buttons_by_id
 
     def test_security_scripts_and_pure_helper_markers(self) -> None:
-        for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "state.peers", "eval(", "new Function"):
+        for forbidden in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "state.peers", "eval(", "new Function"):
             with self.subTest(forbidden=forbidden):
                 self.assertNotIn(forbidden, self.html)
 
@@ -255,6 +286,49 @@ class ChatUnansweredAndDismissStaticTests(unittest.TestCase):
                 tr_val = _extract_css_decl(css_block, sel, "transition")
                 for ms in re.finditer(r"(\d+)ms", tr_val):
                     self.assertLessEqual(int(ms.group(1)), 150, f"{sel} transition exceeds 150ms: {tr_val!r}")
+
+
+    def test_mobile_bubble_status_layout_structure_contracts(self) -> None:
+        render_block = _extract_section(self.html, "function renderMessengerMain(", "function syncTypingHost(")
+        self.assertNotIn("meta.append(unansRow)", render_block)
+        self.assertNotIn("meta.append(unanswered)", render_block)
+        self.assertIn("col.append(wrap);\n   if (unansRow) col.append(unansRow);", render_block)
+        self.assertLess(
+            render_block.index("col.append(wrap);"),
+            render_block.index("if (unansRow) col.append(unansRow);"),
+        )
+
+        optimistic_start = render_block.index("for (const opt of pendingOptimistic)")
+        optimistic_block = render_block[optimistic_start:]
+        self.assertNotIn("wrap.append(bubble, meta);", optimistic_block)
+        self.assertIn("wrap.append(bubble);\n   col.append(wrap, meta);", optimistic_block)
+
+        self.assertIn(".kt-bubble-wrap{display:flex;align-items:flex-end;gap:5px;max-width:100%;position:relative}", self.html)
+        action_start = self.html.index(".kt-bubble-acts:not(.msg-doc-actions){position:absolute")
+        mobile_start = self.html.rindex("@media(max-width:760px){", 0, action_start)
+        mobile_end = self.html.index("\n}\n@media(min-width:1700px)", action_start)
+        mobile_actions = self.html[mobile_start:mobile_end]
+        self.assertIn("position:absolute", mobile_actions)
+        self.assertIn("z-index:6", mobile_actions)
+        self.assertIn("bottom:calc(100% + 2px)", mobile_actions)
+        self.assertIn("top:auto", mobile_actions)
+        self.assertNotIn("top:calc(100% + 2px)", mobile_actions)
+        self.assertIn(".kt-row.left .kt-bubble-acts:not(.msg-doc-actions){left:0;right:auto}", mobile_actions)
+        self.assertIn(
+            ".kt-row:hover .kt-bubble-wrap:not(:hover):not(:focus-within)>.kt-bubble-acts:not(.msg-doc-actions),",
+            mobile_actions,
+        )
+        self.assertIn(
+            ".kt-row:focus-within .kt-bubble-wrap:not(:hover):not(:focus-within)>.kt-bubble-acts:not(.msg-doc-actions){opacity:0;pointer-events:none}",
+            mobile_actions,
+        )
+        self.assertIn(".kt-row:hover:has(.kt-act-btn.tts-playing)", mobile_actions)
+        self.assertIn(".kt-row:focus-within:has(.kt-act-btn.tts-playing)", mobile_actions)
+        self.assertNotIn("transition", mobile_actions)
+        self.assertIn(".ktm-log,.ktm-log.density-compact{padding-top:34px}", self.html)
+        self.assertIn(".kt-unans-row{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px;max-width:100%}", self.html)
+        self.assertIn(".kt-row.left .kt-unans-row{justify-content:flex-start;align-self:flex-start}", self.html)
+        self.assertIn(".kt-opt-meta{display:inline-flex;flex-direction:row;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px;max-width:100%", self.html)
 
 
 class ChatUnansweredAndDismissLogicTests(unittest.TestCase):
@@ -608,6 +682,658 @@ console.log(JSON.stringify({ afterErr, afterDismiss, afterOk }));
         self.assertFalse(res["afterOk"]["rowHidden"])
         self.assertTrue(res["afterOk"]["rowOk"])
         self.assertTrue(res["afterOk"]["statusOk"])
+
+
+_MOBILE_BUBBLE_CDP_HARNESS = r"""
+const { spawn } = require('child_process');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const chromeBin = process.argv[2];
+const htmlPath = process.argv[3];
+const htmlUrl = 'file://' + encodeURI(htmlPath);
+
+function launchChrome(userDataDir) {
+  return new Promise((resolve, reject) => {
+    const args = [
+      '--headless=new',
+      '--disable-gpu',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--disable-extensions',
+      '--disable-background-networking',
+      '--remote-debugging-port=0',
+      `--user-data-dir=${userDataDir}`,
+      'about:blank',
+    ];
+    if (process.platform === 'linux') args.push('--no-sandbox');
+    const proc = spawn(chromeBin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { proc.kill('SIGKILL'); } catch {}
+      reject(new Error('Chrome startup timed out. stderr=' + stderr));
+    }, 15000);
+    proc.stderr.on('data', chunk => {
+      stderr += chunk.toString('utf8');
+      const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+      if (m) {
+        clearTimeout(timer);
+        resolve({ proc, wsBrowserUrl: m[1] });
+      }
+    });
+    proc.on('exit', code => {
+      clearTimeout(timer);
+      reject(new Error('Chrome exited early code=' + code + ' stderr=' + stderr));
+    });
+  });
+}
+
+class CDP {
+  constructor(ws) {
+    this.ws = ws;
+    this.id = 0;
+    this.pending = new Map();
+    ws.addEventListener('message', ev => {
+      const msg = JSON.parse(typeof ev.data === 'string' ? ev.data : ev.data.toString('utf8'));
+      if (msg.id && this.pending.has(msg.id)) {
+        const { resolve, reject } = this.pending.get(msg.id);
+        this.pending.delete(msg.id);
+        if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+        else resolve(msg.result);
+      }
+    });
+  }
+  send(method, params = {}, sessionId = undefined) {
+    const id = ++this.id;
+    const payload = { id, method, params };
+    if (sessionId) payload.sessionId = sessionId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.ws.send(JSON.stringify(payload));
+    });
+  }
+}
+
+function connectWs(url) {
+  return new Promise((resolve, reject) => {
+    const ws = new WebSocket(url);
+    ws.addEventListener('open', () => resolve(ws));
+    ws.addEventListener('error', err => reject(new Error('WebSocket error: ' + err.message)));
+  });
+}
+
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+function setupExpression(theme) {
+  return `(() => {
+    const theme = ${JSON.stringify(theme)};
+    const dlg = document.getElementById('messengerDialog');
+    if (!dlg.open) dlg.showModal();
+    const log = document.getElementById('ktmLog');
+    const TEXT = '다시 조사하고 알려줘. 최근 트렌드가 뭔지';
+    const LONG_TEXT = '다시 조사하고 알려줘. 최근 트렌드가 뭔지 꼼꼼하게 정리해서 빠짐없이 길게 설명해줘.';
+    const REACTIONS = ['✅', '👀', '🔥', '❓'];
+
+    document.documentElement.setAttribute('data-theme', theme);
+    log.replaceChildren();
+    log.scrollTop = 0;
+    window.scrollTo(0, 0);
+    window.__clickLog = [];
+    if (!window.__probeClickCapture) {
+      document.addEventListener('click', ev => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+        window.__clickLog.push({
+          probeId: btn && btn.dataset ? (btn.dataset.probeId || '') : '',
+          className: btn ? String(btn.className) : '',
+          text: btn ? btn.textContent : '',
+        });
+      }, true);
+      window.__probeClickCapture = true;
+    }
+
+    function makeEl(tag, className, txt) {
+      const n = document.createElement(tag);
+      if (className) n.className = className;
+      if (txt != null) n.textContent = txt;
+      return n;
+    }
+    function rect(n) {
+      const r = n.getBoundingClientRect();
+      return { top: r.top, right: r.right, bottom: r.bottom, left: r.left, width: r.width, height: r.height };
+    }
+    function intersects(a, b) {
+      return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    }
+    function rowEl(rowKey) {
+      return document.querySelector('.kt-row[data-row-key="' + rowKey + '"]');
+    }
+    function fullActs(rowKey) {
+      const acts = makeEl('div', 'kt-bubble-acts');
+      const defs = [
+        ['reply', '↩ 답장'],
+        ['copy', '복사'],
+        ['bookmark', '⭐'],
+        ['speak', '🔊'],
+        ['pin', '📌'],
+        ['split', '▦'],
+      ];
+      for (const def of defs) {
+        const btn = makeEl('button', 'kt-act-btn' + (def[0] === 'speak' ? ' kt-speak-btn' : ''), def[1]);
+        btn.type = 'button';
+        btn.dataset.probeId = rowKey + ':act-' + def[0];
+        acts.appendChild(btn);
+      }
+      return acts;
+    }
+    function reactRow(rowKey) {
+      const rr = makeEl('div', 'kt-react-row');
+      rr.setAttribute('role', 'group');
+      rr.setAttribute('aria-label', '빠른 반응');
+      REACTIONS.forEach((emoji, idx) => {
+        const btn = makeEl('button', 'kt-react-chip', emoji);
+        btn.type = 'button';
+        btn.dataset.reactEmoji = emoji;
+        btn.dataset.probeId = rowKey + ':react-' + idx;
+        btn.setAttribute('aria-pressed', 'false');
+        rr.appendChild(btn);
+      });
+      return rr;
+    }
+    function standardRow(direction, rowKey, body, withBadge) {
+      const row = makeEl('div', 'kt-row ' + direction + ' first');
+      row.dataset.rowKey = rowKey;
+      if (direction === 'left') row.appendChild(makeEl('div', 'kt-avatar', 'G'));
+      const col = makeEl('div', 'kt-col');
+      const wrap = makeEl('div', 'kt-bubble-wrap');
+      const bubble = makeEl('article', 'kt-bubble selectable', body);
+      bubble.dataset.probeId = rowKey + ':bubble';
+      const meta = makeEl('div', 'kt-meta');
+      meta.appendChild(makeEl('time', 'kt-time', '오후 9:12'));
+      wrap.append(bubble, meta, fullActs(rowKey));
+      col.appendChild(wrap);
+      if (withBadge) {
+        const unans = makeEl('div', 'kt-unans-row');
+        unans.appendChild(makeEl('span', 'badge unanswered-pill', '수신됨 · 봇 답장 대기 9095분'));
+        const clear = makeEl('button', 'kt-unans-clear-btn', '해제');
+        clear.type = 'button';
+        clear.dataset.probeId = rowKey + ':clear';
+        unans.appendChild(clear);
+        col.appendChild(unans);
+      }
+      col.appendChild(reactRow(rowKey));
+      row.appendChild(col);
+      log.appendChild(row);
+      return row;
+    }
+    function failedRow() {
+      const row = makeEl('div', 'kt-row right first failed');
+      row.dataset.rowKey = 'failed';
+      const col = makeEl('div', 'kt-col');
+      const wrap = makeEl('div', 'kt-bubble-wrap');
+      const bubble = makeEl('article', 'kt-bubble', LONG_TEXT);
+      wrap.appendChild(bubble);
+      const meta = makeEl('div', 'kt-meta kt-opt-meta');
+      meta.appendChild(makeEl('span', 'kt-opt-err', '전송 실패: 네트워크 연결이 잠시 끊겨 메시지를 서버에 전달하지 못했습니다'));
+      const retry = makeEl('button', 'kt-opt-btn retry', '재시도');
+      retry.type = 'button';
+      const discard = makeEl('button', 'kt-opt-btn discard', '✕ 삭제');
+      discard.type = 'button';
+      meta.append(retry, discard);
+      col.append(wrap, meta);
+      row.appendChild(col);
+      log.appendChild(row);
+      return row;
+    }
+
+    standardRow('right', 'badged', TEXT, true);
+    standardRow('right', 'control', TEXT, false);
+    failedRow();
+    standardRow('left', 'incoming', TEXT, false);
+
+    function measureStandard(row) {
+      const bubble = row.querySelector('.kt-bubble');
+      const br = rect(bubble);
+      const out = {
+        bubbleWidth: br.width,
+        bubbleHeight: br.height,
+        bubbleBottom: br.bottom,
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      };
+      const unans = row.querySelector('.kt-unans-row');
+      if (unans) {
+        const ur = rect(unans);
+        out.unans = {
+          top: ur.top,
+          width: ur.width,
+          parentClass: unans.parentElement.className,
+          insideMeta: Boolean(unans.closest('.kt-meta')),
+        };
+      }
+      return out;
+    }
+    function measureFailed(row) {
+      const bubble = row.querySelector('.kt-bubble');
+      const meta = row.querySelector('.kt-opt-meta');
+      const br = rect(bubble);
+      const mr = rect(meta);
+      return {
+        bubbleWidth: br.width,
+        bubbleHeight: br.height,
+        bubbleBottom: br.bottom,
+        optMetaTop: mr.top,
+        optMetaWidth: mr.width,
+        optMetaParentClass: meta.parentElement.className,
+        optMetaInsideWrap: Boolean(meta.closest('.kt-bubble-wrap')),
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      };
+    }
+    window.__probeMeasureBase = function() {
+      return {
+        badged: measureStandard(rowEl('badged')),
+        control: measureStandard(rowEl('control')),
+        failed: measureFailed(rowEl('failed')),
+        incoming: measureStandard(rowEl('incoming')),
+      };
+    };
+    window.__probeActsState = function(rowKey) {
+      const row = rowEl(rowKey);
+      const acts = row.querySelector('.kt-bubble-acts:not(.msg-doc-actions)');
+      const bubble = row.querySelector('.kt-bubble');
+      const cs = getComputedStyle(acts);
+      const ar = rect(acts);
+      const br = rect(bubble);
+      const lr = rect(log);
+      const unans = row.querySelector('.kt-unans-row');
+      const react = row.querySelector('.kt-react-row');
+      const allIntersections = Array.from(document.querySelectorAll('.kt-unans-row,.kt-react-row'))
+        .filter(n => intersects(ar, rect(n))).length;
+      return {
+        opacity: cs.opacity,
+        pointerEvents: cs.pointerEvents,
+        rect: ar,
+        bubbleRect: br,
+        insideHorizontalViewport: ar.left >= 0 && ar.right <= window.innerWidth,
+        sameRowUnansIntersects: unans ? intersects(ar, rect(unans)) : false,
+        sameRowReactIntersects: react ? intersects(ar, rect(react)) : false,
+        anyControlIntersections: allIntersections,
+        logTop: lr.top,
+        logBottom: lr.bottom,
+        withinLogVertical: ar.top >= lr.top && ar.bottom <= lr.bottom,
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        innerWidth: window.innerWidth,
+      };
+    };
+    window.__probeTargetInfo = function(probeId) {
+      const el = document.querySelector('[data-probe-id="' + probeId + '"]');
+      if (!el) return { exists: false };
+      const r = rect(el);
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      const hitBtn = hit && hit.closest ? hit.closest('button') : null;
+      const row = el.closest('.kt-row');
+      const rowKey = row && row.dataset ? row.dataset.rowKey : '';
+      const active = document.activeElement;
+      return {
+        exists: true,
+        probeId,
+        rowKey,
+        cx,
+        cy,
+        rect: r,
+        hitProbeId: hitBtn && hitBtn.dataset ? (hitBtn.dataset.probeId || '') : '',
+        hitClassName: hitBtn ? String(hitBtn.className) : '',
+        hitIsTarget: hitBtn === el,
+        activeProbeId: active && active.dataset ? (active.dataset.probeId || '') : '',
+        acts: rowKey ? window.__probeActsState(rowKey) : null,
+      };
+    };
+    window.__probeBubbleInfo = function(rowKey) {
+      const row = rowEl(rowKey);
+      const bubble = row.querySelector('.kt-bubble');
+      const r = rect(bubble);
+      return { cx: r.left + r.width / 2, cy: r.top + r.height / 2, rect: r };
+    };
+    window.__probeFocus = function(probeId) {
+      const el = document.querySelector('[data-probe-id="' + probeId + '"]');
+      if (!el) return false;
+      el.focus();
+      return document.activeElement === el;
+    };
+    window.__probeSetTtsPlaying = function(rowKey) {
+      const row = rowEl(rowKey);
+      const btn = row.querySelector('.kt-speak-btn');
+      btn.classList.add('tts-playing');
+      return btn.classList.contains('tts-playing');
+    };
+    window.__probeResetClicks = function() {
+      window.__clickLog.length = 0;
+      return true;
+    };
+    window.__probeClicks = function() {
+      return window.__clickLog.slice();
+    };
+    return true;
+  })()`;
+}
+
+(async () => {
+  const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ktm-bubble-cdp-'));
+  let proc = null;
+  try {
+    const launched = await launchChrome(userDataDir);
+    proc = launched.proc;
+    const ws = await connectWs(launched.wsBrowserUrl);
+    const cdp = new CDP(ws);
+    const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank' });
+    const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+    await cdp.send('Page.enable', {}, sessionId);
+    await cdp.send('Runtime.enable', {}, sessionId);
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 360,
+      height: 800,
+      deviceScaleFactor: 1,
+      mobile: true,
+    }, sessionId);
+    await cdp.send('Page.navigate', { url: htmlUrl }, sessionId);
+    for (let i = 0; i < 40; i++) {
+      const ready = await evalExpr('document.readyState === "complete" && !!document.getElementById("ktmLog")');
+      if (ready) break;
+      await sleep(50);
+    }
+
+    async function evalExpr(expression) {
+      const res = await cdp.send('Runtime.evaluate', {
+        expression,
+        returnByValue: true,
+      }, sessionId);
+      if (res.exceptionDetails) {
+        throw new Error('Evaluation failed: ' + JSON.stringify(res.exceptionDetails));
+      }
+      return res.result ? res.result.value : undefined;
+    }
+    async function mouseMove(x, y) {
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' }, sessionId);
+    }
+    async function mouseClickAtCurrent(x, y) {
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, sessionId);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
+    }
+    async function tap(x, y) {
+      await cdp.send('Input.synthesizeTapGesture', { x, y, tapCount: 1 }, sessionId);
+    }
+    async function setupTheme(theme) {
+      await mouseMove(2, 2);
+      await evalExpr(setupExpression(theme));
+      await sleep(30);
+    }
+    async function targetInfo(probeId) {
+      return evalExpr('window.__probeTargetInfo(' + JSON.stringify(probeId) + ')');
+    }
+    async function actsState(rowKey) {
+      return evalExpr('window.__probeActsState(' + JSON.stringify(rowKey) + ')');
+    }
+    async function clicks() {
+      return evalExpr('window.__probeClicks()');
+    }
+    async function resetClicks() {
+      await evalExpr('window.__probeResetClicks()');
+    }
+
+    const targets = [];
+    for (const rowKey of ['badged', 'control', 'incoming']) {
+      if (rowKey === 'badged') targets.push({ rowKey, probeId: 'badged:clear', kind: 'clear' });
+      for (let i = 0; i < 4; i++) targets.push({ rowKey, probeId: rowKey + ':react-' + i, kind: 'react' });
+    }
+
+    async function runMouse(theme, target) {
+      await setupTheme(theme);
+      let info = await targetInfo(target.probeId);
+      await mouseMove(info.cx, info.cy);
+      await sleep(70);
+      info = await targetInfo(target.probeId);
+      await resetClicks();
+      await mouseClickAtCurrent(info.cx, info.cy);
+      await sleep(80);
+      return { info, clicks: await clicks() };
+    }
+    async function runKeyboard(theme, target) {
+      await setupTheme(theme);
+      await evalExpr('window.__probeFocus(' + JSON.stringify(target.probeId) + ')');
+      await sleep(40);
+      return { info: await targetInfo(target.probeId), clicks: [] };
+    }
+    async function runColdTap(theme, target) {
+      await setupTheme(theme);
+      const before = await targetInfo(target.probeId);
+      await resetClicks();
+      await tap(before.cx, before.cy);
+      await sleep(100);
+      return { info: before, clicks: await clicks(), after: await targetInfo(target.probeId) };
+    }
+    async function runStickyTap(theme, target) {
+      await setupTheme(theme);
+      const bubble = await evalExpr('window.__probeBubbleInfo(' + JSON.stringify(target.rowKey) + ')');
+      await tap(bubble.cx, bubble.cy);
+      await sleep(110);
+      const revealed = await actsState(target.rowKey);
+      const info = await targetInfo(target.probeId);
+      await resetClicks();
+      await tap(info.cx, info.cy);
+      await sleep(100);
+      return { revealed, info, clicks: await clicks(), after: await targetInfo(target.probeId) };
+    }
+    async function runRevealSuite(theme) {
+      const out = { hover: {}, focus: {}, tts: {}, sticky: {} };
+      for (const rowKey of ['badged', 'control', 'incoming']) {
+        await setupTheme(theme);
+        const bubble = await evalExpr('window.__probeBubbleInfo(' + JSON.stringify(rowKey) + ')');
+        await mouseMove(bubble.cx, bubble.cy);
+        await sleep(170);
+        out.hover[rowKey] = await actsState(rowKey);
+      }
+      for (const rowKey of ['badged', 'control', 'incoming']) {
+        await setupTheme(theme);
+        await evalExpr('window.__probeFocus(' + JSON.stringify(rowKey + ':act-reply') + ')');
+        await sleep(170);
+        out.focus[rowKey] = await actsState(rowKey);
+      }
+      for (const rowKey of ['badged', 'control']) {
+        await setupTheme(theme);
+        await evalExpr('window.__probeSetTtsPlaying(' + JSON.stringify(rowKey) + ')');
+        const react = await targetInfo(rowKey + ':react-0');
+        await mouseMove(react.cx, react.cy);
+        await sleep(170);
+        out.tts[rowKey] = await actsState(rowKey);
+      }
+      await setupTheme(theme);
+      const bubble = await evalExpr('window.__probeBubbleInfo("badged")');
+      await tap(bubble.cx, bubble.cy);
+      await sleep(170);
+      out.sticky.badged = await actsState('badged');
+      return out;
+    }
+
+    const output = { clientWidth: 0, innerWidth: 0, themes: {} };
+    for (const theme of ['dark', 'light']) {
+      await setupTheme(theme);
+      const base = await evalExpr('window.__probeMeasureBase()');
+      const viewport = await evalExpr('({ clientWidth: document.documentElement.clientWidth, innerWidth: window.innerWidth })');
+      output.clientWidth = viewport.clientWidth;
+      output.innerWidth = viewport.innerWidth;
+      const themeOut = Object.assign({}, base, {
+        reveal: await runRevealSuite(theme),
+        paths: { mouse: {}, keyboard: {}, coldTap: {}, stickyTap: {} },
+      });
+      for (const target of targets) {
+        themeOut.paths.mouse[target.probeId] = await runMouse(theme, target);
+      }
+      for (const target of targets) {
+        themeOut.paths.keyboard[target.probeId] = await runKeyboard(theme, target);
+      }
+      for (const target of targets) {
+        themeOut.paths.coldTap[target.probeId] = await runColdTap(theme, target);
+      }
+      for (const target of targets) {
+        themeOut.paths.stickyTap[target.probeId] = await runStickyTap(theme, target);
+      }
+      output.themes[theme] = themeOut;
+    }
+    ws.close();
+    console.log(JSON.stringify(output));
+  } finally {
+    if (proc) {
+      try { proc.kill('SIGTERM'); } catch {}
+      await new Promise(r => setTimeout(r, 150));
+      try { proc.kill('SIGKILL'); } catch {}
+    }
+    try { fs.rmSync(userDataDir, { recursive: true, force: true }); } catch {}
+  }
+})().catch(err => {
+  console.error(err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
+"""
+
+
+
+class ChatMobileBubbleGeometryBrowserTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        chrome = _find_chrome_binary()
+        node = shutil.which("node")
+        if chrome is None or node is None:
+            reason = f"Mobile bubble geometry test skipped (chrome={chrome!r}, node={node!r})"
+            print(reason)
+            raise unittest.SkipTest(reason)
+
+        html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        doc = (
+            "<!doctype html>\n"
+            '<html lang="ko"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1">'
+            + "".join(f"<style>{style}</style>" for style in _extract_styles(html))
+            + "</head><body>"
+            + _extract_messenger_dialog_html(html)
+            + "</body></html>"
+        )
+        with tempfile.TemporaryDirectory(prefix="ktm_bubble_geom_") as tmp:
+            html_path = Path(tmp) / "mobile_bubbles.html"
+            js_path = Path(tmp) / "run_cdp.js"
+            html_path.write_text(doc, encoding="utf-8")
+            js_path.write_text(_MOBILE_BUBBLE_CDP_HARNESS, encoding="utf-8")
+            proc = subprocess.run(
+                [node, str(js_path), chrome, str(html_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=90,
+            )
+        if proc.returncode != 0:
+            raise AssertionError(f"CDP mobile bubble harness failed (rc={proc.returncode}):\n{proc.stderr}")
+        cls.geometry = json.loads(proc.stdout)
+
+    def test_mobile_360px_bubbles_keep_readable_width_in_dark_and_light(self) -> None:
+        self.assertEqual(self.geometry["clientWidth"], 360)
+        self.assertEqual(self.geometry["innerWidth"], 360)
+
+        for theme in ("dark", "light"):
+            with self.subTest(theme=theme):
+                data = self.geometry["themes"][theme]
+
+                badged = data["badged"]
+                self.assertGreaterEqual(badged["bubbleWidth"], 180, badged)
+                self.assertLessEqual(badged["bubbleHeight"], 120, badged)
+                self.assertEqual(badged["unans"]["parentClass"], "kt-col")
+                self.assertFalse(badged["unans"]["insideMeta"])
+                self.assertGreaterEqual(badged["unans"]["top"], badged["bubbleBottom"] - 1)
+                self.assertLessEqual(badged["scrollWidth"], badged["clientWidth"] + 1)
+
+                control = data["control"]
+                self.assertGreaterEqual(control["bubbleWidth"], 180, control)
+                self.assertLessEqual(control["bubbleHeight"], 120, control)
+
+                failed = data["failed"]
+                self.assertGreaterEqual(failed["bubbleWidth"], 180, failed)
+                self.assertLessEqual(failed["bubbleHeight"], 120, failed)
+                self.assertEqual(failed["optMetaParentClass"], "kt-col")
+                self.assertFalse(failed["optMetaInsideWrap"])
+                self.assertGreaterEqual(failed["optMetaTop"], failed["bubbleBottom"] - 1)
+                self.assertLessEqual(failed["scrollWidth"], failed["clientWidth"] + 1)
+
+                incoming = data["incoming"]
+                self.assertGreaterEqual(incoming["bubbleWidth"], 180, incoming)
+                self.assertLessEqual(incoming["bubbleHeight"], 120, incoming)
+                self.assertLessEqual(incoming["scrollWidth"], incoming["clientWidth"] + 1)
+
+                rows = ("badged", "control", "incoming")
+                expected_targets = ["badged:clear"] + [
+                    f"{row}:react-{idx}" for row in rows for idx in range(4)
+                ]
+                self.assertEqual(len(expected_targets), 13)
+
+                def assert_no_control_overlap(acts: dict, label: str) -> None:
+                    self.assertFalse(acts["sameRowUnansIntersects"], f"{label}: {acts}")
+                    self.assertFalse(acts["sameRowReactIntersects"], f"{label}: {acts}")
+
+                def assert_revealed_acts(acts: dict, label: str) -> None:
+                    rect = acts["rect"]
+                    self.assertEqual(acts["opacity"], "1", f"{label}: {acts}")
+                    self.assertEqual(acts["pointerEvents"], "auto", f"{label}: {acts}")
+                    self.assertTrue(acts["insideHorizontalViewport"], f"{label}: {acts}")
+                    self.assertGreaterEqual(rect["left"], 0, f"{label}: {acts}")
+                    self.assertLessEqual(rect["right"], 360, f"{label}: {acts}")
+                    self.assertGreaterEqual(rect["top"], 0, f"{label}: {acts}")
+                    assert_no_control_overlap(acts, label)
+
+                reveal = data["reveal"]
+                self.assertEqual(set(reveal["hover"]), set(rows))
+                self.assertEqual(set(reveal["focus"]), set(rows))
+                self.assertEqual(set(reveal["tts"]), {"badged", "control"})
+                self.assertEqual(set(reveal["sticky"]), {"badged"})
+                for row in rows:
+                    assert_revealed_acts(reveal["hover"][row], f"{theme}/hover/{row}")
+                    assert_revealed_acts(reveal["focus"][row], f"{theme}/focus/{row}")
+                for row in ("badged", "control"):
+                    assert_revealed_acts(reveal["tts"][row], f"{theme}/tts/{row}")
+                assert_revealed_acts(reveal["sticky"]["badged"], f"{theme}/sticky/badged")
+
+                paths = data["paths"]
+                self.assertEqual(set(paths), {"mouse", "keyboard", "coldTap", "stickyTap"})
+                for path_name in ("mouse", "keyboard", "coldTap", "stickyTap"):
+                    path_results = paths[path_name]
+                    self.assertCountEqual(path_results.keys(), expected_targets, f"{theme}/{path_name}")
+                    for probe_id in expected_targets:
+                        label = f"{theme}/{path_name}/{probe_id}"
+                        result = path_results[probe_id]
+                        info = result["info"]
+                        self.assertTrue(info["exists"], f"{label}: {info}")
+                        self.assertTrue(info["hitIsTarget"], f"{label}: {info}")
+                        self.assertEqual(info["hitProbeId"], probe_id, f"{label}: {info}")
+                        self.assertNotIn("kt-act-btn", info["hitClassName"], f"{label}: {info}")
+                        assert_no_control_overlap(info["acts"], label)
+
+                        clicks = result["clicks"]
+                        if path_name == "keyboard":
+                            self.assertEqual(info["activeProbeId"], probe_id, f"{label}: {info}")
+                            self.assertEqual(clicks, [], f"{label}: {clicks}")
+                        else:
+                            self.assertEqual(len(clicks), 1, f"{label}: {clicks}")
+                            self.assertEqual(clicks[0]["probeId"], probe_id, f"{label}: {clicks}")
+                            expected_class = "kt-unans-clear-btn" if probe_id.endswith(":clear") else "kt-react-chip"
+                            self.assertIn(expected_class, clicks[0]["className"], f"{label}: {clicks}")
+
+                        if "after" in result:
+                            after = result["after"]
+                            self.assertTrue(after["hitIsTarget"], f"{label}/after: {after}")
+                            self.assertEqual(after["hitProbeId"], probe_id, f"{label}/after: {after}")
+                            assert_no_control_overlap(after["acts"], f"{label}/after")
 
 
 if __name__ == "__main__":
