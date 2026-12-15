@@ -670,6 +670,21 @@ queue = [
 ];
 await syncTaskScheduleIndex({ total: 1, pending: 1, updated_at: 'count-mismatch' });
 out.countMismatch = { status: getTaskScheduleIndexState().status, key: getTaskScheduleIndexState().key };
+const page500 = Array.from({ length: 500 }, (_, i) => ({ id: i + 1, task_id: i + 1, status: 'pending', scheduled_at: '2027-01-15T05:00:00.000Z' }));
+const row501 = { id: 501, task_id: 501, status: 'pending', scheduled_at: '2027-01-15T06:00:00.000Z' };
+const movedRow1 = { id: 1, task_id: 1, status: 'pending', scheduled_at: '2027-01-15T06:00:00.000Z' };
+queue = [
+ { ok: true, schedules: page500, counts: { total: 501 }, has_more: true, next_cursor: { after_scheduled_at: '2027-01-15T05:00:00.000Z', after_id: 500 } },
+ { ok: true, schedules: [row501, movedRow1], counts: { total: 501 }, has_more: false, next_cursor: null },
+];
+await syncTaskScheduleIndex({ total: 501, pending: 501, updated_at: 'duplicate-move' });
+out.duplicateMove = { status: getTaskScheduleIndexState().status, key: getTaskScheduleIndexState().key, size: getTaskScheduleIndexState().byTaskId.size };
+queue = [
+ { ok: true, schedules: page500, counts: { total: 501 }, has_more: true, next_cursor: { after_scheduled_at: '2027-01-15T05:00:00.000Z', after_id: 500 } },
+ { ok: true, schedules: [row501], counts: { total: 502 }, has_more: false, next_cursor: null },
+];
+await syncTaskScheduleIndex({ total: 501, pending: 501, updated_at: 'count-drift' });
+out.countDrift = { status: getTaskScheduleIndexState().status, key: getTaskScheduleIndexState().key, size: getTaskScheduleIndexState().byTaskId.size };
 failNext = true;
 await syncTaskScheduleIndex({ total: 5, pending: 5, updated_at: 'err' });
 out.error = { status: getTaskScheduleIndexState().status, key: getTaskScheduleIndexState().key };
@@ -701,6 +716,8 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["stale"]["tasks"], [91, 911, 912, 913])
         self.assertEqual(out["missingHasMore"], {"status": "error", "key": "1:missing-has-more"})
         self.assertEqual(out["countMismatch"], {"status": "error", "key": "1:count-mismatch"})
+        self.assertEqual(out["duplicateMove"], {"status": "error", "key": "501:duplicate-move", "size": 0})
+        self.assertEqual(out["countDrift"], {"status": "error", "key": "501:count-drift", "size": 0})
         self.assertEqual(out["error"]["status"], "error")
         self.assertEqual(out["error"]["key"], "5:err")
         self.assertGreaterEqual(out["renderCount"], 3)
@@ -1046,7 +1063,34 @@ const tzRedrain = {
  timezone: getScheduleState().timezone,
  isComplete: getScheduleState().isComplete,
 };
-console.log(JSON.stringify({ success, partial, stale, missingHasMore, countMismatch, tzRedrain }));
+_scheduleStateStore = null;
+calls.length = 0;
+pending = [];
+const page500 = Array.from({ length: 500 }, (_, i) => ({ id: i + 1, bot_id: 'b', status: 'pending', scheduled_at: '2027-01-15T03:00:00.000Z', duration_min: 60 }));
+const row501 = { id: 501, bot_id: 'b', status: 'pending', scheduled_at: '2027-01-15T04:00:00.000Z', duration_min: 60 };
+const movedRow1 = { id: 1, bot_id: 'b', status: 'pending', scheduled_at: '2027-01-15T04:00:00.000Z', duration_min: 60 };
+queue = [
+ { ok: true, timezone: 'Asia/Seoul', schedules: page500, bots: [{ id: 'b' }], counts: { total: 501, pending: 501 }, themes: [], has_more: true, next_cursor: { after_scheduled_at: '2027-01-15T03:00:00.000Z', after_id: 500 } },
+ { ok: true, timezone: 'Asia/Seoul', schedules: [row501, movedRow1], bots: [{ id: 'b' }], counts: { total: 501, pending: 501 }, themes: [], has_more: false, next_cursor: null },
+];
+const stDup = getScheduleState();
+stDup.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+stDup.timezone = 'Asia/Seoul';
+await loadSchedules();
+const duplicateMove = { isComplete: getScheduleState().isComplete, rows: getScheduleState().schedules.length, calls: calls.length };
+_scheduleStateStore = null;
+calls.length = 0;
+pending = [];
+queue = [
+ { ok: true, timezone: 'Asia/Seoul', schedules: page500, bots: [{ id: 'b' }], counts: { total: 501, pending: 501 }, themes: [], has_more: true, next_cursor: { after_scheduled_at: '2027-01-15T03:00:00.000Z', after_id: 500 } },
+ { ok: true, timezone: 'Asia/Seoul', schedules: [row501], bots: [{ id: 'b' }], counts: { total: 502, pending: 502 }, themes: [], has_more: false, next_cursor: null },
+];
+const stDrift = getScheduleState();
+stDrift.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+stDrift.timezone = 'Asia/Seoul';
+await loadSchedules();
+const countDrift = { isComplete: getScheduleState().isComplete, rows: getScheduleState().schedules.length, calls: calls.length };
+console.log(JSON.stringify({ success, partial, stale, missingHasMore, countMismatch, tzRedrain, duplicateMove, countDrift }));
 """
         parts = [prelude]
         for name in names:
@@ -1084,6 +1128,8 @@ console.log(JSON.stringify({ success, partial, stale, missingHasMore, countMisma
         self.assertEqual(tz["ids"], [77])
         self.assertEqual(tz["timezone"], "UTC")
         self.assertTrue(tz["isComplete"])
+        self.assertEqual(out["duplicateMove"], {"isComplete": False, "rows": 0, "calls": 2})
+        self.assertEqual(out["countDrift"], {"isComplete": False, "rows": 0, "calls": 2})
 
     def test_zero_total_snapshot_supersedes_in_flight_stale_window_response(self) -> None:
         names = (
@@ -1292,6 +1338,300 @@ console.log(JSON.stringify({
         self.assertNotEqual(out["empty"]["firstClass"], "sched-agenda-load-strip")
         self.assertFalse(out["empty"]["stripExists"])
         self.assertEqual(out["empty"]["renderedCards"], 0)
+
+    def test_status_chip_click_reloads_filtered_window_and_discards_stale_pages(self) -> None:
+        names = (
+            "getScheduleState",
+            "scheduleTzParts",
+            "scheduleTzWallToUtcMs",
+            "scheduleQueryWindow",
+            "packScheduleLanes",
+            "filterScheduleItems",
+            "computeBotScheduleLoad",
+            "buildScheduleCardElement",
+            "renderScheduleTimelineGrid",
+            "renderScheduleAgendaList",
+            "updateScheduleActiveBotsToggle",
+            "renderScheduleView",
+            "loadSchedules",
+            "wireScheduleDashboard",
+        )
+        prelude = r"""
+var _scheduleStateStore = null;
+var scheduleOpen = true;
+var boardOpen = false;
+const t = (ko, en) => en;
+function updateSchedulePendingBadge() {}
+function updateScheduleToolbarUi() {}
+function showToast() {}
+function $(id) { return document.getElementById(id); }
+function setScheduleScrollLeft() {}
+function updateScheduleRangeLabelFromScroll() {}
+function autoScrollScheduleDayView() {}
+function requestAnimationFrame() {}
+function openScheduleInspector() {}
+function openScheduleEditDialog() {}
+function openHubBotWithSchedulePrompt() {}
+function wireScheduleMobileFilterToggle() { return null; }
+function syncScheduleEditDeferField() {}
+function createSchedulePanHandler() { return { isClickSuppressed: () => false, isDragging: () => false }; }
+function maybeShiftScheduleEdge() {}
+function setScheduleMode() {}
+function closeScheduleInspector() {}
+"""
+        body = r"""
+const calls = [];
+let mode = 'simple';
+const deferred = [];
+const bots = [
+ { id: 'pendingBot', alias: 'Pending Bot', status: 'online', role: 'bot' },
+ { id: 'doneBot', alias: 'Done Bot', status: 'online', role: 'bot' },
+];
+const pendingRow = { id: 1, bot_id: 'pendingBot', theme: 'ops', title: 'pending item', scheduled_at: '2027-01-15T01:00:00.000Z', duration_min: 60, status: 'pending' };
+const doneRow = { id: 2, bot_id: 'doneBot', theme: 'ops', title: 'done item', scheduled_at: '2027-01-15T01:00:00.000Z', duration_min: 60, status: 'done' };
+const stalePendingRow = { id: 3, bot_id: 'pendingBot', theme: 'ops', title: 'stale pending page', scheduled_at: '2027-01-15T02:00:00.000Z', duration_min: 30, status: 'pending' };
+function payloadFor(status) {
+ const rows = status === 'pending' ? [pendingRow] : status === 'done' ? [doneRow] : [pendingRow, doneRow];
+ return {
+  ok: true,
+  timezone: 'Asia/Seoul',
+  schedules: rows,
+  bots,
+  counts: { total: 2, pending: 1, done: 1, hold: 0, deferred: 0 },
+  themes: ['ops'],
+  has_more: false,
+  next_cursor: null,
+ };
+}
+async function api(path) {
+ calls.push(path);
+ const qp = new URLSearchParams(path.slice(path.indexOf('?') + 1));
+ const status = qp.get('status') || 'all';
+ if (mode === 'hold-pending' && status === 'pending') {
+  if (!qp.get('after_id')) {
+   return {
+    ...payloadFor('pending'),
+    schedules: [pendingRow],
+    counts: { total: 3, pending: 2, done: 1, hold: 0, deferred: 0 },
+    has_more: true,
+    next_cursor: { after_scheduled_at: pendingRow.scheduled_at, after_id: 1 },
+   };
+  }
+  return await new Promise(resolve => deferred.push(resolve));
+ }
+ return payloadFor(status);
+}
+async function flush() {
+ for (let i = 0; i < 40; i += 1) await Promise.resolve();
+}
+function chip(status) {
+ return document.querySelector('.sched-filter-chip[data-sched-status-filter="' + status + '"]');
+}
+function statusesInDom() {
+ return Array.from(document.querySelectorAll('.sched-card')).map(el => el.getAttribute('data-schedule-status')).sort();
+}
+function idsInState() {
+ return getScheduleState().schedules.map(row => row.id).sort((a, b) => a - b);
+}
+function loadText(botId) {
+ const row = document.querySelector('.sched-bot-row[data-bot-id="' + botId + '"]');
+ const text = row && row.querySelector('.sched-bot-load-text');
+ return text ? text.textContent : '';
+}
+function resetWindowState() {
+ const st = getScheduleState();
+ st.statusFilter = 'all';
+ st.schedules = [];
+ st.bots = [];
+ st.counts = { total: 0, pending: 0, done: 0, hold: 0, deferred: 0 };
+ st.themes = [];
+ st.isComplete = false;
+ st.loading = false;
+}
+const st = getScheduleState();
+st.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+st.timezone = 'Asia/Seoul';
+st.viewMode = 'day';
+st.activeBotsOnly = false;
+wireScheduleDashboard();
+const out = {};
+
+chip('pending').click();
+await flush();
+await loadSchedules({ silent: true });
+const pendingSilentStatuses = calls.map(path => (new URLSearchParams(path.slice(path.indexOf('?') + 1))).get('status') || 'all');
+const idsBeforeAllSwitch = idsInState();
+const callsBeforeAll = calls.length;
+chip('all').click();
+await flush();
+const allStatuses = calls.map(path => (new URLSearchParams(path.slice(path.indexOf('?') + 1))).get('status') || 'all');
+out.pendingToAll = {
+ beforeSwitchIds: idsBeforeAllSwitch,
+ callsBeforeAll,
+ allCalls: allStatuses.length,
+ allRequestStatuses: allStatuses,
+ pendingRequestStatuses: pendingSilentStatuses,
+ ids: idsInState(),
+ domStatuses: statusesInDom(),
+ isComplete: getScheduleState().isComplete,
+ doneLoad: loadText('doneBot'),
+};
+
+resetWindowState();
+chip('pending').click();
+await flush();
+await loadSchedules({ silent: true });
+chip('done').click();
+await flush();
+out.pendingToDone = {
+ ids: idsInState(),
+ domStatuses: statusesInDom(),
+ isComplete: getScheduleState().isComplete,
+ lastStatus: (new URLSearchParams(calls[calls.length - 1].slice(calls[calls.length - 1].indexOf('?') + 1))).get('status') || 'all',
+};
+
+resetWindowState();
+mode = 'hold-pending';
+const callsBeforeMid = calls.length;
+chip('pending').click();
+await flush();
+const heldPendingCalls = calls.length - callsBeforeMid;
+chip('all').click();
+await flush();
+const idsBeforeStaleResolve = idsInState();
+const staleResolve = deferred.shift();
+if (staleResolve) {
+ staleResolve({
+  ...payloadFor('pending'),
+  schedules: [stalePendingRow],
+  counts: { total: 3, pending: 2, done: 1, hold: 0, deferred: 0 },
+  has_more: false,
+  next_cursor: null,
+ });
+}
+await flush();
+mode = 'simple';
+out.midPagingSwitch = {
+ heldPendingCalls,
+ totalCalls: calls.length - callsBeforeMid,
+ requestStatuses: calls.slice(callsBeforeMid).map(path => (new URLSearchParams(path.slice(path.indexOf('?') + 1))).get('status') || 'all'),
+ idsBeforeStaleResolve,
+ idsAfterStaleResolve: idsInState(),
+ domStatuses: statusesInDom(),
+ isComplete: getScheduleState().isComplete,
+ staleDeferredSeen: staleResolve ? 1 : 0,
+};
+console.log(JSON.stringify(out));
+"""
+        out = _run_bun_json(_build_linkedom_harness(self.html, names, body, prelude=prelude, markup=True), timeout=40)
+        all_switch = out["pendingToAll"]
+        self.assertEqual(all_switch["pendingRequestStatuses"], ["pending", "pending"])
+        self.assertEqual(all_switch["beforeSwitchIds"], [1])
+        self.assertGreater(all_switch["allCalls"], all_switch["callsBeforeAll"])
+        self.assertEqual(all_switch["allRequestStatuses"][-1], "all")
+        self.assertEqual(all_switch["ids"], [1, 2])
+        self.assertEqual(all_switch["domStatuses"], ["done", "pending"])
+        self.assertTrue(all_switch["isComplete"])
+        self.assertIn("Done 1h", all_switch["doneLoad"])
+        self.assertNotEqual(all_switch["doneLoad"], "Free")
+
+        done_switch = out["pendingToDone"]
+        self.assertEqual(done_switch["ids"], [2])
+        self.assertEqual(done_switch["domStatuses"], ["done"])
+        self.assertEqual(done_switch["lastStatus"], "done")
+        self.assertTrue(done_switch["isComplete"])
+
+        mid = out["midPagingSwitch"]
+        self.assertEqual(mid["heldPendingCalls"], 2)
+        self.assertEqual(mid["totalCalls"], 3)
+        self.assertEqual(mid["requestStatuses"], ["pending", "pending", "all"])
+        self.assertEqual(mid["idsBeforeStaleResolve"], [1, 2])
+        self.assertEqual(mid["idsAfterStaleResolve"], [1, 2])
+        self.assertEqual(mid["domStatuses"], ["done", "pending"])
+        self.assertTrue(mid["isComplete"])
+        self.assertEqual(mid["staleDeferredSeen"], 1)
+
+    def test_retried_timezone_mismatch_fails_incomplete_without_free_badge(self) -> None:
+        names = (
+            "getScheduleState",
+            "scheduleTzParts",
+            "scheduleTzWallToUtcMs",
+            "scheduleQueryWindow",
+            "packScheduleLanes",
+            "filterScheduleItems",
+            "computeBotScheduleLoad",
+            "buildScheduleCardElement",
+            "renderScheduleTimelineGrid",
+            "renderScheduleAgendaList",
+            "updateScheduleActiveBotsToggle",
+            "renderScheduleView",
+            "loadSchedules",
+        )
+        prelude = r"""
+var _scheduleStateStore = null;
+var scheduleOpen = true;
+const t = (ko, en) => en;
+function updateSchedulePendingBadge() {}
+function updateScheduleToolbarUi() {}
+function showToast() {}
+function $(id) { return document.getElementById(id); }
+function setScheduleScrollLeft() {}
+function updateScheduleRangeLabelFromScroll() {}
+function autoScrollScheduleDayView() {}
+function requestAnimationFrame() {}
+function openScheduleInspector() {}
+function openScheduleEditDialog() {}
+function openHubBotWithSchedulePrompt() {}
+"""
+        body = r"""
+const calls = [];
+let queue = [];
+async function api(path) {
+ calls.push(path);
+ return queue.shift();
+}
+const st = getScheduleState();
+st.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+st.timezone = 'Asia/Seoul';
+st.viewMode = 'day';
+st.activeBotsOnly = false;
+const bots = [{ id: 'alpha', alias: 'Alpha Bot', status: 'online', role: 'bot' }];
+queue = [
+ { ok: true, timezone: 'Asia/Seoul', schedules: [], bots, counts: { total: 0, pending: 0, done: 0 }, themes: [], has_more: false, next_cursor: null },
+];
+await loadSchedules();
+const initialTextEl = document.querySelector('.sched-bot-load-text');
+queue = [
+ { ok: true, timezone: 'UTC', schedules: [], bots, counts: { total: 0, pending: 0, done: 0 }, themes: [], has_more: false, next_cursor: null },
+ { ok: true, timezone: 'America/Los_Angeles', schedules: [], bots, counts: { total: 0, pending: 0, done: 0 }, themes: [], has_more: false, next_cursor: null },
+];
+await loadSchedules();
+const failedTextEl = document.querySelector('.sched-bot-load-text');
+const qp1 = new URLSearchParams(calls[1].split('?')[1]);
+const qp2 = new URLSearchParams(calls[2].split('?')[1]);
+console.log(JSON.stringify({
+ initialText: initialTextEl && initialTextEl.textContent,
+ failedText: failedTextEl && failedTextEl.textContent,
+ isComplete: getScheduleState().isComplete,
+ rows: getScheduleState().schedules.length,
+ calls: calls.length,
+ firstRetryFrom: qp1.get('from'),
+ firstRetryTo: qp1.get('to'),
+ retriedFrom: qp2.get('from'),
+ retriedTo: qp2.get('to'),
+}));
+"""
+        out = _run_bun_json(_build_linkedom_harness(self.html, names, body, prelude=prelude, markup=True))
+        self.assertEqual(out["initialText"], "Free")
+        self.assertEqual(out["failedText"], "Checking…")
+        self.assertNotIn("Free", out["failedText"])
+        self.assertFalse(out["isComplete"])
+        self.assertEqual(out["rows"], 0)
+        self.assertEqual(out["calls"], 3)
+        self.assertEqual(out["firstRetryFrom"], "2027-01-13T15:00:00.000Z")
+        self.assertEqual(out["firstRetryTo"], "2027-01-16T15:00:00.000Z")
+        self.assertEqual(out["retriedFrom"], "2027-01-14T00:00:00.000Z")
+        self.assertEqual(out["retriedTo"], "2027-01-17T00:00:00.000Z")
 
     def test_populated_timeline_removes_free_badge_when_refresh_fails(self) -> None:
         names = (
@@ -1518,8 +1858,13 @@ f.addEventListener('load', () => {{
             ]
             try:
                 proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=25)
-                self.assertEqual(proc.returncode, 0, proc.stderr[-1000:])
                 stdout = proc.stdout
+                if proc.returncode != 0:
+                    # Some macOS Chrome builds emit the completed DOM and then exit 2 while
+                    # tearing down their temporary headless profile. Accept that benign race
+                    # only when the final measurement payload is already present.
+                    self.assertEqual(proc.returncode, 2, proc.stderr[-1000:])
+                    self.assertIn('<pre id="final">{', stdout, proc.stderr[-1000:])
             except subprocess.TimeoutExpired as exc:
                 # Some macOS Chrome builds print the completed DOM and then hang in teardown.
                 # The measurement is valid only if the final JSON is already present in stdout.

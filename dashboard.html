@@ -37964,7 +37964,7 @@ async function syncTaskScheduleIndex(summary) {
  try {
   const allRows = [];
   const collected = new Set();
-  let advertisedCount = NaN;
+  let expectedCount = NaN;
   let cursor = null;
   let hasMore = true;
   let pages = 0;
@@ -37980,11 +37980,16 @@ async function syncTaskScheduleIndex(summary) {
    if (!resp || resp.ok === false || !Array.isArray(resp.schedules)) throw new Error('schedule index response invalid');
    if (typeof resp.has_more !== 'boolean') throw new Error('schedule index has_more invalid');
    const pageTotal = Number(resp.counts && resp.counts.total);
-   if (Number.isFinite(pageTotal)) advertisedCount = pageTotal;
+   if (!Number.isFinite(pageTotal)) throw new Error('schedule index count invalid');
+   if (!Number.isFinite(expectedCount)) expectedCount = pageTotal;
+   else if (pageTotal !== expectedCount) throw new Error('schedule index count drift');
    allRows.push(...resp.schedules);
    for (const row of resp.schedules) {
     const scheduleId = Number(row && row.id);
-    if (Number.isInteger(scheduleId) && scheduleId > 0) collected.add(scheduleId);
+    if (Number.isInteger(scheduleId) && scheduleId > 0) {
+     if (collected.has(scheduleId)) throw new Error('schedule index duplicate row id');
+     collected.add(scheduleId);
+    }
    }
    hasMore = resp.has_more;
    cursor = resp.next_cursor && typeof resp.next_cursor === 'object' ? resp.next_cursor : null;
@@ -37994,8 +37999,8 @@ async function syncTaskScheduleIndex(summary) {
   }
   if (hasMore) throw new Error('schedule index pagination limit exceeded');
   if (idx.requestGen !== gen) return idx;
-  const expectedCount = Number.isFinite(advertisedCount) ? advertisedCount : total;
-  if (!Number.isInteger(expectedCount) || expectedCount < 0 || collected.size !== expectedCount) {
+  const finalExpectedCount = Number.isFinite(expectedCount) ? expectedCount : total;
+  if (!Number.isInteger(finalExpectedCount) || finalExpectedCount < 0 || collected.size !== finalExpectedCount) {
    throw new Error('schedule index row count mismatch');
   }
   const byTaskId = new Map();
@@ -38663,6 +38668,8 @@ function renderScheduleView() {
 
 async function loadSchedules(opts = {}) {
  const st = getScheduleState();
+ const statusKeyOf = value => String(value || 'all').trim().toLowerCase() || 'all';
+ const reqStatus = statusKeyOf(st.statusFilter);
  st.loading = true;
  st.isComplete = false;
  st.loadRequestGen = (Number(st.loadRequestGen) || 0) + 1;
@@ -38673,29 +38680,34 @@ async function loadSchedules(opts = {}) {
    const allRows = [];
    const collected = new Set();
    let firstResp = null;
-   let advertisedCount = NaN;
+   let expectedCount = NaN;
    let cursor = null;
    let hasMore = true;
    let pages = 0;
    while (hasMore && pages < 200) {
     pages += 1;
     const qs = new URLSearchParams({ from: win.from, to: win.to, paginate: '1', limit: '500' });
-    if (st.statusFilter && st.statusFilter !== 'all') qs.set('status', st.statusFilter);
+    if (reqStatus !== 'all') qs.set('status', reqStatus);
     if (cursor) {
      qs.set('after_scheduled_at', cursor.after_scheduled_at);
      qs.set('after_id', String(cursor.after_id));
     }
     const resp = await api('/api/schedules?' + qs.toString());
-    if (st.loadRequestGen !== gen) return null;
+    if (st.loadRequestGen !== gen || statusKeyOf(st.statusFilter) !== reqStatus) return null;
     if (!resp || resp.ok === false || !Array.isArray(resp.schedules)) throw new Error('schedule window response invalid');
     if (typeof resp.has_more !== 'boolean') throw new Error('schedule window has_more invalid');
     if (!firstResp) firstResp = resp;
-    const pageTotal = Number(resp.counts && resp.counts.total);
-    if (Number.isFinite(pageTotal)) advertisedCount = pageTotal;
+    const pageRelevantCount = reqStatus !== 'all' ? Number(resp.counts && resp.counts[reqStatus]) : Number(resp.counts && resp.counts.total);
+    if (!Number.isFinite(pageRelevantCount)) throw new Error('schedule window count invalid');
+    if (!Number.isFinite(expectedCount)) expectedCount = pageRelevantCount;
+    else if (pageRelevantCount !== expectedCount) throw new Error('schedule window count drift');
     allRows.push(...resp.schedules);
     for (const row of resp.schedules) {
      const scheduleId = Number(row && row.id);
-     if (Number.isInteger(scheduleId) && scheduleId > 0) collected.add(scheduleId);
+     if (Number.isInteger(scheduleId) && scheduleId > 0) {
+      if (collected.has(scheduleId)) throw new Error('schedule window duplicate row id');
+      collected.add(scheduleId);
+     }
     }
     hasMore = resp.has_more;
     cursor = resp.next_cursor && typeof resp.next_cursor === 'object' ? resp.next_cursor : null;
@@ -38704,7 +38716,7 @@ async function loadSchedules(opts = {}) {
     }
    }
    if (hasMore) throw new Error('schedule window pagination limit exceeded');
-   return { allRows, firstResp, collected, advertisedCount };
+   return { allRows, firstResp, collected, expectedCount };
   };
   let windowTz = st.timezone || 'Asia/Seoul';
   let win = scheduleQueryWindow(windowTz);
@@ -38712,23 +38724,26 @@ async function loadSchedules(opts = {}) {
   let drained = null;
   for (;;) {
    drained = await drainWindow(win);
-   if (!drained || st.loadRequestGen !== gen) return;
+   if (!drained || st.loadRequestGen !== gen || statusKeyOf(st.statusFilter) !== reqStatus) return;
    const responseTz = drained.firstResp && typeof drained.firstResp.timezone === 'string' && drained.firstResp.timezone.trim()
     ? drained.firstResp.timezone
     : '';
-   if (!tzRetried && responseTz && responseTz !== windowTz) {
-    tzRetried = true;
-    windowTz = responseTz;
-    win = scheduleQueryWindow(responseTz);
-    continue;
+   if (responseTz && responseTz !== windowTz) {
+    if (!tzRetried) {
+     tzRetried = true;
+     windowTz = responseTz;
+     win = scheduleQueryWindow(responseTz);
+     continue;
+    }
+    throw new Error('schedule window timezone mismatch after retry');
    }
    break;
   }
   const resp = drained.firstResp || { ok: true, schedules: [], bots: [], counts: null, themes: [] };
   const counts = resp.counts && typeof resp.counts === 'object' ? resp.counts : null;
   if (!counts) throw new Error('schedule window counts invalid');
-  const statusKey = String(st.statusFilter || 'all').trim().toLowerCase() || 'all';
-  const expectedWindowCount = statusKey !== 'all' ? Number(counts[statusKey]) : Number(counts.total);
+  if (st.loadRequestGen !== gen || statusKeyOf(st.statusFilter) !== reqStatus) return;
+  const expectedWindowCount = reqStatus !== 'all' ? Number(counts[reqStatus]) : Number(counts.total);
   if (!Number.isInteger(expectedWindowCount) || expectedWindowCount < 0 || drained.collected.size !== expectedWindowCount) {
    throw new Error('schedule window row count mismatch');
   }
@@ -38921,7 +38936,9 @@ function wireScheduleDashboard() {
  for (const chip of document.querySelectorAll('.sched-filter-chip[data-sched-status-filter]')) {
   chip.addEventListener('click', () => {
    st.statusFilter = chip.getAttribute('data-sched-status-filter') || 'all';
+   st.isComplete = false;
    renderScheduleView();
+   void loadSchedules({ silent: false });
   });
  }
  if ($('schedThemeFilter')) {
