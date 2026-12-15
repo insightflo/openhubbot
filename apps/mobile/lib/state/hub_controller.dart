@@ -4370,6 +4370,9 @@ class HubController extends ChangeNotifier {
     final eventSeq = snap.eventSeq;
     if (eventSeq != null) {
       _lastDeltaCursor = eventSeq;
+    } else {
+      _lastDeltaCursor = null;
+      _lastSseResumeId = null;
     }
     _replayBufferedSseDeltas(epoch);
   }
@@ -4690,7 +4693,10 @@ class HubController extends ChangeNotifier {
     }
 
     if (event.event == 'snapshot') {
-      _applySnapshot(HubSnapshot.fromJson(payload));
+      _applySnapshotAndReplayBufferedSseDeltas(
+        HubSnapshot.fromJson(payload),
+        epoch,
+      );
       notifyListeners();
     } else if (event.event == 'message') {
       final msg = ChatMessage.fromJson(payload);
@@ -6075,7 +6081,6 @@ class HubController extends ChangeNotifier {
       );
     }
     final epoch = _connectionEpoch;
-    final windowGen = _botScheduleWindowGen;
     final opSeq = ++_scheduleOperationSeq;
     final operationId = 'create-$opSeq';
     final tempId = -opSeq;
@@ -6107,8 +6112,7 @@ class HubController extends ChangeNotifier {
     _botSchedulesLoaded = true;
     notifyListeners();
 
-    bool stale() =>
-        epoch != _connectionEpoch || windowGen != _botScheduleWindowGen;
+    bool stale() => epoch != _connectionEpoch;
     try {
       final created = await c.createBotSchedule(
         // The negative optimistic row ID is client-local only and is never
@@ -6136,7 +6140,9 @@ class HubController extends ChangeNotifier {
       _upsertServerBotSchedule(created);
       _botSchedulesLoaded = true;
       notifyListeners();
-      if (!_botScheduleRefreshInFlight) {
+      if (_botScheduleRefreshInFlight) {
+        _pendingScheduleReload = true;
+      } else {
         unawaited(
           loadBotSchedules(
             from: _lastScheduleFrom,
@@ -6183,7 +6189,6 @@ class HubController extends ChangeNotifier {
     }
     return _serializeScheduleWrite(scheduleId, () async {
       final epoch = _connectionEpoch;
-      final windowGen = _botScheduleWindowGen;
       final opSeq = ++_scheduleOperationSeq;
       final operationId = 'patch-$scheduleId-$opSeq';
       BotScheduleItem? base;
@@ -6220,8 +6225,7 @@ class HubController extends ChangeNotifier {
         notifyListeners();
       }
 
-      bool stale() =>
-          epoch != _connectionEpoch || windowGen != _botScheduleWindowGen;
+      bool stale() => epoch != _connectionEpoch;
       try {
         final updated = await c.updateBotSchedule(
           scheduleId,
@@ -6244,7 +6248,9 @@ class HubController extends ChangeNotifier {
         _scheduleOverlays.remove(operationId);
         _upsertServerBotSchedule(updated);
         notifyListeners();
-        if (!_botScheduleRefreshInFlight) {
+        if (_botScheduleRefreshInFlight) {
+          _pendingScheduleReload = true;
+        } else {
           unawaited(
             loadBotSchedules(
               from: _lastScheduleFrom,

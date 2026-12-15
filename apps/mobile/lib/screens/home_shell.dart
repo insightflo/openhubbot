@@ -56,12 +56,14 @@ class _HomeShellState extends State<HomeShell> {
   final Set<int> _approvalObjectFetchesInFlight = <int>{};
   List<HumanApproval> _lastSeenApprovals = const <HumanApproval>[];
   HubConnectionState? _lastConnectionState;
+  String? _lastActiveHubId;
 
   @override
   void initState() {
     super.initState();
     _lastSeenApprovals = widget.controller.approvals;
     _lastConnectionState = widget.controller.connectionState;
+    _lastActiveHubId = widget.controller.activeHub?.id;
     widget.controller.addListener(_onControllerApprovalLinkStateChanged);
     if (widget.initialTabIndex != null) {
       _tabIndex = widget.initialTabIndex!.clamp(0, 3);
@@ -96,6 +98,7 @@ class _HomeShellState extends State<HomeShell> {
 
   void _selectTab(int index, {bool explicitOverride = true}) {
     final next = index.clamp(0, 3);
+    if (next != _tabIndex) _pendingApprovalObjectId = null;
     _dismissKeyboard();
     if (explicitOverride) {
       _hasExplicitTabOverride = true;
@@ -169,6 +172,11 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   void _onControllerApprovalLinkStateChanged() {
+    final activeHubId = widget.controller.activeHub?.id;
+    if (activeHubId != _lastActiveHubId) {
+      _lastActiveHubId = activeHubId;
+      _pendingApprovalObjectId = null;
+    }
     final connectionState = widget.controller.connectionState;
     final becameLive =
         connectionState == HubConnectionState.live &&
@@ -204,6 +212,7 @@ class _HomeShellState extends State<HomeShell> {
       widget.controller.addListener(_onControllerApprovalLinkStateChanged);
       _lastSeenApprovals = widget.controller.approvals;
       _lastConnectionState = widget.controller.connectionState;
+      _lastActiveHubId = widget.controller.activeHub?.id;
       if (!_appliedPersistedDefaultTab && !_hasExplicitTabOverride) {
         if (widget.controller.initialized) {
           _appliedPersistedDefaultTab = true;
@@ -243,6 +252,7 @@ class _HomeShellState extends State<HomeShell> {
   }
 
   void _openRoomLink(String roomId, {int? jumpMessageId}) {
+    _pendingApprovalObjectId = null;
     final normalized = roomId.trim();
     if (normalized.isEmpty) return;
     if (widget.controller.currentlyOpenRoomId == normalized) {
@@ -266,6 +276,7 @@ class _HomeShellState extends State<HomeShell> {
   /// input as a room id. Object links resolve through [BoardNavigationIntent];
   /// approval links are read-only context jumps to their source conversation.
   void _openWorkspaceRoute(WorkspaceRoute route) {
+    _pendingApprovalObjectId = null;
     final nav = Navigator.of(context);
     switch (route.type) {
       case WorkspaceRouteType.board:
@@ -603,6 +614,7 @@ class _HomeShellState extends State<HomeShell> {
     if (!mounted) return;
     switch (action) {
       case _OpenRoomSheetAction(:final roomId, :final jumpMessageId):
+        _pendingApprovalObjectId = null;
         if (jumpMessageId != null && jumpMessageId > 0) {
           widget.controller.setPendingJumpMessage(roomId, jumpMessageId);
         }
@@ -613,14 +625,17 @@ class _HomeShellState extends State<HomeShell> {
           ),
         );
       case _OpenTabSheetAction(:final tabIndex):
+        _pendingApprovalObjectId = null;
         _selectTab(tabIndex);
       case _OpenBoardIntentSheetAction(:final taskId, :final openScheduleMode):
+        _pendingApprovalObjectId = null;
         _selectTab(1);
         _boardNavigationIntent.value = BoardNavigationIntent(
           taskId: taskId,
           openScheduleMode: openScheduleMode,
         );
       case _OpenInboxRoomSheetAction(:final roomId, :final jumpMessageId):
+        _pendingApprovalObjectId = null;
         _selectTab(0);
         if (jumpMessageId != null && jumpMessageId > 0) {
           widget.controller.setPendingJumpMessage(roomId, jumpMessageId);

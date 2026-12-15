@@ -933,6 +933,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                                   updateFilters(() {
                                     _onlyScheduledBots = true;
                                     _themeFilter = null;
+                                    _botFilter = null;
                                     _searchQuery = '';
                                     _searchCtrl.clear();
                                   });

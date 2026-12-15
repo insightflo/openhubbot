@@ -447,7 +447,7 @@ class _BoardTabState extends State<BoardTab> {
           _highPriorityOnly = intent.priority == 'high';
         }
         if (intent.assignee != null) _assigneeFilter = intent.assignee;
-        if (intent.query != null) _queryFilter = intent.query!.trim();
+        _queryFilter = intent.query?.trim() ?? '';
         if (intent.sort != null) {
           for (final sort in _BoardSort.values) {
             if (sort.name == intent.sort) {
@@ -726,6 +726,7 @@ class _BoardTabState extends State<BoardTab> {
       _assigneeFilter = preset.assignee;
       _hasSubtasksFilter = 'all';
       _ageFilter = 'any';
+      _queryFilter = '';
       _sortBy = preset.sort;
       _activePresetId = preset.id;
     });
@@ -776,7 +777,8 @@ class _BoardTabState extends State<BoardTab> {
       (_priorityFilter != 'all' ? 1 : 0) +
       (_assigneeFilter != null ? 1 : 0) +
       (_hasSubtasksFilter != 'all' ? 1 : 0) +
-      (_ageFilter != 'any' ? 1 : 0);
+      (_ageFilter != 'any' ? 1 : 0) +
+      (_queryFilter.trim().isNotEmpty ? 1 : 0);
 
   bool _matchesBoardFilters(
     TaskItem t, {
@@ -2126,6 +2128,37 @@ class _BoardTabState extends State<BoardTab> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 14),
               children: [
+                if (_queryFilter.trim().isNotEmpty)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: InputChip(
+                      key: const ValueKey('board-query-filter-chip'),
+                      visualDensity: VisualDensity.compact,
+                      showCheckmark: false,
+                      shape: const StadiumBorder(),
+                      avatar: const Icon(Icons.search_rounded, size: 15),
+                      label: ConstrainedBox(
+                        constraints: const BoxConstraints(maxWidth: 160),
+                        child: Text(
+                          _queryFilter.trim(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                          ),
+                        ),
+                      ),
+                      deleteButtonTooltipMessage: s.t(
+                        '검색 필터 지우기',
+                        'Clear query filter',
+                      ),
+                      onDeleted: () => setState(() {
+                        _queryFilter = '';
+                        _activePresetId = null;
+                      }),
+                    ),
+                  ),
                 Padding(
                   padding: const EdgeInsets.only(right: 6),
                   child: ChoiceChip(
@@ -2154,6 +2187,7 @@ class _BoardTabState extends State<BoardTab> {
                     selected: urgentPresetSelected,
                     onSelected: (selected) {
                       setState(() {
+                        _queryFilter = '';
                         if (selected) {
                           _statusFilter = 'all';
                           _highPriorityOnly = true;
@@ -2203,6 +2237,7 @@ class _BoardTabState extends State<BoardTab> {
                     selected: reviewPresetSelected,
                     onSelected: (selected) {
                       setState(() {
+                        _queryFilter = '';
                         if (selected) {
                           _statusFilter = 'review';
                           _highPriorityOnly = false;
@@ -2375,6 +2410,7 @@ class _BoardTabState extends State<BoardTab> {
                                   _assigneeFilter = null;
                                   _hasSubtasksFilter = 'all';
                                   _ageFilter = 'any';
+                                  _queryFilter = '';
                                   _activePresetId = null;
                                 });
                               },

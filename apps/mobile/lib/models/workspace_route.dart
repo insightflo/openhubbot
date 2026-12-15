@@ -148,8 +148,14 @@ class WorkspaceRoute {
       if (pair.isEmpty) return null;
       final eq = pair.indexOf('=');
       if (eq <= 0) return null;
-      final key = Uri.decodeQueryComponent(pair.substring(0, eq));
-      final value = Uri.decodeQueryComponent(pair.substring(eq + 1));
+      final String key;
+      final String value;
+      try {
+        key = Uri.decodeQueryComponent(pair.substring(0, eq));
+        value = Uri.decodeQueryComponent(pair.substring(eq + 1));
+      } catch (_) {
+        return null;
+      }
       if (!allowedKeys.contains(key) || out.containsKey(key)) return null;
       if (value.trim().isEmpty) return null;
       out[key] = value;
@@ -244,7 +250,12 @@ class WorkspaceRoute {
     if (path.startsWith('room=')) {
       final rawId = path.substring(5);
       if (rawId.isEmpty) return null;
-      final roomId = Uri.decodeComponent(rawId).trim();
+      final String roomId;
+      try {
+        roomId = Uri.decodeComponent(rawId).trim();
+      } catch (_) {
+        return null;
+      }
       if (roomId.isEmpty || roomId.contains('#') || roomId.contains('?')) {
         return null;
       }

@@ -116,7 +116,12 @@ HubSnapshot _snapshot({
   peers: const [
     PeerInfo(id: 'me', alias: 'CEO', role: 'human', status: 'online'),
     PeerInfo(id: 'scout', alias: 'Scout', role: 'openbot', status: 'online'),
-    PeerInfo(id: 'builder', alias: 'Builder', role: 'openbot', status: 'online'),
+    PeerInfo(
+      id: 'builder',
+      alias: 'Builder',
+      role: 'openbot',
+      status: 'online',
+    ),
   ],
   recentMessages: const [],
   rooms: const [
@@ -172,20 +177,22 @@ CeoInboxSnapshot _emptyInbox() => const CeoInboxSnapshot(
 );
 
 class _WorkspaceTestClient extends HubApiClient {
-  _WorkspaceTestClient({HubSnapshot? snapshot, List<BotScheduleItem>? schedules})
-    : snapshot = snapshot ?? _snapshot(),
-      schedules = List<BotScheduleItem>.from(schedules ?? const []),
-      super(
-        baseUrl: 'https://workspace-test.example.test',
-        token: 'tok',
-        httpClient: MockClient(
-          (_) async => http.Response(
-            '{}',
-            200,
-            headers: {'content-type': 'application/json'},
-          ),
-        ),
-      );
+  _WorkspaceTestClient({
+    HubSnapshot? snapshot,
+    List<BotScheduleItem>? schedules,
+  }) : snapshot = snapshot ?? _snapshot(),
+       schedules = List<BotScheduleItem>.from(schedules ?? const []),
+       super(
+         baseUrl: 'https://workspace-test.example.test',
+         token: 'tok',
+         httpClient: MockClient(
+           (_) async => http.Response(
+             '{}',
+             200,
+             headers: {'content-type': 'application/json'},
+           ),
+         ),
+       );
 
   HubSnapshot snapshot;
   final List<BotScheduleItem> schedules;
@@ -200,6 +207,9 @@ class _WorkspaceTestClient extends HubApiClient {
   final List<Completer<BotSchedulesResponse>> scheduleFetchCompleters =
       <Completer<BotSchedulesResponse>>[];
 
+  bool manualCreates = false;
+  final List<Completer<BotScheduleItem>> createCompleters =
+      <Completer<BotScheduleItem>>[];
   bool manualUpdates = false;
   final List<Completer<BotScheduleItem>> updateCompleters =
       <Completer<BotScheduleItem>>[];
@@ -207,8 +217,7 @@ class _WorkspaceTestClient extends HubApiClient {
   final List<Map<String, dynamic>> createCalls = <Map<String, dynamic>>[];
   final List<int> directScheduleCalls = <int>[];
   final List<int> directTaskCalls = <int>[];
-  final Map<int, BotScheduleItem> directSchedules =
-      <int, BotScheduleItem>{};
+  final Map<int, BotScheduleItem> directSchedules = <int, BotScheduleItem>{};
   final Map<int, TaskItem> directTasks = <int, TaskItem>{};
   final List<int> decisionCalls = <int>[];
   bool manualApprovalFetches = false;
@@ -299,6 +308,11 @@ class _WorkspaceTestClient extends HubApiClient {
       'task_id': taskId,
       'room_id': roomId,
     });
+    if (manualCreates) {
+      final completer = Completer<BotScheduleItem>();
+      createCompleters.add(completer);
+      return completer.future;
+    }
     final start = DateTime.parse(scheduledAt).toUtc();
     final created = BotScheduleItem(
       id: id ?? _nextCreatedScheduleId++,
@@ -487,9 +501,7 @@ _createController({
     enableNotifications: false,
     defaultLanguage: language,
     reconnectDelays: const [Duration(milliseconds: 20)],
-    clientFactory:
-        clientFactory ??
-        (_) => effectiveClient,
+    clientFactory: clientFactory ?? (_) => effectiveClient,
   );
   await controller.init();
   await controller.addAndActivateHub(
@@ -525,10 +537,8 @@ Future<void> _pumpBoard(
       ),
       home: AnimatedBuilder(
         animation: controller,
-        builder: (_, _) => BoardTab(
-          controller: controller,
-          enableScheduleLiveTimer: false,
-        ),
+        builder: (_, _) =>
+            BoardTab(controller: controller, enableScheduleLiveTimer: false),
       ),
     ),
   );
@@ -583,10 +593,9 @@ class _WireHarness {
         }
         if (failNextSnapshots > 0) {
           failNextSnapshots--;
-          return _jsonStreamResponse(
-            const {'error': 'resync failed'},
-            status: 500,
-          );
+          return _jsonStreamResponse(const {
+            'error': 'resync failed',
+          }, status: 500);
         }
         return _jsonStreamResponse(snapshotBody);
       }
@@ -611,7 +620,12 @@ class _WireHarness {
     final body = <String, dynamic>{
       'peers': const [
         {'id': 'me', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
-        {'id': 'scout', 'alias': 'Scout', 'role': 'openbot', 'status': 'online'},
+        {
+          'id': 'scout',
+          'alias': 'Scout',
+          'role': 'openbot',
+          'status': 'online',
+        },
       ],
       'rooms': const [],
       'recent_messages': const [],
@@ -738,6 +752,9 @@ void main() {
         '#object=document:7',
         '#object=task:1:2',
         '#room=has white space',
+        '#room=%',
+        '#board?q=%',
+        '#schedule?bot=%',
       ];
       for (final raw in invalid) {
         expect(WorkspaceRoute.parse(raw), isNull, reason: raw);
@@ -782,9 +799,7 @@ void main() {
         expect(client.scheduleFetchCompleters, hasLength(1));
 
         client.manualUpdates = true;
-        await tester.tap(
-          find.byKey(const ValueKey('schedule-shift-plus-15')),
-        );
+        await tester.tap(find.byKey(const ValueKey('schedule-shift-plus-15')));
         await _flushAsync();
         expect(client.updateCompleters, hasLength(1));
         expect(fixture.controller.botSchedules.single.id, 7);
@@ -879,9 +894,7 @@ void main() {
         token: 'tok',
       );
       await switchFuture;
-      first.updateCompleters.first.complete(
-        _schedule(id: 7, status: 'done'),
-      );
+      first.updateCompleters.first.complete(_schedule(id: 7, status: 'done'));
       await patchFuture;
       await _flushAsync();
 
@@ -892,6 +905,152 @@ void main() {
       );
       expect(controller.activeHub?.url, 'https://two.example.test');
     });
+
+    test(
+      'PATCH failure after a non-silent window reload removes the rejected overlay',
+      () async {
+        final initial = _schedule(id: 7, status: 'pending');
+        final client = _WorkspaceTestClient(
+          snapshot: _snapshot(),
+          schedules: [initial],
+        );
+        final fixture = await _createController(client: client);
+        addTearDown(fixture.controller.dispose);
+        await fixture.controller.loadBotSchedules();
+        expect(fixture.controller.botSchedules.single.status, 'pending');
+
+        client.manualUpdates = true;
+        final patchFuture = fixture.controller.updateBotSchedule(
+          7,
+          status: 'done',
+        );
+        await _flushAsync();
+        expect(client.updateCompleters, hasLength(1));
+        expect(fixture.controller.botSchedules.single.status, 'done');
+
+        await fixture.controller.loadBotSchedules();
+        expect(
+          fixture.controller.botSchedules.single.status,
+          'done',
+          reason: 'the overlay is optimistic while the PATCH is in flight',
+        );
+
+        final failureExpectation = expectLater(
+          patchFuture,
+          throwsA(isA<HubApiException>()),
+        );
+        client.updateCompleters.single.completeError(
+          HubApiException('conflict', statusCode: 409),
+        );
+        await failureExpectation;
+        await fixture.controller.loadBotSchedules();
+        await _flushAsync();
+
+        expect(fixture.controller.botSchedules.single.id, 7);
+        expect(
+          fixture.controller.botSchedules.single.status,
+          'pending',
+          reason:
+              'a fresh authoritative reload must not keep the rejected overlay',
+        );
+      },
+    );
+
+    test(
+      'PATCH success after a non-silent window reload does not shadow a later server change',
+      () async {
+        final initial = _schedule(id: 7, status: 'pending');
+        final client = _WorkspaceTestClient(
+          snapshot: _snapshot(),
+          schedules: [initial],
+        );
+        final fixture = await _createController(client: client);
+        addTearDown(fixture.controller.dispose);
+        await fixture.controller.loadBotSchedules();
+
+        client.manualUpdates = true;
+        final patchFuture = fixture.controller.updateBotSchedule(
+          7,
+          status: 'done',
+        );
+        await _flushAsync();
+        expect(client.updateCompleters, hasLength(1));
+        await fixture.controller.loadBotSchedules();
+
+        final updated = initial.copyWith(
+          status: 'done',
+          updatedAt: '2026-12-15T09:00:00Z',
+        );
+        client.schedules[0] = updated;
+        client.updateCompleters.single.complete(updated);
+        await patchFuture;
+        await _flushAsync();
+        expect(fixture.controller.botSchedules.single.status, 'done');
+
+        client.schedules[0] = updated.copyWith(
+          status: 'hold',
+          updatedAt: '2026-12-15T09:05:00Z',
+        );
+        await fixture.controller.loadBotSchedules();
+        await _flushAsync();
+
+        expect(
+          fixture.controller.botSchedules.single.status,
+          'hold',
+          reason:
+              'the completed write overlay must not shadow fresher server state',
+        );
+      },
+    );
+
+    test(
+      'create success after a non-silent window reload leaves no negative-id ghost row',
+      () async {
+        final client = _WorkspaceTestClient(
+          snapshot: _snapshot(),
+          schedules: const [],
+        );
+        final fixture = await _createController(client: client);
+        addTearDown(fixture.controller.dispose);
+        await fixture.controller.loadBotSchedules();
+
+        client.manualCreates = true;
+        final createFuture = fixture.controller.createBotSchedule(
+          botId: 'scout',
+          theme: 'Launch readiness',
+          title: 'Ghost check',
+          why: 'Cover the release window',
+          scheduledAt: '2026-12-20T09:00:00Z',
+        );
+        await _flushAsync();
+        expect(client.createCompleters, hasLength(1));
+        expect(
+          fixture.controller.botSchedules.single.id,
+          lessThan(0),
+          reason:
+              'the temporary optimistic row is visible while CREATE is in flight',
+        );
+
+        await fixture.controller.loadBotSchedules();
+        final created = _schedule(
+          id: 900,
+          title: 'Ghost check',
+          scheduledAt: '2026-12-20T09:00:00Z',
+        );
+        client.schedules.add(created);
+        client.createCompleters.single.complete(created);
+        await createFuture;
+        await fixture.controller.loadBotSchedules();
+        await _flushAsync();
+
+        expect(fixture.controller.botSchedules, hasLength(1));
+        expect(fixture.controller.botSchedules.single.id, 900);
+        expect(
+          fixture.controller.botSchedules.where((row) => row.id < 0),
+          isEmpty,
+        );
+      },
+    );
 
     testWidgets(
       'create-from-task preserves dueAt, task id, nullable room linkage, and recomputes endAt',
@@ -907,7 +1066,11 @@ void main() {
         final client = _WorkspaceTestClient(snapshot: _snapshot(tasks: [task]));
         final fixture = await _createController(client: client);
         addTearDown(fixture.controller.dispose);
-        await _pumpBoard(tester, fixture.controller, size: const Size(390, 844));
+        await _pumpBoard(
+          tester,
+          fixture.controller,
+          size: const Size(390, 844),
+        );
 
         await tester.ensureVisible(
           find.byKey(const ValueKey('task-card-tap-501')),
@@ -919,7 +1082,9 @@ void main() {
           findsOneWidget,
         );
 
-        await tester.ensureVisible(find.byKey(const Key('task-detail-schedule-btn')));
+        await tester.ensureVisible(
+          find.byKey(const Key('task-detail-schedule-btn')),
+        );
         await tester.tap(find.byKey(const Key('task-detail-schedule-btn')));
         await tester.pumpAndSettle();
         expect(
@@ -981,18 +1146,16 @@ void main() {
                 darkTheme: buildDarkTheme(),
                 themeMode: themeMode,
                 builder: (context, child) => MediaQuery(
-                  data: MediaQuery.of(context).copyWith(
-                    textScaler: const TextScaler.linear(1.3),
-                  ),
+                  data: MediaQuery.of(
+                    context,
+                  ).copyWith(textScaler: const TextScaler.linear(1.3)),
                   child: child!,
                 ),
                 home: Builder(
                   builder: (context) => Scaffold(
                     body: Center(
                       child: FilledButton(
-                        key: ValueKey(
-                          'open-create-sheet-$themeMode-$language',
-                        ),
+                        key: ValueKey('open-create-sheet-$themeMode-$language'),
                         onPressed: () => unawaited(
                           showBotScheduleCreateSheet(
                             context,
@@ -1062,52 +1225,53 @@ void main() {
   });
 
   group('A12 incremental SSE client', () {
-    test('SseEvent parser handles absent, empty, spaced, and NUL id fields', () async {
-      late StreamController<List<int>> wire;
-      final client = HubApiClient(
-        baseUrl: 'https://sse.example.test',
-        token: 'tok',
-        httpClient: MockClient.streaming((request, bodyStream) async {
-          wire = StreamController<List<int>>();
-          return http.StreamedResponse(
-            wire.stream,
-            200,
-            headers: const {'content-type': 'text/event-stream'},
-          );
-        }),
-      );
-      addTearDown(client.close);
+    test(
+      'SseEvent parser handles absent, empty, spaced, and NUL id fields',
+      () async {
+        late StreamController<List<int>> wire;
+        final client = HubApiClient(
+          baseUrl: 'https://sse.example.test',
+          token: 'tok',
+          httpClient: MockClient.streaming((request, bodyStream) async {
+            wire = StreamController<List<int>>();
+            return http.StreamedResponse(
+              wire.stream,
+              200,
+              headers: const {'content-type': 'text/event-stream'},
+            );
+          }),
+        );
+        addTearDown(client.close);
 
-      final eventsFuture = client.connectSse().take(4).toList();
-      await _flushAsync();
-      wire.add(
-        utf8.encode(
-          'event: message\n'
-          'data: {}\n'
-          '\n'
-          'event: message\n'
-          'id: abc\n'
-          'data: {}\n'
-          '\n'
-          'event: message\n'
-          'id:\n'
-          'data: {}\n'
-          '\n'
-          'event: message\n'
-          'id: \u0000\n'
-          'data: {}\n'
-          '\n',
-        ),
-      );
-      final events = await eventsFuture.timeout(
-        const Duration(seconds: 2),
-      );
-      expect(events[0].id, isNull, reason: 'absent id remains null');
-      expect(events[1].id, 'abc', reason: 'one leading space is stripped');
-      expect(events[2].id, '', reason: 'empty id clears the resume id');
-      expect(events[3].id, isNull, reason: 'NUL id is ignored');
-      await wire.close();
-    });
+        final eventsFuture = client.connectSse().take(4).toList();
+        await _flushAsync();
+        wire.add(
+          utf8.encode(
+            'event: message\n'
+            'data: {}\n'
+            '\n'
+            'event: message\n'
+            'id: abc\n'
+            'data: {}\n'
+            '\n'
+            'event: message\n'
+            'id:\n'
+            'data: {}\n'
+            '\n'
+            'event: message\n'
+            'id: \u0000\n'
+            'data: {}\n'
+            '\n',
+          ),
+        );
+        final events = await eventsFuture.timeout(const Duration(seconds: 2));
+        expect(events[0].id, isNull, reason: 'absent id remains null');
+        expect(events[1].id, 'abc', reason: 'one leading space is stripped');
+        expect(events[2].id, '', reason: 'empty id clears the resume id');
+        expect(events[3].id, isNull, reason: 'NUL id is ignored');
+        await wire.close();
+      },
+    );
 
     test('Last-Event-ID is forwarded when opening a resumed stream', () async {
       String? seenLastEventId;
@@ -1134,172 +1298,455 @@ void main() {
       await sub.cancel();
     });
 
-    test('sparse opaque IDs and interleaved message frame do not trigger gap resync', () async {
-      final wire = _WireHarness()..setSnapshot(eventSeq: 20);
-      final fixture = await _createWireController(wire);
+    test(
+      'sparse opaque IDs and interleaved message frame do not trigger gap resync',
+      () async {
+        final wire = _WireHarness()..setSnapshot(eventSeq: 20);
+        final fixture = await _createWireController(wire);
+        addTearDown(fixture.controller.dispose);
+        expect(wire.snapshotCalls, 1);
+        expect(wire.streamControllers, hasLength(1));
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'opaque-sparse-21',
+            includeId: true,
+            data: _taskDelta(cursor: 21, title: 'Delta one'),
+          ),
+        );
+        await _flushAsync();
+        wire.emit(
+          _sseFrame(
+            event: 'message',
+            id: 'message-random-id',
+            includeId: true,
+            data: <String, dynamic>{
+              'id': 991,
+              'from_id': 'scout',
+              'to_id': 'me',
+              'room_id': 'direct:scout',
+              'text': 'interleaved message',
+              'sent_at': '2026-12-15T08:00:00Z',
+            },
+          ),
+        );
+        await _flushAsync();
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'opaque-sparse-22',
+            includeId: true,
+            data: _taskDelta(cursor: 22, title: 'Delta two'),
+          ),
+        );
+        await _flushAsync(8);
+
+        expect(fixture.controller.tasks.single.title, 'Delta two');
+        expect(
+          wire.snapshotCalls,
+          1,
+          reason:
+              'interleaved message/sparse IDs must not false-trigger resync',
+        );
+      },
+    );
+
+    test(
+      'REST event_seq 12 rebases buffered concurrent delta 13 exactly once',
+      () async {
+        final wire = _WireHarness()..setSnapshot(eventSeq: 12);
+        final fixture = await _createWireController(wire);
+        addTearDown(fixture.controller.dispose);
+        expect(wire.snapshotCalls, 1);
+
+        wire.pauseSnapshots = true;
+        final refreshFuture = fixture.controller.refresh();
+        await _flushAsync(8);
+        expect(wire.snapshotCalls, 2);
+        expect(wire.snapshotGates, hasLength(1));
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'delta-13',
+            includeId: true,
+            data: _taskDelta(cursor: 13, title: 'Buffered delta applied'),
+          ),
+        );
+        await _flushAsync();
+        expect(
+          fixture.controller.tasks.single.title,
+          'Base task',
+          reason:
+              'delta is buffered while the REST snapshot fetch is in flight',
+        );
+
+        wire.snapshotGates.single.complete();
+        await refreshFuture;
+        await _flushAsync(8);
+        expect(fixture.controller.tasks.single.title, 'Buffered delta applied');
+        expect(
+          fixture.controller.tasks.where((row) => row.id == 501),
+          hasLength(1),
+        );
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'delta-13-duplicate',
+            includeId: true,
+            data: _taskDelta(cursor: 13, title: 'Duplicate must not win'),
+          ),
+        );
+        await _flushAsync();
+        expect(fixture.controller.tasks.single.title, 'Buffered delta applied');
+        expect(
+          fixture.controller.tasks.where((row) => row.id == 501),
+          hasLength(1),
+        );
+      },
+    );
+
+    test(
+      'REST snapshot without event_seq clears the stale cursor and stops gap resync loops',
+      () async {
+        final wire = _WireHarness()..setSnapshot(eventSeq: 10);
+        final fixture = await _createWireController(wire);
+        addTearDown(fixture.controller.dispose);
+        expect(wire.snapshotCalls, 1);
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'confirmed-11',
+            includeId: true,
+            data: _taskDelta(cursor: 11, title: 'Confirmed eleven'),
+          ),
+        );
+        await _flushAsync();
+        expect(fixture.controller.tasks.single.title, 'Confirmed eleven');
+
+        wire.setSnapshot(
+          eventSeq: null,
+          taskTitle: 'Unversioned authoritative snapshot',
+        );
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'gap-13',
+            includeId: true,
+            data: _taskDelta(cursor: 13, title: 'Thirteen before twelve'),
+          ),
+        );
+        await _flushAsync(10);
+
+        expect(
+          wire.snapshotCalls,
+          2,
+          reason:
+              'the unversioned REST snapshot must clear the cursor instead of resyncing forever',
+        );
+        expect(
+          fixture.controller.tasks.single.title,
+          'Thirteen before twelve',
+          reason:
+              'without an authoritative event_seq no numeric gap can be proven',
+        );
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'after-rebase-14',
+            includeId: true,
+            data: _taskDelta(cursor: 14, title: 'Fourteen after rebase'),
+          ),
+        );
+        await _flushAsync(8);
+        expect(fixture.controller.tasks.single.title, 'Fourteen after rebase');
+        expect(wire.snapshotCalls, 2);
+      },
+    );
+
+    test(
+      'SSE snapshot without event_seq clears the cursor before later deltas',
+      () async {
+        final wire = _WireHarness()..setSnapshot(eventSeq: 10);
+        final fixture = await _createWireController(wire);
+        addTearDown(fixture.controller.dispose);
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'confirmed-11',
+            includeId: true,
+            data: _taskDelta(cursor: 11, title: 'Confirmed eleven'),
+          ),
+        );
+        await _flushAsync();
+        expect(fixture.controller.tasks.single.title, 'Confirmed eleven');
+
+        final unversioned = _WireHarness._snapshotWire(
+          eventSeq: null,
+          taskTitle: 'SSE authoritative snapshot',
+        );
+        wire.emit(
+          'event: snapshot\n'
+          'data: ${jsonEncode(unversioned)}\n'
+          '\n',
+        );
+        await _flushAsync();
+        expect(
+          fixture.controller.tasks.single.title,
+          'SSE authoritative snapshot',
+        );
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'post-snapshot-13',
+            includeId: true,
+            data: _taskDelta(cursor: 13, title: 'Post-snapshot thirteen'),
+          ),
+        );
+        await _flushAsync(8);
+
+        expect(fixture.controller.tasks.single.title, 'Post-snapshot thirteen');
+        expect(
+          wire.snapshotCalls,
+          1,
+          reason:
+              'a later delta must not use the pre-snapshot cursor to trigger a gap resync',
+        );
+      },
+    );
+
+    test(
+      'failed gap resync does not advance cursor or SSE resume watermark',
+      () async {
+        final wire = _WireHarness()..setSnapshot(eventSeq: 10);
+        final fixture = await _createWireController(wire);
+        addTearDown(fixture.controller.dispose);
+        expect(wire.streamControllers, hasLength(1));
+
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'confirmed-11',
+            includeId: true,
+            data: _taskDelta(cursor: 11, title: 'Confirmed eleven'),
+          ),
+        );
+        await _flushAsync();
+        expect(fixture.controller.tasks.single.title, 'Confirmed eleven');
+
+        wire.failNextSnapshots = 1;
+        wire.emit(
+          _sseFrame(
+            event: 'delta',
+            id: 'gap-13',
+            includeId: true,
+            data: _taskDelta(cursor: 13, title: 'Thirteen before twelve'),
+          ),
+        );
+        await _flushAsync(10);
+        expect(
+          wire.snapshotCalls,
+          greaterThanOrEqualTo(2),
+          reason: 'gap triggers a REST resync attempt',
+        );
+        expect(
+          fixture.controller.tasks.single.title,
+          'Confirmed eleven',
+          reason: 'failed resync must not apply the future buffered delta',
+        );
+
+        await wire.closeLastStream();
+        await Future<void>.delayed(const Duration(milliseconds: 70));
+        await _flushAsync(10);
+        expect(
+          wire.streamControllers.length,
+          greaterThanOrEqualTo(2),
+          reason: 'reconnect should open a replacement stream',
+        );
+        expect(
+          wire.lastEventIds.last,
+          'confirmed-11',
+          reason:
+              'failed resync must reconnect from the last confirmed opaque ID',
+        );
+      },
+    );
+
+    test(
+      'legacy full snapshot stream without event_seq or id remains supported',
+      () async {
+        final wire = _WireHarness()..setSnapshot(eventSeq: null);
+        final fixture = await _createWireController(wire);
+        addTearDown(fixture.controller.dispose);
+
+        final legacy = _WireHarness._snapshotWire(
+          eventSeq: null,
+          taskTitle: 'Legacy snapshot title',
+        );
+        wire.emit(
+          'event: snapshot\n'
+          'data: ${jsonEncode(legacy)}\n'
+          '\n',
+        );
+        await _flushAsync();
+        expect(fixture.controller.tasks.single.title, 'Legacy snapshot title');
+        expect(fixture.controller.connectionState, HubConnectionState.live);
+      },
+    );
+  });
+
+  group('A11 filter reset deep-link hygiene', () {
+    testWidgets(
+      'board reset, presets, and a plain board link clear route query filters',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final tasks = [
+          _task(
+            id: 501,
+            title: 'Release gate',
+            status: 'review',
+            priority: 'high',
+            roomId: 'task:501',
+          ),
+          _task(
+            id: 502,
+            title: 'Unrelated cleanup',
+            status: 'review',
+            priority: 'high',
+            roomId: 'task:502',
+          ),
+        ];
+        final client = _WorkspaceTestClient(snapshot: _snapshot(tasks: tasks));
+        final fixture = await _createController(client: client);
+        addTearDown(fixture.controller.dispose);
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: HomeShell(controller: fixture.controller),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        Future<void> expectBothTasksVisible() async {
+          expect(
+            find.byKey(const ValueKey('task-card-tap-501')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey('task-card-tap-502')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey('board-query-filter-chip')),
+            findsNothing,
+          );
+        }
+
+        Future<void> applyHiddenQuery() async {
+          NotificationService.instance.dispatchTapForTest('#board?q=no-match');
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('board-query-filter-chip')),
+            findsOneWidget,
+          );
+          expect(find.byKey(const ValueKey('task-card-tap-501')), findsNothing);
+          expect(find.byKey(const ValueKey('task-card-tap-502')), findsNothing);
+        }
+
+        await applyHiddenQuery();
+        expect(
+          find.byKey(const ValueKey('board-reset-filters-btn')),
+          findsOneWidget,
+          reason:
+              'an active route query must count as a clearable board filter',
+        );
+        await tester.tap(find.byKey(const ValueKey('board-reset-filters-btn')));
+        await tester.pumpAndSettle();
+        await expectBothTasksVisible();
+
+        await applyHiddenQuery();
+        await tester.tap(
+          find.byKey(const ValueKey('board-preset-builtin-urgent')),
+        );
+        await tester.pumpAndSettle();
+        await expectBothTasksVisible();
+
+        await applyHiddenQuery();
+        NotificationService.instance.dispatchTapForTest('#board');
+        await tester.pumpAndSettle();
+        await expectBothTasksVisible();
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('schedule filter sheet reset clears the route bot filter', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final client = _WorkspaceTestClient(
+        snapshot: _snapshot(),
+        schedules: [
+          _schedule(
+            id: 7,
+            botId: 'scout',
+            botName: 'Scout',
+            title: 'Scout slot',
+          ),
+          _schedule(
+            id: 8,
+            botId: 'builder',
+            botName: 'Builder',
+            title: 'Builder slot',
+          ),
+        ],
+      );
+      final fixture = await _createController(client: client);
       addTearDown(fixture.controller.dispose);
-      expect(wire.snapshotCalls, 1);
-      expect(wire.streamControllers, hasLength(1));
+      await fixture.controller.loadBotSchedules();
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(),
+          home: HomeShell(controller: fixture.controller),
+        ),
+      );
+      await tester.pumpAndSettle();
 
-      wire.emit(
-        _sseFrame(
-          event: 'delta',
-          id: 'opaque-sparse-21',
-          includeId: true,
-          data: _taskDelta(cursor: 21, title: 'Delta one'),
-        ),
-      );
-      await _flushAsync();
-      wire.emit(
-        _sseFrame(
-          event: 'message',
-          id: 'message-random-id',
-          includeId: true,
-          data: <String, dynamic>{
-            'id': 991,
-            'from_id': 'scout',
-            'to_id': 'me',
-            'room_id': 'direct:scout',
-            'text': 'interleaved message',
-            'sent_at': '2026-12-15T08:00:00Z',
-          },
-        ),
-      );
-      await _flushAsync();
-      wire.emit(
-        _sseFrame(
-          event: 'delta',
-          id: 'opaque-sparse-22',
-          includeId: true,
-          data: _taskDelta(cursor: 22, title: 'Delta two'),
-        ),
-      );
-      await _flushAsync(8);
+      NotificationService.instance.dispatchTapForTest('#schedule?bot=scout');
+      await tester.pumpAndSettle();
+      expect(find.byKey(const ValueKey('schedule-card-7')), findsOneWidget);
+      expect(find.byKey(const ValueKey('schedule-card-8')), findsNothing);
 
-      expect(fixture.controller.tasks.single.title, 'Delta two');
+      await tester.tap(find.byKey(const ValueKey('schedule-filter-sheet-btn')));
+      await tester.pumpAndSettle();
       expect(
-        wire.snapshotCalls,
-        1,
-        reason: 'interleaved message/sparse IDs must not false-trigger resync',
+        find.byKey(const ValueKey('schedule-filter-reset-btn')),
+        findsOneWidget,
       );
-    });
-
-    test('REST event_seq 12 rebases buffered concurrent delta 13 exactly once', () async {
-      final wire = _WireHarness()..setSnapshot(eventSeq: 12);
-      final fixture = await _createWireController(wire);
-      addTearDown(fixture.controller.dispose);
-      expect(wire.snapshotCalls, 1);
-
-      wire.pauseSnapshots = true;
-      final refreshFuture = fixture.controller.refresh();
-      await _flushAsync(8);
-      expect(wire.snapshotCalls, 2);
-      expect(wire.snapshotGates, hasLength(1));
-
-      wire.emit(
-        _sseFrame(
-          event: 'delta',
-          id: 'delta-13',
-          includeId: true,
-          data: _taskDelta(cursor: 13, title: 'Buffered delta applied'),
+      await tester.tap(find.byKey(const ValueKey('schedule-filter-reset-btn')));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byKey(const ValueKey('schedule-filter-sheet')),
+          matching: find.byTooltip('Close'),
         ),
       );
-      await _flushAsync();
-      expect(
-        fixture.controller.tasks.single.title,
-        'Base task',
-        reason: 'delta is buffered while the REST snapshot fetch is in flight',
-      );
+      await tester.pumpAndSettle();
 
-      wire.snapshotGates.single.complete();
-      await refreshFuture;
-      await _flushAsync(8);
-      expect(fixture.controller.tasks.single.title, 'Buffered delta applied');
-      expect(fixture.controller.tasks.where((row) => row.id == 501), hasLength(1));
-
-      wire.emit(
-        _sseFrame(
-          event: 'delta',
-          id: 'delta-13-duplicate',
-          includeId: true,
-          data: _taskDelta(cursor: 13, title: 'Duplicate must not win'),
-        ),
-      );
-      await _flushAsync();
-      expect(fixture.controller.tasks.single.title, 'Buffered delta applied');
-      expect(fixture.controller.tasks.where((row) => row.id == 501), hasLength(1));
-    });
-
-    test('failed gap resync does not advance cursor or SSE resume watermark', () async {
-      final wire = _WireHarness()..setSnapshot(eventSeq: 10);
-      final fixture = await _createWireController(wire);
-      addTearDown(fixture.controller.dispose);
-      expect(wire.streamControllers, hasLength(1));
-
-      wire.emit(
-        _sseFrame(
-          event: 'delta',
-          id: 'confirmed-11',
-          includeId: true,
-          data: _taskDelta(cursor: 11, title: 'Confirmed eleven'),
-        ),
-      );
-      await _flushAsync();
-      expect(fixture.controller.tasks.single.title, 'Confirmed eleven');
-
-      wire.failNextSnapshots = 1;
-      wire.emit(
-        _sseFrame(
-          event: 'delta',
-          id: 'gap-13',
-          includeId: true,
-          data: _taskDelta(cursor: 13, title: 'Thirteen before twelve'),
-        ),
-      );
-      await _flushAsync(10);
-      expect(
-        wire.snapshotCalls,
-        greaterThanOrEqualTo(2),
-        reason: 'gap triggers a REST resync attempt',
-      );
-      expect(
-        fixture.controller.tasks.single.title,
-        'Confirmed eleven',
-        reason: 'failed resync must not apply the future buffered delta',
-      );
-
-      await wire.closeLastStream();
-      await Future<void>.delayed(const Duration(milliseconds: 70));
-      await _flushAsync(10);
-      expect(
-        wire.streamControllers.length,
-        greaterThanOrEqualTo(2),
-        reason: 'reconnect should open a replacement stream',
-      );
-      expect(
-        wire.lastEventIds.last,
-        'confirmed-11',
-        reason: 'failed resync must reconnect from the last confirmed opaque ID',
-      );
-    });
-
-    test('legacy full snapshot stream without event_seq or id remains supported', () async {
-      final wire = _WireHarness()..setSnapshot(eventSeq: null);
-      final fixture = await _createWireController(wire);
-      addTearDown(fixture.controller.dispose);
-
-      final legacy = _WireHarness._snapshotWire(
-        eventSeq: null,
-        taskTitle: 'Legacy snapshot title',
-      );
-      wire.emit(
-        'event: snapshot\n'
-        'data: ${jsonEncode(legacy)}\n'
-        '\n',
-      );
-      await _flushAsync();
-      expect(fixture.controller.tasks.single.title, 'Legacy snapshot title');
-      expect(fixture.controller.connectionState, HubConnectionState.live);
+      expect(find.byKey(const ValueKey('schedule-card-7')), findsOneWidget);
+      expect(find.byKey(const ValueKey('schedule-card-8')), findsOneWidget);
+      expect(tester.takeException(), isNull);
     });
   });
 
@@ -1319,10 +1766,7 @@ void main() {
           createdAt: '2026-12-15T08:00:00Z',
         );
         final client = _WorkspaceTestClient(
-          snapshot: _snapshot(
-            tasks: [_task(id: 501)],
-            approvals: [approval],
-          ),
+          snapshot: _snapshot(tasks: [_task(id: 501)], approvals: [approval]),
         );
         client.directSchedules[77] = _schedule(
           id: 77,
@@ -1350,7 +1794,9 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(
-          tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+          tester
+              .widget<NavigationBar>(find.byType(NavigationBar))
+              .selectedIndex,
           1,
         );
         expect(tester.takeException(), isNull);
@@ -1382,44 +1828,50 @@ void main() {
         expect(
           client.decisionCalls,
           isEmpty,
-          reason: 'approval object links are read-only and never execute a decision',
+          reason:
+              'approval object links are read-only and never execute a decision',
         );
         expect(tester.takeException(), isNull);
       },
     );
 
-    testWidgets('persisted default tab is applied when preferences finish loading late', (
-      tester,
-    ) async {
-      SharedPreferences.setMockInitialValues(
-        const {'peers_bridge.defaultTab': 1},
-      );
-      final controller = HubController(
-        enableNotifications: false,
-        defaultLanguage: AppLanguage.en,
-        clientFactory: (_) => _WorkspaceTestClient(),
-      );
-      addTearDown(controller.dispose);
+    testWidgets(
+      'persisted default tab is applied when preferences finish loading late',
+      (tester) async {
+        SharedPreferences.setMockInitialValues(const {
+          'peers_bridge.defaultTab': 1,
+        });
+        final controller = HubController(
+          enableNotifications: false,
+          defaultLanguage: AppLanguage.en,
+          clientFactory: (_) => _WorkspaceTestClient(),
+        );
+        addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildLightTheme(),
-          home: HomeShell(controller: controller),
-        ),
-      );
-      expect(
-        tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-        0,
-      );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: HomeShell(controller: controller),
+          ),
+        );
+        expect(
+          tester
+              .widget<NavigationBar>(find.byType(NavigationBar))
+              .selectedIndex,
+          0,
+        );
 
-      await controller.init();
-      await tester.pumpAndSettle();
-      expect(
-        tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-        1,
-      );
-      expect(tester.takeException(), isNull);
-    });
+        await controller.init();
+        await tester.pumpAndSettle();
+        expect(
+          tester
+              .widget<NavigationBar>(find.byType(NavigationBar))
+              .selectedIndex,
+          1,
+        );
+        expect(tester.takeException(), isNull);
+      },
+    );
 
     testWidgets(
       'approval object link resolves late approval data without executing a decision',
@@ -1453,7 +1905,8 @@ void main() {
         expect(
           client.approvalFetchCompleters,
           hasLength(1),
-          reason: 'an absent approval object must be resolved instead of dropped',
+          reason:
+              'an absent approval object must be resolved instead of dropped',
         );
 
         client.snapshot = _snapshot(approvals: [approval]);
@@ -1467,7 +1920,60 @@ void main() {
       },
     );
 
-    testWidgets('malformed workspace fragments never open accidental rooms', (tester) async {
+    testWidgets('explicit navigation clears an unresolved approval object link', (
+      tester,
+    ) async {
+      final approval = HumanApproval(
+        id: 42,
+        requesterId: 'scout',
+        requesterAlias: 'Scout',
+        targetHumanId: 'me',
+        sourceRoomId: 'direct:scout',
+        sourceMessageId: 901,
+        title: 'Stale approval link',
+        summary: 'Must not hijack later navigation',
+        createdAt: '2026-12-15T08:00:00Z',
+      );
+      final client = _WorkspaceTestClient(snapshot: _snapshot());
+      final fixture = await _createController(client: client);
+      addTearDown(fixture.controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(),
+          home: HomeShell(controller: fixture.controller),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      client.manualApprovalFetches = true;
+      NotificationService.instance.dispatchTapForTest('#object=approval:42');
+      await tester.pump();
+      expect(client.approvalFetchCompleters, hasLength(1));
+
+      NotificationService.instance.dispatchTapForTest('#board');
+      await tester.pumpAndSettle();
+      expect(
+        tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+        1,
+      );
+
+      client.snapshot = _snapshot(approvals: [approval]);
+      client.approvalFetchCompleters.single.complete([approval]);
+      await tester.pumpAndSettle();
+
+      expect(
+        find.byType(ChatRoomScreen),
+        findsNothing,
+        reason:
+            'a stale unresolved approval link must not hijack later navigation',
+      );
+      expect(client.decisionCalls, isEmpty);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('malformed workspace fragments never open accidental rooms', (
+      tester,
+    ) async {
       final client = _WorkspaceTestClient(snapshot: _snapshot());
       final fixture = await _createController(client: client);
       addTearDown(fixture.controller.dispose);
