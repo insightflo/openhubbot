@@ -1292,6 +1292,11 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .cmd-palette-item-title{font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cmd-palette-item-sub{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .cmd-palette-item-meta{font:600 10.5px ui-monospace,SFMono-Regular,monospace;color:var(--soft);white-space:nowrap;flex-shrink:0}
+.cmd-palette-confirm-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:9px 12px;border-top:1px solid var(--warn-border);background:color-mix(in srgb,var(--amber) 12%,var(--panel-card-head));color:var(--text);flex-shrink:0}
+.cmd-palette-confirm-bar[hidden]{display:none!important}
+.cmd-palette-confirm-text{flex:1;min-width:0;font-size:12px;line-height:1.35}
+.cmd-palette-confirm-acts{display:inline-flex;align-items:center;gap:7px;flex-shrink:0}
+.cmd-palette-confirm-acts button{min-height:28px;padding:4px 10px;font-size:11.5px}
 .cmd-palette-foot{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 14px;border-top:1px solid var(--border-subtle);background:var(--panel-card-head);font-size:11px;color:var(--muted);flex-shrink:0}
 .shortcut-dialog{width:min(480px,calc(100vw - 24px));max-height:min(82dvh,620px);padding:0;border-radius:14px;border:1px solid var(--dialog-border);background:var(--dialog-bg);color:var(--text);box-shadow:var(--dialog-shadow);overflow:hidden;display:none;flex-direction:column}
 .shortcut-dialog[open]{display:flex}
@@ -1394,7 +1399,7 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 :root[data-theme="light"] .board-save-view-btn{color:#0f766e;border-color:#0f766e}
 .board-save-view-form{display:inline-flex;align-items:center;gap:4px;flex-shrink:0}
 .board-save-view-form[hidden]{display:none!important}
-.board-save-view-form input{width:148px;padding:4px 8px;font-size:11.5px;border-radius:7px}
+.board-save-view-form input[type="text"]{width:148px;padding:4px 8px;font-size:11.5px;border-radius:7px}
 .board-save-view-form button{padding:4px 8px;font-size:11px}
 .board-list-wrap{flex:1;min-height:0;overflow:auto;padding:12px 20px max(76px,env(safe-area-inset-bottom,0px))}
 .board-list-wrap[hidden]{display:none!important}
@@ -1692,6 +1697,15 @@ dialog.global-search-dialog[open]{display:flex;flex-direction:column}
 .board-group-switch button[aria-pressed="true"]{background:#122737;color:#bae6fd;border-color:#38bdf8}
 :root[data-theme="light"] .board-group-switch button{background:#f1f5f9;color:#334155;border-color:transparent}
 :root[data-theme="light"] .board-group-switch button[aria-pressed="true"]{background:#0f766e;color:#ffffff;border-color:#0f766e}
+.board-group-switch[hidden],.board-group-lbl[hidden]{display:none!important}
+.board-density-btn{display:inline-flex;align-items:center;gap:5px;padding:5px 10px;font-size:11.5px;font-weight:600;border-radius:8px;white-space:nowrap}
+.board-density-btn[aria-pressed="true"]{background:var(--btn-active-bg);border-color:var(--btn-active-border);color:var(--btn-active-text)}
+#boardSpace.is-board-compact .board-columns{gap:8px;padding:8px 14px max(14px,env(safe-area-inset-bottom,0px))}
+#boardSpace.is-board-compact .board-col-body{padding:6px;gap:5px}
+#boardSpace.is-board-compact .task-card{padding:7px 8px;gap:4px}
+#boardSpace.is-board-compact .board-list-table tbody td{padding:4px 8px}
+#boardSpace.is-board-compact .board-swimlanes{padding:8px 14px max(18px,env(safe-area-inset-bottom,0px));gap:8px}
+#boardSpace.is-board-compact .board-swimlane-cols{gap:6px;padding:7px 8px}
 .board-swimlanes{flex:1;min-height:0;overflow-y:auto;padding:12px 20px max(24px,env(safe-area-inset-bottom,0px));display:flex;flex-direction:column;gap:14px}
 .board-swimlane{border:1px solid var(--border);border-radius:12px;background:#0e1420;color:#e8eef8;overflow:hidden;flex-shrink:0}
 :root[data-theme="light"] .board-swimlane{background:#ffffff;color:#0f172a;border-color:#cbd5e1}
@@ -3455,6 +3469,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <button type="button" id="boardGroupPriorityBtn" data-group-by="priority" aria-pressed="false" aria-label="우선순위별 스윔레인"><span class="kub-ico-slot" data-kub-ico="flame" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">우선순위</span></button>
     <button type="button" id="boardGroupAssigneeBtn" data-group-by="assignee" aria-pressed="false" aria-label="담당 봇별 스윔레인"><span class="kub-ico-slot" data-kub-ico="bot" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">담당 봇</span></button>
    </div>
+   <button type="button" id="boardDensityBtn" class="board-density-btn" aria-pressed="false" aria-label="보드 밀도 전환"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">편안</span></button>
   </div>
  </div>
  <form id="boardQuickAddForm" class="board-quick-add" autocomplete="off">
@@ -5070,8 +5085,15 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   <kbd class="cmd-kbd">ESC</kbd>
  </div>
  <div id="cmdPaletteList" class="cmd-palette-list" role="listbox" aria-label="Command Palette results"></div>
+ <div id="cmdPaletteConfirmBar" class="cmd-palette-confirm-bar" hidden>
+  <span id="cmdPaletteConfirmText" class="cmd-palette-confirm-text"></span>
+  <span class="cmd-palette-confirm-acts">
+   <button type="button" id="cmdPaletteConfirmBtn" class="primary"></button>
+   <button type="button" id="cmdPaletteCancelConfirmBtn"></button>
+  </span>
+ </div>
  <footer class="cmd-palette-foot">
-  <span id="cmdPaletteHint">↑↓ 이동 · Enter 실행 · Esc 닫기</span>
+  <span id="cmdPaletteHint">↑↓ 이동 · Enter 실행/확인 · Esc 확인 취소/닫기</span>
   <span id="cmdPaletteCount"></span>
  </footer>
 </dialog>
@@ -6269,6 +6291,19 @@ function normalizeBoardViewMode(mode) {
  if (v === 'timeline') return 'timeline';
  return 'board';
 }
+function normalizeBoardDensity(v) {
+ return String(v || '').trim().toLowerCase() === 'compact' ? 'compact' : 'comfortable';
+}
+function sanitizeBoardLayout(raw) {
+ if (raw == null || typeof raw !== 'object') return null;
+ return {
+  viewMode: normalizeBoardViewMode(raw.viewMode),
+  sortKey: ['title', 'status', 'priority', 'updated'].includes(raw.sortKey) ? raw.sortKey : 'updated',
+  sortDir: raw.sortDir === 'asc' ? 'asc' : 'desc',
+  groupBy: ['status', 'priority', 'assignee'].includes(raw.groupBy) ? raw.groupBy : 'status',
+  density: normalizeBoardDensity(raw.density),
+ };
+}
 function adjacentBoardStatus(currentStatus, delta) {
  const idx = BOARD_STATUS_ORDER.indexOf(String(currentStatus || 'queued'));
  if (idx < 0) return null;
@@ -6340,7 +6375,18 @@ function createSavedViewsStore(storage, storageKey = 'peers_bridge.boardSavedVie
    return parsed
     .filter(x => x && typeof x === 'object' && typeof x.id === 'string' && typeof x.name === 'string' && x.name.trim())
     .slice(0, 20)
-    .map(x => ({ id: x.id, name: x.name.trim().slice(0, 40), builtin: false, filters: sanitizeFilters(x.filters) }));
+    .map(x => {
+     const query = sanitizeFilters(x.query != null ? x.query : x.filters);
+     return {
+      id: x.id,
+      name: x.name.trim().slice(0, 40),
+      builtin: false,
+      v: x.v === 2 ? 2 : 1,
+      query,
+      filters: { ...query },
+      layout: sanitizeBoardLayout(x.layout),
+     };
+    });
   } catch { return []; }
  };
  const write = list => {
@@ -6351,11 +6397,20 @@ function createSavedViewsStore(storage, storageKey = 'peers_bridge.boardSavedVie
  };
  return {
   list() { return read(); },
-  save(name, filters) {
+  save(name, query, layout = null) {
    const cleanName = String(name || '').trim().slice(0, 40);
    if (!cleanName) return null;
    const current = read();
-   const item = { id: 'view-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6), name: cleanName, builtin: false, filters: sanitizeFilters(filters) };
+   const cleanQuery = sanitizeFilters(query);
+   const item = {
+    id: 'view-' + Date.now() + '-' + Math.random().toString(36).slice(2, 6),
+    name: cleanName,
+    builtin: false,
+    v: 2,
+    query: cleanQuery,
+    filters: { ...cleanQuery },
+    layout: sanitizeBoardLayout(layout),
+   };
    const next = [...current.slice(-19), item];
    write(next);
    return item;
@@ -15677,7 +15732,7 @@ function applyStaticLang() {
  setAria('cmdPaletteDialog', '명령 팔레트', 'Command Palette');
  setPh('cmdPaletteInput', '대화방, 봇, 업무, 명령 검색…', 'Search rooms, bots, tasks, actions…');
  setAria('cmdPaletteInput', '명령·대화방·업무 검색', 'Search commands, rooms, and tasks');
- setTxt('#cmdPaletteHint', '↑↓ 이동 · Enter 실행 · Esc 닫기', '↑↓ Navigate · Enter Run · Esc Close');
+ setTxt('#cmdPaletteHint', '↑↓ 이동 · Enter 실행/확인 · Esc 확인 취소/닫기', '↑↓ Navigate · Enter run/confirm · Esc cancel/close');
  setTxt('#shortcutDialogTitle .kub-lbl', '키보드 단축키', 'Keyboard Shortcuts');
  setAria('shortcutDialogClose', '닫기', 'Close');
  setAria('boardViewSwitcher', '보드 보기 전환', 'Switch board view');
@@ -15985,19 +16040,47 @@ let cmdPaletteActiveIdx = 0;
 let cmdPaletteItems = [];
 let cmdPalettePrevFocus = null;
 let cmdPaletteSuppressFocusRestore = false;
+let cmdPalettePendingConfirm = null;
 let shortcutPrevFocus = null;
 function closeMessengerIfOpenForNav() {
  const mDlg = $('messengerDialog');
  if (mDlg && mDlg.open) mDlg.close();
 }
-function buildCommandPaletteCatalog() {
+function getCommandPaletteContext() {
+ const dlg = $('messengerDialog');
+ let isBoardOpen = false, isScheduleOpen = false, roomId = '', selectedCount = 0;
+ try { isBoardOpen = Boolean(boardOpen); } catch {}
+ try { isScheduleOpen = Boolean(scheduleOpen); } catch {}
+ try { roomId = activeRoomId || ''; } catch {}
+ try { selectedCount = selectedTaskIds && typeof selectedTaskIds.size === 'number' ? selectedTaskIds.size : 0; } catch {}
+ return {
+  boardOpen: isBoardOpen,
+  scheduleMode: isScheduleOpen,
+  messengerOpen: Boolean(dlg && dlg.open),
+  roomOpen: Boolean(dlg && dlg.open && roomId),
+  activeRoomId: roomId,
+  selectedTaskCount: selectedCount,
+  hasSelection: selectedCount > 0,
+ };
+}
+function commandPaletteRequiresMet(requires, ctx) {
+ if (!requires || typeof requires !== 'object') return true;
+ const state = ctx && typeof ctx === 'object' ? ctx : {};
+ for (const key of ['boardOpen', 'roomOpen', 'hasSelection']) {
+  if (requires[key] != null && Boolean(requires[key]) !== Boolean(state[key])) return false;
+ }
+ return true;
+}
+function filterCommandPaletteRegistryEntries(entries, ctx) {
+ return (Array.isArray(entries) ? entries : []).filter(item => commandPaletteRequiresMet(item && item.requires, ctx));
+}
+function getCommandPaletteRegistry(ctx) {
  const items = [];
- const me = mePeer();
  const bots = botPeers();
  const allMsgs = messengerMessagePool();
  const roomIdx = buildRoomIndex(allMsgs);
  const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
- // 1) Pending approvals
+ // 1) Pending approvals: navigation-only; decisions are never submitted from the palette.
  for (const ap of pendingApprovals) {
   const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '');
   const reqName = reqId ? displayName(reqId, ap.requester_alias) : text(ap.requester_alias || ap.requester_name || '');
@@ -16090,7 +16173,7 @@ function buildCommandPaletteCatalog() {
    title: t('새 그룹 대화방 만들기', 'New Group Room'),
    subtitle: t('여러 봇을 초대해 그룹 대화 시작', 'Invite multiple bots into a group chat'),
    keywords: 'new group room invite 그룹 초대 대화방',
-   run: () => { openMessengerRoom(activeRoomId); showGroupEditor(null, []); },
+   run: () => { openMessengerRoom(ctx.activeRoomId); showGroupEditor(null, []); },
   },
   {
    id: 'act:open-messenger',
@@ -16098,7 +16181,7 @@ function buildCommandPaletteCatalog() {
    title: t('대화방 열기', 'Open Messenger'),
    subtitle: t('읽지 않은 대화방 또는 최근 방 열기', 'Open unread or most recent chat room'),
    keywords: 'messenger chat open 대화방 메신저',
-   run: () => { openMessengerRoom(firstUnreadRoomId() || activeRoomId); },
+   run: () => { openMessengerRoom(firstUnreadRoomId() || ctx.activeRoomId); },
   },
   {
    id: 'act:switch-board',
@@ -16114,7 +16197,7 @@ function buildCommandPaletteCatalog() {
    title: t('봇 일정표', 'Bot Schedule'),
    subtitle: t('봇별 타임라인 일정표 열기/닫기', 'Toggle bot schedule timeline'),
    keywords: 'schedule calendar timeline 봇 일정표 스케줄 일정',
-   run: () => { closeMessengerIfOpenForNav(); if (typeof setScheduleMode === 'function') setScheduleMode(!scheduleOpen); },
+   run: () => { closeMessengerIfOpenForNav(); if (typeof setScheduleMode === 'function') setScheduleMode(!ctx.scheduleMode); },
   },
   {
    id: 'act:switch-map',
@@ -16122,7 +16205,7 @@ function buildCommandPaletteCatalog() {
    title: t('토폴로지 맵 보기', 'Switch to Topology Map'),
    subtitle: t('실시간 봇 네트워크 맵으로 돌아가기', 'Return to live bot topology map'),
    keywords: 'topology map network 토폴로지 맵 네트워크',
-   run: () => { closeMessengerIfOpenForNav(); setBoardMode(false); if (typeof setScheduleMode === 'function' && scheduleOpen) setScheduleMode(false); },
+   run: () => { closeMessengerIfOpenForNav(); setBoardMode(false); if (typeof setScheduleMode === 'function' && ctx.scheduleMode) setScheduleMode(false); },
   },
   {
    id: 'act:toggle-theme',
@@ -16168,11 +16251,43 @@ function buildCommandPaletteCatalog() {
    keywords: 'shortcuts help keyboard 단축키 도움말',
    run: () => { openShortcutCheatsheet(); },
   },
+  {
+   id: 'act:toggle-board-density',
+   kubIcon: 'list',
+   title: boardDensity === 'compact' ? t('보드 밀도 편안하게', 'Comfortable Board Density') : t('보드 밀도 간결하게', 'Compact Board Density'),
+   subtitle: t('현재 보드의 카드·행 간격 전환', 'Toggle card and row spacing on the current board'),
+   keywords: 'board density compact comfortable 보드 밀도 간결 편안',
+   requires: { boardOpen: true },
+   run: () => { setBoardDensity(boardDensity === 'compact' ? 'comfortable' : 'compact'); },
+  },
+  {
+   id: 'act:reset-board-filters',
+   kubIcon: 'filter',
+   title: t('빠른 필터 + 다중 필터 초기화', 'Reset Quick + Multi Filters'),
+   subtitle: t('검색·긴급·미배정·완료 숨김·담당·상태와 다중 조건을 모두 초기화', 'Reset search, quick filters, assignee/status, and all multi-filter criteria'),
+   keywords: 'board reset filters quick multi 보드 필터 초기화 다중',
+   requires: { boardOpen: true },
+   run: () => { resetBoardFilters(); },
+  },
  ];
+ if (document.getElementById('openCeoInboxBtn')) {
+  quickActions.push({
+   id: 'act:open-ceo-inbox',
+   kubIcon: 'inbox',
+   title: t('CEO 인박스 열기', 'Open CEO Inbox'),
+   subtitle: t('의사결정 대기 항목 인박스 열기', 'Open the decision inbox'),
+   keywords: 'ceo inbox approval decision 인박스 승인',
+   run: () => { const btn = document.getElementById('openCeoInboxBtn'); if (btn) btn.click(); },
+  });
+ }
  for (const qa of quickActions) {
   items.push({ ...qa, group: t('빠른 실행', 'Quick Actions'), meta: '' });
  }
  return items;
+}
+function buildCommandPaletteCatalog() {
+ const ctx = getCommandPaletteContext();
+ return filterCommandPaletteRegistryEntries(getCommandPaletteRegistry(ctx), ctx);
 }
 function syncCommandPaletteActiveDom() {
  const list = $('cmdPaletteList'), input = $('cmdPaletteInput');
@@ -16193,15 +16308,222 @@ function syncCommandPaletteActiveDom() {
   }
  });
 }
-function executeCommandPaletteItem(item) {
+function resolveQuickCommandDmTarget(botQuery) {
+ const ql = String(botQuery || '').toLowerCase();
+ if (!ql) return null;
+ return botPeers().find(p => p.id.toLowerCase() === ql || peerLabel(p).toLowerCase().includes(ql)) || null;
+}
+function buildQuickCommandResolvedTarget(quickCmd) {
+ if (!quickCmd || typeof quickCmd !== 'object') return null;
+ if (quickCmd.type === 'task') {
+  return { type: 'task', title: String(quickCmd.title || '') };
+ }
+ if (quickCmd.type === 'dm') {
+  const bot = resolveQuickCommandDmTarget(quickCmd.botQuery);
+  return {
+   type: 'dm',
+   botQuery: String(quickCmd.botQuery || ''),
+   message: String(quickCmd.message || ''),
+   recipientId: bot ? String(bot.id) : '',
+   recipientLabel: bot ? peerLabel(bot) : '',
+  };
+ }
+ return null;
+}
+function buildQuickCommandConfirmPrompt(payload) {
+ if (!payload || typeof payload !== 'object') {
+  return {
+   ko: '이 명령을 실행할까요? 확인하려면 Enter를 한 번 더 누르세요.',
+   en: 'Run this command? Press Enter again to confirm.',
+  };
+ }
+ if (payload.type === 'dm') {
+  const targetLabel = payload.recipientId
+   ? '@' + payload.recipientLabel + ' (' + payload.recipientId + ')'
+   : '@' + payload.botQuery + ' (' + t('대상 없음', 'not found') + ')';
+  return {
+   ko: targetLabel + '에게 DM “' + payload.message + '”을(를) 보낼까요? 확인하려면 Enter를 한 번 더 누르세요.',
+   en: 'Send DM "' + payload.message + '" to ' + targetLabel + '? Press Enter again to confirm.',
+  };
+ }
+ return {
+  ko: '업무 “' + payload.title + '”을(를) 만들까요? 확인하려면 Enter를 한 번 더 누르세요.',
+  en: 'Create task "' + payload.title + '"? Press Enter again to confirm.',
+ };
+}
+function defineImmutableCmdProp(item, key, value) {
+ Object.defineProperty(item, key, { value, writable: false, enumerable: true, configurable: false });
+}
+function decorateQuickCommandPaletteItem(item, quickCmd) {
+ item.destructive = true;
+ item.isQuickCmd = true;
+ if (!quickCmd || quickCmd.type !== 'task') {
+  if (quickCmd && quickCmd.type === 'dm') {
+   item.confirmPrompt = {
+    ko: '@' + quickCmd.botQuery + '에게 DM “' + quickCmd.message + '”을(를) 보낼까요? 확인하려면 Enter를 한 번 더 누르세요.',
+    en: 'Send DM "' + quickCmd.message + '" to @' + quickCmd.botQuery + '? Press Enter again to confirm.',
+   };
+  }
+  return item;
+ }
+ const payload = { type: 'task', title: String(quickCmd.title || '') };
+ defineImmutableCmdProp(item, 'payloadKey', String(item.id || 'qcmd') + ':' + JSON.stringify(payload));
+ defineImmutableCmdProp(item, 'resolvedTarget', Object.freeze(payload));
+ defineImmutableCmdProp(item, 'resolvedTargetId', payload.recipientId || null);
+ item.confirmPrompt = buildQuickCommandConfirmPrompt(payload);
+ return item;
+}
+function buildQuickCommandArmedSnapshot(item) {
+ const quickCmd = item && item.quickCmd;
+ if (!quickCmd || typeof quickCmd !== 'object') return null;
+ let targetPeer = null;
+ if (quickCmd.type === 'dm') {
+  const bot = resolveQuickCommandDmTarget(quickCmd.botQuery);
+  if (!bot) return null;
+  targetPeer = Object.freeze({ ...bot });
+ }
+ const payload = buildQuickCommandResolvedTarget(quickCmd);
+ if (!payload) return null;
+ if (payload.type === 'dm' && !payload.recipientId) return null;
+ const frozenPayload = Object.freeze(payload);
+ return Object.freeze({
+  targetPeer,
+  targetId: frozenPayload.recipientId || null,
+  targetName: frozenPayload.recipientLabel || frozenPayload.title || '',
+  key: String(item.id || 'qcmd') + ':' + JSON.stringify(frozenPayload),
+  prompt: Object.freeze(buildQuickCommandConfirmPrompt(frozenPayload)),
+  payload: frozenPayload,
+ });
+}
+function renderCommandPaletteConfirmBar() {
+ const bar = $('cmdPaletteConfirmBar'), txt = $('cmdPaletteConfirmText'), okBtn = $('cmdPaletteConfirmBtn'), cancelBtn = $('cmdPaletteCancelConfirmBtn');
+ if (!bar) return;
+ if (!cmdPalettePendingConfirm) {
+  const dlg = $('cmdPaletteDialog'), input = $('cmdPaletteInput'), active = document.activeElement;
+  if ((!dlg || dlg.open) && input && active && typeof bar.contains === 'function' && bar.contains(active) && typeof input.focus === 'function') input.focus();
+  bar.hidden = true;
+  if (txt) txt.textContent = '';
+  return;
+ }
+ const item = cmdPalettePendingConfirm.item;
+ const prompt = cmdPalettePendingConfirm.prompt || (item && item.confirmPrompt);
+ if (txt) txt.textContent = prompt && typeof prompt === 'object' ? t(prompt.ko, prompt.en) : text(prompt || t('이 명령을 실행할까요?', 'Run this command?'));
+ if (okBtn) {
+  okBtn.type = 'button';
+  okBtn.textContent = t('확인 실행', 'Confirm');
+  okBtn.setAttribute('aria-label', t('명령 실행 확인', 'Confirm command execution'));
+ }
+ if (cancelBtn) {
+  cancelBtn.type = 'button';
+  cancelBtn.textContent = t('취소', 'Cancel');
+  cancelBtn.setAttribute('aria-label', t('명령 실행 확인 취소', 'Cancel command confirmation'));
+ }
+ bar.hidden = false;
+}
+function invalidateCommandPalettePendingConfirm() {
+ if (!cmdPalettePendingConfirm) return;
+ cmdPalettePendingConfirm = null;
+ renderCommandPaletteConfirmBar();
+}
+function focusCommandPaletteInput() {
+ const input = $('cmdPaletteInput');
+ if (input && typeof input.focus === 'function') input.focus();
+}
+function armCommandPaletteItem(item) {
+ if (!item) return false;
+ const armedSnapshot = item.isQuickCmd ? buildQuickCommandArmedSnapshot(item) : null;
+ if (item.isQuickCmd && !armedSnapshot) {
+  if (item.quickCmd && item.quickCmd.type === 'dm') showToast(t('대상 봇을 찾을 수 없습니다: @' + item.quickCmd.botQuery, 'Bot not found: @' + item.quickCmd.botQuery), 'warn');
+  renderCommandPaletteConfirmBar();
+  focusCommandPaletteInput();
+  return false;
+ }
+ cmdPalettePendingConfirm = {
+  id: String(item.id || ''),
+  payloadKey: armedSnapshot ? armedSnapshot.key : item.payloadKey,
+  resolvedTargetId: armedSnapshot ? armedSnapshot.targetId : (item.resolvedTargetId || null),
+  item,
+  armed: armedSnapshot,
+  prompt: armedSnapshot ? armedSnapshot.prompt : item.confirmPrompt,
+ };
+ renderCommandPaletteConfirmBar();
+ focusCommandPaletteInput();
+ return true;
+}
+function verifyCommandPalettePendingConfirm(pending) {
+ if (!pending || !pending.item || pending.item.id !== pending.id) return false;
+ const item = pending.item;
+ if (item.isQuickCmd) {
+  const armed = pending.armed;
+  if (!armed || pending.payloadKey !== armed.key) return false;
+  const payload = armed.payload;
+  if (!payload || armed.key !== String(item.id || 'qcmd') + ':' + JSON.stringify(payload)) return false;
+  if (item.payloadKey && item.payloadKey !== pending.payloadKey) return false;
+  if (item.id === 'qcmd:dm') {
+   if (!payload || payload.type !== 'dm' || !payload.recipientId || payload.recipientId !== pending.resolvedTargetId) return false;
+   const current = resolveQuickCommandDmTarget(payload.botQuery);
+   if (!current || String(current.id) !== String(pending.resolvedTargetId)) return false;
+  }
+  return true;
+ }
+ if (item.payloadKey !== pending.payloadKey) return false;
+ const payload = item.resolvedTarget;
+ if (item.id === 'qcmd:dm') {
+  if (!payload || payload.type !== 'dm' || !payload.recipientId || payload.recipientId !== pending.resolvedTargetId) return false;
+  const current = resolveQuickCommandDmTarget(payload.botQuery);
+  if (!current || String(current.id) !== String(pending.resolvedTargetId)) return false;
+ }
+ return true;
+}
+function executeCommandPaletteItem(item, confirmation = null) {
  if (!item || typeof item.run !== 'function') return;
+ const ctx = getCommandPaletteContext();
  if (!item.isQuickCmd && typeof cmdRecentStore !== 'undefined' && cmdRecentStore) cmdRecentStore.record(item);
  cmdPaletteSuppressFocusRestore = true;
  const dlg = $('cmdPaletteDialog');
  if (dlg && dlg.open) dlg.close();
- item.run();
+ item.run(ctx, confirmation);
+}
+function commitCommandPalettePendingConfirm() {
+ const pending = cmdPalettePendingConfirm;
+ if (!pending) return false;
+ if (!verifyCommandPalettePendingConfirm(pending)) {
+  invalidateCommandPalettePendingConfirm();
+  focusCommandPaletteInput();
+  return false;
+ }
+ cmdPalettePendingConfirm = null;
+ renderCommandPaletteConfirmBar();
+ executeCommandPaletteItem(pending.item, pending);
+ return true;
+}
+function cancelCommandPalettePendingConfirm() {
+ if (!cmdPalettePendingConfirm) return;
+ invalidateCommandPalettePendingConfirm();
+ focusCommandPaletteInput();
+}
+function activateCommandPaletteItem(item, idx, source) {
+ if (!item) return;
+ if (Number.isInteger(idx)) {
+  cmdPaletteActiveIdx = idx;
+  syncCommandPaletteActiveDom();
+ }
+ if (!item.destructive) {
+  executeCommandPaletteItem(item);
+  return;
+ }
+ const pending = cmdPalettePendingConfirm;
+ const sameArmed = pending && pending.id === String(item.id || '') && (pending.item === item || pending.payloadKey === item.payloadKey);
+ if (sameArmed) {
+  if (source === 'enter-input') commitCommandPalettePendingConfirm();
+  else focusCommandPaletteInput();
+  return;
+ }
+ if (pending) invalidateCommandPalettePendingConfirm();
+ armCommandPaletteItem(item);
 }
 function renderCommandPalette() {
+ invalidateCommandPalettePendingConfirm();
  const list = $('cmdPaletteList'), input = $('cmdPaletteInput'), cnt = $('cmdPaletteCount');
  if (!list || !input) return;
  const query = input.value || '';
@@ -16214,22 +16536,23 @@ function renderCommandPalette() {
       id: 'qcmd:task',
       kubIcon: 'pin',
       title: t('빠른 업무 생성: ' + quickCmd.title, 'Quick Task: ' + quickCmd.title),
-      subtitle: t('> task: 엔터로 즉시 등록', '> task: press Enter to create'),
+      subtitle: t('> task: Enter 두 번으로 확인 후 등록', '> task: press Enter twice to create'),
       group: t('빠른 명령', 'Quick Command'),
       meta: 'POST /api/tasks',
-      isQuickCmd: true,
-      run: () => { if (typeof runQuickPaletteCommand === 'function') runQuickPaletteCommand(quickCmd); },
+      quickCmd,
+      run: (ctx, confirmation) => { if (typeof runQuickPaletteCommand === 'function') runQuickPaletteCommand(quickCmd, confirmation && confirmation.resolvedTargetId); },
      }
    : {
       id: 'qcmd:dm',
       kubIcon: 'chat',
       title: t('빠른 DM @' + quickCmd.botQuery + ': ' + quickCmd.message, 'Quick DM @' + quickCmd.botQuery + ': ' + quickCmd.message),
-      subtitle: t('> dm @bot: 엔터로 즉시 전송', '> dm @bot: press Enter to send'),
+      subtitle: t('> dm @bot: Enter 두 번으로 확인 후 전송', '> dm @bot: press Enter twice to send'),
       group: t('빠른 명령', 'Quick Command'),
       meta: 'DM',
-      isQuickCmd: true,
-      run: () => { if (typeof runQuickPaletteCommand === 'function') runQuickPaletteCommand(quickCmd); },
+      quickCmd,
+      run: (ctx, confirmation) => { if (typeof runQuickPaletteCommand === 'function') runQuickPaletteCommand(quickCmd, confirmation && confirmation.resolvedTargetId); },
      };
+  decorateQuickCommandPaletteItem(qItem, quickCmd);
   matched = [qItem, ...matched];
  } else if (!query.trim() && typeof cmdRecentStore !== 'undefined' && cmdRecentStore) {
   const recentEntries = cmdRecentStore.list();
@@ -16299,9 +16622,13 @@ function renderCommandPalette() {
   if (item.isRecent) btn.append(el('span', 'cmd-recent-badge', t('최근', 'Recent')));
   else if (item.meta) btn.append(el('span', 'cmd-palette-item-meta', item.meta));
   btn.addEventListener('mousemove', () => {
-   if (cmdPaletteActiveIdx !== idx) { cmdPaletteActiveIdx = idx; syncCommandPaletteActiveDom(); }
+   if (cmdPaletteActiveIdx !== idx) {
+    invalidateCommandPalettePendingConfirm();
+    cmdPaletteActiveIdx = idx;
+    syncCommandPaletteActiveDom();
+   }
   });
-  btn.addEventListener('click', () => executeCommandPaletteItem(item));
+  btn.addEventListener('click', () => activateCommandPaletteItem(item, idx, 'row-click'));
   list.append(btn);
  });
  syncCommandPaletteActiveDom();
@@ -16313,17 +16640,76 @@ function openCommandPalette() {
  if (dlg.open) { input.focus(); input.select(); return; }
  cmdPalettePrevFocus = document.activeElement;
  cmdPaletteSuppressFocusRestore = false;
+ cmdPalettePendingConfirm = null;
  cmdPaletteActiveIdx = 0;
  input.value = '';
+ renderCommandPaletteConfirmBar();
  renderCommandPalette();
  dlg.showModal();
  input.focus();
 }
 function closeCommandPalette(restoreFocus = true) {
  const dlg = $('cmdPaletteDialog');
+ invalidateCommandPalettePendingConfirm();
  if (!dlg || !dlg.open) return;
  if (!restoreFocus) cmdPaletteSuppressFocusRestore = true;
  dlg.close();
+}
+function moveCommandPaletteActive(delta) {
+ invalidateCommandPalettePendingConfirm();
+ if (!cmdPaletteItems.length) return;
+ cmdPaletteActiveIdx = (cmdPaletteActiveIdx + delta + cmdPaletteItems.length) % cmdPaletteItems.length;
+ syncCommandPaletteActiveDom();
+}
+function handleCommandPaletteEscapeDecision(event) {
+ if (event) {
+  event.preventDefault();
+  event.stopPropagation();
+ }
+ if (cmdPalettePendingConfirm) {
+  cancelCommandPalettePendingConfirm();
+  return;
+ }
+ closeCommandPalette(true);
+}
+function handleCommandPaletteKeydown(event) {
+ const key = event.key;
+ const isEnterOrEscape = key === 'Enter' || key === 'Escape' || key === 'Esc';
+ if (isEnterOrEscape && (event.repeat || event.isComposing || event.keyCode === 229)) {
+  event.preventDefault();
+  event.stopPropagation();
+  return;
+ }
+ if (key === 'ArrowDown') {
+  event.preventDefault();
+  event.stopPropagation();
+  moveCommandPaletteActive(1);
+  return;
+ }
+ if (key === 'ArrowUp') {
+  event.preventDefault();
+  event.stopPropagation();
+  moveCommandPaletteActive(-1);
+  return;
+ }
+ if (key === 'Escape' || key === 'Esc') {
+  handleCommandPaletteEscapeDecision(event);
+  return;
+ }
+ if (key !== 'Enter') return;
+ const target = event.target;
+ if (target && (target.id === 'cmdPaletteCancelConfirmBtn' || target.id === 'cmdPaletteConfirmBtn')) return;
+ event.preventDefault();
+ event.stopPropagation();
+ const row = target && typeof target.closest === 'function' ? target.closest('.cmd-palette-item') : null;
+ if (row && row.id && row.id.startsWith('cmdOpt-')) {
+  const rowIdx = Number(row.id.slice('cmdOpt-'.length));
+  activateCommandPaletteItem(cmdPaletteItems[rowIdx], rowIdx, 'row-enter');
+  return;
+ }
+ if (target && target.id === 'cmdPaletteInput') {
+  activateCommandPaletteItem(cmdPaletteItems[cmdPaletteActiveIdx], cmdPaletteActiveIdx, 'enter-input');
+ }
 }
 function renderShortcutCheatsheet() {
  const list = $('shortcutCheatsheetList');
@@ -16339,8 +16725,8 @@ function renderShortcutCheatsheet() {
   { keys: ['c'], desc: t('새 업무 바로 만들기', 'Create a new task') },
   { keys: ['g b', 'g m', 'g t', 'g h'], desc: t('보드 / 대화방 / 토폴로지 / 오늘 요약으로 이동', 'Go to Board / Messenger / Topology / Today') },
   { keys: ['⌘\\', 'Ctrl+\\'], desc: t('집중 모드 (Zen Mode) 전환', 'Toggle Zen / Focus mode') },
-  { keys: ['Enter'], desc: t('메시지 전송 / 선택 실행 (Shift+Enter 줄바꿈)', 'Send message / run selection (Shift+Enter newline)') },
-  { keys: ['Esc'], desc: t('현재 열린 팔레트 · 검색 · 대화창 닫기', 'Close topmost dialog or search bar') },
+  { keys: ['Enter'], desc: t('메시지 전송 / 선택 실행 · 위험 명령은 두 번 확인 (Shift+Enter 줄바꿈)', 'Send message / run selection · destructive commands need a second Enter (Shift+Enter newline)') },
+  { keys: ['Esc'], desc: t('팔레트 확인 취소 후 닫기 · 검색 · 대화창 닫기', 'Cancel palette confirmation first, then close dialogs or search') },
  ];
  list.replaceChildren();
  for (const row of rows) {
@@ -16367,34 +16753,39 @@ function closeShortcutCheatsheet() {
 }
 if ($('cmdPaletteBtn')) $('cmdPaletteBtn').addEventListener('click', () => openCommandPalette());
 if ($('cmdPaletteInput')) {
- $('cmdPaletteInput').addEventListener('input', () => { cmdPaletteActiveIdx = 0; renderCommandPalette(); });
- $('cmdPaletteInput').addEventListener('keydown', event => {
-  if (event.key === 'ArrowDown') {
-   event.preventDefault();
-   if (cmdPaletteItems.length) { cmdPaletteActiveIdx = (cmdPaletteActiveIdx + 1) % cmdPaletteItems.length; syncCommandPaletteActiveDom(); }
-  } else if (event.key === 'ArrowUp') {
-   event.preventDefault();
-   if (cmdPaletteItems.length) { cmdPaletteActiveIdx = (cmdPaletteActiveIdx + cmdPaletteItems.length - 1) % cmdPaletteItems.length; syncCommandPaletteActiveDom(); }
-  } else if (event.key === 'Enter' && !event.isComposing) {
-   event.preventDefault();
-   if (cmdPaletteItems[cmdPaletteActiveIdx]) executeCommandPaletteItem(cmdPaletteItems[cmdPaletteActiveIdx]);
-  } else if (event.key === 'Escape') {
-   event.preventDefault();
-   event.stopPropagation();
-   closeCommandPalette(true);
-  }
+ $('cmdPaletteInput').addEventListener('input', () => {
+  invalidateCommandPalettePendingConfirm();
+  cmdPaletteActiveIdx = 0;
+  renderCommandPalette();
  });
 }
+if ($('cmdPaletteConfirmBtn')) $('cmdPaletteConfirmBtn').addEventListener('click', () => { commitCommandPalettePendingConfirm(); });
+if ($('cmdPaletteCancelConfirmBtn')) $('cmdPaletteCancelConfirmBtn').addEventListener('click', () => { cancelCommandPalettePendingConfirm(); });
 if ($('cmdPaletteDialog')) {
+ $('cmdPaletteDialog').setAttribute('tabindex', '-1');
+ $('cmdPaletteDialog').addEventListener('keydown', event => handleCommandPaletteKeydown(event));
  $('cmdPaletteDialog').addEventListener('click', event => { if (event.target === $('cmdPaletteDialog')) closeCommandPalette(true); });
- $('cmdPaletteDialog').addEventListener('cancel', event => { event.preventDefault(); closeCommandPalette(true); });
+ $('cmdPaletteDialog').addEventListener('cancel', event => { handleCommandPaletteEscapeDecision(event); });
  $('cmdPaletteDialog').addEventListener('close', () => {
+  invalidateCommandPalettePendingConfirm();
   const prev = cmdPalettePrevFocus;
   const suppress = cmdPaletteSuppressFocusRestore;
+  const closedDlg = $('cmdPaletteDialog');
   cmdPalettePrevFocus = null;
   cmdPaletteSuppressFocusRestore = false;
   if (!suppress && prev && prev.isConnected && typeof prev.focus === 'function') {
-   requestAnimationFrame(() => { try { prev.focus(); } catch {} });
+   requestAnimationFrame(() => {
+    try {
+     const palette = $('cmdPaletteDialog');
+     if (palette && palette.open) return;
+     const active = document.activeElement;
+     const activeDialog = active && typeof active.closest === 'function' ? active.closest('dialog[open]') : null;
+     const prevDialog = typeof prev.closest === 'function' ? prev.closest('dialog') : null;
+     if (activeDialog && activeDialog !== closedDlg && activeDialog !== prevDialog) return;
+     if (!prev.isConnected) return;
+     prev.focus();
+    } catch {}
+   });
   }
  });
 }
@@ -23489,8 +23880,21 @@ try {
  boardViewMode = normalizeBoardViewMode(savedViewMode);
 } catch {}
 let boardListSort = { key: 'updated', dir: 'desc' };
+try {
+ const rawSort = JSON.parse(localStorage.getItem('peers_bridge.boardListSort') || 'null');
+ if (rawSort && typeof rawSort === 'object') {
+  boardListSort = {
+   key: ['title', 'status', 'priority', 'updated'].includes(rawSort.key) ? rawSort.key : 'updated',
+   dir: rawSort.dir === 'asc' ? 'asc' : 'desc',
+  };
+ }
+} catch {}
+let boardDensity = 'comfortable';
+try { boardDensity = normalizeBoardDensity(localStorage.getItem('peers_bridge.boardDensity')); } catch {}
 const boardSavedViewsStore = createSavedViewsStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.boardSavedViews');
 let boardSaveViewOpen = false;
+let boardSaveViewDraftName = '';
+let boardSaveViewIncludeLayout = true;
 const selectedTaskIds = createBulkSelectionState();
 let draggedTaskId = null;
 let lastDragEndAt = 0;
@@ -23535,15 +23939,82 @@ function boardFiltersMatch(a, b) {
   && String(a.assignee || '') === String(b.assignee || '')
   && String(a.status || '') === String(b.status || '');
 }
-function applyBoardFilterPreset(f) {
- const src = f || {};
- boardSearchQuery = String(src.search || '');
+function currentBoardLayoutSnapshot() {
+ return {
+  viewMode: boardViewMode,
+  sortKey: boardListSort.key,
+  sortDir: boardListSort.dir,
+  groupBy: boardGroupBy,
+  density: boardDensity,
+ };
+}
+function extractBoardViewSpec(view) {
+ const src = view && typeof view === 'object' ? view : {};
+ return { query: src.query ?? src.filters ?? {}, layout: src.layout ?? null };
+}
+function boardViewMatches(view, curQuery, curLayout) {
+ const spec = extractBoardViewSpec(view);
+ if (!boardFiltersMatch(curQuery, spec.query)) return false;
+ if (spec.layout == null) return true;
+ const layout = sanitizeBoardLayout(spec.layout);
+ if (!layout || !curLayout) return false;
+ return layout.viewMode === curLayout.viewMode
+  && layout.sortKey === curLayout.sortKey
+  && layout.sortDir === curLayout.sortDir
+  && layout.groupBy === curLayout.groupBy
+  && layout.density === curLayout.density;
+}
+function persistBoardListSort() {
+ try { localStorage.setItem('peers_bridge.boardListSort', JSON.stringify({ key: boardListSort.key, dir: boardListSort.dir })); } catch {}
+}
+function syncBoardDensityUi() {
+ const compact = boardDensity === 'compact';
+ const space = $('boardSpace');
+ if (space) space.classList.toggle('is-board-compact', compact);
+ const btn = $('boardDensityBtn');
+ if (!btn) return;
+ btn.setAttribute('aria-pressed', String(compact));
+ btn.setAttribute('aria-label', t('보드 밀도 전환', 'Toggle board density'));
+ btn.title = compact ? t('현재 간결 밀도 · 편안하게 전환', 'Compact density · switch to comfortable') : t('현재 편안한 밀도 · 간결하게 전환', 'Comfortable density · switch to compact');
+ const lbl = btn.querySelector('.kub-lbl');
+ if (lbl) lbl.textContent = compact ? t('간결', 'Compact') : t('편안', 'Comfortable');
+}
+function setBoardDensity(next) {
+ boardDensity = normalizeBoardDensity(next);
+ try { localStorage.setItem('peers_bridge.boardDensity', boardDensity); } catch {}
+ syncBoardDensityUi();
+ if (typeof renderBoardSavedViewsBar === 'function') renderBoardSavedViewsBar();
+}
+function applyBoardLayoutSnapshot(layout) {
+ const clean = sanitizeBoardLayout(layout);
+ if (!clean) return false;
+ boardViewMode = clean.viewMode;
+ try {
+  localStorage.setItem('peers_bridge.boardViewMode', boardViewMode);
+  localStorage.setItem('peers_bridge.boardView', boardViewMode);
+ } catch {}
+ boardListSort = { key: clean.sortKey, dir: clean.sortDir };
+ persistBoardListSort();
+ boardGroupBy = clean.groupBy;
+ try { localStorage.setItem('peers_bridge.boardGroupBy', boardGroupBy); } catch {}
+ boardDensity = clean.density;
+ try { localStorage.setItem('peers_bridge.boardDensity', boardDensity); } catch {}
+ syncBoardDensityUi();
+ return true;
+}
+function applyBoardFilterPreset(presetOrQuery, explicitLayout) {
+ const src = presetOrQuery && typeof presetOrQuery === 'object' ? presetOrQuery : {};
+ const wrapped = Object.prototype.hasOwnProperty.call(src, 'query') || Object.prototype.hasOwnProperty.call(src, 'layout');
+ const query = wrapped ? (src.query || {}) : src;
+ const layout = explicitLayout !== undefined ? explicitLayout : (wrapped ? src.layout : null);
+ boardSearchQuery = String(query.search || '');
  if ($('boardSearch')) $('boardSearch').value = boardSearchQuery;
- boardHighOnly = Boolean(src.high);
- boardUnassignedOnly = Boolean(src.unassigned);
- boardHideDone = Boolean(src.hideDone);
- boardAssigneeFilter = boardUnassignedOnly ? '' : String(src.assignee || '');
- boardStatusFilter = String(src.status || '');
+ boardHighOnly = Boolean(query.high);
+ boardUnassignedOnly = Boolean(query.unassigned);
+ boardHideDone = Boolean(query.hideDone);
+ boardAssigneeFilter = boardUnassignedOnly ? '' : String(query.assignee || '');
+ boardStatusFilter = String(query.status || '');
+ if (layout != null) applyBoardLayoutSnapshot(layout);
  renderBoard();
 }
 function resetBoardFilters() {
@@ -23554,6 +24025,10 @@ function resetBoardFilters() {
  boardHideDone = false;
  boardStatusFilter = '';
  if ($('boardSearch')) $('boardSearch').value = '';
+ if (typeof boardMultiFilterCriteria !== 'undefined') {
+  boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
+  for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
+ }
  renderBoard();
 }
 async function moveTaskStatus(taskId, nextStatus, opts = {}) {
@@ -23597,17 +24072,19 @@ function renderBoardSavedViewsBar() {
  const bar = $('boardSavedViewsBar');
  if (!bar) return;
  bar.replaceChildren();
- const cur = currentBoardFilterSnapshot();
+ const curQuery = currentBoardFilterSnapshot();
+ const curLayout = currentBoardLayoutSnapshot();
  bar.append(el('span', 'board-saved-views-lbl', t('뷰', 'Views')));
  const allViews = [...BUILTIN_BOARD_VIEWS, ...boardSavedViewsStore.list()];
  for (const view of allViews) {
-  const isActive = boardFiltersMatch(cur, view.filters);
+  const spec = extractBoardViewSpec(view);
+  const isActive = boardViewMatches(view, curQuery, curLayout);
   const wrap = el('span', 'board-view-chip-wrap' + (isActive ? ' active' : ''));
   const label = view.builtin ? t(view.labelKo, view.labelEn) : view.name;
   const btn = el('button', 'board-view-chip', label);
   btn.type = 'button';
   btn.setAttribute('aria-pressed', String(isActive));
-  btn.addEventListener('click', () => applyBoardFilterPreset(view.filters));
+  btn.addEventListener('click', () => applyBoardFilterPreset(spec));
   wrap.append(btn);
   if (!view.builtin) {
    const del = el('button', 'board-view-del', '×');
@@ -23634,30 +24111,59 @@ function renderBoardSavedViewsBar() {
   inp.required = true;
   inp.placeholder = t('뷰 이름…', 'View name…');
   inp.setAttribute('aria-label', t('저장할 뷰 이름', 'Saved view name'));
+  inp.value = boardSaveViewDraftName;
+  inp.addEventListener('input', () => { boardSaveViewDraftName = inp.value; });
+  const includeLbl = el('label', 'board-save-include-layout');
+  const includeCb = document.createElement('input');
+  includeCb.type = 'checkbox';
+  includeCb.id = 'boardSaveIncludeLayout';
+  includeCb.checked = boardSaveViewIncludeLayout;
+  includeCb.addEventListener('change', () => { boardSaveViewIncludeLayout = includeCb.checked; });
+  includeLbl.append(includeCb, document.createTextNode(t('레이아웃 포함', 'Include layout')));
   const saveBtn = el('button', 'primary', t('저장', 'Save'));
   saveBtn.type = 'submit';
   const cancelBtn = el('button', '', t('취소', 'Cancel'));
   cancelBtn.type = 'button';
-  cancelBtn.addEventListener('click', () => { boardSaveViewOpen = false; renderBoardSavedViewsBar(); });
-  inp.addEventListener('keydown', ev => {
-   if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); boardSaveViewOpen = false; renderBoardSavedViewsBar(); }
+  cancelBtn.addEventListener('click', () => {
+   boardSaveViewOpen = false;
+   boardSaveViewDraftName = '';
+   boardSaveViewIncludeLayout = true;
+   renderBoardSavedViewsBar();
+  });
+  form.addEventListener('keydown', ev => {
+   if (ev.key === 'Escape') {
+    ev.preventDefault();
+    ev.stopPropagation();
+    boardSaveViewOpen = false;
+    boardSaveViewDraftName = '';
+    boardSaveViewIncludeLayout = true;
+    renderBoardSavedViewsBar();
+   }
   });
   form.addEventListener('submit', ev => {
    ev.preventDefault();
-   const saved = boardSavedViewsStore.save(inp.value, currentBoardFilterSnapshot());
+   const layout = includeCb.checked ? currentBoardLayoutSnapshot() : null;
+   const saved = boardSavedViewsStore.save(inp.value, currentBoardFilterSnapshot(), layout);
    if (!saved) { inp.focus(); return; }
    boardSaveViewOpen = false;
+   boardSaveViewDraftName = '';
+   boardSaveViewIncludeLayout = true;
    renderBoardSavedViewsBar();
    showToast(t('뷰 "' + saved.name + '" 저장됨', 'Saved view "' + saved.name + '"'), 'success');
   });
-  form.append(inp, saveBtn, cancelBtn);
+  form.append(inp, includeLbl, saveBtn, cancelBtn);
   bar.append(form);
   requestAnimationFrame(() => inp.focus());
  } else {
   const addBtn = el('button', 'board-save-view-btn', t('+ 뷰 저장', '+ Save View'));
   addBtn.type = 'button';
   addBtn.id = 'boardSaveViewBtn';
-  addBtn.addEventListener('click', () => { boardSaveViewOpen = true; renderBoardSavedViewsBar(); });
+  addBtn.addEventListener('click', () => {
+   boardSaveViewOpen = true;
+   boardSaveViewDraftName = '';
+   boardSaveViewIncludeLayout = true;
+   renderBoardSavedViewsBar();
+  });
   bar.append(addBtn);
  }
 }
@@ -23802,6 +24308,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   btn.addEventListener('click', () => {
    if (boardListSort.key === key) boardListSort.dir = boardListSort.dir === 'asc' ? 'desc' : 'asc';
    else boardListSort = { key, dir: key === 'title' ? 'asc' : 'desc' };
+   persistBoardListSort();
    renderBoard();
   });
   th.append(btn);
@@ -24626,6 +25133,8 @@ $('boardAutoToggle').addEventListener('change',async () => {
 if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').addEventListener('click', () => setBoardViewMode('board'));
 if ($('boardViewListBtn')) $('boardViewListBtn').addEventListener('click', () => setBoardViewMode('list'));
 if ($('boardViewTimeline')) $('boardViewTimeline').addEventListener('click', () => setBoardViewMode('timeline'));
+if ($('boardDensityBtn')) $('boardDensityBtn').addEventListener('click', () => setBoardDensity(boardDensity === 'compact' ? 'comfortable' : 'compact'));
+syncBoardDensityUi();
 if ($('boardColumns')) {
  for (const col of $('boardColumns').querySelectorAll('.board-col[data-status]')) {
   col.addEventListener('dragover', ev => {
@@ -28612,7 +29121,11 @@ const collapsedSwimlanes = new Set();
 function syncBoardGroupByUi() {
  const groupEl = $('boardGroupBy');
  const barEl = $('boardGroupBar');
- if (barEl) barEl.hidden = boardViewMode === 'list' || boardViewMode === 'timeline';
+ const labelEl = $('boardGroupLabel');
+ const groupingHidden = boardViewMode !== 'board';
+ if (barEl) barEl.hidden = false;
+ if (labelEl) labelEl.hidden = groupingHidden;
+ if (groupEl) groupEl.hidden = groupingHidden;
  if (!groupEl) return;
  for (const btn of groupEl.querySelectorAll('button[data-group-by]')) {
   btn.setAttribute('aria-pressed', String(btn.dataset.groupBy === boardGroupBy));
@@ -29369,6 +29882,8 @@ function syncR4StaticLang() {
  setNodeAria('boardGroupPriorityBtn', '우선순위별 스윔레인', 'Group by priority swimlanes');
  setNodeTxt('boardGroupAssigneeBtn', '담당 봇', 'Assignee');
  setNodeAria('boardGroupAssigneeBtn', '담당 봇별 스윔레인', 'Group by assignee swimlanes');
+ setNodeAria('boardDensityBtn', '보드 밀도 전환', 'Toggle board density');
+ if (typeof syncBoardDensityUi === 'function') syncBoardDensityUi();
  setNodeAria('boardSwimlanes', '스윔레인 보드', 'Swimlane board');
 
  setNodeAria('taskInspectorChecklistSection', '하위 체크리스트', 'Checklist subtasks');
@@ -30553,7 +31068,7 @@ function syncR5StaticLang() {
  }
 
  // #96 Command Palette v2 Quick Commands (> task: / > dm @bot:)
- async function runQuickPaletteCommand(qcmd) {
+ async function runQuickPaletteCommand(qcmd, resolvedTargetId = null) {
   if (!qcmd) return;
   if (qcmd.type === 'task') {
    try {
@@ -30565,9 +31080,12 @@ function syncR5StaticLang() {
     showToast(err && err.message ? err.message : t('업무 등록 실패', 'Failed to create task'), 'warn');
    }
   } else if (qcmd.type === 'dm') {
-   const ql = qcmd.botQuery.toLowerCase();
-   const bot = botPeers().find(p => p.id.toLowerCase() === ql || peerLabel(p).toLowerCase().includes(ql));
+   const bot = resolveQuickCommandDmTarget(qcmd.botQuery);
    if (!bot) { showToast(t('대상 봇을 찾을 수 없습니다: @' + qcmd.botQuery, 'Bot not found: @' + qcmd.botQuery), 'warn'); return; }
+   if (resolvedTargetId && String(bot.id) !== String(resolvedTargetId)) {
+    showToast(t('대상 봇이 변경되어 DM 전송을 취소했습니다', 'Recipient changed; DM send cancelled'), 'warn');
+    return;
+   }
    try {
     const me = mePeer();
     const body = { text: qcmd.message, to_id: bot.id, room_id: 'direct:' + bot.id };
@@ -35348,6 +35866,8 @@ if ($('hubbotNeedsYouStalledBtn')) $('hubbotNeedsYouStalledBtn').addEventListene
 });
 document.addEventListener('keydown', event => {
  if (event.key !== 'Escape' && event.key !== 'Esc') return;
+ const cmdDlg = $('cmdPaletteDialog');
+ if (cmdDlg && cmdDlg.open && event.target && typeof cmdDlg.contains === 'function' && cmdDlg.contains(event.target)) return;
  const pop = $('hubbotStalledPopover');
  if (!pop || pop.hidden) return;
  event.preventDefault();
