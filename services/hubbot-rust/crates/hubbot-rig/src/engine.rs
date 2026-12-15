@@ -1316,10 +1316,17 @@ fn checking_skip_intervening_adverbs(words: &[&str], mut index: usize) -> usize 
 }
 
 fn checking_got_is_contextual_passive(words: &[&str], index: usize) -> bool {
-    words.get(index) == Some(&"got")
-        && words
-            .get(checking_skip_intervening_adverbs(words, index + 1))
-            .is_some_and(|word| RESULTATIVE_STATUS_LICENSING_VERBS.contains(word))
+    if words.get(index) != Some(&"got") {
+        return false;
+    }
+    let next_idx = checking_skip_intervening_adverbs(words, index + 1);
+    words.get(next_idx).is_some_and(|word| {
+        RESULTATIVE_STATUS_LICENSING_VERBS.contains(word)
+            || (CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(word)
+                && !words
+                    .get(next_idx + 1)
+                    .is_some_and(|next| checking_word_is_object_opener(next)))
+    })
 }
 
 fn checking_is_embedded_status_complement(word: &str) -> bool {
@@ -1332,7 +1339,7 @@ fn checking_embedded_status_complement_end(words: &[&str], next: usize) -> usize
     let complement_index = if words.get(transition_index) == Some(&"as") {
         checking_skip_intervening_adverbs(words, transition_index + 1)
     } else {
-        transition_index
+        next
     };
     let Some(complement) = words.get(complement_index) else {
         return next;
@@ -9005,6 +9012,9 @@ mod tests {
             "Checking whether the job was set failed...",
             "Checking whether the job has been set failed...",
             "Checking whether the job got left pending...",
+            "Checking whether the job got cancelled...",
+            "Checking whether the job got blocked...",
+            "Checking whether the job was marked incorrectly as failed...",
             "Checking whether the job got accidentally set failed...",
             "Checking whether the job was accidentally left blocked...",
             "Checking whether the job has been automatically set failed...",
@@ -9034,6 +9044,9 @@ mod tests {
             "Checking why the job failed revealed a timeout.",
             "Checking what changed uncovered three errors.",
             "Checking what changed failed with a timeout.",
+            "Checking how the job was marked ultimately failed with a timeout.",
+            "Checking how the job was marked ultimately confirmed resource exhaustion.",
+            "Checking whether the job got blocked confirmed a deadlock.",
             "Checking whether the job failed confirmed resource exhaustion.",
             "Checking whether the service is healthy showed no issues.",
             "Checking whether the job has failed revealed a timeout.",
@@ -9543,6 +9556,7 @@ mod tests {
             "Checking why the job failed...",
             "Checking whether the job has already failed...",
             "Checking whether the job has been marked failed...",
+            "Checking whether the job got cancelled...",
             "Checking whether the job was accidentally left blocked...",
             "Checking whether the job has any retries left...",
             "Checking jobs blocked by dependencies now.",
@@ -9897,6 +9911,9 @@ mod tests {
             "Checking whether the job has been marked failed...",
             "Checking whether the task was marked completed...",
             "Checking whether the job got left pending...",
+            "Checking whether the job got cancelled...",
+            "Checking whether the job got blocked...",
+            "Checking whether the job was marked incorrectly as failed...",
             "Checking whether the job was accidentally left blocked...",
             "Checking whether the job has been automatically set failed...",
             "Checking whether the job has any retries left...",
@@ -9936,6 +9953,9 @@ mod tests {
             "Checking whether the job was accidentally left blocked revealed a deadlock.",
             "Checking what changed uncovered three errors.",
             "Checking what changed failed with a timeout.",
+            "Checking how the job was marked ultimately failed with a timeout.",
+            "Checking how the job was marked ultimately confirmed resource exhaustion.",
+            "Checking whether the job got blocked confirmed a deadlock.",
             "Checking whether the job failed confirmed resource exhaustion.",
             "Checking the jobs blocked by dependencies revealed three stuck tasks.",
             "Checking the logs recently uncovered three errors.",
