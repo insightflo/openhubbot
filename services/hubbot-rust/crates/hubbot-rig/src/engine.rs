@@ -1143,7 +1143,7 @@ const CHECKING_FINITE_STATUS_VERBS: &[&str] = &[
 
 const CHECKING_AUXILIARY_VERBS: &[&str] = &[
     "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
-    "can", "could", "will", "would", "shall", "should", "may", "might", "must", "got",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
 ];
 
 const CHECKING_AUXILIARY_CHAIN_INTERRUPTERS: &[&str] = &[
@@ -1290,16 +1290,49 @@ fn checking_word_is_object_opener(word: &str) -> bool {
         || word.chars().next().is_some_and(|ch| ch.is_ascii_digit())
 }
 
+const CHECKING_MAX_INTERVENING_ADVERBS: usize = 3;
+
+fn is_intervening_adverb_token(tok: &str) -> bool {
+    const NON_ADVERB_LY_WORDS: &[&str] = &[
+        "reply", "apply", "supply", "rely", "imply", "comply", "multiply", "fly", "ally", "rally",
+        "tally", "bully", "jelly", "belly", "folly", "holly", "lily", "family", "anomaly",
+        "monopoly", "assembly",
+    ];
+    CHECKING_AUXILIARY_CHAIN_INTERRUPTERS.contains(&tok)
+        || (tok.len() >= 4 && tok.ends_with("ly") && !NON_ADVERB_LY_WORDS.contains(&tok))
+}
+
+fn checking_skip_intervening_adverbs(words: &[&str], mut index: usize) -> usize {
+    let mut skipped = 0;
+    while skipped < CHECKING_MAX_INTERVENING_ADVERBS
+        && words
+            .get(index)
+            .is_some_and(|word| is_intervening_adverb_token(word))
+    {
+        skipped += 1;
+        index += 1;
+    }
+    index
+}
+
+fn checking_got_is_contextual_passive(words: &[&str], index: usize) -> bool {
+    words.get(index) == Some(&"got")
+        && words
+            .get(checking_skip_intervening_adverbs(words, index + 1))
+            .is_some_and(|word| RESULTATIVE_STATUS_LICENSING_VERBS.contains(word))
+}
+
 fn checking_is_embedded_status_complement(word: &str) -> bool {
     CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word)
         || CHECKING_EMBEDDED_RESULT_COMPLEMENTS.contains(&word)
 }
 
 fn checking_embedded_status_complement_end(words: &[&str], next: usize) -> usize {
-    let complement_index = if words.get(next) == Some(&"as") {
-        next + 1
+    let transition_index = checking_skip_intervening_adverbs(words, next);
+    let complement_index = if words.get(transition_index) == Some(&"as") {
+        checking_skip_intervening_adverbs(words, transition_index + 1)
     } else {
-        next
+        transition_index
     };
     let Some(complement) = words.get(complement_index) else {
         return next;
@@ -1486,7 +1519,8 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
             index += 1;
             continue;
         }
-        let is_auxiliary = CHECKING_AUXILIARY_VERBS.contains(&word);
+        let is_auxiliary = CHECKING_AUXILIARY_VERBS.contains(&word)
+            || checking_got_is_contextual_passive(words, index);
         let is_verb_like = is_auxiliary
             || CHECKING_FINITE_STATUS_VERBS.contains(&word)
             || (is_completed_result_verb(word)
@@ -1504,10 +1538,17 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
         let next = if is_auxiliary {
             let chain_start = index;
             let mut group_end = index + 1;
-            while group_end < words.len()
-                && (CHECKING_AUXILIARY_VERBS.contains(&words[group_end])
-                    || CHECKING_AUXILIARY_CHAIN_INTERRUPTERS.contains(&words[group_end]))
-            {
+            let mut interrupter_run = 0;
+            while group_end < words.len() {
+                if CHECKING_AUXILIARY_VERBS.contains(&words[group_end]) {
+                    interrupter_run = 0;
+                } else if interrupter_run < CHECKING_MAX_INTERVENING_ADVERBS
+                    && is_intervening_adverb_token(words[group_end])
+                {
+                    interrupter_run += 1;
+                } else {
+                    break;
+                }
                 group_end += 1;
             }
             if group_end < words.len()
@@ -8964,6 +9005,9 @@ mod tests {
             "Checking whether the job was set failed...",
             "Checking whether the job has been set failed...",
             "Checking whether the job got left pending...",
+            "Checking whether the job got accidentally set failed...",
+            "Checking whether the job was accidentally left blocked...",
+            "Checking whether the job has been automatically set failed...",
             "Checking whether the job has any retries left...",
             "Checking whether the data set is complete...",
             "Checking whether the job has not yet failed...",
@@ -8996,6 +9040,10 @@ mod tests {
             "Checking whether the job has already failed revealed a timeout.",
             "Checking whether the job has been marked failed revealed a timeout.",
             "Checking whether the job failed confirmed our suspicion.",
+            "Checking which error we got confirmed the diagnosis.",
+            "Checking what response we got revealed a timeout.",
+            "Checking whether the job was accidentally left blocked revealed a deadlock.",
+            "Checking whether the bot will reply confirmed the escalation.",
             "Checking the jobs blocked by dependencies revealed three stuck tasks.",
         ] {
             assert!(
@@ -9011,6 +9059,10 @@ mod tests {
             "Let me check the logs. I found three errors.",
             korean_prompt
         ));
+        assert!(is_intervening_adverb_token("accidentally"));
+        assert!(is_intervening_adverb_token("automatically"));
+        assert!(!is_intervening_adverb_token("reply"));
+        assert!(!is_intervening_adverb_token("apply"));
         assert!(!is_unexecuted_english_narration("[SILENT]", korean_prompt));
         assert!(!is_unexecuted_english_narration("", korean_prompt));
         assert!(!is_unexecuted_english_narration(
@@ -9134,6 +9186,9 @@ mod tests {
         for finding in [
             "Checking why the job failed revealed a timeout.",
             "Checking what changed uncovered three errors.",
+            "Checking which error we got confirmed the diagnosis.",
+            "Checking what response we got revealed a timeout.",
+            "Checking whether the job was accidentally left blocked revealed a deadlock.",
         ] {
             let llm_calls = Arc::new(AtomicUsize::new(0));
             let llm = {
@@ -9488,6 +9543,7 @@ mod tests {
             "Checking why the job failed...",
             "Checking whether the job has already failed...",
             "Checking whether the job has been marked failed...",
+            "Checking whether the job was accidentally left blocked...",
             "Checking whether the job has any retries left...",
             "Checking jobs blocked by dependencies now.",
             "Checking jobs delayed by the outage...",
@@ -9840,6 +9896,9 @@ mod tests {
             "Checking whether the job has already failed...",
             "Checking whether the job has been marked failed...",
             "Checking whether the task was marked completed...",
+            "Checking whether the job got left pending...",
+            "Checking whether the job was accidentally left blocked...",
+            "Checking whether the job has been automatically set failed...",
             "Checking whether the job has any retries left...",
             "Checking whether the data set is complete...",
             "Checking whether the booking is still confirmed?",
@@ -9872,6 +9931,9 @@ mod tests {
             "Checking whether the job has failed revealed a timeout.",
             "Checking whether the job has been marked failed revealed a timeout.",
             "Checking why the job failed revealed a timeout.",
+            "Checking which error we got confirmed the diagnosis.",
+            "Checking what response we got revealed a timeout.",
+            "Checking whether the job was accidentally left blocked revealed a deadlock.",
             "Checking what changed uncovered three errors.",
             "Checking what changed failed with a timeout.",
             "Checking whether the job failed confirmed resource exhaustion.",
