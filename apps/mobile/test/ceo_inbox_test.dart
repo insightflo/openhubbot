@@ -36,6 +36,7 @@ class _TestInboxClient extends HubApiClient {
     required this.snapshot,
     CeoInboxSnapshot? inboxSnapshot,
     this.inboxError,
+    this.manualInboxResponses = false,
   }) : inboxSnapshot = inboxSnapshot ?? _emptyInbox(),
        super(
          baseUrl: 'https://inbox-test.example.test',
@@ -53,7 +54,10 @@ class _TestInboxClient extends HubApiClient {
   CeoInboxSnapshot inboxSnapshot;
   Object? inboxError;
   Object? snapshotError;
+  bool manualInboxResponses;
 
+  final List<Completer<CeoInboxSnapshot>> inboxCompleters =
+      <Completer<CeoInboxSnapshot>>[];
   final List<String?> inboxViewerIds = <String?>[];
   final List<int> inboxLimits = <int>[];
   final List<_DecisionCall> decisionCalls = <_DecisionCall>[];
@@ -74,6 +78,11 @@ class _TestInboxClient extends HubApiClient {
   }) async {
     inboxLimits.add(limit);
     inboxViewerIds.add(viewerId);
+    if (manualInboxResponses) {
+      final completer = Completer<CeoInboxSnapshot>();
+      inboxCompleters.add(completer);
+      return completer.future;
+    }
     final error = inboxError;
     if (error != null) throw error;
     return inboxSnapshot;
@@ -195,12 +204,14 @@ _createController({
   CeoInboxSnapshot? inboxSnapshot,
   Object? inboxError,
   AppLanguage language = AppLanguage.en,
+  bool manualInboxResponses = false,
 }) async {
   SharedPreferences.setMockInitialValues({});
   final client = _TestInboxClient(
     snapshot: snapshot,
     inboxSnapshot: inboxSnapshot,
     inboxError: inboxError,
+    manualInboxResponses: manualInboxResponses,
   );
   final controller = HubController(
     enableNotifications: false,
@@ -728,6 +739,57 @@ void main() {
     }
 
     test(
+      'unknown task statuses with past due_at never enter overdue Unblock',
+      () async {
+        final now = DateTime.now().toUtc();
+        final past = now.subtract(const Duration(days: 1)).toIso8601String();
+        final snapshot = _hubSnapshot(
+          tasks: [
+            TaskItem(
+              id: 601,
+              title: 'Archived task stays out',
+              status: 'archived',
+              assignees: const ['bot1'],
+              updatedAt: now.toIso8601String(),
+              dueAt: past,
+            ),
+            TaskItem(
+              id: 602,
+              title: 'Unknown status stays out',
+              status: 'unknown_status',
+              assignees: const ['bot1'],
+              updatedAt: now.toIso8601String(),
+              dueAt: past,
+            ),
+            TaskItem(
+              id: 603,
+              title: 'Explicit queued overdue control',
+              status: 'queued',
+              assignees: const ['bot1'],
+              updatedAt: now.toIso8601String(),
+              dueAt: past,
+            ),
+          ],
+        );
+        final fixture = await _createController(
+          snapshot: snapshot,
+          inboxError: HubApiException('missing', statusCode: 404),
+        );
+        addTearDown(fixture.controller.dispose);
+
+        await fixture.controller.refreshInbox();
+        final unblock = fixture.controller.inbox?.unblock ?? const [];
+        expect(unblock.map((item) => item.id), [603]);
+        expect(
+          unblock.any((item) => item.id == 601 || item.id == 602),
+          isFalse,
+          reason:
+              'fallback-to-queued coercion must never admit unrecognized statuses',
+        );
+      },
+    );
+
+    test(
       'auth, server, and network failures do not synthesize fallback',
       () async {
         final errors = <Object>[
@@ -754,6 +816,109 @@ void main() {
           );
           fixture.controller.dispose();
         }
+      },
+    );
+  });
+
+  group('overlapping inbox refresh ordering', () {
+    Future<void> flushInboxMicrotasks() async {
+      await Future<void>.microtask(() {});
+      await Future<void>.microtask(() {});
+    }
+
+    Future<({HubController controller, _TestInboxClient client})>
+    createManualFixture() async {
+      final fixture = await _createController(
+        snapshot: _widgetHubSnapshot(),
+        inboxSnapshot: _widgetInbox(),
+        manualInboxResponses: true,
+      );
+      addTearDown(fixture.controller.dispose);
+      expect(
+        fixture.client.inboxCompleters,
+        hasLength(1),
+        reason: 'connectActiveHub starts the pre-decision inbox request',
+      );
+      return fixture;
+    }
+
+    void trackInboxLoadingClears(
+      HubController controller,
+      List<int> badgeNotifications,
+    ) {
+      var wasInboxLoading = controller.inboxLoading;
+      controller.addListener(() {
+        final loading = controller.inboxLoading;
+        if (wasInboxLoading && !loading) {
+          badgeNotifications.add(controller.inboxActionCount);
+        }
+        wasInboxLoading = loading;
+      });
+    }
+
+    Future<void> decideAndExpectPostRequests(
+      _TestInboxClient client,
+      HubController controller,
+    ) async {
+      await controller.decideApproval(42, decision: 'approved');
+      expect(
+        client.inboxCompleters,
+        hasLength(3),
+        reason:
+            'refresh() and the successful decision both start post-decision inbox requests',
+      );
+    }
+
+    test(
+      'slow pre-decision response cannot overwrite fast post-decision inbox',
+      () async {
+        final fixture = await createManualFixture();
+        await decideAndExpectPostRequests(fixture.client, fixture.controller);
+
+        final badgeNotifications = <int>[];
+        trackInboxLoadingClears(fixture.controller, badgeNotifications);
+
+        fixture.client.inboxCompleters[2].complete(_emptyInbox());
+        await flushInboxMicrotasks();
+        fixture.client.inboxCompleters[0].complete(_widgetInbox());
+        fixture.client.inboxCompleters[1].complete(_emptyInbox());
+        await flushInboxMicrotasks();
+
+        expect(fixture.controller.inbox?.decide, isEmpty);
+        expect(fixture.controller.inbox?.counts.totalAction, 0);
+        expect(
+          fixture.controller.inboxActionCount,
+          0,
+          reason: 'the decided card must stay removed',
+        );
+        expect(badgeNotifications, [0]);
+      },
+    );
+
+    test(
+      'latest post-decision response still notifies when first response finishes first',
+      () async {
+        final fixture = await createManualFixture();
+        await decideAndExpectPostRequests(fixture.client, fixture.controller);
+
+        final badgeNotifications = <int>[];
+        trackInboxLoadingClears(fixture.controller, badgeNotifications);
+
+        fixture.client.inboxCompleters[0].complete(_widgetInbox());
+        await flushInboxMicrotasks();
+        fixture.client.inboxCompleters[2].complete(_emptyInbox());
+        fixture.client.inboxCompleters[1].complete(_emptyInbox());
+        await flushInboxMicrotasks();
+
+        expect(fixture.controller.inbox?.decide, isEmpty);
+        expect(fixture.controller.inbox?.counts.totalAction, 0);
+        expect(fixture.controller.inboxActionCount, 0);
+        expect(
+          badgeNotifications,
+          [0],
+          reason:
+              'the newest completion must clear loading and notify even when an older response finished first',
+        );
       },
     );
   });
@@ -988,11 +1153,20 @@ void main() {
     );
 
     testWidgets(
-      '360x640 1.3x AppBar has no overflow in normal and error states across light and dark',
+      '360x640 1.3x AppBar keeps inbox and error-only Reconnect visible without overflow',
       (tester) async {
         tester.view.physicalSize = const Size(360, 640);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
+
+        final inboxInAppBar = find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byKey(const Key('home-ceo-inbox-btn')),
+        );
+        final reconnectInAppBar = find.descendant(
+          of: find.byType(AppBar),
+          matching: find.byKey(const Key('home-reconnect-btn')),
+        );
 
         for (final mode in [ThemeMode.light, ThemeMode.dark]) {
           for (final errorState in [false, true]) {
@@ -1011,6 +1185,8 @@ void main() {
               isNull,
               reason: 'normal AppBar overflow in $mode',
             );
+            expect(inboxInAppBar, findsOneWidget);
+            expect(reconnectInAppBar, findsNothing);
 
             if (errorState) {
               fixture.client.snapshotError = HubApiException(
@@ -1024,6 +1200,17 @@ void main() {
                 fixture.controller.connectionState,
                 HubConnectionState.error,
               );
+              expect(inboxInAppBar, findsOneWidget);
+              expect(reconnectInAppBar, findsOneWidget);
+              expect(
+                tester
+                    .widget<IconButton>(reconnectInAppBar)
+                    .onPressed,
+                isNotNull,
+                reason: 'Reconnect must remain tappable at 360px',
+              );
+              await tester.tap(reconnectInAppBar);
+              await tester.pump();
             }
             expect(
               tester.takeException(),

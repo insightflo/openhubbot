@@ -506,6 +506,8 @@ class HubController extends ChangeNotifier {
   bool _inboxLoading = false;
   bool get inboxLoading => _inboxLoading;
 
+  int _inboxRequestGen = 0;
+
   int get inboxActionCount =>
       _inbox?.counts.totalAction ?? (pendingApprovals.length + reviewTaskCount);
 
@@ -2442,6 +2444,7 @@ class HubController extends ChangeNotifier {
   }
 
   void disconnect() {
+    _inboxRequestGen++;
     if (_backgroundAlertsEnabled || _backgroundSyncKey != null) {
       _backgroundSyncKey = null;
       unawaited(_backgroundAlertService.stop());
@@ -3967,6 +3970,7 @@ class HubController extends ChangeNotifier {
   Future<void> connectActiveHub() async {
     final hub = activeHub;
     if (hub == null) return;
+    _inboxRequestGen++;
     unawaited(_ensureNotificationPermissionOnce());
     await _syncBackgroundAlerts();
     final epoch = ++_connectionEpoch;
@@ -4057,18 +4061,20 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> refreshInbox({bool silent = true}) async {
+    final gen = ++_inboxRequestGen;
     final client = _client;
     final epoch = _connectionEpoch;
     if (client == null) return;
     final viewerId = mePeer?.id.trim();
-    var didNotifyLoading = false;
     if (!_inboxLoading) {
       _inboxLoading = true;
-      didNotifyLoading = true;
       notifyListeners();
     }
 
-    bool isCurrent() => epoch == _connectionEpoch && identical(client, _client);
+    bool isCurrent() =>
+        gen == _inboxRequestGen &&
+        epoch == _connectionEpoch &&
+        identical(client, _client);
 
     try {
       final snapshot = await client.fetchInbox(
@@ -4102,10 +4108,8 @@ class HubController extends ChangeNotifier {
       if (!silent) rethrow;
     } finally {
       if (isCurrent()) {
-        if (_inboxLoading || didNotifyLoading) {
-          _inboxLoading = false;
-          notifyListeners();
-        }
+        _inboxLoading = false;
+        notifyListeners();
       }
     }
   }
@@ -6409,6 +6413,7 @@ PEERS_BIN="\$(command -v peers || echo "\$HOME/.local/bin/peers")" &&
   void dispose() {
     _disposed = true;
     _connectionEpoch++;
+    _inboxRequestGen++;
     _playUpdateDownloadedSub?.cancel();
     _localSttProgressSub?.cancel();
     if (_ownsPlayStoreUpdateService) {

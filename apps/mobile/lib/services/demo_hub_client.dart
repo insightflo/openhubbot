@@ -1764,13 +1764,14 @@ class DemoHubApiClient extends HubApiClient {
 
     final unblockAll = <CeoInboxUnblockItem>[];
     for (final task in _tasks) {
-      final status = normalizeTaskStatusForInbox(task.status);
-      if (status == 'done') continue;
+      final rawStatus = task.status.trim().toLowerCase();
+      final status = recognizedTaskStatusForInbox(rawStatus);
+      if (status == null || status == 'done') continue;
       final isReview = status == 'review';
       final dueRaw = task.dueAt?.trim() ?? '';
       final due = dueRaw.isEmpty ? null : DateTime.tryParse(dueRaw);
       final isOverdue =
-          (status == 'queued' || status == 'in_progress') &&
+          (rawStatus == 'queued' || rawStatus == 'in_progress') &&
           due != null &&
           due.isBefore(now);
       if (!isReview && !isOverdue) continue;

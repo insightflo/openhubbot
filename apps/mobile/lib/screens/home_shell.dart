@@ -1246,16 +1246,28 @@ class _HomeShellState extends State<HomeShell> {
                   onPressed: _openGlobalSearchSheet,
                 ),
               ),
-              if (c.connectionState == HubConnectionState.error &&
-                  constraints.maxWidth >= 420)
+              if (c.connectionState == HubConnectionState.error)
                 IconButton(
+                  key: const Key('home-reconnect-btn'),
                   style: IconButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
+                    minimumSize: constraints.maxWidth < 420
+                        ? const Size(40, 48)
+                        : const Size(48, 48),
+                    padding: constraints.maxWidth < 420
+                        ? EdgeInsets.zero
+                        : null,
+                    visualDensity: constraints.maxWidth < 420
+                        ? VisualDensity.compact
+                        : VisualDensity.standard,
+                    tapTargetSize: constraints.maxWidth < 420
+                        ? MaterialTapTargetSize.shrinkWrap
+                        : MaterialTapTargetSize.padded,
                   ),
                   tooltip: s.t('다시 연결', 'Reconnect'),
-                  icon: const KubaiDuoIcon(KubaiIconName.refresh, size: 21),
+                  icon: KubaiDuoIcon(
+                    KubaiIconName.refresh,
+                    size: constraints.maxWidth < 420 ? 19 : 21,
+                  ),
                   onPressed: c.connectActiveHub,
                 ),
             ],
