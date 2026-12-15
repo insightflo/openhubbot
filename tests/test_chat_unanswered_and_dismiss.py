@@ -310,9 +310,22 @@ class ChatUnansweredAndDismissStaticTests(unittest.TestCase):
         mobile_actions = self.html[mobile_start:mobile_end]
         self.assertIn("position:absolute", mobile_actions)
         self.assertIn("z-index:6", mobile_actions)
-        self.assertIn("top:calc(100% + 2px)", mobile_actions)
+        self.assertIn("bottom:calc(100% + 2px)", mobile_actions)
+        self.assertIn("top:auto", mobile_actions)
+        self.assertNotIn("top:calc(100% + 2px)", mobile_actions)
         self.assertIn(".kt-row.left .kt-bubble-acts:not(.msg-doc-actions){left:0;right:auto}", mobile_actions)
+        self.assertIn(
+            ".kt-row:hover .kt-bubble-wrap:not(:hover):not(:focus-within)>.kt-bubble-acts:not(.msg-doc-actions),",
+            mobile_actions,
+        )
+        self.assertIn(
+            ".kt-row:focus-within .kt-bubble-wrap:not(:hover):not(:focus-within)>.kt-bubble-acts:not(.msg-doc-actions){opacity:0;pointer-events:none}",
+            mobile_actions,
+        )
+        self.assertIn(".kt-row:hover:has(.kt-act-btn.tts-playing)", mobile_actions)
+        self.assertIn(".kt-row:focus-within:has(.kt-act-btn.tts-playing)", mobile_actions)
         self.assertNotIn("transition", mobile_actions)
+        self.assertIn(".ktm-log,.ktm-log.density-compact{padding-top:34px}", self.html)
         self.assertIn(".kt-unans-row{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px;max-width:100%}", self.html)
         self.assertIn(".kt-row.left .kt-unans-row{justify-content:flex-start;align-self:flex-start}", self.html)
         self.assertIn(".kt-opt-meta{display:inline-flex;flex-direction:row;align-items:center;gap:6px;flex-wrap:wrap;justify-content:flex-end;margin-top:4px;max-width:100%", self.html)
@@ -750,130 +763,265 @@ function connectWs(url) {
   });
 }
 
-const EVAL_MEASURE = `(() => {
-  const dlg = document.getElementById('messengerDialog');
-  if (!dlg.open) dlg.showModal();
-  const log = document.getElementById('ktmLog');
-  const TEXT = '다시 조사하고 알려줘. 최근 트렌드가 뭔지';
-  const LONG_TEXT = '다시 조사하고 알려줘. 최근 트렌드가 뭔지 꼼꼼하게 정리해서 빠짐없이 길게 설명해줘.';
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
 
-  function makeEl(tag, className, txt) {
-    const n = document.createElement(tag);
-    if (className) n.className = className;
-    if (txt != null) n.textContent = txt;
-    return n;
-  }
-  function rect(n) {
-    const r = n.getBoundingClientRect();
-    return { top: r.top, right: r.right, bottom: r.bottom, left: r.left, width: r.width, height: r.height };
-  }
-  function fullActs() {
-    const acts = makeEl('div', 'kt-bubble-acts');
-    for (const label of ['↩ 답장', '복사', '⭐', '🔊', '📌', '▦']) {
-      const btn = makeEl('button', 'kt-act-btn', label);
-      btn.type = 'button';
-      acts.appendChild(btn);
-    }
-    return acts;
-  }
-  function standardRow(direction, body, withBadge) {
-    const row = makeEl('div', 'kt-row ' + direction + ' first');
-    if (direction === 'left') row.appendChild(makeEl('div', 'kt-avatar', 'G'));
-    const col = makeEl('div', 'kt-col');
-    const wrap = makeEl('div', 'kt-bubble-wrap');
-    const bubble = makeEl('article', 'kt-bubble selectable', body);
-    const meta = makeEl('div', 'kt-meta');
-    meta.appendChild(makeEl('time', 'kt-time', '오후 9:12'));
-    wrap.append(bubble, meta, fullActs());
-    col.appendChild(wrap);
-    let unans = null;
-    if (withBadge) {
-      unans = makeEl('div', 'kt-unans-row');
-      unans.appendChild(makeEl('span', 'badge unanswered-pill', '수신됨 · 봇 답장 대기 9095분'));
-      const clear = makeEl('button', 'kt-unans-clear-btn', '해제');
-      clear.type = 'button';
-      unans.appendChild(clear);
-      col.appendChild(unans);
-    }
-    row.appendChild(col);
-    log.appendChild(row);
-    return { row, bubble, unans };
-  }
-  function failedRow() {
-    const row = makeEl('div', 'kt-row right first failed');
-    const col = makeEl('div', 'kt-col');
-    const wrap = makeEl('div', 'kt-bubble-wrap');
-    const bubble = makeEl('article', 'kt-bubble', LONG_TEXT);
-    wrap.appendChild(bubble);
-    const meta = makeEl('div', 'kt-meta kt-opt-meta');
-    meta.appendChild(makeEl('span', 'kt-opt-err', '전송 실패: 네트워크 연결이 잠시 끊겨 메시지를 서버에 전달하지 못했습니다'));
-    const retry = makeEl('button', 'kt-opt-btn retry', '재시도');
-    retry.type = 'button';
-    const discard = makeEl('button', 'kt-opt-btn discard', '✕ 삭제');
-    discard.type = 'button';
-    meta.append(retry, discard);
-    col.append(wrap, meta);
-    row.appendChild(col);
-    log.appendChild(row);
-    return { row, bubble, meta };
-  }
-  function measureStandard(x) {
-    const br = rect(x.bubble);
-    const out = {
-      bubbleWidth: br.width,
-      bubbleHeight: br.height,
-      bubbleBottom: br.bottom,
-      scrollWidth: document.documentElement.scrollWidth,
-      clientWidth: document.documentElement.clientWidth,
-    };
-    if (x.unans) {
-      const ur = rect(x.unans);
-      out.unans = {
-        top: ur.top,
-        width: ur.width,
-        parentClass: x.unans.parentElement.className,
-        insideMeta: Boolean(x.unans.closest('.kt-meta')),
-      };
-    }
-    return out;
-  }
-  function measureFailed(x) {
-    const br = rect(x.bubble);
-    const mr = rect(x.meta);
-    return {
-      bubbleWidth: br.width,
-      bubbleHeight: br.height,
-      bubbleBottom: br.bottom,
-      optMetaTop: mr.top,
-      optMetaWidth: mr.width,
-      optMetaParentClass: x.meta.parentElement.className,
-      optMetaInsideWrap: Boolean(x.meta.closest('.kt-bubble-wrap')),
-      scrollWidth: document.documentElement.scrollWidth,
-      clientWidth: document.documentElement.clientWidth,
-    };
-  }
+function setupExpression(theme) {
+  return `(() => {
+    const theme = ${JSON.stringify(theme)};
+    const dlg = document.getElementById('messengerDialog');
+    if (!dlg.open) dlg.showModal();
+    const log = document.getElementById('ktmLog');
+    const TEXT = '다시 조사하고 알려줘. 최근 트렌드가 뭔지';
+    const LONG_TEXT = '다시 조사하고 알려줘. 최근 트렌드가 뭔지 꼼꼼하게 정리해서 빠짐없이 길게 설명해줘.';
+    const REACTIONS = ['✅', '👀', '🔥', '❓'];
 
-  const results = {};
-  for (const theme of ['dark', 'light']) {
     document.documentElement.setAttribute('data-theme', theme);
     log.replaceChildren();
-    const badged = standardRow('right', TEXT, true);
-    const control = standardRow('right', TEXT, false);
-    const failed = failedRow();
-    const incoming = standardRow('left', TEXT, false);
-    results[theme] = {
-      badged: measureStandard(badged),
-      control: measureStandard(control),
-      failed: measureFailed(failed),
-      incoming: measureStandard(incoming),
+    log.scrollTop = 0;
+    window.scrollTo(0, 0);
+    window.__clickLog = [];
+    if (!window.__probeClickCapture) {
+      document.addEventListener('click', ev => {
+        const btn = ev.target && ev.target.closest ? ev.target.closest('button') : null;
+        window.__clickLog.push({
+          probeId: btn && btn.dataset ? (btn.dataset.probeId || '') : '',
+          className: btn ? String(btn.className) : '',
+          text: btn ? btn.textContent : '',
+        });
+      }, true);
+      window.__probeClickCapture = true;
+    }
+
+    function makeEl(tag, className, txt) {
+      const n = document.createElement(tag);
+      if (className) n.className = className;
+      if (txt != null) n.textContent = txt;
+      return n;
+    }
+    function rect(n) {
+      const r = n.getBoundingClientRect();
+      return { top: r.top, right: r.right, bottom: r.bottom, left: r.left, width: r.width, height: r.height };
+    }
+    function intersects(a, b) {
+      return a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top;
+    }
+    function rowEl(rowKey) {
+      return document.querySelector('.kt-row[data-row-key="' + rowKey + '"]');
+    }
+    function fullActs(rowKey) {
+      const acts = makeEl('div', 'kt-bubble-acts');
+      const defs = [
+        ['reply', '↩ 답장'],
+        ['copy', '복사'],
+        ['bookmark', '⭐'],
+        ['speak', '🔊'],
+        ['pin', '📌'],
+        ['split', '▦'],
+      ];
+      for (const def of defs) {
+        const btn = makeEl('button', 'kt-act-btn' + (def[0] === 'speak' ? ' kt-speak-btn' : ''), def[1]);
+        btn.type = 'button';
+        btn.dataset.probeId = rowKey + ':act-' + def[0];
+        acts.appendChild(btn);
+      }
+      return acts;
+    }
+    function reactRow(rowKey) {
+      const rr = makeEl('div', 'kt-react-row');
+      rr.setAttribute('role', 'group');
+      rr.setAttribute('aria-label', '빠른 반응');
+      REACTIONS.forEach((emoji, idx) => {
+        const btn = makeEl('button', 'kt-react-chip', emoji);
+        btn.type = 'button';
+        btn.dataset.reactEmoji = emoji;
+        btn.dataset.probeId = rowKey + ':react-' + idx;
+        btn.setAttribute('aria-pressed', 'false');
+        rr.appendChild(btn);
+      });
+      return rr;
+    }
+    function standardRow(direction, rowKey, body, withBadge) {
+      const row = makeEl('div', 'kt-row ' + direction + ' first');
+      row.dataset.rowKey = rowKey;
+      if (direction === 'left') row.appendChild(makeEl('div', 'kt-avatar', 'G'));
+      const col = makeEl('div', 'kt-col');
+      const wrap = makeEl('div', 'kt-bubble-wrap');
+      const bubble = makeEl('article', 'kt-bubble selectable', body);
+      bubble.dataset.probeId = rowKey + ':bubble';
+      const meta = makeEl('div', 'kt-meta');
+      meta.appendChild(makeEl('time', 'kt-time', '오후 9:12'));
+      wrap.append(bubble, meta, fullActs(rowKey));
+      col.appendChild(wrap);
+      if (withBadge) {
+        const unans = makeEl('div', 'kt-unans-row');
+        unans.appendChild(makeEl('span', 'badge unanswered-pill', '수신됨 · 봇 답장 대기 9095분'));
+        const clear = makeEl('button', 'kt-unans-clear-btn', '해제');
+        clear.type = 'button';
+        clear.dataset.probeId = rowKey + ':clear';
+        unans.appendChild(clear);
+        col.appendChild(unans);
+      }
+      col.appendChild(reactRow(rowKey));
+      row.appendChild(col);
+      log.appendChild(row);
+      return row;
+    }
+    function failedRow() {
+      const row = makeEl('div', 'kt-row right first failed');
+      row.dataset.rowKey = 'failed';
+      const col = makeEl('div', 'kt-col');
+      const wrap = makeEl('div', 'kt-bubble-wrap');
+      const bubble = makeEl('article', 'kt-bubble', LONG_TEXT);
+      wrap.appendChild(bubble);
+      const meta = makeEl('div', 'kt-meta kt-opt-meta');
+      meta.appendChild(makeEl('span', 'kt-opt-err', '전송 실패: 네트워크 연결이 잠시 끊겨 메시지를 서버에 전달하지 못했습니다'));
+      const retry = makeEl('button', 'kt-opt-btn retry', '재시도');
+      retry.type = 'button';
+      const discard = makeEl('button', 'kt-opt-btn discard', '✕ 삭제');
+      discard.type = 'button';
+      meta.append(retry, discard);
+      col.append(wrap, meta);
+      row.appendChild(col);
+      log.appendChild(row);
+      return row;
+    }
+
+    standardRow('right', 'badged', TEXT, true);
+    standardRow('right', 'control', TEXT, false);
+    failedRow();
+    standardRow('left', 'incoming', TEXT, false);
+
+    function measureStandard(row) {
+      const bubble = row.querySelector('.kt-bubble');
+      const br = rect(bubble);
+      const out = {
+        bubbleWidth: br.width,
+        bubbleHeight: br.height,
+        bubbleBottom: br.bottom,
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      };
+      const unans = row.querySelector('.kt-unans-row');
+      if (unans) {
+        const ur = rect(unans);
+        out.unans = {
+          top: ur.top,
+          width: ur.width,
+          parentClass: unans.parentElement.className,
+          insideMeta: Boolean(unans.closest('.kt-meta')),
+        };
+      }
+      return out;
+    }
+    function measureFailed(row) {
+      const bubble = row.querySelector('.kt-bubble');
+      const meta = row.querySelector('.kt-opt-meta');
+      const br = rect(bubble);
+      const mr = rect(meta);
+      return {
+        bubbleWidth: br.width,
+        bubbleHeight: br.height,
+        bubbleBottom: br.bottom,
+        optMetaTop: mr.top,
+        optMetaWidth: mr.width,
+        optMetaParentClass: meta.parentElement.className,
+        optMetaInsideWrap: Boolean(meta.closest('.kt-bubble-wrap')),
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+      };
+    }
+    window.__probeMeasureBase = function() {
+      return {
+        badged: measureStandard(rowEl('badged')),
+        control: measureStandard(rowEl('control')),
+        failed: measureFailed(rowEl('failed')),
+        incoming: measureStandard(rowEl('incoming')),
+      };
     };
-  }
-  return {
-    clientWidth: document.documentElement.clientWidth,
-    innerWidth: window.innerWidth,
-    themes: results,
-  };
-})()`;
+    window.__probeActsState = function(rowKey) {
+      const row = rowEl(rowKey);
+      const acts = row.querySelector('.kt-bubble-acts:not(.msg-doc-actions)');
+      const bubble = row.querySelector('.kt-bubble');
+      const cs = getComputedStyle(acts);
+      const ar = rect(acts);
+      const br = rect(bubble);
+      const lr = rect(log);
+      const unans = row.querySelector('.kt-unans-row');
+      const react = row.querySelector('.kt-react-row');
+      const allIntersections = Array.from(document.querySelectorAll('.kt-unans-row,.kt-react-row'))
+        .filter(n => intersects(ar, rect(n))).length;
+      return {
+        opacity: cs.opacity,
+        pointerEvents: cs.pointerEvents,
+        rect: ar,
+        bubbleRect: br,
+        insideHorizontalViewport: ar.left >= 0 && ar.right <= window.innerWidth,
+        sameRowUnansIntersects: unans ? intersects(ar, rect(unans)) : false,
+        sameRowReactIntersects: react ? intersects(ar, rect(react)) : false,
+        anyControlIntersections: allIntersections,
+        logTop: lr.top,
+        logBottom: lr.bottom,
+        withinLogVertical: ar.top >= lr.top && ar.bottom <= lr.bottom,
+        scrollWidth: document.documentElement.scrollWidth,
+        clientWidth: document.documentElement.clientWidth,
+        innerWidth: window.innerWidth,
+      };
+    };
+    window.__probeTargetInfo = function(probeId) {
+      const el = document.querySelector('[data-probe-id="' + probeId + '"]');
+      if (!el) return { exists: false };
+      const r = rect(el);
+      const cx = r.left + r.width / 2;
+      const cy = r.top + r.height / 2;
+      const hit = document.elementFromPoint(cx, cy);
+      const hitBtn = hit && hit.closest ? hit.closest('button') : null;
+      const row = el.closest('.kt-row');
+      const rowKey = row && row.dataset ? row.dataset.rowKey : '';
+      const active = document.activeElement;
+      return {
+        exists: true,
+        probeId,
+        rowKey,
+        cx,
+        cy,
+        rect: r,
+        hitProbeId: hitBtn && hitBtn.dataset ? (hitBtn.dataset.probeId || '') : '',
+        hitClassName: hitBtn ? String(hitBtn.className) : '',
+        hitIsTarget: hitBtn === el,
+        activeProbeId: active && active.dataset ? (active.dataset.probeId || '') : '',
+        acts: rowKey ? window.__probeActsState(rowKey) : null,
+      };
+    };
+    window.__probeBubbleInfo = function(rowKey) {
+      const row = rowEl(rowKey);
+      const bubble = row.querySelector('.kt-bubble');
+      const r = rect(bubble);
+      return { cx: r.left + r.width / 2, cy: r.top + r.height / 2, rect: r };
+    };
+    window.__probeFocus = function(probeId) {
+      const el = document.querySelector('[data-probe-id="' + probeId + '"]');
+      if (!el) return false;
+      el.focus();
+      return document.activeElement === el;
+    };
+    window.__probeSetTtsPlaying = function(rowKey) {
+      const row = rowEl(rowKey);
+      const btn = row.querySelector('.kt-speak-btn');
+      btn.classList.add('tts-playing');
+      return btn.classList.contains('tts-playing');
+    };
+    window.__probeResetClicks = function() {
+      window.__clickLog.length = 0;
+      return true;
+    };
+    window.__probeClicks = function() {
+      return window.__clickLog.slice();
+    };
+    return true;
+  })()`;
+}
 
 (async () => {
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ktm-bubble-cdp-'));
@@ -895,22 +1043,150 @@ const EVAL_MEASURE = `(() => {
     }, sessionId);
     await cdp.send('Page.navigate', { url: htmlUrl }, sessionId);
     for (let i = 0; i < 40; i++) {
-      const ready = await cdp.send('Runtime.evaluate', {
-        expression: 'document.readyState === "complete" && !!document.getElementById("ktmLog")',
+      const ready = await evalExpr('document.readyState === "complete" && !!document.getElementById("ktmLog")');
+      if (ready) break;
+      await sleep(50);
+    }
+
+    async function evalExpr(expression) {
+      const res = await cdp.send('Runtime.evaluate', {
+        expression,
         returnByValue: true,
       }, sessionId);
-      if (ready.result && ready.result.value) break;
-      await new Promise(r => setTimeout(r, 50));
+      if (res.exceptionDetails) {
+        throw new Error('Evaluation failed: ' + JSON.stringify(res.exceptionDetails));
+      }
+      return res.result ? res.result.value : undefined;
     }
-    const evalRes = await cdp.send('Runtime.evaluate', {
-      expression: EVAL_MEASURE,
-      returnByValue: true,
-    }, sessionId);
-    if (evalRes.exceptionDetails) {
-      throw new Error('Measure evaluation failed: ' + JSON.stringify(evalRes.exceptionDetails));
+    async function mouseMove(x, y) {
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'none' }, sessionId);
+    }
+    async function mouseClickAtCurrent(x, y) {
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1 }, sessionId);
+      await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
+    }
+    async function tap(x, y) {
+      await cdp.send('Input.synthesizeTapGesture', { x, y, tapCount: 1 }, sessionId);
+    }
+    async function setupTheme(theme) {
+      await mouseMove(2, 2);
+      await evalExpr(setupExpression(theme));
+      await sleep(30);
+    }
+    async function targetInfo(probeId) {
+      return evalExpr('window.__probeTargetInfo(' + JSON.stringify(probeId) + ')');
+    }
+    async function actsState(rowKey) {
+      return evalExpr('window.__probeActsState(' + JSON.stringify(rowKey) + ')');
+    }
+    async function clicks() {
+      return evalExpr('window.__probeClicks()');
+    }
+    async function resetClicks() {
+      await evalExpr('window.__probeResetClicks()');
+    }
+
+    const targets = [];
+    for (const rowKey of ['badged', 'control', 'incoming']) {
+      if (rowKey === 'badged') targets.push({ rowKey, probeId: 'badged:clear', kind: 'clear' });
+      for (let i = 0; i < 4; i++) targets.push({ rowKey, probeId: rowKey + ':react-' + i, kind: 'react' });
+    }
+
+    async function runMouse(theme, target) {
+      await setupTheme(theme);
+      let info = await targetInfo(target.probeId);
+      await mouseMove(info.cx, info.cy);
+      await sleep(70);
+      info = await targetInfo(target.probeId);
+      await resetClicks();
+      await mouseClickAtCurrent(info.cx, info.cy);
+      await sleep(80);
+      return { info, clicks: await clicks() };
+    }
+    async function runKeyboard(theme, target) {
+      await setupTheme(theme);
+      await evalExpr('window.__probeFocus(' + JSON.stringify(target.probeId) + ')');
+      await sleep(40);
+      return { info: await targetInfo(target.probeId), clicks: [] };
+    }
+    async function runColdTap(theme, target) {
+      await setupTheme(theme);
+      const before = await targetInfo(target.probeId);
+      await resetClicks();
+      await tap(before.cx, before.cy);
+      await sleep(100);
+      return { info: before, clicks: await clicks(), after: await targetInfo(target.probeId) };
+    }
+    async function runStickyTap(theme, target) {
+      await setupTheme(theme);
+      const bubble = await evalExpr('window.__probeBubbleInfo(' + JSON.stringify(target.rowKey) + ')');
+      await tap(bubble.cx, bubble.cy);
+      await sleep(110);
+      const revealed = await actsState(target.rowKey);
+      const info = await targetInfo(target.probeId);
+      await resetClicks();
+      await tap(info.cx, info.cy);
+      await sleep(100);
+      return { revealed, info, clicks: await clicks(), after: await targetInfo(target.probeId) };
+    }
+    async function runRevealSuite(theme) {
+      const out = { hover: {}, focus: {}, tts: {}, sticky: {} };
+      for (const rowKey of ['badged', 'control', 'incoming']) {
+        await setupTheme(theme);
+        const bubble = await evalExpr('window.__probeBubbleInfo(' + JSON.stringify(rowKey) + ')');
+        await mouseMove(bubble.cx, bubble.cy);
+        await sleep(170);
+        out.hover[rowKey] = await actsState(rowKey);
+      }
+      for (const rowKey of ['badged', 'control', 'incoming']) {
+        await setupTheme(theme);
+        await evalExpr('window.__probeFocus(' + JSON.stringify(rowKey + ':act-reply') + ')');
+        await sleep(170);
+        out.focus[rowKey] = await actsState(rowKey);
+      }
+      for (const rowKey of ['badged', 'control']) {
+        await setupTheme(theme);
+        await evalExpr('window.__probeSetTtsPlaying(' + JSON.stringify(rowKey) + ')');
+        const react = await targetInfo(rowKey + ':react-0');
+        await mouseMove(react.cx, react.cy);
+        await sleep(170);
+        out.tts[rowKey] = await actsState(rowKey);
+      }
+      await setupTheme(theme);
+      const bubble = await evalExpr('window.__probeBubbleInfo("badged")');
+      await tap(bubble.cx, bubble.cy);
+      await sleep(170);
+      out.sticky.badged = await actsState('badged');
+      return out;
+    }
+
+    const output = { clientWidth: 0, innerWidth: 0, themes: {} };
+    for (const theme of ['dark', 'light']) {
+      await setupTheme(theme);
+      const base = await evalExpr('window.__probeMeasureBase()');
+      const viewport = await evalExpr('({ clientWidth: document.documentElement.clientWidth, innerWidth: window.innerWidth })');
+      output.clientWidth = viewport.clientWidth;
+      output.innerWidth = viewport.innerWidth;
+      const themeOut = Object.assign({}, base, {
+        reveal: await runRevealSuite(theme),
+        paths: { mouse: {}, keyboard: {}, coldTap: {}, stickyTap: {} },
+      });
+      for (const target of targets) {
+        themeOut.paths.mouse[target.probeId] = await runMouse(theme, target);
+      }
+      for (const target of targets) {
+        themeOut.paths.keyboard[target.probeId] = await runKeyboard(theme, target);
+      }
+      for (const target of targets) {
+        themeOut.paths.coldTap[target.probeId] = await runColdTap(theme, target);
+      }
+      for (const target of targets) {
+        themeOut.paths.stickyTap[target.probeId] = await runStickyTap(theme, target);
+      }
+      output.themes[theme] = themeOut;
     }
     ws.close();
-    console.log(JSON.stringify(evalRes.result.value));
+    console.log(JSON.stringify(output));
   } finally {
     if (proc) {
       try { proc.kill('SIGTERM'); } catch {}
@@ -924,6 +1200,7 @@ const EVAL_MEASURE = `(() => {
   process.exit(1);
 });
 """
+
 
 
 class ChatMobileBubbleGeometryBrowserTests(unittest.TestCase):
@@ -956,7 +1233,7 @@ class ChatMobileBubbleGeometryBrowserTests(unittest.TestCase):
                 capture_output=True,
                 text=True,
                 check=False,
-                timeout=30,
+                timeout=90,
             )
         if proc.returncode != 0:
             raise AssertionError(f"CDP mobile bubble harness failed (rc={proc.returncode}):\n{proc.stderr}")
