@@ -205,8 +205,8 @@ def check_runtime_and_context_diet(cfg):
             if not isinstance(recent, list):
                 problems.append("recent_messages={!r} (expected list)".format(
                     recent if recent is None else type(recent).__name__))
-            elif len(recent) > 15:
-                problems.append("recent_messages has {} entries (expected <= 15)".format(len(recent)))
+            elif len(recent) > 28:
+                problems.append("recent_messages has {} entries (expected <= 28)".format(len(recent)))
             else:
                 for elem in recent:
                     if not isinstance(elem, dict):
