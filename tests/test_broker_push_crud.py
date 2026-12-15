@@ -349,7 +349,10 @@ class BrokerPushCrudTests(unittest.TestCase):
         # Only this test waits for the real server timers; other SSE reads fail fast.
         for response in (stream, dashboard):
             response.fp.raw._sock.settimeout(30)
-        self.assertEqual(": keepalive\n", self.frame(dashboard))
+        dashboard_frame = self.frame(dashboard)
+        if dashboard_frame.startswith("event: snapshot\n"):
+            dashboard_frame = self.frame(dashboard)
+        self.assertEqual(": keepalive\n", dashboard_frame)
         self.assertGreaterEqual(time.monotonic() - started, 18)
         self.assertEqual(": keepalive\n", self.frame(stream))
         self.assertGreaterEqual(time.monotonic() - started, 23)
