@@ -89,6 +89,8 @@ type State struct {
 	SawUserInput      bool
 	SawLocalUserInput bool
 	UserInputCount    int
+	HasMarkerLine     bool
+	MarkerLineIdx     int
 }
 
 // Tracker reads local structured CLI transcripts across supported coding CLIs.

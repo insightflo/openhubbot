@@ -1248,3 +1248,257 @@ func TestAgyLocalFollowupAfterReplyNotAnchored(t *testing.T) {
 		t.Fatalf("local reply leaked into FinalReply: %q", st.FinalReply)
 	}
 }
+
+func TestAgyReprobeSiblingLocalInputBypassesThrottleAndAnchorsAtMarker(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work", "peers-bridge")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	realTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-real", ".system_generated", "logs", "transcript.jsonl")
+	siblingTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-sibling", ".system_generated", "logs", "transcript.jsonl")
+
+	// Real transcript has historical local USER_INPUT lines (0..5) before our marker at line 6.
+	writeJSONL(t, realTx, []map[string]any{
+		{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+		{"step_index": 2, "type": "USER_INPUT", "content": "어제 로컬 질문 1"},
+		{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "어제 로컬 답변 1"},
+		{"step_index": 4, "type": "USER_INPUT", "content": "어제 로컬 질문 2"},
+		{"step_index": 5, "type": "PLANNER_RESPONSE", "content": "어제 로컬 답변 2"},
+		{"step_index": 6, "type": "USER_INPUT", "content": "어제 로컬 질문 3"},
+	})
+	oldTime := time.Now().Add(-20 * time.Second)
+	_ = os.Chtimes(realTx, oldTime, oldTime)
+
+	// Sibling transcript is newer in the same workspace so SnapshotCursor pins it first.
+	writeJSONL(t, siblingTx, []map[string]any{
+		{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+	})
+
+	tracker := &Tracker{HomeDir: home}
+	cur := tracker.SnapshotCursor("agy", projDir, "")
+	if cur.Path != siblingTx {
+		t.Fatalf("initial SnapshotCursor pinned %q, want sibling %q", cur.Path, siblingTx)
+	}
+
+	marker := "[peers-bridge · CEO] 크로스 터미널 재탐색 검증"
+	// Warm the 1-second shouldReprobe throttle cache while marker hasn't flushed yet.
+	stWarm := tracker.Poll(cur, marker)
+	if stWarm.TurnStarted {
+		t.Fatalf("expected TurnStarted=false before flush, got %+v", stWarm)
+	}
+
+	// Sibling gets a local USER_INPUT right away (<1s after prior reprobe) while realTx flushes marker at line 6.
+	appendJSONL(t, siblingTx, []map[string]any{
+		{"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>\n형제 터미널 로컬 입력\n</USER_REQUEST>"},
+		{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "형제 비공개 답변"},
+	})
+	appendJSONL(t, realTx, []map[string]any{
+		{"step_index": 7, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + marker + "\n</USER_REQUEST>"},
+		{"step_index": 8, "type": "PLANNER_RESPONSE", "content": "실제 터미널 정상 답변"},
+	})
+
+	// Must bypass 1s throttle on wrong-file LocalUserInput and anchor reprobe at MarkerLineIdx=6.
+	st := tracker.Poll(cur, marker)
+	if !st.Found || !st.TurnStarted {
+		t.Fatalf("expected reprobed TurnStarted=true, got %+v", st)
+	}
+	if !st.HasMarkerLine || st.MarkerLineIdx != 6 {
+		t.Fatalf("expected HasMarkerLine=true MarkerLineIdx=6, got HasMarkerLine=%v MarkerLineIdx=%d", st.HasMarkerLine, st.MarkerLineIdx)
+	}
+	if st.NextCursor.Path != realTx {
+		t.Fatalf("NextCursor.Path = %q, want %q", st.NextCursor.Path, realTx)
+	}
+	if st.FinalReply != "실제 터미널 정상 답변" {
+		t.Fatalf("FinalReply = %q, want 실제 터미널 정상 답변", st.FinalReply)
+	}
+	if st.LocalUserInput || st.SawLocalUserInput {
+		t.Fatalf("historical lines before MarkerLineIdx must not poison local flags: %+v", st)
+	}
+	if st.UserInputCount != 1 {
+		t.Fatalf("UserInputCount = %d, want 1 (post-marker only): %+v", st.UserInputCount, st)
+	}
+
+	// SnapshotCursorForPath snapshots realTx directly even when siblingTx is newer.
+	now := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(siblingTx, now, now)
+	prefCur := tracker.SnapshotCursorForPath("antigravity", projDir, "", realTx)
+	if prefCur.Path != realTx || prefCur.CLI != "agy" || prefCur.LineCount != 8 || prefCur.LastEventID != "agy:8" {
+		t.Fatalf("unexpected SnapshotCursorForPath cursor: %+v", prefCur)
+	}
+}
+
+func TestAgyExplicitConversationIDLocalInputDoesNotReprobe(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work", "explicit-cid")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ownerCID := "cid-explicit-owner"
+	ownerTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", ownerCID, ".system_generated", "logs", "transcript.jsonl")
+	otherTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-other-session", ".system_generated", "logs", "transcript.jsonl")
+
+	writeJSONL(t, ownerTx, []map[string]any{
+		{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+	})
+
+	tracker := &Tracker{HomeDir: home}
+	cur := tracker.SnapshotCursor("agy", projDir, ownerCID)
+	if cur.Path != ownerTx || cur.ConversationID != ownerCID {
+		t.Fatalf("unexpected explicit cursor: %+v", cur)
+	}
+
+	marker := "[peers-bridge · CEO] 명시적 CID 프라이버시 확인"
+	appendJSONL(t, ownerTx, []map[string]any{
+		{"step_index": 2, "type": "USER_INPUT", "content": "로컬 비공개 입력"},
+		{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "로컬 비공개 답변"},
+	})
+	writeJSONL(t, otherTx, []map[string]any{
+		{"step_index": 1, "type": "USER_INPUT", "content": marker},
+		{"step_index": 2, "type": "PLANNER_RESPONSE", "content": "다른 세션 응답"},
+	})
+
+	st := tracker.Poll(cur, marker)
+	if !st.Found || !st.LocalUserInput {
+		t.Fatalf("explicit ConversationID must keep LocalUserInput=true, got %+v", st)
+	}
+	if st.TurnStarted || st.FinalReply != "" || st.NextCursor.Path != ownerTx {
+		t.Fatalf("explicit ConversationID must not reprobe to another file: %+v", st)
+	}
+}
+
+func TestAgyMarkerDiscoveryLargeTailManySiblingsAndEscapedJSON(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work", "large-tail")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Marker containing quotes, angle brackets, ampersand, and backslash (JSON-escaped in transcript).
+	markerLine := `[peers-bridge · CEO] inspect "cfg" <v1> & path\bin`
+	fullPrompt := markerLine + "\nsecond line"
+
+	realTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-real-big", ".system_generated", "logs", "transcript.jsonl")
+	// Add >60KB of multi-tool output AFTER USER_INPUT (exceeds old 32KB tail cap).
+	toolBlob := strings.Repeat("tool-output-chunk-", 3600) // ~64.8KB
+	writeJSONL(t, realTx, []map[string]any{
+		{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+		{"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + fullPrompt + "\n</USER_REQUEST>"},
+		{"step_index": 3, "type": "PLANNER_RESPONSE", "tool_calls": []any{map[string]any{"name": "run_command"}}},
+		{"step_index": 4, "type": "TOOL_RESULT", "content": toolBlob},
+		{"step_index": 5, "type": "PLANNER_RESPONSE", "content": "64KB 멀티툴 완료 응답"},
+	})
+	realTime := time.Now().Add(-30 * time.Second)
+	_ = os.Chtimes(realTx, realTime, realTime)
+
+	// Create 12 newer sibling transcripts (> old 8-candidate limit, <= new 32 limit).
+	for i := 0; i < 12; i++ {
+		sibTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-sib-"+itoa64(int64(i)), ".system_generated", "logs", "transcript.jsonl")
+		writeJSONL(t, sibTx, []map[string]any{
+			{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+		})
+		ts := time.Now().Add(-time.Duration(12-i) * time.Second)
+		_ = os.Chtimes(sibTx, ts, ts)
+	}
+
+	tracker := &Tracker{HomeDir: home}
+	// Initial snapshot pins one of the 12 newer siblings.
+	cur := tracker.SnapshotCursor("agy", projDir, "")
+	if cur.Path == realTx {
+		t.Fatalf("expected SnapshotCursor to pick a newer sibling first, got %q", cur.Path)
+	}
+
+	st := tracker.Poll(cur, fullPrompt)
+	if !st.Found || !st.TurnStarted || st.NextCursor.Path != realTx {
+		t.Fatalf("failed to discover realTx across 12 siblings + >60KB tail + escaped JSON: %+v", st)
+	}
+	if st.FinalReply != "64KB 멀티툴 완료 응답" {
+		t.Fatalf("FinalReply = %q, want 64KB 멀티툴 완료 응답", st.FinalReply)
+	}
+
+	// Verify Stage 3 fallback line scan when file > 512KB (partial first line skipped)
+	// and JSON writer does not HTML-escape '<' while escaping '"'.
+	hugeTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-huge-fallback", ".system_generated", "logs", "transcript.jsonl")
+	if err := os.MkdirAll(filepath.Dir(hugeTx), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hugePrefix := `{"step_index":1,"type":"TOOL_RESULT","content":"` + strings.Repeat("x", 560000) + `"}` + "\n"
+	// Manually write a JSON line with escaped quotes and unescaped '<'/'>' (as Python/Node emit).
+	rawUserLine := `{"step_index":2,"type":"USER_INPUT","content":"[peers-bridge · CEO] inspect \"cfg\" <v1> & path\\bin"}` + "\n"
+	if err := os.WriteFile(hugeTx, []byte(hugePrefix+rawUserLine), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !agyTailContainsMarker(hugeTx, markerLine, 524288) {
+		t.Fatalf("expected agyTailContainsMarker fallback scan to match raw JSON line in >512KB file")
+	}
+}
+
+func TestAgyTier1AuthoritativeCWDExactBoundaryMatch(t *testing.T) {
+	home := t.TempDir()
+	repoA := filepath.Join(home, "repo", "a")
+	repoAB := filepath.Join(home, "repo", "ab")
+	if err := os.MkdirAll(repoA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(repoAB, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	normA := normalizeCWD(repoA)
+
+	// 1. Oldest transcript: authoritative Command Working Directory: /repo/a.
+	txAuthoritative := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-auth-a", ".system_generated", "logs", "transcript.jsonl")
+	writeJSONL(t, txAuthoritative, []map[string]any{
+		{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Active Workspaces:\n- " + repoA + "\nCommand Working Directory: " + repoA + "\n"},
+	})
+	t1 := time.Now().Add(-30 * time.Second)
+	_ = os.Chtimes(txAuthoritative, t1, t1)
+
+	// 2. Newer sibling: incidental mention of /repo/a in a tool result (NOT an authoritative workspace decl).
+	txIncidental := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-incidental", ".system_generated", "logs", "transcript.jsonl")
+	writeJSONL(t, txIncidental, []map[string]any{
+		{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: /some/other/workspace"},
+		{"step_index": 2, "type": "TOOL_RESULT", "content": "inspected files in " + repoA + " earlier"},
+	})
+	t2 := time.Now().Add(-20 * time.Second)
+	_ = os.Chtimes(txIncidental, t2, t2)
+
+	// 3. Newest sibling: prefix-collision workspace /repo/ab in Active Workspaces and metadata.json "cwd".
+	txPrefixAB := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-prefix-ab", ".system_generated", "logs", "transcript.jsonl")
+	writeJSONL(t, txPrefixAB, []map[string]any{
+		{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Active Workspaces:\n- " + repoAB + "\nCommand Working Directory: " + repoAB + "\n"},
+	})
+	metaAB := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-prefix-ab", "metadata.json")
+	if err := os.WriteFile(metaAB, []byte(`{"cwd":"`+repoAB+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t3 := time.Now().Add(-10 * time.Second)
+	_ = os.Chtimes(txPrefixAB, t3, t3)
+
+	if agyTranscriptMatchesCWDAuthoritative(txPrefixAB, normA, repoA) {
+		t.Fatalf("Tier 1 must NOT prefix-match %q against %q", repoA, repoAB)
+	}
+	if agyTranscriptMatchesCWDAuthoritative(txIncidental, normA, repoA) {
+		t.Fatalf("Tier 1 must NOT match incidental tool-result mention of %q", repoA)
+	}
+	if !agyTranscriptMatchesCWDAuthoritative(txAuthoritative, normA, repoA) {
+		t.Fatalf("Tier 1 must match authoritative Command Working Directory / Active Workspaces for %q", repoA)
+	}
+
+	tracker := &Tracker{HomeDir: home}
+	cur := tracker.SnapshotCursor("agy", repoA, "")
+	if cur.Path != txAuthoritative {
+		t.Fatalf("SnapshotCursor(%q) = %q, want authoritative %q", repoA, cur.Path, txAuthoritative)
+	}
+
+	// Verify metadata.json exact "cwd" match works in Tier 1 while rejecting /repo/ab.
+	txMetaA := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-meta-a", ".system_generated", "logs", "transcript.jsonl")
+	writeJSONL(t, txMetaA, []map[string]any{{"step_index": 1, "type": "GENERIC", "content": "init"}})
+	metaA := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-meta-a", "metadata.json")
+	if err := os.WriteFile(metaA, []byte(`{"cwd": "`+repoA+`"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if !agyTranscriptMatchesCWDAuthoritative(txMetaA, normA, repoA) {
+		t.Fatalf("Tier 1 must match exact metadata.json cwd %q", repoA)
+	}
+}

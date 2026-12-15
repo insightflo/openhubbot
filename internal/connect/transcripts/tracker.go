@@ -2,6 +2,7 @@ package transcripts
 
 import (
 	"encoding/json"
+	"io"
 	"os"
 	"sort"
 	"strconv"
@@ -10,21 +11,9 @@ import (
 	"time"
 )
 
-// SnapshotCursor captures the baseline transcript position right before a new
-// prompt is sent to a CLI session.
-func (t *Tracker) SnapshotCursor(cliHint, cwd, conversationID string) Cursor {
-	now := time.Now()
-	normKind := NormalizeCLIKind(cliHint)
-	cid := strings.TrimSpace(conversationID)
-	cleanCWD := strings.TrimSpace(cwd)
-
-	resolvedKind, path := t.resolveSource(normKind, cid, cleanCWD, now, "")
-	if resolvedKind == "" {
-		resolvedKind = normKind
-	}
-
+func snapshotCursorForResolved(kind, path, cid, cleanCWD string, now time.Time) Cursor {
 	cur := Cursor{
-		CLI:            resolvedKind,
+		CLI:            kind,
 		Path:           path,
 		ConversationID: cid,
 		CWD:            cleanCWD,
@@ -55,6 +44,35 @@ func (t *Tracker) SnapshotCursor(cliHint, cwd, conversationID string) Cursor {
 		}
 	}
 	return cur
+}
+
+// SnapshotCursor captures the baseline transcript position right before a new
+// prompt is sent to a CLI session.
+func (t *Tracker) SnapshotCursor(cliHint, cwd, conversationID string) Cursor {
+	now := time.Now()
+	normKind := NormalizeCLIKind(cliHint)
+	cid := strings.TrimSpace(conversationID)
+	cleanCWD := strings.TrimSpace(cwd)
+
+	resolvedKind, path := t.resolveSource(normKind, cid, cleanCWD, now, "")
+	if resolvedKind == "" {
+		resolvedKind = normKind
+	}
+
+	return snapshotCursorForResolved(resolvedKind, path, cid, cleanCWD, now)
+}
+
+// SnapshotCursorForPath snapshots preferredPath directly when conversationID is
+// empty and preferredPath is an existing regular file for a recognized CLI;
+// otherwise it delegates to SnapshotCursor.
+func (t *Tracker) SnapshotCursorForPath(cliHint, cwd, conversationID, preferredPath string) Cursor {
+	cid := strings.TrimSpace(conversationID)
+	normKind := NormalizeCLIKind(cliHint)
+	pref := strings.TrimSpace(preferredPath)
+	if cid == "" && normKind != "" && pref != "" && isRegularFile(pref) {
+		return snapshotCursorForResolved(normKind, pref, cid, strings.TrimSpace(cwd), time.Now())
+	}
+	return t.SnapshotCursor(cliHint, cwd, conversationID)
 }
 
 type trackerReprobeCache struct {
@@ -102,6 +120,23 @@ func parseTranscriptByKind(kind, path string, cursor Cursor, promptMarker string
 	}
 }
 
+func reprobeTranscript(kind, path string, base Cursor, promptMarker string) State {
+	reprobeCursor := Cursor{
+		CLI:            kind,
+		Path:           path,
+		ConversationID: base.ConversationID,
+		CWD:            base.CWD,
+		SnapshotAt:     base.SnapshotAt,
+	}
+	reprobed := parseTranscriptByKind(kind, path, reprobeCursor, promptMarker)
+	if reprobed.Found && reprobed.TurnStarted && reprobed.HasMarkerLine && reprobed.MarkerLineIdx > 0 {
+		reprobeCursor.LineCount = reprobed.MarkerLineIdx
+		reprobeCursor.MessageCount = reprobed.MarkerLineIdx
+		reprobed = parseTranscriptByKind(kind, path, reprobeCursor, promptMarker)
+	}
+	return reprobed
+}
+
 // Poll inspects the CLI session transcript starting from cursor and returns
 // live progress, final reply, or local-user-input detection.
 func (t *Tracker) Poll(cursor Cursor, promptMarker string) State {
@@ -121,20 +156,14 @@ func (t *Tracker) Poll(cursor Cursor, promptMarker string) State {
 		if resolvedPath != "" && isRegularFile(resolvedPath) {
 			if origPath != "" && resolvedPath != origPath {
 				// Pinned file disappeared and a different candidate was found:
-				// re-resolve with zeroed offsets only when the candidate safely
-				// matches the promptMarker or explicit ConversationID.
+				// re-resolve with zeroed offsets (anchored at MarkerLineIdx once
+				// found) only when the candidate safely matches the promptMarker
+				// or explicit ConversationID.
 				reprobeKind := NormalizeCLIKind(resolvedKind)
 				if reprobeKind == "" {
 					reprobeKind = kind
 				}
-				reprobeCursor := Cursor{
-					CLI:            reprobeKind,
-					Path:           resolvedPath,
-					ConversationID: cursor.ConversationID,
-					CWD:            cursor.CWD,
-					SnapshotAt:     cursor.SnapshotAt,
-				}
-				reprobed := parseTranscriptByKind(reprobeKind, resolvedPath, reprobeCursor, promptMarker)
+				reprobed := reprobeTranscript(reprobeKind, resolvedPath, cursor, promptMarker)
 				if (hasMarker && reprobed.Found && reprobed.TurnStarted) ||
 					(!hasMarker && strings.TrimSpace(cursor.ConversationID) != "" && reprobed.Found) {
 					return reprobed
@@ -153,10 +182,13 @@ func (t *Tracker) Poll(cursor Cursor, promptMarker string) State {
 	}
 
 	st := parseTranscriptByKind(kind, path, cursor, promptMarker)
-	if !hasMarker || st.TurnStarted || st.LocalUserInput || strings.TrimSpace(st.FinalReply) != "" {
+	if !hasMarker || st.TurnStarted || strings.TrimSpace(st.FinalReply) != "" {
 		return st
 	}
-	if !isEmptyFile(path) && !t.shouldReprobe(path, promptMarker, time.Now()) {
+	if st.LocalUserInput && strings.TrimSpace(cursor.ConversationID) != "" {
+		return st
+	}
+	if !st.LocalUserInput && !isEmptyFile(path) && !t.shouldReprobe(path, promptMarker, time.Now()) {
 		return st
 	}
 
@@ -172,14 +204,7 @@ func (t *Tracker) Poll(cursor Cursor, promptMarker string) State {
 		return st
 	}
 
-	reprobeCursor := Cursor{
-		CLI:            resolvedKind,
-		Path:           resolvedPath,
-		ConversationID: cursor.ConversationID,
-		CWD:            cursor.CWD,
-		SnapshotAt:     cursor.SnapshotAt,
-	}
-	reprobed := parseTranscriptByKind(resolvedKind, resolvedPath, reprobeCursor, promptMarker)
+	reprobed := reprobeTranscript(resolvedKind, resolvedPath, cursor, promptMarker)
 	if reprobed.Found && reprobed.TurnStarted {
 		return reprobed
 	}
@@ -338,34 +363,40 @@ func sortPathsByMtimeDesc(paths []string) []string {
 }
 
 func readFileTail(path string, maxBytes int64) string {
+	tail, _ := readFileTailWithTruncated(path, maxBytes)
+	return tail
+}
+
+func readFileTailWithTruncated(path string, maxBytes int64) (string, bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return ""
+		return "", false
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil || fi.IsDir() {
-		return ""
+		return "", false
 	}
 	size := fi.Size()
 	if size == 0 {
-		return ""
+		return "", false
 	}
 	start := int64(0)
+	truncated := false
 	if maxBytes > 0 && size > maxBytes {
 		start = size - maxBytes
+		truncated = true
 	}
 	if start > 0 {
 		if _, err := f.Seek(start, 0); err != nil {
-			return ""
+			return "", false
 		}
 	}
-	buf := make([]byte, size-start)
-	n, err := f.Read(buf)
-	if err != nil && n == 0 {
-		return ""
+	data, err := io.ReadAll(io.LimitReader(f, size-start))
+	if err != nil && len(data) == 0 {
+		return "", false
 	}
-	return string(buf[:n])
+	return string(data), truncated
 }
 
 func readFileHead(path string, maxBytes int64) string {

@@ -625,6 +625,8 @@ type HerdrTranscriptState struct {
 	SawUserInput      bool
 	SawLocalUserInput bool
 	UserInputCount    int
+	HasMarkerLine     bool
+	MarkerLineIdx     int
 	Provider          string
 	NextCursorPath    string
 }
@@ -715,9 +717,11 @@ type HerdrAgent struct {
 	coalesceInjecting  bool
 	coalesceNotifyCh   chan struct{}
 	pendingFollowups   []herdrFollowup
-	lastSummary        string
-	lastActivityState  string
-	lastActivityDetail string
+	lastSummary             string
+	lastActivityState       string
+	lastActivityDetail      string
+	confirmedTranscriptPath string
+	confirmedTranscriptCLI  string
 }
 
 func (a *HerdrAgent) effectiveAlias() string {
@@ -794,6 +798,50 @@ func (a *HerdrAgent) resolvedCLI() string {
 	default:
 		return base
 	}
+}
+
+func (a *HerdrAgent) confirmedTranscriptPathFor(cli string) string {
+	if strings.TrimSpace(a.ConversationID) != "" {
+		return ""
+	}
+	wantCLI := HerdrNormalizeCLIKind(cli)
+	if wantCLI == "" {
+		wantCLI = HerdrNormalizeCLIKind(a.resolvedCLI())
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.confirmedTranscriptPath == "" {
+		return ""
+	}
+	if HerdrNormalizeCLIKind(a.confirmedTranscriptCLI) != wantCLI {
+		return ""
+	}
+	return a.confirmedTranscriptPath
+}
+
+func (a *HerdrAgent) rememberConfirmedTranscript(cli, path string) {
+	if strings.TrimSpace(a.ConversationID) != "" {
+		return
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return
+	}
+	normCLI := HerdrNormalizeCLIKind(cli)
+	if normCLI == "" {
+		normCLI = HerdrNormalizeCLIKind(a.resolvedCLI())
+	}
+	a.mu.Lock()
+	a.confirmedTranscriptPath = path
+	a.confirmedTranscriptCLI = normCLI
+	a.mu.Unlock()
+}
+
+func (a *HerdrAgent) clearConfirmedTranscript() {
+	a.mu.Lock()
+	a.confirmedTranscriptPath = ""
+	a.confirmedTranscriptCLI = ""
+	a.mu.Unlock()
 }
 
 func isSupportedBgWatchProvider(provider string) bool {
@@ -1439,10 +1487,21 @@ type herdrWaitOutcome struct {
 	cursorPath           string
 	timedOutStillWorking bool
 	localUserInput       bool
+	turnStarted          bool
+	hasMarkerLine        bool
+	markerLineIdx        int
 }
 
 type herdrTranscriptCursorPinner interface {
 	PinCursorPath(cursor any, path string) any
+}
+
+type herdrTranscriptCursorRebinder interface {
+	RebindCursorPath(cursor any, path string, lineIdx int, hasLineIdx bool) any
+}
+
+type herdrTranscriptPathSnapper interface {
+	SnapshotCursorForPath(cliHint, cwd, conversationID, preferredPath string) any
 }
 
 func pinHerdrTranscriptCursorPath(tracker HerdrTranscriptTracker, cursor any, path string) any {
@@ -1454,6 +1513,17 @@ func pinHerdrTranscriptCursorPath(tracker HerdrTranscriptTracker, cursor any, pa
 		return pinner.PinCursorPath(cursor, path)
 	}
 	return cursor
+}
+
+func rebindHerdrTranscriptCursorPath(tracker HerdrTranscriptTracker, cursor any, path string, lineIdx int, hasLineIdx bool) any {
+	path = strings.TrimSpace(path)
+	if tracker == nil || cursor == nil || path == "" {
+		return cursor
+	}
+	if rebinder, ok := tracker.(herdrTranscriptCursorRebinder); ok {
+		return rebinder.RebindCursorPath(cursor, path, lineIdx, hasLineIdx)
+	}
+	return pinHerdrTranscriptCursorPath(tracker, cursor, path)
 }
 
 // herdrWaitTimedOut reports whether a reply wait ended because the wait window
@@ -1510,6 +1580,11 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 
 	provider := ""
 	sawLocalInput := false
+	unconfirmedLocalSeen := false
+	cursorConfirmed := strings.TrimSpace(a.ConversationID) != ""
+	sawTurnStarted := false
+	markerLineIdx := 0
+	hasMarkerLine := false
 	transcriptPath := HerdrTranscriptCursorPath(txCursor)
 	pinTranscriptPath := func(path string) {
 		path = strings.TrimSpace(path)
@@ -1537,9 +1612,40 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 		if path == "" {
 			path = HerdrTranscriptCursorPath(st.NextCursor)
 		}
-		pinTranscriptPath(path)
-		if st.LocalUserInput || st.SawLocalUserInput {
-			sawLocalInput = true
+		if st.Found && st.TurnStarted {
+			sawTurnStarted = true
+			cursorConfirmed = true
+			unconfirmedLocalSeen = false
+			if st.HasMarkerLine {
+				hasMarkerLine = true
+				markerLineIdx = st.MarkerLineIdx
+			}
+			if path != "" && path != transcriptPath {
+				txCursor = rebindHerdrTranscriptCursorPath(a.Transcripts, txCursor, path, st.MarkerLineIdx, st.HasMarkerLine)
+				transcriptPath = HerdrTranscriptCursorPath(txCursor)
+				if transcriptPath == "" {
+					transcriptPath = path
+				}
+				sawLocalInput = st.LocalUserInput || st.SawLocalUserInput
+				a.rememberConfirmedTranscript(st.Provider, path)
+			} else if path != "" {
+				pinTranscriptPath(path)
+				a.rememberConfirmedTranscript(st.Provider, path)
+				if st.LocalUserInput || st.SawLocalUserInput {
+					sawLocalInput = true
+				}
+			} else if st.LocalUserInput || st.SawLocalUserInput {
+				sawLocalInput = true
+			}
+		} else {
+			pinTranscriptPath(path)
+			if st.LocalUserInput || st.SawLocalUserInput {
+				if cursorConfirmed {
+					sawLocalInput = true
+				} else {
+					unconfirmedLocalSeen = true
+				}
+			}
 		}
 		return st, st.Found
 	}
@@ -1554,7 +1660,12 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 			out.cursorPath = transcriptPath
 		}
 		out.timedOutStillWorking = out.timedOut && out.stillWorking
-		out.localUserInput = out.localUserInput || sawLocalInput
+		out.localUserInput = out.localUserInput || sawLocalInput || (unconfirmedLocalSeen && !cursorConfirmed)
+		out.turnStarted = out.turnStarted || sawTurnStarted
+		if hasMarkerLine && !out.hasMarkerLine {
+			out.hasMarkerLine = true
+			out.markerLineIdx = markerLineIdx
+		}
 		return out
 	}
 	finalTranscriptOutcome := func(st HerdrTranscriptState, nextCur any, screen string) herdrWaitOutcome {
@@ -1616,6 +1727,13 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 				nextCur := a.Transcripts.AdvanceCursor(txCursor, st)
 				return finalTranscriptOutcome(st, nextCur, lastScreen), true
 			}
+		}
+		if unconfirmedLocalSeen && !cursorConfirmed {
+			return decorateOutcome(herdrWaitOutcome{
+				timedOut:   false,
+				lastScreen: lastScreen,
+				nextCursor: txCursor,
+			}), true
 		}
 		// When postWaitMode skipped per-tick hc read in favor of direct
 		// transcript polling, run one final hc read fallback before giving up.
@@ -1694,17 +1812,49 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 				if st, ok := pollTranscript(); ok {
 					lastTx, hasLastTx = st, true
 					if st.LocalUserInput {
+						if cursorConfirmed || st.TurnStarted {
+							return decorateOutcome(herdrWaitOutcome{
+								timedOut:   waitTimedOut,
+								waitErr:    waitHardErr,
+								lastScreen: lastScreen,
+								nextCursor: a.Transcripts.AdvanceCursor(txCursor, st),
+							}), nil
+						}
+						if waitErr == nil && !waitTimedOut {
+							waitDone = nil
+							postWaitMode = true
+							postWaitTranscriptPolls = 0
+							postWaitSawTurnStarted = false
+							notePostWaitIdle()
+							continue
+						}
 						return decorateOutcome(herdrWaitOutcome{
 							timedOut:   waitTimedOut,
 							waitErr:    waitHardErr,
 							lastScreen: lastScreen,
-							nextCursor: a.Transcripts.AdvanceCursor(txCursor, st),
+							nextCursor: txCursor,
 						}), nil
 					}
 					if !st.IsWorking && strings.TrimSpace(st.FinalReply) != "" {
 						nextCur := a.Transcripts.AdvanceCursor(txCursor, st)
 						return finalTranscriptOutcome(st, nextCur, lastScreen), nil
 					}
+				}
+				if unconfirmedLocalSeen && !cursorConfirmed {
+					if waitErr == nil && !waitTimedOut {
+						waitDone = nil
+						postWaitMode = true
+						postWaitTranscriptPolls = 0
+						postWaitSawTurnStarted = false
+						notePostWaitIdle()
+						continue
+					}
+					return decorateOutcome(herdrWaitOutcome{
+						timedOut:   waitTimedOut,
+						waitErr:    waitHardErr,
+						lastScreen: lastScreen,
+						nextCursor: txCursor,
+					}), nil
 				}
 				after, readErr := a.Runner.Read(ctx, terminal, 300)
 				if readErr == nil {
@@ -1766,6 +1916,12 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 			if st.LocalUserInput {
 				stableReads = 0
 				last = ""
+				if postWaitMode {
+					notePostWaitIdle()
+					if out, done := settleOutcome(); done {
+						return out, nil
+					}
+				}
 				continue
 			}
 			if st.IsWorking {
@@ -1797,6 +1953,16 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 				}
 				continue
 			}
+		}
+
+		if unconfirmedLocalSeen && !cursorConfirmed {
+			notePostWaitIdle()
+			if out, done := settleOutcome(); done {
+				return out, nil
+			}
+			stableReads = 0
+			last = ""
+			continue
 		}
 
 		term, termErr := a.Runner.Find(ctx, terminal)
@@ -1855,7 +2021,7 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 
 	if st, ok := pollTranscript(); ok {
 		lastTx, hasLastTx = st, true
-		if !st.IsWorking && strings.TrimSpace(st.FinalReply) != "" {
+		if !st.IsWorking && !st.LocalUserInput && strings.TrimSpace(st.FinalReply) != "" {
 			nextCur := a.Transcripts.AdvanceCursor(txCursor, st)
 			return finalTranscriptOutcome(st, nextCur, lastScreen), nil
 		}
@@ -2205,8 +2371,13 @@ func (a *HerdrAgent) armPostTurnBackgroundWatch(fromID, roomID string, replyToID
 		// (clean early `hc wait` or timeout before transcript flush) was sent
 		// before any transcript reply was delivered. Keep the pre-turn cursor
 		// and original prompt marker so the first real final reply can be
-		// relayed once it flushes.
+		// relayed once it flushes. If reprobe discovered a different file than
+		// turnCursor, rebind onto pinnedPath at MarkerLineIdx instead of
+		// carrying over the wrong file's LineCount.
 		watchCursor = turnCursor
+		if HerdrTranscriptCursorPath(turnCursor) != pinnedPath {
+			watchCursor = rebindHerdrTranscriptCursorPath(a.Transcripts, turnCursor, pinnedPath, outcome.markerLineIdx, outcome.hasMarkerLine)
+		}
 		marker = strings.TrimSpace(promptMarker)
 	default:
 		// In particular, do not arm after a normal screen-scraped reply: there is
@@ -2354,8 +2525,16 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 		if effectiveCWD == "" {
 			effectiveCWD = strings.TrimSpace(a.Cwd)
 		}
-		if cliHint != "" || effectiveCWD != "" || strings.TrimSpace(a.ConversationID) != "" {
-			txCursor = a.Transcripts.SnapshotCursor(cliHint, effectiveCWD, strings.TrimSpace(a.ConversationID))
+		cid := strings.TrimSpace(a.ConversationID)
+		if cid == "" {
+			if pref := a.confirmedTranscriptPathFor(cliHint); pref != "" {
+				if snapper, ok := a.Transcripts.(herdrTranscriptPathSnapper); ok {
+					txCursor = snapper.SnapshotCursorForPath(cliHint, effectiveCWD, "", pref)
+				}
+			}
+		}
+		if txCursor == nil && (cliHint != "" || effectiveCWD != "" || cid != "") {
+			txCursor = a.Transcripts.SnapshotCursor(cliHint, effectiveCWD, cid)
 		}
 	}
 
@@ -2375,6 +2554,9 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 	}
 	if outcome.interrupted {
 		return nil
+	}
+	if !outcome.turnStarted {
+		a.clearConfirmedTranscript()
 	}
 	reply := StripAlreadySentReply(outcome.reply, a.recentReplySnapshot()...)
 	isFallback := false
@@ -2418,6 +2600,9 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 		}
 		if fuOut.interrupted {
 			return nil
+		}
+		if !fuOut.turnStarted {
+			a.clearConfirmedTranscript()
 		}
 		fuReply := StripAlreadySentReply(fuOut.reply, a.recentReplySnapshot()...)
 		fuFallback := false
