@@ -1055,6 +1055,22 @@ fn strip_english_narration_fillers(mut candidate: &str) -> &str {
     }
 }
 
+fn find_ascii_word(text: &str, needle: &str) -> Option<usize> {
+    text.match_indices(needle).find_map(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + needle.len()..].chars().next();
+        (before.is_none_or(|ch| !ch.is_ascii_alphanumeric())
+            && after.is_none_or(|ch| !ch.is_ascii_alphanumeric()))
+        .then_some(index)
+    })
+}
+
+fn contains_ascii_word(text: &str, words: &str) -> bool {
+    words
+        .split_ascii_whitespace()
+        .any(|word| find_ascii_word(text, word).is_some())
+}
+
 fn checking_sentence_is_narration_proposal(candidate: &str) -> bool {
     if !candidate.starts_with("checking")
         || candidate["checking".len()..]
@@ -1064,20 +1080,34 @@ fn checking_sentence_is_narration_proposal(candidate: &str) -> bool {
     {
         return false;
     }
-    if candidate.contains("whether") || candidate.contains(" if ") || candidate.ends_with('?') {
+    const COMPLETED_FINDING_VERBS: &str = concat!(
+        "found showed returned revealed reported detected succeeded failed produced yielded ",
+        "gave saw got confirmed completed discovered identified observed verified determined finished"
+    );
+    const FINITE_STATUS_OR_RESULT_VERBS: &str = concat!(
+        "is are was were be been being has have had do does did can could will would shall ",
+        "should may might must seems seemed appears appeared looks looked remains remained ",
+        "finds shows returns reveals reports detects succeeds fails produces yields gives sees ",
+        "gets confirms completes discovers identifies observes verifies determines finishes ",
+        "contains indicates states says means"
+    );
+    let body = candidate["checking".len()..].trim_start();
+    let subordinate_start = ["whether", "if"]
+        .iter()
+        .filter_map(|word| find_ascii_word(body, word))
+        .min()
+        .unwrap_or(body.len());
+    if contains_ascii_word(&body[..subordinate_start], COMPLETED_FINDING_VERBS) {
+        return false;
+    }
+    if candidate.ends_with("...")
+        || candidate.ends_with('?')
+        || contains_ascii_word(body, "whether if now first moment shortly")
+    {
         return true;
     }
-    ![
-        "showed",
-        "found no",
-        "found that",
-        "confirmed",
-        "no errors",
-        "verification completed",
-        "check completed",
-    ]
-    .iter()
-    .any(|marker| candidate.contains(marker))
+    !contains_ascii_word(body, COMPLETED_FINDING_VERBS)
+        && !contains_ascii_word(body, FINITE_STATUS_OR_RESULT_VERBS)
 }
 
 fn sentence_is_english_narration_proposal(sentence: &str) -> bool {
@@ -4329,6 +4359,13 @@ async fn run_background_job(
                 Err(error) => return Err(error.to_string()),
             }
         }
+        if english_narration_seen
+            && actual_tool_executions == 0
+            && (final_text.trim().is_empty()
+                || is_unexecuted_english_narration(&final_text, &job.prompt))
+        {
+            return Err(ENGLISH_NARRATION_BACKGROUND_ERROR.to_owned());
+        }
         if final_text.trim().is_empty() {
             final_text = format_tool_summary_fallback(&executed_tool_summaries);
         }
@@ -5581,6 +5618,68 @@ mod tests {
         })
         .await
         .expect("job reaches a terminal state")
+    }
+
+    async fn run_background_final_synthesis_text(
+        synthesis_text: &'static str,
+    ) -> (HubBotJobRecord, usize) {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    0 => (200, openai_response_tool(&[("list_tasks", json!({}))])),
+                    1 => (200, openai_response_text("   ")),
+                    _ => {
+                        let body: Value =
+                            serde_json::from_str(&request.body).expect("llm request json");
+                        assert!(
+                            body.get("tools").is_none()
+                                || body["tools"].as_array().is_some_and(Vec::is_empty),
+                            "final synthesis must be tool-free: {body}"
+                        );
+                        (200, openai_response_text(synthesis_text))
+                    }
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("로그 점검", "로그를 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        let request_count = llm.requests().len();
+        (record, request_count)
     }
 
     fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
@@ -8309,6 +8408,14 @@ mod tests {
             "Checking whether the booking is confirmed?",
             "예약 상태를 확인해줘"
         ));
+        assert!(is_unexecuted_english_narration(
+            "Checking the logs.",
+            korean_prompt
+        ));
+        assert!(!is_unexecuted_english_narration(
+            "Checking the logs found three errors.",
+            korean_prompt
+        ));
         assert!(!is_unexecuted_english_narration(
             "Checking the logs showed no errors.",
             korean_prompt
@@ -8836,28 +8943,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn background_final_synthesis_blocks_check_proposal_with_result_keyword() {
+    async fn background_denied_empty_assistant_whitespace_synthesis_fails_without_completion() {
         let llm_calls = Arc::new(AtomicUsize::new(0));
         let llm = {
             let llm_calls = Arc::clone(&llm_calls);
-            MockHttpServer::start(move |request| {
+            MockHttpServer::start(move |_| {
                 let call = llm_calls.fetch_add(1, Ordering::SeqCst);
                 match call {
-                    0 => (200, openai_response_tool(&[("list_tasks", json!({}))])),
-                    1 => (200, openai_response_text("   ")),
-                    _ => {
-                        let body: Value =
-                            serde_json::from_str(&request.body).expect("llm request json");
-                        assert!(
-                            body.get("tools").is_none()
-                                || body["tools"].as_array().is_some_and(Vec::is_empty),
-                            "final synthesis must be tool-free: {body}"
-                        );
-                        (
-                            200,
-                            openai_response_text("Let me check whether the booking is confirmed."),
-                        )
-                    }
+                    0 => (
+                        200,
+                        openai_response_tool_with_text(
+                            "",
+                            &[("create_room", json!({"name": "정책 차단 방"}))],
+                        ),
+                    ),
+                    1 | 2 => (200, openai_response_text("Let me check the memory...")),
+                    _ => (200, openai_response_text("   ")),
                 }
             })
             .await
@@ -8880,101 +8981,92 @@ mod tests {
                         "recent_messages": []
                     }),
                 )
-            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
-                (200, json!({"tasks": [], "counts": {}}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 991}))
             } else {
                 (200, json!({"ok": true}))
             }
         })
         .await;
-        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
         let job = engine
             .spawn_background_job_with_config(
-                HubBotJobInput::background("예약 점검", "예약 상태를 확인해줘"),
+                HubBotJobInput::background("점검", "기억하고 있는 내용을 확인해줘"),
                 test_config(&llm_url),
             )
             .expect("spawn job");
 
         let record = wait_for_terminal_job(&engine, job.id).await;
-        assert_eq!(record.status, HubBotJobStatus::Completed);
-        let summary = record.result_summary.as_deref().unwrap_or("");
+        assert_eq!(record.status, HubBotJobStatus::Failed);
         assert!(
-            summary.starts_with("조회한 결과를 정리해 드립니다."),
-            "check-proposal synthesis must be replaced by the Korean tool fallback: {summary}"
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+            "empty denied-only synthesis must fail with the narration error: {record:?}"
         );
-        assert!(!summary.contains("Let me check"));
-        assert!(!summary.contains("booking is confirmed"));
-        assert_eq!(llm.requests().len(), 3);
+        assert!(
+            record.result_summary.is_none(),
+            "empty denied-only synthesis must not retain a success summary: {record:?}"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            4,
+            "denied tool round, two narration rounds, then one whitespace-only synthesis"
+        );
+        sleep(Duration::from_millis(100)).await;
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert!(
+            posts
+                .iter()
+                .all(|request| !request.body.contains("📋 [작업 완료")),
+            "empty denied-only synthesis must never produce a completion post: {posts:?}"
+        );
     }
 
     #[tokio::test]
-    async fn background_final_synthesis_allows_separate_factual_finding_sentence() {
-        let llm_calls = Arc::new(AtomicUsize::new(0));
-        let llm = {
-            let llm_calls = Arc::clone(&llm_calls);
-            MockHttpServer::start(move |request| {
-                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
-                match call {
-                    0 => (200, openai_response_tool(&[("list_tasks", json!({}))])),
-                    1 => (200, openai_response_text("   ")),
-                    _ => {
-                        let body: Value =
-                            serde_json::from_str(&request.body).expect("llm request json");
-                        assert!(
-                            body.get("tools").is_none()
-                                || body["tools"].as_array().is_some_and(Vec::is_empty),
-                            "final synthesis must be tool-free: {body}"
-                        );
-                        (
-                            200,
-                            openai_response_text("Let me check the logs. I found three errors."),
-                        )
-                    }
-                }
-            })
-            .await
-        };
-        let llm_url = llm.url("/v1");
-        let broker_llm_url = llm_url.clone();
-        let broker = MockHttpServer::start(move |request| {
-            if request.path == "/api/hubbot/internal/context" {
-                (
-                    200,
-                    json!({
-                        "config": {
-                            "provider": "openai",
-                            "auth_type": "api_key",
-                            "model": "test-model",
-                            "base_url": broker_llm_url,
-                            "api_key": ""
-                        },
-                        "peers": [],
-                        "recent_messages": []
-                    }),
-                )
-            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
-                (200, json!({"tasks": [], "counts": {}}))
-            } else {
-                (200, json!({"ok": true}))
-            }
-        })
-        .await;
-        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-        let job = engine
-            .spawn_background_job_with_config(
-                HubBotJobInput::background("로그 점검", "로그를 확인해줘"),
-                test_config(&llm_url),
-            )
-            .expect("spawn job");
+    async fn background_final_synthesis_blocks_check_proposals() {
+        for synthesis in [
+            "Checking whether the booking is confirmed?",
+            "Let me check whether the booking is confirmed.",
+        ] {
+            let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
+            assert_eq!(record.status, HubBotJobStatus::Completed);
+            let summary = record.result_summary.as_deref().unwrap_or("");
+            assert!(
+                summary.starts_with("조회한 결과를 정리해 드립니다."),
+                "proposed checks must be replaced by the Korean tool fallback: {summary}"
+            );
+            assert!(!summary.contains("Checking"));
+            assert!(!summary.contains("Let me check"));
+            assert!(!summary.contains("booking is confirmed"));
+            assert_eq!(request_count, 3);
+        }
+    }
 
-        let record = wait_for_terminal_job(&engine, job.id).await;
-        assert_eq!(record.status, HubBotJobStatus::Completed);
-        assert_eq!(
-            record.result_summary.as_deref(),
-            Some("Let me check the logs. I found three errors."),
-            "a separate factual finding sentence is a real result and must pass through"
-        );
-        assert_eq!(llm.requests().len(), 3);
+    #[tokio::test]
+    async fn background_final_synthesis_preserves_completed_findings() {
+        for synthesis in [
+            "Checking the logs found three errors.",
+            "Let me check the logs. I found three errors.",
+        ] {
+            let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
+            assert_eq!(record.status, HubBotJobStatus::Completed);
+            assert_eq!(
+                record.result_summary.as_deref(),
+                Some(synthesis),
+                "completed findings must pass through final synthesis intact"
+            );
+            assert_eq!(request_count, 3);
+        }
     }
 
     #[tokio::test]
