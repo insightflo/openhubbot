@@ -315,7 +315,8 @@ class HubController extends ChangeNotifier {
   }
 
   List<OutboxItem> _outboxItems = const <OutboxItem>[];
-  List<OutboxItem> get outboxItems => List<OutboxItem>.unmodifiable(_outboxItems);
+  List<OutboxItem> get outboxItems =>
+      List<OutboxItem>.unmodifiable(_outboxItems);
 
   bool _flushingOutbox = false;
   bool get flushingOutbox => _flushingOutbox;
@@ -498,6 +499,15 @@ class HubController extends ChangeNotifier {
   List<HumanApproval> get pendingApprovals => _approvals
       .where((approval) => approval.isPending)
       .toList(growable: false);
+
+  CeoInboxSnapshot? _inbox;
+  CeoInboxSnapshot? get inbox => _inbox;
+
+  bool _inboxLoading = false;
+  bool get inboxLoading => _inboxLoading;
+
+  int get inboxActionCount =>
+      _inbox?.counts.totalAction ?? (pendingApprovals.length + reviewTaskCount);
 
   Map<String, int> _taskCounts = const {};
   Map<String, int> get taskCounts => _taskCounts;
@@ -990,9 +1000,7 @@ class HubController extends ChangeNotifier {
     if (normalized == 'direct:hubbot' ||
         (_hubbot?.roomId.trim() == normalized && normalized.isNotEmpty)) {
       final hb = _hubbot;
-      return hb != null
-          ? [hb.toVirtualPeerInfo()]
-          : const <PeerInfo>[];
+      return hb != null ? [hb.toVirtualPeerInfo()] : const <PeerInfo>[];
     }
     if (normalized.startsWith('direct:')) {
       final p = peerById(normalized.substring(7));
@@ -1238,9 +1246,7 @@ class HubController extends ChangeNotifier {
           peer: hb.toVirtualPeerInfo(),
           name: hb.label,
           phase: 'working',
-          label: detail.isNotEmpty
-              ? detail
-              : strings.t('입력 중…', 'Typing…'),
+          label: detail.isNotEmpty ? detail : strings.t('입력 중…', 'Typing…'),
           since: since,
         ),
       ];
@@ -1645,8 +1651,10 @@ class HubController extends ChangeNotifier {
         for (final p in _peers)
           if ((clearedByPeer[p.id] ?? 0) > 0 && p.unansweredCount > 0)
             p.copyWith(
-              unansweredCount: (p.unansweredCount - clearedByPeer[p.id]!)
-                  .clamp(0, p.unansweredCount),
+              unansweredCount: (p.unansweredCount - clearedByPeer[p.id]!).clamp(
+                0,
+                p.unansweredCount,
+              ),
             )
           else
             p,
@@ -2014,7 +2022,12 @@ class HubController extends ChangeNotifier {
         _outboxItems = decoded
             .whereType<Map>()
             .map((e) => OutboxItem.fromJson(Map<String, dynamic>.from(e)))
-            .where((item) => item.id.isNotEmpty && item.roomId.isNotEmpty && item.text.trim().isNotEmpty)
+            .where(
+              (item) =>
+                  item.id.isNotEmpty &&
+                  item.roomId.isNotEmpty &&
+                  item.text.trim().isNotEmpty,
+            )
             .toList(growable: false);
       }
     } catch (_) {
@@ -2450,6 +2463,8 @@ class HubController extends ChangeNotifier {
     _rooms = const [];
     _tasks = const [];
     _approvals = const [];
+    _inbox = null;
+    _inboxLoading = false;
     _taskCounts = const {};
     _resetBotScheduleState();
     _roomMessages.clear();
@@ -3992,6 +4007,8 @@ class HubController extends ChangeNotifier {
     _hubBotAuthFlow = null;
     _hubBotWelcomeRequested = false;
     _approvals = const [];
+    _inbox = null;
+    _inboxLoading = false;
     _resetBotScheduleState();
     notifyListeners();
 
@@ -4014,6 +4031,7 @@ class HubController extends ChangeNotifier {
       unawaited(checkForUpdates());
       unawaited(refreshVoiceConfig());
       unawaited(refreshTelephonyConfig());
+      unawaited(refreshInbox(silent: true));
     } catch (e) {
       if (epoch != _connectionEpoch) return;
       _lastError = e is HubApiException ? e.message : e.toString();
@@ -4035,6 +4053,60 @@ class HubController extends ChangeNotifier {
       unawaited(refreshVoiceConfig());
       unawaited(refreshTelephonyConfig());
       _scheduleReconnect(epoch);
+    }
+  }
+
+  Future<void> refreshInbox({bool silent = true}) async {
+    final client = _client;
+    final epoch = _connectionEpoch;
+    if (client == null) return;
+    final viewerId = mePeer?.id.trim();
+    var didNotifyLoading = false;
+    if (!_inboxLoading) {
+      _inboxLoading = true;
+      didNotifyLoading = true;
+      notifyListeners();
+    }
+
+    bool isCurrent() => epoch == _connectionEpoch && identical(client, _client);
+
+    try {
+      final snapshot = await client.fetchInbox(
+        viewerId: (viewerId != null && viewerId.isNotEmpty) ? viewerId : null,
+      );
+      if (!isCurrent()) return;
+      _inbox = snapshot;
+    } on HubApiException catch (e) {
+      if (!isCurrent()) return;
+      final canFallback =
+          !e.isAuthGate &&
+          (e.statusCode == 404 || e.statusCode == 405 || e.statusCode == 501);
+      if (canFallback) {
+        _inbox = CeoInboxSnapshot.fromLocalFallback(
+          HubSnapshot(
+            peers: _peers,
+            recentMessages: const [],
+            rooms: _rooms,
+            tasks: _tasks,
+            taskCounts: _taskCounts,
+            autoTaskEnabled: _autoTaskEnabled,
+            approvals: _approvals,
+          ),
+          viewerId: (viewerId != null && viewerId.isNotEmpty) ? viewerId : null,
+        );
+      } else if (!silent) {
+        rethrow;
+      }
+    } catch (_) {
+      if (!isCurrent()) return;
+      if (!silent) rethrow;
+    } finally {
+      if (isCurrent()) {
+        if (_inboxLoading || didNotifyLoading) {
+          _inboxLoading = false;
+          notifyListeners();
+        }
+      }
     }
   }
 
@@ -4064,6 +4136,7 @@ class HubController extends ChangeNotifier {
         unawaited(flushOutbox());
       }
       unawaited(refreshTelephonyConfig());
+      unawaited(refreshInbox(silent: true));
     } catch (e) {
       if (epoch != _connectionEpoch) return;
       _lastError = e is HubApiException ? e.message : e.toString();
@@ -4771,6 +4844,7 @@ class HubController extends ChangeNotifier {
     } on HubApiException catch (e) {
       if (e.statusCode == 409) {
         unawaited(refresh());
+        unawaited(refreshInbox(silent: true));
       }
       rethrow;
     }
@@ -4788,6 +4862,7 @@ class HubController extends ChangeNotifier {
     _approvals = List<HumanApproval>.unmodifiable(next);
     notifyListeners();
     await refresh();
+    unawaited(refreshInbox(silent: true));
     return updated;
   }
 
@@ -4848,10 +4923,7 @@ class HubController extends ChangeNotifier {
         final optimisticAt = DateTime.now().millisecondsSinceEpoch;
         _hubbot = _hubbot!.copyWith(
           activity: 'working',
-          activityDetail: strings.t(
-            '요청을 분석하고 있어요…',
-            'Analyzing your request…',
-          ),
+          activityDetail: strings.t('요청을 분석하고 있어요…', 'Analyzing your request…'),
           activityUpdatedAt: optimisticAt,
         );
         notifyListeners();
@@ -5161,9 +5233,7 @@ class HubController extends ChangeNotifier {
     for (final key in _roomMessages.keys.toList()) {
       final bucket = _roomMessages[key];
       if (bucket == null || !bucket.any((m) => m.id == messageId)) continue;
-      _roomMessages[key] = bucket
-          .where((m) => m.id != messageId)
-          .toList();
+      _roomMessages[key] = bucket.where((m) => m.id != messageId).toList();
     }
   }
 
@@ -5909,7 +5979,9 @@ class HubController extends ChangeNotifier {
       throw HubApiException('하위 봇 ID가 없어 등록할 수 없습니다.');
     }
     final prefix = host.label.trim().isNotEmpty ? host.label.trim() : host.id;
-    final rawSuffix = agent.name.trim().isNotEmpty ? agent.name.trim() : agentId;
+    final rawSuffix = agent.name.trim().isNotEmpty
+        ? agent.name.trim()
+        : agentId;
     final alias = _buildHostAgentAlias(prefix, rawSuffix);
     try {
       final peer = await c.createPeer(

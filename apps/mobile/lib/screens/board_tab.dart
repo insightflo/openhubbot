@@ -70,7 +70,9 @@ String normalizeTaskPriority(String raw) {
 /// [description], ignoring any lines inside fenced code blocks (`` ``` `` / `~~~`).
 List<TaskChecklistItem> parseTaskChecklist(String description) {
   if (description.isEmpty) return const <TaskChecklistItem>[];
-  final normalized = description.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  final normalized = description
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n');
   final lines = normalized.split('\n');
   final items = <TaskChecklistItem>[];
   String? activeFenceChar;
@@ -115,7 +117,9 @@ List<TaskChecklistItem> parseTaskChecklist(String description) {
 String toggleTaskChecklistItem(String description, int itemIndex) {
   if (description.isEmpty || itemIndex < 0) return description;
   final usesCrlf = description.contains('\r\n');
-  final normalized = description.replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  final normalized = description
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n');
   final lines = normalized.split('\n');
   String? activeFenceChar;
   var activeFenceLen = 0;
@@ -314,15 +318,27 @@ class _SavedBoardPreset {
   }
 }
 
+/// One-shot deep-link request consumed by [BoardTab].
+class BoardNavigationIntent {
+  const BoardNavigationIntent({this.taskId, this.openScheduleMode = false});
+
+  final int? taskId;
+  final bool openScheduleMode;
+}
+
 class BoardTab extends StatefulWidget {
   const BoardTab({
     super.key,
     required this.controller,
     this.enableScheduleLiveTimer = true,
+    this.navigationIntent,
   });
 
   final HubController controller;
   final bool enableScheduleLiveTimer;
+
+  /// Optional one-shot navigation channel owned by the parent shell.
+  final ValueNotifier<BoardNavigationIntent?>? navigationIntent;
 
   @override
   State<BoardTab> createState() => _BoardTabState();
@@ -350,11 +366,67 @@ class _BoardTabState extends State<BoardTab> {
   @override
   void initState() {
     super.initState();
+    widget.navigationIntent?.addListener(_handleNavigationIntent);
     _loadBoardPrefs();
   }
 
   @override
+  void didUpdateWidget(covariant BoardTab oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.navigationIntent != widget.navigationIntent) {
+      oldWidget.navigationIntent?.removeListener(_handleNavigationIntent);
+      widget.navigationIntent?.addListener(_handleNavigationIntent);
+    }
+  }
+
+  void _handleNavigationIntent() {
+    final notifier = widget.navigationIntent;
+    final intent = notifier?.value;
+    if (notifier == null || intent == null) return;
+    notifier.value = null;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      if (intent.openScheduleMode) {
+        if (_boardMode != 'schedule') {
+          setState(() => _boardMode = 'schedule');
+        }
+        return;
+      }
+      final taskId = intent.taskId;
+      if (taskId == null) return;
+      if (_boardMode != 'tasks') {
+        setState(() => _boardMode = 'tasks');
+      }
+      TaskItem? match;
+      for (final task in widget.controller.tasks) {
+        if (task.id == taskId) {
+          match = task;
+          break;
+        }
+      }
+      if (match == null) {
+        final s = AppStrings.of(context, widget.controller);
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                s.t(
+                  '업무 #$taskId를 현재 스냅샷에서 찾을 수 없습니다.',
+                  'Task #$taskId was not found in the current snapshot.',
+                ),
+              ),
+            ),
+          );
+        return;
+      }
+      unawaited(_showTaskDetailSheet(match));
+    });
+  }
+
+  @override
   void dispose() {
+    widget.navigationIntent?.removeListener(_handleNavigationIntent);
     _quickAddCtrl.dispose();
     super.dispose();
   }
@@ -591,12 +663,13 @@ class _BoardTabState extends State<BoardTab> {
     _ => 4,
   };
 
-  int _priorityRank(String priority) => switch (normalizeTaskPriority(priority)) {
-    'high' => 0,
-    'normal' => 1,
-    'low' => 2,
-    _ => 3,
-  };
+  int _priorityRank(String priority) =>
+      switch (normalizeTaskPriority(priority)) {
+        'high' => 0,
+        'normal' => 1,
+        'low' => 2,
+        _ => 3,
+      };
 
   DateTime? _parseTaskTime(TaskItem t) {
     final raw = t.updatedAt.trim().isNotEmpty
@@ -606,12 +679,13 @@ class _BoardTabState extends State<BoardTab> {
     return DateTime.tryParse(raw);
   }
 
-  String? _nextAdvanceStatus(String rawStatus) => switch (normalizeTaskStatus(rawStatus)) {
-    'queued' => 'in_progress',
-    'in_progress' => 'review',
-    'review' => 'done',
-    _ => null,
-  };
+  String? _nextAdvanceStatus(String rawStatus) =>
+      switch (normalizeTaskStatus(rawStatus)) {
+        'queued' => 'in_progress',
+        'in_progress' => 'review',
+        'review' => 'done',
+        _ => null,
+      };
 
   int get _activeMultiFilterCount =>
       (_statusFilter != 'all' ? 1 : 0) +
@@ -663,9 +737,8 @@ class _BoardTabState extends State<BoardTab> {
       final assigneeText = t.assignees
           .map((id) => '${widget.controller.peerLabelById(id)} $id')
           .join(' ');
-      final hay =
-          '${t.title} ${t.description} ${t.latestUpdate} $assigneeText'
-              .toLowerCase();
+      final hay = '${t.title} ${t.description} ${t.latestUpdate} $assigneeText'
+          .toLowerCase();
       if (!hay.contains(query)) return false;
     }
     return true;
@@ -747,9 +820,7 @@ class _BoardTabState extends State<BoardTab> {
         ..hideCurrentSnackBar()
         ..showSnackBar(
           SnackBar(
-            content: Text(
-              s.t('상태 변경 실패: $e', 'Failed to update status: $e'),
-            ),
+            content: Text(s.t('상태 변경 실패: $e', 'Failed to update status: $e')),
           ),
         );
     }
@@ -766,7 +837,9 @@ class _BoardTabState extends State<BoardTab> {
     final prevStatus = normalizeTaskStatus(task.status);
     final nextStatus = _nextAdvanceStatus(prevStatus);
     final bgColor = isDark ? AppColors.livePillBg : const Color(0xFFECFDF5);
-    final fgColor = isDark ? AppColors.livePillText : AppColors.emeraldLightText;
+    final fgColor = isDark
+        ? AppColors.livePillText
+        : AppColors.emeraldLightText;
     final swipeLabel = nextStatus != null
         ? s.t(
             '${_statusLabel(s, nextStatus)}(으)로 이동',
@@ -785,9 +858,7 @@ class _BoardTabState extends State<BoardTab> {
               ..showSnackBar(
                 SnackBar(
                   duration: const Duration(seconds: 2),
-                  content: Text(
-                    s.t('이미 완료된 업무입니다.', 'Task is already done.'),
-                  ),
+                  content: Text(s.t('이미 완료된 업무입니다.', 'Task is already done.')),
                 ),
               );
           }
@@ -803,10 +874,7 @@ class _BoardTabState extends State<BoardTab> {
         decoration: BoxDecoration(
           color: bgColor,
           borderRadius: BorderRadius.circular(AppRadius.lg),
-          border: Border.all(
-            color: fgColor.withValues(alpha: 0.4),
-            width: 1,
-          ),
+          border: Border.all(color: fgColor.withValues(alpha: 0.4), width: 1),
         ),
         child: Row(
           mainAxisSize: MainAxisSize.min,
@@ -953,10 +1021,7 @@ class _BoardTabState extends State<BoardTab> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              s.t(
-                                '업무 목록을 불러오지 못했습니다',
-                                'Could not load tasks',
-                              ),
+                              s.t('업무 목록을 불러오지 못했습니다', 'Could not load tasks'),
                               style: TextStyle(
                                 fontSize: 14.5,
                                 fontWeight: FontWeight.w700,
@@ -1024,14 +1089,18 @@ class _BoardTabState extends State<BoardTab> {
       return switch (_sortBy) {
         _BoardSort.newest => compareNewest(a, b),
         _BoardSort.priority => () {
-          final p = _priorityRank(a.priority).compareTo(_priorityRank(b.priority));
+          final p = _priorityRank(
+            a.priority,
+          ).compareTo(_priorityRank(b.priority));
           if (p != 0) return p;
           return compareNewest(a, b);
         }(),
         _BoardSort.status => () {
           final st = _statusRank(a.status).compareTo(_statusRank(b.status));
           if (st != 0) return st;
-          final p = _priorityRank(a.priority).compareTo(_priorityRank(b.priority));
+          final p = _priorityRank(
+            a.priority,
+          ).compareTo(_priorityRank(b.priority));
           if (p != 0) return p;
           return compareNewest(a, b);
         }(),
@@ -1046,11 +1115,12 @@ class _BoardTabState extends State<BoardTab> {
     _BoardSort.status => s.t('상태순', 'Status'),
   };
 
-  String _groupByLabel(AppStrings s, _BoardGroupBy groupBy) => switch (groupBy) {
-    _BoardGroupBy.status => s.t('상태별', 'Status'),
-    _BoardGroupBy.priority => s.t('우선순위별', 'Priority'),
-    _BoardGroupBy.assignee => s.t('담당자별', 'Assignee'),
-  };
+  String _groupByLabel(AppStrings s, _BoardGroupBy groupBy) =>
+      switch (groupBy) {
+        _BoardGroupBy.status => s.t('상태별', 'Status'),
+        _BoardGroupBy.priority => s.t('우선순위별', 'Priority'),
+        _BoardGroupBy.assignee => s.t('담당자별', 'Assignee'),
+      };
 
   String _priorityLaneLabel(AppStrings s, String priority) =>
       switch (normalizeTaskPriority(priority)) {
@@ -1067,52 +1137,37 @@ class _BoardTabState extends State<BoardTab> {
       };
 
   String _statusLabel(AppStrings s, String status) => switch (status) {
-        'queued' || 'todo' => s.t('대기', 'Queued'),
-        'in_progress' => s.t('진행중', 'In Progress'),
-        'review' => s.t('확인필요', 'Review'),
-        'done' => s.t('완료', 'Done'),
-        _ => status,
-      };
+    'queued' || 'todo' => s.t('대기', 'Queued'),
+    'in_progress' => s.t('진행중', 'In Progress'),
+    'review' => s.t('확인필요', 'Review'),
+    'done' => s.t('완료', 'Done'),
+    _ => status,
+  };
 
   Color _statusColor(String status, bool isDark) => switch (status) {
-        'queued' || 'todo' =>
-          isDark ? AppColors.darkSoft : AppColors.slateLightText,
-        'in_progress' => isDark ? AppColors.cyan : AppColors.cyanLightText,
-        'review' => isDark ? AppColors.amber : AppColors.amberLightText,
-        'done' => isDark ? AppColors.emerald : AppColors.emeraldLightText,
-        _ => isDark ? AppColors.teal : AppColors.chatUnreadLight,
-      };
+    'queued' ||
+    'todo' => isDark ? AppColors.darkSoft : AppColors.slateLightText,
+    'in_progress' => isDark ? AppColors.cyan : AppColors.cyanLightText,
+    'review' => isDark ? AppColors.amber : AppColors.amberLightText,
+    'done' => isDark ? AppColors.emerald : AppColors.emeraldLightText,
+    _ => isDark ? AppColors.teal : AppColors.chatUnreadLight,
+  };
 
   (String nextStatus, String label, IconData icon) _nextStatusAction(
     AppStrings s,
     String status,
   ) => switch (status) {
-        'queued' || 'todo' => (
-          'in_progress',
-          s.t('시작', 'Start'),
-          Icons.play_arrow_rounded,
-        ),
-        'in_progress' => (
-          'review',
-          s.t('검토', 'Review'),
-          Icons.rate_review_outlined,
-        ),
-        'review' => (
-          'done',
-          s.t('완료', 'Done'),
-          Icons.check_rounded,
-        ),
-        'done' => (
-          'queued',
-          s.t('다시 열기', 'Reopen'),
-          Icons.replay_rounded,
-        ),
-        _ => (
-          'in_progress',
-          s.t('시작', 'Start'),
-          Icons.play_arrow_rounded,
-        ),
-      };
+    'queued' ||
+    'todo' => ('in_progress', s.t('시작', 'Start'), Icons.play_arrow_rounded),
+    'in_progress' => (
+      'review',
+      s.t('검토', 'Review'),
+      Icons.rate_review_outlined,
+    ),
+    'review' => ('done', s.t('완료', 'Done'), Icons.check_rounded),
+    'done' => ('queued', s.t('다시 열기', 'Reopen'), Icons.replay_rounded),
+    _ => ('in_progress', s.t('시작', 'Start'), Icons.play_arrow_rounded),
+  };
 
   Future<void> _showCreateTaskSheet() async {
     if (mounted) setState(() => _sheetOpen = true);
@@ -1136,10 +1191,8 @@ class _BoardTabState extends State<BoardTab> {
         context: context,
         isScrollControlled: true,
         useSafeArea: true,
-        builder: (_) => _TaskDetailSheet(
-          controller: widget.controller,
-          initialTask: task,
-        ),
+        builder: (_) =>
+            _TaskDetailSheet(controller: widget.controller, initialTask: task),
       );
     } finally {
       if (mounted) setState(() => _sheetOpen = false);
@@ -1160,17 +1213,12 @@ class _BoardTabState extends State<BoardTab> {
     final s = AppStrings.of(context, widget.controller);
     final sent = await showDialog<bool>(
       context: context,
-      builder: (_) => _TaskFollowupDialog(
-        controller: widget.controller,
-        task: task,
-        s: s,
-      ),
+      builder: (_) =>
+          _TaskFollowupDialog(controller: widget.controller, task: task, s: s),
     );
     if (sent == true && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text(s.t('추가 지시를 전송했습니다.', 'Follow-up sent.')),
-        ),
+        SnackBar(content: Text(s.t('추가 지시를 전송했습니다.', 'Follow-up sent.'))),
       );
     }
   }
@@ -1230,10 +1278,7 @@ class _BoardTabState extends State<BoardTab> {
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
             content: Text(
-              s.t(
-                '주제 대화방을 열 수 없습니다.',
-                'Could not open the topic chat room.',
-              ),
+              s.t('주제 대화방을 열 수 없습니다.', 'Could not open the topic chat room.'),
             ),
           ),
         );
@@ -1326,7 +1371,10 @@ class _BoardTabState extends State<BoardTab> {
       ),
       (
         'queued',
-        s.t('대기 (${counts['queued'] ?? 0})', 'Queued (${counts['queued'] ?? 0})'),
+        s.t(
+          '대기 (${counts['queued'] ?? 0})',
+          'Queued (${counts['queued'] ?? 0})',
+        ),
       ),
       (
         'in_progress',
@@ -1367,10 +1415,7 @@ class _BoardTabState extends State<BoardTab> {
             '업무 ${sortedTasks.length}/${allTasks.length}건',
             '${sortedTasks.length}/${allTasks.length} tasks',
           )
-        : s.t(
-            '업무 ${sortedTasks.length}건',
-            '${sortedTasks.length} tasks',
-          );
+        : s.t('업무 ${sortedTasks.length}건', '${sortedTasks.length} tasks');
 
     Widget buildModeSwitch({required bool inline}) {
       final hPad = inline ? 6.0 : 8.0;
@@ -1554,10 +1599,7 @@ class _BoardTabState extends State<BoardTab> {
                       '컴팩트 리스트 보기로 전환',
                       'Switch to compact list view',
                     ),
-                    'list' => s.t(
-                      '타임라인 보기로 전환',
-                      'Switch to timeline view',
-                    ),
+                    'list' => s.t('타임라인 보기로 전환', 'Switch to timeline view'),
                     _ => s.t('보드 보기로 전환', 'Switch to board view'),
                   },
                   child: IconButton(
@@ -1718,7 +1760,10 @@ class _BoardTabState extends State<BoardTab> {
                 ),
                 Semantics(
                   button: true,
-                  label: s.t('마크다운으로 내보내기', 'Export filtered tasks as Markdown'),
+                  label: s.t(
+                    '마크다운으로 내보내기',
+                    'Export filtered tasks as Markdown',
+                  ),
                   child: IconButton(
                     key: const Key('board-export-md-btn'),
                     style: IconButton.styleFrom(
@@ -1810,116 +1855,120 @@ class _BoardTabState extends State<BoardTab> {
               padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
               child: Row(
                 children: [
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: Semantics(
-                    button: true,
-                    label: activeMultiCount > 0
-                        ? s.t(
-                            '다중 필터 열기, $activeMultiCount개 활성',
-                            'Open multi-facet filters, $activeMultiCount active',
-                          )
-                        : s.t('다중 필터 열기', 'Open multi-facet filters'),
-                    child: Tooltip(
-                      message: s.t('필터', 'Filters'),
-                      child: OutlinedButton(
-                        key: const ValueKey('board-multifacet-btn'),
-                        style: OutlinedButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          visualDensity: VisualDensity.standard,
-                          tapTargetSize: MaterialTapTargetSize.padded,
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          shape: const StadiumBorder(),
-                          backgroundColor: activeMultiCount > 0
-                              ? accentFg.withValues(alpha: isDark ? 0.16 : 0.12)
-                              : null,
-                          side: BorderSide(
-                            color: activeMultiCount > 0
-                                ? accentFg.withValues(alpha: 0.6)
-                                : (isDark
-                                      ? AppColors.darkBorder
-                                      : AppColors.lightBorder),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 6),
+                    child: Semantics(
+                      button: true,
+                      label: activeMultiCount > 0
+                          ? s.t(
+                              '다중 필터 열기, $activeMultiCount개 활성',
+                              'Open multi-facet filters, $activeMultiCount active',
+                            )
+                          : s.t('다중 필터 열기', 'Open multi-facet filters'),
+                      child: Tooltip(
+                        message: s.t('필터', 'Filters'),
+                        child: OutlinedButton(
+                          key: const ValueKey('board-multifacet-btn'),
+                          style: OutlinedButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            visualDensity: VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.padded,
+                            padding: const EdgeInsets.symmetric(horizontal: 12),
+                            shape: const StadiumBorder(),
+                            backgroundColor: activeMultiCount > 0
+                                ? accentFg.withValues(
+                                    alpha: isDark ? 0.16 : 0.12,
+                                  )
+                                : null,
+                            side: BorderSide(
+                              color: activeMultiCount > 0
+                                  ? accentFg.withValues(alpha: 0.6)
+                                  : (isDark
+                                        ? AppColors.darkBorder
+                                        : AppColors.lightBorder),
+                            ),
                           ),
-                        ),
-                        onPressed: () => _showMultiFilterSheet(assigneeIds),
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            KubaiDuoIcon(
-                              KubaiIconName.filter,
-                              size: 16,
-                              color: accentFg,
-                              active: activeMultiCount > 0,
-                            ),
-                            const SizedBox(width: 6),
-                            Text(
-                              s.t('필터', 'Filters'),
-                              style: TextStyle(
-                                fontSize: 12.5,
-                                fontWeight: FontWeight.w700,
+                          onPressed: () => _showMultiFilterSheet(assigneeIds),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              KubaiDuoIcon(
+                                KubaiIconName.filter,
+                                size: 16,
                                 color: accentFg,
+                                active: activeMultiCount > 0,
                               ),
-                            ),
-                            if (activeMultiCount > 0) ...[
                               const SizedBox(width: 6),
-                              Container(
-                                key: const ValueKey('board-multifacet-badge'),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 6,
-                                  vertical: 1.5,
-                                ),
-                                decoration: BoxDecoration(
+                              Text(
+                                s.t('필터', 'Filters'),
+                                style: TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w700,
                                   color: accentFg,
-                                  borderRadius: BorderRadius.circular(AppRadius.pill),
                                 ),
-                                child: Text(
-                                  '$activeMultiCount',
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w800,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                    color: isDark
-                                        ? AppColors.darkBg
-                                        : Colors.white,
+                              ),
+                              if (activeMultiCount > 0) ...[
+                                const SizedBox(width: 6),
+                                Container(
+                                  key: const ValueKey('board-multifacet-badge'),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 6,
+                                    vertical: 1.5,
+                                  ),
+                                  decoration: BoxDecoration(
+                                    color: accentFg,
+                                    borderRadius: BorderRadius.circular(
+                                      AppRadius.pill,
+                                    ),
+                                  ),
+                                  child: Text(
+                                    '$activeMultiCount',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.w800,
+                                      fontFeatures: const [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                      color: isDark
+                                          ? AppColors.darkBg
+                                          : Colors.white,
+                                    ),
                                   ),
                                 ),
-                              ),
+                              ],
                             ],
-                          ],
+                          ),
                         ),
                       ),
                     ),
                   ),
-                ),
-                KubaiTabStrip<String>(
-                  padding: EdgeInsets.zero,
-                  minHeight: 48,
-                  scrollable: false,
-                  selectedValue: _statusFilter,
-                  onChanged: (value) => setState(() {
-                    _statusFilter = value;
-                    _activePresetId = null;
-                  }),
-                  items: [
-                    for (final f in filters)
-                      KubaiTabItem<String>(
-                        itemKey: ValueKey('board-filter-status-${f.$1}'),
-                        value: f.$1,
-                        label: f.$2,
-                        icon: switch (f.$1) {
-                          'queued' => KubaiIconName.history,
-                          'in_progress' => KubaiIconName.bolt,
-                          'review' => KubaiIconName.eye,
-                          'done' => KubaiIconName.check,
-                          _ => KubaiIconName.board,
-                        },
-                      ),
-                  ],
-                ),
-              ],
-            ),
+                  KubaiTabStrip<String>(
+                    padding: EdgeInsets.zero,
+                    minHeight: 48,
+                    scrollable: false,
+                    selectedValue: _statusFilter,
+                    onChanged: (value) => setState(() {
+                      _statusFilter = value;
+                      _activePresetId = null;
+                    }),
+                    items: [
+                      for (final f in filters)
+                        KubaiTabItem<String>(
+                          itemKey: ValueKey('board-filter-status-${f.$1}'),
+                          value: f.$1,
+                          label: f.$2,
+                          icon: switch (f.$1) {
+                            'queued' => KubaiIconName.history,
+                            'in_progress' => KubaiIconName.bolt,
+                            'review' => KubaiIconName.eye,
+                            'done' => KubaiIconName.check,
+                            _ => KubaiIconName.board,
+                          },
+                        ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
           SizedBox(
@@ -1947,7 +1996,9 @@ class _BoardTabState extends State<BoardTab> {
                         fontSize: 12,
                         fontWeight: FontWeight.w600,
                         color: urgentPresetSelected
-                            ? (isDark ? AppColors.rose : AppColors.roseLightText)
+                            ? (isDark
+                                  ? AppColors.rose
+                                  : AppColors.roseLightText)
                             : null,
                       ),
                     ),
@@ -2036,7 +2087,10 @@ class _BoardTabState extends State<BoardTab> {
                       ),
                       selected: _activePresetId == preset.id,
                       onSelected: (_) => _applyPreset(preset),
-                      deleteButtonTooltipMessage: s.t('프리셋 삭제', 'Delete preset'),
+                      deleteButtonTooltipMessage: s.t(
+                        '프리셋 삭제',
+                        'Delete preset',
+                      ),
                       onDeleted: () => _deletePreset(preset),
                     ),
                   ),
@@ -2064,33 +2118,35 @@ class _BoardTabState extends State<BoardTab> {
                     visualDensity: VisualDensity.compact,
                     showCheckmark: false,
                     shape: const StadiumBorder(),
-                      avatar: KubaiDuoIcon(
-                        KubaiIconName.flame,
-                        size: 15,
-                        color: isDark ? AppColors.rose : AppColors.roseLightText,
-                        active: _highPriorityOnly,
+                    avatar: KubaiDuoIcon(
+                      KubaiIconName.flame,
+                      size: 15,
+                      color: isDark ? AppColors.rose : AppColors.roseLightText,
+                      active: _highPriorityOnly,
+                    ),
+                    label: Text(
+                      s.t('긴급 ($highCount)', 'High ($highCount)'),
+                      style: TextStyle(
+                        fontSize: 12,
+                        fontWeight: FontWeight.w600,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: _highPriorityOnly
+                            ? (isDark
+                                  ? AppColors.rose
+                                  : AppColors.roseLightText)
+                            : null,
                       ),
-                      label: Text(
-                        s.t('긴급 ($highCount)', 'High ($highCount)'),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: _highPriorityOnly
-                              ? (isDark ? AppColors.rose : AppColors.roseLightText)
-                              : null,
-                        ),
-                      ),
-                      selected: _highPriorityOnly,
-                      onSelected: (v) => setState(() {
-                        _highPriorityOnly = v;
-                        _priorityFilter = v
-                            ? 'high'
-                            : (_priorityFilter == 'high'
-                                  ? 'all'
-                                  : _priorityFilter);
-                        _activePresetId = null;
-                      }),
+                    ),
+                    selected: _highPriorityOnly,
+                    onSelected: (v) => setState(() {
+                      _highPriorityOnly = v;
+                      _priorityFilter = v
+                          ? 'high'
+                          : (_priorityFilter == 'high'
+                                ? 'all'
+                                : _priorityFilter);
+                      _activePresetId = null;
+                    }),
                   ),
                 ),
                 for (final aid in assigneeIds)
@@ -2293,11 +2349,7 @@ class _BoardTabState extends State<BoardTab> {
                   ),
                   child: Row(
                     children: [
-                      Icon(
-                        Icons.analytics_outlined,
-                        size: 18,
-                        color: accentFg,
-                      ),
+                      Icon(Icons.analytics_outlined, size: 18, color: accentFg),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Wrap(
@@ -2319,11 +2371,15 @@ class _BoardTabState extends State<BoardTab> {
                               ),
                               decoration: BoxDecoration(
                                 color: doneColor.withValues(alpha: 0.14),
-                                borderRadius: BorderRadius.circular(AppRadius.pill),
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.pill,
+                                ),
                               ),
                               child: Text(
                                 '$completionPct%',
-                                key: const Key('board-analytics-completion-pct'),
+                                key: const Key(
+                                  'board-analytics-completion-pct',
+                                ),
                                 style: TextStyle(
                                   fontSize: 11.5,
                                   fontWeight: FontWeight.w700,
@@ -2342,10 +2398,15 @@ class _BoardTabState extends State<BoardTab> {
                                 ),
                                 decoration: BoxDecoration(
                                   color: highFg.withValues(alpha: 0.14),
-                                  borderRadius: BorderRadius.circular(AppRadius.pill),
+                                  borderRadius: BorderRadius.circular(
+                                    AppRadius.pill,
+                                  ),
                                 ),
                                 child: Text(
-                                  s.t('🔥 긴급 $highAlertCount', '🔥 High $highAlertCount'),
+                                  s.t(
+                                    '🔥 긴급 $highAlertCount',
+                                    '🔥 High $highAlertCount',
+                                  ),
                                   key: const Key('board-analytics-high-count'),
                                   style: TextStyle(
                                     fontSize: 11,
@@ -2702,7 +2763,8 @@ class _BoardTabState extends State<BoardTab> {
   ) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
-    final lanes = <({String key, String title, Color color, List<TaskItem> items})>[];
+    final lanes =
+        <({String key, String title, Color color, List<TaskItem> items})>[];
 
     if (_groupBy == _BoardGroupBy.priority) {
       const order = ['high', 'normal', 'low'];
@@ -2754,9 +2816,7 @@ class _BoardTabState extends State<BoardTab> {
       }
     }
 
-    final children = <Widget>[
-      _buildAnalyticsCard(context, s),
-    ];
+    final children = <Widget>[_buildAnalyticsCard(context, s)];
     for (final lane in lanes) {
       final collapseId = '${_groupBy.name}:${lane.key}';
       final isCollapsed = _collapsedLanes.contains(collapseId);
@@ -2886,11 +2946,7 @@ class _BoardTabState extends State<BoardTab> {
                           color: accent,
                         ),
                         const SizedBox(width: 6),
-                        Icon(
-                          Icons.schedule_rounded,
-                          size: 16,
-                          color: accent,
-                        ),
+                        Icon(Icons.schedule_rounded, size: 16, color: accent),
                         const SizedBox(width: 6),
                         Expanded(
                           child: Text(
@@ -2911,7 +2967,9 @@ class _BoardTabState extends State<BoardTab> {
                             vertical: 2,
                           ),
                           decoration: BoxDecoration(
-                            color: accent.withValues(alpha: isDark ? 0.16 : 0.12),
+                            color: accent.withValues(
+                              alpha: isDark ? 0.16 : 0.12,
+                            ),
                             borderRadius: BorderRadius.circular(AppRadius.pill),
                           ),
                           child: Text(
@@ -3003,7 +3061,9 @@ class _BoardTabState extends State<BoardTab> {
                             ),
                             decoration: BoxDecoration(
                               color: stColor.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(AppRadius.pill),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
                             ),
                             child: Text(
                               _statusLabel(s, task.status),
@@ -3022,7 +3082,9 @@ class _BoardTabState extends State<BoardTab> {
                             ),
                             decoration: BoxDecoration(
                               color: ageBg,
-                              borderRadius: BorderRadius.circular(AppRadius.pill),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
                               border: Border.all(
                                 color: isDark
                                     ? AppColors.darkBorderSubtle
@@ -3078,7 +3140,10 @@ class _BoardTabState extends State<BoardTab> {
                         const SizedBox(height: 3),
                         Text(
                           task.assignees
-                              .map((id) => '@${widget.controller.peerLabelById(id)}')
+                              .map(
+                                (id) =>
+                                    '@${widget.controller.peerLabelById(id)}',
+                              )
                               .join(', '),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -3182,11 +3247,11 @@ class _BoardTabState extends State<BoardTab> {
           );
         }
 
-        final children = <Widget>[
-          _buildAnalyticsCard(context, s),
-        ];
+        final children = <Widget>[_buildAnalyticsCard(context, s)];
         for (final st in activeStatuses) {
-          children.add(_buildSectionHeader(context, s, st, buckets[st]!.length));
+          children.add(
+            _buildSectionHeader(context, s, st, buckets[st]!.length),
+          );
           for (final t in buckets[st]!) {
             children.add(_buildTaskCard(context, s, t));
           }
@@ -3297,7 +3362,9 @@ class _BoardTabState extends State<BoardTab> {
                             ),
                             decoration: BoxDecoration(
                               color: stColor.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(AppRadius.pill),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
                             ),
                             child: Text(
                               _statusLabel(s, task.status),
@@ -3345,7 +3412,10 @@ class _BoardTabState extends State<BoardTab> {
                         const SizedBox(height: 2),
                         Text(
                           task.assignees
-                              .map((id) => '@${widget.controller.peerLabelById(id)}')
+                              .map(
+                                (id) =>
+                                    '@${widget.controller.peerLabelById(id)}',
+                              )
                               .join(', '),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
@@ -3424,7 +3494,9 @@ class _BoardTabState extends State<BoardTab> {
                             ),
                             decoration: BoxDecoration(
                               color: stColor.withValues(alpha: 0.14),
-                              borderRadius: BorderRadius.circular(AppRadius.pill),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
                             ),
                             child: Text(
                               _statusLabel(s, task.status),
@@ -3536,7 +3608,10 @@ class _BoardTabState extends State<BoardTab> {
                 const SizedBox(height: 6),
                 Text(
                   task.title,
-                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w700),
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                  ),
                 ),
                 if (task.latestUpdate.isNotEmpty) ...[
                   const SizedBox(height: 6),
@@ -3546,7 +3621,9 @@ class _BoardTabState extends State<BoardTab> {
                     decoration: BoxDecoration(
                       color: cs.surface.withValues(alpha: 0.7),
                       borderRadius: BorderRadius.circular(AppRadius.xs),
-                      border: Border.all(color: cs.outline.withValues(alpha: 0.4)),
+                      border: Border.all(
+                        color: cs.outline.withValues(alpha: 0.4),
+                      ),
                     ),
                     child: Text(
                       task.latestUpdate,
@@ -3794,7 +3871,10 @@ class _TaskFollowupDialogState extends State<_TaskFollowupDialog> {
     final s = widget.s;
     return AlertDialog(
       title: Text(
-        s.t('↪ 이어서 지시 · #${widget.task.id}', '↪ Follow Up · #${widget.task.id}'),
+        s.t(
+          '↪ 이어서 지시 · #${widget.task.id}',
+          '↪ Follow Up · #${widget.task.id}',
+        ),
       ),
       content: TextField(
         controller: _ctrl,
@@ -3843,10 +3923,7 @@ class _TaskFollowupDialogState extends State<_TaskFollowupDialog> {
 }
 
 class _TaskDetailSheet extends StatefulWidget {
-  const _TaskDetailSheet({
-    required this.controller,
-    required this.initialTask,
-  });
+  const _TaskDetailSheet({required this.controller, required this.initialTask});
 
   final HubController controller;
   final TaskItem initialTask;
@@ -4080,7 +4157,9 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                       style: TextStyle(
                         fontSize: 12.5,
                         fontWeight: FontWeight.w600,
-                        color: isDark ? AppColors.rose : AppColors.roseLightText,
+                        color: isDark
+                            ? AppColors.rose
+                            : AppColors.roseLightText,
                       ),
                     ),
                   ),
@@ -4089,9 +4168,7 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                 TextField(
                   key: const Key('task-detail-title-field'),
                   controller: _titleCtrl,
-                  decoration: InputDecoration(
-                    labelText: s.t('업무 제목', 'Title'),
-                  ),
+                  decoration: InputDecoration(labelText: s.t('업무 제목', 'Title')),
                 ),
                 const SizedBox(height: 10),
                 TextField(
@@ -4235,9 +4312,7 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
                           size: 17,
                           color: accentFg,
                         ),
-                        label: Text(
-                          s.t('원본 방으로 이동', 'Jump to Source Room'),
-                        ),
+                        label: Text(s.t('원본 방으로 이동', 'Jump to Source Room')),
                       ),
                   ],
                 ),
@@ -4430,10 +4505,11 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
               Container(
                 padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 2),
                 decoration: BoxDecoration(
-                  color: (totalCount > 0 && doneCount == totalCount
-                          ? doneColor
-                          : accentFg)
-                      .withValues(alpha: 0.14),
+                  color:
+                      (totalCount > 0 && doneCount == totalCount
+                              ? doneColor
+                              : accentFg)
+                          .withValues(alpha: 0.14),
                   borderRadius: BorderRadius.circular(AppRadius.pill),
                 ),
                 child: Text(
@@ -4555,10 +4631,7 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
 }
 
 class _SaveTaskTemplateDialog extends StatefulWidget {
-  const _SaveTaskTemplateDialog({
-    required this.s,
-    this.initialName = '',
-  });
+  const _SaveTaskTemplateDialog({required this.s, this.initialName = ''});
 
   final AppStrings s;
   final String initialName;
@@ -4796,10 +4869,7 @@ class _CreateTaskSheetState extends State<_CreateTaskSheet> {
           children: [
             Text(
               s.t('새 업무 등록', 'New Task'),
-              style: const TextStyle(
-                fontSize: 17,
-                fontWeight: FontWeight.w700,
-              ),
+              style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700),
             ),
             const SizedBox(height: 10),
             Wrap(
@@ -4817,7 +4887,10 @@ class _CreateTaskSheetState extends State<_CreateTaskSheet> {
                 ),
                 Semantics(
                   button: true,
-                  label: s.t('현재 입력을 템플릿으로 저장', 'Save current fields as template'),
+                  label: s.t(
+                    '현재 입력을 템플릿으로 저장',
+                    'Save current fields as template',
+                  ),
                   child: Tooltip(
                     message: s.t(
                       '현재 제목·우선순위·설명을 템플릿으로 저장',
@@ -4942,10 +5015,7 @@ class _CreateTaskSheetState extends State<_CreateTaskSheet> {
                 SegmentedButton<String>(
                   key: const Key('task-create-priority-selector'),
                   segments: [
-                    ButtonSegment(
-                      value: 'low',
-                      label: Text(s.t('낮음', 'Low')),
-                    ),
+                    ButtonSegment(value: 'low', label: Text(s.t('낮음', 'Low'))),
                     ButtonSegment(
                       value: 'normal',
                       label: Text(s.t('보통', 'Normal')),
@@ -5099,16 +5169,17 @@ class _BoardMultiFilterSelection {
   final String age;
 }
 
-typedef _BoardTaskFilterMatcher = bool Function(
-  TaskItem task, {
-  required String status,
-  required String priority,
-  required String? assignee,
-  required String hasSubtasks,
-  required String age,
-  required String query,
-  DateTime? now,
-});
+typedef _BoardTaskFilterMatcher =
+    bool Function(
+      TaskItem task, {
+      required String status,
+      required String priority,
+      required String? assignee,
+      required String hasSubtasks,
+      required String age,
+      required String query,
+      DateTime? now,
+    });
 
 class _BoardMultiFilterSheet extends StatefulWidget {
   const _BoardMultiFilterSheet({
@@ -5322,10 +5393,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                           selected: _assignee == _kUnassignedFilterValue,
                           accent: accent,
                           onTap: () => setState(
-                            () => _assignee =
-                                _assignee == _kUnassignedFilterValue
-                                    ? null
-                                    : _kUnassignedFilterValue,
+                            () =>
+                                _assignee = _assignee == _kUnassignedFilterValue
+                                ? null
+                                : _kUnassignedFilterValue,
                           ),
                         ),
                       ],
