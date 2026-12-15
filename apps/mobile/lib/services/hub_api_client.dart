@@ -2076,6 +2076,14 @@ class HubApiClient {
     return TaskItem.fromJson(taskJson);
   }
 
+  /// Fetches one task directly via `GET /api/tasks/:id` for deep links that
+  /// point outside the currently cached snapshot window.
+  Future<TaskItem> fetchTask(int taskId) async {
+    final data = await _requestJson('GET', '/api/tasks/$taskId');
+    final raw = data['task'];
+    return TaskItem.fromJson(raw is Map<String, dynamic> ? raw : data);
+  }
+
   Future<TaskItem> updateTask(
     int taskId, {
     String? status,
@@ -2197,6 +2205,14 @@ class HubApiClient {
       'updated_by': updatedBy,
     };
     final data = await _requestJson('POST', '/api/schedules', body: body);
+    final raw = data['schedule'];
+    return BotScheduleItem.fromJson(raw is Map<String, dynamic> ? raw : data);
+  }
+
+  /// Fetches one bot schedule directly via `GET /api/schedules/:id` for
+  /// deep links outside the currently loaded seven-day window.
+  Future<BotScheduleItem> fetchBotSchedule(int scheduleId) async {
+    final data = await _requestJson('GET', '/api/schedules/$scheduleId');
     final raw = data['schedule'];
     return BotScheduleItem.fromJson(raw is Map<String, dynamic> ? raw : data);
   }
@@ -2520,6 +2536,7 @@ class HubApiClient {
   /// connected while half-open silent sockets time out cleanly.
   Stream<SseEvent> connectSse({
     Duration idleTimeout = const Duration(seconds: 45),
+    String? lastEventId,
   }) {
     final effectiveIdleTimeout = idleTimeout == const Duration(seconds: 45)
         ? sseIdleTimeout
@@ -2563,6 +2580,9 @@ class HubApiClient {
             req.headers.addAll(_headers());
             req.headers['Accept'] = 'text/event-stream';
             req.headers['Cache-Control'] = 'no-cache';
+            if (lastEventId != null && lastEventId.isNotEmpty) {
+              req.headers['Last-Event-ID'] = lastEventId;
+            }
             return req;
           },
           _uri('/api/stream'),
@@ -2633,6 +2653,8 @@ class HubApiClient {
 
         var currentEvent = 'message';
         final dataLines = <String>[];
+        var frameHasId = false;
+        var frameId = '';
         final lines = response.stream
             .transform(const Utf8Decoder(allowMalformed: true))
             .transform(const LineSplitter());
@@ -2645,12 +2667,18 @@ class HubApiClient {
               if (dataLines.isNotEmpty) {
                 if (!controller.isClosed) {
                   controller.add(
-                    SseEvent(event: currentEvent, data: dataLines.join('\n')),
+                    SseEvent(
+                      event: currentEvent,
+                      data: dataLines.join('\n'),
+                      id: frameHasId ? frameId : null,
+                    ),
                   );
                 }
-                dataLines.clear();
-                currentEvent = 'message';
               }
+              dataLines.clear();
+              currentEvent = 'message';
+              frameHasId = false;
+              frameId = '';
               return;
             }
             if (line.startsWith(':')) return;
@@ -2661,6 +2689,13 @@ class HubApiClient {
               dataLines.add(
                 payload.startsWith(' ') ? payload.substring(1) : payload,
               );
+            } else if (line.startsWith('id:')) {
+              var value = line.substring(3);
+              if (value.startsWith(' ')) value = value.substring(1);
+              if (!value.contains('\u0000')) {
+                frameHasId = true;
+                frameId = value;
+              }
             }
           },
           onError: (Object error, StackTrace stackTrace) {

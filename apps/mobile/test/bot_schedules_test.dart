@@ -75,10 +75,8 @@ Map<String, dynamic> _schedulePayload({
 }
 
 class _FakeScheduleHubClient extends HubApiClient {
-  _FakeScheduleHubClient({
-    required this.schedules,
-    required this.bots,
-  }) : super(baseUrl: 'https://hub.example.test', token: 'tok');
+  _FakeScheduleHubClient({required this.schedules, required this.bots})
+    : super(baseUrl: 'https://hub.example.test', token: 'tok');
 
   final List<BotScheduleItem> schedules;
   final List<BotScheduleBotLane> bots;
@@ -122,7 +120,12 @@ class _FakeScheduleHubClient extends HubApiClient {
     return HubSnapshot(
       peers: const [
         PeerInfo(id: 'me', alias: 'CEO', role: 'human', status: 'online'),
-        PeerInfo(id: 'scout', alias: 'Scout', role: 'openbot', status: 'online'),
+        PeerInfo(
+          id: 'scout',
+          alias: 'Scout',
+          role: 'openbot',
+          status: 'online',
+        ),
         PeerInfo(
           id: 'builder',
           alias: 'Builder',
@@ -142,6 +145,7 @@ class _FakeScheduleHubClient extends HubApiClient {
   @override
   Stream<SseEvent> connectSse({
     Duration idleTimeout = const Duration(seconds: 45),
+    String? lastEventId,
   }) {
     sseController?.close();
     sseController = StreamController<SseEvent>.broadcast();
@@ -226,7 +230,8 @@ class _FakeScheduleHubClient extends HubApiClient {
       'defer_reason': deferReason,
       'details': details,
     });
-    final start = DateTime.tryParse(scheduledAt)?.toUtc() ?? DateTime.now().toUtc();
+    final start =
+        DateTime.tryParse(scheduledAt)?.toUtc() ?? DateTime.now().toUtc();
     final item = BotScheduleItem(
       id: _nextId++,
       botId: botId,
@@ -336,100 +341,106 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Bot schedule models', () {
-    test('parses BotScheduleItem, BotSchedulesSummary, BotSchedulesResponse', () {
-      final resp = BotSchedulesResponse.fromJson(<String, dynamic>{
-        'ok': true,
-        'timezone': 'Asia/Seoul',
-        'schedules': [
-          _schedulePayload(
-            id: 7,
-            botId: 'scout',
-            botName: 'Scout',
-            theme: 'Shipmas 해커톤',
-            title: 'API Key 수령',
-            why: '통합 테스트 선행 조건',
-            status: 'deferred',
-            deferredFrom: '2026-12-14T06:00:00Z',
-            deferReason: '발급 지연',
-            taskId: 42,
-            roomId: 'direct:scout',
-          ),
-        ],
-        'bots': [
-          {
-            'id': 'scout',
-            'name': 'Scout',
-            'status': 'online',
-            'activity': 'working',
-            'role': 'openbot',
-            'host_id': 'mac-1',
+    test(
+      'parses BotScheduleItem, BotSchedulesSummary, BotSchedulesResponse',
+      () {
+        final resp = BotSchedulesResponse.fromJson(<String, dynamic>{
+          'ok': true,
+          'timezone': 'Asia/Seoul',
+          'schedules': [
+            _schedulePayload(
+              id: 7,
+              botId: 'scout',
+              botName: 'Scout',
+              theme: 'Shipmas 해커톤',
+              title: 'API Key 수령',
+              why: '통합 테스트 선행 조건',
+              status: 'deferred',
+              deferredFrom: '2026-12-14T06:00:00Z',
+              deferReason: '발급 지연',
+              taskId: 42,
+              roomId: 'direct:scout',
+            ),
+          ],
+          'bots': [
+            {
+              'id': 'scout',
+              'name': 'Scout',
+              'status': 'online',
+              'activity': 'working',
+              'role': 'openbot',
+              'host_id': 'mac-1',
+            },
+          ],
+          'counts': {
+            'total': 1,
+            'pending': 0,
+            'done': 0,
+            'hold': 0,
+            'deferred': 1,
+            'updated_at': '2026-12-14T09:00:00Z',
           },
-        ],
-        'counts': {
-          'total': 1,
-          'pending': 0,
-          'done': 0,
-          'hold': 0,
-          'deferred': 1,
-          'updated_at': '2026-12-14T09:00:00Z',
-        },
-        'themes': ['Shipmas 해커톤'],
-      });
+          'themes': ['Shipmas 해커톤'],
+        });
 
-      expect(resp.ok, isTrue);
-      expect(resp.timezone, 'Asia/Seoul');
-      expect(resp.schedules.length, 1);
-      final item = resp.schedules.first;
-      expect(item.id, 7);
-      expect(item.botId, 'scout');
-      expect(item.botName, 'Scout');
-      expect(item.theme, 'Shipmas 해커톤');
-      expect(item.title, 'API Key 수령');
-      expect(item.why, '통합 테스트 선행 조건');
-      expect(item.isDeferred, isTrue);
-      expect(item.deferredFrom, '2026-12-14T06:00:00Z');
-      expect(item.deferReason, '발급 지연');
-      expect(item.taskId, 42);
-      expect(item.roomId, 'direct:scout');
+        expect(resp.ok, isTrue);
+        expect(resp.timezone, 'Asia/Seoul');
+        expect(resp.schedules.length, 1);
+        final item = resp.schedules.first;
+        expect(item.id, 7);
+        expect(item.botId, 'scout');
+        expect(item.botName, 'Scout');
+        expect(item.theme, 'Shipmas 해커톤');
+        expect(item.title, 'API Key 수령');
+        expect(item.why, '통합 테스트 선행 조건');
+        expect(item.isDeferred, isTrue);
+        expect(item.deferredFrom, '2026-12-14T06:00:00Z');
+        expect(item.deferReason, '발급 지연');
+        expect(item.taskId, 42);
+        expect(item.roomId, 'direct:scout');
 
-      expect(resp.bots.single.isOnline, isTrue);
-      expect(resp.bots.single.hostId, 'mac-1');
-      expect(resp.counts.total, 1);
-      expect(resp.counts.deferred, 1);
-      expect(resp.counts.updatedAt, '2026-12-14T09:00:00Z');
-      expect(resp.themes, ['Shipmas 해커톤']);
-    });
+        expect(resp.bots.single.isOnline, isTrue);
+        expect(resp.bots.single.hostId, 'mac-1');
+        expect(resp.counts.total, 1);
+        expect(resp.counts.deferred, 1);
+        expect(resp.counts.updatedAt, '2026-12-14T09:00:00Z');
+        expect(resp.themes, ['Shipmas 해커톤']);
+      },
+    );
 
-    test('HubSnapshot handles present and missing schedules_summary gracefully', () {
-      final withSummary = HubSnapshot.fromJson(<String, dynamic>{
-        'peers': const [],
-        'recent_messages': const [],
-        'rooms': const [],
-        'tasks': const [],
-        'task_counts': const {},
-        'schedules_summary': {
-          'total': 5,
-          'pending': 2,
-          'done': 1,
-          'hold': 1,
-          'deferred': 1,
-          'updated_at': '2026-12-14T10:00:00Z',
-        },
-      });
-      expect(withSummary.schedulesSummary, isNotNull);
-      expect(withSummary.schedulesSummary!.total, 5);
-      expect(withSummary.schedulesSummary!.pending, 2);
-      expect(withSummary.schedulesSummary!.updatedAt, '2026-12-14T10:00:00Z');
+    test(
+      'HubSnapshot handles present and missing schedules_summary gracefully',
+      () {
+        final withSummary = HubSnapshot.fromJson(<String, dynamic>{
+          'peers': const [],
+          'recent_messages': const [],
+          'rooms': const [],
+          'tasks': const [],
+          'task_counts': const {},
+          'schedules_summary': {
+            'total': 5,
+            'pending': 2,
+            'done': 1,
+            'hold': 1,
+            'deferred': 1,
+            'updated_at': '2026-12-14T10:00:00Z',
+          },
+        });
+        expect(withSummary.schedulesSummary, isNotNull);
+        expect(withSummary.schedulesSummary!.total, 5);
+        expect(withSummary.schedulesSummary!.pending, 2);
+        expect(withSummary.schedulesSummary!.updatedAt, '2026-12-14T10:00:00Z');
 
-      final withoutSummary = HubSnapshot.fromJson(const <String, dynamic>{
-        'peers': [],
-        'recent_messages': [],
-        'rooms': [],
-        'tasks': [],
-        'task_counts': {},
-      });
-      expect(withoutSummary.schedulesSummary, isNull);
-    });
+        final withoutSummary = HubSnapshot.fromJson(const <String, dynamic>{
+          'peers': [],
+          'recent_messages': [],
+          'rooms': [],
+          'tasks': [],
+          'task_counts': {},
+        });
+        expect(withoutSummary.schedulesSummary, isNull);
+      },
+    );
 
     test(
       'BotScheduleItem parses wakeup fields safely when present, absent, or malformed, and preserves in copyWith',
@@ -487,7 +498,8 @@ void main() {
 
   group('HubApiClient /api/schedules CRUD', () {
     test('GET, POST, PATCH, DELETE hit exact endpoints and payloads', () async {
-      final captured = <({String method, Uri url, Map<String, dynamic>? body})>[];
+      final captured =
+          <({String method, Uri url, Map<String, dynamic>? body})>[];
       final mock = MockClient((req) async {
         final body = req.body.isNotEmpty
             ? jsonDecode(req.body) as Map<String, dynamic>
@@ -603,59 +615,62 @@ void main() {
   });
 
   group('DemoHubApiClient schedules parity', () {
-    test('seeds all 4 statuses, exposes snapshot summary, and supports CRUD', () async {
-      final demo = DemoHubApiClient(replyDelay: Duration.zero);
-      addTearDown(demo.close);
+    test(
+      'seeds all 4 statuses, exposes snapshot summary, and supports CRUD',
+      () async {
+        final demo = DemoHubApiClient(replyDelay: Duration.zero);
+        addTearDown(demo.close);
 
-      final snap = await demo.fetchSnapshot();
-      expect(snap.schedulesSummary, isNotNull);
-      expect(snap.schedulesSummary!.total, greaterThanOrEqualTo(4));
+        final snap = await demo.fetchSnapshot();
+        expect(snap.schedulesSummary, isNotNull);
+        expect(snap.schedulesSummary!.total, greaterThanOrEqualTo(4));
 
-      final initial = await demo.fetchBotSchedules();
-      expect(initial.bots, isNotEmpty);
-      expect(initial.themes, isNotEmpty);
-      expect(initial.counts.pending, greaterThanOrEqualTo(1));
-      expect(initial.counts.done, greaterThanOrEqualTo(1));
-      expect(initial.counts.hold, greaterThanOrEqualTo(1));
-      expect(initial.counts.deferred, greaterThanOrEqualTo(1));
-      expect(
-        initial.schedules.any(
-          (s) => s.wakeupCount > 0 && s.lastWakeupAt != null,
-        ),
-        isTrue,
-      );
-      expect(
-        initial.schedules.any(
-          (s) => s.wakeupCount == 0 && s.lastWakeupAt == null,
-        ),
-        isTrue,
-      );
+        final initial = await demo.fetchBotSchedules();
+        expect(initial.bots, isNotEmpty);
+        expect(initial.themes, isNotEmpty);
+        expect(initial.counts.pending, greaterThanOrEqualTo(1));
+        expect(initial.counts.done, greaterThanOrEqualTo(1));
+        expect(initial.counts.hold, greaterThanOrEqualTo(1));
+        expect(initial.counts.deferred, greaterThanOrEqualTo(1));
+        expect(
+          initial.schedules.any(
+            (s) => s.wakeupCount > 0 && s.lastWakeupAt != null,
+          ),
+          isTrue,
+        );
+        expect(
+          initial.schedules.any(
+            (s) => s.wakeupCount == 0 && s.lastWakeupAt == null,
+          ),
+          isTrue,
+        );
 
-      final created = await demo.createBotSchedule(
-        botId: 'scout',
-        theme: 'QA',
-        title: '모바일 스모크 체크',
-        why: '출시 직전 크래시 방지',
-        scheduledAt: '2026-12-14T15:00:00Z',
-        durationMin: 30,
-      );
-      expect(created.botId, 'scout');
-      expect(created.title, '모바일 스모크 체크');
+        final created = await demo.createBotSchedule(
+          botId: 'scout',
+          theme: 'QA',
+          title: '모바일 스모크 체크',
+          why: '출시 직전 크래시 방지',
+          scheduledAt: '2026-12-14T15:00:00Z',
+          durationMin: 30,
+        );
+        expect(created.botId, 'scout');
+        expect(created.title, '모바일 스모크 체크');
 
-      final deferred = await demo.updateBotSchedule(
-        created.id,
-        status: 'deferred',
-        scheduledAt: '2026-12-15T15:00:00Z',
-        deferReason: 'QA 환경 점검',
-      );
-      expect(deferred.status, 'deferred');
-      expect(deferred.deferredFrom, created.scheduledAt);
-      expect(deferred.deferReason, 'QA 환경 점검');
+        final deferred = await demo.updateBotSchedule(
+          created.id,
+          status: 'deferred',
+          scheduledAt: '2026-12-15T15:00:00Z',
+          deferReason: 'QA 환경 점검',
+        );
+        expect(deferred.status, 'deferred');
+        expect(deferred.deferredFrom, created.scheduledAt);
+        expect(deferred.deferReason, 'QA 환경 점검');
 
-      await demo.deleteBotSchedule(created.id);
-      final afterDelete = await demo.fetchBotSchedules();
-      expect(afterDelete.schedules.any((s) => s.id == created.id), isFalse);
-    });
+        await demo.deleteBotSchedule(created.id);
+        final afterDelete = await demo.fetchBotSchedules();
+        expect(afterDelete.schedules.any((s) => s.id == created.id), isFalse);
+      },
+    );
   });
 
   group('packScheduleLanes collision stacking', () {
@@ -675,9 +690,21 @@ void main() {
 
       final items = <BotScheduleItem>[
         mk(1, '2026-12-14T09:00:00Z', 60), // 09:00-10:00 -> lane 0
-        mk(2, '2026-12-14T09:30:00Z', 60), // 09:30-10:30 -> overlaps #1 -> lane 1
-        mk(3, '2026-12-14T09:45:00Z', 30), // 09:45-10:15 -> overlaps #1,#2 -> lane 2
-        mk(4, '2026-12-14T10:00:00Z', 60), // 10:00-11:00 -> touches #1 end -> reuses lane 0!
+        mk(
+          2,
+          '2026-12-14T09:30:00Z',
+          60,
+        ), // 09:30-10:30 -> overlaps #1 -> lane 1
+        mk(
+          3,
+          '2026-12-14T09:45:00Z',
+          30,
+        ), // 09:45-10:15 -> overlaps #1,#2 -> lane 2
+        mk(
+          4,
+          '2026-12-14T10:00:00Z',
+          60,
+        ), // 10:00-11:00 -> touches #1 end -> reuses lane 0!
       ];
 
       final packed = packScheduleLanes(items);
@@ -691,48 +718,55 @@ void main() {
   });
 
   group('HubController SSE silent schedule refresh (Gate 1 #2)', () {
-    test('does not fetch schedules on initial snapshot, refreshes silently only after loaded', () async {
-      SharedPreferences.setMockInitialValues({});
-      late _FakeScheduleHubClient fake;
-      final controller = HubController(
-        enableNotifications: false,
-        clientFactory: (_) {
-          fake = _FakeScheduleHubClient(
-            schedules: [BotScheduleItem.fromJson(_schedulePayload(id: 1))],
-            bots: const [
-              BotScheduleBotLane(id: 'scout', name: 'Scout', status: 'online'),
-            ],
-          );
-          return fake;
-        },
-      );
-      addTearDown(controller.dispose);
+    test(
+      'does not fetch schedules on initial snapshot, refreshes silently only after loaded',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        late _FakeScheduleHubClient fake;
+        final controller = HubController(
+          enableNotifications: false,
+          clientFactory: (_) {
+            fake = _FakeScheduleHubClient(
+              schedules: [BotScheduleItem.fromJson(_schedulePayload(id: 1))],
+              bots: const [
+                BotScheduleBotLane(
+                  id: 'scout',
+                  name: 'Scout',
+                  status: 'online',
+                ),
+              ],
+            );
+            return fake;
+          },
+        );
+        addTearDown(controller.dispose);
 
-      await controller.init();
-      await controller.addAndActivateHub(
-        url: 'https://hub.example.test',
-        token: 'tok',
-        name: 'Sched Hub',
-      );
+        await controller.init();
+        await controller.addAndActivateHub(
+          url: 'https://hub.example.test',
+          token: 'tok',
+          name: 'Sched Hub',
+        );
 
-      // Initial snapshot MUST NOT trigger /api/schedules fetch
-      expect(controller.schedulesSummary?.total, 1);
-      expect(fake.fetchScheduleCalls, 0);
+        // Initial snapshot MUST NOT trigger /api/schedules fetch
+        expect(controller.schedulesSummary?.total, 1);
+        expect(fake.fetchScheduleCalls, 0);
 
-      // Even an SSE snapshot with new updated_at before schedules are loaded
-      // MUST NOT trigger /api/schedules fetch
-      fake.emitSnapshotWithSummaryUpdatedAt('2026-12-14T09:05:00Z');
-      await Future<void>.delayed(const Duration(milliseconds: 20));
-      expect(fake.fetchScheduleCalls, 0);
+        // Even an SSE snapshot with new updated_at before schedules are loaded
+        // MUST NOT trigger /api/schedules fetch
+        fake.emitSnapshotWithSummaryUpdatedAt('2026-12-14T09:05:00Z');
+        await Future<void>.delayed(const Duration(milliseconds: 20));
+        expect(fake.fetchScheduleCalls, 0);
 
-      // Once schedule view loads data, subsequent updated_at change triggers silent refresh
-      await controller.loadBotSchedules();
-      expect(fake.fetchScheduleCalls, 1);
+        // Once schedule view loads data, subsequent updated_at change triggers silent refresh
+        await controller.loadBotSchedules();
+        expect(fake.fetchScheduleCalls, 1);
 
-      fake.emitSnapshotWithSummaryUpdatedAt('2026-12-14T09:10:00Z');
-      await Future<void>.delayed(const Duration(milliseconds: 30));
-      expect(fake.fetchScheduleCalls, 2);
-    });
+        fake.emitSnapshotWithSummaryUpdatedAt('2026-12-14T09:10:00Z');
+        await Future<void>.delayed(const Duration(milliseconds: 30));
+        expect(fake.fetchScheduleCalls, 2);
+      },
+    );
   });
 
   group('BoardTab + BotScheduleView widget tests', () {
@@ -884,7 +918,10 @@ void main() {
 
         // Default mode is tasks (BotScheduleView not built yet)
         expect(find.byKey(const ValueKey('bot-schedule-view')), findsNothing);
-        expect(find.byKey(const ValueKey('board-mode-schedule-btn')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('board-mode-schedule-btn')),
+          findsOneWidget,
+        );
 
         // Switch to 봇 일정표
         await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
@@ -923,10 +960,7 @@ void main() {
         );
         expect(find.text('Shipmas 해커톤'), findsWidgets);
         expect(find.text('API Key 수령'), findsWidgets);
-        expect(
-          find.text('오후 통합 테스트 전 파트너 키 확보 필수'),
-          findsWidgets,
-        );
+        expect(find.text('오후 통합 테스트 전 파트너 키 확보 필수'), findsWidgets);
 
         // 1-tap status switch to 완료 (done) triggers PATCH
         await tester.tap(
@@ -1030,7 +1064,10 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('schedule-card-list')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('schedule-card-list')),
+          findsOneWidget,
+        );
         final tlBtn = find.byKey(const ValueKey('schedule-view-timeline-btn'));
         await tester.ensureVisible(tlBtn);
         await tester.tap(tlBtn);
@@ -1313,7 +1350,10 @@ void main() {
           find.byKey(const ValueKey('schedule-timeline-bot-hermes')),
           findsNothing,
         );
-        expect(find.byKey(const ValueKey('schedule-filter-badge')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('schedule-filter-badge')),
+          findsNothing,
+        );
 
         // Open filter bottom sheet
         await tester.tap(
@@ -1371,7 +1411,10 @@ void main() {
         await tester.tap(find.text('적용'));
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('schedule-filter-badge')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('schedule-filter-badge')),
+          findsNothing,
+        );
         expect(
           find.byKey(const ValueKey('schedule-timeline-bot-hermes')),
           findsNothing,
@@ -1443,9 +1486,7 @@ void main() {
         expect(ctrl.offset, closeTo(120.0, 0.5));
 
         // Tapping Today re-centers timeline around Now - 1h
-        await tester.tap(
-          find.byKey(const ValueKey('schedule-date-today-btn')),
-        );
+        await tester.tap(find.byKey(const ValueKey('schedule-date-today-btn')));
         await tester.pumpAndSettle();
         expect(ctrl.offset, greaterThan(1000.0));
       },

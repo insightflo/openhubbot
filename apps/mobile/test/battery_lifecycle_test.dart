@@ -10,10 +10,7 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 
 class _TrackingHubApiClient extends HubApiClient {
-  _TrackingHubApiClient({
-    required super.baseUrl,
-    required super.token,
-  });
+  _TrackingHubApiClient({required super.baseUrl, required super.token});
 
   int snapshotCalls = 0;
   int sseConnectCalls = 0;
@@ -79,6 +76,7 @@ class _TrackingHubApiClient extends HubApiClient {
   @override
   Stream<SseEvent> connectSse({
     Duration idleTimeout = const Duration(seconds: 45),
+    String? lastEventId,
   }) {
     sseConnectCalls++;
     activeSseStreams++;

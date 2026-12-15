@@ -7,6 +7,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../l10n/app_strings.dart';
 import '../models/hub_models.dart';
+import '../models/workspace_route.dart';
 import '../services/hub_api_client.dart';
 import '../services/notification_service.dart';
 import '../state/hub_controller.dart';
@@ -51,10 +52,19 @@ class _HomeShellState extends State<HomeShell> {
   StreamSubscription<String>? _bgNotifSub;
   final ValueNotifier<BoardNavigationIntent?> _boardNavigationIntent =
       ValueNotifier<BoardNavigationIntent?>(null);
+  int? _pendingApprovalObjectId;
+  final Set<int> _approvalObjectFetchesInFlight = <int>{};
+  List<HumanApproval> _lastSeenApprovals = const <HumanApproval>[];
+  HubConnectionState? _lastConnectionState;
+  String? _lastActiveHubId;
 
   @override
   void initState() {
     super.initState();
+    _lastSeenApprovals = widget.controller.approvals;
+    _lastConnectionState = widget.controller.connectionState;
+    _lastActiveHubId = widget.controller.activeHub?.id;
+    widget.controller.addListener(_onControllerApprovalLinkStateChanged);
     if (widget.initialTabIndex != null) {
       _tabIndex = widget.initialTabIndex!.clamp(0, 3);
       _hasExplicitTabOverride = true;
@@ -88,6 +98,7 @@ class _HomeShellState extends State<HomeShell> {
 
   void _selectTab(int index, {bool explicitOverride = true}) {
     final next = index.clamp(0, 3);
+    if (next != _tabIndex) _pendingApprovalObjectId = null;
     _dismissKeyboard();
     if (explicitOverride) {
       _hasExplicitTabOverride = true;
@@ -110,11 +121,98 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
+  HumanApproval? _findApprovalById(
+    int objectId, [
+    Iterable<HumanApproval>? rows,
+  ]) {
+    for (final approval in rows ?? widget.controller.approvals) {
+      if (approval.id == objectId) return approval;
+    }
+    return null;
+  }
+
+  void _openApprovalContext(HumanApproval approval) {
+    final sourceRoom = approval.sourceRoomId.trim();
+    final roomId = sourceRoom.isNotEmpty
+        ? sourceRoom
+        : 'direct:${approval.requesterId}';
+    // Deliberately no decideApproval call: object links only expose read-only
+    // context and must never execute an approval decision.
+    _openRoomLink(roomId, jumpMessageId: approval.sourceMessageId);
+  }
+
+  Future<void> _resolveApprovalObjectLink(int objectId) async {
+    if (_approvalObjectFetchesInFlight.contains(objectId)) return;
+    _approvalObjectFetchesInFlight.add(objectId);
+    try {
+      final fetched = await widget.controller.refreshApprovals();
+      if (!mounted || _pendingApprovalObjectId != objectId) return;
+      final approval =
+          _findApprovalById(objectId, fetched) ?? _findApprovalById(objectId);
+      if (approval == null) return;
+      _pendingApprovalObjectId = null;
+      _openApprovalContext(approval);
+    } catch (_) {
+      // Keep the object link pending so a later snapshot or approvals refresh
+      // can resolve it without turning the deep link into a decision.
+    } finally {
+      _approvalObjectFetchesInFlight.remove(objectId);
+    }
+  }
+
+  void _openApprovalObjectLink(int objectId) {
+    final approval = _findApprovalById(objectId);
+    if (approval != null) {
+      _pendingApprovalObjectId = null;
+      _openApprovalContext(approval);
+      return;
+    }
+    _pendingApprovalObjectId = objectId;
+    unawaited(_resolveApprovalObjectLink(objectId));
+  }
+
+  void _onControllerApprovalLinkStateChanged() {
+    final activeHubId = widget.controller.activeHub?.id;
+    if (activeHubId != _lastActiveHubId) {
+      _lastActiveHubId = activeHubId;
+      _pendingApprovalObjectId = null;
+    }
+    final connectionState = widget.controller.connectionState;
+    final becameLive =
+        connectionState == HubConnectionState.live &&
+        _lastConnectionState != HubConnectionState.live;
+    _lastConnectionState = connectionState;
+
+    final approvals = widget.controller.approvals;
+    if (!identical(approvals, _lastSeenApprovals)) {
+      _lastSeenApprovals = approvals;
+    }
+    final pendingId = _pendingApprovalObjectId;
+    if (!mounted || pendingId == null) return;
+
+    final approval = _findApprovalById(pendingId);
+    if (approval != null) {
+      _pendingApprovalObjectId = null;
+      _openApprovalContext(approval);
+      return;
+    }
+    if (becameLive && !_approvalObjectFetchesInFlight.contains(pendingId)) {
+      unawaited(_resolveApprovalObjectLink(pendingId));
+    }
+  }
+
   @override
   void didUpdateWidget(covariant HomeShell oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onControllerUpdatedForDefaultTab);
+      oldWidget.controller.removeListener(
+        _onControllerApprovalLinkStateChanged,
+      );
+      widget.controller.addListener(_onControllerApprovalLinkStateChanged);
+      _lastSeenApprovals = widget.controller.approvals;
+      _lastConnectionState = widget.controller.connectionState;
+      _lastActiveHubId = widget.controller.activeHub?.id;
       if (!_appliedPersistedDefaultTab && !_hasExplicitTabOverride) {
         if (widget.controller.initialized) {
           _appliedPersistedDefaultTab = true;
@@ -133,6 +231,7 @@ class _HomeShellState extends State<HomeShell> {
   @override
   void dispose() {
     widget.controller.removeListener(_onControllerUpdatedForDefaultTab);
+    widget.controller.removeListener(_onControllerApprovalLinkStateChanged);
     _localNotifSub?.cancel();
     _bgNotifSub?.cancel();
     _boardNavigationIntent.dispose();
@@ -152,6 +251,85 @@ class _HomeShellState extends State<HomeShell> {
     }
   }
 
+  void _openRoomLink(String roomId, {int? jumpMessageId}) {
+    _pendingApprovalObjectId = null;
+    final normalized = roomId.trim();
+    if (normalized.isEmpty) return;
+    if (widget.controller.currentlyOpenRoomId == normalized) {
+      return;
+    }
+    if (jumpMessageId != null && jumpMessageId > 0) {
+      widget.controller.setPendingJumpMessage(normalized, jumpMessageId);
+    }
+    _selectTab(0);
+    final nav = Navigator.of(context);
+    nav.popUntil((route) => route.isFirst);
+    nav.push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            ChatRoomScreen(controller: widget.controller, roomId: normalized),
+      ),
+    );
+  }
+
+  /// Opens a strict in-app workspace fragment without ever treating malformed
+  /// input as a room id. Object links resolve through [BoardNavigationIntent];
+  /// approval links are read-only context jumps to their source conversation.
+  void _openWorkspaceRoute(WorkspaceRoute route) {
+    _pendingApprovalObjectId = null;
+    final nav = Navigator.of(context);
+    switch (route.type) {
+      case WorkspaceRouteType.board:
+        nav.popUntil((r) => r.isFirst);
+        _selectTab(1);
+        _boardNavigationIntent.value = BoardNavigationIntent(
+          status: route.status,
+          priority: route.priority,
+          assignee: route.assignee,
+          query: route.query,
+          sort: route.sort,
+          view: route.view,
+        );
+      case WorkspaceRouteType.schedule:
+        nav.popUntil((r) => r.isFirst);
+        _selectTab(1);
+        _boardNavigationIntent.value = BoardNavigationIntent(
+          openScheduleMode: true,
+          query: route.query,
+          view: route.view,
+          scheduleDate: route.date,
+          scheduleBotId: route.botId,
+          scheduleStatus: route.status,
+          scheduleId: route.scheduleId,
+        );
+      case WorkspaceRouteType.room:
+        final roomId = route.roomId;
+        if (roomId != null) _openRoomLink(roomId);
+      case WorkspaceRouteType.object:
+        final objectId = route.objectId;
+        if (objectId == null) return;
+        switch (route.objectType) {
+          case WorkspaceObjectType.task:
+            nav.popUntil((r) => r.isFirst);
+            _selectTab(1);
+            _boardNavigationIntent.value = BoardNavigationIntent(
+              taskId: objectId,
+            );
+          case WorkspaceObjectType.schedule:
+            nav.popUntil((r) => r.isFirst);
+            _selectTab(1);
+            _boardNavigationIntent.value = BoardNavigationIntent(
+              openScheduleMode: true,
+              scheduleId: objectId,
+            );
+          case WorkspaceObjectType.approval:
+            _openApprovalObjectLink(objectId);
+          case null:
+            return;
+        }
+    }
+  }
+
   void _handleNotificationPayload(String rawPayload) {
     if (!mounted) return;
     final payload = rawPayload.trim();
@@ -163,19 +341,16 @@ class _HomeShellState extends State<HomeShell> {
       return;
     }
 
-    if (widget.controller.currentlyOpenRoomId == payload) {
+    final workspaceRoute = WorkspaceRoute.parse(payload);
+    if (workspaceRoute != null) {
+      _openWorkspaceRoute(workspaceRoute);
       return;
     }
+    // Strict workspace fragments are authoritative: malformed fragments are
+    // rejected instead of falling through and becoming accidental room ids.
+    if (payload.startsWith('#')) return;
 
-    _selectTab(0);
-    final nav = Navigator.of(context);
-    nav.popUntil((route) => route.isFirst);
-    nav.push(
-      MaterialPageRoute<void>(
-        builder: (_) =>
-            ChatRoomScreen(controller: widget.controller, roomId: payload),
-      ),
-    );
+    _openRoomLink(payload);
   }
 
   Future<bool> _launchExternal(Uri uri) {
@@ -439,6 +614,7 @@ class _HomeShellState extends State<HomeShell> {
     if (!mounted) return;
     switch (action) {
       case _OpenRoomSheetAction(:final roomId, :final jumpMessageId):
+        _pendingApprovalObjectId = null;
         if (jumpMessageId != null && jumpMessageId > 0) {
           widget.controller.setPendingJumpMessage(roomId, jumpMessageId);
         }
@@ -449,14 +625,17 @@ class _HomeShellState extends State<HomeShell> {
           ),
         );
       case _OpenTabSheetAction(:final tabIndex):
+        _pendingApprovalObjectId = null;
         _selectTab(tabIndex);
       case _OpenBoardIntentSheetAction(:final taskId, :final openScheduleMode):
+        _pendingApprovalObjectId = null;
         _selectTab(1);
         _boardNavigationIntent.value = BoardNavigationIntent(
           taskId: taskId,
           openScheduleMode: openScheduleMode,
         );
       case _OpenInboxRoomSheetAction(:final roomId, :final jumpMessageId):
+        _pendingApprovalObjectId = null;
         _selectTab(0);
         if (jumpMessageId != null && jumpMessageId > 0) {
           widget.controller.setPendingJumpMessage(roomId, jumpMessageId);
