@@ -1143,7 +1143,7 @@ const CHECKING_FINITE_STATUS_VERBS: &[&str] = &[
 
 const CHECKING_AUXILIARY_VERBS: &[&str] = &[
     "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
-    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must", "got",
 ];
 
 const CHECKING_AUXILIARY_CHAIN_INTERRUPTERS: &[&str] = &[
@@ -1224,7 +1224,23 @@ const CHECKING_EMBEDDED_RESULT_COMPLEMENTS: &[&str] = &[
     "passed",
 ];
 
-const CHECKING_RESULTATIVE_LEXICAL_VERBS: &[&str] = &["left", "set"];
+const RESULTATIVE_STATUS_LICENSING_VERBS: &[&str] = &[
+    "marked",
+    "labeled",
+    "labelled",
+    "tagged",
+    "flagged",
+    "deemed",
+    "considered",
+    "declared",
+    "kept",
+    "rendered",
+    "left",
+    "set",
+];
+
+const CHECKING_PASSIVE_RESULTATIVE_AUXILIARIES: &[&str] =
+    &["is", "are", "was", "were", "be", "been", "being", "got"];
 
 const CHECKING_PREDICATE_OBJECT_OPENERS: &[&str] = &[
     "the",
@@ -1471,10 +1487,9 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
             continue;
         }
         let is_auxiliary = CHECKING_AUXILIARY_VERBS.contains(&word);
-        let is_resultative_lexical = CHECKING_RESULTATIVE_LEXICAL_VERBS.contains(&word);
         let is_verb_like = is_auxiliary
             || CHECKING_FINITE_STATUS_VERBS.contains(&word)
-            || ((is_completed_result_verb(word) || is_resultative_lexical)
+            || (is_completed_result_verb(word)
                 && !checking_participle_is_passive_by_modifier(words, index));
         if !is_verb_like {
             index += 1;
@@ -1484,7 +1499,10 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
             return true;
         }
         embedded_verb_seen = true;
+        let mut had_auxiliary = false;
+        let mut consumed_embedded_verb = word;
         let next = if is_auxiliary {
+            let chain_start = index;
             let mut group_end = index + 1;
             while group_end < words.len()
                 && (CHECKING_AUXILIARY_VERBS.contains(&words[group_end])
@@ -1495,15 +1513,25 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
             if group_end < words.len()
                 && (CHECKING_FINITE_STATUS_VERBS.contains(&words[group_end])
                     || is_completed_result_verb(words[group_end])
-                    || CHECKING_RESULTATIVE_LEXICAL_VERBS.contains(&words[group_end]))
+                    || RESULTATIVE_STATUS_LICENSING_VERBS.contains(&words[group_end]))
             {
+                consumed_embedded_verb = words[group_end];
+                had_auxiliary = words[chain_start..group_end].iter().any(|chain_word| {
+                    CHECKING_PASSIVE_RESULTATIVE_AUXILIARIES.contains(chain_word)
+                });
                 group_end += 1;
             }
             group_end
         } else {
             index + 1
         };
-        index = checking_embedded_status_complement_end(words, next);
+        index = if had_auxiliary
+            && RESULTATIVE_STATUS_LICENSING_VERBS.contains(&consumed_embedded_verb)
+        {
+            checking_embedded_status_complement_end(words, next)
+        } else {
+            next
+        };
     }
     false
 }
@@ -8934,6 +8962,10 @@ mod tests {
             "Checking whether the job has been marked as failed...",
             "Checking whether the job was left blocked...",
             "Checking whether the job was set failed...",
+            "Checking whether the job has been set failed...",
+            "Checking whether the job got left pending...",
+            "Checking whether the job has any retries left...",
+            "Checking whether the data set is complete...",
             "Checking whether the job has not yet failed...",
             "Checking whether the booking is still confirmed?",
             "Checking why the job failed and timed out...",
@@ -8957,6 +8989,8 @@ mod tests {
             "Checking the logs blocked the deployment.",
             "Checking why the job failed revealed a timeout.",
             "Checking what changed uncovered three errors.",
+            "Checking what changed failed with a timeout.",
+            "Checking whether the job failed confirmed resource exhaustion.",
             "Checking whether the service is healthy showed no issues.",
             "Checking whether the job has failed revealed a timeout.",
             "Checking whether the job has already failed revealed a timeout.",
@@ -9454,6 +9488,7 @@ mod tests {
             "Checking why the job failed...",
             "Checking whether the job has already failed...",
             "Checking whether the job has been marked failed...",
+            "Checking whether the job has any retries left...",
             "Checking jobs blocked by dependencies now.",
             "Checking jobs delayed by the outage...",
         ] {
@@ -9805,6 +9840,8 @@ mod tests {
             "Checking whether the job has already failed...",
             "Checking whether the job has been marked failed...",
             "Checking whether the task was marked completed...",
+            "Checking whether the job has any retries left...",
+            "Checking whether the data set is complete...",
             "Checking whether the booking is still confirmed?",
             "Checking jobs blocked by dependencies now.",
             "Checking jobs delayed by the outage...",
@@ -9836,6 +9873,8 @@ mod tests {
             "Checking whether the job has been marked failed revealed a timeout.",
             "Checking why the job failed revealed a timeout.",
             "Checking what changed uncovered three errors.",
+            "Checking what changed failed with a timeout.",
+            "Checking whether the job failed confirmed resource exhaustion.",
             "Checking the jobs blocked by dependencies revealed three stuck tasks.",
             "Checking the logs recently uncovered three errors.",
             "Checking the logs blocked the deployment.",
