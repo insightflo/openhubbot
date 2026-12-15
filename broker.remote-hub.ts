@@ -1834,7 +1834,7 @@ function transactionalUpdateTaskForVoiceProposal(taskId: number, body: Record<st
   const now = new Date().toISOString();
   const revision = Number(existing.revision ?? 1) + 1;
   db.run(
-    `UPDATE tasks SET title = ?, description = ?, priority = ?, assignees_json = ?, updated_at = ?, revision = ? WHERE id = ?`,
+    `UPDATE tasks SET title = ?, description = ?, priority = ?, assignees_json = ?, updated_at = ?, revision = ?, version = version + 1 WHERE id = ?`,
     [title, description, priority, JSON.stringify(assignees), now, revision, taskId],
   );
   insertActivityEvent({
@@ -7276,7 +7276,8 @@ db.run(`
     bot_relay INTEGER NOT NULL DEFAULT 0,
     deleted INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1
   )
 `);
 if (!hasColumn("chat_rooms", "bot_relay")) {
@@ -7820,7 +7821,8 @@ db.run(`
     priority TEXT NOT NULL DEFAULT 'normal',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    completed_at TEXT
+    completed_at TEXT,
+    version INTEGER NOT NULL DEFAULT 1
   )
 `);
 if (!hasColumn("tasks", "updates_json")) {
@@ -7838,6 +7840,9 @@ if (!hasColumn("tasks", "due_at")) {
 }
 if (!hasColumn("tasks", "revision")) {
   db.run("ALTER TABLE tasks ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+}
+if (!hasColumn("tasks", "version")) {
+  db.run("ALTER TABLE tasks ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_tasks_status_updated ON tasks(status, updated_at DESC)");
 
@@ -7866,6 +7871,9 @@ db.run(`
 `);
 if (!hasColumn("bot_schedules", "revision")) {
   db.run("ALTER TABLE bot_schedules ADD COLUMN revision INTEGER NOT NULL DEFAULT 1");
+}
+if (!hasColumn("bot_schedules", "version")) {
+  db.run("ALTER TABLE bot_schedules ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
 }
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_time ON bot_schedules(scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot_time ON bot_schedules(bot_id, scheduled_at)");
@@ -8473,6 +8481,7 @@ interface TaskRow {
   updated_at: string;
   completed_at: string | null;
   revision?: number;
+  version?: number;
 }
 
 interface TaskPublic {
@@ -8495,6 +8504,7 @@ interface TaskPublic {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  version?: number;
 }
 
 function parseTaskUpdatesJson(raw: string | undefined | null): TaskUpdateEntry[] {
@@ -8628,6 +8638,55 @@ function normalizeTaskAssignees(raw: unknown): string[] {
   return out;
 }
 
+let versionFieldsExposed = false;
+
+function exposeVersionFields(): void {
+  versionFieldsExposed = true;
+}
+
+function committedRowVersion(row: { version?: number }): number {
+  const raw = Number(row.version);
+  return Number.isSafeInteger(raw) && raw >= 1 ? raw : 1;
+}
+
+function versionedPublicFields(row: { version?: number }): { version?: number } {
+  return { version: committedRowVersion(row) };
+}
+
+class VersionConflictError extends Error {
+  currentVersion: number;
+  current: unknown;
+  constructor(currentVersion: number, current: unknown) {
+    super("version conflict");
+    this.currentVersion = currentVersion;
+    this.current = current;
+  }
+}
+
+function normalizeExpectedVersion(body: Record<string, unknown>): number | null {
+  if (!Object.prototype.hasOwnProperty.call(body, "expected_version")) return null;
+  exposeVersionFields();
+  const raw = body.expected_version;
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
+    throw new RequestValidationError("expected_version must be a positive safe integer");
+  }
+  return raw;
+}
+
+function normalizeMutationId(body: Record<string, unknown>): string | null {
+  if (!Object.prototype.hasOwnProperty.call(body, "mutation_id")) return null;
+  const raw = body.mutation_id;
+  if (typeof raw !== "string" || !raw.trim() || raw.trim().length > 128) {
+    throw new RequestValidationError("mutation_id must be a non-empty string of at most 128 characters");
+  }
+  return raw.trim();
+}
+
+function mutationEchoFields(body: Record<string, unknown>): { mutation_id?: string } {
+  const mutationId = normalizeMutationId(body);
+  return mutationId ? { mutation_id: mutationId } : {};
+}
+
 function toTaskPublic(row: TaskRow): TaskPublic {
   return {
     id: row.id,
@@ -8648,6 +8707,7 @@ function toTaskPublic(row: TaskRow): TaskPublic {
     created_at: row.created_at,
     updated_at: row.updated_at,
     completed_at: row.completed_at,
+    ...versionedPublicFields(row),
   };
 }
 
@@ -10030,7 +10090,7 @@ function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
     );
   }
   if (task.room_id !== roomId) {
-    db.run("UPDATE tasks SET room_id = ?, updated_at = ? WHERE id = ?", [roomId, now, task.id]);
+    db.run("UPDATE tasks SET room_id = ?, updated_at = ?, version = version + 1 WHERE id = ?", [roomId, now, task.id]);
   }
   const row = db.query(
     "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE id = ?",
@@ -10115,7 +10175,7 @@ function handleCreateTask(
       const now = new Date().toISOString();
       const finalSourceMsgId = sourceMessageId ?? dispatched[0];
       db.run(
-        "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, updated_at = ? WHERE id = ?",
+        "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
         [effectiveRoomId, finalSourceMsgId, dispatched[0], now, created.id],
       );
     }
@@ -10145,6 +10205,7 @@ function handleCreateTask(
 }
 
 function handlePatchTask(rawId: string | number, body: Record<string, unknown>): TaskPublic {
+  if (body.mutation_id !== undefined || body.expected_version !== undefined) exposeVersionFields();
   const id = typeof rawId === "number" ? rawId : Number(rawId);
   if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("Invalid task id");
   const existing = getTaskById(id);
@@ -10195,12 +10256,22 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
     || dueAt !== (existing.due_at ?? null)
     || completedAt !== existing.completed_at;
   const nextRevision = (Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1) + (meaningfulChange ? 1 : 0);
+  const expectedVersion = normalizeExpectedVersion(body);
   const updatedRow = db.transaction(() => {
-    db.run(
-      `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?
-       WHERE id = ?`,
-      [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, dueAt, now, completedAt, nextRevision, id],
-    );
+    const updateSql = expectedVersion === null
+      ? `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+       WHERE id = ?`
+      : `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+       WHERE id = ? AND version = ?`;
+    const updateParams = expectedVersion === null
+      ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, dueAt, now, completedAt, nextRevision, id]
+      : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, dueAt, now, completedAt, nextRevision, id, expectedVersion];
+    const writeResult = db.run(updateSql, updateParams);
+    if (Number(writeResult.changes) !== 1) {
+      const currentRow = getTaskById(id);
+      if (!currentRow) throw new PeerNotFoundError(`Task ${id} not found`);
+      throw new VersionConflictError(committedRowVersion(currentRow), toTaskPublic(currentRow));
+    }
     if (meaningfulChange) {
       insertActivityEvent({
         kind: "task",
@@ -10227,9 +10298,10 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
       if (refreshedRow) ensureTaskTopicRoom(refreshedRow);
     }
   }
-  broadcastSnapshot();
   const finalRow = getTaskById(id) ?? updatedRow;
   const updated = toTaskPublic(finalRow);
+  emitDelta("task", { task: updated, ...mutationEchoFields(body) });
+  broadcastSnapshot();
   syncHubBotMissionsForTask(id, status, finalLatest);
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
@@ -10303,7 +10375,7 @@ function handleTaskFollowup(rawId: string | number, body: Record<string, unknown
   const nextRevision = (Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1) + 1;
   db.transaction(() => {
     db.run(
-      `UPDATE tasks SET status = 'in_progress', room_id = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ? WHERE id = ?`,
+      `UPDATE tasks SET status = 'in_progress', room_id = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ?, version = version + 1 WHERE id = ?`,
       [roomId, JSON.stringify(remainingResponded), updatesJson, sent[0], `후속 지시: ${snippet}`, now, nextRevision, id],
     );
     insertActivityEvent({
@@ -10361,6 +10433,7 @@ interface BotScheduleRow {
   last_wakeup_skip_reason?: string | null;
   last_wakeup_skip_at?: string | null;
   revision?: number;
+  version?: number;
 }
 
 function hasOwnKey(body: Record<string, unknown>, key: string): boolean {
@@ -10562,6 +10635,7 @@ function botScheduleToPublic(row: BotScheduleRow, peers?: HubBotPeerView[]): Rec
     last_wakeup_skip_reason: row.last_wakeup_skip_reason ?? null,
     last_wakeup_skip_at: row.last_wakeup_skip_at ?? null,
     revision: Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1,
+    ...versionedPublicFields(row),
   };
 }
 
@@ -10680,26 +10754,39 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   const currentRevision = Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1;
   const nextRevision = currentRevision + (meaningfulChange ? 1 : 0);
   const now = new Date().toISOString();
+  const expectedVersion = normalizeExpectedVersion(body);
   db.transaction(() => {
-    db.run(
-      `UPDATE bot_schedules SET
+    const updateSql = expectedVersion === null
+      ? `UPDATE bot_schedules SET
         bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
-        deferred_from = ?, defer_reason = ?, task_id = ?, room_id = ?, updated_by = ?, updated_at = ?, revision = ?
-      WHERE id = ?`,
-      [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, now, nextRevision, existing.id],
-    );
-    if (reArm) {
-      db.run(
-        `UPDATE bot_schedules SET
-          wakeup_count = 0,
-          last_wakeup_at = NULL,
-          last_wakeup_message_id = NULL,
-          last_wakeup_reply_message_id = NULL,
-          last_wakeup_skip_reason = NULL,
-          last_wakeup_skip_at = NULL
-        WHERE id = ?`,
-        [existing.id],
-      );
+        deferred_from = ?, defer_reason = ?, task_id = ?, room_id = ?, updated_by = ?, updated_at = ?, revision = ?, version = version + 1,
+        wakeup_count = CASE WHEN ? THEN 0 ELSE wakeup_count END,
+        last_wakeup_at = CASE WHEN ? THEN NULL ELSE last_wakeup_at END,
+        last_wakeup_message_id = CASE WHEN ? THEN NULL ELSE last_wakeup_message_id END,
+        last_wakeup_reply_message_id = CASE WHEN ? THEN NULL ELSE last_wakeup_reply_message_id END,
+        last_wakeup_skip_reason = CASE WHEN ? THEN NULL ELSE last_wakeup_skip_reason END,
+        last_wakeup_skip_at = CASE WHEN ? THEN NULL ELSE last_wakeup_skip_at END
+      WHERE id = ?`
+      : `UPDATE bot_schedules SET
+        bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
+        deferred_from = ?, defer_reason = ?, task_id = ?, room_id = ?, updated_by = ?, updated_at = ?, revision = ?, version = version + 1,
+        wakeup_count = CASE WHEN ? THEN 0 ELSE wakeup_count END,
+        last_wakeup_at = CASE WHEN ? THEN NULL ELSE last_wakeup_at END,
+        last_wakeup_message_id = CASE WHEN ? THEN NULL ELSE last_wakeup_message_id END,
+        last_wakeup_reply_message_id = CASE WHEN ? THEN NULL ELSE last_wakeup_reply_message_id END,
+        last_wakeup_skip_reason = CASE WHEN ? THEN NULL ELSE last_wakeup_skip_reason END,
+        last_wakeup_skip_at = CASE WHEN ? THEN NULL ELSE last_wakeup_skip_at END
+      WHERE id = ? AND version = ?`;
+    const updateParams = expectedVersion === null
+      ? [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, now, nextRevision,
+        reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id]
+      : [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, now, nextRevision,
+        reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id, expectedVersion];
+    const writeResult = db.run(updateSql, updateParams);
+    if (Number(writeResult.changes) !== 1) {
+      const currentRow = getBotScheduleRow(existing.id);
+      if (!currentRow) throw new PeerNotFoundError(`Schedule ${existing.id} not found`);
+      throw new VersionConflictError(committedRowVersion(currentRow), botScheduleToPublic(currentRow));
     }
     if (meaningfulChange) {
       insertActivityEvent({
@@ -10764,7 +10851,8 @@ function upsertBotSchedule(body: Record<string, unknown>): { row: BotScheduleRow
   const id = normalizeBotScheduleId(body.id, "id");
   const existing = id ? getBotScheduleRow(id) : null;
   if (existing) return { row: updateBotScheduleRow(existing, body), created: false };
-  if (id === null) {
+  const createOnly = body.create_only === true;
+  if (id === null && !createOnly) {
     const bot = resolveBotScheduleBot(body.bot_id);
     const theme = requiredBotScheduleText(body.theme, "theme");
     const title = requiredBotScheduleText(body.title, "title");
@@ -11714,26 +11802,33 @@ function compactInternalBotSchedules(limit = HUBBOT_INTERNAL_CONTEXT_SCHEDULES_L
 }
 
 function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
+  if (body.create_only === true || body.mutation_id !== undefined || body.expected_version !== undefined) exposeVersionFields();
   const result = upsertBotSchedule(body);
+  const schedule = botScheduleToPublic(result.row);
+  emitDelta("schedule", { schedule, created: result.created, ...mutationEchoFields(body) });
   broadcastSnapshot();
   return {
-    payload: { ok: true, schedule: botScheduleToPublic(result.row) },
+    payload: { ok: true, schedule, ...mutationEchoFields(body) },
     status: result.created ? 201 : 200,
   };
 }
 
 function handlePatchBotSchedule(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+  if (body.mutation_id !== undefined || body.expected_version !== undefined) exposeVersionFields();
   const existing = getBotScheduleRow(id);
   if (!existing) return null;
   const row = updateBotScheduleRow(existing, body);
+  const schedule = botScheduleToPublic(row);
+  emitDelta("schedule", { schedule, created: false, ...mutationEchoFields(body) });
   broadcastSnapshot();
-  return { ok: true, schedule: botScheduleToPublic(row) };
+  return { ok: true, schedule, ...mutationEchoFields(body) };
 }
 
 function handleDeleteBotSchedule(id: number): { ok: true; deleted_id: number } | null {
   if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("id must be a positive integer");
   const result = db.run("DELETE FROM bot_schedules WHERE id = ?", [id]);
   if (result.changes === 0) return null;
+  emitDelta("schedule_deleted", { id });
   broadcastSnapshot();
   return { ok: true, deleted_id: id };
 }
@@ -12034,7 +12129,7 @@ function claimBotScheduleWakeupReply(
 ): void {
   claimedReplyMessageIds.add(matched.id);
   db.run(
-    "UPDATE bot_schedules SET last_wakeup_reply_message_id = ? WHERE id = ? AND status = 'pending' AND revision = ?",
+    "UPDATE bot_schedules SET last_wakeup_reply_message_id = ?, version = version + 1 WHERE id = ? AND status = 'pending' AND revision = ?",
     [matched.id, row.id, normalizedBotScheduleRevision(row)],
   );
   db.run(
@@ -12162,7 +12257,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
   const recordSkip = (row: BotScheduleRow, reason: string): void => {
     if (!force) {
       db.run(
-        "UPDATE bot_schedules SET last_wakeup_skip_reason = ?, last_wakeup_skip_at = ? WHERE id = ? AND status = 'pending' AND revision = ? AND bot_id = ?",
+        "UPDATE bot_schedules SET last_wakeup_skip_reason = ?, last_wakeup_skip_at = ?, version = version + 1 WHERE id = ? AND status = 'pending' AND revision = ? AND bot_id = ?",
         [reason, nowIso, row.id, normalizedBotScheduleRevision(row), row.bot_id],
       );
     }
@@ -12309,7 +12404,8 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
         last_wakeup_message_id = ?,
         last_wakeup_reply_message_id = NULL,
         last_wakeup_skip_reason = NULL,
-        last_wakeup_skip_at = NULL
+        last_wakeup_skip_at = NULL,
+        version = version + 1
       WHERE id = ? AND status = 'pending' AND revision = ? AND bot_id = ?`,
       [nowIso, wakeMessageId, row.id, normalizedBotScheduleRevision(row), row.bot_id],
     );
@@ -13030,7 +13126,7 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
 
     const now = new Date().toISOString();
     db.run(
-      "UPDATE tasks SET room_id = ?, source_room_id = ?, latest_message_id = ?, updated_at = ? WHERE id = ?",
+      "UPDATE tasks SET room_id = ?, source_room_id = ?, latest_message_id = ?, updated_at = ?, version = version + 1 WHERE id = ?",
       [topicRoomId, sourceRoomId, briefingMessageId, now, createdTaskId],
     );
 
@@ -13114,7 +13210,7 @@ function recordAutoTaskForHumanMessage(params: {
       const nextRevision = (Number.isInteger(Number(topicTask.revision)) && Number(topicTask.revision) >= 1 ? Number(topicTask.revision) : 1) + 1;
       db.transaction(() => {
         db.run(
-          `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ? WHERE id = ?`,
+          `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, completed_at = NULL, revision = ?, version = version + 1 WHERE id = ?`,
           [JSON.stringify(remainingResponded), updatesJson, params.firstMessageId, `후속 지시: ${snippet}`, now, nextRevision, topicTask.id],
         );
         insertActivityEvent({
@@ -13160,7 +13256,7 @@ function recordAutoTaskForHumanMessage(params: {
       const nextRevision = (Number.isInteger(Number(linked.revision)) && Number(linked.revision) >= 1 ? Number(linked.revision) : 1) + 1;
       db.transaction(() => {
         db.run(
-          `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, revision = ? WHERE id = ?`,
+          `UPDATE tasks SET status = 'in_progress', responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, revision = ?, version = version + 1 WHERE id = ?`,
           [JSON.stringify(remainingResponded), updatesJson, params.firstMessageId, `후속 지시: ${snippet}`, now, nextRevision, linked.id],
         );
         insertActivityEvent({
@@ -13201,7 +13297,7 @@ function markTaskInProgressOnDelivery(taskId: number, msgId: number, actorId: st
   if (!row || row.status !== "queued") return;
   const nextRevision = (Number.isInteger(Number(row.revision)) && Number(row.revision) >= 1 ? Number(row.revision) : 1) + 1;
   db.transaction(() => {
-    const updated = db.run("UPDATE tasks SET status = 'in_progress', updated_at = ?, revision = ? WHERE id = ? AND status = 'queued'", [now, nextRevision, taskId]);
+    const updated = db.run("UPDATE tasks SET status = 'in_progress', updated_at = ?, revision = ?, version = version + 1 WHERE id = ? AND status = 'queued'", [now, nextRevision, taskId]);
     if (Number(updated.changes) === 1) {
       insertActivityEvent({
         kind: "task",
@@ -13264,7 +13360,7 @@ function advanceTasksOnBotActivity(peerId: string, state: string, detail: string
     const nextRevision = currentRevision + (meaningful ? 1 : 0);
     db.transaction(() => {
       db.run(
-        "UPDATE tasks SET status = ?, latest_update = ?, updated_at = ?, revision = ? WHERE id = ?",
+        "UPDATE tasks SET status = ?, latest_update = ?, updated_at = ?, revision = ?, version = version + 1 WHERE id = ?",
         [nextStatus, nextLatestUpdate, now, nextRevision, row.id],
       );
       if (meaningful) {
@@ -13288,7 +13384,7 @@ function advanceTasksOnBotActivity(peerId: string, state: string, detail: string
     for (const row of active) {
       if (row.status !== "in_progress") continue;
       if (!parseRoomMembersJson(row.assignees_json).includes(peerId)) continue;
-      db.run("UPDATE tasks SET updated_at = ? WHERE id = ?", [now, row.id]);
+      db.run("UPDATE tasks SET updated_at = ?, version = version + 1 WHERE id = ?", [now, row.id]);
     }
   }
 }
@@ -13575,7 +13671,7 @@ function advanceTasksOnBotReply(params: {
   const nextRevision = (Number.isInteger(Number(match.revision)) && Number(match.revision) >= 1 ? Number(match.revision) : 1) + 1;
   db.transaction(() => {
     db.run(
-      `UPDATE tasks SET status = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, revision = ? WHERE id = ?`,
+      `UPDATE tasks SET status = ?, responded_json = ?, updates_json = ?, latest_message_id = ?, latest_update = ?, updated_at = ?, revision = ?, version = version + 1 WHERE id = ?`,
       [nextStatus, JSON.stringify(responded), updatesJson, params.msgId, snippet, now, nextRevision, match.id],
     );
     insertActivityEvent({
@@ -16777,7 +16873,11 @@ function handleUnregister(body: { id: string; bridge_mode?: string }): void {
 
 type Controller = ReadableStreamDefaultController<Uint8Array>;
 const peerSubscribers = new Map<string, Set<Controller>>();
-const dashboardSubscribers = new Set<Controller>();
+const legacyDashboardSubscribers = new Set<Controller>();
+const deltaDashboardSubscribers = new Set<Controller>();
+// Existing legacy call sites keep the exact same protocol; the alias makes the
+// ownership explicit without renaming dozens of backwards-compatible paths.
+const dashboardSubscribers = legacyDashboardSubscribers;
 const alertSubscribers = new Set<Controller>();
 const subscriberCleanup = new Map<Controller, () => void>();
 const encoder = new TextEncoder();
@@ -17218,6 +17318,20 @@ function recentMessages(limit: number): MessageWithAttachments[] {
   return (selectRecentMessages.all(limit) as MessageRow[]).map(toMessage);
 }
 
+const streamEpoch = randomBytes(8).toString("hex");
+let eventSeq = 0;
+const DELTA_REPLAY_RING_MAX = 500;
+type DeltaReplayRecord = { seq: number; event: string; data: unknown };
+const deltaReplayRing: DeltaReplayRecord[] = [];
+
+function deepFreezeDeltaValue<T>(value: T): T {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value as Record<string, unknown>)) deepFreezeDeltaValue(child);
+  }
+  return value;
+}
+
 function snapshot() {
   // Single-pass: peers/tasks are read once and shared by the dashboard payload
   // and the HubBot briefing (which used to re-walk peers ~21 times).
@@ -17241,7 +17355,9 @@ function snapshot() {
       version: HUB_VERSION,
       remote: REMOTE_HUB, port: PORT,
       sse_peer_clients: Array.from(peerSubscribers.values()).reduce((n, set) => n + set.size, 0),
-      sse_dashboard_clients: dashboardSubscribers.size,
+      sse_dashboard_clients: legacyDashboardSubscribers.size + deltaDashboardSubscribers.size,
+      sse_legacy_dashboard_clients: legacyDashboardSubscribers.size,
+      sse_delta_dashboard_clients: deltaDashboardSubscribers.size,
       stale_timeout_ms: STALE_PEER_TIMEOUT_MS,
       attachment_max_bytes: ATTACHMENT_MAX_BYTES,
     },
@@ -17271,7 +17387,40 @@ function snapshot() {
       MAX(m.sent_at) AS last_sent_at FROM messages m
       LEFT JOIN peers sender ON sender.id = m.from_id
       LEFT JOIN peers target ON target.id = m.to_id GROUP BY m.from_id, m.to_id`).all(),
+    event_seq: eventSeq,
+    stream_epoch: streamEpoch,
   };
+}
+
+function deltaEventFrame(seq: number, name: string, data: unknown): string {
+  return `id: ${seq}\nevent: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+function emitDelta(name: string, data: unknown): DeltaReplayRecord {
+  eventSeq += 1;
+  const seq = eventSeq;
+  let payload: unknown;
+  try {
+    payload = JSON.parse(JSON.stringify(data ?? null));
+  } catch {
+    payload = null;
+  }
+  if (payload && typeof payload === "object" && !Array.isArray(payload)) {
+    (payload as Record<string, unknown>).event_seq = seq;
+    (payload as Record<string, unknown>).stream_epoch = streamEpoch;
+  }
+  const record: DeltaReplayRecord = { seq, event: name, data: deepFreezeDeltaValue(payload) };
+  deltaReplayRing.push(record);
+  if (deltaReplayRing.length > DELTA_REPLAY_RING_MAX) {
+    deltaReplayRing.splice(0, deltaReplayRing.length - DELTA_REPLAY_RING_MAX);
+  }
+  const frame = deltaEventFrame(record.seq, record.event, record.data);
+  for (const controller of deltaDashboardSubscribers) push(controller, frame);
+  return record;
+}
+
+function deltaSnapshotPayload(seq = eventSeq): Record<string, unknown> {
+  return { ...snapshot(), event_seq: seq, stream_epoch: streamEpoch };
 }
 
 function event(name: string, data: unknown): string {
@@ -17301,7 +17450,13 @@ function flushSnapshotBroadcast(): void {
 }
 
 function broadcastSnapshot() {
-  // Nobody listening: skip snapshot() computation entirely (100% lossless).
+  // Delta mode is an ordered commit log, not a coalesced legacy snapshot timer:
+  // every successful mutation publication gets one monotonically ordered reset
+  // barrier even when no delta client is currently connected. The barrier carries
+  // a complete bounded snapshot, so both live application and ring replay converge
+  // to the same state as a fresh /api/snapshot without guessing backfill rows.
+  emitDelta("reset", snapshot());
+  // Nobody legacy listening: skip the legacy snapshot() computation entirely (100% lossless).
   if (!dashboardSubscribers.size) return;
   const now = Date.now();
   // Coalesce bursts (70+ call sites mutate in one request) into one trailing
@@ -18082,9 +18237,10 @@ function notifyMessage(peerId: string, messageId: number) {
       for (const controller of peerSubscribers.get(hostId) ?? []) push(controller, hint);
     }
   }
+  const row = selectMessageById.get(messageId) as MessageRow | null;
+  const message = row ? toMessage(row) : null;
+  emitDelta("message", message);
   if (dashboardSubscribers.size) {
-    const row = selectMessageById.get(messageId) as MessageRow | null;
-    const message = row ? toMessage(row) : null;
     for (const controller of dashboardSubscribers) push(controller, event("message", message));
   }
   broadcastSnapshot();
@@ -18097,9 +18253,10 @@ function notifyMessage(peerId: string, messageId: number) {
 }
 
 function broadcastDashboardMessage(messageId: number): void {
-  if (!dashboardSubscribers.size) return;
   const row = selectMessageById.get(messageId) as MessageRow | null;
   const message = row ? toMessage(row) : null;
+  emitDelta("message", message);
+  if (!dashboardSubscribers.size) return;
   for (const controller of dashboardSubscribers) push(controller, event("message", message));
 }
 
@@ -18111,14 +18268,18 @@ function broadcastDashboardMessageDeleted(payload: {
   from_id: string;
   to_id: string;
 }): void {
+  emitDelta("message_deleted", payload);
   if (!dashboardSubscribers.size) return;
   const data = event("message_deleted", payload);
   for (const controller of dashboardSubscribers) push(controller, data);
 }
 
 function broadcastDashboardMessagesDelivered(rows: DeliveredTransitionRow[]): void {
-  if (!dashboardSubscribers.size || rows.length === 0) return;
-  const data = event("message_delivered", { ids: rows.map((row) => row.id), items: rows });
+  if (rows.length === 0) return;
+  const payload = { ids: rows.map((row) => row.id), items: rows };
+  emitDelta("message_delivered", payload);
+  if (!dashboardSubscribers.size) return;
+  const data = event("message_delivered", payload);
   for (const controller of dashboardSubscribers) push(controller, data);
 }
 
@@ -18201,6 +18362,40 @@ function openStream(req: Request, subscribers: Set<Controller>, initial: () => s
   return new Response(stream, { headers: {
     "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive",
   } });
+}
+
+function parseDeltaCursorValue(raw: string | null): number | null {
+  if (raw === null) return null;
+  const trimmed = raw.trim();
+  if (!/^(?:0|[1-9]\d*)$/.test(trimmed)) return Number.NaN;
+  const parsed = Number(trimmed);
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : Number.NaN;
+}
+
+function openDeltaStream(req: Request, url: URL): Response {
+  exposeVersionFields();
+  const headerCursorRaw = req.headers.get("last-event-id");
+  const queryCursorRaw = url.searchParams.get("last_event_id");
+  const rawCursor = headerCursorRaw !== null ? headerCursorRaw : queryCursorRaw;
+  const cursor = parseDeltaCursorValue(rawCursor);
+  const requestedEpoch = (url.searchParams.get("epoch") ?? "").trim();
+  const initial = (): string => {
+    const high = eventSeq;
+    const hasCursor = rawCursor !== null && rawCursor.trim() !== "";
+    const epochMatches = requestedEpoch === streamEpoch;
+    const cursorValid = cursor !== null && Number.isFinite(cursor) && cursor >= 0;
+    const oldest = deltaReplayRing.length ? deltaReplayRing[0].seq : high + 1;
+    const retained = cursorValid && cursor <= high && cursor >= oldest - 1;
+    if (!hasCursor || !epochMatches || !cursorValid || !retained) {
+      return deltaEventFrame(high, "snapshot", deltaSnapshotPayload(high));
+    }
+    if (cursor === high) return ": delta-caught-up\n\n";
+    return deltaReplayRing
+      .filter((record) => record.seq > cursor)
+      .map((record) => deltaEventFrame(record.seq, record.event, record.data))
+      .join("");
+  };
+  return openStream(req, deltaDashboardSubscribers, initial, 20_000);
 }
 
 function requiredAlias(value: unknown): string {
@@ -22168,6 +22363,12 @@ async function route(req: Request, url: URL): Promise<Response> {
       }
     }
     if (method === "GET") {
+      const approvalDetailRoute = /^\/api\/approvals\/(\d+)$/.exec(path);
+      if (approvalDetailRoute) {
+        const approval = getHumanApproval(Number(approvalDetailRoute[1]));
+        if (!approval) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+        return Response.json({ ok: true, approval }, { headers: { "Cache-Control": "no-store" } });
+      }
       const roomMessagesRoute = /^\/api\/rooms\/([^/]+)\/messages$/.exec(path);
       if (roomMessagesRoute) {
         const decodedRoom = normalizeRoomId(decodeURIComponent(roomMessagesRoute[1]));
@@ -22317,12 +22518,17 @@ async function route(req: Request, url: URL): Promise<Response> {
         case "/api/snapshot":
           cleanStalePeersIfDue();
           return jsonResponse(req, snapshot());
-        case "/api/stream":
+        case "/api/stream": {
           cleanStalePeersIfDue();
-          if ((url.searchParams.get("mode") ?? "").trim().toLowerCase() === "alerts") {
+          const streamMode = (url.searchParams.get("mode") ?? "").trim().toLowerCase();
+          if (streamMode === "alerts") {
             return openStream(req, alertSubscribers, () => event("alert_init", buildAlertInitPayload()), 55_000);
           }
+          if (streamMode === "delta") {
+            return openDeltaStream(req, url);
+          }
           return openStream(req, dashboardSubscribers, () => event("snapshot", snapshot()), 20_000);
+        }
         case "/api/messages": {
           // Dashboard history (same projection as snapshot.recent_messages),
           // with optional bidirectional pair filtering (`pair_a`, `pair_b`), room filtering (`room_id`),
@@ -23237,6 +23443,14 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (e instanceof InvalidApprovalOptionsError) {
       return Response.json({ error: "invalid_options", message: e.message }, { status: 400 });
+    }
+    if (e instanceof VersionConflictError) {
+      return Response.json({
+        ok: false,
+        error: "version_conflict",
+        current_version: e.currentVersion,
+        current: e.current,
+      }, { status: 409 });
     }
     if (e instanceof RequestConflictError) {
       return Response.json({ error: "conflict", message: e.message }, { status: 409 });

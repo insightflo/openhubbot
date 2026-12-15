@@ -3149,6 +3149,40 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-edit-actions{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding-top:4px}
 .sched-dialog-btn{padding:8px 12px}
 .sched-dialog-btn.primary{background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
+
+.board-schedule-drop-strip{display:flex;align-items:center;gap:8px;margin:8px 14px 0;padding:8px 10px;border:1px dashed var(--sched-accent,#57a7ff);border-radius:12px;background:color-mix(in srgb,var(--sched-accent,#57a7ff) 10%,transparent);color:var(--text)}
+.board-schedule-drop-strip[hidden]{display:none!important}
+.board-schedule-drop-label{font-size:12px;font-weight:750;white-space:nowrap}
+.board-schedule-drop-strip select{min-width:130px;max-width:190px;padding:5px 8px;border:1px solid var(--border);border-radius:8px;background:var(--inspector-bg);color:var(--text);font:inherit;font-size:12px}
+.board-schedule-quick-slots{display:flex;gap:6px;flex-wrap:wrap;min-width:0}
+.board-schedule-quick-slot{padding:5px 8px;border:1px solid var(--border);border-radius:999px;background:var(--inspector-bg);color:var(--text);font:inherit;font-size:12px;cursor:pointer}
+.board-schedule-quick-slot.is-drop-target,.board-schedule-drop-strip.is-drop-target{border-color:var(--sched-accent,#57a7ff);box-shadow:0 0 0 2px color-mix(in srgb,var(--sched-accent,#57a7ff) 28%,transparent)}
+.sched-unscheduled-tray{margin:0 14px 8px;padding:9px 10px;border:1px solid var(--sched-grid-line);border-radius:12px;background:color-mix(in srgb,var(--inspector-bg) 82%,transparent)}
+.sched-unscheduled-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:7px}
+.sched-unscheduled-head h2{margin:0;font-size:13px;font-weight:800;color:var(--sched-text)}
+.sched-unscheduled-head p{margin:0;font-size:11.5px;color:var(--sched-muted)}
+.sched-unscheduled-list{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;scrollbar-width:thin}
+.sched-unscheduled-empty{font-size:12px;color:var(--sched-muted);padding:4px 0}
+.sched-task-pill{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;max-width:270px;padding:6px 9px;border:1px solid var(--sched-card-stroke);border-radius:999px;background:var(--sched-card-bg);color:var(--sched-text);font:inherit;font-size:12px;text-align:left;cursor:grab}
+.sched-task-pill[aria-pressed="true"]{border-color:var(--sched-accent);box-shadow:0 0 0 2px color-mix(in srgb,var(--sched-accent) 26%,transparent)}
+.sched-task-pill-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sched-task-pill-meta{font-size:10px;color:var(--sched-muted);white-space:nowrap}
+.sched-slot.is-timeblock-target{outline:2px solid color-mix(in srgb,var(--sched-accent) 70%,transparent);outline-offset:-2px;background:color-mix(in srgb,var(--sched-accent) 11%,transparent)!important}
+.sched-card{touch-action:auto}
+.sched-card-move-grip,.sched-card-resize-grip{position:absolute;z-index:3;display:block;pointer-events:auto;touch-action:none}
+.sched-card-move-grip{left:3px;top:8px;bottom:8px;width:8px;border-radius:6px;cursor:grab;background:var(--sched-card-accent,var(--sched-accent));opacity:.55}
+.sched-card-resize-grip{right:-2px;top:0;bottom:0;width:13px;cursor:ew-resize}
+.sched-card-resize-grip:after{content:"";position:absolute;right:4px;top:9px;bottom:9px;width:3px;border-radius:2px;background:var(--sched-card-accent,var(--sched-accent));opacity:.48}
+.sched-card.is-gesture-preview{pointer-events:none;opacity:.88;transition:none;z-index:8!important}
+.sched-card-op-overlay{position:absolute;z-index:20;display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;background:rgba(15,23,42,.86);color:#fff;font-size:11px;pointer-events:none;white-space:nowrap}
+@media(max-width:760px){
+ .sched-unscheduled-tray{margin:0 8px 6px;padding:7px}
+ .sched-unscheduled-head{display:block}
+ .sched-unscheduled-head p{margin-top:2px}
+ .board-schedule-drop-strip{margin:6px 8px 0;align-items:flex-start;flex-direction:column}
+ .board-schedule-drop-strip select{width:100%;max-width:none}
+}
+
 .sched-time,.sched-count,.sched-range-label,.sched-now-pill,.sched-card-time,.sched-meta-value,.sched-bot-count{font-variant-numeric:tabular-nums}
 .sched-series-box{border:1px solid var(--sched-border);border-radius:12px;padding:12px;background:color-mix(in srgb,var(--sched-surface-raised) 86%,var(--primary-bg) 14%)}
 .sched-series-note{margin:0 0 9px;color:var(--soft);font-size:12px;line-height:1.45}
@@ -3512,6 +3546,11 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <button type="button" id="boardNewBtn" class="primary"><span class="kub-ico-slot" data-kub-ico="plus" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">새 업무</span></button>
   </div>
  </header>
+ <div id="boardScheduleDropStrip" class="board-schedule-drop-strip" hidden aria-label="일정표 빠른 배정">
+  <span id="boardScheduleDropLabel" class="board-schedule-drop-label">일정표에 배정</span>
+  <select id="boardScheduleDropBot" aria-label="배정할 봇 선택"></select>
+  <div id="boardScheduleQuickSlots" class="board-schedule-quick-slots" role="group" aria-label="빠른 시간 선택"></div>
+ </div>
  <div id="boardSavedViewsBar" class="board-saved-views" role="region" aria-label="저장된 뷰"></div>
  <section id="boardAnalyticsStrip" class="board-analytics-strip" aria-label="업무 현황 분석">
   <div class="ba-head">
@@ -3635,6 +3674,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     </div>
     <div class="schedule-actions">
      <button type="button" id="schedMobileFilterBtn" class="sched-action-btn sched-mobile-filter-btn" aria-expanded="false" aria-controls="schedFilterTools" aria-label="보조 필터 열기/닫기"><span id="schedMobileFilterLabel">필터</span><span id="schedMobileFilterBadge" class="sched-mobile-filter-badge" hidden></span></button>
+     <button type="button" id="schedCopyLinkBtn" class="sched-action-btn" aria-label="일정표 공유 링크 복사">링크 복사</button>
      <button type="button" id="schedAskHubbotBtn" class="sched-action-btn ask" aria-label="허브봇에게 일정 정리 요청">허브봇 일정 정리</button>
      <button type="button" id="schedAddBtn" class="sched-primary-btn" aria-label="새 일정 추가">+ 일정 추가</button>
     </div>
@@ -3649,11 +3689,19 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     </div>
     <div id="schedFilterTools" class="schedule-filter-tools">
      <button type="button" id="schedActiveBotsToggle" class="sched-chip sched-active-toggle" aria-pressed="false">일정 있는 봇만 (0/0)</button>
+     <label class="sched-field" for="schedBotFilter"><span>봇</span><select id="schedBotFilter" aria-label="봇별 일정 필터"><option value="">전체 봇</option></select></label>
      <label class="sched-field" for="schedThemeFilter"><span>주제</span><select id="schedThemeFilter" aria-label="주제별 일정 필터"><option value="">전체 주제</option></select></label>
      <input type="search" id="schedSearchInput" placeholder="일정 검색…" aria-label="일정 검색" autocomplete="off">
     </div>
    </div>
   </header>
+  <div id="schedUnscheduledTray" class="sched-unscheduled-tray" aria-labelledby="schedUnscheduledTitle">
+   <div class="sched-unscheduled-head">
+    <h2 id="schedUnscheduledTitle">미배정 업무 타임블록</h2>
+    <p id="schedUnscheduledHint">업무를 끌어다 놓거나 선택한 뒤 시간 칸을 눌러 일정을 만드세요.</p>
+   </div>
+   <div id="schedUnscheduledList" class="sched-unscheduled-list" role="list" aria-label="일정 없는 업무 목록"></div>
+  </div>
   <div class="schedule-body">
    <div id="schedTimelineScroll" class="sched-timeline-scroll" tabindex="0" aria-label="봇별 일정 시간표">
     <div class="sched-timeline-frame" data-sched-view="day">
@@ -10600,7 +10648,25 @@ function topologyPointerEnd(event) {
   nodeDrag = null;
  }
 }
-let latest = null, displayed = null, source = null, generation = 0, paused = false, live = false;
+let latest = null, displayed = null, source = null, generation = 0, paused = false, live = false, bootstrapInFlight = false;
+const deltaSync = {
+ mode: 'legacy',
+ epoch: '',
+ lastAppliedSeq: -1,
+ resyncing: false,
+ mutationEffects: new Map(),
+};
+function noteDeltaMutationEffect(mutationId, seq) {
+ const key = text(mutationId).trim();
+ if (!key) return true;
+ if (deltaSync.mutationEffects.has(key)) return false;
+ deltaSync.mutationEffects.set(key, Number(seq) || 0);
+ if (deltaSync.mutationEffects.size > 300) {
+  const oldest = deltaSync.mutationEffects.keys().next().value;
+  deltaSync.mutationEffects.delete(oldest);
+ }
+ return true;
+}
 let selected = '', filter = 'all', routing = 'bezier', motion = 'packet', tab = 'peers';
 let paths = new Map(), autoPositions = new Map(), wireNodes = new Map(), signalNodes = new Map(), signalLayer = null, flowLayer = null, linkLayer = null, linkPaintLayer = null, bubbleLayer = null, topologySize = 0, topologyRadius = 0, topologyBounds = null, fitRefWidth = 0, deferredPulses = [], probing = false;
 let liveFlows = [], flowTimer = null, flowSeq = 0, bubbles = [], bubbleSeq = 0;
@@ -11237,7 +11303,7 @@ function openToken(required = false) {
  if (!required && live && $('copySavedToken') && !$('savedTokenTools').hidden) $('copySavedToken').focus();
  else $('tokenInput').focus();
 }
-class ApiError extends Error { constructor(code, body) { const detail = body.message || (body.error === 'alias_conflict' && body.alias ? 'Alias already in use: ' + text(body.alias) : body.error) || 'Request failed'; super('HTTP ' + code + ' · ' + text(detail)); this.status = code; this.code = body.error; } }
+class ApiError extends Error { constructor(code, body) { const detail = body.message || (body.error === 'alias_conflict' && body.alias ? 'Alias already in use: ' + text(body.alias) : body.error) || 'Request failed'; super('HTTP ' + code + ' · ' + text(detail)); this.status = code; this.code = body.error; this.current = body && body.current !== undefined ? body.current : null; this.current_version = body && body.current_version !== undefined ? body.current_version : null; this.mutation_id = body && body.mutation_id !== undefined ? body.mutation_id : null; } }
 const API_BASE = location.pathname.startsWith('/dashboard') ? '/dashboard/api' : (location.pathname.startsWith('/board') ? '/board/api' : '/api');
 async function api(path, options = {}, epoch = generation) {
  const requestToken = token;
@@ -11273,8 +11339,19 @@ function syncRecentMessagesIntoRoomCache(recent) {
   if (changed) roomHistoryCache.set(k, next);
  }
 }
-function accept(data) {
- latest = normalize(data);
+function accept(data, meta = {}) {
+ const normalizedInput = normalize(data);
+ const seqRaw = data && typeof data === 'object' ? Number(data.event_seq) : NaN;
+ const epochRaw = data && typeof data === 'object' ? text(data.stream_epoch).trim() : '';
+ const hasDeltaMeta = Number.isSafeInteger(seqRaw) && seqRaw >= 0 && Boolean(epochRaw);
+ if (typeof deltaSync !== 'undefined' && deltaSync.mode === 'delta' && hasDeltaMeta) {
+  if (epochRaw !== deltaSync.epoch) {
+   if (meta.authoritativeReset !== true) return false;
+  } else if (seqRaw < deltaSync.lastAppliedSeq && meta.authoritativeReset !== true) {
+   return false;
+  }
+ }
+ latest = normalizedInput;
  clearRecoveredRoomDeliveryFailures(latest.peers);
  const pendingIds = new Set((latest.approvals || []).filter(a => a && a.status === 'pending').map(a => String(a.id)));
  if (lastKnownPendingApprovalIds !== null) {
@@ -11287,6 +11364,11 @@ function accept(data) {
  if (Array.isArray(latest.rooms)) syncServerRooms(latest.rooms);
  if (typeof ensureHiddenTaskRoomPrefsLoaded === 'function') ensureHiddenTaskRoomPrefsLoaded();
  if (!paused) { displayed = latest; render(); }
+ if (hasDeltaMeta && typeof deltaSync !== 'undefined' && (deltaSync.mode === 'delta' || meta.activateDelta === true)) {
+  deltaSync.epoch = epochRaw;
+  deltaSync.lastAppliedSeq = seqRaw;
+ }
+ return true;
 }
 async function refresh(epoch = generation) { const snapshot = await api('/api/snapshot', {}, epoch); if (epoch === generation) accept(snapshot); }
 const ROOM_PAGE_SIZE = 50, ROOM_PREVIEW_SIZE = 10;
@@ -11415,11 +11497,17 @@ function loadOlderRoomHistory(roomId) {
 }
 function bootstrap() {
  const epoch = ++generation;
+ bootstrapInFlight = true;
  resetRoomHistoryCache();
+ deltaSync.mode = 'legacy';
+ deltaSync.epoch = '';
+ deltaSync.lastAppliedSeq = -1;
+ deltaSync.resyncing = false;
  if (source) source.close(); source = null; setConnection(false, 'CONNECTING');
- refresh(epoch).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); });
+ refresh(epoch).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
 }
-function connect(epoch) {
+function connectLegacy(epoch) {
+ deltaSync.mode = 'legacy';
  const stream = new EventSource(API_BASE + '/stream' + (token ? '?token=' + encodeURIComponent(token) : '')); source = stream;
  let hasOpenedStream = false;
  let wasDisconnected = false;
@@ -11468,6 +11556,169 @@ function connect(epoch) {
  });
  stream.onerror = async () => { if (epoch !== generation || source !== stream) return; wasDisconnected = true; setConnection(false); if (probing) return; probing = true; try { await refresh(epoch); } catch (error) { if (epoch === generation) status('globalError', error.message); } finally { probing = false; } };
 }
+
+function deltaStreamUrl(baseSeq, epochValue) {
+ const params = new URLSearchParams();
+ params.set('mode', 'delta');
+ params.set('last_event_id', String(Math.max(0, Number(baseSeq) || 0)));
+ params.set('epoch', epochValue);
+ if (token) params.set('token', token);
+ return API_BASE + '/stream?' + params.toString();
+}
+function deltaSeqFromEvent(event, payload) {
+ const raw = event && event.lastEventId != null && event.lastEventId !== '' ? Number(event.lastEventId) : Number(payload && payload.event_seq);
+ return Number.isSafeInteger(raw) && raw >= 0 ? raw : NaN;
+}
+function mergeDeltaTaskIntoSnapshot(task) {
+ if (!task || task.id == null || !displayed) return;
+ const id = Number(task.id);
+ if (!Number.isInteger(id) || id <= 0) return;
+ const rows = Array.isArray(displayed.tasks) ? displayed.tasks : [];
+ const idx = rows.findIndex(row => Number(row && row.id) === id);
+ if (idx >= 0) rows[idx] = {...rows[idx], ...task};
+ else if (rows.length < 120) rows.unshift(task);
+ displayed = {...displayed, tasks: rows};
+ if (latest) {
+  const baseRows = Array.isArray(latest.tasks) ? latest.tasks : [];
+  const lidx = baseRows.findIndex(row => Number(row && row.id) === id);
+  if (lidx >= 0) baseRows[lidx] = {...baseRows[lidx], ...task};
+  latest = {...latest, tasks: baseRows};
+ }
+ renderBoardIfOpen();
+ renderTaskInspectorIfOpen();
+}
+function applyDeltaScheduleRow(payload) {
+ const schedule = payload && payload.schedule && typeof payload.schedule === 'object' ? payload.schedule : null;
+ if (!schedule || schedule.id == null) return;
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && Array.isArray(st.schedules)) {
+   const idKey = String(schedule.id);
+   const idx = st.schedules.findIndex(row => String(row && row.id) === idKey);
+   if (idx >= 0) st.schedules[idx] = {...st.schedules[idx], ...schedule};
+   else {
+    const win = typeof scheduleQueryWindow === 'function' ? scheduleQueryWindow(st.timezone) : null;
+    const ms = Date.parse(schedule.scheduled_at);
+    if (!win || (Number.isFinite(ms) && ms >= Date.parse(win.from) && ms < Date.parse(win.to))) st.schedules.push(schedule);
+   }
+   if (typeof compareScheduleDisplayRows === 'function') st.schedules.sort(compareScheduleDisplayRows);
+  }
+  if (typeof requestScheduleWindowReload === 'function') requestScheduleWindowReload('delta-schedule');
+ } catch {}
+}
+function removeDeltaScheduleRow(payload) {
+ const id = payload && payload.id != null ? String(payload.id) : '';
+ if (!id) return;
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && Array.isArray(st.schedules)) st.schedules = st.schedules.filter(row => String(row && row.id) !== id);
+  if (typeof requestScheduleWindowReload === 'function') requestScheduleWindowReload('delta-schedule-delete');
+ } catch {}
+}
+function applyDeltaRecord(name, payload, seq) {
+ if (name === 'task') mergeDeltaTaskIntoSnapshot(payload && payload.task);
+ else if (name === 'task_deleted' && displayed) {
+  const id = Number(payload && payload.id);
+  if (Number.isInteger(id) && id > 0) {
+   displayed = {...displayed, tasks: (Array.isArray(displayed.tasks) ? displayed.tasks : []).filter(row => Number(row && row.id) !== id)};
+   renderBoardIfOpen();
+  }
+ } else if (name === 'schedule') applyDeltaScheduleRow(payload);
+ else if (name === 'schedule_deleted') removeDeltaScheduleRow(payload);
+ else if (name === 'message') {
+  const message = payload && typeof payload === 'object' && payload.message ? payload.message : payload;
+  if (message && typeof message === 'object') {
+   recordLiveMessageInRoomCache(message);
+   if (displayed) {
+    const rows = Array.isArray(displayed.recent_messages) ? displayed.recent_messages : [];
+    if (message.id == null || !rows.some(row => row && row.id === message.id)) displayed = {...displayed, recent_messages: [message, ...rows].slice(0,100)};
+   }
+   if (!payload || noteDeltaMutationEffect(payload.mutation_id, seq)) {
+    flowBetween(message); recordBubble(message); pulse(message);
+   }
+   renderFlow(); renderSelectedMessages(); refreshOpenPairPopover(); renderMessengerIfOpen(); updateUnreadBadge();
+  }
+ } else if (name === 'message_deleted') {
+  const idNum = Number(payload && payload.id);
+  if (Number.isInteger(idNum) && idNum > 0) {
+   purgeMessageIdFromLocalState(idNum);
+   renderFlow(); renderSelectedMessages(); renderMessengerIfOpen(); updateUnreadBadge();
+  }
+ } else if (name === 'message_delivered') {
+  const ids = Array.isArray(payload && payload.ids) ? payload.ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
+  for (const idNum of ids) settleMessageDeliveredInLocalState(idNum);
+  renderFlow(); renderSelectedMessages(); renderMessengerIfOpen(); updateUnreadBadge();
+ }
+}
+async function resyncDeltaStream(epoch, reason) {
+ if (epoch !== generation || deltaSync.resyncing) return;
+ deltaSync.resyncing = true;
+ try {
+  if (source) { try { source.close(); } catch {} source = null; }
+  const snap = await api('/api/snapshot', {}, epoch);
+  if (epoch !== generation) return;
+  const seq = Number(snap && snap.event_seq);
+  const snapEpoch = text(snap && snap.stream_epoch).trim();
+  if (!Number.isSafeInteger(seq) || seq < 0 || !snapEpoch) {
+   accept(snap);
+   connectLegacy(epoch);
+   return;
+  }
+  deltaSync.mode = 'delta';
+  accept(snap, { authoritativeReset: true, activateDelta: true });
+  connectDelta(epoch, seq, snapEpoch);
+ } catch (error) {
+  if (epoch === generation) status('globalError', error && error.message ? error.message : String(error));
+ } finally {
+  if (epoch === generation) deltaSync.resyncing = false;
+ }
+}
+function connectDelta(epoch, baseSeq, baseEpoch) {
+ deltaSync.mode = 'delta';
+ deltaSync.epoch = baseEpoch;
+ deltaSync.lastAppliedSeq = Math.max(0, Number(baseSeq) || 0);
+ const stream = new EventSource(deltaStreamUrl(baseSeq, baseEpoch));
+ source = stream;
+ stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); };
+ stream.onerror = () => { if (epoch !== generation || source !== stream) return; setConnection(false); };
+ const handleOrderedEvent = event => {
+  if (epoch !== generation || source !== stream) return;
+  let payload = null;
+  try {
+   payload = JSON.parse(event.data);
+   const seq = deltaSeqFromEvent(event, payload);
+   if (!Number.isSafeInteger(seq)) throw new Error('delta event missing sequence');
+   const eventEpoch = text(payload && payload.stream_epoch).trim() || deltaSync.epoch;
+   if (eventEpoch !== deltaSync.epoch) throw new Error('delta epoch mismatch');
+   if (seq <= deltaSync.lastAppliedSeq) return;
+   if (seq !== deltaSync.lastAppliedSeq + 1) throw new Error('delta sequence gap');
+   if (event.type === 'snapshot' || event.type === 'reset') {
+    if (!accept(payload, { authoritativeReset: true })) throw new Error('delta reset rejected');
+   } else {
+    applyDeltaRecord(event.type, payload, seq);
+    deltaSync.lastAppliedSeq = seq;
+   }
+   status('globalError', '');
+  } catch (err) {
+   void resyncDeltaStream(epoch, err && err.message ? err.message : 'delta resync');
+  }
+ };
+ for (const name of ['snapshot','reset','task','task_deleted','schedule','schedule_deleted','message','message_deleted','message_delivered']) {
+  stream.addEventListener(name, handleOrderedEvent);
+ }
+ stream.addEventListener('snapshot', () => { if (epoch === generation && source === stream) scheduleCeoInboxRefresh(); });
+}
+function connect(epoch) {
+ const bootSeq = latest ? Number(latest.event_seq) : NaN;
+ const bootEpoch = latest ? text(latest.stream_epoch).trim() : '';
+ if (Number.isSafeInteger(bootSeq) && bootSeq >= 0 && bootEpoch) {
+  deltaSync.lastAppliedSeq = bootSeq;
+  connectDelta(epoch, bootSeq, bootEpoch);
+  return;
+ }
+ connectLegacy(epoch);
+}
+
 function syncSelectionControls() {
  const select = $('flowPeer');
  if (select) select.value = [...select.options].some(option => option.value === selected) ? selected : '';
@@ -14257,7 +14508,7 @@ function reconnectIfNeeded() {
  syncOnlineState();
  if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
  if (!source || source.readyState === 2) {
-  bootstrap();
+  if (!bootstrapInFlight) bootstrap();
  } else {
   refresh(generation).catch(() => {});
  }
@@ -24216,6 +24467,438 @@ try {
 let boardDensity = 'comfortable';
 try { boardDensity = normalizeBoardDensity(localStorage.getItem('peers_bridge.boardDensity')); } catch {}
 const boardSavedViewsStore = createSavedViewsStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.boardSavedViews');
+
+// --- A11 Workspace Route Owner: one strict parser, one canonical writer, one dispatcher ---
+var workspaceRouteState = { navGen: 0, applying: false, autoOpenTimers: [] };
+var _scheduleStateStore = null;
+function workspaceRouteEncode(value) {
+ return encodeURIComponent(String(value)).replace(/[!'()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+}
+function workspaceRouteDecodeStrict(value) {
+ const raw = String(value == null ? '' : value);
+ if (raw.indexOf('+') >= 0) throw new Error('noncanonical plus encoding');
+ return decodeURIComponent(raw);
+}
+function workspaceRouteBounded(value, maxLen) {
+ const v = String(value || '').trim();
+ if (!v || v.length > maxLen || /[\x00-\x1f\x7f]/.test(v)) return '';
+ return v;
+}
+function workspaceRouteDateKeyInTimezone(date, timezone) {
+ try {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+   timeZone: timezone || 'Asia/Seoul', year: 'numeric', month: '2-digit', day: '2-digit',
+  }).formatToParts(date);
+  const get = type => {
+   const part = parts.find(row => row.type === type);
+   return part ? part.value : '';
+  };
+  return get('year') + '-' + get('month') + '-' + get('day');
+ } catch { return ''; }
+}
+function workspaceRouteValidDateInTimezone(value, timezone) {
+ const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(value || ''));
+ if (!m) return false;
+ const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+ if (y < 1970 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31) return false;
+ const probe = new Date(Date.UTC(y, mo - 1, d, 12, 0, 0));
+ return workspaceRouteDateKeyInTimezone(probe, timezone) === m[1] + '-' + m[2] + '-' + m[3];
+}
+function workspaceRouteAnchorDate(dateKey) {
+ const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || ''));
+ if (!m) return new Date();
+ return new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0));
+}
+function workspaceRouteInvalid(reason) {
+ return { surface: 'invalid', reason: String(reason || 'invalid_route') };
+}
+function workspaceRouteObjectMatch(hash) {
+ const m = /^#object=(task|schedule|approval):([1-9]\d*)$/.exec(String(hash || ''));
+ if (!m) return null;
+ const id = Number(m[2]);
+ if (!Number.isSafeInteger(id) || id <= 0) return workspaceRouteInvalid('object_id');
+ return { surface: 'object', kind: m[1], id };
+}
+function parseWorkspaceRouteHash(hashValue) {
+ const hash = String(hashValue || '');
+ if (!hash) return null;
+ const objectRoute = workspaceRouteObjectMatch(hash);
+ if (objectRoute) return objectRoute;
+ if (/^#object=/.test(hash)) return workspaceRouteInvalid('object');
+ if (/^#room=.+/.test(hash)) {
+  try {
+   const roomId = workspaceRouteDecodeStrict(hash.slice(6));
+   if (!workspaceRouteBounded(roomId, 240)) return workspaceRouteInvalid('room');
+   return { surface: 'room', roomId };
+  } catch { return workspaceRouteInvalid('room_encoding'); }
+ }
+ if (hash === '#board') return { surface: 'board', simple: true, values: {} };
+ if (hash === '#schedule') return { surface: 'schedule', simple: true, values: {} };
+ const surfaceMatch = /^#(board|schedule)\?([^#]*)$/.exec(hash);
+ if (!surfaceMatch) return workspaceRouteInvalid('unknown');
+ const surface = surfaceMatch[1], query = surfaceMatch[2];
+ if (!query) return workspaceRouteInvalid('empty_query');
+ const allowed = surface === 'board'
+  ? ['q', 'priority', 'status', 'assignee', 'unassigned', 'hideDone', 'viewMode', 'sort', 'groupBy', 'density']
+  : ['date', 'viewMode', 'bot', 'status', 'theme', 'q', 'activeBotsOnly'];
+ const seen = new Set();
+ const values = {};
+ try {
+  for (const pair of query.split('&')) {
+   if (!pair) return workspaceRouteInvalid('empty_pair');
+   const eq = pair.indexOf('=');
+   if (eq <= 0) return workspaceRouteInvalid('pair');
+   const key = workspaceRouteDecodeStrict(pair.slice(0, eq));
+   const rawValue = pair.slice(eq + 1);
+   if (!allowed.includes(key)) return workspaceRouteInvalid('key');
+   if (seen.has(key)) return workspaceRouteInvalid('duplicate_key');
+   seen.add(key);
+   const value = workspaceRouteDecodeStrict(rawValue);
+   if (!value) return workspaceRouteInvalid('empty_value');
+   if (surface === 'board') {
+    if (key === 'q') {
+     const q = workspaceRouteBounded(value, 160);
+     if (!q) return workspaceRouteInvalid('q');
+     values.q = q;
+    } else if (key === 'priority') {
+     if (value !== 'high') return workspaceRouteInvalid('priority');
+     values.priority = 'high';
+    } else if (key === 'status') {
+     if (!['queued', 'in_progress', 'review', 'done'].includes(value)) return workspaceRouteInvalid('status');
+     values.status = value;
+    } else if (key === 'assignee') {
+     const assignee = workspaceRouteBounded(value, 128);
+     if (!assignee) return workspaceRouteInvalid('assignee');
+     values.assignee = assignee;
+    } else if (key === 'unassigned' || key === 'hideDone') {
+     if (value !== '1') return workspaceRouteInvalid(key);
+     values[key] = '1';
+    } else if (key === 'viewMode') {
+     if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');
+     values.viewMode = value;
+    } else if (key === 'sort') {
+     const sm = /^(title|status|priority|updated)\.(asc|desc)$/.exec(value);
+     if (!sm) return workspaceRouteInvalid('sort');
+     values.sort = sm[1] + '.' + sm[2];
+    } else if (key === 'groupBy') {
+     if (!['status', 'priority', 'assignee'].includes(value)) return workspaceRouteInvalid('groupBy');
+     values.groupBy = value;
+    } else if (key === 'density') {
+     if (!['comfortable', 'compact'].includes(value)) return workspaceRouteInvalid('density');
+     values.density = value;
+    }
+   } else {
+    if (key === 'date') {
+     if (!workspaceRouteValidDateInTimezone(value, 'Asia/Seoul')) return workspaceRouteInvalid('date');
+     values.date = value;
+    } else if (key === 'viewMode') {
+     if (!['day', 'week', 'agenda'].includes(value)) return workspaceRouteInvalid('viewMode');
+     values.viewMode = value;
+    } else if (key === 'bot') {
+     const bot = workspaceRouteBounded(value, 128);
+     if (!bot) return workspaceRouteInvalid('bot');
+     values.bot = bot;
+    } else if (key === 'status') {
+     if (!['all', 'pending', 'done', 'hold', 'deferred'].includes(value)) return workspaceRouteInvalid('status');
+     values.status = value;
+    } else if (key === 'theme') {
+     const theme = workspaceRouteBounded(value, 120);
+     if (!theme) return workspaceRouteInvalid('theme');
+     values.theme = theme;
+    } else if (key === 'q') {
+     const q = workspaceRouteBounded(value, 160);
+     if (!q) return workspaceRouteInvalid('q');
+     values.q = q;
+    } else if (key === 'activeBotsOnly') {
+     if (!['0', '1'].includes(value)) return workspaceRouteInvalid('activeBotsOnly');
+     values.activeBotsOnly = value;
+    }
+   }
+  }
+ } catch { return workspaceRouteInvalid('encoding'); }
+ return { surface, simple: false, values };
+}
+function canonicalWorkspaceBoardHash(model) {
+ const src = model && typeof model === 'object' ? model : {
+  q: boardSearchQuery.trim(),
+  priority: boardHighOnly ? 'high' : '',
+  status: boardStatusFilter,
+  assignee: boardAssigneeFilter,
+  unassigned: boardUnassignedOnly ? '1' : '',
+  hideDone: boardHideDone ? '1' : '',
+  viewMode: boardViewMode,
+  sort: boardListSort.key + '.' + boardListSort.dir,
+  groupBy: typeof boardGroupBy === 'undefined' ? 'status' : boardGroupBy,
+  density: boardDensity,
+ };
+ const parts = [];
+ if (src.q) parts.push('q=' + workspaceRouteEncode(src.q));
+ if (src.priority === 'high') parts.push('priority=high');
+ if (['queued', 'in_progress', 'review', 'done'].includes(src.status)) parts.push('status=' + src.status);
+ if (src.assignee) parts.push('assignee=' + workspaceRouteEncode(src.assignee));
+ if (src.unassigned === '1') parts.push('unassigned=1');
+ if (src.hideDone === '1') parts.push('hideDone=1');
+ if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);
+ if (src.sort && src.sort !== 'updated.desc') parts.push('sort=' + src.sort);
+ if (src.groupBy && src.groupBy !== 'status') parts.push('groupBy=' + src.groupBy);
+ if (src.density === 'compact') parts.push('density=compact');
+ return '#board' + (parts.length ? '?' + parts.join('&') : '');
+}
+function canonicalWorkspaceScheduleHash(model) {
+ const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+ const src = model && typeof model === 'object' ? model : {
+  date: st ? workspaceRouteDateKeyInTimezone(st.anchorDate, st.timezone) : '',
+  today: st ? workspaceRouteDateKeyInTimezone(new Date(), st.timezone) : '',
+  viewMode: st ? st.viewMode : 'day',
+  bot: st ? String(st.botFilter || '') : '',
+  status: st ? st.statusFilter : 'all',
+  theme: st ? st.themeFilter : '',
+  q: st ? st.searchQuery.trim() : '',
+  activeBotsOnly: st ? (st.activeBotsOnly ? '1' : '0') : '1',
+ };
+ const parts = [];
+ if (src.date && src.date !== src.today) parts.push('date=' + src.date);
+ if (['week', 'agenda'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);
+ if (src.bot) parts.push('bot=' + workspaceRouteEncode(src.bot));
+ if (src.status && src.status !== 'all') parts.push('status=' + src.status);
+ if (src.theme) parts.push('theme=' + workspaceRouteEncode(src.theme));
+ if (src.q) parts.push('q=' + workspaceRouteEncode(src.q));
+ if (src.activeBotsOnly === '0') parts.push('activeBotsOnly=0');
+ return '#schedule' + (parts.length ? '?' + parts.join('&') : '');
+}
+function writeWorkspaceRouteHash(surface, opts = {}) {
+ if (workspaceRouteState.applying) return false;
+ if (typeof location === 'undefined' || typeof history === 'undefined') return false;
+ if (/^#(?:object|room)=/.test(location.hash || '')) return false;
+ let url = '';
+ if (opts.clear === true) {
+  const clearRe = surface === 'schedule' ? /^#schedule(?:\?|$)/ : /^#board(?:\?|$)/;
+  if (!clearRe.test(location.hash || '')) return false;
+  url = location.pathname;
+ } else {
+  const hash = surface === 'schedule' ? canonicalWorkspaceScheduleHash() : canonicalWorkspaceBoardHash();
+  if (location.hash === hash) return false;
+  url = location.pathname + hash;
+ }
+ try {
+  if (opts.push === true && typeof history.pushState === 'function') history.pushState(null, '', url);
+  else if (typeof history.replaceState === 'function') history.replaceState(null, '', url);
+  return true;
+ } catch { return false; }
+}
+function workspaceAccessibleNotice(message) {
+ const textMessage = String(message || t('요청한 항목을 찾을 수 없습니다.', 'The requested item could not be found.'));
+ if (typeof status === 'function') status('globalError', textMessage);
+ if (typeof showToast === 'function') showToast(textMessage, 'warn');
+}
+function resetBoardFiltersForRoute() {
+ boardAssigneeFilter = '';
+ boardSearchQuery = '';
+ boardHighOnly = false;
+ boardUnassignedOnly = false;
+ boardHideDone = false;
+ boardStatusFilter = '';
+ if ($('boardSearch')) $('boardSearch').value = '';
+ if (typeof boardMultiFilterCriteria !== 'undefined') {
+  boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
+  for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
+ }
+}
+function applyWorkspaceBoardRoute(route) {
+ const values = route && route.values ? route.values : {};
+ if (!route.simple) {
+  boardSearchQuery = String(values.q || '');
+  if ($('boardSearch')) $('boardSearch').value = boardSearchQuery;
+  boardHighOnly = values.priority === 'high';
+  boardUnassignedOnly = values.unassigned === '1';
+  boardHideDone = values.hideDone === '1';
+  boardAssigneeFilter = boardUnassignedOnly ? '' : String(values.assignee || '');
+  boardStatusFilter = String(values.status || '');
+  const sortParts = String(values.sort || 'updated.desc').split('.');
+  const layout = {
+   viewMode: values.viewMode || 'board',
+   sortKey: sortParts[0] || 'updated',
+   sortDir: sortParts[1] || 'desc',
+   groupBy: values.groupBy || 'status',
+   density: values.density || 'comfortable',
+  };
+  if (typeof applyBoardLayoutSnapshot === 'function') applyBoardLayoutSnapshot(layout, false);
+ }
+ setBoardMode(true, false);
+ renderBoard();
+}
+function applyWorkspaceScheduleRoute(route) {
+ const values = route && route.values ? route.values : {};
+ const st = getScheduleState();
+ if (!route.simple) {
+  if (values.date) st.anchorDate = workspaceRouteAnchorDate(values.date);
+  if (values.viewMode) {
+   st.viewMode = values.viewMode;
+   st.userPickedView = true;
+  }
+  st.botFilter = String(values.bot || '');
+  st.statusFilter = String(values.status || 'all');
+  st.themeFilter = String(values.theme || '');
+  st.searchQuery = String(values.q || '');
+  st.activeBotsOnly = values.activeBotsOnly !== '0';
+  if ($('schedThemeFilter')) $('schedThemeFilter').value = st.themeFilter;
+  if ($('schedSearchInput')) $('schedSearchInput').value = st.searchQuery;
+  if ($('schedBotFilter')) $('schedBotFilter').value = st.botFilter;
+ }
+ setScheduleMode(true, false);
+}
+function upsertDisplayedTaskForRoute(task) {
+ if (!task || task.id == null) return;
+ const id = Number(task.id);
+ const mergeRows = rows => {
+  const list = Array.isArray(rows) ? rows.slice() : [];
+  const idx = list.findIndex(row => Number(row && row.id) === id);
+  if (idx >= 0) list[idx] = {...list[idx], ...task};
+  else list.unshift(task);
+  return list;
+ };
+ if (displayed && typeof displayed === 'object') displayed = {...displayed, tasks: mergeRows(displayed.tasks)};
+ if (latest && typeof latest === 'object') latest = {...latest, tasks: mergeRows(latest.tasks)};
+}
+function upsertScheduleRouteRow(schedule) {
+ if (!schedule || schedule.id == null) return;
+ const st = getScheduleState();
+ const rows = Array.isArray(st.schedules) ? st.schedules.slice() : [];
+ const idx = rows.findIndex(row => Number(row && row.id) === Number(schedule.id));
+ if (idx >= 0) rows[idx] = {...rows[idx], ...schedule};
+ else rows.push(schedule);
+ st.schedules = rows;
+ if (!rows.some(row => String(row && row.bot_id) === String(schedule.bot_id)) && Array.isArray(st.bots) && schedule.bot_id && !st.bots.some(bot => String(bot && bot.id) === String(schedule.bot_id))) {
+  st.bots = [...st.bots, { id: String(schedule.bot_id), alias: String(schedule.bot_id), status: 'offline' }];
+ }
+}
+function focusWorkspaceApprovalCard(approval) {
+ if (!approval || approval.id == null) return false;
+ const id = Number(approval.id);
+ ceoInboxState.lane = 'decide';
+ openCeoInboxDrawer();
+ const item = {
+  key: 'approval:' + id,
+  id,
+  title: approval.title,
+  summary: approval.summary,
+  requester_id: approval.requester_id,
+  requester_alias: approval.requester_alias,
+  target_human_id: approval.target_human_id,
+  room_id: approval.room_id || approval.source_room_id,
+  source_room_id: approval.source_room_id,
+  source_message_id: approval.source_message_id,
+  relay_message_id: approval.relay_message_id,
+  options: approval.options,
+  status: approval.status || 'pending',
+  source_room_label: approval.source_room_label,
+  created_at: approval.created_at,
+  age_ms: 0,
+ };
+ if (!ceoInboxState.data || typeof ceoInboxState.data !== 'object') ceoInboxState.data = { decide: [] };
+ if (!Array.isArray(ceoInboxState.data.decide)) ceoInboxState.data.decide = [];
+ if (!ceoInboxState.data.decide.some(row => Number(row && row.id) === id)) ceoInboxState.data.decide.unshift(item);
+ renderCeoInbox();
+ requestAnimationFrame(() => {
+  const card = document.querySelector('#ceoInboxList [data-approval-id="' + id + '"]');
+  if (!card) return;
+  card.tabIndex = -1;
+  card.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  try { card.focus({ preventScroll: true }); } catch { try { card.focus(); } catch {} }
+ });
+ return true;
+}
+async function openWorkspaceObjectRoute(route, generation) {
+ const missingNotice = () => workspaceAccessibleNotice(t('요청한 항목을 찾을 수 없습니다.', 'The requested item could not be found.'));
+ try {
+  if (route.kind === 'task') {
+   const resp = await api('/api/tasks/' + encodeURIComponent(String(route.id)));
+   if (generation !== workspaceRouteState.navGen) return;
+   const task = resp && resp.task && Number(resp.task.id) === Number(route.id) ? resp.task : null;
+   if (!task) { missingNotice(); return; }
+   upsertDisplayedTaskForRoute(task);
+   resetBoardFiltersForRoute();
+   focusBoardTask(route.id, false);
+   renderBoard();
+   requestAnimationFrame(() => { if (generation === workspaceRouteState.navGen) openTaskInspector(route.id, null); });
+   return;
+  }
+  if (route.kind === 'schedule') {
+   const resp = await api('/api/schedules/' + encodeURIComponent(String(route.id)));
+   if (generation !== workspaceRouteState.navGen) return;
+   const schedule = resp && resp.schedule && Number(resp.schedule.id) === Number(route.id) ? resp.schedule : null;
+   if (!schedule) { missingNotice(); return; }
+   upsertScheduleRouteRow(schedule);
+   const startMs = Date.parse(schedule.scheduled_at || '');
+   const st = getScheduleState();
+   if (Number.isFinite(startMs)) st.anchorDate = new Date(startMs);
+   setScheduleMode(true, false);
+   openScheduleInspector(schedule, null);
+   return;
+  }
+  if (route.kind === 'approval') {
+   const resp = await api('/api/approvals/' + encodeURIComponent(String(route.id)));
+   if (generation !== workspaceRouteState.navGen) return;
+   const approval = resp && resp.approval && Number(resp.approval.id) === Number(route.id) ? resp.approval : null;
+   if (!approval) { missingNotice(); return; }
+   if (!focusWorkspaceApprovalCard(approval)) missingNotice();
+  }
+ } catch { if (generation === workspaceRouteState.navGen) missingNotice(); }
+}
+function cancelWorkspaceAutoOpens() {
+ for (const timer of workspaceRouteState.autoOpenTimers) clearTimeout(timer);
+ workspaceRouteState.autoOpenTimers = [];
+}
+function workspaceAutoOpenLater(fn, delay) {
+ const timer = setTimeout(() => {
+  workspaceRouteState.autoOpenTimers = workspaceRouteState.autoOpenTimers.filter(x => x !== timer);
+  fn();
+ }, delay);
+ workspaceRouteState.autoOpenTimers.push(timer);
+ return timer;
+}
+async function dispatchWorkspaceRoute(source) {
+ const generation = ++workspaceRouteState.navGen;
+ let route = parseWorkspaceRouteHash(location.hash || '');
+ if (!route && location.pathname === '/board') route = { surface: 'board', simple: true, values: {}, pathFallback: true };
+ if (!route) return false;
+ cancelWorkspaceAutoOpens();
+ if (route.surface === 'invalid') {
+  workspaceAccessibleNotice(t('공유 링크 형식이 올바르지 않습니다.', 'The shared link format is invalid.'));
+  return false;
+ }
+ workspaceRouteState.applying = true;
+ try {
+  if (route.surface === 'board') {
+   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   applyWorkspaceBoardRoute(route);
+  } else if (route.surface === 'schedule') {
+   if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
+   applyWorkspaceScheduleRoute(route);
+  } else if (route.surface === 'room') {
+   if (boardOpen && typeof setBoardMode === 'function') setBoardMode(false, false);
+   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   const objectRoom = typeof parseObjectThreadRoomId === 'function' ? parseObjectThreadRoomId(route.roomId) : null;
+   if (objectRoom) void openObjectThread(objectRoom.kind, objectRoom.objectId);
+   else openMessengerRoom(route.roomId);
+  } else if (route.surface === 'object') {
+   if (boardOpen && route.kind !== 'task' && typeof setBoardMode === 'function') setBoardMode(false, false);
+   if (scheduleOpen && route.kind !== 'schedule' && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   void openWorkspaceObjectRoute(route, generation);
+  }
+ } finally {
+  workspaceRouteState.applying = false;
+ }
+ return true;
+}
+function workspaceShareUrl(surface) {
+ const hash = surface === 'schedule' ? canonicalWorkspaceScheduleHash() : canonicalWorkspaceBoardHash();
+ return location.origin + location.pathname + hash;
+}
+async function copyWorkspaceShareLink(surface, btn) {
+ return copyPlainText(workspaceShareUrl(surface), btn);
+}
+// --- End A11 Workspace Route Owner ---
 let boardSaveViewOpen = false;
 let boardSaveViewDraftName = '';
 let boardSaveViewIncludeLayout = true;
@@ -24238,7 +24921,7 @@ function boardTasks() {
 }
 function setBoardViewMode(mode) {
  boardViewMode = normalizeBoardViewMode(mode);
- try {
+ if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board'); try {
   localStorage.setItem('peers_bridge.boardViewMode', boardViewMode);
   localStorage.setItem('peers_bridge.boardView', boardViewMode);
  } catch {}
@@ -24305,24 +24988,30 @@ function syncBoardDensityUi() {
 }
 function setBoardDensity(next) {
  boardDensity = normalizeBoardDensity(next);
- try { localStorage.setItem('peers_bridge.boardDensity', boardDensity); } catch {}
+ if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board'); try { localStorage.setItem('peers_bridge.boardDensity', boardDensity); } catch {}
  syncBoardDensityUi();
  if (typeof renderBoardSavedViewsBar === 'function') renderBoardSavedViewsBar();
 }
-function applyBoardLayoutSnapshot(layout) {
+function applyBoardLayoutSnapshot(layout, persist = true) {
  const clean = sanitizeBoardLayout(layout);
  if (!clean) return false;
  boardViewMode = clean.viewMode;
- try {
-  localStorage.setItem('peers_bridge.boardViewMode', boardViewMode);
-  localStorage.setItem('peers_bridge.boardView', boardViewMode);
- } catch {}
+ if (persist) {
+  try {
+   localStorage.setItem('peers_bridge.boardViewMode', boardViewMode);
+   localStorage.setItem('peers_bridge.boardView', boardViewMode);
+  } catch {}
+ }
  boardListSort = { key: clean.sortKey, dir: clean.sortDir };
- persistBoardListSort();
+ if (persist) persistBoardListSort();
  boardGroupBy = clean.groupBy;
- try { localStorage.setItem('peers_bridge.boardGroupBy', boardGroupBy); } catch {}
+ if (persist) {
+  try { localStorage.setItem('peers_bridge.boardGroupBy', boardGroupBy); } catch {}
+ }
  boardDensity = clean.density;
- try { localStorage.setItem('peers_bridge.boardDensity', boardDensity); } catch {}
+ if (persist) {
+  try { localStorage.setItem('peers_bridge.boardDensity', boardDensity); } catch {}
+ }
  syncBoardDensityUi();
  return true;
 }
@@ -24339,7 +25028,7 @@ function applyBoardFilterPreset(presetOrQuery, explicitLayout) {
  boardAssigneeFilter = boardUnassignedOnly ? '' : String(query.assignee || '');
  boardStatusFilter = String(query.status || '');
  if (layout != null) applyBoardLayoutSnapshot(layout);
- renderBoard();
+ if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board'); renderBoard();
 }
 function resetBoardFilters() {
  boardAssigneeFilter = '';
@@ -24353,7 +25042,7 @@ function resetBoardFilters() {
   boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
   for (const id of ['bmfStatusSelect', 'bmfPrioritySelect', 'bmfAssigneeSelect', 'bmfAgeSelect', 'bmfChecklistSelect']) { if ($(id)) $(id).value = 'all'; }
  }
- renderBoard();
+ if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board'); renderBoard();
 }
 async function moveTaskStatus(taskId, nextStatus, opts = {}) {
  const tid = Number(taskId);
@@ -24399,6 +25088,12 @@ function renderBoardSavedViewsBar() {
  const curQuery = currentBoardFilterSnapshot();
  const curLayout = currentBoardLayoutSnapshot();
  bar.append(el('span', 'board-saved-views-lbl', t('뷰', 'Views')));
+ const copyBtn = el('button', 'board-save-view-btn board-copy-link-btn', t('링크 복사', 'Copy Link'));
+ copyBtn.type = 'button';
+ copyBtn.id = 'boardCopyLinkBtn';
+ copyBtn.setAttribute('aria-label', t('보드 공유 링크 복사', 'Copy board share link'));
+ copyBtn.addEventListener('click', () => { void copyWorkspaceShareLink('board', copyBtn); });
+ bar.append(copyBtn);
  const allViews = [...BUILTIN_BOARD_VIEWS, ...boardSavedViewsStore.list()];
  for (const view of allViews) {
   const spec = extractBoardViewSpec(view);
@@ -24633,7 +25328,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
    if (boardListSort.key === key) boardListSort.dir = boardListSort.dir === 'asc' ? 'desc' : 'asc';
    else boardListSort = { key, dir: key === 'title' ? 'asc' : 'desc' };
    persistBoardListSort();
-   renderBoard();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board');   renderBoard();
   });
   th.append(btn);
   return th;
@@ -24752,7 +25447,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  }
  table.append(tbody);
 }
-function focusBoardTask(taskId) {
+function focusBoardTask(taskId, pushUrl = true) {
  const tid = Number(taskId);
  const tk = Number.isInteger(tid) && tid > 0 ? boardTasks().find(x => Number(x.id) === tid) : null;
  if (tk) {
@@ -24768,7 +25463,7 @@ function focusBoardTask(taskId) {
   boardMobileStatus = tk.status || 'in_progress';
   boardMobilePicked = true;
  }
- setBoardMode(true);
+ setBoardMode(true, pushUrl);
  if (Number.isInteger(tid) && tid > 0) {
   requestAnimationFrame(() => {
    const activeBoardContainer = (typeof boardGroupBy !== 'undefined' && boardGroupBy !== 'status' && $('boardSwimlanes'))
@@ -24814,14 +25509,19 @@ function setBoardMode(open, pushUrl = true) {
   btn.title = boardOpen ? t('토폴로지로 돌아가기', 'Back to topology') : t('업무 현황판 열기', 'Open task board');
   updateBoardBadge();
  }
- if (pushUrl && typeof history !== 'undefined' && history.replaceState) {
-  try {
-   if (boardOpen && !location.pathname.startsWith('/board') && location.hash !== '#board') {
-    history.replaceState(null, '', location.pathname + location.search + '#board');
-   } else if (!boardOpen && location.hash === '#board') {
-    history.replaceState(null, '', location.pathname + location.search);
-   }
-  } catch {}
+ if (pushUrl) {
+  if (typeof writeWorkspaceRouteHash === 'function') {
+   if (boardOpen) writeWorkspaceRouteHash('board', { push: true });
+   else writeWorkspaceRouteHash('board', { clear: true, push: true });
+  } else if (typeof history !== 'undefined' && history.replaceState) {
+   try {
+    if (boardOpen && !location.pathname.startsWith('/board') && location.hash !== '#board') {
+     history.replaceState(null, '', location.pathname + location.search + '#board');
+    } else if (!boardOpen && location.hash === '#board') {
+     history.replaceState(null, '', location.pathname + location.search);
+    }
+   } catch {}
+  }
  }
  if (boardOpen) {
   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
@@ -24880,13 +25580,13 @@ function renderBoard() {
    b.addEventListener('click', onClick);
    filtersEl.append(b);
   };
-  addQuickChip('high', t('🔥 긴급', '🔥 High'), boardHighOnly, highCnt, () => { boardHighOnly = !boardHighOnly; renderBoard(); });
+  addQuickChip('high', t('🔥 긴급', '🔥 High'), boardHighOnly, highCnt, () => { boardHighOnly = !boardHighOnly; writeWorkspaceRouteHash('board'); renderBoard(); });
   addQuickChip('unassigned', t('👤 미배정', '👤 Unassigned'), boardUnassignedOnly, unassignedCnt, () => {
    boardUnassignedOnly = !boardUnassignedOnly;
    if (boardUnassignedOnly) boardAssigneeFilter = '';
-   renderBoard();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board');   renderBoard();
   });
-  addQuickChip('hide_done', t('🙈 완료 숨김', '🙈 Hide Done'), boardHideDone, null, () => { boardHideDone = !boardHideDone; renderBoard(); });
+  addQuickChip('hide_done', t('🙈 완료 숨김', '🙈 Hide Done'), boardHideDone, null, () => { boardHideDone = !boardHideDone; writeWorkspaceRouteHash('board'); renderBoard(); });
   filtersEl.append(el('span', 'board-filter-sep'));
   const addChip = (id, label, color, cnt) => {
    const b = el('button','board-chip');
@@ -24894,7 +25594,7 @@ function renderBoard() {
    b.setAttribute('aria-pressed', String(boardAssigneeFilter === id && !boardUnassignedOnly));
    if (color) { const d = el('i'); d.style.background = color; b.append(d); }
    b.append(document.createTextNode(label + (cnt > 0 ? ' · ' + cnt : '')));
-   b.addEventListener('click',() => { boardAssigneeFilter = id; boardUnassignedOnly = false; renderBoard(); });
+   b.addEventListener('click',() => { boardAssigneeFilter = id; boardUnassignedOnly = false; writeWorkspaceRouteHash('board'); renderBoard(); });
    filtersEl.append(b);
   };
   const openTotal = allTasks.filter(x => x.status !== 'done').length;
@@ -24995,12 +25695,15 @@ function renderBoard() {
    card.classList.add('dragging');
    if (ev.dataTransfer) {
     ev.dataTransfer.effectAllowed = 'move';
+    ev.dataTransfer.setData('application/x-peers-task', String(tk.id));
     ev.dataTransfer.setData('text/plain', String(tk.id));
    }
+   if (typeof setBoardScheduleDropStripVisible === 'function') setBoardScheduleDropStripVisible(true);
   });
   card.addEventListener('dragend', () => {
    card.classList.remove('dragging');
    draggedTaskId = null;
+   if (typeof setBoardScheduleDropStripVisible === 'function') setBoardScheduleDropStripVisible(false);
    lastDragEndAt = Date.now();
    for (const c of document.querySelectorAll('.board-col.drop-active')) c.classList.remove('drop-active');
   });
@@ -25418,7 +26121,7 @@ $('ktmTaskToggle').addEventListener('click',() => {
 });
 $('boardBackBtn').addEventListener('click',() => setBoardMode(false));
 $('boardNewBtn').addEventListener('click',() => openTaskDialog(null));
-$('boardSearch').addEventListener('input',() => { boardSearchQuery = $('boardSearch').value; renderBoard(); });
+$('boardSearch').addEventListener('input',() => { boardSearchQuery = $('boardSearch').value; writeWorkspaceRouteHash('board'); renderBoard(); });
 if ($('boardQuickAddPriority')) {
  $('boardQuickAddPriority').addEventListener('click', () => {
   boardQuickAddHigh = !boardQuickAddHigh;
@@ -25456,6 +26159,25 @@ if ($('boardQuickAddForm')) {
    if (submitBtn) submitBtn.disabled = false;
    inp.focus();
   }
+ });
+}
+if ($('boardScheduleDropStrip')) {
+ const strip = $('boardScheduleDropStrip');
+ strip.addEventListener('dragover', ev => {
+  ev.preventDefault();
+  if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+  strip.classList.add('is-drop-target');
+ });
+ strip.addEventListener('dragleave', ev => {
+  if (!ev.relatedTarget || !strip.contains(ev.relatedTarget)) strip.classList.remove('is-drop-target');
+ });
+ strip.addEventListener('drop', ev => {
+  ev.preventDefault();
+  strip.classList.remove('is-drop-target');
+  const rawTask = ev.dataTransfer ? (ev.dataTransfer.getData('application/x-peers-task') || ev.dataTransfer.getData('text/plain')) : '';
+  const firstSlot = strip.querySelector('.board-schedule-quick-slot[data-slot-iso]');
+  const botId = $('boardScheduleDropBot') ? $('boardScheduleDropBot').value : '';
+  if (firstSlot) void createScheduleTimeblockFromTask(rawTask, botId, firstSlot.getAttribute('data-slot-iso'));
  });
 }
 $('boardAutoToggle').addEventListener('change',async () => {
@@ -25991,18 +26713,15 @@ function setPushButtonState(active) {
 function openUrlTargetFromPush(rawUrl) {
  try {
   const u = new URL(rawUrl, location.origin);
-  if (u.pathname === '/board') { setBoardMode(true); return; }
-  const m = /^#room=(.+)$/.exec(u.hash || '');
-  if (m) {
-   setBoardMode(false);
-   const roomId = decodeURIComponent(m[1]);
-   const objectRoom = parseObjectThreadRoomId(roomId);
-   if (objectRoom) void openObjectThread(objectRoom.kind, objectRoom.objectId);
-   else openMessengerRoom(roomId);
-   return;
+  if (u.hash && u.hash !== location.hash) {
+   try { history.replaceState(null, '', location.pathname + u.hash); } catch {}
   }
-  setBoardMode(false);
-  openMessengerRoom(firstUnreadRoomId() || activeRoomId);
+  void dispatchWorkspaceRoute('push').then(handled => {
+   if (handled) return;
+   if (boardOpen) setBoardMode(false, false);
+   if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(false, false);
+   openMessengerRoom(firstUnreadRoomId() || activeRoomId);
+  });
  } catch {}
 }
 function isStandalonePwa() {
@@ -29488,7 +30207,7 @@ function syncBoardGroupByUi() {
 }
 function setBoardGroupBy(nextMode) {
  boardGroupBy = normalizeBoardGroupBy(nextMode);
- try { localStorage.setItem(BOARD_GROUP_BY_STORAGE_KEY, boardGroupBy); } catch {}
+ if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board'); try { localStorage.setItem(BOARD_GROUP_BY_STORAGE_KEY, boardGroupBy); } catch {}
  syncBoardGroupByUi();
  renderBoard();
 }
@@ -36668,6 +37387,7 @@ wireChatQuickToolsBell();
 wireChatVisualLightbox();
 
 hydrateKubaiIconSlots(document);
+getScheduleState();
 setBoardMode(boardOpen, false);
 if (scheduleOpen && typeof setScheduleMode === 'function') setScheduleMode(true, false);
 applyStaticLang();
@@ -36675,10 +37395,10 @@ renderTopology(); bootstrap();
 initPwaAndPush();
 setTimeout(() => { void checkHubUpdates(false); void loadVoiceConfig(); void loadTelephonyConfig({ silent: true }); }, 1200);
 if (/^#room=.+/.test(location.hash || '')) {
- setTimeout(() => openUrlTargetFromPush(location.href), 600);
+ workspaceAutoOpenLater(() => openUrlTargetFromPush(location.href), 600);
 } else if (isStandalonePwa() && !boardOpen && !scheduleOpen && window.innerWidth <= 760) {
  // When launched as an installed mobile PWA on /dashboard, land directly in Messenger.
- setTimeout(() => {
+ workspaceAutoOpenLater(() => {
   if (!boardOpen && !scheduleOpen && $('messengerDialog') && !$('messengerDialog').open) {
    openMessengerRoom(firstUnreadRoomId() || activeRoomId);
   }
@@ -37066,6 +37786,16 @@ function buildScheduleCardElement(item, layout, selectedId, onSelect) {
  chamferSvg.appendChild(triIdle);
  chamferSvg.appendChild(triActive);
  btn.appendChild(chamferSvg);
+ const moveGrip = doc.createElement('span');
+ moveGrip.className = 'sched-card-move-grip';
+ moveGrip.setAttribute('data-sched-move', '1');
+ moveGrip.setAttribute('aria-hidden', 'true');
+ btn.appendChild(moveGrip);
+ const resizeGrip = doc.createElement('span');
+ resizeGrip.className = 'sched-card-resize-grip';
+ resizeGrip.setAttribute('data-resize', 'e');
+ resizeGrip.setAttribute('aria-hidden', 'true');
+ btn.appendChild(resizeGrip);
  const head = doc.createElement('span');
  head.className = 'sched-card-head';
  const dot = doc.createElement('span');
@@ -37929,6 +38659,33 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
     if (showDivider) slot.setAttribute('data-day-boundary', '1');
     const slotIso = new Date(col.startMs).toISOString();
     slot.setAttribute('data-slot-iso', slotIso);
+    slot.tabIndex = 0;
+    slot.setAttribute('role', 'button');
+    slot.setAttribute('aria-label', botDisplayName(bot) + ' ' + slotIso);
+    slot.addEventListener('click', () => {
+     if (typeof cb.onSlotActivate === 'function') cb.onSlotActivate(botId, slotIso, slot);
+    });
+    slot.addEventListener('keydown', ev => {
+     if (ev.key !== 'Enter' && ev.key !== ' ') return;
+     ev.preventDefault();
+     if (typeof cb.onSlotActivate === 'function') cb.onSlotActivate(botId, slotIso, slot);
+    });
+    slot.addEventListener('dragover', ev => {
+     const types = ev.dataTransfer ? Array.from(ev.dataTransfer.types || []) : [];
+     if (!types.includes('application/x-peers-task') && !types.includes('text/plain')) return;
+     ev.preventDefault();
+     if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+     slot.classList.add('is-timeblock-target');
+    });
+    slot.addEventListener('dragleave', ev => {
+     if (!ev.relatedTarget || !slot.contains(ev.relatedTarget)) slot.classList.remove('is-timeblock-target');
+    });
+    slot.addEventListener('drop', ev => {
+     ev.preventDefault();
+     slot.classList.remove('is-timeblock-target');
+     const rawTask = ev.dataTransfer ? (ev.dataTransfer.getData('application/x-peers-task') || ev.dataTransfer.getData('text/plain')) : '';
+     if (typeof cb.onTaskDrop === 'function') cb.onTaskDrop(botId, slotIso, rawTask);
+    });
     slot.addEventListener('dblclick', () => {
      if (typeof cb.onSlotDblClick === 'function') cb.onSlotDblClick(botId, slotIso);
     });
@@ -38698,7 +39455,6 @@ if ($('voiceReviewCloseBtn')) $('voiceReviewCloseBtn').addEventListener('click',
 if ($('voiceReviewDrawer')) $('voiceReviewDrawer').addEventListener('click', event => { if (event.target === $('voiceReviewDrawer')) $('voiceReviewDrawer').close(); });
 
 // --- Schedule Interactive State & Wiring ---
-var _scheduleStateStore = null;
 function getScheduleState() {
  if (!_scheduleStateStore) {
   _scheduleStateStore = {
@@ -38707,6 +39463,7 @@ function getScheduleState() {
    anchorDate: new Date(),
    statusFilter: 'all',
    themeFilter: '',
+   botFilter: '',
    searchQuery: '',
    activeBotsOnly: true,
    mobileFiltersOpen: false,
@@ -38723,6 +39480,8 @@ function getScheduleState() {
    loading: false,
    isComplete: false,
    loadRequestGen: 0,
+   reloadQueued: false,
+   reloadQueuedReason: '',
    taskScheduleIndex: { status: 'idle', key: null, byTaskId: new Map(), requestGen: 0 },
    lastSummarySig: '',
    nowTimer: null,
@@ -38735,6 +39494,8 @@ function getScheduleState() {
    scrollLabelTimer: null,
    edgeShiftTimer: null,
    edgeShifting: false,
+   selectedTimeblockTaskId: null,
+   suppressScheduleClickUntil: 0,
   };
  }
  return _scheduleStateStore;
@@ -39008,6 +39769,23 @@ function updateScheduleToolbarUi() {
  if ($('schedCountDeferred')) $('schedCountDeferred').textContent = String(Number(counts.deferred) || 0);
  for (const chip of document.querySelectorAll('.sched-filter-chip[data-sched-status-filter]')) {
   chip.setAttribute('aria-pressed', String(chip.getAttribute('data-sched-status-filter') === st.statusFilter));
+ }
+ const botSel = $('schedBotFilter');
+ if (botSel) {
+  const prevBot = st.botFilter || '';
+  botSel.replaceChildren();
+  const allBotOpt = document.createElement('option');
+  allBotOpt.value = '';
+  allBotOpt.textContent = t('전체 봇', 'All bots');
+  botSel.appendChild(allBotOpt);
+  for (const bot of (st.bots || [])) {
+   if (!bot || !bot.id) continue;
+   const opt = document.createElement('option');
+   opt.value = String(bot.id);
+   opt.textContent = typeof peerLabel === 'function' ? peerLabel(bot) : String(bot.alias || bot.id);
+   botSel.appendChild(opt);
+  }
+  botSel.value = prevBot;
  }
  const themeSel = $('schedThemeFilter');
  if (themeSel) {
@@ -39606,7 +40384,8 @@ function openTaskScheduleFromChip(item, triggerEl) {
  if (Number.isFinite(startMs)) st.anchorDate = new Date(startMs);
  const wasOpen = typeof scheduleOpen !== 'undefined' && Boolean(scheduleOpen);
  if (!wasOpen && typeof setScheduleMode === 'function') setScheduleMode(true, false);
- if (typeof history !== 'undefined' && history.replaceState && typeof location !== 'undefined') {
+ if (typeof writeWorkspaceRouteHash === 'function') {
+  if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule', { push: true }); } else if (typeof history !== 'undefined' && history.replaceState && typeof location !== 'undefined') {
   try {
    if (location.hash !== '#schedule') history.replaceState(null, '', location.pathname + location.search + '#schedule');
   } catch {}
@@ -39663,14 +40442,517 @@ function createTaskScheduleChipButton(task) {
  return btn;
 }
 
+
+function createTimeblockMutationId(prefix) {
+ const base = String(prefix || 'timeblock');
+ try {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return base + '-' + crypto.randomUUID();
+ } catch {}
+ return base + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 10);
+}
+function timeblockTaskById(rawId) {
+ const id = Number(rawId);
+ if (!Number.isInteger(id) || id <= 0) return null;
+ return boardTasks().find(row => Number(row && row.id) === id) || null;
+}
+function scheduleRowsForTask(taskId) {
+ const id = Number(taskId);
+ if (!Number.isInteger(id) || id <= 0) return [];
+ const idx = getTaskScheduleIndexState();
+ const rows = idx.status === 'ready' && idx.byTaskId instanceof Map ? idx.byTaskId.get(id) : null;
+ if (Array.isArray(rows)) return rows;
+ const st = getScheduleState();
+ return (Array.isArray(st.schedules) ? st.schedules : []).filter(row => Number(row && row.task_id) === id);
+}
+function unscheduledTimeblockTasks() {
+ return boardTasks().filter(task => {
+  if (!task || task.id == null || task.status === 'done') return false;
+  return scheduleRowsForTask(task.id).length === 0;
+ });
+}
+function renderUnscheduledTimeblockTray() {
+ const list = $('schedUnscheduledList');
+ if (!list) return;
+ const st = getScheduleState();
+ const idx = getTaskScheduleIndexState();
+ if (idx.status === 'idle' && displayed && displayed.schedules_summary && typeof syncTaskScheduleIndex === 'function') {
+  void syncTaskScheduleIndex(displayed.schedules_summary);
+ }
+ list.replaceChildren();
+ const items = unscheduledTimeblockTasks();
+ if (!items.length) {
+  const empty = document.createElement('span');
+  empty.className = 'sched-unscheduled-empty';
+  empty.textContent = idx.status === 'loading'
+   ? t('일정 연결 상태를 확인하는 중…', 'Checking linked schedules…')
+   : t('일정이 없는 업무가 없습니다.', 'No unscheduled tasks.');
+  list.appendChild(empty);
+  return;
+ }
+ for (const task of items.slice(0, 80)) {
+  const pill = document.createElement('button');
+  pill.type = 'button';
+  pill.className = 'sched-task-pill';
+  pill.draggable = true;
+  pill.dataset.taskId = String(task.id);
+  pill.setAttribute('role', 'listitem');
+  pill.setAttribute('aria-pressed', String(Number(st.selectedTimeblockTaskId) === Number(task.id)));
+  pill.setAttribute('aria-label', t('업무 #' + task.id + ' 일정 만들기: ' + text(task.title), 'Create schedule for task #' + task.id + ': ' + text(task.title)));
+  const title = document.createElement('span');
+  title.className = 'sched-task-pill-title';
+  title.textContent = '#' + task.id + ' ' + (text(task.title) || t('제목 없음', 'Untitled'));
+  const meta = document.createElement('span');
+  meta.className = 'sched-task-pill-meta';
+  meta.textContent = task.priority === 'high' ? t('긴급', 'HIGH') : taskStatusLabel(task.status);
+  pill.appendChild(title);
+  pill.appendChild(meta);
+  pill.addEventListener('click', () => {
+   st.selectedTimeblockTaskId = Number(st.selectedTimeblockTaskId) === Number(task.id) ? null : Number(task.id);
+   if (typeof renderUnscheduledTimeblockTray === 'function') renderUnscheduledTimeblockTray();
+   if (st.selectedTimeblockTaskId) {
+    if (typeof announceSr === 'function') announceSr(t('시간 칸을 선택하면 업무 #' + task.id + ' 일정을 만듭니다.', 'Choose a time slot to schedule task #' + task.id + '.'));
+   }
+  });
+  pill.addEventListener('keydown', ev => {
+   if (ev.key !== 'Enter' && ev.key !== ' ') return;
+   ev.preventDefault();
+   pill.click();
+  });
+  pill.addEventListener('dragstart', ev => {
+   st.selectedTimeblockTaskId = Number(task.id);
+   if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = 'copy';
+    ev.dataTransfer.setData('application/x-peers-task', String(task.id));
+    ev.dataTransfer.setData('text/plain', String(task.id));
+   }
+  });
+  list.appendChild(pill);
+ }
+}
+function scheduleBotChoices() {
+ const st = getScheduleState();
+ const rows = Array.isArray(st.bots) && st.bots.length ? st.bots : botPeers();
+ const out = [];
+ const seen = new Set();
+ for (const bot of rows) {
+  const id = text(bot && bot.id).trim();
+  if (!id || seen.has(id)) continue;
+  seen.add(id);
+  out.push({ id, name: text(bot.alias || bot.name || bot.id) || id, online: online(bot) || text(bot.status) === 'online' });
+ }
+ out.sort((a, b) => (Number(b.online) - Number(a.online)) || a.name.localeCompare(b.name));
+ return out;
+}
+function renderBoardScheduleQuickSlots() {
+ const box = $('boardScheduleQuickSlots');
+ if (!box) return;
+ box.replaceChildren();
+ const now = new Date();
+ now.setMinutes(0, 0, 0);
+ now.setHours(now.getHours() + 1);
+ for (let idx = 0; idx < 4; idx += 1) {
+  const at = new Date(now.getTime() + idx * 3600000);
+  const btn = document.createElement('button');
+  btn.type = 'button';
+  btn.className = 'board-schedule-quick-slot';
+  btn.dataset.slotIso = at.toISOString();
+  btn.textContent = at.toLocaleTimeString(lang === 'en' ? 'en-US' : 'ko-KR', { hour: '2-digit', minute: '2-digit', hour12: false });
+  btn.addEventListener('dragover', ev => {
+   ev.preventDefault();
+   if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'copy';
+   btn.classList.add('is-drop-target');
+  });
+  btn.addEventListener('dragleave', () => btn.classList.remove('is-drop-target'));
+  btn.addEventListener('drop', ev => {
+   ev.preventDefault();
+   btn.classList.remove('is-drop-target');
+   const rawTask = ev.dataTransfer ? (ev.dataTransfer.getData('application/x-peers-task') || ev.dataTransfer.getData('text/plain')) : '';
+   const botId = $('boardScheduleDropBot') ? $('boardScheduleDropBot').value : '';
+   void createScheduleTimeblockFromTask(rawTask, botId, btn.dataset.slotIso);
+  });
+  btn.addEventListener('click', () => {
+   const st = getScheduleState();
+   const botId = $('boardScheduleDropBot') ? $('boardScheduleDropBot').value : '';
+   if (st.selectedTimeblockTaskId) {
+    void createScheduleTimeblockFromTask(st.selectedTimeblockTaskId, botId, btn.dataset.slotIso);
+   }
+  });
+  box.appendChild(btn);
+ }
+}
+function populateBoardScheduleDropStrip() {
+ const select = $('boardScheduleDropBot');
+ if (!select) return;
+ const prev = select.value;
+ select.replaceChildren();
+ for (const bot of scheduleBotChoices()) {
+  const opt = document.createElement('option');
+  opt.value = bot.id;
+  opt.textContent = bot.name + (bot.online ? '' : ' · offline');
+  select.appendChild(opt);
+ }
+ if (prev && Array.from(select.options).some(opt => opt.value === prev)) select.value = prev;
+ renderBoardScheduleQuickSlots();
+}
+function setBoardScheduleDropStripVisible(visible) {
+ const strip = $('boardScheduleDropStrip');
+ if (!strip) return;
+ if (visible) populateBoardScheduleDropStrip();
+ strip.hidden = !visible;
+}
+function handleTimeblockSlotActivate(botId, slotIso) {
+ const st = getScheduleState();
+ const taskId = Number(st.selectedTimeblockTaskId);
+ if (!Number.isInteger(taskId) || taskId <= 0) return;
+ st.selectedTimeblockTaskId = null;
+ void createScheduleTimeblockFromTask(taskId, botId, slotIso);
+}
+function timeblockPayloadFromTask(task, botId, slotIso) {
+ const title = text(task && task.title).trim() || t('업무 시간', 'Task timeblock');
+ const desc = text(task && task.description).trim();
+ return {
+  bot_id: String(botId || ''),
+  theme: t('업무', 'Task'),
+  title: title.slice(0, 200),
+  why: (desc || t('업무 #' + task.id + ' 집중 작업 시간을 확보합니다.', 'Reserve focused time for task #' + task.id + '.')).slice(0, 1000),
+  details: desc ? desc.slice(0, 1000) : '',
+  scheduled_at: new Date(Date.parse(slotIso)).toISOString(),
+  duration_min: 60,
+  status: 'pending',
+  task_id: Number(task.id),
+  source: 'dashboard-timeblock',
+  created_by: 'human',
+  updated_by: 'human',
+  create_only: true,
+  mutation_id: createTimeblockMutationId('timeblock-create'),
+ };
+}
+function replaceScheduleRowInState(row) {
+ if (!row || row.id == null) return;
+ const st = getScheduleState();
+ if (!Array.isArray(st.schedules)) st.schedules = [];
+ const key = String(row.id);
+ const idx = st.schedules.findIndex(item => String(item && item.id) === key);
+ if (idx >= 0) st.schedules[idx] = row;
+ else st.schedules.push(row);
+ if (typeof compareScheduleDisplayRows === 'function') st.schedules.sort(compareScheduleDisplayRows);
+}
+async function createScheduleTimeblockFromTask(rawTaskId, botId, slotIso) {
+ const task = timeblockTaskById(rawTaskId);
+ const bot = String(botId || '').trim();
+ const startMs = Date.parse(slotIso);
+ if (!task || !bot || !Number.isFinite(startMs)) {
+  if (typeof showToast === 'function') showToast(t('업무, 봇, 시간을 확인해 주세요.', 'Check the task, bot, and time slot.'), 'warn');
+  return null;
+ }
+ const payload = timeblockPayloadFromTask(task, bot, new Date(startMs).toISOString());
+ const st = getScheduleState();
+ const tempId = 'timeblock-temp-' + payload.mutation_id;
+ const tempRow = {
+  id: tempId,
+  bot_id: payload.bot_id,
+  theme: payload.theme,
+  title: payload.title,
+  why: payload.why,
+  details: payload.details,
+  scheduled_at: payload.scheduled_at,
+  duration_min: payload.duration_min,
+  status: payload.status,
+  task_id: payload.task_id,
+  source: payload.source,
+  created_by: payload.created_by,
+  updated_by: payload.updated_by,
+  created_at: new Date().toISOString(),
+  updated_at: new Date().toISOString(),
+ };
+ if (Array.isArray(st.schedules)) {
+  st.schedules.push(tempRow);
+  if (typeof compareScheduleDisplayRows === 'function') st.schedules.sort(compareScheduleDisplayRows);
+  if (scheduleOpen) renderScheduleView();
+ }
+ try {
+  const resp = await api('/api/schedules', { method: 'POST', body: JSON.stringify(payload) });
+  const created = resp && resp.schedule && typeof resp.schedule === 'object' ? resp.schedule : null;
+  if (!created) throw new Error(t('일정 응답이 올바르지 않습니다.', 'Invalid schedule response.'));
+  if (typeof noteDeltaMutationEffect === 'function') noteDeltaMutationEffect(payload.mutation_id, 0);
+  if (Array.isArray(st.schedules)) {
+   st.schedules = st.schedules.filter(row => String(row && row.id) !== tempId && String(row && row.id) !== String(created.id));
+   replaceScheduleRowInState(created);
+  }
+  if (typeof requestScheduleWindowReload === 'function') requestScheduleWindowReload('timeblock-created');
+  if (scheduleOpen) renderScheduleView();
+  if (typeof showToast === 'function') showToast(t('업무 #' + task.id + ' 타임블록을 만들었습니다.', 'Created a timeblock for task #' + task.id + '.'), 'success');
+  return created;
+ } catch (err) {
+  if (Array.isArray(st.schedules)) st.schedules = st.schedules.filter(row => String(row && row.id) !== tempId);
+  if (scheduleOpen) renderScheduleView();
+  if (typeof showToast === 'function') showToast(err && err.message ? err.message : t('타임블록을 만들지 못했습니다.', 'Could not create the timeblock.'), 'warn');
+  return null;
+ }
+}
+function updateScheduleCardChamferGeometry(card, widthPx, heightPx) {
+ if (!card || typeof card.querySelector !== 'function') return;
+ const svg = card.querySelector('.sched-chamfer-svg');
+ if (!svg) return;
+ const cardW = Math.max(24, Number(widthPx) || 180);
+ const cardH = Math.max(24, Number(heightPx) || 56);
+ const c = 10, r = 7, pad = 0.75, gap = 3;
+ const fmt = n => String(Math.round(n * 100) / 100);
+ const d = [
+  'M ' + fmt(pad + r) + ' ' + fmt(pad),
+  'L ' + fmt(cardW - pad - c) + ' ' + fmt(pad),
+  'L ' + fmt(cardW - pad) + ' ' + fmt(pad + c),
+  'L ' + fmt(cardW - pad) + ' ' + fmt(cardH - pad - r),
+  'Q ' + fmt(cardW - pad) + ' ' + fmt(cardH - pad) + ' ' + fmt(cardW - pad - r) + ' ' + fmt(cardH - pad),
+  'L ' + fmt(pad + r) + ' ' + fmt(cardH - pad),
+  'Q ' + fmt(pad) + ' ' + fmt(cardH - pad) + ' ' + fmt(pad) + ' ' + fmt(cardH - pad - r),
+  'L ' + fmt(pad) + ' ' + fmt(pad + r),
+  'Q ' + fmt(pad) + ' ' + fmt(pad) + ' ' + fmt(pad + r) + ' ' + fmt(pad),
+  'Z',
+ ].join(' ');
+ const triPts = fmt(cardW - c + gap) + ',' + fmt(pad) + ' ' + fmt(cardW - pad) + ',' + fmt(pad) + ' ' + fmt(cardW - pad) + ',' + fmt(c - gap);
+ svg.setAttribute('viewBox', '0 0 ' + fmt(cardW) + ' ' + fmt(cardH));
+ for (const path of svg.querySelectorAll('path')) path.setAttribute('d', d);
+ for (const poly of svg.querySelectorAll('polygon')) poly.setAttribute('points', triPts);
+}
+function formatScheduleTimeblockHm(ms) {
+ const st = getScheduleState();
+ try {
+  return new Intl.DateTimeFormat(lang === 'en' ? 'en-US' : 'ko-KR', { timeZone: st.timezone || 'Asia/Seoul', hour: '2-digit', minute: '2-digit', hourCycle: 'h23' }).format(new Date(ms));
+ } catch {
+  return new Date(ms).toISOString().slice(11, 16);
+ }
+}
+let schedulePointerGesture = null;
+function scheduleGestureItem(id) {
+ const st = getScheduleState();
+ return (Array.isArray(st.schedules) ? st.schedules : []).find(row => String(row && row.id) === String(id)) || null;
+}
+function scheduleRowAtClientY(clientY, fallbackRow) {
+ const rows = Array.from(document.querySelectorAll('#schedGrid .sched-grid-row'));
+ for (const row of rows) {
+  const rect = row.getBoundingClientRect();
+  if (clientY >= rect.top && clientY <= rect.bottom) return row;
+ }
+ return fallbackRow || null;
+}
+function upsertScheduleOperationOverlay(rowEl, leftPx, widthPx, label) {
+ if (!rowEl) return null;
+ let overlay = null;
+ for (const node of rowEl.querySelectorAll('.sched-card-op-overlay')) {
+  if (node.dataset && node.dataset.timeblockGesture === '1') overlay = node;
+ }
+ if (!overlay) {
+  overlay = document.createElement('span');
+  overlay.className = 'sched-card-op-overlay';
+  overlay.dataset.timeblockGesture = '1';
+  rowEl.appendChild(overlay);
+ }
+ overlay.style.left = Math.max(0, Math.round(leftPx || 0)) + 'px';
+ overlay.style.width = Math.max(48, Math.round(widthPx || 48)) + 'px';
+ overlay.textContent = label;
+ return overlay;
+}
+function removeScheduleGestureOverlay() {
+ for (const node of document.querySelectorAll('.sched-card-op-overlay[data-timeblock-gesture="1"]')) node.remove();
+}
+function clearScheduleGesturePreview(gesture) {
+ const g = gesture || schedulePointerGesture;
+ if (!g) return;
+ if (g.card) {
+  g.card.classList.remove('is-gesture-preview');
+  g.card.style.transform = '';
+  if (g.originalWidthPx) {
+   g.card.style.width = Math.round(g.originalWidthPx) + 'px';
+   updateScheduleCardChamferGeometry(g.card, g.originalWidthPx, g.originalHeightPx || 56);
+  }
+  const timeEl = g.card.querySelector('.sched-card-time');
+  if (timeEl) timeEl.textContent = g.originalTimeLabel || timeEl.textContent;
+ }
+ removeScheduleGestureOverlay();
+}
+function cancelSchedulePointerGesture() {
+ if (!schedulePointerGesture) return;
+ clearScheduleGesturePreview();
+ schedulePointerGesture = null;
+}
+function gestureScrollAdjustedDx(ev, g) {
+ const scroller = $('schedTimelineScroll');
+ const scrollNow = scroller ? Number(scroller.scrollLeft) || 0 : g.startScrollLeft;
+ return ((Number(ev.clientX) || 0) - g.startClientX) + (scrollNow - g.startScrollLeft);
+}
+function updateScheduleGesturePreview(ev) {
+ const g = schedulePointerGesture;
+ if (!g || !ev || ev.pointerId !== g.pointerId) return;
+ const dxRaw = (Number(ev.clientX) || 0) - g.startClientX;
+ const dyRaw = (Number(ev.clientY) || 0) - g.startClientY;
+ if (!g.active) {
+  if (Math.max(Math.abs(dxRaw), Math.abs(dyRaw)) < 5) return;
+  g.active = true;
+  g.card.classList.add('is-gesture-preview');
+  try { g.card.setPointerCapture(g.pointerId); } catch {}
+ }
+ const dx = gestureScrollAdjustedDx(ev, g);
+ const minuteDelta = Math.round((dx / 3) / 15) * 15;
+ const row = scheduleRowAtClientY(Number(ev.clientY) || 0, g.rowEl);
+ const targetBot = row && row.getAttribute('data-bot-id') ? row.getAttribute('data-bot-id') : g.item.bot_id;
+ g.targetBotId = targetBot;
+ if (g.type === 'resize') {
+  const duration = Math.max(15, Math.min(720, g.originalDurationMin + minuteDelta));
+  g.nextDurationMin = duration;
+  g.nextStartMs = g.originalStartMs;
+  const width = Math.max(40, (duration / 60) * 180 - 6);
+  g.card.style.width = Math.round(width) + 'px';
+  updateScheduleCardChamferGeometry(g.card, width, g.originalHeightPx || 56);
+  g.nextWidthPx = width;
+ } else {
+  g.nextDurationMin = g.originalDurationMin;
+  g.nextStartMs = g.originalStartMs + minuteDelta * 60000;
+  const originalRect = g.rowRect;
+  const rowRect = row && typeof row.getBoundingClientRect === 'function' ? row.getBoundingClientRect() : originalRect;
+  const dy = rowRect && originalRect ? rowRect.top - originalRect.top : 0;
+  g.card.style.transform = 'translate(' + Math.round(dx) + 'px,' + Math.round(dy) + 'px)';
+ }
+ const timeEl = g.card.querySelector('.sched-card-time');
+ if (timeEl) timeEl.textContent = formatScheduleTimeblockHm(g.nextStartMs);
+ const meta = getScheduleState().lastGridMeta;
+ let left = 8;
+ if (meta && Number.isFinite(meta.rangeStartMs)) left = ((g.nextStartMs - meta.rangeStartMs) / 3600000) * 180;
+ if (row) upsertScheduleOperationOverlay(row, left, ((g.nextDurationMin / 60) * 180) - 6, t('놓으면 저장', 'Release to save'));
+ if (typeof ev.preventDefault === 'function') ev.preventDefault();
+}
+function finishSchedulePointerGesture(ev, cancelled) {
+ const g = schedulePointerGesture;
+ if (!g || (ev && ev.pointerId !== g.pointerId)) return;
+ if (!g.active || cancelled) {
+  cancelSchedulePointerGesture();
+  return;
+ }
+ schedulePointerGesture = null;
+ try { g.card.releasePointerCapture(g.pointerId); } catch {}
+ const changed = g.nextStartMs !== g.originalStartMs || g.nextDurationMin !== g.originalDurationMin || String(g.targetBotId || g.item.bot_id) !== String(g.item.bot_id);
+ if (!changed) {
+  clearScheduleGesturePreview(g);
+  return;
+ }
+ const st = getScheduleState();
+ st.suppressScheduleClickUntil = Date.now() + 350;
+ void commitScheduleGestureEdit(g);
+}
+async function commitScheduleGestureEdit(g) {
+ const overlayRow = scheduleRowAtClientY(g.lastClientY || 0, g.rowEl) || g.rowEl;
+ if (overlayRow) upsertScheduleOperationOverlay(overlayRow, 8, 120, t('저장 중…', 'Saving…'));
+ const mutationId = createTimeblockMutationId('timeblock-edit');
+ let expectedVersion = Number(g.item.version);
+ if (!Number.isSafeInteger(expectedVersion) || expectedVersion <= 0) {
+  try {
+   const exact = await api('/api/schedules/' + encodeURIComponent(String(g.item.id)));
+   expectedVersion = Number(exact && exact.schedule && exact.schedule.version);
+  } catch {}
+ }
+ const payload = {
+  scheduled_at: new Date(g.nextStartMs).toISOString(),
+  duration_min: g.nextDurationMin,
+  bot_id: String(g.targetBotId || g.item.bot_id),
+  updated_by: 'human',
+  mutation_id: mutationId,
+ };
+ if (Number.isSafeInteger(expectedVersion) && expectedVersion > 0) payload.expected_version = expectedVersion;
+ try {
+  const resp = await api('/api/schedules/' + encodeURIComponent(String(g.item.id)), { method: 'PATCH', body: JSON.stringify(payload) });
+  if (typeof noteDeltaMutationEffect === 'function') noteDeltaMutationEffect(mutationId, 0);
+  if (resp && resp.schedule) replaceScheduleRowInState(resp.schedule);
+  removeScheduleGestureOverlay();
+  if (scheduleOpen) renderScheduleView();
+  if (typeof showToast === 'function') showToast(t('일정 시간을 조정했습니다.', 'Schedule time updated.'), 'success');
+ } catch (err) {
+  removeScheduleGestureOverlay();
+  if (err && err.status === 409 && err.current && typeof err.current === 'object') {
+   replaceScheduleRowInState(err.current);
+   if (typeof showToast === 'function') showToast(t('다른 변경이 먼저 저장되어 최신 일정으로 맞췄습니다.', 'A newer edit won; refreshed to the latest schedule.'), 'warn');
+  } else {
+   const current = scheduleGestureItem(g.item.id);
+   if (current && Number(current.version || 0) === Number(g.item.version || 0) && String(current.updated_at || '') === String(g.item.updated_at || '')) {
+    replaceScheduleRowInState(g.item);
+   } else if (current) {
+    replaceScheduleRowInState(current);
+   }
+   if (typeof showToast === 'function') showToast(err && err.message ? err.message : t('일정 시간을 저장하지 못했습니다.', 'Could not save the schedule time.'), 'warn');
+  }
+  if (scheduleOpen) renderScheduleView();
+ }
+}
+function wireScheduleTimeblockGestures() {
+ document.addEventListener('pointerdown', ev => {
+  if (!ev || (ev.button != null && ev.button !== 0)) return;
+  const grip = ev.target && typeof ev.target.closest === 'function' ? ev.target.closest('.sched-card-move-grip, .sched-card-resize-grip') : null;
+  if (!grip) return;
+  const card = grip.closest('.sched-card');
+  if (!card || !card.getAttribute('data-schedule-id')) return;
+  const st = getScheduleState();
+  if (st.viewMode !== 'day') return;
+  const item = scheduleGestureItem(card.getAttribute('data-schedule-id'));
+  if (!item || String(item.id || '').startsWith('series:') || String(item.id || '').startsWith('timeblock-temp-')) return;
+  const startMs = Date.parse(item.scheduled_at);
+  if (!Number.isFinite(startMs)) return;
+  cancelSchedulePointerGesture();
+  const rowEl = card.closest('.sched-grid-row');
+  const rect = card.getBoundingClientRect();
+  const scroller = $('schedTimelineScroll');
+  const timeEl = card.querySelector('.sched-card-time');
+  schedulePointerGesture = {
+   type: grip.hasAttribute('data-resize') ? 'resize' : 'move',
+   pointerId: ev.pointerId,
+   card,
+   rowEl,
+   rowRect: rowEl && typeof rowEl.getBoundingClientRect === 'function' ? rowEl.getBoundingClientRect() : null,
+   item: {...item},
+   originalStartMs: startMs,
+   originalDurationMin: Math.max(15, Number(item.duration_min) || 60),
+   nextStartMs: startMs,
+   nextDurationMin: Math.max(15, Number(item.duration_min) || 60),
+   targetBotId: String(item.bot_id || ''),
+   startClientX: Number(ev.clientX) || 0,
+   startClientY: Number(ev.clientY) || 0,
+   lastClientY: Number(ev.clientY) || 0,
+   startScrollLeft: scroller ? Number(scroller.scrollLeft) || 0 : 0,
+   originalWidthPx: rect && rect.width ? rect.width : parseFloat(card.style.width) || 180,
+   originalHeightPx: rect && rect.height ? rect.height : parseFloat(card.style.height) || 56,
+   originalTimeLabel: timeEl ? timeEl.textContent : '',
+   active: false,
+  };
+ });
+ document.addEventListener('pointermove', ev => {
+  if (!schedulePointerGesture || ev.pointerId !== schedulePointerGesture.pointerId) return;
+  schedulePointerGesture.lastClientY = Number(ev.clientY) || 0;
+  updateScheduleGesturePreview(ev);
+ }, { passive: false });
+ document.addEventListener('pointerup', ev => finishSchedulePointerGesture(ev, false));
+ document.addEventListener('pointercancel', ev => finishSchedulePointerGesture(ev, true));
+ document.addEventListener('lostpointercapture', ev => {
+  if (schedulePointerGesture && ev.pointerId === schedulePointerGesture.pointerId && schedulePointerGesture.active) finishSchedulePointerGesture(ev, true);
+ });
+ document.addEventListener('keydown', ev => {
+  if (ev.key === 'Escape' && schedulePointerGesture) {
+   ev.preventDefault();
+   cancelSchedulePointerGesture();
+  }
+ }, true);
+}
+
 function renderScheduleView() {
  const st = getScheduleState();
  updateScheduleToolbarUi();
+ if (typeof renderUnscheduledTimeblockTray === 'function') renderUnscheduledTimeblockTray();
  const filteredItems = filterScheduleItems(st.schedules, {
   status: st.statusFilter,
   theme: st.themeFilter,
   query: st.searchQuery,
+  bot_id: st.botFilter,
  });
+ const routeVisibleBots = st.botFilter
+  ? (Array.isArray(st.bots) ? st.bots.filter(bot => String(bot && bot.id) === String(st.botFilter)) : [])
+  : st.bots;
  const timelineScroll = $('schedTimelineScroll');
  const nowLine = $('schedNowLine');
  const agendaView = $('schedAgendaView');
@@ -39684,7 +40966,7 @@ function renderScheduleView() {
    agendaView || $('scheduleSpace'),
    {
     schedules: filteredItems,
-    bots: st.bots,
+    bots: routeVisibleBots,
     timezone: st.timezone,
    },
    {
@@ -39708,7 +40990,7 @@ function renderScheduleView() {
    $('scheduleSpace'),
    {
     schedules: filteredItems,
-    bots: st.bots,
+    bots: routeVisibleBots,
     timezone: st.timezone,
    },
    {
@@ -39722,11 +41004,20 @@ function renderScheduleView() {
    {
     onSelect: (item, btn) => {
      if (st.panHandler && st.panHandler.isClickSuppressed()) return;
+     if (Date.now() < (Number(st.suppressScheduleClickUntil) || 0)) return;
      openScheduleInspector(item, btn);
     },
     onSlotDblClick: (botId, slotIso) => {
      if (st.panHandler && st.panHandler.isClickSuppressed()) return;
+     if (Date.now() < (Number(st.suppressScheduleClickUntil) || 0)) return;
      openScheduleEditDialog(null, { bot_id: botId, scheduled_at: slotIso });
+    },
+    onSlotActivate: (botId, slotIso) => {
+     if (st.panHandler && st.panHandler.isClickSuppressed()) return;
+     handleTimeblockSlotActivate(botId, slotIso);
+    },
+    onTaskDrop: (botId, slotIso, rawTaskId) => {
+     void createScheduleTimeblockFromTask(rawTaskId, botId, slotIso);
     },
    }
   );
@@ -39812,6 +41103,17 @@ function mergeSeriesWindowIntoScheduleDisplay(realRows, firstResp) {
  for (const theme of sidecar.themes) themes.add(String(theme));
  merged.sort(compareScheduleDisplayRows);
  return { schedules: merged, counts, themes: Array.from(themes).sort() };
+}
+
+function requestScheduleWindowReload(reason) {
+ const st = getScheduleState();
+ if (!scheduleOpen) return;
+ if (st.loading) {
+  st.reloadQueued = true;
+  st.reloadQueuedReason = String(reason || 'schedule-window');
+  return;
+ }
+ void loadSchedules({ silent: true });
 }
 
 async function loadSchedules(opts = {}) {
@@ -39934,7 +41236,14 @@ async function loadSchedules(opts = {}) {
    showToast(t('일정을 불러오지 못했습니다: ', 'Failed to load schedules: ') + String(err && err.message ? err.message : err), 'error');
   }
  } finally {
-  if (st.loadRequestGen === gen) st.loading = false;
+  if (st.loadRequestGen === gen) {
+   st.loading = false;
+   if (st.reloadQueued) {
+    st.reloadQueued = false;
+    st.reloadQueuedReason = '';
+    setTimeout(() => { if (scheduleOpen) void loadSchedules({ silent: true }); }, 0);
+   }
+  }
  }
 }
 
@@ -39942,7 +41251,7 @@ function jumpScheduleToToday() {
  const st = getScheduleState();
  st.anchorDate = new Date();
  st.didAutoScrollDay = false;
- void loadSchedules();
+ if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule'); void loadSchedules();
 }
 
 function setScheduleMode(open, pushUrl = true) {
@@ -39962,14 +41271,19 @@ function setScheduleMode(open, pushUrl = true) {
   btn.setAttribute('aria-label', lbl);
   btn.title = lbl;
  }
- if (pushUrl && typeof history !== 'undefined' && history.replaceState) {
-  try {
-   if (scheduleOpen && location.hash !== '#schedule') {
-    history.replaceState(null, '', location.pathname + location.search + '#schedule');
-   } else if (!scheduleOpen && location.hash === '#schedule') {
-    history.replaceState(null, '', location.pathname + location.search);
-   }
-  } catch {}
+ if (pushUrl) {
+  if (typeof writeWorkspaceRouteHash === 'function') {
+   if (scheduleOpen) writeWorkspaceRouteHash('schedule', { push: true });
+   else writeWorkspaceRouteHash('schedule', { clear: true, push: true });
+  } else if (typeof history !== 'undefined' && history.replaceState) {
+   try {
+    if (scheduleOpen && location.hash !== '#schedule') {
+     history.replaceState(null, '', location.pathname + location.search + '#schedule');
+    } else if (!scheduleOpen && location.hash === '#schedule') {
+     history.replaceState(null, '', location.pathname + location.search);
+    }
+   } catch {}
+  }
  }
  if (scheduleOpen) {
   if (!st.userPickedView && typeof window !== 'undefined' && window.innerWidth <= 760) {
@@ -40011,7 +41325,7 @@ function onScheduleSnapshotUpdate(snap) {
   summary.done,
   summary.hold,
   summary.deferred,
-  summary.updated_at || '',
+  summary.updated_at || summary.latest_updated_at || '',
  ].join('|');
  if (typeof syncTaskScheduleIndex === 'function') void syncTaskScheduleIndex(summary);
  if (sig !== st.lastSummarySig) {
@@ -40022,20 +41336,21 @@ function onScheduleSnapshotUpdate(snap) {
 
 function wireScheduleDashboard() {
  const st = getScheduleState();
+ if (typeof wireScheduleTimeblockGestures === 'function') wireScheduleTimeblockGestures();
  const toggleBtn = $('toggleSchedule');
  if (toggleBtn) toggleBtn.addEventListener('click', () => setScheduleMode(!scheduleOpen));
  if ($('schedPrevBtn')) {
   $('schedPrevBtn').addEventListener('click', () => {
    const deltaDays = st.viewMode === 'week' ? -7 : -1;
    st.anchorDate = new Date(st.anchorDate.getTime() + deltaDays * 86400000);
-   void loadSchedules();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   void loadSchedules();
   });
  }
  if ($('schedNextBtn')) {
   $('schedNextBtn').addEventListener('click', () => {
    const deltaDays = st.viewMode === 'week' ? 7 : 1;
    st.anchorDate = new Date(st.anchorDate.getTime() + deltaDays * 86400000);
-   void loadSchedules();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   void loadSchedules();
   });
  }
  if ($('schedTodayBtn')) $('schedTodayBtn').addEventListener('click', () => jumpScheduleToToday());
@@ -40044,7 +41359,7 @@ function wireScheduleDashboard() {
    st.userPickedView = true;
    st.viewMode = 'day';
    st.didAutoScrollDay = false;
-   void loadSchedules();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   void loadSchedules();
   });
  }
  if ($('schedViewWeekBtn')) {
@@ -40052,7 +41367,7 @@ function wireScheduleDashboard() {
    st.userPickedView = true;
    st.viewMode = 'week';
    st.didAutoScrollDay = false;
-   void loadSchedules();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   void loadSchedules();
   });
  }
  if ($('schedViewAgendaBtn')) {
@@ -40060,13 +41375,13 @@ function wireScheduleDashboard() {
    st.userPickedView = true;
    st.viewMode = 'agenda';
    st.didAutoScrollDay = false;
-   void loadSchedules();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   void loadSchedules();
   });
  }
  if ($('schedActiveBotsToggle')) {
   $('schedActiveBotsToggle').addEventListener('click', () => {
    st.activeBotsOnly = !st.activeBotsOnly;
-   renderScheduleView();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
  }
  const scroller = $('schedTimelineScroll');
@@ -40079,6 +41394,7 @@ function wireScheduleDashboard() {
    }, 180);
   };
   st.panHandler = createSchedulePanHandler(scroller, {
+   isInteractiveTarget: target => Boolean(target && typeof target.closest === 'function' && target.closest('.sched-card, [data-resize], input, textarea, select, option')),
    onPanEnd: () => {
     updateScheduleRangeLabelFromScroll(scroller);
     scheduleEdgeCheck();
@@ -40097,23 +41413,30 @@ function wireScheduleDashboard() {
   chip.addEventListener('click', () => {
    st.statusFilter = chip.getAttribute('data-sched-status-filter') || 'all';
    st.isComplete = false;
-   renderScheduleView();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
    void loadSchedules({ silent: false });
+  });
+ }
+ if ($('schedBotFilter')) {
+  $('schedBotFilter').addEventListener('change', () => {
+   st.botFilter = $('schedBotFilter').value || '';
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
  }
  if ($('schedThemeFilter')) {
   $('schedThemeFilter').addEventListener('change', () => {
    st.themeFilter = $('schedThemeFilter').value || '';
-   renderScheduleView();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
  }
  if ($('schedSearchInput')) {
   $('schedSearchInput').addEventListener('input', () => {
    st.searchQuery = $('schedSearchInput').value || '';
-   renderScheduleView();
+   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
  }
  st.mobileFilterToggle = wireScheduleMobileFilterToggle($('scheduleSpace'), $('schedMobileFilterBtn'), st);
+ if ($('schedCopyLinkBtn')) $('schedCopyLinkBtn').addEventListener('click', () => { void copyWorkspaceShareLink('schedule', $('schedCopyLinkBtn')); });
  if ($('schedAddBtn')) $('schedAddBtn').addEventListener('click', () => openScheduleEditDialog(null));
  if ($('schedEmptyAddBtn')) $('schedEmptyAddBtn').addEventListener('click', () => openScheduleEditDialog(null));
  const askHubbotSyncPrompt = '허브봇, 현재 진행 중인 업무와 대화 맥락을 바탕으로 봇별 일정표를 정리하고 누락된 일정을 등록해 주세요.';
@@ -40224,13 +41547,11 @@ function wireScheduleDashboard() {
   event.preventDefault();
   closeScheduleInspector(true);
  });
- window.addEventListener('hashchange', () => {
-  const wantSchedule = location.hash === '#schedule';
-  if (wantSchedule && !scheduleOpen) setScheduleMode(true, false);
-  else if (!wantSchedule && scheduleOpen) setScheduleMode(false, false);
- });
+ window.addEventListener('hashchange', () => { void dispatchWorkspaceRoute('hashchange'); });
+ window.addEventListener('popstate', () => { void dispatchWorkspaceRoute('popstate'); });
 }
 wireScheduleDashboard();
+void dispatchWorkspaceRoute('boot');
 // --- Bot Schedule Timeline Dashboard (end) ---
 })();
 </script>
