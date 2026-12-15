@@ -13,8 +13,10 @@ use rig_core::providers::ollama::OllamaConfig;
 use rig_core::providers::openai::wire::{OPENAI, OpenAIConfig, ZAI_CODING};
 use rig_core::streaming::CompletionStream;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::sync::Arc;
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +26,7 @@ const DEFAULT_NON_STREAM_TIMEOUT: Duration = Duration::from_secs(600);
 const ENV_STREAMING: &str = "HUBBOT_LLM_STREAMING";
 const ENV_IDLE_TIMEOUT_SECS: &str = "HUBBOT_LLM_IDLE_TIMEOUT_SECS";
 const ENV_TIMEOUT_SECS: &str = "HUBBOT_LLM_TIMEOUT_SECS";
+const ENV_DEFERRED_TOOLS: &str = "HUBBOT_DEFERRED_TOOLS";
 const ANTHROPIC_DEFAULT_MAX_TOKENS: u64 = 4_096;
 const OCX_PROXY_DEFAULT_BASE_URL: &str = "http://127.0.0.1:8080/v1";
 const OLLAMA_DEFAULT_BASE_URL: &str = "http://127.0.0.1:11434";
@@ -212,6 +215,8 @@ enum ProviderKind {
     Ollama,
 }
 
+type AnthropicReplayCache = Arc<Mutex<VecDeque<(Vec<String>, Vec<Value>)>>>;
+
 /// Unified HubBot completion client backed by `rig-core` provider wires.
 ///
 /// The credential is kept private, is never included in `Debug` output (this
@@ -227,6 +232,9 @@ pub struct HubBotLlmClient {
     streaming: bool,
     idle_timeout: Duration,
     redactor: Arc<SecretRedactor>,
+    deferred_tools: Option<bool>,
+    deferred_disabled: Arc<AtomicBool>,
+    replay_cache: AnthropicReplayCache,
 }
 
 impl HubBotLlmClient {
@@ -289,6 +297,9 @@ impl HubBotLlmClient {
             streaming: false,
             idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
             redactor,
+            deferred_tools: None,
+            deferred_disabled: Arc::new(AtomicBool::new(false)),
+            replay_cache: Arc::new(Mutex::new(VecDeque::new())),
         })
     }
 
@@ -337,6 +348,13 @@ impl HubBotLlmClient {
         self
     }
 
+    /// Explicitly enable or disable Anthropic deferred tool loading. This
+    /// deterministic override takes precedence over `HUBBOT_DEFERRED_TOOLS`.
+    pub fn with_deferred_tools(mut self, enabled: bool) -> Self {
+        self.deferred_tools = Some(enabled);
+        self
+    }
+
     /// Override the per-chunk streaming idle timeout. `Duration::ZERO`
     /// disables the idle cutoff entirely (unlimited).
     pub fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
@@ -372,6 +390,11 @@ impl HubBotLlmClient {
     ) -> Result<LlmTurnResponse, LlmError> {
         if cancellation.is_cancelled() {
             return Err(LlmError::Cancelled);
+        }
+        if self.deferred_enabled(tools.len()) {
+            return self
+                .complete_deferred(messages, tools, max_tokens, cancellation)
+                .await;
         }
         let request = self.build_request(messages, tools, max_tokens)?;
         if self.streaming {
@@ -613,6 +636,418 @@ impl HubBotLlmClient {
         }
     }
 
+    fn deferred_enabled(&self, tool_count: usize) -> bool {
+        if self.kind != ProviderKind::Anthropic
+            || tool_count <= 16
+            || self.deferred_disabled.load(Ordering::SeqCst)
+        {
+            return false;
+        }
+        if let Some(explicit) = self.deferred_tools {
+            return explicit;
+        }
+        match std::env::var(ENV_DEFERRED_TOOLS)
+            .unwrap_or_else(|_| "auto".to_owned())
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "0" | "false" | "off" => false,
+            "1" | "true" | "on" => true,
+            _ => {
+                self.model.to_ascii_lowercase().contains("deepseek")
+                    || exact_host(&self.base_url, "api.openscale.so")
+            }
+        }
+    }
+
+    async fn complete_deferred(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+        max_tokens: Option<u64>,
+        cancellation: CancellationToken,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        if messages.is_empty() {
+            return Err(LlmError::EmptyMessages);
+        }
+        let call = self.deferred_with_fallback(messages, tools, max_tokens, cancellation.clone());
+        if self.streaming || self.timeout.is_zero() {
+            return tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(LlmError::Cancelled),
+                outcome = call => outcome,
+            };
+        }
+        let timeout = self.timeout;
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(LlmError::Cancelled),
+            outcome = tokio::time::timeout(timeout, call) => match outcome {
+                Err(_) => Err(LlmError::Timeout { milliseconds: timeout.as_millis() as u64 }),
+                Ok(result) => result,
+            },
+        }
+    }
+
+    async fn deferred_with_fallback(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+        max_tokens: Option<u64>,
+        cancellation: CancellationToken,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        match self
+            .deferred_with_continuations(messages, tools, max_tokens, &cancellation)
+            .await
+        {
+            Ok(response) => Ok(response),
+            Err(DeferredFailure::Capability(primary)) => {
+                self.deferred_disabled.store(true, Ordering::SeqCst);
+                tracing::warn!(
+                    provider = %self.provider,
+                    model = %self.model,
+                    "Anthropic deferred tool loading unsupported; falling back to rig-core"
+                );
+                let request = self.build_request(messages, tools, max_tokens)?;
+                if self.streaming {
+                    match self.call_provider_streaming(request, &cancellation).await {
+                        Ok(response) => Ok(response),
+                        Err(fallback) => Err(self.combine_fallback_error(&primary, fallback)),
+                    }
+                } else {
+                    match self.call_provider(request).await {
+                        Ok(response) => Ok(self.convert_response(response)),
+                        Err(error) => {
+                            Err(self.combine_fallback_error(&primary, self.provider_error(error)))
+                        }
+                    }
+                }
+            }
+            Err(DeferredFailure::Other(error)) => Err(error),
+        }
+    }
+
+    async fn deferred_with_continuations(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+        max_tokens: Option<u64>,
+        cancellation: &CancellationToken,
+    ) -> Result<LlmTurnResponse, DeferredFailure> {
+        let (system, base_messages) = self.anthropic_messages(messages, tools);
+        let tool_payload = anthropic_deferred_tools(tools);
+        let max_tokens = max_tokens.unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS);
+        let mut accumulated_blocks = Vec::new();
+        let mut accumulated_text = String::new();
+        let mut continuations = 0_u8;
+        let mut had_pause = false;
+        loop {
+            let mut wire_messages = base_messages.clone();
+            if !accumulated_blocks.is_empty() {
+                wire_messages.push(json!({
+                    "role": "assistant",
+                    "content": accumulated_blocks,
+                }));
+            }
+            let outcome = match self
+                .anthropic_deferred_once(
+                    &wire_messages,
+                    system.as_deref(),
+                    &tool_payload,
+                    max_tokens,
+                    self.streaming,
+                    cancellation,
+                )
+                .await
+            {
+                Ok(outcome) => outcome,
+                Err(DeferredFailure::Capability(message)) if continuations > 0 => {
+                    return Err(DeferredFailure::Other(
+                        self.redacted_provider_error(message),
+                    ));
+                }
+                Err(error) => return Err(error),
+            };
+            accumulated_text.push_str(&outcome.text);
+            let raw_blocks = outcome.raw_blocks.clone();
+            if outcome.stop_reason.as_deref() == Some("pause_turn") {
+                had_pause = true;
+                if continuations >= 2 {
+                    return Err(DeferredFailure::Other(self.redacted_provider_error(
+                        "Anthropic turn remained paused after two continuations",
+                    )));
+                }
+                if raw_blocks.is_empty() {
+                    return Err(DeferredFailure::Other(self.redacted_provider_error(
+                        "Anthropic pause_turn contained no assistant content",
+                    )));
+                }
+                accumulated_blocks.extend(raw_blocks);
+                continuations += 1;
+                continue;
+            }
+            if had_pause && raw_blocks.is_empty() && outcome.tool_calls.is_empty() {
+                return Err(DeferredFailure::Other(self.redacted_provider_error(
+                    "Anthropic continuation produced empty content",
+                )));
+            }
+            accumulated_blocks.extend(raw_blocks);
+            if !outcome.tool_calls.is_empty() {
+                let key = outcome
+                    .tool_calls
+                    .iter()
+                    .map(|call| call.id.clone())
+                    .collect::<Vec<_>>();
+                let mut cache = self
+                    .replay_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                if cache.len() >= 32 {
+                    cache.pop_front();
+                }
+                cache.push_back((key, accumulated_blocks.clone()));
+            }
+            let mut raw = outcome.raw;
+            raw["content"] = json!(accumulated_blocks);
+            return Ok(LlmTurnResponse {
+                text: accumulated_text,
+                tool_calls: outcome.tool_calls,
+                input_tokens: outcome.input_tokens,
+                output_tokens: outcome.output_tokens,
+                total_tokens: match (outcome.input_tokens, outcome.output_tokens) {
+                    (Some(input), Some(output)) => input.checked_add(output),
+                    _ => None,
+                },
+                truncated: outcome.truncated,
+                provider: self.provider.clone(),
+                model: outcome.model.unwrap_or_else(|| self.model.clone()),
+                raw,
+            });
+        }
+    }
+
+    async fn anthropic_deferred_once(
+        &self,
+        messages: &[Value],
+        system: Option<&str>,
+        tools: &[Value],
+        max_tokens: u64,
+        stream: bool,
+        cancellation: &CancellationToken,
+    ) -> Result<AnthropicOutcome, DeferredFailure> {
+        let mut body = json!({
+            "model": self.model,
+            "max_tokens": max_tokens,
+            "messages": messages,
+            "tools": tools,
+        });
+        if let Some(system) = system.filter(|value| !value.is_empty()) {
+            body["system"] = json!(system);
+        }
+        if stream {
+            body["stream"] = json!(true);
+        }
+        let request = reqwest::Client::new()
+            .post(anthropic_messages_endpoint(&self.base_url))
+            .header("x-api-key", &self.credential)
+            .header("anthropic-version", "2023-06-01")
+            .header("anthropic-beta", "advanced-tool-use-2025-11-20")
+            .header("content-type", "application/json")
+            .body(body.to_string());
+        let send = request.send();
+        let response = if stream {
+            wait_streaming(send, self.idle_timeout, cancellation)
+                .await
+                .map_err(DeferredFailure::Other)?
+                .map_err(|error| {
+                    DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
+                })?
+        } else {
+            send.await.map_err(|error| {
+                DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
+            })?
+        };
+        let status = response.status();
+        if !status.is_success() {
+            let text = if stream {
+                wait_streaming(response.text(), self.idle_timeout, cancellation)
+                    .await
+                    .map_err(DeferredFailure::Other)?
+                    .unwrap_or_default()
+            } else {
+                response.text().await.unwrap_or_default()
+            };
+            let redacted = self.redactor.redact(&text);
+            let message = if redacted.trim().is_empty() {
+                format!("Anthropic HTTP {status}")
+            } else {
+                format!("Anthropic HTTP {status}: {redacted}")
+            };
+            if matches!(status.as_u16(), 400 | 422) && is_capability_rejection(&redacted) {
+                return Err(DeferredFailure::Capability(message));
+            }
+            return Err(DeferredFailure::Other(
+                self.redacted_provider_error(message),
+            ));
+        }
+        if stream {
+            self.fold_anthropic_sse(response, cancellation).await
+        } else {
+            let bytes = response.bytes().await.map_err(|error| {
+                DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
+            })?;
+            let value: Value =
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    DeferredFailure::Other(self.redacted_provider_error(format!(
+                        "malformed Anthropic JSON response: {error}"
+                    )))
+                })?;
+            fold_anthropic_json(value)
+                .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))
+        }
+    }
+
+    async fn fold_anthropic_sse(
+        &self,
+        mut response: reqwest::Response,
+        cancellation: &CancellationToken,
+    ) -> Result<AnthropicOutcome, DeferredFailure> {
+        let mut parser = SseParser::default();
+        let mut fold = AnthropicStreamFold::default();
+        loop {
+            let next = wait_streaming(response.chunk(), self.idle_timeout, cancellation)
+                .await
+                .map_err(DeferredFailure::Other)?;
+            let Some(chunk) = next.map_err(|error| {
+                DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
+            })?
+            else {
+                break;
+            };
+            for event in parser
+                .push(chunk.as_ref())
+                .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))?
+            {
+                fold.event(event).map_err(|message| {
+                    DeferredFailure::Other(self.redacted_provider_error(message))
+                })?;
+            }
+        }
+        for event in parser
+            .finish()
+            .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))?
+        {
+            fold.event(event)
+                .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))?;
+        }
+        fold.finish()
+            .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))
+    }
+
+    fn anthropic_messages(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+    ) -> (Option<String>, Vec<Value>) {
+        let system = messages
+            .iter()
+            .filter(|message| message.role == LlmRole::System)
+            .map(|message| message.content.trim())
+            .filter(|content| !content.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let system = (!system.is_empty()).then_some(system);
+        let mut output = Vec::new();
+        let mut user_tool_results = Vec::new();
+        let mut user_texts = Vec::new();
+        fn flush_user(
+            output: &mut Vec<Value>,
+            tool_results: &mut Vec<Value>,
+            texts: &mut Vec<Value>,
+        ) {
+            if tool_results.is_empty() && texts.is_empty() {
+                return;
+            }
+            let mut content = Vec::new();
+            content.append(tool_results);
+            content.append(texts);
+            output.push(json!({"role":"user","content":content}));
+        }
+        for message in messages
+            .iter()
+            .filter(|message| message.role != LlmRole::System)
+        {
+            match message.role {
+                LlmRole::System => {}
+                LlmRole::User => {
+                    if !message.content.trim().is_empty() {
+                        user_texts.push(json!({"type":"text","text":message.content}));
+                    }
+                }
+                LlmRole::Tool => {
+                    if message.tool_results.is_empty() {
+                        if !message.content.trim().is_empty() {
+                            user_texts.push(json!({"type":"text","text":message.content}));
+                        }
+                    } else {
+                        for result in &message.tool_results {
+                            user_tool_results.push(json!({
+                                "type":"tool_result",
+                                "tool_use_id":result.call_id,
+                                "content":result.content,
+                                "is_error":result.is_error,
+                            }));
+                        }
+                        if !message.content.trim().is_empty() {
+                            user_texts.push(json!({"type":"text","text":message.content}));
+                        }
+                    }
+                }
+                LlmRole::Assistant => {
+                    flush_user(&mut output, &mut user_tool_results, &mut user_texts);
+                    let ids = message
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.id.clone())
+                        .collect::<Vec<_>>();
+                    let cached = if ids.is_empty() {
+                        None
+                    } else {
+                        self.replay_cache
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .iter()
+                            .find(|(cached_ids, _)| cached_ids == &ids)
+                            .map(|(_, blocks)| blocks.clone())
+                            .filter(|blocks| cached_tool_references_available(blocks, tools))
+                    };
+                    if let Some(blocks) = cached {
+                        output.push(json!({"role":"assistant","content":blocks}));
+                        continue;
+                    }
+                    let mut content = Vec::new();
+                    if !message.content.trim().is_empty() {
+                        content.push(json!({"type":"text","text":message.content}));
+                    }
+                    for call in &message.tool_calls {
+                        content.push(json!({
+                            "type":"tool_use",
+                            "id":call.id,
+                            "name":call.name,
+                            "input":call.arguments,
+                        }));
+                    }
+                    if !content.is_empty() {
+                        output.push(json!({"role":"assistant","content":content}));
+                    }
+                }
+            }
+        }
+        flush_user(&mut output, &mut user_tool_results, &mut user_texts);
+        (system, output)
+    }
+
     fn convert_response(&self, response: CompletionResponse) -> LlmTurnResponse {
         let mut text = String::new();
         let mut tool_calls = Vec::new();
@@ -641,9 +1076,608 @@ impl HubBotLlmClient {
         }
     }
 
+    fn redacted_provider_error(&self, message: impl AsRef<str>) -> LlmError {
+        LlmError::Provider(self.redactor.redact(message.as_ref()))
+    }
+
+    fn combine_fallback_error(&self, primary: &str, fallback: LlmError) -> LlmError {
+        if matches!(fallback, LlmError::Cancelled | LlmError::Timeout { .. }) {
+            return fallback;
+        }
+        self.redacted_provider_error(format!(
+            "deferred tool loading failed capability check: {primary}; standard Anthropic fallback failed: {fallback}"
+        ))
+    }
+
     fn provider_error(&self, error: ProviderError) -> LlmError {
         LlmError::Provider(self.redactor.redact(&error.to_string()))
     }
+}
+
+const ANTHROPIC_CORE_EAGER_TOOLS: [&str; 13] = [
+    "list_peers",
+    "list_tasks",
+    "list_rooms",
+    "read_room_messages",
+    "list_bot_schedules",
+    "list_missions",
+    "list_memories",
+    "send_message_to_bot",
+    "create_and_assign_task",
+    "upsert_bot_schedule",
+    "update_bot_schedule_status",
+    "todo_write",
+    "read_spill",
+];
+
+enum DeferredFailure {
+    Capability(String),
+    Other(LlmError),
+}
+
+struct AnthropicOutcome {
+    text: String,
+    tool_calls: Vec<LlmToolCall>,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    truncated: bool,
+    model: Option<String>,
+    stop_reason: Option<String>,
+    raw_blocks: Vec<Value>,
+    raw: Value,
+}
+
+fn anthropic_messages_endpoint(base_url: &str) -> String {
+    let trimmed_input = base_url.trim();
+    if trimmed_input.is_empty() {
+        return "https://api.anthropic.com/v1/messages".to_owned();
+    }
+    let mut stripped = trimmed_input.trim_end_matches('/').to_owned();
+    for suffix in ["/v1/messages", "/messages", "/v1"] {
+        if stripped.ends_with(suffix) {
+            stripped.truncate(stripped.len() - suffix.len());
+            break;
+        }
+    }
+    format!("{}/v1/messages", stripped.trim_end_matches('/'))
+}
+
+fn exact_host(url: &str, expected: &str) -> bool {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let without_scheme = if let Some((_, rest)) = trimmed.split_once("://") {
+        rest
+    } else {
+        trimmed
+    };
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(rest) = host_port.strip_prefix('[') {
+        rest.split(']').next().unwrap_or_default()
+    } else {
+        host_port.split(':').next().unwrap_or_default()
+    };
+    host.eq_ignore_ascii_case(expected)
+}
+
+fn anthropic_deferred_tools(tools: &[LlmToolDef]) -> Vec<Value> {
+    let mut output = vec![json!({
+        "type": "tool_search_tool_bm25_20251119",
+        "name": "tool_search_tool_bm25",
+    })];
+    for tool in tools {
+        let mut wire = json!({
+            "name": tool.name,
+            "description": tool.description,
+            "input_schema": tool.parameters,
+        });
+        if !ANTHROPIC_CORE_EAGER_TOOLS.contains(&tool.name.as_str()) {
+            wire["defer_loading"] = json!(true);
+        }
+        output.push(wire);
+    }
+    output
+}
+
+fn collect_tool_reference_names(value: &Value, names: &mut Vec<String>) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                let Some(name) = map
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return false;
+                };
+                names.push(name.to_owned());
+            }
+            map.values()
+                .all(|nested| collect_tool_reference_names(nested, names))
+        }
+        Value::Array(items) => items
+            .iter()
+            .all(|nested| collect_tool_reference_names(nested, names)),
+        _ => true,
+    }
+}
+
+fn cached_tool_references_available(blocks: &[Value], tools: &[LlmToolDef]) -> bool {
+    let available = tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .chain(["tool_search_tool_bm25"])
+        .collect::<std::collections::HashSet<_>>();
+    blocks
+        .iter()
+        .filter(|block| {
+            block.get("type").and_then(Value::as_str) == Some("tool_search_tool_result")
+        })
+        .all(|block| {
+            let mut references = Vec::new();
+            collect_tool_reference_names(block, &mut references)
+                && references
+                    .iter()
+                    .all(|name| available.contains(name.as_str()))
+        })
+}
+
+fn capability_rejection_haystack(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && value.get("type").and_then(Value::as_str) == Some("error")
+        && let Some(message) = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+    {
+        return message.to_owned();
+    }
+    body.to_owned()
+}
+
+fn is_capability_rejection(body: &str) -> bool {
+    let lower = capability_rejection_haystack(body).to_ascii_lowercase();
+    let names_feature = [
+        "defer_loading",
+        "tool_search",
+        "tool_search_tool_bm25",
+        "advanced-tool-use",
+        "anthropic-beta",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    let rejects_feature = [
+        "unsupported",
+        "unrecognized",
+        "unknown",
+        "not supported",
+        "not allowed",
+        "disallowed",
+        "invalid",
+        "extra_forbidden",
+        "extra inputs",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle));
+    names_feature && rejects_feature
+}
+
+async fn wait_streaming<F, T, E>(
+    future: F,
+    idle_timeout: Duration,
+    cancellation: &CancellationToken,
+) -> Result<Result<T, E>, LlmError>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    if idle_timeout.is_zero() {
+        return tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(LlmError::Cancelled),
+            outcome = future => Ok(outcome),
+        };
+    }
+    tokio::select! {
+        biased;
+        _ = cancellation.cancelled() => Err(LlmError::Cancelled),
+        outcome = tokio::time::timeout(idle_timeout, future) => match outcome {
+            Err(_) => Err(LlmError::Timeout { milliseconds: idle_timeout.as_millis() as u64 }),
+            Ok(result) => Ok(result),
+        },
+    }
+}
+
+fn tool_call_from_block(block: &Value) -> Option<LlmToolCall> {
+    if block.get("type").and_then(Value::as_str) != Some("tool_use") {
+        return None;
+    }
+    let id = block.get("id").and_then(Value::as_str)?;
+    let name = block.get("name").and_then(Value::as_str)?;
+    if id.is_empty() || name.is_empty() {
+        return None;
+    }
+    let arguments = block.get("input").cloned().unwrap_or_else(|| json!({}));
+    if !arguments.is_object() {
+        return None;
+    }
+    Some(LlmToolCall {
+        id: id.to_owned(),
+        name: name.to_owned(),
+        arguments,
+    })
+}
+
+fn drop_truncated_trailing_tool_use(raw_blocks: &mut Vec<Value>, calls: &mut Vec<LlmToolCall>) {
+    while raw_blocks
+        .last()
+        .and_then(|block| block.get("type"))
+        .and_then(Value::as_str)
+        == Some("tool_use")
+    {
+        let removed = raw_blocks.pop();
+        if let Some(id) = removed
+            .as_ref()
+            .and_then(|block| block.get("id"))
+            .and_then(Value::as_str)
+        {
+            calls.retain(|call| call.id != id);
+        }
+    }
+}
+
+fn fold_anthropic_json(value: Value) -> Result<AnthropicOutcome, String> {
+    let content = value
+        .get("content")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "Anthropic JSON response missing content array".to_owned())?;
+    let mut raw_blocks = content.clone();
+    let mut text = String::new();
+    let mut tool_calls = Vec::new();
+    for block in &raw_blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(part) = block.get("text").and_then(Value::as_str) {
+                    text.push_str(part);
+                }
+            }
+            Some("tool_use") => {
+                if let Some(call) = tool_call_from_block(block) {
+                    tool_calls.push(call);
+                }
+            }
+            _ => {}
+        }
+    }
+    let stop_reason = value
+        .get("stop_reason")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let truncated = stop_reason.as_deref() == Some("max_tokens");
+    if truncated {
+        drop_truncated_trailing_tool_use(&mut raw_blocks, &mut tool_calls);
+    }
+    let usage = value.get("usage").cloned().unwrap_or_else(|| json!({}));
+    let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
+    let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+    let model = value
+        .get("model")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    Ok(AnthropicOutcome {
+        text,
+        tool_calls,
+        input_tokens,
+        output_tokens,
+        truncated,
+        model,
+        stop_reason,
+        raw_blocks,
+        raw: value,
+    })
+}
+
+#[derive(Debug)]
+struct SseEvent {
+    event: Option<String>,
+    data: String,
+}
+
+#[derive(Default)]
+struct SseParser {
+    buffer: Vec<u8>,
+}
+
+impl SseParser {
+    fn push(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, String> {
+        self.buffer.extend_from_slice(chunk);
+        let mut events = Vec::new();
+        while let Some((end, delimiter_len)) = find_sse_delimiter(&self.buffer) {
+            let frame = self.buffer[..end].to_vec();
+            self.buffer.drain(..end + delimiter_len);
+            if let Some(event) = parse_sse_frame(&frame)? {
+                events.push(event);
+            }
+        }
+        Ok(events)
+    }
+
+    fn finish(&mut self) -> Result<Vec<SseEvent>, String> {
+        if self.buffer.iter().all(|byte| byte.is_ascii_whitespace()) {
+            self.buffer.clear();
+            return Ok(Vec::new());
+        }
+        let frame = std::mem::take(&mut self.buffer);
+        parse_sse_frame(&frame).map(|event| event.into_iter().collect())
+    }
+}
+
+fn find_sse_delimiter(buffer: &[u8]) -> Option<(usize, usize)> {
+    for index in 0..buffer.len() {
+        if index + 4 <= buffer.len() && &buffer[index..index + 4] == b"\r\n\r\n" {
+            return Some((index, 4));
+        }
+        if index + 2 <= buffer.len()
+            && (&buffer[index..index + 2] == b"\n\n" || &buffer[index..index + 2] == b"\r\r")
+        {
+            return Some((index, 2));
+        }
+    }
+    None
+}
+
+fn parse_sse_frame(frame: &[u8]) -> Result<Option<SseEvent>, String> {
+    if frame.is_empty() {
+        return Ok(None);
+    }
+    let text = String::from_utf8(frame.to_vec())
+        .map_err(|_| "SSE frame was not valid UTF-8".to_owned())?;
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut event = None;
+    let mut data_lines = Vec::new();
+    for line in normalized.split('\n') {
+        if line.is_empty() || line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = line
+            .split_once(':')
+            .map(|(field, value)| (field, value.strip_prefix(' ').unwrap_or(value)))
+            .unwrap_or((line, ""));
+        match field {
+            "event" => event = Some(value.to_owned()),
+            "data" => data_lines.push(value.to_owned()),
+            _ => {}
+        }
+    }
+    if data_lines.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(SseEvent {
+        event,
+        data: data_lines.join("\n"),
+    }))
+}
+
+struct StreamBlock {
+    raw: Value,
+    partial_json: String,
+    complete: bool,
+    broken: bool,
+}
+
+#[derive(Default)]
+struct AnthropicStreamFold {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    model: Option<String>,
+    stop_reason: Option<String>,
+    message_stop: bool,
+    blocks: BTreeMap<usize, StreamBlock>,
+    text: String,
+}
+
+impl AnthropicStreamFold {
+    fn event(&mut self, event: SseEvent) -> Result<(), String> {
+        if event.data.trim().is_empty() {
+            return Ok(());
+        }
+        let value: Value = serde_json::from_str(&event.data)
+            .map_err(|error| format!("malformed Anthropic SSE JSON: {error}"))?;
+        let json_type = value.get("type").and_then(Value::as_str);
+        if let (Some(expected), Some(actual)) = (event.event.as_deref(), json_type)
+            && expected != actual
+        {
+            return Err(format!(
+                "Anthropic SSE event/type mismatch: event {expected}, type {actual}"
+            ));
+        }
+        let kind = event.event.as_deref().or(json_type).unwrap_or_default();
+        if kind == "ping" {
+            return Ok(());
+        }
+        if kind == "error" {
+            return Err(format!("Anthropic SSE error event: {}", event.data));
+        }
+        match kind {
+            "message_start" => {
+                let message = value.get("message").cloned().unwrap_or_else(|| json!({}));
+                self.input_tokens = message
+                    .get("usage")
+                    .and_then(|usage| usage.get("input_tokens"))
+                    .and_then(Value::as_u64)
+                    .or(self.input_tokens);
+                self.model = message
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| self.model.clone());
+            }
+            "content_block_start" => {
+                let index = value
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "content_block_start missing index".to_owned())?
+                    as usize;
+                let block = value
+                    .get("content_block")
+                    .cloned()
+                    .ok_or_else(|| "content_block_start missing content_block".to_owned())?;
+                self.blocks.insert(
+                    index,
+                    StreamBlock {
+                        raw: block,
+                        partial_json: String::new(),
+                        complete: false,
+                        broken: false,
+                    },
+                );
+            }
+            "content_block_delta" => {
+                let index = value
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "content_block_delta missing index".to_owned())?
+                    as usize;
+                let delta = value
+                    .get("delta")
+                    .cloned()
+                    .ok_or_else(|| "content_block_delta missing delta".to_owned())?;
+                let Some(block) = self.blocks.get_mut(&index) else {
+                    return Err(format!("content_block_delta for unknown index {index}"));
+                };
+                match delta.get("type").and_then(Value::as_str) {
+                    Some("text_delta") => {
+                        let part = delta
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        append_json_string(&mut block.raw, "text", part);
+                        self.text.push_str(part);
+                    }
+                    Some("thinking_delta") => {
+                        let part = delta
+                            .get("thinking")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        append_json_string(&mut block.raw, "thinking", part);
+                    }
+                    Some("signature_delta") => {
+                        let part = delta
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        append_json_string(&mut block.raw, "signature", part);
+                    }
+                    Some("input_json_delta") => {
+                        let part = delta
+                            .get("partial_json")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default();
+                        block.partial_json.push_str(part);
+                    }
+                    _ => {}
+                }
+            }
+            "content_block_stop" => {
+                let index = value
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| "content_block_stop missing index".to_owned())?
+                    as usize;
+                let Some(block) = self.blocks.get_mut(&index) else {
+                    return Err(format!("content_block_stop for unknown index {index}"));
+                };
+                if !block.partial_json.is_empty() {
+                    match serde_json::from_str::<Value>(&block.partial_json) {
+                        Ok(input) => block.raw["input"] = input,
+                        Err(_) => block.broken = true,
+                    }
+                }
+                block.complete = true;
+            }
+            "message_delta" => {
+                self.stop_reason = value
+                    .get("delta")
+                    .and_then(|delta| delta.get("stop_reason"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .or_else(|| self.stop_reason.clone());
+                if let Some(output) = value
+                    .get("usage")
+                    .and_then(|usage| usage.get("output_tokens"))
+                    .and_then(Value::as_u64)
+                {
+                    self.output_tokens = Some(output);
+                }
+            }
+            "message_stop" => self.message_stop = true,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> Result<AnthropicOutcome, String> {
+        if !self.message_stop {
+            return Err("Anthropic SSE ended before message_stop".to_owned());
+        }
+        if self.blocks.values().any(|block| !block.complete) {
+            return Err("Anthropic SSE ended with an incomplete content block".to_owned());
+        }
+        let mut raw_blocks = Vec::new();
+        let mut tool_calls = Vec::new();
+        for block in self.blocks.values() {
+            if block.broken {
+                continue;
+            }
+            if let Some(call) = tool_call_from_block(&block.raw) {
+                tool_calls.push(call);
+            }
+            raw_blocks.push(block.raw.clone());
+        }
+        let truncated = self.stop_reason.as_deref() == Some("max_tokens");
+        if truncated {
+            drop_truncated_trailing_tool_use(&mut raw_blocks, &mut tool_calls);
+        }
+        let raw = json!({
+            "type": "message",
+            "role": "assistant",
+            "model": self.model,
+            "content": raw_blocks,
+            "stop_reason": self.stop_reason,
+            "stop_sequence": Value::Null,
+            "usage": {
+                "input_tokens": self.input_tokens,
+                "output_tokens": self.output_tokens,
+            },
+        });
+        Ok(AnthropicOutcome {
+            text: self.text,
+            tool_calls,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            truncated,
+            model: self.model,
+            stop_reason: self.stop_reason,
+            raw_blocks,
+            raw,
+        })
+    }
+}
+
+fn append_json_string(object: &mut Value, key: &str, part: &str) {
+    if !object.is_object() {
+        *object = json!({});
+    }
+    let existing = object
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    object[key] = json!(format!("{existing}{part}"));
 }
 
 fn ollama_root_url(base_url: &str) -> String {
@@ -812,6 +1846,27 @@ mod tests {
             }
         });
         (format!("http://{addr}/v1"), task)
+    }
+
+    async fn start_hanging_error_body_server() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _request = read_recorded_request(&mut socket).await;
+                    let head = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 128\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
     }
 
     #[tokio::test]
@@ -1327,6 +2382,1657 @@ mod tests {
             .expect_err("cancelled mid-stream");
         assert_eq!(error, LlmError::Cancelled);
         assert!(started.elapsed() < Duration::from_secs(2));
+        server_task.abort();
+    }
+
+    fn deferred_tool_defs(count: usize) -> Vec<LlmToolDef> {
+        let core = [
+            "list_peers",
+            "list_tasks",
+            "list_rooms",
+            "read_room_messages",
+            "list_bot_schedules",
+            "list_missions",
+            "list_memories",
+            "send_message_to_bot",
+            "create_and_assign_task",
+            "upsert_bot_schedule",
+            "update_bot_schedule_status",
+            "todo_write",
+            "read_spill",
+        ];
+        (0..count)
+            .map(|index| LlmToolDef {
+                name: if index < core.len() {
+                    core[index].to_owned()
+                } else {
+                    format!("deferred_extra_{index}")
+                },
+                description: format!("tool {index}"),
+                parameters: json!({"type":"object","properties":{}}),
+            })
+            .collect()
+    }
+
+    fn deferred_client(base_url: String, streaming: bool) -> HubBotLlmClient {
+        HubBotLlmClient::new(
+            "anthropic",
+            "claude-sonnet-4-6",
+            base_url,
+            API_SECRET,
+            Duration::from_secs(3),
+        )
+        .expect("deferred client")
+        .with_deferred_tools(true)
+        .with_streaming(streaming)
+    }
+
+    fn anthropic_json_message(content: Value, stop_reason: &str) -> Value {
+        json!({
+            "id":"msg_deferred",
+            "type":"message",
+            "role":"assistant",
+            "model":"claude-sonnet-4-6",
+            "content":content,
+            "stop_reason":stop_reason,
+            "usage":{"input_tokens":12,"output_tokens":6}
+        })
+    }
+
+    fn read_recorded_request_head(raw: &[u8]) -> Option<(usize, usize)> {
+        raw.windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|end| {
+                let head = String::from_utf8_lossy(&raw[..end]);
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.trim()
+                            .eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                (end + 4, len)
+            })
+    }
+
+    async fn read_recorded_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> crate::test_support::RecordedRequest {
+        let mut buf = [0_u8; 8192];
+        let mut raw = Vec::new();
+        let mut needed = None;
+        for _ in 0..128 {
+            let read = socket.read(&mut buf).await.expect("read raw request");
+            if read == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..read]);
+            if needed.is_none() {
+                needed = read_recorded_request_head(&raw);
+            }
+            if let Some((body_start, len)) = needed
+                && raw.len() >= body_start + len
+            {
+                break;
+            }
+        }
+        let end = raw
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("request header end");
+        let head = String::from_utf8_lossy(&raw[..end]).to_string();
+        let mut lines = head.lines();
+        let mut parts = lines.next().unwrap_or_default().split_whitespace();
+        let method = parts.next().unwrap_or_default().to_string();
+        let path = parts.next().unwrap_or_default().to_string();
+        let mut headers = std::collections::HashMap::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            }
+        }
+        let (body_start, len) = needed.unwrap_or((end + 4, 0));
+        let body = if raw.len() >= body_start + len {
+            String::from_utf8_lossy(&raw[body_start..body_start + len]).to_string()
+        } else {
+            String::new()
+        };
+        crate::test_support::RecordedRequest {
+            method,
+            path,
+            headers,
+            body,
+        }
+    }
+
+    async fn start_raw_response_server(
+        responses: Vec<(u16, String, String)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<crate::test_support::RecordedRequest>>>,
+        JoinHandle<()>,
+    ) {
+        start_scripted_raw_response_server(
+            responses
+                .into_iter()
+                .map(|(status, content_type, body)| (status, content_type, body, Duration::ZERO))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn start_scripted_raw_response_server(
+        responses: Vec<(u16, String, String, Duration)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<crate::test_support::RecordedRequest>>>,
+        JoinHandle<()>,
+    ) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = std::sync::Arc::clone(&recorded);
+        let task = tokio::spawn(async move {
+            let mut index = 0_usize;
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let responses = responses.clone();
+                let seen = std::sync::Arc::clone(&seen);
+                let response_index = index;
+                index += 1;
+                tokio::spawn(async move {
+                    let request = read_recorded_request(&mut socket).await;
+                    seen.lock().expect("recorded lock").push(request);
+                    let Some((status, content_type, body, delay)) =
+                        responses.get(response_index).or_else(|| responses.last())
+                    else {
+                        return;
+                    };
+                    tokio::time::sleep(*delay).await;
+                    let response = format!(
+                        "HTTP/1.1 {status} Response\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), recorded, task)
+    }
+
+    fn sse_frame(value: Value) -> String {
+        let event = value["type"].as_str().expect("sse type");
+        format!("event: {event}\ndata: {}\n\n", value)
+    }
+
+    fn sse_text_stream(text: &str, stop_reason: &str, output_tokens: u64) -> String {
+        let mut out = String::new();
+        out.push_str(&sse_frame(json!({"type":"message_start","message":{"id":"msg_sse","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":12,"output_tokens":1}}})));
+        out.push_str(&sse_frame(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})));
+        out.push_str(&sse_frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}})));
+        out.push_str(&sse_frame(json!({"type":"content_block_stop","index":0})));
+        out.push_str(&sse_frame(json!({"type":"message_delta","delta":{"stop_reason":stop_reason},"usage":{"output_tokens":output_tokens}})));
+        out.push_str(&sse_frame(json!({"type":"message_stop"})));
+        out
+    }
+
+    fn deferred_success_body(text: &str) -> String {
+        anthropic_json_message(json!([{"type":"text","text":text}]), "end_turn").to_string()
+    }
+
+    fn recorded_requests(
+        recorded: &std::sync::Arc<std::sync::Mutex<Vec<crate::test_support::RecordedRequest>>>,
+    ) -> Vec<crate::test_support::RecordedRequest> {
+        recorded.lock().expect("recorded lock").clone()
+    }
+
+    #[test]
+    fn anthropic_endpoint_normalization_matches_spec() {
+        assert_eq!(
+            anthropic_messages_endpoint(""),
+            "https://api.anthropic.com/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://host/anthropic"),
+            "https://host/anthropic/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://host/anthropic/v1"),
+            "https://host/anthropic/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://host/proxy/messages/"),
+            "https://host/proxy/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://host/proxy/v1/messages/"),
+            "https://host/proxy/v1/messages"
+        );
+        assert_eq!(
+            anthropic_messages_endpoint("https://host/proxy/"),
+            "https://host/proxy/v1/messages"
+        );
+    }
+
+    fn gate_client(model: &str, base_url: &str) -> HubBotLlmClient {
+        HubBotLlmClient::new(
+            "anthropic",
+            model,
+            base_url,
+            API_SECRET,
+            Duration::from_secs(1),
+        )
+        .expect("client")
+    }
+
+    #[test]
+    fn deferred_env_mode_child() {
+        if std::env::var("HUBBOT_DEFERRED_ENV_MODE_CHILD")
+            .ok()
+            .as_deref()
+            != Some("1")
+        {
+            return;
+        }
+        let mode = std::env::var("HUBBOT_DEFERRED_ENV_MODE").expect("mode");
+        match mode.as_str() {
+            "auto" => {
+                assert!(
+                    !gate_client("claude-sonnet-4-6", "https://example.com").deferred_enabled(16)
+                );
+                assert!(
+                    !gate_client("claude-sonnet-4-6", "https://example.com").deferred_enabled(17)
+                );
+                assert!(
+                    gate_client("deepseek/deepseek-v4.1-flash", "https://example.com")
+                        .deferred_enabled(17)
+                );
+                assert!(
+                    !gate_client("deepseek/deepseek-v4.1-flash", "https://example.com")
+                        .deferred_enabled(16)
+                );
+                assert!(
+                    gate_client("claude-sonnet-4-6", "https://api.openscale.so/anthropic")
+                        .deferred_enabled(17)
+                );
+                assert!(
+                    gate_client("claude-sonnet-4-6", "https://APi.openscale.SO/anthropic")
+                        .deferred_enabled(17)
+                );
+                assert!(
+                    !gate_client("claude-sonnet-4-6", "https://notapi.openscale.so/anthropic")
+                        .deferred_enabled(17)
+                );
+                assert!(
+                    !gate_client(
+                        "claude-sonnet-4-6",
+                        "https://api.openscale.so.evil/anthropic"
+                    )
+                    .deferred_enabled(17)
+                );
+
+                let openai = HubBotLlmClient::new(
+                    "openai",
+                    "deepseek/deepseek-v4.1-flash",
+                    "https://api.openscale.so/v1",
+                    API_SECRET,
+                    Duration::from_secs(1),
+                )
+                .expect("openai client");
+                assert!(!openai.deferred_enabled(17));
+            }
+            "off" => {
+                assert!(
+                    !gate_client("deepseek/deepseek-v4.1-flash", "https://api.openscale.so")
+                        .deferred_enabled(17)
+                );
+                assert!(
+                    gate_client("claude-sonnet-4-6", "https://example.com")
+                        .with_deferred_tools(true)
+                        .deferred_enabled(17)
+                );
+            }
+            "on" => {
+                assert!(
+                    gate_client("claude-sonnet-4-6", "https://example.com").deferred_enabled(17)
+                );
+                assert!(
+                    !gate_client("deepseek/deepseek-v4.1-flash", "https://api.openscale.so")
+                        .with_deferred_tools(false)
+                        .deferred_enabled(17)
+                );
+            }
+            other => panic!("unknown child env mode {other}"),
+        }
+    }
+
+    #[test]
+    fn deferred_env_modes_are_verified_in_subprocesses() {
+        for mode in ["auto", "off", "on"] {
+            let mut command =
+                std::process::Command::new(std::env::current_exe().expect("test binary"));
+            command
+                .arg("llm::tests::deferred_env_mode_child")
+                .arg("--exact")
+                .env("HUBBOT_DEFERRED_ENV_MODE_CHILD", "1")
+                .env("HUBBOT_DEFERRED_ENV_MODE", mode)
+                .env_remove(ENV_DEFERRED_TOOLS);
+            match mode {
+                "off" => {
+                    command.env(ENV_DEFERRED_TOOLS, "0");
+                }
+                "on" => {
+                    command.env(ENV_DEFERRED_TOOLS, "1");
+                }
+                _ => {}
+            }
+            let output = command.output().expect("spawn child test");
+            assert!(
+                output.status.success(),
+                "child mode {mode} failed\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_message_normalization_merges_users_tools_and_omits_blank_assistant_text() {
+        let client = deferred_client("http://127.0.0.1:1".to_owned(), false);
+        let (system, wire) = client.anthropic_messages(
+            &[
+                LlmMessage::system("first"),
+                LlmMessage::system("second"),
+                LlmMessage::user("before"),
+                LlmMessage::tool_results(vec![LlmToolResult {
+                    call_id: "call_a".to_owned(),
+                    tool_name: "deferred_extra_16".to_owned(),
+                    content: "result".to_owned(),
+                    is_error: false,
+                }]),
+                LlmMessage::user("after"),
+                LlmMessage::assistant_tool_calls(
+                    "",
+                    vec![
+                        LlmToolCall {
+                            id: "call_b".to_owned(),
+                            name: "deferred_extra_16".to_owned(),
+                            arguments: json!({"x":1}),
+                        },
+                        LlmToolCall {
+                            id: "call_c".to_owned(),
+                            name: "deferred_extra_15".to_owned(),
+                            arguments: json!({"y":2}),
+                        },
+                    ],
+                ),
+                LlmMessage {
+                    role: LlmRole::Tool,
+                    content: "tool fallback text".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_results: Vec::new(),
+                },
+                LlmMessage::user(""),
+            ],
+            &deferred_tool_defs(17),
+        );
+
+        assert_eq!(system.as_deref(), Some("first\nsecond"));
+        assert_eq!(wire.len(), 3);
+        let first_user = wire[0]["content"].as_array().expect("first user content");
+        assert_eq!(first_user[0]["type"], "tool_result");
+        assert_eq!(first_user[0]["tool_use_id"], "call_a");
+        assert_eq!(first_user[1]["type"], "text");
+        assert_eq!(first_user[1]["text"], "before");
+        assert_eq!(first_user[2]["text"], "after");
+
+        let assistant = wire[1]["content"].as_array().expect("assistant content");
+        assert_eq!(assistant.len(), 2);
+        assert!(assistant.iter().all(|block| block["type"] == "tool_use"));
+        assert_eq!(assistant[0]["id"], "call_b");
+        assert_eq!(assistant[1]["id"], "call_c");
+
+        let fallback_user = wire[2]["content"]
+            .as_array()
+            .expect("fallback user content");
+        assert_eq!(fallback_user.len(), 1);
+        assert_eq!(fallback_user[0]["type"], "text");
+        assert_eq!(fallback_user[0]["text"], "tool fallback text");
+    }
+
+    #[tokio::test]
+    async fn deferred_request_payload_headers_core_intersection_and_url_normalization() {
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![(
+            200,
+            "application/json".to_owned(),
+            deferred_success_body("ok"),
+        )])
+        .await;
+        let client = deferred_client(format!("{base_url}/proxy/messages/"), false);
+        let tools = deferred_tool_defs(17);
+        let response = client
+            .complete(
+                &[LlmMessage::system("system prompt"), LlmMessage::user("run")],
+                &tools,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("deferred completion");
+        assert_eq!(response.text, "ok");
+
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/proxy/v1/messages");
+        assert_eq!(
+            request.headers.get("x-api-key").map(String::as_str),
+            Some(API_SECRET)
+        );
+        assert_eq!(
+            request.headers.get("anthropic-version").map(String::as_str),
+            Some("2023-06-01")
+        );
+        assert_eq!(
+            request.headers.get("anthropic-beta").map(String::as_str),
+            Some("advanced-tool-use-2025-11-20")
+        );
+        assert!(!request.headers.contains_key("authorization"));
+
+        let body: Value = serde_json::from_str(&request.body).expect("request json");
+        assert_eq!(body["system"], "system prompt");
+        assert_eq!(body["max_tokens"], ANTHROPIC_DEFAULT_MAX_TOKENS);
+        assert!(body.get("stream").is_none());
+        let wire_tools = body["tools"].as_array().expect("tools array");
+        assert_eq!(wire_tools.len(), 18);
+        assert_eq!(wire_tools[0]["type"], "tool_search_tool_bm25_20251119");
+        assert_eq!(wire_tools[0]["name"], "tool_search_tool_bm25");
+        assert!(wire_tools[0].get("defer_loading").is_none());
+        for (index, tool) in wire_tools.iter().skip(1).enumerate() {
+            if index < 13 {
+                assert!(
+                    tool.get("defer_loading").is_none(),
+                    "core tool {} must stay eager",
+                    tool["name"]
+                );
+            } else {
+                assert_eq!(tool["defer_loading"], true, "non-core tool must defer");
+            }
+        }
+        assert_eq!(wire_tools[1]["name"], "list_peers");
+        assert_eq!(wire_tools[17]["name"], "deferred_extra_16");
+        assert_eq!(wire_tools[17]["input_schema"]["type"], "object");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn tool_count_gate_uses_standard_path_at_sixteen_and_deferred_at_seventeen() {
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("sixteen"),
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("seventeen"),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        client
+            .complete(
+                &[LlmMessage::user("sixteen")],
+                &deferred_tool_defs(16),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("standard completion");
+        client
+            .complete(
+                &[LlmMessage::user("seventeen")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("deferred completion");
+
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let standard: Value = serde_json::from_str(&requests[0].body).expect("standard json");
+        let deferred: Value = serde_json::from_str(&requests[1].body).expect("deferred json");
+        assert_ne!(
+            standard["tools"][0]["type"],
+            "tool_search_tool_bm25_20251119"
+        );
+        assert_eq!(
+            deferred["tools"][0]["type"],
+            "tool_search_tool_bm25_20251119"
+        );
+        assert!(
+            requests[1]
+                .headers
+                .get("anthropic-beta")
+                .is_some_and(|value| value.contains("advanced-tool-use-2025-11-20"))
+        );
+        assert!(
+            !requests[0]
+                .headers
+                .get("anthropic-beta")
+                .is_some_and(|value| value.contains("advanced-tool-use-2025-11-20"))
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn anthropic_compat_empty_key_sends_matching_empty_x_api_key() {
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![(
+            200,
+            "application/json".to_owned(),
+            deferred_success_body("compat"),
+        )])
+        .await;
+        let client = HubBotLlmClient::new(
+            "anthropic-compat",
+            "claude-sonnet-4-6",
+            base_url,
+            "",
+            Duration::from_secs(2),
+        )
+        .expect("compat client")
+        .with_deferred_tools(true);
+        client
+            .complete(
+                &[LlmMessage::user("compat")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("compat completion");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].headers.get("x-api-key").map(String::as_str),
+            Some("")
+        );
+        assert!(!requests[0].headers.contains_key("authorization"));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pause_turn_replays_all_raw_hops_and_merges_next_round_tool_results() {
+        let pause_blocks = json!([
+            {"type":"thinking","thinking":"hidden chain","signature":"signed-1"},
+            {"type":"server_tool_use","id":"srv_1","name":"tool_search_tool_bm25","input":{"query":"deferred_extra_16"}},
+            {"type":"tool_search_tool_result","tool_use_id":"srv_1","content":[{"type":"tool_reference","tool_name":"deferred_extra_16"}]}
+        ]);
+        let final_blocks = json!([
+            {"type":"text","text":"visible answer"},
+            {"type":"tool_use","id":"call_deferred","name":"deferred_extra_16","input":{"x":1}}
+        ]);
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (
+                200,
+                "application/json".to_owned(),
+                anthropic_json_message(pause_blocks.clone(), "pause_turn").to_string(),
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                anthropic_json_message(final_blocks.clone(), "tool_use").to_string(),
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("done"),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        let tools = deferred_tool_defs(17);
+        let first = client
+            .complete(
+                &[LlmMessage::system("sys"), LlmMessage::user("find it")],
+                &tools,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("paused continuation completion");
+        assert_eq!(first.text, "visible answer");
+        assert!(!first.text.contains("hidden chain"));
+        assert_eq!(first.tool_calls.len(), 1);
+        assert_eq!(first.tool_calls[0].id, "call_deferred");
+        assert!(
+            first
+                .tool_calls
+                .iter()
+                .all(|call| call.name != "tool_search_tool_bm25")
+        );
+
+        let followup_messages = vec![
+            LlmMessage::system("sys"),
+            LlmMessage::user("find it"),
+            LlmMessage::assistant_tool_calls("", first.tool_calls.clone()),
+            LlmMessage::tool_results(vec![LlmToolResult {
+                call_id: "call_deferred".to_owned(),
+                tool_name: "deferred_extra_16".to_owned(),
+                content: "tool output".to_owned(),
+                is_error: false,
+            }]),
+            LlmMessage::user("continue"),
+        ];
+        let second = client
+            .complete(&followup_messages, &tools, None, CancellationToken::new())
+            .await
+            .expect("followup completion");
+        assert_eq!(second.text, "done");
+
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 3);
+        let continuation: Value =
+            serde_json::from_str(&requests[1].body).expect("continuation json");
+        assert_eq!(continuation["system"], "sys");
+        assert_eq!(
+            continuation["tools"],
+            serde_json::from_str::<Value>(&requests[0].body).expect("initial json")["tools"]
+        );
+        let continuation_messages = continuation["messages"]
+            .as_array()
+            .expect("continuation messages");
+        let continuation_assistant = continuation_messages
+            .last()
+            .expect("continuation assistant");
+        assert_eq!(continuation_assistant["role"], "assistant");
+        assert_eq!(continuation_assistant["content"], pause_blocks);
+
+        let followup: Value = serde_json::from_str(&requests[2].body).expect("followup json");
+        let messages = followup["messages"].as_array().expect("followup messages");
+        assert_eq!(messages.len(), 3);
+        let mut expected_blocks = pause_blocks.as_array().expect("pause blocks").clone();
+        expected_blocks.extend(
+            final_blocks
+                .as_array()
+                .expect("final blocks")
+                .iter()
+                .cloned(),
+        );
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"], Value::Array(expected_blocks));
+        let merged_user = messages[2]["content"].as_array().expect("merged user");
+        assert_eq!(merged_user[0]["type"], "tool_result");
+        assert_eq!(merged_user[0]["tool_use_id"], "call_deferred");
+        assert_eq!(merged_user[0]["content"], "tool output");
+        assert_eq!(merged_user[1]["type"], "text");
+        assert_eq!(merged_user[1]["text"], "continue");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn engine_tool_narrowing_skips_orphan_cached_tool_reference_replay() {
+        let first_blocks = json!([
+            {"type":"server_tool_use","id":"srvtoolu_1","name":"tool_search_tool_bm25","input":{"query":"pending approvals"}},
+            {"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"list_pending_approvals"}]}},
+            {"type":"tool_use","id":"toolu_1","name":"list_pending_approvals","input":{}}
+        ]);
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (
+                200,
+                "application/json".to_owned(),
+                anthropic_json_message(first_blocks, "tool_use").to_string(),
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("write phase ok"),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        let all_tools = crate::tools::hubbot_tool_definitions();
+        assert_eq!(all_tools.len(), 49);
+        let first = client
+            .complete(
+                &[
+                    LlmMessage::system("sys"),
+                    LlmMessage::user("승인 대기 뭐 있어?"),
+                ],
+                &all_tools,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("round one completion");
+        assert_eq!(first.tool_calls[0].id, "toolu_1");
+
+        let narrowed = all_tools
+            .iter()
+            .filter(|tool| !crate::tools::is_read_only_inspection_tool(&tool.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(narrowed.len(), 34);
+        assert!(
+            !narrowed
+                .iter()
+                .any(|tool| tool.name == "list_pending_approvals")
+        );
+        assert!(client.deferred_enabled(narrowed.len()));
+        let followup = vec![
+            LlmMessage::system("sys"),
+            LlmMessage::user("승인 대기 뭐 있어?"),
+            LlmMessage::assistant_tool_calls("", first.tool_calls.clone()),
+            LlmMessage::tool_results(vec![LlmToolResult {
+                call_id: "toolu_1".to_owned(),
+                tool_name: "list_pending_approvals".to_owned(),
+                content: "[]".to_owned(),
+                is_error: false,
+            }]),
+            LlmMessage::user("충분한 조회 결과를 확보했습니다."),
+        ];
+        let second = client
+            .complete(&followup, &narrowed, None, CancellationToken::new())
+            .await
+            .expect("narrowed round must succeed without orphan tool references");
+        assert_eq!(second.text, "write phase ok");
+
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let followup_body: Value =
+            serde_json::from_str(&requests[1].body).expect("narrowed request json");
+        assert_eq!(
+            followup_body["tools"].as_array().expect("tools").len(),
+            35,
+            "34 narrowed tools plus the server-side search tool"
+        );
+        let mut references = Vec::new();
+        assert!(collect_tool_reference_names(
+            &followup_body["messages"],
+            &mut references
+        ));
+        assert!(
+            !references
+                .iter()
+                .any(|name| name == "list_pending_approvals"),
+            "the narrowed round must not replay an orphan tool_reference"
+        );
+        let assistant = followup_body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .expect("assistant replay");
+        let assistant_content = assistant["content"].as_array().expect("assistant content");
+        assert!(
+            assistant_content
+                .iter()
+                .all(|block| block["type"] != "tool_search_tool_result")
+        );
+        assert!(assistant_content.iter().any(|block| {
+            block["type"] == "tool_use" && block["name"] == "list_pending_approvals"
+        }));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn pause_turn_fails_explicitly_after_two_continuations() {
+        let pause = anthropic_json_message(
+            json!([{"type":"server_tool_use","id":"srv","name":"tool_search_tool_bm25","input":{"query":"x"}}]),
+            "pause_turn",
+        )
+        .to_string();
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (200, "application/json".to_owned(), pause.clone()),
+            (200, "application/json".to_owned(), pause.clone()),
+            (200, "application/json".to_owned(), pause),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        let error = client
+            .complete(
+                &[LlmMessage::user("pause")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("persistent pause_turn must fail");
+        assert!(
+            matches!(&error, LlmError::Provider(message) if message.contains("remained paused")),
+            "unexpected error: {error}"
+        );
+        assert_eq!(recorded_requests(&recorded).len(), 3);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_json_max_tokens_drops_trailing_tool_use() {
+        let truncated = anthropic_json_message(
+            json!([
+                {"type":"text","text":"partial"},
+                {"type":"tool_use","id":"call_truncated","name":"deferred_extra_16","input":{"x":1}}
+            ]),
+            "max_tokens",
+        )
+        .to_string();
+        let (base_url, _recorded, server_task) =
+            start_raw_response_server(vec![(200, "application/json".to_owned(), truncated)]).await;
+        let client = deferred_client(base_url, false);
+        let response = client
+            .complete(
+                &[LlmMessage::user("truncate")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("truncated json completion");
+        assert!(response.truncated);
+        assert_eq!(response.text, "partial");
+        assert!(response.tool_calls.is_empty());
+        assert!(
+            !response.raw["content"]
+                .as_array()
+                .expect("raw content")
+                .iter()
+                .any(|block| block["type"] == "tool_use")
+        );
+        server_task.abort();
+    }
+
+    fn sse_chunks(body: &str, chunk_size: usize) -> Vec<Vec<u8>> {
+        body.as_bytes()
+            .chunks(chunk_size)
+            .map(<[u8]>::to_vec)
+            .collect()
+    }
+
+    async fn start_chunked_sse_server(
+        chunks: Vec<Vec<u8>>,
+        stall: bool,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let chunks = chunks.clone();
+                tokio::spawn(async move {
+                    let _request = read_recorded_request(&mut socket).await;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for chunk in chunks {
+                        if socket.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    async fn start_delayed_chunked_sse_server(
+        chunks: Vec<(Duration, Vec<u8>)>,
+        stall: bool,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let chunks = chunks.clone();
+                tokio::spawn(async move {
+                    let _request = read_recorded_request(&mut socket).await;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for (delay, chunk) in chunks {
+                        tokio::time::sleep(delay).await;
+                        if socket.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
+    }
+
+    async fn run_deferred_sse_body(
+        body: String,
+        chunk_size: usize,
+        stall: bool,
+    ) -> Result<LlmTurnResponse, LlmError> {
+        let (base_url, server_task) =
+            start_chunked_sse_server(sse_chunks(&body, chunk_size), stall).await;
+        let client = deferred_client(base_url, true).with_idle_timeout(Duration::from_millis(150));
+        let result = client
+            .complete(
+                &[LlmMessage::user("stream")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await;
+        server_task.abort();
+        result
+    }
+
+    fn sse_partial_text_prefix() -> String {
+        let mut body = String::new();
+        body.push_str(&sse_frame(json!({"type":"message_start","message":{"id":"msg_sse","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":12,"output_tokens":1}}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}})));
+        body
+    }
+
+    #[test]
+    fn sse_parser_accepts_split_utf8_crlf_multi_data_comments_and_mixed_delimiters() {
+        let wire = ": comment\r\nevent: message_start\r\ndata: {\"type\":\"message_start\",\r\ndata: \"message\":{\"model\":\"모델✨\",\"usage\":{\"input_tokens\":5}}}\r\n\r\nevent: ping\ndata: {}\r\revent: future_event\ndata: {\"type\":\"future_event\",\"value\":\"한\"}\n\n";
+        let mut parser = SseParser::default();
+        let mut events = Vec::new();
+        for byte in wire.as_bytes() {
+            events.extend(parser.push(&[*byte]).expect("parse byte chunk"));
+        }
+        events.extend(parser.finish().expect("finish parser"));
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0].event.as_deref(), Some("message_start"));
+        assert!(events[0].data.contains('\n'));
+        let parsed: Value = serde_json::from_str(&events[0].data).expect("joined data json");
+        assert_eq!(parsed["message"]["model"], "모델✨");
+        assert_eq!(events[1].event.as_deref(), Some("ping"));
+        assert_eq!(events[2].event.as_deref(), Some("future_event"));
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_folds_split_utf8_ping_unknown_and_latest_usage() {
+        let mut body = ": ignored comment\r\n\r\n".to_owned();
+        body.push_str("event: ping\ndata: {}\n\n");
+        body.push_str(&sse_frame(json!({"type":"unknown_future","value":1})));
+        body.push_str(&sse_text_stream("한글✨", "end_turn", 7));
+        let response = run_deferred_sse_body(body, 1, false)
+            .await
+            .expect("sse completion");
+        assert_eq!(response.text, "한글✨");
+        assert_eq!(response.input_tokens, Some(12));
+        assert_eq!(response.output_tokens, Some(7));
+        assert_eq!(response.total_tokens, Some(19));
+        assert_eq!(response.model, "claude-sonnet-4-6");
+        assert!(!response.truncated);
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_folds_tool_json_and_hides_thinking_and_server_blocks() {
+        let mut body = String::new();
+        body.push_str(&sse_frame(json!({"type":"message_start","message":{"id":"msg_sse","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":20,"output_tokens":1}}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"hidden"}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"signed"}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_stop","index":0})));
+        body.push_str(&sse_frame(json!({"type":"content_block_start","index":1,"content_block":{"type":"server_tool_use","id":"srv","name":"tool_search_tool_bm25","input":{"query":"deferred_extra_16"}}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_stop","index":1})));
+        body.push_str(&sse_frame(json!({"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call_sse","name":"deferred_extra_16","input":{}}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"{\"x\":"}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"1}"}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_stop","index":2})));
+        body.push_str(&sse_frame(json!({"type":"content_block_start","index":3,"content_block":{"type":"text","text":""}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_delta","index":3,"delta":{"type":"text_delta","text":"보이는 답"}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_stop","index":3})));
+        body.push_str(&sse_frame(json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":13}})));
+        body.push_str(&sse_frame(json!({"type":"message_stop"})));
+
+        let response = run_deferred_sse_body(body, 3, false)
+            .await
+            .expect("rich sse completion");
+        assert_eq!(response.text, "보이는 답");
+        assert!(!response.text.contains("hidden"));
+        assert_eq!(response.tool_calls.len(), 1);
+        assert_eq!(response.tool_calls[0].id, "call_sse");
+        assert_eq!(response.tool_calls[0].name, "deferred_extra_16");
+        assert_eq!(response.tool_calls[0].arguments["x"], 1);
+        let types = response.raw["content"]
+            .as_array()
+            .expect("raw content")
+            .iter()
+            .map(|block| block["type"].as_str().expect("block type"))
+            .collect::<Vec<_>>();
+        assert_eq!(types, ["thinking", "server_tool_use", "tool_use", "text"]);
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_fail_closed_on_mismatch_malformed_error_event_and_early_eof() {
+        let prefix = sse_partial_text_prefix();
+        let mismatch =
+            format!("{prefix}event: content_block_delta\ndata: {{\"type\":\"message_stop\"}}\n\n");
+        let malformed = format!("{prefix}data: {{not-json\n\n");
+        let error_event = format!(
+            "{prefix}{}",
+            sse_frame(json!({"type":"error","error":{"message":"boom"}}))
+        );
+        let mut early_eof = prefix;
+        early_eof.push_str(&sse_frame(json!({"type":"content_block_stop","index":0})));
+        early_eof.push_str(&sse_frame(json!({"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":3}})));
+
+        for (body, needle) in [
+            (mismatch, "event/type mismatch"),
+            (malformed, "malformed Anthropic SSE JSON"),
+            (error_event, "SSE error event"),
+            (early_eof, "before message_stop"),
+        ] {
+            let error = run_deferred_sse_body(body, 5, false)
+                .await
+                .expect_err("SSE failure must not become a partial success");
+            assert!(
+                matches!(&error, LlmError::Provider(message) if message.contains(needle)),
+                "expected {needle}, got {error}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_error_event_secret_is_redacted() {
+        let body = sse_frame(json!({
+            "type":"error",
+            "error":{"message":format!("upstream rejected token {API_SECRET}")}
+        }));
+        let error = run_deferred_sse_body(body, 5, false)
+            .await
+            .expect_err("SSE error event must fail the turn");
+        let rendered = error.to_string();
+        assert!(rendered.contains("SSE error event"));
+        assert!(!rendered.contains(API_SECRET));
+        assert!(rendered.contains("‹SECRET_1›"));
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_max_tokens_drops_broken_tool_input_without_partial_call() {
+        let mut body = String::new();
+        body.push_str(&sse_frame(json!({"type":"message_start","message":{"id":"msg_sse","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"output_tokens":1}}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_broken","name":"deferred_extra_16","input":{}}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"x\":"}})));
+        body.push_str(&sse_frame(json!({"type":"content_block_stop","index":0})));
+        body.push_str(&sse_frame(json!({"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":9}})));
+        body.push_str(&sse_frame(json!({"type":"message_stop"})));
+        let response = run_deferred_sse_body(body, 4, false)
+            .await
+            .expect("max_tokens stream should fold cleanly");
+        assert!(response.truncated);
+        assert!(response.tool_calls.is_empty());
+        assert!(
+            !response.raw["content"]
+                .as_array()
+                .expect("raw content")
+                .iter()
+                .any(|block| block["type"] == "tool_use")
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_streaming_error_body_read_uses_idle_timeout() {
+        let (base_url, server_task) = start_hanging_error_body_server().await;
+        let client = deferred_client(base_url, true).with_idle_timeout(Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("stalled error body")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("stalled error body must time out");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_idle_timeout_and_cancellation_cover_headers_and_stalled_chunks() {
+        let (hanging_base, hanging_task) = start_hanging_server().await;
+        let client = deferred_client(hanging_base.clone(), true)
+            .with_idle_timeout(Duration::from_millis(80));
+        let error = client
+            .complete(
+                &[LlmMessage::user("stalled headers")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("stalled headers must time out");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            cancel.cancel();
+        });
+        let client = deferred_client(hanging_base, true).with_idle_timeout(Duration::from_secs(30));
+        let error = client
+            .complete(
+                &[LlmMessage::user("cancel headers")],
+                &deferred_tool_defs(17),
+                None,
+                token,
+            )
+            .await
+            .expect_err("cancellation must win over the idle timer");
+        assert_eq!(error, LlmError::Cancelled);
+        hanging_task.abort();
+
+        let error = run_deferred_sse_body(sse_partial_text_prefix(), 5, true)
+            .await
+            .expect_err("stalled chunks must time out");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_idle_timer_resets_across_delayed_chunks_and_true_stall_aborts() {
+        let body = sse_text_stream("slow but active", "end_turn", 9);
+        let chunks = sse_chunks(&body, 160)
+            .into_iter()
+            .map(|chunk| (Duration::from_millis(60), chunk))
+            .collect::<Vec<_>>();
+        assert!(chunks.len() >= 3);
+        let (base_url, server_task) = start_delayed_chunked_sse_server(chunks, false).await;
+        let client = deferred_client(base_url, true).with_idle_timeout(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let response = client
+            .complete(
+                &[LlmMessage::user("slow stream")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("slow-but-active deferred SSE completion");
+        assert_eq!(response.text, "slow but active");
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the stream should last past one idle-timeout interval"
+        );
+        server_task.abort();
+
+        let (base_url, server_task) = start_delayed_chunked_sse_server(
+            vec![(Duration::ZERO, sse_partial_text_prefix().into_bytes())],
+            true,
+        )
+        .await;
+        let client = deferred_client(base_url, true).with_idle_timeout(Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("stall stream")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("true idle stall must abort");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server_task.abort();
+    }
+
+    async fn assert_capability_fallback_succeeds(streaming: bool) {
+        let success = if streaming {
+            sse_text_stream("fallback sse", "end_turn", 5)
+        } else {
+            deferred_success_body("fallback json")
+        };
+        let content_type = if streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let error_body = format!(
+            "{{\"error\":{{\"message\":\"defer_loading unsupported by this account; token {API_SECRET}\"}}}}"
+        );
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (400, "application/json".to_owned(), error_body),
+            (200, content_type.to_owned(), success),
+        ])
+        .await;
+        let client = deferred_client(format!("{base_url}/proxy/messages/"), streaming);
+        let response = client
+            .complete(
+                &[LlmMessage::user("fallback")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("capability fallback completion");
+        assert_eq!(
+            response.text,
+            if streaming {
+                "fallback sse"
+            } else {
+                "fallback json"
+            }
+        );
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests
+                .iter()
+                .all(|request| request.path == "/proxy/v1/messages")
+        );
+        let first: Value = serde_json::from_str(&requests[0].body).expect("first json");
+        let second: Value = serde_json::from_str(&requests[1].body).expect("second json");
+        assert_eq!(first["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        assert_ne!(second["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        assert!(
+            requests[0]
+                .headers
+                .get("anthropic-beta")
+                .is_some_and(|value| value.contains("advanced-tool-use-2025-11-20"))
+        );
+        assert!(
+            !requests[1]
+                .headers
+                .get("anthropic-beta")
+                .is_some_and(|value| value.contains("advanced-tool-use-2025-11-20"))
+        );
+
+        client
+            .complete(
+                &[LlmMessage::user("latched")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("latched standard completion");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 3);
+        let third: Value = serde_json::from_str(&requests[2].body).expect("third json");
+        assert_ne!(third["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn capability_feature_rejection_400_and_422_fallback_once_and_latch_in_json_and_sse() {
+        assert_capability_fallback_succeeds(false).await;
+        assert_capability_fallback_succeeds(true).await;
+
+        for streaming in [false, true] {
+            let success = if streaming {
+                sse_text_stream("fallback sse", "end_turn", 5)
+            } else {
+                deferred_success_body("fallback json")
+            };
+            let content_type = if streaming {
+                "text/event-stream"
+            } else {
+                "application/json"
+            };
+            let error_body =
+                "{\"error\":{\"message\":\"tool_search_tool_bm25 is unrecognized\"}}".to_owned();
+            let (base_url, recorded, server_task) = start_raw_response_server(vec![
+                (422, "application/json".to_owned(), error_body),
+                (200, content_type.to_owned(), success),
+            ])
+            .await;
+            let client = deferred_client(base_url, streaming);
+            client
+                .complete(
+                    &[LlmMessage::user("fallback 422")],
+                    &deferred_tool_defs(17),
+                    None,
+                    CancellationToken::new(),
+                )
+                .await
+                .expect("422 capability fallback");
+            assert_eq!(recorded_requests(&recorded).len(), 2);
+            server_task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_envelope_message_controls_capability_latch() {
+        let orphan_reference = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"tool_search_tool_result block missing matching id\"}}".to_owned();
+        let unsupported_feature = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"defer_loading is not supported for this model\"}}".to_owned();
+        assert!(!is_capability_rejection(&orphan_reference));
+        assert!(is_capability_rejection(&unsupported_feature));
+
+        assert_non_capability_error_never_falls_back(400, orphan_reference.clone(), false).await;
+        assert_non_capability_error_never_falls_back(400, orphan_reference, true).await;
+
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (400, "application/json".to_owned(), unsupported_feature),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("fallback envelope"),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        let response = client
+            .complete(
+                &[LlmMessage::user("capability envelope")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("enveloped capability rejection must fall back");
+        assert_eq!(response.text, "fallback envelope");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let first: Value = serde_json::from_str(&requests[0].body).expect("first json");
+        let second: Value = serde_json::from_str(&requests[1].body).expect("second json");
+        assert_eq!(first["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        assert_ne!(second["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+
+        client
+            .complete(
+                &[LlmMessage::user("latched envelope")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("latched fallback completion");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 3);
+        let third: Value = serde_json::from_str(&requests[2].body).expect("third json");
+        assert_ne!(third["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn nonstream_deferred_fallback_uses_one_overall_deadline() {
+        let capability = "{\"error\":{\"message\":\"defer_loading unsupported\"}}".to_owned();
+        let (base_url, recorded, server_task) = start_scripted_raw_response_server(vec![
+            (
+                400,
+                "application/json".to_owned(),
+                capability,
+                Duration::from_millis(150),
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("fallback too late"),
+                Duration::from_millis(200),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false).with_timeout(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("deadline spans fallback")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("overall deadline must expire during fallback");
+        assert!(matches!(error, LlmError::Timeout { milliseconds: 300 }));
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "fallback must not restart the overall deadline"
+        );
+        assert_eq!(recorded_requests(&recorded).len(), 2);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_capability_fallback_aborts_promptly() {
+        let capability = "{\"error\":{\"message\":\"defer_loading unsupported\"}}".to_owned();
+        let (base_url, recorded, server_task) = start_scripted_raw_response_server(vec![
+            (
+                400,
+                "application/json".to_owned(),
+                capability,
+                Duration::ZERO,
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("fallback too slow"),
+                Duration::from_millis(600),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false).with_timeout(Duration::from_secs(2));
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let watcher_recorded = std::sync::Arc::clone(&recorded);
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if watcher_recorded.lock().expect("recorded lock").len() >= 2 {
+                    cancel.cancel();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("cancel during fallback")],
+                &deferred_tool_defs(17),
+                None,
+                token,
+            )
+            .await
+            .expect_err("cancellation during fallback must abort the turn");
+        assert_eq!(error, LlmError::Cancelled);
+        assert!(started.elapsed() < Duration::from_millis(550));
+        assert_eq!(recorded_requests(&recorded).len(), 2);
+        server_task.abort();
+    }
+
+    async fn assert_non_capability_error_never_falls_back(
+        status: u16,
+        error_body: String,
+        streaming: bool,
+    ) {
+        let success = if streaming {
+            sse_text_stream("deferred sse", "end_turn", 5)
+        } else {
+            deferred_success_body("deferred json")
+        };
+        let content_type = if streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (status, "application/json".to_owned(), error_body),
+            (200, content_type.to_owned(), success),
+        ])
+        .await;
+        let client = deferred_client(base_url, streaming);
+        client
+            .complete(
+                &[LlmMessage::user("must fail")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("non-capability error must fail without fallback");
+        assert_eq!(recorded_requests(&recorded).len(), 1);
+        assert!(client.deferred_enabled(17));
+
+        client
+            .complete(
+                &[LlmMessage::user("still deferred")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("next call should remain deferred and succeed");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let second: Value = serde_json::from_str(&requests[1].body).expect("second json");
+        assert_eq!(second["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_or_non_capability_errors_do_not_fallback_or_latch_in_json_or_sse() {
+        let capability_text = "{\"error\":{\"message\":\"defer_loading unsupported\"}}".to_owned();
+        let cases = [
+            (
+                400,
+                "{\"error\":{\"message\":\"unknown field: messages.foo\"}}".to_owned(),
+            ),
+            (
+                422,
+                "{\"error\":{\"message\":\"tool_search is not the cause here\"}}".to_owned(),
+            ),
+            (
+                400,
+                "{\"error\":{\"message\":\"invalid prompt\"}}".to_owned(),
+            ),
+            (401, capability_text.clone()),
+            (429, capability_text.clone()),
+            (500, capability_text),
+        ];
+        for streaming in [false, true] {
+            for (status, body) in cases.clone() {
+                assert_non_capability_error_never_falls_back(status, body, streaming).await;
+            }
+        }
+    }
+
+    async fn assert_2xx_fold_failure_never_falls_back_or_latches(
+        failure_body: String,
+        streaming: bool,
+        expected_error: &str,
+    ) {
+        let success = if streaming {
+            sse_text_stream("recovered sse", "end_turn", 5)
+        } else {
+            deferred_success_body("recovered json")
+        };
+        let content_type = if streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (200, content_type.to_owned(), failure_body),
+            (200, content_type.to_owned(), success),
+        ])
+        .await;
+        let client = deferred_client(base_url, streaming);
+        let error = client
+            .complete(
+                &[LlmMessage::user("bad 2xx")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("2xx folding failure must not become a success");
+        assert!(
+            matches!(&error, LlmError::Provider(message) if message.contains(expected_error)),
+            "expected {expected_error}, got {error}"
+        );
+        assert_eq!(
+            recorded_requests(&recorded).len(),
+            1,
+            "2xx folding failure must not silently fall back to eager mode"
+        );
+        assert!(client.deferred_enabled(17));
+
+        client
+            .complete(
+                &[LlmMessage::user("reuse client")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("same client should still use deferred mode and recover");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let second: Value = serde_json::from_str(&requests[1].body).expect("second request json");
+        let wire_tools = second["tools"].as_array().expect("tools array");
+        assert_eq!(wire_tools[0]["type"], "tool_search_tool_bm25_20251119");
+        assert!(
+            wire_tools.iter().any(|tool| tool["defer_loading"] == true),
+            "reused client must keep sending deferred tools: {second}"
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_2xx_json_never_falls_back_or_poisons_reused_deferred_client() {
+        assert_2xx_fold_failure_never_falls_back_or_latches(
+            "{malformed-json".to_owned(),
+            false,
+            "malformed Anthropic JSON",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fail_closed_2xx_sse_never_falls_back_or_poisons_reused_deferred_client() {
+        let mismatch =
+            "event: content_block_delta\ndata: {\"type\":\"message_stop\"}\n\n".to_owned();
+        assert_2xx_fold_failure_never_falls_back_or_latches(mismatch, true, "event/type mismatch")
+            .await;
+    }
+
+    #[tokio::test]
+    async fn fallback_failure_preserves_both_causes_and_redacts_credentials() {
+        let primary = format!(
+            "{{\"error\":{{\"message\":\"defer_loading unsupported with {API_SECRET}\"}}}}"
+        );
+        let fallback =
+            format!("{{\"error\":{{\"message\":\"standard path failed with {API_SECRET}\"}}}}");
+        let (base_url, _recorded, server_task) = start_raw_response_server(vec![
+            (400, "application/json".to_owned(), primary),
+            (500, "application/json".to_owned(), fallback),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        let error = client
+            .complete(
+                &[LlmMessage::user("fallback failure")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("both attempts failed");
+        let rendered = error.to_string();
+        assert!(rendered.contains("capability check"));
+        assert!(rendered.contains("standard Anthropic fallback failed"));
+        assert!(!rendered.contains(API_SECRET));
+        assert!(rendered.contains("‹SECRET_1›"));
         server_task.abort();
     }
 
