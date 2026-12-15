@@ -187,6 +187,9 @@ class MockRustHubBotServer:
             "job_id": 101,
         }
         self.routine_delay_s = 0.0
+        self.routine_run_gates: list[tuple[threading.Event, threading.Event]] = []
+        self.routine_run_threads: list[threading.Thread] = []
+        self.routine_run_count = 0
         self.lock = threading.Lock()
         outer = self
 
@@ -255,9 +258,17 @@ class MockRustHubBotServer:
 
                 if parsed.path == "/internal/routine-run":
                     with outer.lock:
+                        outer.routine_run_count += 1
+                        routine_run_ordinal = outer.routine_run_count
+                        outer.routine_run_threads.append(threading.current_thread())
                         status = outer.routine_status
                         payload = dict(outer.routine_payload)
                         delay_s = outer.routine_delay_s
+                        gates = list(outer.routine_run_gates)
+                    if routine_run_ordinal <= len(gates):
+                        in_flight, release = gates[routine_run_ordinal - 1]
+                        in_flight.set()
+                        release.wait(timeout=10)
                     if delay_s > 0:
                         time.sleep(delay_s)
                     self._json(status, payload)
@@ -1594,43 +1605,68 @@ class RustRoutineClaimLeaseTests(HubBotRustProxyTestCase):
         self.use_mock_llm(mock)
         routine_id = self._create_due_routine()
 
-        # Run A starts and blocks inside the Rust proxy past the 1.5s lease.
-        self.rust.routine_delay_s = 2.8
-        st_a, queued_a = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
-        self.assertEqual(st_a, 202, queued_a)
-        _wait_for(
-            lambda: len(self.rust.received("POST", "/internal/routine-run")) >= 1,
-            timeout=10.0,
-            description="run A proxied to Rust",
-        )
+        a_in_flight = threading.Event()
+        a_release = threading.Event()
+        b_in_flight = threading.Event()
+        b_release = threading.Event()
+        self.rust.routine_run_gates = [
+            (a_in_flight, a_release),
+            (b_in_flight, b_release),
+        ]
 
-        # Lease expires while A is still running; run B re-acquires the same routine.
-        time.sleep(1.8)
-        st_b, queued_b = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
-        self.assertEqual(st_b, 202, queued_b)
-        _wait_for(
-            lambda: len(self.rust.received("POST", "/internal/routine-run")) >= 2,
-            timeout=10.0,
-            description="run B proxied to Rust after lease expiry",
-        )
+        try:
+            st_a, queued_a = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
+            self.assertEqual(st_a, 202, queued_a)
+            self.assertTrue(a_in_flight.wait(timeout=10), "run A must reach the mock Rust server")
 
-        # A finishes first and runs its stale finally; it must not delete B's lock.
-        _wait_for(
-            lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 1,
-            timeout=10.0,
-            description="run A recorded",
-        )
-        st_c, err_c = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
-        self.assertEqual(st_c, 409, err_c)
-        self.assertEqual(err_c.get("error"), "already_running")
+            queued_b: dict[str, Any] | None = None
+            deadline = time.monotonic() + 10
+            while time.monotonic() < deadline:
+                st_b, queued_b = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
+                if st_b == 202:
+                    break
+                self.assertEqual(st_b, 409, queued_b)
+                self.assertEqual(queued_b.get("error"), "already_running")
+                time.sleep(0.05)
+            else:
+                self.fail(f"run B was not admitted after run A's lease expired: {queued_b}")
+            self.assertTrue(b_in_flight.wait(timeout=10), "run B must reach the mock Rust server")
 
-        # B completes cleanly and no third run was ever admitted.
-        _wait_for(
-            lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 2,
-            timeout=10.0,
-            description="run B recorded",
-        )
-        self.assertEqual(len(self.rust.received("POST", "/internal/routine-run")), 2)
+            a_release.set()
+            a_thread = self.rust.routine_run_threads[0]
+            a_thread.join(timeout=10)
+            self.assertFalse(a_thread.is_alive(), "run A mock response thread must finish")
+            _wait_for(
+                lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 1,
+                timeout=10.0,
+                description="run A recorded",
+            )
+            st_barrier, barrier = self.request("GET", "/api/hubbot/routines")
+            self.assertEqual(st_barrier, 200, barrier)
+
+            st_c, err_c = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+            self.assertEqual(st_c, 409, err_c)
+            self.assertEqual(err_c.get("error"), "already_running")
+
+            b_release.set()
+            b_thread = self.rust.routine_run_threads[1]
+            b_thread.join(timeout=10)
+            self.assertFalse(b_thread.is_alive(), "run B mock response thread must finish")
+            _wait_for(
+                lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 2,
+                timeout=10.0,
+                description="run B recorded",
+            )
+            self.assertEqual(len(self.rust.received("POST", "/internal/routine-run")), 2)
+            final_row = self.sqlite_one(
+                "SELECT run_count, last_status FROM hubbot_routines WHERE id = ?",
+                (routine_id,),
+            )
+            self.assertEqual(final_row, (2, "ok"))
+        finally:
+            a_release.set()
+            b_release.set()
+
 
 class RustSchedulerYieldTests(HubBotRustProxyTestCase):
     """Verify Bun timer yields when HUBBOT_RUNTIME=rust has a fresh Rust claim-due heartbeat."""

@@ -1477,7 +1477,7 @@ mod tests {
         task.abort();
     }
 
-    #[tokio::test]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn spawn_routine_scheduler_renews_leases_independently_while_routine_runs() {
         let llm = MockHttpServer::start(|_| MockResponse::json(openai_text("긴 루틴 완료"))).await;
         let llm_url = llm.url("/v1");
@@ -1485,14 +1485,22 @@ mod tests {
         let context_count = Arc::new(AtomicU64::new(0));
         let claim_count = Arc::new(AtomicU64::new(0));
         let record_run_count = Arc::new(AtomicU64::new(0));
+        let records_before_shutdown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let records_after_shutdown = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let shutdown_signaled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let renew_tokens_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (context_release_tx, context_release_rx) = tokio::sync::watch::channel(false);
         let broker = {
             let llm_url = llm_url.clone();
             let heartbeat_count = Arc::clone(&heartbeat_count);
             let context_count = Arc::clone(&context_count);
             let claim_count = Arc::clone(&claim_count);
             let record_run_count = Arc::clone(&record_run_count);
+            let records_before_shutdown = Arc::clone(&records_before_shutdown);
+            let records_after_shutdown = Arc::clone(&records_after_shutdown);
+            let shutdown_signaled = Arc::clone(&shutdown_signaled);
             let renew_tokens_seen = Arc::clone(&renew_tokens_seen);
+            let context_release_rx = context_release_rx.clone();
             MockHttpServer::start(move |request| {
                 match (request.method.as_str(), request.path.as_str()) {
                     ("POST", "/api/hubbot/internal/routines/claim-due") => {
@@ -1543,16 +1551,28 @@ mod tests {
                     }
                     ("GET", "/api/hubbot/internal/context") => {
                         context_count.fetch_add(1, Ordering::Relaxed);
-                        MockResponse::delayed(
-                            broker_context(&llm_url),
-                            Duration::from_millis(2_200),
-                        )
+                        let mut release_rx = context_release_rx.clone();
+                        tokio::task::block_in_place(|| {
+                            tokio::runtime::Handle::current().block_on(async {
+                                while !*release_rx.borrow() {
+                                    if release_rx.changed().await.is_err() {
+                                        break;
+                                    }
+                                }
+                            });
+                        });
+                        MockResponse::json(broker_context(&llm_url))
                     }
                     ("POST", "/api/hubbot/internal/post") => {
                         MockResponse::json(json!({"ok": true, "message_id": 961}))
                     }
                     ("POST", "/api/hubbot/internal/routines/61/record-run") => {
                         record_run_count.fetch_add(1, Ordering::Relaxed);
+                        if shutdown_signaled.load(Ordering::SeqCst) {
+                            records_after_shutdown.fetch_add(1, Ordering::SeqCst);
+                        } else {
+                            records_before_shutdown.fetch_add(1, Ordering::SeqCst);
+                        }
                         MockResponse::json(
                             json!({"ok": true, "routine": {"id": 61}, "run": {"status": "ok"}}),
                         )
@@ -1569,33 +1589,56 @@ mod tests {
 
         wait_for(
             || {
-                heartbeat_count.load(Ordering::Relaxed) >= 2
-                    && context_count.load(Ordering::Relaxed) >= 1
+                context_count.load(Ordering::Relaxed) >= 1
+                    && renew_tokens_seen
+                        .lock()
+                        .expect("renew tokens lock")
+                        .iter()
+                        .any(|token| token == "claim-token-61")
             },
-            "heartbeat to continue while routine execution is blocked in context fetch",
+            "mock context gate to be entered and renewal heartbeat to carry claim-token-61",
         )
         .await;
-        wait_for(
-            || {
-                renew_tokens_seen
-                    .lock()
-                    .expect("renew tokens lock")
-                    .iter()
-                    .any(|token| token == "claim-token-61")
-            },
-            "renewal heartbeat to carry routine 61's claim token during execution",
-        )
-        .await;
-        let heartbeats_while_running = heartbeat_count.load(Ordering::Relaxed);
-        let _ = shutdown_tx.send(true);
+        assert_eq!(
+            record_run_count.load(Ordering::Relaxed),
+            0,
+            "routine 61 must still be blocked on the mock context gate"
+        );
+
+        shutdown_signaled.store(true, Ordering::SeqCst);
+        shutdown_tx
+            .send(true)
+            .expect("scheduler shutdown receiver is alive");
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        context_release_tx
+            .send(true)
+            .expect("mock context gate receiver is alive");
+
         timeout(Duration::from_secs(6), handle)
             .await
             .expect("scheduler shuts down after in-flight routine records cleanly")
             .expect("scheduler task joins");
 
         assert!(
-            heartbeats_while_running >= 2,
+            heartbeat_count.load(Ordering::Relaxed) >= 2,
             "lease heartbeat must not be starved by a running routine"
+        );
+        assert_eq!(
+            records_before_shutdown.load(Ordering::SeqCst),
+            0,
+            "no record-run may arrive before shutdown is signaled"
+        );
+        assert_eq!(
+            records_after_shutdown.load(Ordering::SeqCst),
+            1,
+            "exactly one record-run must arrive after shutdown is signaled"
+        );
+        assert_eq!(
+            record_run_count.load(Ordering::Relaxed),
+            1,
+            "exactly one record-run must occur for routine 61"
         );
         assert_eq!(
             claim_count.load(Ordering::Relaxed),
@@ -1606,12 +1649,6 @@ mod tests {
         assert!(
             seen_tokens.iter().any(|token| token == "claim-token-61"),
             "a renewal heartbeat must carry routine 61's claim token while it executes: {seen_tokens:?}"
-        );
-        drop(seen_tokens);
-        assert_eq!(
-            record_run_count.load(Ordering::Relaxed),
-            1,
-            "exactly one record-run must occur for routine 61 after cancellation"
         );
     }
 }
