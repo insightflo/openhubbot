@@ -1,3 +1,4 @@
+use crate::llm::{UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -173,6 +174,8 @@ pub struct HubBotJobRecord {
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<UsageReceipt>,
 }
 
 impl HubBotJobRecord {
@@ -616,10 +619,46 @@ pub struct HubBotJobReport {
 }
 
 /// Result produced by a job executor: a concise user-visible summary or an
-/// operator-safe failure string.
+/// operator-safe failure string. This legacy shape is deliberately preserved
+/// inside the receipt-aware outcome so existing executors remain compatible.
 pub type JobExecutionResult = Result<String, String>;
+
+/// Receipt-aware internal job execution outcome.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobExecutionOutcome {
+    pub result: JobExecutionResult,
+    pub receipt: Option<UsageReceipt>,
+}
+
+impl JobExecutionOutcome {
+    pub fn from_result(result: JobExecutionResult) -> Self {
+        Self {
+            result,
+            receipt: None,
+        }
+    }
+}
+
+/// Clean adapter implemented by both legacy `Result<String, String>` executor
+/// outputs and already receipt-aware outcomes.
+pub trait IntoJobExecutionOutcome {
+    fn into_job_execution_outcome(self) -> JobExecutionOutcome;
+}
+
+impl IntoJobExecutionOutcome for JobExecutionResult {
+    fn into_job_execution_outcome(self) -> JobExecutionOutcome {
+        JobExecutionOutcome::from_result(self)
+    }
+}
+
+impl IntoJobExecutionOutcome for JobExecutionOutcome {
+    fn into_job_execution_outcome(self) -> JobExecutionOutcome {
+        self
+    }
+}
+
 /// Boxed executor future stored behind the object-safe executor trait.
-pub type JobExecutionFuture = Pin<Box<dyn Future<Output = JobExecutionResult> + Send + 'static>>;
+pub type JobExecutionFuture = Pin<Box<dyn Future<Output = JobExecutionOutcome> + Send + 'static>>;
 
 /// Object-safe asynchronous job executor. The receiver is the job's live
 /// mid-flight steering channel; the token is independent per job.
@@ -632,13 +671,14 @@ pub trait JobExecutor: Send + Sync + 'static {
     ) -> JobExecutionFuture;
 }
 
-impl<F, Fut> JobExecutor for F
+impl<F, Fut, O> JobExecutor for F
 where
     F: Fn(HubBotJobRecord, CancellationToken, mpsc::Receiver<String>) -> Fut
         + Send
         + Sync
         + 'static,
-    Fut: Future<Output = JobExecutionResult> + Send + 'static,
+    Fut: Future<Output = O> + Send + 'static,
+    O: IntoJobExecutionOutcome + Send + 'static,
 {
     fn execute(
         &self,
@@ -646,7 +686,8 @@ where
         cancellation: CancellationToken,
         steering: mpsc::Receiver<String>,
     ) -> JobExecutionFuture {
-        Box::pin((self)(job, cancellation, steering))
+        let future = (self)(job, cancellation, steering);
+        Box::pin(async move { future.await.into_job_execution_outcome() })
     }
 }
 
@@ -774,7 +815,7 @@ impl PoolInner {
         }
     }
 
-    fn finish_from_executor(self: &Arc<Self>, id: i64, outcome: JobExecutionResult) {
+    fn finish_from_executor(self: &Arc<Self>, id: i64, outcome: JobExecutionOutcome) {
         let token_cancelled = self
             .lock_running()
             .get(&id)
@@ -784,17 +825,22 @@ impl PoolInner {
                 reason: "job cancelled".to_owned(),
             }
         } else {
-            match outcome {
+            match outcome.result {
                 Ok(summary) => TerminalOutcome::Completed { summary },
                 Err(error) => TerminalOutcome::Failed { error },
             }
         };
-        if let Err(error) = self.settle_job(id, terminal) {
+        if let Err(error) = self.settle_job(id, terminal, outcome.receipt) {
             tracing::error!(job_id = id, error = %error, "failed to settle HubBot job");
         }
     }
 
-    fn settle_job(self: &Arc<Self>, id: i64, terminal: TerminalOutcome) -> Result<bool, JobsError> {
+    fn settle_job(
+        self: &Arc<Self>,
+        id: i64,
+        terminal: TerminalOutcome,
+        receipt: Option<UsageReceipt>,
+    ) -> Result<bool, JobsError> {
         let now = Utc::now();
         {
             let conn = self.lock_db();
@@ -806,12 +852,35 @@ impl PoolInner {
                 return Ok(false);
             }
             let (status, result_summary, error) = terminal.parts();
-            conn.execute(
+            let receipt = receipt.map(normalize_usage_receipt);
+            let receipt_values = receipt_sql_values(receipt.as_ref());
+            let updated = conn.execute(
                 "UPDATE hubbot_jobs
-                 SET status = ?, result_summary = ?, error = ?, finished_at = ?
-                 WHERE id = ?",
-                params![status.as_str(), result_summary, error, format_time(now), id],
+                 SET status = ?, result_summary = ?, error = ?, finished_at = ?,
+                     input_tokens = ?, output_tokens = ?, total_tokens = ?,
+                     tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
+                     cost_usd = ?, cost_status = ?
+                 WHERE id = ? AND status IN ('queued','running')",
+                params![
+                    status.as_str(),
+                    result_summary,
+                    error,
+                    format_time(now),
+                    receipt_values.input_tokens,
+                    receipt_values.output_tokens,
+                    receipt_values.total_tokens,
+                    receipt_values.tool_calls,
+                    receipt_values.duration_ms,
+                    receipt_values.provider,
+                    receipt_values.model,
+                    receipt_values.cost_usd,
+                    receipt_values.cost_status,
+                    id,
+                ],
             )?;
+            if updated == 0 {
+                return Ok(false);
+            }
         }
         self.lock_running().remove(&id);
 
@@ -1048,12 +1117,15 @@ impl WorkSessionPool {
     /// Adopt an already detached foreground work turn. The supplied token
     /// remains the turn's independent cancellation handle; the join handle is
     /// monitored so normal reporting, batching, and crash recovery still work.
-    pub fn register_detached(
+    pub fn register_detached<O>(
         &self,
         mut input: HubBotJobInput,
         token: CancellationToken,
-        handle: JoinHandle<JobExecutionResult>,
-    ) -> Result<HubBotJobRecord, JobsError> {
+        handle: JoinHandle<O>,
+    ) -> Result<HubBotJobRecord, JobsError>
+    where
+        O: IntoJobExecutionOutcome + Send + 'static,
+    {
         input.kind = HubBotJobKind::DetachedTurn;
         validate_input(&input)?;
         let id = {
@@ -1072,8 +1144,10 @@ impl WorkSessionPool {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             let outcome = match handle.await {
-                Ok(outcome) => outcome,
-                Err(error) => Err(format!("detached job join failure: {error}")),
+                Ok(outcome) => outcome.into_job_execution_outcome(),
+                Err(error) => JobExecutionOutcome::from_result(Err(format!(
+                    "detached job join failure: {error}"
+                ))),
             };
             inner.finish_from_executor(id, outcome);
         });
@@ -1102,7 +1176,7 @@ impl WorkSessionPool {
 
     /// Finish a synchronous tracked routine job directly in SQLite without
     /// calling `settle_job` so the pool's `on_report` chat auto-post callback
-    /// is never triggered.
+    /// is never triggered. This legacy entry point has no usage receipt.
     pub fn finish_sync_routine_job(
         &self,
         id: i64,
@@ -1110,6 +1184,30 @@ impl WorkSessionPool {
         result_summary: Option<&str>,
         error: Option<&str>,
         reply_message_id: Option<i64>,
+    ) -> Result<HubBotJobRecord, JobsError> {
+        self.finish_sync_routine_job_with_receipt(
+            id,
+            ok,
+            result_summary,
+            error,
+            reply_message_id,
+            None,
+        )
+    }
+
+    /// Receipt-aware synchronous routine settlement. The terminal update is
+    /// deliberately guarded by the active-status predicate so a late finish or
+    /// drop cleanup can never overwrite a row that was already settled or
+    /// cancelled. Terminal rows are returned unchanged; only a genuinely
+    /// missing id is `NotFound`.
+    pub fn finish_sync_routine_job_with_receipt(
+        &self,
+        id: i64,
+        ok: bool,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+        reply_message_id: Option<i64>,
+        receipt: Option<UsageReceipt>,
     ) -> Result<HubBotJobRecord, JobsError> {
         let status = if ok {
             HubBotJobStatus::Completed
@@ -1119,22 +1217,37 @@ impl WorkSessionPool {
         let finished_at = format_time(Utc::now());
         {
             let conn = self.inner.lock_db();
+            let receipt = receipt.map(normalize_usage_receipt);
+            let receipt_values = receipt_sql_values(receipt.as_ref());
             let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = ?, progress_detail = NULL, result_summary = ?, error = ?,
-                     reply_message_id = ?, finished_at = ?
-                 WHERE id = ?",
+                     reply_message_id = ?, finished_at = ?,
+                     input_tokens = ?, output_tokens = ?, total_tokens = ?,
+                     tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
+                     cost_usd = ?, cost_status = ?
+                 WHERE id = ? AND status IN ('queued','running')",
                 params![
                     status.as_str(),
                     result_summary,
                     error,
                     reply_message_id,
                     finished_at,
+                    receipt_values.input_tokens,
+                    receipt_values.output_tokens,
+                    receipt_values.total_tokens,
+                    receipt_values.tool_calls,
+                    receipt_values.duration_ms,
+                    receipt_values.provider,
+                    receipt_values.model,
+                    receipt_values.cost_usd,
+                    receipt_values.cost_status,
                     id,
                 ],
             )?;
             if updated == 0 {
-                return Err(JobsError::NotFound(id));
+                drop(conn);
+                return self.inner.require_job(id);
             }
         }
         self.inner.require_job(id)
@@ -1216,7 +1329,7 @@ impl WorkSessionPool {
             .unwrap_or("cancelled by operator")
             .to_owned();
         self.inner
-            .settle_job(id, TerminalOutcome::Cancelled { reason })?;
+            .settle_job(id, TerminalOutcome::Cancelled { reason }, None)?;
         self.inner.require_job(id)
     }
 
@@ -2005,6 +2118,68 @@ fn tool_spill_from_row(row: &Row<'_>) -> rusqlite::Result<ToolSpill> {
     })
 }
 
+#[derive(Default)]
+struct ReceiptSqlValues {
+    input_tokens: Option<i64>,
+    output_tokens: Option<i64>,
+    total_tokens: Option<i64>,
+    tool_calls: Option<i64>,
+    duration_ms: Option<i64>,
+    provider: Option<String>,
+    model: Option<String>,
+    cost_usd: Option<f64>,
+    cost_status: Option<String>,
+}
+
+fn sqlite_u64(value: Option<u64>) -> Option<i64> {
+    value.map(|value| i64::try_from(value).unwrap_or(i64::MAX))
+}
+
+fn sqlite_u32(value: Option<u32>) -> Option<i64> {
+    value.map(i64::from)
+}
+
+fn receipt_sql_values(receipt: Option<&UsageReceipt>) -> ReceiptSqlValues {
+    let Some(receipt) = receipt else {
+        return ReceiptSqlValues::default();
+    };
+    ReceiptSqlValues {
+        input_tokens: sqlite_u64(receipt.input_tokens),
+        output_tokens: sqlite_u64(receipt.output_tokens),
+        total_tokens: sqlite_u64(receipt.total_tokens),
+        tool_calls: sqlite_u32(Some(receipt.tool_calls)),
+        duration_ms: sqlite_u64(Some(receipt.duration_ms)),
+        provider: receipt.provider.clone(),
+        model: receipt.model.clone(),
+        cost_usd: receipt.cost_usd,
+        cost_status: Some(receipt.cost_status.clone()),
+    }
+}
+
+fn ensure_usage_receipt_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_jobs)")?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    const COLUMNS: [(&str, &str); 9] = [
+        ("input_tokens", "input_tokens INTEGER"),
+        ("output_tokens", "output_tokens INTEGER"),
+        ("total_tokens", "total_tokens INTEGER"),
+        ("tool_calls", "tool_calls INTEGER"),
+        ("duration_ms", "duration_ms INTEGER"),
+        ("provider", "provider TEXT"),
+        ("model", "model TEXT"),
+        ("cost_usd", "cost_usd REAL"),
+        ("cost_status", "cost_status TEXT"),
+    ];
+    for (name, definition) in COLUMNS {
+        if !existing.contains(name) {
+            conn.execute_batch(&format!("ALTER TABLE hubbot_jobs ADD COLUMN {definition}"))?;
+        }
+    }
+    Ok(())
+}
+
 fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS hubbot_jobs (
@@ -2084,7 +2259,8 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             bot_id TEXT PRIMARY KEY,
             min_retained_report_id INTEGER NOT NULL
         );",
-    )
+    )?;
+    ensure_usage_receipt_columns(conn)
 }
 
 fn validate_input(input: &HubBotJobInput) -> Result<(), JobsError> {
@@ -2176,7 +2352,9 @@ fn query_records(
 
 const JOB_SELECT: &str = "SELECT id, batch_id, title, prompt, kind, source_room_id,
     requested_by, allow_safe_outreach, status, progress_detail, steering_notes_json,
-    result_summary, error, reply_message_id, created_at, started_at, finished_at
+    result_summary, error, reply_message_id, created_at, started_at, finished_at,
+    input_tokens, output_tokens, total_tokens, tool_calls, duration_ms,
+    provider, model, cost_usd, cost_status
     FROM hubbot_jobs";
 
 fn record_from_row(row: &Row<'_>) -> Result<HubBotJobRecord, rusqlite::Error> {
@@ -2187,6 +2365,39 @@ fn record_from_row(row: &Row<'_>) -> Result<HubBotJobRecord, rusqlite::Error> {
     let created_at: String = row.get("created_at")?;
     let started_at: Option<String> = row.get("started_at")?;
     let finished_at: Option<String> = row.get("finished_at")?;
+    let input_tokens_raw: Option<i64> = row.get("input_tokens")?;
+    let output_tokens_raw: Option<i64> = row.get("output_tokens")?;
+    let total_tokens_raw: Option<i64> = row.get("total_tokens")?;
+    let tool_calls_raw: Option<i64> = row.get("tool_calls")?;
+    let duration_ms_raw: Option<i64> = row.get("duration_ms")?;
+    let provider: Option<String> = row.get("provider")?;
+    let model: Option<String> = row.get("model")?;
+    let cost_usd: Option<f64> = row.get("cost_usd")?;
+    let cost_status: Option<String> = row.get("cost_status")?;
+    let all_usage_columns_null = input_tokens_raw.is_none()
+        && output_tokens_raw.is_none()
+        && total_tokens_raw.is_none()
+        && tool_calls_raw.is_none()
+        && duration_ms_raw.is_none()
+        && provider.is_none()
+        && model.is_none()
+        && cost_usd.is_none()
+        && cost_status.is_none();
+    let receipt = if all_usage_columns_null {
+        None
+    } else {
+        Some(normalize_usage_receipt(UsageReceipt {
+            input_tokens: sql_u64(input_tokens_raw)?,
+            output_tokens: sql_u64(output_tokens_raw)?,
+            total_tokens: sql_u64(total_tokens_raw)?,
+            tool_calls: sql_u32(tool_calls_raw)?.unwrap_or(0),
+            duration_ms: sql_u64(duration_ms_raw)?.unwrap_or(0),
+            provider,
+            model,
+            cost_usd,
+            cost_status: cost_status.unwrap_or_else(|| "unknown".to_owned()),
+        }))
+    };
     Ok(HubBotJobRecord {
         id: row.get("id")?,
         batch_id: row.get("batch_id")?,
@@ -2211,7 +2422,36 @@ fn record_from_row(row: &Row<'_>) -> Result<HubBotJobRecord, rusqlite::Error> {
             .map(|value| parse_time(&value))
             .transpose()
             .map_err(invalid_sql_data)?,
+        receipt,
     })
+}
+
+fn sql_u64(value: Option<i64>) -> Result<Option<u64>, rusqlite::Error> {
+    value
+        .map(|value| {
+            u64::try_from(value).map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Integer,
+                    format!("negative SQLite usage counter: {value}").into(),
+                )
+            })
+        })
+        .transpose()
+}
+
+fn sql_u32(value: Option<i64>) -> Result<Option<u32>, rusqlite::Error> {
+    value
+        .map(|value| {
+            u32::try_from(value).map_err(|_| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Integer,
+                    format!("invalid SQLite tool-call counter: {value}").into(),
+                )
+            })
+        })
+        .transpose()
 }
 
 fn invalid_sql_data(error: JobsError) -> rusqlite::Error {
@@ -2725,6 +2965,7 @@ mod tests {
             created_at: now,
             started_at: Some(now),
             finished_at: Some(now),
+            receipt: None,
         };
         assert!(format_jobs_context_block(std::slice::from_ref(&job)).contains("#7"));
         assert!(format_job_start_ack(&job).contains("#7"));
@@ -2752,6 +2993,7 @@ mod tests {
             created_at: now,
             started_at: Some(now),
             finished_at: Some(now),
+            receipt: None,
         };
         let completed = base(
             HubBotJobKind::DetachedTurn,
@@ -3779,5 +4021,427 @@ mod tests {
             .expect("beta watermark");
         assert_eq!(alpha_watermark, 1);
         assert_eq!(beta_watermark, 3);
+    }
+
+    fn sample_usage_receipt() -> UsageReceipt {
+        UsageReceipt {
+            input_tokens: Some(11),
+            output_tokens: Some(7),
+            total_tokens: Some(18),
+            tool_calls: 2,
+            duration_ms: 321,
+            provider: Some("openai".to_owned()),
+            model: Some("test-model".to_owned()),
+            cost_usd: None,
+            cost_status: "unknown".to_owned(),
+        }
+    }
+
+    fn usage_column_names(conn: &Connection) -> HashSet<String> {
+        let mut statement = conn
+            .prepare("PRAGMA table_info(hubbot_jobs)")
+            .expect("prepare table info");
+        statement
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("query table info")
+            .collect::<Result<HashSet<_>, _>>()
+            .expect("collect table info")
+    }
+
+    fn assert_usage_columns_present(conn: &Connection) {
+        let columns = usage_column_names(conn);
+        for column in [
+            "input_tokens",
+            "output_tokens",
+            "total_tokens",
+            "tool_calls",
+            "duration_ms",
+            "provider",
+            "model",
+            "cost_usd",
+            "cost_status",
+        ] {
+            assert!(columns.contains(column), "missing column {column}");
+        }
+    }
+
+    fn create_populated_pre_s6_db(path: &std::path::Path, partial_columns: bool) -> i64 {
+        let conn = Connection::open(path).expect("open pre-S6 db");
+        conn.execute_batch(
+            "CREATE TABLE hubbot_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                batch_id TEXT,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                kind TEXT NOT NULL CHECK(kind IN ('background','detached_turn','routine')),
+                source_room_id TEXT,
+                requested_by TEXT,
+                allow_safe_outreach INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL CHECK(status IN ('queued','running','completed','failed','cancelled')),
+                progress_detail TEXT,
+                steering_notes_json TEXT NOT NULL DEFAULT '[]',
+                result_summary TEXT,
+                error TEXT,
+                reply_message_id INTEGER,
+                created_at TEXT NOT NULL,
+                started_at TEXT,
+                finished_at TEXT
+            );
+            CREATE INDEX idx_hubbot_jobs_status_id ON hubbot_jobs(status, id);
+            CREATE INDEX idx_hubbot_jobs_batch_id ON hubbot_jobs(batch_id, id);
+            CREATE INDEX idx_hubbot_jobs_created_at ON hubbot_jobs(created_at);",
+        )
+        .expect("create pre-S6 schema");
+        if partial_columns {
+            // Simulate an interrupted earlier upgrade: two of the nine receipt
+            // columns exist, while the remaining seven still need individual
+            // ADD COLUMN statements.
+            conn.execute_batch(
+                "ALTER TABLE hubbot_jobs ADD COLUMN input_tokens INTEGER;
+                 ALTER TABLE hubbot_jobs ADD COLUMN cost_status TEXT;",
+            )
+            .expect("create partial upgrade state");
+        }
+        let now = format_time(Utc::now());
+        conn.execute(
+            "INSERT INTO hubbot_jobs (
+                batch_id, title, prompt, kind, source_room_id, requested_by,
+                allow_safe_outreach, status, progress_detail, steering_notes_json,
+                result_summary, error, reply_message_id, created_at, started_at, finished_at
+             ) VALUES (NULL, 'legacy job', 'legacy prompt', 'background', NULL, NULL,
+                       0, 'completed', NULL, '[]', 'legacy result', NULL, NULL, ?, ?, ?)",
+            params![now, now, now],
+        )
+        .expect("insert pre-S6 row");
+        conn.last_insert_rowid()
+    }
+
+    fn assert_job_indexes_exist(conn: &Connection) {
+        for index in [
+            "idx_hubbot_jobs_status_id",
+            "idx_hubbot_jobs_batch_id",
+            "idx_hubbot_jobs_created_at",
+        ] {
+            let count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?",
+                    params![index],
+                    |row| row.get(0),
+                )
+                .expect("count index");
+            assert_eq!(count, 1, "missing index {index}");
+        }
+    }
+
+    #[test]
+    fn sqlite_upgrade_gate_fresh_db_double_init_and_receipt_roundtrip() {
+        let db = TestDb::new();
+        {
+            let (pool, _) = pool_with_reports(&db, 1);
+            let conn = pool.inner.lock_db();
+            assert_usage_columns_present(&conn);
+            assert_job_indexes_exist(&conn);
+        }
+
+        let receipt = sample_usage_receipt();
+        let job_id = {
+            let (pool, _) = pool_with_reports(&db, 1);
+            {
+                let conn = pool.inner.lock_db();
+                assert_usage_columns_present(&conn);
+            }
+            let job = pool
+                .begin_sync_routine_job(HubBotJobInput::background("receipt", "prompt"))
+                .expect("begin sync routine");
+            let finished = pool
+                .finish_sync_routine_job_with_receipt(
+                    job.id,
+                    true,
+                    Some("done"),
+                    None,
+                    None,
+                    Some(receipt.clone()),
+                )
+                .expect("finish with receipt");
+            assert_eq!(finished.receipt, Some(receipt.clone()));
+            job.id
+        };
+
+        let (reopened, _) = pool_with_reports(&db, 1);
+        let persisted = reopened
+            .get_job(job_id)
+            .expect("get reopened job")
+            .expect("persisted job");
+        assert_eq!(persisted.receipt, Some(receipt));
+        let conn = reopened.inner.lock_db();
+        assert_usage_columns_present(&conn);
+        assert_job_indexes_exist(&conn);
+    }
+
+    #[test]
+    fn sqlite_upgrade_gate_populated_pre_s6_db_preserves_legacy_rows_and_indexes() {
+        let db = TestDb::new();
+        let legacy_id = create_populated_pre_s6_db(&db.path, false);
+
+        {
+            let (pool, _) = pool_with_reports(&db, 1);
+            let legacy = pool
+                .get_job(legacy_id)
+                .expect("read legacy")
+                .expect("legacy row");
+            assert_eq!(legacy.title, "legacy job");
+            assert_eq!(legacy.result_summary.as_deref(), Some("legacy result"));
+            assert_eq!(
+                legacy.receipt, None,
+                "all-NULL pre-S6 usage columns must never become fabricated zeros"
+            );
+            let conn = pool.inner.lock_db();
+            assert_usage_columns_present(&conn);
+            assert_job_indexes_exist(&conn);
+        }
+
+        // A second initialization must be a no-op rather than failing on an
+        // already-existing column or disturbing the pre-S6 row.
+        let (reopened, _) = pool_with_reports(&db, 1);
+        let legacy = reopened
+            .get_job(legacy_id)
+            .expect("read legacy after double init")
+            .expect("legacy row");
+        assert_eq!(legacy.receipt, None);
+        assert_eq!(legacy.status, HubBotJobStatus::Completed);
+
+        let receipt = sample_usage_receipt();
+        let new_job = reopened
+            .begin_sync_routine_job(HubBotJobInput::background("new receipt", "prompt"))
+            .expect("begin new job");
+        reopened
+            .finish_sync_routine_job_with_receipt(
+                new_job.id,
+                false,
+                None,
+                Some("partial failure"),
+                None,
+                Some(receipt.clone()),
+            )
+            .expect("finish new job");
+        drop(reopened);
+
+        let (final_pool, _) = pool_with_reports(&db, 1);
+        let new_row = final_pool
+            .get_job(new_job.id)
+            .expect("read new row")
+            .expect("new row");
+        assert_eq!(new_row.receipt, Some(receipt));
+        assert_eq!(new_row.status, HubBotJobStatus::Failed);
+        let legacy_after_reopen = final_pool
+            .get_job(legacy_id)
+            .expect("read legacy after reopen")
+            .expect("legacy row");
+        assert_eq!(legacy_after_reopen.receipt, None);
+    }
+
+    #[test]
+    fn sqlite_upgrade_gate_partially_upgraded_db_adds_only_missing_columns() {
+        let db = TestDb::new();
+        let legacy_id = create_populated_pre_s6_db(&db.path, true);
+
+        {
+            let (pool, _) = pool_with_reports(&db, 1);
+            let conn = pool.inner.lock_db();
+            assert_usage_columns_present(&conn);
+        }
+        let (reopened, _) = pool_with_reports(&db, 1);
+        let legacy = reopened
+            .get_job(legacy_id)
+            .expect("read partial legacy")
+            .expect("legacy row");
+        assert_eq!(legacy.receipt, None);
+        let conn = reopened.inner.lock_db();
+        assert_usage_columns_present(&conn);
+        assert_job_indexes_exist(&conn);
+    }
+
+    #[test]
+    fn sync_routine_terminal_rows_are_never_overwritten_by_late_finish() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let first_receipt = sample_usage_receipt();
+        let mut second_receipt = sample_usage_receipt();
+        second_receipt.total_tokens = Some(999);
+
+        let job = pool
+            .begin_sync_routine_job(HubBotJobInput::background("terminal", "prompt"))
+            .expect("begin");
+        let completed = pool
+            .finish_sync_routine_job_with_receipt(
+                job.id,
+                true,
+                Some("first terminal summary"),
+                None,
+                None,
+                Some(first_receipt.clone()),
+            )
+            .expect("first finish");
+        let late = pool
+            .finish_sync_routine_job_with_receipt(
+                job.id,
+                false,
+                None,
+                Some("late failure must not overwrite"),
+                None,
+                Some(second_receipt),
+            )
+            .expect("late finish returns terminal row");
+        assert_eq!(late.status, HubBotJobStatus::Completed);
+        assert_eq!(
+            late.result_summary.as_deref(),
+            Some("first terminal summary")
+        );
+        assert_eq!(late.error, None);
+        assert_eq!(late.receipt, Some(first_receipt));
+        assert_eq!(late.finished_at, completed.finished_at);
+    }
+
+    #[test]
+    fn sync_routine_cancelled_rows_keep_precedence_and_emit_no_second_report() {
+        let db = TestDb::new();
+        let (pool, captured) = pool_with_reports(&db, 1);
+        let job = pool
+            .begin_sync_routine_job(HubBotJobInput::background("cancelled", "prompt"))
+            .expect("begin");
+        let cancelled = pool
+            .cancel_job(job.id, Some("operator cancellation"))
+            .expect("cancel");
+        assert_eq!(cancelled.status, HubBotJobStatus::Cancelled);
+        let report_count_after_cancel = reports(&captured).len();
+
+        let late = pool
+            .finish_sync_routine_job_with_receipt(
+                job.id,
+                false,
+                None,
+                Some("late routine failure"),
+                None,
+                Some(sample_usage_receipt()),
+            )
+            .expect("late finish");
+        assert_eq!(late.status, HubBotJobStatus::Cancelled);
+        assert_eq!(late.error.as_deref(), Some("operator cancellation"));
+        assert_eq!(
+            late.receipt, None,
+            "late receipt must not overwrite cancelled terminal row"
+        );
+        assert_eq!(
+            reports(&captured).len(),
+            report_count_after_cancel,
+            "late synchronous finish must not emit a second chat report"
+        );
+    }
+
+    #[test]
+    fn sync_routine_receipt_cost_matrix_survives_persistence_normalized() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+
+        for (status, cost, expected_cost) in [
+            ("known", Some(0.0), Some(0.0)),
+            ("known", Some(1.25), Some(1.25)),
+            ("unknown", None, None),
+            ("unknown", Some(0.0), None),
+            ("unknown", Some(1.25), None),
+            ("known", None, None),
+        ] {
+            let mut receipt = sample_usage_receipt();
+            receipt.cost_status = status.to_owned();
+            receipt.cost_usd = cost;
+            let job = pool
+                .begin_sync_routine_job(HubBotJobInput::background("cost matrix", "prompt"))
+                .expect("begin cost matrix job");
+            let finished = pool
+                .finish_sync_routine_job_with_receipt(
+                    job.id,
+                    true,
+                    Some("done"),
+                    None,
+                    None,
+                    Some(receipt),
+                )
+                .expect("finish cost matrix job");
+            let persisted = finished.receipt.expect("persisted receipt");
+            if let Some(expected) = expected_cost {
+                assert_eq!(persisted.cost_status, "known");
+                assert_eq!(persisted.cost_usd, Some(expected));
+            } else {
+                assert_eq!(persisted.cost_status, "unknown", "{status}/{cost:?}");
+                assert_eq!(persisted.cost_usd, None, "{status}/{cost:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn receipt_aware_executor_outcomes_persist_success_and_partial_failure_usage() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 2);
+        let success_receipt = sample_usage_receipt();
+        let success_receipt_executor = success_receipt.clone();
+        let success = pool
+            .enqueue(
+                HubBotJobInput::background("receipt success", "prompt"),
+                move |_job, _token, _rx| {
+                    let receipt = success_receipt_executor.clone();
+                    async move {
+                        JobExecutionOutcome {
+                            result: Ok("completed".to_owned()),
+                            receipt: Some(receipt),
+                        }
+                    }
+                },
+            )
+            .expect("enqueue success");
+
+        let mut failure_receipt = sample_usage_receipt();
+        failure_receipt.total_tokens = Some(5);
+        failure_receipt.tool_calls = 1;
+        let failure_receipt_executor = failure_receipt.clone();
+        let failure = pool
+            .enqueue(
+                HubBotJobInput::background("receipt failure", "prompt"),
+                move |_job, _token, _rx| {
+                    let receipt = failure_receipt_executor.clone();
+                    async move {
+                        JobExecutionOutcome {
+                            result: Err("failed after one billed round".to_owned()),
+                            receipt: Some(receipt),
+                        }
+                    }
+                },
+            )
+            .expect("enqueue failure");
+
+        wait_until(|| {
+            pool.get_job(success.id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.status.is_terminal())
+                && pool
+                    .get_job(failure.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|job| job.status.is_terminal())
+        })
+        .await;
+
+        let success_row = pool
+            .get_job(success.id)
+            .expect("success row query")
+            .expect("success row");
+        assert_eq!(success_row.status, HubBotJobStatus::Completed);
+        assert_eq!(success_row.receipt, Some(success_receipt));
+        let failure_row = pool
+            .get_job(failure.id)
+            .expect("failure row query")
+            .expect("failure row");
+        assert_eq!(failure_row.status, HubBotJobStatus::Failed);
+        assert_eq!(failure_row.receipt, Some(failure_receipt));
     }
 }
