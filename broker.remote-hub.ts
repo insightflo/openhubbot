@@ -7538,6 +7538,34 @@ function planObjectThreadMessage(input: {
   return { mode: "note", info, targetId: humanTargetId };
 }
 
+type ObjectThreadMessagePlan = Exclude<ReturnType<typeof planObjectThreadMessage>, { mode: "none" }>;
+
+function deliverObjectThreadMessagePlan(input: {
+  plan: ObjectThreadMessagePlan;
+  fromId: string;
+  fromAlias: string | null;
+  fromKind: string;
+  text: string;
+  attachments: AttachmentRef[];
+  roomId: string | null;
+  replyToId: number | null;
+}): { mode: "note"; messageId: number; targetId: string } | { mode: "send"; sent: { id: number; to_id: string; to_alias: string | null }[] } {
+  if (input.plan.mode === "note") {
+    const targetId = input.plan.targetId;
+    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId);
+    notifyMessage(targetId, messageId);
+    return { mode: "note", messageId, targetId };
+  }
+  const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
+  for (const targetId of input.plan.targetIds) {
+    const targetPeer = targetId === "dashboard" ? null : getPeer(targetId);
+    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId);
+    notifyMessage(targetId, messageId);
+    sent.push({ id: messageId, to_id: targetId, to_alias: targetPeer?.alias ?? (targetId === "dashboard" ? "Dashboard" : null) });
+  }
+  return { mode: "send", sent };
+}
+
 function insertObjectThreadActivityForMessage(messageId: number): void {
   const row = db.query("SELECT id, room_id, from_id, text FROM messages WHERE id = ?").get(messageId) as
     | { id: number; room_id: string | null; from_id: string; text: string }
@@ -9341,7 +9369,8 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
     }
   }
   broadcastSnapshot();
-  const updated = toTaskPublic(updatedRow);
+  const finalRow = getTaskById(id) ?? updatedRow;
+  const updated = toTaskPublic(finalRow);
   syncHubBotMissionsForTask(id, status, finalLatest);
   if (existing.status !== "review" && status === "review" && actor !== "dashboard") {
     const actorPeer = resolvePeer(actor);
@@ -12319,6 +12348,7 @@ function insertMessageRow(fromId: string, toId: string, text: string, fromAlias:
   return messageId;
 }
 
+
 function insertSettledMessageRow(
   fromId: string,
   toId: string,
@@ -14408,6 +14438,9 @@ function handleSendMessage(
     } else {
       return { ok: false, error: "to_id is required when reply target cannot be resolved" };
     }
+  }
+  if (!hubBotRoomCandidate && roomId && parseObjectThreadRoomId(roomId)) {
+    return handleSendMessage({ ...body, to_id: effectiveToId, room_id: roomId });
   }
   if (!effectiveToId) {
     return { ok: false, error: "to_id is required" };
@@ -21166,6 +21199,54 @@ async function route(req: Request, url: URL): Promise<Response> {
               }
             } else {
               throw new RequestValidationError("to_id and text must be strings");
+            }
+          }
+          if (!requestedRoomId && roomId && parseObjectThreadRoomId(roomId)) {
+            const inferredObjectPlan = planObjectThreadMessage({
+              roomId,
+              requestedTargetIds: effectiveToId ? [effectiveToId] : [],
+              senderId: fromId,
+              senderPeer: objectSenderPeer,
+            });
+            if (inferredObjectPlan.mode !== "none") {
+              const delivered = deliverObjectThreadMessagePlan({
+                plan: inferredObjectPlan,
+                fromId,
+                fromAlias,
+                fromKind,
+                text: body.text,
+                attachments,
+                roomId,
+                replyToId,
+              });
+              if (delivered.mode === "note") {
+                return Response.json({
+                  ok: true,
+                  id: delivered.messageId,
+                  from_id: fromId,
+                  from_alias: fromAlias,
+                  to_id: delivered.targetId,
+                  room_id: roomId,
+                  reply_to_id: replyToId,
+                  object_note: true,
+                  object_key: inferredObjectPlan.info.roomId,
+                }, { status: 201 });
+              }
+              const sent = delivered.sent;
+              const first = sent[0];
+              if (sent.length === 1 && first) {
+                return Response.json({
+                  ok: true,
+                  id: first.id,
+                  from_id: fromId,
+                  from_alias: fromAlias,
+                  to_id: first.to_id,
+                  to_alias: first.to_alias,
+                  room_id: roomId,
+                  reply_to_id: replyToId,
+                }, { status: 201 });
+              }
+              return Response.json({ ok: true, sent, count: sent.length, from_id: fromId, from_alias: fromAlias, room_id: roomId, reply_to_id: replyToId }, { status: 201 });
             }
           }
           if (!effectiveToId) {

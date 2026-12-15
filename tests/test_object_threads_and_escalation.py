@@ -483,6 +483,54 @@ class ObjectThreadApiTests(ObjectThreadLiveTestCase):
         self.assertNotEqual(note["to_id"], owner)
         self.assertFalse(any(row["to_id"] == owner and row["text"] == "inactive owner note" for row in self.messages_for_room(room_id)))
 
+    def test_reply_fallback_inferred_object_room_reenforces_target_and_note_rules(self) -> None:
+        def seed_owner_thread(owner: str, marker: str) -> tuple[dict[str, Any], str, int]:
+            schedule = self.create_schedule(owner, title=f"reply fallback {marker}")
+            room_id = f"schedule:{schedule['id']}"
+            _, parent = self.req(
+                "POST",
+                "/api/messages",
+                {"from_id": owner, "text": f"parent {marker}", "room_id": room_id},
+                expected=201,
+            )
+            return schedule, room_id, int(parent["id"])
+
+        def fallback_body(path: str, text: str, parent_id: int) -> dict[str, Any]:
+            body: dict[str, Any] = {"text": text, "reply_to_id": parent_id}
+            if path == "/send-message":
+                body["from_id"] = "dashboard"
+            return body
+
+        for path, label in (("/api/messages", "api"), ("/send-message", "send")):
+            with self.subTest(path=path, scenario="reassigned_owner"):
+                owner = self.create_peer(f"ReassignedOwner{label}")
+                replacement = self.create_peer(f"ReplacementOwner{label}")
+                schedule, room_id, parent_id = seed_owner_thread(owner, f"reassigned {label}")
+                self.sqlite_exec("UPDATE bot_schedules SET bot_id = ? WHERE id = ?", (replacement, schedule["id"]))
+                text = f"reassigned fallback reply {label}"
+                status, payload = self.req("POST", path, fallback_body(path, text, parent_id))
+                self.assertEqual(status, 400, payload)
+                self.assertIn("object_thread_target_invalid", json.dumps(payload))
+                self.assertEqual(self.sqlite_all("SELECT id FROM messages WHERE text = ?", (text,)), [])
+
+            with self.subTest(path=path, scenario="offline_owner_note"):
+                owner = self.create_peer(f"OfflineOwner{label}")
+                _schedule, room_id, parent_id = seed_owner_thread(owner, f"offline {label}")
+                self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (owner,))
+                text = f"offline fallback reply {label}"
+                status, payload = self.req("POST", path, fallback_body(path, text, parent_id))
+                self.assertIn(status, (200, 201), payload)
+                if path == "/api/messages":
+                    self.assertTrue(payload["object_note"])
+                else:
+                    self.assertEqual(payload["accepted_as"], "object_note")
+                self.assertEqual(payload["room_id"], room_id)
+                self.assertNotEqual(payload["to_id"], owner)
+                stored = self.sqlite_all("SELECT to_id, room_id FROM messages WHERE text = ?", (text,))
+                self.assertEqual(len(stored), 1, stored)
+                self.assertNotEqual(stored[0][0], owner)
+                self.assertEqual(stored[0][1], room_id)
+
     def test_activity_forward_pagination_and_device_cursor_monotonicity(self) -> None:
         human = self.create_peer("Owner", "human")
         bot = self.create_peer("CursorBot")
