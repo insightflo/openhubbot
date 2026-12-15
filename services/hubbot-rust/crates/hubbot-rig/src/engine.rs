@@ -1209,6 +1209,97 @@ const CHECKING_STATUS_ADJECTIVE_PARTICIPLES: &[&str] = &[
     "unfinished",
 ];
 
+const CHECKING_EMBEDDED_RESULT_COMPLEMENTS: &[&str] = &[
+    "failed",
+    "completed",
+    "confirmed",
+    "resolved",
+    "closed",
+    "finished",
+    "done",
+    "stuck",
+    "pending",
+    "approved",
+    "verified",
+    "passed",
+];
+
+const CHECKING_RESULTATIVE_LEXICAL_VERBS: &[&str] = &["left", "set"];
+
+const CHECKING_PREDICATE_OBJECT_OPENERS: &[&str] = &[
+    "the",
+    "a",
+    "an",
+    "this",
+    "that",
+    "these",
+    "those",
+    "my",
+    "your",
+    "our",
+    "their",
+    "its",
+    "his",
+    "her",
+    "it",
+    "them",
+    "us",
+    "me",
+    "no",
+    "none",
+    "nothing",
+    "everything",
+    "something",
+    "all",
+    "both",
+    "some",
+    "any",
+    "each",
+    "every",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "zero",
+];
+
+fn checking_word_is_object_opener(word: &str) -> bool {
+    CHECKING_PREDICATE_OBJECT_OPENERS.contains(&word)
+        || word.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+fn checking_is_embedded_status_complement(word: &str) -> bool {
+    CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word)
+        || CHECKING_EMBEDDED_RESULT_COMPLEMENTS.contains(&word)
+}
+
+fn checking_embedded_status_complement_end(words: &[&str], next: usize) -> usize {
+    let complement_index = if words.get(next) == Some(&"as") {
+        next + 1
+    } else {
+        next
+    };
+    let Some(complement) = words.get(complement_index) else {
+        return next;
+    };
+    if !checking_is_embedded_status_complement(complement) {
+        return next;
+    }
+    if words
+        .get(complement_index + 1)
+        .is_some_and(|word| checking_word_is_object_opener(word))
+    {
+        return next;
+    }
+    complement_index + 1
+}
+
 fn checking_participle_is_passive_by_modifier(words: &[&str], index: usize) -> bool {
     let word = words[index];
     (word == "failed" || CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word))
@@ -1308,48 +1399,6 @@ fn checking_word_has_predicate_position(words: &[&str], index: usize) -> bool {
 }
 
 fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bool {
-    const PREDICATE_OBJECT_OPENERS: &[&str] = &[
-        "the",
-        "a",
-        "an",
-        "this",
-        "that",
-        "these",
-        "those",
-        "my",
-        "your",
-        "our",
-        "their",
-        "its",
-        "his",
-        "her",
-        "it",
-        "them",
-        "us",
-        "me",
-        "no",
-        "none",
-        "nothing",
-        "everything",
-        "something",
-        "all",
-        "both",
-        "some",
-        "any",
-        "each",
-        "every",
-        "one",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "nine",
-        "ten",
-        "zero",
-    ];
     const PREDICATE_FOLLOWERS: &[&str] = &[
         "to",
         "with",
@@ -1393,12 +1442,7 @@ fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bo
         return true;
     }
     let next_word = words[index + 1];
-    PREDICATE_OBJECT_OPENERS.contains(&next_word)
-        || next_word
-            .chars()
-            .next()
-            .is_some_and(|ch| ch.is_ascii_digit())
-        || PREDICATE_FOLLOWERS.contains(&next_word)
+    checking_word_is_object_opener(next_word) || PREDICATE_FOLLOWERS.contains(&next_word)
 }
 
 fn checking_slice_has_finite_predicate(words: &[&str]) -> bool {
@@ -1427,9 +1471,10 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
             continue;
         }
         let is_auxiliary = CHECKING_AUXILIARY_VERBS.contains(&word);
+        let is_resultative_lexical = CHECKING_RESULTATIVE_LEXICAL_VERBS.contains(&word);
         let is_verb_like = is_auxiliary
             || CHECKING_FINITE_STATUS_VERBS.contains(&word)
-            || (is_completed_result_verb(word)
+            || ((is_completed_result_verb(word) || is_resultative_lexical)
                 && !checking_participle_is_passive_by_modifier(words, index));
         if !is_verb_like {
             index += 1;
@@ -1439,7 +1484,7 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
             return true;
         }
         embedded_verb_seen = true;
-        if is_auxiliary {
+        let next = if is_auxiliary {
             let mut group_end = index + 1;
             while group_end < words.len()
                 && (CHECKING_AUXILIARY_VERBS.contains(&words[group_end])
@@ -1449,14 +1494,16 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
             }
             if group_end < words.len()
                 && (CHECKING_FINITE_STATUS_VERBS.contains(&words[group_end])
-                    || is_completed_result_verb(words[group_end]))
+                    || is_completed_result_verb(words[group_end])
+                    || CHECKING_RESULTATIVE_LEXICAL_VERBS.contains(&words[group_end]))
             {
                 group_end += 1;
             }
-            index = group_end;
+            group_end
         } else {
-            index += 1;
-        }
+            index + 1
+        };
+        index = checking_embedded_status_complement_end(words, next);
     }
     false
 }
@@ -8882,6 +8929,11 @@ mod tests {
             "Checking jobs delayed by the outage now.",
             "Checking whether the job has failed...",
             "Checking whether the job has already failed...",
+            "Checking whether the job has been marked failed...",
+            "Checking whether the task was marked completed...",
+            "Checking whether the job has been marked as failed...",
+            "Checking whether the job was left blocked...",
+            "Checking whether the job was set failed...",
             "Checking whether the job has not yet failed...",
             "Checking whether the booking is still confirmed?",
             "Checking why the job failed and timed out...",
@@ -8908,6 +8960,8 @@ mod tests {
             "Checking whether the service is healthy showed no issues.",
             "Checking whether the job has failed revealed a timeout.",
             "Checking whether the job has already failed revealed a timeout.",
+            "Checking whether the job has been marked failed revealed a timeout.",
+            "Checking whether the job failed confirmed our suspicion.",
             "Checking the jobs blocked by dependencies revealed three stuck tasks.",
         ] {
             assert!(
@@ -9399,6 +9453,7 @@ mod tests {
             "Checking failed jobs now...",
             "Checking why the job failed...",
             "Checking whether the job has already failed...",
+            "Checking whether the job has been marked failed...",
             "Checking jobs blocked by dependencies now.",
             "Checking jobs delayed by the outage...",
         ] {
@@ -9748,6 +9803,8 @@ mod tests {
             "Checking the logs.",
             "Checking why the job failed...",
             "Checking whether the job has already failed...",
+            "Checking whether the job has been marked failed...",
+            "Checking whether the task was marked completed...",
             "Checking whether the booking is still confirmed?",
             "Checking jobs blocked by dependencies now.",
             "Checking jobs delayed by the outage...",
@@ -9776,6 +9833,7 @@ mod tests {
             "Checking the logs found three errors.",
             "Checking the logs uncovered no errors.",
             "Checking whether the job has failed revealed a timeout.",
+            "Checking whether the job has been marked failed revealed a timeout.",
             "Checking why the job failed revealed a timeout.",
             "Checking what changed uncovered three errors.",
             "Checking the jobs blocked by dependencies revealed three stuck tasks.",
