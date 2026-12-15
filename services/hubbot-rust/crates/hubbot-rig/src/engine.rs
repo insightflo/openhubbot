@@ -521,9 +521,12 @@ const TEXT_DETACHED_GUIDANCE: &str = "확인·처리할 항목이 많아 별도 
 /// error. Raw English diagnostics and ⚠️ markdown must never be read aloud.
 const VOICE_ERROR_GUIDANCE: &str =
     "죄송합니다. 요청을 처리하는 중 일시적인 문제가 발생했습니다. 잠시 후 다시 말씀해 주세요.";
-/// Tool-result messages older than this many most-recent tool-result messages
-/// are eligible for `fast-jev-compaction`.
+/// Routine-loop tool-result messages older than this many most-recent
+/// tool-result messages are eligible for legacy pre-branch compaction.
 const KEEP_RECENT_TOOL_RESULT_MESSAGES: usize = 4;
+/// Already-delivered foreground/background tool results keep at most this
+/// many oversized payloads in full; older oversized payloads are compacted.
+const MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS: usize = 2;
 /// Old tool results longer than this many characters are compacted.
 const MAX_OLD_TOOL_RESULT_CHARS: usize = 600;
 /// Characters of an old oversized tool result preserved in its compacted form.
@@ -1364,12 +1367,17 @@ fn redact_json_value(value: &Value, redactor: &SecretRedactor) -> Value {
 }
 
 fn secret_redactor_for_config(config: &HubBotConfig) -> SecretRedactor {
+    let hub_token = std::env::var("CLAUDE_PEERS_HUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("HUBBOT_TOKEN").ok())
+        .unwrap_or_default();
     SecretRedactor::new(
         [
             config.api_key.as_str(),
             config.oauth_token.as_str(),
             config.oauth_refresh_token.as_str(),
             config.decision_api_key.as_str(),
+            hub_token.as_str(),
         ]
         .into_iter()
         .filter(|secret| !secret.trim().is_empty())
@@ -1660,29 +1668,59 @@ fn stale_working_plan_reminder(pool: &WorkSessionPool, scope_key: Option<&str>) 
     ))
 }
 
-/// Selectively compact old oversized tool outputs (`fast-jev-compaction`).
+fn spilled_handle_line(content: &str) -> Option<&str> {
+    content.lines().find_map(|line| {
+        let start = line.find("[spilled:")?;
+        let end_offset = line[start..].find(']')?;
+        Some(&line[start..=start + end_offset])
+    })
+}
+
+fn compacted_tool_result_content(content: &str) -> String {
+    let original_chars = content.chars().count();
+    let prefix: String = content
+        .chars()
+        .take(COMPACTED_TOOL_RESULT_PREFIX_CHARS)
+        .collect();
+    let mut compacted = format!(
+        "[이전 도구 결과 압축: {prefix} ... (원문 {original_chars}자, 최신 도구 출력 우선 유지)]"
+    );
+    if let Some(handle) = spilled_handle_line(content) {
+        compacted.push('\n');
+        compacted.push_str(handle);
+    }
+    compacted
+}
+
+/// Selectively compact already-delivered oversized foreground/background tool
+/// outputs (`fast-jev-compaction`).
 ///
-/// Only the `content` string of [`LlmToolResult`] items inside tool-role
-/// messages older than the most recent `keep_recent_tool_messages` tool-result
-/// messages is rewritten when it exceeds `max_old_chars`. No message is ever
-/// dropped or merged, and `call_id`, `tool_calls`, `name`, and `is_error` are
-/// never modified, so the strict ToolCall/ToolResult pairing invariant always
-/// survives compaction. Call this only on the working `messages` of a tool
-/// loop (never on `base_messages`), before rounds 2 and later.
+/// The newest tool-result message is the just-produced, not-yet-delivered
+/// batch for the next model request and is never compacted. Only older
+/// tool-result messages participate in the progressive per-result budget: the
+/// newest two oversized results (or fewer when the caller asks for less)
+/// remain full, while older oversized results are compacted. No message is
+/// ever dropped or merged, and `call_id`, `tool_calls`, `name`, and
+/// `is_error` are never modified, so the strict ToolCall/ToolResult pairing
+/// invariant always survives compaction. Call this only on the working
+/// `messages` of a foreground/background tool loop (never on
+/// `base_messages`), before rounds 2 and later.
 pub fn compact_prior_tool_results(
     messages: &mut [LlmMessage],
-    keep_recent_tool_messages: usize,
+    max_full_oversized_results: usize,
     max_old_chars: usize,
 ) {
-    // Progressive compaction is per individual tool result, not per tool-message
-    // batch. Preserve only the newest two oversized results (or fewer when the
-    // caller asks for less); every older oversized result is compacted while its
-    // message, call id, pairing, ordering, and error flag remain untouched.
-    let max_full_oversized = keep_recent_tool_messages.min(2);
+    let max_full_oversized = max_full_oversized_results.min(2);
+    let newest_undelivered_tool_message = messages
+        .iter()
+        .rposition(|message| message.role == LlmRole::Tool);
     let mut oversized_seen = 0_usize;
     let mut compact_positions: Vec<(usize, usize)> = Vec::new();
     for (message_index, message) in messages.iter().enumerate().rev() {
         if message.role != LlmRole::Tool {
+            continue;
+        }
+        if Some(message_index) == newest_undelivered_tool_message {
             continue;
         }
         for (result_index, result) in message.tool_results.iter().enumerate().rev() {
@@ -1702,15 +1740,43 @@ pub fn compact_prior_tool_results(
         let Some(result) = message.tool_results.get_mut(result_index) else {
             continue;
         };
-        let original_chars = result.content.chars().count();
-        let prefix: String = result
-            .content
-            .chars()
-            .take(COMPACTED_TOOL_RESULT_PREFIX_CHARS)
-            .collect();
-        result.content = format!(
-            "[이전 도구 결과 압축: {prefix} ... (원문 {original_chars}자, 최신 도구 출력 우선 유지)]"
-        );
+        result.content = compacted_tool_result_content(&result.content);
+    }
+}
+
+/// Routine-loop compaction intentionally retains the pre-branch semantics:
+/// the newest `keep_recent_tool_messages` tool-result messages are protected
+/// wholesale, and only older tool-result messages are compacted. Routines do
+/// not use the foreground/background progressive per-result budget.
+fn compact_routine_tool_results(
+    messages: &mut [LlmMessage],
+    keep_recent_tool_messages: usize,
+    max_old_chars: usize,
+) {
+    let tool_message_indices: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.role == LlmRole::Tool)
+        .map(|(index, _)| index)
+        .collect();
+    if tool_message_indices.is_empty() {
+        return;
+    }
+    let old_count = tool_message_indices
+        .len()
+        .saturating_sub(keep_recent_tool_messages);
+    let old_indices: HashSet<usize> = tool_message_indices.into_iter().take(old_count).collect();
+
+    for (index, message) in messages.iter_mut().enumerate() {
+        if !old_indices.contains(&index) {
+            continue;
+        }
+        for result in message.tool_results.iter_mut() {
+            if result.content.chars().count() <= max_old_chars {
+                continue;
+            }
+            result.content = compacted_tool_result_content(&result.content);
+        }
     }
 }
 
@@ -2513,13 +2579,7 @@ fn bounded_tool_detail_copies(executed_tool_details: &[String]) -> Vec<String> {
             if oversized_seen <= 2 {
                 clip_chars(detail, SYNTHESIS_DETAIL_FULL_MAX_CHARS)
             } else {
-                let prefix = detail
-                    .chars()
-                    .take(COMPACTED_TOOL_RESULT_PREFIX_CHARS)
-                    .collect::<String>();
-                format!(
-                    "[이전 도구 결과 압축: {prefix} ... (원문 {chars}자, 최신 도구 출력 우선 유지)]"
-                )
+                compacted_tool_result_content(detail)
             }
         } else {
             detail.clone()
@@ -2540,13 +2600,7 @@ fn bounded_tool_detail_copies(executed_tool_details: &[String]) -> Vec<String> {
         if chars <= MAX_OLD_TOOL_RESULT_CHARS {
             continue;
         }
-        let prefix = detail
-            .chars()
-            .take(COMPACTED_TOOL_RESULT_PREFIX_CHARS)
-            .collect::<String>();
-        let compressed = format!(
-            "[이전 도구 결과 압축: {prefix} ... (원문 {chars}자, 최신 도구 출력 우선 유지)]"
-        );
+        let compressed = compacted_tool_result_content(detail);
         total = total
             .saturating_sub(chars.saturating_add(2))
             .saturating_add(compressed.chars().count().saturating_add(2));
@@ -3543,7 +3597,7 @@ impl HubBotEngine {
 
             for round in 0..MAX_ROUTINE_TOOL_ROUNDS {
                 if round >= 1 {
-                    compact_prior_tool_results(
+                    compact_routine_tool_results(
                         &mut messages,
                         KEEP_RECENT_TOOL_RESULT_MESSAGES,
                         MAX_OLD_TOOL_RESULT_CHARS,
@@ -4553,7 +4607,7 @@ impl HubBotEngine {
             if round >= 1 {
                 compact_prior_tool_results(
                     &mut messages,
-                    KEEP_RECENT_TOOL_RESULT_MESSAGES,
+                    MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
                     MAX_OLD_TOOL_RESULT_CHARS,
                 );
             }
@@ -6149,7 +6203,7 @@ async fn run_background_job(
         if round >= 1 {
             compact_prior_tool_results(
                 &mut messages,
-                KEEP_RECENT_TOOL_RESULT_MESSAGES,
+                MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
                 MAX_OLD_TOOL_RESULT_CHARS,
             );
         }
@@ -15255,6 +15309,30 @@ mod tests {
         );
     }
 
+    fn append_test_tool_round(messages: &mut Vec<LlmMessage>, batch: &str, sizes: &[usize]) {
+        let calls = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, _)| LlmToolCall {
+                id: format!("{batch}-{index}"),
+                name: "list_tasks".to_owned(),
+                arguments: json!({"limit": 10}),
+            })
+            .collect::<Vec<_>>();
+        messages.push(LlmMessage::assistant_tool_calls("", calls));
+        let results = sizes
+            .iter()
+            .enumerate()
+            .map(|(index, size)| LlmToolResult {
+                call_id: format!("{batch}-{index}"),
+                tool_name: "list_tasks".to_owned(),
+                content: format!("{batch}-{index}-{}", "가".repeat(*size)),
+                is_error: false,
+            })
+            .collect::<Vec<_>>();
+        messages.push(LlmMessage::tool_results(results));
+    }
+
     #[test]
     fn compact_prior_tool_results_is_progressive_per_result_and_preserves_call_identity() {
         let mut messages = vec![LlmMessage::user("딥 리서치를 실행해줘")];
@@ -15279,7 +15357,7 @@ mod tests {
 
         compact_prior_tool_results(
             &mut messages,
-            KEEP_RECENT_TOOL_RESULT_MESSAGES,
+            MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
             MAX_OLD_TOOL_RESULT_CHARS,
         );
         let tool_results = messages
@@ -15288,7 +15366,7 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(tool_results.len(), 4);
         assert!(tool_results[0].content.contains("[이전 도구 결과 압축:"));
-        assert!(tool_results[1].content.contains("[이전 도구 결과 압축:"));
+        assert!(!tool_results[1].content.contains("[이전 도구 결과 압축:"));
         assert!(tool_results[0].content.contains("원문"));
         assert!(!tool_results[2].content.contains("[이전 도구 결과 압축:"));
         assert!(!tool_results[3].content.contains("[이전 도구 결과 압축:"));
@@ -15304,13 +15382,207 @@ mod tests {
         let once = messages.clone();
         compact_prior_tool_results(
             &mut messages,
-            KEEP_RECENT_TOOL_RESULT_MESSAGES,
+            MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
             MAX_OLD_TOOL_RESULT_CHARS,
         );
         assert_eq!(
             messages, once,
             "compaction must be idempotent once older results are compressed"
         );
+    }
+
+    #[test]
+    fn fresh_multi_result_batch_is_never_compacted_before_first_delivery() {
+        let mut messages = vec![LlmMessage::user("세 개의 긴 결과를 함께 확인해줘")];
+        append_test_tool_round(&mut messages, "fresh", &[700, 700, 700]);
+        let before_request_two = messages.clone();
+
+        compact_prior_tool_results(
+            &mut messages,
+            MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
+            MAX_OLD_TOOL_RESULT_CHARS,
+        );
+
+        assert_eq!(
+            messages, before_request_two,
+            "the newest undelivered three-result batch must reach the model byte-for-byte"
+        );
+        let results = messages
+            .iter()
+            .flat_map(|message| message.tool_results.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 3);
+        assert!(
+            results
+                .iter()
+                .all(|result| result.content.chars().count() > MAX_OLD_TOOL_RESULT_CHARS)
+        );
+        assert!(
+            results
+                .iter()
+                .all(|result| !result.content.contains("[이전 도구 결과 압축:"))
+        );
+    }
+
+    #[test]
+    fn progressive_compaction_by_request_four_bounds_only_delivered_batches() {
+        let mut messages = vec![LlmMessage::user("여러 차례 긴 결과를 확인해줘")];
+        append_test_tool_round(&mut messages, "batch1", &[700, 700, 700]);
+
+        compact_prior_tool_results(
+            &mut messages,
+            MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
+            MAX_OLD_TOOL_RESULT_CHARS,
+        );
+        assert!(
+            messages
+                .iter()
+                .flat_map(|message| message.tool_results.iter())
+                .all(|result| !result.content.contains("[이전 도구 결과 압축:")),
+            "request 2 still receives the first batch in full"
+        );
+
+        append_test_tool_round(&mut messages, "batch2", &[700, 700]);
+        compact_prior_tool_results(
+            &mut messages,
+            MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
+            MAX_OLD_TOOL_RESULT_CHARS,
+        );
+        append_test_tool_round(&mut messages, "batch3", &[700]);
+        compact_prior_tool_results(
+            &mut messages,
+            MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
+            MAX_OLD_TOOL_RESULT_CHARS,
+        );
+
+        let tool_messages = messages
+            .iter()
+            .filter(|message| message.role == LlmRole::Tool)
+            .collect::<Vec<_>>();
+        assert_eq!(tool_messages.len(), 3);
+        let full_oversized_in_delivered_batches = tool_messages[..2]
+            .iter()
+            .flat_map(|message| message.tool_results.iter())
+            .filter(|result| {
+                result.content.chars().count() > MAX_OLD_TOOL_RESULT_CHARS
+                    && !result.content.contains("[이전 도구 결과 압축:")
+            })
+            .count();
+        assert_eq!(
+            full_oversized_in_delivered_batches, 2,
+            "by request 4 at most two full oversized results may remain in prior delivered batches"
+        );
+        assert!(
+            tool_messages[2]
+                .tool_results
+                .iter()
+                .all(
+                    |result| result.content.chars().count() > MAX_OLD_TOOL_RESULT_CHARS
+                        && !result.content.contains("[이전 도구 결과 압축:")
+                ),
+            "the newest undelivered batch remains intact"
+        );
+        assert_tool_call_identity_preserved(&messages, 6);
+    }
+
+    #[test]
+    fn compacted_spilled_tool_result_preserves_exact_spill_handle_line() {
+        let handle =
+            "[spilled: spill_id=spill-test-123, total_chars=4500; call read_spill to inspect more]";
+        let spilled_content = format!(
+            "{}
+{}",
+            "가".repeat(1_200),
+            handle
+        );
+        let mut messages = vec![
+            LlmMessage::user("긴 결과를 확인해줘"),
+            LlmMessage::assistant_tool_calls(
+                "",
+                vec![
+                    LlmToolCall {
+                        id: "spill-call".to_owned(),
+                        name: "list_tasks".to_owned(),
+                        arguments: json!({"limit": 10}),
+                    },
+                    LlmToolCall {
+                        id: "older-1".to_owned(),
+                        name: "list_tasks".to_owned(),
+                        arguments: json!({"limit": 10}),
+                    },
+                    LlmToolCall {
+                        id: "older-2".to_owned(),
+                        name: "list_tasks".to_owned(),
+                        arguments: json!({"limit": 10}),
+                    },
+                ],
+            ),
+            LlmMessage::tool_results(vec![
+                LlmToolResult {
+                    call_id: "spill-call".to_owned(),
+                    tool_name: "list_tasks".to_owned(),
+                    content: spilled_content,
+                    is_error: false,
+                },
+                LlmToolResult {
+                    call_id: "older-1".to_owned(),
+                    tool_name: "list_tasks".to_owned(),
+                    content: format!("older-1-{}", "나".repeat(700)),
+                    is_error: false,
+                },
+                LlmToolResult {
+                    call_id: "older-2".to_owned(),
+                    tool_name: "list_tasks".to_owned(),
+                    content: format!("older-2-{}", "다".repeat(700)),
+                    is_error: false,
+                },
+            ]),
+        ];
+        append_test_tool_round(&mut messages, "newest", &[700]);
+
+        compact_prior_tool_results(
+            &mut messages,
+            MAX_FULL_OVERSIZED_PRIOR_TOOL_RESULTS,
+            MAX_OLD_TOOL_RESULT_CHARS,
+        );
+
+        let compacted = messages
+            .iter()
+            .flat_map(|message| message.tool_results.iter())
+            .find(|result| result.call_id == "spill-call")
+            .expect("spilled result remains paired by call id");
+        assert!(compacted.content.contains("[이전 도구 결과 압축:"));
+        assert!(
+            compacted.content.ends_with(handle),
+            "compacted content must append the exact spill handle after the prefix: {}",
+            compacted.content
+        );
+    }
+
+    #[test]
+    fn routine_compaction_keeps_prebranch_newest_four_tool_messages_protected() {
+        let mut messages = vec![LlmMessage::user("루틴 점검")];
+        for batch in 0..5 {
+            append_test_tool_round(&mut messages, &format!("routine-{batch}"), &[700]);
+        }
+
+        compact_routine_tool_results(
+            &mut messages,
+            KEEP_RECENT_TOOL_RESULT_MESSAGES,
+            MAX_OLD_TOOL_RESULT_CHARS,
+        );
+
+        let results = messages
+            .iter()
+            .flat_map(|message| message.tool_results.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(results.len(), 5);
+        assert!(results[0].content.contains("[이전 도구 결과 압축:"));
+        for result in &results[1..] {
+            assert!(!result.content.contains("[이전 도구 결과 압축:"));
+            assert!(result.content.chars().count() > MAX_OLD_TOOL_RESULT_CHARS);
+        }
+        assert_tool_call_identity_preserved(&messages, 5);
     }
 
     #[test]

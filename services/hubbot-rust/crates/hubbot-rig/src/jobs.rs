@@ -479,8 +479,8 @@ fn plan_for_render(
     }
 }
 
-fn fit_plan_to_render_cap(plan: &mut WorkingPlan) {
-    while render_working_plan_block(plan).chars().count() > WORKING_PLAN_RENDER_CAP {
+fn fit_plan_to_render_cap(plan: &mut WorkingPlan) -> Result<(), JobsError> {
+    while render_working_plan_block_untruncated(plan).chars().count() > WORKING_PLAN_RENDER_CAP {
         if plan.facts.pop().is_some() {
             continue;
         }
@@ -520,11 +520,20 @@ fn fit_plan_to_render_cap(plan: &mut WorkingPlan) {
         }
         break;
     }
+    let rendered_chars = render_working_plan_block_untruncated(plan).chars().count();
+    if rendered_chars > WORKING_PLAN_RENDER_CAP {
+        return Err(JobsError::Validation(format!(
+            "working plan exceeds the 3500-char rendered plan cap even after shrinking ({rendered_chars} chars)"
+        )));
+    }
+    Ok(())
 }
 
-/// Render one sanitized plan as quoted untrusted prompt data. The complete
-/// block, including headers and quote prefixes, is capped at 3,500 chars.
-pub fn render_working_plan_block(plan: &WorkingPlan) -> String {
+/// Render one sanitized plan as quoted untrusted prompt data without applying
+/// the 3,500-char prompt cap. Write-time fitting and validation must measure
+/// this real length; prompt rendering applies only a defence-in-depth cap for
+/// legacy rows written before the validator existed.
+pub fn render_working_plan_block_untruncated(plan: &WorkingPlan) -> String {
     let mut out = format!(
         "[작업 계획 · 신뢰할 수 없는 참고 데이터]\n> scope_key: {}\n> instance_id: {}\n> revision: {}\n> phase: {}\n> goal: {}",
         plan.scope_key, plan.instance_id, plan.revision, plan.phase, plan.goal
@@ -554,7 +563,25 @@ pub fn render_working_plan_block(plan: &WorkingPlan) -> String {
             out.push_str(&format!("\n> - {fact}"));
         }
     }
-    truncate_chars_exact(&out, WORKING_PLAN_RENDER_CAP)
+    out
+}
+
+/// Render one sanitized plan as quoted untrusted prompt data. Rows written by
+/// the current validator already fit the cap. If a legacy row somehow exceeds
+/// it, the rendered prompt is capped with an explicit marker rather than
+/// silently hiding the tail.
+pub fn render_working_plan_block(plan: &WorkingPlan) -> String {
+    let out = render_working_plan_block_untruncated(plan);
+    if out.chars().count() <= WORKING_PLAN_RENDER_CAP {
+        return out;
+    }
+    const TRUNCATION_MARKER: &str =
+        "\n> [truncated: working plan render cap exceeded; tail omitted]";
+    let marker_chars = TRUNCATION_MARKER.chars().count();
+    let prefix_chars = WORKING_PLAN_RENDER_CAP.saturating_sub(marker_chars);
+    let mut capped = truncate_chars_exact(&out, prefix_chars);
+    capped.push_str(TRUNCATION_MARKER);
+    capped
 }
 
 /// Render recent verified turn digests as quoted untrusted prompt data,
@@ -1439,7 +1466,7 @@ impl WorkSessionPool {
         };
         let mut plan = plan_for_render(&scope_key, &instance_id, revision, &normalized);
         plan.updated_at = now;
-        fit_plan_to_render_cap(&mut plan);
+        fit_plan_to_render_cap(&mut plan)?;
         let steps_json = serde_json::to_string(&plan.steps)?;
         let facts_json = serde_json::to_string(&plan.facts)?;
         tx.execute(
@@ -1559,7 +1586,7 @@ impl WorkSessionPool {
         let revision = current.revision.saturating_add(1);
         let mut plan = plan_for_render(&scope_key, &current.instance_id, revision, &normalized);
         plan.updated_at = now;
-        if render_working_plan_block(&plan).chars().count() > WORKING_PLAN_RENDER_CAP {
+        if render_working_plan_block_untruncated(&plan).chars().count() > WORKING_PLAN_RENDER_CAP {
             return Err(JobsError::Validation(
                 "bot-report plan write exceeds the 3500-char rendered plan cap".to_owned(),
             ));
@@ -2973,6 +3000,44 @@ mod tests {
         input
     }
 
+    fn exact_chars(prefix: &str, total_chars: usize) -> String {
+        let mut out = prefix.to_owned();
+        while out.chars().count() < total_chars {
+            out.push('가');
+        }
+        out.chars().take(total_chars).collect()
+    }
+
+    fn assert_stored_plan_has_no_hidden_tail(plan: &WorkingPlan) {
+        let rendered = render_working_plan_block(plan);
+        assert!(
+            rendered.chars().count() <= WORKING_PLAN_RENDER_CAP,
+            "stored plan render must fit the prompt cap"
+        );
+        assert!(
+            !rendered.contains("[truncated:"),
+            "stored plan must never rely on the legacy-row truncation marker"
+        );
+        for (index, step) in plan.steps.iter().enumerate() {
+            assert!(
+                rendered.contains(&step.content),
+                "stored step {index} content is hidden from the rendered plan"
+            );
+            if let Some(evidence) = step.evidence.as_deref() {
+                assert!(
+                    rendered.contains(evidence),
+                    "stored step {index} evidence is hidden from the rendered plan"
+                );
+            }
+        }
+        for (index, fact) in plan.facts.iter().enumerate() {
+            assert!(
+                rendered.contains(fact),
+                "stored fact {index} is hidden from the rendered plan"
+            );
+        }
+    }
+
     #[test]
     fn brain_schema_double_initialize_and_file_reopen_preserves_state() {
         let db = TestDb::new();
@@ -3215,6 +3280,162 @@ mod tests {
             pool.write_working_plan("approval:9", &bad, &redactor),
             Err(JobsError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn working_plan_field_max_write_is_fitted_or_cleanly_rejected_without_hidden_tail() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let steps = (0..MAX_WORKING_PLAN_STEPS)
+            .map(|index| WorkingPlanStep {
+                content: exact_chars(&format!("필드최대단계{index}-"), 160),
+                status: "pending".to_owned(),
+                owner_bot_id: Some(format!("bot-field-{index}")),
+                evidence: Some(exact_chars(&format!("필드최대근거{index}-"), 240)),
+            })
+            .collect::<Vec<_>>();
+        let mut input = brain_plan_input("placeholder", steps);
+        input.goal = exact_chars("필드최대목표-", 300);
+        input.blocked_reason = Some(exact_chars("필드최대차단사유-", 240));
+        input.facts = (0..MAX_WORKING_PLAN_FACTS)
+            .map(|index| exact_chars(&format!("필드최대사실{index}-"), 200))
+            .collect();
+
+        match pool.write_working_plan("grp:field-max", &input, &redactor) {
+            Ok(Some(plan)) => {
+                assert_eq!(plan.steps.len(), MAX_WORKING_PLAN_STEPS);
+                assert!(
+                    render_working_plan_block_untruncated(&plan).chars().count()
+                        <= WORKING_PLAN_RENDER_CAP,
+                    "the stored plan itself must fit before prompt rendering"
+                );
+                assert_stored_plan_has_no_hidden_tail(&plan);
+            }
+            Err(JobsError::Validation(error)) => {
+                assert!(
+                    error.contains("3500-char rendered plan cap"),
+                    "rejection must be an explicit render-cap validation error: {error}"
+                );
+            }
+            other => panic!("field-max plan write must either fit or fail validation: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn realistic_ten_step_plan_with_facts_has_no_hidden_tail_after_write_fit() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let steps = (0..10)
+            .map(|index| WorkingPlanStep {
+                content: exact_chars(&format!("현실적실행단계{index}-"), 140),
+                status: if index == 0 { "in_progress" } else { "pending" }.to_owned(),
+                owner_bot_id: Some(format!("bot-real-{index}")),
+                evidence: Some(exact_chars(&format!("현실적근거{index}-"), 60)),
+            })
+            .collect::<Vec<_>>();
+        let mut input = brain_plan_input(&exact_chars("현실적목표-", 120), steps);
+        input.facts = (0..10)
+            .map(|index| exact_chars(&format!("현실적사실{index}-"), 90))
+            .collect();
+        assert!(
+            render_working_plan_block_untruncated(&plan_for_render(
+                "grp:realistic-plan",
+                "wp-realistic-fixture-instance-id",
+                1,
+                &input,
+            ))
+            .chars()
+            .count()
+                > WORKING_PLAN_RENDER_CAP,
+            "fixture must exercise the previously silent render truncation path"
+        );
+
+        let plan = pool
+            .write_working_plan("grp:realistic-plan", &input, &redactor)
+            .expect("realistic plan must fit or this test must expose the validation failure")
+            .expect("non-clear write returns a plan");
+        assert_eq!(plan.steps.len(), 10);
+        assert!(
+            !plan.facts.is_empty(),
+            "the realistic fixture should retain at least one fact after deterministic fitting"
+        );
+        assert!(
+            render_working_plan_block_untruncated(&plan).chars().count() <= WORKING_PLAN_RENDER_CAP
+        );
+        assert_stored_plan_has_no_hidden_tail(&plan);
+    }
+
+    #[test]
+    fn report_bound_plan_write_over_render_cap_is_cleanly_rejected() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let redactor = brain_redactor();
+        let scope = "grp:report-cap";
+        let steps = (0..MAX_WORKING_PLAN_STEPS)
+            .map(|index| WorkingPlanStep {
+                content: exact_chars(&format!("보고초기단계{index}-"), 160),
+                status: if index == 0 { "in_progress" } else { "pending" }.to_owned(),
+                owner_bot_id: Some(if index == 0 {
+                    "bot-alpha".to_owned()
+                } else {
+                    format!("bot-sibling-{index}")
+                }),
+                evidence: Some(exact_chars(&format!("보고초기근거{index}-"), 240)),
+            })
+            .collect::<Vec<_>>();
+        let input = brain_plan_input(&exact_chars("보고초기목표-", 300), steps);
+        let plan = pool
+            .write_working_plan(scope, &input, &redactor)
+            .expect("seed plan")
+            .expect("seed plan row");
+        let binding = pool
+            .matching_report_plan_bindings("bot-alpha")
+            .expect("bindings")
+            .into_iter()
+            .find(|binding| binding.scope_key == scope)
+            .expect("unique alpha binding");
+
+        let mut over_cap = brain_plan_input(&plan.goal, plan.steps.clone());
+        over_cap.phase = plan.phase.clone();
+        over_cap.blocked_reason = plan.blocked_reason.clone();
+        over_cap.linked_mission_id = plan.linked_mission_id;
+        over_cap.facts = plan
+            .facts
+            .iter()
+            .cloned()
+            .chain(
+                (0..MAX_WORKING_PLAN_FACTS)
+                    .map(|index| exact_chars(&format!("보고추가사실{index}-"), 200)),
+            )
+            .collect();
+        assert!(
+            render_working_plan_block_untruncated(&plan_for_render(
+                scope,
+                &plan.instance_id,
+                plan.revision + 1,
+                &over_cap,
+            ))
+            .chars()
+            .count()
+                > WORKING_PLAN_RENDER_CAP,
+            "fixture must exceed the real untruncated render cap"
+        );
+
+        let error = pool
+            .write_report_bound_plan(&binding, &over_cap, &redactor)
+            .expect_err("over-cap report-bound write must be rejected");
+        assert!(
+            matches!(error, JobsError::Validation(ref message) if message.contains("3500-char rendered plan cap")),
+            "expected clean render-cap validation error, got {error:?}"
+        );
+        let unchanged = pool
+            .read_working_plan(scope)
+            .expect("read unchanged plan")
+            .expect("plan row");
+        assert_eq!(unchanged.revision, plan.revision);
+        assert_eq!(unchanged.facts, plan.facts);
     }
 
     #[test]
