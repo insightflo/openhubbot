@@ -692,7 +692,7 @@ function invalidDependencyGraph(message: string): HubBotOpsError {
 }
 
 class HubBotMissionDispatchExecutionError extends Error {
-  constructor(readonly failureMessage: string) {
+  constructor(readonly failureMessage: string, readonly attempt = 0) {
     super(failureMessage);
     this.name = "HubBotMissionDispatchExecutionError";
   }
@@ -708,6 +708,14 @@ function flushPostCommit(flush: (() => void) | undefined): void {
     flush();
   } catch (error) {
     console.warn(`[hubbot] post-commit notification flush failed: ${errorMessage(error)}`);
+  }
+}
+
+function safeBroadcastSnapshot(host: HubBotOpsHost, operation: string): void {
+  try {
+    host.broadcastSnapshot();
+  } catch (error) {
+    console.warn(`[hubbot] post-commit snapshot broadcast failed during ${operation}: ${errorMessage(error)}`);
   }
 }
 
@@ -862,7 +870,6 @@ export class HubBotOps {
   // Persisted state is hydrated at most once per instance; missing/broken state
   // must never break a watchdog scan.
   private watchdogStateHydrated = false;
-  private deferCompletionReplayOnce = false;
 
   constructor(private readonly db: Database, private readonly host: HubBotOpsHost) {}
 
@@ -1705,11 +1712,7 @@ export class HubBotOps {
   }
 
   listMissions(): HubBotMissionView[] {
-    if (this.deferCompletionReplayOnce) {
-      this.deferCompletionReplayOnce = false;
-    } else {
-      this.drainPendingCompletionReports();
-    }
+    this.drainPendingCompletionReports();
     const rows = this.db.query(
       "SELECT * FROM hubbot_missions ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END, updated_at DESC, id DESC",
     ).all() as Array<Record<string, unknown>>;
@@ -1990,6 +1993,7 @@ export class HubBotOps {
     let flushNotifications: (() => void) | undefined;
     let committed: HubBotMission | null = null;
     let committedAttempt = 0;
+    let claimedAttempt = 0;
     try {
       const dispatchWork = () => {
         const mission = this.loadMission(missionId);
@@ -2031,6 +2035,7 @@ export class HubBotOps {
           }
           throw new HubBotOpsError(`mission step ${stepIndex} dispatch is already claimed`, 409, "mission_effect_conflict");
         }
+        claimedAttempt = nextAttempt;
         this.insertEffect({
           mission_id: mission.id,
           step_index: step.index,
@@ -2048,7 +2053,7 @@ export class HubBotOps {
             deferNotifications: true,
           });
         } catch (error) {
-          throw new HubBotMissionDispatchExecutionError(errorMessage(error));
+          throw new HubBotMissionDispatchExecutionError(errorMessage(error), nextAttempt);
         }
         step.assignee_id = input.assigneeId;
         step.assignee_name = input.assigneeName;
@@ -2075,6 +2080,9 @@ export class HubBotOps {
     } catch (error) {
       if (!recovering && isUniqueConstraintError(error)) {
         return this.dispatchStepAttempt(missionId, stepIndex, effectType, input, true);
+      }
+      if (claimedAttempt > 0 && !(error instanceof HubBotMissionDispatchExecutionError)) {
+        throw new HubBotMissionDispatchExecutionError(errorMessage(error), claimedAttempt);
       }
       throw error;
     }
@@ -2137,13 +2145,16 @@ export class HubBotOps {
       .map((dep) => byIndex.get(dep))
       .filter((entry): entry is HubBotMissionStep => Boolean(entry));
     if (!deps.length) return base;
-    const evidenceBudget = Math.max(120, Math.floor(Math.max(500, 3200 - base.length) / deps.length));
-    const lines = ["", "[선행 단계 결과]"];
-    for (const dep of deps) {
+    const cappedBase = clip(base, MISSION_STEP_INSTRUCTION_MAX);
+    const header = "\n[선행 단계 결과]";
+    const labels = deps.map((dep) => `\n- ${dep.index}. ${clip(dep.title, 80)}: `);
+    const fixedOverhead = cappedBase.length + header.length + labels.reduce((sum, label) => sum + label.length, 0);
+    const evidenceBudget = Math.max(1, Math.floor((3900 - fixedOverhead) / deps.length));
+    const sections = deps.map((dep, index) => {
       const evidence = (dep.evidence || dep.latest_update || "완료").replace(/\s+/g, " ").trim().slice(0, evidenceBudget);
-      lines.push(`- ${dep.index}. ${clip(dep.title, 80)}: ${evidence || "완료"}`);
-    }
-    const combined = `${base}${lines.join("\n")}`;
+      return `${labels[index]}${evidence || "완료"}`;
+    });
+    const combined = `${cappedBase}${header}${sections.join("")}`;
     return combined.length > 3900 ? `${combined.slice(0, 3899)}…` : combined;
   }
 
@@ -2177,18 +2188,18 @@ export class HubBotOps {
         launched += 1;
       } catch (error) {
         if (!(error instanceof HubBotMissionDispatchExecutionError)) throw error;
-        this.recordFailedAttempt(mission.id, step.index, step.attempt + 1, "launch", error);
+        this.recordFailedAttempt(mission.id, step.index, error.attempt || step.attempt + 1, "launch", error);
         if (!firstFailure) firstFailure = error;
       }
     }
     if (firstFailure) {
-      this.host.broadcastSnapshot();
+      safeBroadcastSnapshot(this.host, "launchMission");
       throw new HubBotOpsError(`mission partially failed to launch: ${firstFailure.failureMessage}`, 500, "mission_partial_launch_failed");
     }
     if (launched === 0 && mission.status === "draft") {
       throw new HubBotOpsError("mission has no pending step to launch");
     }
-    this.host.broadcastSnapshot();
+    safeBroadcastSnapshot(this.host, "launchMission");
     const current = this.getMission(id);
     if (!current) throw new HubBotOpsError(`mission ${id} not found`, 404, "not_found");
     return current;
@@ -2207,7 +2218,7 @@ export class HubBotOps {
       }
     }
     this.saveMission(mission);
-    this.host.broadcastSnapshot();
+    safeBroadcastSnapshot(this.host, "cancelMission");
     return this.missionView(mission);
   }
 
@@ -2262,11 +2273,11 @@ export class HubBotOps {
       });
     } catch (error) {
       if (!(error instanceof HubBotMissionDispatchExecutionError)) throw error;
-      this.recordFailedAttempt(mission.id, target.index, target.attempt + 1, "retry", error);
-      this.host.broadcastSnapshot();
+      this.recordFailedAttempt(mission.id, target.index, error.attempt || target.attempt + 1, "retry", error);
+      safeBroadcastSnapshot(this.host, "retryMissionStep");
       throw new HubBotOpsError(`mission step retry failed: ${error.failureMessage}`, 500, "mission_retry_failed");
     }
-    this.host.broadcastSnapshot();
+    safeBroadcastSnapshot(this.host, "retryMissionStep");
     const current = this.getMission(missionId);
     if (!current) throw new HubBotOpsError(`mission ${missionId} not found`, 404, "not_found");
     return current;
@@ -2351,7 +2362,6 @@ export class HubBotOps {
         };
         this.tx(drainWork);
       } catch {
-        this.deferCompletionReplayOnce = true;
         continue;
       }
       if (committed) {
@@ -2370,7 +2380,7 @@ export class HubBotOps {
   ): { touched: boolean; changed: boolean } {
     for (let casAttempt = 0; casAttempt < 3; casAttempt += 1) {
       const mission = this.loadMission(missionId);
-      if (!mission) return { touched: false, changed: false };
+      if (!mission || mission.status !== "running") return { touched: false, changed: false };
       let touched = false;
       let changed = false;
       for (const step of mission.steps) {
@@ -2437,7 +2447,7 @@ export class HubBotOps {
             });
             anyChanged = true;
           } catch (error) {
-            const recorded = this.recordFailedAttempt(mission!.id, step.index, step.attempt + 1, "handoff", error);
+            const recorded = this.recordFailedAttempt(mission!.id, step.index, error instanceof HubBotMissionDispatchExecutionError && error.attempt ? error.attempt : step.attempt + 1, "handoff", error);
             anyChanged = anyChanged || recorded;
           }
         });
@@ -2458,7 +2468,7 @@ export class HubBotOps {
     } catch {
       /* Replay is nonfatal to task synchronization. */
     }
-    if (anyChanged) this.host.broadcastSnapshot();
+    if (anyChanged) safeBroadcastSnapshot(this.host, "syncForTask");
     return newlyCompleted;
   }
 

@@ -9638,6 +9638,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executes_cancel_mission_success_against_broker() {
+        let (client, server) =
+            client_and_server(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/api/hubbot/missions/8/cancel") => {
+                        let body: Value = serde_json::from_str(&request.body).expect("cancel body");
+                        assert_eq!(body, json!({}));
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "mission": {"id": 8, "title": "배포 검증", "status": "cancelled"}
+                            }),
+                        )
+                    }
+                    _ => (404, json!({"ok": false, "error": "not_found"})),
+                },
+            )
+            .await;
+        let ctx = context();
+
+        let result = execute_broker_action(
+            &HubBotAction::CancelMission { mission_id: 8 },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("미션 #8"), "{}", result.message);
+        assert!(result.message.contains("배포 검증"), "{}", result.message);
+        assert_eq!(result.data["mission"]["status"], json!("cancelled"));
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_mission_http_500_is_execution_failure() {
+        let (client, server) =
+            client_and_server(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("POST", "/api/hubbot/missions/8/cancel") => {
+                        (500, json!({"ok": false, "error": "broker_failed"}))
+                    }
+                    _ => (404, json!({"ok": false, "error": "not_found"})),
+                },
+            )
+            .await;
+        let ctx = context();
+
+        let result = execute_broker_action(
+            &HubBotAction::CancelMission { mission_id: 8 },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+
+        assert!(!result.ok, "unexpected success: {}", result.message);
+        assert!(
+            result.message.contains("미션 취소 실행 실패"),
+            "{}",
+            result.message
+        );
+        assert!(result.message.contains("500"), "{}", result.message);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn cancel_mission_is_denied_for_unattended_routines() {
+        let cancel = HubBotAction::CancelMission { mission_id: 8 };
+        assert_eq!(
+            evaluate_unattended(&cancel, &peers(), true),
+            DECISION_DENY,
+            "cancel_mission must remain denied in unattended routines"
+        );
+    }
+
+    #[tokio::test]
+    async fn plan_mission_transmits_exact_depends_on_and_auto_plan_false() {
+        let steps = vec![
+            json!({"title": "준비", "instruction": "준비한다"}),
+            json!({"title": "실행", "instruction": "실행한다"}),
+            json!({"title": "결합", "instruction": "결과를 합친다", "depends_on": [1, 2]}),
+        ];
+        let expected_steps = Value::Array(steps.clone());
+        let (client, server) = client_and_server(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/missions") => {
+                    let body: Value = serde_json::from_str(&request.body).expect("plan body");
+                    assert_eq!(body["goal"], json!("3단계 배포"));
+                    assert_eq!(body["steps"], expected_steps);
+                    assert_eq!(body["steps"][2]["depends_on"], json!([1, 2]));
+                    assert_eq!(body["auto_plan"], json!(false));
+                    (
+                        201,
+                        json!({
+                            "ok": true,
+                            "mission": {
+                                "id": 21,
+                                "title": "3단계 배포",
+                                "status": "draft",
+                                "steps": [1, 2, 3]
+                            }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            }
+        })
+        .await;
+        let ctx = context();
+
+        let result = execute_broker_action(
+            &HubBotAction::PlanMission {
+                title: Some("3단계 배포".to_owned()),
+                goal: "3단계 배포".to_owned(),
+                steps: Some(steps),
+                auto_plan: false,
+            },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("#21"), "{}", result.message);
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[tokio::test]
     async fn executes_diagnose_stuck_task_classifies_causes_and_caps_at_five() {
         let (client, _server) = client_and_server(|request| {
             if request.method == "GET" && request.path.starts_with("/api/tasks") {
