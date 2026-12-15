@@ -1343,6 +1343,8 @@ class RustRoutineProxyTests(HubBotRustProxyTestCase):
         self.assertEqual(err_async.get("error"), "already_running")
 
         # record-run persists run history and releases the in-flight lock.
+        claim_token = str(claimed["claim_tokens"][str(routine_id)])
+        self.assertTrue(claim_token, claimed)
         now_ms = int(time.time() * 1000)
         st_rec, saved = self.request(
             "POST",
@@ -1355,6 +1357,7 @@ class RustRoutineProxyTests(HubBotRustProxyTestCase):
                 "summary": "Rust 스케줄러 실행 완료",
                 "started_at": now_ms - 500,
                 "finished_at": now_ms,
+                "claim_token": claim_token,
             },
         )
         self.assertEqual(st_rec, 200, saved)
@@ -1532,6 +1535,103 @@ class RustRoutineClaimLeaseTests(HubBotRustProxyTestCase):
         count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine_id,))
         self.assertEqual(count[0], 2)
 
+    def test_blank_record_run_body_rejected_and_keeps_live_claim(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+        token = self._claim_one(routine_id)
+
+        for blank in (b"", b"   \n\t  "):
+            st_blank, blank_body = self._raw_record_request(routine_id, blank)
+            self.assertEqual(st_blank, 400, blank_body)
+            self.assertEqual(blank_body.get("error"), "invalid_json")
+            self.assertEqual(blank_body.get("message"), "Expected non-empty JSON object body.")
+
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 0, "blank record-run must not write run history")
+        count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine_id,))
+        self.assertEqual(count[0], 0)
+
+        # Live claim survives blank-body attempts: manual /run is still blocked.
+        st_manual, manual = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_manual, 409, manual)
+        self.assertEqual(manual.get("error"), "already_running")
+
+        st_rec, saved = self._record(routine_id, token)
+        self.assertEqual(st_rec, 200, saved)
+
+    def test_tokenless_record_run_rejected_and_keeps_live_claim(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+        token = self._claim_one(routine_id)
+
+        st_tokenless, tokenless = self._raw_record_request(routine_id, b'{"status": "ok"}')
+        self.assertEqual(st_tokenless, 409, tokenless)
+        self.assertEqual(tokenless.get("error"), "stale_claim_token")
+        self.assertEqual(tokenless.get("message"), "Active claim token is required and must match.")
+
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 0, "tokenless record-run must not write run history")
+        count = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routine_runs WHERE routine_id = ?", (routine_id,))
+        self.assertEqual(count[0], 0)
+
+        # Tokenless attempt must not release the live claim's lock.
+        st_manual, manual = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_manual, 409, manual)
+        self.assertEqual(manual.get("error"), "already_running")
+
+        st_rec, saved = self._record(routine_id, token)
+        self.assertEqual(st_rec, 200, saved)
+        row = self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))
+        self.assertEqual(row[0], 1)
+
+    def test_expired_manual_run_finally_does_not_release_newer_run_lock(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("unused")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_due_routine()
+
+        # Run A starts and blocks inside the Rust proxy past the 1.5s lease.
+        self.rust.routine_delay_s = 2.8
+        st_a, queued_a = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
+        self.assertEqual(st_a, 202, queued_a)
+        _wait_for(
+            lambda: len(self.rust.received("POST", "/internal/routine-run")) >= 1,
+            timeout=10.0,
+            description="run A proxied to Rust",
+        )
+
+        # Lease expires while A is still running; run B re-acquires the same routine.
+        time.sleep(1.8)
+        st_b, queued_b = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
+        self.assertEqual(st_b, 202, queued_b)
+        _wait_for(
+            lambda: len(self.rust.received("POST", "/internal/routine-run")) >= 2,
+            timeout=10.0,
+            description="run B proxied to Rust after lease expiry",
+        )
+
+        # A finishes first and runs its stale finally; it must not delete B's lock.
+        _wait_for(
+            lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 1,
+            timeout=10.0,
+            description="run A recorded",
+        )
+        st_c, err_c = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(st_c, 409, err_c)
+        self.assertEqual(err_c.get("error"), "already_running")
+
+        # B completes cleanly and no third run was ever admitted.
+        _wait_for(
+            lambda: self.sqlite_one("SELECT run_count FROM hubbot_routines WHERE id = ?", (routine_id,))[0] >= 2,
+            timeout=10.0,
+            description="run B recorded",
+        )
+        self.assertEqual(len(self.rust.received("POST", "/internal/routine-run")), 2)
+
 class RustSchedulerYieldTests(HubBotRustProxyTestCase):
     """Verify Bun timer yields when HUBBOT_RUNTIME=rust has a fresh Rust claim-due heartbeat."""
 
@@ -1592,6 +1692,7 @@ class RustSchedulerYieldTests(HubBotRustProxyTestCase):
                 "summary": "변경 사항 없음",
                 "started_at": now_ms - 100,
                 "finished_at": now_ms,
+                "claim_token": str(claimed["claim_tokens"][str(routine_id)]),
             },
         )
         self.assertEqual(st_rec, 200, saved)

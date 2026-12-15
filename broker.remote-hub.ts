@@ -3344,8 +3344,10 @@ async function executeAndRecordHubBotRoutine(
     broadcastSnapshot();
     return saved;
   } finally {
-    hubBotRoutineInFlight.delete(id);
-    hubBotRoutineInFlightClaims.delete(id);
+    if (hubBotRoutineInFlightClaims.get(id)?.token === claimToken) {
+      hubBotRoutineInFlight.delete(id);
+      hubBotRoutineInFlightClaims.delete(id);
+    }
   }
 }
 
@@ -5374,7 +5376,13 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     let body: Record<string, unknown>;
     try {
       const rawBody = await req.text();
-      const parsed: unknown = rawBody.trim().length > 0 ? JSON.parse(rawBody) : {};
+      if (rawBody.trim().length === 0) {
+        return Response.json(
+          { ok: false, error: "invalid_json", message: "Expected non-empty JSON object body." },
+          { status: 400 },
+        );
+      }
+      const parsed: unknown = JSON.parse(rawBody);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error("json body must be an object");
       }
@@ -5389,9 +5397,9 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     const claimToken = typeof body.claim_token === "string" ? body.claim_token.trim() : "";
     pruneCompletedHubBotRoutineClaims();
     const activeClaim = hubBotRoutineInFlightClaims.get(routineId);
-    if (claimToken !== "" && activeClaim && activeClaim.token !== claimToken) {
+    if (activeClaim && (claimToken === "" || activeClaim.token !== claimToken)) {
       return Response.json(
-        { ok: false, error: "stale_claim_token", message: "Claim token is stale or superseded." },
+        { ok: false, error: "stale_claim_token", message: "Active claim token is required and must match." },
         { status: 409 },
       );
     }
@@ -5449,8 +5457,7 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       }
       throw error;
     } finally {
-      const currentClaim = hubBotRoutineInFlightClaims.get(routineId);
-      if (!claimToken || currentClaim?.token === claimToken) {
+      if (claimToken !== "" && hubBotRoutineInFlightClaims.get(routineId)?.token === claimToken) {
         hubBotRoutineInFlight.delete(routineId);
         hubBotRoutineInFlightClaims.delete(routineId);
       }

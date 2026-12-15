@@ -1484,11 +1484,15 @@ mod tests {
         let heartbeat_count = Arc::new(AtomicU64::new(0));
         let context_count = Arc::new(AtomicU64::new(0));
         let claim_count = Arc::new(AtomicU64::new(0));
+        let record_run_count = Arc::new(AtomicU64::new(0));
+        let renew_tokens_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let broker = {
             let llm_url = llm_url.clone();
             let heartbeat_count = Arc::clone(&heartbeat_count);
             let context_count = Arc::clone(&context_count);
             let claim_count = Arc::clone(&claim_count);
+            let record_run_count = Arc::clone(&record_run_count);
+            let renew_tokens_seen = Arc::clone(&renew_tokens_seen);
             MockHttpServer::start(move |request| {
                 match (request.method.as_str(), request.path.as_str()) {
                     ("POST", "/api/hubbot/internal/routines/claim-due") => {
@@ -1496,6 +1500,14 @@ mod tests {
                             serde_json::from_str(&request.body).unwrap_or_else(|_| json!({}));
                         if body["max_concurrency"].as_u64() == Some(0) {
                             heartbeat_count.fetch_add(1, Ordering::Relaxed);
+                            if let Some(tokens) = body["renew_claim_tokens"].as_array() {
+                                let mut seen = renew_tokens_seen.lock().expect("renew tokens lock");
+                                for token in tokens {
+                                    if let Some(token) = token.as_str() {
+                                        seen.push(token.to_string());
+                                    }
+                                }
+                            }
                             return MockResponse::json(json!({
                                 "ok": true,
                                 "mode": "autonomous",
@@ -1539,9 +1551,12 @@ mod tests {
                     ("POST", "/api/hubbot/internal/post") => {
                         MockResponse::json(json!({"ok": true, "message_id": 961}))
                     }
-                    ("POST", "/api/hubbot/internal/routines/61/record-run") => MockResponse::json(
-                        json!({"ok": true, "routine": {"id": 61}, "run": {"status": "ok"}}),
-                    ),
+                    ("POST", "/api/hubbot/internal/routines/61/record-run") => {
+                        record_run_count.fetch_add(1, Ordering::Relaxed);
+                        MockResponse::json(
+                            json!({"ok": true, "routine": {"id": 61}, "run": {"status": "ok"}}),
+                        )
+                    }
                     _ => MockResponse::json(json!({"ok": true})),
                 }
             })
@@ -1560,6 +1575,17 @@ mod tests {
             "heartbeat to continue while routine execution is blocked in context fetch",
         )
         .await;
+        wait_for(
+            || {
+                renew_tokens_seen
+                    .lock()
+                    .expect("renew tokens lock")
+                    .iter()
+                    .any(|token| token == "claim-token-61")
+            },
+            "renewal heartbeat to carry routine 61's claim token during execution",
+        )
+        .await;
         let heartbeats_while_running = heartbeat_count.load(Ordering::Relaxed);
         let _ = shutdown_tx.send(true);
         timeout(Duration::from_secs(6), handle)
@@ -1575,6 +1601,17 @@ mod tests {
             claim_count.load(Ordering::Relaxed),
             1,
             "shutdown must prevent claiming another routine after the in-flight one"
+        );
+        let seen_tokens = renew_tokens_seen.lock().expect("renew tokens lock");
+        assert!(
+            seen_tokens.iter().any(|token| token == "claim-token-61"),
+            "a renewal heartbeat must carry routine 61's claim token while it executes: {seen_tokens:?}"
+        );
+        drop(seen_tokens);
+        assert_eq!(
+            record_run_count.load(Ordering::Relaxed),
+            1,
+            "exactly one record-run must occur for routine 61 after cancellation"
         );
     }
 }
