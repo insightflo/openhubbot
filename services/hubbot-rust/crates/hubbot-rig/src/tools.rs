@@ -722,30 +722,175 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
     }
 }
 
+/// Policy-coupled static metadata for one HubBot tool.
+///
+/// `action_kind` is the exact `hubbot-policy-core` class mirrored by
+/// [`HubBotAction::action_kind`]. The registry is the single source for the
+/// inspection set, routine allowlists, budget weights, and the two special
+/// capped slots (bot outreach and draft mission planning).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToolSpec {
+    pub name: &'static str,
+    pub is_read_only_inspection: bool,
+    pub action_kind: u8,
+    pub routine_base_allowed: bool,
+    pub routine_outreach_opt_in: bool,
+    pub budget_weight: u32,
+    pub counts_as_outreach: bool,
+    pub counts_as_plan_mission: bool,
+}
+
+const fn inspection(name: &'static str, routine_base_allowed: bool) -> ToolSpec {
+    ToolSpec {
+        name,
+        is_read_only_inspection: true,
+        action_kind: ACTION_READ,
+        routine_base_allowed,
+        routine_outreach_opt_in: false,
+        budget_weight: 1,
+        counts_as_outreach: false,
+        counts_as_plan_mission: false,
+    }
+}
+
+const fn read_control(
+    name: &'static str,
+    routine_base_allowed: bool,
+    routine_outreach_opt_in: bool,
+    counts_as_plan_mission: bool,
+) -> ToolSpec {
+    ToolSpec {
+        name,
+        is_read_only_inspection: false,
+        action_kind: ACTION_READ,
+        routine_base_allowed,
+        routine_outreach_opt_in,
+        budget_weight: 2,
+        counts_as_outreach: false,
+        counts_as_plan_mission,
+    }
+}
+
+const fn mutation(name: &'static str, action_kind: u8, counts_as_outreach: bool) -> ToolSpec {
+    ToolSpec {
+        name,
+        is_read_only_inspection: false,
+        action_kind,
+        routine_base_allowed: false,
+        routine_outreach_opt_in: false,
+        budget_weight: 3,
+        counts_as_outreach,
+        counts_as_plan_mission: false,
+    }
+}
+
+const fn outreach_opt_in(name: &'static str) -> ToolSpec {
+    ToolSpec {
+        name,
+        is_read_only_inspection: false,
+        action_kind: ACTION_SAFE_OUTREACH,
+        routine_base_allowed: false,
+        routine_outreach_opt_in: true,
+        budget_weight: 3,
+        counts_as_outreach: true,
+        counts_as_plan_mission: false,
+    }
+}
+
+/// The complete 49-tool HubBot surface, in the same order as
+/// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
+/// tests derive allowlists and inspection checks from it rather than
+/// maintaining parallel hardcoded arrays.
+pub const TOOL_REGISTRY: &[ToolSpec] = &[
+    inspection("list_peers", true),
+    inspection("list_rooms", true),
+    inspection("read_room_messages", true),
+    inspection("search_messages", true),
+    inspection("fleet_health_audit", true),
+    inspection("list_tasks", true),
+    inspection("list_bot_schedules", true),
+    read_control("upsert_bot_schedule", false, true, false),
+    read_control("update_bot_schedule_status", false, true, false),
+    mutation("delete_bot_schedule", ACTION_ROOM_OR_ROUTINE, false),
+    inspection("list_routines", true),
+    inspection("list_memories", true),
+    inspection("list_pending_approvals", true),
+    inspection("list_background_jobs", false),
+    read_control("start_background_job", false, false, false),
+    read_control("message_background_job", false, false, false),
+    read_control("cancel_background_job", false, false, false),
+    read_control("create_decision_card", true, false, false),
+    outreach_opt_in("send_message_to_bot"),
+    mutation("broadcast_message", ACTION_SAFE_OUTREACH, true),
+    mutation("create_and_assign_task", ACTION_TASK_MUTATION, false),
+    mutation("update_task", ACTION_TASK_MUTATION, false),
+    mutation("reassign_task", ACTION_TASK_MUTATION, false),
+    mutation("hide_task_room", ACTION_TASK_MUTATION, false),
+    mutation("hide_done_task_rooms", ACTION_TASK_MUTATION, false),
+    mutation("update_peer", ACTION_PEER_INFRA, false),
+    mutation("interrupt_peer", ACTION_PEER_INFRA, false),
+    mutation("reconnect_bot", ACTION_PEER_INFRA, false),
+    mutation("create_room", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("create_routine", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("update_routine", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("delete_routine", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("run_routine_now", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("cancel_mission", ACTION_ROOM_OR_ROUTINE, false),
+    inspection("list_missions", true),
+    inspection("diagnose_stuck_task", true),
+    read_control("plan_mission", false, true, true),
+    mutation("launch_mission", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("save_shared_memory", ACTION_ROOM_OR_ROUTINE, false),
+    inspection("ops_self_audit", true),
+    read_control("upsert_dossier", false, false, false),
+    read_control("suppress_false_positive", false, false, false),
+    read_control("update_hub_settings", false, false, false),
+    inspection("list_host_capabilities", false),
+    mutation("register_host_agent", ACTION_PEER_INFRA, false),
+    mutation("add_host_cli_bot", ACTION_PEER_INFRA, false),
+    mutation("update_room", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("delete_room", ACTION_ROOM_OR_ROUTINE, false),
+    mutation("decide_approval", ACTION_APPROVAL, false),
+];
+
+/// Static metadata for one exact tool name.
+pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
+    TOOL_REGISTRY.iter().find(|spec| spec.name == name)
+}
+
+/// Routine base allowlist derived from the registry: the fourteen read and
+/// draft/inspection tools available even when bot outreach is disabled.
+pub fn routine_base_tool_names() -> Vec<&'static str> {
+    TOOL_REGISTRY
+        .iter()
+        .filter(|spec| spec.routine_base_allowed)
+        .map(|spec| spec.name)
+        .collect()
+}
+
+/// Routine outreach opt-in allowlist derived from the registry.
+pub fn routine_outreach_opt_in_tool_names() -> Vec<&'static str> {
+    TOOL_REGISTRY
+        .iter()
+        .filter(|spec| spec.routine_outreach_opt_in)
+        .map(|spec| spec.name)
+        .collect()
+}
+
+/// Whether one tool is available to an unattended routine.
+pub fn routine_tool_allowed(name: &str, allow_bot_outreach: bool) -> bool {
+    tool_spec(name).is_some_and(|spec| {
+        spec.routine_base_allowed || (allow_bot_outreach && spec.routine_outreach_opt_in)
+    })
+}
+
 /// The exact set of pure read/inspection tool names whose availability is
 /// dropped after the foreground read-only round budget so the final
-/// action-or-answer round can still call write/coordination tools. Must stay
-/// 1:1 with the engine's `is_read_only_action` variant set —
-/// `read_only_tool_names_match_action_set` (engine tests) enforces parity.
+/// action-or-answer round can still call write/coordination tools. This is
+/// derived directly from [`TOOL_REGISTRY`]; parity tests in both modules keep
+/// it locked to `HubBotAction` and the tool definitions.
 pub fn is_read_only_inspection_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "list_peers"
-            | "list_rooms"
-            | "read_room_messages"
-            | "search_messages"
-            | "fleet_health_audit"
-            | "list_tasks"
-            | "list_bot_schedules"
-            | "list_routines"
-            | "list_memories"
-            | "list_pending_approvals"
-            | "list_background_jobs"
-            | "ops_self_audit"
-            | "list_host_capabilities"
-            | "list_missions"
-            | "diagnose_stuck_task"
-    )
+    tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
 /// LLM tool definitions for the complete COO tool surface.
@@ -6228,6 +6373,54 @@ async fn execute_diagnose_stuck_task(
     )
 }
 
+/// Minimal shape-valid arguments for every registry tool, used by parity
+/// tests in both `tools.rs` and `engine.rs` to round-trip parse all 49 tools.
+#[cfg(test)]
+pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
+    match name {
+        "search_messages" => json!({"query": "q"}),
+        "start_background_job" => json!({"title": "t", "prompt": "p"}),
+        "message_background_job" => json!({"job_id": 1, "message": "m"}),
+        "cancel_background_job" => json!({"job_id": 1}),
+        "create_decision_card" => json!({"title": "t"}),
+        "send_message_to_bot" => json!({"bot_id": "bot-1", "text": "t"}),
+        "broadcast_message" => json!({"text": "t"}),
+        "create_and_assign_task" => json!({"title": "t", "bot_id": "bot-1"}),
+        "update_task" => json!({"task_id": 1}),
+        "reassign_task" => json!({"task_id": 1, "bot_id": "bot-1"}),
+        "hide_task_room" => json!({"task_id": 1}),
+        "update_peer" => json!({"peer_id": "bot-1"}),
+        "interrupt_peer" => json!({"peer_id": "bot-1"}),
+        "reconnect_bot" => json!({"bot_id": "bot-1"}),
+        "create_room" => json!({"name": "n"}),
+        "create_routine" => json!({"title": "t", "prompt": "p"}),
+        "update_routine" => json!({"routine_id": 1}),
+        "delete_routine" => json!({"routine_id": 1}),
+        "run_routine_now" => json!({"routine_id": 1}),
+        "cancel_mission" => json!({"mission_id": 1}),
+        "plan_mission" => json!({"goal": "g"}),
+        "launch_mission" => json!({"mission_id": 1}),
+        "save_shared_memory" => json!({"title": "t", "rule": "r"}),
+        "upsert_dossier" => json!({"scope": "s", "title": "t", "summary": "x"}),
+        "suppress_false_positive" => json!({"scope": "s", "title": "t", "reason": "x"}),
+        "upsert_bot_schedule" => json!({
+            "bot_id": "bot-1",
+            "theme": "theme",
+            "title": "t",
+            "why": "w",
+            "scheduled_at": "2026-12-16T09:00:00+09:00"
+        }),
+        "update_bot_schedule_status" => json!({"id": 1, "status": "done"}),
+        "delete_bot_schedule" => json!({"id": 1}),
+        "decide_approval" => json!({"approval_id": 1, "decision": "approve"}),
+        "register_host_agent" => json!({"host_id": "host-1", "agent_id": "agent-1"}),
+        "add_host_cli_bot" => json!({"host_id": "host-1", "alias": "a", "cli": "claude"}),
+        "update_room" => json!({"room_id": "room-1"}),
+        "delete_room" => json!({"room_id": "room-1"}),
+        _ => json!({}),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -6237,15 +6430,24 @@ mod tests {
         coalesce_actions, denial_message, evaluate_action, execute_broker_action, parse_peer_infos,
         parse_tool_call,
     };
+    use super::{
+        TOOL_REGISTRY, minimal_valid_tool_args, routine_base_tool_names,
+        routine_outreach_opt_in_tool_names, routine_tool_allowed,
+    };
     use crate::broker_client::{BrokerClient, BrokerContext};
     use crate::hubbot_tool_definitions;
     use crate::test_support::{MockHttpServer, RecordedRequest};
     use chrono::Utc;
     use hubbot_policy_core::{
+        ACTION_APPROVAL, ACTION_PEER_INFRA, ACTION_READ, ACTION_ROOM_OR_ROUTINE,
+        ACTION_SAFE_OUTREACH, ACTION_TASK_MUTATION,
+    };
+    use hubbot_policy_core::{
         DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, TARGET_AGENT_BOT,
         TARGET_HOST, TARGET_HUBBOT, TARGET_HUMAN, TARGET_UNKNOWN,
     };
     use serde_json::{Value, json};
+    use std::collections::HashSet as StdHashSet;
 
     const TOKEN: &str = "tools-test-secret-token";
 
@@ -9921,5 +10123,132 @@ mod tests {
             "fresh assignee activity must not be misclassified as no_recent_reply: {}",
             result.data
         );
+    }
+
+    #[test]
+    fn tool_registry_covers_exactly_49_unique_tools_matching_definitions() {
+        assert_eq!(
+            TOOL_REGISTRY.len(),
+            49,
+            "TOOL_REGISTRY must cover exactly 49 tools"
+        );
+        let mut seen = StdHashSet::new();
+        for spec in TOOL_REGISTRY {
+            assert!(seen.insert(spec.name), "duplicate tool: {}", spec.name);
+            assert!(
+                spec.budget_weight > 0,
+                "{} weight must be positive",
+                spec.name
+            );
+        }
+        let definitions = hubbot_tool_definitions();
+        assert_eq!(
+            definitions.len(),
+            49,
+            "tool definitions must expose 49 tools"
+        );
+        let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
+        let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
+        assert_eq!(
+            def_names, registry_names,
+            "registry and hubbot_tool_definitions drifted"
+        );
+    }
+
+    #[test]
+    fn tool_registry_action_kind_matches_parsed_action_for_all_49_tools() {
+        for spec in TOOL_REGISTRY {
+            let args = minimal_valid_tool_args(spec.name);
+            let action = parse_tool_call(spec.name, &args)
+                .unwrap_or_else(|err| panic!("{} must parse with minimal args: {err}", spec.name));
+            assert_eq!(
+                action.tool_name(),
+                spec.name,
+                "parse round-trip drifted for {}",
+                spec.name
+            );
+            assert_eq!(
+                action.action_kind(),
+                spec.action_kind,
+                "action_kind drifted for {}",
+                spec.name
+            );
+        }
+    }
+
+    #[test]
+    fn tool_registry_exact_policy_class_counts() {
+        let count = |kind: u8| {
+            TOOL_REGISTRY
+                .iter()
+                .filter(|s| s.action_kind == kind)
+                .count()
+        };
+        assert_eq!(count(ACTION_READ), 25, "ACTION_READ must cover exactly 25");
+        assert_eq!(count(ACTION_SAFE_OUTREACH), 2);
+        assert_eq!(count(ACTION_TASK_MUTATION), 5);
+        assert_eq!(count(ACTION_PEER_INFRA), 5);
+        assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 11);
+        assert_eq!(count(ACTION_APPROVAL), 1);
+        assert_eq!(
+            count(hubbot_policy_core::ACTION_DESTRUCTIVE),
+            0,
+            "deletes must never be reclassified as ACTION_DESTRUCTIVE"
+        );
+        let inspections = TOOL_REGISTRY
+            .iter()
+            .filter(|spec| spec.is_read_only_inspection)
+            .count();
+        assert_eq!(inspections, 15, "exactly 15 read-only inspections");
+    }
+
+    #[test]
+    fn tool_registry_routine_allowlists_are_exact() {
+        let base: StdHashSet<&str> = routine_base_tool_names().into_iter().collect();
+        let expected_base: StdHashSet<&str> = [
+            "list_peers",
+            "list_rooms",
+            "read_room_messages",
+            "search_messages",
+            "fleet_health_audit",
+            "list_tasks",
+            "list_bot_schedules",
+            "list_routines",
+            "list_memories",
+            "list_pending_approvals",
+            "ops_self_audit",
+            "list_missions",
+            "diagnose_stuck_task",
+            "create_decision_card",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            base, expected_base,
+            "routine base allowlist must be exact 14"
+        );
+        assert!(!base.contains("list_background_jobs"));
+        assert!(!base.contains("list_host_capabilities"));
+
+        let opt_in: StdHashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
+        let expected_opt_in: StdHashSet<&str> = [
+            "send_message_to_bot",
+            "upsert_bot_schedule",
+            "update_bot_schedule_status",
+            "plan_mission",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            opt_in, expected_opt_in,
+            "routine outreach opt-in must be exact 4"
+        );
+        assert!(
+            !routine_tool_allowed("broadcast_message", true),
+            "broadcast_message is never routine-allowed"
+        );
+        assert!(routine_tool_allowed("list_tasks", false));
+        assert!(!routine_tool_allowed("send_message_to_bot", false));
+        assert!(routine_tool_allowed("send_message_to_bot", true));
     }
 }
