@@ -458,6 +458,22 @@ class HubApiClient {
     return HubSnapshot.fromJson(data);
   }
 
+  Future<CeoInboxSnapshot> fetchInbox({
+    int limit = 50,
+    String? viewerId,
+  }) async {
+    final trimmedViewerId = viewerId?.trim() ?? '';
+    final data = await _requestJson(
+      'GET',
+      '/api/inbox',
+      query: {
+        'limit': '$limit',
+        if (trimmedViewerId.isNotEmpty) 'viewer_id': trimmedViewerId,
+      },
+    );
+    return CeoInboxSnapshot.fromJson(data);
+  }
+
   Future<List<HumanApproval>> fetchApprovals({String status = 'all'}) async {
     final data = await _requestJson(
       'GET',
@@ -838,11 +854,7 @@ class HubApiClient {
 
   /// Persists a partial HubBot config (`PUT /hubbot/config`).
   Future<HubBotConfig> saveHubBotConfig(Map<String, dynamic> body) async {
-    final data = await _requestHubBot(
-      'PUT',
-      '/hubbot/config',
-      body: body,
-    );
+    final data = await _requestHubBot('PUT', '/hubbot/config', body: body);
     return HubBotConfig.fromJson(data);
   }
 
@@ -903,9 +915,7 @@ class HubApiClient {
   Future<HubBotLocalDecisionStatus> fetchHubBotLocalDecisionStatus({
     String provider = 'local-ollama',
   }) async {
-    final target = provider.trim().isEmpty
-        ? 'local-ollama'
-        : provider.trim();
+    final target = provider.trim().isEmpty ? 'local-ollama' : provider.trim();
     try {
       final data = await _requestHubBot(
         'GET',
@@ -933,17 +943,11 @@ class HubApiClient {
     required bool confirmed,
     String provider = 'local-ollama',
   }) async {
-    final target = provider.trim().isEmpty
-        ? 'local-ollama'
-        : provider.trim();
+    final target = provider.trim().isEmpty ? 'local-ollama' : provider.trim();
     final data = await _requestHubBot(
       'POST',
       '/hubbot/decision/local-install',
-      body: {
-        'provider': target,
-        'model': model.trim(),
-        'confirmed': confirmed,
-      },
+      body: {'provider': target, 'model': model.trim(), 'confirmed': confirmed},
       timeout: const Duration(seconds: 30),
     );
     return HubBotLocalDecisionStatus.fromJson(data);
@@ -1164,11 +1168,7 @@ class HubApiClient {
       'auto_hide_completed': ?autoHideCompleted,
     };
     try {
-      final data = await _requestHubBot(
-        'PUT',
-        '/rooms/hidden',
-        body: body,
-      );
+      final data = await _requestHubBot('PUT', '/rooms/hidden', body: body);
       return HiddenTaskRoomPrefs.fromJson(data);
     } on HubApiException catch (e) {
       if (_isMissingRoute(e)) return null;
@@ -1223,10 +1223,7 @@ class HubApiClient {
 
   /// Launches a planned mission (`POST /hubbot/missions/:id/launch`).
   Future<HubBotMission> launchHubBotMission(int id) async {
-    final data = await _requestHubBot(
-      'POST',
-      '/hubbot/missions/$id/launch',
-    );
+    final data = await _requestHubBot('POST', '/hubbot/missions/$id/launch');
     return HubBotMission.fromJson(
       _firstMapPayload(data, const ['mission', 'plan', 'item']),
     );
@@ -1234,10 +1231,7 @@ class HubApiClient {
 
   /// Cancels a mission (`POST /hubbot/missions/:id/cancel`).
   Future<HubBotMission> cancelHubBotMission(int id) async {
-    final data = await _requestHubBot(
-      'POST',
-      '/hubbot/missions/$id/cancel',
-    );
+    final data = await _requestHubBot('POST', '/hubbot/missions/$id/cancel');
     return HubBotMission.fromJson(
       _firstMapPayload(data, const ['mission', 'plan', 'item']),
     );
@@ -1250,9 +1244,7 @@ class HubApiClient {
   Future<List<HubBotRoutine>> fetchHubBotRoutines() async {
     try {
       final data = await _requestHubBot('GET', '/hubbot/routines');
-      return HubBotRoutine.parseAll(
-        data['routines'] ?? data['items'],
-      );
+      return HubBotRoutine.parseAll(data['routines'] ?? data['items']);
     } on HubApiException catch (e) {
       if (_isMissingRoute(e)) return const <HubBotRoutine>[];
       rethrow;
@@ -1460,9 +1452,7 @@ class HubApiClient {
         '/hubbot/evolutions',
         query: {'limit': '$limit'},
       );
-      return HubBotEvolution.parseAll(
-        data['evolutions'] ?? data['items'],
-      );
+      return HubBotEvolution.parseAll(data['evolutions'] ?? data['items']);
     } on HubApiException catch (e) {
       if (_isMissingRoute(e)) return const <HubBotEvolution>[];
       rethrow;
@@ -2208,9 +2198,7 @@ class HubApiClient {
     };
     final data = await _requestJson('POST', '/api/schedules', body: body);
     final raw = data['schedule'];
-    return BotScheduleItem.fromJson(
-      raw is Map<String, dynamic> ? raw : data,
-    );
+    return BotScheduleItem.fromJson(raw is Map<String, dynamic> ? raw : data);
   }
 
   /// Updates an existing bot schedule via `PATCH /api/schedules/:id`.
@@ -2255,9 +2243,7 @@ class HubApiClient {
       body: body,
     );
     final raw = data['schedule'];
-    return BotScheduleItem.fromJson(
-      raw is Map<String, dynamic> ? raw : data,
-    );
+    return BotScheduleItem.fromJson(raw is Map<String, dynamic> ? raw : data);
   }
 
   /// Deletes a bot schedule via `DELETE /api/schedules/:id`.
@@ -2318,10 +2304,7 @@ class HubApiClient {
         .where((a) => a.isNotEmpty)
         .toSet()
         .toList();
-    final cleanMessageIds = messageIds
-        ?.where((id) => id > 0)
-        .toSet()
-        .toList();
+    final cleanMessageIds = messageIds?.where((id) => id > 0).toSet().toList();
     final body = <String, dynamic>{
       'source_room_id': cleanSource,
       if (cleanTitle != null && cleanTitle.isNotEmpty) 'title': cleanTitle,
@@ -2357,8 +2340,9 @@ class HubApiClient {
     }
 
     if (data['ok'] == false) {
-      final err = (data['message'] ?? data['error'] ?? 'Task topic split failed')
-          .toString();
+      final err =
+          (data['message'] ?? data['error'] ?? 'Task topic split failed')
+              .toString();
       throw HubApiException(err);
     }
     return TaskSplitResult.fromJson(data);
@@ -2537,8 +2521,9 @@ class HubApiClient {
   Stream<SseEvent> connectSse({
     Duration idleTimeout = const Duration(seconds: 45),
   }) {
-    final effectiveIdleTimeout =
-        idleTimeout == const Duration(seconds: 45) ? sseIdleTimeout : idleTimeout;
+    final effectiveIdleTimeout = idleTimeout == const Duration(seconds: 45)
+        ? sseIdleTimeout
+        : idleTimeout;
     late final StreamController<SseEvent> controller;
     StreamSubscription<String>? linesSub;
     Timer? idleTimer;

@@ -26,7 +26,8 @@ const List<HubBotDefaultGuideline> kDemoHubBotDefaultGuidelines =
         id: 'confirm-irreversible',
         category: 'safety',
         title: '되돌릴 수 없는 실행은 먼저 확인',
-        rule: '배포·결제·삭제처럼 되돌리기 어려운 작업은 실행 전에 사람의 '
+        rule:
+            '배포·결제·삭제처럼 되돌리기 어려운 작업은 실행 전에 사람의 '
             '확인을 받고, 확인된 범위 안에서만 진행합니다.',
         tags: <String>['safety', 'approval'],
       ),
@@ -34,7 +35,8 @@ const List<HubBotDefaultGuideline> kDemoHubBotDefaultGuidelines =
         id: 'evidence-before-claim',
         category: 'quality',
         title: '근거 없는 단정 금지',
-        rule: '확인되지 않은 내용은 추측으로 단정하지 않고, 확인된 근거와 '
+        rule:
+            '확인되지 않은 내용은 추측으로 단정하지 않고, 확인된 근거와 '
             '불확실한 부분을 나누어 안내합니다.',
         tags: <String>['quality', 'evidence'],
       ),
@@ -42,7 +44,8 @@ const List<HubBotDefaultGuideline> kDemoHubBotDefaultGuidelines =
         id: 'concise-korean',
         category: 'communication',
         title: '간결한 안내',
-        rule: '한 문장에는 핵심 하나만 담고, 단계가 여러 개일 때만 목록으로 '
+        rule:
+            '한 문장에는 핵심 하나만 담고, 단계가 여러 개일 때만 목록으로 '
             '나누어 짧게 설명합니다.',
         tags: <String>['communication', 'clarity'],
       ),
@@ -50,7 +53,8 @@ const List<HubBotDefaultGuideline> kDemoHubBotDefaultGuidelines =
         id: 'least-privilege',
         category: 'security',
         title: '최소 권한 원칙',
-        rule: '업무에 필요한 최소 범위의 권한만 요청하고, 비밀값·토큰은 '
+        rule:
+            '업무에 필요한 최소 범위의 권한만 요청하고, 비밀값·토큰은 '
             '화면이나 대화에 그대로 노출하지 않습니다.',
         tags: <String>['security', 'privacy'],
       ),
@@ -58,7 +62,8 @@ const List<HubBotDefaultGuideline> kDemoHubBotDefaultGuidelines =
         id: 'small-steps-verify',
         category: 'reliability',
         title: '작게 실행하고 바로 검증',
-        rule: '한 번에 하나씩 작게 실행하고 결과를 확인한 뒤 다음 단계로 '
+        rule:
+            '한 번에 하나씩 작게 실행하고 결과를 확인한 뒤 다음 단계로 '
             '진행하며, 실패하면 원인을 먼저 확인합니다.',
         tags: <String>['reliability', 'verification'],
       ),
@@ -66,7 +71,8 @@ const List<HubBotDefaultGuideline> kDemoHubBotDefaultGuidelines =
         id: 'state-limits',
         category: 'trust',
         title: '모르면 솔직하게 알림',
-        rule: '지원하지 않는 기능이나 사람의 확인이 필요한 부분은 가능한 대안과 '
+        rule:
+            '지원하지 않는 기능이나 사람의 확인이 필요한 부분은 가능한 대안과 '
             '함께 분명하게 알립니다.',
         tags: <String>['trust', 'transparency'],
       ),
@@ -181,8 +187,7 @@ class DemoHubApiClient extends HubApiClient {
 
   /// Demo decision-model telemetry, advanced by [testHubBotDecision] so the
   /// settings sheet's stats banner has something to show.
-  HubBotDecisionStats _hubBotDecisionStats =
-      const HubBotDecisionStats.empty();
+  HubBotDecisionStats _hubBotDecisionStats = const HubBotDecisionStats.empty();
   late HubBotBriefing _hubBotBriefing;
   final List<HubBotMemory> _hubBotMemories = <HubBotMemory>[];
   final List<HubBotMission> _hubBotMissions = <HubBotMission>[];
@@ -532,7 +537,8 @@ class DemoHubApiClient extends HubApiClient {
         category: 'memory',
         license: 'Apache-2.0',
         sourceUrl: 'https://github.com/chldbwnstm/mistology',
-        summary: '검증된 교훈만 저장(evidence+verified), supersede 버전관리, 1~2홉 태그 프리플라이트.',
+        summary:
+            '검증된 교훈만 저장(evidence+verified), supersede 버전관리, 1~2홉 태그 프리플라이트.',
         enabled: true,
       ),
       HubBotSkill(
@@ -550,7 +556,8 @@ class DemoHubApiClient extends HubApiClient {
         category: 'governance',
         license: 'Apache-2.0',
         sourceUrl: 'https://github.com/google-research/rrsi',
-        summary: '하네스 자기개선 로그: 라운드당 제안 2개 상한, SHA-256 시도집합 중복 차단, 비평가 안전/누출 심사.',
+        summary:
+            '하네스 자기개선 로그: 라운드당 제안 2개 상한, SHA-256 시도집합 중복 차단, 비평가 안전/누출 심사.',
         enabled: true,
       ),
     ]);
@@ -584,10 +591,7 @@ class DemoHubApiClient extends HubApiClient {
           'Unifying the approval rule at "payments over 100k KRW" removes duplicates.',
         ),
         hypothesisHash: 'a1b2c3d4e5f60718',
-        diffSummary: _t(
-          '공유 규칙 2건을 1건으로 병합',
-          'Merge 2 shared rules into 1',
-        ),
+        diffSummary: _t('공유 규칙 2건을 1건으로 병합', 'Merge 2 shared rules into 1'),
         evidence: _t('최근 승인 3건이 모두 동일 기준', '3 recent approvals share one rule'),
         scoreBefore: 0.62,
         scoreAfter: 0.78,
@@ -961,6 +965,7 @@ class DemoHubApiClient extends HubApiClient {
         ),
         createdAt: _isoOffset(const Duration(hours: -2)),
         updatedAt: _isoOffset(const Duration(minutes: -18)),
+        dueAt: _isoOffset(const Duration(minutes: -10)),
         updates: [
           TaskUpdateEntry(
             at: _isoOffset(const Duration(minutes: -18)),
@@ -1138,7 +1143,10 @@ class DemoHubApiClient extends HubApiClient {
         botStatus: 'online',
         botActivity: 'idle',
         theme: _t('품질 게이트', 'Quality Gate'),
-        title: _t('정적 분석 및 보안 체크 마감', 'Finish static analysis & security audit'),
+        title: _t(
+          '정적 분석 및 보안 체크 마감',
+          'Finish static analysis & security audit',
+        ),
         why: _t(
           '스토어 제출 전 경고 0건과 권한 누락 여부를 최종 보증',
           'Guarantee zero analyzer warnings and clean permissions before submission',
@@ -1231,7 +1239,7 @@ class DemoHubApiClient extends HubApiClient {
       roomId: 'direct:builder',
       text: _t(
         '[승인요청 #$choiceId] Archil 제출용 YouTube 채널 선택 (삼지선다)\n'
-        'Archil이 이번 달 제출할 YouTube 채널을 3가지 후보 중에서 골라 주세요.',
+            'Archil이 이번 달 제출할 YouTube 채널을 3가지 후보 중에서 골라 주세요.',
         '[Approval Request #$choiceId] Choose the YouTube channel for Archil\'s submission (3-way choice)\nPick one of the three candidate channels for this month.',
       ),
       sentAt: choiceCreatedAt,
@@ -1481,6 +1489,7 @@ class DemoHubApiClient extends HubApiClient {
     'latest_update': t.latestUpdate,
     'created_at': t.createdAt,
     'updated_at': t.updatedAt,
+    'due_at': t.dueAt,
   };
 
   Map<String, dynamic> _snapshotToJson() {
@@ -1635,6 +1644,7 @@ class DemoHubApiClient extends HubApiClient {
     int? latestMessageId,
     String? latestUpdate,
     String? updatedAt,
+    String? dueAt,
   }) => TaskItem(
     id: t.id,
     title: title ?? t.title,
@@ -1650,6 +1660,7 @@ class DemoHubApiClient extends HubApiClient {
     latestUpdate: latestUpdate ?? t.latestUpdate,
     createdAt: t.createdAt,
     updatedAt: updatedAt ?? t.updatedAt,
+    dueAt: dueAt ?? t.dueAt,
   );
 
   String? _nonEmptyOrNull(String? value) {
@@ -1679,6 +1690,279 @@ class DemoHubApiClient extends HubApiClient {
 
   @override
   Future<HubSnapshot> fetchSnapshot() async => _buildSnapshot();
+
+  @override
+  Future<CeoInboxSnapshot> fetchInbox({
+    int limit = 50,
+    String? viewerId,
+  }) async {
+    final boundedLimit = limit < 1 ? 1 : limit;
+    final now = DateTime.now().toUtc();
+    final requestedViewer = viewerId?.trim() ?? '';
+    PeerInfo? humanPeer;
+    for (final peer in _peers) {
+      if (peer.isHuman) {
+        humanPeer = peer;
+        break;
+      }
+    }
+    final viewer = requestedViewer.isNotEmpty
+        ? requestedViewer
+        : (humanPeer?.id ?? 'me');
+
+    bool targetsViewer(String targetHumanId) {
+      final target = targetHumanId.trim();
+      return target.isEmpty || target == viewer;
+    }
+
+    String aliasFor(String peerId, [String fallback = '']) {
+      final peer = _peerById(peerId);
+      final alias =
+          (peer?.displayName?.trim().isNotEmpty == true
+                  ? peer!.displayName!.trim()
+                  : peer?.alias?.trim() ?? '')
+              .trim();
+      if (alias.isNotEmpty) return alias;
+      return fallback.trim().isNotEmpty ? fallback.trim() : peerId;
+    }
+
+    final pendingApprovals = _approvals
+        .where((approval) => approval.isPending)
+        .where((approval) => targetsViewer(approval.targetHumanId))
+        .toList();
+    final decideAll = <CeoInboxDecideItem>[
+      for (final approval in pendingApprovals)
+        CeoInboxDecideItem(
+          key: 'decide:${approval.id}',
+          id: approval.id,
+          title: approval.title,
+          summary: approval.summary,
+          requesterId: approval.requesterId,
+          requesterAlias: approval.requesterAlias,
+          targetHumanId: approval.targetHumanId,
+          roomId: approval.sourceRoomId.trim().isEmpty
+              ? null
+              : approval.sourceRoomId,
+          sourceRoomId: approval.sourceRoomId.trim().isEmpty
+              ? null
+              : approval.sourceRoomId,
+          sourceMessageId: approval.sourceMessageId,
+          relayMessageId: approval.relayMessageId,
+          options: List<String>.unmodifiable(approval.options),
+          status: approval.status,
+          sourceRoomLabel: approval.sourceRoomLabel.trim().isEmpty
+              ? null
+              : approval.sourceRoomLabel,
+          createdAt: approval.createdAt,
+          ageMs: () {
+            final created = DateTime.tryParse(approval.createdAt);
+            if (created == null) return 0;
+            return now.millisecondsSinceEpoch - created.millisecondsSinceEpoch;
+          }(),
+        ),
+    ];
+
+    final unblockAll = <CeoInboxUnblockItem>[];
+    for (final task in _tasks) {
+      final rawStatus = task.status.trim().toLowerCase();
+      final status = recognizedTaskStatusForInbox(rawStatus);
+      if (status == null || status == 'done') continue;
+      final isReview = status == 'review';
+      final dueRaw = task.dueAt?.trim() ?? '';
+      final due = dueRaw.isEmpty ? null : DateTime.tryParse(dueRaw);
+      final isOverdue =
+          (rawStatus == 'queued' || rawStatus == 'in_progress') &&
+          due != null &&
+          due.isBefore(now);
+      if (!isReview && !isOverdue) continue;
+      final ownerId = task.assignees.isEmpty ? '' : task.assignees.first;
+      unblockAll.add(
+        CeoInboxUnblockItem(
+          key: 'task:${task.id}',
+          kind: 'task',
+          id: task.id,
+          title: task.title,
+          ownerId: ownerId,
+          ownerAlias: aliasFor(ownerId),
+          roomId: task.roomId,
+          reason: isReview ? 'review' : 'overdue',
+          dueAt: task.dueAt,
+          updatedAt: task.updatedAt,
+        ),
+      );
+    }
+    for (final schedule in _botSchedules) {
+      final status = normalizeBotScheduleStatus(schedule.status);
+      if (status == 'done') continue;
+      final endRaw = schedule.endAt.trim().isNotEmpty
+          ? schedule.endAt.trim()
+          : schedule.scheduledAt.trim();
+      final end = endRaw.isEmpty ? null : DateTime.tryParse(endRaw);
+      final wakeupMaxReached = schedule.wakeupCount >= 3;
+      final overdue = status == 'pending' && end != null && end.isBefore(now);
+      if (!wakeupMaxReached && !overdue) continue;
+      unblockAll.add(
+        CeoInboxUnblockItem(
+          key: 'schedule:${schedule.id}',
+          kind: 'schedule',
+          id: schedule.id,
+          title: schedule.title,
+          ownerId: schedule.botId,
+          ownerAlias: aliasFor(schedule.botId, schedule.botName),
+          roomId: schedule.roomId,
+          reason: wakeupMaxReached ? 'wakeup_max_reached' : 'overdue',
+          dueAt: endRaw.isEmpty ? null : endRaw,
+          updatedAt: schedule.updatedAt,
+        ),
+      );
+    }
+
+    final approvalMessageIds = <int>{};
+    for (final approval in _approvals) {
+      final sourceMessageId = approval.sourceMessageId;
+      final relayMessageId = approval.relayMessageId;
+      if (sourceMessageId != null) approvalMessageIds.add(sourceMessageId);
+      if (relayMessageId != null) approvalMessageIds.add(relayMessageId);
+    }
+    bool isApprovalMessage(ChatMessage message) {
+      if (approvalMessageIds.contains(message.id)) return true;
+      final text = message.text.trimLeft();
+      return text.startsWith('[승인요청 #') ||
+          text.startsWith('[Approval Request #');
+    }
+
+    bool isCleared(ChatMessage message) {
+      final cleared = message.unansweredClearedAt;
+      return cleared != null && cleared.trim().isNotEmpty;
+    }
+
+    final latestHumanMessageIdByRoom = <String, int>{};
+    for (final message in _messages) {
+      final roomId = message.roomId?.trim() ?? '';
+      if (roomId.isEmpty) continue;
+      if (message.fromId != viewer && message.fromId != 'dashboard') continue;
+      final current = latestHumanMessageIdByRoom[roomId] ?? 0;
+      if (message.id > current) {
+        latestHumanMessageIdByRoom[roomId] = message.id;
+      }
+    }
+
+    final grouped = <String, List<ChatMessage>>{};
+    for (final message in _messages) {
+      if (message.toId != viewer) continue;
+      if (message.fromId == viewer || message.fromId == 'system') continue;
+      final sender = _peerById(message.fromId);
+      if (sender != null && sender.isHuman) continue;
+      if (isApprovalMessage(message) || isCleared(message)) continue;
+      final roomId = message.roomId?.trim().isNotEmpty == true
+          ? message.roomId!.trim()
+          : 'direct:${message.fromId}';
+      final latestHumanId = latestHumanMessageIdByRoom[roomId] ?? 0;
+      if (message.id <= latestHumanId) continue;
+      final groupKey = '$roomId\n${message.fromId}';
+      grouped.putIfAbsent(groupKey, () => <ChatMessage>[]).add(message);
+    }
+
+    final respondAll = <CeoInboxRespondItem>[];
+    for (final entry in grouped.entries) {
+      final messages = entry.value..sort((a, b) => a.id.compareTo(b.id));
+      if (messages.isEmpty) continue;
+      final first = messages.first;
+      final last = messages.last;
+      final roomId = first.roomId?.trim().isNotEmpty == true
+          ? first.roomId!.trim()
+          : '';
+      respondAll.add(
+        CeoInboxRespondItem(
+          key: 'respond:${first.fromId}:${roomId.isEmpty ? 'direct' : roomId}',
+          peerId: first.fromId,
+          peerAlias: aliasFor(
+            first.fromId,
+            first.fromAlias ?? first.fromDisplayName ?? '',
+          ),
+          roomId: roomId,
+          count: messages.length,
+          oldestMessageId: first.id,
+          oldestSentAt: first.sentAt,
+          preview: last.text,
+        ),
+      );
+    }
+    respondAll.sort((a, b) {
+      final aMs =
+          DateTime.tryParse(a.oldestSentAt)?.millisecondsSinceEpoch ?? 0;
+      final bMs =
+          DateTime.tryParse(b.oldestSentAt)?.millisecondsSinceEpoch ?? 0;
+      final cmp = aMs.compareTo(bMs);
+      return cmp != 0 ? cmp : a.oldestMessageId.compareTo(b.oldestMessageId);
+    });
+
+    final activityAll = <CeoInboxActivityItem>[];
+    for (final approval in _approvals) {
+      if (approval.isPending) continue;
+      final actorId = approval.decidedBy?.trim().isNotEmpty == true
+          ? approval.decidedBy!.trim()
+          : approval.requesterId;
+      activityAll.add(
+        CeoInboxActivityItem(
+          key: 'activity:approval:${approval.id}',
+          kind: 'approval',
+          id: approval.id,
+          title: approval.title,
+          status: approval.status,
+          actorId: actorId,
+          actorAlias: aliasFor(actorId, approval.requesterAlias),
+          roomId: approval.sourceRoomId.trim().isEmpty
+              ? null
+              : approval.sourceRoomId,
+          at: approval.decidedAt ?? approval.createdAt,
+        ),
+      );
+    }
+    for (final task in _tasks) {
+      if (normalizeTaskStatusForInbox(task.status) != 'done') continue;
+      final ownerId = task.assignees.isEmpty ? '' : task.assignees.first;
+      activityAll.add(
+        CeoInboxActivityItem(
+          key: 'activity:task:${task.id}',
+          kind: 'task',
+          id: task.id,
+          title: task.title,
+          status: task.status,
+          actorId: ownerId,
+          actorAlias: aliasFor(ownerId),
+          roomId: task.roomId,
+          at: task.updatedAt.isNotEmpty ? task.updatedAt : task.createdAt,
+        ),
+      );
+    }
+    activityAll.sort((a, b) {
+      final aMs = DateTime.tryParse(a.at)?.millisecondsSinceEpoch ?? 0;
+      final bMs = DateTime.tryParse(b.at)?.millisecondsSinceEpoch ?? 0;
+      final cmp = bMs.compareTo(aMs);
+      return cmp != 0 ? cmp : b.id.compareTo(a.id);
+    });
+
+    final decide = decideAll.take(boundedLimit).toList(growable: false);
+    final unblock = unblockAll.take(boundedLimit).toList(growable: false);
+    final respond = respondAll.take(boundedLimit).toList(growable: false);
+    final activity = activityAll.take(boundedLimit).toList(growable: false);
+    return CeoInboxSnapshot(
+      ok: true,
+      generatedAt: now.toIso8601String(),
+      counts: CeoInboxCounts(
+        decide: decideAll.length,
+        unblock: unblockAll.length,
+        respond: respondAll.length,
+        activity: activityAll.length,
+        totalAction: decideAll.length + unblockAll.length + respondAll.length,
+      ),
+      decide: List<CeoInboxDecideItem>.unmodifiable(decide),
+      unblock: List<CeoInboxUnblockItem>.unmodifiable(unblock),
+      respond: List<CeoInboxRespondItem>.unmodifiable(respond),
+      activity: List<CeoInboxActivityItem>.unmodifiable(activity),
+    );
+  }
 
   @override
   Future<List<HumanApproval>> fetchApprovals({String status = 'all'}) async {
@@ -2048,9 +2332,7 @@ class DemoHubApiClient extends HubApiClient {
         _scheduleHubBotReply(
           roomId: resolvedRoomId.isNotEmpty ? resolvedRoomId : 'direct:hubbot',
           userText: text,
-          delay: replyDelay == Duration.zero
-              ? Duration.zero
-              : replyDelay,
+          delay: replyDelay == Duration.zero ? Duration.zero : replyDelay,
         );
       }
       for (var i = 0; i < onlineBotTargets.length; i++) {
@@ -2135,7 +2417,8 @@ class DemoHubApiClient extends HubApiClient {
   String _composeHubBotReply(String userText) {
     final trimmed = userText.trim();
     final lower = trimmed.toLowerCase();
-    if (trimmed.contains('설정') || lower.contains('setup') ||
+    if (trimmed.contains('설정') ||
+        lower.contains('setup') ||
         lower.contains('config')) {
       return _t(
         '⚙️ **허브봇 AI 두뇌 설정**\n'
@@ -2189,13 +2472,11 @@ class DemoHubApiClient extends HubApiClient {
 
   @override
   Future<HubBotConfig> saveHubBotConfig(Map<String, dynamic> body) async {
-    final mode =
-        (body['mode'] ?? _hubBotConfig.mode).toString().trim().isEmpty
+    final mode = (body['mode'] ?? _hubBotConfig.mode).toString().trim().isEmpty
         ? _hubBotConfig.mode
         : body['mode'].toString();
     final provider = (body['provider'] ?? _hubBotConfig.provider).toString();
-    final configured =
-        provider.trim().isNotEmpty || body['configured'] == true;
+    final configured = provider.trim().isNotEmpty || body['configured'] == true;
     final userTimezone = (body['user_timezone'] ?? _hubBotConfig.userTimezone)
         .toString()
         .trim();
@@ -2206,7 +2487,8 @@ class DemoHubApiClient extends HubApiClient {
       authType: (body['auth_type'] ?? _hubBotConfig.authType).toString(),
       model: (body['model'] ?? _hubBotConfig.model).toString(),
       baseUrl: (body['base_url'] ?? _hubBotConfig.baseUrl).toString(),
-      apiKeySet: body['api_key']?.toString().trim().isNotEmpty == true ||
+      apiKeySet:
+          body['api_key']?.toString().trim().isNotEmpty == true ||
           _hubBotConfig.apiKeySet,
       apiKeyHint: _apiKeyHintFor(body['api_key']),
       confirmBeforeAction: body['confirm_before_action'] == null
@@ -2221,8 +2503,8 @@ class DemoHubApiClient extends HubApiClient {
       stallThresholdMinutes:
           (body['stall_threshold_minutes'] as num?)?.toInt() ??
           _hubBotConfig.stallThresholdMinutes,
-      systemPrompt:
-          (body['system_prompt'] ?? _hubBotConfig.systemPrompt).toString(),
+      systemPrompt: (body['system_prompt'] ?? _hubBotConfig.systemPrompt)
+          .toString(),
       defaultGuidelines: _hubBotConfig.defaultGuidelines,
       defaultSystemPrompt: _hubBotConfig.defaultSystemPrompt,
       providers: _hubBotConfig.providers,
@@ -2243,11 +2525,11 @@ class DemoHubApiClient extends HubApiClient {
               .trim(),
       hasDecisionApiKey:
           body['decision_api_key']?.toString().trim().isNotEmpty == true ||
-              _hubBotConfig.hasDecisionApiKey,
+          _hubBotConfig.hasDecisionApiKey,
       decisionApiKeyHint: _decisionApiKeyHintFor(body['decision_api_key']),
       decisionConfidenceThreshold:
           (body['decision_confidence_threshold'] as num?)?.toDouble() ??
-              _hubBotConfig.decisionConfidenceThreshold,
+          _hubBotConfig.decisionConfidenceThreshold,
       decisionProviders: _hubBotConfig.decisionProviders,
       decisionStats: _hubBotDecisionStats,
       userTimezone: userTimezone,
@@ -2347,7 +2629,10 @@ class DemoHubApiClient extends HubApiClient {
     ok: _hubBotConfig.configured || _hubBotInfo.configured,
     message: _hubBotConfig.configured
         ? _t('연결 테스트 성공', 'Connection test passed')
-        : _t('기본 모드에서는 연결 테스트가 필요 없습니다.', 'Built-in mode needs no connection test.'),
+        : _t(
+            '기본 모드에서는 연결 테스트가 필요 없습니다.',
+            'Built-in mode needs no connection test.',
+          ),
     provider: _hubBotConfig.provider,
     model: _hubBotConfig.model,
     latencyMs: 42,
@@ -2365,7 +2650,8 @@ class DemoHubApiClient extends HubApiClient {
       (p) => p.id == provider,
       orElse: () => const HubBotDecisionProviderInfo(id: 'none'),
     );
-    final rawModel = override?['decision_model'] ??
+    final rawModel =
+        override?['decision_model'] ??
         (spec.defaultModel.isNotEmpty
             ? spec.defaultModel
             : _hubBotConfig.decisionModel);
@@ -2375,7 +2661,8 @@ class DemoHubApiClient extends HubApiClient {
       totalCalls: _hubBotDecisionStats.totalCalls + 1,
       fastPathHits: _hubBotDecisionStats.fastPathHits + 1,
       compressedLlmHits: _hubBotDecisionStats.compressedLlmHits,
-      shadowCalls: _hubBotDecisionStats.shadowCalls +
+      shadowCalls:
+          _hubBotDecisionStats.shadowCalls +
           (_hubBotConfig.decisionMode == 'shadow' ? 1 : 0),
       localSkips: _hubBotDecisionStats.localSkips,
       abstains: _hubBotDecisionStats.abstains,
@@ -2405,9 +2692,7 @@ class DemoHubApiClient extends HubApiClient {
   Future<HubBotLocalDecisionStatus> fetchHubBotLocalDecisionStatus({
     String provider = 'local-ollama',
   }) async {
-    final target = provider.trim().isEmpty
-        ? 'local-ollama'
-        : provider.trim();
+    final target = provider.trim().isEmpty ? 'local-ollama' : provider.trim();
     final models = fallbackHubBotLocalDecisionModels(target);
     return HubBotLocalDecisionStatus(
       available: true,
@@ -2425,9 +2710,7 @@ class DemoHubApiClient extends HubApiClient {
     required bool confirmed,
     String provider = 'local-ollama',
   }) async {
-    final target = provider.trim().isEmpty
-        ? 'local-ollama'
-        : provider.trim();
+    final target = provider.trim().isEmpty ? 'local-ollama' : provider.trim();
     final clean = model.trim();
     final allowlist = fallbackHubBotLocalDecisionModels(target);
     final allowed = allowlist.any((m) => m.id == clean);
@@ -2487,7 +2770,8 @@ class DemoHubApiClient extends HubApiClient {
 
   @override
   Future<HubBotAuthFlow> fetchHubBotAuthStatus({String? flowId}) async {
-    final flow = _hubBotFlow ??
+    final flow =
+        _hubBotFlow ??
         HubBotAuthFlow(
           flowId: flowId ?? '',
           provider: 'chatgpt-sub',
@@ -2567,13 +2851,9 @@ class DemoHubApiClient extends HubApiClient {
       roomId: _hubBotInfo.roomId,
       activity: working ? 'working' : 'idle',
       activityDetail: working
-          ? (detailText.isNotEmpty
-                ? detailText
-                : _t('입력 중…', 'Typing…'))
+          ? (detailText.isNotEmpty ? detailText : _t('입력 중…', 'Typing…'))
           : '',
-      activityUpdatedAt: working
-          ? DateTime.now().millisecondsSinceEpoch
-          : null,
+      activityUpdatedAt: working ? DateTime.now().millisecondsSinceEpoch : null,
       summary: _hubBotInfo.summary,
       mode: _hubBotInfo.mode,
       provider: _hubBotInfo.provider,
@@ -2618,9 +2898,7 @@ class DemoHubApiClient extends HubApiClient {
       stallThresholdMinutes: _hubBotConfig.stallThresholdMinutes,
       postedToChat: postToChat,
     );
-    _hubBotInfo = _hubBotInfoWith(
-      needsYouCount: _hubBotBriefing.needsYouCount,
-    );
+    _hubBotInfo = _hubBotInfoWith(needsYouCount: _hubBotBriefing.needsYouCount);
     _emitSnapshot();
     return _hubBotBriefing;
   }
@@ -2735,23 +3013,14 @@ class DemoHubApiClient extends HubApiClient {
       id: _nextMissionId++,
       goal: goal.trim(),
       status: 'planned',
-      summary: _t(
-        '허브봇이 단계별 계획을 세웠습니다.',
-        'HubBot drafted a step-by-step plan.',
-      ),
+      summary: _t('허브봇이 단계별 계획을 세웠습니다.', 'HubBot drafted a step-by-step plan.'),
       steps: [
         HubBotMissionStep(
           index: 0,
           title: _t('현재 상태 확인', 'Check current state'),
         ),
-        HubBotMissionStep(
-          index: 1,
-          title: _t('작업 실행', 'Run the work'),
-        ),
-        HubBotMissionStep(
-          index: 2,
-          title: _t('결과 보고', 'Report the result'),
-        ),
+        HubBotMissionStep(index: 1, title: _t('작업 실행', 'Run the work')),
+        HubBotMissionStep(index: 2, title: _t('결과 보고', 'Report the result')),
       ],
       createdAt: now,
       updatedAt: now,
@@ -2825,7 +3094,9 @@ class DemoHubApiClient extends HubApiClient {
     final current = _hubBotRoutines[index];
     final spec = HubBotRoutine.fromJson(patch);
     final now = DateTime.now().toUtc().millisecondsSinceEpoch;
-    final enabled = patch.containsKey('enabled') ? spec.enabled : current.enabled;
+    final enabled = patch.containsKey('enabled')
+        ? spec.enabled
+        : current.enabled;
     final scheduleChanged =
         patch.containsKey('schedule_kind') ||
         patch.containsKey('interval_minutes') ||
@@ -2903,10 +3174,9 @@ class DemoHubApiClient extends HubApiClient {
       consecutiveFailures: 0,
       nextRunAt: current.enabled ? _demoNextRunAt(current, now) : 0,
       updatedAt: now,
-      recentRuns: List<HubBotRoutineRun>.unmodifiable([
-        run,
-        ...current.recentRuns,
-      ].take(20).toList()),
+      recentRuns: List<HubBotRoutineRun>.unmodifiable(
+        [run, ...current.recentRuns].take(20).toList(),
+      ),
     );
     _hubBotRoutines[index] = updated;
     _emitSnapshot();
@@ -2954,9 +3224,9 @@ class DemoHubApiClient extends HubApiClient {
     final filtered = cleanStatus.isEmpty
         ? _hubBotJobs.take(maxCount).toList()
         : _hubBotJobs
-            .where((j) => j.normalizedStatus == cleanStatus)
-            .take(maxCount)
-            .toList();
+              .where((j) => j.normalizedStatus == cleanStatus)
+              .take(maxCount)
+              .toList();
     return HubBotJobsResult(
       jobs: List<HubBotJob>.unmodifiable(filtered),
       runtime: _hubBotRuntimeMode == 'rust' ? 'rust-rig' : 'bun',
@@ -3787,7 +4057,8 @@ class DemoHubApiClient extends HubApiClient {
       humanId: 'me',
       chatRoomId: (roomId != null && roomId.trim().isNotEmpty)
           ? roomId.trim()
-          : 'direct:$peerId',      voiceId: peer?.effectiveVoiceId ?? '',
+          : 'direct:$peerId',
+      voiceId: peer?.effectiveVoiceId ?? '',
       voiceLabel: peer?.effectiveVoiceLabel ?? '',
       voiceProvider: 'device',
       language: (language != null && language.trim().isNotEmpty)
@@ -4146,12 +4417,9 @@ class DemoHubApiClient extends HubApiClient {
             .take(limit != null && limit > 0 ? limit : 200)
             .toList();
 
-    final themes = baseRows
-        .map((r) => r.theme)
-        .where((t) => t.isNotEmpty)
-        .toSet()
-        .toList()
-      ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    final themes =
+        baseRows.map((r) => r.theme).where((t) => t.isNotEmpty).toSet().toList()
+          ..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
 
     return BotSchedulesResponse(
       ok: true,
@@ -4528,9 +4796,7 @@ class DemoHubApiClient extends HubApiClient {
         } else if (roomMessages.length <= clamped) {
           contextMessages = roomMessages;
         } else {
-          contextMessages = roomMessages.sublist(
-            roomMessages.length - clamped,
-          );
+          contextMessages = roomMessages.sublist(roomMessages.length - clamped);
         }
       default:
         throw HubApiException('Invalid context_mode: $mode', statusCode: 400);
@@ -5037,11 +5303,7 @@ class DemoHubApiClient extends HubApiClient {
       final host = _peers[idx];
       final caps = host.hostCapabilities ?? const HostCapabilities();
       final updatedManaged = parsedBots
-          .map(
-            (b) => b.copyWith(
-              status: b.enabled ? 'running' : 'stopped',
-            ),
-          )
+          .map((b) => b.copyWith(status: b.enabled ? 'running' : 'stopped'))
           .toList(growable: false);
       _peers[idx] = host.copyWith(
         desiredCliBots: List<HostManagedCliBot>.unmodifiable(parsedBots),

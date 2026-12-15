@@ -1152,6 +1152,7 @@ class TaskItem {
     this.latestUpdate = '',
     this.createdAt = '',
     this.updatedAt = '',
+    this.dueAt,
   });
 
   final int id;
@@ -1168,6 +1169,7 @@ class TaskItem {
   final String latestUpdate;
   final String createdAt;
   final String updatedAt;
+  final String? dueAt;
 
   TaskItem copyWith({
     int? id,
@@ -1184,6 +1186,7 @@ class TaskItem {
     String? latestUpdate,
     String? createdAt,
     String? updatedAt,
+    String? dueAt,
   }) => TaskItem(
     id: id ?? this.id,
     title: title ?? this.title,
@@ -1199,6 +1202,7 @@ class TaskItem {
     latestUpdate: latestUpdate ?? this.latestUpdate,
     createdAt: createdAt ?? this.createdAt,
     updatedAt: updatedAt ?? this.updatedAt,
+    dueAt: dueAt ?? this.dueAt,
   );
 
   factory TaskItem.fromJson(Map<String, dynamic> json) {
@@ -1230,6 +1234,7 @@ class TaskItem {
       latestUpdate: (json['latest_update'] ?? '').toString(),
       createdAt: (json['created_at'] ?? '').toString(),
       updatedAt: (json['updated_at'] ?? '').toString(),
+      dueAt: json['due_at']?.toString(),
     );
   }
 }
@@ -4625,6 +4630,430 @@ class HubSnapshot {
     );
   }
 }
+
+class CeoInboxCounts {
+  const CeoInboxCounts({
+    required this.decide,
+    required this.unblock,
+    required this.respond,
+    required this.activity,
+    required this.totalAction,
+  });
+
+  final int decide;
+  final int unblock;
+  final int respond;
+  final int activity;
+  final int totalAction;
+
+  factory CeoInboxCounts.fromJson(Map<String, dynamic> json) => CeoInboxCounts(
+    decide: _intOr(json['decide'], 0),
+    unblock: _intOr(json['unblock'], 0),
+    respond: _intOr(json['respond'], 0),
+    activity: _intOr(json['activity'], 0),
+    totalAction: _intOr(json['total_action'], 0),
+  );
+}
+
+class CeoInboxDecideItem {
+  const CeoInboxDecideItem({
+    required this.key,
+    required this.id,
+    required this.title,
+    required this.summary,
+    required this.requesterId,
+    required this.requesterAlias,
+    required this.targetHumanId,
+    this.roomId,
+    this.sourceRoomId,
+    this.sourceMessageId,
+    this.relayMessageId,
+    this.options = const [],
+    this.status = 'pending',
+    this.sourceRoomLabel,
+    required this.createdAt,
+    required this.ageMs,
+  });
+
+  final String key;
+  final int id;
+  final String title;
+  final String summary;
+  final String requesterId;
+  final String requesterAlias;
+  final String targetHumanId;
+  final String? roomId;
+  final String? sourceRoomId;
+  final int? sourceMessageId;
+  final int? relayMessageId;
+  final List<String> options;
+  final String status;
+  final String? sourceRoomLabel;
+  final String createdAt;
+  final int ageMs;
+
+  factory CeoInboxDecideItem.fromJson(Map<String, dynamic> json) {
+    int? optInt(dynamic value) => value is num
+        ? value.toInt()
+        : value is String
+        ? int.tryParse(value.trim())
+        : null;
+    final rawOptions = json['options'];
+    return CeoInboxDecideItem(
+      key: (json['key'] ?? '').toString(),
+      id: _intOr(json['id'], 0),
+      title: (json['title'] ?? '').toString(),
+      summary: (json['summary'] ?? '').toString(),
+      requesterId: (json['requester_id'] ?? '').toString(),
+      requesterAlias: (json['requester_alias'] ?? '').toString(),
+      targetHumanId: (json['target_human_id'] ?? '').toString(),
+      roomId: _stringOrNull(json['room_id']),
+      sourceRoomId: _stringOrNull(json['source_room_id']),
+      sourceMessageId: optInt(json['source_message_id']),
+      relayMessageId: optInt(json['relay_message_id']),
+      options: rawOptions is List
+          ? List<String>.unmodifiable(rawOptions.map((e) => e.toString()))
+          : const [],
+      status: (json['status'] ?? 'pending').toString(),
+      sourceRoomLabel: _stringOrNull(json['source_room_label']),
+      createdAt: (json['created_at'] ?? '').toString(),
+      ageMs: _intOr(json['age_ms'], 0),
+    );
+  }
+}
+
+class CeoInboxUnblockItem {
+  const CeoInboxUnblockItem({
+    required this.key,
+    required this.kind,
+    required this.id,
+    required this.title,
+    required this.ownerId,
+    required this.ownerAlias,
+    this.roomId,
+    required this.reason,
+    this.dueAt,
+    required this.updatedAt,
+  });
+
+  final String key;
+  final String kind;
+  final int id;
+  final String title;
+  final String ownerId;
+  final String ownerAlias;
+  final String? roomId;
+  final String reason;
+  final String? dueAt;
+  final String updatedAt;
+
+  factory CeoInboxUnblockItem.fromJson(Map<String, dynamic> json) =>
+      CeoInboxUnblockItem(
+        key: (json['key'] ?? '').toString(),
+        kind: (json['kind'] ?? 'task').toString(),
+        id: _intOr(json['id'], 0),
+        title: (json['title'] ?? '').toString(),
+        ownerId: (json['owner_id'] ?? '').toString(),
+        ownerAlias: (json['owner_alias'] ?? '').toString(),
+        roomId: _stringOrNull(json['room_id']),
+        reason: (json['reason'] ?? 'review').toString(),
+        dueAt: _stringOrNull(json['due_at']),
+        updatedAt: (json['updated_at'] ?? '').toString(),
+      );
+}
+
+class CeoInboxRespondItem {
+  const CeoInboxRespondItem({
+    required this.key,
+    required this.peerId,
+    required this.peerAlias,
+    required this.roomId,
+    required this.count,
+    required this.oldestMessageId,
+    required this.oldestSentAt,
+    required this.preview,
+  });
+
+  final String key;
+  final String peerId;
+  final String peerAlias;
+  final String roomId;
+  final int count;
+  final int oldestMessageId;
+  final String oldestSentAt;
+  final String preview;
+
+  factory CeoInboxRespondItem.fromJson(Map<String, dynamic> json) =>
+      CeoInboxRespondItem(
+        key: (json['key'] ?? '').toString(),
+        peerId: (json['peer_id'] ?? '').toString(),
+        peerAlias: (json['peer_alias'] ?? '').toString(),
+        roomId: (json['room_id'] ?? '').toString(),
+        count: _intOr(json['count'], 0),
+        oldestMessageId: _intOr(json['oldest_message_id'], 0),
+        oldestSentAt: (json['oldest_sent_at'] ?? '').toString(),
+        preview: (json['preview'] ?? '').toString(),
+      );
+}
+
+class CeoInboxActivityItem {
+  const CeoInboxActivityItem({
+    required this.key,
+    required this.kind,
+    required this.id,
+    required this.title,
+    required this.status,
+    required this.actorId,
+    required this.actorAlias,
+    this.roomId,
+    required this.at,
+  });
+
+  final String key;
+  final String kind;
+  final int id;
+  final String title;
+  final String status;
+  final String actorId;
+  final String actorAlias;
+  final String? roomId;
+  final String at;
+
+  factory CeoInboxActivityItem.fromJson(Map<String, dynamic> json) =>
+      CeoInboxActivityItem(
+        key: (json['key'] ?? '').toString(),
+        kind: (json['kind'] ?? '').toString(),
+        id: _intOr(json['id'], 0),
+        title: (json['title'] ?? '').toString(),
+        status: (json['status'] ?? '').toString(),
+        actorId: (json['actor_id'] ?? '').toString(),
+        actorAlias: (json['actor_alias'] ?? '').toString(),
+        roomId: _stringOrNull(json['room_id']),
+        at: (json['at'] ?? '').toString(),
+      );
+}
+
+class CeoInboxSnapshot {
+  const CeoInboxSnapshot({
+    required this.ok,
+    required this.generatedAt,
+    required this.counts,
+    this.decide = const [],
+    this.unblock = const [],
+    this.respond = const [],
+    this.activity = const [],
+    this.isFallback = false,
+  });
+
+  final bool ok;
+  final String generatedAt;
+  final CeoInboxCounts counts;
+  final List<CeoInboxDecideItem> decide;
+  final List<CeoInboxUnblockItem> unblock;
+  final List<CeoInboxRespondItem> respond;
+  final List<CeoInboxActivityItem> activity;
+
+  /// True when synthesized locally because the connected hub does not yet
+  /// expose `GET /api/inbox`. Never part of the wire JSON.
+  final bool isFallback;
+
+  factory CeoInboxSnapshot.fromJson(Map<String, dynamic> json) {
+    List<T> parseList<T>(dynamic raw, T Function(Map<String, dynamic>) parse) {
+      if (raw is! List) return const [];
+      final out = <T>[];
+      for (final item in raw) {
+        if (item is Map<String, dynamic>) {
+          out.add(parse(item));
+        } else if (item is Map) {
+          out.add(parse(Map<String, dynamic>.from(item)));
+        }
+      }
+      return List<T>.unmodifiable(out);
+    }
+
+    final rawCounts = json['counts'];
+    return CeoInboxSnapshot(
+      ok: json['ok'] == true,
+      generatedAt: (json['generated_at'] ?? '').toString(),
+      counts: rawCounts is Map<String, dynamic>
+          ? CeoInboxCounts.fromJson(rawCounts)
+          : rawCounts is Map
+          ? CeoInboxCounts.fromJson(Map<String, dynamic>.from(rawCounts))
+          : const CeoInboxCounts(
+              decide: 0,
+              unblock: 0,
+              respond: 0,
+              activity: 0,
+              totalAction: 0,
+            ),
+      decide: parseList(json['decide'], CeoInboxDecideItem.fromJson),
+      unblock: parseList(json['unblock'], CeoInboxUnblockItem.fromJson),
+      respond: parseList(json['respond'], CeoInboxRespondItem.fromJson),
+      activity: parseList(json['activity'], CeoInboxActivityItem.fromJson),
+    );
+  }
+
+  factory CeoInboxSnapshot.fromLocalFallback(
+    HubSnapshot snapshot, {
+    String? viewerId,
+    int limit = 50,
+    DateTime? now,
+  }) {
+    final effectiveNow = (now ?? DateTime.now()).toUtc();
+    final boundedLimit = limit < 1 ? 1 : limit;
+    final viewer = viewerId?.trim() ?? '';
+
+    bool targetsViewer(String targetHumanId) {
+      final target = targetHumanId.trim();
+      return viewer.isEmpty || target.isEmpty || target == viewer;
+    }
+
+    final pendingApprovals = snapshot.approvals
+        .where((approval) => approval.isPending)
+        .where((approval) => targetsViewer(approval.targetHumanId))
+        .toList();
+    final decideAll = pendingApprovals.map((approval) {
+      final createdMs = DateTime.tryParse(
+        approval.createdAt,
+      )?.millisecondsSinceEpoch;
+      return CeoInboxDecideItem(
+        key: 'decide:${approval.id}',
+        id: approval.id,
+        title: approval.title,
+        summary: approval.summary,
+        requesterId: approval.requesterId,
+        requesterAlias: approval.requesterAlias,
+        targetHumanId: approval.targetHumanId,
+        roomId: approval.sourceRoomId.trim().isEmpty
+            ? null
+            : approval.sourceRoomId,
+        sourceRoomId: approval.sourceRoomId.trim().isEmpty
+            ? null
+            : approval.sourceRoomId,
+        sourceMessageId: approval.sourceMessageId,
+        relayMessageId: approval.relayMessageId,
+        options: List<String>.unmodifiable(approval.options),
+        status: approval.status,
+        sourceRoomLabel: approval.sourceRoomLabel.trim().isEmpty
+            ? null
+            : approval.sourceRoomLabel,
+        createdAt: approval.createdAt,
+        ageMs: createdMs == null
+            ? 0
+            : effectiveNow.millisecondsSinceEpoch - createdMs,
+      );
+    }).toList();
+
+    final unblockAll = <CeoInboxUnblockItem>[];
+    for (final task in snapshot.tasks) {
+      final rawStatus = task.status.trim().toLowerCase();
+      final status = recognizedTaskStatusForInbox(rawStatus);
+      if (status == null || status == 'done') continue;
+      final isReview = status == 'review';
+      final dueRaw = task.dueAt?.trim() ?? '';
+      final due = dueRaw.isEmpty ? null : DateTime.tryParse(dueRaw);
+      final isOverdue =
+          (rawStatus == 'queued' || rawStatus == 'in_progress') &&
+          due != null &&
+          due.isBefore(effectiveNow);
+      if (!isReview && !isOverdue) continue;
+      final ownerId = task.assignees.isEmpty ? '' : task.assignees.first;
+      unblockAll.add(
+        CeoInboxUnblockItem(
+          key: 'task:${task.id}',
+          kind: 'task',
+          id: task.id,
+          title: task.title,
+          ownerId: ownerId,
+          ownerAlias: ownerId,
+          roomId: task.roomId,
+          reason: isReview ? 'review' : 'overdue',
+          dueAt: task.dueAt,
+          updatedAt: task.updatedAt,
+        ),
+      );
+    }
+
+    final activityAll = <CeoInboxActivityItem>[];
+    for (final approval in snapshot.approvals) {
+      if (approval.isPending) continue;
+      activityAll.add(
+        CeoInboxActivityItem(
+          key: 'activity:approval:${approval.id}',
+          kind: 'approval',
+          id: approval.id,
+          title: approval.title,
+          status: approval.status,
+          actorId: approval.decidedBy ?? approval.requesterId,
+          actorAlias: approval.decidedBy ?? approval.requesterAlias,
+          roomId: approval.sourceRoomId.trim().isEmpty
+              ? null
+              : approval.sourceRoomId,
+          at: approval.decidedAt ?? approval.createdAt,
+        ),
+      );
+    }
+    for (final task in snapshot.tasks) {
+      if (normalizeTaskStatusForInbox(task.status) != 'done') continue;
+      final ownerId = task.assignees.isEmpty ? '' : task.assignees.first;
+      activityAll.add(
+        CeoInboxActivityItem(
+          key: 'activity:task:${task.id}',
+          kind: 'task',
+          id: task.id,
+          title: task.title,
+          status: task.status,
+          actorId: ownerId,
+          actorAlias: ownerId,
+          roomId: task.roomId,
+          at: task.updatedAt.isNotEmpty ? task.updatedAt : task.createdAt,
+        ),
+      );
+    }
+    activityAll.sort((a, b) {
+      final aMs = DateTime.tryParse(a.at)?.millisecondsSinceEpoch ?? 0;
+      final bMs = DateTime.tryParse(b.at)?.millisecondsSinceEpoch ?? 0;
+      final cmp = bMs.compareTo(aMs);
+      return cmp != 0 ? cmp : b.id.compareTo(a.id);
+    });
+
+    final decide = decideAll.take(boundedLimit).toList(growable: false);
+    final unblock = unblockAll.take(boundedLimit).toList(growable: false);
+    final activity = activityAll.take(boundedLimit).toList(growable: false);
+    final totalAction = decideAll.length + unblockAll.length;
+    return CeoInboxSnapshot(
+      ok: true,
+      generatedAt: effectiveNow.toIso8601String(),
+      counts: CeoInboxCounts(
+        decide: decideAll.length,
+        unblock: unblockAll.length,
+        respond: 0,
+        activity: activityAll.length,
+        totalAction: totalAction,
+      ),
+      decide: List<CeoInboxDecideItem>.unmodifiable(decide),
+      unblock: List<CeoInboxUnblockItem>.unmodifiable(unblock),
+      respond: const [],
+      activity: List<CeoInboxActivityItem>.unmodifiable(activity),
+      isFallback: true,
+    );
+  }
+}
+
+String? recognizedTaskStatusForInbox(String raw) {
+  final status = raw.trim().toLowerCase();
+  if (status == 'todo' || status.isEmpty) return 'queued';
+  if (status == 'queued' ||
+      status == 'in_progress' ||
+      status == 'review' ||
+      status == 'done') {
+    return status;
+  }
+  return null;
+}
+
+String normalizeTaskStatusForInbox(String raw) =>
+    recognizedTaskStatusForInbox(raw) ?? 'queued';
 
 class MessagePage {
   const MessagePage({

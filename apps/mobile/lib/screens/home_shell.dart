@@ -49,6 +49,8 @@ class _HomeShellState extends State<HomeShell> {
   bool _appliedPersistedDefaultTab = false;
   StreamSubscription<String>? _localNotifSub;
   StreamSubscription<String>? _bgNotifSub;
+  final ValueNotifier<BoardNavigationIntent?> _boardNavigationIntent =
+      ValueNotifier<BoardNavigationIntent?>(null);
 
   @override
   void initState() {
@@ -133,6 +135,7 @@ class _HomeShellState extends State<HomeShell> {
     widget.controller.removeListener(_onControllerUpdatedForDefaultTab);
     _localNotifSub?.cancel();
     _bgNotifSub?.cancel();
+    _boardNavigationIntent.dispose();
     super.dispose();
   }
 
@@ -142,8 +145,8 @@ class _HomeShellState extends State<HomeShell> {
       _handleNotificationPayload(localPayload);
       return;
     }
-    final bgPayload =
-        await widget.controller.consumePendingBackgroundNotificationPayload();
+    final bgPayload = await widget.controller
+        .consumePendingBackgroundNotificationPayload();
     if (mounted && bgPayload != null && bgPayload.isNotEmpty) {
       _handleNotificationPayload(bgPayload);
     }
@@ -169,10 +172,8 @@ class _HomeShellState extends State<HomeShell> {
     nav.popUntil((route) => route.isFirst);
     nav.push(
       MaterialPageRoute<void>(
-        builder: (_) => ChatRoomScreen(
-          controller: widget.controller,
-          roomId: payload,
-        ),
+        builder: (_) =>
+            ChatRoomScreen(controller: widget.controller, roomId: payload),
       ),
     );
   }
@@ -191,7 +192,9 @@ class _HomeShellState extends State<HomeShell> {
     if (cur.scheme == 'http' &&
         fin.scheme == 'https' &&
         cur.host.toLowerCase() == fin.host.toLowerCase()) {
-      return cur.replace(scheme: 'https', port: fin.hasPort ? fin.port : null).toString();
+      return cur
+          .replace(scheme: 'https', port: fin.hasPort ? fin.port : null)
+          .toString();
     }
     return null;
   }
@@ -279,12 +282,18 @@ class _HomeShellState extends State<HomeShell> {
 
     final s = AppStrings.of(context, widget.controller);
     final title = switch (gate) {
-      AuthGateType.cloudflareAccess =>
-        s.t('🔐 Cloudflare Access 인증', '🔐 Cloudflare Access Auth'),
-      AuthGateType.basicAuth =>
-        s.t('🔐 HTTP Basic 프록시 인증', '🔐 HTTP Basic Proxy Auth'),
-      AuthGateType.customProxy =>
-        s.t('🔐 외부 프록시 인증 헤더', '🔐 Custom Proxy Auth Header'),
+      AuthGateType.cloudflareAccess => s.t(
+        '🔐 Cloudflare Access 인증',
+        '🔐 Cloudflare Access Auth',
+      ),
+      AuthGateType.basicAuth => s.t(
+        '🔐 HTTP Basic 프록시 인증',
+        '🔐 HTTP Basic Proxy Auth',
+      ),
+      AuthGateType.customProxy => s.t(
+        '🔐 외부 프록시 인증 헤더',
+        '🔐 Custom Proxy Auth Header',
+      ),
       AuthGateType.none => s.t('🔐 서비스 인증', '🔐 Service Auth'),
     };
     final desc = switch (gate) {
@@ -435,14 +444,29 @@ class _HomeShellState extends State<HomeShell> {
         }
         await Navigator.of(context).push(
           MaterialPageRoute<void>(
-            builder: (_) => ChatRoomScreen(
-              controller: widget.controller,
-              roomId: roomId,
-            ),
+            builder: (_) =>
+                ChatRoomScreen(controller: widget.controller, roomId: roomId),
           ),
         );
       case _OpenTabSheetAction(:final tabIndex):
         _selectTab(tabIndex);
+      case _OpenBoardIntentSheetAction(:final taskId, :final openScheduleMode):
+        _selectTab(1);
+        _boardNavigationIntent.value = BoardNavigationIntent(
+          taskId: taskId,
+          openScheduleMode: openScheduleMode,
+        );
+      case _OpenInboxRoomSheetAction(:final roomId, :final jumpMessageId):
+        _selectTab(0);
+        if (jumpMessageId != null && jumpMessageId > 0) {
+          widget.controller.setPendingJumpMessage(roomId, jumpMessageId);
+        }
+        await Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) =>
+                ChatRoomScreen(controller: widget.controller, roomId: roomId),
+          ),
+        );
       case _SwitchHubSheetAction(:final hubId):
         await widget.controller.selectHub(hubId);
       case _ToggleThemeSheetAction():
@@ -479,6 +503,16 @@ class _HomeShellState extends State<HomeShell> {
     final action = await showAppModalBottomSheet<_HomeSheetAction>(
       context: context,
       builder: (_) => _ActivityCenterSheet(controller: widget.controller),
+    );
+    if (!mounted || action == null) return;
+    await _executeSheetAction(action);
+  }
+
+  Future<void> _openCeoInboxSheet() async {
+    unawaited(widget.controller.refreshInbox(silent: true));
+    final action = await showAppModalBottomSheet<_HomeSheetAction>(
+      context: context,
+      builder: (_) => _CeoInboxSheet(controller: widget.controller),
     );
     if (!mounted || action == null) return;
     await _executeSheetAction(action);
@@ -538,8 +572,7 @@ class _HomeShellState extends State<HomeShell> {
       HubConnectionState.live =>
         isDark ? AppColors.emerald : AppColors.emeraldLightText,
       HubConnectionState.connecting ||
-      HubConnectionState.reconnecting =>
-        amberFg,
+      HubConnectionState.reconnecting => amberFg,
       HubConnectionState.error =>
         isDark ? AppColors.rose : AppColors.roseLightText,
       HubConnectionState.disconnected =>
@@ -644,7 +677,8 @@ class _HomeShellState extends State<HomeShell> {
             updating: c.appUpdating,
             updateProgress: c.appUpdateProgress,
             updateStatus: c.appUpdateStatus,
-            onInstallNow: (c.versionInfo?.appUpdateAvailable ?? false) &&
+            onInstallNow:
+                (c.versionInfo?.appUpdateAvailable ?? false) &&
                     (c.versionInfo?.latestRelease?.downloadUrl?.isNotEmpty ??
                         false)
                 ? () async {
@@ -662,8 +696,7 @@ class _HomeShellState extends State<HomeShell> {
                         return;
                       }
                     }
-                    final url =
-                        c.versionInfo?.latestRelease?.downloadUrl ?? '';
+                    final url = c.versionInfo?.latestRelease?.downloadUrl ?? '';
                     if (url.isNotEmpty) {
                       await _launchExternal(Uri.parse(url));
                     }
@@ -701,7 +734,8 @@ class _HomeShellState extends State<HomeShell> {
             (c.needsReauth && !c.isDemoMode))
           _ConnectionErrorBanner(
             s: s,
-            message: c.lastError ??
+            message:
+                c.lastError ??
                 s.t(
                   '허브 인증이 만료되었습니다. 다시 로그인해 주세요.',
                   'Hub authentication expired. Please sign in again.',
@@ -815,7 +849,9 @@ class _HomeShellState extends State<HomeShell> {
                     Icon(
                       Icons.rocket_launch_outlined,
                       size: 16,
-                      color: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+                      color: isDark
+                          ? AppColors.teal
+                          : AppColors.chatUnreadLight,
                     ),
                     const SizedBox(width: 8),
                     Flexible(
@@ -864,7 +900,7 @@ class _HomeShellState extends State<HomeShell> {
             index: _tabIndex,
             children: [
               ChatsTab(controller: c),
-              BoardTab(controller: c),
+              BoardTab(controller: c, navigationIntent: _boardNavigationIntent),
               PeersTab(controller: c),
               HubsTab(
                 controller: c,
@@ -916,11 +952,7 @@ class _HomeShellState extends State<HomeShell> {
           : AppColors.roseLightText,
       textColor: AppColors.unreadBadgeDarkFg,
       label: Text('${c.reviewTaskCount}'),
-      child: const KubaiDuoIcon(
-        KubaiIconName.board,
-        size: 22,
-        active: true,
-      ),
+      child: const KubaiDuoIcon(KubaiIconName.board, size: 22, active: true),
     );
     final botsBadgeIcon = Badge(
       isLabelVisible: c.onlineBots.isNotEmpty,
@@ -938,11 +970,7 @@ class _HomeShellState extends State<HomeShell> {
       backgroundColor: isDark ? AppColors.emerald : AppColors.emeraldLightText,
       textColor: isDark ? AppColors.darkBg : Colors.white,
       label: Text('${c.onlineBots.length}'),
-      child: const KubaiDuoIcon(
-        KubaiIconName.bot,
-        size: 22,
-        active: true,
-      ),
+      child: const KubaiDuoIcon(KubaiIconName.bot, size: 22, active: true),
     );
 
     return LayoutBuilder(
@@ -950,7 +978,9 @@ class _HomeShellState extends State<HomeShell> {
         final isWide = constraints.maxWidth >= kTabletRailBreakpoint;
         return Scaffold(
           appBar: AppBar(
-            backgroundColor: isDark ? AppColors.darkChrome : AppColors.lightCard,
+            backgroundColor: isDark
+                ? AppColors.darkChrome
+                : AppColors.lightCard,
             titleSpacing: 8,
             bottom: PreferredSize(
               preferredSize: const Size.fromHeight(0.6),
@@ -1035,7 +1065,6 @@ class _HomeShellState extends State<HomeShell> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Flexible(
-                                flex: 0,
                                 child: Container(
                                   padding: const EdgeInsets.symmetric(
                                     horizontal: 6,
@@ -1065,31 +1094,35 @@ class _HomeShellState extends State<HomeShell> {
                                         ),
                                       ),
                                       const SizedBox(width: 3),
-                                      Text(
-                                        stateLabel,
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 9.5,
-                                          fontWeight: FontWeight.w700,
-                                          letterSpacing: 0.15,
-                                          height: 1.1,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                          color:
-                                              c.connectionState ==
-                                                      HubConnectionState.live &&
-                                                  isDark
-                                              ? AppColors.livePillText
-                                              : stateColor,
+                                      Flexible(
+                                        child: Text(
+                                          stateLabel,
+                                          maxLines: 1,
+                                          overflow: TextOverflow.ellipsis,
+                                          style: TextStyle(
+                                            fontSize: 9.5,
+                                            fontWeight: FontWeight.w700,
+                                            letterSpacing: 0.15,
+                                            height: 1.1,
+                                            fontFeatures: const [
+                                              FontFeature.tabularFigures(),
+                                            ],
+                                            color:
+                                                c.connectionState ==
+                                                        HubConnectionState
+                                                            .live &&
+                                                    isDark
+                                                ? AppColors.livePillText
+                                                : stateColor,
+                                          ),
                                         ),
                                       ),
                                     ],
                                   ),
                                 ),
                               ),
-                              if (hub != null) ...[
+                              if (hub != null &&
+                                  constraints.maxWidth >= 420) ...[
                                 const SizedBox(width: 5),
                                 Flexible(
                                   child: Text(
@@ -1177,6 +1210,29 @@ class _HomeShellState extends State<HomeShell> {
               ),
               Semantics(
                 button: true,
+                label: s.t('CEO 결정 인박스', 'CEO decision inbox'),
+                child: IconButton(
+                  key: const Key('home-ceo-inbox-btn'),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    visualDensity: VisualDensity.standard,
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  tooltip: s.t('CEO 인박스', 'CEO Inbox'),
+                  icon: Badge(
+                    isLabelVisible: c.inboxActionCount > 0,
+                    backgroundColor: isDark
+                        ? AppColors.unreadBadgeDarkBg
+                        : AppColors.roseLightText,
+                    textColor: AppColors.unreadBadgeDarkFg,
+                    label: Text('${c.inboxActionCount}'),
+                    child: const Icon(Icons.inbox_rounded, size: 21),
+                  ),
+                  onPressed: _openCeoInboxSheet,
+                ),
+              ),
+              Semantics(
+                button: true,
                 label: s.t('전체 검색', 'Global search'),
                 child: IconButton(
                   key: const Key('home-global-search-btn'),
@@ -1192,13 +1248,26 @@ class _HomeShellState extends State<HomeShell> {
               ),
               if (c.connectionState == HubConnectionState.error)
                 IconButton(
+                  key: const Key('home-reconnect-btn'),
                   style: IconButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
+                    minimumSize: constraints.maxWidth < 420
+                        ? const Size(40, 48)
+                        : const Size(48, 48),
+                    padding: constraints.maxWidth < 420
+                        ? EdgeInsets.zero
+                        : null,
+                    visualDensity: constraints.maxWidth < 420
+                        ? VisualDensity.compact
+                        : VisualDensity.standard,
+                    tapTargetSize: constraints.maxWidth < 420
+                        ? MaterialTapTargetSize.shrinkWrap
+                        : MaterialTapTargetSize.padded,
                   ),
                   tooltip: s.t('다시 연결', 'Reconnect'),
-                  icon: const KubaiDuoIcon(KubaiIconName.refresh, size: 21),
+                  icon: KubaiDuoIcon(
+                    KubaiIconName.refresh,
+                    size: constraints.maxWidth < 420 ? 19 : 21,
+                  ),
                   onPressed: c.connectActiveHub,
                 ),
             ],
@@ -1655,9 +1724,7 @@ class _ConnectionProgressStrip extends StatelessWidget {
               ? AppColors.darkMuted.withValues(alpha: 0.16)
               : AppColors.slateLightText.withValues(alpha: 0.10))
         : AppColors.amber.withValues(alpha: isDark ? 0.12 : 0.11);
-    final icon = isDisconnected
-        ? Icons.cloud_off_rounded
-        : Icons.sync_rounded;
+    final icon = isDisconnected ? Icons.cloud_off_rounded : Icons.sync_rounded;
     final label = switch (connectionState) {
       HubConnectionState.reconnecting => s.t(
         '허브에 다시 연결 중… ($attempt/$maxAttempts)',
@@ -1751,8 +1818,10 @@ class _ConnectionErrorBanner extends StatelessWidget {
   final VoidCallback? onConfigureAuth;
 
   String get _authButtonLabel => switch (authGate) {
-    AuthGateType.cloudflareAccess =>
-      s.t('🔐 Cloudflare 로그인', '🔐 Cloudflare Login'),
+    AuthGateType.cloudflareAccess => s.t(
+      '🔐 Cloudflare 로그인',
+      '🔐 Cloudflare Login',
+    ),
     AuthGateType.basicAuth => s.t('🔐 프록시 로그인', '🔐 Proxy Login'),
     AuthGateType.customProxy => s.t('🔐 서비스 로그인', '🔐 Service Login'),
     AuthGateType.none => '',
@@ -1774,11 +1843,7 @@ class _ConnectionErrorBanner extends StatelessWidget {
             children: [
               Padding(
                 padding: const EdgeInsets.only(top: 1),
-                child: Icon(
-                  Icons.error_outline,
-                  size: 18,
-                  color: roseFg,
-                ),
+                child: Icon(Icons.error_outline, size: 18, color: roseFg),
               ),
               const SizedBox(width: 8),
               Expanded(
@@ -1856,6 +1921,23 @@ class _OpenTabSheetAction extends _HomeSheetAction {
   const _OpenTabSheetAction(this.tabIndex);
 
   final int tabIndex;
+}
+
+class _OpenBoardIntentSheetAction extends _HomeSheetAction {
+  const _OpenBoardIntentSheetAction({
+    this.taskId,
+    this.openScheduleMode = false,
+  });
+
+  final int? taskId;
+  final bool openScheduleMode;
+}
+
+class _OpenInboxRoomSheetAction extends _HomeSheetAction {
+  const _OpenInboxRoomSheetAction(this.roomId, {this.jumpMessageId});
+
+  final String roomId;
+  final int? jumpMessageId;
 }
 
 class _SwitchHubSheetAction extends _HomeSheetAction {
@@ -2147,275 +2229,977 @@ class _GlobalSearchSheetState extends State<_GlobalSearchSheet> {
               ),
             ),
           ),
-              ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 52),
-                child: SingleChildScrollView(
-                  scrollDirection: Axis.horizontal,
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 16,
-                    vertical: 2,
-                  ),
-                  child: Row(
-                    children: [
-                      for (final chip in filterChips)
-                        Padding(
-                          padding: const EdgeInsets.only(right: 6),
-                          child: ChoiceChip(
-                            key: ValueKey('global-search-filter-${chip.$1}'),
-                            visualDensity: VisualDensity.standard,
-                            materialTapTargetSize: MaterialTapTargetSize.padded,
-                            showCheckmark: false,
-                            shape: const StadiumBorder(),
-                            label: Text(
-                              chip.$2,
-                              style: const TextStyle(
-                                fontSize: 12,
-                                fontWeight: FontWeight.w600,
-                                fontFeatures: [FontFeature.tabularFigures()],
-                              ),
-                            ),
-                            selected: _typeFilter == chip.$1,
-                            onSelected: (_) =>
-                                setState(() => _typeFilter = chip.$1),
+          ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 52),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 2),
+              child: Row(
+                children: [
+                  for (final chip in filterChips)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: ChoiceChip(
+                        key: ValueKey('global-search-filter-${chip.$1}'),
+                        visualDensity: VisualDensity.standard,
+                        materialTapTargetSize: MaterialTapTargetSize.padded,
+                        showCheckmark: false,
+                        shape: const StadiumBorder(),
+                        label: Text(
+                          chip.$2,
+                          style: const TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w600,
+                            fontFeatures: [FontFeature.tabularFigures()],
                           ),
                         ),
-                    ],
-                  ),
-                ),
+                        selected: _typeFilter == chip.$1,
+                        onSelected: (_) =>
+                            setState(() => _typeFilter = chip.$1),
+                      ),
+                    ),
+                ],
               ),
-              const Divider(height: 1),
-              Expanded(
-                child: !hasVisibleHits
-                    ? Center(
-                        child: Padding(
-                          padding: const EdgeInsets.all(24),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              KubaiDuoIcon(
-                                KubaiIconName.search,
-                                size: 32,
-                                color: mutedColor,
-                              ),
-                              const SizedBox(height: 10),
-                              Text(
-                                query.isEmpty
-                                    ? s.t(
-                                        '표시할 검색 결과가 없습니다.',
-                                        'No items available to search.',
-                                      )
-                                    : s.t(
-                                        '"${_queryCtrl.text.trim()}"에 대한 검색 결과가 없습니다.',
-                                        'No results for "${_queryCtrl.text.trim()}".',
-                                      ),
-                                textAlign: TextAlign.center,
-                                style: TextStyle(
-                                  fontSize: 13.5,
-                                  color: mutedColor,
-                                ),
-                              ),
-                              if (query.isNotEmpty) ...[
-                                const SizedBox(height: 12),
-                                OutlinedButton.icon(
-                                  style: OutlinedButton.styleFrom(
-                                    minimumSize: const Size(48, 48),
-                                    visualDensity: VisualDensity.standard,
-                                  ),
-                                  onPressed: () {
-                                    _queryCtrl.clear();
-                                    setState(() => _typeFilter = 'all');
-                                  },
-                                  icon: const Icon(Icons.clear_rounded, size: 17),
-                                  label: Text(
-                                    s.t('검색 초기화', 'Clear search'),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      )
-                    : ListView(
-                        padding: const EdgeInsets.only(bottom: 16),
+            ),
+          ),
+          const Divider(height: 1),
+          Expanded(
+            child: !hasVisibleHits
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
                         children: [
-                          if (visibleRooms.isNotEmpty) ...[
-                            _buildSectionLabel(
-                              context,
-                              s.t('대화방', 'Rooms'),
-                              roomHits.length,
-                              accentFg,
-                            ),
-                            KubaiMenuCard(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 4,
-                              ),
-                              children: [
-                                for (final rid in visibleRooms)
-                                  KubaiMenuRow(
-                                    key: ValueKey('global-search-room-$rid'),
-                                    icon: rid.startsWith('task:')
-                                        ? KubaiIconName.board
-                                        : KubaiIconName.chat,
-                                    accentColor: accentFg,
-                                    label: c.roomTitle(rid),
-                                    subtitle:
-                                        c.latestMessageForRoom(rid)?.text.trim() ??
-                                        rid,
-                                    trailing: KubaiDuoIcon(
-                                      KubaiIconName.chevron,
-                                      size: 16,
-                                      color: mutedColor,
-                                    ),
-                                    onTap: () => Navigator.of(context).pop(
-                                      _OpenRoomSheetAction(rid),
-                                    ),
+                          KubaiDuoIcon(
+                            KubaiIconName.search,
+                            size: 32,
+                            color: mutedColor,
+                          ),
+                          const SizedBox(height: 10),
+                          Text(
+                            query.isEmpty
+                                ? s.t(
+                                    '표시할 검색 결과가 없습니다.',
+                                    'No items available to search.',
+                                  )
+                                : s.t(
+                                    '"${_queryCtrl.text.trim()}"에 대한 검색 결과가 없습니다.',
+                                    'No results for "${_queryCtrl.text.trim()}".',
                                   ),
-                              ],
-                            ),
-                          ],
-                          if (visibleMessages.isNotEmpty) ...[
-                            _buildSectionLabel(
-                              context,
-                              s.t('메시지', 'Messages'),
-                              msgHits.length,
-                              isDark ? AppColors.cyan : AppColors.cyanLightText,
-                            ),
-                            KubaiMenuCard(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 4,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(fontSize: 13.5, color: mutedColor),
+                          ),
+                          if (query.isNotEmpty) ...[
+                            const SizedBox(height: 12),
+                            OutlinedButton.icon(
+                              style: OutlinedButton.styleFrom(
+                                minimumSize: const Size(48, 48),
+                                visualDensity: VisualDensity.standard,
                               ),
-                              children: [
-                                for (final hit in visibleMessages)
-                                  KubaiMenuRow(
-                                    key: ValueKey(
-                                      'global-search-msg-${hit.roomId}-${hit.message.id}',
-                                    ),
-                                    icon: KubaiIconName.chat,
-                                    accentColor: isDark
-                                        ? AppColors.cyan
-                                        : AppColors.cyanLightText,
-                                    label: hit.message.text.trim().isNotEmpty
-                                        ? hit.message.text.trim()
-                                        : s.t(
-                                            '첨부파일 ${hit.message.attachments.length}개',
-                                            '${hit.message.attachments.length} attachment(s)',
-                                          ),
-                                    subtitle:
-                                        '${c.senderLabelFor(hit.message)} · ${c.roomTitle(hit.roomId)}',
-                                    trailing: KubaiDuoIcon(
-                                      KubaiIconName.chevron,
-                                      size: 16,
-                                      color: mutedColor,
-                                    ),
-                                    onTap: () => Navigator.of(context).pop(
-                                      _OpenRoomSheetAction(
-                                        hit.roomId,
-                                        jumpMessageId: hit.message.id,
-                                      ),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ],
-                          if (visibleTasks.isNotEmpty) ...[
-                            _buildSectionLabel(
-                              context,
-                              s.t('업무', 'Tasks'),
-                              taskHits.length,
-                              AppColors.amberTextFor(
-                                Theme.of(context).brightness,
-                              ),
-                            ),
-                            KubaiMenuCard(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 4,
-                              ),
-                              children: [
-                                for (final task in visibleTasks)
-                                  KubaiMenuRow(
-                                    key: ValueKey('global-search-task-${task.id}'),
-                                    icon: task.status == 'done'
-                                        ? KubaiIconName.check
-                                        : KubaiIconName.board,
-                                    accentColor: task.status == 'done'
-                                        ? (isDark
-                                              ? AppColors.emerald
-                                              : AppColors.emeraldLightText)
-                                        : AppColors.amberTextFor(
-                                            Theme.of(context).brightness,
-                                          ),
-                                    label: '#${task.id} ${task.title}',
-                                    subtitle: [
-                                      task.status,
-                                      if (task.priority.toLowerCase() == 'high')
-                                        s.t('긴급', 'High'),
-                                      if (task.assignees.isNotEmpty)
-                                        task.assignees
-                                            .map((id) => '@${c.peerLabelById(id)}')
-                                            .join(', '),
-                                    ].join(' · '),
-                                    trailing: KubaiDuoIcon(
-                                      KubaiIconName.chevron,
-                                      size: 16,
-                                      color: mutedColor,
-                                    ),
-                                    onTap: () => Navigator.of(context).pop(
-                                      const _OpenTabSheetAction(1),
-                                    ),
-                                  ),
-                              ],
-                            ),
-                          ],
-                          if (visiblePeers.isNotEmpty) ...[
-                            _buildSectionLabel(
-                              context,
-                              s.t('봇', 'Bots'),
-                              peerHits.length,
-                              isDark
-                                  ? AppColors.emerald
-                                  : AppColors.emeraldLightText,
-                            ),
-                            KubaiMenuCard(
-                              margin: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                                vertical: 4,
-                              ),
-                              children: [
-                                for (final peer in visiblePeers)
-                                  KubaiMenuRow(
-                                    key: ValueKey('global-search-bot-${peer.id}'),
-                                    icon: KubaiIconName.bot,
-                                    accentColor: peer.isOnline
-                                        ? (isDark
-                                              ? AppColors.emerald
-                                              : AppColors.emeraldLightText)
-                                        : mutedColor,
-                                    label: peer.label,
-                                    subtitle: peer.summary.trim().isNotEmpty
-                                        ? peer.summary.trim()
-                                        : (peer.isOnline
-                                              ? s.t('온라인', 'Online')
-                                              : s.t('오프라인', 'Offline')),
-                                    trailing: KubaiDuoIcon(
-                                      KubaiIconName.chevron,
-                                      size: 16,
-                                      color: mutedColor,
-                                    ),
-                                    onTap: () => Navigator.of(context).pop(
-                                      _OpenRoomSheetAction('direct:${peer.id}'),
-                                    ),
-                                  ),
-                              ],
+                              onPressed: () {
+                                _queryCtrl.clear();
+                                setState(() => _typeFilter = 'all');
+                              },
+                              icon: const Icon(Icons.clear_rounded, size: 17),
+                              label: Text(s.t('검색 초기화', 'Clear search')),
                             ),
                           ],
                         ],
                       ),
+                    ),
+                  )
+                : ListView(
+                    padding: const EdgeInsets.only(bottom: 16),
+                    children: [
+                      if (visibleRooms.isNotEmpty) ...[
+                        _buildSectionLabel(
+                          context,
+                          s.t('대화방', 'Rooms'),
+                          roomHits.length,
+                          accentFg,
+                        ),
+                        KubaiMenuCard(
+                          margin: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          children: [
+                            for (final rid in visibleRooms)
+                              KubaiMenuRow(
+                                key: ValueKey('global-search-room-$rid'),
+                                icon: rid.startsWith('task:')
+                                    ? KubaiIconName.board
+                                    : KubaiIconName.chat,
+                                accentColor: accentFg,
+                                label: c.roomTitle(rid),
+                                subtitle:
+                                    c.latestMessageForRoom(rid)?.text.trim() ??
+                                    rid,
+                                trailing: KubaiDuoIcon(
+                                  KubaiIconName.chevron,
+                                  size: 16,
+                                  color: mutedColor,
+                                ),
+                                onTap: () => Navigator.of(
+                                  context,
+                                ).pop(_OpenRoomSheetAction(rid)),
+                              ),
+                          ],
+                        ),
+                      ],
+                      if (visibleMessages.isNotEmpty) ...[
+                        _buildSectionLabel(
+                          context,
+                          s.t('메시지', 'Messages'),
+                          msgHits.length,
+                          isDark ? AppColors.cyan : AppColors.cyanLightText,
+                        ),
+                        KubaiMenuCard(
+                          margin: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          children: [
+                            for (final hit in visibleMessages)
+                              KubaiMenuRow(
+                                key: ValueKey(
+                                  'global-search-msg-${hit.roomId}-${hit.message.id}',
+                                ),
+                                icon: KubaiIconName.chat,
+                                accentColor: isDark
+                                    ? AppColors.cyan
+                                    : AppColors.cyanLightText,
+                                label: hit.message.text.trim().isNotEmpty
+                                    ? hit.message.text.trim()
+                                    : s.t(
+                                        '첨부파일 ${hit.message.attachments.length}개',
+                                        '${hit.message.attachments.length} attachment(s)',
+                                      ),
+                                subtitle:
+                                    '${c.senderLabelFor(hit.message)} · ${c.roomTitle(hit.roomId)}',
+                                trailing: KubaiDuoIcon(
+                                  KubaiIconName.chevron,
+                                  size: 16,
+                                  color: mutedColor,
+                                ),
+                                onTap: () => Navigator.of(context).pop(
+                                  _OpenRoomSheetAction(
+                                    hit.roomId,
+                                    jumpMessageId: hit.message.id,
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                      if (visibleTasks.isNotEmpty) ...[
+                        _buildSectionLabel(
+                          context,
+                          s.t('업무', 'Tasks'),
+                          taskHits.length,
+                          AppColors.amberTextFor(Theme.of(context).brightness),
+                        ),
+                        KubaiMenuCard(
+                          margin: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          children: [
+                            for (final task in visibleTasks)
+                              KubaiMenuRow(
+                                key: ValueKey('global-search-task-${task.id}'),
+                                icon: task.status == 'done'
+                                    ? KubaiIconName.check
+                                    : KubaiIconName.board,
+                                accentColor: task.status == 'done'
+                                    ? (isDark
+                                          ? AppColors.emerald
+                                          : AppColors.emeraldLightText)
+                                    : AppColors.amberTextFor(
+                                        Theme.of(context).brightness,
+                                      ),
+                                label: '#${task.id} ${task.title}',
+                                subtitle: [
+                                  task.status,
+                                  if (task.priority.toLowerCase() == 'high')
+                                    s.t('긴급', 'High'),
+                                  if (task.assignees.isNotEmpty)
+                                    task.assignees
+                                        .map((id) => '@${c.peerLabelById(id)}')
+                                        .join(', '),
+                                ].join(' · '),
+                                trailing: KubaiDuoIcon(
+                                  KubaiIconName.chevron,
+                                  size: 16,
+                                  color: mutedColor,
+                                ),
+                                onTap: () => Navigator.of(
+                                  context,
+                                ).pop(const _OpenTabSheetAction(1)),
+                              ),
+                          ],
+                        ),
+                      ],
+                      if (visiblePeers.isNotEmpty) ...[
+                        _buildSectionLabel(
+                          context,
+                          s.t('봇', 'Bots'),
+                          peerHits.length,
+                          isDark
+                              ? AppColors.emerald
+                              : AppColors.emeraldLightText,
+                        ),
+                        KubaiMenuCard(
+                          margin: const EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 4,
+                          ),
+                          children: [
+                            for (final peer in visiblePeers)
+                              KubaiMenuRow(
+                                key: ValueKey('global-search-bot-${peer.id}'),
+                                icon: KubaiIconName.bot,
+                                accentColor: peer.isOnline
+                                    ? (isDark
+                                          ? AppColors.emerald
+                                          : AppColors.emeraldLightText)
+                                    : mutedColor,
+                                label: peer.label,
+                                subtitle: peer.summary.trim().isNotEmpty
+                                    ? peer.summary.trim()
+                                    : (peer.isOnline
+                                          ? s.t('온라인', 'Online')
+                                          : s.t('오프라인', 'Offline')),
+                                trailing: KubaiDuoIcon(
+                                  KubaiIconName.chevron,
+                                  size: 16,
+                                  color: mutedColor,
+                                ),
+                                onTap: () => Navigator.of(context).pop(
+                                  _OpenRoomSheetAction('direct:${peer.id}'),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ],
+                    ],
+                  ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _CeoInboxSheet extends StatefulWidget {
+  const _CeoInboxSheet({required this.controller});
+
+  final HubController controller;
+
+  @override
+  State<_CeoInboxSheet> createState() => _CeoInboxSheetState();
+}
+
+class _CeoInboxSheetState extends State<_CeoInboxSheet> {
+  String _lane = 'decide';
+  final Set<int> _decisionInFlight = <int>{};
+
+  int _countForLane(CeoInboxCounts counts, String lane) => switch (lane) {
+    'decide' => counts.decide,
+    'unblock' => counts.unblock,
+    'respond' => counts.respond,
+    'activity' => counts.activity,
+    _ => 0,
+  };
+
+  Future<void> _refreshInbox() async {
+    final s = AppStrings.of(context, widget.controller);
+    try {
+      await widget.controller.refreshInbox(silent: false);
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              s.t('인박스를 새로고침하지 못했습니다.', 'Could not refresh the inbox.'),
+            ),
+          ),
+        );
+    }
+  }
+
+  Future<void> _decide(
+    CeoInboxDecideItem item, {
+    required String decision,
+    String? note,
+    String? selectedOption,
+  }) async {
+    if (_decisionInFlight.contains(item.id)) return;
+    setState(() => _decisionInFlight.add(item.id));
+    final s = AppStrings.of(context, widget.controller);
+    try {
+      await widget.controller.decideApproval(
+        item.id,
+        decision: decision,
+        note: note,
+        selectedOption: selectedOption,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text(s.t('결정을 반영했습니다.', 'Decision recorded.'))),
+        );
+    } catch (_) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              s.t(
+                '결정을 반영하지 못했습니다. 다시 시도해 주세요.',
+                'Could not record the decision. Please try again.',
+              ),
+            ),
+          ),
+        );
+    } finally {
+      if (mounted) {
+        setState(() => _decisionInFlight.remove(item.id));
+      }
+    }
+  }
+
+  Future<void> _promptRevise(CeoInboxDecideItem item) async {
+    final note = await showDialog<String>(
+      context: context,
+      builder: (_) => _CeoInboxReviseDialog(controller: widget.controller),
+    );
+    final trimmed = note?.trim() ?? '';
+    if (trimmed.isEmpty) return;
+    await _decide(item, decision: 'revised', note: trimmed);
+  }
+
+  Widget _laneEmpty(
+    BuildContext context,
+    AppStrings s,
+    String title,
+    String body,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.all(24),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(
+              Icons.inbox_outlined,
+              size: 34,
+              color: cs.onSurface.withValues(alpha: 0.56),
+            ),
+            const SizedBox(height: 10),
+            Text(
+              title,
+              textAlign: TextAlign.center,
+              style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              body,
+              textAlign: TextAlign.center,
+              style: TextStyle(
+                fontSize: 12.5,
+                color: cs.onSurface.withValues(alpha: 0.68),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _decisionCard(
+    BuildContext context,
+    AppStrings s,
+    CeoInboxDecideItem item,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final busy = _decisionInFlight.contains(item.id);
+    final requester = item.requesterAlias.trim().isNotEmpty
+        ? item.requesterAlias.trim()
+        : item.requesterId.trim();
+    return Container(
+      key: ValueKey('ceo-inbox-decide-item-${item.id}'),
+      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkCard : AppColors.lightCard,
+        borderRadius: BorderRadius.circular(AppRadius.md),
+        border: Border.all(
+          color: cs.outlineVariant.withValues(alpha: isDark ? 0.52 : 0.9),
+        ),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  item.title.trim().isNotEmpty
+                      ? item.title.trim()
+                      : s.t('승인 요청 #${item.id}', 'Approval #${item.id}'),
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w800,
+                    height: 1.2,
+                  ),
+                ),
+              ),
+              if (busy)
+                const Padding(
+                  padding: EdgeInsets.only(left: 8, top: 2),
+                  child: SizedBox(
+                    width: 16,
+                    height: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                ),
+            ],
+          ),
+          if (item.summary.trim().isNotEmpty) ...[
+            const SizedBox(height: 6),
+            Text(
+              item.summary.trim(),
+              style: TextStyle(
+                fontSize: 12.5,
+                height: 1.35,
+                color: cs.onSurface.withValues(alpha: 0.76),
+              ),
+            ),
+          ],
+          const SizedBox(height: 6),
+          Text(
+            [
+              if (requester.isNotEmpty) '@$requester',
+              if (item.sourceRoomLabel?.trim().isNotEmpty == true)
+                item.sourceRoomLabel!.trim(),
+              item.status,
+            ].join(' · '),
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 11.5,
+              color: cs.onSurface.withValues(alpha: 0.62),
+            ),
+          ),
+          if (item.options.isNotEmpty) ...[
+            const SizedBox(height: 10),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final opt in item.options)
+                  ActionChip(
+                    key: ValueKey('ceo-inbox-option-${item.id}-$opt'),
+                    label: Text(opt),
+                    onPressed: busy
+                        ? null
+                        : () => unawaited(
+                            _decide(
+                              item,
+                              decision: 'approved',
+                              selectedOption: opt,
+                            ),
+                          ),
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              FilledButton.tonalIcon(
+                key: ValueKey('ceo-inbox-approve-${item.id}'),
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(48, 40),
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: busy
+                    ? null
+                    : () => unawaited(_decide(item, decision: 'approved')),
+                icon: const Icon(Icons.check_rounded, size: 17),
+                label: Text(s.t('승인', 'Approve')),
+              ),
+              TextButton.icon(
+                key: ValueKey('ceo-inbox-reject-${item.id}'),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 40),
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: busy
+                    ? null
+                    : () => unawaited(_decide(item, decision: 'rejected')),
+                icon: const Icon(Icons.close_rounded, size: 17),
+                label: Text(s.t('거절', 'Reject')),
+              ),
+              TextButton.icon(
+                key: ValueKey('ceo-inbox-revise-${item.id}'),
+                style: TextButton.styleFrom(
+                  minimumSize: const Size(48, 40),
+                  visualDensity: VisualDensity.compact,
+                ),
+                onPressed: busy ? null : () => unawaited(_promptRevise(item)),
+                icon: const Icon(Icons.edit_note_rounded, size: 18),
+                label: Text(s.t('수정', 'Revise')),
               ),
             ],
+          ),
+        ],
       ),
+    );
+  }
+
+  String _unblockReasonLabel(AppStrings s, String reason) => switch (reason) {
+    'review' => s.t('검토 필요', 'Review needed'),
+    'overdue' => s.t('기한 초과', 'Overdue'),
+    'wakeup_max_reached' => s.t('재확인 한도 도달', 'Wakeup limit reached'),
+    _ => reason,
+  };
+
+  Widget _unblockCard(
+    BuildContext context,
+    AppStrings s,
+    CeoInboxUnblockItem item,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final isSchedule = item.kind == 'schedule';
+    final owner = item.ownerAlias.trim().isNotEmpty
+        ? item.ownerAlias.trim()
+        : item.ownerId.trim();
+    return Card(
+      key: ValueKey('ceo-inbox-unblock-card-${item.kind}-${item.id}'),
+      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+      child: ListTile(
+        key: ValueKey('ceo-inbox-unblock-${item.kind}-${item.id}'),
+        leading: Icon(
+          isSchedule ? Icons.event_repeat_rounded : Icons.view_kanban_outlined,
+        ),
+        title: Text(
+          '#${item.id} ${item.title}',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text(
+          [
+            if (owner.isNotEmpty) '@$owner',
+            _unblockReasonLabel(s, item.reason),
+            if ((item.dueAt ?? '').trim().isNotEmpty)
+              '${s.t('기한', 'Due')}: ${item.dueAt!.trim()}',
+          ].join(' · '),
+        ),
+        trailing: Icon(
+          Icons.chevron_right_rounded,
+          color: cs.onSurface.withValues(alpha: 0.58),
+        ),
+        onTap: () => Navigator.of(context).pop(
+          isSchedule
+              ? const _OpenBoardIntentSheetAction(openScheduleMode: true)
+              : _OpenBoardIntentSheetAction(taskId: item.id),
+        ),
+      ),
+    );
+  }
+
+  Widget _respondCard(
+    BuildContext context,
+    AppStrings s,
+    CeoInboxRespondItem item,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final roomId = item.roomId.trim();
+    final peerId = item.peerId.trim();
+    final targetRoom = roomId.isNotEmpty
+        ? roomId
+        : (peerId.isNotEmpty ? 'direct:$peerId' : '');
+    final peer = item.peerAlias.trim().isNotEmpty
+        ? item.peerAlias.trim()
+        : peerId;
+    return Card(
+      key: ValueKey('ceo-inbox-respond-card-${item.key}'),
+      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+      child: ListTile(
+        key: ValueKey('ceo-inbox-respond-${item.key}'),
+        leading: const Icon(Icons.mark_chat_unread_outlined),
+        title: Text(
+          peer.isEmpty ? s.t('알 수 없는 발신자', 'Unknown sender') : '@$peer',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text(
+          [
+            s.t('미답신 ${item.count}개', '${item.count} unanswered'),
+            if (item.preview.trim().isNotEmpty) item.preview.trim(),
+          ].join(' · '),
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: Icon(
+          Icons.chevron_right_rounded,
+          color: cs.onSurface.withValues(alpha: 0.58),
+        ),
+        onTap: targetRoom.isEmpty
+            ? null
+            : () => Navigator.of(context).pop(
+                _OpenInboxRoomSheetAction(
+                  targetRoom,
+                  jumpMessageId: item.oldestMessageId,
+                ),
+              ),
+      ),
+    );
+  }
+
+  Widget _activityCard(
+    BuildContext context,
+    AppStrings s,
+    CeoInboxActivityItem item,
+  ) {
+    final cs = Theme.of(context).colorScheme;
+    final actor = item.actorAlias.trim().isNotEmpty
+        ? item.actorAlias.trim()
+        : item.actorId.trim();
+    return Card(
+      key: ValueKey('ceo-inbox-activity-card-${item.key}'),
+      margin: const EdgeInsets.symmetric(horizontal: 14, vertical: 5),
+      child: ListTile(
+        key: ValueKey('ceo-inbox-activity-${item.key}'),
+        enabled: false,
+        leading: Icon(
+          item.kind == 'approval'
+              ? Icons.verified_outlined
+              : Icons.task_alt_rounded,
+        ),
+        title: Text(
+          '#${item.id} ${item.title}',
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontWeight: FontWeight.w700),
+        ),
+        subtitle: Text(
+          [
+            if (actor.isNotEmpty) '@$actor',
+            item.status,
+            if (item.at.trim().isNotEmpty) item.at.trim(),
+          ].join(' · '),
+          style: TextStyle(color: cs.onSurface.withValues(alpha: 0.68)),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildLaneBody(
+    BuildContext context,
+    AppStrings s,
+    CeoInboxSnapshot? snapshot,
+  ) {
+    if (snapshot == null) {
+      if (widget.controller.inboxLoading) {
+        return const Center(child: CircularProgressIndicator());
+      }
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Text(
+                s.t('인박스를 아직 불러오지 못했습니다.', 'The inbox has not loaded yet.'),
+                textAlign: TextAlign.center,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              const SizedBox(height: 10),
+              FilledButton.tonal(
+                key: const Key('ceo-inbox-retry-btn'),
+                onPressed: () => unawaited(_refreshInbox()),
+                child: Text(s.t('다시 시도', 'Retry')),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    switch (_lane) {
+      case 'decide':
+        if (snapshot.decide.isEmpty) {
+          return _laneEmpty(
+            context,
+            s,
+            s.t('결정할 항목이 없습니다.', 'Nothing to decide.'),
+            s.t(
+              '새 승인 요청이 도착하면 여기에 표시됩니다.',
+              'New approval requests will appear here.',
+            ),
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.only(bottom: 16),
+          children: [
+            for (final item in snapshot.decide) _decisionCard(context, s, item),
+          ],
+        );
+      case 'unblock':
+        if (snapshot.unblock.isEmpty) {
+          return _laneEmpty(
+            context,
+            s,
+            s.t('막힌 항목이 없습니다.', 'Nothing is blocked.'),
+            s.t(
+              '검토·기한 초과·일정 정체 항목이 생기면 여기에 표시됩니다.',
+              'Review, overdue, and stalled schedule items will appear here.',
+            ),
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.only(bottom: 16),
+          children: [
+            for (final item in snapshot.unblock) _unblockCard(context, s, item),
+          ],
+        );
+      case 'respond':
+        if (snapshot.respond.isEmpty) {
+          return _laneEmpty(
+            context,
+            s,
+            s.t('회신할 메시지가 없습니다.', 'No messages need a reply.'),
+            s.t(
+              '봇의 미답신 메시지가 생기면 여기에 표시됩니다.',
+              'Unanswered bot messages will appear here.',
+            ),
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.only(bottom: 16),
+          children: [
+            for (final item in snapshot.respond) _respondCard(context, s, item),
+          ],
+        );
+      case 'activity':
+        if (snapshot.activity.isEmpty) {
+          return _laneEmpty(
+            context,
+            s,
+            s.t('최근 활동이 없습니다.', 'No recent activity.'),
+            s.t(
+              '처리된 승인과 완료된 업무가 여기에 표시됩니다.',
+              'Resolved approvals and completed tasks will appear here.',
+            ),
+          );
+        }
+        return ListView(
+          padding: const EdgeInsets.only(bottom: 16),
+          children: [
+            for (final item in snapshot.activity)
+              _activityCard(context, s, item),
+          ],
+        );
+    }
+    return const SizedBox.shrink();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final c = widget.controller;
+    final s = AppStrings.of(context, c);
+    final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final maxHeight = MediaQuery.sizeOf(context).height * 0.86;
+    final lanes = <(String, String)>[
+      ('decide', s.t('결정', 'Decide')),
+      ('unblock', s.t('막힘', 'Unblock')),
+      ('respond', s.t('회신', 'Respond')),
+      ('activity', s.t('활동', 'Activity')),
+    ];
+
+    return AnimatedBuilder(
+      animation: c,
+      builder: (context, _) {
+        final snapshot = c.inbox;
+        final counts =
+            snapshot?.counts ??
+            const CeoInboxCounts(
+              decide: 0,
+              unblock: 0,
+              respond: 0,
+              activity: 0,
+              totalAction: 0,
+            );
+        return SizedBox(
+          key: const Key('ceo-inbox-sheet'),
+          height: maxHeight,
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 10, 6, 2),
+                child: KubaiSheetHeader(
+                  title: s.t('CEO 결정 인박스', 'CEO Decision Inbox'),
+                  subtitle: snapshot == null
+                      ? s.t(
+                          '결정이 필요한 일부터 먼저 정리합니다.',
+                          'Decision-needed work first.',
+                        )
+                      : snapshot.isFallback
+                      ? s.t(
+                          '이 허브는 인박스 API가 없어 로컬 요약을 표시합니다.',
+                          'This hub lacks the inbox API; showing a local summary.',
+                        )
+                      : s.t(
+                          '결정이 필요한 일부터 먼저 정리합니다.',
+                          'Decision-needed work first.',
+                        ),
+                  icon: KubaiIconName.shield,
+                  accentColor: isDark
+                      ? AppColors.teal
+                      : AppColors.chatUnreadLight,
+                  closeButtonKey: const Key('ceo-inbox-close-btn'),
+                  closeTooltip: s.t('닫기', 'Close'),
+                  onClose: () => Navigator.of(context).pop(),
+                ),
+              ),
+              SizedBox(
+                height: 54,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 14,
+                    vertical: 5,
+                  ),
+                  children: [
+                    for (final lane in lanes)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 6),
+                        child: ChoiceChip(
+                          key: ValueKey('ceo-inbox-tab-${lane.$1}'),
+                          selected: _lane == lane.$1,
+                          showCheckmark: false,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          visualDensity: VisualDensity.compact,
+                          onSelected: (_) => setState(() => _lane = lane.$1),
+                          label: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Text(lane.$2),
+                              const SizedBox(width: 5),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 5,
+                                  vertical: 1,
+                                ),
+                                decoration: BoxDecoration(
+                                  color:
+                                      (_lane == lane.$1
+                                              ? cs.primary
+                                              : cs.onSurface)
+                                          .withValues(alpha: 0.12),
+                                  borderRadius: BorderRadius.circular(999),
+                                ),
+                                child: Text(
+                                  '${_countForLane(counts, lane.$1)}',
+                                  key: ValueKey('ceo-inbox-count-${lane.$1}'),
+                                  style: TextStyle(
+                                    fontSize: 10.5,
+                                    fontWeight: FontWeight.w800,
+                                    fontFeatures: const [
+                                      FontFeature.tabularFigures(),
+                                    ],
+                                    color: _lane == lane.$1
+                                        ? cs.primary
+                                        : cs.onSurface.withValues(alpha: 0.72),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              const Divider(height: 1),
+              Expanded(child: _buildLaneBody(context, s, snapshot)),
+            ],
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CeoInboxReviseDialog extends StatefulWidget {
+  const _CeoInboxReviseDialog({required this.controller});
+
+  final HubController controller;
+
+  @override
+  State<_CeoInboxReviseDialog> createState() => _CeoInboxReviseDialogState();
+}
+
+class _CeoInboxReviseDialogState extends State<_CeoInboxReviseDialog> {
+  final TextEditingController _noteCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStrings.of(context, widget.controller);
+    final blank = _noteCtrl.text.trim().isEmpty;
+    return AlertDialog(
+      title: Text(s.t('수정 요청', 'Request Revision')),
+      content: TextField(
+        key: const Key('ceo-inbox-revise-note'),
+        controller: _noteCtrl,
+        autofocus: true,
+        minLines: 2,
+        maxLines: 4,
+        onChanged: (_) => setState(() {}),
+        decoration: InputDecoration(
+          labelText: s.t('수정 메모', 'Revision note'),
+          hintText: s.t(
+            '어떻게 수정해야 하는지 입력해 주세요.',
+            'Describe what should be revised.',
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: Text(s.t('취소', 'Cancel')),
+        ),
+        FilledButton(
+          key: const Key('ceo-inbox-revise-submit'),
+          onPressed: blank
+              ? null
+              : () => Navigator.of(context).pop(_noteCtrl.text),
+          child: Text(s.t('수정 요청', 'Request Revision')),
+        ),
+      ],
     );
   }
 }
@@ -2595,284 +3379,283 @@ class _ActivityCenterSheetState extends State<_ActivityCenterSheet> {
                   onClose: () => Navigator.of(context).pop(),
                 ),
               ),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(minHeight: 52),
-                  child: SingleChildScrollView(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 16,
-                      vertical: 2,
-                    ),
-                    child: Row(
-                      children: [
-                        for (final f in filters)
-                          Padding(
-                            padding: const EdgeInsets.only(right: 6),
-                            child: ChoiceChip(
-                              key: ValueKey('activity-filter-${f.$1}'),
-                              visualDensity: VisualDensity.standard,
-                              materialTapTargetSize:
-                                  MaterialTapTargetSize.padded,
-                              showCheckmark: false,
-                              shape: const StadiumBorder(),
-                              label: Text(
-                                f.$2,
-                                style: const TextStyle(
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w600,
-                                  fontFeatures: [FontFeature.tabularFigures()],
-                                ),
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 52),
+                child: SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 16,
+                    vertical: 2,
+                  ),
+                  child: Row(
+                    children: [
+                      for (final f in filters)
+                        Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            key: ValueKey('activity-filter-${f.$1}'),
+                            visualDensity: VisualDensity.standard,
+                            materialTapTargetSize: MaterialTapTargetSize.padded,
+                            showCheckmark: false,
+                            shape: const StadiumBorder(),
+                            label: Text(
+                              f.$2,
+                              style: const TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                fontFeatures: [FontFeature.tabularFigures()],
                               ),
-                              selected: _filter == f.$1,
-                              onSelected: (_) =>
-                                  setState(() => _filter = f.$1),
                             ),
+                            selected: _filter == f.$1,
+                            onSelected: (_) => setState(() => _filter = f.$1),
                           ),
-                      ],
-                    ),
+                        ),
+                    ],
                   ),
                 ),
-                const Divider(height: 1),
-                Expanded(
-                  child: !hasAnyVisible
-                      ? Center(
-                          child: Padding(
-                            padding: const EdgeInsets.all(24),
-                            child: Column(
-                              mainAxisSize: MainAxisSize.min,
-                              children: [
-                                KubaiDuoIcon(
-                                  KubaiIconName.bellOff,
-                                  size: 32,
+              ),
+              const Divider(height: 1),
+              Expanded(
+                child: !hasAnyVisible
+                    ? Center(
+                        child: Padding(
+                          padding: const EdgeInsets.all(24),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              KubaiDuoIcon(
+                                KubaiIconName.bellOff,
+                                size: 32,
+                                color: mutedColor,
+                              ),
+                              const SizedBox(height: 10),
+                              Text(
+                                s.t(
+                                  '표시할 최근 활동이 없습니다.',
+                                  'No recent activity to show.',
+                                ),
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  fontSize: 13.5,
                                   color: mutedColor,
                                 ),
-                                const SizedBox(height: 10),
-                                Text(
-                                  s.t(
-                                    '표시할 최근 활동이 없습니다.',
-                                    'No recent activity to show.',
+                              ),
+                            ],
+                          ),
+                        ),
+                      )
+                    : ListView(
+                        padding: const EdgeInsets.only(bottom: 16),
+                        children: [
+                          if (visibleApprovals.isNotEmpty) ...[
+                            _buildSectionHeader(
+                              context,
+                              s.t('승인 대기', 'Pending Approvals'),
+                              approvals.length,
+                              amberFg,
+                            ),
+                            KubaiMenuCard(
+                              margin: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 4,
+                              ),
+                              children: [
+                                for (final approval in visibleApprovals)
+                                  KubaiMenuRow(
+                                    key: ValueKey(
+                                      'activity-approval-${approval.id}',
+                                    ),
+                                    icon: KubaiIconName.shield,
+                                    accentColor: amberFg,
+                                    semanticLabel:
+                                        '${approval.title}, ${approval.requesterAlias}',
+                                    label: approval.title.trim().isNotEmpty
+                                        ? approval.title.trim()
+                                        : s.t(
+                                            '승인 요청 #${approval.id}',
+                                            'Approval #${approval.id}',
+                                          ),
+                                    subtitle: [
+                                      if (approval.requesterAlias
+                                          .trim()
+                                          .isNotEmpty)
+                                        approval.requesterAlias.trim()
+                                      else
+                                        approval.requesterId,
+                                      if (approval.summary.trim().isNotEmpty)
+                                        approval.summary.trim(),
+                                    ].join(' · '),
+                                    trailing: KubaiDuoIcon(
+                                      KubaiIconName.chevron,
+                                      size: 16,
+                                      color: mutedColor,
+                                    ),
+                                    onTap: () {
+                                      final targetRoom =
+                                          approval.sourceRoomId
+                                              .trim()
+                                              .isNotEmpty
+                                          ? approval.sourceRoomId.trim()
+                                          : 'direct:${approval.requesterId}';
+                                      Navigator.of(context).pop(
+                                        _OpenRoomSheetAction(
+                                          targetRoom,
+                                          jumpMessageId:
+                                              approval.sourceMessageId,
+                                        ),
+                                      );
+                                    },
                                   ),
-                                  textAlign: TextAlign.center,
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    color: mutedColor,
-                                  ),
-                                ),
                               ],
                             ),
-                          ),
-                        )
-                      : ListView(
-                          padding: const EdgeInsets.only(bottom: 16),
-                          children: [
-                            if (visibleApprovals.isNotEmpty) ...[
-                              _buildSectionHeader(
-                                context,
-                                s.t('승인 대기', 'Pending Approvals'),
-                                approvals.length,
-                                amberFg,
+                          ],
+                          if (visibleTasks.isNotEmpty) ...[
+                            _buildSectionHeader(
+                              context,
+                              s.t('최근 업무', 'Recent Tasks'),
+                              recentTasks.length,
+                              cyanFg,
+                            ),
+                            KubaiMenuCard(
+                              margin: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 4,
                               ),
-                              KubaiMenuCard(
-                                margin: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 4,
-                                ),
-                                children: [
-                                  for (final approval in visibleApprovals)
-                                    KubaiMenuRow(
-                                      key: ValueKey(
-                                        'activity-approval-${approval.id}',
-                                      ),
-                                      icon: KubaiIconName.shield,
-                                      accentColor: amberFg,
-                                      semanticLabel:
-                                          '${approval.title}, ${approval.requesterAlias}',
-                                      label: approval.title.trim().isNotEmpty
-                                          ? approval.title.trim()
-                                          : s.t(
-                                              '승인 요청 #${approval.id}',
-                                              'Approval #${approval.id}',
-                                            ),
-                                      subtitle: [
-                                        if (approval.requesterAlias
-                                            .trim()
-                                            .isNotEmpty)
-                                          approval.requesterAlias.trim()
-                                        else
-                                          approval.requesterId,
-                                        if (approval.summary.trim().isNotEmpty)
-                                          approval.summary.trim(),
-                                      ].join(' · '),
-                                      trailing: KubaiDuoIcon(
-                                        KubaiIconName.chevron,
-                                        size: 16,
-                                        color: mutedColor,
-                                      ),
-                                      onTap: () {
-                                        final targetRoom =
-                                            approval.sourceRoomId
-                                                .trim()
-                                                .isNotEmpty
-                                            ? approval.sourceRoomId.trim()
-                                            : 'direct:${approval.requesterId}';
-                                        Navigator.of(context).pop(
-                                          _OpenRoomSheetAction(
-                                            targetRoom,
-                                            jumpMessageId:
-                                                approval.sourceMessageId,
-                                          ),
-                                        );
-                                      },
+                              children: [
+                                for (final task in visibleTasks)
+                                  KubaiMenuRow(
+                                    key: ValueKey('activity-task-${task.id}'),
+                                    icon:
+                                        normalizeTaskStatus(task.status) ==
+                                            'done'
+                                        ? KubaiIconName.check
+                                        : KubaiIconName.board,
+                                    accentColor:
+                                        normalizeTaskStatus(task.status) ==
+                                            'done'
+                                        ? emeraldFg
+                                        : cyanFg,
+                                    semanticLabel: '#${task.id} ${task.title}',
+                                    label: '#${task.id} ${task.title}',
+                                    subtitle: [
+                                      normalizeTaskStatus(task.status),
+                                      if (normalizeTaskPriority(
+                                            task.priority,
+                                          ) ==
+                                          'high')
+                                        s.t('긴급', 'High'),
+                                      if (task.assignees.isNotEmpty)
+                                        task.assignees
+                                            .map(
+                                              (id) => '@${c.peerLabelById(id)}',
+                                            )
+                                            .join(', '),
+                                    ].join(' · '),
+                                    trailing: KubaiDuoIcon(
+                                      KubaiIconName.chevron,
+                                      size: 16,
+                                      color: mutedColor,
                                     ),
-                                ],
+                                    onTap: () => Navigator.of(
+                                      context,
+                                    ).pop(const _OpenTabSheetAction(1)),
+                                  ),
+                              ],
+                            ),
+                          ],
+                          if (visibleRooms.isNotEmpty) ...[
+                            _buildSectionHeader(
+                              context,
+                              s.t('활성 대화방', 'Active Rooms'),
+                              activeRooms.length,
+                              accentFg,
+                            ),
+                            KubaiMenuCard(
+                              margin: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 4,
                               ),
-                            ],
-                            if (visibleTasks.isNotEmpty) ...[
-                              _buildSectionHeader(
-                                context,
-                                s.t('최근 업무', 'Recent Tasks'),
-                                recentTasks.length,
-                                cyanFg,
-                              ),
-                              KubaiMenuCard(
-                                margin: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 4,
-                                ),
-                                children: [
-                                  for (final task in visibleTasks)
-                                    KubaiMenuRow(
-                                      key: ValueKey('activity-task-${task.id}'),
-                                      icon:
-                                          normalizeTaskStatus(task.status) ==
-                                              'done'
-                                          ? KubaiIconName.check
-                                          : KubaiIconName.board,
-                                      accentColor:
-                                          normalizeTaskStatus(task.status) ==
-                                              'done'
-                                          ? emeraldFg
-                                          : cyanFg,
-                                      semanticLabel: '#${task.id} ${task.title}',
-                                      label: '#${task.id} ${task.title}',
-                                      subtitle: [
-                                        normalizeTaskStatus(task.status),
-                                        if (normalizeTaskPriority(
-                                              task.priority,
-                                            ) ==
-                                            'high')
-                                          s.t('긴급', 'High'),
-                                        if (task.assignees.isNotEmpty)
-                                          task.assignees
-                                              .map(
-                                                (id) =>
-                                                    '@${c.peerLabelById(id)}',
-                                              )
-                                              .join(', '),
-                                      ].join(' · '),
-                                      trailing: KubaiDuoIcon(
-                                        KubaiIconName.chevron,
-                                        size: 16,
-                                        color: mutedColor,
-                                      ),
-                                      onTap: () => Navigator.of(context).pop(
-                                        const _OpenTabSheetAction(1),
-                                      ),
-                                    ),
-                                ],
-                              ),
-                            ],
-                            if (visibleRooms.isNotEmpty) ...[
-                              _buildSectionHeader(
-                                context,
-                                s.t('활성 대화방', 'Active Rooms'),
-                                activeRooms.length,
-                                accentFg,
-                              ),
-                              KubaiMenuCard(
-                                margin: const EdgeInsets.symmetric(
-                                  horizontal: 14,
-                                  vertical: 4,
-                                ),
-                                children: [
-                                  for (final rid in visibleRooms)
-                                    Builder(
-                                      builder: (context) {
-                                        final unread = c.unreadCountForRoom(rid);
-                                        final latest = c.latestMessageForRoom(
-                                          rid,
-                                        );
-                                        final typing = c.typingPeersForRoom(rid);
-                                        final subtitleText = typing.isNotEmpty
-                                            ? s.t(
-                                                '${typing.first.name} 입력 중…',
-                                                '${typing.first.name} typing…',
-                                              )
-                                            : (latest != null &&
-                                                    latest.text.trim().isNotEmpty
+                              children: [
+                                for (final rid in visibleRooms)
+                                  Builder(
+                                    builder: (context) {
+                                      final unread = c.unreadCountForRoom(rid);
+                                      final latest = c.latestMessageForRoom(
+                                        rid,
+                                      );
+                                      final typing = c.typingPeersForRoom(rid);
+                                      final subtitleText = typing.isNotEmpty
+                                          ? s.t(
+                                              '${typing.first.name} 입력 중…',
+                                              '${typing.first.name} typing…',
+                                            )
+                                          : (latest != null &&
+                                                    latest.text
+                                                        .trim()
+                                                        .isNotEmpty
                                                 ? '${c.senderLabelFor(latest)}: ${latest.text.trim()}'
                                                 : rid);
-                                        return KubaiMenuRow(
-                                          key: ValueKey('activity-room-$rid'),
-                                          icon: rid.startsWith('task:')
-                                              ? KubaiIconName.board
-                                              : KubaiIconName.chat,
-                                          accentColor: accentFg,
-                                          semanticLabel:
-                                              '${c.roomTitle(rid)}, $subtitleText',
-                                          label: c.roomTitle(rid),
-                                          subtitle: subtitleText,
-                                          trailing: unread > 0
-                                              ? Container(
-                                                  padding:
-                                                      const EdgeInsets.symmetric(
-                                                        horizontal: 7,
-                                                        vertical: 2,
-                                                      ),
-                                                  decoration: BoxDecoration(
-                                                    color: isDark
-                                                        ? AppColors
-                                                              .unreadBadgeDarkBg
-                                                        : AppColors.roseLightText,
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          999,
-                                                        ),
-                                                  ),
-                                                  child: Text(
-                                                    unread > 99
-                                                        ? '99+'
-                                                        : '$unread',
-                                                    style: const TextStyle(
-                                                      color: AppColors
-                                                          .unreadBadgeDarkFg,
-                                                      fontSize: 10.5,
-                                                      fontWeight: FontWeight.w700,
-                                                      fontFeatures: [
-                                                        FontFeature.tabularFigures(),
-                                                      ],
+                                      return KubaiMenuRow(
+                                        key: ValueKey('activity-room-$rid'),
+                                        icon: rid.startsWith('task:')
+                                            ? KubaiIconName.board
+                                            : KubaiIconName.chat,
+                                        accentColor: accentFg,
+                                        semanticLabel:
+                                            '${c.roomTitle(rid)}, $subtitleText',
+                                        label: c.roomTitle(rid),
+                                        subtitle: subtitleText,
+                                        trailing: unread > 0
+                                            ? Container(
+                                                padding:
+                                                    const EdgeInsets.symmetric(
+                                                      horizontal: 7,
+                                                      vertical: 2,
                                                     ),
-                                                  ),
-                                                )
-                                              : KubaiDuoIcon(
-                                                  KubaiIconName.chevron,
-                                                  size: 16,
-                                                  color: mutedColor,
+                                                decoration: BoxDecoration(
+                                                  color: isDark
+                                                      ? AppColors
+                                                            .unreadBadgeDarkBg
+                                                      : AppColors.roseLightText,
+                                                  borderRadius:
+                                                      BorderRadius.circular(
+                                                        999,
+                                                      ),
                                                 ),
-                                          onTap: () => Navigator.of(context).pop(
-                                            _OpenRoomSheetAction(rid),
-                                          ),
-                                        );
-                                      },
-                                    ),
-                                ],
-                              ),
-                            ],
+                                                child: Text(
+                                                  unread > 99
+                                                      ? '99+'
+                                                      : '$unread',
+                                                  style: const TextStyle(
+                                                    color: AppColors
+                                                        .unreadBadgeDarkFg,
+                                                    fontSize: 10.5,
+                                                    fontWeight: FontWeight.w700,
+                                                    fontFeatures: [
+                                                      FontFeature.tabularFigures(),
+                                                    ],
+                                                  ),
+                                                ),
+                                              )
+                                            : KubaiDuoIcon(
+                                                KubaiIconName.chevron,
+                                                size: 16,
+                                                color: mutedColor,
+                                              ),
+                                        onTap: () => Navigator.of(
+                                          context,
+                                        ).pop(_OpenRoomSheetAction(rid)),
+                                      );
+                                    },
+                                  ),
+                              ],
+                            ),
                           ],
-                        ),
-                ),
-              ],
-            ),
+                        ],
+                      ),
+              ),
+            ],
+          ),
         );
       },
     );
@@ -2933,7 +3716,9 @@ class _HubSwitcherSheet extends StatelessWidget {
                                 builder: (context) {
                                   final isActive = hub.id == activeId;
                                   return KubaiMenuRow(
-                                    key: ValueKey('hub-switcher-item-${hub.id}'),
+                                    key: ValueKey(
+                                      'hub-switcher-item-${hub.id}',
+                                    ),
                                     icon: isActive
                                         ? KubaiIconName.check
                                         : KubaiIconName.hub,
@@ -2981,9 +3766,9 @@ class _HubSwitcherSheet extends StatelessWidget {
                                             KubaiIconName.chevron,
                                             size: 16,
                                           ),
-                                    onTap: () => Navigator.of(context).pop(
-                                      _SwitchHubSheetAction(hub.id),
-                                    ),
+                                    onTap: () => Navigator.of(
+                                      context,
+                                    ).pop(_SwitchHubSheetAction(hub.id)),
                                   );
                                 },
                               ),
@@ -3003,9 +3788,8 @@ class _HubSwitcherSheet extends StatelessWidget {
                       visualDensity: VisualDensity.standard,
                       tapTargetSize: MaterialTapTargetSize.padded,
                     ),
-                    onPressed: () => Navigator.of(context).pop(
-                      const _OpenTabSheetAction(3),
-                    ),
+                    onPressed: () =>
+                        Navigator.of(context).pop(const _OpenTabSheetAction(3)),
                     icon: const KubaiDuoIcon(KubaiIconName.tune, size: 18),
                     label: Text(s.t('허브 관리 열기', 'Manage Hubs')),
                   ),
@@ -3222,7 +4006,9 @@ class _TodayBriefSheet extends StatelessWidget {
                         children: [
                           for (final approval in approvals.take(5))
                             KubaiMenuRow(
-                              key: ValueKey('brief-jump-approval-${approval.id}'),
+                              key: ValueKey(
+                                'brief-jump-approval-${approval.id}',
+                              ),
                               icon: KubaiIconName.shield,
                               accentColor: amberFg,
                               label: approval.title,
@@ -3275,9 +4061,9 @@ class _TodayBriefSheet extends StatelessWidget {
                                 size: 16,
                                 color: mutedFg,
                               ),
-                              onTap: () => Navigator.of(context).pop(
-                                const _OpenTabSheetAction(1),
-                              ),
+                              onTap: () => Navigator.of(
+                                context,
+                              ).pop(const _OpenTabSheetAction(1)),
                             ),
                         ],
                       ),
@@ -3309,9 +4095,9 @@ class _TodayBriefSheet extends StatelessWidget {
                                 size: 16,
                                 color: mutedFg,
                               ),
-                              onTap: () => Navigator.of(context).pop(
-                                _OpenRoomSheetAction(rid),
-                              ),
+                              onTap: () => Navigator.of(
+                                context,
+                              ).pop(_OpenRoomSheetAction(rid)),
                             ),
                         ],
                       ),
@@ -3441,7 +4227,10 @@ class _CommandPaletteSheetState extends State<_CommandPaletteSheet> {
       _CommandEntry(
         id: 'cmd:activity',
         title: s.t('활동 및 알림 센터', 'Activity Center'),
-        subtitle: s.t('승인 대기·최근 업무·활성 방', 'Approvals, recent tasks, active rooms'),
+        subtitle: s.t(
+          '승인 대기·최근 업무·활성 방',
+          'Approvals, recent tasks, active rooms',
+        ),
         icon: KubaiIconName.bell,
         action: const _OpenNestedSheetAction('activity'),
         keywords: 'activity notifications alerts 활동 알림',
@@ -3555,10 +4344,7 @@ class _CommandPaletteSheetState extends State<_CommandPaletteSheet> {
               controller: _queryCtrl,
               onChanged: (_) => setState(() {}),
               decoration: InputDecoration(
-                hintText: s.t(
-                  '명령, 대화방, 봇 검색…',
-                  'Search actions, rooms, bots…',
-                ),
+                hintText: s.t('명령, 대화방, 봇 검색…', 'Search actions, rooms, bots…'),
                 prefixIcon: const Padding(
                   padding: EdgeInsets.all(12),
                   child: KubaiDuoIcon(KubaiIconName.bolt, size: 18),
