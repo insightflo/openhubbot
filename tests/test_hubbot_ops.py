@@ -384,6 +384,14 @@ class HubBotOpsTestCase(unittest.TestCase):
         finally:
             conn.close()
 
+    def sqlite_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            return list(conn.execute(sql, params).fetchall())
+        finally:
+            conn.close()
+
     def snapshot(self) -> dict[str, Any]:
         status, payload = self.request("GET", "/api/snapshot")
         self.assertEqual(status, 200, payload)
@@ -916,6 +924,298 @@ class MissionTests(HubBotOpsTestCase):
 
         status, payload = self.request("POST", f"/api/hubbot/missions/{mission['id']}/cancel", {})
         self.assertEqual(status, 200, payload)
+
+
+class MissionDagEffectTests(HubBotOpsTestCase):
+    def _bots(self) -> dict[str, str]:
+        return {
+            "human": self.create_peer("Owner", "human"),
+            "a": self.create_peer("MissionBotA"),
+            "b": self.create_peer("MissionBotB"),
+            "c": self.create_peer("MissionBotC"),
+        }
+
+    def _create_fanout_mission(self, bots: dict[str, str]) -> dict[str, Any]:
+        status, payload = self.request(
+            "POST",
+            "/api/hubbot/missions",
+            {
+                "goal": "3단계 팬아웃 조인",
+                "steps": [
+                    {"title": "step one", "instruction": "do one", "assignee_id": bots["a"]},
+                    {"title": "step two", "instruction": "do two", "assignee_id": bots["b"]},
+                    {"title": "step three", "instruction": "join results", "assignee_id": bots["c"], "depends_on": [1, 2]},
+                ],
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        return payload["mission"]
+
+    def _mission(self, mission_id: int) -> dict[str, Any]:
+        status, payload = self.request("GET", "/api/hubbot/missions")
+        self.assertEqual(status, 200, payload)
+        return next(m for m in payload["missions"] if m["id"] == mission_id)
+
+    def _effects(self, mission_id: int) -> list[dict[str, Any]]:
+        status, payload = self.request("GET", f"/api/hubbot/missions/{mission_id}/effects")
+        self.assertEqual(status, 200, payload)
+        return list(payload["effects"])
+
+    def _patch_task(self, task_id: int, **body: Any) -> tuple[int, dict[str, Any]]:
+        return self.request("PATCH", f"/api/tasks/{task_id}", body)
+
+    def test_fanout_join_handoff_completion_and_effects(self) -> None:
+        bots = self._bots()
+        mission = self._create_fanout_mission(bots)
+        self.assertEqual([step["depends_on"] for step in mission["steps"]], [[], [], [1, 2]])
+        self.assertTrue(all(step["attempt"] == 0 for step in mission["steps"]))
+
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission['id']}/launch", {})
+        self.assertEqual(status, 200, payload)
+        launched = payload["mission"]
+        self.assertEqual(launched["status"], "running")
+        self.assertEqual(launched["steps"][0]["status"], "in_progress")
+        self.assertEqual(launched["steps"][1]["status"], "in_progress")
+        self.assertEqual(launched["steps"][2]["status"], "pending")
+        self.assertIsNone(launched["steps"][2]["task_id"])
+        self.assertEqual(launched["steps"][2]["attempt"], 0)
+        status, tasks_payload = self.request("GET", "/api/tasks")
+        self.assertEqual(status, 200, tasks_payload)
+        self.assertEqual(len(tasks_payload["tasks"]), 2)
+
+        task1 = int(launched["steps"][0]["task_id"])
+        task2 = int(launched["steps"][1]["task_id"])
+        status, _ = self._patch_task(task1, status="done", latest_update="result one")
+        self.assertEqual(status, 200)
+        current = self._mission(mission["id"])
+        self.assertEqual(current["steps"][2]["status"], "pending")
+        self.assertIsNone(current["steps"][2]["task_id"])
+        status, tasks_payload = self.request("GET", "/api/tasks")
+        self.assertEqual(len(tasks_payload["tasks"]), 2)
+
+        # Duplicate completion of the same upstream task is inert.
+        status, _ = self._patch_task(task1, status="done", latest_update="result one")
+        self.assertEqual(status, 200)
+        status, tasks_payload = self.request("GET", "/api/tasks")
+        self.assertEqual(len(tasks_payload["tasks"]), 2)
+        current = self._mission(mission["id"])
+        self.assertEqual(current["steps"][0]["evidence"], "result one")
+
+        status, _ = self._patch_task(task2, status="done", latest_update="result two")
+        self.assertEqual(status, 200)
+        current = self._mission(mission["id"])
+        self.assertEqual(current["steps"][2]["status"], "in_progress")
+        self.assertIsNotNone(current["steps"][2]["task_id"])
+        self.assertEqual(current["steps"][2]["attempt"], 1)
+        status, tasks_payload = self.request("GET", "/api/tasks")
+        self.assertEqual(len(tasks_payload["tasks"]), 3)
+        task3 = next(t for t in tasks_payload["tasks"] if t["id"] == current["steps"][2]["task_id"])
+        self.assertIn("join results", task3["description"])
+        self.assertIn("[선행 단계 결과]", task3["description"])
+        self.assertIn("result one", task3["description"])
+        self.assertIn("result two", task3["description"])
+
+        status, _ = self._patch_task(int(task3["id"]), status="done", latest_update="joined")
+        self.assertEqual(status, 200)
+        final = self._mission(mission["id"])
+        self.assertEqual(final["status"], "completed")
+        reports = [m for m in self.messages() if "미션 완료" in m["text"]]
+        self.assertEqual(len(reports), 1)
+        effects = self._effects(mission["id"])
+        self.assertEqual([row["id"] for row in effects], sorted(row["id"] for row in effects))
+        complete = [row for row in effects if row["effect_type"] == "complete"]
+        self.assertEqual(len(complete), 1)
+        self.assertEqual(complete[0]["idempotency_key"], f"mission:{mission['id']}:complete")
+        self.assertEqual(complete[0]["status"], "committed")
+        self.assertEqual(complete[0]["step_index"], 0)
+
+    def test_invalid_dependency_graph_matrix_persists_nothing(self) -> None:
+        bots = self._bots()
+        valid_a = {"title": "a", "assignee_id": bots["a"]}
+        valid_b = {"title": "b", "assignee_id": bots["b"]}
+        cases: list[tuple[str, dict[str, Any]]] = [
+            ("self", {"goal": "g", "steps": [{"title": "a", "depends_on": [1]}]}),
+            ("zero", {"goal": "g", "steps": [valid_a, {**valid_b, "depends_on": [0]}]}),
+            ("negative", {"goal": "g", "steps": [valid_a, {**valid_b, "depends_on": [-1]}]}),
+            ("float", {"goal": "g", "steps": [valid_a, {**valid_b, "depends_on": [1.5]}]}),
+            ("string", {"goal": "g", "steps": [valid_a, {**valid_b, "depends_on": ["1"]}]}),
+            ("duplicate", {"goal": "g", "steps": [valid_a, {**valid_b, "depends_on": [1, 1]}]}),
+            ("unknown", {"goal": "g", "steps": [valid_a, {**valid_b, "depends_on": [99]}]}),
+            (
+                "cycle",
+                {"goal": "g", "steps": [{"title": "a", "depends_on": [2]}, {"title": "b", "depends_on": [1]}]},
+            ),
+            ("too-many", {"goal": "g", "steps": [{"title": f"s{i}"} for i in range(1, 14)]}),
+            ("auto-plan-deps", {"goal": "g", "auto_plan": True, "steps": [{"title": "a", "depends_on": []}]}),
+            ("index-conflict", {"goal": "g", "steps": [{"title": "a", "index": 2}]}),
+            ("null-deps", {"goal": "g", "steps": [{"title": "a", "depends_on": None}]}),
+        ]
+        for name, body in cases:
+            with self.subTest(name=name):
+                status, payload = self.request("POST", "/api/hubbot/missions", body)
+                self.assertEqual(status, 400, payload)
+                self.assertEqual(payload.get("error"), "invalid_dependency_graph")
+                status, listed = self.request("GET", "/api/hubbot/missions")
+                self.assertEqual(status, 200, listed)
+                self.assertEqual(listed["missions"], [])
+
+    def test_mid_launch_failure_is_durable_and_retry_recovers_only_failed_step(self) -> None:
+        bots = self._bots()
+        mission = self._create_fanout_mission(bots)
+        self.sqlite_exec(
+            "CREATE TRIGGER fail_step2_task BEFORE INSERT ON tasks "
+            "WHEN NEW.title = 'step two' BEGIN SELECT RAISE(ABORT, 'step2 insert failed'); END"
+        )
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission['id']}/launch", {})
+        self.assertEqual(status, 500, payload)
+        self.assertEqual(payload.get("error"), "mission_partial_launch_failed")
+        self.sqlite_exec("DROP TRIGGER fail_step2_task")
+
+        current = self._mission(mission["id"])
+        self.assertEqual(current["status"], "running")
+        self.assertEqual(current["steps"][0]["status"], "in_progress")
+        self.assertIsNotNone(current["steps"][0]["task_id"])
+        self.assertEqual(current["steps"][1]["status"], "blocked")
+        self.assertEqual(current["steps"][1]["attempt"], 1)
+        self.assertIsNone(current["steps"][1]["task_id"])
+        self.assertEqual(current["steps"][2]["status"], "pending")
+        self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM tasks WHERE title = 'step two'")[0], 0)
+        failed = [row for row in self._effects(mission["id"]) if row["status"] == "failed"]
+        self.assertEqual(len(failed), 1)
+        self.assertEqual(failed[0]["step_index"], 2)
+        self.assertIn("step2 insert failed", failed[0]["evidence_summary"])
+
+        task1 = int(current["steps"][0]["task_id"])
+        status, _ = self._patch_task(task1, status="done", latest_update="one evidence")
+        self.assertEqual(status, 200)
+        status, payload = self.request(
+            "POST",
+            f"/api/hubbot/missions/{mission['id']}/retry",
+            {"step_index": 2, "assignee_id": bots["c"]},
+        )
+        self.assertEqual(status, 200, payload)
+        retried = payload["mission"]
+        self.assertEqual(retried["steps"][0]["status"], "done")
+        self.assertEqual(retried["steps"][1]["status"], "in_progress")
+        self.assertEqual(retried["steps"][1]["attempt"], 2)
+        self.assertEqual(retried["steps"][1]["assignee_id"], bots["c"])
+        self.assertEqual(retried["steps"][2]["status"], "pending")
+        status, tasks_payload = self.request("GET", "/api/tasks")
+        self.assertEqual(len([t for t in tasks_payload["tasks"] if t["title"] == "step two"]), 1)
+
+        task2 = int(retried["steps"][1]["task_id"])
+        status, _ = self._patch_task(task2, status="done", latest_update="two evidence")
+        self.assertEqual(status, 200)
+        current = self._mission(mission["id"])
+        self.assertEqual(current["steps"][2]["status"], "in_progress")
+        handoff_effects = [row for row in self._effects(mission["id"]) if row["step_index"] == 3 and row["effect_type"] == "handoff"]
+        self.assertEqual(len(handoff_effects), 1)
+
+    def test_post_insert_pre_commit_failure_rolls_back_task_room_and_message(self) -> None:
+        bots = self._bots()
+        mission = self._create_fanout_mission(bots)
+        self.sqlite_exec(
+            "CREATE TRIGGER fail_step2_message BEFORE INSERT ON messages "
+            "WHEN NEW.text LIKE '%step two%' BEGIN SELECT RAISE(ABORT, 'step2 message failed'); END"
+        )
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission['id']}/launch", {})
+        self.assertEqual(status, 500, payload)
+        self.sqlite_exec("DROP TRIGGER fail_step2_message")
+        self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM tasks WHERE title = 'step two'")[0], 0)
+        self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM messages WHERE text LIKE '%step two%'")[0], 0)
+        rooms = self.sqlite_all("SELECT id, name FROM chat_rooms WHERE name LIKE '%step two%'")
+        self.assertEqual(rooms, [])
+        current = self._mission(mission["id"])
+        self.assertEqual(current["steps"][1]["status"], "blocked")
+        self.assertEqual(current["steps"][1]["attempt"], 1)
+
+    def test_downstream_handoff_failure_keeps_patch_200_and_retry_recovers(self) -> None:
+        bots = self._bots()
+        mission = self._create_fanout_mission(bots)
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission['id']}/launch", {})
+        self.assertEqual(status, 200, payload)
+        launched = payload["mission"]
+        task1 = int(launched["steps"][0]["task_id"])
+        task2 = int(launched["steps"][1]["task_id"])
+        status, _ = self._patch_task(task1, status="done", latest_update="first evidence")
+        self.assertEqual(status, 200)
+        self.sqlite_exec(
+            "CREATE TRIGGER fail_step3_task BEFORE INSERT ON tasks "
+            "WHEN NEW.title = 'step three' BEGIN SELECT RAISE(ABORT, 'step3 insert failed'); END"
+        )
+        status, patch_payload = self._patch_task(task2, status="done", latest_update="second evidence")
+        self.assertEqual(status, 200, patch_payload)
+        self.sqlite_exec("DROP TRIGGER fail_step3_task")
+
+        current = self._mission(mission["id"])
+        self.assertEqual(current["status"], "running")
+        self.assertEqual(current["steps"][1]["status"], "done")
+        self.assertEqual(current["steps"][1]["evidence"], "second evidence")
+        self.assertEqual(current["steps"][2]["status"], "blocked")
+        self.assertEqual(current["steps"][2]["attempt"], 1)
+        self.assertIsNone(current["steps"][2]["task_id"])
+        self.assertFalse(any(row["effect_type"] == "complete" for row in self._effects(mission["id"])))
+
+        # Repeating the upstream completion does not emit another handoff attempt.
+        status, _ = self._patch_task(task2, status="done", latest_update="second evidence")
+        self.assertEqual(status, 200)
+        effects_before = self._effects(mission["id"])
+        self.assertEqual(len([e for e in effects_before if e["step_index"] == 3]), 1)
+
+        # Bodyless client-direct alias is a valid implicit retry.
+        req = urllib.request.Request(
+            f"{self.base}/hubbot/missions/{mission['id']}/retry",
+            data=b"",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            alias_payload = json.loads(resp.read().decode("utf-8"))
+            self.assertEqual(resp.status, 200)
+        self.assertEqual(alias_payload["mission"]["steps"][2]["status"], "in_progress")
+        self.assertEqual(alias_payload["mission"]["steps"][2]["attempt"], 2)
+
+    def _completion_crash_replays_exactly_once(self, trigger_timing: str) -> None:
+        bots = self._bots()
+        mission = self._create_fanout_mission(bots)
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission['id']}/launch", {})
+        self.assertEqual(status, 200, payload)
+        launched = payload["mission"]
+        for idx in (0, 1):
+            status, _ = self._patch_task(int(launched["steps"][idx]["task_id"]), status="done", latest_update=f"e{idx}")
+            self.assertEqual(status, 200)
+        current = self._mission(mission["id"])
+        task3 = int(current["steps"][2]["task_id"])
+        trigger_name = f"fail_completion_{trigger_timing.lower()}"
+        self.sqlite_exec(
+            f"CREATE TRIGGER {trigger_name} {trigger_timing} INSERT ON messages "
+            "WHEN NEW.text LIKE '%미션 완료%' BEGIN SELECT RAISE(ABORT, 'completion crash'); END"
+        )
+        status, _ = self._patch_task(task3, status="done", latest_update="joined")
+        self.assertEqual(status, 200)
+        self.sqlite_exec(f"DROP TRIGGER {trigger_name}")
+
+        final = self._mission(mission["id"])
+        self.assertEqual(final["status"], "completed")
+        complete = [row for row in self._effects(mission["id"]) if row["effect_type"] == "complete"]
+        self.assertEqual(len(complete), 1)
+        self.assertEqual(complete[0]["status"], "reserved")
+        self.assertEqual([m for m in self.messages() if "미션 완료" in m["text"]], [])
+
+        # Reopening/draining twice replays the reserved intent exactly once.
+        self._mission(mission["id"])
+        self._mission(mission["id"])
+        complete = [row for row in self._effects(mission["id"]) if row["effect_type"] == "complete"]
+        self.assertEqual(len(complete), 1)
+        self.assertEqual(complete[0]["status"], "committed")
+        reports = [m for m in self.messages() if "미션 완료" in m["text"]]
+        self.assertEqual(len(reports), 1)
+
+    def test_completion_report_crash_before_insert_replays_exactly_once(self) -> None:
+        self._completion_crash_replays_exactly_once("BEFORE")
+
+    def test_completion_report_crash_after_insert_before_commit_replays_exactly_once(self) -> None:
+        self._completion_crash_replays_exactly_once("AFTER")
 
 
 HOST_VS_AGENT_SCRIPT = """

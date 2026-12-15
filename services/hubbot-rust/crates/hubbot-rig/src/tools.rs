@@ -1157,8 +1157,19 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "goal": str_schema("미션 목표"),
                     "steps": json!({
                         "type": "array",
-                        "items": {"type": "object"},
-                        "description": "단계 목록(선택, 비어 있으면 auto_plan=true로 자동 계획)"
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "depends_on": {
+                                    "type": "array",
+                                    "items": {"type": "integer", "minimum": 1},
+                                    "uniqueItems": true,
+                                    "maxItems": 12,
+                                    "description": "선행 단계 번호(1-based step index) 배열. auto_plan=false 또는 생략 상태의 explicit steps에서만 사용"
+                                }
+                            }
+                        },
+                        "description": "단계 목록(선택, 비어 있으면 auto_plan=true로 자동 계획). 각 단계 depends_on은 1-based 고유 정수 배열"
                     }),
                     "auto_plan": bool_schema("단계 자동 계획 여부(명시한 boolean을 우선 honor; 생략 시 steps가 없거나 비어 있으면 true, non-empty steps면 false)"),
                 }),
@@ -5600,7 +5611,27 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("루틴 즉시 실행", error),
             }
         }
-        HubBotAction::CancelMission { .. } => unavailable("미션 취소"),
+        HubBotAction::CancelMission { mission_id } => {
+            match broker.cancel_mission(*mission_id).await {
+                Ok(value) => {
+                    let mission = value.get("mission").unwrap_or(&value);
+                    let title = mission
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|v| !v.is_empty());
+                    let msg = match title {
+                        Some(title) => format!(
+                            "미션 #{mission_id} '{}'을(를) 취소했습니다.",
+                            clip_chars(title, 60)
+                        ),
+                        None => format!("미션 #{mission_id}을(를) 취소했습니다."),
+                    };
+                    ActionExecutionResult::success(msg, value)
+                }
+                Err(error) => broker_error("미션 취소", error),
+            }
+        }
         HubBotAction::ListMissions => match broker.list_missions().await {
             Ok(value) => {
                 let missions = value
