@@ -12325,6 +12325,50 @@ function renderSelectedMessages() {
   item.append(footer); list.append(item);
  }
 }
+function normalizePresenceReason(raw) {
+ const src = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : null;
+ if (!src) return null;
+ const kind = text(src.kind).trim();
+ if (kind !== 'approval' && kind !== 'task' && kind !== 'review') return null;
+ const labelKo = text(src.label_ko).trim();
+ const labelEn = text(src.label_en).trim();
+ if (!labelKo || !labelEn) return null;
+ const rawId = src.id;
+ const id = typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0
+  ? rawId
+  : (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId) ? Number(rawId) : null);
+ return { kind, id, label_ko: labelKo, label_en: labelEn };
+}
+function presenceReasonLabel(reason) {
+ const normalized = normalizePresenceReason(reason);
+ if (!normalized) return '';
+ const ko = typeof lang === 'string' ? lang !== 'en' : true;
+ return ko ? normalized.label_ko : normalized.label_en;
+}
+function deriveHubBotPresenceReason(hubbotSnapshot) {
+ const hb = hubbotSnapshot && typeof hubbotSnapshot === 'object' && !Array.isArray(hubbotSnapshot) ? hubbotSnapshot : null;
+ if (!hb || hb.online === false || hb.activity === 'working') return null;
+ const pending = hb.pending_action && typeof hb.pending_action === 'object' && !Array.isArray(hb.pending_action) ? hb.pending_action : null;
+ if (!pending) return null;
+ const rawId = pending.id;
+ let id = null;
+ if (typeof rawId === 'number' && Number.isInteger(rawId) && rawId > 0) id = rawId;
+ else if (typeof rawId === 'string' && /^[1-9]\d*$/.test(rawId)) id = Number(rawId);
+ if (id !== null) {
+  return {
+   kind: 'approval',
+   id,
+   label_ko: '연결됨 · 결정 #' + id + ' 대기',
+   label_en: 'Connected · Decision #' + id + ' pending',
+  };
+ }
+ return {
+  kind: 'approval',
+  id: null,
+  label_ko: '연결됨 · 확인 대기',
+  label_en: 'Connected · Confirmation pending',
+ };
+}
 const INFERRED_WORK_WINDOW_MS = 180000;
 function formatElapsed(sinceMs) {
  if (!Number.isFinite(sinceMs) || sinceMs <= 0) return '';
@@ -12352,6 +12396,8 @@ function peerActivity(peer) {
   const raw = hb.activity_updated_at;
   const since = (typeof raw === 'number' && raw > 0) ? raw : (Date.parse(raw) || 0);
   if (hb.activity === 'working') return {state:'working',label:t('작업중','Working'),detail:text(hb.activity_detail) || t('작업중','Working'),since,explicit:true};
+  const hbReason = normalizePresenceReason(peer.presence_reason) || deriveHubBotPresenceReason(hb);
+  if (hbReason) return {state:'idle',label:'',detail:presenceReasonLabel(hbReason),since:0,presence_reason:hbReason,presence:true};
   return {state:'idle',label:'',detail:'',since:0};
  }
  if (!online(peer) || isHuman(peer)) return {state:'idle',label:'',detail:'',since:0};
@@ -12384,8 +12430,19 @@ function peerActivity(peer) {
   return {state:'idle',label:'',detail:'',since:0};
  }
  const explicit = text(peer.activity);
+ const presence = normalizePresenceReason(peer.presence_reason);
+ const presenceText = presence ? presenceReasonLabel(presence) : '';
  if (explicit === 'waiting' || explicit === 'working') {
-  return {state:explicit,label:explicit === 'waiting' ? t('승인대기','Waiting') : t('작업중','Working'),detail:text(peer.activity_detail) || (explicit === 'waiting' ? t('승인/입력 대기','Awaiting approval') : t('작업중','Working')),since:Date.parse(peer.activity_updated_at) || 0,explicit:true};
+  const out = {state:explicit,label:explicit === 'waiting' ? t('승인대기','Waiting') : t('작업중','Working'),detail:text(peer.activity_detail) || (explicit === 'waiting' ? t('승인/입력 대기','Awaiting approval') : t('작업중','Working')),since:Date.parse(peer.activity_updated_at) || 0,explicit:true};
+  if (presence) {
+   out.detail = presenceText;
+   out.presence_reason = presence;
+   out.presence = true;
+  }
+  return out;
+ }
+ if (presence) {
+  return {state:'idle',label:'',detail:presenceText,since:0,presence_reason:presence,presence:true};
  }
  // Fallback inference when a daemon has not pushed explicit /activity yet:
  // delivered instruction within the last 3m with no subsequent reply from this peer.
@@ -12829,6 +12886,7 @@ function renderTopology() {
   }
   const sub = isHubBot(peer) ? ('HubBot · ' + hubBotModeLabel(hubBotSnapshot())) : (isAgent(peer) ? text(host ? host.alias || host.id : peer.host_id || 'unknown') : (isHost(peer) ? 'host · ' + agentCount(peer) + ' agents' : (isService(peer) && peer.service_config ? (text(peer.service_config.provider || peer.service_config.adapter) + (peer.service_config.adapter === 'api' && peer.service_config.model ? ' · ' + text(peer.service_config.model) : (peer.service_config.adapter === 'web' ? ' · ' + (peer.service_config.cloud_connected ? t('자체 연결됨','direct') : t('자체 연결','direct setup')) : ''))) : text(peer.role || 'peer'))));
   const act = peerActivity(peer), isWorking = act.state === 'working', isWaiting = act.state === 'waiting', isBusy = isWorking || isWaiting;
+  const topoPresenceDetail = act.presence_reason ? text(act.detail).trim() : '';
   const openNodeChat = () => { if (isHubBot(peer)) openMessengerRoom('direct:hubbot'); else if (isHuman(peer)) openMessengerRoom(activeRoomId === 'history' ? 'all' : (activeRoomId || 'all')); else if (!isHost(peer)) openMessengerRoom('direct:' + peer.id); else { const rep = hostChildren(peer.id)[0]; openMessengerRoom(rep ? 'direct:' + rep.id : 'all'); } };
   const activateNode = event => {
    if (isHubBot(peer)) { openMessengerRoom('direct:hubbot'); return; }
@@ -12843,20 +12901,20 @@ function renderTopology() {
    if (isHuman(peer) || inspectorCollapsed) openNodeChat();
    else selectPeer(peer.id);
   };
-  const group = svg('g',{class:'peer-node' + (isHuman(peer) ? ' human' : '') + (isHubBot(peer) ? ' hubbot' : '') + (!isLive ? ' offline' : '') + (isWorking ? ' working' : '') + (isWaiting ? ' waiting' : '') + (peer.id === selected ? ' selected topo-highlighted' : ''),transform:'translate('+x+' '+y+')',role:'button',tabindex:'0','aria-label':(isHost(peer) ? 'Agents on ' : (isHubBot(peer) || isHuman(peer) || inspectorCollapsed ? 'Chat with ' : 'Inspect ')) + label + ' (' + (isBusy ? act.label : statusText) + ')','data-peer':peer.id,'data-act-state':act.state});
-  const tip = (isAgent(peer) ? label + ' · ' + alias + ' · ' + text(peer.id) : label + ' · ' + text(peer.id)) + ' · ' + (isBusy ? act.label + (act.detail ? ' (' + act.detail + ')' : '') : statusText);
+  const group = svg('g',{class:'peer-node' + (isHuman(peer) ? ' human' : '') + (isHubBot(peer) ? ' hubbot' : '') + (!isLive ? ' offline' : '') + (isWorking ? ' working' : '') + (isWaiting ? ' waiting' : '') + (peer.id === selected ? ' selected topo-highlighted' : ''),transform:'translate('+x+' '+y+')',role:'button',tabindex:'0','aria-label':(isHost(peer) ? 'Agents on ' : (isHubBot(peer) || isHuman(peer) || inspectorCollapsed ? 'Chat with ' : 'Inspect ')) + label + ' (' + (isBusy ? act.label : (topoPresenceDetail || statusText)) + ')','data-peer':peer.id,'data-act-state':act.state});
+  const tip = (isAgent(peer) ? label + ' · ' + alias + ' · ' + text(peer.id) : label + ' · ' + text(peer.id)) + ' · ' + (isBusy ? act.label + (act.detail ? ' (' + act.detail + ')' : '') : (topoPresenceDetail || statusText));
   const parts = [svg('title',{},tip),svg('rect',{x:-83,y:-35,width:166,height:70,rx:11,class:'card-shell'}),svg('rect',{x:-83,y:-35,width:5,height:70,'clip-path':'url(#peerCardClip)',class:'peer-accent',style:'fill:' + (isHuman(peer) ? 'var(--amber)' : color) + (isHost(peer) ? ';fill-opacity:.7' : '')})];
   const nodeAv = resolveBotAvatar(peer);
   if (nodeAv) {
    const topoSlimeState = resolvePeerSlimeState(peer, { state: !isLive ? 'offline' : (isBusy ? 'busy' : 'online') });
    parts.push(renderTopologySlime(staticDefs, nodeAv.character, nodeAv.color, topoSlimeState, peer.id, { shape: nodeAv.shape }));
    if (isBusy) parts.push(svg('circle',{cx:-42,cy:13.5,r:4,class:'status-ping ' + act.state}));
-   parts.push(svg('circle',{cx:-42,cy:13.5,r:4,class:'status-dot ' + (isLive ? 'online' : 'offline'),style:isWaiting ? 'fill:var(--amber)' : (isWorking ? 'fill:var(--cyan)' : '')}),svg('text',{x:-34,y:-10,class:'title',style:'fill:' + color + (isHost(peer) ? ';fill-opacity:.9' : '')},clipText(label,14)),svg('text',{x:-34,y:7,class:'sub','data-act-sub':'1'},clipText(isBusy ? (act.detail + (act.since ? ' · ' + formatElapsed(act.since) : '')) : sub,16)));
+   parts.push(svg('circle',{cx:-42,cy:13.5,r:4,class:'status-dot ' + (isLive ? 'online' : 'offline'),style:isWaiting ? 'fill:var(--amber)' : (isWorking ? 'fill:var(--cyan)' : '')}),svg('text',{x:-34,y:-10,class:'title',style:'fill:' + color + (isHost(peer) ? ';fill-opacity:.9' : '')},clipText(label,14)),svg('text',{x:-34,y:7,class:'sub','data-act-sub':'1'},clipText(isBusy ? (act.detail + (act.since ? ' · ' + formatElapsed(act.since) : '')) : (topoPresenceDetail || sub),16)));
    if (isHost(peer)) parts.push(svg('text',{x:-34,y:23,class:'sub'},clipText(isBusy ? t('에이전트 보기','click agents') : t('클릭해 에이전트 보기','click for agents'),isBusy ? 10 : 12)));
    else parts.push(svg('text',{x:-34,y:23,class:'sub'},clipText(isHubBot(peer) ? sub : (isAgent(peer) ? alias : peer.id),isBusy ? 10 : 12)));
   } else {
    if (isBusy) parts.push(svg('circle',{cx:-64,cy:-12,r:4,class:'status-ping ' + act.state}));
-   parts.push(svg('circle',{cx:-64,cy:-12,r:4,class:'status-dot ' + (isLive ? 'online' : 'offline'),style:isWaiting ? 'fill:var(--amber)' : (isWorking ? 'fill:var(--cyan)' : '')}),svg('text',{x:-52,y:-8,class:'title',style:'fill:' + (isHuman(peer) ? 'var(--amber)' : color) + (isHost(peer) ? ';fill-opacity:.9' : '')},clipText(isHuman(peer) ? '★ ' + label : label,16)),svg('text',{x:-64,y:10,class:'sub','data-act-sub':'1'},clipText(isHuman(peer) ? (alias + ' · operator') : (isBusy ? (act.detail + (act.since ? ' · ' + formatElapsed(act.since) : '')) : sub),20)));
+   parts.push(svg('circle',{cx:-64,cy:-12,r:4,class:'status-dot ' + (isLive ? 'online' : 'offline'),style:isWaiting ? 'fill:var(--amber)' : (isWorking ? 'fill:var(--cyan)' : '')}),svg('text',{x:-52,y:-8,class:'title',style:'fill:' + (isHuman(peer) ? 'var(--amber)' : color) + (isHost(peer) ? ';fill-opacity:.9' : '')},clipText(isHuman(peer) ? '★ ' + label : label,16)),svg('text',{x:-64,y:10,class:'sub','data-act-sub':'1'},clipText(isHuman(peer) ? (alias + ' · operator') : (isBusy ? (act.detail + (act.since ? ' · ' + formatElapsed(act.since) : '')) : (topoPresenceDetail || sub)),20)));
    if (isHost(peer)) parts.push(svg('text',{x:-64,y:25,class:'sub'},clipText(isBusy ? t('에이전트 보기','click agents') : t('클릭해 에이전트 보기','click for agents'),isBusy ? 12 : 16)));
    else parts.push(svg('text',{x:-64,y:25,class:'sub'},clipText(isHubBot(peer) ? sub : (isHuman(peer) ? t('클릭해 대화','click to chat') : (isAgent(peer) ? alias : peer.id)),isBusy ? 12 : 15)));
   }
@@ -17658,6 +17716,19 @@ function activeWorkForRoom(cfg) {
     if (aid) seenHostAgents.add(hid + ':id:' + aid.toLowerCase());
     if (label) seenHostAgents.add(hid + ':name:' + label.trim().toLowerCase());
    }
+  } else if (act.presence_reason) {
+   items.push({
+    key: 'peer:' + peer.id,
+    id: peer.id,
+    name: peerLabel(peer),
+    state: 'idle',
+    detail: text(act.detail).trim() || presenceReasonLabel(act.presence_reason),
+    since: 0,
+    isSubAgent: false,
+    hostLabel: '',
+    presence_reason: act.presence_reason,
+    presence: true,
+   });
   }
  }
  for (const hid of hostIds) {
@@ -17690,7 +17761,8 @@ function activeWorkForRoom(cfg) {
   }
  }
  items.sort((a, b) => {
-  const wa = a.state === 'waiting' ? 0 : 1, wb = b.state === 'waiting' ? 0 : 1;
+  const weight = item => item.state === 'waiting' ? 0 : (item.presence_reason ? 1 : 2);
+  const wa = weight(a), wb = weight(b);
   if (wa !== wb) return wa - wb;
   const sa = a.isSubAgent ? 1 : 0, sb = b.isSubAgent ? 1 : 0;
   if (sa !== sb) return sa - sb;
@@ -17956,11 +18028,14 @@ function renderMessengerWorkBar(cfg) {
   return;
  }
  const primary = items[0];
- const isWait = primary.state === 'waiting';
+ const isPresence = Boolean(primary.presence_reason);
+ const isWait = primary.state === 'waiting' || isPresence;
  const mmss = formatWorkMmSs(primary.since);
- const prefix = isWait
-  ? ('⏳ ' + primary.name + ' ' + t('승인 대기','Awaiting approval') + (mmss ? ' (' + mmss + ')' : ''))
-  : ('⚡ ' + primary.name + ' ' + t('작업 중','Working') + (mmss ? ' (' + mmss + ')' : ''));
+ const prefix = isPresence
+  ? ('⏳ ' + primary.name)
+  : (isWait
+   ? ('⏳ ' + primary.name + ' ' + t('승인 대기','Awaiting approval') + (mmss ? ' (' + mmss + ')' : ''))
+   : ('⚡ ' + primary.name + ' ' + t('작업 중','Working') + (mmss ? ' (' + mmss + ')' : '')));
  const summaryText = primary.detail ? (prefix + ' · ' + primary.detail) : prefix;
  bar.hidden = false;
  bar.classList.toggle('waiting', isWait);
@@ -17977,11 +18052,11 @@ function renderMessengerWorkBar(cfg) {
  if (ktmWorkExpanded) {
   const frag = document.createDocumentFragment();
   for (const it of items) {
-   const row = el('div', 'ktm-work-item' + (it.state === 'waiting' ? ' waiting' : ''));
+   const row = el('div', 'ktm-work-item' + ((it.state === 'waiting' || it.presence_reason) ? ' waiting' : ''));
    const top = el('div', 'ktm-work-item-top');
    top.append(el('span', 'ktm-work-item-dot'), el('span', 'ktm-work-item-name', it.name));
    if (it.isSubAgent) top.append(el('span', 'ktm-work-item-sub', it.hostLabel ? (t('서브 · ','Sub · ') + it.hostLabel) : t('서브 에이전트','Sub-agent')));
-   top.append(el('span', 'ktm-work-item-badge', it.state === 'waiting' ? t('승인 대기','Waiting') : t('작업 중','Working')));
+   top.append(el('span', 'ktm-work-item-badge', it.state === 'waiting' ? t('승인 대기','Waiting') : (it.presence_reason ? t('대기','Waiting') : t('작업 중','Working'))));
    const elapsed = formatWorkMmSs(it.since);
    if (elapsed) top.append(el('span', 'ktm-work-item-time', elapsed));
    row.append(top);
@@ -18820,11 +18895,11 @@ function roomTypingPeers(cfg, raw) {
    phase = 'working';
    label = (act.detail && act.detail !== '작업중' && act.detail !== '응답 대기중' && act.detail !== 'Working' && act.detail !== 'Awaiting reply') ? act.detail : t('답변 작성 중…', 'Writing reply…');
    since = act.since || lastMeMs;
-  } else if (awaitingRecent && !lastMeDelivered) {
+  } else if (!act.presence_reason && awaitingRecent && !lastMeDelivered) {
    phase = 'queued';
    label = t('메시지 전달 중…', 'Delivering message…');
    since = lastMeMs;
-  } else if (awaitingRecent && lastMeDelivered) {
+  } else if (!act.presence_reason && awaitingRecent && lastMeDelivered) {
    phase = 'thinking';
    label = t('답변 준비 중…', 'Preparing reply…');
    since = lastMeMs;
@@ -19470,11 +19545,14 @@ function renderMessengerSidebar() {
   const working = hbSidebar.activity === 'working';
   const hbCfg = {id:HUBBOT_ROOM_ID,type:'direct',name:hbSidebar.display_name,members:['hubbot'],sendTargets:['hubbot']};
   const hbTypingList = roomTypingPeers(hbCfg, roomRawMessages(hbCfg, roomIdx));
+  const hbPresence = deriveHubBotPresenceReason(hbSidebar);
   const hbSub = last && text(last.text).trim()
    ? clipText(last.text, 26)
    : (working && text(hbSidebar.activity_detail).trim()
     ? clipText(hbSidebar.activity_detail, 26)
-    : (text(hbSidebar.summary).trim() || t('AI 비서 · 업무 배분과 진행 안내','AI assistant · task routing & guidance')));
+    : (hbPresence
+     ? clipText(presenceReasonLabel(hbPresence), 34)
+     : (text(hbSidebar.summary).trim() || t('AI 비서 · 업무 배분과 진행 안내','AI assistant · task routing & guidance'))));
   pushEntry({
    id: HUBBOT_ROOM_ID, section: 'hub', cfg: {id:HUBBOT_ROOM_ID,type:'direct',name:hbSidebar.display_name,members:['hubbot'],sendTargets:['hubbot']},
    avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: 0, subtitle: hbSub,
@@ -20044,7 +20122,8 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   }
   const chip = el('span','ktm-chip' + (isLive && !muted ? '' : ' off'));
   const dot = el('i'); dot.style.background = muted ? 'var(--amber)' : (act.state === 'waiting' ? 'var(--amber)' : (act.state === 'working' ? 'var(--cyan)' : (isLive ? 'var(--live-dot)' : 'var(--dead-dot)')));
-  chip.append(dot,document.createTextNode(displayName(id) + (muted ? t(' · ⏸ 일시정지',' · ⏸ Paused') : (act.state === 'working' ? t(' · 작업중',' · Working') : (act.state === 'waiting' ? t(' · 승인대기',' · Waiting') : '')))));
+  const chipPresence = act.presence_reason ? text(act.detail).trim() : '';
+  chip.append(dot,document.createTextNode(displayName(id) + (muted ? t(' · ⏸ 일시정지',' · ⏸ Paused') : (act.state === 'working' ? t(' · 작업중',' · Working') : (act.state === 'waiting' ? t(' · 승인대기',' · Waiting') : (chipPresence ? ' · ' + chipPresence : ''))))));
   chips.append(chip);
  }
  }
@@ -31938,6 +32017,7 @@ function syncR5StaticLang() {
   tip.append(el('strong', '', peerLabel(peer)));
   tip.append(document.createTextNode(' · ' + (online(peer) ? t('온라인', 'Online') : t('오프라인', 'Offline'))));
   if (act && act.state !== 'idle') tip.append(el('div', '', act.label + (act.detail ? ' — ' + clipText(act.detail, 40) : '')));
+ else if (act && act.presence_reason && act.detail) tip.append(el('div', '', clipText(act.detail, 48)));
   if (num(peer.undelivered_count) > 0) tip.append(el('div', '', t('대기 메시지: ' + num(peer.undelivered_count) + '건', 'Queued: ' + num(peer.undelivered_count))));
   const x = Math.min(window.innerWidth - 250, Math.max(8, (ev ? ev.clientX : 80) + 14));
   const y = Math.min(window.innerHeight - 90, Math.max(8, (ev ? ev.clientY : 80) + 14));
@@ -33814,6 +33894,8 @@ function hubBotActivityLine(hb) {
  if (!hb) return '';
  if (hb.activity === 'working') return t('작업 중', 'Working') + (text(hb.activity_detail).trim() ? ' · ' + clipText(hb.activity_detail, 42) : '');
  if (hb.online === false) return t('오프라인', 'Offline');
+ const reason = deriveHubBotPresenceReason(hb);
+ if (reason) return presenceReasonLabel(reason);
  return t('대기 중 · 바로 대화 가능', 'Idle · ready to chat');
 }
 function hubBotSidebarSignature(hb) {
@@ -34568,7 +34650,7 @@ function hubBotPeer(hb) {
  if (!hb) return null;
  const optimistic = typeof hubBotOptimisticWorking === 'function' ? hubBotOptimisticWorking() : null;
  const useOptimistic = Boolean(optimistic && hb.activity !== 'working');
- return {
+ const peer = {
   id: 'hubbot',
   alias: hb.display_name,
   alias_custom: true,
@@ -34585,6 +34667,9 @@ function hubBotPeer(hb) {
   avatar_color: hb.avatar_color === 'teal' ? 'mint' : hb.avatar_color,
   muted: false,
  };
+ const reason = typeof deriveHubBotPresenceReason === 'function' ? deriveHubBotPresenceReason(hb) : null;
+ if (reason) peer.presence_reason = reason;
+ return peer;
 }
 function stopHubBotAuthPolling() {
  if (hubBotAuthTimer != null) {
@@ -36134,6 +36219,97 @@ function hubBotRoutineTimezoneValue() {
  } catch {}
  return 'UTC';
 }
+function usageReceiptNumber(value, integerOnly = true) {
+ const n = typeof value === 'number' ? value : (typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN);
+ if (!Number.isFinite(n) || n < 0) return null;
+ if (integerOnly && !Number.isSafeInteger(n)) return null;
+ return n;
+}
+function usageReceiptText(value) {
+ const out = text(value).trim();
+ return out || null;
+}
+function normalizeUsageReceipt(raw) {
+ const src = hubBotPlainObject(raw);
+ if (!src) return null;
+ const nested = hubBotPlainObject(src.receipt);
+ const keys = ['input_tokens', 'output_tokens', 'total_tokens', 'tool_calls', 'duration_ms', 'provider', 'model', 'cost_usd', 'cost_status'];
+ const valueOf = key => {
+  if (nested && Object.prototype.hasOwnProperty.call(nested, key)) return nested[key];
+  return Object.prototype.hasOwnProperty.call(src, key) ? src[key] : undefined;
+ };
+ const present = keys.some(key => {
+  const value = valueOf(key);
+  return value !== undefined && value !== null && !(typeof value === 'string' && value.trim() === '');
+ });
+ if (!present) return null;
+ const rawCost = valueOf('cost_usd');
+ const cost = typeof rawCost === 'number' ? rawCost : (typeof rawCost === 'string' && rawCost.trim() !== '' ? Number(rawCost) : Number.NaN);
+ const costStatus = text(valueOf('cost_status')).trim().toLowerCase();
+ const validKnownCost = costStatus === 'known' && Number.isFinite(cost) && cost >= 0;
+ return {
+  input_tokens: usageReceiptNumber(valueOf('input_tokens')),
+  output_tokens: usageReceiptNumber(valueOf('output_tokens')),
+  total_tokens: usageReceiptNumber(valueOf('total_tokens')),
+  tool_calls: usageReceiptNumber(valueOf('tool_calls')),
+  duration_ms: usageReceiptNumber(valueOf('duration_ms')),
+  provider: usageReceiptText(valueOf('provider')),
+  model: usageReceiptText(valueOf('model')),
+  cost_usd: validKnownCost ? cost : null,
+  cost_status: validKnownCost ? 'known' : 'unknown',
+ };
+}
+function formatUsageReceiptBadge(receipt, isKo) {
+ const src = hubBotPlainObject(receipt);
+ if (!src) return '';
+ const ko = isKo === true;
+ const parts = [];
+ const inputTokens = usageReceiptNumber(src.input_tokens);
+ const outputTokens = usageReceiptNumber(src.output_tokens);
+ const totalTokens = usageReceiptNumber(src.total_tokens);
+ if (inputTokens !== null && outputTokens !== null) parts.push((ko ? '토큰 ' : 'tokens ') + inputTokens + '/' + outputTokens);
+ else if (totalTokens !== null) parts.push((ko ? '토큰 ' : 'tokens ') + totalTokens);
+ else parts.push(ko ? '토큰 미제공' : 'Tokens unknown');
+ const toolCalls = usageReceiptNumber(src.tool_calls);
+ if (toolCalls !== null) parts.push((ko ? '도구 ' : 'tools ') + toolCalls);
+ const durationMs = usageReceiptNumber(src.duration_ms);
+ if (durationMs !== null) {
+  parts.push(durationMs >= 1000 ? ((durationMs / 1000).toFixed(durationMs % 1000 === 0 ? 0 : 1) + 's') : (durationMs + 'ms'));
+ }
+ const model = usageReceiptText(src.model);
+ if (model) parts.push(model);
+ const rawCost = src.cost_usd;
+ const cost = typeof rawCost === 'number' ? rawCost : (typeof rawCost === 'string' && rawCost.trim() !== '' ? Number(rawCost) : Number.NaN);
+ const validKnownCost = text(src.cost_status).trim().toLowerCase() === 'known' && Number.isFinite(cost) && cost >= 0;
+ parts.push(validKnownCost ? ('$' + cost.toFixed(4)) : (ko ? '비용 미제공' : 'Cost unknown'));
+ return parts.join(' · ');
+}
+function normalizeHubBotRoutineRun(raw) {
+ const src = hubBotPlainObject(raw) || {};
+ const receipt = normalizeUsageReceipt(src) || {
+  input_tokens: null,
+  output_tokens: null,
+  total_tokens: null,
+  tool_calls: null,
+  duration_ms: null,
+  provider: null,
+  model: null,
+  cost_usd: null,
+  cost_status: null,
+ };
+ return {
+  id: text(src.id || src.run_id).trim(),
+  routine_id: text(src.routine_id).trim(),
+  trigger: text(src.trigger).trim() || 'schedule',
+  status: text(src.status).trim().toLowerCase(),
+  notified: src.notified === true,
+  actions: Array.isArray(src.actions) ? src.actions.map(text).filter(Boolean) : [],
+  summary: text(src.summary).trim(),
+  started_at: text(src.started_at).trim(),
+  finished_at: text(src.finished_at).trim(),
+  ...receipt,
+ };
+}
 function normalizeHubBotRoutine(raw, fallbackId = '') {
  const src = hubBotPlainObject(raw) || {};
  const kindRaw = text(src.schedule_kind || src.kind || src.schedule).trim().toLowerCase();
@@ -36149,6 +36325,7 @@ function normalizeHubBotRoutine(raw, fallbackId = '') {
   if (days.indexOf(value) < 0) days.push(value);
  }
  const statusRaw = text(src.status || src.state).trim().toLowerCase();
+ const recentRuns = Array.isArray(src.recent_runs) ? src.recent_runs.map(normalizeHubBotRoutineRun).filter(run => Boolean(run.id || run.started_at || run.finished_at || run.summary)) : [];
  return {
   id: text(src.id || src.routine_id || fallbackId).trim(),
   title: text(src.title || src.name).trim(),
@@ -36170,6 +36347,7 @@ function normalizeHubBotRoutine(raw, fallbackId = '') {
   last_run_at: text(src.last_run_at || src.lastRunAt).trim(),
   last_status: text(src.last_status || src.last_run_status).trim().toLowerCase(),
   last_summary: text(src.last_summary || src.last_result || src.last_output).trim(),
+  recent_runs: recentRuns,
  };
 }
 function hubBotRoutineList(res) {
@@ -36190,7 +36368,8 @@ function hubBotRoutineFromResponse(res) {
 }
 function hubBotRoutineRunFromResponse(res) {
  const src = hubBotPlainObject(res) || {};
- return hubBotPlainObject(src.run);
+ const run = hubBotPlainObject(src.run);
+ return run ? normalizeHubBotRoutineRun(run) : null;
 }
 function hubBotRoutineTimezoneLabel(value) {
  const zone = text(value).trim();
@@ -36391,6 +36570,8 @@ async function runHubBotRoutine(routine, btn) {
    target.last_status = text(run.status || run.last_status || target.last_status).trim().toLowerCase();
    target.last_summary = text(run.summary || run.last_summary || run.output || target.last_summary).trim();
    target.last_run_at = text(run.created_at || run.ran_at || run.started_at || new Date().toISOString()).trim();
+   const priorRuns = Array.isArray(target.recent_runs) ? target.recent_runs : [];
+   target.recent_runs = [run].concat(priorRuns.filter(entry => entry && entry.id !== run.id)).slice(0, 20);
   }
   renderHubBotRoutines();
   status('hubbotRoutineStatus', t('루틴을 실행했습니다.', 'Routine ran.'), 'success');
@@ -36488,6 +36669,9 @@ function renderHubBotRoutines() {
   item.append(meta);
   const lastRun = hubBotRoutineLastRunText(routine);
   if (lastRun) item.append(el('p', 'hubbot-routine-last', lastRun));
+  const latestReceipt = Array.isArray(routine.recent_runs) && routine.recent_runs.length ? normalizeUsageReceipt(routine.recent_runs[0]) : null;
+  const receiptText = latestReceipt ? formatUsageReceiptBadge(latestReceipt, lang !== 'en') : '';
+  if (receiptText) item.append(el('p', 'hubbot-usage-receipt', receiptText));
   const acts = el('div', 'hubbot-ops-acts');
   const runBtn = el('button', 'primary');
   runBtn.type = 'button';
@@ -36525,6 +36709,71 @@ let hubBotJobsLoading = false;
 let hubBotJobFilter = 'all';
 let hubBotJobErrors = {};
 let hubBotJobSteerDrafts = {};
+function usageReceiptNumber(value, integerOnly = true) {
+ const n = typeof value === 'number' ? value : (typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN);
+ if (!Number.isFinite(n) || n < 0) return null;
+ if (integerOnly && !Number.isSafeInteger(n)) return null;
+ return n;
+}
+function usageReceiptText(value) {
+ const out = text(value).trim();
+ return out || null;
+}
+function normalizeUsageReceipt(raw) {
+ const src = hubBotPlainObject(raw);
+ if (!src) return null;
+ const nested = hubBotPlainObject(src.receipt);
+ const keys = ['input_tokens', 'output_tokens', 'total_tokens', 'tool_calls', 'duration_ms', 'provider', 'model', 'cost_usd', 'cost_status'];
+ const valueOf = key => {
+  if (nested && Object.prototype.hasOwnProperty.call(nested, key)) return nested[key];
+  return Object.prototype.hasOwnProperty.call(src, key) ? src[key] : undefined;
+ };
+ const present = keys.some(key => {
+  const value = valueOf(key);
+  return value !== undefined && value !== null && !(typeof value === 'string' && value.trim() === '');
+ });
+ if (!present) return null;
+ const rawCost = valueOf('cost_usd');
+ const cost = typeof rawCost === 'number' ? rawCost : (typeof rawCost === 'string' && rawCost.trim() !== '' ? Number(rawCost) : Number.NaN);
+ const costStatus = text(valueOf('cost_status')).trim().toLowerCase();
+ const validKnownCost = costStatus === 'known' && Number.isFinite(cost) && cost >= 0;
+ return {
+  input_tokens: usageReceiptNumber(valueOf('input_tokens')),
+  output_tokens: usageReceiptNumber(valueOf('output_tokens')),
+  total_tokens: usageReceiptNumber(valueOf('total_tokens')),
+  tool_calls: usageReceiptNumber(valueOf('tool_calls')),
+  duration_ms: usageReceiptNumber(valueOf('duration_ms')),
+  provider: usageReceiptText(valueOf('provider')),
+  model: usageReceiptText(valueOf('model')),
+  cost_usd: validKnownCost ? cost : null,
+  cost_status: validKnownCost ? 'known' : 'unknown',
+ };
+}
+function formatUsageReceiptBadge(receipt, isKo) {
+ const src = hubBotPlainObject(receipt);
+ if (!src) return '';
+ const ko = isKo === true;
+ const parts = [];
+ const inputTokens = usageReceiptNumber(src.input_tokens);
+ const outputTokens = usageReceiptNumber(src.output_tokens);
+ const totalTokens = usageReceiptNumber(src.total_tokens);
+ if (inputTokens !== null && outputTokens !== null) parts.push((ko ? '토큰 ' : 'tokens ') + inputTokens + '/' + outputTokens);
+ else if (totalTokens !== null) parts.push((ko ? '토큰 ' : 'tokens ') + totalTokens);
+ else parts.push(ko ? '토큰 미제공' : 'Tokens unknown');
+ const toolCalls = usageReceiptNumber(src.tool_calls);
+ if (toolCalls !== null) parts.push((ko ? '도구 ' : 'tools ') + toolCalls);
+ const durationMs = usageReceiptNumber(src.duration_ms);
+ if (durationMs !== null) {
+  parts.push(durationMs >= 1000 ? ((durationMs / 1000).toFixed(durationMs % 1000 === 0 ? 0 : 1) + 's') : (durationMs + 'ms'));
+ }
+ const model = usageReceiptText(src.model);
+ if (model) parts.push(model);
+ const rawCost = src.cost_usd;
+ const cost = typeof rawCost === 'number' ? rawCost : (typeof rawCost === 'string' && rawCost.trim() !== '' ? Number(rawCost) : Number.NaN);
+ const validKnownCost = text(src.cost_status).trim().toLowerCase() === 'known' && Number.isFinite(cost) && cost >= 0;
+ parts.push(validKnownCost ? ('$' + cost.toFixed(4)) : (ko ? '비용 미제공' : 'Cost unknown'));
+ return parts.join(' · ');
+}
 function parseHubBotSteeringNotes(raw) {
  if (Array.isArray(raw)) {
   return raw.map(entry => {
@@ -36581,6 +36830,7 @@ function normalizeHubBotJob(raw, fallbackId = '') {
   created_at: text(src.created_at || src.createdAt).trim(),
   started_at: text(src.started_at || src.startedAt).trim(),
   finished_at: text(src.finished_at || src.finishedAt).trim(),
+  receipt: normalizeUsageReceipt(src),
  };
 }
 function hubBotJobList(res) {
@@ -36955,6 +37205,8 @@ function renderHubBotJobs() {
   if (timeText) meta.append(el('span', 'hubbot-job-time', timeText));
   if (job.room_id) meta.append(el('span', '', job.room_id));
   item.append(meta);
+  const receiptText = job.receipt ? formatUsageReceiptBadge(job.receipt, lang !== 'en') : '';
+  if (receiptText) item.append(el('p', 'hubbot-usage-receipt', receiptText));
   if (job.status === 'running' && job.progress_detail) {
    item.append(el('p', 'hubbot-job-detail', job.progress_detail));
   } else if (job.status === 'completed' && job.result_summary) {
