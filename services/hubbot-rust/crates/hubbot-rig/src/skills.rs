@@ -112,7 +112,7 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
         license: "Apache-2.0",
         source_url: "https://github.com/insightflo/peers-bridge",
         summary: "외부 인증·결제·계정/토큰·최종 방향 결정만 사용자에게 올리고, 봇 무응답 확인·보고 독촉·자체 상태 점검은 비서가 맡아 처리하거나 실행을 제안합니다.",
-        prompt: "delegation_boundary: 사용자 액션에는 본인인증·결제·토큰·계정·최종 의사결정만 올린다. 봇 무응답 핑·보고 독촉·자체 점검(ops_self_audit)·중복 기억 정리는 절대 사용자에게 떠넘기지 말고 직접 확인하거나 '제가 바로 진행할까요?'로 제안한다. 조회·요약 요청 중 임의로 발신 확인 카드를 끼워 넣지 않는다.",
+        prompt: "delegation_boundary: 사용자 액션에는 본인인증·결제·토큰·계정·최종 의사결정만 올린다. 봇 무응답 핑·보고 독촉·자체 점검(ops_self_audit)·중복 기억 정리는 절대 사용자에게 떠넘기지 말고 직접 확인하거나 '제가 바로 진행할까요?'로 제안한다(대화형 확인 필요 턴에만 적용하고 백그라운드 봇 보고 통합 분석에는 붙이지 않는다). 조회·요약 요청 중 임의로 발신 확인 카드를 끼워 넣지 않는다. 선행 조사/확인 단계와 후행 제작/실행 단계가 의존 관계일 때는 1단계 담당 봇에만 먼저 확인을 요청하고, 회신 결과를 받은 뒤 2단계 봇에 지시한다. 선행 결과 확정 전에 후행 봇에게 일괄 발송하거나 사전 일정을 등록하지 않는다.",
     },
     HubBotBuiltinSkill {
         id: "proactive_followthrough",
@@ -235,6 +235,19 @@ mod tests {
                 .any(|skill| skill.id == "delegation_boundary"
                     && skill.prompt.contains("제가 바로 진행할까요?"))
         );
+        assert!(HUBBOT_BUILTIN_SKILLS.iter().any(|skill| {
+            skill.id == "delegation_boundary"
+                && skill.prompt.contains("대화형 확인 필요 턴에만 적용")
+                && skill
+                    .prompt
+                    .contains("백그라운드 봇 보고 통합 분석에는 붙이지 않는다")
+                && skill
+                    .prompt
+                    .contains("선행 조사/확인 단계와 후행 제작/실행 단계가 의존 관계일 때")
+                && skill.prompt.contains(
+                    "선행 결과 확정 전에 후행 봇에게 일괄 발송하거나 사전 일정을 등록하지 않는다",
+                )
+        }));
         assert!(
             HUBBOT_BUILTIN_SKILLS
                 .iter()

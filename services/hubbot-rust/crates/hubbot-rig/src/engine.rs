@@ -114,6 +114,10 @@ type JoinedReadResult = (
 const MAX_READ_ONLY_FOREGROUND_ROUNDS: usize = 2;
 const TRUNCATED_FRAGMENT_MIN_CHARS: usize = 24;
 const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 잘렸습니다. 긴 추론 없이 핵심 답변만 한국어로 완전한 문장으로 바로 작성해 주세요.";
+const ENGLISH_NARRATION_RETRY_PROMPT: &str = "영문 실행 예고 혼잣말(예: Let me check...)을 최종 답변으로 출력하지 말고, 필요한 도구를 지금 바로 호출하거나 이미 확인한 사실만으로 한국어 최종 보고를 작성하세요.";
+const ENGLISH_NARRATION_FOREGROUND_FALLBACK: &str = "죄송합니다. 필요한 확인을 끝까지 완료하지 못했습니다. 실제 확인이 끝나지 않은 상태라 결과를 확정해 보고드릴 수 없습니다.";
+const ENGLISH_NARRATION_BACKGROUND_ERROR: &str =
+    "모델이 도구 실행 없이 영문 중간 문구만 반환했습니다";
 const MAX_PENDING_BATCH_AGE_MS: u64 = 10 * 60 * 1000;
 const MAX_BOT_REPORTS: usize = 20;
 const FOREGROUND_SLOT_KEY: &str = HUBBOT_ROOM_ID;
@@ -1001,7 +1005,735 @@ pub fn compact_prior_tool_results(
 }
 
 fn is_suspicious_truncated_fragment(text: &str, truncated: bool) -> bool {
+    if text.trim().eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER) {
+        return false;
+    }
     truncated && text.trim().chars().count() < TRUNCATED_FRAGMENT_MIN_CHARS
+}
+
+fn contains_hangul(text: &str) -> bool {
+    text.chars()
+        .any(|ch| ('\u{AC00}'..='\u{D7A3}').contains(&ch))
+}
+
+fn starts_with_english_narration_intent(lower: &str) -> bool {
+    const INTENT_PREFIXES: &[&str] = &[
+        "let me check",
+        "let me look",
+        "let me inspect",
+        "let me verify",
+        "let me search",
+        "let me review",
+        "i'll check",
+        "i will check",
+        "i'll look",
+        "i will look",
+        "i need to check",
+        "first, let me",
+    ];
+    INTENT_PREFIXES.iter().any(|prefix| {
+        lower.starts_with(prefix)
+            && lower[prefix.len()..]
+                .chars()
+                .next()
+                .is_none_or(|ch| !ch.is_ascii_alphanumeric())
+    })
+}
+
+fn strip_english_narration_fillers(mut candidate: &str) -> &str {
+    loop {
+        let before = candidate;
+        for prefix in ["okay, ", "sure, ", "now "] {
+            if let Some(rest) = candidate.strip_prefix(prefix) {
+                candidate = rest.trim_start();
+                break;
+            }
+        }
+        if candidate == before {
+            return candidate;
+        }
+    }
+}
+
+fn find_ascii_word(text: &str, needle: &str) -> Option<usize> {
+    text.match_indices(needle).find_map(|(index, _)| {
+        let before = text[..index].chars().next_back();
+        let after = text[index + needle.len()..].chars().next();
+        (before.is_none_or(|ch| !ch.is_ascii_alphanumeric())
+            && after.is_none_or(|ch| !ch.is_ascii_alphanumeric()))
+        .then_some(index)
+    })
+}
+
+fn ascii_words(text: &str) -> impl Iterator<Item = &str> + '_ {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
+fn is_completed_result_verb(word: &str) -> bool {
+    const COMPLETED_FINDING_VERBS: &[&str] = &[
+        "found",
+        "showed",
+        "returned",
+        "revealed",
+        "reported",
+        "detected",
+        "succeeded",
+        "produced",
+        "yielded",
+        "gave",
+        "saw",
+        "got",
+        "confirmed",
+        "completed",
+        "discovered",
+        "identified",
+        "observed",
+        "verified",
+        "determined",
+        "finished",
+        "uncovered",
+        "passed",
+        "crashed",
+        "matched",
+        "contained",
+        "indicated",
+        "stated",
+        "said",
+        "meant",
+        "failed",
+        "finds",
+        "shows",
+        "returns",
+        "reveals",
+        "reports",
+        "detects",
+        "succeeds",
+        "produces",
+        "yields",
+        "gives",
+        "sees",
+        "gets",
+        "confirms",
+        "completes",
+        "discovers",
+        "identifies",
+        "observes",
+        "verifies",
+        "determines",
+        "finishes",
+        "contains",
+        "indicates",
+        "states",
+        "says",
+        "means",
+    ];
+    COMPLETED_FINDING_VERBS.contains(&word) || (word.len() > 3 && word.ends_with("ed"))
+}
+
+const CHECKING_WH_SUBORDINATORS: &[&str] = &[
+    "whether", "if", "why", "how", "what", "when", "where", "which", "who", "whose", "whom",
+];
+
+const CHECKING_FINITE_STATUS_VERBS: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must", "seems", "seemed",
+    "appears", "appeared", "looks", "looked", "remains", "remained",
+];
+
+const CHECKING_AUXILIARY_VERBS: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+];
+
+const CHECKING_AUXILIARY_CHAIN_INTERRUPTERS: &[&str] = &[
+    "not",
+    "never",
+    "already",
+    "still",
+    "just",
+    "now",
+    "currently",
+    "recently",
+    "really",
+    "actually",
+    "also",
+    "only",
+    "yet",
+    "ever",
+    "almost",
+    "nearly",
+    "partially",
+    "completely",
+    "fully",
+    "immediately",
+    "quickly",
+    "repeatedly",
+    "silently",
+    "probably",
+    "possibly",
+    "likely",
+    "clearly",
+    "apparently",
+    "definitely",
+    "certainly",
+];
+
+const CHECKING_STATUS_ADJECTIVE_PARTICIPLES: &[&str] = &[
+    "delayed",
+    "blocked",
+    "stalled",
+    "queued",
+    "scheduled",
+    "missed",
+    "expired",
+    "orphaned",
+    "corrupted",
+    "dropped",
+    "cancelled",
+    "canceled",
+    "paused",
+    "stopped",
+    "rejected",
+    "denied",
+    "skipped",
+    "deferred",
+    "archived",
+    "cached",
+    "pinned",
+    "attached",
+    "linked",
+    "muted",
+    "unanswered",
+    "unresolved",
+    "unfinished",
+];
+
+const CHECKING_EMBEDDED_RESULT_COMPLEMENTS: &[&str] = &[
+    "failed",
+    "completed",
+    "confirmed",
+    "resolved",
+    "closed",
+    "finished",
+    "done",
+    "stuck",
+    "pending",
+    "approved",
+    "verified",
+    "passed",
+];
+
+const RESULTATIVE_STATUS_LICENSING_VERBS: &[&str] = &[
+    "marked",
+    "labeled",
+    "labelled",
+    "tagged",
+    "flagged",
+    "deemed",
+    "considered",
+    "declared",
+    "kept",
+    "rendered",
+    "left",
+    "set",
+];
+
+const CHECKING_PASSIVE_RESULTATIVE_AUXILIARIES: &[&str] =
+    &["is", "are", "was", "were", "be", "been", "being", "got"];
+
+const CHECKING_PREDICATE_OBJECT_OPENERS: &[&str] = &[
+    "the",
+    "a",
+    "an",
+    "this",
+    "that",
+    "these",
+    "those",
+    "my",
+    "your",
+    "our",
+    "their",
+    "its",
+    "his",
+    "her",
+    "it",
+    "them",
+    "us",
+    "me",
+    "no",
+    "none",
+    "nothing",
+    "everything",
+    "something",
+    "all",
+    "both",
+    "some",
+    "any",
+    "each",
+    "every",
+    "one",
+    "two",
+    "three",
+    "four",
+    "five",
+    "six",
+    "seven",
+    "eight",
+    "nine",
+    "ten",
+    "zero",
+];
+
+fn checking_word_is_object_opener(word: &str) -> bool {
+    CHECKING_PREDICATE_OBJECT_OPENERS.contains(&word)
+        || word.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+}
+
+const CHECKING_MAX_INTERVENING_ADVERBS: usize = 3;
+
+fn is_intervening_adverb_token(tok: &str) -> bool {
+    const NON_ADVERB_LY_WORDS: &[&str] = &[
+        "reply", "apply", "supply", "rely", "imply", "comply", "multiply", "fly", "ally", "rally",
+        "tally", "bully", "jelly", "belly", "folly", "holly", "lily", "family", "anomaly",
+        "monopoly", "assembly",
+    ];
+    CHECKING_AUXILIARY_CHAIN_INTERRUPTERS.contains(&tok)
+        || (tok.len() >= 4 && tok.ends_with("ly") && !NON_ADVERB_LY_WORDS.contains(&tok))
+}
+
+fn checking_skip_intervening_adverbs(words: &[&str], mut index: usize) -> usize {
+    let mut skipped = 0;
+    while skipped < CHECKING_MAX_INTERVENING_ADVERBS
+        && words
+            .get(index)
+            .is_some_and(|word| is_intervening_adverb_token(word))
+    {
+        skipped += 1;
+        index += 1;
+    }
+    index
+}
+
+fn checking_got_is_contextual_passive(words: &[&str], index: usize) -> bool {
+    if words.get(index) != Some(&"got") {
+        return false;
+    }
+    let next_idx = checking_skip_intervening_adverbs(words, index + 1);
+    words.get(next_idx).is_some_and(|word| {
+        RESULTATIVE_STATUS_LICENSING_VERBS.contains(word)
+            || (CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(word)
+                && !words
+                    .get(next_idx + 1)
+                    .is_some_and(|next| checking_word_is_object_opener(next)))
+    })
+}
+
+fn checking_is_embedded_status_complement(word: &str) -> bool {
+    CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word)
+        || CHECKING_EMBEDDED_RESULT_COMPLEMENTS.contains(&word)
+}
+
+fn checking_embedded_status_complement_end(words: &[&str], next: usize) -> usize {
+    let transition_index = checking_skip_intervening_adverbs(words, next);
+    let complement_index = if words.get(transition_index) == Some(&"as") {
+        checking_skip_intervening_adverbs(words, transition_index + 1)
+    } else {
+        next
+    };
+    let Some(complement) = words.get(complement_index) else {
+        return next;
+    };
+    if !checking_is_embedded_status_complement(complement) {
+        return next;
+    }
+    if words
+        .get(complement_index + 1)
+        .is_some_and(|word| checking_word_is_object_opener(word))
+    {
+        return next;
+    }
+    complement_index + 1
+}
+
+fn checking_participle_is_passive_by_modifier(words: &[&str], index: usize) -> bool {
+    let word = words[index];
+    (word == "failed" || CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word))
+        && words.get(index + 1) == Some(&"by")
+}
+
+fn checking_word_has_predicate_position(words: &[&str], index: usize) -> bool {
+    const TRANSPARENT_ADVERBS: &[&str] = &[
+        "recently",
+        "already",
+        "still",
+        "currently",
+        "newly",
+        "just",
+        "never",
+        "also",
+        "only",
+        "really",
+        "actually",
+        "apparently",
+        "clearly",
+        "immediately",
+        "quickly",
+        "directly",
+        "repeatedly",
+        "consistently",
+        "previously",
+        "possibly",
+        "potentially",
+        "likely",
+        "partially",
+        "completely",
+        "fully",
+        "nearly",
+        "almost",
+        "silently",
+    ];
+    const NON_PREDICATE_LEADERS: &[&str] = &[
+        "to",
+        "the",
+        "a",
+        "an",
+        "this",
+        "that",
+        "these",
+        "those",
+        "my",
+        "your",
+        "our",
+        "their",
+        "its",
+        "his",
+        "her",
+        "some",
+        "any",
+        "no",
+        "each",
+        "every",
+        "all",
+        "both",
+        "such",
+        "for",
+        "of",
+        "in",
+        "on",
+        "at",
+        "by",
+        "with",
+        "from",
+        "about",
+        "into",
+        "over",
+        "under",
+        "after",
+        "before",
+        "during",
+        "through",
+        "without",
+        "between",
+        "against",
+        "regarding",
+        "around",
+        "across",
+        "among",
+    ];
+    if index == 0 {
+        return false;
+    }
+    let mut previous_index = index - 1;
+    while TRANSPARENT_ADVERBS.contains(&words[previous_index]) {
+        if previous_index == 0 {
+            return false;
+        }
+        previous_index -= 1;
+    }
+    !NON_PREDICATE_LEADERS.contains(&words[previous_index])
+}
+
+fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bool {
+    const PREDICATE_FOLLOWERS: &[&str] = &[
+        "to",
+        "with",
+        "on",
+        "in",
+        "at",
+        "for",
+        "from",
+        "into",
+        "out",
+        "up",
+        "down",
+        "over",
+        "after",
+        "before",
+        "during",
+        "because",
+        "due",
+        "and",
+        "but",
+        "while",
+        "when",
+        "again",
+        "completely",
+        "immediately",
+        "silently",
+        "repeatedly",
+        "early",
+        "late",
+        "cleanly",
+        "entirely",
+    ];
+    if !checking_word_has_predicate_position(words, index) {
+        return false;
+    }
+    let word = words[index];
+    if word != "failed" && !CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word) {
+        return true;
+    }
+    if index + 1 == words.len() {
+        return true;
+    }
+    let next_word = words[index + 1];
+    checking_word_is_object_opener(next_word) || PREDICATE_FOLLOWERS.contains(&next_word)
+}
+
+fn checking_slice_has_finite_predicate(words: &[&str]) -> bool {
+    words.iter().enumerate().any(|(index, word)| {
+        if index > 0 && words[index - 1] == "to" {
+            return false;
+        }
+        CHECKING_FINITE_STATUS_VERBS.contains(word)
+            || (is_completed_result_verb(word)
+                && checking_completed_verb_has_predicate_use(words, index))
+    })
+}
+
+fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) -> bool {
+    let mut index = wh_index + 1;
+    let mut embedded_verb_seen = false;
+    while index < words.len() {
+        let word = words[index];
+        let previous = index.checked_sub(1).map(|prev| words[prev]);
+        let infinitive = previous == Some("to");
+        let coordinated = matches!(previous, Some("and") | Some("or") | Some("but"));
+        let after_wh = index > wh_index + 1
+            && previous.is_some_and(|prev| CHECKING_WH_SUBORDINATORS.contains(&prev));
+        if infinitive || coordinated || after_wh {
+            index += 1;
+            continue;
+        }
+        let is_auxiliary = CHECKING_AUXILIARY_VERBS.contains(&word)
+            || checking_got_is_contextual_passive(words, index);
+        let is_verb_like = is_auxiliary
+            || CHECKING_FINITE_STATUS_VERBS.contains(&word)
+            || (is_completed_result_verb(word)
+                && !checking_participle_is_passive_by_modifier(words, index));
+        if !is_verb_like {
+            index += 1;
+            continue;
+        }
+        if embedded_verb_seen {
+            return true;
+        }
+        embedded_verb_seen = true;
+        let mut had_auxiliary = false;
+        let mut consumed_embedded_verb = word;
+        let next = if is_auxiliary {
+            let chain_start = index;
+            let mut group_end = index + 1;
+            let mut interrupter_run = 0;
+            while group_end < words.len() {
+                if CHECKING_AUXILIARY_VERBS.contains(&words[group_end]) {
+                    interrupter_run = 0;
+                } else if interrupter_run < CHECKING_MAX_INTERVENING_ADVERBS
+                    && is_intervening_adverb_token(words[group_end])
+                {
+                    interrupter_run += 1;
+                } else {
+                    break;
+                }
+                group_end += 1;
+            }
+            if group_end < words.len()
+                && (CHECKING_FINITE_STATUS_VERBS.contains(&words[group_end])
+                    || is_completed_result_verb(words[group_end])
+                    || RESULTATIVE_STATUS_LICENSING_VERBS.contains(&words[group_end]))
+            {
+                consumed_embedded_verb = words[group_end];
+                had_auxiliary = words[chain_start..group_end].iter().any(|chain_word| {
+                    CHECKING_PASSIVE_RESULTATIVE_AUXILIARIES.contains(chain_word)
+                });
+                group_end += 1;
+            }
+            group_end
+        } else {
+            index + 1
+        };
+        index = if had_auxiliary
+            && RESULTATIVE_STATUS_LICENSING_VERBS.contains(&consumed_embedded_verb)
+        {
+            checking_embedded_status_complement_end(words, next)
+        } else {
+            next
+        };
+    }
+    false
+}
+
+fn checking_has_finite_predicate(body: &str) -> bool {
+    let words: Vec<&str> = ascii_words(body).collect();
+    if let Some(wh_index) = words
+        .iter()
+        .position(|word| CHECKING_WH_SUBORDINATORS.contains(word))
+    {
+        if wh_index > 0 && checking_slice_has_finite_predicate(&words[..wh_index]) {
+            return true;
+        }
+        return checking_embedded_scan_has_main_predicate(&words, wh_index);
+    }
+    checking_slice_has_finite_predicate(&words)
+}
+
+fn checking_has_proposal_or_progress_cue(body: &str) -> bool {
+    const PROGRESS_OR_INTENT_MARKERS: &[&str] = &[
+        "now",
+        "right now",
+        "first",
+        "next",
+        "again",
+        "in progress",
+        "currently",
+        "moment",
+        "shortly",
+        "to see",
+        "to verify",
+        "to check",
+        "to confirm",
+        "to find",
+        "whether",
+        "if",
+        "for",
+        "why",
+        "how",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+    ];
+    PROGRESS_OR_INTENT_MARKERS
+        .iter()
+        .any(|marker| find_ascii_word(body, marker).is_some())
+}
+
+fn checking_sentence_is_narration_proposal(candidate: &str) -> bool {
+    if !candidate.starts_with("checking")
+        || candidate["checking".len()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    let body = candidate["checking".len()..].trim_start();
+    if checking_has_finite_predicate(body) {
+        return false;
+    }
+    if candidate.ends_with("...") || candidate.ends_with('…') || candidate.ends_with('?') {
+        return true;
+    }
+    if checking_has_proposal_or_progress_cue(body) {
+        return true;
+    }
+    ascii_words(body).next().is_some()
+}
+
+fn sentence_is_english_narration_proposal(sentence: &str) -> bool {
+    let lower = sentence.trim().to_ascii_lowercase();
+    let candidate = strip_english_narration_fillers(&lower);
+    starts_with_english_narration_intent(candidate)
+        || checking_sentence_is_narration_proposal(candidate)
+}
+
+fn split_sentences_preserving_terminal_runs(text: &str) -> Vec<&str> {
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if !matches!(ch, '.' | '!' | '?' | '\n') {
+            continue;
+        }
+        let mut end = index + ch.len_utf8();
+        while let Some(&(next_index, next_ch)) = chars.peek() {
+            if next_index == end && matches!(next_ch, '.' | '!' | '?') {
+                end = next_index + next_ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        sentences.push(&text[start..end]);
+        start = end;
+    }
+    if start < text.len() {
+        sentences.push(&text[start..]);
+    }
+    sentences
+}
+
+/// Detect a standalone English pre-tool announcement such as "Let me check
+/// the memory..." without treating completed English reports, quoted prose,
+/// Korean answers, or English-language user requests as narration leaks.
+fn is_unexecuted_english_narration(text: &str, user_prompt: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed == "[SILENT]" {
+        return false;
+    }
+    if contains_hangul(trimmed) || !contains_hangul(user_prompt) {
+        return false;
+    }
+    let prompt_lower = user_prompt.to_ascii_lowercase();
+    if prompt_lower.contains("in english")
+        || user_prompt.contains("영어로")
+        || user_prompt.contains("번역")
+    {
+        return false;
+    }
+    if trimmed.lines().count() > 3 || trimmed.len() >= 500 {
+        return false;
+    }
+    if trimmed
+        .chars()
+        .next()
+        .is_some_and(|ch| matches!(ch, '"' | '\'' | '`' | '“' | '‘'))
+        || trimmed.contains("```")
+        || trimmed
+            .lines()
+            .any(|line| line.trim_start().starts_with('>'))
+    {
+        return false;
+    }
+
+    let mut saw_sentence = false;
+    for raw_sentence in split_sentences_preserving_terminal_runs(trimmed) {
+        let sentence = raw_sentence.trim();
+        if sentence.is_empty()
+            || sentence
+                .trim_matches(|ch| matches!(ch, '.' | '!' | '?' | '\n' | '\r' | ' ' | '\t'))
+                .is_empty()
+        {
+            continue;
+        }
+        saw_sentence = true;
+        if !sentence_is_english_narration_proposal(sentence) {
+            return false;
+        }
+    }
+    saw_sentence
 }
 
 fn build_synthesis_messages(
@@ -2815,6 +3547,8 @@ impl HubBotEngine {
         let mut needs_truncation_retry = false;
         let mut read_only_rounds_completed: usize = 0;
         let mut retried_fake_confirmation = false;
+        let mut english_narration_retried = false;
+        let mut english_narration_seen = false;
         let mut write_only_phase = false;
         let mut active_tools: Vec<LlmToolDef> = tools.clone();
 
@@ -2843,7 +3577,24 @@ impl HubBotEngine {
             })?;
             let stripped_text = strip_trailing_choice_blocks(&response.text);
             if response.tool_calls.is_empty() {
-                if is_suspicious_truncated_fragment(&stripped_text, response.truncated) {
+                let truncated_fragment =
+                    is_suspicious_truncated_fragment(&stripped_text, response.truncated);
+                if !truncated_fragment
+                    && is_unexecuted_english_narration(&response.text, &request.text)
+                {
+                    english_narration_seen = true;
+                    if !english_narration_retried && round + 1 < MAX_TOOL_ROUNDS {
+                        english_narration_retried = true;
+                        tracing::warn!(
+                            round = round + 1,
+                            "unexecuted English narration reply; retrying once with tools intact"
+                        );
+                        messages.push(LlmMessage::assistant(response.text.clone()));
+                        messages.push(LlmMessage::user(ENGLISH_NARRATION_RETRY_PROMPT.to_owned()));
+                        continue;
+                    }
+                }
+                if truncated_fragment {
                     tracing::warn!(
                         round = round + 1,
                         chars = stripped_text.trim().chars().count(),
@@ -2853,6 +3604,7 @@ impl HubBotEngine {
                     needs_truncation_retry = true;
                 } else if !response.text.trim().is_empty()
                     && !looks_like_unbacked_confirmation_reply(&response.text)
+                    && !is_unexecuted_english_narration(&response.text, &request.text)
                 {
                     // A text-only reply that mimics the confirmation-card
                     // boilerplate never becomes `last_text`: nothing was
@@ -3312,6 +4064,13 @@ impl HubBotEngine {
             }
         } else if text.trim().is_empty() {
             if executed_tool_summaries.is_empty() {
+                if english_narration_seen {
+                    return Ok(TurnExecutionOutput {
+                        text: ENGLISH_NARRATION_FOREGROUND_FALLBACK.to_owned(),
+                        job_id: last_job_id,
+                        ..TurnExecutionOutput::default()
+                    });
+                }
                 return Err(TurnExecutionError::EmptyModelReply);
             }
             if cancellation.is_cancelled() {
@@ -3371,6 +4130,9 @@ impl HubBotEngine {
             if text.trim().is_empty() {
                 return Err(TurnExecutionError::EmptyModelReply);
             }
+        }
+        if is_unexecuted_english_narration(&text, &request.text) {
+            text = ENGLISH_NARRATION_FOREGROUND_FALLBACK.to_owned();
         }
         Ok(TurnExecutionOutput {
             text,
@@ -3793,7 +4555,7 @@ fn bot_report_digestion_job_input_with_schedules(
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 일정 목록과 보고 내용을 대조해 일정표를 반드시 폐루프(closed-loop)로 최신화하세요(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 완료·이미 처리됨을 보고하면 즉시 update_bot_schedule_status(id, status=\"done\", details=...)로 완료 처리하세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 일정이라고 알리거나 같은 주제/작업의 pending 일정이 여러 건 겹치면 대표 1건만 남기고(필요 시 숫자 id를 지정해 upsert_bot_schedule로 갱신) 나머지 중복 pending 행은 update_bot_schedule_status(id, status=\"done\", details=\"중복 일정 통합 (기준 #<대표ID>)\")로 즉시 마감해 반복 깨우기를 차단하세요.\n   - 새 예정 작업·마일스톤은 upsert_bot_schedule로 등록하고, 기존 일정을 갱신할 때는 반드시 숫자 id를 전달해 중복 행 생성을 방지하세요.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 일정 목록과 보고 내용을 대조해 일정표를 반드시 폐루프(closed-loop)로 최신화하세요(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 완료·이미 처리됨을 보고하면 즉시 update_bot_schedule_status(id, status=\"done\", details=...)로 완료 처리하세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 일정이라고 알리거나 같은 주제/작업의 pending 일정이 여러 건 겹치면 대표 1건만 남기고(필요 시 숫자 id를 지정해 upsert_bot_schedule로 갱신) 나머지 중복 pending 행은 update_bot_schedule_status(id, status=\"done\", details=\"중복 일정 통합 (기준 #<대표ID>)\")로 즉시 마감해 반복 깨우기를 차단하세요.\n   - 새 예정 작업·마일스톤은 upsert_bot_schedule로 등록하고, 기존 일정을 갱신할 때는 반드시 숫자 id를 전달해 중복 행 생성을 방지하세요.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 대표님의 명시적 결정이 꼭 필요한 막힘이 있을 때만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
@@ -3872,7 +4634,10 @@ async fn run_background_job(
     let mut seen_read_results: HashMap<String, String> = HashMap::new();
     let mut executed_tool_details: Vec<String> = Vec::new();
     let mut executed_tool_summaries: Vec<String> = Vec::new();
+    let mut actual_tool_executions: usize = 0;
     let mut needs_truncation_retry = false;
+    let mut english_narration_retried = false;
+    let mut english_narration_seen = false;
 
     for round in 0..MAX_TOOL_ROUNDS {
         if cancellation.is_cancelled() {
@@ -3915,7 +4680,23 @@ async fn run_background_job(
         };
         let stripped_text = strip_trailing_choice_blocks(&response.text);
         if response.tool_calls.is_empty() {
-            if is_suspicious_truncated_fragment(&stripped_text, response.truncated) {
+            let truncated_fragment =
+                is_suspicious_truncated_fragment(&stripped_text, response.truncated);
+            if !truncated_fragment && is_unexecuted_english_narration(&response.text, &job.prompt) {
+                english_narration_seen = true;
+                if !english_narration_retried && round + 1 < MAX_TOOL_ROUNDS {
+                    english_narration_retried = true;
+                    tracing::warn!(
+                        round = round + 1,
+                        job_id = job.id,
+                        "background unexecuted English narration reply; retrying once with tools intact"
+                    );
+                    messages.push(LlmMessage::assistant(response.text.clone()));
+                    messages.push(LlmMessage::user(ENGLISH_NARRATION_RETRY_PROMPT.to_owned()));
+                    continue;
+                }
+            }
+            if truncated_fragment {
                 tracing::warn!(
                     round = round + 1,
                     job_id = job.id,
@@ -3924,7 +4705,9 @@ async fn run_background_job(
                 );
                 final_text.clear();
                 needs_truncation_retry = true;
-            } else if !response.text.trim().is_empty() {
+            } else if !response.text.trim().is_empty()
+                && !is_unexecuted_english_narration(&response.text, &job.prompt)
+            {
                 final_text = response.text.clone();
             }
             break;
@@ -4011,6 +4794,7 @@ async fn run_background_job(
                     Some(&handler),
                 )
                 .await;
+                actual_tool_executions = actual_tool_executions.saturating_add(1);
                 let summary_line = format!("[{}]\n{}", action.tool_name(), result.message);
                 let rendered_for_llm = format_tool_result_for_llm(action.tool_name(), &result);
                 executed_tool_summaries.push(summary_line);
@@ -4084,6 +4868,13 @@ async fn run_background_job(
             Err(LlmError::Cancelled) => return Err("cancelled".to_owned()),
             Err(error) => return Err(error.to_string()),
         }
+        if english_narration_seen
+            && actual_tool_executions == 0
+            && (final_text.trim().is_empty()
+                || is_unexecuted_english_narration(&final_text, &job.prompt))
+        {
+            return Err(ENGLISH_NARRATION_BACKGROUND_ERROR.to_owned());
+        }
         if final_text.trim().is_empty() && !executed_tool_summaries.is_empty() {
             final_text = format_tool_summary_fallback(&executed_tool_summaries);
         }
@@ -4143,9 +4934,28 @@ async fn run_background_job(
                 Err(error) => return Err(error.to_string()),
             }
         }
+        if english_narration_seen
+            && actual_tool_executions == 0
+            && (final_text.trim().is_empty()
+                || is_unexecuted_english_narration(&final_text, &job.prompt))
+        {
+            return Err(ENGLISH_NARRATION_BACKGROUND_ERROR.to_owned());
+        }
         if final_text.trim().is_empty() {
             final_text = format_tool_summary_fallback(&executed_tool_summaries);
         }
+    }
+    if is_unexecuted_english_narration(&final_text, &job.prompt) {
+        if actual_tool_executions == 0 {
+            return Err(ENGLISH_NARRATION_BACKGROUND_ERROR.to_owned());
+        }
+        final_text = format_tool_summary_fallback(&executed_tool_summaries);
+    }
+    if final_text.trim().is_empty() && english_narration_seen {
+        if actual_tool_executions == 0 {
+            return Err(ENGLISH_NARRATION_BACKGROUND_ERROR.to_owned());
+        }
+        final_text = format_tool_summary_fallback(&executed_tool_summaries);
     }
     if final_text.trim().is_empty() {
         Ok(format!(
@@ -5298,6 +6108,10 @@ mod tests {
     }
 
     fn openai_response_tool(calls: &[(&str, Value)]) -> Value {
+        openai_response_tool_with_text("", calls)
+    }
+
+    fn openai_response_tool_with_text(text: &str, calls: &[(&str, Value)]) -> Value {
         let tool_calls = calls
             .iter()
             .enumerate()
@@ -5314,7 +6128,7 @@ mod tests {
             "object":"chat.completion",
             "created":0,
             "model":"test-model",
-            "choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":tool_calls},"finish_reason":"tool_calls"}],
+            "choices":[{"index":0,"message":{"role":"assistant","content":text,"tool_calls":tool_calls},"finish_reason":"tool_calls"}],
             "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
         })
     }
@@ -5364,6 +6178,83 @@ mod tests {
         let broker = Arc::new(BrokerClient::new(broker_url, "hub-token").expect("broker"));
         let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 2, |_| {}).expect("pool");
         (HubBotEngine::new(broker, pool), dir)
+    }
+
+    async fn wait_for_terminal_job(engine: &HubBotEngine, job_id: i64) -> HubBotJobRecord {
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if let Some(record) = engine.pool().get_job(job_id).expect("job lookup")
+                    && record.is_terminal()
+                {
+                    return record;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("job reaches a terminal state")
+    }
+
+    async fn run_background_final_synthesis_text(
+        synthesis_text: &'static str,
+    ) -> (HubBotJobRecord, usize) {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    0 => (200, openai_response_tool(&[("list_tasks", json!({}))])),
+                    1 => (200, openai_response_text("   ")),
+                    _ => {
+                        let body: Value =
+                            serde_json::from_str(&request.body).expect("llm request json");
+                        assert!(
+                            body.get("tools").is_none()
+                                || body["tools"].as_array().is_some_and(Vec::is_empty),
+                            "final synthesis must be tool-free: {body}"
+                        );
+                        (200, openai_response_text(synthesis_text))
+                    }
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("로그 점검", "로그를 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        let request_count = llm.requests().len();
+        (record, request_count)
     }
 
     fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
@@ -7428,6 +8319,9 @@ mod tests {
         }];
         let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
         assert!(job_input.prompt.contains("7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요."));
+        assert!(job_input.prompt.contains(
+            "'제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요"
+        ));
         assert!(!job_input.prompt.contains("delete_shared_memory"));
         assert!(!job_input.prompt.contains("save_shared_memory"));
     }
@@ -8061,6 +8955,292 @@ mod tests {
         assert!(!is_suspicious_truncated_fragment(&"가".repeat(24), true));
         assert!(!is_suspicious_truncated_fragment("루", false));
         assert!(!is_suspicious_truncated_fragment("정상입니다.", false));
+        assert!(!is_suspicious_truncated_fragment("[SILENT]", true));
+        assert!(!is_suspicious_truncated_fragment(" [silent] ", true));
+    }
+
+    #[test]
+    fn unexecuted_english_narration_detector_is_precise() {
+        let korean_prompt = "기억하고 있는 내용을 확인해줘";
+        for narration in [
+            "Let me check the memory...",
+            "I'll check the schedule.",
+            "Okay, let me inspect the room.",
+            "Sure, now first, let me review the reports.",
+            "I need to check the latest status.",
+        ] {
+            assert!(
+                is_unexecuted_english_narration(narration, korean_prompt),
+                "must catch narration: {narration}"
+            );
+        }
+
+        assert!(is_unexecuted_english_narration(
+            "Let me check whether the booking is confirmed.",
+            "예약 상태를 확인해줘"
+        ));
+        assert!(is_unexecuted_english_narration(
+            "Checking whether the booking is confirmed?",
+            "예약 상태를 확인해줘"
+        ));
+        for narration in [
+            "Checking for delayed jobs now.",
+            "Checking on failed jobs now.",
+            "Checking bot failed jobs now.",
+            "Checking recently failed jobs now.",
+            "Checking for recently delayed jobs now.",
+            "Checking why the job failed...",
+            "Checking what broke now.",
+            "Checking which jobs stalled...",
+            "Checking how the bot responded...",
+            "Checking failed jobs now...",
+            "Checking failed jobs now…",
+            "Checking the logs.",
+            "Checking the logs...",
+            "Checking the logs now.",
+            "Checking the workspace to verify the config.",
+            "Checking the schedule first.",
+            "Checking jobs blocked by dependencies now.",
+            "Checking jobs delayed by the outage...",
+            "Checking jobs delayed by the outage now.",
+            "Checking whether the job has failed...",
+            "Checking whether the job has already failed...",
+            "Checking whether the job has been marked failed...",
+            "Checking whether the task was marked completed...",
+            "Checking whether the job has been marked as failed...",
+            "Checking whether the job was left blocked...",
+            "Checking whether the job was set failed...",
+            "Checking whether the job has been set failed...",
+            "Checking whether the job got left pending...",
+            "Checking whether the job got cancelled...",
+            "Checking whether the job got blocked...",
+            "Checking whether the job was marked incorrectly as failed...",
+            "Checking whether the job got accidentally set failed...",
+            "Checking whether the job was accidentally left blocked...",
+            "Checking whether the job has been automatically set failed...",
+            "Checking whether the job has any retries left...",
+            "Checking whether the data set is complete...",
+            "Checking whether the job has not yet failed...",
+            "Checking whether the booking is still confirmed?",
+            "Checking why the job failed and timed out...",
+        ] {
+            assert!(
+                is_unexecuted_english_narration(narration, korean_prompt),
+                "must catch positive checking proposal/progress evidence: {narration}"
+            );
+        }
+        for finding in [
+            "Checking the logs failed.",
+            "Checking the logs failed to connect.",
+            "Checking the logs found three errors...",
+            "Checking for errors is complete.",
+            "Checking the logs found three errors.",
+            "Checking the logs showed no errors.",
+            "Checking the logs uncovered no errors.",
+            "Checking the logs surfaced no errors.",
+            "Checking the logs detected no errors.",
+            "Checking the logs recently uncovered three errors.",
+            "Checking the logs blocked the deployment.",
+            "Checking why the job failed revealed a timeout.",
+            "Checking what changed uncovered three errors.",
+            "Checking what changed failed with a timeout.",
+            "Checking how the job was marked ultimately failed with a timeout.",
+            "Checking how the job was marked ultimately confirmed resource exhaustion.",
+            "Checking whether the job got blocked confirmed a deadlock.",
+            "Checking whether the job failed confirmed resource exhaustion.",
+            "Checking whether the service is healthy showed no issues.",
+            "Checking whether the job has failed revealed a timeout.",
+            "Checking whether the job has already failed revealed a timeout.",
+            "Checking whether the job has been marked failed revealed a timeout.",
+            "Checking whether the job failed confirmed our suspicion.",
+            "Checking which error we got confirmed the diagnosis.",
+            "Checking what response we got revealed a timeout.",
+            "Checking whether the job was accidentally left blocked revealed a deadlock.",
+            "Checking whether the bot will reply confirmed the escalation.",
+            "Checking the jobs blocked by dependencies revealed three stuck tasks.",
+        ] {
+            assert!(
+                !is_unexecuted_english_narration(finding, korean_prompt),
+                "must preserve completed checking findings: {finding}"
+            );
+        }
+        assert!(!is_unexecuted_english_narration(
+            "Let me check the logs. The logs showed no errors.",
+            korean_prompt
+        ));
+        assert!(!is_unexecuted_english_narration(
+            "Let me check the logs. I found three errors.",
+            korean_prompt
+        ));
+        assert!(is_intervening_adverb_token("accidentally"));
+        assert!(is_intervening_adverb_token("automatically"));
+        assert!(!is_intervening_adverb_token("reply"));
+        assert!(!is_intervening_adverb_token("apply"));
+        assert!(!is_unexecuted_english_narration("[SILENT]", korean_prompt));
+        assert!(!is_unexecuted_english_narration("", korean_prompt));
+        assert!(!is_unexecuted_english_narration(
+            "메모리를 확인했습니다. Let me check 한 번 더.",
+            korean_prompt
+        ));
+        assert!(!is_unexecuted_english_narration(
+            "Let me check the memory.",
+            "check the memory"
+        ));
+        assert!(!is_unexecuted_english_narration(
+            "Let me check the memory.",
+            "이 내용을 in english로 답해줘"
+        ));
+        assert!(!is_unexecuted_english_narration(
+            "Let me check the memory.",
+            "영어로 번역해줘"
+        ));
+        assert!(!is_unexecuted_english_narration(
+            "\"Let me check the memory.\"",
+            korean_prompt
+        ));
+        assert!(!is_unexecuted_english_narration(
+            "Let me check this.\nSecond line.\nThird line.\nFourth line.",
+            korean_prompt
+        ));
+        assert!(!is_unexecuted_english_narration(
+            &format!("Let me check {}", "x".repeat(500)),
+            korean_prompt
+        ));
+    }
+
+    #[tokio::test]
+    async fn foreground_unexecuted_english_narration_retries_once_with_tools_then_completes() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (200, openai_response_text("Let me check the memory..."))
+                } else {
+                    let body: Value =
+                        serde_json::from_str(&request.body).expect("llm request json");
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .is_some_and(|tools| !tools.is_empty()),
+                        "narration retry must keep the existing tool catalog: {body}"
+                    );
+                    assert!(
+                        request.body.contains("영문 실행 예고 혼잣말"),
+                        "narration retry must include the Korean corrective nudge: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_text("메모리를 확인했습니다. 현재 이상은 없습니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "기억하고 있는 내용을 확인해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert_eq!(
+            response.text,
+            "메모리를 확인했습니다. 현재 이상은 없습니다."
+        );
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn foreground_repeated_unexecuted_english_narration_returns_korean_fallback() {
+        let llm =
+            MockHttpServer::start(|_| (200, openai_response_text("Let me check the memory...")))
+                .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "기억하고 있는 내용을 확인해줘",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert!(response.text.contains("확인을 끝까지 완료하지 못했습니다"));
+        assert!(!response.text.contains("Let me check"));
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn foreground_checking_finding_after_embedded_wh_clause_is_preserved() {
+        for finding in [
+            "Checking why the job failed revealed a timeout.",
+            "Checking what changed uncovered three errors.",
+            "Checking which error we got confirmed the diagnosis.",
+            "Checking what response we got revealed a timeout.",
+            "Checking whether the job was accidentally left blocked revealed a deadlock.",
+        ] {
+            let llm_calls = Arc::new(AtomicUsize::new(0));
+            let llm = {
+                let llm_calls = Arc::clone(&llm_calls);
+                MockHttpServer::start(move |_| {
+                    let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        (200, openai_response_text("Let me check the memory..."))
+                    } else {
+                        (200, openai_response_text(finding))
+                    }
+                })
+                .await
+            };
+            let broker = MockHttpServer::start(|request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    (
+                        200,
+                        json!({"config": {}, "peers": [], "recent_messages": []}),
+                    )
+                } else {
+                    (200, json!({"ok": true}))
+                }
+            })
+            .await;
+            let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+            let response = engine
+                .handle_turn(turn_request(
+                    "기억하고 있는 내용을 확인해줘",
+                    test_config(&llm.url("/v1")),
+                ))
+                .await;
+            assert!(response.ok, "unexpected response: {response:?}");
+            assert_eq!(
+                response.text, finding,
+                "main-clause findings after embedded wh-clauses must survive final synthesis"
+            );
+            assert_eq!(llm.requests().len(), 2);
+        }
     }
 
     #[tokio::test]
@@ -8240,6 +9420,659 @@ mod tests {
         .await
         .expect("background job completion");
         assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn background_unexecuted_english_narration_retries_once_with_tools_then_completes() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |request| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (200, openai_response_text("Let me check the memory..."))
+                } else {
+                    let body: Value =
+                        serde_json::from_str(&request.body).expect("llm request json");
+                    assert!(
+                        body["tools"]
+                            .as_array()
+                            .is_some_and(|tools| !tools.is_empty()),
+                        "background narration retry must keep tools: {body}"
+                    );
+                    assert!(
+                        request.body.contains("영문 실행 예고 혼잣말"),
+                        "background narration retry must include the Korean nudge: {}",
+                        request.body
+                    );
+                    (
+                        200,
+                        openai_response_text("메모리를 확인했습니다. 현재 이상은 없습니다."),
+                    )
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "기억하고 있는 내용을 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(record.status, HubBotJobStatus::Completed);
+        assert_eq!(
+            record.result_summary.as_deref(),
+            Some("메모리를 확인했습니다. 현재 이상은 없습니다.")
+        );
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn background_repeated_unexecuted_english_narration_fails_without_english_leak() {
+        let llm =
+            MockHttpServer::start(|_| (200, openai_response_text("Let me check the memory...")))
+                .await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "기억하고 있는 내용을 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(record.status, HubBotJobStatus::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+            "unexpected job error: {:?}",
+            record.error
+        );
+        assert!(
+            record.result_summary.is_none()
+                || !record
+                    .result_summary
+                    .as_deref()
+                    .is_some_and(|summary| summary.contains("Let me check")),
+            "raw English narration must never become the job result: {record:?}"
+        );
+        assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn background_repeated_checking_progress_narration_fails_without_completion_post() {
+        for narration in [
+            "Checking for delayed jobs now.",
+            "Checking failed jobs now...",
+            "Checking why the job failed...",
+            "Checking whether the job has already failed...",
+            "Checking whether the job has been marked failed...",
+            "Checking whether the job got cancelled...",
+            "Checking whether the job was accidentally left blocked...",
+            "Checking whether the job has any retries left...",
+            "Checking jobs blocked by dependencies now.",
+            "Checking jobs delayed by the outage...",
+        ] {
+            let llm = MockHttpServer::start(move |_| (200, openai_response_text(narration))).await;
+            let llm_url = llm.url("/v1");
+            let broker_llm_url = llm_url.clone();
+            let broker = MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    (
+                        200,
+                        json!({
+                            "config": {
+                                "provider": "openai",
+                                "auth_type": "api_key",
+                                "model": "test-model",
+                                "base_url": broker_llm_url,
+                                "api_key": ""
+                            },
+                            "peers": [],
+                            "recent_messages": []
+                        }),
+                    )
+                } else if request.path == "/api/hubbot/internal/post" {
+                    (200, json!({"ok": true, "message_id": 991}))
+                } else {
+                    (200, json!({"ok": true}))
+                }
+            })
+            .await;
+            let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+            let job = engine
+                .spawn_background_job_with_config(
+                    HubBotJobInput::background("점검", "실패한 작업을 확인해줘"),
+                    test_config(&llm_url),
+                )
+                .expect("spawn job");
+            let record = wait_for_terminal_job(&engine, job.id).await;
+            assert_eq!(record.status, HubBotJobStatus::Failed);
+            assert!(
+                record
+                    .error
+                    .as_deref()
+                    .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+                "repeated checking progress narration must fail with the narration error: {record:?}"
+            );
+            assert!(
+                record.result_summary.is_none(),
+                "repeated checking progress narration must not retain a success summary: {record:?}"
+            );
+            assert_eq!(llm.requests().len(), 2);
+            sleep(Duration::from_millis(100)).await;
+            let posts = broker
+                .requests()
+                .into_iter()
+                .filter(|request| request.path == "/api/hubbot/internal/post")
+                .collect::<Vec<_>>();
+            assert!(
+                posts
+                    .iter()
+                    .all(|request| !request.body.contains("📋 [작업 완료")),
+                "repeated checking progress narration must never produce a completion post: {posts:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn background_denied_only_tool_call_with_english_narration_fails_without_success_report()
+    {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                if call == 0 {
+                    (
+                        200,
+                        openai_response_tool_with_text(
+                            "Let me check the memory...",
+                            &[("create_room", json!({"name": "정책 차단 방"}))],
+                        ),
+                    )
+                } else {
+                    (200, openai_response_text("Let me check the memory..."))
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 991}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "기억하고 있는 내용을 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(record.status, HubBotJobStatus::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+            "denied-only narration must fail with the narration error: {record:?}"
+        );
+        assert!(
+            record.result_summary.is_none(),
+            "failed denied-only job must not retain a success summary: {record:?}"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            3,
+            "denied tool round plus exactly two exhausted narration rounds"
+        );
+        sleep(Duration::from_millis(100)).await;
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert!(
+            posts
+                .iter()
+                .all(|request| !request.body.contains("📋 [작업 완료")),
+            "denied-only narration must never produce a success report: {posts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_denied_empty_assistant_whitespace_synthesis_fails_without_completion() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    0 => (
+                        200,
+                        openai_response_tool_with_text(
+                            "",
+                            &[("create_room", json!({"name": "정책 차단 방"}))],
+                        ),
+                    ),
+                    1 | 2 => (200, openai_response_text("Let me check the memory...")),
+                    _ => (200, openai_response_text("   ")),
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 991}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "기억하고 있는 내용을 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(record.status, HubBotJobStatus::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+            "empty denied-only synthesis must fail with the narration error: {record:?}"
+        );
+        assert!(
+            record.result_summary.is_none(),
+            "empty denied-only synthesis must not retain a success summary: {record:?}"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            4,
+            "denied tool round, two narration rounds, then one whitespace-only synthesis"
+        );
+        sleep(Duration::from_millis(100)).await;
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert!(
+            posts
+                .iter()
+                .all(|request| !request.body.contains("📋 [작업 완료")),
+            "empty denied-only synthesis must never produce a completion post: {posts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_denied_truncation_recovery_empty_fallback_fails_without_completion() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    0 => (
+                        200,
+                        openai_response_tool_with_text(
+                            "",
+                            &[("create_room", json!({"name": "정책 차단 방"}))],
+                        ),
+                    ),
+                    1 => (200, openai_response_text("Let me check the memory...")),
+                    2 => (
+                        200,
+                        openai_response_text_with_finish_reason("Let me check...", "length"),
+                    ),
+                    _ => (200, openai_response_text("   ")),
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 991}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "기억하고 있는 내용을 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(record.status, HubBotJobStatus::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+            "truncation-recovered denied-only narration must fail with the narration error: {record:?}"
+        );
+        assert!(
+            record.result_summary.is_none(),
+            "truncation-recovered denied-only narration must not retain a success summary: {record:?}"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            4,
+            "denied tool round, narration retry, truncated narration, then whitespace concise retry"
+        );
+        sleep(Duration::from_millis(100)).await;
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert!(
+            posts
+                .iter()
+                .all(|request| !request.body.contains("📋 [작업 완료")),
+            "truncation-recovered denied-only narration must never produce a completion post: {posts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn background_final_synthesis_blocks_check_proposals() {
+        for synthesis in [
+            "Checking whether the booking is confirmed?",
+            "Checking for delayed jobs now.",
+            "Checking failed jobs now...",
+            "Checking the logs.",
+            "Checking why the job failed...",
+            "Checking whether the job has already failed...",
+            "Checking whether the job has been marked failed...",
+            "Checking whether the task was marked completed...",
+            "Checking whether the job got left pending...",
+            "Checking whether the job got cancelled...",
+            "Checking whether the job got blocked...",
+            "Checking whether the job was marked incorrectly as failed...",
+            "Checking whether the job was accidentally left blocked...",
+            "Checking whether the job has been automatically set failed...",
+            "Checking whether the job has any retries left...",
+            "Checking whether the data set is complete...",
+            "Checking whether the booking is still confirmed?",
+            "Checking jobs blocked by dependencies now.",
+            "Checking jobs delayed by the outage...",
+            "Let me check whether the booking is confirmed.",
+        ] {
+            let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
+            assert_eq!(record.status, HubBotJobStatus::Completed);
+            let summary = record.result_summary.as_deref().unwrap_or("");
+            assert!(
+                summary.starts_with("조회한 결과를 정리해 드립니다."),
+                "proposed checks must be replaced by the Korean tool fallback: {summary}"
+            );
+            assert!(!summary.contains("Checking"));
+            assert!(!summary.contains("Let me check"));
+            assert!(!summary.contains("booking is confirmed"));
+            assert_eq!(request_count, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn background_final_synthesis_preserves_completed_findings() {
+        for synthesis in [
+            "Checking the logs failed.",
+            "Checking the logs found three errors...",
+            "Checking for errors is complete.",
+            "Checking the logs found three errors.",
+            "Checking the logs uncovered no errors.",
+            "Checking whether the job has failed revealed a timeout.",
+            "Checking whether the job has been marked failed revealed a timeout.",
+            "Checking why the job failed revealed a timeout.",
+            "Checking which error we got confirmed the diagnosis.",
+            "Checking what response we got revealed a timeout.",
+            "Checking whether the job was accidentally left blocked revealed a deadlock.",
+            "Checking what changed uncovered three errors.",
+            "Checking what changed failed with a timeout.",
+            "Checking how the job was marked ultimately failed with a timeout.",
+            "Checking how the job was marked ultimately confirmed resource exhaustion.",
+            "Checking whether the job got blocked confirmed a deadlock.",
+            "Checking whether the job failed confirmed resource exhaustion.",
+            "Checking the jobs blocked by dependencies revealed three stuck tasks.",
+            "Checking the logs recently uncovered three errors.",
+            "Checking the logs blocked the deployment.",
+            "Let me check the logs. I found three errors.",
+        ] {
+            let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
+            assert_eq!(record.status, HubBotJobStatus::Completed);
+            assert_eq!(
+                record.result_summary.as_deref(),
+                Some(synthesis),
+                "completed findings must pass through final synthesis intact"
+            );
+            assert_eq!(request_count, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn bot_report_digest_exact_silent_length_makes_one_llm_request_and_zero_posts() {
+        let llm = MockHttpServer::start(|_| {
+            (
+                200,
+                openai_response_text_with_finish_reason("[SILENT]", "length"),
+            )
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+                (200, json!({"schedules": []}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 992}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+            .expect("engine")
+            .with_report_coalesce_ms(0);
+
+        let ack = engine
+            .handle_bot_report(BotReportInput {
+                bot_id: "bot-alpha".to_owned(),
+                bot_name: "알파봇".to_owned(),
+                text: "잡음성 진행 보고".to_owned(),
+                report_message_id: Some(910),
+                room_id: Some("direct:bot-alpha".to_owned()),
+                config: Some(test_config(&llm_url)),
+            })
+            .await;
+        assert!(ack.accepted);
+        assert!(ack.digested);
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if engine
+                    .pool()
+                    .list_jobs(None, 20)
+                    .expect("list jobs")
+                    .iter()
+                    .any(HubBotJobRecord::is_terminal)
+                {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("digestion job reaches a terminal state");
+        let jobs = engine.pool().list_jobs(None, 20).expect("list jobs");
+        let record = jobs
+            .iter()
+            .find(|job| job.is_terminal())
+            .expect("terminal digestion job");
+        assert_eq!(record.status, HubBotJobStatus::Completed);
+        assert!(
+            record
+                .result_summary
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|summary| summary.eq_ignore_ascii_case("[SILENT]")),
+            "digest must retain the exact silent marker: {record:?}"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            1,
+            "exact [SILENT] with finish_reason=length must not be retried"
+        );
+        sleep(Duration::from_millis(100)).await;
+        assert!(
+            broker
+                .requests()
+                .iter()
+                .all(|request| request.path != "/api/hubbot/internal/post"),
+            "silent digest must produce zero chat posts: {:?}",
+            broker.requests()
+        );
     }
 
     #[test]
@@ -9790,6 +11623,11 @@ mod tests {
                 .iter()
                 .any(|req| req.path == "/api/hubbot/internal/post"),
             "silent changes_only routine must produce ZERO internal posts"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            1,
+            "exact [SILENT] must produce zero retries"
         );
 
         let always = engine
