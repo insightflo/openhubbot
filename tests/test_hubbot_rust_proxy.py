@@ -188,6 +188,7 @@ class MockRustHubBotServer:
         }
         self.routine_delay_s = 0.0
         self.routine_run_gates: list[tuple[threading.Event, threading.Event]] = []
+        self.gate_timeouts: list[int] = []
         self.routine_run_threads: list[threading.Thread] = []
         self.routine_run_count = 0
         self.lock = threading.Lock()
@@ -268,7 +269,11 @@ class MockRustHubBotServer:
                     if routine_run_ordinal <= len(gates):
                         in_flight, release = gates[routine_run_ordinal - 1]
                         in_flight.set()
-                        release.wait(timeout=10)
+                        released = release.wait(timeout=10.0)
+                        if not released:
+                            outer.gate_timeouts.append(routine_run_ordinal)
+                            self._json(500, {"ok": False, "error": "test_gate_timeout"})
+                            return
                     if delay_s > 0:
                         time.sleep(delay_s)
                     self._json(status, payload)
@@ -1613,6 +1618,7 @@ class RustRoutineClaimLeaseTests(HubBotRustProxyTestCase):
             (a_in_flight, a_release),
             (b_in_flight, b_release),
         ]
+        gate_timeouts = self.rust.gate_timeouts
 
         try:
             st_a, queued_a = self.request("POST", f"/api/hubbot/routines/{routine_id}/run", {"async": True})
@@ -1657,6 +1663,7 @@ class RustRoutineClaimLeaseTests(HubBotRustProxyTestCase):
                 timeout=10.0,
                 description="run B recorded",
             )
+            self.assertEqual(gate_timeouts, [])
             self.assertEqual(len(self.rust.received("POST", "/internal/routine-run")), 2)
             final_row = self.sqlite_one(
                 "SELECT run_count, last_status FROM hubbot_routines WHERE id = ?",

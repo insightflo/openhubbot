@@ -1605,13 +1605,16 @@ mod tests {
             "routine 61 must still be blocked on the mock context gate"
         );
 
+        let _ = shutdown_tx.send(true);
+        timeout(Duration::from_secs(5), shutdown_tx.closed())
+            .await
+            .expect("shutdown watcher should drop receiver after cancel()");
+        assert_eq!(
+            record_run_count.load(Ordering::Relaxed),
+            0,
+            "routine 61 must remain blocked until cancellation is acknowledged"
+        );
         shutdown_signaled.store(true, Ordering::SeqCst);
-        shutdown_tx
-            .send(true)
-            .expect("scheduler shutdown receiver is alive");
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
         context_release_tx
             .send(true)
             .expect("mock context gate receiver is alive");
