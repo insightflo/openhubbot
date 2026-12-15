@@ -10319,6 +10319,7 @@ function freshPendingBotScheduleFence(row: BotScheduleRow): boolean {
 
 function dispatchScheduleEscalationIfEligible(row: BotScheduleRow): void {
   if (!freshPendingBotScheduleFence(row)) return;
+  if (isPeerMuted(row.bot_id)) return;
   if (isPeerNotifyMuted(row.bot_id)) return;
   const revision = normalizedBotScheduleRevision(row);
   const objectKey = objectThreadKey("schedule", row.id);
@@ -10555,7 +10556,7 @@ function runBotScheduleAutoWakeupSweep(opts?: BotScheduleAutoWakeupOptions): Bot
     }
 
     if (!force && currentWakeupCount >= maxCount) {
-      if (freshPendingBotScheduleFence(row)) dispatchScheduleEscalationIfEligible(row);
+      if (!isPeerMuted(row.bot_id) && freshPendingBotScheduleFence(row)) dispatchScheduleEscalationIfEligible(row);
       recordSkip(row, "max_wakeups_reached");
       continue;
     }
@@ -20460,14 +20461,17 @@ async function route(req: Request, url: URL): Promise<Response> {
             return Response.json({ ok: true, events, has_more: hasMore, next_since_seq: nextSinceSeq, latest_seq: latestSeq }, { headers: { "Cache-Control": "no-store" } });
           }
           const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-          const rows = db.query(
+          const rawRows = db.query(
             `SELECT * FROM activity_events ${where} ORDER BY seq DESC LIMIT ?`,
-          ).all(...params, limit) as ActivityEventRow[];
+          ).all(...params, limit + 1) as ActivityEventRow[];
+          const hasMore = rawRows.length > limit;
+          const windowDesc = hasMore ? rawRows.slice(0, limit) : rawRows;
+          const ordered = [...windowDesc].reverse();
           return Response.json({
             ok: true,
-            events: rows.reverse().map(activityEventToPublic),
-            has_more: false,
-            next_since_seq: rows.length ? rows[0].seq : latestSeq,
+            events: ordered.map(activityEventToPublic),
+            has_more: hasMore,
+            next_since_seq: ordered.length > 0 ? ordered[ordered.length - 1].seq : latestSeq,
             latest_seq: latestSeq,
           }, { headers: { "Cache-Control": "no-store" } });
         }

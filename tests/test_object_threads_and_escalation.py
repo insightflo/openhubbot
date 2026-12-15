@@ -534,6 +534,25 @@ class ObjectThreadApiTests(ObjectThreadLiveTestCase):
         _, first_after = self.req("GET", f"/api/devices/{device}/cursor", expected=200)
         self.assertEqual(first_after["last_seq"], 1)
 
+    def test_activity_omitted_since_seq_returns_latest_window_cursor_and_has_more(self) -> None:
+        bot = self.create_peer("LatestWindowBot")
+        self.create_schedule(bot, title="latest window fixture 1")
+        self.create_schedule(bot, title="latest window fixture 2")
+
+        _, first_page = self.req("GET", "/api/activity?limit=1", expected=200)
+        first_events = first_page["events"]
+        self.assertEqual(len(first_events), 1, first_page)
+        self.assertEqual([row["seq"] for row in first_events], sorted(row["seq"] for row in first_events))
+        self.assertEqual(first_page["next_since_seq"], first_events[-1]["seq"])
+        self.assertTrue(first_page["has_more"])
+
+        _, all_page = self.req("GET", "/api/activity?limit=200", expected=200)
+        all_events = all_page["events"]
+        self.assertGreaterEqual(len(all_events), 2, all_page)
+        self.assertEqual([row["seq"] for row in all_events], sorted(row["seq"] for row in all_events))
+        self.assertEqual(all_page["next_since_seq"], all_events[-1]["seq"])
+        self.assertFalse(all_page["has_more"])
+
 
 class EscalationTests(ObjectThreadLiveTestCase):
     def _sweep(self, now: str, **extra: Any) -> dict[str, Any]:
@@ -608,6 +627,40 @@ class EscalationTests(ObjectThreadLiveTestCase):
         second = self._sweep(T_WAKE_2)
         self.assertEqual(second["skipped"][0]["reason"], "max_wakeups_reached")
         self.assertEqual(self.escalations(object_key), [])
+
+    def test_hard_or_host_muted_exhaustion_never_claims_or_alerts_but_notify_mute_still_wakes(self) -> None:
+        hard_bot = self.create_peer("HardMutedExhaustedBot")
+        hard_schedule = self.create_schedule(hard_bot, title="hard-muted exhaustion")
+        host = self.create_peer("HardMutedScheduleHost")
+        host_child = self.create_peer("HostMutedExhaustedBot")
+        self.sqlite_exec("UPDATE peers SET host_id = ? WHERE id = ?", (host, host_child))
+        host_schedule = self.create_schedule(host_child, title="host-muted exhaustion")
+        notify_bot = self.create_peer("NotifyMutedExhaustedBot")
+        self.sqlite_exec("UPDATE peers SET notify_muted = 1 WHERE id = ?", (notify_bot,))
+        notify_schedule = self.create_schedule(notify_bot, title="notify-muted exhaustion")
+
+        for bot, schedule in ((hard_bot, hard_schedule), (host_child, host_schedule), (notify_bot, notify_schedule)):
+            with self.subTest(bot=bot, stage="initial_wake"):
+                first = self._sweep(T_WAKE_1, bot_id=bot)
+                self.assertEqual(len(first["woken"]), 1, first)
+                self.assertEqual(first["woken"][0]["schedule_id"], schedule["id"])
+
+        self.sqlite_exec("UPDATE peers SET muted = 1 WHERE id = ?", (hard_bot,))
+        self.sqlite_exec("UPDATE peers SET muted = 1 WHERE id = ?", (host,))
+        self.insert_dummy_push_subscription()
+        alerts = self.open_alert_stream()
+        event, _init = alerts.next_event()
+        self.assertEqual(event, "alert_init")
+
+        for bot, schedule in ((hard_bot, hard_schedule), (host_child, host_schedule), (notify_bot, notify_schedule)):
+            with self.subTest(bot=bot, stage="exhaustion"):
+                second = self._sweep(T_WAKE_2, bot_id=bot)
+                self.assertEqual(len(second["woken"]), 0, second)
+                self.assertEqual(second["skipped"][0]["reason"], "max_wakeups_reached")
+                self.assertEqual(self.escalations(f"schedule:{schedule['id']}"), [])
+
+        with self.assertRaises(queue.Empty):
+            alerts.next_event(timeout=0.2)
 
     def test_task_review_escalation_channels_are_independent_and_reopen_cycle_gets_new_revision(self) -> None:
         bot = self.create_peer("ReviewBot")
