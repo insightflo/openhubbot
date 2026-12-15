@@ -257,6 +257,8 @@ pub struct ClaimDueRoutinesResponse {
     #[serde(default)]
     pub routines: Vec<Value>,
     #[serde(default)]
+    pub claim_tokens: std::collections::HashMap<String, String>,
+    #[serde(default)]
     pub config: Option<HubBotConfig>,
 }
 
@@ -789,10 +791,14 @@ impl BrokerClient {
     pub async fn claim_due_routines(
         &self,
         max_concurrency: usize,
+        renew_claim_tokens: &[String],
     ) -> Result<ClaimDueRoutinesResponse, BrokerError> {
         self.send_json::<ClaimDueRoutinesResponse>(
             self.request(Method::POST, "/api/hubbot/internal/routines/claim-due")
-                .json(&serde_json::json!({ "max_concurrency": max_concurrency })),
+                .json(&serde_json::json!({
+                    "max_concurrency": max_concurrency,
+                    "renew_claim_tokens": renew_claim_tokens,
+                })),
         )
         .await
     }
@@ -1824,6 +1830,7 @@ mod tests {
                         "ok": true,
                         "mode": "autonomous",
                         "routines": [{"id": 11, "title": "정기 점검"}],
+                        "claim_tokens": {"11": "claim-token-11"},
                         "config": {"provider": "openai", "model": "gpt-test", "temperature": 0.2}
                     }),
                 ),
@@ -1855,13 +1862,17 @@ mod tests {
         assert_eq!(launched["mission"]["status"], json!("running"));
 
         let claimed = client
-            .claim_due_routines(2)
+            .claim_due_routines(2, &["renew-token".to_owned()])
             .await
             .expect("claim_due_routines");
         assert!(claimed.ok);
         assert_eq!(claimed.mode, "autonomous");
         assert_eq!(claimed.routines.len(), 1);
         assert_eq!(claimed.routines[0]["id"], json!(11));
+        assert_eq!(
+            claimed.claim_tokens.get("11").map(String::as_str),
+            Some("claim-token-11")
+        );
         assert_eq!(
             claimed.config.as_ref().map(|c| c.model.as_str()),
             Some("gpt-test")
@@ -1911,7 +1922,7 @@ mod tests {
         );
         assert_eq!(
             serde_json::from_str::<Value>(&reqs[3].body).expect("claim json"),
-            json!({"max_concurrency": 2})
+            json!({"max_concurrency": 2, "renew_claim_tokens": ["renew-token"]})
         );
     }
 }

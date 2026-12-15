@@ -1160,7 +1160,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                         "items": {"type": "object"},
                         "description": "단계 목록(선택, 비어 있으면 auto_plan=true로 자동 계획)"
                     }),
-                    "auto_plan": bool_schema("단계 자동 계획 여부(생략 또는 steps가 비어 있으면 true)"),
+                    "auto_plan": bool_schema("단계 자동 계획 여부(명시한 boolean을 우선 honor; 생략 시 steps가 없거나 비어 있으면 true, non-empty steps면 false)"),
                 }),
                 &["goal"],
             ),
@@ -1604,15 +1604,12 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             query: opt_string(args, "query"),
         }),
         "plan_mission" => {
-            let steps = args
-                .get("steps")
-                .and_then(Value::as_array)
-                .cloned()
-                .filter(|items| !items.is_empty());
-            let auto_plan = match opt_bool(args, "auto_plan") {
-                Some(flag) => flag || steps.is_none(),
-                None => steps.is_none(),
-            };
+            let steps = args.get("steps").and_then(Value::as_array).cloned();
+            // Contract: an explicit boolean is always honored. When omitted,
+            // empty/missing steps request automatic planning, while explicit
+            // non-empty steps are preserved by disabling auto_plan.
+            let auto_plan = opt_bool(args, "auto_plan")
+                .unwrap_or_else(|| steps.as_ref().map(Vec::is_empty).unwrap_or(true));
             Ok(HubBotAction::PlanMission {
                 title: opt_string(args, "title"),
                 goal: req_string(args, "goal", name)?,
@@ -5670,8 +5667,7 @@ pub async fn execute_broker_action_with_jobs(
             if let Some(steps) = steps.as_ref().filter(|items| !items.is_empty()) {
                 payload.insert("steps".to_owned(), Value::Array(steps.clone()));
             }
-            let effective_auto_plan = *auto_plan || steps.as_ref().is_none_or(Vec::is_empty);
-            payload.insert("auto_plan".to_owned(), json!(effective_auto_plan));
+            payload.insert("auto_plan".to_owned(), json!(*auto_plan));
             match broker.create_mission(&Value::Object(payload)).await {
                 Ok(value) => {
                     let mission = value.get("mission").unwrap_or(&value);
@@ -5910,6 +5906,7 @@ fn stuck_cause_label_kr(cause: &str) -> &'static str {
         "pending_approval" => "사람 승인 대기",
         "no_recent_reply" => "최근 응답 없음",
         "active_working" => "정상 작업 중",
+        "on_track" => "정상 진행 중",
         _ => "확인 필요",
     }
 }
@@ -6101,24 +6098,42 @@ async fn execute_diagnose_stuck_task(
             .collect();
 
         let last_message = messages.last();
-        let last_from_assignee = last_message
-            .and_then(|msg| msg.get("from_id").and_then(Value::as_str))
-            .is_some_and(|from_id| {
-                assignees
-                    .iter()
-                    .any(|assignee| assignee.eq_ignore_ascii_case(from_id))
-            });
-        let last_msg_age_minutes = last_message
-            .and_then(|msg| {
-                msg.get("sent_at")
-                    .or_else(|| msg.get("created_at"))
-                    .and_then(Value::as_str)
-            })
-            .and_then(|ts| parse_time(Some(ts)))
-            .map(|ts| (now - ts).num_minutes());
+        let message_is_from_assignee = |msg: &Value| {
+            msg.get("from_id")
+                .and_then(Value::as_str)
+                .is_some_and(|from_id| {
+                    assignees
+                        .iter()
+                        .any(|assignee| assignee.eq_ignore_ascii_case(from_id))
+                })
+        };
+        let last_from_assignee = last_message.is_some_and(&message_is_from_assignee);
+        let message_age_minutes = |msg: &Value| {
+            msg.get("sent_at")
+                .or_else(|| msg.get("created_at"))
+                .and_then(Value::as_str)
+                .and_then(|ts| parse_time(Some(ts)))
+                .map(|ts| (now - ts).num_minutes())
+        };
+        let last_msg_age_minutes = last_message.and_then(message_age_minutes);
+        let latest_assignee_age_minutes = messages
+            .iter()
+            .rev()
+            .find(|msg| message_is_from_assignee(msg))
+            .and_then(message_age_minutes);
+        let has_fresh_assignee_activity =
+            latest_assignee_age_minutes.is_some_and(|minutes| minutes < 30);
+        let unanswered_request_is_stale = !last_from_assignee
+            && last_msg_age_minutes.is_some_and(|minutes| minutes >= stall_minutes);
         let no_recent_reply = messages.is_empty()
-            || !last_from_assignee
-            || last_msg_age_minutes.is_some_and(|minutes| minutes >= stall_minutes);
+            || (!has_fresh_assignee_activity
+                && (last_from_assignee
+                    || unanswered_request_is_stale
+                    || last_msg_age_minutes.is_none()));
+        let healthy_on_track = !assignees.is_empty()
+            && !any_offline
+            && linked_approvals.is_empty()
+            && has_fresh_assignee_activity;
 
         let mut causes: Vec<&'static str> = Vec::new();
         if assignees.is_empty() {
@@ -6134,9 +6149,15 @@ async fn execute_diagnose_stuck_task(
             causes.push("active_working");
         } else if !assignees.is_empty() && no_recent_reply {
             causes.push("no_recent_reply");
+        } else if healthy_on_track {
+            causes.push("on_track");
         }
         if causes.is_empty() {
-            causes.push("no_recent_reply");
+            causes.push(if no_recent_reply {
+                "no_recent_reply"
+            } else {
+                "on_track"
+            });
         }
         let primary_cause = causes[0];
 
@@ -9408,6 +9429,55 @@ mod tests {
             }
         );
 
+        let plan_empty_steps = parse_tool_call(
+            "plan_mission",
+            &json!({"goal": "빈 단계 미션", "steps": []}),
+        )
+        .expect("plan with empty steps");
+        assert_eq!(
+            plan_empty_steps,
+            HubBotAction::PlanMission {
+                title: None,
+                goal: "빈 단계 미션".to_owned(),
+                steps: Some(vec![]),
+                auto_plan: true,
+            }
+        );
+
+        let plan_explicit_auto_with_steps = parse_tool_call(
+            "plan_mission",
+            &json!({
+                "goal": "명시 단계 + 자동 계획",
+                "steps": [{"title": "1단계"}],
+                "auto_plan": true
+            }),
+        )
+        .expect("explicit auto_plan with steps");
+        assert_eq!(
+            plan_explicit_auto_with_steps,
+            HubBotAction::PlanMission {
+                title: None,
+                goal: "명시 단계 + 자동 계획".to_owned(),
+                steps: Some(vec![json!({"title": "1단계"})]),
+                auto_plan: true,
+            }
+        );
+
+        let plan_explicit_false_empty_steps = parse_tool_call(
+            "plan_mission",
+            &json!({"goal": "명시 false", "steps": [], "auto_plan": false}),
+        )
+        .expect("explicit false auto_plan");
+        assert_eq!(
+            plan_explicit_false_empty_steps,
+            HubBotAction::PlanMission {
+                title: None,
+                goal: "명시 false".to_owned(),
+                steps: Some(vec![]),
+                auto_plan: false,
+            }
+        );
+
         let launch =
             parse_tool_call("launch_mission", &json!({"mission_id": 9})).expect("launch_mission");
         assert_eq!(
@@ -9615,5 +9685,78 @@ mod tests {
         assert_eq!(diagnoses[2]["primary_cause"], json!("no_recent_reply"));
         assert_eq!(diagnoses[3]["primary_cause"], json!("unassigned"));
         assert_eq!(diagnoses[4]["primary_cause"], json!("active_working"));
+    }
+
+    #[tokio::test]
+    async fn diagnose_stuck_task_marks_online_idle_assignee_with_fresh_reply_on_track() {
+        let fresh_reply_at = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+        let (client, _server) = client_and_server(move |request| {
+            if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({
+                        "tasks": [
+                            {"id": 8, "title": "정상 진행 업무", "status": "in_progress", "assignees": ["bot-fresh"]}
+                        ],
+                        "counts": {},
+                        "auto_task_enabled": true
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/rooms/task%3A8") {
+                (
+                    200,
+                    json!({
+                        "messages": [
+                            {
+                                "id": 801,
+                                "room_id": "task:8",
+                                "from_id": "bot-fresh",
+                                "text": "방금 배포 로그를 확인했고 후속 작업 중입니다.",
+                                "sent_at": fresh_reply_at,
+                            }
+                        ],
+                        "has_more": false
+                    }),
+                )
+            } else {
+                (404, json!({"ok": false}))
+            }
+        })
+        .await;
+
+        let ctx = BrokerContext {
+            peers: vec![json!({
+                "id": "bot-fresh",
+                "display_name": "프레시봇",
+                "kind": "openbot",
+                "role": "bot",
+                "status": "online",
+                "activity": "idle"
+            })],
+            pending_approvals: vec![],
+            ..BrokerContext::default()
+        };
+        let result = execute_broker_action(
+            &HubBotAction::DiagnoseStuckTask {
+                task_id: Some(8),
+                bot_id: None,
+                query: None,
+            },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(
+            result.data["diagnoses"][0]["primary_cause"],
+            json!("on_track")
+        );
+        assert_eq!(
+            result.data["diagnoses"][0]["causes"],
+            json!(["on_track"]),
+            "fresh assignee activity must not be misclassified as no_recent_reply: {}",
+            result.data
+        );
     }
 }

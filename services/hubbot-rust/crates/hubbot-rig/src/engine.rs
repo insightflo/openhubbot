@@ -44,7 +44,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{JoinHandle, JoinSet};
-use tokio_util::sync::CancellationToken;
+pub use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: usize = 5;
 const MAX_ROUTINE_TOOL_ROUNDS: usize = 8;
@@ -1283,6 +1283,7 @@ pub struct HubBotEngine {
     batch_counter: Arc<AtomicU64>,
     decision_stats: Arc<Mutex<DecisionTelemetry>>,
     routine_scheduler_stats: Arc<Mutex<RoutineSchedulerStats>>,
+    active_routine_claim_tokens: Arc<Mutex<Vec<String>>>,
     last_auth_config: Arc<Mutex<Option<HubBotConfig>>>,
 }
 
@@ -1334,6 +1335,7 @@ impl HubBotEngine {
             batch_counter: Arc::new(AtomicU64::new(1)),
             decision_stats: Arc::new(Mutex::new(DecisionTelemetry::default())),
             routine_scheduler_stats: Arc::new(Mutex::new(RoutineSchedulerStats::default())),
+            active_routine_claim_tokens: Arc::new(Mutex::new(Vec::new())),
             last_auth_config: Arc::new(Mutex::new(None)),
         }
     }
@@ -1415,42 +1417,98 @@ impl HubBotEngine {
         stats.interval_ms = interval_ms;
     }
 
-    /// Execute one Rust-owned routine scheduler tick: claim due routines from
-    /// the broker, execute them sequentially via [`Self::execute_routine_turn`],
-    /// and report each result back to `/api/hubbot/internal/routines/{id}/record-run`.
+    /// Renew every active routine claim lease without starting any new routine.
+    /// The broker treats `max_concurrency=0` as a heartbeat-only claim-due call.
+    pub async fn send_routine_scheduler_heartbeat(&self) -> bool {
+        let active_tokens = lock_mutex(&self.active_routine_claim_tokens).clone();
+        match self.broker.claim_due_routines(0, &active_tokens).await {
+            Ok(_) => {
+                let mut stats = lock_mutex(&self.routine_scheduler_stats);
+                stats.last_error = None;
+                true
+            }
+            Err(error) => {
+                let err_text = error.to_string();
+                tracing::warn!(error = %err_text, "rust routine scheduler heartbeat failed");
+                let mut stats = lock_mutex(&self.routine_scheduler_stats);
+                stats.last_error = Some(err_text);
+                false
+            }
+        }
+    }
+
+    /// Execute one Rust-owned routine scheduler tick. This compatibility
+    /// wrapper is never cancelled; production uses
+    /// [`Self::run_routine_scheduler_tick_with_shutdown`].
     pub async fn run_routine_scheduler_tick(
         &self,
         max_concurrency: usize,
         routine_timeout_ms: u64,
     ) -> usize {
-        let claim = match self.broker.claim_due_routines(max_concurrency).await {
-            Ok(claim) => {
-                let mut stats = lock_mutex(&self.routine_scheduler_stats);
-                stats.ticks = stats.ticks.saturating_add(1);
-                stats.last_tick_at = Some(Utc::now().to_rfc3339());
-                stats.last_error = None;
-                claim
-            }
-            Err(error) => {
-                let err_text = error.to_string();
-                tracing::warn!(error = %err_text, "rust routine scheduler claim-due failed");
-                let mut stats = lock_mutex(&self.routine_scheduler_stats);
-                stats.ticks = stats.ticks.saturating_add(1);
-                stats.last_tick_at = Some(Utc::now().to_rfc3339());
-                stats.last_error = Some(err_text);
-                return 0;
-            }
-        };
+        let shutdown = CancellationToken::new();
+        self.run_routine_scheduler_tick_with_shutdown(
+            max_concurrency,
+            routine_timeout_ms,
+            &shutdown,
+        )
+        .await
+    }
 
-        if claim.mode != "autonomous" || claim.routines.is_empty() {
-            return 0;
+    /// Execute one shutdown-aware scheduler tick. Each routine is claimed
+    /// immediately before it executes (never batch-claimed upfront), so its
+    /// broker-side lease cannot age while an earlier routine is running.
+    pub async fn run_routine_scheduler_tick_with_shutdown(
+        &self,
+        max_concurrency: usize,
+        routine_timeout_ms: u64,
+        shutdown: &CancellationToken,
+    ) -> usize {
+        {
+            let mut stats = lock_mutex(&self.routine_scheduler_stats);
+            stats.ticks = stats.ticks.saturating_add(1);
+            stats.last_tick_at = Some(Utc::now().to_rfc3339());
+            stats.last_error = None;
         }
 
         let mut executed: usize = 0;
-        for routine in claim.routines {
+        let max_runs = max_concurrency.max(1);
+        for _ in 0..max_runs {
+            if shutdown.is_cancelled() {
+                break;
+            }
+            let active_tokens = lock_mutex(&self.active_routine_claim_tokens).clone();
+            let claim = match self.broker.claim_due_routines(1, &active_tokens).await {
+                Ok(claim) => claim,
+                Err(error) => {
+                    let err_text = error.to_string();
+                    tracing::warn!(error = %err_text, "rust routine scheduler claim-due failed");
+                    let mut stats = lock_mutex(&self.routine_scheduler_stats);
+                    stats.last_error = Some(err_text);
+                    break;
+                }
+            };
+
+            if claim.mode != "autonomous" || claim.routines.is_empty() {
+                break;
+            }
+            let Some(routine) = claim.routines.into_iter().next() else {
+                break;
+            };
             let Some(routine_id) = routine.get("id").and_then(Value::as_i64) else {
                 continue;
             };
+            let claim_token = claim
+                .claim_tokens
+                .get(&routine_id.to_string())
+                .cloned()
+                .unwrap_or_default();
+            if !claim_token.is_empty() {
+                let mut active = lock_mutex(&self.active_routine_claim_tokens);
+                if !active.iter().any(|token| token == &claim_token) {
+                    active.push(claim_token.clone());
+                }
+            }
+
             let started_at = Utc::now().timestamp_millis();
             let resp = self
                 .execute_routine_turn(RoutineRunRequest {
@@ -1470,6 +1528,7 @@ impl HubBotEngine {
                 "summary": resp.summary,
                 "started_at": started_at,
                 "finished_at": finished_at,
+                "claim_token": claim_token,
             });
 
             let retry_delays_ms = [500_u64, 1_000_u64];
@@ -1510,6 +1569,9 @@ impl HubBotEngine {
                 }
             }
 
+            if !claim_token.is_empty() {
+                lock_mutex(&self.active_routine_claim_tokens).retain(|token| token != &claim_token);
+            }
             {
                 let mut stats = lock_mutex(&self.routine_scheduler_stats);
                 stats.runs_executed = stats.runs_executed.saturating_add(1);
@@ -1951,6 +2013,12 @@ impl HubBotEngine {
                         continue;
                     }
 
+                    if matches!(action, HubBotAction::PlanMission { .. }) {
+                        // Reserve the single draft slot before dispatch. If the broker
+                        // creates the draft but the response is lost in transit, the
+                        // LLM must not get a second attempt that could duplicate it.
+                        plan_mission_count = plan_mission_count.saturating_add(1);
+                    }
                     let result = execute_broker_action_with_jobs(
                         &action,
                         &self.broker,
@@ -1963,9 +2031,6 @@ impl HubBotEngine {
                         actions.push(routine_action_key(&action));
                         if matches!(action, HubBotAction::SendMessageToBot { .. }) {
                             outreach_count = outreach_count.saturating_add(1);
-                        }
-                        if matches!(action, HubBotAction::PlanMission { .. }) {
-                            plan_mission_count = plan_mission_count.saturating_add(1);
                         }
                     }
                     let rendered = format_tool_result_for_llm(action.tool_name(), &result);
@@ -10050,23 +10115,48 @@ mod tests {
             MockHttpServer::start(|_| (200, openai_response_text("스케줄러 정기 보고 완료"))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
+        let claim_seq = Arc::new(AtomicUsize::new(0));
+        let broker_claim_seq = Arc::clone(&claim_seq);
         let broker = MockHttpServer::start(move |request| {
             match (request.method.as_str(), request.path.as_str()) {
-                ("POST", "/api/hubbot/internal/routines/claim-due") => (
-                    200,
-                    json!({
-                        "ok": true,
-                        "mode": "autonomous",
-                        "routines": [routine_fixture(21, "자동 스케줄 점검", "상태 확인", "changes_only", false)],
-                        "config": {
-                            "provider": "openai",
-                            "auth_type": "api_key",
-                            "model": "test-model",
-                            "base_url": broker_llm_url,
-                            "api_key": "test-scheduler-secret"
-                        }
-                    }),
-                ),
+                ("POST", "/api/hubbot/internal/routines/claim-due") => {
+                    let index = broker_claim_seq.fetch_add(1, Ordering::SeqCst);
+                    if index == 0 {
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "mode": "autonomous",
+                                "routines": [routine_fixture(21, "자동 스케줄 점검", "상태 확인", "changes_only", false)],
+                                "claim_tokens": {"21": "claim-token-21"},
+                                "config": {
+                                    "provider": "openai",
+                                    "auth_type": "api_key",
+                                    "model": "test-model",
+                                    "base_url": broker_llm_url,
+                                    "api_key": "test-scheduler-secret"
+                                }
+                            }),
+                        )
+                    } else {
+                        (
+                            200,
+                            json!({
+                                "ok": true,
+                                "mode": "autonomous",
+                                "routines": [],
+                                "claim_tokens": {},
+                                "config": {
+                                    "provider": "openai",
+                                    "auth_type": "api_key",
+                                    "model": "test-model",
+                                    "base_url": broker_llm_url,
+                                    "api_key": "test-scheduler-secret"
+                                }
+                            }),
+                        )
+                    }
+                }
                 ("GET", "/api/hubbot/internal/context") => (
                     200,
                     json!({"config": {}, "peers": [], "schedules": [], "memories": []}),
@@ -10113,9 +10203,287 @@ mod tests {
         assert_eq!(record_reqs.len(), 1);
         let record_body: Value = serde_json::from_str(&record_reqs[0].body).expect("record body");
         assert_eq!(record_body["trigger"], json!("schedule"));
+        assert_eq!(record_body["claim_token"], json!("claim-token-21"));
         assert_eq!(record_body["status"], json!("ok"));
         assert_eq!(record_body["notified"], json!(true));
         assert!(record_body["started_at"].as_i64().is_some());
         assert!(record_body["finished_at"].as_i64().is_some());
+
+        let claim_positions: Vec<usize> = reqs
+            .iter()
+            .enumerate()
+            .filter_map(|(index, req)| {
+                (req.method == "POST" && req.path == "/api/hubbot/internal/routines/claim-due")
+                    .then_some(index)
+            })
+            .collect();
+        assert_eq!(
+            claim_positions.len(),
+            2,
+            "claim-before-execute must poll serially"
+        );
+        let record_position = reqs
+            .iter()
+            .position(|req| {
+                req.method == "POST" && req.path == "/api/hubbot/internal/routines/21/record-run"
+            })
+            .expect("record-run position");
+        assert!(
+            claim_positions[1] > record_position,
+            "second claim must happen only after first routine was executed and recorded: {reqs:?}"
+        );
+        let first_claim_body: Value =
+            serde_json::from_str(&reqs[claim_positions[0]].body).expect("first claim body");
+        assert_eq!(first_claim_body["max_concurrency"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn plan_mission_slot_is_reserved_before_dispatch_when_response_is_lost() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let llm_step = Arc::clone(&step);
+        let llm = MockHttpServer::start(move |_| {
+            let current = llm_step.fetch_add(1, Ordering::SeqCst);
+            if current == 0 {
+                (
+                    200,
+                    openai_response_tool(&[
+                        ("plan_mission", json!({"goal": "응답 유실 드래프트"})),
+                        ("plan_mission", json!({"goal": "중복 생성 시도 드래프트"})),
+                    ]),
+                )
+            } else {
+                (
+                    200,
+                    openai_response_text("드래프트 생성 결과를 정리했습니다"),
+                )
+            }
+        })
+        .await;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind broker");
+        let addr = listener.local_addr().expect("broker addr");
+        let mission_attempts = Arc::new(AtomicUsize::new(0));
+        let server_mission_attempts = Arc::clone(&mission_attempts);
+        let broker_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let attempts = Arc::clone(&server_mission_attempts);
+                tokio::spawn(async move {
+                    let mut buf = vec![0_u8; 16_384];
+                    let mut raw = Vec::new();
+                    let mut header_end = None;
+                    let mut content_len = 0_usize;
+                    for _ in 0..128 {
+                        let Ok(read) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..read]);
+                        if header_end.is_none() {
+                            header_end = raw.windows(4).position(|window| window == b"\r\n\r\n");
+                            if let Some(end) = header_end {
+                                let headers = String::from_utf8_lossy(&raw[..end]);
+                                content_len = headers
+                                    .lines()
+                                    .find_map(|line| {
+                                        let (name, value) = line.split_once(':')?;
+                                        name.eq_ignore_ascii_case("content-length")
+                                            .then(|| value.trim().parse::<usize>().ok())
+                                            .flatten()
+                                    })
+                                    .unwrap_or(0);
+                            }
+                        }
+                        if let Some(end) = header_end
+                            && raw.len() >= end + 4 + content_len
+                        {
+                            break;
+                        }
+                    }
+                    let Some(end) = header_end else {
+                        return;
+                    };
+                    let head = String::from_utf8_lossy(&raw[..end]).to_string();
+                    let request_line = head.lines().next().unwrap_or_default();
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or_default();
+                    let path = parts.next().unwrap_or_default();
+
+                    if method == "POST" && path == "/api/hubbot/missions" {
+                        attempts.fetch_add(1, Ordering::SeqCst);
+                        // Drop the connection without any HTTP response: the broker may
+                        // already have created the draft, so retrying would duplicate it.
+                        return;
+                    }
+
+                    let response_json = if method == "GET" && path == "/api/hubbot/internal/context"
+                    {
+                        json!({
+                            "config": {},
+                            "peers": [],
+                            "tasks": [],
+                            "rooms": [],
+                            "schedules": [],
+                            "memories": []
+                        })
+                    } else if method == "POST" && path == "/api/hubbot/internal/post" {
+                        json!({"ok": true, "message_id": 810})
+                    } else {
+                        json!({"ok": true})
+                    };
+                    let body = serde_json::to_string(&response_json).expect("response json");
+                    let raw_response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = socket.write_all(raw_response.as_bytes()).await;
+                });
+            }
+        });
+
+        let (engine, _dir) = test_engine(format!("http://{addr}")).await;
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    55,
+                    "응답 유실 방지 루틴",
+                    "미션 드래프트 두 개를 만들어줘",
+                    "changes_only",
+                    true,
+                ),
+                trigger: "schedule".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+        broker_task.abort();
+
+        assert!(resp.ok, "{resp:?}");
+        assert_eq!(
+            mission_attempts.load(Ordering::SeqCst),
+            1,
+            "lost response must reserve the only plan_mission slot and block a duplicate dispatch"
+        );
+        let llm_reqs = llm.requests();
+        assert_eq!(llm_reqs.len(), 2);
+        assert!(
+            llm_reqs[1].body.contains("최대 1건"),
+            "second plan_mission must be rejected by the cap before broker dispatch: {}",
+            llm_reqs[1].body
+        );
+    }
+
+    #[tokio::test]
+    async fn run_routine_scheduler_tick_stops_before_second_claim_when_cancelled() {
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("첫 루틴 완료"))).await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let shutdown = CancellationToken::new();
+        let broker_shutdown = shutdown.clone();
+        let broker = MockHttpServer::start(move |request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/internal/routines/claim-due") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mode": "autonomous",
+                        "routines": [routine_fixture(41, "취소 직전 루틴", "점검", "changes_only", false)],
+                        "claim_tokens": {"41": "claim-token-41"},
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": "test-scheduler-secret"
+                        }
+                    }),
+                ),
+                ("GET", "/api/hubbot/internal/context") => (
+                    200,
+                    json!({"config": {}, "peers": [], "schedules": [], "memories": []}),
+                ),
+                ("POST", "/api/hubbot/internal/post") => {
+                    (200, json!({"ok": true, "message_id": 741}))
+                }
+                ("POST", "/api/hubbot/internal/routines/41/record-run") => {
+                    broker_shutdown.cancel();
+                    (
+                        200,
+                        json!({"ok": true, "routine": {"id": 41}, "run": {"status": "ok"}}),
+                    )
+                }
+                _ => (404, json!({"ok": false})),
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let executed = engine
+            .run_routine_scheduler_tick_with_shutdown(2, 60_000, &shutdown)
+            .await;
+        assert_eq!(executed, 1);
+        let reqs = broker.requests();
+        assert_eq!(
+            reqs.iter()
+                .filter(|req| req.method == "POST"
+                    && req.path == "/api/hubbot/internal/routines/claim-due")
+                .count(),
+            1,
+            "cancellation after the first record-run must prevent a second claim"
+        );
+        assert_eq!(
+            reqs.iter()
+                .filter(|req| req.method == "POST"
+                    && req.path == "/api/hubbot/internal/routines/41/record-run")
+                .count(),
+            1,
+            "the already claimed routine must still finish and record cleanly"
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming() {
+        let broker = MockHttpServer::start(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/internal/routines/claim-due") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mode": "autonomous",
+                        "routines": [],
+                        "claim_tokens": {},
+                        "config": {}
+                    }),
+                ),
+                _ => (404, json!({"ok": false})),
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        engine
+            .active_routine_claim_tokens
+            .lock()
+            .expect("active claim tokens")
+            .push("active-claim-token".to_owned());
+
+        assert!(engine.send_routine_scheduler_heartbeat().await);
+        let reqs = broker.requests();
+        assert_eq!(reqs.len(), 1);
+        let body: Value = serde_json::from_str(&reqs[0].body).expect("heartbeat body");
+        assert_eq!(body["max_concurrency"], json!(0));
+        assert_eq!(
+            body["renew_claim_tokens"],
+            json!(["active-claim-token"]),
+            "heartbeat must renew active leases without claiming new routines"
+        );
+        assert_eq!(engine.routine_scheduler_stats().ticks, 0);
     }
 }
