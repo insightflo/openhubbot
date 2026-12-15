@@ -3001,9 +3001,9 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-bot-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:700}
 .sched-bot-meta{font-size:11px;color:var(--sched-muted)}
 .sched-bot-count{margin-left:auto;display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:24px;padding:0 6px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:750;color:var(--sched-soft);flex:0 0 auto}
-.sched-bot-load{order:10;flex:1 0 100%;display:flex;align-items:center;gap:4px;min-width:0;margin-top:1px;font-size:10px;font-weight:700;line-height:1.35;color:var(--sched-muted);font-variant-numeric:tabular-nums}
-.sched-bot-load-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sched-bot-overlap-pill{display:inline-flex;align-items:center;justify-content:center;flex:0 0 auto;padding:1px 5px;border-radius:999px;border:1px solid var(--sched-danger);background:var(--sched-danger-bg);color:var(--sched-danger);font-size:9.5px;font-weight:800;line-height:1.25;white-space:nowrap}
+.sched-bot-load{order:10;flex:1 0 100%;display:flex;align-items:flex-start;flex-wrap:wrap;gap:4px;min-width:0;margin-top:1px;font-size:10px;font-weight:700;line-height:1.35;color:var(--sched-muted);font-variant-numeric:tabular-nums}
+.sched-bot-load-text{flex:1 1 100%;min-width:0;white-space:normal;overflow-wrap:anywhere}
+.sched-bot-overlap-pill{display:inline-flex;align-items:center;justify-content:center;flex:0 1 auto;min-width:0;padding:1px 5px;border-radius:999px;border:1px solid var(--sched-danger);background:var(--sched-danger-bg);color:var(--sched-danger);font-size:9.5px;font-weight:800;line-height:1.25;white-space:normal;overflow-wrap:anywhere}
 .sched-grid{position:relative;grid-column:2;grid-row:2;min-height:100%}
 .sched-grid-row{position:relative;min-height:74px;border-bottom:1px solid var(--sched-grid-line)}
 .sched-grid-row.is-workhour{background:var(--sched-work-tint)}
@@ -37248,8 +37248,11 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
  if (gridEl) gridEl.replaceChildren();
  const totalSpan = Math.max(1, rangeEndMs - rangeStartMs);
  let renderedCards = 0;
+ const rowPairs = [];
  for (const bot of sortedBots) {
   const botId = String(bot.id);
+  let railRowEl = null;
+  let gridRowEl = null;
   const botItems = packedByBot.get(botId) || [];
   let weekBuckets = null;
   let rowHeight = MIN_ROW_HEIGHT;
@@ -37281,7 +37284,8 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
    const row = doc.createElement('div');
    row.className = 'sched-bot-row';
    row.setAttribute('data-bot-id', botId);
-   row.style.height = rowHeight + 'px';
+   row.style.minHeight = rowHeight + 'px';
+   railRowEl = row;
    const dot = doc.createElement('span');
    dot.className = 'sched-status-dot';
    dot.setAttribute('aria-hidden', 'true');
@@ -37336,6 +37340,7 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
    gridRow.className = 'sched-grid-row';
    gridRow.setAttribute('data-bot-id', botId);
    gridRow.style.height = rowHeight + 'px';
+   gridRowEl = gridRow;
    const slotTrack = doc.createElement('div');
    slotTrack.className = 'sched-slot-track';
    slotTrack.style.position = 'absolute';
@@ -37429,6 +37434,16 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
    }
    gridEl.appendChild(gridRow);
   }
+  if (railRowEl && gridRowEl) rowPairs.push({ rail: railRowEl, grid: gridRowEl, baseHeight: rowHeight });
+ }
+ for (const pair of rowPairs) {
+  pair.rail.style.height = 'auto';
+  const railRect = typeof pair.rail.getBoundingClientRect === 'function' ? pair.rail.getBoundingClientRect() : null;
+  const railRectHeight = railRect && Number.isFinite(railRect.height) ? railRect.height : 0;
+  const railScrollHeight = Number(pair.rail.scrollHeight) || 0;
+  const syncedHeight = Math.max(pair.baseHeight, Math.ceil(railRectHeight), Math.ceil(railScrollHeight + 1));
+  pair.rail.style.height = syncedHeight + 'px';
+  pair.grid.style.height = syncedHeight + 'px';
  }
  if (nowLineEl) {
   if (nowMs >= rangeStartMs && nowMs < rangeEndMs) {
@@ -37948,6 +37963,8 @@ async function syncTaskScheduleIndex(summary) {
  idx.byTaskId = new Map();
  try {
   const allRows = [];
+  const collected = new Set();
+  let advertisedCount = NaN;
   let cursor = null;
   let hasMore = true;
   let pages = 0;
@@ -37961,8 +37978,15 @@ async function syncTaskScheduleIndex(summary) {
    const resp = await api('/api/schedules?' + qs.toString());
    if (idx.requestGen !== gen) return idx;
    if (!resp || resp.ok === false || !Array.isArray(resp.schedules)) throw new Error('schedule index response invalid');
+   if (typeof resp.has_more !== 'boolean') throw new Error('schedule index has_more invalid');
+   const pageTotal = Number(resp.counts && resp.counts.total);
+   if (Number.isFinite(pageTotal)) advertisedCount = pageTotal;
    allRows.push(...resp.schedules);
-   hasMore = resp.has_more === true;
+   for (const row of resp.schedules) {
+    const scheduleId = Number(row && row.id);
+    if (Number.isInteger(scheduleId) && scheduleId > 0) collected.add(scheduleId);
+   }
+   hasMore = resp.has_more;
    cursor = resp.next_cursor && typeof resp.next_cursor === 'object' ? resp.next_cursor : null;
    if (hasMore && (!cursor || !cursor.after_scheduled_at || !Number.isInteger(Number(cursor.after_id)) || Number(cursor.after_id) <= 0)) {
     throw new Error('schedule index cursor invalid');
@@ -37970,6 +37994,10 @@ async function syncTaskScheduleIndex(summary) {
   }
   if (hasMore) throw new Error('schedule index pagination limit exceeded');
   if (idx.requestGen !== gen) return idx;
+  const expectedCount = Number.isFinite(advertisedCount) ? advertisedCount : total;
+  if (!Number.isInteger(expectedCount) || expectedCount < 0 || collected.size !== expectedCount) {
+   throw new Error('schedule index row count mismatch');
+  }
   const byTaskId = new Map();
   for (const row of allRows) {
    if (!row || row.task_id == null) continue;
@@ -38020,9 +38048,9 @@ function scheduleTzWallToUtcMs(year, month, day, hour, minute, tz) {
  return step1 - (asUtc2 - guess);
 }
 
-function scheduleQueryWindow() {
+function scheduleQueryWindow(tzOverride) {
  const st = getScheduleState();
- const tz = st.timezone || 'Asia/Seoul';
+ const tz = tzOverride || st.timezone || 'Asia/Seoul';
  const baseMs = st.anchorDate instanceof Date ? st.anchorDate.getTime() : Date.now();
  const p = scheduleTzParts(baseMs, tz);
  if (st.viewMode === 'week') {
@@ -38635,45 +38663,79 @@ function renderScheduleView() {
 
 async function loadSchedules(opts = {}) {
  const st = getScheduleState();
- if (st.loading && opts.silent) return;
  st.loading = true;
  st.isComplete = false;
  st.loadRequestGen = (Number(st.loadRequestGen) || 0) + 1;
  const gen = st.loadRequestGen;
+ if (scheduleOpen) renderScheduleView();
  try {
-  const win = scheduleQueryWindow();
-  const allRows = [];
-  let firstResp = null;
-  let cursor = null;
-  let hasMore = true;
-  let pages = 0;
-  while (hasMore && pages < 200) {
-   pages += 1;
-   const qs = new URLSearchParams({ from: win.from, to: win.to, paginate: '1', limit: '500' });
-   if (cursor) {
-    qs.set('after_scheduled_at', cursor.after_scheduled_at);
-    qs.set('after_id', String(cursor.after_id));
+  const drainWindow = async win => {
+   const allRows = [];
+   const collected = new Set();
+   let firstResp = null;
+   let advertisedCount = NaN;
+   let cursor = null;
+   let hasMore = true;
+   let pages = 0;
+   while (hasMore && pages < 200) {
+    pages += 1;
+    const qs = new URLSearchParams({ from: win.from, to: win.to, paginate: '1', limit: '500' });
+    if (st.statusFilter && st.statusFilter !== 'all') qs.set('status', st.statusFilter);
+    if (cursor) {
+     qs.set('after_scheduled_at', cursor.after_scheduled_at);
+     qs.set('after_id', String(cursor.after_id));
+    }
+    const resp = await api('/api/schedules?' + qs.toString());
+    if (st.loadRequestGen !== gen) return null;
+    if (!resp || resp.ok === false || !Array.isArray(resp.schedules)) throw new Error('schedule window response invalid');
+    if (typeof resp.has_more !== 'boolean') throw new Error('schedule window has_more invalid');
+    if (!firstResp) firstResp = resp;
+    const pageTotal = Number(resp.counts && resp.counts.total);
+    if (Number.isFinite(pageTotal)) advertisedCount = pageTotal;
+    allRows.push(...resp.schedules);
+    for (const row of resp.schedules) {
+     const scheduleId = Number(row && row.id);
+     if (Number.isInteger(scheduleId) && scheduleId > 0) collected.add(scheduleId);
+    }
+    hasMore = resp.has_more;
+    cursor = resp.next_cursor && typeof resp.next_cursor === 'object' ? resp.next_cursor : null;
+    if (hasMore && (!cursor || !cursor.after_scheduled_at || !Number.isInteger(Number(cursor.after_id)) || Number(cursor.after_id) <= 0)) {
+     throw new Error('schedule window cursor invalid');
+    }
    }
-   const resp = await api('/api/schedules?' + qs.toString());
-   if (st.loadRequestGen !== gen) return;
-   if (!resp || resp.ok === false || !Array.isArray(resp.schedules)) throw new Error('schedule window response invalid');
-   if (!firstResp) firstResp = resp;
-   allRows.push(...resp.schedules);
-   hasMore = resp.has_more === true;
-   cursor = resp.next_cursor && typeof resp.next_cursor === 'object' ? resp.next_cursor : null;
-   if (hasMore && (!cursor || !cursor.after_scheduled_at || !Number.isInteger(Number(cursor.after_id)) || Number(cursor.after_id) <= 0)) {
-    throw new Error('schedule window cursor invalid');
+   if (hasMore) throw new Error('schedule window pagination limit exceeded');
+   return { allRows, firstResp, collected, advertisedCount };
+  };
+  let windowTz = st.timezone || 'Asia/Seoul';
+  let win = scheduleQueryWindow(windowTz);
+  let tzRetried = false;
+  let drained = null;
+  for (;;) {
+   drained = await drainWindow(win);
+   if (!drained || st.loadRequestGen !== gen) return;
+   const responseTz = drained.firstResp && typeof drained.firstResp.timezone === 'string' && drained.firstResp.timezone.trim()
+    ? drained.firstResp.timezone
+    : '';
+   if (!tzRetried && responseTz && responseTz !== windowTz) {
+    tzRetried = true;
+    windowTz = responseTz;
+    win = scheduleQueryWindow(responseTz);
+    continue;
    }
+   break;
   }
-  if (hasMore) throw new Error('schedule window pagination limit exceeded');
-  if (st.loadRequestGen !== gen) return;
-  const resp = firstResp || { ok: true, schedules: [], bots: [], counts: null, themes: [] };
-  st.timezone = resp.timezone || st.timezone || 'Asia/Seoul';
-  st.schedules = allRows;
+  const resp = drained.firstResp || { ok: true, schedules: [], bots: [], counts: null, themes: [] };
+  const counts = resp.counts && typeof resp.counts === 'object' ? resp.counts : null;
+  if (!counts) throw new Error('schedule window counts invalid');
+  const statusKey = String(st.statusFilter || 'all').trim().toLowerCase() || 'all';
+  const expectedWindowCount = statusKey !== 'all' ? Number(counts[statusKey]) : Number(counts.total);
+  if (!Number.isInteger(expectedWindowCount) || expectedWindowCount < 0 || drained.collected.size !== expectedWindowCount) {
+   throw new Error('schedule window row count mismatch');
+  }
+  st.timezone = resp.timezone || windowTz || st.timezone || 'Asia/Seoul';
+  st.schedules = drained.allRows;
   st.bots = Array.isArray(resp.bots) ? resp.bots : [];
-  st.counts = resp.counts && typeof resp.counts === 'object'
-   ? resp.counts
-   : { all: st.schedules.length, pending: 0, done: 0, hold: 0, deferred: 0 };
+  st.counts = counts;
   st.themes = Array.isArray(resp.themes) ? resp.themes : [];
   st.isComplete = true;
   updateSchedulePendingBadge(st.counts.pending);
@@ -38689,7 +38751,10 @@ async function loadSchedules(opts = {}) {
    }
   }
  } catch (err) {
-  if (st.loadRequestGen === gen) st.isComplete = false;
+  if (st.loadRequestGen === gen) {
+   st.isComplete = false;
+   if (scheduleOpen) renderScheduleView();
+  }
   if (!opts.silent && typeof showToast === 'function') {
    showToast(t('일정을 불러오지 못했습니다: ', 'Failed to load schedules: ') + String(err && err.message ? err.message : err), 'error');
   }

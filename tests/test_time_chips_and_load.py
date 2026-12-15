@@ -269,6 +269,9 @@ class BrokerPaginationAndCrossTaskDedupTests(schedule_base.BotScheduleTestCase):
         cases = (
             f"paginate=1&after_scheduled_at={valid_time}",
             "paginate=1&after_id=1",
+            "paginate=1&after_id=",
+            "paginate=1&after_scheduled_at=",
+            "paginate=1&after_scheduled_at=&after_id=",
             f"paginate=1&after_scheduled_at=not-a-date&after_id={row['id']}",
             f"paginate=1&after_scheduled_at={valid_time}&after_id=0",
             f"paginate=1&after_scheduled_at={valid_time}&after_id=abc",
@@ -277,6 +280,11 @@ class BrokerPaginationAndCrossTaskDedupTests(schedule_base.BotScheduleTestCase):
             with self.subTest(query=query):
                 status, payload = self.request("GET", f"/api/schedules?{query}")
                 self.assertEqual(status, 400, payload)
+        for query in ("after_id=", "after_scheduled_at=", "after_scheduled_at=&after_id="):
+            with self.subTest(query=query, mode="legacy"):
+                status, payload = self.request("GET", f"/api/schedules?{query}")
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(set(payload.keys()), LEGACY_KEYS)
 
     def test_cross_task_dedup_a_b_b_and_unlinked_retry(self) -> None:
         bot_id = self.create_peer("CrossTaskBot")
@@ -440,13 +448,15 @@ class StaticContractTests(unittest.TestCase):
 
     def test_timeline_load_layout_css_and_static_ordering_contract(self) -> None:
         self.assertIn(".sched-bot-load{order:10;flex:1 0 100%", self.css)
-        self.assertIn(".sched-bot-load-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}", self.css)
+        self.assertIn(".sched-bot-load-text{flex:1 1 100%;min-width:0;white-space:normal;overflow-wrap:anywhere}", self.css)
         self.assertIn(".sched-bot-overlap-pill", self.css)
         self.assertIn(".sched-agenda-load-strip", self.css)
         self.assertIn(".sched-agenda-load-item", self.css)
         self.assertIn("rowHeight += 22", self.timeline_fn)
-        self.assertIn("row.style.height = rowHeight + 'px'", self.timeline_fn)
+        self.assertIn("row.style.minHeight = rowHeight + 'px'", self.timeline_fn)
         self.assertIn("gridRow.style.height = rowHeight + 'px'", self.timeline_fn)
+        self.assertIn("getBoundingClientRect", self.timeline_fn)
+        self.assertIn("pair.grid.style.height = syncedHeight + 'px'", self.timeline_fn)
         self.assertIn("computeBotScheduleLoad", self.timeline_fn)
         self.assertIn("const loadComplete = st.isComplete !== false", self.timeline_fn)
         self.assertIn("_t('확인 중…', 'Checking…')", self.timeline_fn)
@@ -618,8 +628,8 @@ out.zero = { status: idx0.status, size: idx0.byTaskId.size, calls: calls.length,
 const schedA = { id: 1, task_id: 7, status: 'pending', scheduled_at: '2027-01-15T15:00:00.000Z', duration_min: 60 };
 const schedB = { id: 2, task_id: 8, status: 'pending', scheduled_at: '2027-01-15T16:00:00.000Z', duration_min: 30 };
 queue = [
- { ok: true, schedules: [schedA], has_more: true, next_cursor: { after_scheduled_at: schedA.scheduled_at, after_id: 1 } },
- { ok: true, schedules: [schedB], has_more: false, next_cursor: null },
+ { ok: true, schedules: [schedA], counts: { total: 2 }, has_more: true, next_cursor: { after_scheduled_at: schedA.scheduled_at, after_id: 1 } },
+ { ok: true, schedules: [schedB], counts: { total: 2 }, has_more: false, next_cursor: null },
 ];
 const beforeCalls = calls.length;
 const ready = await syncTaskScheduleIndex({ total: 2, pending: 2, updated_at: 'u1' });
@@ -639,9 +649,9 @@ queue = [];
 const staleStart = calls.length;
 const pA = syncTaskScheduleIndex({ total: 3, pending: 3, updated_at: 'stale-A' });
 const pB = syncTaskScheduleIndex({ total: 4, pending: 4, updated_at: 'fresh-B' });
-pending[0]({ ok: true, schedules: [{ id: 90, task_id: 90, status: 'pending', scheduled_at: '2027-01-15T01:00:00.000Z' }], has_more: false, next_cursor: null });
+pending[0]({ ok: true, schedules: [90, 901, 902].map(id => ({ id, task_id: id, status: 'pending', scheduled_at: '2027-01-15T01:00:00.000Z' })), counts: { total: 3 }, has_more: false, next_cursor: null });
 await pA;
-pending[1]({ ok: true, schedules: [{ id: 91, task_id: 91, status: 'pending', scheduled_at: '2027-01-15T02:00:00.000Z' }], has_more: false, next_cursor: null });
+pending[1]({ ok: true, schedules: [91, 911, 912, 913].map(id => ({ id, task_id: id, status: 'pending', scheduled_at: '2027-01-15T02:00:00.000Z' })), counts: { total: 4 }, has_more: false, next_cursor: null });
 await pB;
 const idxAfterStale = getTaskScheduleIndexState();
 out.stale = {
@@ -650,6 +660,16 @@ out.stale = {
  tasks: Array.from(idxAfterStale.byTaskId.keys()),
  calls: calls.slice(staleStart),
 };
+queue = [
+ { ok: true, schedules: [{ id: 31, task_id: 31, status: 'pending', scheduled_at: '2027-01-15T03:00:00.000Z' }], counts: { total: 1 }, next_cursor: null },
+];
+await syncTaskScheduleIndex({ total: 1, pending: 1, updated_at: 'missing-has-more' });
+out.missingHasMore = { status: getTaskScheduleIndexState().status, key: getTaskScheduleIndexState().key };
+queue = [
+ { ok: true, schedules: [{ id: 32, task_id: 32, status: 'pending', scheduled_at: '2027-01-15T04:00:00.000Z' }], counts: { total: 2 }, has_more: false, next_cursor: null },
+];
+await syncTaskScheduleIndex({ total: 1, pending: 1, updated_at: 'count-mismatch' });
+out.countMismatch = { status: getTaskScheduleIndexState().status, key: getTaskScheduleIndexState().key };
 failNext = true;
 await syncTaskScheduleIndex({ total: 5, pending: 5, updated_at: 'err' });
 out.error = { status: getTaskScheduleIndexState().status, key: getTaskScheduleIndexState().key };
@@ -678,7 +698,9 @@ console.log(JSON.stringify(out));
         self.assertEqual(out["repeatAddedCalls"], 0)
         self.assertEqual(out["stale"]["key"], "4:fresh-B")
         self.assertEqual(out["stale"]["status"], "ready")
-        self.assertEqual(out["stale"]["tasks"], [91])
+        self.assertEqual(out["stale"]["tasks"], [91, 911, 912, 913])
+        self.assertEqual(out["missingHasMore"], {"status": "error", "key": "1:missing-has-more"})
+        self.assertEqual(out["countMismatch"], {"status": "error", "key": "1:count-mismatch"})
         self.assertEqual(out["error"]["status"], "error")
         self.assertEqual(out["error"]["key"], "5:err")
         self.assertGreaterEqual(out["renderCount"], 3)
@@ -978,7 +1000,53 @@ await pOld;
 pending[1]({ ok: true, schedules: [{ id: 202 }], bots: [], counts: { total: 1 }, themes: [], has_more: false, next_cursor: null });
 await pNew;
 const stale = { ids: getScheduleState().schedules.map(row => row.id), isComplete: getScheduleState().isComplete, calls: calls.length };
-console.log(JSON.stringify({ success, partial, stale }));
+_scheduleStateStore = null;
+calls.length = 0;
+pending = [];
+queue = [
+ { ok: true, timezone: 'Asia/Seoul', schedules: [], bots: [], counts: { total: 0, pending: 0 }, themes: [], next_cursor: null },
+];
+const stMissing = getScheduleState();
+stMissing.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+stMissing.timezone = 'Asia/Seoul';
+await loadSchedules();
+const missingHasMore = { isComplete: getScheduleState().isComplete, rows: getScheduleState().schedules.length, calls: calls.length };
+_scheduleStateStore = null;
+calls.length = 0;
+pending = [];
+queue = [
+ { ok: true, timezone: 'Asia/Seoul', schedules: [], bots: [], counts: { total: 2, pending: 2 }, themes: [], has_more: false, next_cursor: null },
+];
+const stMismatch = getScheduleState();
+stMismatch.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+stMismatch.timezone = 'Asia/Seoul';
+await loadSchedules();
+const countMismatch = { isComplete: getScheduleState().isComplete, rows: getScheduleState().schedules.length, calls: calls.length };
+_scheduleStateStore = null;
+calls.length = 0;
+pending = [];
+const tzRow = { id: 77, bot_id: 'b', scheduled_at: '2027-01-16T20:00:00.000Z', duration_min: 60, status: 'pending' };
+queue = [
+ { ok: true, timezone: 'UTC', schedules: [], bots: [{ id: 'b' }], counts: { total: 0, pending: 0 }, themes: [], has_more: false, next_cursor: null },
+ { ok: true, timezone: 'UTC', schedules: [tzRow], bots: [{ id: 'b' }], counts: { total: 1, pending: 1 }, themes: [], has_more: false, next_cursor: null },
+];
+const stTz = getScheduleState();
+stTz.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+stTz.timezone = 'Asia/Seoul';
+await loadSchedules();
+const qp0 = new URLSearchParams(calls[0].split('?')[1]);
+const qp1 = new URLSearchParams(calls[1].split('?')[1]);
+const tzRedrain = {
+ calls: calls.length,
+ firstFrom: qp0.get('from'),
+ firstTo: qp0.get('to'),
+ secondFrom: qp1.get('from'),
+ secondTo: qp1.get('to'),
+ ids: getScheduleState().schedules.map(row => row.id),
+ timezone: getScheduleState().timezone,
+ isComplete: getScheduleState().isComplete,
+};
+console.log(JSON.stringify({ success, partial, stale, missingHasMore, countMismatch, tzRedrain }));
 """
         parts = [prelude]
         for name in names:
@@ -1005,6 +1073,83 @@ console.log(JSON.stringify({ success, partial, stale }));
         self.assertIn("after_id=1", success["calls"][1])
         self.assertEqual(out["partial"], {"isComplete": False, "rows": 0, "calls": 2})
         self.assertEqual(out["stale"], {"ids": [202], "isComplete": True, "calls": 2})
+        self.assertEqual(out["missingHasMore"], {"isComplete": False, "rows": 0, "calls": 1})
+        self.assertEqual(out["countMismatch"], {"isComplete": False, "rows": 0, "calls": 1})
+        tz = out["tzRedrain"]
+        self.assertEqual(tz["calls"], 2)
+        self.assertEqual(tz["firstFrom"], "2027-01-13T15:00:00.000Z")
+        self.assertEqual(tz["firstTo"], "2027-01-16T15:00:00.000Z")
+        self.assertEqual(tz["secondFrom"], "2027-01-14T00:00:00.000Z")
+        self.assertEqual(tz["secondTo"], "2027-01-17T00:00:00.000Z")
+        self.assertEqual(tz["ids"], [77])
+        self.assertEqual(tz["timezone"], "UTC")
+        self.assertTrue(tz["isComplete"])
+
+    def test_zero_total_snapshot_supersedes_in_flight_stale_window_response(self) -> None:
+        names = (
+            "getScheduleState",
+            "getTaskScheduleIndexState",
+            "scheduleTzParts",
+            "scheduleTzWallToUtcMs",
+            "scheduleQueryWindow",
+            "loadSchedules",
+            "onScheduleSnapshotUpdate",
+        )
+        prelude = r"""
+var _scheduleStateStore = null;
+var scheduleOpen = true;
+const t = (ko, en) => ko;
+function updateSchedulePendingBadge() {}
+function renderScheduleView() {}
+function showToast() {}
+function syncTaskScheduleIndex() {}
+function $(id) { return null; }
+function setScheduleScrollLeft() {}
+function updateScheduleRangeLabelFromScroll() {}
+function autoScrollScheduleDayView() {}
+function requestAnimationFrame() {}
+"""
+        body = r"""
+const calls = [];
+const pending = [];
+async function api(path) {
+ calls.push(path);
+ return await new Promise(resolve => pending.push(resolve));
+}
+const st = getScheduleState();
+st.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+st.timezone = 'Asia/Seoul';
+const staleRow = { id: 55, bot_id: 'b', scheduled_at: '2027-01-15T01:00:00.000Z', duration_min: 60, status: 'pending' };
+const zeroSummary = { total: 0, pending: 0, done: 0, hold: 0, deferred: 0, updated_at: 'zero-1' };
+const pOld = loadSchedules();
+onScheduleSnapshotUpdate({ schedules_summary: zeroSummary });
+const callsAfterSnapshot = calls.length;
+pending[0]({ ok: true, timezone: 'Asia/Seoul', schedules: [staleRow], bots: [{ id: 'b' }], counts: { total: 1, pending: 1 }, themes: [], has_more: false, next_cursor: null });
+await pOld;
+onScheduleSnapshotUpdate({ schedules_summary: zeroSummary });
+const callsAfterRepeat = calls.length;
+pending[1]({ ok: true, timezone: 'Asia/Seoul', schedules: [], bots: [{ id: 'b' }], counts: { total: 0, pending: 0 }, themes: [], has_more: false, next_cursor: null });
+await new Promise(resolve => setTimeout(resolve, 10));
+console.log(JSON.stringify({
+ callsAfterSnapshot,
+ callsAfterRepeat,
+ calls: calls.length,
+ ids: getScheduleState().schedules.map(row => row.id),
+ isComplete: getScheduleState().isComplete,
+ counts: getScheduleState().counts,
+}));
+"""
+        parts = [prelude]
+        for name in names:
+            parts.append(_extract_top_level_function(self.html, name))
+        parts.append(body)
+        out = _run_bun_json("\n\n".join(parts))
+        self.assertEqual(out["callsAfterSnapshot"], 2)
+        self.assertEqual(out["callsAfterRepeat"], 2)
+        self.assertEqual(out["calls"], 2)
+        self.assertEqual(out["ids"], [])
+        self.assertTrue(out["isComplete"])
+        self.assertEqual(out["counts"]["total"], 0)
 
 
 class RenderedLoadDomTests(unittest.TestCase):
@@ -1148,6 +1293,75 @@ console.log(JSON.stringify({
         self.assertFalse(out["empty"]["stripExists"])
         self.assertEqual(out["empty"]["renderedCards"], 0)
 
+    def test_populated_timeline_removes_free_badge_when_refresh_fails(self) -> None:
+        names = (
+            "getScheduleState",
+            "scheduleTzParts",
+            "scheduleTzWallToUtcMs",
+            "scheduleQueryWindow",
+            "packScheduleLanes",
+            "filterScheduleItems",
+            "computeBotScheduleLoad",
+            "buildScheduleCardElement",
+            "renderScheduleTimelineGrid",
+            "renderScheduleAgendaList",
+            "updateScheduleActiveBotsToggle",
+            "renderScheduleView",
+            "loadSchedules",
+        )
+        prelude = r"""
+var _scheduleStateStore = null;
+var scheduleOpen = true;
+const t = (ko, en) => ko;
+function updateSchedulePendingBadge() {}
+function updateScheduleToolbarUi() {}
+function showToast() {}
+function $(id) { return document.getElementById(id); }
+function setScheduleScrollLeft() {}
+function updateScheduleRangeLabelFromScroll() {}
+function autoScrollScheduleDayView() {}
+function requestAnimationFrame() {}
+function openScheduleInspector() {}
+function openScheduleEditDialog() {}
+function openHubBotWithSchedulePrompt() {}
+"""
+        body = r"""
+const calls = [];
+let queue = [];
+async function api(path) {
+ calls.push(path);
+ return queue.shift();
+}
+const st = getScheduleState();
+st.anchorDate = new Date('2027-01-15T12:00:00.000Z');
+st.timezone = 'Asia/Seoul';
+queue = [
+ { ok: true, timezone: 'Asia/Seoul', schedules: [], bots: [{ id: 'alpha', alias: 'Alpha Bot', status: 'online', role: 'bot' }], counts: { total: 0, pending: 0 }, themes: [], has_more: false, next_cursor: null },
+];
+await loadSchedules();
+const firstTextEl = document.querySelector('.sched-bot-load-text');
+const row1 = { id: 1, bot_id: 'alpha', theme: 'ops', title: 'one', scheduled_at: '2027-01-15T01:00:00.000Z', duration_min: 60, status: 'pending' };
+queue = [
+ { ok: true, timezone: 'Asia/Seoul', schedules: [row1], bots: [{ id: 'alpha', alias: 'Alpha Bot', status: 'online', role: 'bot' }], counts: { total: 2, pending: 2 }, themes: [], has_more: true, next_cursor: { after_scheduled_at: row1.scheduled_at, after_id: 1 } },
+ Promise.reject(new Error('page two failed')),
+];
+await loadSchedules();
+const failedTextEl = document.querySelector('.sched-bot-load-text');
+console.log(JSON.stringify({
+ initialText: firstTextEl && firstTextEl.textContent,
+ initialComplete: true,
+ failedText: failedTextEl && failedTextEl.textContent,
+ failedComplete: getScheduleState().isComplete,
+ calls: calls.length,
+}));
+"""
+        out = _run_bun_json(_build_linkedom_harness(self.html, names, body, prelude=prelude, markup=True))
+        self.assertEqual(out["initialText"], "여유")
+        self.assertEqual(out["failedText"], "확인 중…")
+        self.assertNotIn("여유", out["failedText"])
+        self.assertFalse(out["failedComplete"])
+        self.assertEqual(out["calls"], 3)
+
 
 class BrowserLayoutVerificationTests(unittest.TestCase):
     """Real-Chrome viewport checks at 360px and 760px using a same-origin sized iframe."""
@@ -1210,8 +1424,9 @@ function measureTimeline(lang) {
  const rail = document.querySelector('.sched-bot-row[data-bot-id="alpha"]');
  const grid = document.querySelector('.sched-grid-row[data-bot-id="alpha"]');
  const load = rail && rail.querySelector('.sched-bot-load');
+ const loadText = rail && rail.querySelector('.sched-bot-load-text');
  const name = rail && rail.querySelector('.sched-bot-name');
- if (!rail || !grid || !load || !name) throw new Error('timeline load rail missing');
+ if (!rail || !grid || !load || !loadText || !name) throw new Error('timeline load rail missing');
  const rr = rail.getBoundingClientRect();
  const gr = grid.getBoundingClientRect();
  const lr = load.getBoundingClientRect();
@@ -1220,7 +1435,10 @@ function measureTimeline(lang) {
   innerWidth,
   railHeight: rr.height,
   gridHeight: gr.height,
+  topDelta: Math.abs(rr.top - gr.top),
   heightDelta: Math.abs(rr.height - gr.height),
+  textClientWidth: loadText.clientWidth,
+  textScrollWidth: loadText.scrollWidth,
   secondRow: lr.top > nr.top,
   loadInside: lr.right <= rr.right + 0.7 && lr.bottom <= rr.bottom + 0.7,
   loadWidth: lr.width,
@@ -1323,7 +1541,9 @@ f.addEventListener('load', () => {{
                         self.assertEqual(item["innerWidth"], width)
                         self.assertGreater(item["railHeight"], 40)
                         self.assertGreater(item["gridHeight"], 40)
+                        self.assertLessEqual(item["topDelta"], 0.75)
                         self.assertLessEqual(item["heightDelta"], 0.75)
+                        self.assertLessEqual(item["textScrollWidth"], item["textClientWidth"] + 1)
                         self.assertTrue(item["secondRow"])
                         self.assertTrue(item["loadInside"])
                         self.assertGreater(item["loadWidth"], 20)

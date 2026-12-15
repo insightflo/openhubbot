@@ -9389,18 +9389,27 @@ function queryBotSchedules(input: {
   paginate?: unknown;
   after_scheduled_at?: unknown;
   after_id?: unknown;
+  after_scheduled_at_present?: unknown;
+  after_id_present?: unknown;
 }): Record<string, unknown> {
   const paginate = input.paginate === "1" || input.paginate === 1 || input.paginate === true;
   let afterScheduledAt: string | null = null;
   let afterScheduledAtMs: number | null = null;
   let afterId: number | null = null;
   if (paginate) {
-    const hasAfterScheduledAt = input.after_scheduled_at !== undefined && input.after_scheduled_at !== null && String(input.after_scheduled_at).trim() !== "";
-    const hasAfterId = input.after_id !== undefined && input.after_id !== null && String(input.after_id).trim() !== "";
+    const hasAfterScheduledAt = input.after_scheduled_at_present !== undefined
+      ? input.after_scheduled_at_present === true
+      : input.after_scheduled_at !== undefined && input.after_scheduled_at !== null;
+    const hasAfterId = input.after_id_present !== undefined
+      ? input.after_id_present === true
+      : input.after_id !== undefined && input.after_id !== null;
     if (hasAfterScheduledAt !== hasAfterId) {
       throw new RequestValidationError("after_scheduled_at and after_id must be supplied together");
     }
     if (hasAfterScheduledAt) {
+      if (String(input.after_scheduled_at ?? "").trim() === "" || String(input.after_id ?? "").trim() === "") {
+        throw new RequestValidationError("after_scheduled_at and after_id must be non-empty when supplied");
+      }
       afterScheduledAt = normalizeBotScheduleTimestamp(input.after_scheduled_at, "after_scheduled_at");
       afterScheduledAtMs = Date.parse(afterScheduledAt);
       afterId = normalizeBotScheduleId(input.after_id, "after_id");
@@ -19744,6 +19753,8 @@ async function route(req: Request, url: URL): Promise<Response> {
             paginate: url.searchParams.get("paginate"),
             after_scheduled_at: url.searchParams.get("after_scheduled_at"),
             after_id: url.searchParams.get("after_id"),
+            after_scheduled_at_present: url.searchParams.has("after_scheduled_at"),
+            after_id_present: url.searchParams.has("after_id"),
           }), { headers: { "Cache-Control": "no-store" } });
         case "/api/inbox":
           return Response.json(buildCeoInbox(
