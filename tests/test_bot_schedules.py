@@ -1317,6 +1317,45 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
             0,
         )
 
+    def test_legacy_backfill_includes_empty_last_wakeup_once_with_null_replied_at(self) -> None:
+        bot_id = self.create_peer("LegacyEmptyWakeBot")
+        base_dt = datetime(2027, 3, 1, 6, 0, 0, tzinfo=timezone.utc)
+        sweep_at = self._iso(base_dt)
+        future_due = self._iso(base_dt + timedelta(hours=2))
+        iso_wake = self._iso(base_dt - timedelta(minutes=5))
+        empty_id = self._insert_legacy_woken_schedule(
+            bot_id,
+            title="legacy empty wake timestamp",
+            scheduled_at=future_due,
+            last_wakeup_at="",
+        )
+        iso_id = self._insert_legacy_woken_schedule(
+            bot_id,
+            title="legacy iso wake timestamp",
+            scheduled_at=future_due,
+            last_wakeup_at=iso_wake,
+        )
+        self.assertEqual(self._attempt_rows(empty_id), [])
+        self.assertEqual(self._attempt_rows(iso_id), [])
+
+        first = self._sweep(sweep_at)
+        self.assertEqual(first["woken"], [])
+        self.assertEqual(first["skipped"], [])
+        for schedule_id, expected_wake in ((empty_id, ""), (iso_id, iso_wake)):
+            attempts = self._attempt_rows(schedule_id)
+            self.assertEqual(len(attempts), 1)
+            self.assertEqual(attempts[0]["woken_at"], expected_wake)
+            self.assertIsNone(attempts[0]["reply_message_id"])
+            self.assertIsNone(attempts[0]["replied_at"])
+
+        repeat = self._sweep(sweep_at)
+        self.assertEqual(repeat["woken"], [])
+        self.assertEqual(repeat["skipped"], [])
+        for schedule_id in (empty_id, iso_id):
+            attempts = self._attempt_rows(schedule_id)
+            self.assertEqual(len(attempts), 1)
+            self.assertIsNone(attempts[0]["replied_at"])
+
     def test_legacy_backfill_ambiguity_neither_credited_a_then_b(self) -> None:
         self._assert_legacy_backfill_neither_order(reverse=False)
 
@@ -1540,6 +1579,187 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
         self.assertIsNone(row["reply_to_id"])
         self.assertEqual(row["reply_to_inferred"], 0)
         self.assertEqual(row["reply_to_suppressed"], 1)
+
+    def test_real_post_reply_fallback_preserves_requested_room_id(self) -> None:
+        for case in ("omitted", "whitespace", "explicit"):
+            with self.subTest(case=case):
+                bot_id = self.create_peer(f"FallbackRoom{case}")
+                now = datetime.now(timezone.utc)
+                due = self._iso(now - timedelta(minutes=2))
+                wake_now = self._iso(now - timedelta(seconds=2))
+                sched = self.create_schedule(bot_id, title=f"reply fallback room {case}", scheduled_at=due)
+                sw1 = self._sweep(wake_now)
+                self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [sched["id"]])
+                wake_id = self._schedule_row(sched["id"])["last_wakeup_message_id"]
+                self.assertIsNotNone(wake_id)
+
+                body: dict[str, Any] = {
+                    "from_id": bot_id,
+                    "text": f"reply fallback provenance {case}",
+                    "reply_to_id": wake_id,
+                }
+                if case == "whitespace":
+                    body["room_id"] = "   "
+                elif case == "explicit":
+                    body["room_id"] = f"direct:{bot_id}"
+                status, payload = self.request("POST", "/api/messages", body)
+                self.assertEqual(status, 201, payload)
+                self.assertEqual(payload.get("accepted_as"), "bot_report")
+                row = self._message_row(int(payload["id"]))
+                self.assertEqual(row["room_id"], f"direct:{bot_id}")
+                self.assertEqual(row["reply_to_id"], wake_id)
+                if case == "explicit":
+                    self.assertEqual(row["source_room_id"], f"direct:{bot_id}")
+                else:
+                    self.assertIsNone(row["source_room_id"])
+
+    def test_real_post_single_bot_inferred_parent_claims_tagged_a_not_b(self) -> None:
+        bot_id = self.create_peer("SingleBotInferredParent")
+        start = datetime.now(timezone.utc)
+        due_a = self._iso(start - timedelta(minutes=13))
+        due_b = self._iso(start - timedelta(minutes=2))
+        wake_a_at = self._iso(start - timedelta(minutes=12))
+        wake_b_at = self._iso(start - timedelta(minutes=1))
+        sched_a = self.create_schedule(bot_id, title="single bot tagged A", scheduled_at=due_a)
+        sched_b = self.create_schedule(bot_id, title="single bot inferred B", scheduled_at=due_b)
+
+        sw_a = self._sweep(wake_a_at)
+        self.assertEqual([w["schedule_id"] for w in sw_a["woken"]], [sched_a["id"]])
+        sw_b = self._sweep(wake_b_at)
+        self.assertEqual([w["schedule_id"] for w in sw_b["woken"]], [sched_b["id"]])
+        wake_a_id = self._schedule_row(sched_a["id"])["last_wakeup_message_id"]
+        wake_b_id = self._schedule_row(sched_b["id"])["last_wakeup_message_id"]
+        self.assertIsNotNone(wake_a_id)
+        self.assertIsNotNone(wake_b_id)
+        self.assertNotEqual(wake_a_id, wake_b_id)
+
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": f"A 일정만 완료 보고 (#{sched_a['id']})"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_report")
+        report_id = int(payload["id"])
+        report = self._message_row(report_id)
+        self.assertEqual(report["reply_to_id"], wake_b_id)
+        self.assertEqual(report["reply_to_inferred"], 1)
+        self.assertEqual(report["reply_to_suppressed"], 0)
+
+        check_at = self._iso(start + timedelta(minutes=10))
+        sw2 = self._sweep(check_at)
+        self.assertEqual(sw2["woken"], [])
+        by_id = {entry["schedule_id"]: entry["reason"] for entry in sw2["skipped"]}
+        self.assertEqual(by_id.get(sched_a["id"]), "already_replied")
+        self.assertEqual(by_id.get(sched_b["id"]), "schedule_cooldown")
+        self.assertEqual(self._schedule_row(sched_a["id"])["last_wakeup_reply_message_id"], report_id)
+        self.assertIsNone(self._schedule_row(sched_b["id"])["last_wakeup_reply_message_id"])
+        self.assertEqual(
+            self.sqlite_all(
+                "SELECT COUNT(*) FROM bot_schedule_wake_attempts WHERE schedule_id = ? AND reply_message_id = ?",
+                (sched_b["id"], report_id),
+            )[0][0],
+            0,
+        )
+
+    def test_real_post_source_room_mismatch_does_not_claim_schedule(self) -> None:
+        bot_id = self.create_peer("SourceRoomMismatchBot")
+        now = datetime.now(timezone.utc)
+        due = self._iso(now - timedelta(minutes=2))
+        wake_now = self._iso(now - timedelta(seconds=2))
+        sched = self.create_schedule(bot_id, title="source room mismatch", scheduled_at=due)
+        sw1 = self._sweep(wake_now)
+        self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [sched["id"]])
+        wake_id = self._schedule_row(sched["id"])["last_wakeup_message_id"]
+        self.assertIsNotNone(wake_id)
+
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": "다른 방에서 시작된 태그 없는 보고", "room_id": "task:99"},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_report")
+        report = self._message_row(int(payload["id"]))
+        self.assertEqual(report["room_id"], f"direct:{bot_id}")
+        self.assertEqual(report["source_room_id"], "task:99")
+        self.assertEqual(report["reply_to_id"], wake_id)
+        self.assertEqual(report["reply_to_inferred"], 1)
+
+        check_at = self._iso(datetime.now(timezone.utc) + timedelta(minutes=5))
+        sw2 = self._sweep(check_at)
+        self.assertEqual(sw2["woken"], [])
+        by_id = {entry["schedule_id"]: entry["reason"] for entry in sw2["skipped"]}
+        self.assertEqual(by_id.get(sched["id"]), "schedule_cooldown")
+        self.assertNotEqual(by_id.get(sched["id"]), "already_replied")
+        self.assertIsNone(self._schedule_row(sched["id"])["last_wakeup_reply_message_id"])
+
+    def test_real_post_suppressed_reply_does_not_claim_schedule(self) -> None:
+        bot_id = self.create_peer("SuppressedReplyBot")
+        now = datetime.now(timezone.utc)
+        due = self._iso(now - timedelta(minutes=10))
+        legacy_wake = self._iso(now - timedelta(minutes=5))
+        sched_id = self._insert_legacy_woken_schedule(
+            bot_id,
+            title="suppressed proactive reply",
+            scheduled_at=due,
+            last_wakeup_at=legacy_wake,
+        )
+
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": "능동 보고라 부모 인용을 버림", "reply_to_id": 999999},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_proactive_report")
+        report = self._message_row(int(payload["id"]))
+        self.assertIsNone(report["reply_to_id"])
+        self.assertEqual(report["reply_to_inferred"], 0)
+        self.assertEqual(report["reply_to_suppressed"], 1)
+
+        check_at = self._iso(datetime.now(timezone.utc) + timedelta(minutes=1))
+        sw = self._sweep(check_at)
+        self.assertEqual(sw["woken"], [])
+        by_id = {entry["schedule_id"]: entry["reason"] for entry in sw["skipped"]}
+        self.assertEqual(by_id.get(sched_id), "schedule_cooldown")
+        self.assertNotEqual(by_id.get(sched_id), "already_replied")
+        self.assertIsNone(self._schedule_row(sched_id)["last_wakeup_reply_message_id"])
+        self.assertIsNone(self._attempt_rows(sched_id)[-1]["reply_message_id"])
+
+    def test_real_post_exact_quote_correlates_after_real_intake(self) -> None:
+        bot_id = self.create_peer("RealPostExactQuoteBot")
+        now = datetime.now(timezone.utc)
+        due = self._iso(now - timedelta(minutes=2))
+        wake_now = self._iso(now - timedelta(seconds=2))
+        sched = self.create_schedule(bot_id, title="실제 인용 상관관계", scheduled_at=due)
+        sw1 = self._sweep(wake_now)
+        self.assertEqual([w["schedule_id"] for w in sw1["woken"]], [sched["id"]])
+        wake_id = self._schedule_row(sched["id"])["last_wakeup_message_id"]
+        self.assertIsNotNone(wake_id)
+
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": bot_id, "to_id": "hubbot", "text": "정확한 부모 인용 완료 보고", "reply_to_id": wake_id},
+        )
+        self.assertEqual(status, 201, payload)
+        self.assertEqual(payload.get("accepted_as"), "bot_report")
+        report_id = int(payload["id"])
+        report = self._message_row(report_id)
+        self.assertEqual(report["reply_to_id"], wake_id)
+        self.assertEqual(report["reply_to_inferred"], 0)
+        self.assertEqual(report["reply_to_suppressed"], 0)
+
+        check_at = self._iso(datetime.now(timezone.utc) + timedelta(minutes=5))
+        sw2 = self._sweep(check_at)
+        self.assertEqual(sw2["woken"], [])
+        self.assertEqual(
+            sw2["skipped"],
+            [{"schedule_id": sched["id"], "bot_id": bot_id, "reason": "already_replied"}],
+        )
+        self.assertEqual(self._schedule_row(sched["id"])["last_wakeup_reply_message_id"], report_id)
+        self.assertEqual(self._attempt_rows(sched["id"])[-1]["reply_message_id"], report_id)
 
     def test_real_post_bot_to_human_tagged_and_quoted_messages_do_not_correlate(self) -> None:
         bot_id = self.create_peer("BotToHumanIsolationBot")

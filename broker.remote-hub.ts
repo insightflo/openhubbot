@@ -6920,7 +6920,6 @@ function backfillBotScheduleWakeAttempts(): void {
     `SELECT * FROM bot_schedules
      WHERE COALESCE(wakeup_count, 0) >= 1
        AND last_wakeup_at IS NOT NULL
-       AND last_wakeup_at != ''
        AND NOT EXISTS (
          SELECT 1 FROM bot_schedule_wake_attempts a WHERE a.schedule_id = bot_schedules.id
        )
@@ -19628,7 +19627,8 @@ async function route(req: Request, url: URL): Promise<Response> {
             }
           }
           const attachments = resolveAttachmentIds(body.attachments);
-          let roomId = normalizeRoomId(body.room_id);
+          const requestedRoomId = normalizeRoomId(body.room_id);
+          let roomId = requestedRoomId;
           const replyToId = normalizeReplyToId(body.reply_to_id);
           if (isHubBotTargetAddress(body.to_id, roomId)) {
             if (!Array.isArray(body.to_ids)) {
@@ -19639,7 +19639,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                 text: typeof body.text === "string" ? body.text : "",
                 attachments,
                 reply_to_id: replyToId,
-                source_room_id: roomId,
+                source_room_id: requestedRoomId,
                 voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
               });
               if (!hubBotResult.ok) {
@@ -19749,7 +19749,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               text: typeof body.text === "string" ? body.text : "",
               attachments,
               reply_to_id: replyToId,
-              source_room_id: roomId,
+              source_room_id: requestedRoomId,
               voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
             });
             if (!hubBotResult.ok) {
