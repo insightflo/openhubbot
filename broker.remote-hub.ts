@@ -20502,9 +20502,10 @@ function postWakeStatusNotice(senderPeer: PeerWithAlias, humanId: string, roomId
   if (Date.now() - lastNotice < WAKE_NOTICE_COOLDOWN_MS) return;
   wakeNoticeSentAt.set(noticeKey, Date.now());
   const id = insertMessageRow(senderPeer.id, humanId, text, senderPeer.alias ?? senderPeer.id, "system", [], roomId, null);
+  const row = selectMessageById.get(id) as MessageRow | null;
+  const message = row ? toMessage(row) : null;
+  emitDelta("message", message);
   if (dashboardSubscribers.size) {
-    const row = selectMessageById.get(id) as MessageRow | null;
-    const message = row ? toMessage(row) : null;
     for (const controller of dashboardSubscribers) push(controller, event("message", message));
   }
   broadcastSnapshot();

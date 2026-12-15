@@ -1217,7 +1217,7 @@ class ChromeHarness:
             }, session_id=session_id, timeout=5)
 
     @classmethod
-    def boot_page(cls, url, width=1280, token=TOKEN, extra_prenav=""):
+    def boot_page(cls, url, width=1280, token=TOKEN, extra_prenav="", wait_for_live=True):
         browser_context = cls.cdp.command("Target.createBrowserContext", timeout=25)
         context_id = browser_context.get("browserContextId")
         target = cls.cdp.command("Target.createTarget", {"url": "about:blank", "browserContextId": context_id}, timeout=8)
@@ -1336,7 +1336,8 @@ class ChromeHarness:
 ''' % (json.dumps(token), extra_prenav)
         cls.cdp.command("Page.addScriptToEvaluateOnNewDocument", {"source": prenav}, session_id=session_id, timeout=8)
         cls.cdp.command("Page.navigate", {"url": url}, session_id=session_id, timeout=10)
-        cls.wait_js(session_id, "document.readyState === 'complete' && document.getElementById('connection') && /LIVE/.test(document.getElementById('connection').textContent)", timeout=15, description="dashboard live boot")
+        if wait_for_live:
+            cls.wait_js(session_id, "document.readyState === 'complete' && document.getElementById('connection') && /LIVE/.test(document.getElementById('connection').textContent)", timeout=15, description="dashboard live boot")
         return context_id, target_id, session_id
 
     @classmethod
@@ -1362,9 +1363,9 @@ class RealChromeWorkspaceTests(BrokerTestCase):
     def tearDownClass(cls) -> None:
         ChromeHarness.stop()
 
-    def boot_dashboard(self, hash_value: str = "#schedule", width: int = 1280, extra_prenav: str = "", leak_token_query: bool = False):
+    def boot_dashboard(self, hash_value: str = "#schedule", width: int = 1280, extra_prenav: str = "", leak_token_query: bool = False, wait_for_live: bool = True):
         query = "?token=copy-link-secret" if leak_token_query else ""
-        return ChromeHarness.boot_page(f"{self.base}/dashboard{query}{hash_value}", width=width, extra_prenav=extra_prenav)
+        return ChromeHarness.boot_page(f"{self.base}/dashboard{query}{hash_value}", width=width, extra_prenav=extra_prenav, wait_for_live=wait_for_live)
 
     def wait_schedule_ready(self, session_id: str, minimum_cards: int = 1) -> None:
         expr = """
@@ -1648,6 +1649,126 @@ console.log(JSON.stringify({staleRejected, newerAccepted, row: st.schedules[0]})
             pure_result = json.loads(proc.stdout.strip().splitlines()[-1])
             self.assertTrue(pure_result["staleRejected"], pure_result)
             self.assertTrue(pure_result["newerAccepted"], pure_result)
+        finally:
+            if session_id:
+                ChromeHarness.close_page(context_id, target_id)
+
+    def test_real_chrome_same_epoch_jumped_authoritative_snapshot_avoids_resync_storm(self) -> None:
+        bot = self.create_peer("JumpedSnapshotBot")
+        task = self.create_task("jumped snapshot task", assignees=[bot])
+        hold_delta_prenav = r"""
+try {
+ window.__heldDeltaES = null;
+ window.__releaseFirstDeltaES = null;
+ window.__bootSnapshotPayload = null;
+ const priorFetch = window.fetch;
+ window.fetch = function(input, init) {
+  const result = priorFetch(input, init);
+  const rawUrl = typeof input === 'string' ? input : String(input && input.url || '');
+  if (!window.__bootSnapshotPayload && rawUrl.indexOf('/api/snapshot') >= 0) {
+   result.then(resp => resp.clone().json().then(data => { window.__bootSnapshotPayload = data; }).catch(() => {})).catch(() => {});
+  }
+  return result;
+ };
+ const PriorEventSource = window.EventSource;
+ window.EventSource = function(url, config) {
+  const urlText = String(url || '');
+  if (!window.__heldDeltaES && urlText.indexOf('mode=delta') >= 0) {
+   const listenerMap = {};
+   const holder = {
+    url: urlText,
+    readyState: 0,
+    onopen: null,
+    onerror: null,
+    onmessage: null,
+    __inner: null,
+    close: function() {
+     this.readyState = 2;
+     state.closed = true;
+     if (this.__inner) this.__inner.close();
+    },
+    addEventListener: function(type, listener, options) {
+     if (!listenerMap[type]) listenerMap[type] = [];
+     listenerMap[type].push({listener: listener, options: options});
+    },
+    removeEventListener: function(type, listener) {
+     const list = listenerMap[type] || [];
+     listenerMap[type] = list.filter(item => item.listener !== listener);
+    },
+    dispatchEvent: function() { return true; }
+   };
+   const state = {closed: false, released: false, holder: holder};
+   window.__releaseFirstDeltaES = function() {
+    if (state.released || state.closed) return false;
+    state.released = true;
+    const inner = new PriorEventSource(url, config);
+    holder.__inner = inner;
+    Object.keys(listenerMap).forEach(function(type) {
+     listenerMap[type].forEach(function(item) {
+      inner.addEventListener(type, item.listener, item.options);
+     });
+    });
+    inner.addEventListener('open', function(event) {
+     if (typeof holder.onopen === 'function') holder.onopen.call(holder, event);
+    });
+    inner.addEventListener('error', function(event) {
+     if (typeof holder.onerror === 'function') holder.onerror.call(holder, event);
+    });
+    return true;
+   };
+   window.__heldDeltaES = state;
+   return holder;
+  }
+  return new PriorEventSource(url, config);
+ };
+ window.EventSource.prototype = PriorEventSource.prototype;
+} catch {}
+"""
+        context_id = target_id = session_id = None
+        try:
+            context_id, target_id, session_id = self.boot_dashboard(
+                "#board", width=1280, extra_prenav=hold_delta_prenav, wait_for_live=False,
+            )
+            ChromeHarness.wait_js(session_id, "window.__heldDeltaES !== null && window.__bootSnapshotPayload !== null", timeout=10, description="held initial delta EventSource")
+            initial_seq = int(ChromeHarness.cdp.evaluate(session_id, "window.__bootSnapshotPayload.event_seq", timeout=5))
+            initial_epoch = str(ChromeHarness.cdp.evaluate(session_id, "window.__bootSnapshotPayload.stream_epoch", timeout=5))
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__snapshotRequests", timeout=5)), 1)
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__esStats.constructed", timeout=5)), 0)
+
+            first_title = "jumped snapshot task — first mutation"
+            final_title = "jumped snapshot task — barrier mutation"
+            status, patch1 = self.request("PATCH", f"/api/tasks/{task['id']}", {"title": first_title})
+            self.assertEqual(status, 200, patch1)
+            status, patch2 = self.request("PATCH", f"/api/tasks/{task['id']}", {"title": final_title})
+            self.assertEqual(status, 200, patch2)
+            time.sleep(0.15)
+            mutated = self.snapshot()
+            jumped_seq = int(mutated["event_seq"])
+            self.assertGreaterEqual(jumped_seq, initial_seq + 3, (initial_seq, jumped_seq))
+
+            probe = self.open_delta(initial_seq, initial_epoch)
+            try:
+                initial_frame = probe.next_event(timeout=4)
+            finally:
+                probe.close()
+            self.assertEqual(initial_frame["event"], "snapshot", initial_frame)
+            self.assertEqual(int(initial_frame["id"]), jumped_seq, initial_frame)
+
+            released = ChromeHarness.cdp.evaluate(session_id, "window.__releaseFirstDeltaES && window.__releaseFirstDeltaES()", timeout=5)
+            self.assertTrue(released)
+            ChromeHarness.wait_js(session_id, "document.getElementById('connection') && /LIVE/.test(document.getElementById('connection').textContent)", timeout=10, description="held delta stream live after release")
+            card = "document.querySelector('.task-card[data-task-id=\"%d\"]')" % task["id"]
+            ChromeHarness.wait_js(session_id, "(() => { const node = %s; return !!node && node.textContent.includes(%s); })()" % (card, json.dumps(final_title)), timeout=8, description="jumped authoritative snapshot rendered")
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__snapshotRequests", timeout=5)), 1)
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__esStats.constructed", timeout=5)), 1)
+
+            live_title = "jumped snapshot task — live after barrier"
+            status, patch3 = self.request("PATCH", f"/api/tasks/{task['id']}", {"title": live_title})
+            self.assertEqual(status, 200, patch3)
+            ChromeHarness.wait_js(session_id, "(() => { const node = %s; return !!node && node.textContent.includes(%s); })()" % (card, json.dumps(live_title)), timeout=8, description="post-barrier live delta rendered")
+            time.sleep(0.25)
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__snapshotRequests", timeout=5)), 1)
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__esStats.constructed", timeout=5)), 1)
         finally:
             if session_id:
                 ChromeHarness.close_page(context_id, target_id)

@@ -11736,21 +11736,24 @@ function connectDelta(epoch, baseSeq, baseEpoch) {
    const eventEpoch = text(payload && payload.stream_epoch).trim() || deltaSync.epoch;
    if (eventEpoch !== deltaSync.epoch) throw new Error('delta epoch mismatch');
    if (seq <= deltaSync.streamSeq) return;
-   if (seq !== deltaSync.streamSeq + 1) throw new Error('delta sequence gap');
-   deltaSync.streamSeq = seq;
    if (event.type === 'snapshot') {
     if (!accept(payload, { authoritativeReset: true })) throw new Error('delta snapshot rejected');
+    deltaSync.streamSeq = seq;
     deltaSync.resetBarrier = null;
-   } else if (event.type === 'reset') {
-    scheduleCeoInboxRefresh();
-    const barrier = { queue: [] };
-    deltaSync.resetBarrier = barrier;
-    void refreshDeltaAfterReset(epoch, barrier);
-   } else if (deltaSync.resetBarrier) {
-    deltaSync.resetBarrier.queue.push({ type: event.type, payload, seq });
    } else {
-    applyDeltaRecord(event.type, payload, seq);
-    deltaSync.lastAppliedSeq = seq;
+    if (seq !== deltaSync.streamSeq + 1) throw new Error('delta sequence gap');
+    deltaSync.streamSeq = seq;
+    if (event.type === 'reset') {
+     scheduleCeoInboxRefresh();
+     const barrier = { queue: [] };
+     deltaSync.resetBarrier = barrier;
+     void refreshDeltaAfterReset(epoch, barrier);
+    } else if (deltaSync.resetBarrier) {
+     deltaSync.resetBarrier.queue.push({ type: event.type, payload, seq });
+    } else {
+     applyDeltaRecord(event.type, payload, seq);
+     deltaSync.lastAppliedSeq = seq;
+    }
    }
    status('globalError', '');
   } catch (err) {
