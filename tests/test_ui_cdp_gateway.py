@@ -27,6 +27,42 @@ FAILED_TEXT = 'This intentionally long gateway probe message is forced to fail s
 assert len(FAILED_TEXT) >= 80
 
 
+FD_TRAMPOLINE = r"""
+import os
+import sys
+
+r_in = int(sys.argv[1])
+w_out = int(sys.argv[2])
+argv = sys.argv[3:]
+
+
+def dup_high(fd):
+    holders = []
+    while True:
+        new_fd = os.dup(fd)
+        if new_fd > 4:
+            for holder in holders:
+                os.close(holder)
+            return new_fd
+        holders.append(new_fd)
+
+
+tmp_r = dup_high(r_in)
+tmp_w = dup_high(w_out)
+os.dup2(tmp_r, 3)
+os.dup2(tmp_w, 4)
+os.set_inheritable(3, True)
+os.set_inheritable(4, True)
+for fd in {r_in, w_out, tmp_r, tmp_w}:
+    if fd > 4:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+os.execv(argv[0], argv)
+"""
+
+
 def utc_iso(dt):
     return dt.astimezone(timezone.utc).isoformat(timespec='milliseconds').replace('+00:00', 'Z')
 
@@ -825,9 +861,8 @@ class UiCdpGatewayTest(unittest.TestCase):
             args.append('--no-sandbox')
         p2c_r, p2c_w = os.pipe()
         c2p_r, c2p_w = os.pipe()
-        shell_cmd = 'exec "$@" 3<&%d 4>&%d' % (p2c_r, c2p_w)
         cls.chrome_proc = subprocess.Popen(
-            ['/bin/sh', '-c', shell_cmd, 'sh', chrome] + args,
+            [sys.executable, '-c', FD_TRAMPOLINE, str(p2c_r), str(c2p_w), chrome] + args,
             pass_fds=(p2c_r, c2p_w),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
@@ -1162,6 +1197,103 @@ class UiCdpGatewayTest(unittest.TestCase):
             for theme in ('dark', 'light'):
                 for lang in ('ko', 'en'):
                     yield width, theme, lang
+
+    def test_fd_trampoline_accepts_high_and_edge_fds(self):
+        harness = r'''
+import os
+import subprocess
+import sys
+
+mode = sys.argv[1]
+trampoline = sys.argv[2]
+
+
+def raise_fd(fd, minimum):
+    if fd >= minimum:
+        return fd
+    holders = []
+    while True:
+        new_fd = os.dup(fd)
+        if new_fd >= minimum:
+            for holder in holders:
+                os.close(holder)
+            os.close(fd)
+            return new_fd
+        holders.append(new_fd)
+
+
+def move_exact(fd, target):
+    if fd == target:
+        return fd
+    os.dup2(fd, target)
+    os.close(fd)
+    return target
+
+
+p2c_r, p2c_w = os.pipe()
+c2p_r, c2p_w = os.pipe()
+p2c_r = raise_fd(p2c_r, 5)
+p2c_w = raise_fd(p2c_w, 5)
+c2p_r = raise_fd(c2p_r, 5)
+c2p_w = raise_fd(c2p_w, 5)
+
+if mode == 'high':
+    p2c_r = raise_fd(p2c_r, 10)
+    c2p_w = raise_fd(c2p_w, 10)
+elif mode == 'r4':
+    p2c_r = move_exact(p2c_r, 4)
+elif mode == 'w3':
+    c2p_w = move_exact(c2p_w, 3)
+elif mode == 'swap':
+    p2c_r = move_exact(p2c_r, 4)
+    c2p_w = move_exact(c2p_w, 3)
+else:
+    raise SystemExit('unknown mode: ' + mode)
+
+if mode == 'high':
+    assert p2c_r >= 10 and c2p_w >= 10, (p2c_r, c2p_w)
+if mode in {'r4', 'swap'}:
+    assert p2c_r == 4, p2c_r
+if mode in {'w3', 'swap'}:
+    assert c2p_w == 3, c2p_w
+
+verify = 'import os; data = os.read(3, 64); os.write(4, data.upper())'
+proc = subprocess.Popen(
+    [sys.executable, '-c', trampoline, str(p2c_r), str(c2p_w), sys.executable, '-c', verify],
+    pass_fds=(p2c_r, c2p_w),
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+)
+os.close(p2c_r)
+os.close(c2p_w)
+os.write(p2c_w, b'probe')
+os.close(p2c_w)
+payload = bytearray()
+while True:
+    chunk = os.read(c2p_r, 64)
+    if not chunk:
+        break
+    payload.extend(chunk)
+os.close(c2p_r)
+out, err = proc.communicate(timeout=10)
+if proc.returncode != 0:
+    sys.stderr.write(err.decode('utf-8', 'replace'))
+    raise SystemExit(proc.returncode)
+if bytes(payload) != b'PROBE':
+    raise SystemExit('payload mismatch: %r' % bytes(payload))
+'''
+
+        for mode in ('high', 'r4', 'w3', 'swap'):
+            with self.subTest(mode=mode):
+                result = subprocess.run(
+                    [sys.executable, '-c', harness, mode, FD_TRAMPOLINE],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(0, result.returncode, 'mode=%s stdout=%r stderr=%r' % (mode, result.stdout, result.stderr))
 
     def test_static_hygiene_gate(self):
         source = open(DASHBOARD_PATH, encoding='utf-8').read()
