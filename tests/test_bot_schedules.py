@@ -68,6 +68,7 @@ SCHEDULE_KEYS = {
     "last_wakeup_reply_message_id",
     "last_wakeup_skip_reason",
     "last_wakeup_skip_at",
+    "version",
 }
 
 COMPACT_CONTEXT_SCHEDULE_KEYS = {
@@ -354,6 +355,8 @@ class BotScheduleCreateValidationTests(BotScheduleTestCase):
 
         created = self.create_schedule(bot_id)
         self.assertEqual(set(created.keys()), SCHEDULE_KEYS)
+        self.assertIsInstance(created["version"], int)
+        self.assertGreaterEqual(created["version"], 1)
         self.assertEqual(created["bot_id"], bot_id)
         self.assertEqual(created["bot_name"], "HackAlias")
         self.assertEqual(created["scheduled_at"], T1_NORMALIZED)
@@ -537,6 +540,7 @@ class BotScheduleQueryTests(BotScheduleTestCase):
         self.assertEqual(payload["counts"], {"total": 3, "pending": 1, "done": 1, "hold": 1, "deferred": 0})
         self.assertEqual(payload["themes"], ["Shipmas 해커톤", "운영 점검"])
         self.assertTrue(all(set(row.keys()) == SCHEDULE_KEYS for row in payload["schedules"]))
+        self.assertTrue(all(isinstance(row["version"], int) and row["version"] >= 1 for row in payload["schedules"]))
 
         bot_lane_ids = {bot["id"] for bot in payload["bots"]}
         self.assertIn(bot_one, bot_lane_ids)
