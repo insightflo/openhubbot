@@ -252,6 +252,16 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .ktm-room-av.peer-av{background:linear-gradient(135deg,color-mix(in srgb,var(--cyan) 28%,var(--panel-card-bg)),color-mix(in srgb,var(--teal) 26%,var(--panel-card-bg)));border:1px solid color-mix(in srgb,var(--cyan) 38%,var(--border));color:var(--text);font-size:15px}
 .ktm-bot-relay-badge{display:inline-flex;align-items:center;gap:3px;padding:1px 6px;border-radius:999px;font-size:9.5px;font-weight:700;line-height:1.25;letter-spacing:.1px;flex-shrink:0;background:color-mix(in srgb,var(--cyan) 15%,transparent);color:var(--cyan);border:1px solid color-mix(in srgb,var(--cyan) 38%,transparent);vertical-align:middle}
 :root[data-theme="light"] .ktm-bot-relay-badge{background:#e0f2fe;color:#0369a1;border-color:#7dd3fc}
+.ktm-object-pill-btn{display:inline-flex;align-items:center;gap:4px;padding:1px 8px;border-radius:999px;font-size:10px;font-weight:800;line-height:1.35;border:1px solid #7c3aed;background:#26153f;color:#ddd6fe;cursor:pointer;flex-shrink:0}
+.ktm-object-pill-btn:hover,.ktm-object-pill-btn:focus-visible{background:#342057;outline:none}
+:root[data-theme="light"] .ktm-object-pill-btn{background:#f3e8ff;color:#6d28d9;border-color:#c4b5fd}
+:root[data-theme="light"] .ktm-object-pill-btn:hover,:root[data-theme="light"] .ktm-object-pill-btn:focus-visible{background:#ede9fe}
+.ktm-object-note-pill{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:10.5px;font-weight:800;background:#26153f;color:#ddd6fe;border:1px solid #7c3aed;margin-right:5px}
+:root[data-theme="light"] .ktm-object-note-pill{background:#f3e8ff;color:#6d28d9;border-color:#c4b5fd}
+.object-thread-btn,.kt-approval-thread-btn{display:inline-flex;align-items:center;justify-content:center;padding:3px 8px;border-radius:8px;border:1px solid #7c3aed;background:#26153f;color:#ddd6fe;font-size:11px;font-weight:800;cursor:pointer;white-space:nowrap}
+.object-thread-btn:hover,.object-thread-btn:focus-visible,.kt-approval-thread-btn:hover,.kt-approval-thread-btn:focus-visible{background:#342057;outline:none}
+:root[data-theme="light"] .object-thread-btn,:root[data-theme="light"] .kt-approval-thread-btn{background:#f3e8ff;color:#6d28d9;border-color:#c4b5fd}
+:root[data-theme="light"] .object-thread-btn:hover,:root[data-theme="light"] .object-thread-btn:focus-visible,:root[data-theme="light"] .kt-approval-thread-btn:hover,:root[data-theme="light"] .kt-approval-thread-btn:focus-visible{background:#ede9fe}
 .act-badge{display:inline-flex;align-items:center;gap:4px;padding:1.5px 6px;border-radius:999px;font-size:9.5px;font-weight:700;line-height:1.2;flex-shrink:0}.act-badge.working{background:var(--work-bg);color:var(--work-text);border:1px solid var(--work-stroke)}.act-badge.waiting{background:var(--wait-bg);color:var(--wait-text);border:1px solid var(--wait-stroke)}.act-badge::before{content:"";width:5px;height:5px;border-radius:50%;background:currentColor;animation:workDot 1.2s ease-in-out infinite}
 .ktm-route-tag{font-size:10px;color:var(--kt-sender-text);margin:0 4px 3px;opacity:.88}
 .ktm-history-foot{border-top:1px solid var(--kt-foot-border);background:var(--kt-foot-bg);padding:11px 16px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:11.5px;color:var(--muted);flex-shrink:0}
@@ -1918,6 +1928,13 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .af-head h2{margin:0;font-size:14.5px;font-weight:700}
  .af-cnt{font-size:11px;font-weight:700;font-variant-numeric:tabular-nums;padding:2px 7px;border-radius:999px;background:#1e293b;color:#cbd5e1}
  :root[data-theme="light"] .af-cnt{background:#e2e8f0;color:#1e293b}
+ .af-head-actions{display:flex;align-items:center;gap:8px}
+ .af-ack{padding:4px 10px;border-radius:999px;border:1px solid var(--border);font-size:11.5px;font-weight:700;cursor:pointer;background:#122737;color:#bae6fd;transition:background-color 130ms ease-out,opacity 130ms ease-out}
+ .af-ack:disabled{cursor:not-allowed;opacity:.48;background:#1e293b;color:#94a3b8}
+ :root[data-theme="light"] .af-ack{background:#e0f2fe;color:#075985;border-color:#7dd3fc}
+ :root[data-theme="light"] .af-ack:disabled{background:#e2e8f0;color:#64748b;border-color:#cbd5e1}
+ .af-cursor-note{margin:0 0 4px;padding:7px 10px;border-radius:8px;border:1px dashed var(--border);font-size:11.5px;color:#fbbf24;background:rgba(251,191,36,.08)}
+ :root[data-theme="light"] .af-cursor-note{color:#92400e;background:#fffbeb;border-color:#fcd34d}
  .af-tabs{display:flex;align-items:center;gap:6px;padding:8px 16px;border-bottom:1px solid var(--border-subtle);background:#0e1420;flex-wrap:wrap}
  :root[data-theme="light"] .af-tabs{background:#ffffff;border-bottom-color:#e2e8f0}
  .af-tab{padding:4px 11px;border-radius:999px;border:1px solid var(--border);font-size:12px;font-weight:600;cursor:pointer;background:#141e2d;color:#cbd5e1;transition:background-color 130ms ease-out,color 130ms ease-out}
@@ -3674,6 +3691,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <p id="schedInspDetails" class="sched-insp-details">—</p>
    </section>
    <div class="sched-insp-footer">
+    <button type="button" id="schedInspThreadBtn" class="sched-mini-btn object-thread-btn" data-object-thread-open="schedule">스레드 열기</button>
     <button type="button" id="schedInspEditBtn" class="sched-mini-btn">편집</button>
     <button type="button" id="schedInspFollowupBtn" class="sched-mini-btn">허브봇에게 후속 지시</button>
     <button type="button" id="schedInspDeleteBtn" class="sched-mini-btn danger">삭제</button>
@@ -4591,6 +4609,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      <button type="button" id="ktmRoomAvatarBtn" class="ktm-head-av-btn" hidden aria-label="봇 아바타 변경" aria-haspopup="dialog" aria-controls="botAvatarDialog" title="클릭해 봇 아바타 변경"></button>
      <h3 id="ktmRoomTitle" class="ktm-head-title">전체 대화방</h3>
      <span id="ktmBotRelayBadge" class="ktm-bot-relay-badge" hidden>봇 단톡</span>
+     <button type="button" id="ktmObjectJumpBtn" class="ktm-object-pill-btn" hidden aria-label="객체로 돌아가기" title="객체로 돌아가기"><span class="ktm-btn-lbl">객체</span></button>
      <span id="ktmHeadOnlineBadge" class="ktm-head-online" aria-label="온라인"><span class="ktm-head-online-dot" aria-hidden="true"></span><span class="ktm-head-online-lbl">Online</span></span>
      <button type="button" id="ktmRenameBtn" class="ktm-rename-btn" hidden title="방 이름 변경" aria-label="Rename room"><span class="kub-ico-slot" data-kub-ico="edit" data-kub-size="sm" aria-hidden="true"></span></button>
      <form id="ktmRenameForm" class="ktm-rename-form" hidden>
@@ -5183,7 +5202,10 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <h2 id="activityFeedTitle"><span class="kub-ico-slot" data-kub-ico="bolt" aria-hidden="true"></span><span class="kub-lbl">워크스페이스 활동 피드</span></h2>
    <span id="activityFeedCount" class="af-cnt">0</span>
   </div>
-  <button type="button" id="activityFeedCloseBtn" class="af-close" aria-label="활동 피드 닫기">×</button>
+  <div class="af-head-actions">
+   <button type="button" id="activityFeedAckBtn" class="af-ack" aria-label="모든 활동을 읽음으로 표시" disabled>모두 읽음</button>
+   <button type="button" id="activityFeedCloseBtn" class="af-close" aria-label="활동 피드 닫기">×</button>
+  </div>
  </header>
  <div id="activityFeedTabs" class="af-tabs kub-tabset" role="tablist" aria-label="활동 유형 필터">
   <button type="button" id="afTabAll" class="af-tab" role="tab" data-af-filter="all" aria-selected="true" aria-label="전체 활동 보기">전체</button>
@@ -7839,6 +7861,43 @@ function buildWorkspaceActivityFeed(ws, opts = {}) {
    badge: isOn ? 'online' : 'offline',
    urgent: false,
    target: { type: 'peer', peerId: String(p.id || '') },
+  });
+ }
+ const serverEvents = Array.isArray(snap.activity_events) ? snap.activity_events : [];
+ for (const ev of serverEvents) {
+  if (!ev || typeof ev !== 'object') continue;
+  const seq = Number(ev.seq);
+  if (!Number.isInteger(seq) || seq <= 0) continue;
+  const iso = String(ev.created_at || '');
+  const ts = Date.parse(iso) || 0;
+  const payload = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+  const action = String(payload.action || '');
+  const objectKind = String(ev.kind || '');
+  let feedKind = 'tasks';
+  if (objectKind === 'approval') feedKind = 'approvals';
+  if (action === 'message') feedKind = 'messages';
+  const actor = resolveName(ev.actor_id) || String(ev.actor_id || objectKind || 'activity');
+  const summary = String(ev.summary || '').replace(/\s+/g, ' ').trim();
+  const roomId = String(ev.room_id || '').trim();
+  const objectKey = String(ev.object_key || '').trim();
+  let target = { type: 'room', roomId: roomId || 'all', msgId: payload.message_id != null ? payload.message_id : null };
+  if ((objectKind === 'schedule' || objectKind === 'approval') && roomId) {
+   const objectId = Number(String(roomId).split(':')[1]);
+   target = { type: 'object_thread', objectKind, objectId, roomId, msgId: payload.message_id != null ? payload.message_id : null };
+  }
+  if (objectKind === 'task' && payload.task_id != null) target = { type: 'task', taskId: payload.task_id };
+  items.push({
+   id: 'evt:' + String(seq),
+   kind: feedKind,
+   ts,
+   iso,
+   title: (objectKind === 'schedule' ? '일정' : objectKind === 'approval' ? '승인' : objectKind === 'task' ? '업무' : actor) + ' · ' + actor,
+   detail: summary.slice(0, 120),
+   badge: action || objectKind || 'event',
+   urgent: objectKind === 'approval' && action === 'created',
+   target,
+   objectKey,
+   revision: Number(ev.revision) || 1,
   });
  }
  items.sort((a, b) => (b.ts - a.ts) || (a.urgent === b.urgent ? 0 : (a.urgent ? -1 : 1)) || a.id.localeCompare(b.id));
@@ -10602,12 +10661,11 @@ function renderApprovalsPopover() {
   approveBtn.addEventListener('click', ev => { ev.stopPropagation(); void submitApprovalDecision(ap, 'approved', '', item); });
   rejectBtn.addEventListener('click', ev => { ev.stopPropagation(); void submitApprovalDecision(ap, 'rejected', '', item); });
   cancelBtn.addEventListener('click', ev => { ev.stopPropagation(); void submitApprovalCancel(ap, item); });
-  openBtn.disabled = !reqId && !text(ap.source_room_id).trim();
+  openBtn.disabled = false;
   openBtn.addEventListener('click', ev => {
    ev.stopPropagation();
    closeApprovalsPopover(false);
-   const targetRoom = text(ap.source_room_id).trim() || (reqId ? ('direct:' + reqId) : 'all');
-   selectMessengerRoom(targetRoom);
+   void openObjectThread('approval', ap.id);
   });
   const noteRow = el('div', 'kt-approval-note-editor');
   noteRow.hidden = true;
@@ -10762,6 +10820,16 @@ function renderApprovalCard(ap) {
  const head = el('div','kt-approval-head');
  head.append(el('span','kt-approval-pill is-' + info.key,info.label),el('span','kt-approval-id','#' + text(ap.id)));
  if (text(ap.source_room_id).startsWith('peer:')) head.append(el('span','kt-approval-source',t('🤖 봇 대화방에서 자동 전달됨','🤖 Auto-forwarded from bot chat')));
+ const threadBtn = el('button','kt-approval-thread-btn object-thread-btn',t('스레드 열기','Open Thread'));
+ threadBtn.type = 'button';
+ threadBtn.dataset.objectThreadOpen = 'approval';
+ threadBtn.setAttribute('aria-label', t('승인 #' + text(ap.id) + ' 스레드 열기', 'Open approval #' + text(ap.id) + ' thread'));
+ threadBtn.addEventListener('click', event => {
+  event.preventDefault();
+  event.stopPropagation();
+  void openObjectThread('approval', ap.id);
+ });
+ head.append(threadBtn);
  const body = el('div','kt-approval-body');
  if (text(ap.title).trim()) body.append(el('strong','kt-approval-title',ap.title));
  if (text(ap.summary).trim()) body.append(el('div','kt-approval-summary',ap.summary));
@@ -11194,7 +11262,7 @@ function roomHistoryUrl(roomId, limit, beforeId = null) {
  return '/api/messages?' + params.toString();
 }
 function ensureRoomHistory(roomId, {force = false, previewOnly = false} = {}) {
- if (!roomId || !displayed) return;
+ if (!roomId) return;
  const meta = roomHistoryMeta.get(roomId);
  if (!force) {
   if (previewOnly && (meta || roomHistoryInFlight.has(roomId + ':preview') || roomHistoryInFlight.has(roomId + ':full'))) return;
@@ -17525,6 +17593,122 @@ function isMeSender(peerId) {
  const id = text(peerId), me = mePeer();
  return id === 'dashboard' || (me && id === me.id);
 }
+function parseObjectThreadRoomId(roomId) {
+ if (typeof roomId !== 'string') return null;
+ const match = /^(schedule|approval):(\d+)$/.exec(roomId.trim());
+ if (!match) return null;
+ const objectId = Number(match[2]);
+ return Number.isInteger(objectId) && objectId > 0 ? { kind: match[1], objectId, roomId: match[1] + ':' + objectId } : null;
+}
+function isObjectThreadRoomId(roomId) {
+ return parseObjectThreadRoomId(roomId) !== null;
+}
+const objectThreadInfoCache = new Map();
+function objectThreadInfoKey(kind, objectId) {
+ return text(kind) + ':' + text(objectId);
+}
+function rememberObjectThreadInfo(info) {
+ if (!info || !info.kind || info.id == null) return null;
+ const kind = text(info.kind);
+ const objectId = Number(info.id);
+ if (!Number.isInteger(objectId) || objectId <= 0) return null;
+ const key = objectThreadInfoKey(kind, objectId);
+ const targetIds = Array.isArray(info.target_peer_ids) ? info.target_peer_ids.map(text).filter(Boolean) : [];
+ const normalized = {
+  kind,
+  objectId,
+  roomId: text(info.room_id || info.roomId) || key,
+  name: text(info.name) || '',
+  targetPeerIds: targetIds,
+  workerId: text(info.worker_id || info.workerId) || '',
+  workerActive: info.worker_active === true || info.workerActive === true,
+ };
+ objectThreadInfoCache.set(key, normalized);
+ return normalized;
+}
+function objectThreadCachedInfo(kind, objectId) {
+ return objectThreadInfoCache.get(objectThreadInfoKey(kind, objectId)) || null;
+}
+function objectThreadSnapshotItem(kind, objectId) {
+ const id = Number(objectId);
+ if (!Number.isInteger(id) || id <= 0) return null;
+ if (kind === 'schedule') {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  const items = st && Array.isArray(st.items) ? st.items : [];
+  return items.find(x => x && Number(x.id) === id) || null;
+ }
+ if (kind === 'approval') {
+  const approvals = displayed && Array.isArray(displayed.approvals) ? displayed.approvals : [];
+  return approvals.find(x => x && Number(x.id) === id) || null;
+ }
+ return null;
+}
+function objectThreadWorkerAssignable(peer) {
+ if (!peer) return false;
+ if (!online(peer) || isMuted(peer)) return false;
+ if (text(peer.role).toLowerCase() === 'human' || text(peer.kind) === 'openbot-host') return false;
+ return true;
+}
+function objectThreadTargetId(kind, objectId, cached = null) {
+ if (cached && cached.workerId) return cached.workerActive ? cached.workerId : '';
+ const item = objectThreadSnapshotItem(kind, objectId);
+ if (!item) return '';
+ const candidate = kind === 'schedule'
+  ? text(item.bot_id || item.bot || item.peer_id || '')
+  : text(item.requester_id || item.requester_peer_id || item.from_id || '');
+ if (!candidate) return '';
+ const peer = peers().find(p => p.id === candidate);
+ return objectThreadWorkerAssignable(peer) ? candidate : '';
+}
+function objectThreadDisplayName(kind, objectId, cached = null) {
+ if (cached && cached.name) return cached.name;
+ const item = objectThreadSnapshotItem(kind, objectId);
+ const title = item ? text(item.title || item.summary || '').trim() : '';
+ if (kind === 'schedule') return title ? t('일정 · ' + title, 'Schedule · ' + title) : t('일정 #' + objectId, 'Schedule #' + objectId);
+ return title ? t('승인 · ' + title, 'Approval · ' + title) : t('승인 #' + objectId, 'Approval #' + objectId);
+}
+function objectThreadKindLabel(kind) {
+ return kind === 'schedule' ? t('일정', 'Schedule') : t('승인', 'Approval');
+}
+async function openObjectThread(kind, objectId) {
+ const parsedKind = text(kind);
+ const id = Number(objectId);
+ if ((parsedKind !== 'schedule' && parsedKind !== 'approval') || !Number.isInteger(id) || id <= 0) return null;
+ const fallbackRoomId = parsedKind + ':' + id;
+ try {
+  const res = await api('/api/rooms/object-thread', {
+   method: 'POST',
+   body: JSON.stringify({ kind: parsedKind, id }),
+  });
+  const roomId = text(res && res.room_id).trim() || fallbackRoomId;
+  rememberObjectThreadInfo({
+   kind: parsedKind,
+   id,
+   room_id: roomId,
+   name: text(res && res.name),
+   target_peer_ids: res && res.target_peer_ids,
+   worker_id: res && res.worker_id,
+   worker_active: res && res.worker_active,
+  });
+  openMessengerRoom(roomId, { explicitJump: true });
+  return roomId;
+ } catch (err) {
+  status('statusLine', '⚠️ ' + (err && err.message ? err.message : t('객체 스레드를 열 수 없습니다.', 'Unable to open object thread.')), 'error');
+  if (typeof showToast === 'function') showToast(t('객체 스레드를 열 수 없습니다.', 'Unable to open object thread.'), 'warn');
+  return null;
+ }
+}
+function jumpBackToObjectThreadSource(cfg) {
+ const parsed = cfg && cfg.objectThread ? cfg.objectThread : parseObjectThreadRoomId(cfg && cfg.id);
+ if (!parsed) return;
+ closeMessengerIfOpenForNav();
+ if (parsed.kind === 'schedule') {
+  void openCeoInboxSchedule({ id: parsed.objectId });
+  return;
+ }
+ ceoInboxState.lane = 'decide';
+ openCeoInboxDrawer();
+}
 function isTaskRoomId(roomId) {
  return typeof roomId === 'string' && roomId.startsWith('task:');
 }
@@ -17566,6 +17750,26 @@ function roomConfig(roomId) {
   const members = [idA, idB].filter(Boolean);
   const sendTargets = members.filter(id => !isMuted(peers().find(p => p.id === id)));
   return {id:roomId,type:'peer_pair',name:displayName(idA) + ' ↔ ' + displayName(idB),members,sendTargets};
+ }
+ const objectThread = parseObjectThreadRoomId(roomId);
+ if (objectThread || (typeof roomId === 'string' && /^(schedule|approval):/.test(roomId.trim()))) {
+  const info = objectThread || { kind: roomId.split(':', 1)[0], objectId: null, roomId: roomId.trim() };
+  const cached = objectThreadCachedInfo(info.kind, info.objectId);
+  const targetId = objectThreadTargetId(info.kind, info.objectId, cached);
+  const targetPeer = targetId ? peers().find(p => p.id === targetId) : null;
+  const sendTargets = targetId && !isMuted(targetPeer) ? [targetId] : [];
+  return {
+   id: roomId,
+   type: 'object_thread',
+   objectThread: info,
+   objectKind: info.kind,
+   objectId: info.objectId,
+   name: objectThreadDisplayName(info.kind, info.objectId, cached),
+   members: targetId ? [targetId] : [],
+   sendTargets,
+   noteMode: !targetId,
+   targetPeer,
+  };
  }
  if (isTaskRoomId(roomId)) {
   const tid = taskIdFromRoomId(roomId);
@@ -18277,7 +18481,7 @@ function firstUnreadRoomId() {
  }
  for (const m of unreadForMe(roomIdx.sorted)) {
   const rid = roomIdx.map.get(m);
-  if (rid && (rid === 'all' || rid.startsWith('grp:') || rid.startsWith('task:') || rid.startsWith('direct:'))) return rid;
+  if (rid && (rid === 'all' || rid.startsWith('grp:') || rid.startsWith('task:') || rid.startsWith('direct:') || isObjectThreadRoomId(rid))) return rid;
  }
  return '';
 }
@@ -19280,7 +19484,7 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
  }
  const inviteBtn = $('ktmInviteBtn');
  if (inviteBtn) {
-  inviteBtn.hidden = cfg.type === 'all' || isHistory;
+  inviteBtn.hidden = cfg.type === 'all' || cfg.type === 'object_thread' || isHistory;
   const inviteTxt = (cfg.type === 'direct' || isPeerPair) ? t('그룹 초대', 'Invite to Group') : t('멤버 편집', 'Edit Members');
   setKtmBtnLabel(inviteBtn, inviteTxt);
   inviteBtn.setAttribute('aria-label', inviteTxt);
@@ -19395,6 +19599,26 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  if (relayBadge) {
   relayBadge.hidden = !(isGroup && cfg.bot_relay) || isRenamingThis;
   relayBadge.textContent = t('봇 단톡', 'Bot Group');
+ }
+ const objectJumpBtn = $('ktmObjectJumpBtn');
+ if (objectJumpBtn) {
+  const isObjectRoom = cfg.type === 'object_thread' && cfg.objectThread;
+  objectJumpBtn.hidden = !isObjectRoom;
+  if (isObjectRoom) {
+   const kindLabel = objectThreadKindLabel(cfg.objectKind);
+   const labelEl = objectJumpBtn.querySelector('.ktm-btn-lbl');
+   if (labelEl) labelEl.textContent = kindLabel;
+   const jumpLabel = cfg.objectKind === 'schedule' ? t('일정으로 돌아가기', 'Back to schedule') : t('승인으로 돌아가기', 'Back to approval');
+   objectJumpBtn.setAttribute('aria-label', jumpLabel);
+   objectJumpBtn.title = jumpLabel;
+   objectJumpBtn.onclick = event => {
+    event.preventDefault();
+    event.stopPropagation();
+    jumpBackToObjectThreadSource(cfg);
+   };
+  } else {
+   objectJumpBtn.onclick = null;
+  }
  }
  $('ktmRenameBtn').hidden = !isGroup || isRenamingThis;
  $('ktmRenameForm').hidden = !isRenamingThis;
@@ -23078,15 +23302,19 @@ function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
  const targetNames = res.targets.map(id => displayName(id));
  const targetBar = $('ktmTargetSummary');
  targetBar.replaceChildren(document.createTextNode(t('받는 대상: ','To: ')));
+ const objectNoteOnly = cfg.type === 'object_thread' && !res.targets.length;
  if (res.mentioned) targetBar.append(el('span','ktm-mention-pill',t('@멘션 지정','@mention')));
  else if (res.replyScoped) targetBar.append(el('span','ktm-reply-pill',t('↩ 답글 대상만','↩ Reply target only')));
- if (!targetNames.length) {
+ if (objectNoteOnly) {
+  targetBar.append(el('span','ktm-object-note-pill',t('객체 메모','Object note')));
+  targetBar.append(el('strong','',t('봇 깨우기 없음','No bot wake-up')));
+ } else if (!targetNames.length) {
   const isDirectMuted = cfg.type === 'direct' && cfg.members.length === 1 && isMuted(peers().find(p => p.id === cfg.members[0]));
   targetBar.append(el('strong','',isDirectMuted ? t('일시정지됨 (재개 후 전송 가능)','Paused (resume to send)') : t('없음 (온라인 봇이 없습니다)','None (no online bots)')));
  }
  else if (targetNames.length === 1) targetBar.append(el('strong','',targetNames[0]));
  else targetBar.append(el('strong','',t(targetNames.length + '명 동시 지시', targetNames.length + ' bots')),document.createTextNode(' (' + clipText(targetNames.join(', '),42) + ')'));
- $('ktmSend').disabled = !res.targets.length;
+ $('ktmSend').disabled = !res.targets.length && !objectNoteOnly;
 }
 // --- Group Opinion Summary (1-click bundle & send to one chosen agent) ---
 function hideSummaryPanel() {
@@ -23765,7 +23993,7 @@ async function dispatchOptimisticMessage(entry) {
   if (entry.createTask) body.create_task = true;
   if (attIds.length) body.attachments = attIds;
   if (entry.sendTargets.length === 1) body.to_id = entry.sendTargets[0];
-  else body.to_ids = entry.sendTargets;
+  else if (entry.sendTargets.length > 1) body.to_ids = entry.sendTargets;
   await api('/api/messages', { method: 'POST', body: JSON.stringify(body) });
   optimisticRemove(optimisticMessages, entry.roomId, entry.clientId);
   status('ktmStatus', '');
@@ -23817,7 +24045,8 @@ $('ktmForm').addEventListener('submit',async event => {
  const cfg = roomConfig(activeRoomId), input = $('ktmInput'), textVal = input.value.trim();
  if (!textVal && !ktmPendingFiles.length) return;
  const resolved = resolveEffectiveTargets(textVal, cfg), sendTargets = resolved.targets;
- if (!sendTargets.length) { status('ktmStatus',t('전송할 대상 봇이 없습니다.','No target bots available.')); return; }
+ const objectNoteOnly = cfg && cfg.type === 'object_thread' && !sendTargets.length;
+ if (!sendTargets.length && !objectNoteOnly) { status('ktmStatus',t('전송할 대상 봇이 없습니다.','No target bots available.')); return; }
  status('ktmStatus','');
  const replyToId = ktmReplyTo && Number.isInteger(ktmReplyTo.id) ? ktmReplyTo.id : null;
  const createTask = Boolean($('ktmTaskToggle') && $('ktmTaskToggle').getAttribute('aria-pressed') === 'true');
@@ -25681,7 +25910,10 @@ function openUrlTargetFromPush(rawUrl) {
   const m = /^#room=(.+)$/.exec(u.hash || '');
   if (m) {
    setBoardMode(false);
-   openMessengerRoom(decodeURIComponent(m[1]));
+   const roomId = decodeURIComponent(m[1]);
+   const objectRoom = parseObjectThreadRoomId(roomId);
+   if (objectRoom) void openObjectThread(objectRoom.kind, objectRoom.objectId);
+   else openMessengerRoom(roomId);
    return;
   }
   setBoardMode(false);
@@ -30052,12 +30284,163 @@ function renderBoardTimeline(visibleTasks, peerById, allTasksLength) {
 }
 
 // #46: Unified Workspace Activity & Audit Feed Dialog
+function getDashboardDeviceId(storage = null) {
+ const store = storage || (typeof localStorage !== 'undefined' ? localStorage : null);
+ const storageKey = 'peers_bridge.deviceId';
+ if (!store || typeof store.getItem !== 'function' || typeof store.setItem !== 'function') return 'web-ephemeral';
+ try {
+  const existing = String(store.getItem(storageKey) || '').trim();
+  if (/^[A-Za-z0-9._:-]{1,128}$/.test(existing)) return existing;
+  let suffix = '';
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+   suffix = crypto.randomUUID().replace(/-/g, '').slice(0, 20);
+  } else {
+   suffix = Math.random().toString(36).slice(2, 12) + Date.now().toString(36);
+  }
+  const deviceId = ('web-' + suffix).slice(0, 128);
+  store.setItem(storageKey, deviceId);
+  return deviceId;
+ } catch {
+  return 'web-ephemeral';
+ }
+}
+const dashboardDeviceId = getDashboardDeviceId();
+const activityFeedCatchupState = {
+ events: [],
+ cursorSeq: 0,
+ nextSinceSeq: 0,
+ latestSeq: 0,
+ hasMore: false,
+ upToDate: false,
+ offline: false,
+ loading: false,
+ loaded: false,
+ unreadCount: 0,
+ inFlight: null,
+};
+function activityFeedAckEligibility() {
+ const state = activityFeedCatchupState;
+ if (activityFeedFilter !== 'all') return { ok: false, reason: 'filtered' };
+ if (state.offline) return { ok: false, reason: 'offline' };
+ if (state.loading || !state.loaded) return { ok: false, reason: 'partial' };
+ const nextSeq = Number(state.nextSinceSeq) || 0;
+ const latestSeq = Number(state.latestSeq) || 0;
+ if (state.hasMore || nextSeq < latestSeq || !state.upToDate) return { ok: false, reason: 'partial' };
+ return { ok: true, reason: '' };
+}
+function syncActivityFeedAckButton() {
+ const btn = $('activityFeedAckBtn');
+ if (!btn) return;
+ const verdict = activityFeedAckEligibility();
+ btn.disabled = !verdict.ok;
+ btn.textContent = t('모두 읽음', 'Mark all read');
+ let title = t('서버 활동 커서를 현재 위치까지 명시적으로 읽음 처리합니다.', 'Explicitly mark the server activity cursor as read up to the current position.');
+ if (verdict.reason === 'filtered') title = t('필터가 적용된 보기에서는 읽음 처리할 수 없습니다. 전체 보기로 전환하세요.', 'Filtered views cannot be marked read. Switch to the unfiltered view.');
+ else if (verdict.reason === 'offline') title = t('서버 활동 피드에 연결되지 않아 읽음 처리할 수 없습니다.', 'Cannot mark read while the server activity feed is unavailable.');
+ else if (verdict.reason === 'partial') title = t('아직 전체 활동을 따라잡지 못해 읽음 처리할 수 없습니다.', 'Cannot mark read until the full activity backlog is caught up.');
+ btn.title = title;
+ btn.setAttribute('aria-label', title);
+}
+async function refreshActivityFeedCatchup() {
+ const state = activityFeedCatchupState;
+ if (state.inFlight) return state.inFlight;
+ state.loading = true;
+ state.offline = false;
+ syncActivityFeedAckButton();
+ const deviceId = getDashboardDeviceId();
+ const flight = (async () => {
+  try {
+   const cursorResp = await api('/api/devices/' + encodeURIComponent(deviceId) + '/cursor');
+   let since = Math.max(0, Number(cursorResp && cursorResp.last_seq) || 0);
+   const cursorLatest = Math.max(0, Number(cursorResp && cursorResp.latest_seq) || 0);
+   const events = [];
+   const seenSeqs = new Set();
+   let latestSeq = cursorLatest;
+   let nextSinceSeq = since;
+   let hasMore = false;
+   for (let pageNo = 0; pageNo < 5; pageNo += 1) {
+    const pageResp = await api('/api/activity?since_seq=' + encodeURIComponent(String(since)) + '&limit=200');
+    const pageEvents = Array.isArray(pageResp && pageResp.events) ? pageResp.events : [];
+    for (const ev of pageEvents) {
+     const seq = Number(ev && ev.seq);
+     if (!Number.isInteger(seq) || seq <= 0 || seenSeqs.has(seq)) continue;
+     seenSeqs.add(seq);
+     events.push(ev);
+    }
+    latestSeq = Math.max(0, Number(pageResp && pageResp.latest_seq) || latestSeq);
+    nextSinceSeq = Math.max(0, Number(pageResp && pageResp.next_since_seq) || since);
+    hasMore = Boolean(pageResp && pageResp.has_more);
+    if (!hasMore || !pageEvents.length) break;
+    if (nextSinceSeq <= since) break;
+    since = nextSinceSeq;
+   }
+   state.events = events;
+   state.cursorSeq = Math.max(0, Number(cursorResp && cursorResp.last_seq) || 0);
+   state.nextSinceSeq = nextSinceSeq;
+   state.latestSeq = latestSeq;
+   state.hasMore = hasMore;
+   state.upToDate = !hasMore && nextSinceSeq >= latestSeq;
+   state.offline = false;
+   state.loaded = true;
+   state.unreadCount = Math.max(0, Number(cursorResp && cursorResp.unread_count) || 0);
+  } catch {
+   state.events = [];
+   state.offline = true;
+   state.upToDate = false;
+   state.loaded = false;
+   state.unreadCount = 0;
+  } finally {
+   state.loading = false;
+   state.inFlight = null;
+   syncActivityFeedAckButton();
+   updateActivityFeedBadge();
+   renderActivityFeedIfOpen();
+  }
+ })();
+ state.inFlight = flight;
+ return flight;
+}
+async function acknowledgeActivityFeedCursor() {
+ const verdict = activityFeedAckEligibility();
+ if (!verdict.ok) {
+  syncActivityFeedAckButton();
+  return false;
+ }
+ const btn = $('activityFeedAckBtn');
+ if (btn) btn.disabled = true;
+ try {
+  const state = activityFeedCatchupState;
+  const requestedSeq = Math.max(0, Math.min(Number(state.nextSinceSeq) || 0, Number(state.latestSeq) || 0));
+  const resp = await api('/api/devices/' + encodeURIComponent(getDashboardDeviceId()) + '/cursor', {
+   method: 'POST',
+   body: JSON.stringify({ last_seq: requestedSeq }),
+  });
+  const ackedSeq = Math.max(0, Number(resp && resp.last_seq) || requestedSeq);
+  const latestSeq = Math.max(0, Number(resp && resp.latest_seq) || state.latestSeq);
+  state.cursorSeq = ackedSeq;
+  state.latestSeq = latestSeq;
+  state.upToDate = ackedSeq >= latestSeq && !state.hasMore;
+  state.nextSinceSeq = Math.max(state.nextSinceSeq, ackedSeq);
+  state.unreadCount = Math.max(0, Number(resp && resp.unread_count) || 0);
+  if (typeof showToast === 'function') showToast(t('활동 피드를 모두 읽음 처리했습니다.', 'Activity feed marked as read.'), 'success');
+  updateActivityFeedBadge();
+  renderActivityFeedIfOpen();
+  return true;
+ } catch (err) {
+  if (typeof showToast === 'function') showToast(String(err && err.message ? err.message : err), 'error');
+  return false;
+ } finally {
+  syncActivityFeedAckButton();
+ }
+}
 function updateActivityFeedBadge() {
  const badge = $('activityFeedBadge');
  if (!badge) return;
  const pendingCnt = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
- badge.hidden = pendingCnt <= 0;
- badge.textContent = pendingCnt > 99 ? '99+' : String(pendingCnt);
+ const serverUnread = activityFeedCatchupState.loaded && !activityFeedCatchupState.offline ? Math.max(0, Number(activityFeedCatchupState.unreadCount) || 0) : 0;
+ const badgeCount = Math.max(pendingCnt, serverUnread);
+ badge.hidden = badgeCount <= 0;
+ badge.textContent = badgeCount > 99 ? '99+' : String(badgeCount);
  if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
 }
 function renderActivityFeed() {
@@ -30071,12 +30454,14 @@ function renderActivityFeed() {
   approvals: displayed && Array.isArray(displayed.approvals) ? displayed.approvals : [],
   tasks: boardTasks(),
   peers: peers(),
+  activity_events: activityFeedCatchupState.events,
  }, {
   limit: 80,
   resolveName: displayName,
   resolveRoom: m => (typeof resolveSearchMessageRoomId === 'function' ? resolveSearchMessageRoomId(m) : (text(m && m.room_id) || 'all')),
  });
  const visible = filterWorkspaceActivityFeed(rawItems, activityFeedFilter);
+ syncActivityFeedAckButton();
  if (cntEl) cntEl.textContent = String(visible.length);
  if ($('activityFeedTabs')) {
   for (const tabBtn of $('activityFeedTabs').querySelectorAll('[data-af-filter]')) {
@@ -30084,6 +30469,11 @@ function renderActivityFeed() {
   }
  }
  listEl.replaceChildren();
+ if (activityFeedCatchupState.offline) {
+  listEl.append(el('p', 'empty af-cursor-note', t('서버 활동 커서를 불러오지 못했습니다. 읽음 처리는 비활성화됩니다.', 'Could not load the server activity cursor. Mark-read is disabled.')));
+ } else if (activityFeedCatchupState.loaded && !activityFeedCatchupState.upToDate) {
+  listEl.append(el('p', 'empty af-cursor-note', t('서버 활동 백로그를 모두 가져오지 못했습니다. 읽음 처리는 비활성화됩니다.', 'The server activity backlog is only partially loaded. Mark-read is disabled.')));
+ }
  if (!visible.length) {
   listEl.append(el('p', 'empty', t('표시할 최근 활동이 없습니다.', 'No recent activity for this filter.')));
   return;
@@ -30119,6 +30509,7 @@ function openActivityFeedDialog(triggerEl = null) {
  activityFeedReturnFocus = typeof resolveHeaderFocusAnchor === 'function' ? resolveHeaderFocusAnchor(rawAnchor) : rawAnchor;
  activityFeedSuppressFocusRestore = false;
  renderActivityFeed();
+ void refreshActivityFeedCatchup();
  if (!dlg.open) dlg.showModal();
  const closeBtn = $('activityFeedCloseBtn');
  if (closeBtn) closeBtn.focus();
@@ -30136,7 +30527,12 @@ function jumpFromActivityFeed(item) {
   return;
  }
  const target = item.target;
- if (target.type === 'room') {
+ if (target.type === 'object_thread') {
+  void openObjectThread(target.objectKind, target.objectId);
+  if (target.msgId != null && typeof jumpToMessageBubble === 'function') {
+   setTimeout(() => jumpToMessageBubble(target.msgId), 360);
+  }
+ } else if (target.type === 'room') {
   openMessengerRoom(target.roomId || 'all', { explicitJump: target.msgId != null });
   if (target.msgId != null && typeof jumpToMessageBubble === 'function') {
    requestAnimationFrame(() => jumpToMessageBubble(target.msgId));
@@ -30158,6 +30554,13 @@ if ($('activityFeedBtn')) {
 }
 if ($('activityFeedCloseBtn')) {
  $('activityFeedCloseBtn').addEventListener('click', () => closeActivityFeedDialog(true));
+}
+if ($('activityFeedAckBtn')) {
+ $('activityFeedAckBtn').addEventListener('click', event => {
+  event.preventDefault();
+  event.stopPropagation();
+  void acknowledgeActivityFeedCursor();
+ });
 }
 if ($('activityFeedTabs')) {
  for (const tabBtn of $('activityFeedTabs').querySelectorAll('[data-af-filter]')) {
@@ -30448,7 +30851,12 @@ function syncR5StaticLang() {
   if ($('getStartedDialog') && $('getStartedDialog').open && typeof closeGetStartedDialog === 'function') closeGetStartedDialog(false);
   if ($('hostCliManagerDialog') && $('hostCliManagerDialog').open && typeof closeHostCliManagerDialog === 'function') closeHostCliManagerDialog(false);
   if ($('botAvatarDialog') && $('botAvatarDialog').open && typeof closeBotAvatarDialog === 'function') closeBotAvatarDialog(false);
-  if (target.type === 'room' || target.type === 'message') {
+  if (target.type === 'object_thread') {
+   void openObjectThread(target.objectKind, target.objectId);
+   if (target.msgId != null && typeof jumpToMessageBubble === 'function') {
+    setTimeout(() => jumpToMessageBubble(target.msgId), 360);
+   }
+  } else if (target.type === 'room' || target.type === 'message') {
    openMessengerRoom(target.roomId || 'all', { explicitJump: target.msgId != null });
    if (target.msgId != null && typeof jumpToMessageBubble === 'function') {
     requestAnimationFrame(() => jumpToMessageBubble(target.msgId));
@@ -36802,6 +37210,13 @@ function renderScheduleInspectorContent(item, bots, tz, callbacks) {
   botChatBtn.hidden = !item.bot_id;
   botChatBtn.onclick = () => { if (typeof cb.onBotChat === 'function') cb.onBotChat(item); };
  }
+ const threadBtn = byId('schedInspThreadBtn');
+ if (threadBtn) {
+  threadBtn.hidden = item.id == null;
+  threadBtn.textContent = _t('스레드 열기', 'Open Thread');
+  threadBtn.setAttribute('aria-label', _t('일정 스레드 열기', 'Open schedule thread'));
+  threadBtn.onclick = () => { if (typeof cb.onObjectThread === 'function') cb.onObjectThread(item); };
+ }
  const managedEl = byId('schedInspManagedBy');
  if (managedEl) {
   const parts = [];
@@ -38391,6 +38806,11 @@ function buildScheduleInspectorCallbacks(keepDeferFormOpen = false) {
    if (!targetItem.room_id) return;
    closeScheduleInspector(false);
    if (typeof openMessengerRoom === 'function') openMessengerRoom(String(targetItem.room_id));
+  },
+  onObjectThread: targetItem => {
+   if (!targetItem || targetItem.id == null) return;
+   closeScheduleInspector(false);
+   void openObjectThread('schedule', targetItem.id);
   },
  };
 }

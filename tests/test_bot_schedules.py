@@ -61,6 +61,7 @@ SCHEDULE_KEYS = {
     "updated_by",
     "created_at",
     "updated_at",
+    "revision",
     "last_wakeup_at",
     "wakeup_count",
     "last_wakeup_message_id",
