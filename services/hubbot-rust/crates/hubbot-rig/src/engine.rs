@@ -1146,6 +1146,39 @@ const CHECKING_AUXILIARY_VERBS: &[&str] = &[
     "can", "could", "will", "would", "shall", "should", "may", "might", "must",
 ];
 
+const CHECKING_AUXILIARY_CHAIN_INTERRUPTERS: &[&str] = &[
+    "not",
+    "never",
+    "already",
+    "still",
+    "just",
+    "now",
+    "currently",
+    "recently",
+    "really",
+    "actually",
+    "also",
+    "only",
+    "yet",
+    "ever",
+    "almost",
+    "nearly",
+    "partially",
+    "completely",
+    "fully",
+    "immediately",
+    "quickly",
+    "repeatedly",
+    "silently",
+    "probably",
+    "possibly",
+    "likely",
+    "clearly",
+    "apparently",
+    "definitely",
+    "certainly",
+];
+
 const CHECKING_STATUS_ADJECTIVE_PARTICIPLES: &[&str] = &[
     "delayed",
     "blocked",
@@ -1409,6 +1442,12 @@ fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) ->
         if is_auxiliary {
             let mut group_end = index + 1;
             while group_end < words.len()
+                && (CHECKING_AUXILIARY_VERBS.contains(&words[group_end])
+                    || CHECKING_AUXILIARY_CHAIN_INTERRUPTERS.contains(&words[group_end]))
+            {
+                group_end += 1;
+            }
+            if group_end < words.len()
                 && (CHECKING_FINITE_STATUS_VERBS.contains(&words[group_end])
                     || is_completed_result_verb(words[group_end]))
             {
@@ -8842,6 +8881,9 @@ mod tests {
             "Checking jobs delayed by the outage...",
             "Checking jobs delayed by the outage now.",
             "Checking whether the job has failed...",
+            "Checking whether the job has already failed...",
+            "Checking whether the job has not yet failed...",
+            "Checking whether the booking is still confirmed?",
             "Checking why the job failed and timed out...",
         ] {
             assert!(
@@ -8864,6 +8906,8 @@ mod tests {
             "Checking why the job failed revealed a timeout.",
             "Checking what changed uncovered three errors.",
             "Checking whether the service is healthy showed no issues.",
+            "Checking whether the job has failed revealed a timeout.",
+            "Checking whether the job has already failed revealed a timeout.",
             "Checking the jobs blocked by dependencies revealed three stuck tasks.",
         ] {
             assert!(
@@ -9354,6 +9398,7 @@ mod tests {
             "Checking for delayed jobs now.",
             "Checking failed jobs now...",
             "Checking why the job failed...",
+            "Checking whether the job has already failed...",
             "Checking jobs blocked by dependencies now.",
             "Checking jobs delayed by the outage...",
         ] {
@@ -9702,6 +9747,10 @@ mod tests {
             "Checking failed jobs now...",
             "Checking the logs.",
             "Checking why the job failed...",
+            "Checking whether the job has already failed...",
+            "Checking whether the booking is still confirmed?",
+            "Checking jobs blocked by dependencies now.",
+            "Checking jobs delayed by the outage...",
             "Let me check whether the booking is confirmed.",
         ] {
             let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
@@ -9726,6 +9775,10 @@ mod tests {
             "Checking for errors is complete.",
             "Checking the logs found three errors.",
             "Checking the logs uncovered no errors.",
+            "Checking whether the job has failed revealed a timeout.",
+            "Checking why the job failed revealed a timeout.",
+            "Checking what changed uncovered three errors.",
+            "Checking the jobs blocked by dependencies revealed three stuck tasks.",
             "Checking the logs recently uncovered three errors.",
             "Checking the logs blocked the deployment.",
             "Let me check the logs. I found three errors.",
