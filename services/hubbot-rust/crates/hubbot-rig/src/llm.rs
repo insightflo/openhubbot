@@ -713,13 +713,13 @@ impl HubBotLlmClient {
                 if self.streaming {
                     match self.call_provider_streaming(request, &cancellation).await {
                         Ok(response) => Ok(response),
-                        Err(fallback) => Err(combine_fallback_error(&primary, fallback)),
+                        Err(fallback) => Err(self.combine_fallback_error(&primary, fallback)),
                     }
                 } else {
                     match self.call_provider(request).await {
                         Ok(response) => Ok(self.convert_response(response)),
                         Err(error) => {
-                            Err(combine_fallback_error(&primary, self.provider_error(error)))
+                            Err(self.combine_fallback_error(&primary, self.provider_error(error)))
                         }
                     }
                 }
@@ -763,7 +763,9 @@ impl HubBotLlmClient {
             {
                 Ok(outcome) => outcome,
                 Err(DeferredFailure::Capability(message)) if continuations > 0 => {
-                    return Err(DeferredFailure::Other(LlmError::Provider(message)));
+                    return Err(DeferredFailure::Other(
+                        self.redacted_provider_error(message),
+                    ));
                 }
                 Err(error) => return Err(error),
             };
@@ -772,13 +774,13 @@ impl HubBotLlmClient {
             if outcome.stop_reason.as_deref() == Some("pause_turn") {
                 had_pause = true;
                 if continuations >= 2 {
-                    return Err(DeferredFailure::Other(LlmError::Provider(
-                        "Anthropic turn remained paused after two continuations".to_owned(),
+                    return Err(DeferredFailure::Other(self.redacted_provider_error(
+                        "Anthropic turn remained paused after two continuations",
                     )));
                 }
                 if raw_blocks.is_empty() {
-                    return Err(DeferredFailure::Other(LlmError::Provider(
-                        "Anthropic pause_turn contained no assistant content".to_owned(),
+                    return Err(DeferredFailure::Other(self.redacted_provider_error(
+                        "Anthropic pause_turn contained no assistant content",
                     )));
                 }
                 accumulated_blocks.extend(raw_blocks);
@@ -786,8 +788,8 @@ impl HubBotLlmClient {
                 continue;
             }
             if had_pause && raw_blocks.is_empty() && outcome.tool_calls.is_empty() {
-                return Err(DeferredFailure::Other(LlmError::Provider(
-                    "Anthropic continuation produced empty content".to_owned(),
+                return Err(DeferredFailure::Other(self.redacted_provider_error(
+                    "Anthropic continuation produced empty content",
                 )));
             }
             accumulated_blocks.extend(raw_blocks);
@@ -859,13 +861,11 @@ impl HubBotLlmClient {
                 .await
                 .map_err(DeferredFailure::Other)?
                 .map_err(|error| {
-                    DeferredFailure::Other(LlmError::Provider(
-                        self.redactor.redact(&error.to_string()),
-                    ))
+                    DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
                 })?
         } else {
             send.await.map_err(|error| {
-                DeferredFailure::Other(LlmError::Provider(self.redactor.redact(&error.to_string())))
+                DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
             })?
         };
         let status = response.status();
@@ -880,21 +880,24 @@ impl HubBotLlmClient {
             if matches!(status.as_u16(), 400 | 422) && is_capability_rejection(&redacted) {
                 return Err(DeferredFailure::Capability(message));
             }
-            return Err(DeferredFailure::Other(LlmError::Provider(message)));
+            return Err(DeferredFailure::Other(
+                self.redacted_provider_error(message),
+            ));
         }
         if stream {
             self.fold_anthropic_sse(response, cancellation).await
         } else {
             let bytes = response.bytes().await.map_err(|error| {
-                DeferredFailure::Other(LlmError::Provider(self.redactor.redact(&error.to_string())))
+                DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
             })?;
-            let value: Value = serde_json::from_slice(&bytes).map_err(|error| {
-                DeferredFailure::Other(LlmError::Provider(format!(
-                    "malformed Anthropic JSON response: {error}"
-                )))
-            })?;
+            let value: Value =
+                serde_json::from_slice(&bytes).map_err(|error| {
+                    DeferredFailure::Other(self.redacted_provider_error(format!(
+                        "malformed Anthropic JSON response: {error}"
+                    )))
+                })?;
             fold_anthropic_json(value)
-                .map_err(|message| DeferredFailure::Other(LlmError::Provider(message)))
+                .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))
         }
     }
 
@@ -910,28 +913,29 @@ impl HubBotLlmClient {
                 .await
                 .map_err(DeferredFailure::Other)?;
             let Some(chunk) = next.map_err(|error| {
-                DeferredFailure::Other(LlmError::Provider(self.redactor.redact(&error.to_string())))
+                DeferredFailure::Other(self.redacted_provider_error(error.to_string()))
             })?
             else {
                 break;
             };
             for event in parser
                 .push(chunk.as_ref())
-                .map_err(|message| DeferredFailure::Other(LlmError::Provider(message)))?
+                .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))?
             {
-                fold.event(event)
-                    .map_err(|message| DeferredFailure::Other(LlmError::Provider(message)))?;
+                fold.event(event).map_err(|message| {
+                    DeferredFailure::Other(self.redacted_provider_error(message))
+                })?;
             }
         }
         for event in parser
             .finish()
-            .map_err(|message| DeferredFailure::Other(LlmError::Provider(message)))?
+            .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))?
         {
             fold.event(event)
-                .map_err(|message| DeferredFailure::Other(LlmError::Provider(message)))?;
+                .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))?;
         }
         fold.finish()
-            .map_err(|message| DeferredFailure::Other(LlmError::Provider(message)))
+            .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))
     }
 
     fn anthropic_messages(&self, messages: &[LlmMessage]) -> (Option<String>, Vec<Value>) {
@@ -1060,6 +1064,19 @@ impl HubBotLlmClient {
         }
     }
 
+    fn redacted_provider_error(&self, message: impl AsRef<str>) -> LlmError {
+        LlmError::Provider(self.redactor.redact(message.as_ref()))
+    }
+
+    fn combine_fallback_error(&self, primary: &str, fallback: LlmError) -> LlmError {
+        if matches!(fallback, LlmError::Cancelled | LlmError::Timeout { .. }) {
+            return fallback;
+        }
+        self.redacted_provider_error(format!(
+            "deferred tool loading failed capability check: {primary}; standard Anthropic fallback failed: {fallback}"
+        ))
+    }
+
     fn provider_error(&self, error: ProviderError) -> LlmError {
         LlmError::Provider(self.redactor.redact(&error.to_string()))
     }
@@ -1096,15 +1113,6 @@ struct AnthropicOutcome {
     stop_reason: Option<String>,
     raw_blocks: Vec<Value>,
     raw: Value,
-}
-
-fn combine_fallback_error(primary: &str, fallback: LlmError) -> LlmError {
-    if matches!(fallback, LlmError::Cancelled | LlmError::Timeout { .. }) {
-        return fallback;
-    }
-    LlmError::Provider(format!(
-        "deferred tool loading failed capability check: {primary}; standard Anthropic fallback failed: {fallback}"
-    ))
 }
 
 fn anthropic_messages_endpoint(base_url: &str) -> String {
@@ -2417,6 +2425,22 @@ mod tests {
         std::sync::Arc<std::sync::Mutex<Vec<crate::test_support::RecordedRequest>>>,
         JoinHandle<()>,
     ) {
+        start_scripted_raw_response_server(
+            responses
+                .into_iter()
+                .map(|(status, content_type, body)| (status, content_type, body, Duration::ZERO))
+                .collect(),
+        )
+        .await
+    }
+
+    async fn start_scripted_raw_response_server(
+        responses: Vec<(u16, String, String, Duration)>,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<crate::test_support::RecordedRequest>>>,
+        JoinHandle<()>,
+    ) {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
         let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -2434,11 +2458,12 @@ mod tests {
                 tokio::spawn(async move {
                     let request = read_recorded_request(&mut socket).await;
                     seen.lock().expect("recorded lock").push(request);
-                    let Some((status, content_type, body)) =
+                    let Some((status, content_type, body, delay)) =
                         responses.get(response_index).or_else(|| responses.last())
                     else {
                         return;
                     };
+                    tokio::time::sleep(*delay).await;
                     let response = format!(
                         "HTTP/1.1 {status} Response\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                         body.len()
@@ -3065,6 +3090,39 @@ mod tests {
         (format!("http://{addr}"), task)
     }
 
+    async fn start_delayed_chunked_sse_server(
+        chunks: Vec<(Duration, Vec<u8>)>,
+        stall: bool,
+    ) -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let chunks = chunks.clone();
+                tokio::spawn(async move {
+                    let _request = read_recorded_request(&mut socket).await;
+                    let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    for (delay, chunk) in chunks {
+                        tokio::time::sleep(delay).await;
+                        if socket.write_all(&chunk).await.is_err() {
+                            return;
+                        }
+                    }
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
+    }
+
     async fn run_deferred_sse_body(
         body: String,
         chunk_size: usize,
@@ -3197,6 +3255,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_sse_error_event_secret_is_redacted() {
+        let body = sse_frame(json!({
+            "type":"error",
+            "error":{"message":format!("upstream rejected token {API_SECRET}")}
+        }));
+        let error = run_deferred_sse_body(body, 5, false)
+            .await
+            .expect_err("SSE error event must fail the turn");
+        let rendered = error.to_string();
+        assert!(rendered.contains("SSE error event"));
+        assert!(!rendered.contains(API_SECRET));
+        assert!(rendered.contains("‹SECRET_1›"));
+    }
+
+    #[tokio::test]
     async fn deferred_sse_max_tokens_drops_broken_tool_input_without_partial_call() {
         let mut body = String::new();
         body.push_str(&sse_frame(json!({"type":"message_start","message":{"id":"msg_sse","type":"message","role":"assistant","model":"claude-sonnet-4-6","content":[],"usage":{"input_tokens":10,"output_tokens":1}}})));
@@ -3258,6 +3331,54 @@ mod tests {
             .await
             .expect_err("stalled chunks must time out");
         assert!(matches!(error, LlmError::Timeout { .. }));
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_idle_timer_resets_across_delayed_chunks_and_true_stall_aborts() {
+        let body = sse_text_stream("slow but active", "end_turn", 9);
+        let chunks = sse_chunks(&body, 160)
+            .into_iter()
+            .map(|chunk| (Duration::from_millis(60), chunk))
+            .collect::<Vec<_>>();
+        assert!(chunks.len() >= 3);
+        let (base_url, server_task) = start_delayed_chunked_sse_server(chunks, false).await;
+        let client = deferred_client(base_url, true).with_idle_timeout(Duration::from_millis(100));
+        let started = std::time::Instant::now();
+        let response = client
+            .complete(
+                &[LlmMessage::user("slow stream")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("slow-but-active deferred SSE completion");
+        assert_eq!(response.text, "slow but active");
+        assert!(
+            started.elapsed() >= Duration::from_millis(100),
+            "the stream should last past one idle-timeout interval"
+        );
+        server_task.abort();
+
+        let (base_url, server_task) = start_delayed_chunked_sse_server(
+            vec![(Duration::ZERO, sse_partial_text_prefix().into_bytes())],
+            true,
+        )
+        .await;
+        let client = deferred_client(base_url, true).with_idle_timeout(Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("stall stream")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("true idle stall must abort");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server_task.abort();
     }
 
     async fn assert_capability_fallback_succeeds(streaming: bool) {
@@ -3375,6 +3496,91 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn nonstream_deferred_fallback_uses_one_overall_deadline() {
+        let capability = "{\"error\":{\"message\":\"defer_loading unsupported\"}}".to_owned();
+        let (base_url, recorded, server_task) = start_scripted_raw_response_server(vec![
+            (
+                400,
+                "application/json".to_owned(),
+                capability,
+                Duration::from_millis(150),
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("fallback too late"),
+                Duration::from_millis(200),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false).with_timeout(Duration::from_millis(300));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("deadline spans fallback")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("overall deadline must expire during fallback");
+        assert!(matches!(error, LlmError::Timeout { milliseconds: 300 }));
+        assert!(
+            started.elapsed() < Duration::from_millis(450),
+            "fallback must not restart the overall deadline"
+        );
+        assert_eq!(recorded_requests(&recorded).len(), 2);
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_capability_fallback_aborts_promptly() {
+        let capability = "{\"error\":{\"message\":\"defer_loading unsupported\"}}".to_owned();
+        let (base_url, recorded, server_task) = start_scripted_raw_response_server(vec![
+            (
+                400,
+                "application/json".to_owned(),
+                capability,
+                Duration::ZERO,
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("fallback too slow"),
+                Duration::from_millis(600),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false).with_timeout(Duration::from_secs(2));
+        let token = CancellationToken::new();
+        let cancel = token.clone();
+        let watcher_recorded = std::sync::Arc::clone(&recorded);
+        tokio::spawn(async move {
+            for _ in 0..100 {
+                if watcher_recorded.lock().expect("recorded lock").len() >= 2 {
+                    cancel.cancel();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("cancel during fallback")],
+                &deferred_tool_defs(17),
+                None,
+                token,
+            )
+            .await
+            .expect_err("cancellation during fallback must abort the turn");
+        assert_eq!(error, LlmError::Cancelled);
+        assert!(started.elapsed() < Duration::from_millis(550));
+        assert_eq!(recorded_requests(&recorded).len(), 2);
+        server_task.abort();
+    }
+
     async fn assert_non_capability_error_never_falls_back(
         status: u16,
         error_body: String,
@@ -3449,6 +3655,86 @@ mod tests {
                 assert_non_capability_error_never_falls_back(status, body, streaming).await;
             }
         }
+    }
+
+    async fn assert_2xx_fold_failure_never_falls_back_or_latches(
+        failure_body: String,
+        streaming: bool,
+        expected_error: &str,
+    ) {
+        let success = if streaming {
+            sse_text_stream("recovered sse", "end_turn", 5)
+        } else {
+            deferred_success_body("recovered json")
+        };
+        let content_type = if streaming {
+            "text/event-stream"
+        } else {
+            "application/json"
+        };
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (200, content_type.to_owned(), failure_body),
+            (200, content_type.to_owned(), success),
+        ])
+        .await;
+        let client = deferred_client(base_url, streaming);
+        let error = client
+            .complete(
+                &[LlmMessage::user("bad 2xx")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("2xx folding failure must not become a success");
+        assert!(
+            matches!(&error, LlmError::Provider(message) if message.contains(expected_error)),
+            "expected {expected_error}, got {error}"
+        );
+        assert_eq!(
+            recorded_requests(&recorded).len(),
+            1,
+            "2xx folding failure must not silently fall back to eager mode"
+        );
+        assert!(client.deferred_enabled(17));
+
+        client
+            .complete(
+                &[LlmMessage::user("reuse client")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("same client should still use deferred mode and recover");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let second: Value = serde_json::from_str(&requests[1].body).expect("second request json");
+        let wire_tools = second["tools"].as_array().expect("tools array");
+        assert_eq!(wire_tools[0]["type"], "tool_search_tool_bm25_20251119");
+        assert!(
+            wire_tools.iter().any(|tool| tool["defer_loading"] == true),
+            "reused client must keep sending deferred tools: {second}"
+        );
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn malformed_2xx_json_never_falls_back_or_poisons_reused_deferred_client() {
+        assert_2xx_fold_failure_never_falls_back_or_latches(
+            "{malformed-json".to_owned(),
+            false,
+            "malformed Anthropic JSON",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn fail_closed_2xx_sse_never_falls_back_or_poisons_reused_deferred_client() {
+        let mismatch =
+            "event: content_block_delta\ndata: {\"type\":\"message_stop\"}\n\n".to_owned();
+        assert_2xx_fold_failure_never_falls_back_or_latches(mismatch, true, "event/type mismatch")
+            .await;
     }
 
     #[tokio::test]
