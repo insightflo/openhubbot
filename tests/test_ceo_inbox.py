@@ -53,8 +53,24 @@ def _extract_scripts(html: str) -> list[str]:
 
 
 def _extract_function_source(html: str, name: str) -> str:
-    start = html.index(f"function {name}(")
-    brace = html.index("{", start)
+    match = re.search(rf"(?:async\s+)?function\s+{re.escape(name)}\s*\(", html)
+    if match is None:
+        raise AssertionError(f"missing function {name}")
+    start = match.start()
+    open_paren = match.end() - 1
+    paren_depth = 0
+    close_paren = -1
+    for pos in range(open_paren, len(html)):
+        if html[pos] == "(":
+            paren_depth += 1
+        elif html[pos] == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                close_paren = pos
+                break
+    if close_paren < 0:
+        raise AssertionError(f"unterminated parameter list for {name}")
+    brace = html.index("{", close_paren)
     depth = 0
     for pos in range(brace, len(html)):
         if html[pos] == "{":
@@ -64,6 +80,19 @@ def _extract_function_source(html: str, name: str) -> str:
             if depth == 0:
                 return html[start : pos + 1]
     raise AssertionError(f"unterminated function {name}")
+
+
+def _run_bun_json(js_body: str) -> dict[str, Any]:
+    bun = shutil.which("bun")
+    if bun is None:
+        raise unittest.SkipTest("bun is required for CEO inbox behavior tests")
+    with tempfile.NamedTemporaryFile("w", suffix=".mjs", encoding="utf-8", delete=True) as fh:
+        fh.write(js_body)
+        fh.flush()
+        proc = subprocess.run([bun, fh.name], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"Bun execution failed (rc={proc.returncode}):\n{proc.stderr}")
+    return json.loads(proc.stdout)
 
 
 class LiveCeoInboxTestCase(unittest.TestCase):
@@ -397,6 +426,88 @@ class CeoInboxApiTests(LiveCeoInboxTestCase):
         self.assertEqual(inbox["counts"]["unblock"], len(inbox["unblock"]))
 
 
+    def test_exact_task_lookup_api_and_direct_alias(self) -> None:
+        _, created = self._req(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "off-snapshot exact task",
+                "description": "real task details",
+                "status": "review",
+                "priority": "high",
+                "assignees": [self.ids["bot_a"]],
+            },
+            expected=201,
+        )
+        task = created["task"]
+
+        for path in (f"/api/tasks/{task['id']}", f"/tasks/{task['id']}"):
+            with self.subTest(path=path, authenticated=False):
+                status, payload = self._req("GET", path, authenticated=False)
+                self.assertEqual(status, 401)
+                self.assertEqual(payload.get("error"), "unauthorized")
+            with self.subTest(path=path, authenticated=True):
+                status, payload = self._req("GET", path)
+                self.assertEqual(status, 200, payload)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["task"]["id"], task["id"])
+                self.assertEqual(payload["task"]["title"], "off-snapshot exact task")
+                self.assertEqual(payload["task"]["description"], "real task details")
+                self.assertEqual(payload["task"]["status"], "review")
+                self.assertEqual(payload["task"]["priority"], "high")
+                self.assertEqual(payload["task"]["assignees"], [self.ids["bot_a"]])
+
+        for path in ("/api/tasks/999999", "/tasks/999999"):
+            with self.subTest(path=path, missing=True):
+                status, payload = self._req("GET", path)
+                self.assertEqual(status, 404)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload.get("error"), "not_found")
+
+    def test_exact_schedule_lookup_api_and_direct_alias(self) -> None:
+        scheduled_at = _iso(datetime.now(timezone.utc) + timedelta(hours=3))
+        _, created = self._req(
+            "POST",
+            "/api/schedules",
+            {
+                "bot_id": self.ids["bot_a"],
+                "theme": "operations",
+                "title": "exact schedule lookup",
+                "why": "real operational reason",
+                "details": "real schedule details",
+                "scheduled_at": scheduled_at,
+                "duration_min": 45,
+            },
+            expected=201,
+        )
+        schedule = created["schedule"]
+
+        for path in (f"/api/schedules/{schedule['id']}", f"/schedules/{schedule['id']}"):
+            with self.subTest(path=path, authenticated=False):
+                status, payload = self._req("GET", path, authenticated=False)
+                self.assertEqual(status, 401)
+                self.assertEqual(payload.get("error"), "unauthorized")
+            with self.subTest(path=path, authenticated=True):
+                status, payload = self._req("GET", path)
+                self.assertEqual(status, 200, payload)
+                self.assertTrue(payload["ok"])
+                self.assertEqual(payload["schedule"]["id"], schedule["id"])
+                self.assertEqual(payload["schedule"]["theme"], "operations")
+                self.assertEqual(payload["schedule"]["title"], "exact schedule lookup")
+                self.assertEqual(payload["schedule"]["why"], "real operational reason")
+                self.assertEqual(payload["schedule"]["details"], "real schedule details")
+                self.assertEqual(payload["schedule"]["duration_min"], 45)
+                self.assertIsInstance(payload.get("bots"), list)
+                self.assertIn(self.ids["bot_a"], [row.get("id") for row in payload["bots"]])
+
+        for path in ("/api/schedules/999999", "/schedules/999999"):
+            with self.subTest(path=path, missing=True):
+                status, payload = self._req("GET", path)
+                self.assertEqual(status, 404)
+                self.assertFalse(payload["ok"])
+                self.assertEqual(payload.get("error"), "not_found")
+
+
 class CeoInboxDashboardStaticTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
@@ -445,6 +556,387 @@ class CeoInboxDashboardStaticTests(unittest.TestCase):
         self.assertIn("renderApprovalCard({...item, status: item.status || 'pending'})", self.html)
         self.assertIn("scheduleCeoInboxRefresh();", self.html)
         self.assertIn("void refreshCeoInbox();", self.html)
+
+
+class CeoInboxDashboardBehaviorTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+
+    def _sources(self, names: list[str]) -> str:
+        return "\n\n".join(_extract_function_source(self.html, name) for name in names)
+
+    def _build_revision_draft_harness(self) -> str:
+        mini_dom = r"""
+class MiniClassList {
+ constructor(owner) { this.owner = owner; }
+ _values() { return new Set((this.owner.className || '').split(/\s+/).filter(Boolean)); }
+ _write(values) { this.owner.className = [...values].join(' '); }
+ add(...names) { const values = this._values(); for (const name of names) values.add(name); this._write(values); }
+ remove(...names) { const values = this._values(); for (const name of names) values.delete(name); this._write(values); }
+ contains(name) { return this._values().has(name); }
+ toggle(name, force) { const values = this._values(); const next = force === undefined ? !values.has(name) : Boolean(force); if (next) values.add(name); else values.delete(name); this._write(values); return next; }
+}
+class MiniNode {
+ constructor(tag, ownerDocument) {
+  this.tagName = String(tag).toUpperCase();
+  this.ownerDocument = ownerDocument;
+  this.parentNode = null;
+  this.childNodes = [];
+  this.attributes = {};
+  this.dataset = {};
+  this.listeners = {};
+  this.className = '';
+  this.id = '';
+  this.hidden = false;
+  this.textContent = '';
+  this.value = '';
+  this.title = '';
+  this.type = '';
+  this.placeholder = '';
+  this.selectionStart = null;
+  this.selectionEnd = null;
+ }
+ get classList() { if (!this._classList) this._classList = new MiniClassList(this); return this._classList; }
+ append(...nodes) {
+  for (const node of nodes) {
+   if (!node) continue;
+   if (node.parentNode) node.parentNode.childNodes = node.parentNode.childNodes.filter(row => row !== node);
+   node.parentNode = this;
+   this.childNodes.push(node);
+  }
+ }
+ appendChild(node) { this.append(node); return node; }
+ replaceChildren(...nodes) {
+  for (const child of this.childNodes) child.parentNode = null;
+  this.childNodes = [];
+  this.append(...nodes);
+ }
+ setAttribute(name, value) {
+  const textValue = String(value);
+  this.attributes[name] = textValue;
+  if (name === 'id') this.id = textValue;
+ }
+ getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
+ addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+ click() {
+  const event = { target: this, key: null, stopPropagation() {}, preventDefault() {} };
+  for (const fn of [...(this.listeners.click || [])]) fn(event);
+ }
+ focus() { this.ownerDocument.activeElement = this; }
+ setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+ querySelectorAll(selector) { return querySelectorAllFrom(this, selector); }
+ querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+}
+class MiniDocument {
+ constructor() { this.childNodes = []; this.activeElement = null; }
+ createElement(tag) { return new MiniNode(tag, this); }
+ append(...nodes) {
+  for (const node of nodes) {
+   node.parentNode = this;
+   this.childNodes.push(node);
+  }
+ }
+ querySelectorAll(selector) { return querySelectorAllFrom(this, selector); }
+ querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+ getElementById(id) { return descendants(this).find(node => node.id === id) || null; }
+}
+function descendants(root, out = []) {
+ for (const child of root.childNodes || []) {
+  out.push(child);
+  descendants(child, out);
+ }
+ return out;
+}
+function matchesSimple(node, simple) {
+ let rest = simple.trim();
+ if (!rest) return false;
+ if (rest[0] === '#') {
+  const match = /^#([A-Za-z0-9_-]+)/.exec(rest);
+  if (!match || node.id !== match[1]) return false;
+  rest = rest.slice(match[0].length);
+ } else if (rest[0] === '.') {
+  const match = /^\.([A-Za-z0-9_-]+)/.exec(rest);
+  if (!match || !node.classList.contains(match[1])) return false;
+  rest = rest.slice(match[0].length);
+ } else {
+  const match = /^([A-Za-z][A-Za-z0-9-]*)/.exec(rest);
+  if (!match || node.tagName.toLowerCase() !== match[1].toLowerCase()) return false;
+  rest = rest.slice(match[0].length);
+ }
+ while (rest.startsWith('[')) {
+  const match = /^\[([A-Za-z0-9_-]+)(?:="([^"]*)")?\]/.exec(rest);
+  if (!match) return false;
+  const actual = node.getAttribute(match[1]);
+  if (actual === null || (match[2] !== undefined && actual !== match[2])) return false;
+  rest = rest.slice(match[0].length);
+ }
+ return rest.length === 0;
+}
+function querySelectorAllFrom(root, selector) {
+ const parts = selector.trim().split(/\s+/).filter(Boolean);
+ let current = [root];
+ for (const part of parts) {
+  const found = [];
+  for (const base of current) {
+   for (const node of descendants(base)) {
+    if (matchesSimple(node, part) && !found.includes(node)) found.push(node);
+   }
+  }
+  current = found;
+ }
+ return current;
+}
+const document = new MiniDocument();
+globalThis.document = document;
+function domNode(tag, id = '', className = '') {
+ const node = document.createElement(tag);
+ if (id) { node.id = id; node.setAttribute('id', id); }
+ if (className) node.className = className;
+ return node;
+}
+const openBtn = domNode('button', 'openCeoInboxBtn');
+openBtn.append(domNode('span', 'openCeoInboxLabel'), domNode('span', 'ceoInboxBadge'));
+const drawer = domNode('aside', 'ceoInboxDrawer');
+drawer.append(domNode('h2', 'ceoInboxTitle'), domNode('p', 'ceoInboxSub'), domNode('button', 'ceoInboxClose'));
+const tabs = domNode('div', 'ceoInboxTabs');
+for (const lane of ['decide', 'unblock', 'respond', 'activity']) {
+ const tab = domNode('button', '', 'ceo-inbox-tab');
+ tab.setAttribute('data-lane', lane);
+ const label = domNode('span', '', 'ceo-inbox-tab-label');
+ const countId = 'ceoInboxCount' + lane[0].toUpperCase() + lane.slice(1);
+ tab.append(label, domNode('span', countId));
+ tabs.append(tab);
+}
+const list = domNode('div', 'ceoInboxList');
+const empty = domNode('div', 'ceoInboxEmpty');
+empty.hidden = true;
+drawer.append(tabs, list, empty, domNode('div', 'ceoInboxStatus'));
+document.append(openBtn, drawer);
+"""
+        parts = [
+            mini_dom,
+            "globalThis.requestAnimationFrame = cb => { cb(); return 1; };",
+            "const $ = id => document.getElementById(id);",
+            "const t = (ko, en) => ko;",
+            "const text = value => value == null ? '' : String(value);",
+            "const num = value => { const n = Number(value); return Number.isFinite(n) ? n : 0; };",
+            "const el = (tag, className, content) => { const node = document.createElement(tag); if (className) node.className = className; if (content != null) node.textContent = String(content); return node; };",
+            "let lang = 'ko';",
+            "function mePeer() { return { id: 'human1' }; }",
+            "function status() {}",
+            "async function submitApprovalDecision() {}",
+            "async function submitApprovalCancel() {}",
+            self._sources(["approvalStatusInfo", "renderApprovalCard"]),
+            "const ceoInboxState = { lane: 'decide', data: null, loading: false, open: true, refreshTimer: null, refreshInFlight: null };",
+            self._sources([
+                "ceoInboxViewerId",
+                "ceoInboxFmtTime",
+                "updateCeoInboxBadge",
+                "syncCeoInboxText",
+                "ceoInboxCounts",
+                "renderCeoInboxTabs",
+                "ceoInboxReasonLabel",
+                "ceoInboxItemButton",
+                "ceoInboxApprovalDrafts",
+                "captureCeoInboxApprovalDrafts",
+                "restoreCeoInboxApprovalDrafts",
+                "renderCeoInboxItems",
+                "renderCeoInbox",
+                "refreshCeoInbox",
+                "scheduleCeoInboxRefresh",
+            ]),
+            r"""
+let inboxPayload = null;
+async function api() { return JSON.parse(JSON.stringify(inboxPayload)); }
+function inboxData(rows) {
+ return {
+  ok: true,
+  generated_at: '2026-12-15T12:00:00Z',
+  counts: { decide: rows.length, unblock: 0, respond: 0, activity: 0, total_action: rows.length },
+  decide: rows,
+  unblock: [], respond: [], activity: [],
+ };
+}
+function approvalRow() {
+ return { id: 77, title: 'Launch approval', summary: 'Please decide', status: 'pending', options: [] };
+}
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const results = {};
+inboxPayload = inboxData([approvalRow()]);
+ceoInboxState.data = inboxData([approvalRow()]);
+renderCeoInbox();
+let card = document.querySelector('#ceoInboxList .kt-approval-card');
+const revise = card.querySelector('.kt-approval-revise');
+revise.click();
+let input = card.querySelector('.kt-approval-note-input');
+input.value = 'please revise';
+input.focus();
+input.setSelectionRange(2, 7);
+const firstInput = input;
+inboxPayload = inboxData([approvalRow()]);
+scheduleCeoInboxRefresh(0);
+await sleep(30);
+card = document.querySelector('#ceoInboxList .kt-approval-card');
+input = card ? card.querySelector('.kt-approval-note-input') : null;
+const editor = card ? card.querySelector('.kt-approval-note-editor') : null;
+results.sameData = {
+ cardCount: document.querySelectorAll('#ceoInboxList .kt-approval-card').length,
+ inputRecreated: input !== firstInput,
+ noteOpen: Boolean(editor && !editor.hidden),
+ noteValue: input ? input.value : null,
+ focused: document.activeElement === input,
+ selectionStart: input ? input.selectionStart : null,
+ selectionEnd: input ? input.selectionEnd : null,
+};
+inboxPayload = inboxData([]);
+scheduleCeoInboxRefresh(0);
+await sleep(30);
+results.resolved = {
+ cardCount: document.querySelectorAll('#ceoInboxList .kt-approval-card').length,
+ draftCount: ceoInboxState.approvalDrafts ? ceoInboxState.approvalDrafts.size : 0,
+};
+console.log(JSON.stringify(results));
+""",
+        ]
+        return "\n\n".join(parts)
+
+    def test_revision_draft_visibility_value_focus_and_cleanup_survive_silent_refresh(self) -> None:
+        result = _run_bun_json(self._build_revision_draft_harness())
+        same = result["sameData"]
+        self.assertEqual(same["cardCount"], 1)
+        self.assertTrue(same["inputRecreated"])
+        self.assertTrue(same["noteOpen"])
+        self.assertEqual(same["noteValue"], "please revise")
+        self.assertTrue(same["focused"])
+        self.assertEqual(same["selectionStart"], 2)
+        self.assertEqual(same["selectionEnd"], 7)
+        self.assertEqual(result["resolved"], {"cardCount": 0, "draftCount": 0})
+
+    def _build_exact_record_harness(self) -> str:
+        return "\n\n".join([
+            "const calls = { api: [], toast: [], board: [], focus: [], inspector: [], scheduleInspector: [], loadSchedules: 0 };",
+            "let displayed = { tasks: [] };",
+            "const ceoInboxState = { open: true };",
+            "const $ = () => null;",
+            "const t = (ko, en) => ko;",
+            "const text = value => value == null ? '' : String(value);",
+            "globalThis.requestAnimationFrame = cb => { cb(); return 1; };",
+            "function boardTasks() { return displayed && Array.isArray(displayed.tasks) ? displayed.tasks : []; }",
+            "function showToast(message, kind) { calls.toast.push({ message, kind }); }",
+            "function setBoardMode() { calls.board.push(true); }",
+            "function focusBoardTask(id) { calls.focus.push(Number(id)); }",
+            "function openTaskInspector(id) { calls.inspector.push(Number(id)); }",
+            "function openScheduleInspector(item) { calls.scheduleInspector.push(JSON.parse(JSON.stringify(item))); }",
+            "const scheduleState = { bots: [], schedules: [] };",
+            "function getScheduleState() { return scheduleState; }",
+            "async function loadSchedules() { calls.loadSchedules += 1; scheduleState.bots = [{ id: 'bot-fallback', name: 'Fallback Bot' }]; }",
+            "let taskReply = null; let scheduleReply = null; let failTask = false; let failSchedule = false;",
+            "async function api(path) { calls.api.push(path); if (path.startsWith('/api/tasks/')) { if (failTask) throw Object.assign(new Error('missing'), { status: 404 }); return { ok: true, task: taskReply }; } if (path.startsWith('/api/schedules/')) { if (failSchedule) throw Object.assign(new Error('missing'), { status: 404 }); return { ok: true, schedule: scheduleReply.schedule, bots: scheduleReply.bots }; } return { ok: true }; }",
+            self._sources(["closeCeoInboxDrawer", "openCeoInboxTask", "openCeoInboxSchedule", "openCeoInboxActivity"]),
+            r"""
+const results = {};
+async function reset() {
+ calls.api.length = 0; calls.toast.length = 0; calls.board.length = 0; calls.focus.length = 0; calls.inspector.length = 0; calls.scheduleInspector.length = 0; calls.loadSchedules = 0;
+ displayed = { tasks: [] };
+ scheduleState.bots = [];
+ scheduleState.schedules = [];
+ failTask = false; failSchedule = false;
+ ceoInboxState.open = true;
+}
+await reset();
+taskReply = { id: 121, title: 'oldest off-snapshot review', status: 'review', assignees: ['bot-a'] };
+await openCeoInboxTask({ id: 121, kind: 'task', title: 'oldest off-snapshot review' });
+results.unblockTask = {
+ api: [...calls.api], merged: displayed.tasks.map(row => row.id), focus: [...calls.focus], inspector: [...calls.inspector], boardCalls: calls.board.length,
+};
+await reset();
+taskReply = { id: 122, title: 'activity off-snapshot task', status: 'review', assignees: ['bot-a'] };
+await openCeoInboxActivity({ id: 122, kind: 'task', title: 'activity off-snapshot task' });
+results.activityTask = {
+ api: [...calls.api], merged: displayed.tasks.map(row => row.id), focus: [...calls.focus], inspector: [...calls.inspector], boardCalls: calls.board.length,
+};
+await reset();
+failTask = true;
+await openCeoInboxActivity({ id: 999, kind: 'task', title: 'missing task' });
+results.missingTask = {
+ api: [...calls.api], toast: [...calls.toast], focus: [...calls.focus], inspector: [...calls.inspector], boardCalls: calls.board.length, drawerOpen: ceoInboxState.open,
+};
+await reset();
+scheduleReply = {
+ schedule: { id: 55, bot_id: 'bot-a', theme: 'real theme', title: 'exact out-of-page schedule', why: 'real why', details: 'real details', scheduled_at: '2026-12-16T01:00:00Z', duration_min: 45, status: 'pending' },
+ bots: [{ id: 'bot-a', name: 'Bot A' }],
+};
+await openCeoInboxSchedule({ id: 55, kind: 'schedule', title: 'inbox stale copy', reason: 'wakeup_max_reached' });
+results.scheduleDirect = {
+ api: [...calls.api], bots: scheduleState.bots.map(row => row.id), loadSchedules: calls.loadSchedules,
+ opened: [...calls.scheduleInspector],
+};
+await reset();
+scheduleReply = {
+ schedule: { id: 56, bot_id: 'bot-b', theme: 'fallback theme', title: 'fallback bot schedule', why: 'why', details: '', scheduled_at: '2026-12-16T02:00:00Z', duration_min: 30, status: 'pending' },
+ bots: [],
+};
+await openCeoInboxSchedule({ id: 56, kind: 'schedule' });
+results.scheduleBotsFallback = {
+ bots: scheduleState.bots.map(row => row.id), loadSchedules: calls.loadSchedules, openedId: calls.scheduleInspector[0] && calls.scheduleInspector[0].id,
+};
+await reset();
+failSchedule = true;
+scheduleReply = { schedule: null, bots: [] };
+await openCeoInboxSchedule({ id: 999, kind: 'schedule', reason: 'wakeup_max_reached' });
+results.missingSchedule = {
+ api: [...calls.api], toast: [...calls.toast], openedCount: calls.scheduleInspector.length, drawerOpen: ceoInboxState.open,
+};
+console.log(JSON.stringify(results));
+""",
+        ])
+
+    def test_off_snapshot_tasks_and_exact_schedules_are_loaded_without_fabrication(self) -> None:
+        result = _run_bun_json(self._build_exact_record_harness())
+        unblock = result["unblockTask"]
+        self.assertEqual(unblock["api"], ["/api/tasks/121"])
+        self.assertEqual(unblock["merged"], [121])
+        self.assertEqual(unblock["focus"], [121])
+        self.assertEqual(unblock["inspector"], [121])
+        self.assertEqual(unblock["boardCalls"], 1)
+
+        activity = result["activityTask"]
+        self.assertEqual(activity["api"], ["/api/tasks/122"])
+        self.assertEqual(activity["merged"], [122])
+        self.assertEqual(activity["focus"], [122])
+        self.assertEqual(activity["inspector"], [122])
+        self.assertEqual(activity["boardCalls"], 1)
+
+        missing_task = result["missingTask"]
+        self.assertEqual(missing_task["api"], ["/api/tasks/999"])
+        self.assertEqual(missing_task["toast"][0]["message"], "업무를 불러올 수 없습니다.")
+        self.assertEqual(missing_task["focus"], [])
+        self.assertEqual(missing_task["inspector"], [])
+        self.assertEqual(missing_task["boardCalls"], 0)
+        self.assertTrue(missing_task["drawerOpen"])
+
+        direct = result["scheduleDirect"]
+        self.assertEqual(direct["api"], ["/api/schedules/55"])
+        self.assertEqual(direct["bots"], ["bot-a"])
+        self.assertEqual(direct["loadSchedules"], 0)
+        self.assertEqual(len(direct["opened"]), 1)
+        opened = direct["opened"][0]
+        self.assertEqual(opened["id"], 55)
+        self.assertEqual(opened["theme"], "real theme")
+        self.assertEqual(opened["why"], "real why")
+        self.assertEqual(opened["duration_min"], 45)
+
+        fallback = result["scheduleBotsFallback"]
+        self.assertEqual(fallback["bots"], ["bot-fallback"])
+        self.assertEqual(fallback["loadSchedules"], 1)
+        self.assertEqual(fallback["openedId"], 56)
+
+        missing_schedule = result["missingSchedule"]
+        self.assertEqual(missing_schedule["api"], ["/api/schedules/999"])
+        self.assertEqual(missing_schedule["toast"][0]["message"], "일정을 불러올 수 없습니다.")
+        self.assertEqual(missing_schedule["openedCount"], 0)
+        self.assertTrue(missing_schedule["drawerOpen"])
 
 
 if __name__ == "__main__":

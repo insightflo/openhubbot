@@ -18739,7 +18739,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && /^\/approvals\/\d+\/cancel$/.test(path)) ||
     (method === "POST" && /^\/peers\/[^/]+\/interrupt$/.test(path)) ||
     (method === "POST" && /^\/peers\/[^/]+\/reconnect$/.test(path)) ||
-    (method === "GET" && path === "/tasks") ||
+    (method === "GET" && (path === "/tasks" || /^\/tasks\/\d+$/.test(path))) ||
+    (method === "GET" && /^\/schedules\/\d+$/.test(path)) ||
     (method === "POST" && path === "/tasks/split-from-room") ||
     ((method === "GET" || method === "PUT") && path === "/rooms/hidden") ||
     (method === "POST" && path === "/rooms/hide-completed") ||
@@ -18798,6 +18799,10 @@ async function route(req: Request, url: URL): Promise<Response> {
       path = `/api${path}`;
     } else if (path === "/tasks") {
       path = "/api/tasks";
+    } else if (/^\/tasks\/\d+$/.test(path)) {
+      path = `/api${path}`;
+    } else if (/^\/schedules\/\d+$/.test(path)) {
+      path = `/api${path}`;
     } else if (path === "/tasks/split-from-room") {
       path = "/api/tasks/split-from-room";
     } else if (path === "/ack-messages") {
@@ -19354,6 +19359,19 @@ async function route(req: Request, url: URL): Promise<Response> {
     const taskFollowupRoute = /^\/api\/tasks\/(\d+)\/followup$/.exec(path);
     const taskRoomRoute = /^\/api\/tasks\/(\d+)\/room$/.exec(path);
     const scheduleRoute = /^\/api\/schedules\/(\d+)$/.exec(path);
+    if (method === "GET" && taskRoute) {
+      const row = getTaskById(Number(taskRoute[1]));
+      if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      return Response.json({ ok: true, task: toTaskPublic(row) }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "GET" && scheduleRoute) {
+      const row = getBotScheduleRow(Number(scheduleRoute[1]));
+      if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      return Response.json(
+        { ok: true, schedule: botScheduleToPublic(row), bots: assignableBotScheduleBots() },
+        { headers: { "Cache-Control": "no-store" } },
+      );
+    }
     if (method === "DELETE" && scheduleRoute) {
       const result = handleDeleteBotSchedule(Number(scheduleRoute[1]));
       if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });

@@ -17449,9 +17449,32 @@ function closeCeoInboxDrawer(restoreFocus = true) {
  if (btn) btn.setAttribute('aria-expanded', 'false');
  if (restoreFocus && btn) btn.focus();
 }
-function openCeoInboxTask(item) {
- closeCeoInboxDrawer(false);
+async function openCeoInboxTask(item) {
  if (!item || item.id == null) return;
+ const itemId = String(item.id);
+ let task = boardTasks().find(row => String(row && row.id) === itemId) || null;
+ if (!task) {
+  let resp = null;
+  try {
+   resp = await api('/api/tasks/' + encodeURIComponent(itemId));
+  } catch {
+   resp = null;
+  }
+  if (resp && resp.task && String(resp.task.id) === itemId) {
+   task = resp.task;
+   if (displayed && typeof displayed === 'object') {
+    const rows = Array.isArray(displayed.tasks) ? displayed.tasks : [];
+    if (!rows.some(row => String(row && row.id) === itemId)) {
+     displayed = {...displayed, tasks: [...rows, task]};
+    }
+   }
+  }
+ }
+ if (!task) {
+  if (typeof showToast === 'function') showToast(t('업무를 불러올 수 없습니다.', 'Task is unavailable.'), 'warn');
+  return;
+ }
+ closeCeoInboxDrawer(false);
  if (typeof setBoardMode === 'function') setBoardMode(true);
  if (typeof focusBoardTask === 'function') {
   focusBoardTask(item.id);
@@ -17459,27 +17482,30 @@ function openCeoInboxTask(item) {
  }
 }
 async function openCeoInboxSchedule(item) {
- closeCeoInboxDrawer(false);
  if (!item || item.id == null) return;
- let target = {
-  id: item.id,
-  bot_id: item.owner_id,
-  title: item.title,
-  theme: item.reason || '',
-  why: '',
-  details: '',
-  scheduled_at: item.due_at || item.updated_at || new Date().toISOString(),
-  duration_min: 60,
-  status: 'pending',
-  room_id: item.room_id || null,
- };
+ const itemId = String(item.id);
+ let resp = null;
  try {
-  const res = await api('/api/schedules?status=pending&limit=200');
-  const rows = Array.isArray(res && res.schedules) ? res.schedules : [];
-  const exact = rows.find(row => String(row.id) === String(item.id));
-  if (exact) target = exact;
- } catch {}
- if (typeof openScheduleInspector === 'function') openScheduleInspector(target);
+  resp = await api('/api/schedules/' + encodeURIComponent(itemId));
+ } catch {
+  resp = null;
+ }
+ const exact = resp && resp.schedule && String(resp.schedule.id) === itemId ? resp.schedule : null;
+ if (!exact) {
+  if (typeof showToast === 'function') showToast(t('일정을 불러올 수 없습니다.', 'Schedule is unavailable.'), 'warn');
+  return;
+ }
+ const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+ if (st) {
+  if (Array.isArray(resp.bots) && resp.bots.length && !(Array.isArray(st.bots) && st.bots.length)) {
+   st.bots = resp.bots;
+  }
+  if (!(Array.isArray(st.bots) && st.bots.length) && typeof loadSchedules === 'function') {
+   await loadSchedules({ silent: true });
+  }
+ }
+ closeCeoInboxDrawer(false);
+ if (typeof openScheduleInspector === 'function') openScheduleInspector(exact);
 }
 function openCeoInboxRespond(item) {
  closeCeoInboxDrawer(false);
@@ -17490,17 +17516,75 @@ function openCeoInboxRespond(item) {
 function openCeoInboxActivity(item) {
  if (!item) return;
  if (item.kind === 'task') {
-  openCeoInboxTask(item);
-  return;
+  return openCeoInboxTask(item);
  }
  closeCeoInboxDrawer(false);
  const roomId = text(item.room_id).trim();
  if (roomId) openMessengerRoom(roomId);
 }
+function ceoInboxApprovalDrafts() {
+ if (!(ceoInboxState.approvalDrafts instanceof Map)) ceoInboxState.approvalDrafts = new Map();
+ return ceoInboxState.approvalDrafts;
+}
+function captureCeoInboxApprovalDrafts() {
+ const drafts = ceoInboxApprovalDrafts();
+ const list = $('ceoInboxList');
+ if (!list || ceoInboxState.lane !== 'decide') return drafts;
+ for (const card of list.querySelectorAll('.kt-approval-card')) {
+  const id = text(card && card.dataset ? card.dataset.approvalId : '').trim();
+  if (!id) continue;
+  const editor = card.querySelector('.kt-approval-note-editor');
+  const input = card.querySelector('.kt-approval-note-input');
+  const noteOpen = Boolean(editor && !editor.hidden);
+  const noteValue = input ? String(input.value || '') : '';
+  const hadFocus = Boolean(input && document.activeElement === input);
+  const previous = drafts.get(id);
+  if (!noteOpen && !noteValue && !hadFocus && !previous) continue;
+  drafts.set(id, {
+   noteOpen,
+   noteValue,
+   hadFocus,
+   selectionStart: hadFocus && input && typeof input.selectionStart === 'number' ? input.selectionStart : null,
+   selectionEnd: hadFocus && input && typeof input.selectionEnd === 'number' ? input.selectionEnd : null,
+  });
+ }
+ return drafts;
+}
+function restoreCeoInboxApprovalDrafts() {
+ const list = $('ceoInboxList');
+ if (!list || ceoInboxState.lane !== 'decide') return;
+ const drafts = ceoInboxApprovalDrafts();
+ const cards = [...list.querySelectorAll('.kt-approval-card')];
+ const renderedIds = new Set(cards.map(card => text(card && card.dataset ? card.dataset.approvalId : '').trim()).filter(Boolean));
+ for (const id of drafts.keys()) {
+  if (!renderedIds.has(id)) drafts.delete(id);
+ }
+ for (const card of cards) {
+  const id = text(card && card.dataset ? card.dataset.approvalId : '').trim();
+  const draft = id ? drafts.get(id) : null;
+  if (!draft) continue;
+  const editor = card.querySelector('.kt-approval-note-editor');
+  const input = card.querySelector('.kt-approval-note-input');
+  if (!editor || !input) continue;
+  if (draft.noteOpen) editor.hidden = false;
+  if (draft.noteValue) input.value = draft.noteValue;
+  if (draft.hadFocus) {
+   const selectionStart = typeof draft.selectionStart === 'number' ? draft.selectionStart : null;
+   const selectionEnd = typeof draft.selectionEnd === 'number' ? draft.selectionEnd : selectionStart;
+   requestAnimationFrame(() => {
+    input.focus();
+    if (selectionStart !== null && typeof input.setSelectionRange === 'function') {
+     input.setSelectionRange(selectionStart, selectionEnd);
+    }
+   });
+  }
+ }
+}
 function renderCeoInboxItems() {
  const list = $('ceoInboxList');
  const empty = $('ceoInboxEmpty');
  if (!list) return;
+ captureCeoInboxApprovalDrafts();
  list.replaceChildren();
  const data = ceoInboxState.data || {};
  const lane = ceoInboxState.lane;
@@ -17527,7 +17611,7 @@ function renderCeoInboxItems() {
    ], '');
    btn.addEventListener('click', () => {
     if (item.kind === 'schedule') void openCeoInboxSchedule(item);
-    else openCeoInboxTask(item);
+    else void openCeoInboxTask(item);
    });
    list.append(btn);
    continue;
@@ -17552,6 +17636,7 @@ function renderCeoInboxItems() {
   btn.addEventListener('click', () => openCeoInboxActivity(item));
   list.append(btn);
  }
+ restoreCeoInboxApprovalDrafts();
 }
 function renderCeoInbox() {
  syncCeoInboxText();
@@ -17566,10 +17651,16 @@ function renderCeoInbox() {
    : (generated ? t('업데이트 ', 'Updated ') + ceoInboxFmtTime(generated) : '');
  }
 }
-async function refreshCeoInbox() {
+async function refreshCeoInbox({ silent = false } = {}) {
  if (ceoInboxState.refreshInFlight) return ceoInboxState.refreshInFlight;
+ const hasRenderedData = ceoInboxState.data != null;
  ceoInboxState.loading = true;
- renderCeoInbox();
+ if (!silent || !hasRenderedData) {
+  renderCeoInbox();
+ } else {
+  renderCeoInboxTabs();
+  updateCeoInboxBadge(ceoInboxCounts());
+ }
  const params = new URLSearchParams();
  params.set('limit', '50');
  const viewerId = ceoInboxViewerId();
@@ -17590,7 +17681,7 @@ function scheduleCeoInboxRefresh(delay = 220) {
  if (ceoInboxState.refreshTimer) clearTimeout(ceoInboxState.refreshTimer);
  ceoInboxState.refreshTimer = setTimeout(() => {
   ceoInboxState.refreshTimer = null;
-  void refreshCeoInbox();
+  void refreshCeoInbox({ silent: true });
  }, delay);
 }
 function openCeoInboxDrawer() {
