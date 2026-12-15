@@ -735,7 +735,7 @@ impl HubBotLlmClient {
         max_tokens: Option<u64>,
         cancellation: &CancellationToken,
     ) -> Result<LlmTurnResponse, DeferredFailure> {
-        let (system, base_messages) = self.anthropic_messages(messages);
+        let (system, base_messages) = self.anthropic_messages(messages, tools);
         let tool_payload = anthropic_deferred_tools(tools);
         let max_tokens = max_tokens.unwrap_or(ANTHROPIC_DEFAULT_MAX_TOKENS);
         let mut accumulated_blocks = Vec::new();
@@ -870,7 +870,14 @@ impl HubBotLlmClient {
         };
         let status = response.status();
         if !status.is_success() {
-            let text = response.text().await.unwrap_or_default();
+            let text = if stream {
+                wait_streaming(response.text(), self.idle_timeout, cancellation)
+                    .await
+                    .map_err(DeferredFailure::Other)?
+                    .unwrap_or_default()
+            } else {
+                response.text().await.unwrap_or_default()
+            };
             let redacted = self.redactor.redact(&text);
             let message = if redacted.trim().is_empty() {
                 format!("Anthropic HTTP {status}")
@@ -938,7 +945,11 @@ impl HubBotLlmClient {
             .map_err(|message| DeferredFailure::Other(self.redacted_provider_error(message)))
     }
 
-    fn anthropic_messages(&self, messages: &[LlmMessage]) -> (Option<String>, Vec<Value>) {
+    fn anthropic_messages(
+        &self,
+        messages: &[LlmMessage],
+        tools: &[LlmToolDef],
+    ) -> (Option<String>, Vec<Value>) {
         let system = messages
             .iter()
             .filter(|message| message.role == LlmRole::System)
@@ -1009,6 +1020,7 @@ impl HubBotLlmClient {
                             .iter()
                             .find(|(cached_ids, _)| cached_ids == &ids)
                             .map(|(_, blocks)| blocks.clone())
+                            .filter(|blocks| cached_tool_references_available(blocks, tools))
                     };
                     if let Some(blocks) = cached {
                         output.push(json!({"role":"assistant","content":blocks}));
@@ -1172,8 +1184,64 @@ fn anthropic_deferred_tools(tools: &[LlmToolDef]) -> Vec<Value> {
     output
 }
 
+fn collect_tool_reference_names(value: &Value, names: &mut Vec<String>) -> bool {
+    match value {
+        Value::Object(map) => {
+            if map.get("type").and_then(Value::as_str) == Some("tool_reference") {
+                let Some(name) = map
+                    .get("tool_name")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                else {
+                    return false;
+                };
+                names.push(name.to_owned());
+            }
+            map.values()
+                .all(|nested| collect_tool_reference_names(nested, names))
+        }
+        Value::Array(items) => items
+            .iter()
+            .all(|nested| collect_tool_reference_names(nested, names)),
+        _ => true,
+    }
+}
+
+fn cached_tool_references_available(blocks: &[Value], tools: &[LlmToolDef]) -> bool {
+    let available = tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .chain(["tool_search_tool_bm25"])
+        .collect::<std::collections::HashSet<_>>();
+    blocks
+        .iter()
+        .filter(|block| {
+            block.get("type").and_then(Value::as_str) == Some("tool_search_tool_result")
+        })
+        .all(|block| {
+            let mut references = Vec::new();
+            collect_tool_reference_names(block, &mut references)
+                && references
+                    .iter()
+                    .all(|name| available.contains(name.as_str()))
+        })
+}
+
+fn capability_rejection_haystack(body: &str) -> String {
+    if let Ok(value) = serde_json::from_str::<Value>(body)
+        && value.get("type").and_then(Value::as_str) == Some("error")
+        && let Some(message) = value
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+    {
+        return message.to_owned();
+    }
+    body.to_owned()
+}
+
 fn is_capability_rejection(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
+    let lower = capability_rejection_haystack(body).to_ascii_lowercase();
     let names_feature = [
         "defer_loading",
         "tool_search",
@@ -1778,6 +1846,27 @@ mod tests {
             }
         });
         (format!("http://{addr}/v1"), task)
+    }
+
+    async fn start_hanging_error_body_server() -> (String, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let _request = read_recorded_request(&mut socket).await;
+                    let head = "HTTP/1.1 400 Bad Request\r\ncontent-type: application/json\r\ncontent-length: 128\r\nconnection: close\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), task)
     }
 
     #[tokio::test]
@@ -2654,40 +2743,43 @@ mod tests {
     #[test]
     fn anthropic_message_normalization_merges_users_tools_and_omits_blank_assistant_text() {
         let client = deferred_client("http://127.0.0.1:1".to_owned(), false);
-        let (system, wire) = client.anthropic_messages(&[
-            LlmMessage::system("first"),
-            LlmMessage::system("second"),
-            LlmMessage::user("before"),
-            LlmMessage::tool_results(vec![LlmToolResult {
-                call_id: "call_a".to_owned(),
-                tool_name: "deferred_extra_16".to_owned(),
-                content: "result".to_owned(),
-                is_error: false,
-            }]),
-            LlmMessage::user("after"),
-            LlmMessage::assistant_tool_calls(
-                "",
-                vec![
-                    LlmToolCall {
-                        id: "call_b".to_owned(),
-                        name: "deferred_extra_16".to_owned(),
-                        arguments: json!({"x":1}),
-                    },
-                    LlmToolCall {
-                        id: "call_c".to_owned(),
-                        name: "deferred_extra_15".to_owned(),
-                        arguments: json!({"y":2}),
-                    },
-                ],
-            ),
-            LlmMessage {
-                role: LlmRole::Tool,
-                content: "tool fallback text".to_owned(),
-                tool_calls: Vec::new(),
-                tool_results: Vec::new(),
-            },
-            LlmMessage::user(""),
-        ]);
+        let (system, wire) = client.anthropic_messages(
+            &[
+                LlmMessage::system("first"),
+                LlmMessage::system("second"),
+                LlmMessage::user("before"),
+                LlmMessage::tool_results(vec![LlmToolResult {
+                    call_id: "call_a".to_owned(),
+                    tool_name: "deferred_extra_16".to_owned(),
+                    content: "result".to_owned(),
+                    is_error: false,
+                }]),
+                LlmMessage::user("after"),
+                LlmMessage::assistant_tool_calls(
+                    "",
+                    vec![
+                        LlmToolCall {
+                            id: "call_b".to_owned(),
+                            name: "deferred_extra_16".to_owned(),
+                            arguments: json!({"x":1}),
+                        },
+                        LlmToolCall {
+                            id: "call_c".to_owned(),
+                            name: "deferred_extra_15".to_owned(),
+                            arguments: json!({"y":2}),
+                        },
+                    ],
+                ),
+                LlmMessage {
+                    role: LlmRole::Tool,
+                    content: "tool fallback text".to_owned(),
+                    tool_calls: Vec::new(),
+                    tool_results: Vec::new(),
+                },
+                LlmMessage::user(""),
+            ],
+            &deferred_tool_defs(17),
+        );
 
         assert_eq!(system.as_deref(), Some("first\nsecond"));
         assert_eq!(wire.len(), 3);
@@ -2982,6 +3074,111 @@ mod tests {
         assert_eq!(merged_user[0]["content"], "tool output");
         assert_eq!(merged_user[1]["type"], "text");
         assert_eq!(merged_user[1]["text"], "continue");
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn engine_tool_narrowing_skips_orphan_cached_tool_reference_replay() {
+        let first_blocks = json!([
+            {"type":"server_tool_use","id":"srvtoolu_1","name":"tool_search_tool_bm25","input":{"query":"pending approvals"}},
+            {"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"list_pending_approvals"}]}},
+            {"type":"tool_use","id":"toolu_1","name":"list_pending_approvals","input":{}}
+        ]);
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (
+                200,
+                "application/json".to_owned(),
+                anthropic_json_message(first_blocks, "tool_use").to_string(),
+            ),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("write phase ok"),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        let all_tools = crate::tools::hubbot_tool_definitions();
+        assert_eq!(all_tools.len(), 49);
+        let first = client
+            .complete(
+                &[
+                    LlmMessage::system("sys"),
+                    LlmMessage::user("승인 대기 뭐 있어?"),
+                ],
+                &all_tools,
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("round one completion");
+        assert_eq!(first.tool_calls[0].id, "toolu_1");
+
+        let narrowed = all_tools
+            .iter()
+            .filter(|tool| !crate::tools::is_read_only_inspection_tool(&tool.name))
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(narrowed.len(), 34);
+        assert!(
+            !narrowed
+                .iter()
+                .any(|tool| tool.name == "list_pending_approvals")
+        );
+        assert!(client.deferred_enabled(narrowed.len()));
+        let followup = vec![
+            LlmMessage::system("sys"),
+            LlmMessage::user("승인 대기 뭐 있어?"),
+            LlmMessage::assistant_tool_calls("", first.tool_calls.clone()),
+            LlmMessage::tool_results(vec![LlmToolResult {
+                call_id: "toolu_1".to_owned(),
+                tool_name: "list_pending_approvals".to_owned(),
+                content: "[]".to_owned(),
+                is_error: false,
+            }]),
+            LlmMessage::user("충분한 조회 결과를 확보했습니다."),
+        ];
+        let second = client
+            .complete(&followup, &narrowed, None, CancellationToken::new())
+            .await
+            .expect("narrowed round must succeed without orphan tool references");
+        assert_eq!(second.text, "write phase ok");
+
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let followup_body: Value =
+            serde_json::from_str(&requests[1].body).expect("narrowed request json");
+        assert_eq!(
+            followup_body["tools"].as_array().expect("tools").len(),
+            35,
+            "34 narrowed tools plus the server-side search tool"
+        );
+        let mut references = Vec::new();
+        assert!(collect_tool_reference_names(
+            &followup_body["messages"],
+            &mut references
+        ));
+        assert!(
+            !references
+                .iter()
+                .any(|name| name == "list_pending_approvals"),
+            "the narrowed round must not replay an orphan tool_reference"
+        );
+        let assistant = followup_body["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|message| message["role"] == "assistant")
+            .expect("assistant replay");
+        let assistant_content = assistant["content"].as_array().expect("assistant content");
+        assert!(
+            assistant_content
+                .iter()
+                .all(|block| block["type"] != "tool_search_tool_result")
+        );
+        assert!(assistant_content.iter().any(|block| {
+            block["type"] == "tool_use" && block["name"] == "list_pending_approvals"
+        }));
         server_task.abort();
     }
 
@@ -3293,6 +3490,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deferred_streaming_error_body_read_uses_idle_timeout() {
+        let (base_url, server_task) = start_hanging_error_body_server().await;
+        let client = deferred_client(base_url, true).with_idle_timeout(Duration::from_millis(80));
+        let started = std::time::Instant::now();
+        let error = client
+            .complete(
+                &[LlmMessage::user("stalled error body")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect_err("stalled error body must time out");
+        assert!(matches!(error, LlmError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn deferred_sse_idle_timeout_and_cancellation_cover_headers_and_stalled_chunks() {
         let (hanging_base, hanging_task) = start_hanging_server().await;
         let client = deferred_client(hanging_base.clone(), true)
@@ -3494,6 +3710,59 @@ mod tests {
             assert_eq!(recorded_requests(&recorded).len(), 2);
             server_task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_envelope_message_controls_capability_latch() {
+        let orphan_reference = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"tool_search_tool_result block missing matching id\"}}".to_owned();
+        let unsupported_feature = "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"defer_loading is not supported for this model\"}}".to_owned();
+        assert!(!is_capability_rejection(&orphan_reference));
+        assert!(is_capability_rejection(&unsupported_feature));
+
+        assert_non_capability_error_never_falls_back(400, orphan_reference.clone(), false).await;
+        assert_non_capability_error_never_falls_back(400, orphan_reference, true).await;
+
+        let (base_url, recorded, server_task) = start_raw_response_server(vec![
+            (400, "application/json".to_owned(), unsupported_feature),
+            (
+                200,
+                "application/json".to_owned(),
+                deferred_success_body("fallback envelope"),
+            ),
+        ])
+        .await;
+        let client = deferred_client(base_url, false);
+        let response = client
+            .complete(
+                &[LlmMessage::user("capability envelope")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("enveloped capability rejection must fall back");
+        assert_eq!(response.text, "fallback envelope");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 2);
+        let first: Value = serde_json::from_str(&requests[0].body).expect("first json");
+        let second: Value = serde_json::from_str(&requests[1].body).expect("second json");
+        assert_eq!(first["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        assert_ne!(second["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+
+        client
+            .complete(
+                &[LlmMessage::user("latched envelope")],
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("latched fallback completion");
+        let requests = recorded_requests(&recorded);
+        assert_eq!(requests.len(), 3);
+        let third: Value = serde_json::from_str(&requests[2].body).expect("third json");
+        assert_ne!(third["tools"][0]["type"], "tool_search_tool_bm25_20251119");
+        server_task.abort();
     }
 
     #[tokio::test]
