@@ -429,6 +429,19 @@ class SavedViewsDynamicTests(unittest.TestCase):
         list_table_fn = _extract_js_function(html, "renderBoardListTable")
         density_listener = "if ($('boardDensityBtn')) $('boardDensityBtn').addEventListener('click', () => setBoardDensity(boardDensity === 'compact' ? 'comfortable' : 'compact'));"
         self.assertIn(density_listener, html)
+        palette_start = html.index("let cmdPaletteActiveIdx = 0;")
+        palette_end = html.index("if ($('shortcutDialogClose')) $('shortcutDialogClose').addEventListener", palette_start)
+        palette_block = html[palette_start:palette_end]
+        palette_helpers = "\n".join(
+            _extract_js_function(html, name)
+            for name in (
+                "fuzzyMatchScore",
+                "filterCommandPaletteItems",
+                "parseQuickCommandInput",
+                "createRecentCommandsStore",
+                "splitHighlightSegments",
+            )
+        )
 
         seed = [
             {
@@ -478,9 +491,19 @@ function online() { return true; }
 function renderBoardBulkBar() {}
 function filterBoardTasksWithStatus(tasks) { return Array.isArray(tasks) ? tasks : []; }
 function applyBoardMultiFilter(tasks) { return Array.isArray(tasks) ? tasks : []; }
+function messengerMessagePool() { return []; }
+function buildRoomIndex() { return {}; }
+function roomRawMessages() { return []; }
+function unreadForMe() { return []; }
+function roomConfig(id) { return { id, name: id, members: [], isTaskRoom: false }; }
+function boardTasks() { return displayed.tasks; }
+function taskStatusLabel(status) { return String(status || ''); }
 const boardMultiFilterCriteria = { status: 'all', priority: 'all', assignee: 'all', age: 'all', hasChecklist: 'all' };
 const displayed = { tasks: [], approvals: [] };
 let boardGroupBy = 'status';
+let activeRoomId = 'direct:alpha-bot';
+let theme = 'dark';
+const customRooms = [];
 const bar = document.addElement('boardSavedViewsBar');
 document.addElement('boardSearch', 'input');
 document.addElement('boardListTable', 'table');
@@ -501,6 +524,23 @@ densityBtn.setAttribute('aria-pressed', 'false');
 const densityLabel = document.createElement('span');
 densityLabel.className = 'kub-lbl';
 densityBtn.append(densityLabel);
+function clipText(v, max) { const s = text(v); return s.length > max ? s.slice(0, Math.max(1, max - 1)) + '…' : s; }
+function createKubaiIcon(name) { const node = document.createElement('span'); node.className = 'fake-kub-icon fake-kub-' + String(name || 'x'); return node; }
+const cmdPaletteDialog = document.addElement('cmdPaletteDialog', 'dialog');
+const cmdPaletteInput = document.addElement('cmdPaletteInput', 'input', cmdPaletteDialog);
+cmdPaletteInput.type = 'search';
+document.addElement('cmdPaletteList', 'div', cmdPaletteDialog);
+const cmdPaletteConfirmBar = document.addElement('cmdPaletteConfirmBar', 'div', cmdPaletteDialog);
+cmdPaletteConfirmBar.hidden = true;
+document.addElement('cmdPaletteConfirmText', 'span', cmdPaletteConfirmBar);
+const cmdPaletteConfirmBtn = document.addElement('cmdPaletteConfirmBtn', 'button', cmdPaletteConfirmBar);
+cmdPaletteConfirmBtn.type = 'button';
+const cmdPaletteCancelConfirmBtn = document.addElement('cmdPaletteCancelConfirmBtn', 'button', cmdPaletteConfirmBar);
+cmdPaletteCancelConfirmBtn.type = 'button';
+document.addElement('cmdPaletteCount', 'span', cmdPaletteDialog);
+document.addElement('cmdPaletteBtn', 'button');
+document.addElement('messengerDialog', 'dialog');
+document.addElement('themeToggle', 'button');
 """
         seed_js = (
             "localStorage.setItem('peers_bridge.boardSavedViews', " + json.dumps(json.dumps(seed)) + ");\n"
@@ -650,6 +690,51 @@ for (const mode of ['board', 'list', 'timeline']) {
   stored: localStorage.getItem('peers_bridge.boardDensity'),
  });
 }
+localStorage.setItem('peers_bridge.boardSavedViews', '[]');
+const densityQuery = { search: 'density-hit', high: false, unassigned: false, hideDone: false, assignee: '', status: '' };
+boardSavedViewsStore.save('Density Layout', densityQuery, { viewMode: 'board', sortKey: 'updated', sortDir: 'desc', groupBy: 'status', density: 'comfortable' });
+boardSavedViewsStore.save('Density Query', densityQuery, null);
+boardSearchQuery = 'density-hit';
+boardHighOnly = false;
+boardUnassignedOnly = false;
+boardHideDone = false;
+boardAssigneeFilter = '';
+boardStatusFilter = '';
+boardViewMode = 'board';
+boardListSort = { key: 'updated', dir: 'desc' };
+boardGroupBy = 'status';
+boardDensity = 'comfortable';
+renderBoardSavedViewsBar();
+function densityChipState() {
+ const layoutChip = chipByText('Density Layout');
+ const queryChip = chipByText('Density Query');
+ return {
+  density: boardDensity,
+  layoutAria: layoutChip && layoutChip.getAttribute('aria-pressed'),
+  layoutActive: Boolean(layoutChip && layoutChip.parentNode && layoutChip.parentNode.classList.contains('active')),
+  queryAria: queryChip && queryChip.getAttribute('aria-pressed'),
+  queryActive: Boolean(queryChip && queryChip.parentNode && queryChip.parentNode.classList.contains('active')),
+ };
+}
+function runPaletteDensityCommand() {
+ boardOpen = true;
+ openCommandPalette();
+ const idx = cmdPaletteItems.findIndex(x => x.id === 'act:toggle-board-density');
+ if (idx < 0) throw new Error('palette density command unavailable');
+ cmdPaletteActiveIdx = idx;
+ syncCommandPaletteActiveDom();
+ $('cmdPaletteInput').dispatchEvent(makeFakeEvent('keydown', $('cmdPaletteInput'), { key: 'Enter' }));
+}
+out.densityChipSync = { initial: densityChipState(), buttonAway: null, buttonBack: null, paletteAway: null, paletteBack: null };
+$('boardDensityBtn').click();
+out.densityChipSync.buttonAway = densityChipState();
+$('boardDensityBtn').click();
+out.densityChipSync.buttonBack = densityChipState();
+runPaletteDensityCommand();
+out.densityChipSync.paletteAway = densityChipState();
+runPaletteDensityCommand();
+out.densityChipSync.paletteBack = densityChipState();
+
 // Real table header clicks persist boardListSort.
 localStorage.removeItem('peers_bridge.boardListSort');
 boardListSort = { key: 'updated', dir: 'desc' };
@@ -668,7 +753,7 @@ out.headerSortPersistence = {
 };
 console.log(JSON.stringify(out));
 """
-        return prelude + seed_js + self.helpers + "\n" + board_block + "\n" + sync_group_fn + "\n" + saved_views_fn + "\n" + list_table_fn + "\n" + density_listener + "\n" + scenario
+        return prelude + seed_js + self.helpers + "\n" + board_block + "\n" + sync_group_fn + "\n" + saved_views_fn + "\n" + list_table_fn + "\n" + density_listener + "\n" + palette_helpers + "\n" + palette_block + "\n" + scenario
 
     def test_s8_mixed_roundtrip_real_chip_restore_builtin_density_and_draft(self) -> None:
         res = _run_node_json(self._build_s8_script())
@@ -742,6 +827,15 @@ console.log(JSON.stringify(out));
         self.assertEqual(header_sort["afterTitleAsc"], {"sort": {"key": "title", "dir": "asc"}, "stored": {"key": "title", "dir": "asc"}})
         self.assertEqual(header_sort["afterTitleDesc"], {"sort": {"key": "title", "dir": "desc"}, "stored": {"key": "title", "dir": "desc"}})
         self.assertEqual(header_sort["afterStatus"], {"sort": {"key": "status", "dir": "desc"}, "stored": {"key": "status", "dir": "desc"}})
+
+        density_sync = res["densityChipSync"]
+        expected_on = {"density": "comfortable", "layoutAria": "true", "layoutActive": True, "queryAria": "true", "queryActive": True}
+        expected_off = {"density": "compact", "layoutAria": "false", "layoutActive": False, "queryAria": "true", "queryActive": True}
+        self.assertEqual(density_sync["initial"], expected_on)
+        self.assertEqual(density_sync["buttonAway"], expected_off)
+        self.assertEqual(density_sync["buttonBack"], expected_on)
+        self.assertEqual(density_sync["paletteAway"], expected_off)
+        self.assertEqual(density_sync["paletteBack"], expected_on)
 
         self.assertEqual(len(res["densityModes"]), 3)
         for row in res["densityModes"]:
@@ -826,12 +920,13 @@ function showGroupEditor() { actionCalls.push(['showGroupEditor']); }
 function setScheduleMode(v) { scheduleOpen = Boolean(v); actionCalls.push(['setScheduleMode', scheduleOpen]); }
 function openRegisterModal() { actionCalls.push(['openRegisterModal']); }
 async function refresh() { actionCalls.push(['refresh']); }
-function showToast() {}
-function openGlobalSearch() { actionCalls.push(['openGlobalSearch']); }
+function showToast() { toastCalls.push([...arguments].map(x => String(x)).join('|')); }
+function openGlobalSearch() { $('globalSearchDialog').open = true; actionCalls.push(['openGlobalSearch']); }
 function revealThemeChange() { actionCalls.push(['revealThemeChange']); }
 function resetBoardFilters() { actionCalls.push(['resetBoardFilters']); }
 function setBoardDensity(next) { boardDensity = next; actionCalls.push(['setBoardDensity', next]); }
 function markOnboardingMilestone() {}
+const toastCalls = [];
 function runQuickPaletteCommand(cmd, resolvedTargetId) {
  const dlg = $('cmdPaletteDialog');
  runQuick.push({ type: cmd.type, title: cmd.title || '', botQuery: cmd.botQuery || '', message: cmd.message || '', resolvedTargetId: resolvedTargetId || null, dialogOpenAtRun: Boolean(dlg && dlg.open) });
@@ -852,6 +947,7 @@ cancelBtn.type = 'button';
 document.addElement('cmdPaletteCount', 'span', cmdPaletteDialog);
 document.addElement('cmdPaletteBtn', 'button');
 document.addElement('messengerDialog', 'dialog');
+document.addElement('globalSearchDialog', 'dialog');
 document.addElement('themeToggle', 'button');
 """
 
@@ -868,10 +964,12 @@ function resetHarness() {
  invalidateCommandPalettePendingConfirm();
  $('cmdPaletteInput').value = '';
  $('messengerDialog').open = false;
+ $('globalSearchDialog').open = false;
  runQuick.length = 0;
  navCalls.length = 0;
  approvalDecisionCalls.length = 0;
  actionCalls.length = 0;
+ toastCalls.length = 0;
  localStorage.removeItem('peers_bridge.cmdRecent');
  activeRoomId = 'direct:alpha-bot';
  selectedTaskIds.size = 0;
@@ -1057,7 +1155,8 @@ openWithQuery('> dm @alpha: please run tests');
 out.quickDmMeta = {
  destructive: cmdPaletteItems[0] && cmdPaletteItems[0].destructive,
  isQuickCmd: cmdPaletteItems[0] && cmdPaletteItems[0].isQuickCmd,
- resolvedTarget: cmdPaletteItems[0] && cmdPaletteItems[0].resolvedTarget,
+ hasResolvedTargetAtRender: cmdPaletteItems[0] ? Object.prototype.hasOwnProperty.call(cmdPaletteItems[0], 'resolvedTarget') : true,
+ hasPayloadKeyAtRender: cmdPaletteItems[0] ? Object.prototype.hasOwnProperty.call(cmdPaletteItems[0], 'payloadKey') : true,
  confirmPrompt: cmdPaletteItems[0] && cmdPaletteItems[0].confirmPrompt,
 };
 key($('cmdPaletteInput'), 'Enter');
@@ -1073,6 +1172,119 @@ out.recipientDrift = {
  dialogOpen: $('cmdPaletteDialog').open,
 };
 bots[0].id = 'alpha-bot';
+
+resetHarness();
+bots[0].id = 'alpha-A';
+bots[0].alias = 'Alpha A';
+openWithQuery('> dm @alpha: pre-arm replacement');
+bots[0].id = 'alpha-B';
+bots[0].alias = 'Alpha B';
+key($('cmdPaletteInput'), 'Enter');
+out.preArmReplacement = {
+ armedTarget: cmdPalettePendingConfirm && cmdPalettePendingConfirm.resolvedTargetId,
+ prompt: $('cmdPaletteConfirmText').textContent,
+ snapshotFrozen: Boolean(cmdPalettePendingConfirm && cmdPalettePendingConfirm.armed && Object.isFrozen(cmdPalettePendingConfirm.armed)),
+ targetPeerFrozen: Boolean(cmdPalettePendingConfirm && cmdPalettePendingConfirm.armed && cmdPalettePendingConfirm.armed.targetPeer && Object.isFrozen(cmdPalettePendingConfirm.armed.targetPeer)),
+ promptFrozen: Boolean(cmdPalettePendingConfirm && cmdPalettePendingConfirm.armed && Object.isFrozen(cmdPalettePendingConfirm.armed.prompt)),
+ targetName: cmdPalettePendingConfirm && cmdPalettePendingConfirm.armed && cmdPalettePendingConfirm.armed.targetName,
+ key: cmdPalettePendingConfirm && cmdPalettePendingConfirm.armed && cmdPalettePendingConfirm.armed.key,
+};
+key($('cmdPaletteInput'), 'Enter');
+out.preArmReplacement.commit = { calls: runQuick.length, first: runQuick[0] || null, dialogOpen: $('cmdPaletteDialog').open, pending: Boolean(cmdPalettePendingConfirm) };
+
+resetHarness();
+bots[0].id = 'alpha-A';
+bots[0].alias = 'Alpha A';
+armQuick('> dm @alpha: post-arm re-arm');
+const firstArmTarget = cmdPalettePendingConfirm && cmdPalettePendingConfirm.resolvedTargetId;
+bots[0].id = 'alpha-B';
+bots[0].alias = 'Alpha B';
+key($('cmdPaletteInput'), 'Enter');
+const postArmDriftAttempt = {
+ calls: runQuick.length,
+ barHidden: $('cmdPaletteConfirmBar').hidden,
+ pending: Boolean(cmdPalettePendingConfirm),
+ focused: document.activeElement && document.activeElement.id,
+};
+key($('cmdPaletteInput'), 'Enter');
+const postArmRearm = {
+ target: cmdPalettePendingConfirm && cmdPalettePendingConfirm.resolvedTargetId,
+ prompt: $('cmdPaletteConfirmText').textContent,
+ barHidden: $('cmdPaletteConfirmBar').hidden,
+ pending: Boolean(cmdPalettePendingConfirm),
+ inputValue: $('cmdPaletteInput').value,
+};
+key($('cmdPaletteInput'), 'Enter');
+out.postArmRearm = {
+ firstArmTarget,
+ postArmDriftAttempt,
+ postArmRearm,
+ finalCalls: runQuick.length,
+ first: runQuick[0] || null,
+ dialogOpen: $('cmdPaletteDialog').open,
+ pending: Boolean(cmdPalettePendingConfirm),
+};
+
+resetHarness();
+armQuick('> dm @missing-peer: nobody home');
+out.dmNoTarget = {
+ calls: runQuick.length,
+ pending: Boolean(cmdPalettePendingConfirm),
+ barHidden: $('cmdPaletteConfirmBar').hidden,
+ dialogOpen: $('cmdPaletteDialog').open,
+ focused: document.activeElement && document.activeElement.id,
+ toasts: toastCalls.slice(),
+};
+
+function escapeFromActiveElementWithDocumentFallback() {
+ const target = document.activeElement || document.body;
+ const ev = key(target, 'Escape');
+ if (!ev.__stopped && !ev.defaultPrevented) {
+  const gs = $('globalSearchDialog'), cmd = $('cmdPaletteDialog');
+  if (gs && gs.open) gs.open = false;
+  else if (cmd && cmd.open) closeCommandPalette(true);
+ }
+ return ev;
+}
+out.footerFocusRestore = {};
+for (const btnId of ['cmdPaletteCancelConfirmBtn', 'cmdPaletteConfirmBtn']) {
+ resetHarness();
+ openGlobalSearch();
+ armQuick('> task: hi');
+ const footerBtn = $(btnId);
+ footerBtn.focus();
+ key(footerBtn, 'ArrowDown');
+ const afterArrow = {
+  focused: document.activeElement && (document.activeElement.id || 'body'),
+  barHidden: $('cmdPaletteConfirmBar').hidden,
+  pending: Boolean(cmdPalettePendingConfirm),
+  dialogOpen: $('cmdPaletteDialog').open,
+  globalSearchOpen: $('globalSearchDialog').open,
+ };
+ const escapeEv = escapeFromActiveElementWithDocumentFallback();
+ out.footerFocusRestore[btnId] = {
+  afterArrow,
+  afterEscape: {
+   dialogOpen: $('cmdPaletteDialog').open,
+   globalSearchOpen: $('globalSearchDialog').open,
+   prevented: escapeEv.defaultPrevented,
+   focused: document.activeElement && (document.activeElement.id || 'body'),
+  },
+ };
+}
+
+resetHarness();
+openGlobalSearch();
+openCommandPalette();
+$('cmdPaletteDialog').focus();
+const dialogContainerEscapeEv = escapeFromActiveElementWithDocumentFallback();
+out.dialogContainerEscape = {
+ tabindex: $('cmdPaletteDialog').getAttribute('tabindex'),
+ initialFocus: 'cmdPaletteDialog',
+ prevented: dialogContainerEscapeEv.defaultPrevented,
+ dialogOpen: $('cmdPaletteDialog').open,
+ globalSearchOpen: $('globalSearchDialog').open,
+};
 
 // A non-drifting DM can still be confirmed by the button exactly once.
 resetHarness();
@@ -1266,9 +1478,60 @@ console.log(JSON.stringify(out));
         dm_meta = res["quickDmMeta"]
         self.assertTrue(dm_meta["destructive"])
         self.assertTrue(dm_meta["isQuickCmd"])
-        self.assertEqual(dm_meta["resolvedTarget"]["recipientId"], "alpha-bot")
-        self.assertIn("AlphaBot", dm_meta["confirmPrompt"]["ko"])
-        self.assertIn("alpha-bot", dm_meta["confirmPrompt"]["en"])
+        self.assertFalse(dm_meta["hasResolvedTargetAtRender"], "DM recipients must not be frozen when the result row is rendered")
+        self.assertFalse(dm_meta["hasPayloadKeyAtRender"], "DM payload keys are built from the live recipient at arm time")
+        self.assertIn("@alpha", dm_meta["confirmPrompt"]["ko"])
+        self.assertNotIn("AlphaBot", dm_meta["confirmPrompt"]["ko"])
+
+        pre_arm = res["preArmReplacement"]
+        self.assertEqual(pre_arm["armedTarget"], "alpha-B")
+        self.assertIn("Alpha B", pre_arm["prompt"])
+        self.assertIn("alpha-B", pre_arm["prompt"])
+        self.assertTrue(pre_arm["snapshotFrozen"])
+        self.assertTrue(pre_arm["targetPeerFrozen"])
+        self.assertTrue(pre_arm["promptFrozen"])
+        self.assertEqual(pre_arm["targetName"], "Alpha B")
+        self.assertIn("alpha-B", pre_arm["key"])
+        self.assertEqual(pre_arm["commit"]["calls"], 1)
+        self.assertEqual(pre_arm["commit"]["first"]["type"], "dm")
+        self.assertEqual(pre_arm["commit"]["first"]["resolvedTargetId"], "alpha-B")
+        self.assertFalse(pre_arm["commit"]["dialogOpen"])
+        self.assertFalse(pre_arm["commit"]["pending"])
+
+        post_arm = res["postArmRearm"]
+        self.assertEqual(post_arm["firstArmTarget"], "alpha-A")
+        self.assertEqual(post_arm["postArmDriftAttempt"], {"calls": 0, "barHidden": True, "pending": False, "focused": "cmdPaletteInput"})
+        self.assertEqual(post_arm["postArmRearm"]["target"], "alpha-B")
+        self.assertIn("Alpha B", post_arm["postArmRearm"]["prompt"])
+        self.assertIn("alpha-B", post_arm["postArmRearm"]["prompt"])
+        self.assertFalse(post_arm["postArmRearm"]["barHidden"])
+        self.assertTrue(post_arm["postArmRearm"]["pending"])
+        self.assertEqual(post_arm["postArmRearm"]["inputValue"], "> dm @alpha: post-arm re-arm")
+        self.assertEqual(post_arm["finalCalls"], 1)
+        self.assertEqual(post_arm["first"]["type"], "dm")
+        self.assertEqual(post_arm["first"]["resolvedTargetId"], "alpha-B")
+        self.assertFalse(post_arm["dialogOpen"])
+        self.assertFalse(post_arm["pending"])
+
+        no_target = res["dmNoTarget"]
+        self.assertEqual(no_target["calls"], 0)
+        self.assertFalse(no_target["pending"])
+        self.assertTrue(no_target["barHidden"])
+        self.assertTrue(no_target["dialogOpen"])
+        self.assertEqual(no_target["focused"], "cmdPaletteInput")
+        self.assertTrue(any("missing-peer" in row and "대상 봇" in row for row in no_target["toasts"]))
+
+        self.assertEqual(set(res["footerFocusRestore"].keys()), {"cmdPaletteCancelConfirmBtn", "cmdPaletteConfirmBtn"})
+        for btn_id, focus_row in res["footerFocusRestore"].items():
+            with self.subTest(focus_restore_button=btn_id):
+                self.assertEqual(focus_row["afterArrow"]["focused"], "cmdPaletteInput")
+                self.assertTrue(focus_row["afterArrow"]["barHidden"])
+                self.assertFalse(focus_row["afterArrow"]["pending"])
+                self.assertTrue(focus_row["afterArrow"]["dialogOpen"])
+                self.assertTrue(focus_row["afterArrow"]["globalSearchOpen"])
+                self.assertFalse(focus_row["afterEscape"]["dialogOpen"])
+                self.assertTrue(focus_row["afterEscape"]["globalSearchOpen"])
+                self.assertTrue(focus_row["afterEscape"]["prevented"])
 
         drift = res["recipientDrift"]
         self.assertEqual(drift["armedDmTarget"], "alpha-bot")
@@ -1290,6 +1553,12 @@ console.log(JSON.stringify(out));
         self.assertFalse(esc["dialogOpen"])
         self.assertTrue(esc["messengerOpen"])
         self.assertEqual(esc["calls"], 0)
+
+        dialog_escape = res["dialogContainerEscape"]
+        self.assertEqual(dialog_escape["tabindex"], "-1")
+        self.assertTrue(dialog_escape["prevented"])
+        self.assertFalse(dialog_escape["dialogOpen"])
+        self.assertTrue(dialog_escape["globalSearchOpen"])
 
         self.assertEqual(set(res["escapeSurfaces"].keys()), {"input", "option-row", "confirm-footer", "cancel-footer", "native-cancel"})
         for label, row in res["escapeSurfaces"].items():

@@ -16273,43 +16273,83 @@ function buildQuickCommandResolvedTarget(quickCmd) {
  }
  return null;
 }
-function defineImmutableCmdProp(item, key, value) {
- Object.defineProperty(item, key, { value, writable: false, enumerable: true, configurable: false });
-}
-function decorateQuickCommandPaletteItem(item, quickCmd) {
- const payload = buildQuickCommandResolvedTarget(quickCmd);
- if (!payload) return item;
- defineImmutableCmdProp(item, 'payloadKey', String(item.id || 'qcmd') + ':' + JSON.stringify(payload));
- defineImmutableCmdProp(item, 'resolvedTarget', Object.freeze(payload));
- defineImmutableCmdProp(item, 'resolvedTargetId', payload.recipientId || null);
- item.destructive = true;
- item.isQuickCmd = true;
+function buildQuickCommandConfirmPrompt(payload) {
+ if (!payload || typeof payload !== 'object') {
+  return {
+   ko: '이 명령을 실행할까요? 확인하려면 Enter를 한 번 더 누르세요.',
+   en: 'Run this command? Press Enter again to confirm.',
+  };
+ }
  if (payload.type === 'dm') {
   const targetLabel = payload.recipientId
    ? '@' + payload.recipientLabel + ' (' + payload.recipientId + ')'
    : '@' + payload.botQuery + ' (' + t('대상 없음', 'not found') + ')';
-  item.confirmPrompt = {
+  return {
    ko: targetLabel + '에게 DM “' + payload.message + '”을(를) 보낼까요? 확인하려면 Enter를 한 번 더 누르세요.',
    en: 'Send DM "' + payload.message + '" to ' + targetLabel + '? Press Enter again to confirm.',
   };
- } else {
-  item.confirmPrompt = {
-   ko: '업무 “' + payload.title + '”을(를) 만들까요? 확인하려면 Enter를 한 번 더 누르세요.',
-   en: 'Create task "' + payload.title + '"? Press Enter again to confirm.',
-  };
  }
+ return {
+  ko: '업무 “' + payload.title + '”을(를) 만들까요? 확인하려면 Enter를 한 번 더 누르세요.',
+  en: 'Create task "' + payload.title + '"? Press Enter again to confirm.',
+ };
+}
+function defineImmutableCmdProp(item, key, value) {
+ Object.defineProperty(item, key, { value, writable: false, enumerable: true, configurable: false });
+}
+function decorateQuickCommandPaletteItem(item, quickCmd) {
+ item.destructive = true;
+ item.isQuickCmd = true;
+ if (!quickCmd || quickCmd.type !== 'task') {
+  if (quickCmd && quickCmd.type === 'dm') {
+   item.confirmPrompt = {
+    ko: '@' + quickCmd.botQuery + '에게 DM “' + quickCmd.message + '”을(를) 보낼까요? 확인하려면 Enter를 한 번 더 누르세요.',
+    en: 'Send DM "' + quickCmd.message + '" to @' + quickCmd.botQuery + '? Press Enter again to confirm.',
+   };
+  }
+  return item;
+ }
+ const payload = { type: 'task', title: String(quickCmd.title || '') };
+ defineImmutableCmdProp(item, 'payloadKey', String(item.id || 'qcmd') + ':' + JSON.stringify(payload));
+ defineImmutableCmdProp(item, 'resolvedTarget', Object.freeze(payload));
+ defineImmutableCmdProp(item, 'resolvedTargetId', payload.recipientId || null);
+ item.confirmPrompt = buildQuickCommandConfirmPrompt(payload);
  return item;
+}
+function buildQuickCommandArmedSnapshot(item) {
+ const quickCmd = item && item.quickCmd;
+ if (!quickCmd || typeof quickCmd !== 'object') return null;
+ let targetPeer = null;
+ if (quickCmd.type === 'dm') {
+  const bot = resolveQuickCommandDmTarget(quickCmd.botQuery);
+  if (!bot) return null;
+  targetPeer = Object.freeze({ ...bot });
+ }
+ const payload = buildQuickCommandResolvedTarget(quickCmd);
+ if (!payload) return null;
+ if (payload.type === 'dm' && !payload.recipientId) return null;
+ const frozenPayload = Object.freeze(payload);
+ return Object.freeze({
+  targetPeer,
+  targetId: frozenPayload.recipientId || null,
+  targetName: frozenPayload.recipientLabel || frozenPayload.title || '',
+  key: String(item.id || 'qcmd') + ':' + JSON.stringify(frozenPayload),
+  prompt: Object.freeze(buildQuickCommandConfirmPrompt(frozenPayload)),
+  payload: frozenPayload,
+ });
 }
 function renderCommandPaletteConfirmBar() {
  const bar = $('cmdPaletteConfirmBar'), txt = $('cmdPaletteConfirmText'), okBtn = $('cmdPaletteConfirmBtn'), cancelBtn = $('cmdPaletteCancelConfirmBtn');
  if (!bar) return;
  if (!cmdPalettePendingConfirm) {
+  const dlg = $('cmdPaletteDialog'), input = $('cmdPaletteInput'), active = document.activeElement;
+  if ((!dlg || dlg.open) && input && active && typeof bar.contains === 'function' && bar.contains(active) && typeof input.focus === 'function') input.focus();
   bar.hidden = true;
   if (txt) txt.textContent = '';
   return;
  }
  const item = cmdPalettePendingConfirm.item;
- const prompt = item && item.confirmPrompt;
+ const prompt = cmdPalettePendingConfirm.prompt || (item && item.confirmPrompt);
  if (txt) txt.textContent = prompt && typeof prompt === 'object' ? t(prompt.ko, prompt.en) : text(prompt || t('이 명령을 실행할까요?', 'Run this command?'));
  if (okBtn) {
   okBtn.type = 'button';
@@ -16333,22 +16373,44 @@ function focusCommandPaletteInput() {
  if (input && typeof input.focus === 'function') input.focus();
 }
 function armCommandPaletteItem(item) {
- if (!item) return;
+ if (!item) return false;
+ const armedSnapshot = item.isQuickCmd ? buildQuickCommandArmedSnapshot(item) : null;
+ if (item.isQuickCmd && !armedSnapshot) {
+  if (item.quickCmd && item.quickCmd.type === 'dm') showToast(t('대상 봇을 찾을 수 없습니다: @' + item.quickCmd.botQuery, 'Bot not found: @' + item.quickCmd.botQuery), 'warn');
+  renderCommandPaletteConfirmBar();
+  focusCommandPaletteInput();
+  return false;
+ }
  cmdPalettePendingConfirm = {
   id: String(item.id || ''),
-  payloadKey: item.payloadKey,
-  resolvedTargetId: item.resolvedTargetId || null,
+  payloadKey: armedSnapshot ? armedSnapshot.key : item.payloadKey,
+  resolvedTargetId: armedSnapshot ? armedSnapshot.targetId : (item.resolvedTargetId || null),
   item,
+  armed: armedSnapshot,
+  prompt: armedSnapshot ? armedSnapshot.prompt : item.confirmPrompt,
  };
  renderCommandPaletteConfirmBar();
  focusCommandPaletteInput();
+ return true;
 }
 function verifyCommandPalettePendingConfirm(pending) {
  if (!pending || !pending.item || pending.item.id !== pending.id) return false;
  const item = pending.item;
+ if (item.isQuickCmd) {
+  const armed = pending.armed;
+  if (!armed || pending.payloadKey !== armed.key) return false;
+  const payload = armed.payload;
+  if (!payload || armed.key !== String(item.id || 'qcmd') + ':' + JSON.stringify(payload)) return false;
+  if (item.payloadKey && item.payloadKey !== pending.payloadKey) return false;
+  if (item.id === 'qcmd:dm') {
+   if (!payload || payload.type !== 'dm' || !payload.recipientId || payload.recipientId !== pending.resolvedTargetId) return false;
+   const current = resolveQuickCommandDmTarget(payload.botQuery);
+   if (!current || String(current.id) !== String(pending.resolvedTargetId)) return false;
+  }
+  return true;
+ }
  if (item.payloadKey !== pending.payloadKey) return false;
  const payload = item.resolvedTarget;
- if (item.isQuickCmd && (!payload || item.payloadKey !== String(item.id || 'qcmd') + ':' + JSON.stringify(payload))) return false;
  if (item.id === 'qcmd:dm') {
   if (!payload || payload.type !== 'dm' || !payload.recipientId || payload.recipientId !== pending.resolvedTargetId) return false;
   const current = resolveQuickCommandDmTarget(payload.botQuery);
@@ -16394,7 +16456,7 @@ function activateCommandPaletteItem(item, idx, source) {
   return;
  }
  const pending = cmdPalettePendingConfirm;
- const sameArmed = pending && pending.id === String(item.id || '') && pending.payloadKey === item.payloadKey;
+ const sameArmed = pending && pending.id === String(item.id || '') && (pending.item === item || pending.payloadKey === item.payloadKey);
  if (sameArmed) {
   if (source === 'enter-input') commitCommandPalettePendingConfirm();
   else focusCommandPaletteInput();
@@ -16643,6 +16705,7 @@ if ($('cmdPaletteInput')) {
 if ($('cmdPaletteConfirmBtn')) $('cmdPaletteConfirmBtn').addEventListener('click', () => { commitCommandPalettePendingConfirm(); });
 if ($('cmdPaletteCancelConfirmBtn')) $('cmdPaletteCancelConfirmBtn').addEventListener('click', () => { cancelCommandPalettePendingConfirm(); });
 if ($('cmdPaletteDialog')) {
+ $('cmdPaletteDialog').setAttribute('tabindex', '-1');
  $('cmdPaletteDialog').addEventListener('keydown', event => handleCommandPaletteKeydown(event));
  $('cmdPaletteDialog').addEventListener('click', event => { if (event.target === $('cmdPaletteDialog')) closeCommandPalette(true); });
  $('cmdPaletteDialog').addEventListener('cancel', event => { handleCommandPaletteEscapeDecision(event); });
@@ -23470,6 +23533,7 @@ function setBoardDensity(next) {
  boardDensity = normalizeBoardDensity(next);
  try { localStorage.setItem('peers_bridge.boardDensity', boardDensity); } catch {}
  syncBoardDensityUi();
+ if (typeof renderBoardSavedViewsBar === 'function') renderBoardSavedViewsBar();
 }
 function applyBoardLayoutSnapshot(layout) {
  const clean = sanitizeBoardLayout(layout);
