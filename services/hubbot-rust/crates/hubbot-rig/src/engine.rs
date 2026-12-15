@@ -148,7 +148,6 @@ pub struct ScopeContextCheckpoint {
     pub bot_reports: Vec<BotReportInput>,
     pub work_ledger: String,
     pub history: Vec<LlmMessage>,
-    pub mandatory_overflow: bool,
 }
 
 impl ScopeContextCheckpoint {
@@ -185,7 +184,6 @@ impl ScopeContextCheckpoint {
             bot_reports: bot_reports[report_start..].to_vec(),
             work_ledger,
             history,
-            mandatory_overflow: false,
         }
     }
 
@@ -2328,6 +2326,24 @@ pub struct RoutineSchedulerStats {
     pub last_error: Option<String>,
 }
 
+fn text_mentions_job_id(text: &str, job_id: i64) -> bool {
+    if job_id < 0 {
+        return false;
+    }
+    let needle = format!("#{job_id}");
+    text.match_indices(&needle).any(|(index, _)| {
+        let before_ok = text[..index]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !ch.is_ascii_alphanumeric());
+        let after_ok = text[index + needle.len()..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !ch.is_ascii_digit());
+        before_ok && after_ok
+    })
+}
+
 /// Two-session HubBot engine. Clones are cheap handles over shared state.
 #[derive(Clone)]
 pub struct HubBotEngine {
@@ -3702,18 +3718,22 @@ impl HubBotEngine {
                             == attribution_job.and_then(|job| job.batch_id.as_deref()))
             });
             let requested_by = attribution_job.and_then(|job| job.requested_by.as_deref());
-            let job_ref = format!("#{job_id}");
             bot_reports.retain(|report| {
-                report.text.contains(&job_ref)
+                text_mentions_job_id(&report.text, *job_id)
                     || requested_by.is_some_and(|requester| report.bot_id == requester)
             });
             // A background job may reason over its own attributable rows, but
             // it must not inherit the unrelated global work ledger.
             work_ledger.clear();
         }
+        let history_rows: &[Value] = if matches!(&scope, TurnScope::BackgroundJob { .. }) {
+            &[]
+        } else {
+            &context.recent_messages
+        };
         ScopeContextCheckpoint::new(
             scope,
-            &context.recent_messages,
+            history_rows,
             history_scope_room_id,
             jobs,
             bot_reports,
@@ -6823,6 +6843,27 @@ mod tests {
             "created":0,
             "model":"test-model",
             "choices":[{"index":0,"message":{"role":"assistant","content":text,"tool_calls":tool_calls},"finish_reason":"tool_calls"}],
+            "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
+        })
+    }
+
+    fn openai_response_tool_with_ids(calls: &[(&str, &str, Value)]) -> Value {
+        let tool_calls = calls
+            .iter()
+            .map(|(id, name, args)| {
+                json!({
+                    "id": id,
+                    "type": "function",
+                    "function": {"name": name, "arguments": args.to_string()}
+                })
+            })
+            .collect::<Vec<_>>();
+        json!({
+            "id":"chatcmpl-test",
+            "object":"chat.completion",
+            "created":0,
+            "model":"test-model",
+            "choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":tool_calls},"finish_reason":"tool_calls"}],
             "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
         })
     }
@@ -13749,6 +13790,444 @@ mod tests {
             confirmed.text.contains("모두 실행했습니다") || confirmed.ok,
             "confirmation execution reports cleanly: {}",
             confirmed.text
+        );
+    }
+
+    #[tokio::test]
+    async fn background_job_first_llm_request_excludes_global_hubbot_chat_history() {
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("작업 완료"))).await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": [
+                            {"id": 1, "text": "G3-GLOBAL-BLANK-ROOM-SECRET", "from_id": "human"},
+                            {"id": 2, "room_id": HUBBOT_ROOM_ID, "text": "G3-GLOBAL-HUBBOT-ROOM-SECRET", "from_id": "human"}
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+        let room_scoped = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("격리 점검 1", "첫 번째 무인 작업")
+                    .from_room(HUBBOT_ROOM_ID),
+                test_config(&llm_url),
+            )
+            .expect("spawn room-scoped job");
+        let room_record = wait_for_terminal_job(&engine, room_scoped.id).await;
+        assert_eq!(room_record.status, HubBotJobStatus::Completed);
+
+        let unscoped = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("격리 점검 2", "두 번째 무인 작업"),
+                test_config(&llm_url),
+            )
+            .expect("spawn unscoped job");
+        let unscoped_record = wait_for_terminal_job(&engine, unscoped.id).await;
+        assert_eq!(unscoped_record.status, HubBotJobStatus::Completed);
+
+        let llm_reqs = llm.requests();
+        assert_eq!(
+            llm_reqs.len(),
+            2,
+            "each one-round background job should make exactly one first LLM request"
+        );
+        for (label, body) in [
+            ("source_room_id = direct:hubbot", &llm_reqs[0].body),
+            ("source_room_id = None", &llm_reqs[1].body),
+        ] {
+            assert!(
+                body.contains("무인 작업"),
+                "sanity check: job prompt must reach the first LLM request for {label}: {body}"
+            );
+            assert!(
+                !body.contains("G3-GLOBAL-BLANK-ROOM-SECRET"),
+                "blank-room global chat history must not enter a background job ({label}): {body}"
+            );
+            assert!(
+                !body.contains("G3-GLOBAL-HUBBOT-ROOM-SECRET"),
+                "direct:hubbot global chat history must not enter a background job ({label}): {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn text_mentions_job_id_requires_digit_boundary() {
+        assert!(text_mentions_job_id("job #3 done", 3));
+        assert!(text_mentions_job_id("(#3)", 3));
+        assert!(text_mentions_job_id("#3 완료", 3));
+        assert!(text_mentions_job_id("[#3]", 3));
+        assert!(text_mentions_job_id("#3.", 3));
+        assert!(!text_mentions_job_id("job #30 done", 3));
+        assert!(!text_mentions_job_id("job #305 done", 3));
+        assert!(!text_mentions_job_id("no reference", 3));
+    }
+
+    #[tokio::test]
+    async fn background_job_bot_reports_match_exact_job_id_boundary() {
+        let broker = MockHttpServer::start(|_| (200, json!({"ok": true}))).await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let _job1 = engine
+            .pool()
+            .begin_sync_routine_job(HubBotJobInput::background("dummy 1", "dummy"))
+            .expect("job 1");
+        let _job2 = engine
+            .pool()
+            .begin_sync_routine_job(HubBotJobInput::background("dummy 2", "dummy"))
+            .expect("job 2");
+        let job3 = engine
+            .pool()
+            .begin_sync_routine_job(HubBotJobInput::background("target", "target prompt"))
+            .expect("job 3");
+        assert_eq!(job3.id, 3);
+        for text in ["job #3 done", "job #30 done", "job #305 done"] {
+            lock_mutex(&engine.bot_reports).push_back(BotReportInput {
+                bot_id: "bot-1".to_owned(),
+                bot_name: "Alpha".to_owned(),
+                text: text.to_owned(),
+                report_message_id: None,
+                room_id: None,
+                config: None,
+            });
+        }
+
+        let checkpoint = engine.capture_scope_checkpoint(
+            TurnScope::BackgroundJob { job_id: job3.id },
+            &BrokerContext::default(),
+            job3.source_room_id.as_deref(),
+            Some(&job3),
+        );
+        let rendered = checkpoint
+            .bot_reports
+            .iter()
+            .map(|report| report.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rendered.contains("job #3 done"),
+            "exact job reference must remain attributable: {rendered}"
+        );
+        assert!(
+            !rendered.contains("job #30 done"),
+            "#30 must not be attributed to job #3: {rendered}"
+        );
+        assert!(
+            !rendered.contains("job #305 done"),
+            "#305 must not be attributed to job #3: {rendered}"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhausted() {
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let reports = (0..5)
+            .map(|index| BotReportInput {
+                bot_id: format!("bot-{index}"),
+                bot_name: format!("Bot{index}"),
+                text: format!("report-{index}-marker {}", "r".repeat(280)),
+                report_message_id: Some(index as i64 + 1),
+                room_id: None,
+                config: None,
+            })
+            .collect::<Vec<_>>();
+        let checkpoint = ScopeContextCheckpoint::new(
+            TurnScope::foreground(HUBBOT_ROOM_ID),
+            &[],
+            Some(HUBBOT_ROOM_ID),
+            vec![],
+            reports,
+            String::new(),
+        );
+        assert!(checkpoint.history.is_empty());
+        assert_eq!(checkpoint.bot_reports.len(), 5);
+        let context = BrokerContext::default();
+        let budget = checkpoint.scope.prompt_budget_chars();
+        let system_without_reports = engine.build_prompt_with_checkpoint(
+            &context,
+            &[],
+            false,
+            "q",
+            Some(&checkpoint),
+            0,
+            true,
+            true,
+        );
+        let system_with_one_report = engine.build_prompt_with_checkpoint(
+            &context,
+            &[],
+            false,
+            "q",
+            Some(&checkpoint),
+            1,
+            true,
+            true,
+        );
+        let one_report_chars = system_with_one_report.chars().count();
+        assert!(
+            one_report_chars > system_without_reports.chars().count(),
+            "test setup requires one rendered report to add prompt chars"
+        );
+        let prefix = "현재 요청 필수 ";
+        let target_user_chars = budget - one_report_chars - 2;
+        let filler_chars = target_user_chars - prefix.chars().count();
+        let user_content = format!("{prefix}{}", "x".repeat(filler_chars));
+
+        let assembly = engine.assemble_checkpoint_prompt(
+            &context,
+            &[],
+            false,
+            "q",
+            &user_content,
+            &checkpoint,
+        );
+        assert!(
+            !assembly.mandatory_overflow,
+            "the one-report checkpoint is sized to fit exactly"
+        );
+        assert!(checkpoint_messages_chars(&assembly.messages) <= budget);
+        let system = &assembly.messages[0].content;
+        assert!(
+            system.contains("report-4-marker"),
+            "newest report must survive the report-trim stage: {system}"
+        );
+        for index in 0..4 {
+            assert!(
+                !system.contains(&format!("report-{index}-marker")),
+                "older report {index} must be dropped before detail blocks or mandatory text: {system}"
+            );
+        }
+        assert_eq!(
+            assembly
+                .messages
+                .last()
+                .map(|message| message.content.as_str()),
+            Some(user_content.as_str()),
+            "current user request is mandatory and remains intact"
+        );
+    }
+
+    #[tokio::test]
+    async fn checkpoint_mandatory_overflow_preserves_mandatory_content_intact() {
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let rows = vec![json!({
+            "id": 1,
+            "text": "optional-history-overflow-marker",
+            "from_id": "human",
+            "sent_at": 1_000,
+        })];
+        let reports = vec![BotReportInput {
+            bot_id: "bot-1".to_owned(),
+            bot_name: "Alpha".to_owned(),
+            text: "optional-report-overflow-marker".to_owned(),
+            report_message_id: Some(1),
+            room_id: None,
+            config: None,
+        }];
+        let checkpoint = ScopeContextCheckpoint::new(
+            TurnScope::foreground(HUBBOT_ROOM_ID),
+            &rows,
+            Some(HUBBOT_ROOM_ID),
+            vec![],
+            reports,
+            String::new(),
+        );
+        let budget = checkpoint.scope.prompt_budget_chars();
+        let user_content = format!("mandatory-user-overflow-marker{}", "x".repeat(budget));
+        let assembly = engine.assemble_checkpoint_prompt(
+            &BrokerContext::default(),
+            &[],
+            false,
+            "q",
+            &user_content,
+            &checkpoint,
+        );
+
+        assert!(
+            assembly.mandatory_overflow,
+            "mandatory system plus user text exceeds the scope budget"
+        );
+        assert_eq!(assembly.messages.len(), 2);
+        assert!(!assembly.messages[0].content.trim().is_empty());
+        assert_eq!(assembly.messages[1].content, user_content);
+        let joined = assembly
+            .messages
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!joined.contains("optional-history-overflow-marker"));
+        assert!(!joined.contains("optional-report-overflow-marker"));
+    }
+
+    #[tokio::test]
+    async fn competing_uncached_reads_with_one_slot_first_commits_second_denied_upfront() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let llm_step = Arc::clone(&step);
+        let llm = MockHttpServer::start(move |_| {
+            let current = llm_step.fetch_add(1, Ordering::SeqCst);
+            if current == 0 {
+                let calls = (1..=59)
+                    .map(|limit| ("list_tasks", json!({"limit": limit})))
+                    .collect::<Vec<_>>();
+                (200, openai_response_tool(&calls))
+            } else if current == 1 {
+                (
+                    200,
+                    openai_response_tool_with_ids(&[
+                        ("round2_call_0", "list_tasks", json!({"limit": 1_000})),
+                        ("round2_call_1", "list_rooms", json!({"q": "ops"})),
+                    ]),
+                )
+            } else {
+                (200, openai_response_text("확인 완료"))
+            }
+        })
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else if request.method == "GET" && request.path.starts_with("/api/rooms") {
+                (200, json!({"rooms": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request("전체 점검", test_config(&llm.url("/v1"))))
+            .await;
+        assert!(response.ok, "{response:?}");
+
+        let broker_reqs = broker.requests();
+        assert_eq!(
+            broker_reqs
+                .iter()
+                .filter(|req| req.method == "GET" && req.path.starts_with("/api/tasks"))
+                .count(),
+            60,
+            "59 earlier reads plus the first competing read may dispatch: {broker_reqs:?}"
+        );
+        assert_eq!(
+            broker_reqs
+                .iter()
+                .filter(|req| req.method == "GET" && req.path.starts_with("/api/rooms"))
+                .count(),
+            0,
+            "the second competing read must be denied before any preflight/dispatch HTTP: {broker_reqs:?}"
+        );
+
+        let llm_reqs = llm.requests();
+        assert_eq!(llm_reqs.len(), 3);
+        let body: Value = serde_json::from_str(&llm_reqs[2].body).expect("llm request json");
+        let messages = body["messages"].as_array().expect("messages");
+        let tool_messages = messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .collect::<Vec<_>>();
+        let last_two = &tool_messages[tool_messages.len() - 2..];
+        assert_eq!(last_two[0]["tool_call_id"], json!("round2_call_0"));
+        assert_eq!(last_two[1]["tool_call_id"], json!("round2_call_1"));
+        assert!(
+            !last_two[0]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("budget_exhausted"),
+            "first competing read must execute and commit the final slot"
+        );
+        assert!(
+            last_two[1]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("budget_exhausted"),
+            "second competing read must receive an ordered is_error budget result: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_committed_action_charge_is_not_refunded_on_retry() {
+        let step = Arc::new(AtomicUsize::new(0));
+        let llm_step = Arc::clone(&step);
+        let llm = MockHttpServer::start(move |_| {
+            let current = llm_step.fetch_add(1, Ordering::SeqCst);
+            if current == 0 {
+                let mut calls = (1..=59)
+                    .map(|limit| ("list_tasks", json!({"limit": limit})))
+                    .collect::<Vec<_>>();
+                calls.push(("plan_mission", json!({"goal": "실패 시 슬롯 유지"})));
+                (200, openai_response_tool(&calls))
+            } else if current == 1 {
+                (
+                    200,
+                    openai_response_tool(&[("plan_mission", json!({"goal": "실패 시 슬롯 유지"}))]),
+                )
+            } else {
+                (200, openai_response_text("확인 완료"))
+            }
+        })
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else if request.method == "POST" && request.path == "/api/hubbot/missions" {
+                (500, json!({"error": "mission backend failed"}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request("미션 점검", test_config(&llm.url("/v1"))))
+            .await;
+        assert!(response.ok, "{response:?}");
+
+        let mission_posts = broker
+            .requests()
+            .iter()
+            .filter(|req| req.method == "POST" && req.path == "/api/hubbot/missions")
+            .count();
+        assert_eq!(
+            mission_posts, 1,
+            "the failed committed dispatch is not refunded, so the retry must never dispatch"
+        );
+        let llm_reqs = llm.requests();
+        assert_eq!(llm_reqs.len(), 3);
+        assert!(
+            llm_reqs[2].body.contains("budget_exhausted"),
+            "retry with zero remaining slots must be denied as budget_exhausted: {}",
+            llm_reqs[2].body
+        );
+        assert!(
+            llm_reqs[2].body.contains("tool_calls"),
+            "retry denial must identify the tool_calls dimension"
         );
     }
 }
