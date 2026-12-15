@@ -1741,10 +1741,35 @@ function saveVoiceTranscriptPayload(body: Record<string, unknown>, ownerScope = 
   return { status: 201, payload: voiceTranscriptDetailPayload(row) };
 }
 
+async function drainOversizedRequestBody(req: Request, drainCapBytes: number): Promise<boolean> {
+  const stream = req.body;
+  if (!stream) return true;
+  const declaredLength = Number(req.headers.get("content-length") ?? "0");
+  const hasDeclaredLength = Number.isFinite(declaredLength) && declaredLength > 0;
+  const targetBytes = hasDeclaredLength ? Math.min(declaredLength, drainCapBytes) : drainCapBytes;
+  const reader = stream.getReader();
+  let drained = 0;
+  try {
+    while (drained < targetBytes) {
+      const { done, value } = await reader.read();
+      if (done) return true;
+      drained += value?.byteLength ?? 0;
+    }
+    if (hasDeclaredLength && drained >= declaredLength) return true;
+    await reader.cancel().catch(() => undefined);
+    return false;
+  } catch {
+    await reader.cancel().catch(() => undefined);
+    return false;
+  }
+}
+
 async function readBoundedJsonObject(req: Request, maxBytes: number): Promise<Record<string, unknown>> {
   const contentLength = Number(req.headers.get("content-length") ?? "0");
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    throw new RequestVolumeError("request body is too large", 413);
+    const drainCapBytes = Math.min(contentLength, maxBytes + 64 * 1024);
+    const fullyDrained = await drainOversizedRequestBody(req, drainCapBytes);
+    throw new RequestVolumeError("request body is too large", 413, !fullyDrained);
   }
   const raw = await req.text();
   if (utf8Bytes(raw) > maxBytes) throw new RequestVolumeError("request body is too large", 413);
@@ -10803,7 +10828,7 @@ interface BotScheduleExceptionRow {
 
 class RequestConflictError extends Error {}
 class RequestVolumeError extends Error {
-  constructor(message: string, readonly statusCode = 422) {
+  constructor(message: string, readonly statusCode = 422, readonly closeConnection = false) {
     super(message);
   }
 }
@@ -23211,7 +23236,12 @@ async function route(req: Request, url: URL): Promise<Response> {
       return Response.json({ error: "conflict", message: e.message }, { status: 409 });
     }
     if (e instanceof RequestVolumeError) {
-      return Response.json({ error: "volume_exceeded", message: e.message }, { status: e.statusCode });
+      return Response.json(
+        { error: "volume_exceeded", message: e.message },
+        e.closeConnection
+          ? { status: e.statusCode, headers: { "Connection": "close" } }
+          : { status: e.statusCode },
+      );
     }
     if (e instanceof RequestValidationError || e instanceof SyntaxError) {
       return Response.json({ error: "invalid_request", message: e.message }, { status: 400 });
