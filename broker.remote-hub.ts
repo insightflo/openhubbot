@@ -120,6 +120,8 @@ import {
   HubBotRoutinesError,
   HubBotRoutinesStore,
   ensureHubBotRoutinesSchema,
+  resolveZonedWallClockOccurrence,
+  shiftLocalDateStr,
   type CreateHubBotRoutineInput,
   type HubBotRoutinePublic,
   type HubBotRoutineRunPublic,
@@ -149,6 +151,7 @@ type VoiceSttProvider = DirectSttProvider | "livekit" | "none";
 type CloudTtsProvider = "openai" | "elevenlabs" | "google" | "deepgram";
 type VoiceTtsProvider = CloudTtsProvider | "device";
 type VoiceCallMode = "pipeline" | "realtime";
+type VoiceCallTaskMode = "off" | "auto_create" | "proposal_review";
 
 interface VoiceSttConfig {
   provider: VoiceSttProvider;
@@ -176,6 +179,8 @@ interface VoiceSttConfig {
   realtimeVoice: string;
   callAutoSummary: boolean;
   callAutoTask: boolean;
+  saveTranscript: boolean;
+  callTaskMode: VoiceCallTaskMode;
   falseInterruptionTimeout: number;
   source: "ui" | "env" | "none";
 }
@@ -201,6 +206,8 @@ interface StoredVoiceConfig {
   realtime_voice?: string;
   call_auto_summary?: boolean;
   call_auto_task?: boolean;
+  save_transcript?: boolean;
+  call_task_mode?: string;
   false_interruption_timeout?: number;
 }
 
@@ -221,6 +228,12 @@ function normalizeCloudTtsProvider(raw: unknown): CloudTtsProvider | null {
 function normalizeVoiceCallMode(raw: unknown): VoiceCallMode | null {
   const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (s === "pipeline" || s === "realtime") return s;
+  return null;
+}
+
+function normalizeVoiceCallTaskMode(raw: unknown): VoiceCallTaskMode | null {
+  const s = typeof raw === "string" ? raw.trim().toLowerCase() : "";
+  if (s === "off" || s === "auto_create" || s === "proposal_review") return s;
   return null;
 }
 
@@ -489,6 +502,13 @@ function getVoiceSttConfig(): VoiceSttConfig {
     stored.call_auto_task ?? process.env.PEERS_CALL_AUTO_TASK,
     false,
   );
+  const saveTranscript = voiceBooleanConfig(
+    stored.save_transcript ?? process.env.PEERS_CALL_SAVE_TRANSCRIPT,
+    false,
+  );
+  const explicitTaskMode = normalizeVoiceCallTaskMode(stored.call_task_mode ?? process.env.PEERS_CALL_TASK_MODE);
+  let callTaskMode: VoiceCallTaskMode = explicitTaskMode ?? (callAutoTask ? "auto_create" : "off");
+  if (callTaskMode === "proposal_review" && !saveTranscript) callTaskMode = "off";
   const falseInterruptionTimeout = clampFalseInterruptionTimeout(
     stored.false_interruption_timeout ?? process.env.PEERS_CALL_FALSE_INTERRUPTION_TIMEOUT_SEC,
   );
@@ -524,6 +544,8 @@ function getVoiceSttConfig(): VoiceSttConfig {
     realtimeVoice,
     callAutoSummary,
     callAutoTask,
+    saveTranscript,
+    callTaskMode,
     falseInterruptionTimeout,
     source,
   };
@@ -557,6 +579,8 @@ function publicVoiceSttConfig() {
     realtime_voice: cfg.realtimeVoice,
     call_auto_summary: cfg.callAutoSummary,
     call_auto_task: cfg.callAutoTask,
+    save_transcript: cfg.saveTranscript,
+    call_task_mode: cfg.callTaskMode,
     false_interruption_timeout: cfg.falseInterruptionTimeout,
     agent_name: cfg.agentName,
     api_key_set: Boolean(cfg.apiKey),
@@ -598,6 +622,8 @@ function syncVoiceEnvFile(cfg: VoiceSttConfig): void {
       `PEERS_REALTIME_VOICE=${safe(cfg.realtimeVoice)}`,
       `PEERS_CALL_AUTO_SUMMARY=${cfg.callAutoSummary ? "1" : "0"}`,
       `PEERS_CALL_AUTO_TASK=${cfg.callAutoTask ? "1" : "0"}`,
+      `PEERS_CALL_SAVE_TRANSCRIPT=${cfg.saveTranscript ? "1" : "0"}`,
+      `PEERS_CALL_TASK_MODE=${safe(cfg.callTaskMode)}`,
       `PEERS_CALL_FALSE_INTERRUPTION_TIMEOUT_SEC=${cfg.falseInterruptionTimeout}`,
       ...(elevenKey ? [`ELEVEN_API_KEY=${safe(elevenKey)}`, `ELEVENLABS_API_KEY=${safe(elevenKey)}`] : []),
       "",
@@ -718,6 +744,22 @@ function saveVoiceSttConfig(body: Record<string, unknown>) {
       throw new RequestValidationError("call_auto_task는 boolean이어야 합니다.");
     }
     next.call_auto_task = body.call_auto_task;
+  }
+  if ("save_transcript" in body) {
+    if (typeof body.save_transcript !== "boolean") {
+      throw new RequestValidationError("save_transcript는 boolean이어야 합니다.");
+    }
+    next.save_transcript = body.save_transcript;
+  }
+  if ("call_task_mode" in body) {
+    const mode = normalizeVoiceCallTaskMode(body.call_task_mode);
+    if (!mode) {
+      throw new RequestValidationError("call_task_mode는 off, auto_create, proposal_review 중 하나여야 합니다.");
+    }
+    next.call_task_mode = mode;
+  }
+  if ((next.call_task_mode ?? "") === "proposal_review" && next.save_transcript !== true) {
+    throw new RequestValidationError("proposal_review requires explicit save_transcript consent");
   }
   if ("false_interruption_timeout" in body) {
     if (typeof body.false_interruption_timeout !== "number" || !Number.isFinite(body.false_interruption_timeout)) {
@@ -972,6 +1014,8 @@ function mintLiveKitCallToken(body: Record<string, unknown>) {
       realtime_model: cfg.realtimeModel,
       call_auto_summary: cfg.callAutoSummary,
       call_auto_task: cfg.callAutoTask,
+      save_transcript: cfg.saveTranscript,
+      call_task_mode: cfg.callTaskMode,
     });
   }
 
@@ -998,6 +1042,8 @@ function mintLiveKitCallToken(body: Record<string, unknown>) {
     realtime_voice: cfg.realtimeVoice,
     call_auto_summary: cfg.callAutoSummary,
     call_auto_task: cfg.callAutoTask,
+    save_transcript: cfg.saveTranscript,
+    call_task_mode: cfg.callTaskMode,
     false_interruption_timeout: cfg.falseInterruptionTimeout,
   };
   const token = signLiveKitJwt(cfg.apiKey, cfg.apiSecret, {
@@ -1215,6 +1261,691 @@ async function testDirectSttConfig(
   });
 }
 
+// ---------------------------------------------------------------------------
+// A10 voice transcript persistence + evidence-backed task proposals
+// ---------------------------------------------------------------------------
+
+type VoiceTranscriptSource = "livekit" | "telephony" | "transcribe";
+type VoiceTranscriptProvenance = "verbatim" | "relay_summary" | "transcribe_plain";
+type VoiceTranscriptTimingMode = "measured" | "approximate_point" | "unavailable";
+
+interface VoiceTranscriptRow {
+  id: number;
+  call_key: string;
+  owner_scope: string;
+  room_id: string;
+  source: VoiceTranscriptSource;
+  provenance: VoiceTranscriptProvenance;
+  timing_mode: VoiceTranscriptTimingMode;
+  started_at: string | null;
+  ended_at: string | null;
+  summary: string | null;
+  segments_json: string;
+  incomplete: number;
+  created_at: string;
+}
+
+interface VoiceTaskProposalRow {
+  id: number;
+  transcript_id: number;
+  rule_key: string;
+  title: string;
+  description: string | null;
+  suggested_bot_id: string | null;
+  suggested_priority: string;
+  evidence_quote: string;
+  evidence_segment_seq: number;
+  status: "pending" | "accepted" | "updated" | "dismissed";
+  result_task_id: number | null;
+  decided_by: string | null;
+  decided_at: string | null;
+  created_at: string;
+}
+
+interface VoiceSegmentInput {
+  seq: number;
+  speaker: string;
+  role: string;
+  text: string;
+  start_ms: number | null;
+  end_ms: number | null;
+  provenance: VoiceTranscriptProvenance | null;
+}
+
+interface VoiceProposalInput {
+  rule_key: string;
+  title: string;
+  description: string;
+  suggested_bot_id: string | null;
+  suggested_priority: TaskPriority;
+  evidence_quote: string;
+  evidence_segment_seq: number;
+}
+
+const VOICE_TRANSCRIPT_INTAKE_MAX_BYTES = 512 * 1024;
+const VOICE_PROPOSAL_DECIDE_MAX_BYTES = 16 * 1024;
+const VOICE_TRANSCRIPT_MAX_SEGMENTS = 256;
+const VOICE_SEGMENT_MAX_BYTES = 4 * 1024;
+const VOICE_SEGMENTS_TOTAL_MAX_BYTES = 256 * 1024;
+const VOICE_SUMMARY_MAX_BYTES = 8 * 1024;
+const VOICE_SPEAKER_MAX_BYTES = 64;
+const VOICE_ID_MAX_BYTES = 160;
+const VOICE_MAX_PROPOSALS = 10;
+const VOICE_QUOTE_MAX_BYTES = 512;
+const VOICE_SCOPE_RETAINED_MAX_BYTES = 16 * 1024 * 1024;
+const VOICE_GLOBAL_RETAINED_MAX_BYTES = 64 * 1024 * 1024;
+const VOICE_TRANSCRIPT_TTL_MS = 30 * 24 * 3_600_000;
+
+function utf8Bytes(value: string): number {
+  return Buffer.byteLength(value, "utf8");
+}
+
+function voiceBoundedId(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) throw new RequestValidationError(`${field} is required`);
+  const clean = value.trim();
+  if (utf8Bytes(clean) > VOICE_ID_MAX_BYTES) throw new RequestValidationError(`${field} must be at most 160 bytes`);
+  return clean;
+}
+
+function voiceOptionalInstant(value: unknown, field: string): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  return normalizeCanonicalInstant(value, field);
+}
+
+function voiceTranscriptProvenance(value: unknown, fallback: VoiceTranscriptProvenance = "verbatim"): VoiceTranscriptProvenance {
+  if (value === undefined || value === null || value === "") return fallback;
+  const clean = String(value).trim();
+  if (clean !== "verbatim" && clean !== "relay_summary" && clean !== "transcribe_plain") {
+    throw new RequestValidationError("provenance must be verbatim, relay_summary, or transcribe_plain");
+  }
+  return clean;
+}
+
+function voiceTimingMode(value: unknown, fallback: VoiceTranscriptTimingMode = "unavailable"): VoiceTranscriptTimingMode {
+  if (value === undefined || value === null || value === "") return fallback;
+  const clean = String(value).trim();
+  if (clean !== "measured" && clean !== "approximate_point" && clean !== "unavailable") {
+    throw new RequestValidationError("timing_mode must be measured, approximate_point, or unavailable");
+  }
+  return clean;
+}
+
+function normalizeVoiceSegments(value: unknown, startedAt: string | null, endedAt: string | null): VoiceSegmentInput[] {
+  if (!Array.isArray(value)) throw new RequestValidationError("segments must be an array");
+  if (value.length > VOICE_TRANSCRIPT_MAX_SEGMENTS) throw new RequestValidationError("segments must contain at most 256 entries");
+  const actualDurationMs = startedAt && endedAt ? Math.max(0, Date.parse(endedAt) - Date.parse(startedAt)) : 86_400_000;
+  const maxOffset = Math.min(actualDurationMs || 86_400_000, 86_400_000);
+  const out: VoiceSegmentInput[] = [];
+  let previousSeq = 0;
+  let totalBytes = 0;
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new RequestValidationError("segments entries must be objects");
+    const raw = item as Record<string, unknown>;
+    const seq = typeof raw.seq === "number" ? raw.seq : Number(raw.seq);
+    if (!Number.isInteger(seq) || seq <= 0 || seq <= previousSeq) {
+      throw new RequestValidationError("segment seq values must be positive increasing integers");
+    }
+    previousSeq = seq;
+    const speaker = typeof raw.speaker === "string" ? raw.speaker.trim() : "";
+    if (!speaker) throw new RequestValidationError("segment speaker is required");
+    if (utf8Bytes(speaker) > VOICE_SPEAKER_MAX_BYTES) throw new RequestValidationError("segment speaker must be at most 64 bytes");
+    const role = typeof raw.role === "string" && raw.role.trim() ? raw.role.trim().toLowerCase() : speaker.toLowerCase();
+    const text = typeof raw.text === "string" ? raw.text.trim() : "";
+    if (!text) throw new RequestValidationError("segment text must be non-empty");
+    const textBytes = utf8Bytes(text);
+    if (textBytes > VOICE_SEGMENT_MAX_BYTES) throw new RequestValidationError("segment text must be at most 4 KiB");
+    totalBytes += textBytes;
+    if (totalBytes > VOICE_SEGMENTS_TOTAL_MAX_BYTES) throw new RequestValidationError("serialized segments must be at most 256 KiB");
+    const readOffset = (v: unknown, field: string): number | null => {
+      if (v === undefined || v === null || v === "") return null;
+      const n = typeof v === "number" ? v : Number(v);
+      if (!Number.isInteger(n) || n < 0 || n > maxOffset) throw new RequestValidationError(`${field} must be an integer within the call duration`);
+      return n;
+    };
+    const startMs = readOffset(raw.start_ms, "start_ms");
+    const endMs = readOffset(raw.end_ms, "end_ms");
+    if ((startMs === null) !== (endMs === null)) throw new RequestValidationError("start_ms and end_ms must be supplied together");
+    if (startMs !== null && endMs !== null && startMs > endMs) throw new RequestValidationError("start_ms must be <= end_ms");
+    out.push({
+      seq,
+      speaker,
+      role,
+      text,
+      start_ms: startMs,
+      end_ms: endMs,
+      provenance: raw.provenance === undefined || raw.provenance === null ? null : voiceTranscriptProvenance(raw.provenance),
+    });
+  }
+  return out;
+}
+
+function serializeVoiceSegments(segments: VoiceSegmentInput[]): string {
+  return JSON.stringify(segments.map((segment) => ({
+    seq: segment.seq,
+    speaker: segment.speaker,
+    role: segment.role,
+    text: segment.text,
+    start_ms: segment.start_ms,
+    end_ms: segment.end_ms,
+    ...(segment.provenance ? { provenance: segment.provenance } : {}),
+  })));
+}
+
+function parseVoiceSegmentsJson(raw: string): VoiceSegmentInput[] {
+  try {
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed as VoiceSegmentInput[] : [];
+  } catch {
+    return [];
+  }
+}
+
+function isEligibleVoiceEvidenceSegment(segment: VoiceSegmentInput, transcriptProvenance: VoiceTranscriptProvenance): boolean {
+  const provenance = segment.provenance ?? transcriptProvenance;
+  if (provenance !== "verbatim") return false;
+  const role = (segment.role || segment.speaker).toLowerCase();
+  return !/(bot|assistant|model|agent|hubbot|system|ai)/i.test(role);
+}
+
+function clipVoiceProposalTitle(text: string): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  return Array.from(clean).slice(0, 100).join("") || "음성 작업 제안";
+}
+
+function extractVoiceProposals(segments: VoiceSegmentInput[], transcriptProvenance: VoiceTranscriptProvenance): VoiceProposalInput[] {
+  const proposals: VoiceProposalInput[] = [];
+  const seen = new Set<string>();
+  for (const segment of segments) {
+    if (!isEligibleVoiceEvidenceSegment(segment, transcriptProvenance)) continue;
+    const lines = segment.text.split(/\n+/).map((line) => line.trim()).filter(Boolean);
+    for (const line of lines) {
+      let actionText = "";
+      const explicit = /^(?:작업|task|todo)\s*[:\-–]\s*(.+)$/i.exec(line);
+      const createMatch = /(?:작업(?:을|를)?\s*(?:만들어|생성해)\s*(?:줘|주세요)?|create\s+(?:a\s+)?task)\s*[:\-–]?\s*(.+)/i.exec(line);
+      if (explicit) actionText = explicit[1].trim();
+      else if (createMatch) actionText = createMatch[1].trim();
+      if (!actionText) continue;
+      const quote = line;
+      if (!quote || utf8Bytes(quote) > VOICE_QUOTE_MAX_BYTES) continue;
+      const dedupe = `${segment.seq}:explicit_task_intent`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      proposals.push({
+        rule_key: "explicit_task_intent",
+        title: clipVoiceProposalTitle(actionText),
+        description: `음성 통화에서 사용자 승인을 기다리는 작업 제안입니다. 근거 발화는 제안 상세에서 확인합니다.`,
+        suggested_bot_id: null,
+        suggested_priority: "normal",
+        evidence_quote: quote,
+        evidence_segment_seq: segment.seq,
+      });
+      break;
+    }
+    if (proposals.length >= VOICE_MAX_PROPOSALS) break;
+  }
+  return proposals;
+}
+
+function normalizeSuppliedVoiceProposals(value: unknown, segments: VoiceSegmentInput[], transcriptProvenance: VoiceTranscriptProvenance): VoiceProposalInput[] {
+  if (value === undefined || value === null) return extractVoiceProposals(segments, transcriptProvenance);
+  if (!Array.isArray(value)) throw new RequestValidationError("proposals must be an array");
+  if (value.length > VOICE_MAX_PROPOSALS) throw new RequestValidationError("proposals must contain at most 10 entries");
+  const out: VoiceProposalInput[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new RequestValidationError("proposal entries must be objects");
+    const raw = item as Record<string, unknown>;
+    const ruleKey = voiceBoundedId(raw.rule_key, "rule_key");
+    const seq = typeof raw.evidence_segment_seq === "number" ? raw.evidence_segment_seq : Number(raw.evidence_segment_seq);
+    if (!Number.isInteger(seq) || seq <= 0) throw new RequestValidationError("evidence_segment_seq must be a positive integer");
+    const segment = segments.find((entry) => entry.seq === seq);
+    if (!segment || !isEligibleVoiceEvidenceSegment(segment, transcriptProvenance)) {
+      throw new RequestValidationError("evidence_segment_seq must reference an eligible human verbatim segment");
+    }
+    const quote = typeof raw.evidence_quote === "string" ? raw.evidence_quote.trim() : "";
+    if (!quote) throw new RequestValidationError("evidence_quote must be non-empty");
+    if (utf8Bytes(quote) > VOICE_QUOTE_MAX_BYTES) throw new RequestValidationError("evidence_quote must be at most 512 bytes");
+    if (!segment.text.includes(quote)) throw new RequestValidationError("evidence_quote must be an exact substring of its segment");
+    const dedupe = `${seq}:${ruleKey}`;
+    if (seen.has(dedupe)) continue;
+    seen.add(dedupe);
+    const suggestedBot = raw.suggested_bot_id === undefined || raw.suggested_bot_id === null || raw.suggested_bot_id === ""
+      ? null
+      : resolveBotScheduleBot(raw.suggested_bot_id).id;
+    out.push({
+      rule_key: ruleKey,
+      title: clipVoiceProposalTitle(typeof raw.title === "string" ? raw.title : ""),
+      description: typeof raw.description === "string" ? raw.description.trim().slice(0, 2000) : "",
+      suggested_bot_id: suggestedBot,
+      suggested_priority: normalizeTaskPriority(raw.suggested_priority, "normal"),
+      evidence_quote: quote,
+      evidence_segment_seq: seq,
+    });
+  }
+  return out;
+}
+
+function voiceOwnerScope(source: VoiceTranscriptSource, roomId: string, recipientId?: string | null): string {
+  if (source === "telephony" && recipientId) return `human:${recipientId}`;
+  return "operator";
+}
+
+function assertVoiceRoomUsable(roomId: string): void {
+  if (!roomId || roomId === "all") throw new RequestValidationError("a concrete non-public room_id is required");
+  const room = db.query("SELECT id, deleted FROM chat_rooms WHERE id = ?").get(roomId) as { id: string; deleted: number } | null;
+  if (room) {
+    if (Number(room.deleted) === 1) throw new PeerNotFoundError(`Room ${roomId} not found`);
+    return;
+  }
+  if (roomId.startsWith("direct:")) {
+    const peerId = roomId.slice("direct:".length);
+    if (peerId && getPeer(peerId)) return;
+  }
+  if (roomId.startsWith("task:")) {
+    const taskId = Number(roomId.slice("task:".length));
+    if (Number.isInteger(taskId) && getTaskById(taskId)) return;
+  }
+  throw new PeerNotFoundError(`Room ${roomId} not found`);
+}
+
+function deleteVoiceTranscriptsCascade(ids: number[]): void {
+  if (!ids.length) return;
+  const marks = ids.map(() => "?").join(",");
+  db.transaction(() => {
+    db.run(`DELETE FROM call_task_proposals WHERE transcript_id IN (${marks})`, ids);
+    db.run(`DELETE FROM call_transcripts WHERE id IN (${marks})`, ids);
+  })();
+}
+
+function pruneVoiceTranscriptStorage(incomingBytes = 0): void {
+  const cutoff = new Date(Date.now() - VOICE_TRANSCRIPT_TTL_MS).toISOString();
+  const expired = (db.query("SELECT id FROM call_transcripts WHERE created_at < ?").all(cutoff) as Array<{ id: number }>).map((row) => row.id);
+  deleteVoiceTranscriptsCascade(expired);
+  const rows = db.query("SELECT id, owner_scope, length(segments_json) + length(COALESCE(summary, '')) AS bytes FROM call_transcripts ORDER BY id ASC").all() as Array<{ id: number; owner_scope: string; bytes: number }>;
+  let globalBytes = rows.reduce((sum, row) => sum + Number(row.bytes ?? 0), 0) + incomingBytes;
+  const pruned: number[] = [];
+  for (const row of rows) {
+    if (globalBytes <= VOICE_GLOBAL_RETAINED_MAX_BYTES) break;
+    pruned.push(row.id);
+    globalBytes -= Number(row.bytes ?? 0);
+  }
+  deleteVoiceTranscriptsCascade(pruned);
+}
+
+function voiceTranscriptToPublic(row: VoiceTranscriptRow, full = false): Record<string, unknown> {
+  const segments = parseVoiceSegmentsJson(row.segments_json);
+  const out: Record<string, unknown> = {
+    id: row.id,
+    call_key: row.call_key,
+    owner_scope: row.owner_scope,
+    room_id: row.room_id,
+    source: row.source,
+    provenance: row.provenance,
+    timing_mode: row.timing_mode,
+    started_at: row.started_at,
+    ended_at: row.ended_at,
+    summary: full ? (row.summary ?? "") : (row.summary ?? "").slice(0, 500),
+    incomplete: row.incomplete === 1,
+    created_at: row.created_at,
+    segment_count: segments.length,
+  };
+  if (full) out.segments = segments;
+  return out;
+}
+
+function voiceProposalToPublic(row: VoiceTaskProposalRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    transcript_id: row.transcript_id,
+    rule_key: row.rule_key,
+    title: row.title,
+    description: row.description ?? "",
+    suggested_bot_id: row.suggested_bot_id,
+    suggested_priority: row.suggested_priority,
+    evidence_quote: row.evidence_quote,
+    evidence_segment_seq: row.evidence_segment_seq,
+    status: row.status,
+    result_task_id: row.result_task_id,
+    decided_by: row.decided_by,
+    decided_at: row.decided_at,
+    created_at: row.created_at,
+  };
+}
+
+function getVoiceTranscriptRow(id: number): VoiceTranscriptRow | null {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  return (db.query("SELECT * FROM call_transcripts WHERE id = ?").get(id) as VoiceTranscriptRow | null) ?? null;
+}
+
+function listVoiceProposals(transcriptId: number): VoiceTaskProposalRow[] {
+  return db.query("SELECT * FROM call_task_proposals WHERE transcript_id = ? ORDER BY id ASC").all(transcriptId) as VoiceTaskProposalRow[];
+}
+
+function voiceTranscriptDetailPayload(row: VoiceTranscriptRow): Record<string, unknown> {
+  return {
+    ok: true,
+    transcript: voiceTranscriptToPublic(row, true),
+    proposals: listVoiceProposals(row.id).map(voiceProposalToPublic),
+  };
+}
+
+function normalizedVoiceTranscriptInput(body: Record<string, unknown>): {
+  callKey: string;
+  roomId: string;
+  source: VoiceTranscriptSource;
+  provenance: VoiceTranscriptProvenance;
+  timingMode: VoiceTranscriptTimingMode;
+  startedAt: string | null;
+  endedAt: string | null;
+  summary: string;
+  segments: VoiceSegmentInput[];
+  segmentsJson: string;
+  incomplete: boolean;
+  skipProposals: boolean;
+  proposals: VoiceProposalInput[];
+} {
+  const callKey = voiceBoundedId(body.call_key, "call_key");
+  const roomId = voiceBoundedId(body.room_id, "room_id");
+  assertVoiceRoomUsable(roomId);
+  const sourceRaw = typeof body.source === "string" ? body.source.trim() : "";
+  if (sourceRaw !== "livekit" && sourceRaw !== "telephony" && sourceRaw !== "transcribe") {
+    throw new RequestValidationError("source must be livekit, telephony, or transcribe");
+  }
+  const provenance = voiceTranscriptProvenance(body.provenance, sourceRaw === "transcribe" ? "transcribe_plain" : "verbatim");
+  const timingMode = voiceTimingMode(body.timing_mode, sourceRaw === "transcribe" ? "unavailable" : "approximate_point");
+  const startedAt = voiceOptionalInstant(body.started_at, "started_at");
+  const endedAt = voiceOptionalInstant(body.ended_at, "ended_at");
+  if (startedAt && endedAt && Date.parse(startedAt) > Date.parse(endedAt)) {
+    throw new RequestValidationError("started_at must be before or equal to ended_at");
+  }
+  const summary = typeof body.summary === "string" ? body.summary.trim() : "";
+  if (utf8Bytes(summary) > VOICE_SUMMARY_MAX_BYTES) throw new RequestValidationError("summary must be at most 8 KiB");
+  const segments = normalizeVoiceSegments(body.segments, startedAt, endedAt);
+  if (!segments.length) throw new RequestValidationError("at least one non-empty segment is required");
+  const segmentsJson = serializeVoiceSegments(segments);
+  if (utf8Bytes(segmentsJson) > VOICE_SEGMENTS_TOTAL_MAX_BYTES) throw new RequestValidationError("serialized segments must be at most 256 KiB");
+  const skipProposals = body.skip_proposals === true;
+  const proposals = skipProposals ? [] : normalizeSuppliedVoiceProposals(body.proposals, segments, provenance);
+  return {
+    callKey,
+    roomId,
+    source: sourceRaw,
+    provenance,
+    timingMode,
+    startedAt,
+    endedAt,
+    summary,
+    segments,
+    segmentsJson,
+    incomplete: body.incomplete === true,
+    skipProposals,
+    proposals,
+  };
+}
+
+function sameVoiceTranscriptPayload(row: VoiceTranscriptRow, input: ReturnType<typeof normalizedVoiceTranscriptInput>): boolean {
+  return row.provenance === input.provenance
+    && row.timing_mode === input.timingMode
+    && row.started_at === input.startedAt
+    && row.ended_at === input.endedAt
+    && (row.summary ?? "") === input.summary
+    && row.segments_json === input.segmentsJson
+    && row.incomplete === (input.incomplete ? 1 : 0);
+}
+
+function saveVoiceTranscriptPayload(body: Record<string, unknown>, ownerScope = "operator"): { status: number; payload: Record<string, unknown> } {
+  const input = normalizedVoiceTranscriptInput(body);
+  pruneVoiceTranscriptStorage(utf8Bytes(input.segmentsJson) + utf8Bytes(input.summary));
+  const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
+  const recent = db.query("SELECT COUNT(*) AS n FROM call_transcripts WHERE owner_scope = ? AND created_at >= ?").get(ownerScope, hourAgo) as { n: number };
+  const existing = db.query("SELECT * FROM call_transcripts WHERE owner_scope = ? AND source = ? AND room_id = ? AND call_key = ?")
+    .get(ownerScope, input.source, input.roomId, input.callKey) as VoiceTranscriptRow | null;
+  if (existing) {
+    if (!sameVoiceTranscriptPayload(existing, input)) {
+      return { status: 409, payload: { ok: false, error: "conflict", message: "call_key was already used with a different transcript payload" } };
+    }
+    return { status: 200, payload: voiceTranscriptDetailPayload(existing) };
+  }
+  if (Number(recent.n ?? 0) >= 30) {
+    return { status: 429, payload: { ok: false, error: "rate_limit_exceeded", message: "at most 30 transcripts per hour per scope" } };
+  }
+  const scopeBytes = db.query("SELECT COALESCE(SUM(length(segments_json) + length(COALESCE(summary, ''))), 0) AS bytes FROM call_transcripts WHERE owner_scope = ?")
+    .get(ownerScope) as { bytes: number };
+  if (Number(scopeBytes.bytes ?? 0) + utf8Bytes(input.segmentsJson) + utf8Bytes(input.summary) > VOICE_SCOPE_RETAINED_MAX_BYTES) {
+    return { status: 413, payload: { ok: false, error: "retained_byte_budget_exceeded" } };
+  }
+  const now = new Date().toISOString();
+  const transcriptId = db.transaction(() => {
+    const inserted = db.run(
+      `INSERT INTO call_transcripts
+       (call_key, owner_scope, room_id, source, provenance, timing_mode, started_at, ended_at, summary, segments_json, incomplete, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [input.callKey, ownerScope, input.roomId, input.source, input.provenance, input.timingMode, input.startedAt, input.endedAt, input.summary, input.segmentsJson, input.incomplete ? 1 : 0, now],
+    );
+    const tid = Number(inserted.lastInsertRowid);
+    const seen = new Set<string>();
+    for (const proposal of input.proposals) {
+      const dedupe = `${proposal.evidence_segment_seq}:${proposal.rule_key}`;
+      if (seen.has(dedupe)) continue;
+      seen.add(dedupe);
+      db.run(
+        `INSERT OR IGNORE INTO call_task_proposals
+         (transcript_id, rule_key, title, description, suggested_bot_id, suggested_priority, evidence_quote, evidence_segment_seq, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        [tid, proposal.rule_key, proposal.title, proposal.description, proposal.suggested_bot_id, proposal.suggested_priority, proposal.evidence_quote, proposal.evidence_segment_seq, now],
+      );
+    }
+    return tid;
+  })();
+  const row = getVoiceTranscriptRow(transcriptId)!;
+  return { status: 201, payload: voiceTranscriptDetailPayload(row) };
+}
+
+async function readBoundedJsonObject(req: Request, maxBytes: number): Promise<Record<string, unknown>> {
+  const contentLength = Number(req.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new RequestVolumeError("request body is too large", 413);
+  }
+  const raw = await req.text();
+  if (utf8Bytes(raw) > maxBytes) throw new RequestVolumeError("request body is too large", 413);
+  let parsed: unknown;
+  try {
+    parsed = raw.trim() ? JSON.parse(raw) : {};
+  } catch {
+    throw new RequestValidationError("Expected a JSON object");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new RequestValidationError("Expected a JSON object");
+  return parsed as Record<string, unknown>;
+}
+
+async function handlePostVoiceTranscript(req: Request): Promise<Response> {
+  const body = await readBoundedJsonObject(req, VOICE_TRANSCRIPT_INTAKE_MAX_BYTES);
+  const result = saveVoiceTranscriptPayload(body, voiceOwnerScope((body.source as VoiceTranscriptSource) ?? "livekit", String(body.room_id ?? "")));
+  return Response.json(result.payload, { status: result.status, headers: { "Cache-Control": "no-store" } });
+}
+
+function handleListVoiceTranscripts(url: URL): Response {
+  const roomId = (url.searchParams.get("room_id") ?? "").trim();
+  if (!roomId) throw new RequestValidationError("room_id is required");
+  assertVoiceRoomUsable(roomId);
+  const requested = Number(url.searchParams.get("limit") ?? "20");
+  if (!Number.isInteger(requested) || requested <= 0) throw new RequestValidationError("limit must be a positive integer");
+  const limit = Math.min(50, requested);
+  const rows = db.query("SELECT * FROM call_transcripts WHERE room_id = ? ORDER BY created_at DESC, id DESC LIMIT ?")
+    .all(roomId, limit) as VoiceTranscriptRow[];
+  const transcripts = rows.map((row) => {
+    const pending = db.query("SELECT COUNT(*) AS n FROM call_task_proposals WHERE transcript_id = ? AND status = 'pending'").get(row.id) as { n: number };
+    return { ...voiceTranscriptToPublic(row, false), pending_proposals: Number(pending.n ?? 0) };
+  });
+  return Response.json({ ok: true, transcripts }, { headers: { "Cache-Control": "no-store" } });
+}
+
+function handleGetVoiceTranscript(id: number): Response {
+  const row = getVoiceTranscriptRow(id);
+  if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+  assertVoiceRoomUsable(row.room_id);
+  return Response.json(voiceTranscriptDetailPayload(row), { headers: { "Cache-Control": "no-store" } });
+}
+
+function validateVoiceProposalAssignees(raw: unknown): string[] {
+  if (raw === undefined || raw === null || raw === "") return [];
+  const assignees = normalizeTaskAssignees(raw);
+  for (const id of assignees) {
+    const peer = resolvePeer(id);
+    if (!peer) throw new RequestValidationError("assignee_peer_id must resolve to a registered peer");
+  }
+  return assignees;
+}
+
+function transactionalUpdateTaskForVoiceProposal(taskId: number, body: Record<string, unknown>, actor: string): number {
+  const existing = getTaskById(taskId);
+  if (!existing) throw new RequestValidationError("task_id must reference an existing task");
+  const title = typeof body.title === "string" && body.title.trim() ? body.title.trim().slice(0, 140) : existing.title;
+  const description = typeof body.description === "string" ? body.description.trim().slice(0, 4000) : existing.description;
+  const priority = "priority" in body ? normalizeTaskPriority(body.priority) : (existing.priority as TaskPriority);
+  const assignees = ("assignee_peer_id" in body || "assignees" in body || "assignee" in body)
+    ? validateVoiceProposalAssignees(body.assignee_peer_id ?? body.assignees ?? body.assignee)
+    : parseRoomMembersJson(existing.assignees_json);
+  const now = new Date().toISOString();
+  const revision = Number(existing.revision ?? 1) + 1;
+  db.run(
+    `UPDATE tasks SET title = ?, description = ?, priority = ?, assignees_json = ?, updated_at = ?, revision = ? WHERE id = ?`,
+    [title, description, priority, JSON.stringify(assignees), now, revision, taskId],
+  );
+  insertActivityEvent({
+    kind: "task",
+    objectKey: objectThreadKey("task", taskId),
+    roomId: existing.room_id,
+    actorId: actor,
+    revision,
+    summary: `음성 제안 반영: ${title}`,
+    payload: { action: "voice_proposal_update", task_id: taskId },
+  });
+  return taskId;
+}
+
+async function handleDecideVoiceProposal(req: Request, id: number): Promise<Response> {
+  if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("Invalid proposal id");
+  const body = await readBoundedJsonObject(req, VOICE_PROPOSAL_DECIDE_MAX_BYTES);
+  const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
+  if (action !== "create" && action !== "update" && action !== "dismiss") {
+    throw new RequestValidationError("action must be create, update, or dismiss");
+  }
+  const cfActor = await verifyCloudflareAccess(req).catch(() => null);
+  const actor = cfActor || "dashboard";
+  let flushNotifications: (() => void) | null = null;
+  let responsePayload: Record<string, unknown>;
+  try {
+    db.transaction(() => {
+      const proposal = db.query("SELECT * FROM call_task_proposals WHERE id = ?").get(id) as VoiceTaskProposalRow | null;
+      if (!proposal) throw new PeerNotFoundError(`Proposal ${id} not found`);
+      const transcript = getVoiceTranscriptRow(proposal.transcript_id);
+      if (!transcript) throw new PeerNotFoundError("Transcript not found");
+      assertVoiceRoomUsable(transcript.room_id);
+      if (proposal.status !== "pending") throw new RequestConflictError("proposal was already decided");
+      let resultTaskId: number | null = null;
+      let nextStatus: "accepted" | "updated" | "dismissed" = "dismissed";
+      if (action === "create") {
+        const assignees = validateVoiceProposalAssignees(body.assignee_peer_id ?? body.assignees ?? proposal.suggested_bot_id);
+        const createBody: Record<string, unknown> = {
+          title: typeof body.title === "string" && body.title.trim() ? body.title.trim() : proposal.title,
+          description: typeof body.description === "string" && body.description.trim()
+            ? body.description.trim()
+            : "음성 통화 작업 제안이 사용자 승인으로 생성되었습니다. 근거 발화는 권한이 있는 제안 상세에서 확인합니다.",
+          room_id: transcript.room_id,
+          dispatch: false,
+          priority: normalizeTaskPriority(body.priority ?? proposal.suggested_priority, "normal"),
+          assignees,
+        };
+        const created = handleCreateTask(createBody, actor, { deferNotifications: true });
+        flushNotifications = created.flushNotifications ?? null;
+        resultTaskId = created.task.id;
+        nextStatus = "accepted";
+      } else if (action === "update") {
+        const numericTaskId = typeof body.task_id === "number" ? body.task_id : Number(body.task_id);
+        if (!Number.isInteger(numericTaskId) || numericTaskId <= 0) throw new RequestValidationError("update requires a positive task_id");
+        const target = getTaskById(numericTaskId);
+        if (!target || target.room_id !== transcript.room_id) throw new RequestValidationError("update target task must belong to the transcript room");
+        resultTaskId = transactionalUpdateTaskForVoiceProposal(numericTaskId, body, actor);
+        nextStatus = "updated";
+      }
+      const now = new Date().toISOString();
+      const updated = db.run(
+        "UPDATE call_task_proposals SET status = ?, result_task_id = ?, decided_by = ?, decided_at = ? WHERE id = ? AND status = 'pending'",
+        [nextStatus, resultTaskId, actor, now, id],
+      );
+      if (updated.changes !== 1) throw new RequestConflictError("proposal was already decided");
+      responsePayload = {
+        ok: true,
+        proposal: voiceProposalToPublic({ ...proposal, status: nextStatus, result_task_id: resultTaskId, decided_by: actor, decided_at: now }),
+        ...(resultTaskId ? { task: toTaskPublic(getTaskById(resultTaskId)!) } : {}),
+      };
+    })();
+  } catch (err) {
+    flushNotifications = null;
+    throw err;
+  }
+  if (flushNotifications) flushNotifications();
+  broadcastSnapshot();
+  return Response.json(responsePayload!, { headers: { "Cache-Control": "no-store" } });
+}
+
+function voiceTranscribeJsonResponse(
+  payload: Record<string, unknown>,
+  transcript: string,
+  saveOpts: { enabled: boolean; roomId: string; callKey: string },
+): Response {
+  const response = Response.json(payload);
+  if (!saveOpts.enabled) return response;
+  let saved = false;
+  const cleanTranscript = transcript.trim();
+  if (cleanTranscript) {
+    try {
+      const now = new Date().toISOString();
+      const result = saveVoiceTranscriptPayload({
+        call_key: saveOpts.callKey,
+        room_id: saveOpts.roomId,
+        source: "transcribe",
+        provenance: "transcribe_plain",
+        timing_mode: "unavailable",
+        started_at: now,
+        ended_at: now,
+        summary: "",
+        skip_proposals: true,
+        segments: [{ seq: 1, speaker: "human", role: "human", text: cleanTranscript }],
+      }, "operator");
+      saved = result.status === 200 || result.status === 201;
+    } catch {
+      saved = false;
+    }
+  }
+  response.headers.set("X-Transcript-Saved", saved ? "true" : "false");
+  return response;
+}
+
+function resolveVoiceTranscribeSaveOpts(url: URL, form?: FormData): { enabled: boolean; roomId: string; callKey: string } {
+  const queryEnabled = (url.searchParams.get("save_transcript") ?? "").trim().toLowerCase() === "true";
+  const formEnabledRaw = form?.get("save_transcript");
+  const formEnabled = typeof formEnabledRaw === "string" && formEnabledRaw.trim().toLowerCase() === "true";
+  const enabled = queryEnabled || formEnabled;
+  const queryRoom = (url.searchParams.get("room_id") ?? "").trim();
+  const queryCallKey = (url.searchParams.get("call_key") ?? "").trim();
+  const formRoom = typeof form?.get("room_id") === "string" ? String(form.get("room_id")).trim() : "";
+  const formCallKey = typeof form?.get("call_key") === "string" ? String(form.get("call_key")).trim() : "";
+  if ((queryRoom && formRoom && queryRoom !== formRoom) || (queryCallKey && formCallKey && queryCallKey !== formCallKey) || (queryEnabled && formEnabledRaw !== null && !formEnabled)) {
+    throw new RequestValidationError("conflicting transcript save parameters");
+  }
+  const roomId = queryRoom || formRoom;
+  const callKey = queryCallKey || formCallKey;
+  if (enabled && (!roomId || !callKey)) {
+    throw new RequestValidationError("save_transcript=true requires room_id and a stable call_key");
+  }
+  if ((roomId || callKey) && !enabled) {
+    throw new RequestValidationError("room_id/call_key require save_transcript=true");
+  }
+  return { enabled, roomId, callKey };
+}
+
 async function handleVoiceTranscribe(req: Request, url: URL) {
   const cfg = getVoiceSttConfig();
   if (!cfg.directSttEnabled) {
@@ -1232,10 +1963,12 @@ async function handleVoiceTranscribe(req: Request, url: URL) {
   let mimeType = "audio/mp4";
   let filename = "voice.m4a";
   let reqLang = (url.searchParams.get("language") ?? "").trim().slice(0, 16);
+  let saveOpts = resolveVoiceTranscribeSaveOpts(url);
 
   const ct = (req.headers.get("content-type") ?? "").toLowerCase();
   if (ct.includes("multipart/form-data")) {
     const form = await req.formData();
+    saveOpts = resolveVoiceTranscribeSaveOpts(url, form);
     const fileEntry = form.get("audio") ?? form.get("file");
     if (!(fileEntry instanceof Blob)) {
       throw new RequestValidationError("audio 파일이 필요합니다.");
@@ -1308,14 +2041,14 @@ async function handleVoiceTranscribe(req: Request, url: URL) {
       const transcript = String(
         data?.results?.channels?.[0]?.alternatives?.[0]?.transcript ?? "",
       ).trim();
-      return Response.json({
+      return voiceTranscribeJsonResponse({
         ok: true,
         text: transcript,
         provider,
         model: dgModel,
         language,
         latency_ms: Math.max(1, Date.now() - startedAt),
-      });
+      }, transcript, saveOpts);
     }
 
     if (provider === "elevenlabs") {
@@ -1345,14 +2078,14 @@ async function handleVoiceTranscribe(req: Request, url: URL) {
       }
       const data = await res.json() as Record<string, unknown>;
       const transcript = typeof data?.text === "string" ? data.text.trim() : "";
-      return Response.json({
+      return voiceTranscribeJsonResponse({
         ok: true,
         text: transcript,
         provider,
         model: elModel,
         language,
         latency_ms: Math.max(1, Date.now() - startedAt),
-      });
+      }, transcript, saveOpts);
     }
 
     // OpenAI & Groq share the standard OpenAI /v1/audio/transcriptions multipart contract
@@ -1380,14 +2113,14 @@ async function handleVoiceTranscribe(req: Request, url: URL) {
     }
     const data = await res.json() as Record<string, unknown>;
     const transcript = typeof data?.text === "string" ? data.text.trim() : "";
-    return Response.json({
+    return voiceTranscribeJsonResponse({
       ok: true,
       text: transcript,
       provider,
       model: rawModel,
       language,
       latency_ms: Math.max(1, Date.now() - startedAt),
-    });
+    }, transcript, saveOpts);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     return Response.json(
@@ -2070,6 +2803,11 @@ if (DB_PATH !== ":memory:") {
 const db = new Database(DB_PATH);
 db.run("PRAGMA journal_mode = WAL");
 db.run("PRAGMA busy_timeout = 3000");
+// NOTE: PRAGMA foreign_keys stays OFF (legacy default). The messages table declares
+// FK constraints to peers(id) but intentionally uses virtual senders (hubbot,
+// dashboard, all) that are never peer rows, so global enforcement breaks legacy
+// inserts. Orphan-free cascading for bot_schedule_exceptions / call_task_proposals
+// is instead enforced transactionally at every delete site below.
 
 // --- Built-in HubBot (virtual peer; never stored in the peers table) ---
 const hubBotSettingStore: HubBotSettingStore = {
@@ -7145,6 +7883,102 @@ if (!hasColumn("bot_schedule_wake_attempts", "replied_at")) {
 db.run("CREATE INDEX IF NOT EXISTS idx_bswa_bot_room_time ON bot_schedule_wake_attempts(bot_id, room_id, woken_at, schedule_id)");
 db.run("CREATE UNIQUE INDEX IF NOT EXISTS idx_bswa_reply_msg ON bot_schedule_wake_attempts(reply_message_id) WHERE reply_message_id IS NOT NULL");
 
+// --- Calendar-only recurring schedule series (A5) ---
+// Virtual occurrences are projections of these durable rules. They are never
+// materialized into bot_schedules and therefore never participate in wakeups.
+db.run(`
+  CREATE TABLE IF NOT EXISTS bot_schedule_series (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    theme TEXT NOT NULL,
+    title TEXT NOT NULL,
+    why TEXT NOT NULL,
+    details TEXT,
+    recurrence_kind TEXT NOT NULL CHECK(recurrence_kind IN ('daily','weekly','weekdays')),
+    time_of_day TEXT NOT NULL,
+    days_of_week_json TEXT NOT NULL DEFAULT '[]',
+    timezone TEXT NOT NULL,
+    duration_min INTEGER NOT NULL CHECK(duration_min >= 5 AND duration_min <= 1440),
+    start_date TEXT NOT NULL,
+    until_date TEXT,
+    task_id INTEGER,
+    room_id TEXT,
+    active INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT,
+    updated_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )
+`);
+db.run(`
+  CREATE TABLE IF NOT EXISTS bot_schedule_exceptions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    series_id INTEGER NOT NULL REFERENCES bot_schedule_series(id) ON DELETE CASCADE,
+    original_occurrence_utc TEXT NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('cancelled','override')),
+    override_scheduled_at TEXT,
+    override_duration_min INTEGER CHECK(override_duration_min IS NULL OR (override_duration_min >= 5 AND override_duration_min <= 1440)),
+    override_title TEXT,
+    override_why TEXT,
+    override_status TEXT CHECK(override_status IS NULL OR override_status IN ('pending','done','hold','deferred')),
+    created_by TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE(series_id, original_occurrence_utc)
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_exceptions_effective ON bot_schedule_exceptions(series_id, override_scheduled_at)");
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedule_series(active, id)");
+
+// --- Opt-in bounded voice transcripts and evidence-backed proposals (A10) ---
+db.run(`
+  CREATE TABLE IF NOT EXISTS call_transcripts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    call_key TEXT NOT NULL,
+    owner_scope TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    source TEXT NOT NULL CHECK(source IN ('livekit','telephony','transcribe')),
+    provenance TEXT NOT NULL CHECK(provenance IN ('verbatim','relay_summary','transcribe_plain')),
+    timing_mode TEXT NOT NULL CHECK(timing_mode IN ('measured','approximate_point','unavailable')),
+    started_at TEXT,
+    ended_at TEXT,
+    summary TEXT,
+    segments_json TEXT NOT NULL,
+    incomplete INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    UNIQUE(owner_scope, source, room_id, call_key)
+  )
+`);
+db.run(`
+  CREATE TABLE IF NOT EXISTS call_task_proposals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    transcript_id INTEGER NOT NULL REFERENCES call_transcripts(id) ON DELETE CASCADE,
+    rule_key TEXT NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    suggested_bot_id TEXT,
+    suggested_priority TEXT NOT NULL DEFAULT 'normal',
+    evidence_quote TEXT NOT NULL,
+    evidence_segment_seq INTEGER NOT NULL,
+    status TEXT NOT NULL CHECK(status IN ('pending','accepted','updated','dismissed')) DEFAULT 'pending',
+    result_task_id INTEGER,
+    decided_by TEXT,
+    decided_at TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE(transcript_id, evidence_segment_seq, rule_key)
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_call_transcripts_scope_room ON call_transcripts(owner_scope, room_id, created_at, id)");
+db.run("CREATE INDEX IF NOT EXISTS idx_call_task_proposals_status ON call_task_proposals(transcript_id, status)");
+db.run("CREATE INDEX IF NOT EXISTS idx_call_task_proposals_task ON call_task_proposals(result_task_id)");
+db.run(`
+  CREATE TABLE IF NOT EXISTS telephony_delivery_dedup (
+    delivery_key TEXT PRIMARY KEY,
+    message_id INTEGER,
+    created_at TEXT NOT NULL
+  )
+`);
+
 function backfillBotScheduleWakeAttempts(): void {
   const legacyRows = db.query(
     `SELECT * FROM bot_schedules
@@ -9927,6 +10761,721 @@ function upsertBotSchedule(body: Record<string, unknown>): { row: BotScheduleRow
   return { row: insertBotSchedule(body), created: true };
 }
 
+type BotScheduleSeriesRecurrenceKind = "daily" | "weekly" | "weekdays";
+
+interface BotScheduleSeriesRow {
+  id: number;
+  bot_id: string;
+  theme: string;
+  title: string;
+  why: string;
+  details: string | null;
+  recurrence_kind: BotScheduleSeriesRecurrenceKind;
+  time_of_day: string;
+  days_of_week_json: string;
+  timezone: string;
+  duration_min: number;
+  start_date: string;
+  until_date: string | null;
+  task_id: number | null;
+  room_id: string | null;
+  active: number;
+  created_by: string | null;
+  updated_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface BotScheduleExceptionRow {
+  id: number;
+  series_id: number;
+  original_occurrence_utc: string;
+  action: "cancelled" | "override";
+  override_scheduled_at: string | null;
+  override_duration_min: number | null;
+  override_title: string | null;
+  override_why: string | null;
+  override_status: BotScheduleStatus | null;
+  created_by: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+class RequestConflictError extends Error {}
+class RequestVolumeError extends Error {
+  constructor(message: string, readonly statusCode = 422) {
+    super(message);
+  }
+}
+
+function normalizeSeriesLocalDate(value: unknown, field: string): string {
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value.trim())) {
+    throw new RequestValidationError(`${field} must be a Gregorian YYYY-MM-DD date`);
+  }
+  const raw = value.trim();
+  const [year, month, day] = raw.split("-").map(Number);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) {
+    throw new RequestValidationError(`${field} must be a Gregorian YYYY-MM-DD date`);
+  }
+  return raw;
+}
+
+function normalizeSeriesTimeOfDay(value: unknown): string {
+  if (typeof value !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value.trim())) {
+    throw new RequestValidationError("time_of_day must be strict HH:MM (00:00 through 23:59)");
+  }
+  return value.trim();
+}
+
+function normalizeSeriesTimezone(value: unknown, fallback: string): string {
+  if (value === undefined || value === null) return fallback;
+  if (typeof value !== "string" || !value.trim()) {
+    throw new RequestValidationError("timezone must be a valid IANA timezone");
+  }
+  const tz = value.trim();
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz }).format(new Date(0));
+  } catch {
+    throw new RequestValidationError("timezone must be a valid IANA timezone");
+  }
+  return tz;
+}
+
+function normalizeSeriesRecurrenceKind(value: unknown): BotScheduleSeriesRecurrenceKind {
+  const kind = typeof value === "string" ? value.trim().toLowerCase() : "";
+  if (kind !== "daily" && kind !== "weekly" && kind !== "weekdays") {
+    throw new RequestValidationError("recurrence_kind must be daily, weekly, or weekdays");
+  }
+  return kind;
+}
+
+function normalizeSeriesDaysOfWeek(value: unknown, kind: BotScheduleSeriesRecurrenceKind): number[] {
+  if (kind !== "weekly") return [];
+  if (!Array.isArray(value) || value.length === 0) {
+    throw new RequestValidationError("days_of_week must be a non-empty array for weekly series");
+  }
+  const out: number[] = [];
+  const seen = new Set<number>();
+  for (const entry of value) {
+    const numeric = typeof entry === "number" ? entry : Number(entry);
+    if (!Number.isInteger(numeric) || numeric < 0 || numeric > 6 || seen.has(numeric)) {
+      throw new RequestValidationError("days_of_week must contain unique integers 0 through 6");
+    }
+    seen.add(numeric);
+    out.push(numeric);
+  }
+  return out.sort((a, b) => a - b);
+}
+
+function normalizeSeriesDuration(value: unknown, fallback = 60): number {
+  if (value === undefined || value === null || value === "") return fallback;
+  const numeric = typeof value === "number" ? value : Number(value);
+  if (!Number.isInteger(numeric) || numeric < 5 || numeric > 1440) {
+    throw new RequestValidationError("duration_min must be an integer between 5 and 1440");
+  }
+  return numeric;
+}
+
+function normalizeCanonicalInstant(value: unknown, field: string): string {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new RequestValidationError(`${field} must be an ISO-8601 timestamp with an explicit UTC offset`);
+  }
+  const raw = value.trim();
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i.test(raw)) {
+    throw new RequestValidationError(`${field} must be an ISO-8601 timestamp with an explicit UTC offset`);
+  }
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) {
+    throw new RequestValidationError(`${field} must be a valid ISO-8601 timestamp`);
+  }
+  return new Date(ms).toISOString();
+}
+
+function parseSeriesDays(row: Pick<BotScheduleSeriesRow, "days_of_week_json">): number[] {
+  try {
+    const parsed = JSON.parse(row.days_of_week_json || "[]");
+    return Array.isArray(parsed) ? parsed.filter((v): v is number => Number.isInteger(v) && v >= 0 && v <= 6) : [];
+  } catch {
+    return [];
+  }
+}
+
+function getBotScheduleSeriesRow(id: number): BotScheduleSeriesRow | null {
+  if (!Number.isInteger(id) || id <= 0) return null;
+  return (db.query("SELECT * FROM bot_schedule_series WHERE id = ?").get(id) as BotScheduleSeriesRow | null) ?? null;
+}
+
+function listBotScheduleExceptions(seriesId: number, limit = 1000): BotScheduleExceptionRow[] {
+  return db.query("SELECT * FROM bot_schedule_exceptions WHERE series_id = ? ORDER BY original_occurrence_utc ASC, id ASC LIMIT ?")
+    .all(seriesId, limit + 1) as BotScheduleExceptionRow[];
+}
+
+function botScheduleSeriesToPublic(row: BotScheduleSeriesRow, includeExceptions = false): Record<string, unknown> {
+  const out: Record<string, unknown> = {
+    id: row.id,
+    bot_id: row.bot_id,
+    theme: row.theme,
+    title: row.title,
+    why: row.why,
+    details: row.details ?? "",
+    recurrence_kind: row.recurrence_kind,
+    time_of_day: row.time_of_day,
+    days_of_week: parseSeriesDays(row),
+    timezone: row.timezone,
+    duration_min: row.duration_min,
+    start_date: row.start_date,
+    until_date: row.until_date,
+    task_id: row.task_id,
+    room_id: row.room_id,
+    active: row.active === 1,
+    created_by: row.created_by,
+    updated_by: row.updated_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+  if (includeExceptions) {
+    out.exceptions = listBotScheduleExceptions(row.id).map(botScheduleExceptionToPublic);
+  }
+  return out;
+}
+
+function botScheduleExceptionToPublic(row: BotScheduleExceptionRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    series_id: row.series_id,
+    original_occurrence_utc: row.original_occurrence_utc,
+    action: row.action,
+    override_scheduled_at: row.override_scheduled_at,
+    override_duration_min: row.override_duration_min,
+    override_title: row.override_title,
+    override_why: row.override_why,
+    override_status: row.override_status,
+    created_by: row.created_by,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+const scheduleSeriesZoneFormatterCache = new Map<string, Intl.DateTimeFormat>();
+function scheduleSeriesZonedParts(ms: number, timeZone: string): { date: string; weekday: number; hour: number; minute: number } {
+  let fmt = scheduleSeriesZoneFormatterCache.get(timeZone);
+  if (!fmt) {
+    fmt = new Intl.DateTimeFormat("en-US", {
+      timeZone,
+      hourCycle: "h23",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      weekday: "short",
+    });
+    scheduleSeriesZoneFormatterCache.set(timeZone, fmt);
+  }
+  const map: Record<string, string> = {};
+  for (const part of fmt.formatToParts(new Date(ms))) map[part.type] = part.value;
+  const weekdays: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 };
+  return {
+    date: `${map.year}-${map.month}-${map.day}`,
+    weekday: weekdays[map.weekday ?? ""] ?? 0,
+    hour: Number(map.hour) % 24,
+    minute: Number(map.minute),
+  };
+}
+
+function seriesRuleMatchesLocalDate(row: Pick<BotScheduleSeriesRow, "recurrence_kind" | "days_of_week_json" | "start_date" | "until_date">, localDate: string): boolean {
+  if (localDate < row.start_date) return false;
+  if (row.until_date && localDate > row.until_date) return false;
+  if (row.recurrence_kind === "daily") return true;
+  const [year, month, day] = localDate.split("-").map(Number);
+  const weekday = new Date(Date.UTC(year, month - 1, day)).getUTCDay();
+  if (row.recurrence_kind === "weekdays") return weekday >= 1 && weekday <= 5;
+  return parseSeriesDays(row).includes(weekday);
+}
+
+function seriesOccurrenceKeyForLocalDate(row: Pick<BotScheduleSeriesRow, "recurrence_kind" | "days_of_week_json" | "start_date" | "until_date" | "time_of_day" | "timezone">, localDate: string): string | null {
+  if (!seriesRuleMatchesLocalDate(row, localDate)) return null;
+  return resolveZonedWallClockOccurrence(localDate, row.time_of_day, row.timezone);
+}
+
+function validateSeriesOriginalOccurrenceKey(row: BotScheduleSeriesRow, canonicalUtc: string): string {
+  const ms = Date.parse(canonicalUtc);
+  if (!Number.isFinite(ms)) throw new RequestValidationError("original_occurrence_utc must be a valid UTC instant");
+  const center = scheduleSeriesZonedParts(ms, row.timezone).date;
+  const candidates = new Set<string>([center]);
+  for (const delta of [-1, 1]) {
+    const shifted = shiftLocalDateStr(center, delta);
+    if (shifted) candidates.add(shifted);
+  }
+  for (const localDate of candidates) {
+    if (seriesOccurrenceKeyForLocalDate(row, localDate) === canonicalUtc) return localDate;
+  }
+  throw new RequestValidationError("original_occurrence_utc is not generated by the original series rule");
+}
+
+function validateSeriesExceptionKeys(row: BotScheduleSeriesRow): void {
+  const exceptions = listBotScheduleExceptions(row.id);
+  for (const exception of exceptions) {
+    try {
+      validateSeriesOriginalOccurrenceKey(row, exception.original_occurrence_utc);
+    } catch {
+      throw new RequestConflictError(`series update would orphan exception ${exception.id}`);
+    }
+  }
+}
+
+function normalizeSeriesInput(body: Record<string, unknown>, existing?: BotScheduleSeriesRow): {
+  bot_id: string;
+  theme: string;
+  title: string;
+  why: string;
+  details: string;
+  recurrence_kind: BotScheduleSeriesRecurrenceKind;
+  time_of_day: string;
+  days_of_week: number[];
+  timezone: string;
+  duration_min: number;
+  start_date: string;
+  until_date: string | null;
+  task_id: number | null;
+  room_id: string | null;
+  active: boolean;
+  actor: string;
+} {
+  const defaultTimezone = resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone);
+  const bot = hasOwnKey(body, "bot_id") || !existing
+    ? resolveBotScheduleBot(body.bot_id)
+    : { id: existing.bot_id } as PeerWithAlias;
+  const recurrenceKind = hasOwnKey(body, "recurrence_kind") || !existing
+    ? normalizeSeriesRecurrenceKind(body.recurrence_kind)
+    : existing.recurrence_kind;
+  const days = hasOwnKey(body, "days_of_week") || !existing
+    ? normalizeSeriesDaysOfWeek(body.days_of_week, recurrenceKind)
+    : normalizeSeriesDaysOfWeek(parseSeriesDays(existing), recurrenceKind);
+  const startDate = hasOwnKey(body, "start_date") || !existing
+    ? normalizeSeriesLocalDate(body.start_date, "start_date")
+    : existing.start_date;
+  let untilDate = existing?.until_date ?? null;
+  if (hasOwnKey(body, "until_date")) {
+    untilDate = body.until_date === null || body.until_date === "" ? null : normalizeSeriesLocalDate(body.until_date, "until_date");
+  }
+  if (untilDate && untilDate < startDate) {
+    throw new RequestValidationError("until_date must be on or after start_date");
+  }
+  return {
+    bot_id: bot.id,
+    theme: hasOwnKey(body, "theme") || !existing ? requiredBotScheduleText(body.theme, "theme") : existing.theme,
+    title: hasOwnKey(body, "title") || !existing ? requiredBotScheduleText(body.title, "title") : existing.title,
+    why: hasOwnKey(body, "why") || !existing ? requiredBotScheduleText(body.why, "why") : existing.why,
+    details: hasOwnKey(body, "details") ? optionalBotScheduleText(body.details, "details") : (existing?.details ?? ""),
+    recurrence_kind: recurrenceKind,
+    time_of_day: hasOwnKey(body, "time_of_day") || !existing ? normalizeSeriesTimeOfDay(body.time_of_day) : existing.time_of_day,
+    days_of_week: days,
+    timezone: hasOwnKey(body, "timezone") || !existing
+      ? normalizeSeriesTimezone(body.timezone, defaultTimezone)
+      : normalizeSeriesTimezone(existing.timezone, defaultTimezone),
+    duration_min: hasOwnKey(body, "duration_min") || !existing ? normalizeSeriesDuration(body.duration_min, 60) : normalizeSeriesDuration(existing.duration_min, 60),
+    start_date: startDate,
+    until_date: untilDate,
+    task_id: hasOwnKey(body, "task_id") ? normalizeOptionalPositiveInteger(body.task_id, "task_id") : (existing?.task_id ?? null),
+    room_id: hasOwnKey(body, "room_id") ? normalizeBotScheduleRoomId(body.room_id) : (existing?.room_id ?? null),
+    active: hasOwnKey(body, "active") ? body.active === true : (existing ? existing.active === 1 : true),
+    actor: typeof body.updated_by === "string" && body.updated_by.trim()
+      ? body.updated_by.trim().slice(0, 160)
+      : (typeof body.created_by === "string" && body.created_by.trim() ? body.created_by.trim().slice(0, 160) : "dashboard"),
+  };
+}
+
+function insertBotScheduleSeries(body: Record<string, unknown>): BotScheduleSeriesRow {
+  const input = normalizeSeriesInput(body);
+  const now = new Date().toISOString();
+  const result = db.run(
+    `INSERT INTO bot_schedule_series
+     (bot_id, theme, title, why, details, recurrence_kind, time_of_day, days_of_week_json, timezone, duration_min, start_date, until_date, task_id, room_id, active, created_by, updated_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, input.task_id, input.room_id, input.active ? 1 : 0, input.actor, input.actor, now, now],
+  );
+  return getBotScheduleSeriesRow(Number(result.lastInsertRowid))!;
+}
+
+function mergedSeriesRow(existing: BotScheduleSeriesRow, input: ReturnType<typeof normalizeSeriesInput>): BotScheduleSeriesRow {
+  return {
+    ...existing,
+    bot_id: input.bot_id,
+    theme: input.theme,
+    title: input.title,
+    why: input.why,
+    details: input.details,
+    recurrence_kind: input.recurrence_kind,
+    time_of_day: input.time_of_day,
+    days_of_week_json: JSON.stringify(input.days_of_week),
+    timezone: input.timezone,
+    duration_min: input.duration_min,
+    start_date: input.start_date,
+    until_date: input.until_date,
+    task_id: input.task_id,
+    room_id: input.room_id,
+    active: input.active ? 1 : 0,
+    updated_by: input.actor,
+  };
+}
+
+function updateBotScheduleSeries(existing: BotScheduleSeriesRow, body: Record<string, unknown>): BotScheduleSeriesRow {
+  const input = normalizeSeriesInput(body, existing);
+  const merged = mergedSeriesRow(existing, input);
+  validateSeriesExceptionKeys(merged);
+  const now = new Date().toISOString();
+  db.run(
+    `UPDATE bot_schedule_series SET bot_id=?, theme=?, title=?, why=?, details=?, recurrence_kind=?, time_of_day=?, days_of_week_json=?, timezone=?, duration_min=?, start_date=?, until_date=?, task_id=?, room_id=?, active=?, updated_by=?, updated_at=? WHERE id=?`,
+    [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, input.task_id, input.room_id, input.active ? 1 : 0, input.actor, now, existing.id],
+  );
+  return getBotScheduleSeriesRow(existing.id)!;
+}
+
+function notifyScheduleSeriesRevision(): void {
+  broadcastSnapshot();
+  const payload = event("schedule_series_revision", { revision: Date.now() });
+  for (const controller of dashboardSubscribers) push(controller, payload);
+}
+
+function handlePostScheduleSeries(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
+  const row = insertBotScheduleSeries(body);
+  notifyScheduleSeriesRevision();
+  return { payload: { ok: true, series: botScheduleSeriesToPublic(row, true) }, status: 201 };
+}
+
+function handlePatchScheduleSeries(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+  const existing = getBotScheduleSeriesRow(id);
+  if (!existing) return null;
+  const row = updateBotScheduleSeries(existing, body);
+  notifyScheduleSeriesRevision();
+  return { ok: true, series: botScheduleSeriesToPublic(row, true) };
+}
+
+function handleDeleteScheduleSeries(id: number): { ok: true; deleted_id: number } | null {
+  if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("id must be a positive integer");
+  const result = db.transaction(() => {
+    db.run("DELETE FROM bot_schedule_exceptions WHERE series_id = ?", [id]);
+    return db.run("DELETE FROM bot_schedule_series WHERE id = ?", [id]);
+  })();
+  if (result.changes === 0) return null;
+  notifyScheduleSeriesRevision();
+  return { ok: true, deleted_id: id };
+}
+
+function handlePostScheduleSeriesException(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+  const series = getBotScheduleSeriesRow(id);
+  if (!series) return null;
+  const rawKey = body.original_occurrence_utc ?? body.original_occurrence ?? body.occurrence_utc;
+  const canonicalKey = normalizeCanonicalInstant(rawKey, "original_occurrence_utc");
+  validateSeriesOriginalOccurrenceKey(series, canonicalKey);
+  const action = typeof body.action === "string" ? body.action.trim().toLowerCase() : "";
+  if (action !== "cancelled" && action !== "override") {
+    throw new RequestValidationError("action must be cancelled or override");
+  }
+  const overrideAt = body.override_scheduled_at === undefined || body.override_scheduled_at === null || body.override_scheduled_at === ""
+    ? null
+    : normalizeCanonicalInstant(body.override_scheduled_at, "override_scheduled_at");
+  const overrideDuration = body.override_duration_min === undefined || body.override_duration_min === null || body.override_duration_min === ""
+    ? null
+    : normalizeSeriesDuration(body.override_duration_min, 60);
+  const overrideTitle = body.override_title === undefined || body.override_title === null ? null : optionalBotScheduleText(body.override_title, "override_title");
+  const overrideWhy = body.override_why === undefined || body.override_why === null ? null : optionalBotScheduleText(body.override_why, "override_why");
+  const overrideStatus = body.override_status === undefined || body.override_status === null || body.override_status === ""
+    ? null
+    : normalizeBotScheduleStatus(body.override_status);
+  if (action === "override" && !overrideAt && overrideDuration === null && !overrideTitle && !overrideWhy && !overrideStatus) {
+    throw new RequestValidationError("override requires at least one override field");
+  }
+  const actor = typeof body.created_by === "string" && body.created_by.trim() ? body.created_by.trim().slice(0, 160) : "dashboard";
+  const now = new Date().toISOString();
+  db.run(
+    `INSERT INTO bot_schedule_exceptions
+     (series_id, original_occurrence_utc, action, override_scheduled_at, override_duration_min, override_title, override_why, override_status, created_by, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(series_id, original_occurrence_utc) DO UPDATE SET
+       action=excluded.action,
+       override_scheduled_at=excluded.override_scheduled_at,
+       override_duration_min=excluded.override_duration_min,
+       override_title=excluded.override_title,
+       override_why=excluded.override_why,
+       override_status=excluded.override_status,
+       updated_at=excluded.updated_at`,
+    [id, canonicalKey, action, overrideAt, overrideDuration, overrideTitle, overrideWhy, overrideStatus, actor, now, now],
+  );
+  const row = db.query("SELECT * FROM bot_schedule_exceptions WHERE series_id = ? AND original_occurrence_utc = ?").get(id, canonicalKey) as BotScheduleExceptionRow;
+  notifyScheduleSeriesRevision();
+  return { ok: true, exception: botScheduleExceptionToPublic(row) };
+}
+
+function seriesRowFromBodyForSplit(oldRow: BotScheduleSeriesRow, body: Record<string, unknown>, splitDate: string): BotScheduleSeriesRow {
+  const patch = typeof body.new_series === "object" && body.new_series !== null && !Array.isArray(body.new_series)
+    ? body.new_series as Record<string, unknown>
+    : body;
+  const seed: Record<string, unknown> = {
+    bot_id: oldRow.bot_id,
+    theme: oldRow.theme,
+    title: oldRow.title,
+    why: oldRow.why,
+    details: oldRow.details ?? "",
+    recurrence_kind: oldRow.recurrence_kind,
+    time_of_day: oldRow.time_of_day,
+    days_of_week: parseSeriesDays(oldRow),
+    timezone: oldRow.timezone,
+    duration_min: oldRow.duration_min,
+    until_date: oldRow.until_date,
+    task_id: oldRow.task_id,
+    room_id: oldRow.room_id,
+    active: oldRow.active === 1,
+    ...patch,
+    start_date: splitDate,
+  };
+  const input = normalizeSeriesInput(seed);
+  const now = new Date().toISOString();
+  return {
+    id: 0,
+    bot_id: input.bot_id,
+    theme: input.theme,
+    title: input.title,
+    why: input.why,
+    details: input.details,
+    recurrence_kind: input.recurrence_kind,
+    time_of_day: input.time_of_day,
+    days_of_week_json: JSON.stringify(input.days_of_week),
+    timezone: input.timezone,
+    duration_min: input.duration_min,
+    start_date: input.start_date,
+    until_date: input.until_date,
+    task_id: input.task_id,
+    room_id: input.room_id,
+    active: input.active ? 1 : 0,
+    created_by: input.actor,
+    updated_by: input.actor,
+    created_at: now,
+    updated_at: now,
+  };
+}
+
+function handleSplitScheduleSeries(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
+  const existing = getBotScheduleSeriesRow(id);
+  if (!existing) return null;
+  let splitDate = typeof body.split_date === "string" && body.split_date.trim() ? normalizeSeriesLocalDate(body.split_date, "split_date") : "";
+  if (!splitDate) {
+    const canonicalKey = normalizeCanonicalInstant(body.original_occurrence_utc ?? body.occurrence_utc, "original_occurrence_utc");
+    splitDate = validateSeriesOriginalOccurrenceKey(existing, canonicalKey);
+  }
+  if (splitDate < existing.start_date || (splitDate === existing.start_date && existing.active !== 1)) {
+    throw new RequestConflictError("cannot repeat a stale series split");
+  }
+  if (existing.until_date && existing.until_date < splitDate) {
+    throw new RequestConflictError("series already ends before the requested split");
+  }
+  if (typeof body.split_date === "string" && body.split_date.trim() && !seriesRuleMatchesLocalDate(existing, splitDate)) {
+    throw new RequestValidationError("split_date is not generated by the original series rule");
+  }
+  const predecessorUntil = shiftLocalDateStr(splitDate, -1);
+  if (!predecessorUntil) throw new RequestValidationError("invalid split_date");
+  const successor = seriesRowFromBodyForSplit(existing, body, splitDate);
+  const exceptions = listBotScheduleExceptions(existing.id);
+  const pastKeys: string[] = [];
+  const future = exceptions.filter((exception) => {
+    const localDate = validateSeriesOriginalOccurrenceKey(existing, exception.original_occurrence_utc);
+    if (localDate < splitDate) {
+      pastKeys.push(exception.original_occurrence_utc);
+      return false;
+    }
+    return true;
+  });
+  for (const exception of future) {
+    try {
+      validateSeriesOriginalOccurrenceKey(successor, exception.original_occurrence_utc);
+    } catch {
+      throw new RequestConflictError(`split would orphan future exception ${exception.id}`);
+    }
+  }
+  const now = new Date().toISOString();
+  const created = db.transaction(() => {
+    const deactivateOld = predecessorUntil < existing.start_date;
+    db.run(
+      "UPDATE bot_schedule_series SET until_date = ?, active = ?, updated_at = ? WHERE id = ?",
+      [predecessorUntil, deactivateOld ? 0 : existing.active, now, existing.id],
+    );
+    const result = db.run(
+      `INSERT INTO bot_schedule_series
+       (bot_id, theme, title, why, details, recurrence_kind, time_of_day, days_of_week_json, timezone, duration_min, start_date, until_date, task_id, room_id, active, created_by, updated_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [successor.bot_id, successor.theme, successor.title, successor.why, successor.details, successor.recurrence_kind, successor.time_of_day, successor.days_of_week_json, successor.timezone, successor.duration_min, successor.start_date, successor.until_date, successor.task_id, successor.room_id, successor.active, successor.created_by, successor.updated_by, now, now],
+    );
+    const successorId = Number(result.lastInsertRowid);
+    for (const exception of future) {
+      db.run("UPDATE bot_schedule_exceptions SET series_id = ?, updated_at = ? WHERE id = ?", [successorId, now, exception.id]);
+    }
+    return getBotScheduleSeriesRow(successorId)!;
+  })();
+  notifyScheduleSeriesRevision();
+  return {
+    ok: true,
+    predecessor: botScheduleSeriesToPublic(getBotScheduleSeriesRow(id)!, true),
+    successor: botScheduleSeriesToPublic(created, true),
+    transferred_exception_count: future.length,
+    retained_exception_count: pastKeys.length,
+  };
+}
+
+function validateNoOrphanedSeriesExceptionsAfterPatch(existing: BotScheduleSeriesRow, body: Record<string, unknown>): void {
+  const input = normalizeSeriesInput(body, existing);
+  validateSeriesExceptionKeys(mergedSeriesRow(existing, input));
+}
+
+function normalizeSeriesWindowTimestamp(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+function buildSeriesOccurrencesWindow(input: {
+  fromMs: number;
+  toMs: number;
+  botId: string;
+  status: BotScheduleStatus | "all";
+  themeNeedle: string;
+  queryNeedle: string;
+}): Record<string, unknown> {
+  const spanMs = input.toMs - input.fromMs;
+  if (spanMs < 0) throw new RequestValidationError("from must be before or equal to to");
+  if (spanMs > 31 * 24 * 3_600_000) {
+    throw new RequestValidationError("series window span must be at most 31 elapsed days");
+  }
+  const activeCount = (db.query("SELECT COUNT(*) AS n FROM bot_schedule_series WHERE active = 1").get() as { n: number }).n;
+  if (activeCount > 200) throw new RequestVolumeError("too many active schedule series in bounded window");
+  const seriesRows = db.query("SELECT * FROM bot_schedule_series WHERE active = 1 ORDER BY id ASC LIMIT 200").all() as BotScheduleSeriesRow[];
+  const peers = botSchedulePeerViews();
+  const expansionFromMs = input.fromMs - 1440 * 60_000;
+  const occurrences: Array<Record<string, unknown>> = [];
+  const seen = new Set<string>();
+  let candidateSeriesDays = 0;
+
+  const matchesBase = (entry: Record<string, unknown>, startMs: number, endMs: number): boolean => {
+    if (input.botId && entry.bot_id !== input.botId) return false;
+    const theme = String(entry.theme ?? "");
+    if (input.themeNeedle && !theme.toLowerCase().includes(input.themeNeedle)) return false;
+    if (input.queryNeedle) {
+      const haystack = `${theme}\n${entry.title ?? ""}\n${entry.why ?? ""}\n${entry.details ?? ""}`.toLowerCase();
+      if (!haystack.includes(input.queryNeedle)) return false;
+    }
+    return endMs >= input.fromMs && startMs <= input.toMs;
+  };
+
+  const pushOccurrence = (
+    series: BotScheduleSeriesRow,
+    originalUtc: string,
+    exception: BotScheduleExceptionRow | null,
+  ): void => {
+    const dedupeKey = `${series.id}:${originalUtc}`;
+    if (seen.has(dedupeKey)) return;
+    seen.add(dedupeKey);
+    if (exception?.action === "cancelled") return;
+    const startIso = exception?.override_scheduled_at || originalUtc;
+    const startMs = Date.parse(startIso);
+    if (!Number.isFinite(startMs)) return;
+    const duration = exception?.override_duration_min ?? series.duration_min;
+    const endMs = startMs + duration * 60_000;
+    const peer = peers.find((entry) => entry.id === series.bot_id);
+    const status = exception?.override_status ?? "pending";
+    const occurrenceKey = `series:${series.id}:${originalUtc}`;
+    const entry: Record<string, unknown> = {
+      id: occurrenceKey,
+      occurrence_key: occurrenceKey,
+      virtual: true,
+      calendar_only: true,
+      wakeup_eligible: false,
+      series_id: series.id,
+      original_occurrence_utc: originalUtc,
+      exception_id: exception?.id ?? null,
+      exception_action: exception?.action ?? null,
+      bot_id: series.bot_id,
+      bot_name: clipTaskSnippet(botSchedulePeerName(peer, series.bot_id), 80),
+      bot_status: peer?.status ?? "offline",
+      bot_activity: peer?.activity ?? "",
+      theme: series.theme,
+      title: exception?.override_title || series.title,
+      why: exception?.override_why || series.why,
+      details: series.details ?? "",
+      scheduled_at: normalizeSeriesWindowTimestamp(startMs),
+      end_at: normalizeSeriesWindowTimestamp(endMs),
+      duration_min: duration,
+      status,
+      task_id: series.task_id,
+      room_id: series.room_id,
+      recurrence_kind: series.recurrence_kind,
+      time_of_day: series.time_of_day,
+      timezone: series.timezone,
+      source: "series",
+      created_by: series.created_by,
+      updated_by: series.updated_by,
+      created_at: series.created_at,
+      updated_at: exception?.updated_at ?? series.updated_at,
+    };
+    if (!matchesBase(entry, startMs, endMs)) return;
+    if (occurrences.length >= 1000) throw new RequestVolumeError("series window exceeds 1000 occurrences");
+    occurrences.push(entry);
+  };
+
+  for (const series of seriesRows) {
+    const exceptions = listBotScheduleExceptions(series.id);
+    if (exceptions.length > 1000) throw new RequestVolumeError("too many schedule exceptions in bounded window");
+    candidateSeriesDays += exceptions.length;
+    const exceptionMap = new Map(exceptions.map((row) => [row.original_occurrence_utc, row]));
+    const windowStartLocal = scheduleSeriesZonedParts(expansionFromMs, series.timezone).date;
+    const windowEndLocal = scheduleSeriesZonedParts(input.toMs, series.timezone).date;
+    let cursor = series.start_date > windowStartLocal ? series.start_date : windowStartLocal;
+    const endDate = series.until_date && series.until_date < windowEndLocal ? series.until_date : windowEndLocal;
+    let guard = 0;
+    while (cursor <= endDate && guard < 40) {
+      candidateSeriesDays += 1;
+      if (candidateSeriesDays > 10_000) throw new RequestVolumeError("series window exceeds 10000 candidate series-days");
+      const originalUtc = seriesOccurrenceKeyForLocalDate(series, cursor);
+      if (originalUtc) {
+        pushOccurrence(series, originalUtc, exceptionMap.get(originalUtc) ?? null);
+      }
+      const next = shiftLocalDateStr(cursor, 1);
+      if (!next) break;
+      cursor = next;
+      guard += 1;
+    }
+    // Moved overrides can enter the window even when their original parent date
+    // (or the parent recurrence range) lies outside the displayed window.
+    for (const exception of exceptions) {
+      if (exception.action !== "override" || !exception.override_scheduled_at) continue;
+      const key = `${series.id}:${exception.original_occurrence_utc}`;
+      if (seen.has(key)) continue;
+      pushOccurrence(series, exception.original_occurrence_utc, exception);
+    }
+  }
+
+  occurrences.sort((a, b) => {
+    const at = Date.parse(String(a.scheduled_at));
+    const bt = Date.parse(String(b.scheduled_at));
+    if (at !== bt) return at - bt;
+    const as = Number(a.series_id);
+    const bs = Number(b.series_id);
+    if (as !== bs) return as - bs;
+    return String(a.original_occurrence_utc).localeCompare(String(b.original_occurrence_utc));
+  });
+  const counts: Record<string, number> = { total: occurrences.length, pending: 0, done: 0, hold: 0, deferred: 0 };
+  for (const occurrence of occurrences) {
+    const status = String(occurrence.status);
+    counts[status] = (counts[status] ?? 0) + 1;
+  }
+  const themes = Array.from(new Set(occurrences.map((row) => String(row.theme)).filter(Boolean)))
+    .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
+  const visible = input.status === "all" ? occurrences : occurrences.filter((row) => row.status === input.status);
+  const sidecar = { occurrences: visible, counts, themes };
+  if (Buffer.byteLength(JSON.stringify(sidecar), "utf8") > 2 * 1024 * 1024) {
+    throw new RequestVolumeError("series window exceeds the 2 MiB serialized sidecar budget");
+  }
+  return sidecar;
+}
+
 function parseScheduleRangeTimestamp(raw: string | null, field: "from" | "to"): number | null {
   if (raw === null || !raw.trim()) return null;
   return Date.parse(normalizeBotScheduleTimestamp(raw, field));
@@ -9947,12 +11496,17 @@ function queryBotSchedules(input: {
   q?: unknown;
   limit?: unknown;
   paginate?: unknown;
+  include_series?: unknown;
   after_scheduled_at?: unknown;
   after_id?: unknown;
   after_scheduled_at_present?: unknown;
   after_id_present?: unknown;
 }): Record<string, unknown> {
   const paginate = input.paginate === "1" || input.paginate === 1 || input.paginate === true;
+  const includeSeries = input.include_series === "1" || input.include_series === 1 || input.include_series === true;
+  if (includeSeries && !paginate) {
+    throw new RequestValidationError("include_series=1 requires paginate=1 on the first bounded request");
+  }
   let afterScheduledAt: string | null = null;
   let afterScheduledAtMs: number | null = null;
   let afterId: number | null = null;
@@ -9978,6 +11532,20 @@ function queryBotSchedules(input: {
   }
   const fromMs = typeof input.from === "string" ? parseScheduleRangeTimestamp(input.from, "from") : null;
   const toMs = typeof input.to === "string" ? parseScheduleRangeTimestamp(input.to, "to") : null;
+  if (includeSeries) {
+    const hasCursorInputs = input.after_scheduled_at_present === true || input.after_id_present === true
+      || (input.after_scheduled_at !== undefined && input.after_scheduled_at !== null)
+      || (input.after_id !== undefined && input.after_id !== null);
+    if (hasCursorInputs) {
+      throw new RequestValidationError("include_series=1 is only accepted on the first request without cursor parameters");
+    }
+    if (fromMs === null || toMs === null) {
+      throw new RequestValidationError("include_series=1 requires explicit finite from and to range parameters");
+    }
+    if (fromMs > toMs) {
+      throw new RequestValidationError("from must be before or equal to to");
+    }
+  }
   let botId = "";
   if (typeof input.bot_id === "string" && input.bot_id.trim()) {
     botId = resolveBotScheduleBot(input.bot_id).id;
@@ -10039,6 +11607,16 @@ function queryBotSchedules(input: {
     payload.next_cursor = hasMore && last
       ? { after_scheduled_at: last.scheduled_at, after_id: last.id }
       : null;
+  }
+  if (includeSeries && fromMs !== null && toMs !== null) {
+    payload.series_window = buildSeriesOccurrencesWindow({
+      fromMs,
+      toMs,
+      botId,
+      status,
+      themeNeedle,
+      queryNeedle,
+    });
   }
   return payload;
 }
@@ -19330,6 +20908,7 @@ type TelephonySecretSource = "hub_settings" | "env" | "none";
 
 interface TelephonyConfigStored {
   enabled: boolean;
+  save_call_transcripts: boolean;
   webhook_secret: string;
   default_peer_id: string;
   max_per_hour: number;
@@ -19407,6 +20986,7 @@ function parseTelephonyAllowedNumbersInput(value: unknown): string[] {
 function emptyStoredTelephonyConfig(): TelephonyConfigStored {
   return {
     enabled: false,
+    save_call_transcripts: false,
     webhook_secret: "",
     default_peer_id: "",
     max_per_hour: TELEPHONY_DEFAULT_MAX_PER_HOUR,
@@ -19431,6 +21011,7 @@ function readStoredTelephonyConfig(): { hasStoredRow: boolean; stored: Telephony
     hasStoredRow: true,
     stored: {
       enabled: obj.enabled === true,
+      save_call_transcripts: obj.save_call_transcripts === true,
       webhook_secret: typeof obj.webhook_secret === "string" ? obj.webhook_secret.trim() : "",
       default_peer_id: sanitizeTelephonySingleLine(obj.default_peer_id, 64),
       max_per_hour: clampTelephonyMaxPerHour(obj.max_per_hour),
@@ -19449,6 +21030,7 @@ function getEffectiveTelephonyConfig(): EffectiveTelephonyConfig {
     return {
       hasStoredRow: true,
       enabled: stored.enabled,
+      save_call_transcripts: stored.save_call_transcripts === true,
       webhook_secret: stored.webhook_secret || envSecret,
       secret_source: stored.webhook_secret ? "hub_settings" : (envSecret ? "env" : "none"),
       default_peer_id: stored.default_peer_id || envPeerId,
@@ -19460,6 +21042,7 @@ function getEffectiveTelephonyConfig(): EffectiveTelephonyConfig {
   return {
     hasStoredRow: false,
     enabled: envSecret.length > 0,
+    save_call_transcripts: false,
     webhook_secret: envSecret,
     secret_source: envSecret ? "env" : "none",
     default_peer_id: envPeerId,
@@ -19481,6 +21064,7 @@ function publicTelephonyConfig(req: Request, url: URL) {
   pruneTelephonyDeliveryWindow(Date.now());
   return {
     enabled: effective.enabled,
+    save_call_transcripts: effective.save_call_transcripts === true,
     configured: Boolean(effective.webhook_secret),
     has_secret: Boolean(effective.webhook_secret),
     secret_masked: maskTelephonySecret(effective.webhook_secret),
@@ -19541,6 +21125,9 @@ async function handlePutTelephonyConfig(req: Request, url: URL): Promise<Respons
   if ("enabled" in payload && typeof payload.enabled !== "boolean") {
     throw new RequestValidationError("enabled must be a boolean");
   }
+  if ("save_call_transcripts" in payload && typeof payload.save_call_transcripts !== "boolean") {
+    throw new RequestValidationError("save_call_transcripts must be a boolean");
+  }
   if ("rotate_secret" in payload && typeof payload.rotate_secret !== "boolean") {
     throw new RequestValidationError("rotate_secret must be a boolean");
   }
@@ -19559,6 +21146,7 @@ async function handlePutTelephonyConfig(req: Request, url: URL): Promise<Respons
       };
   const next: TelephonyConfigStored = {
     enabled: "enabled" in payload ? payload.enabled as boolean : base.enabled,
+    save_call_transcripts: "save_call_transcripts" in payload ? payload.save_call_transcripts as boolean : base.save_call_transcripts === true,
     webhook_secret: base.webhook_secret,
     default_peer_id: "default_peer_id" in payload ? parseTelephonyDefaultPeerInput(payload.default_peer_id) : base.default_peer_id,
     max_per_hour: "max_per_hour" in payload ? clampTelephonyMaxPerHour(payload.max_per_hour) : base.max_per_hour,
@@ -19873,7 +21461,11 @@ async function handleTelephonyWebhook(req: Request): Promise<Response> {
   }
   let body: unknown;
   try {
-    body = await req.json();
+    const rawWebhookBody = await req.text();
+    if (utf8Bytes(rawWebhookBody) > 256 * 1024) {
+      return Response.json({ ok: false, error: "payload_too_large" }, { status: 413 });
+    }
+    body = rawWebhookBody.trim() ? JSON.parse(rawWebhookBody) : {};
   } catch {
     return Response.json({ ok: false, error: "invalid_json" }, { status: 400 });
   }
@@ -19960,21 +21552,76 @@ async function handleTelephonyWebhook(req: Request): Promise<Response> {
     });
   }
 
-  const nowMs = Date.now();
-  pruneTelephonyDeliveryWindow(nowMs);
-  if (telephonyDeliveryTimestamps.length >= effective.max_per_hour) {
-    return Response.json({ ok: false, error: "rate_limit_exceeded" }, { status: 429 });
-  }
-  telephonyDeliveryTimestamps.push(nowMs);
+  const providerEventId = firstTelephonyString(payload, ["event_id", "call_id"], 160);
+  const deliveryKey = providerEventId
+    ? `event:${providerEventId}`
+    : `hash:${createHash("sha256").update(JSON.stringify(payload), "utf8").digest("hex")}`;
+  const priorDelivery = db.query("SELECT message_id FROM telephony_delivery_dedup WHERE delivery_key = ?").get(deliveryKey) as { message_id: number | null } | null;
+  let messageId: number;
+  if (priorDelivery) {
+    messageId = Number(priorDelivery.message_id ?? 0);
+  } else {
+    const nowMs = Date.now();
+    pruneTelephonyDeliveryWindow(nowMs);
+    if (telephonyDeliveryTimestamps.length >= effective.max_per_hour) {
+      return Response.json({ ok: false, error: "rate_limit_exceeded" }, { status: 429 });
+    }
+    telephonyDeliveryTimestamps.push(nowMs);
 
-  const messageId = deliverTelephonyHumanSummary({
-    senderId,
-    senderAlias,
-    senderIsPeer: Boolean(senderPeer),
-    humanTarget,
-    roomId,
-    formattedSummary,
-  });
+    messageId = deliverTelephonyHumanSummary({
+      senderId,
+      senderAlias,
+      senderIsPeer: Boolean(senderPeer),
+      humanTarget,
+      roomId,
+      formattedSummary,
+    });
+    db.run(
+      "INSERT OR IGNORE INTO telephony_delivery_dedup (delivery_key, message_id, created_at) VALUES (?, ?, ?)",
+      [deliveryKey, messageId, new Date().toISOString()],
+    );
+  }
+
+  // Transcript capture is deliberately independent of the user-facing delivery:
+  // a capture retry never redelivers the summary, and a capture failure never
+  // changes the legacy webhook response. Structured segments win over plain text.
+  if (!priorDelivery && effective.save_call_transcripts === true && eventType === "call_completed" && providerEventId && roomId !== "all") {
+    try {
+      const structured = Array.isArray(payload.segments) ? payload.segments : null;
+      const plainTranscript = typeof payload.transcript === "string" ? payload.transcript.trim() : "";
+      const segments = structured
+        ? structured.map((item, index) => {
+            const raw = item && typeof item === "object" && !Array.isArray(item) ? item as Record<string, unknown> : {};
+            return {
+              seq: index + 1,
+              speaker: typeof raw.speaker === "string" && raw.speaker.trim() ? raw.speaker.trim() : "human",
+              role: typeof raw.role === "string" && raw.role.trim() ? raw.role.trim() : (typeof raw.speaker === "string" ? raw.speaker.trim() : "human"),
+              text: typeof raw.text === "string" ? raw.text : "",
+              start_ms: raw.start_ms ?? raw.startMs ?? null,
+              end_ms: raw.end_ms ?? raw.endMs ?? null,
+              provenance: raw.provenance === "relay_summary" ? "relay_summary" : "verbatim",
+            };
+          }).filter((segment) => segment.text.trim())
+        : (plainTranscript ? [{ seq: 1, speaker: "human", role: "human", text: plainTranscript }] : []);
+      if (segments.length) {
+        const endedAt = new Date().toISOString();
+        const startedAt = durationSec !== null ? new Date(Date.parse(endedAt) - Math.round(durationSec * 1000)).toISOString() : endedAt;
+        saveVoiceTranscriptPayload({
+          call_key: providerEventId,
+          room_id: roomId,
+          source: "telephony",
+          provenance: structured ? "verbatim" : "transcribe_plain",
+          timing_mode: structured ? "measured" : "unavailable",
+          started_at: startedAt,
+          ended_at: endedAt,
+          summary: "통화 완료",
+          segments,
+        }, voiceOwnerScope("telephony", roomId, humanTarget.id));
+      }
+    } catch {
+      // Optional capture must not alter webhook delivery semantics.
+    }
+  }
 
   return Response.json({
     ok: true,
@@ -20600,11 +22247,18 @@ async function route(req: Request, url: URL): Promise<Response> {
             q: url.searchParams.get("q"),
             limit: url.searchParams.get("limit"),
             paginate: url.searchParams.get("paginate"),
+            include_series: url.searchParams.get("include_series"),
             after_scheduled_at: url.searchParams.get("after_scheduled_at"),
             after_id: url.searchParams.get("after_id"),
             after_scheduled_at_present: url.searchParams.has("after_scheduled_at"),
             after_id_present: url.searchParams.has("after_id"),
           }), { headers: { "Cache-Control": "no-store" } });
+        case "/api/voice/transcripts":
+          return handleListVoiceTranscripts(url);
+        case "/api/schedule-series": {
+          const rows = db.query("SELECT * FROM bot_schedule_series ORDER BY id ASC LIMIT 500").all() as BotScheduleSeriesRow[];
+          return Response.json({ ok: true, series: rows.map((row) => botScheduleSeriesToPublic(row, true)) }, { headers: { "Cache-Control": "no-store" } });
+        }
         case "/api/inbox":
           return Response.json(buildCeoInbox(
             url.searchParams.get("limit"),
@@ -20908,6 +22562,17 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
       return Response.json(result);
     }
+    const scheduleSeriesRoute = /^\/api\/schedule-series\/(\d+)$/.exec(path);
+    if (method === "GET" && scheduleSeriesRoute) {
+      const row = getBotScheduleSeriesRow(Number(scheduleSeriesRoute[1]));
+      if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      return Response.json({ ok: true, series: botScheduleSeriesToPublic(row, true) }, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "DELETE" && scheduleSeriesRoute) {
+      const result = handleDeleteScheduleSeries(Number(scheduleSeriesRoute[1]));
+      if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+      return Response.json(result);
+    }
     if (method === "DELETE" && taskRoute) {
       return Response.json(handleDeleteTask(Number(taskRoute[1])));
     }
@@ -20916,6 +22581,17 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (method === "POST" && path === "/api/voice/transcribe") {
       return await handleVoiceTranscribe(req, url);
+    }
+    if (method === "POST" && path === "/api/voice/transcripts") {
+      return await handlePostVoiceTranscript(req);
+    }
+    const voiceTranscriptDetailRoute = /^\/api\/voice\/transcripts\/(\d+)$/.exec(path);
+    if (method === "GET" && voiceTranscriptDetailRoute) {
+      return handleGetVoiceTranscript(Number(voiceTranscriptDetailRoute[1]));
+    }
+    const voiceProposalDecideRoute = /^\/api\/voice\/proposals\/(\d+)\/decide$/.exec(path);
+    if (method === "POST" && voiceProposalDecideRoute) {
+      return await handleDecideVoiceProposal(req, Number(voiceProposalDecideRoute[1]));
     }
     const peerReconnectRoute = /^\/api\/peers\/([^/]+)\/reconnect$/.exec(path);
     if (method === "POST" && peerReconnectRoute) {
@@ -21007,6 +22683,24 @@ async function route(req: Request, url: URL): Promise<Response> {
       if (method === "PATCH" && roomRoute) {
         return Response.json(patchChatRoom(decodeURIComponent(roomRoute[1]), body));
       }
+      const scheduleSeriesMutationRoute = /^\/api\/schedule-series\/(\d+)$/.exec(path);
+      const scheduleSeriesExceptionsRoute = /^\/api\/schedule-series\/(\d+)\/exceptions$/.exec(path);
+      const scheduleSeriesSplitRoute = /^\/api\/schedule-series\/(\d+)\/split$/.exec(path);
+      if (method === "PATCH" && scheduleSeriesMutationRoute) {
+        const result = handlePatchScheduleSeries(Number(scheduleSeriesMutationRoute[1]), body);
+        if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+        return Response.json(result);
+      }
+      if (method === "POST" && scheduleSeriesExceptionsRoute) {
+        const result = handlePostScheduleSeriesException(Number(scheduleSeriesExceptionsRoute[1]), body);
+        if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+        return Response.json(result, { status: 201 });
+      }
+      if (method === "POST" && scheduleSeriesSplitRoute) {
+        const result = handleSplitScheduleSeries(Number(scheduleSeriesSplitRoute[1]), body);
+        if (!result) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
+        return Response.json(result, { status: 201 });
+      }
       if (method === "PATCH" && taskRoute) {
         return Response.json(handlePatchTask(Number(taskRoute[1]), body));
       }
@@ -21042,6 +22736,10 @@ async function route(req: Request, url: URL): Promise<Response> {
         }
         case "/api/rooms":
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
+        case "/api/schedule-series": {
+          const result = handlePostScheduleSeries(body);
+          return Response.json(result.payload, { status: result.status });
+        }
         case "/api/schedules": {
           const result = handlePostBotSchedule(body);
           return Response.json(result.payload, { status: result.status });
@@ -21508,6 +23206,12 @@ async function route(req: Request, url: URL): Promise<Response> {
     }
     if (e instanceof InvalidApprovalOptionsError) {
       return Response.json({ error: "invalid_options", message: e.message }, { status: 400 });
+    }
+    if (e instanceof RequestConflictError) {
+      return Response.json({ error: "conflict", message: e.message }, { status: 409 });
+    }
+    if (e instanceof RequestVolumeError) {
+      return Response.json({ error: "volume_exceeded", message: e.message }, { status: e.statusCode });
     }
     if (e instanceof RequestValidationError || e instanceof SyntaxError) {
       return Response.json({ error: "invalid_request", message: e.message }, { status: 400 });
