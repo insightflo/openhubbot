@@ -41,15 +41,14 @@ func findAgyTranscript(
 	marker := normalizePromptMarker(promptMarker)
 	if marker != "" {
 		limit := len(candidates)
-		if limit > 8 {
-			limit = 8
+		if limit > 32 {
+			limit = 32
 		}
 		for _, cand := range candidates[:limit] {
 			if !withinMarkerWindow(cand, snapshotAt) {
 				continue
 			}
-			tail := readFileTail(cand, 32768)
-			if strings.Contains(tail, marker) {
+			if agyTailContainsMarker(cand, marker, 524288) {
 				return cand
 			}
 		}
@@ -66,9 +65,16 @@ func findAgyTranscript(
 	normCWD := normalizeCWD(rawCWD)
 	if normCWD != "" || rawCWD != "" {
 		limit := len(candidates)
-		if limit > 12 {
-			limit = 12
+		if limit > 24 {
+			limit = 24
 		}
+		// Tier 1: authoritative exact-boundary workspace match in head/metadata.
+		for _, cand := range candidates[:limit] {
+			if agyTranscriptMatchesCWDAuthoritative(cand, normCWD, rawCWD) {
+				return cand
+			}
+		}
+		// Tier 2: fallback substring match across head/tail/metadata.
 		for _, cand := range candidates[:limit] {
 			if agyTranscriptMatchesCWD(cand, normCWD, rawCWD) {
 				return cand
@@ -80,6 +86,192 @@ func findAgyTranscript(
 		return candidates[0]
 	}
 	return ""
+}
+
+func agyTailContainsMarker(path, marker string, maxBytes int64) bool {
+	if marker == "" {
+		return false
+	}
+	tail, truncated := readFileTailWithTruncated(path, maxBytes)
+	if tail == "" {
+		return false
+	}
+	// 1. Fast path: raw substring match.
+	if strings.Contains(tail, marker) {
+		return true
+	}
+	// 2. Escaped-JSON fast path (handles \", \\, \n, \u003c, \u003e, \u0026).
+	if b, err := json.Marshal(marker); err == nil && len(b) >= 2 {
+		escaped := string(b[1 : len(b)-1])
+		if escaped != "" && strings.Contains(tail, escaped) {
+			return true
+		}
+	}
+	// 3. Fallback line scan: skip potentially truncated first partial line when
+	// file size > maxBytes, then JSON-parse USER_INPUT lines.
+	scan := tail
+	if truncated {
+		if nl := strings.IndexByte(scan, '\n'); nl >= 0 {
+			scan = scan[nl+1:]
+		} else {
+			scan = ""
+		}
+	}
+	for _, line := range splitLines(scan) {
+		if !strings.Contains(line, `"USER_INPUT"`) {
+			continue
+		}
+		obj := parseJSONLine(line)
+		if obj == nil || asString(obj["type"]) != "USER_INPUT" {
+			continue
+		}
+		if strings.Contains(asString(obj["content"]), marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func agyTranscriptMatchesCWDAuthoritative(transcriptPath, normCWD, rawCWD string) bool {
+	head := readFileHead(transcriptPath, 65536)
+	if matchesAuthoritativeCWD(head, normCWD, rawCWD) {
+		return true
+	}
+	brainDir := filepath.Dir(filepath.Dir(filepath.Dir(transcriptPath)))
+	for _, name := range []string{"metadata.json", "conversation.json"} {
+		meta := readFileHead(filepath.Join(brainDir, name), 16384)
+		if matchesAuthoritativeCWD(meta, normCWD, rawCWD) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAuthoritativeCWD(haystack, normCWD, rawCWD string) bool {
+	if haystack == "" {
+		return false
+	}
+	if normCWD != "" && hasAuthoritativeCWDDecl(haystack, normCWD) {
+		return true
+	}
+	if rawCWD != "" && rawCWD != normCWD && hasAuthoritativeCWDDecl(haystack, rawCWD) {
+		return true
+	}
+	return false
+}
+
+func hasAuthoritativeCWDDecl(haystack, cwd string) bool {
+	if cwd == "" || haystack == "" {
+		return false
+	}
+	if containsExactPrefixBoundary(haystack, "Command Working Directory: "+cwd) {
+		return true
+	}
+	if strings.Contains(haystack, `"cwd":"`+cwd+`"`) || strings.Contains(haystack, `"cwd": "`+cwd+`"`) {
+		return true
+	}
+	return containsActiveWorkspaceExact(haystack, cwd)
+}
+
+func hasExactBoundaryAfter(s string) bool {
+	if s == "" {
+		return true
+	}
+	switch s[0] {
+	case '\n', '\r', '"':
+		return true
+	case '\\':
+		return len(s) >= 2 && (s[1] == 'n' || s[1] == 'r')
+	default:
+		return false
+	}
+}
+
+func containsExactPrefixBoundary(haystack, prefix string) bool {
+	search := haystack
+	for {
+		idx := strings.Index(search, prefix)
+		if idx < 0 {
+			return false
+		}
+		after := search[idx+len(prefix):]
+		if hasExactBoundaryAfter(after) {
+			return true
+		}
+		search = search[idx+len(prefix):]
+	}
+}
+
+func nextLineToken(s string) (line, rest string, hasMore bool) {
+	bestIdx := -1
+	bestLen := 0
+	stopBlock := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\n':
+			bestIdx, bestLen = i, 1
+		case '\r':
+			if i+1 < len(s) && s[i+1] == '\n' {
+				bestIdx, bestLen = i, 2
+			} else {
+				bestIdx, bestLen = i, 1
+			}
+		case '\\':
+			if i+1 < len(s) {
+				if s[i+1] == 'n' {
+					bestIdx, bestLen = i, 2
+				} else if s[i+1] == 'r' {
+					if i+3 < len(s) && s[i+2] == '\\' && s[i+3] == 'n' {
+						bestIdx, bestLen = i, 4
+					} else {
+						bestIdx, bestLen = i, 2
+					}
+				} else {
+					i++
+				}
+			}
+		case '"':
+			bestIdx, bestLen = i, 1
+			stopBlock = true
+		}
+		if bestIdx >= 0 {
+			break
+		}
+	}
+	if bestIdx < 0 {
+		return s, "", false
+	}
+	if stopBlock {
+		return s[:bestIdx], "", false
+	}
+	return s[:bestIdx], s[bestIdx+bestLen:], true
+}
+
+func containsActiveWorkspaceExact(haystack, cwd string) bool {
+	const header = "Active Workspaces"
+	target := "- " + cwd
+	search := haystack
+	for {
+		idx := strings.Index(search, header)
+		if idx < 0 {
+			return false
+		}
+		rem := search[idx+len(header):]
+		_, rest, hasMore := nextLineToken(rem)
+		for hasMore || rest != "" {
+			line, nextRest, more := nextLineToken(rest)
+			trimmed := strings.TrimLeft(line, " \t")
+			if !strings.HasPrefix(trimmed, "- ") {
+				break
+			}
+			if trimmed == target {
+				return true
+			}
+			rest = nextRest
+			hasMore = more
+		}
+		search = search[idx+len(header):]
+	}
 }
 
 func agyTranscriptMatchesCWD(transcriptPath, normCWD, rawCWD string) bool {
@@ -410,6 +602,8 @@ func parseAgyTranscript(path string, cursor Cursor, promptMarker string) State {
 		}
 		if markerPos >= 0 {
 			state.TurnStarted = true
+			state.HasMarkerLine = true
+			state.MarkerLineIdx = events[markerPos].idx
 			events = events[markerPos+1:]
 		} else if len(events) > 0 {
 			lookbackStart := startIdx - 1

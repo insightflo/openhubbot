@@ -39,6 +39,10 @@ func (a *transcriptsAdapter) SnapshotCursor(cliHint, cwd, conversationID string)
 	return a.tracker().SnapshotCursor(cliHint, cwd, conversationID)
 }
 
+func (a *transcriptsAdapter) SnapshotCursorForPath(cliHint, cwd, conversationID, preferredPath string) any {
+	return a.tracker().SnapshotCursorForPath(cliHint, cwd, conversationID, preferredPath)
+}
+
 func (a *transcriptsAdapter) Poll(cursor any, promptMarker string) HerdrTranscriptState {
 	st := a.tracker().Poll(toTranscriptsCursor(cursor), promptMarker)
 	return HerdrTranscriptState{
@@ -54,6 +58,8 @@ func (a *transcriptsAdapter) Poll(cursor any, promptMarker string) HerdrTranscri
 		SawUserInput:      st.SawUserInput,
 		SawLocalUserInput: st.SawLocalUserInput,
 		UserInputCount:    st.UserInputCount,
+		HasMarkerLine:     st.HasMarkerLine,
+		MarkerLineIdx:     st.MarkerLineIdx,
 		Provider:          st.NextCursor.CLI,
 		NextCursorPath:    st.NextCursor.Path,
 	}
@@ -73,6 +79,8 @@ func (a *transcriptsAdapter) AdvanceCursor(cursor any, st HerdrTranscriptState) 
 		SawUserInput:      st.SawUserInput,
 		SawLocalUserInput: st.SawLocalUserInput,
 		UserInputCount:    st.UserInputCount,
+		HasMarkerLine:     st.HasMarkerLine,
+		MarkerLineIdx:     st.MarkerLineIdx,
 	}
 	return a.tracker().AdvanceCursor(toTranscriptsCursor(cursor), tState)
 }
@@ -91,6 +99,34 @@ func (a *transcriptsAdapter) PinCursorPath(cursor any, path string) any {
 		cur.Path = path
 	}
 	return cur
+}
+
+// RebindCursorPath returns a copy of cursor rebound to path with zeroed file
+// offset and LastEventID, anchoring LineCount/MessageCount at lineIdx when
+// hasLineIdx is true and lineIdx >= 0 (otherwise 0).
+func (a *transcriptsAdapter) RebindCursorPath(cursor any, path string, lineIdx int, hasLineIdx bool) any {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return cursor
+	}
+	cur := toTranscriptsCursor(cursor)
+	cur.Path = path
+	cur.Offset = 0
+	cur.LastEventID = ""
+	if hasLineIdx && lineIdx >= 0 {
+		cur.LineCount = lineIdx
+		cur.MessageCount = lineIdx
+	} else {
+		cur.LineCount = 0
+		cur.MessageCount = 0
+	}
+	return cur
+}
+
+// HerdrNormalizeCLIKind normalizes a CLI name or binary path via
+// transcripts.NormalizeCLIKind without coupling herdr.go helpers directly.
+func HerdrNormalizeCLIKind(raw string) string {
+	return transcripts.NormalizeCLIKind(raw)
 }
 
 // HerdrTranscriptCursorPath exposes the pinned transcript path from an opaque

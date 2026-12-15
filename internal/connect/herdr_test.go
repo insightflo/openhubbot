@@ -1841,3 +1841,398 @@ func TestWaitForLiveReplyIgnoresBashEchoLine(t *testing.T) {
 		}
 	}
 }
+
+type countingReadScriptedRunner struct {
+	mu        sync.Mutex
+	terminal  HcTerminal
+	readText  string
+	readCalls int
+	onSend    func(ctx context.Context, terminal, prompt string) error
+	onWait    func(ctx context.Context, terminal string, timeout time.Duration) error
+}
+
+func (r *countingReadScriptedRunner) Find(context.Context, string) (HcTerminal, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.terminal, nil
+}
+
+func (r *countingReadScriptedRunner) Read(context.Context, string, int) (string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.readCalls++
+	return r.readText, nil
+}
+
+func (r *countingReadScriptedRunner) Send(ctx context.Context, terminal, prompt string) error {
+	r.mu.Lock()
+	fn := r.onSend
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, terminal, prompt)
+	}
+	return nil
+}
+
+func (r *countingReadScriptedRunner) Wait(ctx context.Context, terminal string, timeout time.Duration) error {
+	r.mu.Lock()
+	fn := r.onWait
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, terminal, timeout)
+	}
+	return nil
+}
+
+func (r *countingReadScriptedRunner) reads() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.readCalls
+}
+
+func (r *countingReadScriptedRunner) setReadText(s string) {
+	r.mu.Lock()
+	r.readText = s
+	r.mu.Unlock()
+}
+
+func appendJSONLEventsFile(t *testing.T, path string, records ...map[string]any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", path, err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY|os.O_CREATE, 0o644)
+	if err != nil {
+		t.Fatalf("open %s: %v", path, err)
+	}
+	defer f.Close()
+	for _, rec := range records {
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatalf("marshal event: %v", err)
+		}
+		if _, err := f.Write(append(b, '\n')); err != nil {
+			t.Fatalf("write event: %v", err)
+		}
+	}
+}
+
+func TestHerdrWrongFileRepinRaceBgWatchAndCrossTurnMemory(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work", "shared-repo")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	realTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-real-live", ".system_generated", "logs", "transcript.jsonl")
+	siblingTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-sibling-live", ".system_generated", "logs", "transcript.jsonl")
+
+	// Real transcript has historical local USER_INPUT lines (0..4) before our prompt marker.
+	appendJSONLEventsFile(t, realTx,
+		map[string]any{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+		map[string]any{"step_index": 2, "type": "USER_INPUT", "content": "어제 로컬 질문 A"},
+		map[string]any{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "어제 로컬 답변 A"},
+		map[string]any{"step_index": 4, "type": "USER_INPUT", "content": "어제 로컬 질문 B"},
+		map[string]any{"step_index": 5, "type": "PLANNER_RESPONSE", "content": "어제 로컬 답변 B"},
+	)
+	oldTime := time.Now().Add(-30 * time.Second)
+	_ = os.Chtimes(realTx, oldTime, oldTime)
+
+	// Sibling transcript in the same repo is newer, so SnapshotCursor pins siblingTx first.
+	appendJSONLEventsFile(t, siblingTx,
+		map[string]any{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+	)
+
+	recHub := newBgRecordingHub(t)
+	runner := &countingReadScriptedRunner{
+		terminal: HcTerminal{Address: "t4kw", Status: "idle", State: "live", Cwd: projDir, Agent: "antigravity"},
+		readText: "❯ ",
+	}
+
+	var flushWG sync.WaitGroup
+	var readsAtLocalInput int
+	runner.onSend = func(_ context.Context, _, prompt string) error {
+		// Race: sibling receives local USER_INPUT immediately (before realTx flushes its marker),
+		// and terminal screen holds decoy text that must NOT be scraped.
+		runner.setReadText("❯ sibling local\nSIBLING SECRET SCREEN")
+		appendJSONLEventsFile(t, siblingTx,
+			map[string]any{"step_index": 2, "type": "USER_INPUT", "content": "형제 터미널 로컬 입력"},
+			map[string]any{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "형제 비공개 답변"},
+		)
+		readsAtLocalInput = runner.reads()
+
+		// Real transcript flushes marker + final reply AFTER hc wait returns cleanly.
+		flushWG.Add(1)
+		go func(p string) {
+			defer flushWG.Done()
+			time.Sleep(35 * time.Millisecond)
+			appendJSONLEventsFile(t, realTx,
+				map[string]any{"step_index": 6, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + p + "\n</USER_REQUEST>"},
+				map[string]any{"step_index": 7, "type": "PLANNER_RESPONSE", "content": "실제 터미널 최종 응답"},
+			)
+		}(prompt)
+		return nil
+	}
+	runner.onWait = func(_ context.Context, _ string, _ time.Duration) error {
+		time.Sleep(5 * time.Millisecond)
+		return nil
+	}
+
+	ag := &HerdrAgent{
+		Hub:                 recHub.client,
+		Runner:              runner,
+		Terminal:            "t4kw",
+		Alias:               "Alpha",
+		CLI:                 "antigravity",
+		Cwd:                 projDir,
+		ConversationID:      "",
+		BusyPolicy:          "queue",
+		ReplyWait:           2 * time.Second,
+		ReplyPollInterval:   8 * time.Millisecond,
+		PostWaitSettleGrace: 200 * time.Millisecond,
+		Transcripts:         &transcriptsAdapter{inner: &transcripts.Tracker{HomeDir: home}},
+		ScreenActivityFn:    func(string) bool { return false },
+		LiveStatusFn:        func(string) string { return "" },
+	}
+
+	// Turn 1: wrong-file pin -> sibling LocalUserInput at waitDone -> postWaitMode reprobe -> real reply.
+	if err := ag.HandleMessages(context.Background(), []hub.Message{
+		{ID: 6001, FromID: "ceo", FromRole: "human", RoomID: "r-repin", Text: "1차 질문"},
+	}); err != nil {
+		t.Fatalf("Turn 1 HandleMessages: %v", err)
+	}
+	flushWG.Wait()
+
+	sent := recHub.messages()
+	if len(sent) != 1 || sent[0].Text != "실제 터미널 최종 응답" {
+		t.Fatalf("Turn 1 sent = %+v, want [실제 터미널 최종 응답]", sent)
+	}
+	if runner.reads() != readsAtLocalInput {
+		t.Fatalf("Runner.Read called after unconfirmed local input: got %d, want %d", runner.reads(), readsAtLocalInput)
+	}
+	if !ag.HasBackgroundWatch() {
+		t.Fatal("expected bgWatch to arm cleanly on realTx after reprobe")
+	}
+	if got := ag.confirmedTranscriptPathFor("antigravity"); got != realTx {
+		t.Fatalf("confirmedTranscriptPathFor(antigravity) = %q, want %q", got, realTx)
+	}
+	if got := ag.confirmedTranscriptPathFor("agy"); got != realTx {
+		t.Fatalf("confirmedTranscriptPathFor(agy) = %q, want %q", got, realTx)
+	}
+
+	// Verify bgWatch armed on realTx (no false SawLocalUserInput from historical lines 0..4) and relays follow-up.
+	appendJSONLEventsFile(t, realTx,
+		map[string]any{"step_index": 8, "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>worker done</SYSTEM_MESSAGE>"},
+		map[string]any{"step_index": 9, "type": "PLANNER_RESPONSE", "content": "백그라운드 후속 완료"},
+	)
+	if !ag.PollBackgroundFollowup(context.Background()) {
+		t.Fatal("expected bgWatch on realTx to relay background follow-up")
+	}
+	sent = recHub.messages()
+	if len(sent) != 2 || sent[1].Text != "백그라운드 후속 완료" {
+		t.Fatalf("bgWatch relay sent = %+v, want 백그라운드 후속 완료", sent)
+	}
+
+	// Turn 2: touch siblingTx to be newer than realTx again; agent must remember realTx directly.
+	newer := time.Now().Add(5 * time.Second)
+	_ = os.Chtimes(siblingTx, newer, newer)
+	runner.onSend = func(_ context.Context, _, prompt string) error {
+		appendJSONLEventsFile(t, realTx,
+			map[string]any{"step_index": 10, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+			map[string]any{"step_index": 11, "type": "PLANNER_RESPONSE", "content": "2차 턴 기억된 경로 응답"},
+		)
+		return nil
+	}
+	if err := ag.HandleMessages(context.Background(), []hub.Message{
+		{ID: 6002, FromID: "ceo", FromRole: "human", RoomID: "r-repin", Text: "2차 질문"},
+	}); err != nil {
+		t.Fatalf("Turn 2 HandleMessages: %v", err)
+	}
+	sent = recHub.messages()
+	if len(sent) != 3 || sent[2].Text != "2차 턴 기억된 경로 응답" {
+		t.Fatalf("Turn 2 sent = %+v, want 2차 턴 기억된 경로 응답", sent)
+	}
+	if got := ag.confirmedTranscriptPathFor("agy"); got != realTx {
+		t.Fatalf("Turn 2 lost confirmedTranscriptPath: got %q, want %q", got, realTx)
+	}
+
+	// Turn 3: no TurnStarted ever confirmed (stale/restarted session) -> clears confirmedTranscriptPath.
+	runner.setReadText("❯ ")
+	runner.onSend = func(_ context.Context, _, _ string) error { return nil }
+	ag.PostWaitSettleGrace = 35 * time.Millisecond
+	if err := ag.HandleMessages(context.Background(), []hub.Message{
+		{ID: 6003, FromID: "ceo", FromRole: "human", RoomID: "r-repin", Text: "3차 미확인 질문"},
+	}); err != nil {
+		t.Fatalf("Turn 3 HandleMessages: %v", err)
+	}
+	if got := ag.confirmedTranscriptPathFor("agy"); got != "" {
+		t.Fatalf("expected confirmedTranscriptPath to clear after !TurnStarted turn, got %q", got)
+	}
+}
+
+func TestHerdrUnconfirmedLocalInputNeverScrapesScreenOrArmsBgWatch(t *testing.T) {
+	cases := []struct {
+		name    string
+		waitErr error
+	}{
+		{name: "clean waitDone enters postWaitMode and settles without scraping", waitErr: nil},
+		{name: "waitDone timeout skips scraping and marks localUserInput", waitErr: context.DeadlineExceeded},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			projDir := filepath.Join(home, "work", "priv-unconfirmed")
+			if err := os.MkdirAll(projDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			pinnedTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-unconfirmed-only", ".system_generated", "logs", "transcript.jsonl")
+			appendJSONLEventsFile(t, pinnedTx,
+				map[string]any{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+			)
+
+			recHub := newBgRecordingHub(t)
+			runner := &countingReadScriptedRunner{
+				terminal: HcTerminal{Address: "t-priv", Status: "idle", State: "live", Cwd: projDir, Agent: "agy"},
+				readText: "❯ ",
+			}
+
+			var readsAtLocalInput int
+			runner.onSend = func(_ context.Context, _, _ string) error {
+				// Terminal screen shows a private local answer, and unconfirmed pinnedTx
+				// receives a local USER_INPUT; our peers-bridge marker NEVER flushes.
+				runner.setReadText("❯ my private local question\nSECRET LOCAL ANSWER\n")
+				appendJSONLEventsFile(t, pinnedTx,
+					map[string]any{"step_index": 2, "type": "USER_INPUT", "content": "<USER_REQUEST>\nmy private local question\n</USER_REQUEST>"},
+					map[string]any{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "SECRET LOCAL ANSWER"},
+				)
+				readsAtLocalInput = runner.reads()
+				return nil
+			}
+			runner.onWait = func(_ context.Context, _ string, _ time.Duration) error {
+				time.Sleep(5 * time.Millisecond)
+				return tc.waitErr
+			}
+
+			ag := &HerdrAgent{
+				Hub:                 recHub.client,
+				Runner:              runner,
+				Terminal:            "t-priv",
+				Alias:               "PrivBot",
+				CLI:                 "agy",
+				Cwd:                 projDir,
+				ConversationID:      "",
+				BusyPolicy:          "queue",
+				ReplyWait:           400 * time.Millisecond,
+				ReplyPollInterval:   5 * time.Millisecond,
+				PostWaitSettleGrace: 40 * time.Millisecond,
+				Transcripts:         &transcriptsAdapter{inner: &transcripts.Tracker{HomeDir: home}},
+				ScreenActivityFn:    func(string) bool { return false },
+				LiveStatusFn:        func(string) string { return "" },
+			}
+
+			if err := ag.HandleMessages(context.Background(), []hub.Message{
+				{ID: 7001, FromID: "ceo", FromRole: "human", RoomID: "r-priv", Text: "원격 점검"},
+			}); err != nil {
+				t.Fatalf("HandleMessages: %v", err)
+			}
+
+			// (a) SECRET LOCAL ANSWER must NEVER be delivered to the hub.
+			for _, msg := range recHub.messages() {
+				if strings.Contains(msg.Text, "SECRET LOCAL ANSWER") || strings.Contains(msg.Text, "my private local question") {
+					t.Fatalf("leaked private local content to hub: %q", msg.Text)
+				}
+			}
+			// (b) Runner.Read must NEVER be called after local input is observed (zero reads after onSend).
+			if got := runner.reads(); got != readsAtLocalInput {
+				t.Fatalf("Runner.Read called after local input observed: got %d, want %d", got, readsAtLocalInput)
+			}
+			// (c) bgWatch must NOT be armed.
+			if ag.HasBackgroundWatch() {
+				t.Fatal("bgWatch must NOT be armed when unconfirmed transcript saw local input without TurnStarted")
+			}
+		})
+	}
+}
+
+func TestHerdrBgWatchRebindsTurnCursorAtMarkerLineOnReprobedTimeout(t *testing.T) {
+	home := t.TempDir()
+	projDir := filepath.Join(home, "work", "reprobe-timeout-bg")
+	if err := os.MkdirAll(projDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	realTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-real-to", ".system_generated", "logs", "transcript.jsonl")
+	siblingTx := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "cid-sib-to", ".system_generated", "logs", "transcript.jsonl")
+
+	// Historical local USER_INPUT lines (0..4) in realTx before our prompt marker at line 5.
+	appendJSONLEventsFile(t, realTx,
+		map[string]any{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+		map[string]any{"step_index": 2, "type": "USER_INPUT", "content": "과거 로컬 입력 1"},
+		map[string]any{"step_index": 3, "type": "PLANNER_RESPONSE", "content": "과거 로컬 답변 1"},
+		map[string]any{"step_index": 4, "type": "USER_INPUT", "content": "과거 로컬 입력 2"},
+		map[string]any{"step_index": 5, "type": "PLANNER_RESPONSE", "content": "과거 로컬 답변 2"},
+	)
+	oldTime := time.Now().Add(-20 * time.Second)
+	_ = os.Chtimes(realTx, oldTime, oldTime)
+
+	// Sibling is newer with 1 line so turnCursor initially pins siblingTx (LineCount=1).
+	appendJSONLEventsFile(t, siblingTx,
+		map[string]any{"step_index": 1, "type": "SYSTEM_MESSAGE", "content": "Command Working Directory: " + projDir},
+	)
+
+	recHub := newBgRecordingHub(t)
+	runner := &bgScriptedRunner{
+		terminal: HcTerminal{Address: "t-to", Status: "working", State: "live", Cwd: projDir, Agent: "agy"},
+	}
+	runner.onSend = func(_ context.Context, _, prompt string) error {
+		// Real transcript starts working on our prompt (marker at line 5) but doesn't finish before ReplyWait.
+		appendJSONLEventsFile(t, realTx,
+			map[string]any{"step_index": 6, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+			map[string]any{"step_index": 7, "type": "PLANNER_RESPONSE", "tool_calls": []any{map[string]any{"name": "run_command"}}},
+		)
+		return nil
+	}
+	runner.onWait = func(ctx context.Context, _ string, _ time.Duration) error {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+
+	ag := &HerdrAgent{
+		Hub:               recHub.client,
+		Runner:            runner,
+		Terminal:          "t-to",
+		Alias:             "TimeoutBot",
+		CLI:               "agy",
+		Cwd:               projDir,
+		ConversationID:    "",
+		BusyPolicy:        "queue",
+		ReplyWait:         80 * time.Millisecond,
+		ReplyPollInterval: 5 * time.Millisecond,
+		Transcripts:       &transcriptsAdapter{inner: &transcripts.Tracker{HomeDir: home}},
+		ScreenActivityFn:  func(string) bool { return false },
+		LiveStatusFn:      func(string) string { return "" },
+	}
+
+	if err := ag.HandleMessages(context.Background(), []hub.Message{
+		{ID: 7101, FromID: "ceo", FromRole: "human", RoomID: "r-to", Text: "오래 걸리는 작업"},
+	}); err != nil {
+		t.Fatalf("HandleMessages: %v", err)
+	}
+	if !ag.HasBackgroundWatch() {
+		t.Fatal("expected bgWatch to arm after timedOutStillWorking on reprobed realTx")
+	}
+
+	// Now realTx finishes the turn; bgWatch MUST relay without false SawLocalUserInput from lines 0..4!
+	appendJSONLEventsFile(t, realTx,
+		map[string]any{"step_index": 8, "type": "TOOL_RESULT", "content": "ok"},
+		map[string]any{"step_index": 9, "type": "PLANNER_RESPONSE", "content": "타임아웃 후 실제 파일 최종 완료"},
+	)
+	if !ag.PollBackgroundFollowup(context.Background()) {
+		t.Fatal("expected bgWatch rebound at MarkerLineIdx to relay final reply without false local disarm")
+	}
+	sent := recHub.messages()
+	if len(sent) < 2 || sent[len(sent)-1].Text != "타임아웃 후 실제 파일 최종 완료" {
+		t.Fatalf("unexpected hub messages: %+v", sent)
+	}
+}
