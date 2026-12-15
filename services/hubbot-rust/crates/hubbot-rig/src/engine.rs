@@ -204,7 +204,7 @@ impl HubBotTurnResponse {
 }
 
 /// Report intake payload sent whenever another bot reports back to HubBot.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BotReportInput {
     pub bot_id: String,
@@ -213,6 +213,8 @@ pub struct BotReportInput {
     pub report_message_id: Option<i64>,
     #[serde(default)]
     pub room_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
 }
 
 /// Immediate acknowledgement for one ingested bot report.
@@ -1316,7 +1318,8 @@ impl HubBotEngine {
     /// single flush timer is spawned per bot. The acknowledgement returns
     /// immediately so the broker's five-second HTTP budget never waits for the
     /// coalescing window or any LLM call.
-    pub async fn handle_bot_report(&self, input: BotReportInput) -> BotReportAck {
+    pub async fn handle_bot_report(&self, mut input: BotReportInput) -> BotReportAck {
+        let incoming_config = input.config.take();
         if input.text.trim().is_empty() {
             return BotReportAck {
                 accepted: false,
@@ -1330,6 +1333,15 @@ impl HubBotEngine {
                 reports.pop_front();
             }
             reports.push_back(input.clone());
+        }
+
+        if let Some(cfg) = incoming_config.as_ref() {
+            let has_credentials = !cfg.api_key.trim().is_empty()
+                || !cfg.oauth_token.trim().is_empty()
+                || !cfg.decision_api_key.trim().is_empty();
+            if cfg.canonical_provider() != "none" && has_credentials {
+                self.record_turn_config(cfg);
+            }
         }
 
         if self.resolve_digestion_config().await.is_none() {
@@ -1410,7 +1422,19 @@ impl HubBotEngine {
             );
             return;
         };
-        let input = bot_report_digestion_job_input(bot_id, &reports);
+        let active_schedules = tokio::time::timeout(
+            Duration::from_secs(3),
+            self.broker
+                .list_schedules(&[("bot_id".to_owned(), bot_id.to_owned())]),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok);
+        let input = bot_report_digestion_job_input_with_schedules(
+            bot_id,
+            &reports,
+            active_schedules.as_ref(),
+        );
         match self.spawn_background_job_with_config(input, config) {
             Ok(job) => tracing::info!(
                 job_id = job.id,
@@ -2913,15 +2937,104 @@ fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
         .is_some_and(|summary| summary.eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER))
 }
 
+/// Format a bot's active schedules (`pending` / `hold` / `deferred`) into a
+/// compact prompt block for closed-loop bot-report digestion.
+fn format_bot_active_schedules_block(raw: &Value) -> String {
+    let Some(rows) = raw
+        .get("schedules")
+        .and_then(Value::as_array)
+        .or_else(|| raw.as_array())
+    else {
+        return String::new();
+    };
+    let mut lines = Vec::new();
+    for entry in rows {
+        let status = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !matches!(status.as_str(), "pending" | "hold" | "deferred") {
+            continue;
+        }
+        let id = entry
+            .get("id")
+            .and_then(Value::as_i64)
+            .map(|id| id.to_string())
+            .or_else(|| {
+                entry
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "?".to_owned());
+        let scheduled_at = entry
+            .get("scheduled_at")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| clip_chars(value, 40))
+            .unwrap_or_else(|| "시각 미정".to_owned());
+        let wakeup_count = entry
+            .get("wakeup_count")
+            .and_then(|value| {
+                value
+                    .as_u64()
+                    .or_else(|| value.as_i64().map(|n| n.max(0) as u64))
+            })
+            .unwrap_or(0);
+        let theme = entry
+            .get("theme")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| clip_chars(value, 30))
+            .unwrap_or_else(|| "주제 미지정".to_owned());
+        let title = entry
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| clip_chars(value, 60))
+            .unwrap_or_else(|| "제목 없음".to_owned());
+        lines.push(format!(
+            "- #{id} [{status}] {scheduled_at} (깨우기 {wakeup_count}회) {theme} — {title}"
+        ));
+        if lines.len() >= 12 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!(
+        "[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]\n{}",
+        lines.join("\n")
+    )
+}
+
 /// Build the single background-job input digesting one bot's coalesced reports.
 ///
 /// Reports are ordered chronologically (by `report_message_id`) so a later
 /// correction such as `#3928` supersedes the earlier `#3926` claim inside one
 /// merged prompt, and the prompt carries the Mighty Ops digestion contract:
-/// refresh the dossier with provenance, answer concisely with `#msg_id`
-/// citations, ask for a CEO decision only when genuinely needed, and answer
-/// exactly `[SILENT]` for pure noise.
+/// refresh the dossier with provenance, close/adjust/consolidate active
+/// schedules in a closed loop, answer concisely with `#msg_id` citations, ask
+/// for a CEO decision only when genuinely needed, and answer exactly
+/// `[SILENT]` for pure noise.
+#[cfg(test)]
 fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> HubBotJobInput {
+    bot_report_digestion_job_input_with_schedules(bot_id, reports, None)
+}
+
+fn bot_report_digestion_job_input_with_schedules(
+    bot_id: &str,
+    reports: &[BotReportInput],
+    active_schedules: Option<&Value>,
+) -> HubBotJobInput {
     let mut ordered: Vec<&BotReportInput> = reports.iter().collect();
     ordered.sort_by_key(|report| report.report_message_id.unwrap_or(0));
     let bot_name = ordered
@@ -2960,11 +3073,16 @@ fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> H
             clip_chars(&report.text, BOT_REPORT_PROMPT_CLIP_CHARS)
         ));
     }
+    let schedules_section = active_schedules
+        .map(format_bot_active_schedules_block)
+        .filter(|block| !block.is_empty())
+        .map(|block| format!("\n\n{block}"))
+        .unwrap_or_default();
     let provenance_line = latest_message_id
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 보고에 예정된 작업·마일스톤·완료·보류·이연이 언급되면 upsert_bot_schedule/update_bot_schedule_status로 일정표를 최신화하세요. 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수입니다.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 일정 목록과 보고 내용을 대조해 일정표를 반드시 폐루프(closed-loop)로 최신화하세요(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 완료·이미 처리됨을 보고하면 즉시 update_bot_schedule_status(id, status=\"done\", details=...)로 완료 처리하세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 일정이라고 알리거나 같은 주제/작업의 pending 일정이 여러 건 겹치면 대표 1건만 남기고(필요 시 숫자 id를 지정해 upsert_bot_schedule로 갱신) 나머지 중복 pending 행은 update_bot_schedule_status(id, status=\"done\", details=\"중복 일정 통합 (기준 #<대표ID>)\")로 즉시 마감해 반복 깨우기를 차단하세요.\n   - 새 예정 작업·마일스톤은 upsert_bot_schedule로 등록하고, 기존 일정을 갱신할 때는 반드시 숫자 id를 전달해 중복 행 생성을 방지하세요.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
@@ -6254,11 +6372,359 @@ mod tests {
             text: "플랫폼 제약으로 기존 자동 전송 규칙은 실행 불가입니다.".to_owned(),
             room_id: Some("direct:bot-alpha".to_owned()),
             report_message_id: Some(777),
+            config: None,
         }];
         let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
         assert!(job_input.prompt.contains("7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요."));
         assert!(!job_input.prompt.contains("delete_shared_memory"));
         assert!(!job_input.prompt.contains("save_shared_memory"));
+    }
+
+    #[test]
+    fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_loop_rules() {
+        let reports = vec![BotReportInput {
+            bot_id: "bot-alpha".to_owned(),
+            bot_name: "알파봇".to_owned(),
+            text: "기존 일정 작업은 이미 완료했고 중복 일정이 2건 더 남아 있습니다.".to_owned(),
+            room_id: Some("direct:bot-alpha".to_owned()),
+            report_message_id: Some(888),
+            config: None,
+        }];
+        let long_theme = "가".repeat(40);
+        let long_title = "나".repeat(80);
+        let mut rows = vec![
+            json!({
+                "id": 101,
+                "status": "done",
+                "scheduled_at": "2026-12-15T08:00:00+09:00",
+                "wakeup_count": 2,
+                "theme": "완료된 항목",
+                "title": "제외되어야 함"
+            }),
+            json!({
+                "id": 102,
+                "status": "cancelled",
+                "scheduled_at": "2026-12-15T08:30:00+09:00",
+                "wakeup_count": 1,
+                "theme": "취소된 항목",
+                "title": "제외되어야 함"
+            }),
+            json!({
+                "id": 201,
+                "status": "pending",
+                "scheduled_at": "2026-12-15T10:00:00+09:00",
+                "wakeup_count": 3,
+                "theme": long_theme,
+                "title": long_title
+            }),
+            json!({
+                "id": 202,
+                "status": "hold",
+                "scheduled_at": "2026-12-15T11:00:00+09:00",
+                "theme": "배포 승인",
+                "title": "대표님 확인 대기"
+            }),
+            json!({
+                "id": 203,
+                "status": "deferred",
+                "scheduled_at": "2026-12-16T09:00:00+09:00",
+                "wakeup_count": 1,
+                "theme": "정기 점검",
+                "title": "내일 오전으로 연기"
+            }),
+        ];
+        // Add 12 more pending rows so total active rows = 15 (must cap at 12).
+        for idx in 204..216 {
+            rows.push(json!({
+                "id": idx,
+                "status": "pending",
+                "scheduled_at": "2026-12-17T09:00:00+09:00",
+                "wakeup_count": 0,
+                "theme": "후속 작업",
+                "title": format!("추가 항목 {idx}")
+            }));
+        }
+
+        let wrapped = json!({ "schedules": rows.clone() });
+        let job_input =
+            bot_report_digestion_job_input_with_schedules("bot-alpha", &reports, Some(&wrapped));
+        assert!(
+            job_input
+                .prompt
+                .contains("[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]"),
+            "{}",
+            job_input.prompt
+        );
+        let expected_theme = format!("{}…", "가".repeat(30));
+        let expected_title = format!("{}…", "나".repeat(60));
+        assert!(
+            job_input.prompt.contains(&format!(
+                "- #201 [pending] 2026-12-15T10:00:00+09:00 (깨우기 3회) {expected_theme} — {expected_title}"
+            )),
+            "{}",
+            job_input.prompt
+        );
+        assert!(
+            job_input.prompt.contains(
+                "- #202 [hold] 2026-12-15T11:00:00+09:00 (깨우기 0회) 배포 승인 — 대표님 확인 대기"
+            ),
+            "{}",
+            job_input.prompt
+        );
+        assert!(
+            job_input
+                .prompt
+                .contains("- #203 [deferred] 2026-12-16T09:00:00+09:00 (깨우기 1회) 정기 점검 — 내일 오전으로 연기"),
+            "{}",
+            job_input.prompt
+        );
+        // Non-active rows and rows beyond the 12-item cap must be omitted.
+        assert!(!job_input.prompt.contains("#101"));
+        assert!(!job_input.prompt.contains("#102"));
+        assert!(job_input.prompt.contains("#212"));
+        assert!(!job_input.prompt.contains("#213"));
+
+        // Closed-loop schedule instructions & preserved Instruction #7.
+        assert!(
+            job_input
+                .prompt
+                .contains("update_bot_schedule_status(id, status=\"done\", details=...)"),
+            "{}",
+            job_input.prompt
+        );
+        assert!(
+            job_input.prompt.contains(
+                "update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)"
+            ),
+            "{}",
+            job_input.prompt
+        );
+        assert!(
+            job_input.prompt.contains("중복 일정 통합 (기준 #<대표ID>)"),
+            "{}",
+            job_input.prompt
+        );
+        assert!(job_input.prompt.contains("숫자 id"), "{}", job_input.prompt);
+        assert!(job_input.prompt.contains("7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요."));
+        assert!(!job_input.prompt.contains("delete_bot_schedule"));
+        assert!(!job_input.prompt.contains("delete_shared_memory"));
+        assert!(!job_input.prompt.contains("save_shared_memory"));
+
+        // Top-level JSON array fallback also works identically.
+        let top_level_array = Value::Array(rows);
+        let array_job = bot_report_digestion_job_input_with_schedules(
+            "bot-alpha",
+            &reports,
+            Some(&top_level_array),
+        );
+        assert_eq!(array_job.prompt, job_input.prompt);
+
+        // When no active schedules exist, omit the active-schedules block.
+        let only_done = json!({"schedules": [{"id": 101, "status": "done", "title": "완료"}]});
+        let empty_job =
+            bot_report_digestion_job_input_with_schedules("bot-alpha", &reports, Some(&only_done));
+        assert!(
+            !empty_job
+                .prompt
+                .contains("[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]")
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_digestion() {
+        let llm =
+            MockHttpServer::start(|_| (200, openai_response_text("간결 보고 요약 #501"))).await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "mode": "chat",
+                        "peers": [],
+                        "rooms": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path.starts_with("/api/schedules") {
+                (
+                    200,
+                    json!({
+                        "schedules": [
+                            {
+                                "id": 42,
+                                "status": "pending",
+                                "scheduled_at": "2026-12-15T12:00:00+09:00",
+                                "wakeup_count": 2,
+                                "theme": "폐루프 점검",
+                                "title": "알파봇 완료 보고 반영"
+                            }
+                        ]
+                    }),
+                )
+            } else {
+                (200, json!({"ok": true, "message_id": 900}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let engine = engine.with_report_coalesce_ms(0);
+        assert!(
+            engine.cached_auth_config().is_none(),
+            "cold-start engine begins with empty credential cache"
+        );
+
+        let ack = engine
+            .handle_bot_report(BotReportInput {
+                bot_id: "bot-alpha".to_owned(),
+                bot_name: "알파봇".to_owned(),
+                text: "폐루프 점검 작업 완료했습니다.".to_owned(),
+                report_message_id: Some(501),
+                room_id: Some("direct:bot-alpha".to_owned()),
+                config: Some(test_config(&llm_url)),
+            })
+            .await;
+
+        assert!(ack.accepted);
+        assert!(
+            ack.digested,
+            "cold-start bot-report carrying valid config must be digested"
+        );
+
+        let cached = engine
+            .cached_auth_config()
+            .expect("incoming config credentials cached");
+        assert_eq!(cached.api_key, TEST_SECRET);
+
+        {
+            let buffered = lock_mutex(&engine.bot_reports);
+            assert_eq!(buffered.len(), 1);
+            assert!(
+                buffered[0].config.is_none(),
+                "raw config/credentials must be stripped before buffering bot_reports"
+            );
+        }
+
+        // Wait for the spawned digestion job to run and hit the mock LLM with
+        // the bot's active schedules injected into the prompt.
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if !llm.requests().is_empty() {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("cold-start digestion job reaches LLM");
+
+        let llm_req = llm.requests().into_iter().next().expect("llm request");
+        assert!(
+            llm_req
+                .body
+                .contains("[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]"),
+            "digestion prompt must include injected active schedules: {}",
+            llm_req.body
+        );
+        assert!(
+            llm_req
+                .body
+                .contains("- #42 [pending] 2026-12-15T12:00:00+09:00 (깨우기 2회) 폐루프 점검 — 알파봇 완료 보고 반영"),
+            "digestion prompt must render active schedule row: {}",
+            llm_req.body
+        );
+        assert!(
+            broker
+                .requests()
+                .iter()
+                .any(|req| req.method == "GET" && req.path == "/api/schedules?bot_id=bot-alpha"),
+            "flush_bot_reports must query schedules scoped to bot_id"
+        );
+    }
+
+    #[tokio::test]
+    async fn handle_bot_report_with_redacted_config_preserves_cached_credentials() {
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("[SILENT]"))).await;
+        let llm_url = llm.url("/v1");
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        // Keep coalesce window long enough that we inspect cache immediately without waiting.
+        let engine = engine.with_report_coalesce_ms(5_000);
+        engine.record_turn_config(&test_config(&llm_url));
+
+        let redacted_same_provider = HubBotConfig {
+            provider: "openai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "test-model".to_owned(),
+            base_url: llm_url.clone(),
+            api_key: String::new(),
+            oauth_token: String::new(),
+            decision_api_key: String::new(),
+            ..HubBotConfig::default()
+        };
+        let redacted_other_provider = HubBotConfig {
+            provider: "anthropic".to_owned(),
+            api_key: String::new(),
+            oauth_token: String::new(),
+            decision_api_key: String::new(),
+            ..HubBotConfig::default()
+        };
+        let provider_none = HubBotConfig {
+            provider: "none".to_owned(),
+            api_key: String::new(),
+            oauth_token: String::new(),
+            decision_api_key: String::new(),
+            ..HubBotConfig::default()
+        };
+
+        for (idx, cfg) in [
+            redacted_same_provider,
+            redacted_other_provider,
+            provider_none,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ack = engine
+                .handle_bot_report(BotReportInput {
+                    bot_id: "bot-beta".to_owned(),
+                    bot_name: "베타봇".to_owned(),
+                    text: format!("진행 보고 #{idx}"),
+                    report_message_id: Some(600 + idx as i64),
+                    room_id: Some("direct:bot-beta".to_owned()),
+                    config: Some(cfg),
+                })
+                .await;
+            assert!(ack.accepted);
+            assert!(ack.digested);
+
+            let cached = engine.cached_auth_config().expect(
+                "cached credentials must never be wiped by redacted/none bot-report config",
+            );
+            assert_eq!(cached.provider, "openai");
+            assert_eq!(cached.api_key, TEST_SECRET);
+        }
+
+        let buffered = lock_mutex(&engine.bot_reports);
+        assert_eq!(buffered.len(), 3);
+        assert!(buffered.iter().all(|entry| entry.config.is_none()));
     }
 
     #[test]
