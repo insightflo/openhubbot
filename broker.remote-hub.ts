@@ -3213,7 +3213,84 @@ async function executeAndRecordHubBotRoutine(
   const startedAt = Date.now();
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
-    const outcome = await hubBotEngine.executeRoutineTurn({ config, routine, trigger });
+    let outcome: { status: "ok" | "silent" | "error"; notified: boolean; actions: string[]; summary: string };
+
+    if (hubBotRuntime() === "rust" && deriveHubBotMode(config) === "autonomous") {
+      const routineTimeoutMs = hubBotRustRoutineTimeoutMs();
+      const rustResult = await callRustHubBot<{
+        ok?: unknown;
+        started?: unknown;
+        posted?: unknown;
+        status?: unknown;
+        notified?: unknown;
+        actions?: unknown;
+        summary?: unknown;
+        job_id?: unknown;
+      }>(
+        "POST",
+        "/internal/routine-run",
+        { routine, trigger, config, timeout_ms: routineTimeoutMs },
+        { timeoutMs: routineTimeoutMs },
+      );
+
+      const isRustHandled =
+        rustResult.ok
+        && rustResult.status >= 200
+        && rustResult.status < 300
+        && (rustResult.data?.ok === true || rustResult.data?.started === true);
+
+      const isSafePreExecFallback =
+        (!rustResult.ok && rustResult.status === 0 && !rustResult.error.startsWith("timeout after "))
+        || rustResult.status === 404
+        || rustResult.status === 405
+        || rustResult.status === 501
+        || rustResult.status === 503
+        || (rustResult.ok && rustResult.data?.ok === false && rustResult.data?.started === false);
+
+      if (isRustHandled) {
+        // Case 1: Rust executed (success or post-start error). Never re-run Bun
+        // or re-post to avoid duplicate outreach or duplicate routine reports.
+        const data = rustResult.data;
+        const rawStatus = typeof data.status === "string" ? data.status : "";
+        const status: "ok" | "silent" | "error" =
+          rawStatus === "ok" || rawStatus === "silent" || rawStatus === "error"
+            ? rawStatus
+            : "error";
+        const actions = Array.isArray(data.actions)
+          ? data.actions
+              .filter((entry): entry is string => typeof entry === "string" && entry.trim().length > 0)
+          : [];
+        const summary = typeof data.summary === "string" ? data.summary : "";
+        outcome = {
+          status,
+          notified: Boolean(data.notified),
+          actions,
+          summary,
+        };
+      } else if (isSafePreExecFallback) {
+        // Case 2: Safe pre-execution fallback to Bun — Rust confirmed it never
+        // started LLM/tool execution (unreachable, 404/405/501/503, or started:false).
+        const reason = !rustResult.ok
+          ? rustResult.error
+          : `HTTP ${rustResult.status}${typeof rustResult.data?.summary === "string" && rustResult.data.summary ? ` (${rustResult.data.summary})` : ""}`;
+        console.warn(`[hubbot] rust /internal/routine-run pre-exec fallback to bun for routine #${id}: ${reason}`);
+        outcome = await hubBotEngine.executeRoutineTurn({ config, routine, trigger });
+      } else {
+        // Case 3: In-flight timeout or unknown 5xx — Rust may already have sent
+        // outreach or posted the report; record error without duplicating via Bun.
+        const errorDetail = !rustResult.ok ? rustResult.error : `HTTP ${rustResult.status}`;
+        console.warn(`[hubbot] rust /internal/routine-run aborted without bun retry for routine #${id}: ${errorDetail}`);
+        outcome = {
+          status: "error",
+          notified: false,
+          actions: ["rust_routine_aborted_no_retry"],
+          summary: `Rust 루틴 응답 지연/중단(중복 방지를 위해 재실행 생략): ${errorDetail}`,
+        };
+      }
+    } else {
+      outcome = await hubBotEngine.executeRoutineTurn({ config, routine, trigger });
+    }
+
     const saved = hubBotRoutines.recordRunResult(id, {
       trigger,
       status: outcome.status,
@@ -3958,6 +4035,18 @@ function hubBotRustTimeoutMs(defaultMs: number): number {
   const raw = (process.env.HUBBOT_RUST_TIMEOUT_MS ?? "").trim();
   const configured = raw ? Number(raw) : NaN;
   return clampHubBotRustTimeoutMs(Number.isFinite(configured) ? configured : defaultMs);
+}
+
+/**
+ * Routine-specific Rust sidecar timeout (`HUBBOT_RUST_ROUTINE_TIMEOUT_MS`),
+ * defaulting to 300s and clamped to [30s, 600s] — completely independent of
+ * the interactive `HUBBOT_RUST_TIMEOUT_MS` / 180s cap.
+ */
+function hubBotRustRoutineTimeoutMs(): number {
+  const raw = (process.env.HUBBOT_RUST_ROUTINE_TIMEOUT_MS ?? "").trim();
+  const configured = raw ? Number(raw) : NaN;
+  const value = Number.isFinite(configured) ? configured : 300_000;
+  return Math.min(600_000, Math.max(30_000, Math.round(value)));
 }
 
 function hubBotRustSecretValues(): string[] {

@@ -672,6 +672,66 @@ impl WorkSessionPool {
         self.inner.require_job(id)
     }
 
+    /// Begin a synchronous tracked routine job directly in `running` state.
+    ///
+    /// Unlike [`Self::enqueue`] and [`Self::register_detached`], this records
+    /// the lifecycle row in `hubbot_jobs` (`kind = 'routine'`) without
+    /// spawning a background executor or wiring the pool's completion report
+    /// sink (`📋 [작업 완료]`), because routines own their single `⏰ [루틴]`
+    /// chat post (or `[SILENT]` suppression).
+    pub fn begin_sync_routine_job(
+        &self,
+        mut input: HubBotJobInput,
+    ) -> Result<HubBotJobRecord, JobsError> {
+        input.kind = HubBotJobKind::Routine;
+        validate_input(&input)?;
+        let id = {
+            let conn = self.inner.lock_db();
+            insert_job_row(&conn, &input, HubBotJobStatus::Running, true)?
+        };
+        self.inner.require_job(id)
+    }
+
+    /// Finish a synchronous tracked routine job directly in SQLite without
+    /// calling `settle_job` so the pool's `on_report` chat auto-post callback
+    /// is never triggered.
+    pub fn finish_sync_routine_job(
+        &self,
+        id: i64,
+        ok: bool,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+        reply_message_id: Option<i64>,
+    ) -> Result<HubBotJobRecord, JobsError> {
+        let status = if ok {
+            HubBotJobStatus::Completed
+        } else {
+            HubBotJobStatus::Failed
+        };
+        let finished_at = format_time(Utc::now());
+        {
+            let conn = self.inner.lock_db();
+            let updated = conn.execute(
+                "UPDATE hubbot_jobs
+                 SET status = ?, progress_detail = NULL, result_summary = ?, error = ?,
+                     reply_message_id = ?, finished_at = ?
+                 WHERE id = ?",
+                params![
+                    status.as_str(),
+                    result_summary,
+                    error,
+                    reply_message_id,
+                    finished_at,
+                    id,
+                ],
+            )?;
+            if updated == 0 {
+                return Err(JobsError::NotFound(id));
+            }
+        }
+        self.inner.require_job(id)
+    }
+
     /// Append a follow-up instruction durably and deliver it to the live job
     /// steering channel when the job is queued or running.
     pub fn steer_job(&self, id: i64, message: &str) -> Result<(), JobsError> {
@@ -1766,5 +1826,76 @@ mod tests {
         let settled = pool.work_ledger_summary(3);
         assert!(settled.contains("[완료]"), "{settled}");
         assert!(settled.chars().count() <= 600, "{settled}");
+    }
+
+    #[test]
+    fn sync_routine_job_persists_lifecycle_without_firing_report_sink() {
+        let db = TestDb::new();
+        let (pool, reports) = pool_with_reports(&db, 2);
+
+        let started = pool
+            .begin_sync_routine_job(
+                HubBotJobInput::background("루틴 · 일일 점검", "함대 상태 점검")
+                    .from_room("direct:hubbot")
+                    .requested_by("routine:schedule"),
+            )
+            .expect("begin sync routine job");
+        assert_eq!(started.kind, HubBotJobKind::Routine);
+        assert_eq!(started.status, HubBotJobStatus::Running);
+        assert!(started.started_at.is_some());
+        assert!(started.finished_at.is_none());
+
+        let running_list = pool
+            .list_jobs(Some(HubBotJobStatus::Running), 10)
+            .expect("list running");
+        assert_eq!(running_list.len(), 1);
+        assert_eq!(running_list[0].id, started.id);
+        assert_eq!(running_list[0].kind, HubBotJobKind::Routine);
+
+        let completed = pool
+            .finish_sync_routine_job(started.id, true, Some("정상 완료"), None, Some(321))
+            .expect("finish completed");
+        assert_eq!(completed.kind, HubBotJobKind::Routine);
+        assert_eq!(completed.status, HubBotJobStatus::Completed);
+        assert_eq!(completed.result_summary.as_deref(), Some("정상 완료"));
+        assert_eq!(completed.error, None);
+        assert_eq!(completed.reply_message_id, Some(321));
+        assert!(completed.finished_at.is_some());
+
+        let failed_start = pool
+            .begin_sync_routine_job(HubBotJobInput::background(
+                "루틴 · 실패 케이스",
+                "실패 테스트",
+            ))
+            .expect("begin second routine job");
+        let failed = pool
+            .finish_sync_routine_job(failed_start.id, false, None, Some("LLM timeout"), None)
+            .expect("finish failed");
+        assert_eq!(failed.kind, HubBotJobKind::Routine);
+        assert_eq!(failed.status, HubBotJobStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("LLM timeout"));
+        assert_eq!(failed.reply_message_id, None);
+        assert!(failed.finished_at.is_some());
+
+        let all_jobs = pool.list_jobs(None, 10).expect("list all");
+        assert_eq!(all_jobs.len(), 2);
+        assert!(
+            all_jobs
+                .iter()
+                .all(|job| job.kind == HubBotJobKind::Routine)
+        );
+
+        assert!(
+            matches!(
+                pool.finish_sync_routine_job(999_999, true, None, None, None),
+                Err(JobsError::NotFound(999_999))
+            ),
+            "unknown id must return NotFound"
+        );
+
+        assert!(
+            reports.lock().expect("reports").is_empty(),
+            "sync routine jobs must never trigger report_sink auto-posts"
+        );
     }
 }

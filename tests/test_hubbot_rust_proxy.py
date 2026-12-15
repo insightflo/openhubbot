@@ -175,6 +175,18 @@ class MockRustHubBotServer:
         self.job_seq = 0
         self.turn_status = 200
         self.turn_payload: dict[str, Any] = {"ok": True, "text": "rust sidecar reply"}
+        self.routine_status = 200
+        self.routine_payload: dict[str, Any] = {
+            "ok": True,
+            "started": True,
+            "posted": True,
+            "status": "ok",
+            "notified": True,
+            "actions": ["list_bot_schedules"],
+            "summary": "rust routine summary",
+            "job_id": 101,
+        }
+        self.routine_delay_s = 0.0
         self.lock = threading.Lock()
         outer = self
 
@@ -239,6 +251,16 @@ class MockRustHubBotServer:
 
                 if parsed.path == "/internal/bot-report":
                     self._json(200, {"ok": True})
+                    return
+
+                if parsed.path == "/internal/routine-run":
+                    with outer.lock:
+                        status = outer.routine_status
+                        payload = dict(outer.routine_payload)
+                        delay_s = outer.routine_delay_s
+                    if delay_s > 0:
+                        time.sleep(delay_s)
+                    self._json(status, payload)
                     return
 
                 if parsed.path == "/internal/jobs":
@@ -311,6 +333,7 @@ class HubBotRustProxyTestCase(unittest.TestCase):
             "HUBBOT_RUNTIME",
             "HUBBOT_RUST_URL",
             "HUBBOT_RUST_TIMEOUT_MS",
+            "HUBBOT_RUST_ROUTINE_TIMEOUT_MS",
         ):
             self.env.pop(key, None)
         if self.rust is not None:
@@ -1034,6 +1057,216 @@ class ManualInspectionRegressionTests(HubBotRustProxyTestCase):
         self.assertIn("DevEco Code 배포 점검", joined)
         self.assertIn("Min", joined)
         self.assertIn("task:49", joined)
+
+
+class RustRoutineProxyTests(HubBotRustProxyTestCase):
+    """End-to-end broker -> Rust `/internal/routine-run` proxy & fallback contracts."""
+
+    def _create_routine(
+        self,
+        title: str = "아침 함대 점검",
+        prompt: str = "봇 상태를 점검하고 보고해줘",
+        *,
+        allow_bot_outreach: bool = False,
+    ) -> int:
+        status, payload = self.request(
+            "POST",
+            "/api/hubbot/routines",
+            {
+                "title": title,
+                "prompt": prompt,
+                "schedule_kind": "daily",
+                "time_of_day": "09:00",
+                "notify_policy": "changes_only",
+                "allow_bot_outreach": allow_bot_outreach,
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        return int(payload["routine"]["id"])
+
+    def _routine_reports(self) -> list[dict[str, Any]]:
+        return [
+            message
+            for message in self.messages()
+            if str(message.get("text") or "").startswith("⏰")
+        ]
+
+    def test_sync_and_async_routine_run_proxy_to_rust_without_bun_double_post(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("bun should not run")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_routine()
+
+        # Sync manual run proxies to Rust /internal/routine-run.
+        status, payload = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["run"]["status"], "ok")
+        self.assertTrue(payload["run"]["notified"])
+        self.assertEqual(payload["run"]["actions"], ["list_bot_schedules"])
+        self.assertEqual(payload["run"]["summary"], "rust routine summary")
+
+        rust_calls = self.rust.received("POST", "/internal/routine-run")
+        self.assertEqual(len(rust_calls), 1, rust_calls)
+        body = rust_calls[0]["body"]
+        self.assertEqual(body["routine"]["id"], routine_id)
+        self.assertEqual(body["trigger"], "manual")
+        self.assertEqual(body["config"]["provider"], "ollama")
+        self.assertEqual(body["config"]["base_url"], f"{mock.base_url}/v1")
+        # Default routine timeout is 300_000ms, independent of HUBBOT_RUST_TIMEOUT_MS=3000.
+        self.assertEqual(body["timeout_ms"], 300_000)
+        self.assertEqual(mock.requests, [], "Rust-handled routine must not invoke Bun LLM")
+        self.assertEqual(
+            self._routine_reports(),
+            [],
+            "broker must not double-post when Rust owns the routine report",
+        )
+
+        # Async manual run returns 202 and completes through Rust without Bun fallback.
+        self.rust.routine_payload = {
+            "ok": True,
+            "started": True,
+            "posted": False,
+            "status": "silent",
+            "notified": False,
+            "actions": ["list_tasks"],
+            "summary": "아침 함대 점검 · 변경 사항 없음",
+            "job_id": 102,
+        }
+        status, queued = self.request(
+            "POST",
+            f"/api/hubbot/routines/{routine_id}/run",
+            {"async": True},
+        )
+        self.assertEqual(status, 202, queued)
+        self.assertTrue(queued["queued"])
+        self.assertEqual(queued["routine_id"], routine_id)
+
+        _wait_for(
+            lambda: len(self.rust.received("POST", "/internal/routine-run")) >= 2,
+            timeout=10.0,
+            description="async Rust /internal/routine-run call",
+        )
+        _wait_for(
+            lambda: self.sqlite_one(
+                "SELECT run_count, last_status FROM hubbot_routines WHERE id = ?",
+                (routine_id,),
+            )
+            == (2, "silent"),
+            timeout=10.0,
+            description="async routine run recorded",
+        )
+        self.assertEqual(mock.requests, [], "async Rust routine must not invoke Bun LLM")
+
+        # Invalid status & non-string actions from Rust are sanitized cleanly (Gate 1 Nit #4).
+        self.rust.routine_payload = {
+            "ok": True,
+            "started": True,
+            "posted": False,
+            "status": "unknown_status",
+            "notified": False,
+            "actions": ["list_peers", 42, "", None],
+            "summary": "sanitized payload",
+        }
+        status, sanitized = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(status, 200, sanitized)
+        self.assertEqual(sanitized["run"]["status"], "error")
+        self.assertEqual(sanitized["run"]["actions"], ["list_peers"])
+        self.assertEqual(mock.requests, [])
+
+    def test_pre_execution_rust_failures_fall_back_to_bun_once(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(
+            responses=[
+                _openai_text("Bun 폴백 보고 1 (503)"),
+                _openai_text("Bun 폴백 보고 2 (404)"),
+                _openai_text("Bun 폴백 보고 3 (started=false)"),
+                _openai_text("Bun 폴백 보고 4 (conn refused)"),
+            ]
+        )
+        self.use_mock_llm(mock)
+        routine_id = self._create_routine(title="폴백 점검")
+
+        cases = [
+            ("503", 503, {"ok": False, "error": "service_unavailable"}),
+            ("404", 404, {"ok": False, "error": "not_found"}),
+            (
+                "started=false",
+                200,
+                {
+                    "ok": False,
+                    "started": False,
+                    "posted": False,
+                    "status": "error",
+                    "notified": False,
+                    "actions": [],
+                    "summary": "LLM config unavailable",
+                },
+            ),
+        ]
+        for idx, (label, rust_status, rust_payload) in enumerate(cases, start=1):
+            with self.subTest(case=label):
+                self.rust.routine_status = rust_status
+                self.rust.routine_payload = rust_payload
+                status, payload = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+                self.assertEqual(status, 200, payload)
+                self.assertEqual(payload["run"]["status"], "ok")
+                self.assertTrue(payload["run"]["notified"])
+                self.assertEqual(len(mock.requests), idx)
+                self.assertEqual(len(self._routine_reports()), idx)
+
+        # Case 4: Connection refused (Rust sidecar down).
+        self.rust.close()
+        status, payload = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["run"]["status"], "ok")
+        self.assertTrue(payload["run"]["notified"])
+        self.assertEqual(len(mock.requests), 4)
+        self.assertEqual(len(self._routine_reports()), 4)
+        row = self.sqlite_one(
+            "SELECT run_count FROM hubbot_routines WHERE id = ?",
+            (routine_id,),
+        )
+        self.assertEqual(row[0], 4)
+
+    def test_post_start_error_and_unknown_5xx_never_fall_back_to_bun(self) -> None:
+        self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("bun must not duplicate")])
+        self.use_mock_llm(mock)
+        routine_id = self._create_routine(title="중복 방지 점검")
+
+        # Post-start error (started=true, ok=false) must record error without Bun retry.
+        self.rust.routine_status = 200
+        self.rust.routine_payload = {
+            "ok": False,
+            "started": True,
+            "posted": False,
+            "status": "error",
+            "notified": False,
+            "actions": ["send_message_to_bot:bot-1"],
+            "summary": "LLM timeout after partial outreach",
+            "job_id": 201,
+        }
+        status, post_start = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(status, 200, post_start)
+        self.assertEqual(post_start["run"]["status"], "error")
+        self.assertFalse(post_start["run"]["notified"])
+        self.assertEqual(post_start["run"]["actions"], ["send_message_to_bot:bot-1"])
+        self.assertIn("LLM timeout after partial outreach", post_start["run"]["summary"])
+        self.assertEqual(mock.requests, [], "post-start Rust error must NOT fall back to Bun")
+        self.assertEqual(self._routine_reports(), [])
+
+        # Unknown 5xx (HTTP 500) must record Case 3 no-retry error without Bun fallback.
+        self.rust.routine_status = 500
+        self.rust.routine_payload = {"ok": False, "error": "unexpected panic"}
+        status, server_err = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
+        self.assertEqual(status, 200, server_err)
+        self.assertEqual(server_err["run"]["status"], "error")
+        self.assertFalse(server_err["run"]["notified"])
+        self.assertEqual(server_err["run"]["actions"], ["rust_routine_aborted_no_retry"])
+        self.assertIn("중복 방지를 위해 재실행 생략", server_err["run"]["summary"])
+        self.assertEqual(mock.requests, [], "unknown 5xx must NOT fall back to Bun")
+        self.assertEqual(self._routine_reports(), [])
 
 
 if __name__ == "__main__":

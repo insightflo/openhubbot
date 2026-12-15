@@ -47,6 +47,35 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 
 const MAX_TOOL_ROUNDS: usize = 5;
+const MAX_ROUTINE_TOOL_ROUNDS: usize = 8;
+const HUBBOT_ROUTINE_MAX_OUTREACH: usize = 3;
+const DEFAULT_ROUTINE_TIMEOUT_MS: u64 = 300_000;
+const ROUTINE_DEADLINE_SAFETY_MARGIN_MS: u64 = 10_000;
+const MIN_ROUTINE_INTERNAL_BUDGET_MS: u64 = 15_000;
+/// Phase 1 unattended routine read-only allowlist (a stricter subset of Bun's
+/// routine toolset: `create_and_assign_task` and mission tools remain blocked
+/// in Phase 1; TODO: evaluate Phase 2 parity).
+const ROUTINE_READ_TOOLS: &[&str] = &[
+    "list_peers",
+    "list_tasks",
+    "list_pending_approvals",
+    "list_memories",
+    "list_routines",
+    "list_rooms",
+    "read_room_messages",
+    "search_messages",
+    "fleet_health_audit",
+    "ops_self_audit",
+    "create_decision_card",
+    "list_bot_schedules",
+];
+/// Phase 1 unattended routine outreach allowlist (enabled only when
+/// `routine.allow_bot_outreach == true`; still a stricter subset of Bun).
+const ROUTINE_OUTREACH_TOOLS: &[&str] = &[
+    "send_message_to_bot",
+    "upsert_bot_schedule",
+    "update_bot_schedule_status",
+];
 const MAX_HISTORY_MESSAGES: usize = 24;
 const HISTORY_USER_COALESCE_WINDOW_MS: u64 = 20_000;
 const HISTORY_USER_COALESCE_MAX_FRAGMENTS: usize = 6;
@@ -226,6 +255,48 @@ pub struct BotReportInput {
 pub struct BotReportAck {
     pub accepted: bool,
     pub digested: bool,
+}
+
+fn default_routine_trigger() -> String {
+    "schedule".to_owned()
+}
+
+/// Scheduled or manual routine execution payload proxied by the Bun broker.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RoutineRunRequest {
+    pub routine: Value,
+    #[serde(default = "default_routine_trigger")]
+    pub trigger: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<HubBotConfig>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+}
+
+impl Default for RoutineRunRequest {
+    fn default() -> Self {
+        Self {
+            routine: Value::Null,
+            trigger: default_routine_trigger(),
+            config: None,
+            timeout_ms: None,
+        }
+    }
+}
+
+/// Outcome returned by the Rust sidecar for one routine run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutineRunResponse {
+    pub ok: bool,
+    pub started: bool,
+    pub posted: bool,
+    pub status: String,
+    pub notified: bool,
+    pub actions: Vec<String>,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
 }
 
 /// Per-bot coalescing state for bot-report digestion.
@@ -1475,6 +1546,401 @@ impl HubBotEngine {
             || !config.oauth_token.trim().is_empty()
             || !config.decision_api_key.trim().is_empty();
         has_credentials.then_some(config)
+    }
+
+    /// Execute one scheduled or manual autonomous routine tick.
+    ///
+    /// Enforces the Phase 1 unattended routine allowlist (a stricter subset of
+    /// Bun's routine toolset: blocking `create_and_assign_task`, mission tools,
+    /// `broadcast_message`, and all destructive mutations; TODO: Phase 2 parity),
+    /// tracks lifecycle in `hubbot_jobs` (`kind = 'routine'`) without firing the
+    /// pool's `📋 [작업 완료]` report sink, enforces an internal deadline below
+    /// the broker timeout, and posts at most one `⏰ **[루틴 · ...]**` report.
+    pub async fn execute_routine_turn(&self, request: RoutineRunRequest) -> RoutineRunResponse {
+        let budget_ms = request
+            .timeout_ms
+            .unwrap_or(DEFAULT_ROUTINE_TIMEOUT_MS)
+            .saturating_sub(ROUTINE_DEADLINE_SAFETY_MARGIN_MS)
+            .max(MIN_ROUTINE_INTERNAL_BUDGET_MS);
+        self.execute_routine_turn_with_budget(request, Duration::from_millis(budget_ms))
+            .await
+    }
+
+    async fn execute_routine_turn_with_budget(
+        &self,
+        mut request: RoutineRunRequest,
+        budget: Duration,
+    ) -> RoutineRunResponse {
+        let incoming_config = request.config.take();
+        if let Some(cfg) = incoming_config.as_ref()
+            && cfg.canonical_provider() != "none"
+            && config_has_credentials(cfg)
+        {
+            self.record_turn_config(cfg);
+        }
+
+        let active_config = match incoming_config {
+            Some(cfg) if cfg.canonical_provider() != "none" => {
+                if config_has_credentials(&cfg) {
+                    Some(cfg)
+                } else if let Some(cached) = self.cached_auth_config() {
+                    let merged = cfg.overlay_cached_credentials(&cached);
+                    if config_has_credentials(&merged)
+                        || HubBotLlmClient::from_config(&merged).is_ok()
+                    {
+                        Some(merged)
+                    } else {
+                        self.resolve_digestion_config().await
+                    }
+                } else if HubBotLlmClient::from_config(&cfg).is_ok() {
+                    Some(cfg)
+                } else {
+                    self.resolve_digestion_config().await
+                }
+            }
+            _ => self.resolve_digestion_config().await,
+        };
+
+        let Some(llm) = active_config
+            .as_ref()
+            .and_then(|cfg| HubBotLlmClient::from_config(cfg).ok())
+        else {
+            return RoutineRunResponse {
+                ok: false,
+                started: false,
+                posted: false,
+                status: "error".to_owned(),
+                notified: false,
+                actions: Vec::new(),
+                summary: "LLM config unavailable".to_owned(),
+                job_id: None,
+            };
+        };
+
+        let meta = RoutineMeta::from_request(&request);
+        let job_prompt = if meta.prompt.is_empty() {
+            meta.title.clone()
+        } else {
+            meta.prompt.clone()
+        };
+        let job_input = HubBotJobInput::background(
+            format!("루틴 · {}", clip_chars(&meta.title, 80)),
+            job_prompt,
+        )
+        .from_room(HUBBOT_ROOM_ID)
+        .requested_by(format!("routine:{}", meta.trigger))
+        .allowing_safe_outreach(meta.allow_bot_outreach);
+        let job_id = self
+            .pool
+            .begin_sync_routine_job(job_input)
+            .ok()
+            .map(|job| job.id);
+        let mut job_guard = SyncRoutineJobGuard::new(self.pool.clone(), job_id);
+
+        let context = self.broker.fetch_context().await.unwrap_or_default();
+        let peers = parse_peer_infos(&context.peers);
+        let routine_tools = routine_tool_definitions(meta.allow_bot_outreach);
+        let system_prompt = build_routine_system_prompt(&meta, &context, &peers);
+        let user_message = build_routine_user_message(&meta, &context, &peers);
+        let mut messages = vec![
+            LlmMessage::system(system_prompt),
+            LlmMessage::user(user_message),
+        ];
+
+        let mut actions: Vec<String> = Vec::new();
+        let cancellation = CancellationToken::new();
+
+        let loop_result = tokio::time::timeout(budget, async {
+            let mut outreach_count: usize = 0;
+            let mut final_text = String::new();
+            let mut exhausted_tool_rounds = true;
+
+            for round in 0..MAX_ROUTINE_TOOL_ROUNDS {
+                if round >= 1 {
+                    compact_prior_tool_results(
+                        &mut messages,
+                        KEEP_RECENT_TOOL_RESULT_MESSAGES,
+                        MAX_OLD_TOOL_RESULT_CHARS,
+                    );
+                }
+                let response = complete_with_transient_retry(
+                    &llm,
+                    &messages,
+                    &routine_tools,
+                    &cancellation,
+                    "routine-tool-round",
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+
+                if response.tool_calls.is_empty() {
+                    final_text = response.text;
+                    exhausted_tool_rounds = false;
+                    break;
+                }
+
+                let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
+                let mut tool_results: Vec<LlmToolResult> = Vec::with_capacity(round_calls.len());
+
+                for call in &round_calls {
+                    let tool_name = call.name.trim();
+                    if !is_routine_tool_allowed(tool_name, meta.allow_bot_outreach) {
+                        tool_results.push(LlmToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: json!({
+                                "ok": false,
+                                "error": format!(
+                                    "도구 '{tool_name}'은(는) 무인 루틴 실행에서 허용되지 않습니다."
+                                ),
+                            })
+                            .to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+
+                    let action = match parse_tool_call(tool_name, &call.arguments) {
+                        Ok(action) => action,
+                        Err(error) => {
+                            tool_results.push(LlmToolResult {
+                                call_id: call.id.clone(),
+                                tool_name: call.name.clone(),
+                                content: json!({
+                                    "ok": false,
+                                    "error": format!("도구 인자 오류: {error}"),
+                                })
+                                .to_string(),
+                                is_error: true,
+                            });
+                            continue;
+                        }
+                    };
+
+                    if !is_routine_tool_allowed(action.tool_name(), meta.allow_bot_outreach) {
+                        tool_results.push(LlmToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: json!({
+                                "ok": false,
+                                "error": format!(
+                                    "도구 '{}'은(는) 무인 루틴 실행에서 허용되지 않습니다.",
+                                    action.tool_name()
+                                ),
+                            })
+                            .to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+
+                    if matches!(action, HubBotAction::SendMessageToBot { .. })
+                        && outreach_count >= HUBBOT_ROUTINE_MAX_OUTREACH
+                    {
+                        tool_results.push(LlmToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: json!({
+                                "ok": false,
+                                "error": format!(
+                                    "루틴 1회 실행당 봇 메시지는 최대 {HUBBOT_ROUTINE_MAX_OUTREACH}건입니다."
+                                ),
+                            })
+                            .to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+
+                    let decision = evaluate_action(
+                        &action,
+                        &peers,
+                        false,
+                        true,
+                        true,
+                        meta.allow_bot_outreach,
+                    );
+                    if decision != DECISION_ALLOW {
+                        tool_results.push(LlmToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: json!({
+                                "ok": false,
+                                "error": denial_message(&action, &peers),
+                            })
+                            .to_string(),
+                            is_error: true,
+                        });
+                        continue;
+                    }
+
+                    let result = execute_broker_action_with_jobs(
+                        &action,
+                        &self.broker,
+                        &context,
+                        "hubbot",
+                        None,
+                    )
+                    .await;
+                    if result.ok {
+                        actions.push(routine_action_key(&action));
+                        if matches!(action, HubBotAction::SendMessageToBot { .. }) {
+                            outreach_count = outreach_count.saturating_add(1);
+                        }
+                    }
+                    let rendered = format_tool_result_for_llm(action.tool_name(), &result);
+                    tool_results.push(LlmToolResult {
+                        call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: rendered,
+                        is_error: !result.ok,
+                    });
+                }
+
+                messages.push(LlmMessage::assistant_tool_calls(
+                    response.text.clone(),
+                    round_calls,
+                ));
+                messages.push(LlmMessage::tool_results(tool_results));
+            }
+
+            if exhausted_tool_rounds && final_text.trim().is_empty() {
+                messages.push(LlmMessage::user(
+                    "도구 조회와 조치가 완료되었습니다. 위 실행 결과를 바탕으로 추가 도구 호출 없이 간결한 최종 보고를 작성하세요. 변경 사항이 없으면 [SILENT]만 출력하세요.",
+                ));
+                let synth = complete_with_transient_retry(
+                    &llm,
+                    &messages,
+                    &[],
+                    &cancellation,
+                    "routine-final-summary",
+                )
+                .await
+                .map_err(|error| error.to_string())?;
+                final_text = synth.text;
+            }
+
+            Ok::<String, String>(final_text)
+        })
+        .await;
+
+        let raw_text = match loop_result {
+            Ok(Ok(text)) => text,
+            Ok(Err(error)) => {
+                let summary = clip_chars(&error, 400);
+                job_guard.finish(false, None, Some(&summary), None);
+                return RoutineRunResponse {
+                    ok: false,
+                    started: true,
+                    posted: false,
+                    status: "error".to_owned(),
+                    notified: false,
+                    actions,
+                    summary,
+                    job_id,
+                };
+            }
+            Err(_) => {
+                cancellation.cancel();
+                let summary = clip_chars(
+                    &format!(
+                        "routine internal deadline exceeded after {}ms",
+                        budget.as_millis()
+                    ),
+                    400,
+                );
+                job_guard.finish(false, None, Some(&summary), None);
+                return RoutineRunResponse {
+                    ok: false,
+                    started: true,
+                    posted: false,
+                    status: "error".to_owned(),
+                    notified: false,
+                    actions,
+                    summary,
+                    job_id,
+                };
+            }
+        };
+
+        let cleaned = clean_routine_reply(&raw_text);
+        let is_silent =
+            cleaned.is_empty() || cleaned.eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER);
+
+        if is_silent && meta.notify_policy != "always" {
+            let summary = clip_chars(&format!("{} · 변경 사항 없음", meta.title), 400);
+            job_guard.finish(true, Some(&summary), None, None);
+            return RoutineRunResponse {
+                ok: true,
+                started: true,
+                posted: false,
+                status: "silent".to_owned(),
+                notified: false,
+                actions,
+                summary,
+                job_id,
+            };
+        }
+
+        let body = if is_silent {
+            if actions.is_empty() {
+                format!("변경 사항 없음 ({} 정기 점검 완료)", meta.title)
+            } else {
+                let preview = actions
+                    .iter()
+                    .take(4)
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!(
+                    "변경 사항 없음 ({} 정기 점검 완료) · 실행: {preview}",
+                    meta.title
+                )
+            }
+        } else {
+            cleaned
+        };
+
+        let post_text = format!(
+            "⏰ **[루틴 · {}]**\n\n{}",
+            clip_chars(&meta.title, 80),
+            body
+        );
+        let (posted, reply_message_id) = match self
+            .broker
+            .post_hubbot_message(&post_text, Some(HUBBOT_ROOM_ID), None, None)
+            .await
+        {
+            Ok(resp) => {
+                let msg_id = if resp.ok && resp.message_id > 0 {
+                    Some(resp.message_id)
+                } else {
+                    None
+                };
+                (resp.ok, msg_id)
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    routine_id = meta.id,
+                    "failed to post routine report"
+                );
+                (false, None)
+            }
+        };
+
+        let summary = clip_chars(&body, 400);
+        job_guard.finish(true, Some(&summary), None, reply_message_id);
+        RoutineRunResponse {
+            ok: true,
+            started: true,
+            posted,
+            status: "ok".to_owned(),
+            notified: posted,
+            actions,
+            summary,
+            job_id,
+        }
     }
 
     /// Enqueue one background job using a fresh broker context when possible.
@@ -4217,6 +4683,332 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
             }
         })
         .collect()
+}
+
+fn config_has_credentials(cfg: &HubBotConfig) -> bool {
+    !cfg.api_key.trim().is_empty()
+        || !cfg.oauth_token.trim().is_empty()
+        || !cfg.decision_api_key.trim().is_empty()
+}
+
+/// Strict Phase 1 routine tool allowlist (a stricter subset of Bun's routine
+/// toolset: `create_and_assign_task` and mission tools remain blocked in
+/// Phase 1; TODO: evaluate Phase 2 parity).
+fn is_routine_tool_allowed(tool_name: &str, allow_bot_outreach: bool) -> bool {
+    let trimmed = tool_name.trim();
+    if ROUTINE_READ_TOOLS.contains(&trimmed) {
+        return true;
+    }
+    allow_bot_outreach && ROUTINE_OUTREACH_TOOLS.contains(&trimmed)
+}
+
+fn routine_tool_definitions(allow_bot_outreach: bool) -> Vec<LlmToolDef> {
+    hubbot_tool_definitions()
+        .into_iter()
+        .filter(|def| is_routine_tool_allowed(&def.name, allow_bot_outreach))
+        .collect()
+}
+
+fn routine_action_key(action: &HubBotAction) -> String {
+    match action {
+        HubBotAction::SendMessageToBot { bot_id, .. } => {
+            format!("send_message_to_bot:{bot_id}")
+        }
+        HubBotAction::UpsertBotSchedule {
+            id, bot_id, title, ..
+        } => {
+            let suffix = id
+                .map(|value| value.to_string())
+                .unwrap_or_else(|| title.clone());
+            format!("upsert_bot_schedule:{bot_id}:{suffix}")
+        }
+        HubBotAction::UpdateBotScheduleStatus { id, .. } => {
+            format!("update_bot_schedule_status:{id}")
+        }
+        other => other.tool_name().to_owned(),
+    }
+}
+
+/// Strip ```` ```hubbot-card ... ``` ```` fenced blocks and `[선택지]` menus so
+/// routine reports remain plain prose.
+fn clean_routine_reply(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("```hubbot-card") {
+        cleaned.push_str(&rest[..start]);
+        let after_open = &rest[start + "```hubbot-card".len()..];
+        if let Some(end) = after_open.find("```") {
+            rest = &after_open[end + 3..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+    let without_choices = cleaned.split("[선택지]").next().unwrap_or(&cleaned);
+    strip_trailing_choice_blocks(without_choices)
+        .trim()
+        .to_owned()
+}
+
+struct RoutineMeta {
+    id: i64,
+    title: String,
+    prompt: String,
+    notify_policy: String,
+    allow_bot_outreach: bool,
+    last_summary: String,
+    trigger: String,
+}
+
+impl RoutineMeta {
+    fn from_request(request: &RoutineRunRequest) -> Self {
+        let routine = &request.routine;
+        let id = routine.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let title = routine
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("예약 루틴")
+            .to_owned();
+        let prompt = routine
+            .get("prompt")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let notify_policy = routine
+            .get("notify_policy")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("changes_only")
+            .to_owned();
+        let allow_bot_outreach = routine
+            .get("allow_bot_outreach")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let last_summary = routine
+            .get("last_summary")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("")
+            .to_owned();
+        let trigger = if request.trigger.trim().is_empty() {
+            "schedule".to_owned()
+        } else {
+            request.trigger.trim().to_owned()
+        };
+        Self {
+            id,
+            title,
+            prompt,
+            notify_policy,
+            allow_bot_outreach,
+            last_summary,
+            trigger,
+        }
+    }
+}
+
+/// Ensures a tracked synchronous routine job row is never left stuck in
+/// `running` even if the routine execution future is aborted or dropped.
+struct SyncRoutineJobGuard {
+    pool: WorkSessionPool,
+    job_id: Option<i64>,
+}
+
+impl SyncRoutineJobGuard {
+    fn new(pool: WorkSessionPool, job_id: Option<i64>) -> Self {
+        Self { pool, job_id }
+    }
+
+    fn finish(
+        &mut self,
+        ok: bool,
+        result_summary: Option<&str>,
+        error: Option<&str>,
+        reply_message_id: Option<i64>,
+    ) {
+        if let Some(id) = self.job_id.take()
+            && let Err(err) =
+                self.pool
+                    .finish_sync_routine_job(id, ok, result_summary, error, reply_message_id)
+        {
+            tracing::warn!(job_id = id, error = %err, "failed to finish sync routine job");
+        }
+    }
+}
+
+impl Drop for SyncRoutineJobGuard {
+    fn drop(&mut self) {
+        if let Some(id) = self.job_id.take() {
+            let _ = self.pool.finish_sync_routine_job(
+                id,
+                false,
+                None,
+                Some("routine execution aborted before completion"),
+                None,
+            );
+        }
+    }
+}
+
+fn build_routine_system_prompt(
+    meta: &RoutineMeta,
+    context: &BrokerContext,
+    peers: &[PeerInfo],
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+    let current_time = context.formatted_current_time_block();
+    if !current_time.trim().is_empty() {
+        sections.push(current_time);
+    }
+    sections.push(
+        "당신은 peers 브릿지 허브의 내장 운영 비서 '허브봇'입니다.\n지금은 사용자 채팅이 아니라 예약된 자동 루틴 실행입니다. 짧고 실행 중심적인 한국어 보고를 작성하세요."
+            .to_owned(),
+    );
+    let allow_outreach_label = if meta.allow_bot_outreach {
+        "허용"
+    } else {
+        "금지"
+    };
+    let last_summary_label = if meta.last_summary.is_empty() {
+        "없음".to_owned()
+    } else {
+        clip_chars(&meta.last_summary, 400)
+    };
+    sections.push(format!(
+        "[루틴 #{}] {}\n• 트리거: {}\n• 알림 정책: {} · 봇 자동 실행: {}\n• 최근 실행 요약: {}",
+        meta.id,
+        meta.title,
+        meta.trigger,
+        meta.notify_policy,
+        allow_outreach_label,
+        last_summary_label,
+    ));
+
+    let core_ops = crate::guidelines::build_hubbot_core_ops_prompt();
+    if !core_ops.trim().is_empty() {
+        sections.push(core_ops);
+    }
+
+    let summary = fleet_summary(peers);
+    if !summary.trim().is_empty() {
+        sections.push(format!("[현재 함대 요약]\n{summary}"));
+    }
+    let (agent_lines, host_lines) = peer_prompt_lines(peers);
+    if !agent_lines.trim().is_empty() {
+        sections.push(format!("[에이전트 봇]\n{agent_lines}"));
+    }
+    if !host_lines.trim().is_empty() {
+        sections.push(format!("[서버·호스트]\n{host_lines}"));
+    }
+
+    let bot_schedules = format_bot_schedules_context_block(&context.schedules, peers);
+    if !bot_schedules.trim().is_empty() {
+        sections.push(bot_schedules);
+    }
+
+    let query = format!("{} {}", meta.title, meta.prompt);
+    let memories =
+        render_memories_for_query(&context.memories, &context.dossiers, &query, now_ms());
+    if !memories.trim().is_empty() {
+        sections.push(memories);
+    }
+
+    let outreach_rule = if meta.allow_bot_outreach {
+        format!(
+            "• 봇 자동 실행(실행당 최대 {HUBBOT_ROUTINE_MAX_OUTREACH}건 메시지): {}",
+            ROUTINE_OUTREACH_TOOLS.join(", ")
+        )
+    } else {
+        "• 봇 자동 실행: 금지됨 (읽기 도구만 사용)".to_owned()
+    };
+    sections.push(format!(
+        "[허용되는 도구 — Phase 1 무인 루틴 엄격 허용 목록]\n• 읽기 전용: {}\n{}\n• 금지: broadcast_message, delete_*, 루틴 생성/수정/삭제/재실행, 업무 생성/수정/재배정, 미션 도구, 방 삭제, 허브 설정 변경, 공유 기억 저장, 백그라운드 작업 시작/조작",
+        ROUTINE_READ_TOOLS.join(", "),
+        outreach_rule,
+    ));
+
+    let notify_rule = if meta.notify_policy == "always" {
+        "• 이 루틴은 항상 보고합니다. 변화가 없으면 '변경 사항 없음' 한 줄로만 답하세요."
+    } else {
+        "• 보고할 변화가 없으면 `[SILENT]` 한 줄만 답하세요 (채팅에 게시되지 않습니다)."
+    };
+    sections.push(format!(
+        "[규칙]\n• 새롭고 의미 있는 변화나 조치가 있을 때만 1~4문장으로 간결하게 보고하세요.\n• 지난 실행에서 이미 보고한 내용을 반복하지 마세요.\n{notify_rule}\n• ```hubbot-card 코드블록과 [선택지]는 절대 쓰지 마세요. 루틴 지시에 표 형식이 명시된 경우에만 간결한 마크다운 표 1개를 허용합니다."
+    ));
+
+    sections.join("\n\n")
+}
+
+fn build_routine_user_message(
+    meta: &RoutineMeta,
+    context: &BrokerContext,
+    peers: &[PeerInfo],
+) -> String {
+    let mut lines = vec![
+        "[지금 실행할 루틴]".to_owned(),
+        format!("제목: {}", meta.title),
+        format!("지시: {}", meta.prompt),
+    ];
+    if !meta.last_summary.is_empty() {
+        lines.push(format!(
+            "이전 실행 요약: {}",
+            clip_chars(&meta.last_summary, 400)
+        ));
+    }
+
+    let active_tasks: Vec<&Value> = context
+        .tasks
+        .iter()
+        .filter(|task| {
+            task.get("status")
+                .and_then(Value::as_str)
+                .map(|s| !s.eq_ignore_ascii_case("done"))
+                .unwrap_or(true)
+        })
+        .take(12)
+        .collect();
+    lines.push(String::new());
+    lines.push("[진행 중 업무]".to_owned());
+    if active_tasks.is_empty() {
+        lines.push("• 없음".to_owned());
+    } else {
+        for task in active_tasks {
+            let id = task.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let status = task.get("status").and_then(Value::as_str).unwrap_or("open");
+            let title = task
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("(제목 없음)");
+            lines.push(format!("• #{id} [{status}] {}", clip_chars(title, 70)));
+        }
+    }
+
+    let pending_block =
+        format_pending_approvals_context_block(&context.pending_approvals, peers, &context.rooms);
+    if !pending_block.trim().is_empty() {
+        lines.push(String::new());
+        lines.push(pending_block);
+    }
+
+    lines.push(String::new());
+    lines.push(
+        "위 상태를 근거로 루틴 지시를 수행하세요. 읽기 도구로 필요한 사실을 확인하고,".to_owned(),
+    );
+    if meta.allow_bot_outreach {
+        lines.push("필요하면 허용된 일정 갱신·봇 진행 독려 도구만 사용해 조치하세요.".to_owned());
+    } else {
+        lines.push("봇에게 작업을 보내지 말고 상태 보고만 작성하세요.".to_owned());
+    }
+    lines.push(
+        "마지막 답변은 대표님께 그대로 전달되는 짧은 보고문입니다. 보고할 것이 없으면 [SILENT]만 출력하세요."
+            .to_owned(),
+    );
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -8237,5 +9029,610 @@ mod tests {
         })
         .await
         .expect("work session completes after being released");
+    }
+
+    fn routine_fixture(
+        id: i64,
+        title: &str,
+        prompt: &str,
+        notify_policy: &str,
+        allow_bot_outreach: bool,
+    ) -> Value {
+        json!({
+            "id": id,
+            "title": title,
+            "prompt": prompt,
+            "notify_policy": notify_policy,
+            "allow_bot_outreach": allow_bot_outreach,
+            "timezone": "Asia/Seoul",
+            "last_summary": "",
+        })
+    }
+
+    #[tokio::test]
+    async fn routine_read_only_allows_list_schedules_and_blocks_outreach_and_destructive_tools() {
+        // Phase 1 allowlist is a stricter subset of Bun (blocks create_and_assign_task,
+        // mission tools, broadcast_message, delete_bot_schedule, etc.).
+        let read_only_defs: HashSet<String> = routine_tool_definitions(false)
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(read_only_defs.contains("list_bot_schedules"));
+        for blocked in [
+            "upsert_bot_schedule",
+            "update_bot_schedule_status",
+            "send_message_to_bot",
+            "broadcast_message",
+            "delete_bot_schedule",
+            "create_and_assign_task",
+            "delete_routine",
+            "update_hub_settings",
+            "start_background_job",
+        ] {
+            assert!(
+                !read_only_defs.contains(blocked),
+                "read-only routine tool definitions must exclude {blocked}"
+            );
+        }
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let llm_step = Arc::clone(&step);
+        let llm = MockHttpServer::start(move |_| {
+            let current = llm_step.fetch_add(1, Ordering::SeqCst);
+            if current == 0 {
+                (
+                    200,
+                    openai_response_tool(&[
+                        ("list_bot_schedules", json!({})),
+                        (
+                            "upsert_bot_schedule",
+                            json!({
+                                "bot_id": "bot-1",
+                                "theme": "점검",
+                                "title": "차단돼야 함",
+                                "why": "읽기 전용 테스트",
+                                "scheduled_at": "2026-12-16T09:00:00+09:00"
+                            }),
+                        ),
+                        (
+                            "update_bot_schedule_status",
+                            json!({"id": 7, "status": "done"}),
+                        ),
+                        (
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-1", "text": "진행 상황 알려줘"}),
+                        ),
+                        (
+                            "broadcast_message",
+                            json!({"text": "전체 공지", "target": "online_bots"}),
+                        ),
+                        ("delete_bot_schedule", json!({"id": 7})),
+                    ]),
+                )
+            } else {
+                (200, openai_response_text("일정 1건 확인 완료."))
+            }
+        })
+        .await;
+
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [{"id": "bot-1", "name": "Alpha", "kind": "agent", "status": "online"}],
+                        "schedules": [],
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+                (200, json!({"ok": true, "schedules": [{"id": 7, "title": "기존 일정"}]}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 501}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    1,
+                    "읽기 전용 점검",
+                    "일정만 확인해줘",
+                    "changes_only",
+                    false,
+                ),
+                trigger: "schedule".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(resp.ok, "{resp:?}");
+        assert!(resp.started);
+        assert!(resp.posted);
+        assert!(resp.notified);
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.actions, vec!["list_bot_schedules".to_owned()]);
+
+        let broker_reqs = broker.requests();
+        assert!(
+            broker_reqs
+                .iter()
+                .any(|req| req.method == "GET" && req.path.starts_with("/api/schedules")),
+            "allowed list_bot_schedules must hit broker"
+        );
+        for req in &broker_reqs {
+            assert!(
+                !(req.method == "POST" && req.path == "/api/schedules"),
+                "upsert_bot_schedule must be blocked in read-only routine"
+            );
+            assert!(
+                !(req.method == "PATCH" && req.path.starts_with("/api/schedules")),
+                "update_bot_schedule_status must be blocked in read-only routine"
+            );
+            assert!(
+                !(req.method == "DELETE" && req.path.starts_with("/api/schedules")),
+                "delete_bot_schedule must be blocked in read-only routine"
+            );
+            assert!(
+                !(req.method == "POST" && req.path == "/api/messages"),
+                "send_message_to_bot / broadcast_message must be blocked in read-only routine"
+            );
+        }
+
+        // Verify the second LLM request received tool-error JSON for blocked tools.
+        let llm_reqs = llm.requests();
+        assert_eq!(llm_reqs.len(), 2);
+        assert!(
+            llm_reqs[1].body.contains("허용되지 않습니다"),
+            "blocked tool calls must receive clear error feedback: {}",
+            llm_reqs[1].body
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_outreach_allows_schedules_and_caps_bot_messages_at_three_while_blocking_destructive()
+     {
+        let outreach_defs: HashSet<String> = routine_tool_definitions(true)
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        for allowed in [
+            "list_bot_schedules",
+            "upsert_bot_schedule",
+            "update_bot_schedule_status",
+            "send_message_to_bot",
+        ] {
+            assert!(outreach_defs.contains(allowed), "missing {allowed}");
+        }
+        for blocked in [
+            "broadcast_message",
+            "delete_bot_schedule",
+            "create_and_assign_task",
+            "delete_routine",
+        ] {
+            assert!(
+                !outreach_defs.contains(blocked),
+                "Phase 1 stricter subset must still block {blocked}"
+            );
+        }
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let llm_step = Arc::clone(&step);
+        let llm = MockHttpServer::start(move |_| {
+            let current = llm_step.fetch_add(1, Ordering::SeqCst);
+            if current == 0 {
+                (
+                    200,
+                    openai_response_tool(&[
+                        ("list_bot_schedules", json!({})),
+                        (
+                            "upsert_bot_schedule",
+                            json!({
+                                "bot_id": "bot-1",
+                                "theme": "해커톤",
+                                "title": "제출 확인",
+                                "why": "마감 체크",
+                                "scheduled_at": "2026-12-16T09:00:00+09:00"
+                            }),
+                        ),
+                        (
+                            "update_bot_schedule_status",
+                            json!({"id": 7, "status": "done", "details": "완료됨"}),
+                        ),
+                        (
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-1", "text": "첫 번째 점검 요청"}),
+                        ),
+                        (
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-2", "text": "두 번째 점검 요청"}),
+                        ),
+                        (
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-3", "text": "세 번째 점검 요청"}),
+                        ),
+                        // 4th outreach call MUST be rejected by HUBBOT_ROUTINE_MAX_OUTREACH = 3.
+                        (
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-4", "text": "네 번째 차단 요청"}),
+                        ),
+                        // Strictly blocked even when allow_bot_outreach == true.
+                        (
+                            "broadcast_message",
+                            json!({"text": "금지 공지", "target": "online_bots"}),
+                        ),
+                        ("delete_bot_schedule", json!({"id": 7})),
+                    ]),
+                )
+            } else {
+                (200, openai_response_text("일정 갱신 및 3대 독려 완료."))
+            }
+        })
+        .await;
+
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": [
+                            {"id": "bot-1", "name": "Alpha", "kind": "agent", "status": "online"},
+                            {"id": "bot-2", "name": "Beta", "kind": "agent", "status": "online"},
+                            {"id": "bot-3", "name": "Gamma", "kind": "agent", "status": "online"},
+                            {"id": "bot-4", "name": "Delta", "kind": "agent", "status": "online"}
+                        ],
+                        "schedules": [],
+                    }),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+                (200, json!({"ok": true, "schedules": []}))
+            } else if request.method == "POST" && request.path == "/api/schedules" {
+                (
+                    200,
+                    json!({"ok": true, "schedule": {"id": 12, "title": "제출 확인"}}),
+                )
+            } else if request.method == "PATCH" && request.path == "/api/schedules/7" {
+                (
+                    200,
+                    json!({"ok": true, "schedule": {"id": 7, "status": "done"}}),
+                )
+            } else if request.method == "POST" && request.path == "/api/messages" {
+                (200, json!({"ok": true, "id": 99}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 502}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    2,
+                    "진행 독려 루틴",
+                    "일정 정리 후 봇 독려",
+                    "changes_only",
+                    true,
+                ),
+                trigger: "manual".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(resp.ok, "{resp:?}");
+        assert!(resp.started);
+        assert!(resp.posted);
+        assert_eq!(resp.status, "ok");
+        assert_eq!(
+            resp.actions,
+            vec![
+                "list_bot_schedules".to_owned(),
+                "upsert_bot_schedule:bot-1:제출 확인".to_owned(),
+                "update_bot_schedule_status:7".to_owned(),
+                "send_message_to_bot:bot-1".to_owned(),
+                "send_message_to_bot:bot-2".to_owned(),
+                "send_message_to_bot:bot-3".to_owned(),
+            ]
+        );
+
+        let broker_reqs = broker.requests();
+        let message_posts: Vec<_> = broker_reqs
+            .iter()
+            .filter(|req| req.method == "POST" && req.path == "/api/messages")
+            .collect();
+        assert_eq!(
+            message_posts.len(),
+            3,
+            "send_message_to_bot must be capped at 3 and broadcast_message blocked: {message_posts:?}"
+        );
+        assert!(
+            message_posts.iter().all(|req| !req.body.contains("bot-4")),
+            "4th outreach recipient bot-4 must never be messaged"
+        );
+        assert!(
+            broker_reqs
+                .iter()
+                .all(|req| !(req.method == "DELETE" && req.path.starts_with("/api/schedules"))),
+            "delete_bot_schedule must never reach broker"
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_runs_eight_tool_rounds_then_final_toolless_summary_and_posts_once() {
+        let round_counter = Arc::new(AtomicUsize::new(0));
+        let llm_counter = Arc::clone(&round_counter);
+        let llm = MockHttpServer::start(move |_| {
+            let round = llm_counter.fetch_add(1, Ordering::SeqCst);
+            if round < MAX_ROUTINE_TOOL_ROUNDS {
+                (
+                    200,
+                    openai_response_tool(&[("list_tasks", json!({"limit": round + 1}))]),
+                )
+            } else {
+                (
+                    200,
+                    openai_response_text("8라운드 점검 완료: 모든 업무 정상."),
+                )
+            }
+        })
+        .await;
+
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": [], "tasks": []}))
+            } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+                (
+                    200,
+                    json!({"tasks": [], "counts": {}, "auto_task_enabled": false}),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 777}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let report_count = Arc::new(AtomicUsize::new(0));
+        let report_counter = Arc::clone(&report_count);
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 2, move |_| {
+            report_counter.fetch_add(1, Ordering::SeqCst);
+        })
+        .expect("pool");
+        let engine = HubBotEngine::new(broker_client, pool);
+
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    3,
+                    "심층 점검",
+                    "8단계로 업무를 확인해줘",
+                    "changes_only",
+                    false,
+                ),
+                trigger: "schedule".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(resp.ok, "{resp:?}");
+        assert!(resp.started);
+        assert!(resp.posted);
+        assert!(resp.notified);
+        assert_eq!(resp.status, "ok");
+        assert_eq!(resp.actions.len(), MAX_ROUTINE_TOOL_ROUNDS);
+        let job_id = resp.job_id.expect("tracked routine job_id");
+
+        let llm_reqs = llm.requests();
+        assert_eq!(
+            llm_reqs.len(),
+            MAX_ROUTINE_TOOL_ROUNDS + 1,
+            "8 tool rounds + 1 final tool-less summary round"
+        );
+        let final_llm_body: Value =
+            serde_json::from_str(&llm_reqs[MAX_ROUTINE_TOOL_ROUNDS].body).expect("final llm json");
+        assert!(
+            final_llm_body.get("tools").is_none()
+                || final_llm_body["tools"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty),
+            "final summary round must be tool-less: {final_llm_body}"
+        );
+
+        let posts: Vec<_> = broker
+            .requests()
+            .into_iter()
+            .filter(|req| req.method == "POST" && req.path == "/api/hubbot/internal/post")
+            .collect();
+        assert_eq!(posts.len(), 1, "routine must post exactly once: {posts:?}");
+        let post_json: Value = serde_json::from_str(&posts[0].body).expect("post json");
+        assert_eq!(post_json["room_id"], HUBBOT_ROOM_ID);
+        let posted_text = post_json["text"].as_str().unwrap_or("");
+        assert!(
+            posted_text.starts_with("⏰ **[루틴 · 심층 점검]**"),
+            "unexpected routine post format: {posted_text}"
+        );
+        assert!(posted_text.contains("8라운드 점검 완료: 모든 업무 정상."));
+
+        let job = engine
+            .pool()
+            .get_job(job_id)
+            .expect("get job")
+            .expect("job row");
+        assert_eq!(job.kind, HubBotJobKind::Routine);
+        assert_eq!(job.status, HubBotJobStatus::Completed);
+        assert_eq!(job.reply_message_id, Some(777));
+        assert_eq!(
+            report_count.load(Ordering::SeqCst),
+            0,
+            "pool report_sink must never fire for sync routine jobs"
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_silent_reply_suppresses_post_for_changes_only_and_posts_for_always() {
+        let llm = MockHttpServer::start(|_| (200, openai_response_text("[SILENT]"))).await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 888}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let silent = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(
+                    4,
+                    "조용한 감시",
+                    "변화 없으면 침묵",
+                    "changes_only",
+                    false,
+                ),
+                trigger: "schedule".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(silent.ok, "{silent:?}");
+        assert!(silent.started);
+        assert!(!silent.posted);
+        assert!(!silent.notified);
+        assert_eq!(silent.status, "silent");
+        assert!(silent.summary.contains("변경 사항 없음"));
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|req| req.path == "/api/hubbot/internal/post"),
+            "silent changes_only routine must produce ZERO internal posts"
+        );
+
+        let always = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(5, "항상 보고", "변화 없어도 보고", "always", false),
+                trigger: "schedule".to_owned(),
+                config: Some(test_config(&llm.url("/v1"))),
+                timeout_ms: Some(60_000),
+            })
+            .await;
+        assert!(always.ok, "{always:?}");
+        assert!(always.started);
+        assert!(always.posted);
+        assert!(always.notified);
+        assert_eq!(always.status, "ok");
+        assert!(always.summary.contains("항상 보고 정기 점검 완료"));
+    }
+
+    #[tokio::test]
+    async fn routine_missing_llm_config_returns_started_false_for_safe_bun_fallback() {
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {"provider": "none"}, "peers": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn(RoutineRunRequest {
+                routine: routine_fixture(6, "미설정 루틴", "점검", "changes_only", false),
+                trigger: "manual".to_owned(),
+                config: None,
+                timeout_ms: Some(60_000),
+            })
+            .await;
+
+        assert!(!resp.ok);
+        assert!(
+            !resp.started,
+            "missing LLM config must return started=false"
+        );
+        assert!(!resp.posted);
+        assert!(!resp.notified);
+        assert_eq!(resp.status, "error");
+        assert_eq!(resp.job_id, None);
+        assert!(
+            engine.pool().list_jobs(None, 20).expect("jobs").is_empty(),
+            "no routine job row may be created before LLM config is validated"
+        );
+    }
+
+    #[tokio::test]
+    async fn routine_internal_deadline_settles_job_failed_without_posting() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let slow_llm = tokio::spawn(async move {
+            if let Ok((mut socket, _)) = listener.accept().await {
+                let mut buf = [0_u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let resp = engine
+            .execute_routine_turn_with_budget(
+                RoutineRunRequest {
+                    routine: routine_fixture(7, "지연 루틴", "느린 점검", "changes_only", false),
+                    trigger: "schedule".to_owned(),
+                    config: Some(test_config(&format!("http://{addr}/v1"))),
+                    timeout_ms: Some(30_000),
+                },
+                Duration::from_millis(80),
+            )
+            .await;
+        slow_llm.abort();
+
+        assert!(!resp.ok);
+        assert!(resp.started);
+        assert!(!resp.posted);
+        assert!(!resp.notified);
+        assert_eq!(resp.status, "error");
+        assert!(resp.summary.contains("deadline exceeded"), "{resp:?}");
+        let job_id = resp.job_id.expect("job_id");
+        let job = engine.pool().get_job(job_id).expect("get").expect("row");
+        assert_eq!(job.kind, HubBotJobKind::Routine);
+        assert_eq!(job.status, HubBotJobStatus::Failed);
+        assert!(job.finished_at.is_some());
+        assert!(
+            !broker
+                .requests()
+                .iter()
+                .any(|req| req.path == "/api/hubbot/internal/post"),
+            "timed-out routine must not post to chat"
+        );
     }
 }
