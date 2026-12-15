@@ -17474,6 +17474,7 @@ async function openCeoInboxTask(item) {
   if (typeof showToast === 'function') showToast(t('업무를 불러올 수 없습니다.', 'Task is unavailable.'), 'warn');
   return;
  }
+ ceoInboxPinnedTask = task;
  closeCeoInboxDrawer(false);
  if (typeof setBoardMode === 'function') setBoardMode(true);
  if (typeof focusBoardTask === 'function') {
@@ -17497,8 +17498,9 @@ async function openCeoInboxSchedule(item) {
  }
  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
  if (st) {
-  if (Array.isArray(resp.bots) && resp.bots.length && !(Array.isArray(st.bots) && st.bots.length)) {
+  if (Array.isArray(resp.bots) && resp.bots.length) {
    st.bots = resp.bots;
+   if (typeof populateScheduleEditOptions === 'function') populateScheduleEditOptions();
   }
   if (!(Array.isArray(st.bots) && st.bots.length) && typeof loadSchedules === 'function') {
    await loadSchedules({ silent: true });
@@ -23484,6 +23486,7 @@ const selectedTaskIds = createBulkSelectionState();
 let draggedTaskId = null;
 let lastDragEndAt = 0;
 let inspectorTaskId = null;
+let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
 const expandedTaskLogs = new Set();
 let openFollowupTaskId = null;
@@ -23653,6 +23656,7 @@ function closeTaskInspector(restoreFocus = true) {
  const drawer = $('taskInspectorDrawer');
  const prevFocus = inspectorReturnFocus;
  inspectorTaskId = null;
+ ceoInboxPinnedTask = null;
  inspectorReturnFocus = null;
  if (drawer) {
   drawer.classList.remove('open');
@@ -23665,7 +23669,9 @@ function closeTaskInspector(restoreFocus = true) {
 function renderTaskInspectorIfOpen() {
  const drawer = $('taskInspectorDrawer');
  if (!drawer || inspectorTaskId == null) return;
- const tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
+ let tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
+ if (tk) ceoInboxPinnedTask = tk;
+ else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(inspectorTaskId)) tk = ceoInboxPinnedTask;
  if (!tk) { closeTaskInspector(false); return; }
  const peerById = new Map(peers().map(p => [p.id, p]));
  if ($('taskInspectorHeading')) $('taskInspectorHeading').textContent = t('업무 #' + tk.id + ' 상세', 'Task #' + tk.id + ' Details');
@@ -23739,7 +23745,9 @@ function renderTaskInspectorIfOpen() {
 }
 function openTaskInspector(taskId, triggerEl = null) {
  const tid = Number(taskId);
- const tk = boardTasks().find(x => Number(x.id) === tid);
+ let tk = boardTasks().find(x => Number(x.id) === tid);
+ if (tk) ceoInboxPinnedTask = tk;
+ else if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) tk = ceoInboxPinnedTask;
  const drawer = $('taskInspectorDrawer');
  if (!tk || !drawer) return;
  inspectorTaskId = tid;
@@ -24374,6 +24382,7 @@ function renderBoard() {
    delBtn.disabled = true;
    try {
     await api('/api/tasks/' + tk.id, {method:'DELETE'});
+    if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === Number(tk.id)) ceoInboxPinnedTask = null;
     if (openFollowupTaskId === tk.id) openFollowupTaskId = null;
     if (activeRoomId === 'task:' + tk.id) activeRoomId = 'all';
     await refresh();
@@ -24683,6 +24692,7 @@ if ($('taskInspectorDeleteBtn')) {
   if (delBtn) delBtn.disabled = true;
   try {
    await api('/api/tasks/' + tid, { method: 'DELETE' });
+   if (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid) ceoInboxPinnedTask = null;
    selectedTaskIds.setSelected(tid, false);
    if (activeRoomId === 'task:' + tid) activeRoomId = 'all';
    closeTaskInspector(true);
@@ -24743,6 +24753,7 @@ async function runBoardBulkOp(opKind, payload) {
   ids.forEach((id, idx) => {
    if (settled[idx] && settled[idx].status === 'fulfilled') {
     selectedTaskIds.setSelected(id, false);
+    if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
     if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
     if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'all';
    }

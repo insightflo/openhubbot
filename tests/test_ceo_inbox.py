@@ -52,6 +52,12 @@ def _extract_scripts(html: str) -> list[str]:
     return [m.group(1) for m in re.finditer(r"<script\b[^>]*>([\s\S]*?)</script>", html, re.IGNORECASE)]
 
 
+def _extract_js_block(html: str, start_marker: str, end_marker: str) -> str:
+    start = html.index(start_marker)
+    end = html.index(end_marker, start)
+    return html[start:end]
+
+
 def _extract_function_source(html: str, name: str) -> str:
     match = re.search(rf"(?:async\s+)?function\s+{re.escape(name)}\s*\(", html)
     if match is None:
@@ -817,6 +823,7 @@ console.log(JSON.stringify(results));
         return "\n\n".join([
             "const calls = { api: [], toast: [], board: [], focus: [], inspector: [], scheduleInspector: [], loadSchedules: 0 };",
             "let displayed = { tasks: [] };",
+            "let ceoInboxPinnedTask = null;",
             "const ceoInboxState = { open: true };",
             "const $ = () => null;",
             "const t = (ko, en) => ko;",
@@ -937,6 +944,287 @@ console.log(JSON.stringify(results));
         self.assertEqual(missing_schedule["toast"][0]["message"], "일정을 불러올 수 없습니다.")
         self.assertEqual(missing_schedule["openedCount"], 0)
         self.assertTrue(missing_schedule["drawerOpen"])
+
+    def _build_gate3_r2_harness(self) -> str:
+        mini_dom = r"""
+class MiniClassList {
+ constructor(owner) { this.owner = owner; }
+ _values() { return new Set((this.owner.className || '').split(/\s+/).filter(Boolean)); }
+ _write(values) { this.owner.className = [...values].join(' '); }
+ add(...names) { const values = this._values(); for (const name of names) values.add(name); this._write(values); }
+ remove(...names) { const values = this._values(); for (const name of names) values.delete(name); this._write(values); }
+ contains(name) { return this._values().has(name); }
+}
+class MiniNode {
+ constructor(tag, ownerDocument) {
+  this.tagName = String(tag).toUpperCase();
+  this.ownerDocument = ownerDocument;
+  this.parentNode = null;
+  this.childNodes = [];
+  this.attributes = {};
+  this.listeners = {};
+  this.className = '';
+  this.id = '';
+  this.hidden = false;
+  this.disabled = false;
+  this.open = false;
+  this.textContent = '';
+  this.value = '';
+  this.type = '';
+ }
+ get classList() { if (!this._classList) this._classList = new MiniClassList(this); return this._classList; }
+ append(...nodes) {
+  for (const node of nodes) {
+   if (!node) continue;
+   if (node.parentNode && node.parentNode.childNodes) node.parentNode.childNodes = node.parentNode.childNodes.filter(row => row !== node);
+   node.parentNode = this;
+   this.childNodes.push(node);
+  }
+ }
+ appendChild(node) { this.append(node); return node; }
+ replaceChildren(...nodes) {
+  for (const child of this.childNodes) child.parentNode = null;
+  this.childNodes = [];
+  this.append(...nodes);
+ }
+ setAttribute(name, value) { this.attributes[name] = String(value); if (name === 'id') this.id = String(value); }
+ getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
+ addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+ click() { const event = { target: this, preventDefault() {}, stopPropagation() {} }; return Promise.all((this.listeners.click || []).map(fn => fn(event))); }
+ focus() { this.ownerDocument.activeElement = this; }
+ showModal() { this.open = true; }
+ querySelectorAll() { return []; }
+ querySelector() { return null; }
+}
+class MiniDocument {
+ constructor() { this.activeElement = null; }
+ createElement(tag) { return new MiniNode(tag, this); }
+ createTextNode(value) { return { textContent: String(value), parentNode: null }; }
+}
+const document = new MiniDocument();
+globalThis.document = document;
+const elements = new Map();
+function ensureEl(id, tag = 'div') {
+ if (!elements.has(id)) {
+  const node = document.createElement(tag);
+  node.id = String(id);
+  elements.set(String(id), node);
+ }
+ return elements.get(String(id));
+}
+const $ = id => ensureEl(id);
+"""
+        delete_block = _extract_js_block(
+            self.html,
+            "if ($('taskInspectorDeleteBtn')) {",
+            "if ($('taskInspectorFollowupForm')) {",
+        )
+        parts = [
+            mini_dom,
+            r"""
+const calls = { api: [], toast: [], board: [], focus: [], scheduleInspector: [], loadSchedules: 0 };
+const frameQueue = [];
+globalThis.requestAnimationFrame = cb => { frameQueue.push(cb); return frameQueue.length; };
+function drainFrames() {
+ let count = 0;
+ while (frameQueue.length) {
+  const queued = frameQueue.splice(0);
+  for (const cb of queued) { count += 1; cb(); }
+ }
+ return count;
+}
+const t = (ko, en) => ko;
+const text = value => value == null ? '' : String(value);
+const el = (tag, className, content) => { const node = document.createElement(tag); if (className) node.className = className; if (content != null) node.textContent = String(content); return node; };
+let latest = null;
+let displayed = { tasks: [] };
+let paused = false;
+let inspectorTaskId = null;
+let ceoInboxPinnedTask = null;
+let inspectorReturnFocus = null;
+let lastKnownPendingApprovalIds = null;
+let activeRoomId = 'all';
+const ceoInboxState = { open: true };
+const selectedTaskIds = { setSelected() {} };
+globalThis.window = { confirm: () => true };
+function normalize(data) { return data; }
+function clearRecoveredRoomDeliveryFailures() {}
+function shouldPlaySoundChime() { return false; }
+function playNotificationChime() {}
+function syncRecentMessagesIntoRoomCache() {}
+function syncServerRooms() {}
+function ensureHiddenTaskRoomPrefsLoaded() {}
+function render() { renderTaskInspectorIfOpen(); }
+function boardTasks() { return displayed && Array.isArray(displayed.tasks) ? displayed.tasks : []; }
+function peers() { return []; }
+function botPeers() { return []; }
+function isMuted() { return false; }
+function peerLabel(peer) { return String(peer && (peer.alias || peer.name || peer.id) || ''); }
+function displayName(id) { return String(id || ''); }
+function localHourMinute() { return ''; }
+function relative() { return ''; }
+function canSubmitTaskFollowup() { return false; }
+function showToast(message, kind) { calls.toast.push({ message, kind }); }
+function setBoardMode() { calls.board.push(true); }
+function focusBoardTask(id) { calls.focus.push(Number(id)); }
+async function refresh() {}
+""",
+            self._sources([
+                "accept",
+                "closeCeoInboxDrawer",
+                "openCeoInboxTask",
+                "openCeoInboxActivity",
+                "openCeoInboxSchedule",
+                "closeTaskInspector",
+                "renderTaskInspectorIfOpen",
+                "openTaskInspector",
+                "toDatetimeLocalString",
+                "populateScheduleEditOptions",
+                "syncScheduleEditDeferField",
+                "openScheduleEditDialog",
+            ]),
+            delete_block,
+            r"""
+const scheduleState = { bots: [{ id: 'botA', alias: 'Bot A' }], themes: [], editingId: null };
+function getScheduleState() { return scheduleState; }
+async function loadSchedules() { calls.loadSchedules += 1; }
+function openScheduleInspector(item) { calls.scheduleInspector.push(JSON.parse(JSON.stringify(item))); }
+let taskReply = null;
+let scheduleReply = null;
+async function api(path, opts = {}) {
+ const method = opts.method || 'GET';
+ calls.api.push({ path, method });
+ if (method === 'DELETE' && path.startsWith('/api/tasks/')) return { ok: true };
+ if (path.startsWith('/api/tasks/')) return { ok: true, task: taskReply };
+ if (path.startsWith('/api/schedules/')) return { ok: true, schedule: scheduleReply.schedule, bots: scheduleReply.bots };
+ return { ok: true };
+}
+function cappedSnapshot() {
+ return {
+  tasks: Array.from({ length: 120 }, (_, idx) => ({ id: idx + 2, title: 'snapshot task ' + (idx + 2), status: 'queued' })),
+  peers: [], approvals: [], recent_messages: [], rooms: [],
+ };
+}
+function inspectorState() {
+ return {
+  inspectorTaskId,
+  pinId: ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id),
+  pinTitle: ceoInboxPinnedTask && ceoInboxPinnedTask.title,
+  hidden: $('taskInspectorDrawer').hidden,
+  open: $('taskInspectorDrawer').classList.contains('open'),
+ };
+}
+async function resetTaskScenario() {
+ displayed = { tasks: [] };
+ frameQueue.length = 0;
+ inspectorTaskId = null;
+ ceoInboxPinnedTask = null;
+ inspectorReturnFocus = null;
+ activeRoomId = 'all';
+ $('taskInspectorDrawer').hidden = true;
+ $('taskInspectorDrawer').classList.remove('open');
+ $('taskInspectorId').value = '';
+ taskReply = { id: 1, title: 'exact off-snapshot task', status: 'review', priority: 'high', assignees: ['botA'], updates: [] };
+ ceoInboxState.open = true;
+}
+async function exerciseOffSnapshotLink(kind) {
+ await resetTaskScenario();
+ const item = { id: 1, kind: 'task', title: 'inbox task' };
+ if (kind === 'unblock') await openCeoInboxTask(item);
+ else await openCeoInboxActivity(item);
+ const queuedFrames = frameQueue.length;
+ accept(cappedSnapshot());
+ const beforeFrame = inspectorState();
+ const drainedToOpen = drainFrames();
+ const afterFrame = inspectorState();
+ accept(cappedSnapshot());
+ const afterPostOpenSnapshot = inspectorState();
+ const fresh = cappedSnapshot();
+ fresh.tasks.unshift({ ...taskReply, title: 'fresher snapshot title' });
+ accept(fresh);
+ const freshSnapshot = inspectorState();
+ closeTaskInspector(false);
+ const afterClose = inspectorState();
+ return { queuedFrames, beforeFrame, drainedToOpen, afterFrame, afterPostOpenSnapshot, freshSnapshot, afterClose };
+}
+async function exerciseDelete() {
+ await resetTaskScenario();
+ await openCeoInboxTask({ id: 1, kind: 'task', title: 'inbox task' });
+ drainFrames();
+ const beforeDelete = inspectorState();
+ await $('taskInspectorDeleteBtn').click();
+ return {
+  beforeDelete,
+  afterDelete: inspectorState(),
+  deleteCalls: calls.api.filter(row => row.method === 'DELETE').map(row => row.path),
+ };
+}
+const results = {};
+scheduleReply = {
+ schedule: { id: 55, bot_id: 'botB', theme: 'ops', title: 'bot B exact schedule', why: 'why', details: '', scheduled_at: '2026-12-16T01:00:00Z', duration_min: 45, status: 'pending' },
+ bots: [{ id: 'botA', alias: 'Bot A' }, { id: 'botB', alias: 'Bot B' }],
+};
+await openCeoInboxSchedule({ id: 55, kind: 'schedule', title: 'inbox schedule' });
+const optionValuesAfterInboxOpen = $('schedEditBot').childNodes.map(row => row.value);
+openScheduleEditDialog(calls.scheduleInspector[0]);
+results.schedule = {
+ stateBots: scheduleState.bots.map(row => row.id),
+ optionValuesAfterInboxOpen,
+ optionValues: $('schedEditBot').childNodes.map(row => row.value),
+ selectedBot: $('schedEditBot').value,
+ dialogOpen: $('scheduleEditDialog').open,
+ loadSchedules: calls.loadSchedules,
+ openedBot: calls.scheduleInspector[0] && calls.scheduleInspector[0].bot_id,
+};
+results.unblock = await exerciseOffSnapshotLink('unblock');
+results.activity = await exerciseOffSnapshotLink('activity');
+results.deleteCase = await exerciseDelete();
+console.log(JSON.stringify(results));
+""",
+        ]
+        return "\n\n".join(parts)
+
+    def test_schedule_bot_options_refresh_even_with_stale_nonempty_cache(self) -> None:
+        result = _run_bun_json(self._build_gate3_r2_harness())["schedule"]
+        self.assertEqual(result["stateBots"], ["botA", "botB"])
+        self.assertIn("botB", result["optionValuesAfterInboxOpen"])
+        self.assertIn("botB", result["optionValues"])
+        self.assertEqual(result["selectedBot"], "botB")
+        self.assertTrue(result["selectedBot"])
+        self.assertTrue(result["dialogOpen"])
+        self.assertEqual(result["openedBot"], "botB")
+        self.assertEqual(result["loadSchedules"], 0)
+
+    def test_off_snapshot_inbox_tasks_survive_intervening_snapshots_until_close_or_delete(self) -> None:
+        result = _run_bun_json(self._build_gate3_r2_harness())
+        for lane in ("unblock", "activity"):
+            with self.subTest(lane=lane):
+                scenario = result[lane]
+                self.assertGreaterEqual(scenario["queuedFrames"], 1)
+                self.assertIsNone(scenario["beforeFrame"]["inspectorTaskId"])
+                self.assertEqual(scenario["beforeFrame"]["pinId"], 1)
+                self.assertGreaterEqual(scenario["drainedToOpen"], 2)
+                self.assertEqual(scenario["afterFrame"]["inspectorTaskId"], 1)
+                self.assertFalse(scenario["afterFrame"]["hidden"])
+                self.assertTrue(scenario["afterFrame"]["open"])
+                self.assertEqual(scenario["afterPostOpenSnapshot"]["inspectorTaskId"], 1)
+                self.assertFalse(scenario["afterPostOpenSnapshot"]["hidden"])
+                self.assertTrue(scenario["afterPostOpenSnapshot"]["open"])
+                self.assertEqual(scenario["freshSnapshot"]["pinTitle"], "fresher snapshot title")
+                self.assertIsNone(scenario["afterClose"]["inspectorTaskId"])
+                self.assertIsNone(scenario["afterClose"]["pinId"])
+
+        delete_case = result["deleteCase"]
+        self.assertEqual(delete_case["beforeDelete"]["inspectorTaskId"], 1)
+        self.assertEqual(delete_case["deleteCalls"], ["/api/tasks/1"])
+        self.assertIsNone(delete_case["afterDelete"]["inspectorTaskId"])
+        self.assertIsNone(delete_case["afterDelete"]["pinId"])
+
+        delete_calls = list(re.finditer(r"api\('/api/tasks/'[\s\S]{0,80}?method:\s*'DELETE'", self.html))
+        self.assertGreaterEqual(len(delete_calls), 3)
+        for match in delete_calls:
+            cleanup_window = self.html[match.start() : match.start() + 400]
+            self.assertIn("ceoInboxPinnedTask", cleanup_window)
 
 
 if __name__ == "__main__":
