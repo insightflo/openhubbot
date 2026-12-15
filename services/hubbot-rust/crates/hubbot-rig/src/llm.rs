@@ -3099,7 +3099,7 @@ mod tests {
         .await;
         let client = deferred_client(base_url, false);
         let all_tools = crate::tools::hubbot_tool_definitions();
-        assert_eq!(all_tools.len(), 49);
+        assert_eq!(all_tools.len(), 51);
         let first = client
             .complete(
                 &[
@@ -3119,7 +3119,7 @@ mod tests {
             .filter(|tool| !crate::tools::is_read_only_inspection_tool(&tool.name))
             .cloned()
             .collect::<Vec<_>>();
-        assert_eq!(narrowed.len(), 34);
+        assert_eq!(narrowed.len(), 36);
         assert!(
             !narrowed
                 .iter()
@@ -3150,8 +3150,8 @@ mod tests {
             serde_json::from_str(&requests[1].body).expect("narrowed request json");
         assert_eq!(
             followup_body["tools"].as_array().expect("tools").len(),
-            35,
-            "34 narrowed tools plus the server-side search tool"
+            37,
+            "36 narrowed tools plus the server-side search tool"
         );
         let mut references = Vec::new();
         assert!(collect_tool_reference_names(

@@ -6,6 +6,7 @@
 //! broker transport needed to execute an already approved action.
 
 use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
+use crate::jobs::WorkingPlanStep;
 use crate::llm::LlmToolDef;
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -550,6 +551,31 @@ pub enum HubBotAction {
     DeleteRoom {
         room_id: String,
     },
+    TodoWrite {
+        goal: String,
+        phase: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked_reason: Option<String>,
+        #[serde(default)]
+        steps: Vec<WorkingPlanStep>,
+        #[serde(default)]
+        facts: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        linked_mission_id: Option<i64>,
+        #[serde(default)]
+        clear: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_instance_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_revision: Option<i64>,
+    },
+    ReadSpill {
+        spill_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     DecideApproval {
         approval_id: i64,
         decision: String,
@@ -612,6 +638,8 @@ impl HubBotAction {
             Self::AddHostCliBot { .. } => "add_host_cli_bot",
             Self::UpdateRoom { .. } => "update_room",
             Self::DeleteRoom { .. } => "delete_room",
+            Self::TodoWrite { .. } => "todo_write",
+            Self::ReadSpill { .. } => "read_spill",
             Self::DecideApproval { .. } => "decide_approval",
         }
     }
@@ -643,6 +671,8 @@ impl HubBotAction {
             | Self::ListHostCapabilities { .. }
             | Self::ListMissions
             | Self::DiagnoseStuckTask { .. }
+            | Self::TodoWrite { .. }
+            | Self::ReadSpill { .. }
             | Self::PlanMission { .. } => ACTION_READ,
             Self::SendMessageToBot { .. } | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
             Self::CreateAndAssignTask { .. }
@@ -771,6 +801,19 @@ const fn read_control(
     }
 }
 
+const fn local_brain(name: &'static str, budget_weight: u32) -> ToolSpec {
+    ToolSpec {
+        name,
+        is_read_only_inspection: false,
+        action_kind: ACTION_READ,
+        routine_base_allowed: false,
+        routine_outreach_opt_in: false,
+        budget_weight,
+        counts_as_outreach: false,
+        counts_as_plan_mission: false,
+    }
+}
+
 const fn mutation(name: &'static str, action_kind: u8, counts_as_outreach: bool) -> ToolSpec {
     ToolSpec {
         name,
@@ -797,7 +840,7 @@ const fn outreach_opt_in(name: &'static str) -> ToolSpec {
     }
 }
 
-/// The complete 49-tool HubBot surface, in the same order as
+/// The complete 51-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -806,6 +849,8 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     inspection("list_rooms", true),
     inspection("read_room_messages", true),
     inspection("search_messages", true),
+    local_brain("todo_write", 2),
+    local_brain("read_spill", 1),
     inspection("fleet_health_audit", true),
     inspection("list_tasks", true),
     inspection("list_bot_schedules", true),
@@ -936,6 +981,51 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "limit": int_schema("최대 결과 수(1-40, 기본 15)"),
                 }),
                 &["query"],
+            ),
+        ),
+        tool_def(
+            "todo_write",
+            "현재 작업 범위의 영구 작업 계획을 전체 목록 단위로 원자적으로 저장·갱신·삭제합니다. 기존 계획 갱신/삭제에는 서버가 제시한 expected_instance_id와 expected_revision이 필요합니다.",
+            schema_object(
+                json!({
+                    "goal": str_schema("작업 목표(300자 이내)"),
+                    "phase": str_schema("active, paused, blocked, complete 중 하나"),
+                    "blocked_reason": opt_str_schema("blocked 상태의 사유"),
+                    "steps": json!({
+                        "type": "array",
+                        "maxItems": 12,
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "content": str_schema("단계 내용(160자 이내)"),
+                                "status": str_schema("pending, in_progress, blocked, completed 중 하나"),
+                                "owner_bot_id": opt_str_schema("담당 봇의 안정적인 peer id"),
+                                "evidence": opt_str_schema("검증된 근거(240자 이내)"),
+                            },
+                            "required": ["content", "status"],
+                            "additionalProperties": false,
+                        },
+                        "description": "전체 단계 목록. positional index가 유지되어야 합니다."
+                    }),
+                    "facts": str_array_schema("검증된 사실 목록(최대 12개, 각 200자 이내)"),
+                    "linked_mission_id": {"type": ["integer", "null"], "description": "연결된 미션 ID"},
+                    "clear": bool_schema("true면 계획 삭제. bot-report 정합성 턴에서는 금지"),
+                    "expected_instance_id": opt_str_schema("갱신/삭제할 서버 고정 instance_id"),
+                    "expected_revision": {"type": ["integer", "null"], "description": "갱신/삭제할 서버 고정 revision"},
+                }),
+                &["goal", "phase", "steps", "facts"],
+            ),
+        ),
+        tool_def(
+            "read_spill",
+            "현재 작업 범위에 저장된 큰 도구 출력의 일부를 읽습니다. spill_id는 반드시 현재 범위 소유여야 하며 한 번에 최대 4,000자를 읽습니다.",
+            schema_object(
+                json!({
+                    "spill_id": str_schema("읽을 spill 핸들 ID"),
+                    "offset": int_schema("읽기 시작할 Unicode 문자 오프셋(기본 0)"),
+                    "limit": int_schema("읽을 문자 수(1-4000, 기본 4000)"),
+                }),
+                &["spill_id"],
             ),
         ),
         tool_def(
@@ -1618,6 +1708,27 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             since_hours: opt_u32(args, "since_hours"),
             limit: opt_u32(args, "limit"),
         }),
+        "todo_write" => {
+            let steps_value = args.get("steps").cloned().unwrap_or_else(|| json!([]));
+            let steps: Vec<WorkingPlanStep> = serde_json::from_value(steps_value)
+                .map_err(|error| format!("{name}: invalid `steps`: {error}"))?;
+            Ok(HubBotAction::TodoWrite {
+                goal: req_string(args, "goal", name)?,
+                phase: req_string(args, "phase", name)?,
+                blocked_reason: opt_string(args, "blocked_reason"),
+                steps,
+                facts: string_list_value(args.get("facts")),
+                linked_mission_id: opt_i64(args, "linked_mission_id"),
+                clear: opt_bool(args, "clear").unwrap_or(false),
+                expected_instance_id: opt_string(args, "expected_instance_id"),
+                expected_revision: opt_i64(args, "expected_revision"),
+            })
+        }
+        "read_spill" => Ok(HubBotAction::ReadSpill {
+            spill_id: req_string(args, "spill_id", name)?,
+            offset: opt_u32(args, "offset"),
+            limit: opt_u32(args, "limit"),
+        }),
         "fleet_health_audit" => Ok(HubBotAction::FleetHealthAudit),
         "list_tasks" => Ok(HubBotAction::ListTasks {
             bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
@@ -2136,6 +2247,22 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                 || hide_completed_rooms.is_some()
         }
         HubBotAction::OpsSelfAudit => true,
+        HubBotAction::TodoWrite {
+            goal, phase, steps, ..
+        } => {
+            nonblank(goal)
+                && matches!(phase.as_str(), "active" | "paused" | "blocked" | "complete")
+                && steps.iter().all(|step| {
+                    nonblank(&step.content)
+                        && matches!(
+                            step.status.as_str(),
+                            "pending" | "in_progress" | "blocked" | "completed"
+                        )
+                })
+        }
+        HubBotAction::ReadSpill {
+            spill_id, limit, ..
+        } => nonblank(spill_id) && limit.is_none_or(|value| value > 0 && value <= 4_000),
         HubBotAction::DecideApproval {
             approval_id,
             decision,
@@ -3135,6 +3262,22 @@ fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
             "그룹 대화방 '{}'을(를) 삭제(목록에서 숨김)합니다 (기존 메시지는 보존됩니다)",
             room_id.trim()
         ),
+        HubBotAction::TodoWrite { goal, clear, .. } => {
+            if *clear {
+                "현재 작업 범위의 작업 계획을 삭제합니다".to_owned()
+            } else {
+                format!(
+                    "현재 작업 범위의 작업 계획 '{}'을(를) 저장합니다",
+                    clip_chars(goal, 60)
+                )
+            }
+        }
+        HubBotAction::ReadSpill { spill_id, .. } => {
+            format!(
+                "큰 도구 출력 '{}'의 일부를 읽습니다",
+                clip_chars(spill_id, 40)
+            )
+        }
         HubBotAction::DecideApproval {
             approval_id,
             decision,
@@ -6002,6 +6145,9 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("허브 설정 변경", error),
             }
         }
+        HubBotAction::TodoWrite { .. } | HubBotAction::ReadSpill { .. } => {
+            ActionExecutionResult::failure("로컬 두뇌 도구는 브로커로 실행할 수 없습니다.")
+        }
         HubBotAction::DecideApproval {
             approval_id,
             decision,
@@ -6379,6 +6525,8 @@ async fn execute_diagnose_stuck_task(
 pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
     match name {
         "search_messages" => json!({"query": "q"}),
+        "todo_write" => json!({"goal": "g", "phase": "active", "steps": [], "facts": []}),
+        "read_spill" => json!({"spill_id": "spill-1"}),
         "start_background_job" => json!({"title": "t", "prompt": "p"}),
         "message_background_job" => json!({"job_id": 1, "message": "m"}),
         "cancel_background_job" => json!({"job_id": 1}),
@@ -10126,11 +10274,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_registry_covers_exactly_49_unique_tools_matching_definitions() {
+    fn tool_registry_covers_exactly_51_unique_tools_matching_definitions() {
         assert_eq!(
             TOOL_REGISTRY.len(),
-            49,
-            "TOOL_REGISTRY must cover exactly 49 tools"
+            51,
+            "TOOL_REGISTRY must cover exactly 51 tools"
         );
         let mut seen = StdHashSet::new();
         for spec in TOOL_REGISTRY {
@@ -10144,7 +10292,7 @@ mod tests {
         let definitions = hubbot_tool_definitions();
         assert_eq!(
             definitions.len(),
-            49,
+            51,
             "tool definitions must expose 49 tools"
         );
         let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
@@ -10156,7 +10304,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_registry_action_kind_matches_parsed_action_for_all_49_tools() {
+    fn tool_registry_action_kind_matches_parsed_action_for_all_51_tools() {
         for spec in TOOL_REGISTRY {
             let args = minimal_valid_tool_args(spec.name);
             let action = parse_tool_call(spec.name, &args)
@@ -10184,7 +10332,7 @@ mod tests {
                 .filter(|s| s.action_kind == kind)
                 .count()
         };
-        assert_eq!(count(ACTION_READ), 25, "ACTION_READ must cover exactly 25");
+        assert_eq!(count(ACTION_READ), 27, "ACTION_READ must cover exactly 27");
         assert_eq!(count(ACTION_SAFE_OUTREACH), 2);
         assert_eq!(count(ACTION_TASK_MUTATION), 5);
         assert_eq!(count(ACTION_PEER_INFRA), 5);
