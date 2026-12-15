@@ -9320,6 +9320,7 @@ function findMatchingActiveBotSchedule(
   normTheme: string,
   normTitle: string,
   scheduledAtMs: number,
+  incomingTaskId: number | null = null,
 ): BotScheduleRow | null {
   if (!botId || !normTheme || !normTitle || !Number.isFinite(scheduledAtMs)) return null;
   const candidates = db.query(
@@ -9330,6 +9331,7 @@ function findMatchingActiveBotSchedule(
   for (const row of candidates) {
     if (normalizeBotScheduleKeyPart(row.theme) !== normTheme) continue;
     if (normalizeBotScheduleKeyPart(row.title) !== normTitle) continue;
+    if (row.task_id != null && incomingTaskId != null && Number(row.task_id) !== Number(incomingTaskId)) continue;
     const rowMs = Date.parse(row.scheduled_at);
     if (!Number.isFinite(rowMs)) continue;
     if (Math.abs(rowMs - scheduledAtMs) <= BOT_SCHEDULE_DEDUP_WINDOW_MS) {
@@ -9350,11 +9352,13 @@ function upsertBotSchedule(body: Record<string, unknown>): { row: BotScheduleRow
     requiredBotScheduleText(body.why, "why");
     const scheduledAt = normalizeBotScheduleTimestamp(body.scheduled_at);
     const scheduledAtMs = Date.parse(scheduledAt);
+    const incomingTaskId = normalizeOptionalPositiveInteger(body.task_id, "task_id");
     const matched = findMatchingActiveBotSchedule(
       bot.id,
       normalizeBotScheduleKeyPart(theme),
       normalizeBotScheduleKeyPart(title),
       scheduledAtMs,
+      incomingTaskId,
     );
     if (matched) {
       return { row: updateBotScheduleRow(matched, body), created: false };
@@ -9382,7 +9386,27 @@ function queryBotSchedules(input: {
   theme?: unknown;
   q?: unknown;
   limit?: unknown;
+  paginate?: unknown;
+  after_scheduled_at?: unknown;
+  after_id?: unknown;
 }): Record<string, unknown> {
+  const paginate = input.paginate === "1" || input.paginate === 1 || input.paginate === true;
+  let afterScheduledAt: string | null = null;
+  let afterScheduledAtMs: number | null = null;
+  let afterId: number | null = null;
+  if (paginate) {
+    const hasAfterScheduledAt = input.after_scheduled_at !== undefined && input.after_scheduled_at !== null && String(input.after_scheduled_at).trim() !== "";
+    const hasAfterId = input.after_id !== undefined && input.after_id !== null && String(input.after_id).trim() !== "";
+    if (hasAfterScheduledAt !== hasAfterId) {
+      throw new RequestValidationError("after_scheduled_at and after_id must be supplied together");
+    }
+    if (hasAfterScheduledAt) {
+      afterScheduledAt = normalizeBotScheduleTimestamp(input.after_scheduled_at, "after_scheduled_at");
+      afterScheduledAtMs = Date.parse(afterScheduledAt);
+      afterId = normalizeBotScheduleId(input.after_id, "after_id");
+      if (afterId === null) throw new RequestValidationError("after_id must be a positive integer");
+    }
+  }
   const fromMs = typeof input.from === "string" ? parseScheduleRangeTimestamp(input.from, "from") : null;
   const toMs = typeof input.to === "string" ? parseScheduleRangeTimestamp(input.to, "to") : null;
   let botId = "";
@@ -9418,12 +9442,21 @@ function queryBotSchedules(input: {
     }
     return true;
   });
-  const visibleRows = (status === "all" ? baseRows : baseRows.filter((row) => row.status === status)).slice(0, limit);
+  let visibleRows = status === "all" ? baseRows : baseRows.filter((row) => row.status === status);
+  if (paginate && afterScheduledAtMs !== null && afterId !== null) {
+    visibleRows = visibleRows.filter((row) => {
+      const rowMs = Date.parse(row.scheduled_at);
+      if (!Number.isFinite(rowMs)) return false;
+      return rowMs > afterScheduledAtMs || (rowMs === afterScheduledAtMs && row.id > afterId);
+    });
+  }
+  const hasMore = paginate && visibleRows.length > limit;
+  visibleRows = visibleRows.slice(0, limit);
   const peers = botSchedulePeerViews();
   const themes = Array.from(new Set(baseRows.map((row) => row.theme).filter(Boolean)))
     .sort((a, b) => a.localeCompare(b, undefined, { sensitivity: "base" }));
   const timezone = resolveHubBotUserTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone);
-  return {
+  const payload: Record<string, unknown> = {
     ok: true,
     timezone,
     schedules: visibleRows.map((row) => botScheduleToPublic(row, peers)),
@@ -9431,6 +9464,14 @@ function queryBotSchedules(input: {
     counts: botScheduleCounts(baseRows),
     themes,
   };
+  if (paginate) {
+    const last = visibleRows.length ? visibleRows[visibleRows.length - 1] : null;
+    payload.has_more = hasMore;
+    payload.next_cursor = hasMore && last
+      ? { after_scheduled_at: last.scheduled_at, after_id: last.id }
+      : null;
+  }
+  return payload;
 }
 
 function botSchedulesSummary(): Record<string, unknown> {
@@ -19700,6 +19741,9 @@ async function route(req: Request, url: URL): Promise<Response> {
             theme: url.searchParams.get("theme"),
             q: url.searchParams.get("q"),
             limit: url.searchParams.get("limit"),
+            paginate: url.searchParams.get("paginate"),
+            after_scheduled_at: url.searchParams.get("after_scheduled_at"),
+            after_id: url.searchParams.get("after_id"),
           }), { headers: { "Cache-Control": "no-store" } });
         case "/api/inbox":
           return Response.json(buildCeoInbox(
