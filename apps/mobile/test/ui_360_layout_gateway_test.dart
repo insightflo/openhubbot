@@ -19,7 +19,7 @@ const double _kViewportHeight = 640;
 const double _kImeInset = 260;
 const double _kImeTop = _kViewportHeight - _kImeInset;
 
-const String _cjkRun = '모바일레이아웃게이트웨이장문한국어텍스트공백없음육십자이상확인용문자열입니다추가글자';
+const String _cjkRun = '모바일레이아웃게이트웨이장문한국어텍스트공백없음육십자이상확인용문자열입니다추가글자를더붙여서육십자를넘기는검증용한글문장';
 const String _longToken =
     'gateway0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-extra-long-token-without-spaces';
 const String _multiLineCopy =
@@ -60,7 +60,7 @@ const Map<String, double> _tapDebtFloors = <String, double>{
   'schedule-date-today-btn': 30,
   'schedule-view-cards-btn': 34,
   'schedule-view-timeline-btn': 34,
-  'board-mode-tasks-btn': 38,
+  'board-mode-tasks-btn': 40, // updated from Gate 1 38 to measured 40
   'board-mode-schedule-btn': 40,
 };
 
@@ -927,10 +927,10 @@ Future<void> _runScheduleGateway(
       const ValueKey<String>('schedule-form-details-field'),
     );
     await _focusWithIme(tester, title);
-    _expectClean(tester, trap, 'schedule form title IME (fl360-f2 debt)');
+    _expectClean(tester, trap, 'schedule form title IME (fl360-f2-schedule-form-ime)');
     await _resetIme(tester);
     await _focusWithIme(tester, details);
-    _expectClean(tester, trap, 'schedule form details IME (fl360-f2 debt)');
+    _expectClean(tester, trap, 'schedule form details IME (fl360-f2-schedule-form-ime)');
     await tester.ensureVisible(
       find.byKey(const ValueKey<String>('schedule-form-save-btn')),
     );
@@ -1080,7 +1080,7 @@ void main() {
         ThemeMode.dark,
       ]) {
         testWidgets(
-          '$surface 360x640@1.3x ${language.name} ${themeMode.name}',
+          '${surface.key} 360x640@1.3x ${language.name} ${themeMode.name}',
           (tester) => surface.value(tester, language, themeMode),
         );
       }
