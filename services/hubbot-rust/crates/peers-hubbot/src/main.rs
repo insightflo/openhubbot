@@ -7,6 +7,7 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use hubbot_rig::engine::{RoutineRunRequest, RoutineRunResponse};
 use hubbot_rig::{
     BotReportInput, BrokerClient, HubBotEngine, HubBotJobInput, HubBotJobRecord, HubBotRuntimeEnv,
     HubBotTurnRequest, parse_job_status,
@@ -40,6 +41,7 @@ pub fn build_router(state: AppState) -> Router {
     let internal = Router::new()
         .route("/turn", post(handle_turn))
         .route("/bot-report", post(handle_bot_report))
+        .route("/routine-run", post(handle_routine_run))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}/message", post(message_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
@@ -140,6 +142,16 @@ async fn handle_bot_report(
 ) -> Json<Value> {
     let ack = state.engine.handle_bot_report(report).await;
     Json(json!({"ok": true, "accepted": ack.accepted, "digested": ack.digested}))
+}
+
+async fn handle_routine_run(
+    State(state): State<AppState>,
+    Json(request): Json<RoutineRunRequest>,
+) -> (StatusCode, Json<RoutineRunResponse>) {
+    (
+        StatusCode::OK,
+        Json(state.engine.execute_routine_turn(request).await),
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -1128,6 +1140,94 @@ mod tests {
             detached_jobs, 0,
             "rapid follow-up must not detach a read-only turn"
         );
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn router_routine_run_requires_auth_executes_and_tracks_job() {
+        let llm =
+            MockHttpServer::start(|_| MockResponse::json(openai_text("라우터 루틴 보고 완료.")))
+                .await;
+        let llm_url = llm.url("/v1");
+        let broker = {
+            let llm_url = llm_url.clone();
+            MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    MockResponse::json(broker_context(&llm_url))
+                } else if request.path == "/api/hubbot/internal/post" {
+                    MockResponse::json(json!({"ok": true, "message_id": 912}))
+                } else {
+                    MockResponse::json(json!({"ok": true}))
+                }
+            })
+            .await
+        };
+        let dir = TestTempDir::new();
+        let state = test_state(broker.base_url.clone(), dir.path.join("jobs.db")).await;
+        let (base, task) = start_app(state).await;
+        let http = client();
+
+        let payload = json!({
+            "routine": {
+                "id": 11,
+                "title": "아침 점검",
+                "prompt": "현재 상태 보고",
+                "notify_policy": "changes_only",
+                "allow_bot_outreach": false
+            },
+            "trigger": "manual",
+            "config": {
+                "provider": "openai",
+                "auth_type": "api_key",
+                "model": "test-model",
+                "base_url": llm_url,
+                "api_key": "test-secret",
+                "decision_mode": "off"
+            },
+            "timeout_ms": 60000
+        });
+
+        let unauth = http
+            .post(format!("{base}/internal/routine-run"))
+            .json(&payload)
+            .send()
+            .await
+            .expect("unauth routine-run");
+        assert_eq!(unauth.status(), 401);
+
+        let response = http
+            .post(format!("{base}/internal/routine-run"))
+            .bearer_auth(HUB_TOKEN)
+            .json(&payload)
+            .send()
+            .await
+            .expect("routine-run");
+        assert_eq!(response.status(), 200);
+        let body: Value = response.json().await.expect("routine-run json");
+        assert_eq!(body["ok"], true, "{body}");
+        assert_eq!(body["started"], true, "{body}");
+        assert_eq!(body["posted"], true, "{body}");
+        assert_eq!(body["notified"], true, "{body}");
+        assert_eq!(body["status"], "ok", "{body}");
+        let job_id = body["job_id"].as_i64().expect("job_id");
+
+        let jobs_resp = http
+            .get(format!("{base}/internal/jobs"))
+            .bearer_auth(HUB_TOKEN)
+            .send()
+            .await
+            .expect("list jobs");
+        assert_eq!(jobs_resp.status(), 200);
+        let jobs_body: Value = jobs_resp.json().await.expect("jobs json");
+        let routine_job = jobs_body["jobs"]
+            .as_array()
+            .expect("jobs array")
+            .iter()
+            .find(|job| job["id"].as_i64() == Some(job_id))
+            .expect("routine job in /internal/jobs");
+        assert_eq!(routine_job["kind"], "routine");
+        assert_eq!(routine_job["status"], "completed");
+        assert_eq!(routine_job["reply_message_id"], 912);
         task.abort();
     }
 }

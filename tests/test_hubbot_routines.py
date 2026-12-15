@@ -1313,6 +1313,12 @@ class RoutineSourceContractsTests(unittest.TestCase):
         self.assertIn("idx_hubbot_routine_runs_routine", self.routines_source)
         self.assertIn("hubbot_routine_runs", self.routines_source)
 
+    def test_rust_routine_proxy_contract(self) -> None:
+        self.assertIn("function hubBotRustRoutineTimeoutMs()", self.broker_source)
+        self.assertIn("HUBBOT_RUST_ROUTINE_TIMEOUT_MS", self.broker_source)
+        self.assertIn('"/internal/routine-run"', self.broker_source)
+        self.assertIn("rust_routine_aborted_no_retry", self.broker_source)
+
 
 if __name__ == "__main__":
     unittest.main()
