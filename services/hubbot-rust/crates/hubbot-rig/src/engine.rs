@@ -1131,15 +1131,55 @@ fn is_completed_result_verb(word: &str) -> bool {
     COMPLETED_FINDING_VERBS.contains(&word) || (word.len() > 3 && word.ends_with("ed"))
 }
 
-fn checking_main_body_words(body: &str) -> Vec<&str> {
-    let subordinate_start = [
-        "whether", "if", "why", "how", "what", "when", "where", "which", "who", "whose", "whom",
-    ]
-    .iter()
-    .filter_map(|word| find_ascii_word(body, word))
-    .min()
-    .unwrap_or(body.len());
-    ascii_words(&body[..subordinate_start]).collect()
+const CHECKING_WH_SUBORDINATORS: &[&str] = &[
+    "whether", "if", "why", "how", "what", "when", "where", "which", "who", "whose", "whom",
+];
+
+const CHECKING_FINITE_STATUS_VERBS: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must", "seems", "seemed",
+    "appears", "appeared", "looks", "looked", "remains", "remained",
+];
+
+const CHECKING_AUXILIARY_VERBS: &[&str] = &[
+    "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does", "did",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "must",
+];
+
+const CHECKING_STATUS_ADJECTIVE_PARTICIPLES: &[&str] = &[
+    "delayed",
+    "blocked",
+    "stalled",
+    "queued",
+    "scheduled",
+    "missed",
+    "expired",
+    "orphaned",
+    "corrupted",
+    "dropped",
+    "cancelled",
+    "canceled",
+    "paused",
+    "stopped",
+    "rejected",
+    "denied",
+    "skipped",
+    "deferred",
+    "archived",
+    "cached",
+    "pinned",
+    "attached",
+    "linked",
+    "muted",
+    "unanswered",
+    "unresolved",
+    "unfinished",
+];
+
+fn checking_participle_is_passive_by_modifier(words: &[&str], index: usize) -> bool {
+    let word = words[index];
+    (word == "failed" || CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word))
+        && words.get(index + 1) == Some(&"by")
 }
 
 fn checking_word_has_predicate_position(words: &[&str], index: usize) -> bool {
@@ -1284,7 +1324,6 @@ fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bo
         "in",
         "at",
         "for",
-        "by",
         "from",
         "into",
         "out",
@@ -1310,40 +1349,11 @@ fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bo
         "cleanly",
         "entirely",
     ];
-    const STATUS_ADJECTIVE_PARTICIPLES: &[&str] = &[
-        "delayed",
-        "blocked",
-        "stalled",
-        "queued",
-        "scheduled",
-        "missed",
-        "expired",
-        "orphaned",
-        "corrupted",
-        "dropped",
-        "cancelled",
-        "canceled",
-        "paused",
-        "stopped",
-        "rejected",
-        "denied",
-        "skipped",
-        "deferred",
-        "archived",
-        "cached",
-        "pinned",
-        "attached",
-        "linked",
-        "muted",
-        "unanswered",
-        "unresolved",
-        "unfinished",
-    ];
     if !checking_word_has_predicate_position(words, index) {
         return false;
     }
     let word = words[index];
-    if word != "failed" && !STATUS_ADJECTIVE_PARTICIPLES.contains(&word) {
+    if word != "failed" && !CHECKING_STATUS_ADJECTIVE_PARTICIPLES.contains(&word) {
         return true;
     }
     if index + 1 == words.len() {
@@ -1358,21 +1368,72 @@ fn checking_completed_verb_has_predicate_use(words: &[&str], index: usize) -> bo
         || PREDICATE_FOLLOWERS.contains(&next_word)
 }
 
-fn checking_has_finite_predicate(body: &str) -> bool {
-    const FINITE_STATUS_VERBS: &[&str] = &[
-        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does",
-        "did", "can", "could", "will", "would", "shall", "should", "may", "might", "must", "seems",
-        "seemed", "appears", "appeared", "looks", "looked", "remains", "remained",
-    ];
-    let words = checking_main_body_words(body);
+fn checking_slice_has_finite_predicate(words: &[&str]) -> bool {
     words.iter().enumerate().any(|(index, word)| {
         if index > 0 && words[index - 1] == "to" {
             return false;
         }
-        FINITE_STATUS_VERBS.contains(word)
+        CHECKING_FINITE_STATUS_VERBS.contains(word)
             || (is_completed_result_verb(word)
-                && checking_completed_verb_has_predicate_use(&words, index))
+                && checking_completed_verb_has_predicate_use(words, index))
     })
+}
+
+fn checking_embedded_scan_has_main_predicate(words: &[&str], wh_index: usize) -> bool {
+    let mut index = wh_index + 1;
+    let mut embedded_verb_seen = false;
+    while index < words.len() {
+        let word = words[index];
+        let previous = index.checked_sub(1).map(|prev| words[prev]);
+        let infinitive = previous == Some("to");
+        let coordinated = matches!(previous, Some("and") | Some("or") | Some("but"));
+        let after_wh = index > wh_index + 1
+            && previous.is_some_and(|prev| CHECKING_WH_SUBORDINATORS.contains(&prev));
+        if infinitive || coordinated || after_wh {
+            index += 1;
+            continue;
+        }
+        let is_auxiliary = CHECKING_AUXILIARY_VERBS.contains(&word);
+        let is_verb_like = is_auxiliary
+            || CHECKING_FINITE_STATUS_VERBS.contains(&word)
+            || (is_completed_result_verb(word)
+                && !checking_participle_is_passive_by_modifier(words, index));
+        if !is_verb_like {
+            index += 1;
+            continue;
+        }
+        if embedded_verb_seen {
+            return true;
+        }
+        embedded_verb_seen = true;
+        if is_auxiliary {
+            let mut group_end = index + 1;
+            while group_end < words.len()
+                && (CHECKING_FINITE_STATUS_VERBS.contains(&words[group_end])
+                    || is_completed_result_verb(words[group_end]))
+            {
+                group_end += 1;
+            }
+            index = group_end;
+        } else {
+            index += 1;
+        }
+    }
+    false
+}
+
+fn checking_has_finite_predicate(body: &str) -> bool {
+    let words: Vec<&str> = ascii_words(body).collect();
+    if let Some(wh_index) = words
+        .iter()
+        .position(|word| CHECKING_WH_SUBORDINATORS.contains(word))
+    {
+        if wh_index > 0 && checking_slice_has_finite_predicate(&words[..wh_index]) {
+            return true;
+        }
+        return checking_embedded_scan_has_main_predicate(&words, wh_index);
+    }
+    checking_slice_has_finite_predicate(&words)
 }
 
 fn checking_has_proposal_or_progress_cue(body: &str) -> bool {
@@ -8777,6 +8838,11 @@ mod tests {
             "Checking the logs now.",
             "Checking the workspace to verify the config.",
             "Checking the schedule first.",
+            "Checking jobs blocked by dependencies now.",
+            "Checking jobs delayed by the outage...",
+            "Checking jobs delayed by the outage now.",
+            "Checking whether the job has failed...",
+            "Checking why the job failed and timed out...",
         ] {
             assert!(
                 is_unexecuted_english_narration(narration, korean_prompt),
@@ -8795,6 +8861,10 @@ mod tests {
             "Checking the logs detected no errors.",
             "Checking the logs recently uncovered three errors.",
             "Checking the logs blocked the deployment.",
+            "Checking why the job failed revealed a timeout.",
+            "Checking what changed uncovered three errors.",
+            "Checking whether the service is healthy showed no issues.",
+            "Checking the jobs blocked by dependencies revealed three stuck tasks.",
         ] {
             assert!(
                 !is_unexecuted_english_narration(finding, korean_prompt),
@@ -8925,6 +8995,52 @@ mod tests {
         assert!(response.text.contains("확인을 끝까지 완료하지 못했습니다"));
         assert!(!response.text.contains("Let me check"));
         assert_eq!(llm.requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn foreground_checking_finding_after_embedded_wh_clause_is_preserved() {
+        for finding in [
+            "Checking why the job failed revealed a timeout.",
+            "Checking what changed uncovered three errors.",
+        ] {
+            let llm_calls = Arc::new(AtomicUsize::new(0));
+            let llm = {
+                let llm_calls = Arc::clone(&llm_calls);
+                MockHttpServer::start(move |_| {
+                    let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                    if call == 0 {
+                        (200, openai_response_text("Let me check the memory..."))
+                    } else {
+                        (200, openai_response_text(finding))
+                    }
+                })
+                .await
+            };
+            let broker = MockHttpServer::start(|request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    (
+                        200,
+                        json!({"config": {}, "peers": [], "recent_messages": []}),
+                    )
+                } else {
+                    (200, json!({"ok": true}))
+                }
+            })
+            .await;
+            let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+            let response = engine
+                .handle_turn(turn_request(
+                    "기억하고 있는 내용을 확인해줘",
+                    test_config(&llm.url("/v1")),
+                ))
+                .await;
+            assert!(response.ok, "unexpected response: {response:?}");
+            assert_eq!(
+                response.text, finding,
+                "main-clause findings after embedded wh-clauses must survive final synthesis"
+            );
+            assert_eq!(llm.requests().len(), 2);
+        }
     }
 
     #[tokio::test]
@@ -9238,6 +9354,8 @@ mod tests {
             "Checking for delayed jobs now.",
             "Checking failed jobs now...",
             "Checking why the job failed...",
+            "Checking jobs blocked by dependencies now.",
+            "Checking jobs delayed by the outage...",
         ] {
             let llm = MockHttpServer::start(move |_| (200, openai_response_text(narration))).await;
             let llm_url = llm.url("/v1");
