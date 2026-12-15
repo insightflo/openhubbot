@@ -33,6 +33,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 from livekit import rtc
@@ -331,6 +332,8 @@ def _parse_job_metadata(raw: str | None) -> dict[str, Any]:
         "realtime_voice": DEFAULT_REALTIME_VOICE,
         "call_auto_summary": True,
         "call_auto_task": False,
+        "save_transcript": False,
+        "call_task_mode": "off",
         "false_interruption_timeout": CALL_FALSE_INTERRUPTION_TIMEOUT_SEC,
     }
     if not raw:
@@ -368,6 +371,15 @@ def _parse_job_metadata(raw: str | None) -> dict[str, Any]:
 
         meta["call_auto_summary"] = _metadata_bool(parsed.get("call_auto_summary"), True)
         meta["call_auto_task"] = _metadata_bool(parsed.get("call_auto_task"), False)
+        meta["save_transcript"] = _metadata_bool(parsed.get("save_transcript"), False)
+        raw_task_mode = str(parsed.get("call_task_mode") or "").strip().lower()
+        if raw_task_mode not in ("off", "auto_create", "proposal_review"):
+            raw_task_mode = "auto_create" if meta["call_auto_task"] else "off"
+        # Review mode is consent-gated: without explicit transcript-save consent the
+        # worker normalizes it off rather than persisting evidence or proposals.
+        if raw_task_mode == "proposal_review" and meta["save_transcript"] is not True:
+            raw_task_mode = "off"
+        meta["call_task_mode"] = raw_task_mode
 
         try:
             timeout = float(parsed.get("false_interruption_timeout", CALL_FALSE_INTERRUPTION_TIMEOUT_SEC))
@@ -674,26 +686,67 @@ def _hub_send_user_utterance_sync(human_id: str, peer_id: str, chat_room_id: str
 
 
 class CallTranscriptTracker:
-    """Small in-memory transcript accumulator used for end-of-call summaries."""
+    """Bounded in-memory transcript accumulator used for summaries and opt-in evidence capture."""
+
+    MAX_TURNS = 256
+    MAX_TOTAL_BYTES = 256 * 1024
+    MAX_TURN_BYTES = 4 * 1024
 
     def __init__(self) -> None:
         self.turns: list[dict[str, Any]] = []
         self._started_monotonic = time.monotonic()
+        self.started_at_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        self.capture_incomplete = False
+        self._capture_bytes = 0
 
     def add_turn(self, speaker: str, text: str) -> None:
         clean = str(text or "").strip()
         if not clean:
             return
+        encoded_len = len(clean.encode("utf-8"))
+        if len(self.turns) >= self.MAX_TURNS or encoded_len > self.MAX_TURN_BYTES or self._capture_bytes + encoded_len > self.MAX_TOTAL_BYTES:
+            # The retained transcript remains useful but is explicitly incomplete. The
+            # broker enforces the same byte/turn ceilings, so oversized turns are never
+            # clipped into misleading evidence.
+            self.capture_incomplete = True
+            return
+        now_mono = time.monotonic()
+        speaker_clean = str(speaker or "unknown").strip() or "unknown"
+        self._capture_bytes += encoded_len
         self.turns.append(
             {
-                "speaker": str(speaker or "unknown").strip() or "unknown",
+                "speaker": speaker_clean,
                 "text": clean,
                 "ts": time.time(),
+                "offset_ms": max(0, int(round((now_mono - self._started_monotonic) * 1000))),
             }
         )
 
     def duration_sec(self) -> float:
         return max(0.0, time.monotonic() - self._started_monotonic)
+
+    def ended_at_iso(self) -> str:
+        return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def capture_segments(self) -> list[dict[str, Any]]:
+        segments: list[dict[str, Any]] = []
+        for index, turn in enumerate(self.turns, start=1):
+            speaker = str(turn.get("speaker") or "unknown").strip() or "unknown"
+            role = "user" if speaker.lower() in ("user", "human", "operator", "caller") else "bot"
+            offset = turn.get("offset_ms")
+            point_ms = int(offset) if isinstance(offset, int) and offset >= 0 else None
+            segments.append(
+                {
+                    "seq": index,
+                    "speaker": speaker,
+                    "role": role,
+                    "text": str(turn.get("text") or ""),
+                    "start_ms": point_ms,
+                    "end_ms": point_ms,
+                    "provenance": "verbatim" if role == "user" else "relay_summary",
+                }
+            )
+        return segments
 
 
 _CALL_FOLLOW_UP_RE = re.compile(
@@ -795,6 +848,16 @@ def summarize_call_transcript(
         "turn_count": turn_count,
         "duration_sec": max(0.0, float(duration_sec or 0.0)),
     }
+
+
+def _hub_post_call_transcript_sync(payload: dict[str, Any]) -> dict[str, Any]:
+    raw, _ = _hub_request_sync(
+        "POST",
+        "/api/voice/transcripts",
+        payload,
+        timeout=8.0,
+    )
+    return json.loads(raw.decode("utf-8"))
 
 
 def _hub_post_call_summary_sync(
@@ -1287,9 +1350,57 @@ class FalseInterruptionGuard:
             logger.warning("Failed to resume after false interruption: %s", exc)
 
 
+async def _finalize_call_capture(ctx: JobContext, meta: dict[str, Any], tracker: CallTranscriptTracker) -> None:
+    """Persist one opt-in transcript through the shared broker intake seam.
+
+    Capture is independent of the summary path so a one-turn call with summaries off is
+    still retained. It is also independent of telephony/chat delivery retries and uses
+    the unique LiveKit room as the idempotent call key.
+    """
+    if meta.get("save_transcript") is not True:
+        return
+    segments = tracker.capture_segments()
+    if not segments:
+        return
+    task_mode = str(meta.get("call_task_mode") or ("auto_create" if meta.get("call_auto_task") else "off")).strip().lower()
+    if task_mode not in ("off", "auto_create", "proposal_review"):
+        task_mode = "off"
+    if task_mode == "proposal_review" and meta.get("save_transcript") is not True:
+        task_mode = "off"
+    payload = {
+        "call_key": str(getattr(ctx.room, "name", "") or "").strip(),
+        "room_id": str(meta.get("chat_room_id") or "").strip(),
+        "source": "livekit",
+        "provenance": "verbatim",
+        "timing_mode": "approximate_point",
+        "started_at": tracker.started_at_iso,
+        "ended_at": tracker.ended_at_iso(),
+        "duration_sec": round(tracker.duration_sec(), 3),
+        "summary": "",
+        "summary_mode": "auto" if meta.get("call_auto_summary", True) else "off",
+        "segments": segments,
+        "skip_proposals": task_mode != "proposal_review",
+        "call_task_mode": task_mode,
+        "incomplete": bool(tracker.capture_incomplete),
+    }
+    if not payload["call_key"]:
+        return
+    try:
+        await asyncio.wait_for(asyncio.to_thread(_hub_post_call_transcript_sync, payload), timeout=10.0)
+    except urllib.error.HTTPError as exc:
+        # Older hubs without the transcript endpoint must not break call teardown.
+        if getattr(exc, "code", None) == 404:
+            logger.info("Voice transcript endpoint unavailable (404); capture skipped")
+        else:
+            logger.warning("Voice transcript capture rejected: HTTP %s", getattr(exc, "code", "unknown"))
+    except Exception as exc:
+        logger.warning("Voice transcript capture failed: %s", exc)
+
+
 async def _finalize_call_summary(ctx: JobContext, meta: dict[str, Any], tracker: CallTranscriptTracker) -> None:
     """Publish/post an end-of-call summary without ever waking the bot after hangup."""
     try:
+        await _finalize_call_capture(ctx, meta, tracker)
         if not meta.get("call_auto_summary", True) or len(tracker.turns) < 2:
             return
         language = str(meta.get("language") or DEFAULT_LANGUAGE)
@@ -1314,7 +1425,13 @@ async def _finalize_call_summary(ctx: JobContext, meta: dict[str, Any], tracker:
                 summary_text += f"\n후속 작업: {summary['follow_up_title']}"
 
         created_task_id = ""
-        if meta.get("call_auto_task") and summary.get("follow_up_needed") and chat_room_id and peer_id:
+        if (
+            meta.get("call_auto_task")
+            and str(meta.get("call_task_mode") or "").strip().lower() != "proposal_review"
+            and summary.get("follow_up_needed")
+            and chat_room_id
+            and peer_id
+        ):
             try:
                 task_res = await asyncio.to_thread(
                     _hub_create_followup_task_sync,
@@ -2240,6 +2357,12 @@ async def _run_realtime_proxy_call(ctx: JobContext, meta: dict[str, Any]) -> Non
                 clean_title = str(title or "").strip()
                 if not clean_title:
                     return "Task title is required." if is_en else "작업 제목이 필요합니다."
+                if str(meta.get("call_task_mode") or "").strip().lower() == "proposal_review":
+                    return (
+                        "I saved that as review evidence instead of creating a task. Please approve it after the call."
+                        if is_en
+                        else "작업을 바로 만들지 않고 검토용 근거로만 남겼습니다. 통화 후 승인해 주세요."
+                    )
                 try:
                     result = await asyncio.to_thread(
                         _hub_create_followup_task_sync,

@@ -438,6 +438,154 @@ function localDatePlusDays(parts: ZonedParts, days: number): { year: number; mon
   };
 }
 
+
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
+
+function parseLocalDateStrict(dateStr: string): { year: number; month: number; day: number } | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(dateStr);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const day = Number(m[3]);
+  const probe = new Date(Date.UTC(year, month - 1, day));
+  if (probe.getUTCFullYear() !== year || probe.getUTCMonth() !== month - 1 || probe.getUTCDate() !== day) return null;
+  return { year, month, day };
+}
+
+/** Shift a strict Gregorian `YYYY-MM-DD` calendar date by whole calendar days. */
+export function shiftLocalDateStr(dateStr: string, deltaDays: number): string | null {
+  const parsed = parseLocalDateStrict(dateStr);
+  if (!parsed || !Number.isInteger(deltaDays)) return null;
+  const shifted = new Date(Date.UTC(parsed.year, parsed.month - 1, parsed.day + deltaDays, 12, 0, 0));
+  return `${shifted.getUTCFullYear().toString().padStart(4, "0")}-${pad2(shifted.getUTCMonth() + 1)}-${pad2(shifted.getUTCDate())}`;
+}
+
+function zonedMatches(ms: number, timeZone: string, year: number, month: number, day: number, hour: number, minute: number): boolean {
+  const parts = zonedParts(ms, timeZone);
+  return parts.year === year && parts.month === month && parts.day === day && parts.hour === hour && parts.minute === minute;
+}
+
+function exactZonedOccurrenceCandidates(
+  year: number,
+  month: number,
+  day: number,
+  hour: number,
+  minute: number,
+  timeZone: string,
+): number[] {
+  const nominalUtc = Date.UTC(year, month - 1, day, hour, minute, 0);
+  const offsets = new Set<number>();
+  // Bracket both sides of the civil date/transition. Every representable UTC
+  // instant for the wall-clock time is the nominal UTC minus one of these offsets.
+  for (const deltaHours of [-18, -6, 0, 6, 18]) {
+    try {
+      offsets.add(zoneOffsetMs(nominalUtc + deltaHours * 3_600_000, timeZone));
+    } catch {
+      return [];
+    }
+  }
+  const exact = new Set<number>();
+  for (const offset of offsets) {
+    const candidate = nominalUtc - offset;
+    if (zonedMatches(candidate, timeZone, year, month, day, hour, minute)) exact.add(candidate);
+  }
+  return [...exact].sort((a, b) => a - b);
+}
+
+function zonedCalendarDateExists(year: number, month: number, day: number, timeZone: string): boolean {
+  const nominalUtc = Date.UTC(year, month - 1, day, 12, 0, 0);
+  // Probe a broad UTC bracket: date-line jumps can remove or move an entire
+  // civil date, while offsets up to ±14h place the date far from nominal UTC.
+  for (let ms = nominalUtc - 36 * 3_600_000; ms <= nominalUtc + 60 * 3_600_000; ms += 30 * 60_000) {
+    const parts = zonedParts(ms, timeZone);
+    if (parts.year === year && parts.month === month && parts.day === day) return true;
+  }
+  return false;
+}
+
+function nearestOffsetTransitionMs(nominalUtc: number, timeZone: string): { before: number; after: number } | null {
+  const start = nominalUtc - 24 * 3_600_000;
+  const end = nominalUtc + 24 * 3_600_000;
+  const step = 15 * 60_000;
+  let previousAt = start;
+  let previousOffset = zoneOffsetMs(start, timeZone);
+  let best: { before: number; after: number; distance: number } | null = null;
+  for (let at = start + step; at <= end; at += step) {
+    const offset = zoneOffsetMs(at, timeZone);
+    if (offset !== previousOffset) {
+      let lo = previousAt;
+      let hi = at;
+      while (hi - lo > 60_000) {
+        const mid = lo + Math.floor((hi - lo) / 60_000 / 2) * 60_000;
+        if (zoneOffsetMs(mid, timeZone) === previousOffset) lo = mid;
+        else hi = mid;
+      }
+      const before = zoneOffsetMs(Math.max(start, hi - 60_000), timeZone);
+      const after = zoneOffsetMs(hi, timeZone);
+      const distance = Math.abs(hi - nominalUtc);
+      if (!best || distance < best.distance) best = { before, after, distance };
+    }
+    previousAt = at;
+    previousOffset = offset;
+  }
+  return best ? { before: best.before, after: best.after } : null;
+}
+
+function resolveZonedWallClockOccurrenceInner(
+  localDate: string,
+  timeOfDay: string,
+  timeZone: string,
+  depth: number,
+): number | null {
+  const date = parseLocalDateStrict(localDate);
+  const time = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(timeOfDay);
+  if (!date || !time || depth > 2) return null;
+  const hour = Number(time[1]);
+  const minute = Number(time[2]);
+  try {
+    formatterFor(timeZone);
+    zonedParts(Date.UTC(date.year, date.month - 1, date.day, 12), timeZone);
+  } catch {
+    return null;
+  }
+  const exact = exactZonedOccurrenceCandidates(date.year, date.month, date.day, hour, minute, timeZone);
+  if (exact.length) {
+    // Fall-back ambiguities resolve to the earliest exact UTC instant exactly once.
+    return exact[0];
+  }
+  if (!zonedCalendarDateExists(date.year, date.month, date.day, timeZone)) {
+    // Entirely skipped calendar dates (for example Pacific/Apia 2011-12-30)
+    // are omissions, not occurrences shifted onto a neighboring date.
+    return null;
+  }
+  const nominalUtc = Date.UTC(date.year, date.month - 1, date.day, hour, minute, 0);
+  const transition = nearestOffsetTransitionMs(nominalUtc, timeZone);
+  const deltaMs = transition ? transition.after - transition.before : 0;
+  if (!transition || deltaMs <= 0 || deltaMs % 60_000 !== 0) return null;
+  // Non-existent spring-forward wall time: move forward by the verified local
+  // offset delta (never backward), preserving the intended elapsed duration.
+  const shiftedMinutes = hour * 60 + minute + deltaMs / 60_000;
+  const dayShift = Math.floor(shiftedMinutes / 1440);
+  const minuteOfDay = ((shiftedMinutes % 1440) + 1440) % 1440;
+  const shiftedDate = shiftLocalDateStr(localDate, dayShift);
+  if (!shiftedDate) return null;
+  const nextTime = `${pad2(Math.floor(minuteOfDay / 60))}:${pad2(minuteOfDay % 60)}`;
+  return resolveZonedWallClockOccurrenceInner(shiftedDate, nextTime, timeZone, depth + 1);
+}
+
+/**
+ * Resolve one local calendar date + wall-clock time in an IANA zone to the
+ * canonical UTC ISO instant used for recurring-series occurrence keys.
+ * Ambiguous folds choose the earliest exact UTC instant; spring-forward gaps
+ * shift forward by the measured offset delta; wholly skipped dates return null.
+ */
+export function resolveZonedWallClockOccurrence(localDate: string, timeOfDay: string, timeZone: string): string | null {
+  const resolved = resolveZonedWallClockOccurrenceInner(localDate, timeOfDay, timeZone, 0);
+  return resolved === null ? null : new Date(resolved).toISOString();
+}
+
 function minutesOfDay(parts: ZonedParts): number {
   return parts.hour * 60 + parts.minute;
 }
