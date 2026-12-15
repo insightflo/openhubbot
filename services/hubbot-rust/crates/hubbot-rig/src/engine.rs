@@ -1065,10 +1065,151 @@ fn find_ascii_word(text: &str, needle: &str) -> Option<usize> {
     })
 }
 
-fn contains_ascii_word(text: &str, words: &str) -> bool {
-    words
-        .split_ascii_whitespace()
-        .any(|word| find_ascii_word(text, word).is_some())
+fn ascii_words(text: &str) -> impl Iterator<Item = &str> + '_ {
+    text.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+}
+
+fn is_completed_result_verb(word: &str) -> bool {
+    const COMPLETED_FINDING_VERBS: &[&str] = &[
+        "found",
+        "showed",
+        "returned",
+        "revealed",
+        "reported",
+        "detected",
+        "succeeded",
+        "produced",
+        "yielded",
+        "gave",
+        "saw",
+        "got",
+        "confirmed",
+        "completed",
+        "discovered",
+        "identified",
+        "observed",
+        "verified",
+        "determined",
+        "finished",
+        "finds",
+        "shows",
+        "returns",
+        "reveals",
+        "reports",
+        "detects",
+        "succeeds",
+        "produces",
+        "yields",
+        "gives",
+        "sees",
+        "gets",
+        "confirms",
+        "completes",
+        "discovers",
+        "identifies",
+        "observes",
+        "verifies",
+        "determines",
+        "finishes",
+        "contains",
+        "indicates",
+        "states",
+        "says",
+        "means",
+    ];
+    COMPLETED_FINDING_VERBS.contains(&word)
+        || (word.len() > 3 && word.ends_with("ed") && word != "failed")
+}
+
+fn checking_main_body_words(body: &str) -> Vec<&str> {
+    let subordinate_start = ["whether", "if"]
+        .iter()
+        .filter_map(|word| find_ascii_word(body, word))
+        .min()
+        .unwrap_or(body.len());
+    ascii_words(&body[..subordinate_start]).collect()
+}
+
+fn checking_word_has_predicate_position(words: &[&str], index: usize) -> bool {
+    if index == 0 || words[index - 1] == "to" {
+        return false;
+    }
+    !matches!(
+        words[index - 1],
+        "the"
+            | "a"
+            | "an"
+            | "this"
+            | "that"
+            | "these"
+            | "those"
+            | "my"
+            | "your"
+            | "our"
+            | "their"
+            | "its"
+            | "his"
+            | "her"
+            | "some"
+            | "any"
+            | "no"
+            | "each"
+            | "every"
+            | "all"
+            | "both"
+            | "such"
+    )
+}
+
+fn checking_has_completed_finding_clause(body: &str) -> bool {
+    let words = checking_main_body_words(body);
+    words.iter().enumerate().any(|(index, word)| {
+        is_completed_result_verb(word) && checking_word_has_predicate_position(&words, index)
+    })
+}
+
+fn checking_has_finite_predicate(body: &str) -> bool {
+    const FINITE_STATUS_VERBS: &[&str] = &[
+        "is", "are", "was", "were", "be", "been", "being", "has", "have", "had", "do", "does",
+        "did", "can", "could", "will", "would", "shall", "should", "may", "might", "must", "seems",
+        "seemed", "appears", "appeared", "looks", "looked", "remains", "remained",
+    ];
+    let words = checking_main_body_words(body);
+    words.iter().enumerate().any(|(index, word)| {
+        if index > 0 && words[index - 1] == "to" {
+            return false;
+        }
+        FINITE_STATUS_VERBS.contains(word)
+            || (is_completed_result_verb(word)
+                && checking_word_has_predicate_position(&words, index))
+    })
+}
+
+fn checking_has_proposal_or_progress_cue(body: &str) -> bool {
+    const PROGRESS_OR_INTENT_MARKERS: &[&str] = &[
+        "now",
+        "right now",
+        "first",
+        "next",
+        "again",
+        "in progress",
+        "currently",
+        "moment",
+        "shortly",
+        "to see",
+        "to verify",
+        "to check",
+        "to confirm",
+        "to find",
+        "whether",
+        "if",
+        "for",
+        "why",
+    ];
+    PROGRESS_OR_INTENT_MARKERS
+        .iter()
+        .any(|marker| find_ascii_word(body, marker).is_some())
 }
 
 fn checking_sentence_is_narration_proposal(candidate: &str) -> bool {
@@ -1080,34 +1221,17 @@ fn checking_sentence_is_narration_proposal(candidate: &str) -> bool {
     {
         return false;
     }
-    const COMPLETED_FINDING_VERBS: &str = concat!(
-        "found showed returned revealed reported detected succeeded failed produced yielded ",
-        "gave saw got confirmed completed discovered identified observed verified determined finished"
-    );
-    const FINITE_STATUS_OR_RESULT_VERBS: &str = concat!(
-        "is are was were be been being has have had do does did can could will would shall ",
-        "should may might must seems seemed appears appeared looks looked remains remained ",
-        "finds shows returns reveals reports detects succeeds fails produces yields gives sees ",
-        "gets confirms completes discovers identifies observes verifies determines finishes ",
-        "contains indicates states says means"
-    );
     let body = candidate["checking".len()..].trim_start();
-    let subordinate_start = ["whether", "if"]
-        .iter()
-        .filter_map(|word| find_ascii_word(body, word))
-        .min()
-        .unwrap_or(body.len());
-    if contains_ascii_word(&body[..subordinate_start], COMPLETED_FINDING_VERBS) {
-        return false;
-    }
-    if candidate.ends_with("...")
-        || candidate.ends_with('?')
-        || contains_ascii_word(body, "whether if now first moment shortly")
-    {
+    if candidate.ends_with("...") || candidate.ends_with('…') || candidate.ends_with('?') {
         return true;
     }
-    !contains_ascii_word(body, COMPLETED_FINDING_VERBS)
-        && !contains_ascii_word(body, FINITE_STATUS_OR_RESULT_VERBS)
+    if checking_has_completed_finding_clause(body) {
+        return false;
+    }
+    if checking_has_proposal_or_progress_cue(body) {
+        return true;
+    }
+    ascii_words(body).next().is_some() && !checking_has_finite_predicate(body)
 }
 
 fn sentence_is_english_narration_proposal(sentence: &str) -> bool {
@@ -1115,6 +1239,32 @@ fn sentence_is_english_narration_proposal(sentence: &str) -> bool {
     let candidate = strip_english_narration_fillers(&lower);
     starts_with_english_narration_intent(candidate)
         || checking_sentence_is_narration_proposal(candidate)
+}
+
+fn split_sentences_preserving_terminal_runs(text: &str) -> Vec<&str> {
+    let mut sentences = Vec::new();
+    let mut start = 0;
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
+        if !matches!(ch, '.' | '!' | '?' | '\n') {
+            continue;
+        }
+        let mut end = index + ch.len_utf8();
+        while let Some(&(next_index, next_ch)) = chars.peek() {
+            if next_index == end && matches!(next_ch, '.' | '!' | '?') {
+                end = next_index + next_ch.len_utf8();
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        sentences.push(&text[start..end]);
+        start = end;
+    }
+    if start < text.len() {
+        sentences.push(&text[start..]);
+    }
+    sentences
 }
 
 /// Detect a standalone English pre-tool announcement such as "Let me check
@@ -1151,7 +1301,7 @@ fn is_unexecuted_english_narration(text: &str, user_prompt: &str) -> bool {
     }
 
     let mut saw_sentence = false;
-    for raw_sentence in trimmed.split_inclusive(['.', '!', '?', '\n']) {
+    for raw_sentence in split_sentences_preserving_terminal_runs(trimmed) {
         let sentence = raw_sentence.trim();
         if sentence.is_empty()
             || sentence
@@ -4299,6 +4449,13 @@ async fn run_background_job(
             Ok(None) => {}
             Err(LlmError::Cancelled) => return Err("cancelled".to_owned()),
             Err(error) => return Err(error.to_string()),
+        }
+        if english_narration_seen
+            && actual_tool_executions == 0
+            && (final_text.trim().is_empty()
+                || is_unexecuted_english_narration(&final_text, &job.prompt))
+        {
+            return Err(ENGLISH_NARRATION_BACKGROUND_ERROR.to_owned());
         }
         if final_text.trim().is_empty() && !executed_tool_summaries.is_empty() {
             final_text = format_tool_summary_fallback(&executed_tool_summaries);
@@ -8408,18 +8565,32 @@ mod tests {
             "Checking whether the booking is confirmed?",
             "예약 상태를 확인해줘"
         ));
-        assert!(is_unexecuted_english_narration(
+        for narration in [
+            "Checking failed jobs now...",
+            "Checking failed jobs now…",
             "Checking the logs.",
-            korean_prompt
-        ));
-        assert!(!is_unexecuted_english_narration(
+            "Checking the logs...",
+            "Checking the logs now.",
+            "Checking the workspace to verify the config.",
+            "Checking the schedule first.",
+        ] {
+            assert!(
+                is_unexecuted_english_narration(narration, korean_prompt),
+                "must catch positive checking proposal/progress evidence: {narration}"
+            );
+        }
+        for finding in [
             "Checking the logs found three errors.",
-            korean_prompt
-        ));
-        assert!(!is_unexecuted_english_narration(
             "Checking the logs showed no errors.",
-            korean_prompt
-        ));
+            "Checking the logs uncovered no errors.",
+            "Checking the logs surfaced no errors.",
+            "Checking the logs detected no errors.",
+        ] {
+            assert!(
+                !is_unexecuted_english_narration(finding, korean_prompt),
+                "must preserve completed checking findings: {finding}"
+            );
+        }
         assert!(!is_unexecuted_english_narration(
             "Let me check the logs. The logs showed no errors.",
             korean_prompt
@@ -8852,6 +9023,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_repeated_checking_progress_narration_fails_without_completion_post() {
+        let llm =
+            MockHttpServer::start(|_| (200, openai_response_text("Checking failed jobs now...")))
+                .await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 991}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "실패한 작업을 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(record.status, HubBotJobStatus::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+            "repeated checking progress narration must fail with the narration error: {record:?}"
+        );
+        assert!(
+            record.result_summary.is_none(),
+            "repeated checking progress narration must not retain a success summary: {record:?}"
+        );
+        assert_eq!(llm.requests().len(), 2);
+        sleep(Duration::from_millis(100)).await;
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert!(
+            posts
+                .iter()
+                .all(|request| !request.body.contains("📋 [작업 완료")),
+            "repeated checking progress narration must never produce a completion post: {posts:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn background_denied_only_tool_call_with_english_narration_fails_without_success_report()
     {
         let llm_calls = Arc::new(AtomicUsize::new(0));
@@ -9033,9 +9269,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn background_denied_truncation_recovery_empty_fallback_fails_without_completion() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    0 => (
+                        200,
+                        openai_response_tool_with_text(
+                            "",
+                            &[("create_room", json!({"name": "정책 차단 방"}))],
+                        ),
+                    ),
+                    1 => (200, openai_response_text("Let me check the memory...")),
+                    2 => (
+                        200,
+                        openai_response_text_with_finish_reason("Let me check...", "length"),
+                    ),
+                    _ => (200, openai_response_text("   ")),
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "peers": [],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 991}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+        let job = engine
+            .spawn_background_job_with_config(
+                HubBotJobInput::background("점검", "기억하고 있는 내용을 확인해줘"),
+                test_config(&llm_url),
+            )
+            .expect("spawn job");
+
+        let record = wait_for_terminal_job(&engine, job.id).await;
+        assert_eq!(record.status, HubBotJobStatus::Failed);
+        assert!(
+            record
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
+            "truncation-recovered denied-only narration must fail with the narration error: {record:?}"
+        );
+        assert!(
+            record.result_summary.is_none(),
+            "truncation-recovered denied-only narration must not retain a success summary: {record:?}"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            4,
+            "denied tool round, narration retry, truncated narration, then whitespace concise retry"
+        );
+        sleep(Duration::from_millis(100)).await;
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert!(
+            posts
+                .iter()
+                .all(|request| !request.body.contains("📋 [작업 완료")),
+            "truncation-recovered denied-only narration must never produce a completion post: {posts:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn background_final_synthesis_blocks_check_proposals() {
         for synthesis in [
             "Checking whether the booking is confirmed?",
+            "Checking failed jobs now...",
             "Let me check whether the booking is confirmed.",
         ] {
             let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
@@ -9056,6 +9387,7 @@ mod tests {
     async fn background_final_synthesis_preserves_completed_findings() {
         for synthesis in [
             "Checking the logs found three errors.",
+            "Checking the logs uncovered no errors.",
             "Let me check the logs. I found three errors.",
         ] {
             let (record, request_count) = run_background_final_synthesis_text(synthesis).await;
