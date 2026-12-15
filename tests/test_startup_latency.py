@@ -470,12 +470,20 @@ class StartupLatencyBrokerTests(unittest.TestCase):
 
     def test_broadcast_snapshot_coalesces_and_short_circuits(self) -> None:
         source = BROKER_PATH.read_text(encoding="utf-8")
-        start = source.index("function broadcastSnapshot()")
-        end = source.index("function jsonResponse(", start)
-        body = source[start:end]
-        self.assertIn("if (!dashboardSubscribers.size) return;", body)
-        self.assertIn("SNAPSHOT_BROADCAST_COALESCE_MS", body)
-        self.assertIn("snapshotBroadcastTimer", body)
+        broadcast_start = source.index("function broadcastSnapshot()")
+        broadcast_end = source.index("function jsonResponse(", broadcast_start)
+        broadcast_body = source[broadcast_start:broadcast_end]
+        self.assertIn("SNAPSHOT_BROADCAST_COALESCE_MS", broadcast_body)
+        self.assertIn("snapshotBroadcastTimer", broadcast_body)
+        self.assertIn("setTimeout(flushSnapshotBroadcast, wait)", broadcast_body)
+
+        self.assertIn("const dashboardSubscribers = legacyDashboardSubscribers;", source)
+        flush_start = source.index("function flushSnapshotBroadcast()")
+        flush_end = source.index("function broadcastSnapshot()", flush_start)
+        flush_body = source[flush_start:flush_end]
+        short_circuit = "if (!dashboardSubscribers.size && !deltaDashboardSubscribers.size) return;"
+        self.assertIn(short_circuit, flush_body)
+        self.assertLess(flush_body.index(short_circuit), flush_body.index("deltaSnapshotPayload("))
 
 
 class DashboardInitialSnapshotTests(unittest.TestCase):
@@ -487,19 +495,27 @@ class DashboardInitialSnapshotTests(unittest.TestCase):
             self.assertNotIn(forbidden, self.html, forbidden)
 
     def test_stream_onopen_initial_open_skips_redundant_refresh(self) -> None:
-        start = self.html.index("function connect(epoch) {")
-        end = self.html.index("function syncSelectionControls()", start)
-        body = self.html[start:end]
-        self.assertIn("let hasOpenedStream = false;", body)
-        self.assertIn("let wasDisconnected = false;", body)
-        self.assertIn("const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return;", body)
-        self.assertIn("if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch)", body)
-        self.assertIn("stream.onerror", body)
-        self.assertIn("wasDisconnected = true;", body)
+        legacy_start = self.html.index("function connectLegacy(epoch) {")
+        legacy_end = self.html.index("function deltaStreamUrl(", legacy_start)
+        legacy_body = self.html[legacy_start:legacy_end]
+        self.assertIn("let hasOpenedStream = false;", legacy_body)
+        self.assertIn("let wasDisconnected = false;", legacy_body)
+        self.assertIn("const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return;", legacy_body)
+        self.assertIn("if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch)", legacy_body)
+        self.assertIn("stream.onerror", legacy_body)
+        self.assertIn("wasDisconnected = true;", legacy_body)
+
+        delta_start = self.html.index("function connectDelta(epoch, baseSeq, baseEpoch) {")
+        delta_end = self.html.index("function connect(epoch) {", delta_start)
+        delta_body = self.html[delta_start:delta_end]
+        onopen_start = delta_body.index("stream.onopen")
+        onopen_end = delta_body.index("stream.onerror", onopen_start)
+        onopen_body = delta_body[onopen_start:onopen_end]
+        self.assertNotIn("refresh(", onopen_body)
 
     def test_bootstrap_still_triggers_exactly_one_initial_refresh(self) -> None:
         start = self.html.index("function bootstrap() {")
-        end = self.html.index("function connect(epoch) {", start)
+        end = self.html.index("\nfunction ", start)
         body = self.html[start:end]
         self.assertEqual(body.count("refresh(epoch)"), 1, body)
 
