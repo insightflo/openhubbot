@@ -10653,6 +10653,8 @@ const deltaSync = {
  mode: 'legacy',
  epoch: '',
  lastAppliedSeq: -1,
+ streamSeq: -1,
+ resetBarrier: null,
  resyncing: false,
  mutationEffects: new Map(),
 };
@@ -10668,7 +10670,7 @@ function noteDeltaMutationEffect(mutationId, seq) {
  return true;
 }
 let selected = '', filter = 'all', routing = 'bezier', motion = 'packet', tab = 'peers';
-let paths = new Map(), autoPositions = new Map(), wireNodes = new Map(), signalNodes = new Map(), signalLayer = null, flowLayer = null, linkLayer = null, linkPaintLayer = null, bubbleLayer = null, topologySize = 0, topologyRadius = 0, topologyBounds = null, fitRefWidth = 0, deferredPulses = [], probing = false;
+let paths = new Map(), autoPositions = new Map(), wireNodes = new Map(), signalNodes = new Map(), signalLayer = null, flowLayer = null, linkLayer = null, linkPaintLayer = null, bubbleLayer = null, topologySize = 0, topologyRadius = 0, topologyBounds = null, fitRefWidth = 0, deferredPulses = [], deferredLiveEffects = [], probing = false;
 let liveFlows = [], flowTimer = null, flowSeq = 0, bubbles = [], bubbleSeq = 0;
 let camera = {x:0,y:0,w:1000,h:650}, atFit = true, layout = loadLayout(), cameraDrag = null, nodeDrag = null, dragFrame = 0, cameraDragFrame = 0, cameraDragNext = null, suppressClick = {id:'',until:0}, activeTouchPointers = new Map(), pinchState = null;
 let peerColors = loadColors();
@@ -11347,7 +11349,7 @@ function accept(data, meta = {}) {
  if (typeof deltaSync !== 'undefined' && deltaSync.mode === 'delta' && hasDeltaMeta) {
   if (epochRaw !== deltaSync.epoch) {
    if (meta.authoritativeReset !== true) return false;
-  } else if (seqRaw < deltaSync.lastAppliedSeq && meta.authoritativeReset !== true) {
+  } else if (seqRaw < deltaSync.lastAppliedSeq) {
    return false;
   }
  }
@@ -11367,6 +11369,7 @@ function accept(data, meta = {}) {
  if (hasDeltaMeta && typeof deltaSync !== 'undefined' && (deltaSync.mode === 'delta' || meta.activateDelta === true)) {
   deltaSync.epoch = epochRaw;
   deltaSync.lastAppliedSeq = seqRaw;
+  if (deltaSync.streamSeq < seqRaw) deltaSync.streamSeq = seqRaw;
  }
  return true;
 }
@@ -11403,6 +11406,41 @@ function recordLiveMessageInRoomCache(message) {
    roomHistoryCache.set(k, [message, ...prev]);
   }
  }
+}
+function handleLiveMessage(message, options = {}) {
+ if (!message || typeof message !== 'object') return;
+ const replayed = options.replayed === true;
+ const mutationKey = text(options.mutationId).trim();
+ const liveEffects = !replayed && (!mutationKey || noteDeltaMutationEffect(mutationKey, Number(options.seq) || 0));
+ if (paused) {
+  if (liveEffects) deferredLiveEffects = [...deferredLiveEffects.slice(-49), message];
+  return;
+ }
+ if (liveEffects) {
+  flowBetween(message);
+  recordBubble(message);
+  pulse(message);
+ }
+ recordLiveMessageInRoomCache(message);
+ if (!isMeSender(message.from_id) && isDeliveryFailureText(message.text)) {
+  const explicitRoom = text(message.room_id).trim();
+  const failRoom = explicitRoom || (message.from_id ? ('direct:' + message.from_id) : '');
+  const failPeerId = text(message.from_id).trim();
+  if (failRoom) recordRoomDeliveryFailure(failRoom, text(message.text).trim(), failPeerId);
+ }
+ if (displayed) {
+  const messages = Array.isArray(displayed.recent_messages) ? displayed.recent_messages : [];
+  if (message.id == null || !messages.some(m => m && m.id === message.id)) displayed = {...displayed, recent_messages: [message, ...messages].slice(0,100)};
+  renderFlow();
+  renderSelectedMessages();
+  refreshOpenPairPopover();
+  renderMessengerIfOpen();
+  updateUnreadBadge();
+ }
+ if (!liveEffects) return;
+ const fromPeer = peers().find(p => p.id === message.from_id);
+ if (shouldPlaySoundChime(soundAlertEnabled, true, isMeSender(message.from_id), isNotifyMuted(fromPeer))) playNotificationChime();
+ handleVoiceCallIncomingMessage(message);
 }
 function messengerMessagePool(roomId = '') {
  const recent = displayed ? displayed.recent_messages : [];
@@ -11502,6 +11540,8 @@ function bootstrap() {
  deltaSync.mode = 'legacy';
  deltaSync.epoch = '';
  deltaSync.lastAppliedSeq = -1;
+ deltaSync.streamSeq = -1;
+ deltaSync.resetBarrier = null;
  deltaSync.resyncing = false;
  if (source) source.close(); source = null; setConnection(false, 'CONNECTING');
  refresh(epoch).then(() => { if (epoch !== generation) return; status('globalError', ''); connect(epoch); maybeAutoOpenOnboarding(); }).catch(error => { if (epoch !== generation) return; setConnection(false, error.status === 401 ? 'TOKEN REQUIRED' : 'UNAVAILABLE'); status('globalError', error.message); }).finally(() => { if (epoch === generation) bootstrapInFlight = false; });
@@ -11516,22 +11556,8 @@ function connectLegacy(epoch) {
  stream.addEventListener('message', event => {
   if (epoch !== generation || source !== stream) return;
   try {
-   const message = JSON.parse(event.data); if (!message || typeof message !== 'object') return;
-   flowBetween(message); recordBubble(message);
-   if (paused) deferredPulses = [...deferredPulses.slice(-49), message];
-   else {
-    pulse(message); recordLiveMessageInRoomCache(message);
-    if (!isMeSender(message.from_id) && isDeliveryFailureText(message.text)) {
-     const explicitRoom = text(message.room_id).trim();
-     const failRoom = explicitRoom || (message.from_id ? ('direct:' + message.from_id) : '');
-     const failPeerId = text(message.from_id).trim();
-     if (failRoom) recordRoomDeliveryFailure(failRoom, text(message.text).trim(), failPeerId);
-    }
-    const fromPeer = peers().find(p => p.id === message.from_id);
-    if (shouldPlaySoundChime(soundAlertEnabled, true, isMeSender(message.from_id), isNotifyMuted(fromPeer))) playNotificationChime();
-    if (displayed) { const messages = displayed.recent_messages; if (message.id == null || !messages.some(m => m.id === message.id)) displayed = {...displayed, recent_messages: [message, ...messages].slice(0,100)}; renderFlow(); renderSelectedMessages(); refreshOpenPairPopover(); renderMessengerIfOpen(); updateUnreadBadge(); }
-    handleVoiceCallIncomingMessage(message);
-   }
+   const message = JSON.parse(event.data);
+   handleLiveMessage(message);
   } catch { status('globalError', 'Could not read a live message event.'); }
  });
  stream.addEventListener('message_deleted', event => {
@@ -11627,17 +11653,11 @@ function applyDeltaRecord(name, payload, seq) {
  else if (name === 'schedule_deleted') removeDeltaScheduleRow(payload);
  else if (name === 'message') {
   const message = payload && typeof payload === 'object' && payload.message ? payload.message : payload;
-  if (message && typeof message === 'object') {
-   recordLiveMessageInRoomCache(message);
-   if (displayed) {
-    const rows = Array.isArray(displayed.recent_messages) ? displayed.recent_messages : [];
-    if (message.id == null || !rows.some(row => row && row.id === message.id)) displayed = {...displayed, recent_messages: [message, ...rows].slice(0,100)};
-   }
-   if (!payload || noteDeltaMutationEffect(payload.mutation_id, seq)) {
-    flowBetween(message); recordBubble(message); pulse(message);
-   }
-   renderFlow(); renderSelectedMessages(); refreshOpenPairPopover(); renderMessengerIfOpen(); updateUnreadBadge();
-  }
+  handleLiveMessage(message, {
+   replayed: Boolean(payload && payload.replayed),
+   mutationId: payload && payload.mutation_id,
+   seq,
+  });
  } else if (name === 'message_deleted') {
   const idNum = Number(payload && payload.id);
   if (Number.isInteger(idNum) && idNum > 0) {
@@ -11648,6 +11668,29 @@ function applyDeltaRecord(name, payload, seq) {
   const ids = Array.isArray(payload && payload.ids) ? payload.ids.map(Number).filter(n => Number.isFinite(n) && n > 0) : [];
   for (const idNum of ids) settleMessageDeliveredInLocalState(idNum);
   renderFlow(); renderSelectedMessages(); renderMessengerIfOpen(); updateUnreadBadge();
+ }
+ if (['task','task_deleted','schedule','schedule_deleted','message','message_deleted'].includes(name)) scheduleCeoInboxRefresh();
+}
+function drainDeltaResetQueue(barrier) {
+ if (!barrier || deltaSync.resetBarrier !== barrier) return;
+ for (const item of barrier.queue) {
+  if (item.seq <= deltaSync.lastAppliedSeq) continue;
+  if (item.seq !== deltaSync.lastAppliedSeq + 1) throw new Error('delta reset queue gap');
+  applyDeltaRecord(item.type, item.payload, item.seq);
+  deltaSync.lastAppliedSeq = item.seq;
+ }
+ deltaSync.resetBarrier = null;
+}
+async function refreshDeltaAfterReset(epoch, barrier) {
+ try {
+  const snap = await api('/api/snapshot', {}, epoch);
+  if (epoch !== generation || deltaSync.resetBarrier !== barrier) return;
+  if (!accept(snap)) throw new Error('delta reset refresh rejected');
+  drainDeltaResetQueue(barrier);
+ } catch (error) {
+  if (epoch === generation && deltaSync.resetBarrier === barrier) {
+   void resyncDeltaStream(epoch, error && error.message ? error.message : 'delta reset refresh failed');
+  }
  }
 }
 async function resyncDeltaStream(epoch, reason) {
@@ -11677,6 +11720,8 @@ function connectDelta(epoch, baseSeq, baseEpoch) {
  deltaSync.mode = 'delta';
  deltaSync.epoch = baseEpoch;
  deltaSync.lastAppliedSeq = Math.max(0, Number(baseSeq) || 0);
+ deltaSync.streamSeq = deltaSync.lastAppliedSeq;
+ deltaSync.resetBarrier = null;
  const stream = new EventSource(deltaStreamUrl(baseSeq, baseEpoch));
  source = stream;
  stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); };
@@ -11690,10 +11735,19 @@ function connectDelta(epoch, baseSeq, baseEpoch) {
    if (!Number.isSafeInteger(seq)) throw new Error('delta event missing sequence');
    const eventEpoch = text(payload && payload.stream_epoch).trim() || deltaSync.epoch;
    if (eventEpoch !== deltaSync.epoch) throw new Error('delta epoch mismatch');
-   if (seq <= deltaSync.lastAppliedSeq) return;
-   if (seq !== deltaSync.lastAppliedSeq + 1) throw new Error('delta sequence gap');
-   if (event.type === 'snapshot' || event.type === 'reset') {
-    if (!accept(payload, { authoritativeReset: true })) throw new Error('delta reset rejected');
+   if (seq <= deltaSync.streamSeq) return;
+   if (seq !== deltaSync.streamSeq + 1) throw new Error('delta sequence gap');
+   deltaSync.streamSeq = seq;
+   if (event.type === 'snapshot') {
+    if (!accept(payload, { authoritativeReset: true })) throw new Error('delta snapshot rejected');
+    deltaSync.resetBarrier = null;
+   } else if (event.type === 'reset') {
+    scheduleCeoInboxRefresh();
+    const barrier = { queue: [] };
+    deltaSync.resetBarrier = barrier;
+    void refreshDeltaAfterReset(epoch, barrier);
+   } else if (deltaSync.resetBarrier) {
+    deltaSync.resetBarrier.queue.push({ type: event.type, payload, seq });
    } else {
     applyDeltaRecord(event.type, payload, seq);
     deltaSync.lastAppliedSeq = seq;
@@ -12976,6 +13030,18 @@ function pulse(message) {
   setTimeout(() => group.remove(),index && from ? 1800 : 950);
  }
 }
+function replayDeferredLiveEffects() {
+ const pendingEffects = deferredLiveEffects;
+ deferredLiveEffects = [];
+ for (const message of pendingEffects) {
+  flowBetween(message);
+  recordBubble(message);
+  pulse(message);
+ }
+ const pending = deferredPulses;
+ deferredPulses = [];
+ pending.forEach(pulse);
+}
 function formBody(form) { return Object.fromEntries(new FormData(form).entries()); }
 async function submit(form, statusId, task) { const buttons = [...form.querySelectorAll('button')]; buttons.forEach(button => button.disabled = true); status(statusId,''); try { await task(); } catch(error) { status(statusId,error.message); } finally { buttons.forEach(button => button.disabled = false); } }
 async function syncAfterMutation(statusId) { try { await refresh(); } catch(error) { status(statusId,'Action saved, but refresh failed: '+error.message); } }
@@ -14245,7 +14311,7 @@ $('deletePeer').addEventListener('click',() => deleteSelected(false)); $('forceD
 $('newPeer').addEventListener('click',() => openRegisterModal('service'));
 $('inspectorAddPeer').addEventListener('click',() => openRegisterModal('service'));
 $('clearSelection').addEventListener('click',() => { selectPeer('',{switchTab:false}); $('panel-peers').scrollTop = 0; });
-$('pause').addEventListener('click',() => { paused = !paused; setKubSlotIcon($('pause'), paused ? 'play' : 'pause'); setKubBtnLabel('pause', paused ? t('재개','Resume') : t('일시정지','Pause')); $('pause').setAttribute('aria-pressed',String(paused)); $('pause').setAttribute('aria-label', paused ? t('화면 자동 새로고침 재개','Resume live view') : t('화면 자동 새로고침 일시정지','Pause live view')); $('app').classList.toggle('paused',paused); $('pauseNotice').hidden = !paused; const root = $('topology'); if (paused && root.pauseAnimations) root.pauseAnimations(); if (!paused) { if (root.unpauseAnimations) root.unpauseAnimations(); if (latest) { displayed = latest; render(); } const pending = deferredPulses; deferredPulses = []; pending.forEach(pulse); } });
+$('pause').addEventListener('click',() => { paused = !paused; setKubSlotIcon($('pause'), paused ? 'play' : 'pause'); setKubBtnLabel('pause', paused ? t('재개','Resume') : t('일시정지','Pause')); $('pause').setAttribute('aria-pressed',String(paused)); $('pause').setAttribute('aria-label', paused ? t('화면 자동 새로고침 재개','Resume live view') : t('화면 자동 새로고침 일시정지','Pause live view')); $('app').classList.toggle('paused',paused); $('pauseNotice').hidden = !paused; const root = $('topology'); if (paused && root.pauseAnimations) root.pauseAnimations(); if (!paused) { if (root.unpauseAnimations) root.unpauseAnimations(); if (latest) { displayed = latest; render(); } replayDeferredLiveEffects(); } });
 for (const button of document.querySelectorAll('[data-tab]')) { button.addEventListener('click',() => { const next = button.dataset.tab; if (next === 'peers' && selected) selectPeer('',{switchTab:false}); setTab(next); if (next === 'peers') $('panel-peers').scrollTop = 0; }); button.addEventListener('keydown',event => { const tabs = ['peers','flow']; if (!['ArrowLeft','ArrowRight','Home','End'].includes(event.key)) return; event.preventDefault(); const index = event.key === 'Home' ? 0 : event.key === 'End' ? 1 : (tabs.indexOf(tab)+1)%2; setTab(tabs[index]); $('tab-'+tabs[index]).focus(); }); }
 for (const button of $('viewFilters').querySelectorAll('button')) button.addEventListener('click',() => { filter = button.dataset.filter; for (const candidate of $('viewFilters').querySelectorAll('button')) candidate.setAttribute('aria-pressed',String(candidate === button)); renderPeers(); renderTopology(); });
 function syncPills(id, value) { for (const candidate of $(id).querySelectorAll('button')) candidate.setAttribute('aria-pressed',String(candidate.dataset.value === value)); }
@@ -40633,8 +40699,13 @@ function replaceScheduleRowInState(row) {
  if (!Array.isArray(st.schedules)) st.schedules = [];
  const key = String(row.id);
  const idx = st.schedules.findIndex(item => String(item && item.id) === key);
- if (idx >= 0) st.schedules[idx] = row;
- else st.schedules.push(row);
+ if (idx >= 0) {
+  const existing = st.schedules[idx];
+  const existingVersion = Number(existing && existing.version);
+  const incomingVersion = Number(row.version);
+  if (Number.isSafeInteger(existingVersion) && existingVersion > 0 && Number.isSafeInteger(incomingVersion) && incomingVersion > 0 && incomingVersion < existingVersion) return;
+  st.schedules[idx] = row;
+ } else st.schedules.push(row);
  if (typeof compareScheduleDisplayRows === 'function') st.schedules.sort(compareScheduleDisplayRows);
 }
 async function createScheduleTimeblockFromTask(rawTaskId, botId, slotIso) {

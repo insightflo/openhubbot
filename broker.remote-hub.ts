@@ -8638,12 +8638,6 @@ function normalizeTaskAssignees(raw: unknown): string[] {
   return out;
 }
 
-let versionFieldsExposed = false;
-
-function exposeVersionFields(): void {
-  versionFieldsExposed = true;
-}
-
 function committedRowVersion(row: { version?: number }): number {
   const raw = Number(row.version);
   return Number.isSafeInteger(raw) && raw >= 1 ? raw : 1;
@@ -8665,7 +8659,6 @@ class VersionConflictError extends Error {
 
 function normalizeExpectedVersion(body: Record<string, unknown>): number | null {
   if (!Object.prototype.hasOwnProperty.call(body, "expected_version")) return null;
-  exposeVersionFields();
   const raw = body.expected_version;
   if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 1) {
     throw new RequestValidationError("expected_version must be a positive safe integer");
@@ -10205,7 +10198,7 @@ function handleCreateTask(
 }
 
 function handlePatchTask(rawId: string | number, body: Record<string, unknown>): TaskPublic {
-  if (body.mutation_id !== undefined || body.expected_version !== undefined) exposeVersionFields();
+  normalizeMutationId(body);
   const id = typeof rawId === "number" ? rawId : Number(rawId);
   if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("Invalid task id");
   const existing = getTaskById(id);
@@ -11802,7 +11795,7 @@ function compactInternalBotSchedules(limit = HUBBOT_INTERNAL_CONTEXT_SCHEDULES_L
 }
 
 function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record<string, unknown>; status: number } {
-  if (body.create_only === true || body.mutation_id !== undefined || body.expected_version !== undefined) exposeVersionFields();
+  normalizeMutationId(body);
   const result = upsertBotSchedule(body);
   const schedule = botScheduleToPublic(result.row);
   emitDelta("schedule", { schedule, created: result.created, ...mutationEchoFields(body) });
@@ -11814,7 +11807,7 @@ function handlePostBotSchedule(body: Record<string, unknown>): { payload: Record
 }
 
 function handlePatchBotSchedule(id: number, body: Record<string, unknown>): Record<string, unknown> | null {
-  if (body.mutation_id !== undefined || body.expected_version !== undefined) exposeVersionFields();
+  normalizeMutationId(body);
   const existing = getBotScheduleRow(id);
   if (!existing) return null;
   const row = updateBotScheduleRow(existing, body);
@@ -14719,7 +14712,10 @@ function applyHostCapabilities(peerId: string, kind: PeerKind, body: Record<stri
   }
   const normalized = normalizeHostCapabilities(body.host_capabilities);
   if (!normalized) return false;
-  db.run("UPDATE peers SET host_capabilities_json = ? WHERE id = ?", [JSON.stringify(normalized), peerId]);
+  const nextJson = JSON.stringify(normalized);
+  const current = db.query("SELECT host_capabilities_json FROM peers WHERE id = ?").get(peerId) as { host_capabilities_json: string | null } | null;
+  if ((current?.host_capabilities_json ?? null) === nextJson) return false;
+  db.run("UPDATE peers SET host_capabilities_json = ? WHERE id = ?", [nextJson, peerId]);
   return true;
 }
 
@@ -15589,12 +15585,21 @@ function applyBackendHealth(peerId: string, status: BackendStatus | null, errorV
   return true;
 }
 
-function applyClientMeta(peerId: string, body: Record<string, unknown>): void {
+function applyClientMeta(peerId: string, body: Record<string, unknown>): boolean {
   const ver = sanitizeClientMetaField(body.client_version, 32);
   const adapter = sanitizeClientMetaField(body.client_adapter, 64);
   const sha = sanitizeClientMetaField(body.client_sha256, 64);
   const role = sanitizeRegisterRole(body.role);
-  if (ver === null && adapter === null && sha === null && role === null) return;
+  if (ver === null && adapter === null && sha === null && role === null) return false;
+  const current = db.query("SELECT client_version, client_adapter, client_sha256, role FROM peers WHERE id = ?").get(peerId) as {
+    client_version: string | null; client_adapter: string | null; client_sha256: string | null; role: string | null;
+  } | null;
+  if (!current) return false;
+  const changed = (ver !== null && current.client_version !== ver)
+    || (adapter !== null && current.client_adapter !== adapter)
+    || (sha !== null && current.client_sha256 !== sha)
+    || (role !== null && current.role !== role);
+  if (!changed) return false;
   db.run(
     `UPDATE peers SET
        client_version = COALESCE(?, client_version),
@@ -15604,6 +15609,7 @@ function applyClientMeta(peerId: string, body: Record<string, unknown>): void {
      WHERE id = ?`,
     [ver, adapter, sha, role, peerId],
   );
+  return true;
 }
 
 const BUNDLE_FILES: Record<string, { rel: string; contentType: string }> = {
@@ -15987,12 +15993,24 @@ function handleHeartbeat(body: HeartbeatRequest & {
       : { ok: false, reregister: true };
   }
   updateLastSeen.run(new Date().toISOString(), body.id);
+  const agentFingerprint = () => JSON.stringify(hostAgents(existing.id).map((row) => ({
+    id: row.id,
+    name: row.name,
+    activity: row.activity ?? null,
+    activity_detail: row.activity_detail ?? "",
+  })));
+  const agentsBefore = agents ? agentFingerprint() : null;
   if (agents) replaceHostAgents(existing.id, agents);
-  applyClientMeta(existing.id, body as unknown as Record<string, unknown>);
-  applyHostCapabilities(existing.id, existing.kind, body as unknown as Record<string, unknown>);
-  applyActivityPayload(existing, body as unknown as Record<string, unknown>);
-  applyBackendHealth(existing.id, backendStatus, body.backend_error);
-  broadcastSnapshot();
+  const clientMetaChanged = applyClientMeta(existing.id, body as unknown as Record<string, unknown>);
+  const capabilitiesChanged = applyHostCapabilities(existing.id, existing.kind, body as unknown as Record<string, unknown>);
+  const activityChanged = applyActivityPayload(existing, body as unknown as Record<string, unknown>);
+  const backendChanged = applyBackendHealth(existing.id, backendStatus, body.backend_error);
+  const agentsChanged = agentsBefore !== null && agentFingerprint() !== agentsBefore;
+  // A pure keepalive only refreshes last_seen. It must not publish a reset
+  // barrier or wake every dashboard for otherwise identical peer state.
+  if (clientMetaChanged || capabilitiesChanged || activityChanged || backendChanged || agentsChanged) {
+    broadcastSnapshot();
+  }
   const fresh = getPeer(existing.id) ?? existing;
   return heartbeatResponseForPeer(fresh, body as unknown as Record<string, unknown>);
 }
@@ -17321,8 +17339,10 @@ function recentMessages(limit: number): MessageWithAttachments[] {
 const streamEpoch = randomBytes(8).toString("hex");
 let eventSeq = 0;
 const DELTA_REPLAY_RING_MAX = 500;
-type DeltaReplayRecord = { seq: number; event: string; data: unknown };
+const MAX_DELTA_RING_BYTES = 4 * 1024 * 1024;
+type DeltaReplayRecord = { seq: number; event: string; data: unknown; bytes: number };
 const deltaReplayRing: DeltaReplayRecord[] = [];
+let deltaReplayRingBytes = 0;
 
 function deepFreezeDeltaValue<T>(value: T): T {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -17358,6 +17378,8 @@ function snapshot() {
       sse_dashboard_clients: legacyDashboardSubscribers.size + deltaDashboardSubscribers.size,
       sse_legacy_dashboard_clients: legacyDashboardSubscribers.size,
       sse_delta_dashboard_clients: deltaDashboardSubscribers.size,
+      delta_replay_ring_records: deltaReplayRing.length,
+      delta_replay_ring_bytes: deltaReplayRingBytes,
       stale_timeout_ms: STALE_PEER_TIMEOUT_MS,
       attachment_max_bytes: ATTACHMENT_MAX_BYTES,
     },
@@ -17396,7 +17418,7 @@ function deltaEventFrame(seq: number, name: string, data: unknown): string {
   return `id: ${seq}\nevent: ${name}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
-function emitDelta(name: string, data: unknown): DeltaReplayRecord {
+function appendDeltaRecord(name: string, data: unknown): { record: DeltaReplayRecord; frame: string } {
   eventSeq += 1;
   const seq = eventSeq;
   let payload: unknown;
@@ -17409,12 +17431,21 @@ function emitDelta(name: string, data: unknown): DeltaReplayRecord {
     (payload as Record<string, unknown>).event_seq = seq;
     (payload as Record<string, unknown>).stream_epoch = streamEpoch;
   }
-  const record: DeltaReplayRecord = { seq, event: name, data: deepFreezeDeltaValue(payload) };
+  const frozen = deepFreezeDeltaValue(payload);
+  const frame = deltaEventFrame(seq, name, frozen);
+  const record: DeltaReplayRecord = { seq, event: name, data: frozen, bytes: encoder.encode(frame).byteLength };
   deltaReplayRing.push(record);
-  if (deltaReplayRing.length > DELTA_REPLAY_RING_MAX) {
-    deltaReplayRing.splice(0, deltaReplayRing.length - DELTA_REPLAY_RING_MAX);
+  deltaReplayRingBytes += record.bytes;
+  while (deltaReplayRing.length > DELTA_REPLAY_RING_MAX || deltaReplayRingBytes > MAX_DELTA_RING_BYTES) {
+    const evicted = deltaReplayRing.shift();
+    if (!evicted) break;
+    deltaReplayRingBytes -= evicted.bytes;
   }
-  const frame = deltaEventFrame(record.seq, record.event, record.data);
+  return { record, frame };
+}
+
+function emitDelta(name: string, data: unknown): DeltaReplayRecord {
+  const { record, frame } = appendDeltaRecord(name, data);
   for (const controller of deltaDashboardSubscribers) push(controller, frame);
   return record;
 }
@@ -17440,27 +17471,35 @@ function push(controller: Controller, data: string): boolean {
 const SNAPSHOT_BROADCAST_COALESCE_MS = 50;
 let lastSnapshotBroadcastAt = 0;
 let snapshotBroadcastTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingDeltaResetBarrier = false;
 
 function flushSnapshotBroadcast(): void {
   snapshotBroadcastTimer = null;
-  if (!dashboardSubscribers.size) return;
+  const publishResetBarrier = pendingDeltaResetBarrier;
+  pendingDeltaResetBarrier = false;
+  let barrierSeq = eventSeq;
+  if (publishResetBarrier) {
+    barrierSeq = appendDeltaRecord("reset", { kind: "reset" }).record.seq;
+  }
   lastSnapshotBroadcastAt = Date.now();
-  const data = event("snapshot", snapshot());
-  for (const controller of dashboardSubscribers) push(controller, data);
+  if (!dashboardSubscribers.size && !deltaDashboardSubscribers.size) return;
+  const payload = deltaSnapshotPayload(barrierSeq);
+  if (dashboardSubscribers.size) {
+    const legacyFrame = event("snapshot", payload);
+    for (const controller of dashboardSubscribers) push(controller, legacyFrame);
+  }
+  if (deltaDashboardSubscribers.size) {
+    const deltaFrame = deltaEventFrame(barrierSeq, "snapshot", payload);
+    for (const controller of deltaDashboardSubscribers) push(controller, deltaFrame);
+  }
 }
 
 function broadcastSnapshot() {
-  // Delta mode is an ordered commit log, not a coalesced legacy snapshot timer:
-  // every successful mutation publication gets one monotonically ordered reset
-  // barrier even when no delta client is currently connected. The barrier carries
-  // a complete bounded snapshot, so both live application and ring replay converge
-  // to the same state as a fresh /api/snapshot without guessing backfill rows.
-  emitDelta("reset", snapshot());
-  // Nobody legacy listening: skip the legacy snapshot() computation entirely (100% lossless).
-  if (!dashboardSubscribers.size) return;
+  pendingDeltaResetBarrier = true;
   const now = Date.now();
   // Coalesce bursts (70+ call sites mutate in one request) into one trailing
-  // snapshot, but still flush immediately when the last broadcast is old.
+  // publication. The replay ring receives only a tiny reset marker; the full
+  // snapshot is built at most once per flush and only while a client exists.
   if (!snapshotBroadcastTimer && now - lastSnapshotBroadcastAt >= SNAPSHOT_BROADCAST_COALESCE_MS) {
     flushSnapshotBroadcast();
     return;
@@ -18372,8 +18411,14 @@ function parseDeltaCursorValue(raw: string | null): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : Number.NaN;
 }
 
+function replayedDeltaPayload(data: unknown): unknown {
+  if (data && typeof data === "object" && !Array.isArray(data)) {
+    return { ...(data as Record<string, unknown>), replayed: true };
+  }
+  return data;
+}
+
 function openDeltaStream(req: Request, url: URL): Response {
-  exposeVersionFields();
   const headerCursorRaw = req.headers.get("last-event-id");
   const queryCursorRaw = url.searchParams.get("last_event_id");
   const rawCursor = headerCursorRaw !== null ? headerCursorRaw : queryCursorRaw;
@@ -18390,9 +18435,12 @@ function openDeltaStream(req: Request, url: URL): Response {
       return deltaEventFrame(high, "snapshot", deltaSnapshotPayload(high));
     }
     if (cursor === high) return ": delta-caught-up\n\n";
-    return deltaReplayRing
-      .filter((record) => record.seq > cursor)
-      .map((record) => deltaEventFrame(record.seq, record.event, record.data))
+    const replaySlice = deltaReplayRing.filter((record) => record.seq > cursor && record.seq <= high);
+    if (replaySlice.some((record) => record.event === "reset")) {
+      return deltaEventFrame(high, "snapshot", deltaSnapshotPayload(high));
+    }
+    return replaySlice
+      .map((record) => deltaEventFrame(record.seq, record.event, replayedDeltaPayload(record.data)))
       .join("");
   };
   return openStream(req, deltaDashboardSubscribers, initial, 20_000);

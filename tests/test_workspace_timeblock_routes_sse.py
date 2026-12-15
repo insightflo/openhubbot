@@ -345,6 +345,23 @@ class BrokerTestCase(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         return payload
 
+    def settle_delta_publication(self, delay: float = 0.12) -> dict[str, Any]:
+        time.sleep(delay)
+        return self.snapshot()
+
+    def canonical_snapshot(self, data: dict[str, Any]) -> dict[str, Any]:
+        canonical = json.loads(json.dumps(data))
+        canonical.pop("ts", None)
+        return canonical
+
+    def assert_authoritative_snapshot_matches_fresh(self, data: dict[str, Any], description: str) -> None:
+        fresh = self.snapshot()
+        self.assertEqual(
+            self.canonical_snapshot(data),
+            self.canonical_snapshot(fresh),
+            f"{description}: authoritative SSE snapshot must equal fresh /api/snapshot",
+        )
+
     def open_sse(self, suffix: str = "", headers: dict[str, str] | None = None) -> SSEClient:
         sep = "&" if suffix.startswith("?") else "?"
         url = f"{self.base}/api/stream{suffix}{sep}token={urllib.parse.quote(TOKEN)}" if suffix else f"{self.base}/api/stream?token={urllib.parse.quote(TOKEN)}"
@@ -372,7 +389,7 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
         alerts = self.open_sse("?mode=alerts")
 
         legacy_initial = wait_sse(legacy, lambda item: item["event"] == "snapshot", "legacy initial snapshot")
-        delta_initial = wait_sse(delta, lambda item: item["event"] == "snapshot", "delta initial reset")
+        delta_initial = wait_sse(delta, lambda item: item["event"] == "snapshot", "delta initial snapshot")
         alert_initial = wait_sse(alerts, lambda item: item["event"] == "alert_init", "alerts init")
         self.assertIsNone(legacy_initial["id"], "legacy SSE frames must not gain delta-only id fields")
         self.assertIsNotNone(delta_initial["id"])
@@ -387,13 +404,19 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
 
         msg_item = wait_sse(delta, lambda item: item["event"] == "message" and item["data"].get("id") == created["id"], "delta live message")
         del_item = wait_sse(delta, lambda item: item["event"] == "message_deleted" and item["data"].get("id") == created["id"], "delta live delete")
-        reset_item = wait_sse(delta, lambda item: item["event"] == "reset", "delta reset barrier")
+        snapshot_item = wait_sse(
+            delta,
+            lambda item: item["event"] == "snapshot" and int(item["id"] or 0) > int(del_item["id"]),
+            "delta coalesced authoritative snapshot",
+        )
         self.assertLess(int(msg_item["id"]), int(del_item["id"]))
-        self.assertLess(int(del_item["id"]), int(reset_item["id"]))
+        self.assertLess(int(del_item["id"]), int(snapshot_item["id"]))
         self.assertEqual(msg_item["data"]["stream_epoch"], epoch)
         self.assertEqual(del_item["data"]["stream_epoch"], epoch)
-        self.assertIn("stats", reset_item["data"])
-        self.assertIn("schedules_summary", reset_item["data"])
+        self.assertNotIn("replayed", msg_item["data"])
+        self.assertIn("stats", snapshot_item["data"])
+        self.assertIn("schedules_summary", snapshot_item["data"])
+        self.assert_authoritative_snapshot_matches_fresh(snapshot_item["data"], "live delta snapshot")
 
         legacy_items = legacy.drain(quiet_seconds=0.25, max_seconds=1.5)
         self.assertTrue(any(item.get("event") == "message" for item in legacy_items), legacy_items)
@@ -403,27 +426,22 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
         self.assertFalse(any(item.get("event") in {"message", "message_deleted", "snapshot", "reset"} for item in alert_items), alert_items)
 
         delta.drain()
-        before_close = self.snapshot()
+        before_close = self.settle_delta_publication()
         high_before_close = int(before_close["event_seq"])
         delta.close()
         self.send_message(bot, "zero reader ring first")
         self.send_message(bot, "zero reader ring second")
+        after_close = self.settle_delta_publication()
+        high_after_close = int(after_close["event_seq"])
         replay = self.open_delta(high_before_close, epoch)
-        first = wait_sse(replay, lambda item: int(item["id"] or 0) > high_before_close, "zero-reader replay")
-        self.assertEqual(int(first["id"]), high_before_close + 1)
-        seen = [int(first["id"])]
-        deadline = time.time() + 2
-        while time.time() < deadline and len(seen) < 4:
-            try:
-                item = replay.next_event(timeout=0.4)
-                seen.append(int(item["id"]))
-            except queue.Empty:
-                break
-        self.assertEqual(seen, list(range(high_before_close + 1, high_before_close + 1 + len(seen))), "replayed zero-reader ring must have no gaps")
+        first = wait_sse(replay, lambda item: item["event"] == "snapshot", "zero-reader reset-crossing snapshot")
+        self.assertEqual(int(first["id"]), high_after_close)
+        self.assertEqual(first["data"]["event_seq"], high_after_close)
+        self.assert_authoritative_snapshot_matches_fresh(first["data"], "zero-reader replay")
 
         # Opening exactly at H is the mutation-during-handoff boundary: the
         # server may emit only a comment, then live mutation frames must continue at H+1.
-        handoff_high = int(self.snapshot()["event_seq"])
+        handoff_high = int(self.settle_delta_publication()["event_seq"])
         handoff = self.open_delta(handoff_high, epoch)
         handoff_first = handoff.next_item(timeout=2)
         self.assertEqual(handoff_first["type"], "comment", handoff_first)
@@ -434,7 +452,7 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
         # Repeated disconnect/reconnect at the current high watermark yields
         # opening comments only (no duplicate replay loop).
         for _ in range(3):
-            high = int(self.snapshot()["event_seq"])
+            high = int(self.settle_delta_publication()["event_seq"])
             stream = self.open_delta(high, epoch)
             item = stream.next_item(timeout=2)
             self.assertEqual(item["type"], "comment", item)
@@ -443,29 +461,36 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
 
     def test_cursor_boundaries_eviction_header_precedence_invalid_and_epoch_restart(self) -> None:
         bot = self.create_peer("CursorBot")
-        sched = self.create_schedule(bot, title="cursor pump")
-        # 260 small schedule mutations = 520 ordered delta records, enough to fill
-        # and evict the bounded 500-record replay ring without giant message payloads.
-        for idx in range(260):
-            status, payload = self.patch_schedule(sched["id"], {"duration_min": 60 + (idx % 2), "updated_by": "cursor-test"})
+        sched = self.create_schedule(bot, title="cursor byte eviction pump")
+        baseline = self.settle_delta_publication()
+        baseline_high = int(baseline["event_seq"])
+        # Large schedule rows exercise the byte-budget eviction path with far
+        # fewer requests than filling the 500-count cap one small row at a time.
+        # Snapshot itself contains only schedules_summary, so these frames stay
+        # ring-sized without making every authoritative snapshot huge.
+        large_details = "cursor-byte-eviction-" + ("x" * 150_000)
+        for idx in range(30):
+            status, payload = self.patch_schedule(sched["id"], {"details": large_details + str(idx), "updated_by": "cursor-test"})
             self.assertEqual(status, 200, payload)
-        snap = self.snapshot()
+        snap = self.settle_delta_publication()
         epoch = snap["stream_epoch"]
         high = int(snap["event_seq"])
-        oldest = high - 499
+        ring_records = int(snap["hub"]["delta_replay_ring_records"])
+        ring_bytes = int(snap["hub"]["delta_replay_ring_bytes"])
+        self.assertLessEqual(ring_records, 500)
+        self.assertLessEqual(ring_bytes, 4 * 1024 * 1024)
+        self.assertLess(ring_records, high - baseline_high + 1, "large frames must evict older ring records")
+        oldest = high - ring_records + 1
 
+        # Once the retained slice contains a reset marker, row-level replay is no
+        # longer authoritative. The protocol therefore collapses it into exactly
+        # one fresh snapshot at H rather than replaying partial pre-reset rows.
         retained = self.open_delta(oldest - 1, epoch)
-        replayed: list[dict[str, Any]] = []
-        deadline = time.time() + 18
-        while time.time() < deadline and len(replayed) < 500:
-            try:
-                replayed.append(retained.next_event(timeout=4))
-            except queue.Empty:
-                break
-        self.assertEqual(len(replayed), 500, f"expected exact retained [L,H] replay of 500 records, got {len(replayed)}")
-        self.assertEqual(int(replayed[0]["id"]), oldest)
-        self.assertEqual(int(replayed[-1]["id"]), high)
-        self.assertEqual([int(item["id"]) for item in replayed], list(range(oldest, high + 1)))
+        retained_reset = wait_sse(retained, lambda item: item["event"] == "snapshot", "reset-crossing retained-cursor snapshot")
+        self.assertEqual(int(retained_reset["id"]), high)
+        self.assertEqual(retained_reset["data"]["event_seq"], high)
+        self.assertEqual(retained_reset["data"]["stream_epoch"], epoch)
+        self.assert_authoritative_snapshot_matches_fresh(retained_reset["data"], "retained-cursor reset crossing")
         retained.close()
 
         evicted = self.open_delta(oldest - 2, epoch)
@@ -494,9 +519,9 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
         # Create one more mutation, then prove Last-Event-ID wins over a stale
         # query cursor: header=H means opening comment, not replay from H-1.
         stale = int(self.snapshot()["event_seq"])
-        status, payload = self.patch_schedule(sched["id"], {"duration_min": 61, "updated_by": "cursor-test"})
+        status, payload = self.patch_schedule(sched["id"], {"details": "small cursor header precedence", "updated_by": "cursor-test"})
         self.assertEqual(status, 200, payload)
-        newest = int(self.snapshot()["event_seq"])
+        newest = int(self.settle_delta_publication()["event_seq"])
         header_stream = self.open_delta(stale, epoch, header_cursor=newest)
         first = header_stream.next_item(timeout=2)
         self.assertEqual(first["type"], "comment", first)
@@ -540,23 +565,28 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
         status, delete_payload = self.request("DELETE", f"/api/messages/{created['id']}")
         self.assertEqual(status, 200, delete_payload)
         delete_item = wait_sse(live, lambda item: item["event"] == "message_deleted" and item["data"].get("id") == created["id"], "live delete")
-        live_reset = wait_sse(live, lambda item: item["event"] == "reset" and int(item["id"] or 0) > int(delete_item["id"]), "live backfill reset")
+        live_snapshot = wait_sse(
+            live,
+            lambda item: item["event"] == "snapshot" and int(item["id"] or 0) > int(delete_item["id"]),
+            "live backfill authoritative snapshot",
+        )
         fresh = self.snapshot()
 
-        self.assertEqual([row["id"] for row in live_reset["data"]["recent_messages"]], [row["id"] for row in fresh["recent_messages"]])
+        self.assertEqual([row["id"] for row in live_snapshot["data"]["recent_messages"]], [row["id"] for row in fresh["recent_messages"]])
         self.assertEqual(len(fresh["recent_messages"]), 100)
         self.assertNotIn(created["id"], [row["id"] for row in fresh["recent_messages"]])
-        self.assertEqual(live_reset["data"]["stats"]["messages_total"], fresh["stats"]["messages_total"])
-        self.assertEqual(live_reset["data"]["stats"]["messages_undelivered"], fresh["stats"]["messages_undelivered"])
-        self.assertEqual(live_reset["data"]["schedules_summary"], fresh["schedules_summary"])
+        self.assertEqual(live_snapshot["data"]["stats"]["messages_total"], fresh["stats"]["messages_total"])
+        self.assertEqual(live_snapshot["data"]["stats"]["messages_undelivered"], fresh["stats"]["messages_undelivered"])
+        self.assertEqual(live_snapshot["data"]["schedules_summary"], fresh["schedules_summary"])
+        self.assert_authoritative_snapshot_matches_fresh(live_snapshot["data"], "live delete backfill")
 
         replay = self.open_delta(opening_high, epoch)
-        replay_delete = wait_sse(replay, lambda item: item["event"] == "message_deleted" and item["data"].get("id") == created["id"], "replayed delete")
-        replay_reset = wait_sse(replay, lambda item: item["event"] == "reset" and int(item["id"] or 0) > int(replay_delete["id"]), "replayed backfill reset")
-        self.assertEqual([row["id"] for row in replay_reset["data"]["recent_messages"]], [row["id"] for row in fresh["recent_messages"]])
-        self.assertEqual(replay_reset["data"]["stats"]["messages_total"], fresh["stats"]["messages_total"])
-        self.assertEqual(replay_reset["data"]["stats"]["messages_undelivered"], fresh["stats"]["messages_undelivered"])
-        self.assertEqual(replay_reset["data"]["schedules_summary"], fresh["schedules_summary"])
+        replay_snapshot = wait_sse(replay, lambda item: item["event"] == "snapshot", "replayed backfill authoritative snapshot")
+        self.assertEqual([row["id"] for row in replay_snapshot["data"]["recent_messages"]], [row["id"] for row in fresh["recent_messages"]])
+        self.assertEqual(replay_snapshot["data"]["stats"]["messages_total"], fresh["stats"]["messages_total"])
+        self.assertEqual(replay_snapshot["data"]["stats"]["messages_undelivered"], fresh["stats"]["messages_undelivered"])
+        self.assertEqual(replay_snapshot["data"]["schedules_summary"], fresh["schedules_summary"])
+        self.assert_authoritative_snapshot_matches_fresh(replay_snapshot["data"], "replayed delete backfill")
 
     def test_mutation_echo_before_and_after_http_response(self) -> None:
         bot = self.create_peer("EchoBot")
@@ -580,6 +610,97 @@ class DeltaStreamEvidenceTests(BrokerTestCase):
         self.assertEqual(patched["mutation_id"], patch_id)
         patch_event = wait_sse(stream, lambda item: item["event"] == "schedule" and item["data"].get("mutation_id") == patch_id, "patch mutation echo")
         self.assertEqual(patch_event["data"]["schedule"]["version"], patched["schedule"]["version"])
+
+    def test_zero_client_burst_keepalives_payload_free_ring_and_authoritative_reconnect(self) -> None:
+        bot = self.create_peer("ZeroClientBot")
+        task = self.create_task("zero client burst task", assignees=[bot])
+        now = datetime.now(timezone.utc)
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            for idx in range(100):
+                sent = (now - timedelta(minutes=150 - idx)).isoformat().replace("+00:00", "Z")
+                conn.execute(
+                    "INSERT INTO messages (from_id, to_id, text, sent_at, delivered) VALUES (?, ?, ?, ?, 0)",
+                    (bot, bot, f"zero-client snapshot weight {idx + 1}", sent),
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        baseline = self.settle_delta_publication()
+        seq0 = int(baseline["event_seq"])
+        epoch = baseline["stream_epoch"]
+        records0 = int(baseline["hub"]["delta_replay_ring_records"])
+        bytes0 = int(baseline["hub"]["delta_replay_ring_bytes"])
+
+        latencies: list[float] = []
+        started = time.monotonic()
+        for idx in range(30):
+            one_started = time.monotonic()
+            status, payload = self.request("PATCH", f"/api/tasks/{task['id']}", {"description": f"zero-client burst {idx}"})
+            latencies.append(time.monotonic() - one_started)
+            self.assertEqual(status, 200, payload)
+        elapsed = time.monotonic() - started
+        after_burst = self.settle_delta_publication()
+        records_after = int(after_burst["hub"]["delta_replay_ring_records"])
+        bytes_after = int(after_burst["hub"]["delta_replay_ring_bytes"])
+        snapshot_wire_bytes = len(json.dumps(after_burst, separators=(",", ":")).encode("utf-8"))
+        record_growth = records_after - records0
+        byte_growth = bytes_after - bytes0
+        median_latency = sorted(latencies)[len(latencies) // 2]
+
+        self.assertLess(elapsed, 5.0, f"zero-client burst too slow: {elapsed:.3f}s")
+        self.assertLess(median_latency, 0.25, f"zero-client PATCH latency too high: {median_latency:.3f}s")
+        self.assertLessEqual(record_growth, 62, "30 task deltas plus coalesced reset markers should stay small")
+        self.assertLess(byte_growth, snapshot_wire_bytes, "ring growth must be tiny row records/reset markers, not repeated full snapshots")
+        self.assertLessEqual(bytes_after, 4 * 1024 * 1024)
+
+        heartbeat_before = self.snapshot()
+        for _ in range(8):
+            status, heartbeat = self.request("POST", "/heartbeat", {"id": bot})
+            self.assertEqual(status, 200, heartbeat)
+        heartbeat_after = self.settle_delta_publication()
+        self.assertEqual(int(heartbeat_after["event_seq"]), int(heartbeat_before["event_seq"]), "pure keepalive heartbeats must not publish reset markers")
+        self.assertEqual(int(heartbeat_after["hub"]["delta_replay_ring_records"]), int(heartbeat_before["hub"]["delta_replay_ring_records"]))
+        self.assertEqual(int(heartbeat_after["hub"]["delta_replay_ring_bytes"]), int(heartbeat_before["hub"]["delta_replay_ring_bytes"]))
+
+        replay = self.open_delta(seq0, epoch)
+        authoritative = wait_sse(replay, lambda item: item["event"] == "snapshot", "zero-client authoritative reconnect snapshot")
+        self.assertEqual(int(authoritative["id"]), int(heartbeat_after["event_seq"]))
+        self.assertEqual(authoritative["data"]["event_seq"], int(heartbeat_after["event_seq"]))
+        self.assertEqual(authoritative["data"]["stream_epoch"], epoch)
+        self.assert_authoritative_snapshot_matches_fresh(authoritative["data"], "zero-client reconnect")
+        replay.close()
+
+    def test_invalid_mutation_id_rejected_before_db_writes(self) -> None:
+        bot = self.create_peer("MutationValidationBot")
+        task = self.create_task("mutation validation task", assignees=[bot])
+        schedule = self.create_schedule(bot, title="mutation validation schedule")
+        invalid_values = [123, "x" * 129]
+
+        for invalid in invalid_values:
+            before_task = self.sqlite_all("SELECT title, version, updated_at FROM tasks WHERE id = ?", (task["id"],))[0]
+            status, payload = self.request("PATCH", f"/api/tasks/{task['id']}", {"title": "must not write", "mutation_id": invalid})
+            self.assertEqual(status, 400, payload)
+            self.assertIn("mutation_id", json.dumps(payload))
+            after_task = self.sqlite_all("SELECT title, version, updated_at FROM tasks WHERE id = ?", (task["id"],))[0]
+            self.assertEqual(after_task, before_task)
+
+            post_title = f"must not create {type(invalid).__name__} {len(str(invalid))}"
+            before_count = int(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE title = ?", (post_title,))[0][0])
+            post_body = self.schedule_body(bot, title=post_title, create_only=True, mutation_id=invalid)
+            status, payload = self.request("POST", "/api/schedules", post_body)
+            self.assertEqual(status, 400, payload)
+            self.assertIn("mutation_id", json.dumps(payload))
+            after_count = int(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE title = ?", (post_title,))[0][0])
+            self.assertEqual(after_count, before_count)
+
+            before_schedule = self.sqlite_all("SELECT title, version, updated_at FROM bot_schedules WHERE id = ?", (schedule["id"],))[0]
+            status, payload = self.patch_schedule(schedule["id"], {"title": "must not patch", "mutation_id": invalid})
+            self.assertEqual(status, 400, payload)
+            self.assertIn("mutation_id", json.dumps(payload))
+            after_schedule = self.sqlite_all("SELECT title, version, updated_at FROM bot_schedules WHERE id = ?", (schedule["id"],))[0]
+            self.assertEqual(after_schedule, before_schedule)
 
 
 class MigrationAndVersionCasTests(BrokerTestCase):
@@ -1121,20 +1242,63 @@ class ChromeHarness:
   localStorage.setItem('peers_bridge.reducedMotion','1');
   localStorage.setItem('peers_bridge.token', %s);
  } catch {}
- window.__esStats = {constructed:0, opens:0, errors:0, urls:[]};
+ window.__esStats = {constructed:0, opens:0, errors:0, urls:[], instances:[], lastSeq:-1, lastEventType:''};
+ window.__chimeCount = 0;
  try {
   const NativeEventSource = window.EventSource;
   window.EventSource = function(url, config) {
    const es = new NativeEventSource(url, config);
+   const record = {url:String(url), es, listeners:{}};
    window.__esStats.constructed += 1;
    window.__esStats.urls.push(String(url));
+   window.__esStats.instances.push(record);
+   const nativeAddEventListener = es.addEventListener.bind(es);
+   es.addEventListener = function(type, listener, options) {
+    if (!record.listeners[type]) record.listeners[type] = [];
+    record.listeners[type].push(listener);
+    const observingListener = event => {
+     const seq = Number(event && event.lastEventId);
+     if (Number.isSafeInteger(seq) && seq >= 0) window.__esStats.lastSeq = Math.max(window.__esStats.lastSeq, seq);
+     window.__esStats.lastEventType = String(event && event.type || '');
+     if (typeof listener === 'function') return listener.call(this, event);
+     if (listener && typeof listener.handleEvent === 'function') return listener.handleEvent(event);
+     return undefined;
+    };
+    return nativeAddEventListener(type, observingListener, options);
+   };
    es.addEventListener('open', () => { window.__esStats.opens += 1; });
    es.addEventListener('error', () => { window.__esStats.errors += 1; });
    return es;
   };
   window.EventSource.prototype = NativeEventSource.prototype;
+  window.__emitDeltaEvent = (type, payload, seq) => {
+   const instances = window.__esStats.instances.filter(item => item.url.includes('mode=delta'));
+   const record = instances[instances.length - 1];
+   if (!record || !record.listeners[type] || !record.listeners[type].length) return false;
+   const event = new MessageEvent(type, {data: JSON.stringify(payload), lastEventId: String(seq)});
+   window.__esStats.lastSeq = Math.max(window.__esStats.lastSeq, Number(seq) || 0);
+   window.__esStats.lastEventType = type;
+   for (const listener of record.listeners[type]) {
+    if (typeof listener === 'function') listener.call(record.es, event);
+    else if (listener && typeof listener.handleEvent === 'function') listener.handleEvent(event);
+   }
+   return true;
+  };
+ } catch {}
+ try {
+  const NativeAudioContext = window.AudioContext || window.webkitAudioContext;
+  if (NativeAudioContext) {
+   const CountingAudioContext = function(...args) {
+    window.__chimeCount += 1;
+    return new NativeAudioContext(...args);
+   };
+   CountingAudioContext.prototype = NativeAudioContext.prototype;
+   window.AudioContext = CountingAudioContext;
+   if (window.webkitAudioContext) window.webkitAudioContext = CountingAudioContext;
+  }
  } catch {}
  window.__snapshotRequests = 0;
+ window.__inboxRequests = 0;
  window.__armDelayedSnapshot = false;
  window.__delayedSnapshotStarted = false;
  window.__releaseSnapshot = null;
@@ -1150,6 +1314,9 @@ class ChromeHarness:
   if (window.__failNextSchedulePatch && method === 'PATCH' && /\/api\/schedules\/\d+/.test(rawUrl)) {
    window.__failNextSchedulePatch = false;
    return Promise.resolve(new Response(JSON.stringify({error:'forced_schedule_failure'}), {status: 500, headers: {'Content-Type':'application/json'}}));
+  }
+  if (/\/api\/inbox(?:\?|\/|$)/.test(rawUrl)) {
+   window.__inboxRequests += 1;
   }
   if (/\/api\/snapshot/.test(rawUrl)) {
    window.__snapshotRequests += 1;
@@ -1281,6 +1448,209 @@ class RealChromeWorkspaceTests(BrokerTestCase):
         if before_release:
             before_release()
         ChromeHarness.mouse(session_id, "mouseReleased", x + dx, y + dy)
+
+    def test_real_chrome_delta_live_message_effects_once_replay_delivery_failure_and_paused(self) -> None:
+        bot_a = self.create_peer("DeltaParityBotA")
+        bot_b = self.create_peer("DeltaParityBotB")
+        context_id = target_id = session_id = None
+        try:
+            context_id, target_id, session_id = self.boot_dashboard(
+                "#board",
+                width=1280,
+                extra_prenav="try { localStorage.setItem('peers_bridge.soundAlert','1'); } catch {}",
+            )
+            ChromeHarness.wait_js(session_id, "window.__esStats.urls.some(url => url.includes('mode=delta'))", timeout=8, description="delta EventSource boot")
+
+            first_text = "delta-live-once-probe"
+            first = self.send_message("dashboard", first_text, from_id=bot_a, room_id=f"direct:{bot_a}")
+            self.assertTrue(first.get("ok"), first)
+            ChromeHarness.wait_js(session_id, "window.__chimeCount >= 1", timeout=5, description="real incoming message chime")
+            ChromeHarness.wait_js(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].some(row => row.textContent.includes('delta-live-once-probe'))", timeout=5, description="real incoming message flow row")
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__chimeCount", timeout=5)), 1, "one live message must produce exactly one chime")
+
+            live_seq = int(ChromeHarness.cdp.evaluate(session_id, "window.__esStats.lastSeq", timeout=5))
+            self.assertGreaterEqual(live_seq, 0)
+            replay_probe = {
+                "id": 999999001,
+                "from_id": bot_a,
+                "from_name": "DeltaParityBotA",
+                "to_id": "dashboard",
+                "to_name": "Dashboard",
+                "text": "replayed-effects-must-not-fire",
+                "sent_at": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
+                "room_id": f"direct:{bot_a}",
+                "replayed": True,
+                "mutation_id": "delta-replay-ui-probe",
+                "event_seq": live_seq + 1,
+            }
+            emitted = ChromeHarness.cdp.evaluate(session_id, "window.__emitDeltaEvent('message', %s, %d)" % (json.dumps(replay_probe), live_seq + 1), timeout=5)
+            self.assertTrue(emitted, "test harness must reach the real delta EventSource listener")
+            time.sleep(0.35)
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__chimeCount", timeout=5)), 1, "replayed message rows must suppress live chime effects")
+            replay_rows = int(ChromeHarness.cdp.evaluate(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].filter(row => row.textContent.includes('replayed-effects-must-not-fire')).length", timeout=5))
+            self.assertEqual(replay_rows, 0, "replayed message rows must suppress live flow effects")
+
+            mutation_probe = dict(replay_probe)
+            mutation_probe.update({
+                "id": 999999002,
+                "text": "dup-mutation-no-fire",
+                "replayed": False,
+                "mutation_id": "delta-duplicate-ui-probe",
+                "event_seq": live_seq + 2,
+            })
+            emitted = ChromeHarness.cdp.evaluate(session_id, "window.__emitDeltaEvent('message', %s, %d)" % (json.dumps(mutation_probe), live_seq + 2), timeout=5)
+            self.assertTrue(emitted)
+            ChromeHarness.wait_js(session_id, "window.__chimeCount >= 2", timeout=5, description="first mutation effect chime")
+            duplicate_probe = dict(mutation_probe)
+            duplicate_probe.update({"id": 999999003, "event_seq": live_seq + 3})
+            emitted = ChromeHarness.cdp.evaluate(session_id, "window.__emitDeltaEvent('message', %s, %d)" % (json.dumps(duplicate_probe), live_seq + 3), timeout=5)
+            self.assertTrue(emitted)
+            time.sleep(0.35)
+            self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__chimeCount", timeout=5)), 2, "the same mutation_id must not produce a second chime")
+            duplicate_rows = int(ChromeHarness.cdp.evaluate(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].filter(row => row.textContent.includes('dup-mutation-no-fire')).length", timeout=5))
+            self.assertEqual(duplicate_rows, 1, "the same mutation_id must not produce a second live flow row")
+
+            ChromeHarness.cdp.evaluate(session_id, "document.getElementById('openMessenger').click(); true", timeout=5)
+            ChromeHarness.wait_js(session_id, "document.getElementById('messengerDialog') && document.getElementById('messengerDialog').open", timeout=5, description="messenger open")
+            status, heartbeat = self.request("POST", "/heartbeat", {"id": bot_b, "backend_status": "degraded", "backend_error": "forced delivery failure probe"})
+            self.assertEqual(status, 200, heartbeat)
+            self.assertTrue(heartbeat.get("ok"), heartbeat)
+            failure_text = "Failed to deliver to OpenBot: forced delivery failure probe"
+            failed = self.send_message("dashboard", failure_text, from_id=bot_b, room_id=f"direct:{bot_b}")
+            self.assertTrue(failed.get("ok"), failed)
+            ChromeHarness.cdp.evaluate(session_id, "window.__openRoomProbeDone = false; true", timeout=5)
+            ChromeHarness.cdp.evaluate(session_id, """
+(() => {
+ const rooms = document.querySelectorAll('#ktmRoomList [data-room-id], #ktmRoomList button, #ktmRoomList .ktm-room');
+ for (const row of rooms) {
+  if ((row.getAttribute('data-room-id') || row.textContent || '').includes(%s) || (row.textContent || '').includes('DeltaParityBotB')) {
+   row.click();
+   return true;
+  }
+ }
+ return false;
+})()
+""" % json.dumps(f"direct:{bot_b}"), timeout=5)
+            ChromeHarness.cdp.evaluate(session_id, "if (!document.getElementById('messengerDialog').open) document.getElementById('openMessenger').click(); true", timeout=5)
+            ChromeHarness.wait_js(session_id, "document.getElementById('ktmDegradedBanner') && !document.getElementById('ktmDegradedBanner').hidden", timeout=8, description="delivery failure degraded banner")
+            banner_text = str(ChromeHarness.cdp.evaluate(session_id, "document.getElementById('ktmDegradedText') ? document.getElementById('ktmDegradedText').textContent : ''", timeout=5))
+            self.assertIn("forced delivery failure probe", banner_text)
+            ChromeHarness.key_escape(session_id)
+            ChromeHarness.wait_js(session_id, "!document.getElementById('messengerDialog').open", timeout=5, description="messenger closed")
+
+            pause_state = ChromeHarness.cdp.evaluate(session_id, "document.getElementById('pause').click(); ({pressed:document.getElementById('pause').getAttribute('aria-pressed'), noticeHidden:document.getElementById('pauseNotice').hidden, appPaused:document.getElementById('app').classList.contains('paused')})", timeout=5)
+            self.assertEqual(pause_state, {"pressed": "true", "noticeHidden": False, "appPaused": True})
+            paused_text = "paused-delta-message-probe"
+            paused_msg = self.send_message("dashboard", paused_text, from_id=bot_a, room_id=f"direct:{bot_a}")
+            self.assertTrue(paused_msg.get("ok"), paused_msg)
+            time.sleep(0.45)
+            paused_rows = int(ChromeHarness.cdp.evaluate(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].filter(row => row.textContent.includes('paused-delta-message-probe')).length", timeout=5))
+            self.assertEqual(paused_rows, 0, "paused mode must defer live flow rendering")
+            ChromeHarness.cdp.evaluate(session_id, "document.getElementById('pause').click(); true", timeout=5)
+            ChromeHarness.wait_js(session_id, "document.getElementById('pauseNotice').hidden && !document.getElementById('app').classList.contains('paused')", timeout=5, description="resume live view")
+            ChromeHarness.wait_js(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].some(row => row.textContent.includes('paused-delta-message-probe'))", timeout=5, description="deferred pulse visible after resume")
+        finally:
+            if session_id:
+                ChromeHarness.close_page(context_id, target_id)
+
+    def test_real_chrome_delta_pending_approval_updates_ceo_inbox_badge_live(self) -> None:
+        bot = self.create_peer("InboxDeltaBot")
+        context_id = target_id = session_id = None
+        try:
+            context_id, target_id, session_id = self.boot_dashboard("#board", width=1280)
+            ChromeHarness.wait_js(session_id, "window.__esStats.urls.some(url => url.includes('mode=delta'))", timeout=8, description="delta EventSource boot")
+            ChromeHarness.wait_js(session_id, "window.__inboxRequests >= 1", timeout=8, description="initial CEO inbox load")
+            baseline_requests = int(ChromeHarness.cdp.evaluate(session_id, "window.__inboxRequests", timeout=5))
+            baseline_badge = ChromeHarness.cdp.evaluate(session_id, "({hidden:document.getElementById('ceoInboxBadge').hidden,text:document.getElementById('ceoInboxBadge').textContent})", timeout=5)
+            self.assertTrue(baseline_badge["hidden"], baseline_badge)
+
+            status, created = self.request("POST", "/api/approvals", {
+                "requester_id": bot,
+                "title": "Delta inbox approval probe",
+                "summary": "created after dashboard boot; badge must update over delta-triggered refresh",
+            })
+            self.assertEqual(status, 201, created)
+            ChromeHarness.wait_js(session_id, "window.__inboxRequests > %d" % baseline_requests, timeout=8, description="delta-triggered CEO inbox refresh")
+            ChromeHarness.wait_js(session_id, "!document.getElementById('ceoInboxBadge').hidden && document.getElementById('ceoInboxBadge').textContent === '1'", timeout=8, description="CEO inbox badge live update")
+            label = str(ChromeHarness.cdp.evaluate(session_id, "document.getElementById('openCeoInboxBtn').getAttribute('aria-label') || ''", timeout=5))
+            self.assertIn("1", label)
+        finally:
+            if session_id:
+                ChromeHarness.close_page(context_id, target_id)
+
+    def test_real_chrome_delta_schedule_row_version_monotonicity(self) -> None:
+        bot = self.create_peer("ScheduleVersionBot")
+        start = datetime.now(timezone.utc) + timedelta(hours=1)
+        start = start.replace(minute=(start.minute // 15) * 15, second=0, microsecond=0)
+        sched = self.create_schedule(
+            bot,
+            title="schedule delta version probe",
+            scheduled_at=start.isoformat(timespec="seconds").replace("+00:00", "Z"),
+            duration_min=60,
+        )
+        context_id = target_id = session_id = None
+        try:
+            context_id, target_id, session_id = self.boot_dashboard("#schedule", width=1280)
+            ChromeHarness.wait_js(session_id, "window.__esStats.urls.some(url => url.includes('mode=delta'))", timeout=8, description="delta EventSource boot")
+            self.wait_schedule_ready(session_id, 1)
+            card_expr = "document.querySelector('.sched-card[data-schedule-id=\\\"%d\\\"]')" % sched["id"]
+            ChromeHarness.wait_js(session_id, "!!%s" % card_expr, timeout=10, description="schedule card initial render")
+
+            status, newer75 = self.patch_schedule(sched["id"], {"duration_min": 75, "expected_version": sched["version"]})
+            self.assertEqual(status, 200, newer75)
+            status, newer90 = self.patch_schedule(sched["id"], {"duration_min": 90, "expected_version": newer75["schedule"]["version"]})
+            self.assertEqual(status, 200, newer90)
+            self.assertGreater(newer90["schedule"]["version"], newer75["schedule"]["version"])
+            expected_end = (start + timedelta(minutes=90)).astimezone().strftime("%H:%M")
+            # The dashboard is explicitly emulated to Asia/Seoul; format the expected end there.
+            expected_end = (start + timedelta(minutes=90)).timestamp()
+            expected_end = datetime.fromtimestamp(expected_end, timezone.utc).astimezone().strftime("%H:%M")
+            # Prefer the browser's own Asia/Seoul formatting contract rather than host-local time.
+            expected_end = ChromeHarness.cdp.evaluate(session_id, "new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Seoul',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(%d))" % int((start + timedelta(minutes=90)).timestamp() * 1000), timeout=5)
+            ChromeHarness.wait_js(session_id, "(() => { const card = %s; return !!card && card.title.includes(%s); })()" % (card_expr, json.dumps(str(expected_end))), timeout=10, description="newer schedule delta rendered in card")
+
+            html = DASHBOARD_PATH.read_text(encoding="utf-8")
+            lines = html.split("\n")
+            def extract_function(name: str) -> str:
+                starts = [i for i, line in enumerate(lines) if line.startswith(f"function {name}(")]
+                self.assertEqual(len(starts), 1, f"expected one column-0 {name}")
+                end = starts[0] + 1
+                while end < len(lines) and lines[end] != "}":
+                    end += 1
+                self.assertLess(end, len(lines), f"missing column-0 close for {name}")
+                return "\n".join(lines[starts[0] : end + 1])
+
+            harness = "\n\n".join([
+                "var _scheduleStateStore = null;",
+                extract_function("getScheduleState"),
+                extract_function("replaceScheduleRowInState"),
+                """
+const st = getScheduleState();
+const base = {id: 424242, version: 5, scheduled_at: '2027-01-15T06:00:00Z', duration_min: 60, title: 'base'};
+st.schedules = [base];
+replaceScheduleRowInState({id: 424242, version: 4, scheduled_at: '2027-01-15T06:00:00Z', duration_min: 30, title: 'stale'});
+const staleRejected = st.schedules[0].version === 5 && st.schedules[0].duration_min === 60;
+replaceScheduleRowInState({id: 424242, version: 6, scheduled_at: '2027-01-15T06:00:00Z', duration_min: 90, title: 'newer'});
+const newerAccepted = st.schedules[0].version === 6 && st.schedules[0].duration_min === 90;
+console.log(JSON.stringify({staleRejected, newerAccepted, row: st.schedules[0]}));
+""",
+            ])
+            node = shutil.which("node")
+            self.assertIsNotNone(node, "node is required for the pure schedule-row monotonicity probe")
+            with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=False) as fh:
+                fh.write(harness)
+                harness_path = fh.name
+            try:
+                proc = subprocess.run([node, harness_path], capture_output=True, text=True, check=False, timeout=8)
+            finally:
+                Path(harness_path).unlink(missing_ok=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            pure_result = json.loads(proc.stdout.strip().splitlines()[-1])
+            self.assertTrue(pure_result["staleRejected"], pure_result)
+            self.assertTrue(pure_result["newerAccepted"], pure_result)
+        finally:
+            if session_id:
+                ChromeHarness.close_page(context_id, target_id)
 
     def test_real_chrome_eventsource_reconnect_and_delayed_snapshot_monotonicity(self) -> None:
         bot = self.create_peer("ReconnectBot")
