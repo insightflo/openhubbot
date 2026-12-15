@@ -39,4 +39,46 @@ jobs:
         run: python -m pip install --upgrade pip pytest
 
       - name: Run pytest suite
-        run: pytest tests/ -q
+        run: pytest tests/ --ignore=tests/test_ui_cdp_gateway.py -q
+
+  ui-cdp-gateway:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: peers_bridge
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          path: peers_bridge
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check Chrome and Node versions
+        run: google-chrome --version && node --version
+
+      - name: Install CJK fonts
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-noto-cjk
+
+      - name: Install pytest
+        run: python -m pip install --upgrade pip pytest
+
+      - name: Run UI CDP gateway suite
+        env:
+          CI: "true"
+          PYTHONDONTWRITEBYTECODE: "1"
+          PEERS_UI_GATEWAY_SCREENSHOT_DIR: ${{ runner.temp }}/ui-cdp-gateway-shots
+        run: python -B -m pytest -p no:cacheprovider -rs tests/test_ui_cdp_gateway.py
+
+      - name: Upload UI failure screenshots
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-cdp-gateway-screenshots
+          path: ${{ runner.temp }}/ui-cdp-gateway-shots
+          if-no-files-found: ignore
