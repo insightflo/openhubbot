@@ -1637,6 +1637,246 @@ console.log(JSON.stringify({ enLabel, enWokenText, enWokenMuted, enUnwokenText, 
         self.assertEqual(en_res["enUnwokenText"], "None")
         self.assertTrue(en_res["enUnwokenMuted"])
 
+    def test_render_schedule_inspector_wakeup_skip_reasons_and_clearing_ko(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [{ id: 'hunter', alias: '헌터' }];
+const base = {
+  id: 'sc-skip-ko',
+  bot_id: 'hunter',
+  theme: 'Shipmas',
+  title: '깨우기 건너뜀 사유',
+  why: 'skip reason rendering',
+  scheduled_at: '2026-12-14T01:00:00Z',
+  duration_min: 60,
+  status: 'pending',
+};
+const readSkip = () => {
+  const el = document.getElementById('schedInspWakeupSkip');
+  const badge = el.querySelector('.sched-wakeup-reply-badge');
+  return {
+    hidden: el.hidden,
+    text: el.textContent,
+    badge: badge ? badge.textContent : null,
+    muted: el.classList.contains('is-muted'),
+    wakeup: document.getElementById('schedInspWakeup').textContent,
+  };
+};
+const render = over => {
+  renderScheduleInspectorContent({ ...base, ...over }, bots, 'Asia/Seoul', {});
+  return readSkip();
+};
+const offlineZero = render({
+  last_wakeup_at: null,
+  wakeup_count: 0,
+  last_wakeup_skip_reason: 'bot_offline',
+  last_wakeup_skip_at: '2026-12-14T01:10:00Z',
+});
+const parentDone = render({
+  last_wakeup_at: '2026-12-14T01:00:00Z',
+  wakeup_count: 1,
+  last_wakeup_skip_reason: 'parent_done',
+  last_wakeup_skip_at: '2026-12-14T01:12:00Z',
+});
+const sendFailed = render({
+  last_wakeup_at: '2026-12-14T01:00:00Z',
+  wakeup_count: 1,
+  last_wakeup_skip_reason: 'send_failed:peer_muted: paused',
+  last_wakeup_skip_at: '2026-12-14T01:13:00Z',
+});
+const alreadyReplied = render({
+  last_wakeup_at: '2026-12-14T01:00:00Z',
+  wakeup_count: 1,
+  last_wakeup_skip_reason: 'already_replied',
+  last_wakeup_skip_at: '2026-12-14T01:14:00Z',
+  last_wakeup_reply_message_id: 777,
+});
+const clean = render({
+  last_wakeup_at: '2026-12-14T01:00:00Z',
+  wakeup_count: 1,
+  last_wakeup_skip_reason: null,
+  last_wakeup_skip_at: null,
+  last_wakeup_reply_message_id: null,
+});
+console.log(JSON.stringify({ offlineZero, parentDone, sendFailed, alreadyReplied, clean }));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertFalse(res["offlineZero"]["hidden"])
+        self.assertEqual(res["offlineZero"]["wakeup"], "미발송")
+        self.assertIn("건너뜀: 봇 오프라인", res["offlineZero"]["text"])
+        self.assertFalse(res["offlineZero"]["muted"])
+        self.assertIn("건너뜀: 연결 작업 종료", res["parentDone"]["text"])
+        self.assertIn("건너뜀: 전송 실패: peer_muted: paused", res["sendFailed"]["text"])
+        self.assertIn("건너뜀: 이미 응답함", res["alreadyReplied"]["text"])
+        self.assertEqual(res["alreadyReplied"]["badge"], "#777")
+        self.assertTrue(res["clean"]["hidden"])
+        self.assertEqual(res["clean"]["text"], "")
+        self.assertIsNone(res["clean"]["badge"])
+        self.assertTrue(res["clean"]["muted"])
+
+    def test_render_schedule_inspector_wakeup_skip_reasons_en(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [{ id: 'hunter', alias: 'Hunter' }];
+const base = {
+  id: 'sc-skip-en',
+  bot_id: 'hunter',
+  theme: 'Shipmas',
+  title: 'Wakeup skip reasons',
+  why: 'EN skip reason rendering',
+  scheduled_at: '2026-12-14T01:00:00Z',
+  duration_min: 60,
+  status: 'pending',
+};
+const readSkip = () => {
+  const el = document.getElementById('schedInspWakeupSkip');
+  const badge = el.querySelector('.sched-wakeup-reply-badge');
+  return {
+    hidden: el.hidden,
+    text: el.textContent,
+    badge: badge ? badge.textContent : null,
+    wakeup: document.getElementById('schedInspWakeup').textContent,
+  };
+};
+const render = over => {
+  renderScheduleInspectorContent({ ...base, ...over }, bots, 'Asia/Seoul', {});
+  return readSkip();
+};
+const offlineZero = render({
+  last_wakeup_at: null,
+  wakeup_count: 0,
+  last_wakeup_skip_reason: 'bot_offline',
+  last_wakeup_skip_at: '2026-12-14T01:10:00Z',
+});
+const parentDone = render({
+  last_wakeup_at: '2026-12-14T01:00:00Z',
+  wakeup_count: 1,
+  last_wakeup_skip_reason: 'parent_done',
+  last_wakeup_skip_at: '2026-12-14T01:12:00Z',
+});
+const sendFailed = render({
+  last_wakeup_at: '2026-12-14T01:00:00Z',
+  wakeup_count: 1,
+  last_wakeup_skip_reason: 'send_failed:peer_muted: paused',
+  last_wakeup_skip_at: '2026-12-14T01:13:00Z',
+});
+const alreadyReplied = render({
+  last_wakeup_at: '2026-12-14T01:00:00Z',
+  wakeup_count: 1,
+  last_wakeup_skip_reason: 'already_replied',
+  last_wakeup_skip_at: '2026-12-14T01:14:00Z',
+  last_wakeup_reply_message_id: 778,
+});
+console.log(JSON.stringify({ offlineZero, parentDone, sendFailed, alreadyReplied }));
+""",
+        ).replace("const t = (ko, en) => ko;", "const t = (ko, en) => en;", 1)
+        res = _run_bun_json(script)
+        self.assertEqual(res["offlineZero"]["wakeup"], "None")
+        self.assertIn("Skipped: Bot offline", res["offlineZero"]["text"])
+        self.assertIn("Skipped: Parent task finished", res["parentDone"]["text"])
+        self.assertIn("Skipped: Send failed: peer_muted: paused", res["sendFailed"]["text"])
+        self.assertIn("Skipped: Already replied", res["alreadyReplied"]["text"])
+        self.assertEqual(res["alreadyReplied"]["badge"], "#778")
+
+    def test_defer_rearm_checkbox_reset_preserve_and_patch_shape(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [{ id: 'hunter', alias: '헌터' }];
+const base = {
+  id: 'sc-rearm-form',
+  bot_id: 'hunter',
+  theme: 'Shipmas',
+  title: '재무장 체크박스',
+  why: 're-arm checkbox behavior',
+  scheduled_at: '2026-12-14T01:00:00Z',
+  duration_min: 60,
+  status: 'pending',
+};
+const captured = [];
+const callbacks = { onDeferSubmit: (it, patch) => captured.push({ id: it.id, patch }) };
+const submitDefer = () => {
+  document.querySelector('.sched-status-btn[data-sched-status="deferred"]').click();
+  document.getElementById('schedDeferAt').value = '2026-12-15T14:00';
+  document.getElementById('schedDeferReason').value = '사유';
+  document.getElementById('schedDeferForm').dispatchEvent(new page.window.Event('submit', { cancelable: true }));
+};
+renderScheduleInspectorContent(base, bots, 'Asia/Seoul', callbacks);
+const rearm = document.getElementById('schedDeferRearm');
+const initiallyUnchecked = rearm.checked === false;
+rearm.checked = true;
+renderScheduleInspectorContent(base, bots, 'Asia/Seoul', callbacks);
+const preservedOnSameItem = rearm.checked === true;
+submitDefer();
+renderScheduleInspectorContent({ ...base, id: 'sc-rearm-other' }, bots, 'Asia/Seoul', callbacks);
+const resetOnFreshItem = rearm.checked === false;
+submitDefer();
+console.log(JSON.stringify({ initiallyUnchecked, preservedOnSameItem, resetOnFreshItem, captured }));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertTrue(res["initiallyUnchecked"])
+        self.assertTrue(res["preservedOnSameItem"])
+        self.assertTrue(res["resetOnFreshItem"])
+        self.assertEqual(len(res["captured"]), 2)
+        self.assertEqual(res["captured"][0]["id"], "sc-rearm-form")
+        self.assertEqual(res["captured"][0]["patch"]["re_arm"], True)
+        self.assertEqual(res["captured"][0]["patch"]["defer_reason"], "사유")
+        self.assertEqual(res["captured"][1]["id"], "sc-rearm-other")
+        self.assertNotIn("re_arm", res["captured"][1]["patch"])
+        self.assertEqual(res["captured"][1]["patch"]["defer_reason"], "사유")
+
+    def test_build_schedule_inspector_callbacks_defer_rearm_exact_patch_bodies_ko_en(self) -> None:
+        body = r"""
+const apiCalls = [];
+const toasts = [];
+const getScheduleState = () => ({ bots: [], schedules: [] });
+const api = async (path, opts) => {
+  apiCalls.push({ path, method: opts.method, body: opts.body });
+  return { schedule: null };
+};
+const showToast = (message, kind) => toasts.push({ message, kind });
+const loadSchedules = async () => {};
+const openScheduleInspector = () => {};
+const callbacks = buildScheduleInspectorCallbacks(false);
+const item = { id: 321, bot_id: 'hunter', theme: 'Shipmas', title: 'Exact PATCH', status: 'deferred' };
+await callbacks.onDeferSubmit(item, {
+  scheduled_at: '2026-12-15T05:00:00.000Z',
+  defer_reason: '일정 재조정',
+});
+await callbacks.onDeferSubmit(item, {
+  scheduled_at: '2026-12-16T05:00:00.000Z',
+  defer_reason: '재무장',
+  re_arm: true,
+});
+console.log(JSON.stringify({ apiCalls, toasts }));
+"""
+        expected_bodies = [
+            '{"status":"deferred","scheduled_at":"2026-12-15T05:00:00.000Z","defer_reason":"일정 재조정","updated_by":"human"}',
+            '{"status":"pending","scheduled_at":"2026-12-16T05:00:00.000Z","defer_reason":"재무장","re_arm":true,"updated_by":"human"}',
+        ]
+        for locale, expected_toasts in (
+            ("ko", ["일정을 이연했습니다.", "일정을 재무장했습니다."]),
+            ("en", ["Schedule deferred.", "Schedule re-armed."]),
+        ):
+            with self.subTest(locale=locale):
+                script = _build_bun_harness(
+                    self.html,
+                    body,
+                    extra_functions=("buildScheduleInspectorCallbacks",),
+                )
+                if locale == "en":
+                    script = script.replace("const t = (ko, en) => ko;", "const t = (ko, en) => en;", 1)
+                res = _run_bun_json(script)
+                self.assertEqual([call["path"] for call in res["apiCalls"]], ["/api/schedules/321", "/api/schedules/321"])
+                self.assertEqual([call["method"] for call in res["apiCalls"]], ["PATCH", "PATCH"])
+                self.assertEqual([call["body"] for call in res["apiCalls"]], expected_bodies)
+                self.assertEqual([toast["message"] for toast in res["toasts"]], expected_toasts)
+                self.assertEqual([toast["kind"] for toast in res["toasts"]], ["success", "success"])
+
     def test_handle_linear_shortcut_gs_preserves_existing_chords(self) -> None:
         script = _build_bun_harness(
             self.html,
