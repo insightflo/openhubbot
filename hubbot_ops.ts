@@ -78,10 +78,14 @@ export interface HubBotOpsHost {
   listTasks(): HubBotOpsTaskInfo[];
   listPendingApprovals(limit?: number): HubBotOpsApproval[];
   listUnansweredRooms(): HubBotOpsUnansweredRoom[];
-  postToHubChat(text: string): HubBotOpsMessage;
+  postToHubChat(text: string, opts?: { deferNotifications?: boolean }): HubBotOpsMessage & { flushNotifications?: () => void };
   broadcastSnapshot(): void;
   getWatchdogConfig(): HubBotWatchdogSettings;
-  createMissionTask(input: { title: string; description: string; assignee_id: string }): { task_id: number; room_id: string };
+  createMissionTask(input: { title: string; description: string; assignee_id: string; deferNotifications?: boolean }): {
+    task_id: number;
+    room_id: string;
+    flushNotifications?: () => void;
+  };
   /**
    * Optional durable watchdog state (broker wires it to `hub_settings`), so the
    * 4-hour per-alert / 30-minute global cooldowns survive broker restarts and a
@@ -331,6 +335,12 @@ export interface HubBotMissionStep {
   room_id: string;
   status: HubBotMissionStepStatus;
   latest_update: string;
+  /** 1-based step numbers that must be done before this step may dispatch. */
+  depends_on: number[];
+  /** Durable dispatch-attempt counter; 0 means never launched. */
+  attempt: number;
+  /** Bounded completion evidence copied from the finished upstream task. */
+  evidence: string;
 }
 
 export interface HubBotMission {
@@ -342,6 +352,7 @@ export interface HubBotMission {
   summary: string;
   created_at: number;
   updated_at: number;
+  version: number;
 }
 
 export interface HubBotMissionProgress {
@@ -353,6 +364,19 @@ export interface HubBotMissionProgress {
 
 export interface HubBotMissionView extends HubBotMission {
   progress: HubBotMissionProgress;
+}
+
+export interface HubBotMissionEffect {
+  id: number;
+  mission_id: number;
+  step_index: number;
+  attempt: number;
+  effect_type: string;
+  idempotency_key: string;
+  task_id: number | null;
+  status: string;
+  evidence_summary: string;
+  created_at: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -461,6 +485,11 @@ function normalizeStoredStep(raw: unknown, idx: number): HubBotMissionStep {
     room_id: asString(obj.room_id, 160),
     status: validStatus.includes(status) ? status : "pending",
     latest_update: asString(obj.latest_update, 500),
+    depends_on: Array.isArray(obj.depends_on)
+      ? obj.depends_on.filter((dep): dep is number => typeof dep === "number" && Number.isInteger(dep) && dep > 0)
+      : [],
+    attempt: typeof obj.attempt === "number" && Number.isInteger(obj.attempt) && obj.attempt >= 0 ? Number(obj.attempt) : 0,
+    evidence: asString(obj.evidence, 500),
   };
 }
 
@@ -658,6 +687,104 @@ function mapTaskStatusToStepStatus(taskStatus: string): HubBotMissionStepStatus 
   }
 }
 
+function invalidDependencyGraph(message: string): HubBotOpsError {
+  return new HubBotOpsError(message, 400, "invalid_dependency_graph");
+}
+
+class HubBotMissionDispatchExecutionError extends Error {
+  constructor(readonly failureMessage: string, readonly attempt = 0) {
+    super(failureMessage);
+    this.name = "HubBotMissionDispatchExecutionError";
+  }
+}
+
+class HubBotMissionEffectReservationConflict extends Error {
+  constructor(readonly key: string) {
+    super(`mission effect reservation conflict: ${key}`);
+    this.name = "HubBotMissionEffectReservationConflict";
+  }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error ?? "unknown error");
+}
+
+function flushPostCommit(flush: (() => void) | undefined): void {
+  if (!flush) return;
+  try {
+    flush();
+  } catch (error) {
+    console.warn(`[hubbot] post-commit notification flush failed: ${errorMessage(error)}`);
+  }
+}
+
+function safeBroadcastSnapshot(host: HubBotOpsHost, operation: string): void {
+  try {
+    host.broadcastSnapshot();
+  } catch (error) {
+    console.warn(`[hubbot] post-commit snapshot broadcast failed during ${operation}: ${errorMessage(error)}`);
+  }
+}
+
+function assertValidMissionStepGraph(steps: readonly HubBotMissionStep[]): void {
+  const indexes = new Set<number>();
+  for (const step of steps) {
+    if (!Number.isInteger(step.index) || step.index <= 0) {
+      throw invalidDependencyGraph("mission step indexes must be positive integers");
+    }
+    if (indexes.has(step.index)) {
+      throw invalidDependencyGraph("mission step indexes must be unique");
+    }
+    indexes.add(step.index);
+  }
+  const outgoing = new Map<number, number[]>();
+  const indegree = new Map<number, number>();
+  for (const index of indexes) {
+    outgoing.set(index, []);
+    indegree.set(index, 0);
+  }
+  for (const step of steps) {
+    if (!Array.isArray(step.depends_on)) {
+      throw invalidDependencyGraph(`step ${step.index} depends_on must be an array`);
+    }
+    const seen = new Set<number>();
+    for (const dep of step.depends_on) {
+      if (typeof dep !== "number" || !Number.isInteger(dep) || dep <= 0) {
+        throw invalidDependencyGraph(`step ${step.index} depends_on entries must be positive integers`);
+      }
+      if (dep === step.index) {
+        throw invalidDependencyGraph(`step ${step.index} cannot depend on itself`);
+      }
+      if (!indexes.has(dep)) {
+        throw invalidDependencyGraph(`step ${step.index} depends on an unknown step`);
+      }
+      if (seen.has(dep)) {
+        throw invalidDependencyGraph(`step ${step.index} has duplicate dependencies`);
+      }
+      seen.add(dep);
+      outgoing.get(dep)!.push(step.index);
+      indegree.set(step.index, (indegree.get(step.index) ?? 0) + 1);
+    }
+  }
+  const queue = [...indexes].filter((index) => (indegree.get(index) ?? 0) === 0).sort((a, b) => a - b);
+  let visited = 0;
+  while (queue.length) {
+    const index = queue.shift()!;
+    visited += 1;
+    for (const next of outgoing.get(index) ?? []) {
+      const remaining = (indegree.get(next) ?? 0) - 1;
+      indegree.set(next, remaining);
+      if (remaining === 0) {
+        queue.push(next);
+        queue.sort((a, b) => a - b);
+      }
+    }
+  }
+  if (visited !== indexes.size) {
+    throw invalidDependencyGraph("mission step dependencies must be acyclic");
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Schema
 // ---------------------------------------------------------------------------
@@ -706,6 +833,27 @@ export function ensureHubBotOpsSchema(db: Database): void {
       updated_at INTEGER NOT NULL
     )
   `);
+  const missionColumns = new Set(
+    (db.query("PRAGMA table_info(hubbot_missions)").all() as Array<{ name: string }>).map((column) => column.name),
+  );
+  if (!missionColumns.has("version")) {
+    db.run("ALTER TABLE hubbot_missions ADD COLUMN version INTEGER NOT NULL DEFAULT 1");
+  }
+  db.run(`
+    CREATE TABLE IF NOT EXISTS hubbot_mission_effects (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      mission_id INTEGER NOT NULL,
+      step_index INTEGER NOT NULL,
+      attempt INTEGER NOT NULL DEFAULT 1,
+      effect_type TEXT NOT NULL,
+      idempotency_key TEXT NOT NULL UNIQUE,
+      task_id INTEGER,
+      status TEXT NOT NULL DEFAULT 'reserved',
+      evidence_summary TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL
+    )
+  `);
+  db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_mission_effects_mission ON hubbot_mission_effects(mission_id, id)");
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_memories_active ON hubbot_memories(active, updated_at)");
   db.run("CREATE INDEX IF NOT EXISTS idx_hubbot_missions_status ON hubbot_missions(status, updated_at)");
   // Scoped upserts and kind-filtered reads (dossiers, suppressions).
@@ -727,6 +875,22 @@ export class HubBotOps {
   private watchdogStateHydrated = false;
 
   constructor(private readonly db: Database, private readonly host: HubBotOpsHost) {}
+
+  private tx<T>(fn: () => T): T {
+    this.db.run("BEGIN IMMEDIATE");
+    try {
+      const result = fn();
+      this.db.run("COMMIT");
+      return result;
+    } catch (error) {
+      try {
+        this.db.run("ROLLBACK");
+      } catch {
+        /* Preserve the original failure. */
+      }
+      throw error;
+    }
+  }
 
   // -- persisted watchdog cooldowns --------------------------------------
 
@@ -1521,6 +1685,7 @@ export class HubBotOps {
   private rowToMission(row: Record<string, unknown>): HubBotMission {
     const status = String(row.status ?? "draft") as HubBotMissionStatus;
     const valid: HubBotMissionStatus[] = ["draft", "running", "completed", "cancelled"];
+    const version = Number(row.version);
     return {
       id: Number(row.id),
       title: String(row.title ?? ""),
@@ -1530,6 +1695,7 @@ export class HubBotOps {
       summary: String(row.summary ?? ""),
       created_at: Number(row.created_at ?? 0),
       updated_at: Number(row.updated_at ?? 0),
+      version: Number.isInteger(version) && version > 0 ? version : 1,
     };
   }
 
@@ -1543,7 +1709,13 @@ export class HubBotOps {
     return { ...mission, progress };
   }
 
+  private loadMission(id: number): HubBotMission | null {
+    const row = this.db.query("SELECT * FROM hubbot_missions WHERE id = ?").get(id) as Record<string, unknown> | null;
+    return row ? this.rowToMission(row) : null;
+  }
+
   listMissions(): HubBotMissionView[] {
+    this.drainPendingCompletionReports();
     const rows = this.db.query(
       "SELECT * FROM hubbot_missions ORDER BY CASE status WHEN 'running' THEN 0 WHEN 'draft' THEN 1 ELSE 2 END, updated_at DESC, id DESC",
     ).all() as Array<Record<string, unknown>>;
@@ -1551,8 +1723,8 @@ export class HubBotOps {
   }
 
   getMission(id: number): HubBotMissionView | null {
-    const row = this.db.query("SELECT * FROM hubbot_missions WHERE id = ?").get(id) as Record<string, unknown> | null;
-    return row ? this.missionView(this.rowToMission(row)) : null;
+    const mission = this.loadMission(id);
+    return mission ? this.missionView(mission) : null;
   }
 
   runningMissionCount(): number {
@@ -1561,10 +1733,37 @@ export class HubBotOps {
   }
 
   private saveMission(mission: HubBotMission): void {
-    this.db.run(
-      "UPDATE hubbot_missions SET title = ?, goal = ?, status = ?, steps_json = ?, summary = ?, updated_at = ? WHERE id = ?",
-      [mission.title, mission.goal, mission.status, JSON.stringify(mission.steps), mission.summary, mission.updated_at, mission.id],
+    const expected = Number.isInteger(mission.version) && mission.version > 0 ? mission.version : 1;
+    const result = this.db.run(
+      `UPDATE hubbot_missions
+       SET title = ?, goal = ?, status = ?, steps_json = ?, summary = ?, updated_at = ?, version = version + 1
+       WHERE id = ? AND version = ?`,
+      [mission.title, mission.goal, mission.status, JSON.stringify(mission.steps), mission.summary, mission.updated_at, mission.id, expected],
     );
+    if (Number(result.changes) === 1) {
+      mission.version = expected + 1;
+      return;
+    }
+    const exists = this.db.query("SELECT id FROM hubbot_missions WHERE id = ?").get(mission.id) as { id: number } | null;
+    if (!exists) throw new HubBotOpsError(`mission ${mission.id} not found`, 404, "not_found");
+    throw new HubBotOpsError(`mission ${mission.id} version conflict`, 409, "mission_version_conflict");
+  }
+
+  private assertStoredMissionGraph(mission: HubBotMission): void {
+    assertValidMissionStepGraph(mission.steps);
+  }
+
+  private dependenciesDone(mission: HubBotMission, step: HubBotMissionStep): boolean {
+    if (!step.depends_on.length) return true;
+    const byIndex = new Map(mission.steps.map((entry) => [entry.index, entry]));
+    return step.depends_on.every((dep) => byIndex.get(dep)?.status === "done");
+  }
+
+  private initiallyDispatchable(mission: HubBotMission, step: HubBotMissionStep): boolean {
+    return step.status === "pending"
+      && step.task_id == null
+      && step.attempt === 0
+      && this.dependenciesDone(mission, step);
   }
 
   private buildPlanSteps(
@@ -1590,6 +1789,9 @@ export class HubBotOps {
         room_id: "",
         status: "pending",
         latest_update: "",
+        depends_on: [],
+        attempt: 0,
+        evidence: "",
       };
     });
   }
@@ -1600,13 +1802,19 @@ export class HubBotOps {
     labels?: Map<string, string>,
   ): HubBotMissionStep[] {
     const labelOf = (id: string): string => labels ? (labels.get(id) || id) : this.labelFor(id);
+    if (rawSteps.length > MAX_MISSION_STEPS) {
+      throw invalidDependencyGraph(`explicit mission steps must not exceed ${MAX_MISSION_STEPS}`);
+    }
     const steps: HubBotMissionStep[] = [];
-    for (let idx = 0; idx < rawSteps.length && steps.length < MAX_MISSION_STEPS; idx += 1) {
+    for (let idx = 0; idx < rawSteps.length; idx += 1) {
       const item = rawSteps[idx];
       if (!item || typeof item !== "object" || Array.isArray(item)) {
         throw new HubBotOpsError("each mission step must be an object");
       }
       const obj = item as Record<string, unknown>;
+      if (Object.prototype.hasOwnProperty.call(obj, "index") && obj.index !== idx + 1) {
+        throw invalidDependencyGraph(`step ${idx + 1} index conflicts with its submission position`);
+      }
       const title = asString(obj.title, MISSION_STEP_TITLE_MAX + 1) || clip(asString(obj.instruction, 300), MISSION_STEP_TITLE_MAX);
       if (!title) throw new HubBotOpsError("each mission step needs a title or instruction");
       if (title.length > MISSION_STEP_TITLE_MAX) throw new HubBotOpsError(`step title must be at most ${MISSION_STEP_TITLE_MAX} characters`);
@@ -1614,15 +1822,26 @@ export class HubBotOps {
       if (instruction.length > MISSION_STEP_INSTRUCTION_MAX) {
         throw new HubBotOpsError(`step instruction must be at most ${MISSION_STEP_INSTRUCTION_MAX} characters`);
       }
+      let dependsOn: number[] = [];
+      if (Object.prototype.hasOwnProperty.call(obj, "depends_on")) {
+        if (!Array.isArray(obj.depends_on)) {
+          throw invalidDependencyGraph(`step ${idx + 1} depends_on must be an array`);
+        }
+        dependsOn = obj.depends_on.map((dep) => {
+          if (typeof dep !== "number" || !Number.isInteger(dep)) {
+            throw invalidDependencyGraph(`step ${idx + 1} depends_on entries must be integers`);
+          }
+          return dep;
+        });
+      }
       const hinted = asString(obj.assignee_id, 120);
-      // Assignee hints may be an id or a display name; hosts are rejected by createMission.
       const hintedPeer = hinted
         ? available.find((peer) => peer.id === hinted) ?? available.find((peer) => peerLabelOf(peer) === hinted)
         : undefined;
       const bot = hintedPeer
         ?? (hinted ? undefined : available[steps.length % Math.max(1, available.length)]);
       steps.push({
-        index: steps.length + 1,
+        index: idx + 1,
         title,
         instruction,
         assignee_id: bot?.id ?? hinted,
@@ -1631,9 +1850,13 @@ export class HubBotOps {
         room_id: "",
         status: "pending",
         latest_update: "",
+        depends_on: dependsOn,
+        attempt: 0,
+        evidence: "",
       });
     }
     if (!steps.length) throw new HubBotOpsError("at least one mission step is required");
+    assertValidMissionStepGraph(steps);
     return steps;
   }
 
@@ -1645,83 +1868,450 @@ export class HubBotOps {
     if (rawTitle.length > MISSION_TITLE_MAX) throw new HubBotOpsError(`title must be at most ${MISSION_TITLE_MAX} characters`);
     const title = rawTitle || clip(goal, 60);
     const stepList = Array.isArray(input.steps) ? input.steps : [];
+    if (input.auto_plan === true) {
+      for (const item of stepList) {
+        if (item && typeof item === "object" && !Array.isArray(item)
+          && Object.prototype.hasOwnProperty.call(item as Record<string, unknown>, "depends_on")) {
+          throw invalidDependencyGraph("auto_plan cannot be combined with explicit depends_on edges");
+        }
+      }
+    }
     const autoPlan = input.auto_plan === true || stepList.length === 0;
-    // One peer read per mission create (planning, normalization, labels).
     const allPeers = this.allPeers();
     const labels = buildPeerLabelMap(allPeers);
     const available = HubBotOps.availableBotsFrom(allPeers);
     const steps = autoPlan
       ? this.buildPlanSteps(goal, available, undefined, labels)
       : this.normalizeProvidedSteps(stepList, available, labels);
-    // A mission step must never land on a server host runtime.
     for (const step of steps) assertAssignableTarget(step.assignee_id, allPeers);
     const now = Date.now();
-    this.db.run(
+    const inserted = this.db.run(
       `INSERT INTO hubbot_missions (title, goal, status, steps_json, summary, created_at, updated_at)
        VALUES (?, ?, 'draft', ?, '', ?, ?)`,
       [title, goal, JSON.stringify(steps), now, now],
     );
-    const row = this.db.query("SELECT * FROM hubbot_missions ORDER BY id DESC LIMIT 1").get() as Record<string, unknown>;
+    const row = this.db.query("SELECT * FROM hubbot_missions WHERE id = ?").get(Number(inserted.lastInsertRowid)) as Record<string, unknown>;
     return this.missionView(this.rowToMission(row));
   }
 
+  private resolveStepAssignee(
+    mission: HubBotMission,
+    step: HubBotMissionStep,
+    available: HubBotPeerView[],
+    allPeers: HubBotPeerView[],
+    labels: Map<string, string>,
+    position = 0,
+    explicitAssignee?: string,
+  ): { id: string; name: string } {
+    let assigneeId = (explicitAssignee ?? step.assignee_id ?? "").trim();
+    if (assigneeId) {
+      const peer = allPeers.find((entry) => entry.id === assigneeId)
+        ?? allPeers.find((entry) => peerLabelOf(entry) === assigneeId);
+      if (peer) assigneeId = peer.id;
+    } else {
+      const bot = available[position % Math.max(1, available.length)];
+      assigneeId = bot?.id ?? "";
+    }
+    if (!assigneeId) throw new HubBotOpsError("no online bot is available to launch this mission");
+    assertAssignableTarget(assigneeId, allPeers);
+    const peer = allPeers.find((entry) => entry.id === assigneeId);
+    return { id: assigneeId, name: peerLabelOf(peer) || labels.get(assigneeId) || step.assignee_name || assigneeId };
+  }
+
+  private effectKey(missionId: number, stepIndex: number, attempt: number): string {
+    return `mission:${missionId}:step:${stepIndex}:attempt:${attempt}`;
+  }
+
+  private rowToEffect(row: Record<string, unknown>): HubBotMissionEffect {
+    const taskId = Number(row.task_id);
+    return {
+      id: Number(row.id),
+      mission_id: Number(row.mission_id),
+      step_index: Number(row.step_index),
+      attempt: Number(row.attempt),
+      effect_type: String(row.effect_type ?? ""),
+      idempotency_key: String(row.idempotency_key ?? ""),
+      task_id: Number.isInteger(taskId) && taskId > 0 ? taskId : null,
+      status: String(row.status ?? ""),
+      evidence_summary: String(row.evidence_summary ?? ""),
+      created_at: String(row.created_at ?? ""),
+    };
+  }
+
+  private getEffectByKey(key: string): HubBotMissionEffect | null {
+    const row = this.db.query("SELECT * FROM hubbot_mission_effects WHERE idempotency_key = ?").get(key) as Record<string, unknown> | null;
+    return row ? this.rowToEffect(row) : null;
+  }
+
+  private insertEffect(input: {
+    mission_id: number;
+    step_index: number;
+    attempt: number;
+    effect_type: string;
+    idempotency_key: string;
+    status: string;
+    task_id?: number | null;
+    evidence_summary?: string;
+  }): void {
+    this.db.run(
+      `INSERT INTO hubbot_mission_effects
+       (mission_id, step_index, attempt, effect_type, idempotency_key, task_id, status, evidence_summary, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        input.mission_id,
+        input.step_index,
+        input.attempt,
+        input.effect_type,
+        input.idempotency_key,
+        input.task_id ?? null,
+        input.status,
+        input.evidence_summary ?? "",
+        new Date().toISOString(),
+      ],
+    );
+  }
+
+  private insertReservedEffect(input: {
+    mission_id: number;
+    step_index: number;
+    attempt: number;
+    effect_type: string;
+    idempotency_key: string;
+  }): { id: number } | null {
+    return this.db.query(
+      `INSERT INTO hubbot_mission_effects
+       (mission_id, step_index, attempt, effect_type, idempotency_key, task_id, status, evidence_summary, created_at)
+       VALUES (?, ?, ?, ?, ?, NULL, 'reserved', '', ?)
+       ON CONFLICT(idempotency_key) DO NOTHING RETURNING id`,
+    ).get(
+      input.mission_id,
+      input.step_index,
+      input.attempt,
+      input.effect_type,
+      input.idempotency_key,
+      new Date().toISOString(),
+    ) as { id: number } | null;
+  }
+
+  private hasOpenReservedEffect(missionId: number, stepIndex: number): boolean {
+    const row = this.db.query(
+      "SELECT id FROM hubbot_mission_effects WHERE mission_id = ? AND step_index = ? AND status = 'reserved' LIMIT 1",
+    ).get(missionId, stepIndex) as { id: number } | null;
+    return Boolean(row);
+  }
+
+  listMissionEffects(missionId: number): HubBotMissionEffect[] {
+    if (!this.loadMission(missionId)) throw new HubBotOpsError(`mission ${missionId} not found`, 404, "not_found");
+    const rows = this.db.query(
+      "SELECT * FROM hubbot_mission_effects WHERE mission_id = ? ORDER BY id ASC",
+    ).all(missionId) as Array<Record<string, unknown>>;
+    return rows.map((row) => this.rowToEffect(row));
+  }
+
+  private dispatchStepAttempt(
+    missionId: number,
+    stepIndex: number,
+    effectType: "launch" | "handoff" | "retry",
+    input: { assigneeId: string; assigneeName: string; description: string },
+    recovering = false,
+  ): { mission: HubBotMission; attempt: number } {
+    let flushNotifications: (() => void) | undefined;
+    let committed: HubBotMission | null = null;
+    let committedAttempt = 0;
+    let claimedAttempt = 0;
+    let rebindingAttempt = 0;
+    try {
+      const dispatchWork = () => {
+        const mission = this.loadMission(missionId);
+        if (!mission) throw new HubBotOpsError(`mission ${missionId} not found`, 404, "not_found");
+        if (mission.status === "cancelled" || mission.status === "completed") {
+          throw new HubBotOpsError(`mission ${missionId} is not running`, 400, "invalid_request");
+        }
+        this.assertStoredMissionGraph(mission);
+        const step = mission.steps.find((entry) => entry.index === stepIndex);
+        if (!step) throw new HubBotOpsError(`mission step ${stepIndex} not found`, 400, "invalid_request");
+        if (effectType === "retry") {
+          if ((step.status !== "blocked" && step.status !== "cancelled")
+            || !this.dependenciesDone(mission, step)
+            || this.hasOpenReservedEffect(mission.id, step.index)) {
+            throw new HubBotOpsError(`mission step ${stepIndex} is not retryable`, 400, "invalid_request");
+          }
+        } else if (!this.initiallyDispatchable(mission, step)) {
+          throw new HubBotOpsError(`mission step ${stepIndex} is not ready for dispatch`, 400, "invalid_request");
+        }
+        const nextAttempt = step.attempt + 1;
+        committedAttempt = nextAttempt;
+        const key = this.effectKey(mission.id, step.index, nextAttempt);
+        const existing = this.getEffectByKey(key);
+        if (existing) {
+          if (existing.status === "committed" && existing.task_id != null) {
+            if (step.task_id == null) {
+              step.task_id = existing.task_id;
+              step.room_id = step.room_id || `task:${existing.task_id}`;
+              step.status = "in_progress";
+              step.attempt = existing.attempt;
+              step.evidence = "";
+              step.latest_update = "업무 생성·발송됨";
+              mission.status = "running";
+              mission.updated_at = Date.now();
+              rebindingAttempt = existing.attempt;
+              this.saveMission(mission);
+            }
+            committed = mission;
+            return;
+          }
+          throw new HubBotOpsError(`mission step ${stepIndex} dispatch is already claimed`, 409, "mission_effect_conflict");
+        }
+        claimedAttempt = nextAttempt;
+        const insertedRow = this.insertReservedEffect({
+          mission_id: mission.id,
+          step_index: step.index,
+          attempt: nextAttempt,
+          effect_type: effectType,
+          idempotency_key: key,
+        });
+        if (!insertedRow) {
+          const competing = this.getEffectByKey(key);
+          if (competing) throw new HubBotMissionEffectReservationConflict(key);
+          throw new HubBotMissionDispatchExecutionError(`mission step ${stepIndex} reservation insert failed`, nextAttempt);
+        }
+        let created: { task_id: number; room_id: string; flushNotifications?: () => void };
+        try {
+          created = this.host.createMissionTask({
+            title: step.title,
+            description: input.description,
+            assignee_id: input.assigneeId,
+            deferNotifications: true,
+          });
+        } catch (error) {
+          throw new HubBotMissionDispatchExecutionError(errorMessage(error), nextAttempt);
+        }
+        step.assignee_id = input.assigneeId;
+        step.assignee_name = input.assigneeName;
+        step.task_id = created.task_id;
+        step.room_id = created.room_id;
+        step.status = "in_progress";
+        step.attempt = nextAttempt;
+        step.evidence = "";
+        step.latest_update = "업무 생성·발송됨";
+        mission.status = "running";
+        mission.updated_at = Date.now();
+        this.saveMission(mission);
+        this.db.run(
+          "UPDATE hubbot_mission_effects SET status = 'committed', task_id = ? WHERE id = ? AND status = 'reserved'",
+          [created.task_id, insertedRow.id],
+        );
+        flushNotifications = created.flushNotifications;
+        committed = mission;
+      };
+      this.tx(dispatchWork);
+    } catch (error) {
+      if (!recovering && error instanceof HubBotMissionEffectReservationConflict) {
+        return this.dispatchStepAttempt(missionId, stepIndex, effectType, input, true);
+      }
+      if (rebindingAttempt > 0 && !(error instanceof HubBotMissionDispatchExecutionError)) {
+        throw new HubBotMissionDispatchExecutionError(errorMessage(error), rebindingAttempt);
+      }
+      if (claimedAttempt > 0 && !(error instanceof HubBotMissionDispatchExecutionError)) {
+        throw new HubBotMissionDispatchExecutionError(errorMessage(error), claimedAttempt);
+      }
+      throw error;
+    }
+    flushPostCommit(flushNotifications);
+    if (!committed) throw new HubBotOpsError(`mission ${missionId} dispatch failed`, 500, "mission_dispatch_failed");
+    return { mission: committed, attempt: committedAttempt };
+  }
+
+  private recordFailedAttempt(
+    missionId: number,
+    stepIndex: number,
+    attempt: number,
+    effectType: "launch" | "handoff" | "retry",
+    error: unknown,
+  ): boolean {
+    const message = clip(errorMessage(error), 300);
+    let changed = false;
+    try {
+      const recordWork = () => {
+        const mission = this.loadMission(missionId);
+        if (!mission) return;
+        if (mission.status !== "draft" && mission.status !== "running") return;
+        const step = mission.steps.find((entry) => entry.index === stepIndex);
+        if (!step) return;
+        if (step.task_id != null || step.attempt !== attempt - 1) return;
+        const key = this.effectKey(mission.id, step.index, attempt);
+        if (this.getEffectByKey(key)) return;
+        this.insertEffect({
+          mission_id: mission.id,
+          step_index: step.index,
+          attempt,
+          effect_type: effectType,
+          idempotency_key: key,
+          status: "failed",
+          evidence_summary: message,
+        });
+        step.status = "blocked";
+        step.task_id = null;
+        step.room_id = "";
+        step.attempt = attempt;
+        step.evidence = "";
+        step.latest_update = clip(`발송 실패: ${message}`, 500);
+        mission.status = "running";
+        mission.updated_at = Date.now();
+        this.saveMission(mission);
+        changed = true;
+      };
+      this.tx(recordWork);
+    } catch {
+      return false;
+    }
+    return changed;
+  }
+
+  private buildStepDispatchDescription(mission: HubBotMission, step: HubBotMissionStep): string {
+    const base = step.instruction;
+    if (!step.depends_on.length) return base;
+    const byIndex = new Map(mission.steps.map((entry) => [entry.index, entry]));
+    const deps = step.depends_on
+      .map((dep) => byIndex.get(dep))
+      .filter((entry): entry is HubBotMissionStep => Boolean(entry));
+    if (!deps.length) return base;
+    const cappedBase = base.length > MISSION_STEP_INSTRUCTION_MAX ? base.slice(0, MISSION_STEP_INSTRUCTION_MAX) : base;
+    const header = "\n[선행 단계 결과]";
+    const labels = deps.map((dep) => `\n- ${dep.index}. ${clip(dep.title, 80)}: `);
+    const fixedOverhead = cappedBase.length + header.length + labels.reduce((sum, label) => sum + label.length, 0);
+    const evidenceBudget = Math.max(1, Math.floor((3900 - fixedOverhead) / deps.length));
+    const sections = deps.map((dep, index) => {
+      const evidence = (dep.evidence || dep.latest_update || "완료").replace(/\s+/g, " ").trim().slice(0, evidenceBudget);
+      return `${labels[index]}${evidence || "완료"}`;
+    });
+    const combined = `${cappedBase}${header}${sections.join("")}`;
+    return combined.length > 3900 ? `${combined.slice(0, 3899)}…` : combined;
+  }
+
   launchMission(id: number): HubBotMissionView {
-    const mission = this.getMission(id);
+    const mission = this.loadMission(id);
     if (!mission) throw new HubBotOpsError(`mission ${id} not found`, 404, "not_found");
     if (mission.status === "completed") throw new HubBotOpsError("mission is already completed");
     if (mission.status === "cancelled") throw new HubBotOpsError("mission was cancelled");
+    this.assertStoredMissionGraph(mission);
     const allPeers = this.allPeers();
     const labels = buildPeerLabelMap(allPeers);
     const available = HubBotOps.availableBotsFrom(allPeers);
+    const readySteps = mission.steps.filter((step) => this.initiallyDispatchable(mission, step));
+    if (!readySteps.length && mission.status === "draft") {
+      throw new HubBotOpsError("mission has no pending step to launch");
+    }
+    const resolved = new Map<number, { id: string; name: string }>();
+    readySteps.forEach((step, position) => {
+      resolved.set(step.index, this.resolveStepAssignee(mission, step, available, allPeers, labels, position));
+    });
     let launched = 0;
-    for (const step of mission.steps) {
-      if (step.status !== "pending") continue;
-      let assigneeId = step.assignee_id;
-      if (!assigneeId) {
-        const bot = available[launched % Math.max(1, available.length)];
-        if (!bot) throw new HubBotOpsError("no online bot is available to launch this mission");
-        assigneeId = bot.id;
+    let firstFailure: HubBotMissionDispatchExecutionError | null = null;
+    for (const step of readySteps) {
+      const assignee = resolved.get(step.index)!;
+      try {
+        this.dispatchStepAttempt(mission.id, step.index, "launch", {
+          assigneeId: assignee.id,
+          assigneeName: assignee.name,
+          description: this.buildStepDispatchDescription(mission, step),
+        });
+        launched += 1;
+      } catch (error) {
+        if (!(error instanceof HubBotMissionDispatchExecutionError)) throw error;
+        this.recordFailedAttempt(mission.id, step.index, error.attempt || step.attempt + 1, "launch", error);
+        if (!firstFailure) firstFailure = error;
       }
-      const assigneeName = step.assignee_name || labels.get(assigneeId) || assigneeId;
-      assertAssignableTarget(assigneeId, allPeers);
-      const created = this.host.createMissionTask({
-        title: step.title,
-        description: step.instruction,
-        assignee_id: assigneeId,
-      });
-      step.assignee_id = assigneeId;
-      step.assignee_name = assigneeName;
-      step.task_id = created.task_id;
-      step.room_id = created.room_id;
-      step.status = "in_progress";
-      step.latest_update = "업무 생성·발송됨";
-      launched += 1;
+    }
+    if (firstFailure) {
+      safeBroadcastSnapshot(this.host, "launchMission");
+      throw new HubBotOpsError(`mission partially failed to launch: ${firstFailure.failureMessage}`, 500, "mission_partial_launch_failed");
     }
     if (launched === 0 && mission.status === "draft") {
       throw new HubBotOpsError("mission has no pending step to launch");
     }
-    mission.status = "running";
-    mission.updated_at = Date.now();
-    this.saveMission(mission);
-    this.host.broadcastSnapshot();
-    return this.missionView(mission);
+    safeBroadcastSnapshot(this.host, "launchMission");
+    const current = this.getMission(id);
+    if (!current) throw new HubBotOpsError(`mission ${id} not found`, 404, "not_found");
+    return current;
   }
 
   cancelMission(id: number): HubBotMissionView {
-    const mission = this.getMission(id);
+    const mission = this.loadMission(id);
     if (!mission) throw new HubBotOpsError(`mission ${id} not found`, 404, "not_found");
     if (mission.status === "completed") throw new HubBotOpsError("mission is already completed");
     mission.status = "cancelled";
     mission.updated_at = Date.now();
     for (const step of mission.steps) {
-      if (step.status === "pending" || step.status === "in_progress") {
+      if (step.status === "pending" || step.status === "in_progress" || step.status === "blocked") {
         step.status = "cancelled";
         if (!step.latest_update) step.latest_update = "미션 취소";
       }
     }
     this.saveMission(mission);
-    this.host.broadcastSnapshot();
+    safeBroadcastSnapshot(this.host, "cancelMission");
     return this.missionView(mission);
+  }
+
+  retryMissionStep(
+    missionId: number,
+    opts: { step_index?: unknown; assignee_id?: unknown } = {},
+  ): HubBotMissionView {
+    const mission = this.loadMission(missionId);
+    if (!mission) throw new HubBotOpsError(`mission ${missionId} not found`, 404, "not_found");
+    if (mission.status !== "running") throw new HubBotOpsError("only a running mission step can be retried", 400, "invalid_request");
+    this.assertStoredMissionGraph(mission);
+    let target: HubBotMissionStep | undefined;
+    if (opts.step_index !== undefined) {
+      const raw = opts.step_index;
+      if (typeof raw !== "number" || !Number.isInteger(raw) || raw < 1 || raw > mission.steps.length) {
+        throw new HubBotOpsError("step_index must be a positive integer step number", 400, "invalid_request");
+      }
+      target = mission.steps.find((step) => step.index === raw);
+      if (!target) throw new HubBotOpsError(`mission step ${raw} not found`, 400, "invalid_request");
+    } else {
+      target = mission.steps.find((step) =>
+        (step.status === "blocked" || step.status === "cancelled")
+        && this.dependenciesDone(mission, step)
+        && !this.hasOpenReservedEffect(mission.id, step.index));
+      if (!target) throw new HubBotOpsError("mission has no retryable blocked step", 400, "invalid_request");
+    }
+    if (target.status !== "blocked" && target.status !== "cancelled") {
+      throw new HubBotOpsError("only blocked or cancelled mission steps can be retried", 400, "invalid_request");
+    }
+    if (!this.dependenciesDone(mission, target)) {
+      throw new HubBotOpsError("mission step dependencies are not complete", 400, "invalid_request");
+    }
+    if (this.hasOpenReservedEffect(mission.id, target.index)) {
+      throw new HubBotOpsError("mission step dispatch is already claimed", 400, "invalid_request");
+    }
+    const allPeers = this.allPeers();
+    const labels = buildPeerLabelMap(allPeers);
+    const available = HubBotOps.availableBotsFrom(allPeers);
+    let explicit: string | undefined;
+    if (opts.assignee_id !== undefined && opts.assignee_id !== null) {
+      if (typeof opts.assignee_id !== "string" || !opts.assignee_id.trim()) {
+        throw new HubBotOpsError("assignee_id must be a non-empty string", 400, "invalid_request");
+      }
+      explicit = opts.assignee_id.trim();
+    }
+    const assignee = this.resolveStepAssignee(mission, target, available, allPeers, labels, 0, explicit);
+    try {
+      this.dispatchStepAttempt(mission.id, target.index, "retry", {
+        assigneeId: assignee.id,
+        assigneeName: assignee.name,
+        description: this.buildStepDispatchDescription(mission, target),
+      });
+    } catch (error) {
+      if (!(error instanceof HubBotMissionDispatchExecutionError)) throw error;
+      this.recordFailedAttempt(mission.id, target.index, error.attempt || target.attempt + 1, "retry", error);
+      safeBroadcastSnapshot(this.host, "retryMissionStep");
+      throw new HubBotOpsError(`mission step retry failed: ${error.failureMessage}`, 500, "mission_retry_failed");
+    }
+    safeBroadcastSnapshot(this.host, "retryMissionStep");
+    const current = this.getMission(missionId);
+    if (!current) throw new HubBotOpsError(`mission ${missionId} not found`, 404, "not_found");
+    return current;
   }
 
   private buildCompletionSummary(mission: HubBotMission): string {
@@ -1746,47 +2336,173 @@ export class HubBotOps {
     return lines.join("\n");
   }
 
+  private completeMissionIfAllDone(missionId: number): HubBotMission | null {
+    let completed: HubBotMission | null = null;
+    try {
+      const completeWork = () => {
+        const mission = this.loadMission(missionId);
+        if (!mission || mission.status !== "running") return;
+        if (!mission.steps.length || !mission.steps.every((step) => step.status === "done")) return;
+        const key = `mission:${mission.id}:complete`;
+        if (!this.getEffectByKey(key)) {
+          this.insertEffect({
+            mission_id: mission.id,
+            step_index: 0,
+            attempt: 1,
+            effect_type: "complete",
+            idempotency_key: key,
+            status: "reserved",
+          });
+        }
+        mission.status = "completed";
+        mission.summary = this.buildCompletionSummary(mission);
+        mission.updated_at = Date.now();
+        this.saveMission(mission);
+        completed = mission;
+      };
+      this.tx(completeWork);
+    } catch {
+      return null;
+    }
+    return completed;
+  }
+
+  drainPendingCompletionReports(): number {
+    const rows = this.db.query(
+      "SELECT id, mission_id FROM hubbot_mission_effects WHERE effect_type = 'complete' AND status = 'reserved' ORDER BY id ASC",
+    ).all() as Array<{ id: number; mission_id: number }>;
+    let drained = 0;
+    for (const row of rows) {
+      let flushNotifications: (() => void) | undefined;
+      let committed = false;
+      try {
+        const drainWork = () => {
+          const effect = this.db.query(
+            "SELECT * FROM hubbot_mission_effects WHERE id = ? AND status = 'reserved'",
+          ).get(row.id) as Record<string, unknown> | null;
+          if (!effect) return;
+          const mission = this.loadMission(row.mission_id);
+          if (!mission) return;
+          const posted = this.host.postToHubChat(this.buildCompletionReport(mission), { deferNotifications: true });
+          this.db.run(
+            "UPDATE hubbot_mission_effects SET status = 'committed' WHERE id = ? AND status = 'reserved'",
+            [row.id],
+          );
+          flushNotifications = posted.flushNotifications;
+          committed = true;
+        };
+        this.tx(drainWork);
+      } catch {
+        continue;
+      }
+      if (committed) {
+        flushPostCommit(flushNotifications);
+        drained += 1;
+      }
+    }
+    return drained;
+  }
+
+  private applyUpstreamTaskTransition(
+    missionId: number,
+    taskId: number,
+    taskStatus: string,
+    latestUpdate: string,
+  ): { touched: boolean; changed: boolean } {
+    for (let casAttempt = 0; casAttempt < 3; casAttempt += 1) {
+      const mission = this.loadMission(missionId);
+      if (!mission || mission.status !== "running") return { touched: false, changed: false };
+      let touched = false;
+      let changed = false;
+      for (const step of mission.steps) {
+        if (step.task_id == null || step.task_id !== taskId) continue;
+        touched = true;
+        if (step.status === "done") continue;
+        const mapped = mapTaskStatusToStepStatus(taskStatus);
+        const update = (latestUpdate ?? "").trim();
+        if (mapped) step.status = mapped;
+        if (update) step.latest_update = clip(update, 500);
+        if (mapped === "done") {
+          const evidence = !update || update === "허브봇 미션 단계 실행" ? "완료" : update;
+          if (!step.evidence) step.evidence = clip(evidence, 500);
+          if (!step.latest_update || step.latest_update === "허브봇 미션 단계 실행") {
+            step.latest_update = clip(evidence, 500);
+          }
+        }
+        changed = true;
+      }
+      if (!touched) return { touched: false, changed: false };
+      if (!changed) return { touched: true, changed: false };
+      mission.updated_at = Date.now();
+      try {
+        this.saveMission(mission);
+        return { touched: true, changed: true };
+      } catch (error) {
+        if (!(error instanceof HubBotOpsError) || error.code !== "mission_version_conflict" || casAttempt === 2) {
+          return { touched: true, changed: false };
+        }
+      }
+    }
+    return { touched: true, changed: false };
+  }
+
   /**
    * Called whenever a task changes. Updates every running mission step bound
    * to the task and consolidates the mission once all steps are done.
    */
   syncForTask(taskId: number, taskStatus: string, latestUpdate: string): HubBotMission[] {
-    const now = Date.now();
     const running = (this.db.query("SELECT * FROM hubbot_missions WHERE status = 'running'").all() as Array<Record<string, unknown>>)
       .map((row) => this.rowToMission(row));
-    const completed: HubBotMission[] = [];
-    for (const mission of running) {
-      let touched = false;
-      for (const step of mission.steps) {
-        if (step.task_id === null || step.task_id !== taskId) continue;
-        const mapped = mapTaskStatusToStepStatus(taskStatus);
-        if (mapped) step.status = mapped;
-        const update = (latestUpdate ?? "").trim();
-        if (update) step.latest_update = clip(update, 500);
-        else if (step.status === "done" && !step.latest_update) step.latest_update = "완료";
-        touched = true;
+    const newlyCompleted: HubBotMission[] = [];
+    let anyChanged = false;
+    const allPeers = this.allPeers();
+    const labels = buildPeerLabelMap(allPeers);
+    const available = HubBotOps.availableBotsFrom(allPeers);
+    for (const missionRow of running) {
+      const upstream = this.applyUpstreamTaskTransition(missionRow.id, taskId, taskStatus, latestUpdate);
+      if (!upstream.touched) continue;
+      anyChanged = anyChanged || upstream.changed;
+      let mission = this.loadMission(missionRow.id);
+      if (!mission || mission.status !== "running") continue;
+      try {
+        this.assertStoredMissionGraph(mission);
+        const readySteps = mission.steps.filter((step) => this.initiallyDispatchable(mission!, step));
+        readySteps.forEach((step, position) => {
+          try {
+            const currentMission = mission!;
+            const assignee = this.resolveStepAssignee(currentMission, step, available, allPeers, labels, position);
+            this.dispatchStepAttempt(currentMission.id, step.index, "handoff", {
+              assigneeId: assignee.id,
+              assigneeName: assignee.name,
+              description: this.buildStepDispatchDescription(currentMission, step),
+            });
+            anyChanged = true;
+          } catch (error) {
+            const recorded = this.recordFailedAttempt(mission!.id, step.index, error instanceof HubBotMissionDispatchExecutionError && error.attempt ? error.attempt : step.attempt + 1, "handoff", error);
+            anyChanged = anyChanged || recorded;
+          }
+        });
+      } catch {
+        /* A corrupt mission graph must never fail the caller's task update. */
       }
-      if (!touched) continue;
-      if (mission.steps.length > 0 && mission.steps.every((step) => step.status === "done")) {
-        mission.status = "completed";
-        mission.summary = this.buildCompletionSummary(mission);
-        completed.push(mission);
-      }
-      mission.updated_at = now;
-      this.saveMission(mission);
-    }
-    if (completed.length) {
-      for (const mission of completed) {
-        try {
-          this.host.postToHubChat(this.buildCompletionReport(mission));
-        } catch {
-          /* Reporting must never fail the task update. */
+      mission = this.loadMission(missionRow.id);
+      if (mission && mission.status === "running") {
+        const completed = this.completeMissionIfAllDone(mission.id);
+        if (completed) {
+          newlyCompleted.push(completed);
+          anyChanged = true;
         }
       }
-      this.host.broadcastSnapshot();
     }
-    return completed;
+    try {
+      if (this.drainPendingCompletionReports() > 0) anyChanged = true;
+    } catch {
+      /* Replay is nonfatal to task synchronization. */
+    }
+    if (anyChanged) safeBroadcastSnapshot(this.host, "syncForTask");
+    return newlyCompleted;
   }
+
 }
 
 export const HUBBOT_OPS_ROOM_ID = HUBBOT_ROOM_ID;

@@ -786,6 +786,18 @@ impl BrokerClient {
         .await
     }
 
+    /// Cancel a running HubBot mission (`POST /api/hubbot/missions/{mission_id}/cancel`).
+    pub async fn cancel_mission(&self, mission_id: i64) -> Result<Value, BrokerError> {
+        self.send_json(
+            self.request(
+                Method::POST,
+                &format!("/api/hubbot/missions/{mission_id}/cancel"),
+            )
+            .json(&serde_json::json!({})),
+        )
+        .await
+    }
+
     /// Atomically claim due scheduled routines from the broker
     /// (`POST /api/hubbot/internal/routines/claim-due`).
     pub async fn claim_due_routines(
@@ -1924,5 +1936,53 @@ mod tests {
             serde_json::from_str::<Value>(&reqs[3].body).expect("claim json"),
             json!({"max_concurrency": 2, "renew_claim_tokens": ["renew-token"]})
         );
+    }
+    #[tokio::test]
+    async fn cancel_mission_sends_empty_json_and_decode_response() {
+        let server = MockHttpServer::start(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/missions/8/cancel") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "mission": {"id": 8, "title": "새 미션", "status": "cancelled"}
+                    }),
+                ),
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            }
+        })
+        .await;
+        let client = BrokerClient::new(&server.base_url, TOKEN).expect("broker client");
+
+        let cancelled = client.cancel_mission(8).await.expect("cancel_mission");
+        assert_eq!(cancelled["mission"]["status"], json!("cancelled"));
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].method, "POST");
+        assert_eq!(reqs[0].path, "/api/hubbot/missions/8/cancel");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[0].body).expect("cancel json"),
+            json!({})
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_mission_surfaces_http_failure() {
+        let server = MockHttpServer::start(|request| {
+            match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/missions/8/cancel") => {
+                    (500, json!({"ok": false, "error": "broker_failed"}))
+                }
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            }
+        })
+        .await;
+        let client = BrokerClient::new(&server.base_url, TOKEN).expect("broker client");
+
+        let error = client
+            .cancel_mission(8)
+            .await
+            .expect_err("cancel_mission failure");
+        assert!(error.to_string().contains("500"), "{error}");
     }
 }

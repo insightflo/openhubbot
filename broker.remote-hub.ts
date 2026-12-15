@@ -3182,9 +3182,9 @@ const hubBotHostObject: HubBotHost = {
       created_by: HUBBOT_ID,
       from_id: HUBBOT_ID,
       latest_update: "허브봇 미션 단계 실행",
-    }, HUBBOT_ID);
+    }, HUBBOT_ID, { deferNotifications: input.deferNotifications === true });
     const roomId = result.room?.id ?? result.task.room_id ?? `task:${result.task.id}`;
-    return { task_id: result.task.id, room_id: roomId };
+    return { task_id: result.task.id, room_id: roomId, ...(result.flushNotifications ? { flushNotifications: result.flushNotifications } : {}) };
   },
 };
 const hubBotEngine = new HubBotEngine(hubBotHostObject);
@@ -3543,19 +3543,28 @@ const hubBotOpsHost: HubBotOpsHost = {
       oldest_at: row.oldest,
     }));
   },
-  postToHubChat(text: string) {
+  postToHubChat(text: string, opts?: { deferNotifications?: boolean }) {
     const target = db.query(
       "SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC LIMIT 1",
     ).get() as { id: string } | null;
     const toId = target?.id ?? "dashboard";
     const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
-    markMessageDelivered(id);
-    broadcastDashboardMessage(id);
-    broadcastSnapshot();
+    const deliveredRow = db.query("SELECT id, room_id, to_id FROM messages WHERE id = ? AND delivered = 0").get(id) as
+      | { id: number; room_id: string | null; to_id: string }
+      | null;
+    if (deliveredRow) db.run("UPDATE messages SET delivered = 1 WHERE id = ? AND delivered = 0", [id]);
+    const flushNotifications = () => {
+      if (deliveredRow) broadcastDashboardMessagesDelivered([deliveredRow]);
+      broadcastDashboardMessage(id);
+      broadcastSnapshot();
+    };
     const row = db.query("SELECT id, from_id, text, sent_at FROM messages WHERE id = ?").get(id) as {
       id: number; from_id: string; text: string; sent_at: string;
     };
-    return { id: row.id, from_id: row.from_id, text: row.text, created_at: row.sent_at };
+    const message = { id: row.id, from_id: row.from_id, text: row.text, created_at: row.sent_at };
+    if (opts?.deferNotifications === true) return { ...message, flushNotifications };
+    flushNotifications();
+    return message;
   },
   broadcastSnapshot() {
     broadcastSnapshot();
@@ -6056,6 +6065,21 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
   if (method === "POST" && cancelRoute) {
     await readOptionalJsonObject(req);
     return Response.json({ ok: true, mission: hubBotOps.cancelMission(Number(cancelRoute[1])) });
+  }
+  const retryRoute = /^\/missions\/(\d+)\/retry$/.exec(sub);
+  if (method === "POST" && retryRoute) {
+    const body = await readJsonObject(req, { allowEmpty: true });
+    return Response.json({
+      ok: true,
+      mission: hubBotOps.retryMissionStep(Number(retryRoute[1]), {
+        ...(body.step_index !== undefined ? { step_index: body.step_index } : {}),
+        ...(body.assignee_id !== undefined ? { assignee_id: body.assignee_id } : {}),
+      }),
+    });
+  }
+  const effectsRoute = /^\/missions\/(\d+)\/effects$/.exec(sub);
+  if (method === "GET" && effectsRoute) {
+    return Response.json({ ok: true, effects: hubBotOps.listMissionEffects(Number(effectsRoute[1])) });
   }
   // -- scheduled routines -------------------------------------------------
   if (sub === "/routines") {
@@ -8694,7 +8718,11 @@ function handleEnsureTaskRoom(rawId: string | number): { ok: true; room: ChatRoo
   return { ok: true, room, task: toTaskPublic(getTaskById(id)!) };
 }
 
-function handleCreateTask(body: Record<string, unknown>, defaultCreator = "dashboard"): { task: TaskPublic; room?: ChatRoomPublic; dispatched?: number[] } {
+function handleCreateTask(
+  body: Record<string, unknown>,
+  defaultCreator = "dashboard",
+  opts?: { deferNotifications?: boolean },
+): { task: TaskPublic; room?: ChatRoomPublic; dispatched?: number[]; flushNotifications?: () => void } {
   const rawTitle = typeof body.title === "string" ? body.title.trim() : "";
   const rawDesc = typeof body.description === "string" ? body.description.trim() : "";
   const title = rawTitle || (rawDesc ? summarizeTaskTitle(rawDesc) : "");
@@ -8735,6 +8763,7 @@ function handleCreateTask(body: Record<string, unknown>, defaultCreator = "dashb
   }
 
   const dispatched: number[] = [];
+  const pendingNotify: { targetId: string; mid: number }[] = [];
   if (body.dispatch === true && assignees.length > 0) {
     const human = db.query("SELECT id, alias FROM peers WHERE LOWER(role) = 'human' ORDER BY last_seen DESC LIMIT 1").get() as { id: string; alias: string | null } | null;
     const fromId = typeof body.from_id === "string" && body.from_id.trim() ? body.from_id.trim() : (human?.id ?? "dashboard");
@@ -8743,7 +8772,6 @@ function handleCreateTask(body: Record<string, unknown>, defaultCreator = "dashb
     const dispatchText = rawDesc && rawDesc !== rawTitle ? `${title}\n\n${rawDesc}` : (rawDesc || title);
     const dispatchRoom = effectiveRoomId ?? `task:${created.id}`;
     effectiveRoomId = dispatchRoom;
-    const pendingNotify: { targetId: string; mid: number }[] = [];
     for (const targetId of assignees) {
       if (isPeerMuted(targetId)) continue;
       const mid = insertMessageRow(fromId, targetId, dispatchText, fromAlias, fromKind, [], dispatchRoom, null);
@@ -8757,14 +8785,25 @@ function handleCreateTask(body: Record<string, unknown>, defaultCreator = "dashb
         "UPDATE tasks SET room_id = ?, source_message_id = ?, latest_message_id = ?, updated_at = ? WHERE id = ?",
         [effectiveRoomId, finalSourceMsgId, dispatched[0], now, created.id],
       );
-      for (const item of pendingNotify) {
-        notifyMessage(item.targetId, item.mid);
-      }
     }
   }
 
   const task = toTaskPublic(getTaskById(created.id)!);
-  broadcastSnapshot();
+  const flushNotifications = () => {
+    for (const item of pendingNotify) {
+      notifyMessage(item.targetId, item.mid);
+    }
+    broadcastSnapshot();
+  };
+  if (opts?.deferNotifications === true) {
+    return {
+      task,
+      ...(topicRoom ? { room: topicRoom } : {}),
+      ...(dispatched.length ? { dispatched } : {}),
+      flushNotifications,
+    };
+  }
+  flushNotifications();
   return {
     task,
     ...(topicRoom ? { room: topicRoom } : {}),
@@ -19316,7 +19355,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && path === "/hubbot/memories/search") ||
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/memories\/\d+$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/missions") ||
-    (method === "POST" && /^\/hubbot\/missions\/\d+\/(?:launch|cancel)$/.test(path)) ||
+    (method === "POST" && /^\/hubbot\/missions\/\d+\/(?:launch|cancel|retry)$/.test(path)) ||
+    (method === "GET" && /^\/hubbot\/missions\/\d+\/effects$/.test(path)) ||
     ((method === "GET" || method === "POST") && path === "/hubbot/routines") ||
     ((method === "PATCH" || method === "DELETE") && /^\/hubbot\/routines\/\d+$/.test(path)) ||
     (method === "GET" && /^\/hubbot\/routines\/\d+$/.test(path)) ||
@@ -19423,16 +19463,17 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
   const isHubBotOptionalBodyPost = method === "POST" &&
-    /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
+    /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
+  const emptyOptionalBody = !contentType || (req.headers.get("Content-Length") ?? "") === "0";
   if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&
       !(isTaskRoomOpen && !contentType) && !(isPeerUpdatePost && !contentType) &&
       !(isPeerReconnectPost && !contentType) &&
       !(isApprovalCancelPost && !contentType) &&
       !(isTelephonyOptionalBodyPost && !contentType) &&
-      !(isHubBotOptionalBodyPost && !contentType) &&
+      !(isHubBotOptionalBodyPost && emptyOptionalBody) &&
       !(isHiddenTaskRoomsOptionalBodyPost && !contentType) &&
       !(isScheduleWakeupSweepOptionalBodyPost && !contentType) &&
       !contentType.startsWith("application/json")) {
@@ -20454,6 +20495,11 @@ cleanStalePeers();
 // Built-in `peers-bridge` ops bot: ship the public default operating guidelines
 // on first boot (idempotent, public-only, never resurrects deleted rules).
 ensureDefaultHubBotGuidelinesSeededOnce();
+try {
+  hubBotOps.drainPendingCompletionReports();
+} catch {
+  /* Completion-report replay must never block broker startup. */
+}
 const stalePeersTimer = setInterval(cleanStalePeers, 30_000);
 gcAttachments();
 const gcAttachmentsTimer = setInterval(gcAttachments, ATTACHMENT_GC_MS);
