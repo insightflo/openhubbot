@@ -1566,6 +1566,8 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             baseline_requests = int(ChromeHarness.cdp.evaluate(session_id, "window.__inboxRequests", timeout=5))
             baseline_badge = ChromeHarness.cdp.evaluate(session_id, "({hidden:document.getElementById('ceoInboxBadge').hidden,text:document.getElementById('ceoInboxBadge').textContent})", timeout=5)
             self.assertTrue(baseline_badge["hidden"], baseline_badge)
+            baseline_more_tools_dot = ChromeHarness.cdp.evaluate(session_id, "document.getElementById('moreToolsDot').hidden", timeout=5)
+            self.assertTrue(baseline_more_tools_dot)
 
             status, created = self.request("POST", "/api/approvals", {
                 "requester_id": bot,
@@ -1575,6 +1577,7 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             self.assertEqual(status, 201, created)
             ChromeHarness.wait_js(session_id, "window.__inboxRequests > %d" % baseline_requests, timeout=8, description="delta-triggered CEO inbox refresh")
             ChromeHarness.wait_js(session_id, "!document.getElementById('ceoInboxBadge').hidden && document.getElementById('ceoInboxBadge').textContent === '1'", timeout=8, description="CEO inbox badge live update")
+            ChromeHarness.wait_js(session_id, "!document.getElementById('moreToolsDot').hidden", timeout=8, description="more tools dot live update")
             label = str(ChromeHarness.cdp.evaluate(session_id, "document.getElementById('openCeoInboxBtn').getAttribute('aria-label') || ''", timeout=5))
             self.assertIn("1", label)
         finally:

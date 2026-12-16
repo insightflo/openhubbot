@@ -18458,6 +18458,7 @@ function updateCeoInboxBadge(counts) {
  badge.title = total > 0 ? t('결정·막힘·회신 필요 ' + total + '건', total + ' decisions, blockers, or replies need attention') : '';
  const btn = $('openCeoInboxBtn');
  if (btn) btn.setAttribute('aria-label', total > 0 ? t('인박스 열기 (확인 필요 ' + total + '건)', 'Open Inbox (' + total + ' need attention)') : t('인박스 열기', 'Open Inbox'));
+ if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
 }
 function syncCeoInboxText() {
  const title = $('ceoInboxTitle');
@@ -18545,7 +18546,18 @@ function closeCeoInboxDrawer(restoreFocus = true) {
   drawer.hidden = true;
  }
  if (btn) btn.setAttribute('aria-expanded', 'false');
- if (restoreFocus && btn) btn.focus();
+ if (restoreFocus) {
+  let focusTarget = btn;
+  if (!focusTarget || focusTarget.offsetParent === null) {
+   const mobileBtn = $('mobileMenuBtn');
+   const moreBtn = $('moreToolsBtn');
+   const isMobileWidth = typeof window !== 'undefined' && Number(window.innerWidth) <= 760;
+   if (isMobileWidth && mobileBtn && mobileBtn.offsetParent !== null) focusTarget = mobileBtn;
+   else if (moreBtn && moreBtn.offsetParent !== null) focusTarget = moreBtn;
+   else if (mobileBtn && mobileBtn.offsetParent !== null) focusTarget = mobileBtn;
+  }
+  if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
+ }
 }
 async function openCeoInboxTask(item) {
  if (!item || item.id == null) return;
@@ -33713,10 +33725,13 @@ function syncMoreToolsDot() {
  if (!dot) return;
  const updBadge = $('updateAppBadge');
  const actBadge = $('activityFeedBadge');
+ const ceoBadge = $('ceoInboxBadge');
  const hasUpdate = !!(updBadge && !updBadge.hidden);
  const actNum = actBadge && !actBadge.hidden ? parseInt(actBadge.textContent || '0', 10) : 0;
  const hasActivity = !!(actBadge && !actBadge.hidden && (actNum > 0 || (actBadge.textContent || '').trim() !== '0'));
- dot.hidden = !(hasUpdate || hasActivity);
+ const ceoText = ceoBadge ? (ceoBadge.textContent || '').trim() : '';
+ const hasCeoInbox = !!(ceoBadge && !ceoBadge.hidden && (Number(ceoText || 0) > 0 || ceoText.length > 0));
+ dot.hidden = !(hasUpdate || hasActivity || hasCeoInbox);
 }
 function openMoreToolsMenu() {
  const menu = $('moreToolsMenu');
