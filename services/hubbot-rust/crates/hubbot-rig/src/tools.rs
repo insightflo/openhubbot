@@ -4313,6 +4313,170 @@ fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
         .unwrap_or_else(|| target.trim().to_owned())
 }
 
+fn char_pattern_end(chars: &[char], start: usize, pattern: &str) -> Option<usize> {
+    let mut cursor = start;
+    for expected in pattern.chars() {
+        if cursor >= chars.len() || !chars[cursor].eq_ignore_ascii_case(&expected) {
+            return None;
+        }
+        cursor += 1;
+    }
+    Some(cursor)
+}
+
+fn skip_whitespace_chars(chars: &[char], mut cursor: usize) -> usize {
+    while cursor < chars.len() && chars[cursor].is_whitespace() {
+        cursor += 1;
+    }
+    cursor
+}
+
+fn parse_schedule_id_digits(chars: &[char], mut cursor: usize) -> Option<(i64, usize)> {
+    let start = cursor;
+    let mut value = 0_i64;
+    while cursor < chars.len() {
+        let Some(digit) = chars[cursor].to_digit(10) else {
+            break;
+        };
+        value = value.checked_mul(10)?.checked_add(i64::from(digit))?;
+        cursor += 1;
+    }
+    if cursor == start {
+        None
+    } else {
+        Some((value, cursor))
+    }
+}
+
+fn extract_referenced_schedule_ids(text: &str) -> Vec<i64> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut ids = Vec::new();
+    let mut cursor = 0;
+    while cursor < chars.len() {
+        let parsed = if let Some(mut digit_cursor) = char_pattern_end(&chars, cursor, "일정") {
+            digit_cursor = skip_whitespace_chars(&chars, digit_cursor);
+            if digit_cursor < chars.len() && chars[digit_cursor] == '#' {
+                parse_schedule_id_digits(&chars, digit_cursor + 1)
+            } else {
+                None
+            }
+        } else if let Some(mut separator_cursor) = char_pattern_end(&chars, cursor, "schedule") {
+            separator_cursor = skip_whitespace_chars(&chars, separator_cursor);
+            if separator_cursor < chars.len() && matches!(chars[separator_cursor], ':' | '#') {
+                let digit_cursor = skip_whitespace_chars(&chars, separator_cursor + 1);
+                parse_schedule_id_digits(&chars, digit_cursor)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((id, end)) = parsed {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            cursor = end;
+        } else {
+            cursor += 1;
+        }
+    }
+    ids
+}
+
+fn has_pending_status_check_marker(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    [
+        "pending",
+        "deferred",
+        "hold",
+        "미완료",
+        "지연",
+        "아직",
+        "남아 있",
+        "남아있",
+        "끝난 건인지",
+        "확인 요청",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+fn schedule_rows(value: &Value) -> Vec<&Value> {
+    if let Some(rows) = value.get("schedules").and_then(Value::as_array) {
+        return rows.iter().collect();
+    }
+    value
+        .as_array()
+        .map(|rows| rows.iter().collect())
+        .unwrap_or_default()
+}
+
+fn schedule_row_id(row: &Value) -> Option<i64> {
+    let id = row.get("id")?;
+    if let Some(number) = id.as_i64() {
+        return Some(number);
+    }
+    id.as_str()?.trim().parse::<i64>().ok()
+}
+
+fn schedule_row_closed(row: &Value) -> bool {
+    row.get("status")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|status| {
+            status.eq_ignore_ascii_case("done") || status.eq_ignore_ascii_case("cancelled")
+        })
+}
+
+async fn closed_schedule_nudge_skip_result(
+    broker: &BrokerClient,
+    text: &str,
+) -> Option<ActionExecutionResult> {
+    let referenced_ids = extract_referenced_schedule_ids(text);
+    if referenced_ids.is_empty() || !has_pending_status_check_marker(text) {
+        return None;
+    }
+    let value = broker.list_schedules(&[]).await.ok()?;
+    let rows = schedule_rows(&value);
+    let mut closed_ids = Vec::new();
+    let mut has_open_reference = false;
+    for id in referenced_ids {
+        let Some(row) = rows
+            .iter()
+            .copied()
+            .find(|row| schedule_row_id(row) == Some(id))
+        else {
+            continue;
+        };
+        if schedule_row_closed(row) {
+            closed_ids.push(id);
+        } else {
+            has_open_reference = true;
+        }
+    }
+    if closed_ids.is_empty() || has_open_reference {
+        return None;
+    }
+
+    let labels = closed_ids
+        .iter()
+        .map(|id| format!("#{id}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(ActionExecutionResult::success(
+        format!(
+            "일정 {}은(는) 이미 완료(done) 또는 취소(cancelled) 상태여서 중복 확인 메시지 발송을 생략했습니다.",
+            labels
+        ),
+        json!({
+            "skipped": true,
+            "reason": "referenced_schedules_closed",
+            "schedule_ids": closed_ids,
+        }),
+    ))
+}
+
 fn message_hit(message: &Value, peers: &[PeerInfo]) -> Value {
     let from_id = message
         .get("from_id")
@@ -5677,6 +5841,9 @@ pub async fn execute_broker_action_with_jobs(
             }
         }
         HubBotAction::SendMessageToBot { bot_id, text } => {
+            if let Some(skip_result) = closed_schedule_nudge_skip_result(broker, text).await {
+                return skip_result;
+            }
             let target = resolve_peer_id(bot_id, &peers);
             match broker.send_message(&target, text, None).await {
                 Ok(response) => {
@@ -7132,6 +7299,31 @@ mod tests {
             bot_id: target.to_owned(),
             text: text.to_owned(),
         }
+    }
+
+    async fn freshness_client_and_server(
+        rows: Vec<Value>,
+        schedule_status: u16,
+    ) -> (BrokerClient, MockHttpServer) {
+        client_and_server(
+            move |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/schedules") if schedule_status == 200 => {
+                    (200, json!({"schedules": rows.clone()}))
+                }
+                ("GET", "/api/schedules") => (schedule_status, json!({"error": "boom"})),
+                ("POST", "/api/messages") => (200, json!({"message_id": 42})),
+                _ => (404, json!({"error": "unexpected request"})),
+            },
+        )
+        .await
+    }
+
+    fn request_count(server: &MockHttpServer, method: &str, path: &str) -> usize {
+        server
+            .requests()
+            .iter()
+            .filter(|request| request.method == method && request.path == path)
+            .count()
     }
 
     fn assign_action(target: &str) -> HubBotAction {
@@ -9812,6 +10004,115 @@ mod tests {
             "backward compatibility: bare contexts keep unknown semantics"
         );
         assert_eq!(server.requests().len(), before);
+    }
+
+    #[tokio::test]
+    async fn send_message_skips_status_nudge_when_referenced_schedule_is_done() {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+        let action = send_action(
+            "Hunter",
+            "[허브봇 확인] 일정 #68(13:00 KST 예정)이 아직 pending으로 남아 있어 확인 요청합니다.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("#68"), "{}", result.message);
+        assert!(result.message.contains("done"), "{}", result.message);
+        assert!(result.message.contains("생략"), "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 0);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+    }
+
+    #[tokio::test]
+    async fn send_message_sends_status_nudge_when_referenced_schedule_is_pending() {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": "pending"})], 200).await;
+        let action = send_action(
+            "Hunter",
+            "[허브봇 확인] 일정 #68(13:00 KST 예정)이 아직 pending으로 남아 있어 확인 요청합니다.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(
+            result.message.contains("메시지를 보냈습니다"),
+            "{}",
+            result.message
+        );
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+    }
+
+    #[tokio::test]
+    async fn send_message_sends_completion_report_without_status_check_marker() {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+        let action = send_action(
+            "Hunter",
+            "일정 #68 완료 확인했습니다. 다음 작업 진행해 주세요.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+        assert_eq!(
+            request_count(&server, "GET", "/api/schedules"),
+            0,
+            "completion reports must not pay the freshness-check round trip"
+        );
+    }
+
+    #[tokio::test]
+    async fn send_message_sends_when_any_referenced_schedule_is_still_open() {
+        let (client, server) = freshness_client_and_server(
+            vec![
+                json!({"id": 68, "status": "done"}),
+                json!({"id": 61, "status": "pending"}),
+            ],
+            200,
+        )
+        .await;
+        let action = send_action(
+            "Hunter",
+            "[허브봇 확인] 일정 #68과 일정 #61이 아직 pending으로 남아 있어 확인 요청합니다.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+    }
+
+    #[tokio::test]
+    async fn send_message_skips_case_insensitive_english_reference_when_cancelled() {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": "CANCELLED"})], 200).await;
+        let action = send_action(
+            "Hunter",
+            "[HubBot check] Schedule: 68 is still pending and needs confirmation.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert!(result.message.contains("#68"), "{}", result.message);
+        assert!(result.message.contains("done"), "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 0);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+    }
+
+    #[tokio::test]
+    async fn send_message_fails_open_when_live_schedule_fetch_errors() {
+        let (client, server) = freshness_client_and_server(Vec::new(), 500).await;
+        let action = send_action(
+            "Hunter",
+            "[허브봇 확인] 일정 #68(13:00 KST 예정)이 아직 pending으로 남아 있어 확인 요청합니다.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
     }
 
     #[tokio::test]
