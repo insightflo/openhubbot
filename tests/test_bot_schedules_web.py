@@ -2234,6 +2234,256 @@ console.log(JSON.stringify({
         self.assertGreaterEqual(res["roObservedCount"], 2)
         self.assertGreaterEqual(res["roDisconnected"], 1)
 
+    def test_agenda_left_bot_rail_static_markup_and_css_contracts(self) -> None:
+        space_m = re.search(r'<section id="scheduleSpace"[\s\S]*?</section>', self.html)
+        self.assertIsNotNone(space_m)
+        assert space_m is not None
+        space_html = space_m.group(0)
+        self.assertIn('id="schedAgendaRail" class="sched-agenda-rail"', space_html)
+        self.assertRegex(
+            space_html,
+            r'id="schedAgendaRail"[^>]*></div>\s*<div id="schedAgendaView" class="sched-agenda-view"',
+        )
+        css_start = self.html.index(":root{\n --sched-accent:")
+        css_end = self.html.index("</style>", css_start)
+        sched_css = self.html[css_start:css_end]
+        body_idx = sched_css.index(".schedule-body{")
+        agenda_idx = sched_css.index(".sched-agenda-view{")
+        rail_idx = sched_css.index(".sched-agenda-rail{")
+        self.assertGreater(agenda_idx, body_idx)
+        self.assertGreater(rail_idx, agenda_idx)
+        self.assertIn("min-width:0", sched_css[agenda_idx : sched_css.index("}", agenda_idx)])
+        self.assertIn(".sched-agenda-rail-head{", sched_css)
+        self.assertIn(".sched-agenda-rail-row{", sched_css)
+        self.assertIn(".sched-agenda-rail-row.is-active{", sched_css)
+        self.assertIn("@media (min-width: 761px){.sched-agenda-load-strip{display:none}}", sched_css)
+        mob_idx = sched_css.index("@media (max-width: 760px){")
+        mob_css = sched_css[mob_idx:]
+        self.assertIn(".sched-agenda-rail{display:none!important}", mob_css)
+
+    def test_agenda_left_bot_rail_switching_empty_bot_and_dom_child_order(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+var schedulePointerGesture = null;
+var scheduleRenderDeferred = false;
+var _scheduleStateStore = {
+  viewMode: 'agenda',
+  anchorDate: new Date('2026-12-14T02:00:00Z'),
+  timezone: 'Asia/Seoul',
+  statusFilter: 'all',
+  botFilter: '',
+  themeFilter: '',
+  searchQuery: '',
+  activeBotsOnly: false,
+  selectedId: null,
+  inspectorOpen: false,
+  isComplete: true,
+  schedules: [
+    { id: 'r-a1', bot_id: 'bot-a', theme: 'ops', title: 'Alpha morning', why: 'check', scheduled_at: '2026-12-14T01:00:00Z', duration_min: 60, status: 'pending' },
+    { id: 'r-a2', bot_id: 'bot-a', theme: 'ops', title: 'Alpha noon', why: 'verify', scheduled_at: '2026-12-14T03:00:00Z', duration_min: 30, status: 'done' },
+    { id: 'r-b1', bot_id: 'bot-b', theme: 'ops', title: 'Beta review', why: 'review', scheduled_at: '2026-12-14T02:00:00Z', duration_min: 45, status: 'pending' },
+  ],
+  bots: [
+    { id: 'bot-a', alias: '가온봇', status: 'online', online: true },
+    { id: 'bot-b', alias: '나래봇', status: 'busy', online: true },
+    { id: 'bot-c', alias: '다온봇', status: 'offline', online: false },
+  ],
+};
+function getScheduleState() { return _scheduleStateStore; }
+function $(id) { return document.getElementById(id); }
+function cancelSchedulePointerGesture() {}
+function updateScheduleToolbarUi() {}
+function updateScheduleActiveBotsToggle() {}
+function openScheduleInspector() {}
+function openScheduleEditDialog() {}
+function openHubBotWithSchedulePrompt() {}
+const hashWrites = [];
+function writeWorkspaceRouteHash(mode) { hashWrites.push(mode + ':' + _scheduleStateStore.botFilter); }
+
+// Seed #schedBotFilter options so sync can be verified
+const botSel = document.getElementById('schedBotFilter');
+for (const b of _scheduleStateStore.bots) {
+  const opt = document.createElement('option');
+  opt.value = b.id;
+  opt.textContent = b.alias;
+  botSel.appendChild(opt);
+}
+
+const bodyEl = document.querySelector('#scheduleSpace .schedule-body');
+const rail = document.getElementById('schedAgendaRail');
+const agenda = document.getElementById('schedAgendaView');
+const siblingOrderOk = Boolean(rail && agenda && rail.parentNode === bodyEl && rail.nextElementSibling === agenda);
+
+// 1. Render Agenda mode (All bots)
+renderScheduleView();
+const snapshotRail = () => ({
+  railHidden: rail.hidden,
+  agendaHidden: agenda.hidden,
+  headText: rail.querySelector('.sched-agenda-rail-head')?.textContent || '',
+  rows: Array.from(rail.querySelectorAll('.sched-agenda-rail-row')).map(btn => ({
+    botId: btn.getAttribute('data-bot-id'),
+    active: btn.classList.contains('is-active'),
+    pressed: btn.getAttribute('aria-pressed'),
+    name: btn.querySelector('.sched-agenda-rail-name')?.textContent || '',
+    sub: btn.querySelector('.sched-agenda-rail-sub')?.textContent || '',
+    count: btn.querySelector('.sched-agenda-rail-count')?.textContent || '',
+    status: btn.querySelector('.sched-status-dot')?.getAttribute('data-bot-status') || '',
+  })),
+  cardIds: Array.from(agenda.querySelectorAll('.sched-agenda-card')).map(c => c.getAttribute('data-schedule-id')),
+  hasEmpty: Boolean(agenda.querySelector('.sched-agenda-empty')),
+  child0Class: agenda.childNodes[0] ? String(agenda.childNodes[0].className || '') : '',
+  child1Class: agenda.childNodes[1] ? String(agenda.childNodes[1].className || '') : '',
+  selectValue: (() => {
+    const selOpt = Array.from(botSel.querySelectorAll('option')).find(o => o.selected);
+    return selOpt ? String(selOpt.value || selOpt.getAttribute('value') || '') : String(botSel.value || '');
+  })(),
+  botFilter: _scheduleStateStore.botFilter,
+});
+
+const initial = snapshotRail();
+
+// 2. Click Bot A -> filters to Bot A while keeping Bot B & Bot C visible in rail
+rail.querySelector('.sched-agenda-rail-row[data-bot-id="bot-a"]').click();
+const afterBotA = snapshotRail();
+
+// 3. Direct Bot A -> Bot B switch without returning to All first
+rail.querySelector('.sched-agenda-rail-row[data-bot-id="bot-b"]').click();
+const afterBotB = snapshotRail();
+
+// 4. Second click on already-selected Bot B toggles back to All
+rail.querySelector('.sched-agenda-rail-row[data-bot-id="bot-b"]').click();
+const afterToggleOff = snapshotRail();
+
+// 5. Select Bot C (0 schedules) with activeBotsOnly=true -> rail stays rendered with Bot C visible & active beside .sched-agenda-empty
+_scheduleStateStore.activeBotsOnly = true;
+renderScheduleView();
+const activeOnlyAllIds = Array.from(rail.querySelectorAll('.sched-agenda-rail-row')).map(b => b.getAttribute('data-bot-id'));
+_scheduleStateStore.activeBotsOnly = false;
+renderScheduleView();
+rail.querySelector('.sched-agenda-rail-row[data-bot-id="bot-c"]').click();
+_scheduleStateStore.activeBotsOnly = true;
+renderScheduleView();
+const afterBotCEmpty = snapshotRail();
+
+// 6. Click All bots row -> resets filter
+rail.querySelector('.sched-agenda-rail-row[data-bot-id=""]').click();
+const afterClickAll = snapshotRail();
+
+// 7. Switch to Timeline day mode -> rail hidden
+_scheduleStateStore.viewMode = 'day';
+renderScheduleView();
+const inTimeline = {
+  railHidden: rail.hidden,
+  agendaHidden: agenda.hidden,
+  timelineHidden: document.getElementById('schedTimelineScroll').hidden,
+};
+
+console.log(JSON.stringify({
+  siblingOrderOk,
+  initial,
+  afterBotA,
+  afterBotB,
+  afterToggleOff,
+  activeOnlyAllIds,
+  afterBotCEmpty,
+  afterClickAll,
+  inTimeline,
+  hashWrites,
+}));
+""",
+            extra_functions=("computeBotScheduleLoad", "renderScheduleView"),
+        )
+        res = _run_bun_json(script)
+        self.assertTrue(res["siblingOrderOk"])
+
+        # Initial Agenda state: rail visible, All bots active, childNodes[0]=load-strip, childNodes[1]=day
+        init = res["initial"]
+        self.assertFalse(init["railHidden"])
+        self.assertFalse(init["agendaHidden"])
+        self.assertIn("봇", init["headText"])
+        self.assertIn("3", init["headText"])
+        self.assertEqual([r["botId"] for r in init["rows"]], ["", "bot-a", "bot-b", "bot-c"])
+        self.assertTrue(init["rows"][0]["active"])
+        self.assertEqual(init["rows"][0]["pressed"], "true")
+        self.assertEqual(init["rows"][0]["name"], "전체 봇")
+        self.assertEqual(init["rows"][0]["count"], "3")
+        self.assertIn("3건", init["rows"][0]["sub"])
+        self.assertEqual(init["rows"][1]["name"], "가온봇")
+        self.assertEqual(init["rows"][1]["count"], "2")
+        self.assertEqual(init["rows"][1]["sub"], "2건 · 1h30m")
+        self.assertEqual(init["rows"][1]["status"], "online")
+        self.assertEqual(init["rows"][2]["name"], "나래봇")
+        self.assertEqual(init["rows"][2]["count"], "1")
+        self.assertEqual(init["rows"][2]["sub"], "1건 · 45m")
+        self.assertEqual(init["rows"][2]["status"], "busy")
+        self.assertEqual(init["rows"][3]["name"], "다온봇")
+        self.assertEqual(init["rows"][3]["count"], "0")
+        self.assertEqual(init["rows"][3]["sub"], "0건 · 여유")
+        self.assertEqual(init["rows"][3]["status"], "offline")
+        self.assertEqual(init["cardIds"], ["r-a1", "r-b1", "r-a2"])
+        self.assertEqual(init["child0Class"], "sched-agenda-load-strip")
+        self.assertIn("sched-agenda-day", init["child1Class"])
+
+        # After clicking Bot A: cards filtered to Bot A, but rail keeps ALL bots (Bot B & C not collapsed!)
+        a = res["afterBotA"]
+        self.assertEqual(a["botFilter"], "bot-a")
+        self.assertEqual(a["selectValue"], "bot-a")
+        self.assertEqual(a["cardIds"], ["r-a1", "r-a2"])
+        self.assertEqual([r["botId"] for r in a["rows"]], ["", "bot-a", "bot-b", "bot-c"])
+        self.assertFalse(a["rows"][0]["active"])
+        self.assertTrue(a["rows"][1]["active"])
+        self.assertEqual(a["rows"][1]["pressed"], "true")
+        self.assertEqual(a["child0Class"], "sched-agenda-load-strip")
+        self.assertIn("sched-agenda-day", a["child1Class"])
+
+        # Direct Bot A -> Bot B switch
+        b = res["afterBotB"]
+        self.assertEqual(b["botFilter"], "bot-b")
+        self.assertEqual(b["selectValue"], "bot-b")
+        self.assertEqual(b["cardIds"], ["r-b1"])
+        self.assertEqual([r["botId"] for r in b["rows"]], ["", "bot-a", "bot-b", "bot-c"])
+        self.assertTrue(b["rows"][2]["active"])
+        self.assertEqual(b["rows"][2]["pressed"], "true")
+        self.assertFalse(b["rows"][1]["active"])
+
+        # Second click on Bot B toggles back to All
+        off = res["afterToggleOff"]
+        self.assertEqual(off["botFilter"], "")
+        self.assertEqual(off["selectValue"], "")
+        self.assertEqual(off["cardIds"], ["r-a1", "r-b1", "r-a2"])
+        self.assertTrue(off["rows"][0]["active"])
+
+        # activeBotsOnly=true without selection hides 0-schedule bot-c,
+        # but selecting bot-c keeps bot-c visible & active beside .sched-agenda-empty!
+        self.assertEqual(res["activeOnlyAllIds"], ["", "bot-a", "bot-b"])
+        c = res["afterBotCEmpty"]
+        self.assertFalse(c["railHidden"])
+        self.assertEqual(c["botFilter"], "bot-c")
+        self.assertTrue(c["hasEmpty"])
+        self.assertEqual(c["cardIds"], [])
+        self.assertEqual([r["botId"] for r in c["rows"]], ["", "bot-a", "bot-b", "bot-c"])
+        self.assertTrue(c["rows"][3]["active"])
+        self.assertEqual(c["rows"][3]["pressed"], "true")
+
+        # Clicking All bots row resets filter
+        all_again = res["afterClickAll"]
+        self.assertEqual(all_again["botFilter"], "")
+        self.assertEqual(all_again["selectValue"], "")
+        self.assertEqual(all_again["cardIds"], ["r-a1", "r-b1", "r-a2"])
+
+        # Timeline mode hides rail & agenda, shows timeline
+        tl = res["inTimeline"]
+        self.assertTrue(tl["railHidden"])
+        self.assertTrue(tl["agendaHidden"])
+        self.assertFalse(tl["timelineHidden"])
+
+        # Route hash synced on every bot filter transition
+        self.assertEqual(
+            res["hashWrites"],
+            ["schedule:bot-a", "schedule:bot-b", "schedule:", "schedule:bot-c", "schedule:"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
