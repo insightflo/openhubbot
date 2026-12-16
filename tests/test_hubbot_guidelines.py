@@ -32,7 +32,10 @@ PRIVATE_TERMS = (
 GUIDELINE_IDS = {
     "status-first",
     "balanced-delegation",
-    "long-task-isolation",
+    "verify-before-alert",
+    "single-chat-room",
+    "dossier-provenance",
+    "self-audit-first",
     "approval-gate",
     "stall-recovery",
     "concise-ops-memory",
@@ -43,8 +46,10 @@ GUIDELINE_IDS = {
     "proactive_fleet_and_decision_loop",
     "executive_time_and_tone",
     "secretary_action_boundary",
+    "cross-room-read-scope",
+    "intake-and-delayed-checkpoints",
 }
-# v4 catalog: the 2 new Executive Secretary guidelines ride the same `default:<id>` tag scheme.
+# v4 catalog: the 2 Executive Secretary guidelines ride the same `default:<id>` tag scheme.
 EXECUTIVE_GUIDELINE_IDS = {
     "executive_time_and_tone",
     "secretary_action_boundary",
@@ -55,7 +60,17 @@ COO_GUIDELINE_IDS = {
     "scheduled_routine_ownership",
     "proactive_fleet_and_decision_loop",
 }
-SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v4"
+# Rules that did not exist in the legacy v4 catalog.
+V5_ONLY_GUIDELINE_IDS = {
+    "verify-before-alert",
+    "single-chat-room",
+    "dossier-provenance",
+    "self-audit-first",
+    "cross-room-read-scope",
+    "intake-and-delayed-checkpoints",
+}
+SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v5"
+LEGACY_V4_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v4"
 LEGACY_V3_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v3"
 LEGACY_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v2"
 
@@ -119,8 +134,8 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
             self.assertIn(f"default:{guideline['id']}", guideline["tags"])
         self.assertIsInstance(prompt, str)
         self.assertTrue(prompt.strip())
-        # The compact block stays bounded (13 guidelines incl. the COO + executive rules).
-        self.assertLessEqual(len(prompt), 1700)
+        # The compact block stays bounded (18 portable v5 rules).
+        self.assertLessEqual(len(prompt), 2600)
         # Both envelope readers see the defaults.
         config = payload.get("config") or {}
         self.assertEqual(config.get("default_guidelines"), guidelines)
@@ -255,39 +270,49 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         # The compact default-guidelines block keeps its bounded public contract.
         defaults = out["defaults"]
         self.assertTrue(defaults.strip())
-        self.assertLessEqual(len(defaults), 1700)
+        self.assertLessEqual(len(defaults), 2600)
         self.assert_public(prompt)
         self.assert_public(defaults)
 
-    def test_v3_to_v4_upgrade_adds_only_two_new_rules(self) -> None:
-        """A hub already seeded by v3 upgrades to v4 with only the 2 new rules."""
-        # Simulate the legacy v3 hub: 11 guidelines + the v3 marker (no v4 marker).
-        self.sqlite_exec("DELETE FROM hub_settings WHERE key = ?", (SEED_MARKER_KEY,))
-        self.sqlite_exec("DELETE FROM hub_settings WHERE key = ?", (LEGACY_V3_SEED_MARKER_KEY,))
-        # Remove the 2 executive rules to emulate a pure v3 state.
+    def test_v4_to_v5_upgrade_adds_only_six_new_rules_and_preserves_legacy_rows(self) -> None:
+        """A legacy v4 hub gains exactly the six v5 rules; old rows are never mutated."""
+        v5_tags = {f"default:{gid}" for gid in V5_ONLY_GUIDELINE_IDS}
+        self.sqlite_exec("DELETE FROM hub_settings WHERE key IN (?, ?)", (SEED_MARKER_KEY, LEGACY_V4_SEED_MARKER_KEY))
+        # Remove only the rules introduced by v5, then add the legacy long-task
+        # row that a real v4 hub may still carry. The seeder must preserve it.
         for memory in list(self.memories()):
-            tags = set(memory["tags"])
-            if tags & {f"default:{gid}" for gid in EXECUTIVE_GUIDELINE_IDS}:
+            if set(memory["tags"]) & v5_tags:
                 self.sqlite_exec("DELETE FROM hubbot_memories WHERE id = ?", (memory["id"],))
-        self.assertEqual(len(self.memories()), SEEDED_DEFAULT_GUIDELINE_COUNT - 2)
+        self.assertEqual(len(self.memories()), SEEDED_DEFAULT_GUIDELINE_COUNT - len(V5_ONLY_GUIDELINE_IDS))
+        legacy = self.create_memory(
+            "긴 작업·병렬 작업 업무방 분리",
+            "단답·간단 조회는 현재 대화방에서 바로 답하고, 다단계·장시간 작업은 별도 업무방이나 미션으로 분리해 진행 상황과 결과를 추적한다.",
+            scope="global",
+            tags=["rooms", "missions", "long-running", "default:long-task-isolation"],
+            source_bot="hubbot-default",
+        )
         self.sqlite_exec(
             "INSERT OR REPLACE INTO hub_settings (key, value) VALUES (?, ?)",
-            (LEGACY_V3_SEED_MARKER_KEY, "1"),
+            (LEGACY_V4_SEED_MARKER_KEY, "1"),
         )
 
         self.restart_broker()
 
-        # The v4 marker is set and exactly the 2 new rules were added — no duplicates.
         self.assertEqual(self.seed_marker(), "1")
         after = self.memories()
-        self.assertEqual(len(after), SEEDED_DEFAULT_GUIDELINE_COUNT)
+        expected_count = SEEDED_DEFAULT_GUIDELINE_COUNT + 1  # + preserved legacy long-task row
+        self.assertEqual(len(after), expected_count, after)
         titles = [m["title"] for m in after]
         self.assertEqual(len(titles), len(set(titles)))
-        seeded_executive_tags = {
+        seeded_v5_tags = {
             tag for m in after for tag in m["tags"]
-            if tag in {f"default:{gid}" for gid in EXECUTIVE_GUIDELINE_IDS}
+            if tag in v5_tags
         }
-        self.assertEqual(seeded_executive_tags, {f"default:{gid}" for gid in EXECUTIVE_GUIDELINE_IDS})
+        self.assertEqual(seeded_v5_tags, v5_tags)
+        preserved = next(m for m in after if "default:long-task-isolation" in m["tags"])
+        self.assertEqual(preserved["id"], legacy["id"])
+        self.assertEqual(preserved["rule"], legacy["rule"])
+        self.assertTrue(preserved["active"])
 
     def test_seed_defaults_is_idempotent(self) -> None:
         # Startup already seeded everything: a manual call is a pure no-op.

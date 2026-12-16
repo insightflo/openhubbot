@@ -957,6 +957,51 @@ fn format_pending_approvals_context_block(
     out
 }
 
+/// One-line additive discovery summary for other bots' direct-message rooms.
+/// The broker supplies at most 20 compact rows and no message text.
+fn format_direct_rooms_context_line(direct_rooms: &[Value]) -> String {
+    if direct_rooms.is_empty() {
+        return String::new();
+    }
+    let mut labels = Vec::new();
+    for room in direct_rooms.iter().take(8) {
+        let id = room
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+        if id.is_empty() {
+            continue;
+        }
+        let name = room
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_default();
+        if name.is_empty() || name == id {
+            labels.push(id.to_owned());
+        } else {
+            labels.push(format!("{id}({name})"));
+        }
+    }
+    if labels.is_empty() {
+        return String::new();
+    }
+    let more = direct_rooms.len().saturating_sub(labels.len());
+    let more_text = if more > 0 {
+        format!(" 외 {more}개")
+    } else {
+        String::new()
+    };
+    format!(
+        "[타 봇 1:1방 — 읽기 전용] {}{} — 필요하면 list_rooms(kind=direct)·read_room_messages로 근거만 확인",
+        labels.join(", "),
+        more_text,
+    )
+}
+
 /// Compact `[현재 봇 일정표 요약]` prompt block (up to 15 rows) so HubBot
 /// sees the live bot schedule board on Round 0 without extra tool calls.
 /// Bot ids resolve against known peers so the model reads display names,
@@ -5583,6 +5628,13 @@ impl HubBotEngine {
             }
         };
         let mut extra = context.config.system_prompt_extra.clone();
+        let direct_rooms_line = format_direct_rooms_context_line(&context.direct_rooms);
+        if !direct_rooms_line.is_empty() {
+            if !extra.trim().is_empty() {
+                extra.push_str("\n\n");
+            }
+            extra.push_str(&direct_rooms_line);
+        }
         if !bot_report_context.is_empty() {
             if !extra.trim().is_empty() {
                 extra.push_str(
@@ -8068,6 +8120,43 @@ mod tests {
             "choices":[{"index":0,"message":{"role":"assistant","content":"","tool_calls":tool_calls},"finish_reason":"tool_calls"}],
             "usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
         })
+    }
+
+    #[test]
+    fn cross_room_read_tool_results_redact_token_shaped_secrets() {
+        let secret = "sk-crossroomsecret123";
+        let redactor = SecretRedactor::default();
+        for (tool_name, data) in [
+            (
+                "read_room_messages",
+                json!({
+                    "room_id": "direct:bot-1",
+                    "messages": [{"room_id": "direct:bot-1", "text": format!("배포 키는 {secret} 입니다")}],
+                }),
+            ),
+            (
+                "search_messages",
+                json!({
+                    "hits": [{"room_id": "direct:bot-1", "text": format!("검색 근거 {secret}")}],
+                }),
+            ),
+        ] {
+            let result = crate::tools::ActionExecutionResult {
+                ok: true,
+                message: "ok".to_owned(),
+                data,
+            };
+            let rendered = raw_redacted_tool_result_text(tool_name, &result, &redactor);
+            assert!(rendered.contains("direct:bot-1"));
+            assert!(
+                !rendered.contains(secret),
+                "{tool_name} leaked secret: {rendered}"
+            );
+            assert!(
+                rendered.contains("‹SECRET_1›"),
+                "{tool_name} missing redaction: {rendered}"
+            );
+        }
     }
 
     fn test_config(llm_url: &str) -> HubBotConfig {

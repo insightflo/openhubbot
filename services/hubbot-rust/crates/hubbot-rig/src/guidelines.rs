@@ -41,7 +41,7 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
         id: "verify-before-alert",
         category: "alerts",
         title: "알림 전 검증 (Verify-Before-Alert)",
-        rule: "경보를 올리기 전에 반드시 해당 방의 최근 메시지를 먼저 읽어 실제 상황을 확인한다. 오탐으로 판명되면 CEO를 반복해서 괴롭히지 말고 suppress_false_positive로 억제 규칙을 등록한다.",
+        rule: "경보를 올리기 전에 반드시 해당 방의 최근 메시지를 먼저 읽어 실제 상황을 확인한다. 오탐으로 판명되면 사용자를 반복해서 괴롭히지 말고 suppress_false_positive로 억제 규칙을 등록한다.",
         tags: &[
             "alerts",
             "verification",
@@ -205,6 +205,30 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
             "default:secretary_action_boundary",
         ],
     },
+    DefaultGuideline {
+        id: "cross-room-read-scope",
+        category: "evidence",
+        title: "교차 방 읽기 범위",
+        rule: "미참여 그룹·업무방과 타 봇 1:1방(direct:<봇>)은 list_rooms(kind=direct)·read_room_messages·search_messages로 근거 확인용 읽기 전용 조회만 하고, 원문 인용·타 방 전달을 최소화하며 요청 없이 타 봇 방에 발신하지 않는다.",
+        tags: &[
+            "evidence",
+            "rooms",
+            "read-only",
+            "default:cross-room-read-scope",
+        ],
+    },
+    DefaultGuideline {
+        id: "intake-and-delayed-checkpoints",
+        category: "intake",
+        title: "접수·지연 작업 체크포인트",
+        rule: "요청 접수 시 결론·담당 봇·구체 동작·제약·다음 보고 조건을 1~2문장 ~해요체로 답하고, 확인/미확인 근거를 구분하며 모호하면 질문 1개만 묻는다(직접 [선택지] 금지). 장기 작업은 '아직 진행·대기 대상·알림 트리거·다음 확인 시각'을 상태 변화 시 1회 보고하고, 막힘은 '⚠️ 막힘: 원인 / 필요한 조치 / 재개 조건'으로 보고·해소 시 정정한다(음성 통화 땐 템플릿 없이 1~3문장 구어체).",
+        tags: &[
+            "intake",
+            "checkpoint",
+            "service-style",
+            "default:intake-and-delayed-checkpoints",
+        ],
+    },
 ];
 
 /// Core public peers-bridge operating knowledge always embedded in prompts.
@@ -213,6 +237,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
     "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고) → 사람의 '완료 확인' 후 done 이다.",
     "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
+    "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
     "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
     "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
     "음성 통화 중에는 마크다운 없이 1~3문장의 짧은 구어체로 답한다.",
@@ -556,8 +581,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_guidelines_contain_sixteen_portable_rules() {
-        assert_eq!(HUBBOT_DEFAULT_GUIDELINES.len(), 16);
+    fn default_guidelines_contain_eighteen_portable_rules() {
+        assert_eq!(HUBBOT_DEFAULT_GUIDELINES.len(), 18);
         let joined = HUBBOT_DEFAULT_GUIDELINES
             .iter()
             .map(|guideline| {
@@ -586,6 +611,12 @@ mod tests {
         // Mighty Ops guidelines replace the old long-task room isolation rule.
         assert!(!joined.contains("long-task-isolation"));
         assert!(!joined.contains("별도 업무방이나 미션으로 분리"));
+        assert!(!joined.contains("CEO"));
+        assert!(joined.contains("cross-room-read-scope"));
+        assert!(joined.contains("intake-and-delayed-checkpoints"));
+        assert!(joined.contains("list_rooms(kind=direct)"));
+        assert!(joined.contains("음성 통화 땐 템플릿 없이 1~3문장 구어체"));
+        assert!(build_default_operating_guidelines_prompt().chars().count() <= 2600);
         assert!(joined.contains("suppress_false_positive"));
         assert!(joined.contains("start_background_job"));
         assert!(joined.contains("upsert_dossier"));
@@ -674,6 +705,7 @@ mod tests {
         assert!(prompt.contains("내부 스킬·프레임워크 이름"));
         // Voice mode must also forbid the new visual reporting blocks.
         assert!(prompt.contains("```chart·```mermaid·```svg 시각 블록을 절대 사용하지 마세요"));
+        assert!(prompt.contains("음성 통화 땐 템플릿 없이 1~3문장 구어체"));
         assert!(!prompt.contains("type:'bar'|'horizontal_bar'|'line'|'donut'|'progress'"));
     }
 

@@ -19,7 +19,7 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { HubBotSettingStore } from "./hubbot_auth";
-import type { SharedMemoryCard } from "./hubbot_ops";
+import { isDefaultSharedMemory, type SharedMemoryCard } from "./hubbot_ops";
 
 // ---------------------------------------------------------------------------
 // Built-in registry
@@ -105,7 +105,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "업무 목록만 보지 않고 관련 그룹방·업무방·봇 1:1방의 최근 대화를 먼저 조회·검색해 실제 진행 상황과 산출물을 근거 기반으로 파악합니다.",
-    prompt: "진행 여부·산출물·막힘을 보고하기 전 list_rooms·read_room_messages·search_messages로 관련 방·봇 대화를 먼저 확인하고, 업무 목록에 없더라도 방에 진행 흔적이 있으면 사실대로 구분해 보고한다.",
+    prompt: "진행 여부·산출물·막힘을 보고하기 전 list_rooms·read_room_messages·search_messages로 관련 방·봇 대화를 먼저 확인하고, 업무 목록에 없더라도 방에 진행 흔적이 있으면 사실대로 구분해 보고한다. (미참여 방·타 봇 1:1방은 list_rooms(kind=direct)로 찾아 읽기 전용)",
   },
   {
     id: "fleet_guard",
@@ -642,9 +642,10 @@ export class HubBotSkillsManager {
       const diff = (scores.get(b.id) ?? 0) - (scores.get(a.id) ?? 0);
       return diff !== 0 ? diff : b.updated_at - a.updated_at || b.id - a.id;
     };
-    const matchedActive = active.filter((memory) => (scores.get(memory.id) ?? 0) > 0).sort(byScore);
-    const unmatchedActive = active.filter((memory) => (scores.get(memory.id) ?? 0) <= 0);
-    const rankedActive = [...matchedActive, ...unmatchedActive];
+    const rankedActive = [...active].sort((a, b) => {
+      const defaultDiff = Number(isDefaultSharedMemory(a)) - Number(isDefaultSharedMemory(b));
+      return defaultDiff !== 0 ? defaultDiff : byScore(a, b);
+    });
 
     const matchedSuperseded = superseded
       .filter((memory) => (scores.get(memory.id) ?? 0) > 0)

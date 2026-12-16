@@ -3516,7 +3516,7 @@ const hubBotHostObject: HubBotHost = {
   },
   // -- COO room intel ----------------------------------------------------
   listRooms(opts) {
-    return filterChatRooms(listChatRooms(), opts?.kind, opts?.q).map((room) => ({
+    return listRoomsForApi(opts?.kind, opts?.q).map((room) => ({
       id: room.id,
       name: room.name,
       members: room.members,
@@ -4516,8 +4516,8 @@ const hubBotOps = new HubBotOps(db, hubBotOpsHost);
 const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore);
 hubBotOps.setSkillsManager(hubBotSkills);
 
-/** `hub_settings` marker of the one-time startup auto-seed (v3 catalog). */
-const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v4";
+/** `hub_settings` marker of the one-time startup auto-seed (v5 catalog). */
+const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v5";
 
 /**
  * Idempotently seeds the public default operating guidelines. Only missing
@@ -4533,13 +4533,13 @@ function seedDefaultHubBotGuidelines(): {
 }
 
 /**
- * Runs ONCE per hub (guarded by the `hubbot_default_guidelines_seeded_v3`
+ * Runs ONCE per hub (guarded by the `hubbot_default_guidelines_seeded_v5`
  * marker) so a freshly created hub boots with the full public guideline set,
  * without ever resurrecting a guideline an operator deleted afterwards.
  *
- * v3 adds only the 3 new COO guidelines: `seedDefaultHubBotGuidelines` skips
- * every already-present `default:<id>` guideline (and every title match), so an
- * existing v2 hub like A1 gains exactly the 3 new rules and nothing duplicates.
+ * Upgrades are additive-only: `seedDefaultHubBotGuidelines` skips every
+ * already-present `default:<id>` guideline (and every title match), so existing
+ * memories are never mutated, deactivated or duplicated.
  *
  * `POST /api/hubbot/memories/seed-defaults` (기본 지침 불러오기) stays the
  * explicit on-demand restore path.
@@ -5489,6 +5489,12 @@ function buildHubBotInternalContext(): Record<string, unknown> {
   const routines = hubBotRoutines
     .listRoutines({ includeRuns: false })
     .map(slimInternalContextRoutine);
+  const directRooms = listDirectRooms(undefined, 20).map((room) => ({
+    id: room.id,
+    peer_id: room.members[0] ?? room.id.slice("direct:".length),
+    name: room.name,
+    updated_at: room.updated_at,
+  }));
   const publicConfig = publicHubBotConfig(hubBotSettingStore);
   return {
     config: {
@@ -5501,6 +5507,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     peers: slimInternalContextPeers(),
     tasks: slimInternalContextTasks(),
     rooms: listInternalContextRooms(),
+    direct_rooms: directRooms,
     memories,
     skills: hubBotSkills.listSkills().map(({ id, enabled }) => ({ id, enabled })),
     routines,
@@ -7529,6 +7536,99 @@ function filterChatRooms(rooms: ChatRoomPublic[], kind?: unknown, q?: unknown): 
     if (!needle) return true;
     return room.id.toLowerCase().includes(needle) || room.name.toLowerCase().includes(needle);
   });
+}
+
+function resolveDirectPeerLabels(peerIds: string[]): Map<string, string> {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of peerIds) {
+    const id = (rawId ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+    if (uniqueIds.length >= 200) break;
+  }
+  if (uniqueIds.length === 0) return new Map();
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const rows = db.query(
+    `SELECT p.id, p.alias, p.alias_custom, ha.name AS agent_name
+       FROM peers p
+       LEFT JOIN host_agents ha
+         ON ha.host_id = p.host_id AND ha.agent_id = p.agent_id
+      WHERE p.id IN (${placeholders})`,
+  ).all(...uniqueIds) as Array<{
+    id: string;
+    alias: string | null;
+    alias_custom: number | boolean | null;
+    agent_name: string | null;
+  }>;
+  const labels = new Map<string, string>();
+  for (const row of rows) {
+    const customAlias = Boolean(row.alias_custom) && row.alias?.trim() ? row.alias.trim() : "";
+    labels.set(row.id, customAlias || row.agent_name?.trim() || row.alias?.trim() || row.id);
+  }
+  return labels;
+}
+
+/**
+ * Hub-only read discovery for canonical direct-message rows. The scan is
+ * bounded to the newest 5,000 message rows, so `created_at` is window-relative
+ * rather than the room's first-ever timestamp. Legacy `room_id IS NULL`
+ * direct messages remain readable through `peer=<name>` but are not listed.
+ */
+function listDirectRooms(q?: string, limit = 100): ChatRoomPublic[] {
+  const boundedLimit = Number.isInteger(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 100;
+  const needle = typeof q === "string" ? q.trim().toLowerCase() : "";
+  const scanLimit = needle ? 200 : boundedLimit;
+  const rows = db.query(
+    `SELECT room_id, MIN(sent_at) AS created_at, MAX(sent_at) AS updated_at, MAX(id) AS last_id
+       FROM messages
+      WHERE id > (SELECT COALESCE(MAX(id), 0) - 5000 FROM messages)
+        AND room_id LIKE 'direct:%'
+        AND room_id <> 'direct:hubbot'
+      GROUP BY room_id
+      ORDER BY last_id DESC
+      LIMIT ?`,
+  ).all(scanLimit) as Array<{ room_id: string; created_at: string | null; updated_at: string | null; last_id: number }>;
+  const candidates: Array<{ row: (typeof rows)[number]; roomId: string; peerId: string }> = [];
+  for (const row of rows) {
+    const roomId = (row.room_id ?? "").trim();
+    const peerId = roomId.slice("direct:".length).trim();
+    if (!roomId.startsWith("direct:") || !peerId || roomId === "direct:hubbot") continue;
+    candidates.push({ row, roomId, peerId });
+  }
+  if (candidates.length === 0) return [];
+  // `peers` has no display_name column: resolve labels with the shared
+  // precedence custom alias -> localized agent name -> alias -> raw peer id.
+  const labels = resolveDirectPeerLabels(candidates.map((candidate) => candidate.peerId));
+  const fallback = new Date().toISOString();
+  const rooms: ChatRoomPublic[] = [];
+  for (const candidate of candidates) {
+    const { row, roomId, peerId } = candidate;
+    const name = labels.get(peerId) ?? peerId;
+    if (needle
+      && !roomId.toLowerCase().includes(needle)
+      && !peerId.toLowerCase().includes(needle)
+      && !name.toLowerCase().includes(needle)) continue;
+    rooms.push({
+      id: roomId,
+      name,
+      members: [peerId],
+      bot_relay: false,
+      created_at: row.created_at ?? row.updated_at ?? fallback,
+      updated_at: row.updated_at ?? row.created_at ?? fallback,
+    });
+    if (rooms.length >= boundedLimit) break;
+  }
+  return rooms;
+}
+
+/** Hub-only `/api/rooms` filter: peer-facing MCP/RPC callers never use this. */
+function listRoomsForApi(kind?: unknown, q?: unknown): ChatRoomPublic[] {
+  if (typeof kind === "string" && kind.trim().toLowerCase() === "direct") {
+    return listDirectRooms(typeof q === "string" ? q : undefined);
+  }
+  return filterChatRooms(listChatRooms(), kind, q);
 }
 
 function parseTaskRoomId(roomId: string | null | undefined): number | null {
@@ -22660,7 +22760,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           const kindParam = url.searchParams.get("kind");
           const qParam = url.searchParams.get("q");
           if (kindParam === null && qParam === null) return Response.json({ rooms: listChatRooms() });
-          return Response.json({ rooms: filterChatRooms(listChatRooms(), kindParam, qParam) });
+          return Response.json({ rooms: listRoomsForApi(kindParam, qParam) });
         }
         case "/api/settings":
           return Response.json({

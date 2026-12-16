@@ -622,6 +622,11 @@ function minutesSince(iso: string | null | undefined, now: number): number {
   return Math.max(0, Math.floor((now - parsed) / 60_000));
 }
 
+export function isDefaultSharedMemory(memory: SharedMemoryCard): boolean {
+  return memory.source_bot.trim().toLowerCase() === "hubbot-default"
+    || memory.tags.some((tag) => tag.trim().toLowerCase().startsWith("default:"));
+}
+
 export function formatActiveSharedMemoriesBlock(
   memories: SharedMemoryCard[],
   maxItems = 8,
@@ -629,6 +634,7 @@ export function formatActiveSharedMemoriesBlock(
 ): string {
   const active = memories
     .filter((memory) => memory.active && memory.title.trim() && memory.rule.trim())
+    .sort((a, b) => Number(isDefaultSharedMemory(a)) - Number(isDefaultSharedMemory(b)))
     .slice(0, Math.max(1, maxItems));
   if (!active.length) return "";
   const lines: string[] = ["[공유 운영 규칙]"];

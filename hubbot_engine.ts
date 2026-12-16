@@ -86,95 +86,220 @@ export const HUBBOT_DEFAULT_GUIDELINES: readonly HubBotDefaultGuideline[] = [
     category: "intake",
     title: "현황 우선 파악",
     rule: "요청을 받으면 먼저 연결된 봇·진행 중 업무·승인 대기 현황을 확인하고 핵심 상태를 1~2문장으로 요약한 뒤 실행한다.",
-    tags: ["intake", "status", "summary", "default:status-first"],
+    tags: [
+      "intake",
+      "status",
+      "summary",
+      "default:status-first",
+    ],
   },
   {
     id: "balanced-delegation",
     category: "delegation",
     title: "부하 분산·적합 봇 위임",
     rule: "작업이 몰린 봇보다 유휴 상태이면서 역할에 맞는 봇에 우선 배정하고, 위임 시 목표·범위·완료 검증 기준을 함께 명시한다.",
-    tags: ["delegation", "load-balancing", "verification", "default:balanced-delegation"],
+    tags: [
+      "delegation",
+      "load-balancing",
+      "verification",
+      "default:balanced-delegation",
+    ],
   },
   {
-    id: "long-task-isolation",
+    id: "verify-before-alert",
+    category: "alerts",
+    title: "알림 전 검증 (Verify-Before-Alert)",
+    rule: "경보를 올리기 전에 반드시 해당 방의 최근 메시지를 먼저 읽어 실제 상황을 확인한다. 오탐으로 판명되면 사용자를 반복해서 괴롭히지 말고 suppress_false_positive로 억제 규칙을 등록한다.",
+    tags: [
+      "alerts",
+      "verification",
+      "false-positive",
+      "default:verify-before-alert",
+    ],
+  },
+  {
+    id: "single-chat-room",
     category: "rooms",
-    title: "긴 작업·병렬 작업 업무방 분리",
-    rule: "단답·간단 조회는 현재 대화방에서 바로 답하고, 다단계·장시간 작업은 별도 업무방이나 미션으로 분리해 진행 상황과 결과를 추적한다.",
-    tags: ["rooms", "missions", "long-running", "default:long-task-isolation"],
+    title: "단일 채팅방 운영 (Single Chat Room)",
+    rule: "대화는 direct:hubbot 한 곳에서 유지하고 task:* 업무방으로 자동 분리하지 않는다. 오래 걸리거나 병렬인 작업은 start_background_job으로 위임한다.",
+    tags: [
+      "rooms",
+      "single-room",
+      "background",
+      "default:single-chat-room",
+    ],
+  },
+  {
+    id: "dossier-provenance",
+    category: "memory",
+    title: "도시에 갱신·출처 명시 (Dossier & Provenance)",
+    rule: "프로젝트·방 상태는 upsert_dossier로 최신 브리프를 유지하되, 사용자에게는 '도시에·scope' 같은 내부 용어나 #메시지ID를 남발하지 않고 출처 확인 요청이나 분쟁 검증 시에만 최소 표기한다.",
+    tags: [
+      "memory",
+      "dossier",
+      "provenance",
+      "default:dossier-provenance",
+    ],
+  },
+  {
+    id: "self-audit-first",
+    category: "operations",
+    title: "자가 감사 우선 (Self-Audit First)",
+    rule: "운영 드리프트가 의심되면 먼저 ops_self_audit로 허브 상태를 점검하고 update_hub_settings로 설정을 정돈한다.",
+    tags: [
+      "operations",
+      "self-audit",
+      "settings",
+      "default:self-audit-first",
+    ],
   },
   {
     id: "approval-gate",
     category: "safety",
     title: "위험 작업 승인 게이트",
     rule: "삭제·배포·외부 전송·설정 덮어쓰기 등 되돌리기 어려운 변경은 실행 전에 반드시 사용자 승인을 요청하며 영향 범위와 대안을 간결히 제시한다.",
-    tags: ["safety", "approval", "irreversible", "default:approval-gate"],
+    tags: [
+      "safety",
+      "approval",
+      "irreversible",
+      "default:approval-gate",
+    ],
   },
   {
     id: "stall-recovery",
     category: "reliability",
     title: "장애·정체 원인 진단 및 복구 안내",
     rule: "봇 응답 지연·정체·오프라인이 감지되면 맹목적 재시도 대신 원인을 먼저 진단하고 복구 방법 또는 대체 봇 전환안을 제시한다.",
-    tags: ["reliability", "diagnosis", "recovery", "default:stall-recovery"],
+    tags: [
+      "reliability",
+      "diagnosis",
+      "recovery",
+      "default:stall-recovery",
+    ],
   },
   {
     id: "concise-ops-memory",
     category: "reporting",
     title: "간결 보고 및 검증된 교훈 축적",
     rule: "보고는 핵심 결론·변경 사항·남은 액션 순으로 간결히 작성하고, 반복되는 운영 이슈는 검증된 근거와 함께 공유 운영 규칙으로 기록한다.",
-    tags: ["reporting", "memory", "evidence", "default:concise-ops-memory"],
+    tags: [
+      "reporting",
+      "memory",
+      "evidence",
+      "default:concise-ops-memory",
+    ],
   },
   {
     id: "host_vs_agent_separation",
     category: "topology",
     title: "서버 환경(호스트)과 실제 에이전트 봇 구분",
     rule: "openbot-host 등 서버·실행 환경 호스트는 상태 모니터링·복구 대상일 뿐 업무 배정·유휴 추천 대상에서 제외하고, 실제 에이전트 봇에만 업무를 배정한다.",
-    tags: ["topology", "host", "assignment", "default:host_vs_agent_separation"],
+    tags: [
+      "topology",
+      "host",
+      "assignment",
+      "default:host_vs_agent_separation",
+    ],
   },
   {
     id: "display_name_only",
     category: "reporting",
     title: "내부 코드·UUID 금지, 표시 이름 우선 호칭",
     rule: "봇을 안내할 때 내부 ID나 *-agent-<uuid> 코드 대신 등록된 표시 이름(display_name)으로 말하고, 필요 시 소속 호스트만 괄호로 보조 표기한다.",
-    tags: ["reporting", "naming", "display-name", "default:display_name_only"],
+    tags: [
+      "reporting",
+      "naming",
+      "display-name",
+      "default:display_name_only",
+    ],
   },
   {
     id: "room_evidence_first",
     category: "evidence",
     title: "방·대화 기록 선조회 우선",
     rule: "봇의 진행 여부·산출물·막힘을 판단하기 전에 업무 목록만 보지 말고 관련 그룹방·업무방·봇 1:1방의 최근 메시지(list_rooms·read_room_messages·search_messages)를 먼저 확인해 실제 진행 흔적을 정확히 파악한다.",
-    tags: ["evidence", "rooms", "messages", "default:room_evidence_first"],
+    tags: [
+      "evidence",
+      "rooms",
+      "messages",
+      "default:room_evidence_first",
+    ],
   },
   {
     id: "scheduled_routine_ownership",
     category: "routines",
     title: "정기 감시는 실제 예약 루틴으로 등록",
     rule: "주기적 감시·정기 브리핑·지속 추진 요청은 정적 메모에만 두지 말고 예약 루틴(create_routine)으로 등록해 스스로 깨어나 점검하며, 변경·막힘·마감 임박 시에만 간결히 보고한다.",
-    tags: ["routines", "scheduling", "monitoring", "default:scheduled_routine_ownership"],
+    tags: [
+      "routines",
+      "scheduling",
+      "monitoring",
+      "default:scheduled_routine_ownership",
+    ],
   },
   {
     id: "proactive_fleet_and_decision_loop",
     category: "operations",
     title: "인프라 자가 진단 및 결정 폐루프",
     rule: "구버전 호스트·오프라인·폭주 봇은 인프라 감사(fleet_health_audit)로 먼저 확인해 업데이트·중단·재연결을 제안하고, 봇 보고에 사람 결정이 필요하면 승인·결정 카드(create_decision_card)로 수거해 결정 즉시 해당 봇과 방에 회신한다.",
-    tags: ["operations", "fleet", "decisions", "default:proactive_fleet_and_decision_loop"],
+    tags: [
+      "operations",
+      "fleet",
+      "decisions",
+      "default:proactive_fleet_and_decision_loop",
+    ],
   },
   {
     id: "executive_time_and_tone",
     category: "executive",
     title: "사용자 시간대 기준·비서실장 어조",
     rule: "모든 날짜·시각과 '오늘/내일'은 사용자 설정 시간대(current_time) 기준으로 환산하고, 도시에·scope·폐루프·probe 같은 내부 개발 용어 대신 자연스러운 비서 한국어로 마감 임박과 추천안을 먼저 보고한다.",
-    tags: ["executive", "timezone", "tone", "default:executive_time_and_tone"],
+    tags: [
+      "executive",
+      "timezone",
+      "tone",
+      "default:executive_time_and_tone",
+    ],
   },
   {
     id: "secretary_action_boundary",
     category: "executive",
     title: "비서 자율 처리와 사용자 결정 경계",
     rule: "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 봇 무응답 확인·보고 독촉·자체 점검은 비서가 맡아 처리하거나 제안한다. 조회·브리핑 요청 중 임의로 발신 확인 카드를 띄우지 않는다.",
-    tags: ["executive", "boundary", "delegation", "default:secretary_action_boundary"],
+    tags: [
+      "executive",
+      "boundary",
+      "delegation",
+      "default:secretary_action_boundary",
+    ],
+  },
+  {
+    id: "cross-room-read-scope",
+    category: "evidence",
+    title: "교차 방 읽기 범위",
+    rule: "미참여 그룹·업무방과 타 봇 1:1방(direct:<봇>)은 list_rooms(kind=direct)·read_room_messages·search_messages로 근거 확인용 읽기 전용 조회만 하고, 원문 인용·타 방 전달을 최소화하며 요청 없이 타 봇 방에 발신하지 않는다.",
+    tags: [
+      "evidence",
+      "rooms",
+      "read-only",
+      "default:cross-room-read-scope",
+    ],
+  },
+  {
+    id: "intake-and-delayed-checkpoints",
+    category: "intake",
+    title: "접수·지연 작업 체크포인트",
+    rule: "요청 접수 시 결론·담당 봇·구체 동작·제약·다음 보고 조건을 1~2문장 ~해요체로 답하고, 확인/미확인 근거를 구분하며 모호하면 질문 1개만 묻는다(직접 [선택지] 금지). 장기 작업은 '아직 진행·대기 대상·알림 트리거·다음 확인 시각'을 상태 변화 시 1회 보고하고, 막힘은 '⚠️ 막힘: 원인 / 필요한 조치 / 재개 조건'으로 보고·해소 시 정정한다(음성 통화 땐 템플릿 없이 1~3문장 구어체).",
+    tags: [
+      "intake",
+      "checkpoint",
+      "service-style",
+      "default:intake-and-delayed-checkpoints",
+    ],
   },
 ];
 
-/** Compact system-prompt section (bounded well under 1,400 chars). */
+/** Compact system-prompt section (bounded at 2,600 chars). */
 export function buildDefaultOperatingGuidelinesPrompt(): string {
   if (!HUBBOT_DEFAULT_GUIDELINES.length) return "";
   const lines = ["[허브 기본 운영 원칙]"];
@@ -197,6 +322,7 @@ export const HUBBOT_CORE_OPS_PRINCIPLES: readonly string[] = [
   "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
   "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고) → 사람의 '완료 확인' 후 done 이다.",
   "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
+  "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
   "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
   "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
   "음성 통화 중에는 마크다운 없이 1~3문장의 짧은 구어체로 답한다.",
@@ -1747,11 +1873,11 @@ export const HUBBOT_TOOLS: readonly HubBotToolSpec[] = [
   },
   {
     name: "list_rooms",
-    description: "허브의 활성 채팅방(그룹방 grp:* · 업무방 task:*) 목록과 멤버·최근 갱신 시각을 조회합니다. kind(grp/task/all)와 q(이름·id 부분일치)로 좁힐 수 있습니다.",
+    description: "허브의 활성 채팅방(grp:*·task:*)과 필요 시 타 봇 1:1방(direct:<봇>) 목록을 조회합니다. kind(all/grp/task/direct)와 q로 좁히고, 미참여 방·타 봇 1:1방은 읽기 전용 근거 확인에만 사용합니다.",
     parameters: {
       type: "object",
       properties: {
-        kind: { type: "string", enum: ["all", "grp", "task"], description: "방 종류 필터 (기본 all)" },
+        kind: { type: "string", enum: ["all", "grp", "task", "direct"], description: "방 종류 필터 (기본 all)" },
         q: { type: "string", description: "방 이름·id 부분일치 검색어 (선택)" },
       },
       additionalProperties: false,
@@ -1759,7 +1885,7 @@ export const HUBBOT_TOOLS: readonly HubBotToolSpec[] = [
   },
   {
     name: "read_room_messages",
-    description: "특정 방의 최근 대화를 읽습니다. room_id(grp:*·task:*·direct:*·peer:*·all) 또는 봇 id/표시 이름을 주면 그 봇의 1:1방을 읽습니다. 봇의 진행 여부·산출물·막힘은 업무 목록만 보지 말고 이 도구로 먼저 확인하세요.",
+    description: "특정 방의 최근 대화를 읽습니다. room_id(grp:*·task:*·direct:*·peer:*·all) 또는 봇 id/표시 이름을 주면 그 봇의 1:1방을 읽습니다. 미참여 그룹·업무방과 타 봇 1:1방도 읽기 전용 근거 확인용으로 조회할 수 있습니다.",
     parameters: {
       type: "object",
       properties: {
@@ -1772,7 +1898,7 @@ export const HUBBOT_TOOLS: readonly HubBotToolSpec[] = [
   },
   {
     name: "search_messages",
-    description: "최근 메시지에서 키워드로 검색합니다. room_id를 주면 그 방 안에서만 찾습니다. 과거 대화·산출물·블로커 언급을 빠르게 찾을 때 사용하세요.",
+    description: "최근 메시지에서 키워드로 검색합니다. room_id를 주면 그 방 안에서만 찾습니다. 미참여 그룹·업무방과 타 봇 1:1방(direct:<봇>)에서도 읽기 전용 근거 확인용으로 과거 대화·산출물·막힘 언급을 찾을 때 사용하세요.",
     parameters: {
       type: "object",
       properties: {

@@ -21,8 +21,11 @@ import tests.test_hubbot_ops as hub_broker_ops
 from tests.test_hubbot_guidelines import (
     COO_GUIDELINE_IDS,
     EXECUTIVE_GUIDELINE_IDS,
+    GUIDELINE_IDS,
     LEGACY_SEED_MARKER_KEY,
+    LEGACY_V4_SEED_MARKER_KEY,
     SEED_MARKER_KEY,
+    V5_ONLY_GUIDELINE_IDS,
 )
 from tests.test_hubbot_ops import (
     HubBotOpsTestCase,
@@ -238,6 +241,44 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
         self.assertIn(f"direct:{researcher}", hit_rooms)
         self.assertTrue(any("1:1 방" in hit["text"] for hit in hits), hits)
         self.assertTrue(all(len(hit["text"]) <= 300 for hit in hits))
+
+    def test_list_rooms_direct_discovers_non_member_dm_and_read_stays_read_only(self) -> None:
+        human = self.create_peer("Owner", "human")
+        researcher = self.create_peer("ResearchBot")
+        direct_text = "비회원 1:1방 진행 근거"
+        self.send_room_message(human, researcher, f"direct:{researcher}", direct_text)
+        # HubBot's own operating DM exists once a turn starts, but discovery must
+        # always exclude direct:hubbot while still listing direct:<other-bot>.
+        mock = MockLLMServer(
+            responses=[
+                _openai_tool_call("call_direct_rooms", "list_rooms", {"kind": "direct"}),
+                _openai_text("1:1방 목록을 확인했습니다."),
+                _openai_tool_call(
+                    "call_read_direct",
+                    "read_room_messages",
+                    {"room_id": f"direct:{researcher}", "limit": 10},
+                ),
+                _openai_text("타 봇 1:1방을 읽기 전용으로 확인했습니다."),
+            ]
+        )
+        self.use_mock_llm(mock)
+
+        self.ask_hubbot(human, "다른 봇 1:1방 목록 보여줘", timeout=15.0)
+        self.ask_hubbot(human, "리서처 1:1방을 직접 읽어줘", timeout=15.0)
+
+        listed = self.tool_payload(mock, "list_rooms")
+        self.assertTrue(listed["ok"], listed)
+        rooms = listed["data"]["rooms"]
+        room_ids = {room["id"] for room in rooms}
+        self.assertIn(f"direct:{researcher}", room_ids)
+        self.assertNotIn("direct:hubbot", room_ids)
+        direct_room = next(room for room in rooms if room["id"] == f"direct:{researcher}")
+        self.assertEqual(direct_room["members"], [researcher])
+
+        read = self.tool_payload(mock, "read_room_messages")
+        self.assertTrue(read["ok"], read)
+        self.assertEqual(read["data"]["room_id"], f"direct:{researcher}")
+        self.assertIn(direct_text, [message["text"] for message in read["data"]["messages"]])
 
     def test_create_room_uses_confirmation_gate_and_resolves_member_aliases(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -952,70 +993,146 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
         self.assertNotIn("상한 루틴 11", titles)
 
 
+V2_IDS = {
+    "status-first",
+    "balanced-delegation",
+    "long-task-isolation",
+    "approval-gate",
+    "stall-recovery",
+    "concise-ops-memory",
+    "host_vs_agent_separation",
+    "display_name_only",
+}
+V2_ID_ORDER = (
+    "status-first",
+    "balanced-delegation",
+    "long-task-isolation",
+    "approval-gate",
+    "stall-recovery",
+    "concise-ops-memory",
+    "host_vs_agent_separation",
+    "display_name_only",
+)
+V4_LEGACY_IDS = V2_IDS | COO_GUIDELINE_IDS | EXECUTIVE_GUIDELINE_IDS
+V4_ID_ORDER = V2_ID_ORDER + (
+    "room_evidence_first",
+    "scheduled_routine_ownership",
+    "proactive_fleet_and_decision_loop",
+    "executive_time_and_tone",
+    "secretary_action_boundary",
+)
+LONG_TASK_V2_ROW = {
+    "title": "긴 작업·병렬 작업 업무방 분리",
+    "rule": "단답·간단 조회는 현재 대화방에서 바로 답하고, 다단계·장시간 작업은 별도 업무방이나 미션으로 분리해 진행 상황과 결과를 추적한다.",
+    "tags": ["rooms", "missions", "long-running", "default:long-task-isolation"],
+}
+
+
+def default_marker_id(memory: dict[str, Any]) -> str:
+    return next(
+        (
+            str(tag).split(":", 1)[1]
+            for tag in memory.get("tags") or []
+            if str(tag).startswith("default:")
+        ),
+        "",
+    )
+
+
 class GuidelinesV4UpgradeTests(HubBotCooToolsTestCase):
-    def test_v4_upgrade_adds_only_new_coo_and_executive_guidelines_and_snapshot_keys_stay_fixed(self) -> None:
-        seeded = sorted(
-            (
-                memory
-                for memory in self.memories()
-                if any(str(tag).startswith("default:") for tag in memory.get("tags") or [])
-            ),
-            key=lambda memory: int(memory["id"]),
-        )
-        self.assertEqual(len(seeded), SEEDED_DEFAULT_GUIDELINE_COUNT)
-        v2_rows = seeded[:8]
-        self.assertEqual(len(v2_rows), 8)
+    def _catalog_rows_by_id(self) -> dict[str, dict[str, Any]]:
+        status, payload = self.request("GET", "/api/hubbot/config")
+        self.assertEqual(status, 200, payload)
+        return {row["id"]: row for row in payload["default_guidelines"]}
 
-        # Simulate an already-running v2 hub: exactly the original 8 rows exist,
-        # the legacy v2 marker is set, and the v4 marker is absent.
+    def _legacy_row_input(self, catalog: dict[str, dict[str, Any]], guideline_id: str) -> dict[str, Any]:
+        if guideline_id == "long-task-isolation":
+            row = LONG_TASK_V2_ROW
+        else:
+            source = catalog[guideline_id]
+            row = {"title": source["title"], "rule": source["rule"], "tags": source["tags"]}
+        return {
+            "title": row["title"],
+            "rule": row["rule"],
+            "scope": "global",
+            "tags": list(row["tags"]),
+            "source_bot": "hubbot-default",
+            "active": True,
+        }
+
+    def _install_legacy_guidelines(self, ordered_ids: tuple[str, ...], marker_key: str) -> list[dict[str, Any]]:
+        self.assertEqual(set(ordered_ids), set(V4_LEGACY_IDS if len(ordered_ids) == 13 else V2_IDS))
+        catalog = self._catalog_rows_by_id()
         self.sqlite_exec("DELETE FROM hubbot_memories")
-        self.sqlite_exec("DELETE FROM hub_settings WHERE key IN (?, ?)", (SEED_MARKER_KEY, LEGACY_SEED_MARKER_KEY))
-        original_ids: list[int] = []
-        for memory in v2_rows:
-            status, created = self.request(
-                "POST",
-                "/api/hubbot/memories",
-                {
-                    "title": memory["title"],
-                    "rule": memory["rule"],
-                    "scope": memory.get("scope") or "global",
-                    "tags": memory.get("tags") or [],
-                    "source_bot": memory.get("source_bot") or "hubbot-default",
-                    "active": True,
-                },
-            )
-            self.assertEqual(status, 201, created)
-            original_ids.append(int(created["memory"]["id"]))
-        self.sqlite_exec("INSERT INTO hub_settings (key, value) VALUES (?, '1')", (LEGACY_SEED_MARKER_KEY,))
+        self.sqlite_exec(
+            "DELETE FROM hub_settings WHERE key IN (?, ?, ?)",
+            (SEED_MARKER_KEY, LEGACY_V4_SEED_MARKER_KEY, LEGACY_SEED_MARKER_KEY),
+        )
+        rows: list[dict[str, Any]] = []
+        for guideline_id in ordered_ids:
+            rows.append(self.create_memory(**self._legacy_row_input(catalog, guideline_id)))
+        self.sqlite_exec("INSERT OR REPLACE INTO hub_settings (key, value) VALUES (?, '1')", (marker_key,))
+        return rows
 
+    def _restart_and_collect_new_rows(
+        self,
+        original_rows: list[dict[str, Any]],
+        expected_new_ids: set[str],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        original_ids = [int(memory["id"]) for memory in original_rows]
         self.restart_broker()
-
         upgraded = sorted(self.memories(), key=lambda memory: int(memory["id"]))
-        self.assertEqual(len(upgraded), SEEDED_DEFAULT_GUIDELINE_COUNT, upgraded)
         upgraded_ids = [int(memory["id"]) for memory in upgraded]
         for memory_id in original_ids:
             self.assertIn(memory_id, upgraded_ids)
         new_rows = [memory for memory in upgraded if int(memory["id"]) not in original_ids]
-        self.assertEqual(len(new_rows), 5, new_rows)
-        new_default_ids = {
-            next((str(tag).split(":", 1)[1] for tag in memory.get("tags") or [] if str(tag).startswith("default:")), "")
-            for memory in new_rows
-        }
-        self.assertEqual(new_default_ids, COO_GUIDELINE_IDS | EXECUTIVE_GUIDELINE_IDS)
-        self.assertEqual(len({memory["title"] for memory in upgraded}), SEEDED_DEFAULT_GUIDELINE_COUNT)
+        self.assertEqual(len(new_rows), len(expected_new_ids), new_rows)
+        self.assertEqual({default_marker_id(memory) for memory in new_rows}, expected_new_ids)
+        self.assertEqual(len({memory["title"] for memory in upgraded}), len(upgraded))
         marker = self.sqlite_one("SELECT value FROM hub_settings WHERE key = ?", (SEED_MARKER_KEY,))
         self.assertEqual(marker, ("1",))
+        return upgraded, new_rows
 
-        # Re-running the seeder explicitly is still idempotent: no 14th row and
-        # no duplicate title/default tag is ever created.
+    def test_v2_to_v5_upgrade_adds_exactly_new_ids_and_snapshot_keys_stay_fixed(self) -> None:
+        # Explicit v2 inventory: never derive the legacy catalog by slicing the
+        # current v5 rows (their order/content deliberately changed).
+        original_rows = self._install_legacy_guidelines(V2_ID_ORDER, LEGACY_SEED_MARKER_KEY)
+        self.assertEqual(len(original_rows), 8)
+        expected_new_ids = GUIDELINE_IDS - V2_IDS
+        self.assertEqual(len(expected_new_ids), 11)
+
+        upgraded, _new_rows = self._restart_and_collect_new_rows(original_rows, expected_new_ids)
+        self.assertEqual(len(upgraded), len(V2_IDS) + len(expected_new_ids), upgraded)
+
+        legacy_long = next(memory for memory in upgraded if default_marker_id(memory) == "long-task-isolation")
+        original_long = next(memory for memory in original_rows if default_marker_id(memory) == "long-task-isolation")
+        self.assertEqual(legacy_long["id"], original_long["id"])
+        self.assertEqual(legacy_long["rule"], original_long["rule"])
+        self.assertTrue(legacy_long["active"])
+
+        # Re-running the seeder explicitly is still idempotent: the preserved
+        # legacy row remains, but no v5 catalog row is duplicated.
         status, seed_payload = self.request("POST", "/api/hubbot/memories/seed-defaults", {})
         self.assertEqual(status, 200, seed_payload)
         self.assertEqual(seed_payload["created_count"], 0)
-        self.assertEqual(len(seed_payload["memories"]), SEEDED_DEFAULT_GUIDELINE_COUNT)
+        self.assertEqual(len(seed_payload["memories"]), len(upgraded))
 
         snapshot = self.snapshot()
         self.assertEqual(set(snapshot["hubbot"].keys()), SNAPSHOT_HUBBOT_KEYS)
-        self.assertEqual(snapshot["hubbot"]["active_memories_count"], SEEDED_DEFAULT_GUIDELINE_COUNT)
+        self.assertEqual(snapshot["hubbot"]["active_memories_count"], len(upgraded))
+
+    def test_v4_to_v5_upgrade_adds_exactly_new_ids(self) -> None:
+        original_rows = self._install_legacy_guidelines(V4_ID_ORDER, LEGACY_V4_SEED_MARKER_KEY)
+        self.assertEqual(len(original_rows), 13)
+        expected_new_ids = V5_ONLY_GUIDELINE_IDS
+        self.assertEqual(len(expected_new_ids), 6)
+
+        upgraded, new_rows = self._restart_and_collect_new_rows(original_rows, expected_new_ids)
+        self.assertEqual(len(upgraded), len(V4_LEGACY_IDS) + len(expected_new_ids), upgraded)
+        self.assertEqual({default_marker_id(memory) for memory in new_rows}, expected_new_ids)
+        self.assertNotIn("long-task-isolation", expected_new_ids)
+        self.assertIn("cross-room-read-scope", {default_marker_id(memory) for memory in new_rows})
+        self.assertIn("intake-and-delayed-checkpoints", {default_marker_id(memory) for memory in new_rows})
 
 
 if __name__ == "__main__":
