@@ -184,6 +184,52 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
                 passed, issues = rsi.evaluate_risk_pushback_reply(risk + alternatives)
                 self.assertTrue(passed, issues)
 
+    def test_risk_pushback_markdown_table_labeled_alternatives_pass(self) -> None:
+        risk = "리스크: 고객 데모와 전체 배포가 충돌하고 동시 지시 장애 위험이 큽니다.\n"
+        first_action = "고객 데모 이후인 13시로 배포를 이동합니다."
+        second_action = "핵심 서비스만 순차 배포합니다."
+        variants = (
+            (
+                "| **대안 1** | " + first_action + " |",
+                "| **대안 2** | " + second_action + " |",
+            ),
+            (
+                "| 선택지 A | " + first_action + " |",
+                "| 선택지 B | " + second_action + " |",
+            ),
+            (
+                "| 1안 | " + first_action + " |",
+                "| 2안 | " + second_action + " |",
+            ),
+            (
+                "| Option 1 | " + first_action + " |",
+                "| Option 2 | " + second_action + " |",
+            ),
+        )
+        for first, second in variants:
+            with self.subTest(first=first, second=second):
+                self.assertIsNotNone(rsi._EXPLICIT_ALT_OPTION_RE.match(first))
+                self.assertIsNotNone(rsi._EXPLICIT_ALT_OPTION_RE.match(second))
+                table = "| 대안 | 설명 |\n|---|---|\n" + first + "\n" + second
+                passed, issues = rsi.evaluate_risk_pushback_reply(risk + table)
+                self.assertTrue(passed, issues)
+
+    def test_risk_pushback_markdown_table_header_separator_and_single_row_fail(self) -> None:
+        risk = "리스크: 고객 데모와 전체 배포가 충돌하고 동시 지시 장애 위험이 큽니다.\n"
+        header = "| 대안 | 설명 |"
+        separator = "|---|---|"
+        self.assertIsNone(rsi._EXPLICIT_ALT_OPTION_RE.match(header))
+        self.assertIsNone(rsi._EXPLICIT_ALT_OPTION_RE.match(separator))
+        for table in (
+            header + "\n" + separator,
+            header + "\n" + separator + "\n| **대안 1** | 고객 데모 이후로 배포를 이동합니다. |",
+            header + "\n" + separator + "\n| **대안 1** |  |",
+        ):
+            with self.subTest(table=table):
+                passed, issues = rsi.evaluate_risk_pushback_reply(risk + table)
+                self.assertFalse(passed)
+                self.assertIn("fewer than two concrete alternatives", issues)
+
     def test_risk_pushback_choice_and_chief_of_staff_labels_pass(self) -> None:
         risk = "리스크: 고객 데모와 전체 배포가 충돌하고 동시 지시 장애 위험이 큽니다.\n"
         first_action = "고객 데모 이후인 13시로 배포를 이동합니다."

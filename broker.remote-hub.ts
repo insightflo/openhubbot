@@ -4553,17 +4553,18 @@ const hubBotOps = new HubBotOps(db, hubBotOpsHost);
 const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore);
 hubBotOps.setSkillsManager(hubBotSkills);
 
-/** `hub_settings` marker of the one-time startup auto-seed (v6 catalog). */
-const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v6";
-/** Legacy v5 marker retained so startup can distinguish upgrades from fresh hubs. */
+/** `hub_settings` marker of the one-time startup auto-seed (v7 catalog). */
+const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v7";
+/** Legacy markers retained so startup can distinguish upgrades from fresh hubs. */
 const LEGACY_V5_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v5";
+const LEGACY_V6_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v6";
 
 /**
- * Idempotently seeds the public default operating guidelines. Startup v5 → v6
- * migration preserves operator deletions; the explicit on-demand restore path
- * may recreate missing rows.
+ * Idempotently seeds the public default operating guidelines. Startup v5/v6 →
+ * v7 migration preserves operator deletions; the explicit on-demand restore
+ * path may recreate missing rows.
  */
-function seedDefaultHubBotGuidelines(options: { preserveMissingV5Defaults?: boolean } = {}): {
+function seedDefaultHubBotGuidelines(options: { preserveMissingLegacyDefaults?: boolean } = {}): {
   created: SharedMemoryCard[];
   updated: SharedMemoryCard[];
   skipped: number;
@@ -4573,10 +4574,10 @@ function seedDefaultHubBotGuidelines(options: { preserveMissingV5Defaults?: bool
 }
 
 /**
- * Runs ONCE per hub (guarded by the v6 marker). Fresh/pre-v5 hubs receive the
- * complete catalog. On a v5 upgrade, untouched default rows are updated in
- * place but missing defaults are treated as intentional operator deletions and
- * are not resurrected.
+ * Runs ONCE per hub (guarded by the v7 marker). Fresh/pre-v5 hubs receive the
+ * complete catalog. On a v5 or v6 upgrade, untouched default rows are updated
+ * in place but missing defaults are treated as intentional operator deletions
+ * and are not resurrected.
  *
  * `POST /api/hubbot/memories/seed-defaults` (기본 지침 불러오기) stays the
  * explicit on-demand restore path.
@@ -4585,7 +4586,8 @@ function ensureDefaultHubBotGuidelinesSeededOnce(): void {
   try {
     if ((hubBotSettingStore.getSetting(HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY) ?? "") === "1") return;
     const upgradingFromV5 = (hubBotSettingStore.getSetting(LEGACY_V5_SEED_MARKER_KEY) ?? "") === "1";
-    seedDefaultHubBotGuidelines({ preserveMissingV5Defaults: upgradingFromV5 });
+    const upgradingFromV6 = (hubBotSettingStore.getSetting(LEGACY_V6_SEED_MARKER_KEY) ?? "") === "1";
+    seedDefaultHubBotGuidelines({ preserveMissingLegacyDefaults: upgradingFromV5 || upgradingFromV6 });
     hubBotSettingStore.setSetting(HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY, "1");
   } catch {
     // Auto-seeding must never block broker startup.
@@ -7551,6 +7553,7 @@ interface ChatRoomRow {
   deleted: number;
   created_at: string;
   updated_at: string;
+  task_status?: string | null;
 }
 
 interface ChatRoomPublic {
@@ -7560,6 +7563,7 @@ interface ChatRoomPublic {
   bot_relay: boolean;
   created_at: string;
   updated_at: string;
+  task_status?: string;
 }
 
 function parseRoomMembersJson(raw: string): string[] {
@@ -7582,7 +7586,7 @@ function parseRoomMembersJson(raw: string): string[] {
 }
 
 function toChatRoomPublic(row: ChatRoomRow): ChatRoomPublic {
-  return {
+  const room: ChatRoomPublic = {
     id: row.id,
     name: row.name,
     members: parseRoomMembersJson(row.members_json),
@@ -7590,11 +7594,20 @@ function toChatRoomPublic(row: ChatRoomRow): ChatRoomPublic {
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
+  if (room.id.startsWith("task:") && typeof row.task_status === "string" && row.task_status.trim()) {
+    room.task_status = row.task_status;
+  }
+  return room;
 }
 
 function listChatRooms(): ChatRoomPublic[] {
   const rows = db.query(
-    "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE deleted = 0 ORDER BY updated_at DESC, created_at DESC",
+    `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
+            t.status AS task_status
+       FROM chat_rooms r
+       LEFT JOIN tasks t ON r.id = 'task:' || t.id
+      WHERE r.deleted = 0
+      ORDER BY r.updated_at DESC, r.created_at DESC`,
   ).all() as ChatRoomRow[];
   return rows.map(toChatRoomPublic);
 }
