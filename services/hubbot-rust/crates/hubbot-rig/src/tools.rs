@@ -298,6 +298,46 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    ListSharedStates {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs_ceo_decision: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        q: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
+    RecordSharedState {
+        topic: String,
+        summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_action: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs_ceo_decision: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheduled_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_min: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        supersedes_id: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_id: Option<i64>,
+    },
     ListRoutines,
     ListMemories,
     ListPendingApprovals,
@@ -601,6 +641,8 @@ impl HubBotAction {
             Self::UpsertBotSchedule { .. } => "upsert_bot_schedule",
             Self::UpdateBotScheduleStatus { .. } => "update_bot_schedule_status",
             Self::DeleteBotSchedule { .. } => "delete_bot_schedule",
+            Self::ListSharedStates { .. } => "list_shared_states",
+            Self::RecordSharedState { .. } => "record_shared_state",
             Self::ListRoutines => "list_routines",
             Self::ListMemories => "list_memories",
             Self::ListPendingApprovals => "list_pending_approvals",
@@ -657,6 +699,8 @@ impl HubBotAction {
             | Self::ListBotSchedules { .. }
             | Self::UpsertBotSchedule { .. }
             | Self::UpdateBotScheduleStatus { .. }
+            | Self::ListSharedStates { .. }
+            | Self::RecordSharedState { .. }
             | Self::ListRoutines
             | Self::ListMemories
             | Self::ListPendingApprovals
@@ -841,7 +885,7 @@ const fn outreach_opt_in(name: &'static str) -> ToolSpec {
     }
 }
 
-/// The complete 51-tool HubBot surface, in the same order as
+/// The complete 53-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -858,6 +902,8 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_control("upsert_bot_schedule", false, true, false),
     read_control("update_bot_schedule_status", false, true, false),
     mutation("delete_bot_schedule", ACTION_ROOM_OR_ROUTINE, false),
+    inspection("list_shared_states", true),
+    read_control("record_shared_state", true, false, false),
     inspection("list_routines", true),
     inspection("list_memories", true),
     inspection("list_pending_approvals", true),
@@ -904,7 +950,7 @@ pub fn tool_spec(name: &str) -> Option<&'static ToolSpec> {
     TOOL_REGISTRY.iter().find(|spec| spec.name == name)
 }
 
-/// Routine base allowlist derived from the registry: the fourteen read and
+/// Routine base allowlist derived from the registry: the sixteen read and
 /// draft/inspection tools available even when bot outreach is disabled.
 pub fn routine_base_tool_names() -> Vec<&'static str> {
     TOOL_REGISTRY
@@ -1106,6 +1152,43 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "reason": opt_str_schema("삭제 사유"),
                 }),
                 &["id"],
+            ),
+        ),
+        tool_def(
+            "list_shared_states",
+            "확정 결정·공유 진척 원장(shared_states SSOT)을 조회합니다. 기본값은 활성(active_only=true) 항목만 반환합니다.",
+            schema_object(
+                json!({
+                    "active_only": bool_schema("활성 항목만 조회 여부(기본 true, false면 대체된 과거 이력 포함)"),
+                    "bot_id": opt_str_schema("특정 봇 id/표시 이름"),
+                    "status": opt_str_schema("in_progress, decided, blocked, done, dropped 중 하나"),
+                    "topic": opt_str_schema("주제(topic) 부분 검색어"),
+                    "needs_ceo_decision": bool_schema("CEO 결정 필요 항목만 필터링"),
+                    "q": opt_str_schema("주제·요약·다음 행동·봇 이름 통합 검색어"),
+                    "limit": int_schema("최대 조회 건수(1~50)"),
+                }),
+                &[],
+            ),
+        ),
+        tool_def(
+            "record_shared_state",
+            "확정 결정·공유 진척·막힘·완료·중단 사안을 공용 원장(shared_states SSOT)에 기록합니다. scheduled_at을 지정하면 해당 봇 일정표에도 자동 연동됩니다.",
+            schema_object(
+                json!({
+                    "topic": str_schema("사안 주제(1~120자)"),
+                    "summary": str_schema("현재 확정·진척 요약(1~600자)"),
+                    "status": opt_str_schema("in_progress, decided, blocked, done, dropped 중 하나(기본 decided)"),
+                    "next_action": opt_str_schema("다음 행동(최대 240자)"),
+                    "needs_ceo_decision": bool_schema("대표님/CEO 결정이 필요한지 여부"),
+                    "bot_id": opt_str_schema("관련 에이전트 봇 id/표시 이름(scheduled_at 신규 일정 연동 시 필수)"),
+                    "schedule_id": int_schema("연결할 기존 봇 일정 ID(>0)"),
+                    "scheduled_at": opt_str_schema("봇 일정표 자동 연동 시 실행 예정 ISO-8601 시각"),
+                    "duration_min": int_schema("예상 소요 시간(분, 15~1440)"),
+                    "theme": opt_str_schema("연동 일정의 메인 주제(생략 시 topic 사용)"),
+                    "supersedes_id": int_schema("명시적으로 대체할 기존 원장 항목 ID(>0)"),
+                    "task_id": int_schema("연결할 업무 ID(>0)"),
+                }),
+                &["topic", "summary"],
             ),
         ),
         tool_def(
@@ -1743,6 +1826,29 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             from: opt_string_any(args, &["from", "scheduled_from"]),
             to: opt_string_any(args, &["to", "scheduled_to"]),
         }),
+        "list_shared_states" => Ok(HubBotAction::ListSharedStates {
+            active_only: opt_bool(args, "active_only"),
+            bot_id: opt_string_any(args, &["bot_id", "peer_id"]),
+            status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
+            topic: opt_string(args, "topic"),
+            needs_ceo_decision: opt_bool(args, "needs_ceo_decision"),
+            q: opt_string(args, "q"),
+            limit: opt_u32(args, "limit").map(|value| value.clamp(1, 50)),
+        }),
+        "record_shared_state" => Ok(HubBotAction::RecordSharedState {
+            topic: req_string(args, "topic", name)?,
+            summary: req_string(args, "summary", name)?,
+            status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
+            next_action: opt_string(args, "next_action"),
+            needs_ceo_decision: opt_bool(args, "needs_ceo_decision"),
+            bot_id: opt_string_any(args, &["bot_id", "peer_id"]),
+            schedule_id: opt_i64(args, "schedule_id"),
+            scheduled_at: opt_string(args, "scheduled_at"),
+            duration_min: opt_i64(args, "duration_min"),
+            theme: opt_string(args, "theme"),
+            supersedes_id: opt_i64(args, "supersedes_id"),
+            task_id: opt_i64(args, "task_id"),
+        }),
         "list_routines" => Ok(HubBotAction::ListRoutines),
         "list_memories" => Ok(HubBotAction::ListMemories),
         "list_pending_approvals" => Ok(HubBotAction::ListPendingApprovals),
@@ -2003,6 +2109,13 @@ fn valid_bot_schedule_status(status: &str) -> bool {
     matches!(status, "pending" | "done" | "hold" | "deferred")
 }
 
+fn valid_shared_state_status(status: &str) -> bool {
+    matches!(
+        status,
+        "in_progress" | "decided" | "blocked" | "done" | "dropped"
+    )
+}
+
 fn valid_schedule_timestamp(value: &str) -> bool {
     DateTime::parse_from_rfc3339(value.trim()).is_ok()
 }
@@ -2236,6 +2349,35 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                 && scheduled_at.as_deref().is_none_or(valid_schedule_timestamp)
         }
         HubBotAction::DeleteBotSchedule { id, .. } => positive_id(*id),
+        HubBotAction::ListSharedStates { status, .. } => {
+            status.as_deref().is_none_or(valid_shared_state_status)
+        }
+        HubBotAction::RecordSharedState {
+            topic,
+            summary,
+            status,
+            next_action,
+            schedule_id,
+            scheduled_at,
+            duration_min,
+            supersedes_id,
+            task_id,
+            ..
+        } => {
+            let topic_len = topic.trim().chars().count();
+            let summary_len = summary.trim().chars().count();
+            (1..=120).contains(&topic_len)
+                && (1..=600).contains(&summary_len)
+                && next_action
+                    .as_deref()
+                    .is_none_or(|value| value.trim().chars().count() <= 240)
+                && status.as_deref().is_none_or(valid_shared_state_status)
+                && scheduled_at.as_deref().is_none_or(valid_schedule_timestamp)
+                && duration_min.is_none_or(|minutes| (15..=1440).contains(&minutes))
+                && schedule_id.is_none_or(positive_id)
+                && supersedes_id.is_none_or(positive_id)
+                && task_id.is_none_or(positive_id)
+        }
         HubBotAction::UpdateHubSettings {
             auto_task_enabled,
             auto_split_task_enabled,
@@ -3082,6 +3224,17 @@ fn action_summary_plain(
         HubBotAction::DeleteBotSchedule { id, .. } => {
             format!("봇 일정 #{id}을(를) 일정표에서 삭제합니다")
         }
+        HubBotAction::ListSharedStates { .. } => {
+            "공용 원장(확정 결정·진척)을 조회합니다".to_owned()
+        }
+        HubBotAction::RecordSharedState { topic, status, .. } => {
+            let status_label = status.as_deref().unwrap_or("decided");
+            format!(
+                "공용 원장에 '{}' 상태를 '{}'로 기록합니다",
+                clip_chars(topic, 60),
+                status_label
+            )
+        }
         HubBotAction::ListRoutines => "예약 루틴 목록을 조회합니다".to_owned(),
         HubBotAction::ListMemories => "공유 운영 메모리를 조회합니다".to_owned(),
         HubBotAction::ListPendingApprovals => "대기 중인 승인 카드 목록을 조회합니다".to_owned(),
@@ -3728,6 +3881,95 @@ fn action_preview_lines_plain(
             }
             if let Some(to) = to {
                 lines.push(format!("종료: {to}"));
+            }
+        }
+        HubBotAction::ListSharedStates {
+            active_only,
+            bot_id,
+            status,
+            topic,
+            needs_ceo_decision,
+            q,
+            limit,
+        } => {
+            if let Some(active_only) = active_only {
+                lines.push(format!(
+                    "범위: {}",
+                    if *active_only {
+                        "활성 항목만"
+                    } else {
+                        "이력 포함"
+                    }
+                ));
+            }
+            if let Some(bot_id) = bot_id {
+                lines.push(format!("봇: {}", peer_label_for(bot_id, peers)));
+            }
+            if let Some(status) = status {
+                lines.push(format!("상태: {status}"));
+            }
+            if let Some(topic) = topic {
+                lines.push(format!("주제: {}", clip_chars(topic, 80)));
+            }
+            if let Some(needs) = needs_ceo_decision {
+                lines.push(format!(
+                    "CEO 결정 필요: {}",
+                    if *needs { "예" } else { "아니오" }
+                ));
+            }
+            if let Some(q) = q {
+                lines.push(format!("검색어: {}", clip_chars(q, 80)));
+            }
+            if let Some(limit) = limit {
+                lines.push(format!("최대 건수: {limit}"));
+            }
+        }
+        HubBotAction::RecordSharedState {
+            topic,
+            summary,
+            status,
+            next_action,
+            needs_ceo_decision,
+            bot_id,
+            schedule_id,
+            scheduled_at,
+            duration_min,
+            theme,
+            supersedes_id,
+            task_id,
+        } => {
+            lines.push(format!("주제: {}", clip_chars(topic, 80)));
+            lines.push(format!("상태: {}", status.as_deref().unwrap_or("decided")));
+            lines.push(format!("요약: {}", clip_chars(summary, 120)));
+            if let Some(next_action) = next_action {
+                lines.push(format!("다음 행동: {}", clip_chars(next_action, 100)));
+            }
+            if let Some(bot_id) = bot_id {
+                lines.push(format!("봇: {}", peer_label_for(bot_id, peers)));
+            }
+            if *needs_ceo_decision == Some(true) {
+                lines.push("CEO 결정 필요: 예".to_owned());
+            }
+            if let Some(schedule_id) = schedule_id {
+                lines.push(format!("연결 일정: #{schedule_id}"));
+            }
+            if let Some(scheduled_at) = scheduled_at {
+                let display_scheduled = user_tz
+                    .map(|tz| format_iso_in_user_tz(scheduled_at, tz))
+                    .unwrap_or_else(|| scheduled_at.clone());
+                lines.push(format!("예정 시각: {display_scheduled}"));
+            }
+            if let Some(duration_min) = duration_min {
+                lines.push(format!("예상 소요: {duration_min}분"));
+            }
+            if let Some(theme) = theme {
+                lines.push(format!("메인 주제: {}", clip_chars(theme, 80)));
+            }
+            if let Some(supersedes_id) = supersedes_id {
+                lines.push(format!("대체 대상: #{supersedes_id}"));
+            }
+            if let Some(task_id) = task_id {
+                lines.push(format!("연결 업무: #{task_id}"));
             }
         }
         HubBotAction::UpsertBotSchedule {
@@ -4651,6 +4893,30 @@ pub fn action_preflight_error(
         HubBotAction::UpsertBotSchedule { bot_id, .. } => {
             schedule_bot_target_error(bot_id, &peers).map(|error| format!("⛔ {error}"))
         }
+        HubBotAction::RecordSharedState {
+            bot_id,
+            schedule_id,
+            scheduled_at,
+            ..
+        } => {
+            if scheduled_at.is_some() && schedule_id.is_none() {
+                match bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                {
+                    Some(target) => {
+                        schedule_bot_target_error(target, &peers).map(|error| format!("⛔ {error}"))
+                    }
+                    None => Some(
+                        "⛔ scheduled_at으로 새 일정을 자동 연동하려면 실제 에이전트 봇(bot_id)을 지정해 주세요."
+                            .to_owned(),
+                    ),
+                }
+            } else {
+                None
+            }
+        }
         HubBotAction::RegisterHostAgent {
             host_id,
             agent_id,
@@ -5059,6 +5325,153 @@ pub async fn execute_broker_action_with_jobs(
                     )
                 }
                 Err(error) => broker_error("봇 일정 조회", error),
+            }
+        }
+        HubBotAction::ListSharedStates {
+            active_only,
+            bot_id,
+            status,
+            topic,
+            needs_ceo_decision,
+            q,
+            limit,
+        } => {
+            let mut query = Vec::new();
+            query.push((
+                "active_only".to_owned(),
+                if active_only.unwrap_or(true) {
+                    "1".to_owned()
+                } else {
+                    "0".to_owned()
+                },
+            ));
+            if let Some(target) = bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                query.push(("bot_id".to_owned(), resolve_peer_id(target, &peers)));
+            }
+            for (key, value) in [
+                ("status", status.as_ref()),
+                ("topic", topic.as_ref()),
+                ("q", q.as_ref()),
+            ] {
+                if let Some(value) = value
+                    .map(|value| value.trim())
+                    .filter(|value| !value.is_empty())
+                {
+                    query.push((key.to_owned(), value.to_owned()));
+                }
+            }
+            if let Some(needs) = needs_ceo_decision {
+                query.push((
+                    "needs_ceo_decision".to_owned(),
+                    if *needs {
+                        "1".to_owned()
+                    } else {
+                        "0".to_owned()
+                    },
+                ));
+            }
+            if let Some(limit) = limit {
+                query.push(("limit".to_owned(), (*limit).clamp(1, 50).to_string()));
+            }
+            match broker.list_shared_states(&query).await {
+                Ok(value) => {
+                    let count = value
+                        .get("states")
+                        .and_then(Value::as_array)
+                        .map(Vec::len)
+                        .or_else(|| {
+                            value
+                                .get("count")
+                                .and_then(Value::as_u64)
+                                .map(|count| count as usize)
+                        })
+                        .unwrap_or(0);
+                    ActionExecutionResult::success(
+                        format!("공용 원장(확정 결정·진척) {count}건을 확인했습니다."),
+                        value,
+                    )
+                }
+                Err(error) => broker_error("공용 원장 조회", error),
+            }
+        }
+        HubBotAction::RecordSharedState {
+            topic,
+            summary,
+            status,
+            next_action,
+            needs_ceo_decision,
+            bot_id,
+            schedule_id,
+            scheduled_at,
+            duration_min,
+            theme,
+            supersedes_id,
+            task_id,
+        } => {
+            let mut payload = Map::new();
+            payload.insert("topic".to_owned(), json!(topic.trim()));
+            payload.insert("summary".to_owned(), json!(summary.trim()));
+            let effective_status = status
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "decided".to_owned());
+            payload.insert("status".to_owned(), json!(effective_status));
+            put_opt_string(&mut payload, "next_action", next_action.as_ref());
+            if let Some(needs) = needs_ceo_decision {
+                payload.insert("needs_ceo_decision".to_owned(), json!(needs));
+            }
+            if scheduled_at.is_some() && schedule_id.is_none() {
+                let Some(target) = bot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                else {
+                    return ActionExecutionResult::failure(
+                        "scheduled_at으로 새 일정을 자동 연동하려면 실제 에이전트 봇(bot_id)을 지정해 주세요."
+                            .to_owned(),
+                    );
+                };
+                let resolved = match resolve_schedule_bot_id(target, &peers) {
+                    Ok(id) => id,
+                    Err(error) => return ActionExecutionResult::failure(error),
+                };
+                payload.insert("bot_id".to_owned(), json!(resolved));
+            } else if let Some(target) = bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                payload.insert("bot_id".to_owned(), json!(resolve_peer_id(target, &peers)));
+            }
+            if let Some(schedule_id) = schedule_id {
+                payload.insert("schedule_id".to_owned(), json!(schedule_id));
+            }
+            put_opt_string(&mut payload, "scheduled_at", scheduled_at.as_ref());
+            if let Some(duration_min) = duration_min {
+                payload.insert("duration_min".to_owned(), json!(duration_min));
+            }
+            put_opt_string(&mut payload, "theme", theme.as_ref());
+            if let Some(supersedes_id) = supersedes_id {
+                payload.insert("supersedes_id".to_owned(), json!(supersedes_id));
+            }
+            if let Some(task_id) = task_id {
+                payload.insert("task_id".to_owned(), json!(task_id));
+            }
+            match broker.record_shared_state(&Value::Object(payload)).await {
+                Ok(value) => ActionExecutionResult::success(
+                    format!(
+                        "공용 원장에 '{}' 상태를 기록했습니다.",
+                        clip_chars(topic, 60)
+                    ),
+                    value,
+                ),
+                Err(error) => broker_error("공용 원장 기록", error),
             }
         }
         HubBotAction::UpsertBotSchedule {
@@ -6598,6 +7011,7 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         }),
         "update_bot_schedule_status" => json!({"id": 1, "status": "done"}),
         "delete_bot_schedule" => json!({"id": 1}),
+        "record_shared_state" => json!({"topic": "t", "summary": "s"}),
         "decide_approval" => json!({"approval_id": 1, "decision": "approve"}),
         "register_host_agent" => json!({"host_id": "host-1", "agent_id": "agent-1"}),
         "add_host_cli_bot" => json!({"host_id": "host-1", "alias": "a", "cli": "claude"}),
@@ -10312,11 +10726,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_registry_covers_exactly_51_unique_tools_matching_definitions() {
+    fn tool_registry_covers_exactly_53_unique_tools_matching_definitions() {
         assert_eq!(
             TOOL_REGISTRY.len(),
-            51,
-            "TOOL_REGISTRY must cover exactly 51 tools"
+            53,
+            "TOOL_REGISTRY must cover exactly 53 tools"
         );
         let mut seen = StdHashSet::new();
         for spec in TOOL_REGISTRY {
@@ -10330,8 +10744,8 @@ mod tests {
         let definitions = hubbot_tool_definitions();
         assert_eq!(
             definitions.len(),
-            51,
-            "tool definitions must expose 49 tools"
+            53,
+            "tool definitions must expose 53 tools"
         );
         let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
         let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -10370,7 +10784,7 @@ mod tests {
                 .filter(|s| s.action_kind == kind)
                 .count()
         };
-        assert_eq!(count(ACTION_READ), 27, "ACTION_READ must cover exactly 27");
+        assert_eq!(count(ACTION_READ), 29, "ACTION_READ must cover exactly 29");
         assert_eq!(count(ACTION_SAFE_OUTREACH), 2);
         assert_eq!(count(ACTION_TASK_MUTATION), 5);
         assert_eq!(count(ACTION_PEER_INFRA), 5);
@@ -10385,7 +10799,7 @@ mod tests {
             .iter()
             .filter(|spec| spec.is_read_only_inspection)
             .count();
-        assert_eq!(inspections, 15, "exactly 15 read-only inspections");
+        assert_eq!(inspections, 16, "exactly 16 read-only inspections");
     }
 
     #[test]
@@ -10399,6 +10813,8 @@ mod tests {
             "fleet_health_audit",
             "list_tasks",
             "list_bot_schedules",
+            "list_shared_states",
+            "record_shared_state",
             "list_routines",
             "list_memories",
             "list_pending_approvals",
@@ -10411,7 +10827,7 @@ mod tests {
         .collect();
         assert_eq!(
             base, expected_base,
-            "routine base allowlist must be exact 14"
+            "routine base allowlist must be exact 16"
         );
         assert!(!base.contains("list_background_jobs"));
         assert!(!base.contains("list_host_capabilities"));
@@ -10526,5 +10942,302 @@ mod tests {
             action_preview_lines_with_context(&update_status, &peers, Some(&ctx)).join("\n");
         assert!(plain_status.contains(&iso));
         assert!(kst_status.contains("2026-12-16 09:22 KST"));
+
+        let record_state = HubBotAction::RecordSharedState {
+            topic: "릴리즈".to_owned(),
+            summary: "일정 확정".to_owned(),
+            status: Some("decided".to_owned()),
+            next_action: None,
+            needs_ceo_decision: None,
+            bot_id: Some("openbot-mac-1".to_owned()),
+            schedule_id: None,
+            scheduled_at: Some(iso.clone()),
+            duration_min: Some(60),
+            theme: None,
+            supersedes_id: None,
+            task_id: None,
+        };
+        let plain_ss = action_preview_lines_with_context(&record_state, &peers, None).join("\n");
+        let kst_ss =
+            action_preview_lines_with_context(&record_state, &peers, Some(&ctx)).join("\n");
+        assert!(plain_ss.contains(&iso));
+        assert!(kst_ss.contains("2026-12-16 09:22 KST"));
+    }
+
+    #[test]
+    fn shared_state_tools_parse_validate_policy_and_preflight() {
+        let defs = hubbot_tool_definitions();
+        let list_def = defs
+            .iter()
+            .find(|def| def.name == "list_shared_states")
+            .expect("list_shared_states def");
+        assert_eq!(list_def.parameters["required"], json!([]));
+        let record_def = defs
+            .iter()
+            .find(|def| def.name == "record_shared_state")
+            .expect("record_shared_state def");
+        assert_eq!(
+            record_def.parameters["required"],
+            json!(["topic", "summary"])
+        );
+
+        let parsed_list = parse_tool_call(
+            "list_shared_states",
+            &json!({
+                "active_only": false,
+                "status": "DECIDED",
+                "limit": 200
+            }),
+        )
+        .expect("parse list_shared_states");
+        assert_eq!(
+            parsed_list,
+            HubBotAction::ListSharedStates {
+                active_only: Some(false),
+                bot_id: None,
+                status: Some("decided".to_owned()),
+                topic: None,
+                needs_ceo_decision: None,
+                q: None,
+                limit: Some(50),
+            }
+        );
+        let clamped_low =
+            parse_tool_call("list_shared_states", &json!({"limit": 0})).expect("clamp low limit");
+        if let HubBotAction::ListSharedStates { limit, .. } = clamped_low {
+            assert_eq!(limit, Some(1));
+        } else {
+            panic!("expected ListSharedStates");
+        }
+
+        let peers = peers();
+        assert_eq!(
+            evaluate_action(&parsed_list, &peers, false, false, false, false),
+            DECISION_ALLOW
+        );
+        assert_eq!(
+            evaluate_action(&parsed_list, &peers, true, false, false, false),
+            DECISION_ALLOW
+        );
+        assert!(routine_tool_allowed("list_shared_states", false));
+        assert!(routine_tool_allowed("record_shared_state", false));
+
+        let bad_list_status = HubBotAction::ListSharedStates {
+            active_only: None,
+            bot_id: None,
+            status: Some("invalid".to_owned()),
+            topic: None,
+            needs_ceo_decision: None,
+            q: None,
+            limit: None,
+        };
+        assert_eq!(
+            evaluate_action(&bad_list_status, &peers, false, false, false, false),
+            DECISION_DENY
+        );
+
+        let valid_record = parse_tool_call(
+            "record_shared_state",
+            &json!({
+                "topic": "인프라 결정",
+                "summary": "A1 단독 배포 확정",
+                "next_action": "검증 실행",
+                "needs_ceo_decision": false
+            }),
+        )
+        .expect("parse record_shared_state");
+        assert_eq!(valid_record.primary_target(), None);
+        assert_eq!(
+            evaluate_action(&valid_record, &peers, false, false, false, false),
+            DECISION_ALLOW
+        );
+        assert_eq!(
+            evaluate_action(&valid_record, &peers, true, false, false, false),
+            DECISION_ALLOW
+        );
+
+        let invalid_cases = vec![
+            json!({"topic": "a".repeat(121), "summary": "ok"}),
+            json!({"topic": "ok", "summary": "b".repeat(601)}),
+            json!({"topic": "ok", "summary": "ok", "next_action": "c".repeat(241)}),
+            json!({"topic": "ok", "summary": "ok", "status": "bogus"}),
+            json!({"topic": "ok", "summary": "ok", "scheduled_at": "not-a-timestamp"}),
+            json!({"topic": "ok", "summary": "ok", "duration_min": 10}),
+            json!({"topic": "ok", "summary": "ok", "duration_min": 1441}),
+            json!({"topic": "ok", "summary": "ok", "schedule_id": 0}),
+            json!({"topic": "ok", "summary": "ok", "supersedes_id": -1}),
+            json!({"topic": "ok", "summary": "ok", "task_id": 0}),
+        ];
+        for case in invalid_cases {
+            let action = parse_tool_call("record_shared_state", &case).expect("parses shape");
+            assert_eq!(
+                evaluate_action(&action, &peers, false, false, false, false),
+                DECISION_DENY,
+                "expected deny for {case}"
+            );
+        }
+
+        let ctx = context();
+        let sched_missing_bot = parse_tool_call(
+            "record_shared_state",
+            &json!({
+                "topic": "배포",
+                "summary": "일정 연동",
+                "scheduled_at": "2026-12-16T10:00:00+09:00"
+            }),
+        )
+        .expect("parse missing bot");
+        assert!(action_preflight_error(&sched_missing_bot, &ctx, "human").is_some());
+
+        for bad_target in ["host-1", "human", "hubbot", "unknown-bot"] {
+            let sched_bad_bot = parse_tool_call(
+                "record_shared_state",
+                &json!({
+                    "topic": "배포",
+                    "summary": "일정 연동",
+                    "bot_id": bad_target,
+                    "scheduled_at": "2026-12-16T10:00:00+09:00"
+                }),
+            )
+            .expect("parse bad target bot");
+            assert!(
+                action_preflight_error(&sched_bad_bot, &ctx, "human").is_some(),
+                "expected preflight refusal for {bad_target}"
+            );
+        }
+
+        let sched_valid_bot = parse_tool_call(
+            "record_shared_state",
+            &json!({
+                "topic": "배포",
+                "summary": "일정 연동",
+                "bot_id": "헌터",
+                "scheduled_at": "2026-12-16T10:00:00+09:00"
+            }),
+        )
+        .expect("parse valid display_name bot");
+        assert!(action_preflight_error(&sched_valid_bot, &ctx, "human").is_none());
+
+        let sched_existing_id = parse_tool_call(
+            "record_shared_state",
+            &json!({
+                "topic": "배포",
+                "summary": "기존 일정 연동",
+                "schedule_id": 5,
+                "scheduled_at": "2026-12-16T10:00:00+09:00"
+            }),
+        )
+        .expect("parse existing schedule_id");
+        assert!(action_preflight_error(&sched_existing_id, &ctx, "human").is_none());
+    }
+
+    #[tokio::test]
+    async fn executes_list_and_record_shared_states_with_default_status_and_bot_resolution() {
+        let (client, server) =
+            client_and_server(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", path) if path.starts_with("/api/shared-states") => (
+                        200,
+                        json!({
+                            "states": [{"id": 1, "topic": "배포", "status": "decided"}],
+                            "count": 1
+                        }),
+                    ),
+                    ("POST", "/api/shared-states") => (
+                        201,
+                        json!({
+                            "state": {"id": 2, "topic": "배포", "status": "decided"},
+                            "superseded_count": 0
+                        }),
+                    ),
+                    _ => (404, json!({"ok": false})),
+                },
+            )
+            .await;
+        let ctx = context();
+
+        let list_res = execute_broker_action(
+            &HubBotAction::ListSharedStates {
+                active_only: None,
+                bot_id: Some("헌터".to_owned()),
+                status: Some("decided".to_owned()),
+                topic: Some("배포".to_owned()),
+                needs_ceo_decision: Some(true),
+                q: Some("v0.9".to_owned()),
+                limit: Some(120),
+            },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+        assert!(list_res.ok, "{}", list_res.message);
+
+        let record_default_status = execute_broker_action(
+            &HubBotAction::RecordSharedState {
+                topic: "배포".to_owned(),
+                summary: "v0.9.42 확정".to_owned(),
+                status: None,
+                next_action: Some("모니터링".to_owned()),
+                needs_ceo_decision: Some(false),
+                bot_id: Some("헌터".to_owned()),
+                schedule_id: None,
+                scheduled_at: None,
+                duration_min: None,
+                theme: None,
+                supersedes_id: None,
+                task_id: None,
+            },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+        assert!(
+            record_default_status.ok,
+            "{}",
+            record_default_status.message
+        );
+
+        let blocked_host = execute_broker_action(
+            &HubBotAction::RecordSharedState {
+                topic: "배포".to_owned(),
+                summary: "호스트 일정 차단".to_owned(),
+                status: Some("in_progress".to_owned()),
+                next_action: None,
+                needs_ceo_decision: None,
+                bot_id: Some("host-1".to_owned()),
+                schedule_id: None,
+                scheduled_at: Some("2026-12-16T10:00:00+09:00".to_owned()),
+                duration_min: Some(30),
+                theme: None,
+                supersedes_id: None,
+                task_id: None,
+            },
+            &client,
+            &ctx,
+            "human",
+        )
+        .await;
+        assert!(!blocked_host.ok);
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2, "blocked host must not issue HTTP");
+        assert!(reqs[0].path.contains("active_only=1"), "{}", reqs[0].path);
+        assert!(reqs[0].path.contains("bot_id=bot-1"), "{}", reqs[0].path);
+        assert!(reqs[0].path.contains("status=decided"), "{}", reqs[0].path);
+        assert!(
+            reqs[0].path.contains("needs_ceo_decision=1"),
+            "{}",
+            reqs[0].path
+        );
+        assert!(reqs[0].path.contains("limit=50"), "{}", reqs[0].path);
+
+        let post_body: Value = serde_json::from_str(&reqs[1].body).expect("post body");
+        assert_eq!(post_body["status"], json!("decided"));
+        assert_eq!(post_body["bot_id"], json!("bot-1"));
+        assert_eq!(post_body["topic"], json!("배포"));
+        assert_eq!(post_body["summary"], json!("v0.9.42 확정"));
+        assert_eq!(post_body["next_action"], json!("모니터링"));
     }
 }

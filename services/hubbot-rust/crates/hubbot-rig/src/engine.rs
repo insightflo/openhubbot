@@ -1144,6 +1144,7 @@ fn is_read_only_action(action: &HubBotAction) -> bool {
             | HubBotAction::OpsSelfAudit
             | HubBotAction::ListTasks { .. }
             | HubBotAction::ListBotSchedules { .. }
+            | HubBotAction::ListSharedStates { .. }
             | HubBotAction::ListRoutines
             | HubBotAction::ListMemories
             | HubBotAction::ListPendingApprovals
@@ -1823,6 +1824,279 @@ fn secret_redactor_for_config(config: &HubBotConfig) -> SecretRedactor {
         .filter(|secret| !secret.trim().is_empty())
         .map(str::to_owned),
     )
+}
+
+fn sanitize_capability_text(raw: &str, redactor: &SecretRedactor) -> String {
+    redactor
+        .redact(raw)
+        .replace("```", "")
+        .replace("[선택지]", "(선택지)")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn collect_capability_strings(value: Option<&Value>, redactor: &SecretRedactor) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(text) => {
+                    let clean = sanitize_capability_text(text, redactor);
+                    (!clean.is_empty()).then_some(clean)
+                }
+                Value::Object(map) => {
+                    let method = map
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .map(|s| sanitize_capability_text(s, redactor))
+                        .unwrap_or_default();
+                    let path = map
+                        .get("path")
+                        .or_else(|| map.get("route"))
+                        .or_else(|| map.get("url"))
+                        .and_then(Value::as_str)
+                        .map(|s| sanitize_capability_text(s, redactor))
+                        .unwrap_or_default();
+                    let title = map
+                        .get("title")
+                        .or_else(|| map.get("name"))
+                        .or_else(|| map.get("id"))
+                        .and_then(Value::as_str)
+                        .map(|s| sanitize_capability_text(s, redactor))
+                        .unwrap_or_default();
+                    let desc = map
+                        .get("summary")
+                        .or_else(|| map.get("description"))
+                        .and_then(Value::as_str)
+                        .map(|s| sanitize_capability_text(s, redactor))
+                        .unwrap_or_default();
+                    let route_part = match (method.is_empty(), path.is_empty()) {
+                        (false, false) => format!("{method} {path}"),
+                        (true, false) => path,
+                        _ => String::new(),
+                    };
+                    let head = if !route_part.is_empty() {
+                        route_part
+                    } else {
+                        title
+                    };
+                    match (head.is_empty(), desc.is_empty()) {
+                        (false, false) => Some(format!("{head}: {desc}")),
+                        (false, true) => Some(head),
+                        (true, false) => Some(desc),
+                        (true, true) => None,
+                    }
+                }
+                _ => None,
+            })
+            .collect(),
+        Value::Object(map) => map
+            .iter()
+            .filter_map(|(key, item)| {
+                let clean_key = sanitize_capability_text(key, redactor);
+                if clean_key.is_empty() {
+                    return None;
+                }
+                match item {
+                    Value::Bool(true) => Some(clean_key),
+                    Value::Bool(false) | Value::Null => None,
+                    Value::String(text) => {
+                        let clean_val = sanitize_capability_text(text, redactor);
+                        (!clean_val.is_empty()).then(|| format!("{clean_key}: {clean_val}"))
+                    }
+                    Value::Number(num) => Some(format!("{clean_key}: {num}")),
+                    Value::Array(_) => {
+                        let nested = collect_capability_strings(Some(item), redactor);
+                        (!nested.is_empty()).then(|| format!("{clean_key}: {}", nested.join(", ")))
+                    }
+                    Value::Object(inner) => {
+                        let summary = inner
+                            .get("summary")
+                            .or_else(|| inner.get("description"))
+                            .and_then(Value::as_str)
+                            .map(|s| sanitize_capability_text(s, redactor))
+                            .unwrap_or_default();
+                        if !summary.is_empty() {
+                            Some(format!("{clean_key}: {summary}"))
+                        } else {
+                            Some(clean_key)
+                        }
+                    }
+                }
+            })
+            .collect(),
+        Value::String(text) => {
+            let clean = sanitize_capability_text(text, redactor);
+            if clean.is_empty() {
+                Vec::new()
+            } else {
+                vec![clean]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn format_hub_capabilities_context_block(
+    hub_version: Option<&str>,
+    hub_capabilities: Option<&Value>,
+    redactor: &SecretRedactor,
+) -> String {
+    const MAX_CHARS: usize = 1_500;
+    let raw_version = hub_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| {
+            hub_capabilities
+                .and_then(|caps| caps.get("version").or_else(|| caps.get("hub_version")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        });
+    let version = raw_version
+        .map(|value| sanitize_capability_text(value, redactor))
+        .filter(|value| !value.is_empty());
+
+    let mut body_lines: Vec<String> = Vec::new();
+    if let Some(ver) = &version {
+        let display_ver = if ver.starts_with('v') || ver.starts_with('V') {
+            ver.clone()
+        } else {
+            format!("v{ver}")
+        };
+        body_lines.push(format!("- 허브 버전: {display_ver}"));
+    }
+
+    if let Some(caps) = hub_capabilities {
+        match caps {
+            Value::Null => {}
+            Value::String(text) => {
+                let clean = sanitize_capability_text(text, redactor);
+                if !clean.is_empty() {
+                    body_lines.push(format!("- {clean}"));
+                }
+            }
+            Value::Array(_) => {
+                for item in collect_capability_strings(Some(caps), redactor)
+                    .into_iter()
+                    .take(12)
+                {
+                    body_lines.push(format!("- {item}"));
+                }
+            }
+            Value::Object(map) => {
+                if let Some(summary) = map
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .map(|s| sanitize_capability_text(s, redactor))
+                    .filter(|s| !s.is_empty())
+                {
+                    body_lines.push(format!("- 개요: {summary}"));
+                }
+
+                let mut entry_urls = Vec::new();
+                for key in ["guide_url", "mcp_url"] {
+                    if let Some(url) = map
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(|s| sanitize_capability_text(s, redactor))
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry_urls.push(url);
+                    }
+                }
+                if !entry_urls.is_empty() {
+                    body_lines.push(format!("- 가이드/MCP: {}", entry_urls.join(", ")));
+                }
+
+                let mut routes = Vec::new();
+                for key in [
+                    "peer_direct_routes",
+                    "direct_peer_routes",
+                    "peer_routes",
+                    "routes",
+                    "endpoints",
+                ] {
+                    routes.extend(collect_capability_strings(map.get(key), redactor));
+                }
+                if !routes.is_empty() {
+                    let preview = routes.into_iter().take(10).collect::<Vec<_>>().join(", ");
+                    body_lines.push(format!("- 피어 직접 경로: {preview}"));
+                }
+
+                let mut tools = Vec::new();
+                for key in ["key_tools", "mcp_tools", "tools"] {
+                    tools.extend(collect_capability_strings(map.get(key), redactor));
+                }
+                if !tools.is_empty() {
+                    let preview = tools.into_iter().take(12).collect::<Vec<_>>().join(", ");
+                    body_lines.push(format!("- 주요 피어 도구: {preview}"));
+                }
+
+                let mut features = Vec::new();
+                for key in ["features", "capabilities", "highlights"] {
+                    features.extend(collect_capability_strings(map.get(key), redactor));
+                }
+                for feature in features.into_iter().take(12) {
+                    body_lines.push(format!("- {feature}"));
+                }
+
+                if body_lines.len() <= usize::from(version.is_some()) {
+                    const HANDLED: &[&str] = &[
+                        "version",
+                        "hub_version",
+                        "summary",
+                        "peer_direct_routes",
+                        "direct_peer_routes",
+                        "peer_routes",
+                        "routes",
+                        "endpoints",
+                        "guide_url",
+                        "mcp_url",
+                        "key_tools",
+                        "mcp_tools",
+                        "tools",
+                        "features",
+                        "capabilities",
+                        "highlights",
+                    ];
+                    let mut extra_keys: Vec<&String> = map
+                        .keys()
+                        .filter(|k| !HANDLED.contains(&k.as_str()))
+                        .collect();
+                    extra_keys.sort();
+                    for key in extra_keys.into_iter().take(10) {
+                        let vals = collect_capability_strings(map.get(key), redactor);
+                        if !vals.is_empty() {
+                            let clean_key = sanitize_capability_text(key, redactor);
+                            if !clean_key.is_empty() {
+                                body_lines.push(format!("- {clean_key}: {}", vals.join(", ")));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if body_lines.is_empty() {
+        return String::new();
+    }
+
+    let mut lines = Vec::with_capacity(body_lines.len() + 1);
+    lines.push("[허브 현재 버전 · 지원 기능 (자동 동기화)]".to_owned());
+    lines.extend(body_lines);
+    let joined = lines.join("\n");
+    if joined.chars().count() > MAX_CHARS {
+        clip_chars(&joined, MAX_CHARS - 1)
+    } else {
+        joined
+    }
 }
 
 fn format_shared_states_context_block(
@@ -6372,6 +6646,15 @@ impl HubBotEngine {
             } else {
                 String::new()
             },
+            hub_capabilities_block: if include_long_context_details {
+                format_hub_capabilities_context_block(
+                    context.hub_version.as_deref(),
+                    context.hub_capabilities.as_ref(),
+                    &secret_redactor_for_config(&context.config),
+                )
+            } else {
+                String::new()
+            },
             shared_states_block: if include_long_context_details {
                 let tz = context
                     .effective_user_timezone()
@@ -8571,11 +8854,17 @@ fn build_routine_system_prompt(
 
         let routine_user_tz = context.effective_user_timezone();
         let routine_tz = routine_user_tz.as_deref().unwrap_or("UTC");
-        let shared_states = format_shared_states_context_block(
-            &context.shared_states,
-            routine_tz,
-            &secret_redactor_for_config(&context.config),
+        let redactor = secret_redactor_for_config(&context.config);
+        let hub_capabilities = format_hub_capabilities_context_block(
+            context.hub_version.as_deref(),
+            context.hub_capabilities.as_ref(),
+            &redactor,
         );
+        if !hub_capabilities.trim().is_empty() {
+            sections.push(hub_capabilities);
+        }
+        let shared_states =
+            format_shared_states_context_block(&context.shared_states, routine_tz, &redactor);
         if !shared_states.trim().is_empty() {
             sections.push(shared_states);
         }
@@ -8719,6 +9008,212 @@ mod tests {
         assert!(block.contains("2026-12-16 09:22 KST"));
         assert!(!block.contains(TEST_SECRET));
         assert!(format_shared_states_context_block(&[], "UTC", &redactor).is_empty());
+    }
+
+    #[test]
+    fn hub_capabilities_context_formats_redacts_strips_voice_hazards_and_caps() {
+        let redactor = SecretRedactor::new([TEST_SECRET]);
+        assert!(format_hub_capabilities_context_block(None, None, &redactor).is_empty());
+        assert!(
+            format_hub_capabilities_context_block(Some("   "), Some(&Value::Null), &redactor)
+                .is_empty()
+        );
+
+        let caps = json!({
+            "direct_peer_routes": [
+                "GET /shared-states?active_only=1",
+                "POST /shared-states"
+            ],
+            "key_tools": ["list_shared_states", "record_shared_state"],
+            "features": [
+                format!("공용 원장 동기화 token={TEST_SECRET}"),
+                "```code``` [선택지] 제거 확인"
+            ]
+        });
+        let block = format_hub_capabilities_context_block(Some("0.9.42"), Some(&caps), &redactor);
+        assert!(block.starts_with("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
+        assert!(block.contains("v0.9.42"));
+        assert!(block.contains("GET /shared-states?active_only=1"));
+        assert!(block.contains("list_shared_states"));
+        assert!(!block.contains(TEST_SECRET));
+        assert!(!block.contains("```"));
+        assert!(!block.contains("[선택지]"));
+
+        let huge_caps = json!({
+            "features": (0..20)
+                .map(|idx| format!("기능-{idx}: {}", "가".repeat(200)))
+                .collect::<Vec<_>>()
+        });
+        let capped =
+            format_hub_capabilities_context_block(Some("1.2.3"), Some(&huge_caps), &redactor);
+        assert!(
+            capped.chars().count() <= 1_500,
+            "hub_capabilities_block exceeded 1500 chars: {}",
+            capped.chars().count()
+        );
+    }
+
+    #[test]
+    fn hub_capabilities_context_renders_exact_broker_build_hub_capabilities_shape() {
+        let redactor = SecretRedactor::new([TEST_SECRET]);
+        let caps = json!({
+            "hub_version": "0.8.39",
+            "guide_url": "/guide",
+            "mcp_url": "/mcp",
+            "peer_direct_routes": [
+                "GET /guide?format=md",
+                "GET/POST /shared-states",
+                "GET/POST /schedules",
+                "PATCH /schedules/:id",
+                "GET /bundle/peers_client.py"
+            ],
+            "mcp_tools": [
+                "list_peers",
+                "record_shared_state",
+                "list_shared_states",
+                "list_schedules"
+            ],
+            "features": ["공용 원장 자동 동기화"]
+        });
+
+        let block = format_hub_capabilities_context_block(Some("0.8.39"), Some(&caps), &redactor);
+        assert_eq!(
+            block,
+            format_hub_capabilities_context_block(None, Some(&caps), &redactor)
+        );
+        assert!(block.starts_with("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
+        assert!(block.contains("v0.8.39"));
+        assert!(block.contains("/guide"));
+        assert!(block.contains("/mcp"));
+        assert!(block.contains("GET /guide?format=md"));
+        assert!(block.contains("GET/POST /shared-states"));
+        assert!(block.contains("GET/POST /schedules"));
+        assert!(block.contains("PATCH /schedules/:id"));
+        assert!(block.contains("GET /bundle/peers_client.py"));
+        assert!(block.contains("list_peers"));
+        assert!(block.contains("record_shared_state"));
+        assert!(block.contains("list_shared_states"));
+        assert!(block.contains("list_schedules"));
+        assert!(block.contains("공용 원장 자동 동기화"));
+    }
+
+    #[test]
+    fn hub_capabilities_injected_in_chat_and_routine_only_when_long_context_enabled() {
+        let dir = TestTempDir::new();
+        let engine = HubBotEngine::new(
+            Arc::new(BrokerClient::new("http://127.0.0.1:9999", "tok").expect("broker")),
+            WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool"),
+        );
+        let context = BrokerContext {
+            hub_version: Some("0.9.42".to_owned()),
+            hub_capabilities: Some(json!({
+                "direct_peer_routes": ["GET /shared-states", "POST /shared-states"],
+                "features": ["공용 원장 SSOT 자동 연동"]
+            })),
+            shared_states: vec![json!({
+                "id": 7,
+                "status": "decided",
+                "topic": "릴리즈",
+                "summary": "확정"
+            })],
+            ..BrokerContext::default()
+        };
+
+        let chat_full = engine.build_prompt_with_checkpoint(
+            &context,
+            &[],
+            false,
+            "허브 기능 알려줘",
+            None,
+            0,
+            true,
+            true,
+        );
+        let caps_pos = chat_full
+            .find("[허브 현재 버전 · 지원 기능 (자동 동기화)]\n")
+            .expect("chat prompt must include hub capabilities");
+        let shared_pos = chat_full
+            .find("[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]\n- [#7]")
+            .expect("chat prompt must include shared states");
+        assert!(caps_pos < shared_pos);
+
+        let chat_compact = engine.build_prompt_with_checkpoint(
+            &context,
+            &[],
+            false,
+            "허브 기능 알려줘",
+            None,
+            0,
+            false,
+            false,
+        );
+        assert!(!chat_compact.contains("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
+
+        let meta = RoutineMeta {
+            id: 1,
+            title: "정기 점검".to_owned(),
+            prompt: "상태 확인".to_owned(),
+            trigger: "interval".to_owned(),
+            notify_policy: "changes".to_owned(),
+            allow_bot_outreach: false,
+            last_summary: String::new(),
+        };
+        let routine_full = build_routine_system_prompt(&meta, &context, &[], true);
+        let r_caps_pos = routine_full
+            .find("[허브 현재 버전 · 지원 기능 (자동 동기화)]\n")
+            .expect("routine prompt must include hub capabilities");
+        let r_shared_pos = routine_full
+            .find("[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]\n- [#7]")
+            .expect("routine prompt must include shared states");
+        assert!(r_caps_pos < r_shared_pos);
+
+        let routine_compact = build_routine_system_prompt(&meta, &context, &[], false);
+        assert!(!routine_compact.contains("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
+    }
+
+    #[test]
+    fn format_tool_result_localizes_shared_state_timestamps_to_kst() {
+        let list_result = crate::tools::ActionExecutionResult {
+            ok: true,
+            message: "공용 원장(확정 결정·진척) 1건을 확인했습니다.".to_owned(),
+            data: json!({
+                "states": [{
+                    "id": 3,
+                    "topic": "배포",
+                    "status": "decided",
+                    "summary": "확정",
+                    "created_at": "2026-12-16T00:22:20Z",
+                    "updated_at": "2026-12-16T00:22:20Z"
+                }],
+                "count": 1
+            }),
+        };
+        let formatted_list =
+            format_tool_result_for_llm("list_shared_states", &list_result, "Asia/Seoul");
+        assert!(formatted_list.contains("[list_shared_states]"));
+        assert!(formatted_list.contains("2026-12-16 09:22 KST"));
+
+        let record_result = crate::tools::ActionExecutionResult {
+            ok: true,
+            message: "공용 원장에 '배포' 상태를 기록했습니다.".to_owned(),
+            data: json!({
+                "state": {
+                    "id": 4,
+                    "topic": "배포",
+                    "status": "decided",
+                    "updated_at": "2026-12-16T01:30:00Z"
+                },
+                "synced_schedule": {
+                    "id": 15,
+                    "scheduled_at": "2026-12-16T02:00:00Z"
+                }
+            }),
+        };
+        let formatted_record =
+            format_tool_result_for_llm("record_shared_state", &record_result, "Asia/Seoul");
+        assert!(formatted_record.contains("[record_shared_state]"));
+        assert!(formatted_record.contains("2026-12-16 10:30 KST"));
+        assert!(formatted_record.contains("2026-12-16 11:00 KST"));
     }
 
     fn openai_response_text(text: &str) -> Value {
@@ -11539,6 +12034,15 @@ mod tests {
                 theme: None,
                 from: None,
                 to: None,
+            },
+            HubBotAction::ListSharedStates {
+                active_only: None,
+                bot_id: None,
+                status: None,
+                topic: None,
+                needs_ceo_decision: None,
+                q: None,
+                limit: None,
             },
             HubBotAction::ListRoutines,
             HubBotAction::ListMemories,
@@ -15439,7 +15943,7 @@ mod tests {
 
     #[test]
     fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-        assert_eq!(crate::tools::TOOL_REGISTRY.len(), 51);
+        assert_eq!(crate::tools::TOOL_REGISTRY.len(), 53);
         let mut seen = HashSet::new();
         for spec in crate::tools::TOOL_REGISTRY {
             assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -15472,10 +15976,10 @@ mod tests {
             .iter()
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(def_names, registry_names, "51-tool bidirectional parity");
+        assert_eq!(def_names, registry_names, "53-tool bidirectional parity");
 
         let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
-        assert_eq!(base.len(), 14, "routine base is exactly 14 tools");
+        assert_eq!(base.len(), 16, "routine base is exactly 16 tools");
         let opt_in: HashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
         assert_eq!(
             opt_in.len(),
