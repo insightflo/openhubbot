@@ -7,6 +7,11 @@
 //! orchestrates those primitives into the foreground/background lifecycle.
 
 use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
+use crate::compaction::{
+    TokenCompactionConfig, TokenCompactionOutcome, apply_token_compaction,
+    build_pi_compaction_summary, plan_token_compaction, token_compaction_needed,
+    try_llm_compaction_summary,
+};
 use crate::config::{
     DEFAULT_TEXT_SOFT_DETACH_MS, DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS, DEFAULT_VOICE_SOFT_DETACH_MS,
     chat_work_split_from_env, clamp_soft_detach_ms, text_soft_detach_ms_from_env,
@@ -15,15 +20,20 @@ use crate::config::{
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{DecisionEngine, DecisionMode, DecisionTelemetry, Tier0Intent};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
+use crate::handoff::{
+    AutoHandoffState, AutoHandoffTriggerInput, HANDOFF_TRIGGER_SOFT_DETACH, build_handoff_packet,
+    collect_handoff_entities, default_next_action, unfinished_working_plan_steps,
+};
 use crate::jobs::{
-    BotReportTurnContext, HubBotJobInput, HubBotJobKind, HubBotJobRecord, HubBotJobStatus,
-    JobsError, TurnDigestInput, WorkSessionPool, WorkingPlanWrite, format_job_start_ack,
-    format_jobs_context_block, render_working_plan_block, validate_scope_key,
+    BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
+    HubBotJobRecord, HubBotJobStatus, JobsError, TurnDigestInput, WorkSessionPool,
+    WorkingPlanWrite, format_job_start_ack, format_jobs_context_block, render_working_plan_block,
+    validate_scope_key,
 };
 use crate::llm::{
     HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
-    SharedUsageAccumulator, UsageReceipt, finish_shared_usage, new_shared_usage_accumulator,
-    record_shared_llm_response, record_shared_tool_calls,
+    SharedUsageAccumulator, UsageReceipt, finish_shared_usage, is_context_overflow_llm_error,
+    new_shared_usage_accumulator, record_shared_llm_response, record_shared_tool_calls,
 };
 use crate::redact::SecretRedactor;
 use crate::skills::render_active_skills_section;
@@ -151,6 +161,15 @@ fn scope_key_for_turn_scope(scope: &TurnScope) -> Option<String> {
     }
 }
 
+/// Latest token-compaction observability attached to a scope checkpoint.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScopeCompactionStats {
+    pub compaction_count: u32,
+    pub last_tokens_before: u64,
+    pub last_tokens_after: u64,
+    pub last_summary_preview: String,
+}
+
 /// Immutable context snapshot selected once for one turn.
 ///
 /// `jobs`, bot reports, the work ledger, and scoped history are frozen here so
@@ -165,6 +184,7 @@ pub struct ScopeContextCheckpoint {
     pub history: Vec<LlmMessage>,
     pub working_plan_context: String,
     pub turn_digest_context: String,
+    compaction_stats: ScopeCompactionStats,
 }
 
 impl ScopeContextCheckpoint {
@@ -203,7 +223,35 @@ impl ScopeContextCheckpoint {
             history,
             working_plan_context: String::new(),
             turn_digest_context: String::new(),
+            compaction_stats: ScopeCompactionStats::default(),
         }
+    }
+
+    /// Attach token-compaction observability without changing the frozen
+    /// prompt inputs or the constructor's backward-compatible signature.
+    pub fn with_compaction_stats(mut self, stats: ScopeCompactionStats) -> Self {
+        self.compaction_stats = stats;
+        self
+    }
+
+    /// Read the latest checkpoint compaction observability.
+    pub fn compaction_stats(&self) -> ScopeCompactionStats {
+        self.compaction_stats.clone()
+    }
+
+    /// Record one applied compaction pass and return the updated checkpoint.
+    pub fn record_compaction(
+        mut self,
+        tokens_before: u64,
+        tokens_after: u64,
+        summary_preview: impl Into<String>,
+    ) -> Self {
+        self.compaction_stats.compaction_count =
+            self.compaction_stats.compaction_count.saturating_add(1);
+        self.compaction_stats.last_tokens_before = tokens_before;
+        self.compaction_stats.last_tokens_after = tokens_after;
+        self.compaction_stats.last_summary_preview = summary_preview.into();
+        self
     }
 
     /// Attach sanitized, immutable local-brain context frozen for this turn.
@@ -3582,6 +3630,203 @@ async fn complete_with_transient_retry(
     Ok(response)
 }
 
+/// Successful round completion plus observability for the one forced
+/// compaction that may have preceded an overflow retry.
+struct RoundToolCompletion {
+    response: crate::llm::LlmTurnResponse,
+    overflow_compaction: Option<TokenCompactionOutcome>,
+}
+
+fn persist_token_compaction(
+    pool: &WorkSessionPool,
+    scope_key: Option<&str>,
+    job_id: Option<i64>,
+    round_idx: usize,
+    trigger: &str,
+    outcome: &TokenCompactionOutcome,
+    redactor: &SecretRedactor,
+) {
+    let Some(scope_key) = scope_key else {
+        return;
+    };
+    let input = HubBotCompactionInput {
+        scope_key: scope_key.to_owned(),
+        job_id,
+        round_idx: u32::try_from(round_idx).unwrap_or(u32::MAX),
+        trigger: trigger.to_owned(),
+        tokens_before: outcome.tokens_before,
+        tokens_after: outcome.tokens_after,
+        dropped_messages: u32::try_from(outcome.dropped_messages).unwrap_or(u32::MAX),
+        summary_preview: outcome.summary_preview.clone(),
+    };
+    if let Err(error) = pool.record_token_compaction(&input, redactor) {
+        tracing::warn!(error = %error, trigger, "failed to persist token compaction audit row");
+    }
+}
+
+/// Apply Pi-style token-budget compaction to the live working vector. The
+/// function is intentionally shared by foreground, background, and routine
+/// loops so their wire-safety, redaction, fallback, and persistence contracts
+/// remain identical. No lock is held across the optional LLM-summary await.
+#[allow(clippy::too_many_arguments)]
+async fn compact_messages_for_token_budget(
+    llm: &HubBotLlmClient,
+    messages: &mut Vec<LlmMessage>,
+    base_messages_len: usize,
+    config: &TokenCompactionConfig,
+    cancellation: &CancellationToken,
+    pool: &WorkSessionPool,
+    scope_key: Option<&str>,
+    job_id: Option<i64>,
+    round_idx: usize,
+    trigger: &str,
+    force: bool,
+    redactor: &SecretRedactor,
+    goal: &str,
+) -> Option<TokenCompactionOutcome> {
+    if cancellation.is_cancelled() || (!force && !token_compaction_needed(messages, config)) {
+        return None;
+    }
+    let plan = plan_token_compaction(messages, base_messages_len, config.keep_recent_tokens)?;
+    let dropped = plan.dropped_messages(messages);
+    if dropped.is_empty() {
+        return None;
+    }
+    let llm_summary = if config.llm_summary {
+        try_llm_compaction_summary(llm, &dropped, redactor, cancellation).await
+    } else {
+        None
+    };
+    let summary = LlmMessage::user(build_pi_compaction_summary(
+        &dropped,
+        goal,
+        redactor,
+        llm_summary.as_deref(),
+    ));
+    let outcome = apply_token_compaction(messages, &plan, summary)?;
+    persist_token_compaction(
+        pool, scope_key, job_id, round_idx, trigger, &outcome, redactor,
+    );
+    Some(outcome)
+}
+
+/// Complete one tool round, and on a genuine provider context-overflow error
+/// run exactly one tightened forced-compaction pass and retry the round once.
+/// Rate limits and transient transport errors keep their existing semantics;
+/// the retry does not reset any turn budget or tool-round accounting.
+#[allow(clippy::too_many_arguments)]
+async fn complete_tool_round_with_overflow_retry(
+    llm: &HubBotLlmClient,
+    messages: &mut Vec<LlmMessage>,
+    base_messages_len: usize,
+    tools: &[LlmToolDef],
+    cancellation: &CancellationToken,
+    context_label: &str,
+    usage: Option<&SharedUsageAccumulator>,
+    pool: &WorkSessionPool,
+    scope_key: Option<&str>,
+    job_id: Option<i64>,
+    round_idx: usize,
+    compaction_config: &TokenCompactionConfig,
+    redactor: &SecretRedactor,
+    goal: &str,
+) -> Result<RoundToolCompletion, LlmError> {
+    match complete_with_transient_retry(llm, messages, tools, cancellation, context_label, usage)
+        .await
+    {
+        Ok(response) => {
+            return Ok(RoundToolCompletion {
+                response,
+                overflow_compaction: None,
+            });
+        }
+        Err(error) if cancellation.is_cancelled() || !is_context_overflow_llm_error(&error) => {
+            return Err(error);
+        }
+        Err(error) => {
+            tracing::warn!(
+                context = context_label,
+                round = round_idx + 1,
+                error = %error,
+                "provider context overflow; forcing one tightened compaction and retrying once"
+            );
+        }
+    }
+
+    let tightened = compaction_config.tightened_keep_budget();
+    let overflow_compaction = compact_messages_for_token_budget(
+        llm,
+        messages,
+        base_messages_len,
+        &tightened,
+        cancellation,
+        pool,
+        scope_key,
+        job_id,
+        round_idx,
+        "overflow_retry",
+        true,
+        redactor,
+        goal,
+    )
+    .await;
+    // This second invocation is the one and only overflow retry. It deliberately
+    // bypasses the transient-error wrapper so the overflow path cannot grow
+    // into a nested retry chain; usage accounting stays identical.
+    let response = llm
+        .complete(messages, tools, None, cancellation.clone())
+        .await?;
+    if let Some(usage) = usage {
+        record_shared_llm_response(usage, &response);
+    }
+    Ok(RoundToolCompletion {
+        response,
+        overflow_compaction,
+    })
+}
+
+fn record_soft_detach_handoff(
+    pool: &WorkSessionPool,
+    job_id: i64,
+    goal: &str,
+    max_handoff_depth: u32,
+    redactor: &SecretRedactor,
+) {
+    let scope_key = format!("job:{job_id}");
+    let key_entities = collect_handoff_entities(&[goal.to_owned()]);
+    let packet = build_handoff_packet(
+        goal,
+        &[],
+        vec![format!(
+            "포그라운드 요청을 작업 세션 #{job_id}에서 계속 완료"
+        )],
+        key_entities,
+        "분리된 작업 세션의 현재 실행을 중단하지 않고 최종 결과까지 계속 진행",
+        0,
+        max_handoff_depth,
+        HANDOFF_TRIGGER_SOFT_DETACH,
+        redactor,
+    );
+    let packet_json = serde_json::to_string(&packet)
+        .unwrap_or_else(|_| json!({"markdown": packet.render_markdown()}).to_string());
+    let input = HubBotHandoffInput {
+        scope_key,
+        job_id: Some(job_id),
+        handoff_depth: packet.handoff_depth,
+        trigger: HANDOFF_TRIGGER_SOFT_DETACH.to_owned(),
+        packet_json,
+    };
+    if let Err(error) = pool.record_handoff(&input, redactor) {
+        tracing::warn!(error = %error, job_id, "failed to persist soft-detach handoff lineage");
+    }
+}
+
+fn scope_job_id(scope_key: Option<&str>) -> Option<i64> {
+    scope_key?
+        .strip_prefix("job:")
+        .and_then(|raw| raw.parse::<i64>().ok())
+}
+
 fn format_tool_summary_fallback(summaries: &[String]) -> String {
     let cleaned = summaries
         .iter()
@@ -4507,6 +4752,16 @@ impl HubBotEngine {
                 );
             }
             let mut messages = prompt_assembly.messages;
+            let base_messages_len = messages.len();
+            let routine_goal = if meta.prompt.trim().is_empty() {
+                meta.title.clone()
+            } else {
+                meta.prompt.clone()
+            };
+            let routine_effective_config = active_config.as_ref().unwrap_or(&context.config);
+            let routine_redactor = secret_redactor_for_config(routine_effective_config);
+            let compaction_config = TokenCompactionConfig::from_config(routine_effective_config);
+            let compaction_scope_key = job_id.map(|id| format!("job:{id}"));
 
             let mut budget_ledger = TurnBudgetLedger::routine_default();
             let mut final_text = String::new();
@@ -4520,16 +4775,51 @@ impl HubBotEngine {
                         MAX_OLD_TOOL_RESULT_CHARS,
                     );
                 }
-                let response = complete_with_transient_retry(
+                if let Some(outcome) = compact_messages_for_token_budget(
                     &llm,
-                    &messages,
+                    &mut messages,
+                    base_messages_len,
+                    &compaction_config,
+                    &cancellation,
+                    &self.pool,
+                    compaction_scope_key.as_deref(),
+                    job_id,
+                    round,
+                    "token_budget",
+                    false,
+                    &routine_redactor,
+                    &routine_goal,
+                )
+                .await
+                {
+                    tracing::info!(
+                        routine_id = meta.id,
+                        round = round + 1,
+                        tokens_before = outcome.tokens_before,
+                        tokens_after = outcome.tokens_after,
+                        dropped_messages = outcome.dropped_messages,
+                        "routine token-budget compaction applied"
+                    );
+                }
+                let round_completion = complete_tool_round_with_overflow_retry(
+                    &llm,
+                    &mut messages,
+                    base_messages_len,
                     &routine_tools,
                     &cancellation,
                     "routine-tool-round",
                     Some(&usage),
+                    &self.pool,
+                    compaction_scope_key.as_deref(),
+                    job_id,
+                    round,
+                    &compaction_config,
+                    &routine_redactor,
+                    &routine_goal,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
+                let response = round_completion.response;
 
                 if response.tool_calls.is_empty() {
                     final_text = response.text;
@@ -4911,6 +5201,13 @@ impl HubBotEngine {
                         sender = %request.sender_id,
                         "chat turn offloaded as interactive detached turn"
                     );
+                    record_soft_detach_handoff(
+                        &self.pool,
+                        job.id,
+                        &request.text,
+                        request.config.effective_max_auto_handoff_depth(),
+                        &secret_redactor_for_config(&request.config),
+                    );
                     self.record_chat_turn(&request, &ack);
                     foreground_guard.exit_foreground_turn();
                     return HubBotTurnResponse {
@@ -5003,6 +5300,13 @@ impl HubBotEngine {
                                     turn_id,
                                     sender = %request.sender_id,
                                     "foreground turn soft-detached into work pool"
+                                );
+                                record_soft_detach_handoff(
+                                    &self.pool,
+                                    job.id,
+                                    &request.text,
+                                    request.config.effective_max_auto_handoff_depth(),
+                                    &secret_redactor_for_config(&request.config),
                                 );
                                 Some(job.id)
                             }
@@ -5156,6 +5460,13 @@ impl HubBotEngine {
                     turn_id = previous.turn_id,
                     sender = %request.sender_id,
                     "foreground turn auto-detached into work pool"
+                );
+                record_soft_detach_handoff(
+                    &self.pool,
+                    job.id,
+                    &previous.text,
+                    request.config.effective_max_auto_handoff_depth(),
+                    &secret_redactor_for_config(&request.config),
                 );
             }
             Err(error) => {
@@ -5508,6 +5819,41 @@ impl HubBotEngine {
         out
     }
 
+    /// Re-fetch live broker state for an in-task handoff. This is fail-open:
+    /// a broker/context fetch error keeps the current context rather than
+    /// failing a turn that was otherwise able to continue.
+    async fn refresh_context_for_handoff(
+        &self,
+        request: &HubBotTurnRequest,
+        current: &BrokerContext,
+    ) -> BrokerContext {
+        match self.broker.fetch_context().await {
+            Ok(mut fresh) => {
+                if request.config.canonical_provider() == "none"
+                    && fresh.config.canonical_provider() == "none"
+                {
+                    self.clear_cached_auth_config();
+                } else {
+                    fresh.config = fresh.config.merge_authenticated(&request.config);
+                }
+                if fresh.mode.trim().is_empty() {
+                    fresh.mode = request.mode.clone();
+                }
+                if !request.history.is_empty() {
+                    fresh.recent_messages = request.history.clone();
+                }
+                fresh
+            }
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "handoff context refresh failed; continuing with current broker context"
+                );
+                current.clone()
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn run_foreground_agent_loop(
         &self,
@@ -5519,7 +5865,7 @@ impl HubBotEngine {
         is_unattended_routine: bool,
         usage: SharedUsageAccumulator,
     ) -> TurnExecutionResult {
-        let peers = parse_peer_infos(&context.peers);
+        let mut peers = parse_peer_infos(&context.peers);
         let llm = self
             .build_llm_client(&context.config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
@@ -5538,7 +5884,8 @@ impl HubBotEngine {
                 "mandatory foreground checkpoint text exceeds scope budget; optional context dropped"
             );
         }
-        let base_messages = prompt_assembly.messages;
+        let mut base_messages = prompt_assembly.messages;
+        let mut base_messages_len = base_messages.len();
         let mut messages = base_messages.clone();
 
         let mut pending_confirmation = Vec::<HubBotAction>::new();
@@ -5559,15 +5906,28 @@ impl HubBotEngine {
         let mut active_tools: Vec<LlmToolDef> = tools.clone();
         let mut budget_ledger = TurnBudgetLedger::foreground_default();
         let brain_scope_key = scope_key_for_turn_scope(&checkpoint.scope);
-        let brain_redactor = secret_redactor_for_config(&context.config);
-        let user_tz = context
+        let mut brain_redactor = secret_redactor_for_config(&context.config);
+        let mut user_tz = context
             .effective_user_timezone()
             .unwrap_or_else(|| "UTC".to_owned());
         let mut external_tool_executions = 0_usize;
         let mut external_tool_outcomes: Vec<String> = Vec::new();
         let mut rounds_since_todo_write = 0_usize;
+        let mut active_checkpoint = checkpoint.clone();
+        let mut handoff_state = AutoHandoffState::default();
+        let mut last_compaction_tokens_after: Option<u64> = None;
+        let max_auto_handoff_depth = context.config.effective_max_auto_handoff_depth();
+        let handoff_saturation_count = context.config.effective_handoff_compact_saturation_count();
+        let max_total_rounds = FOREGROUND_MAX_TOOL_ROUNDS
+            .saturating_mul(usize::try_from(max_auto_handoff_depth).unwrap_or(0) + 1)
+            .saturating_add(usize::try_from(max_auto_handoff_depth).unwrap_or(0));
+        let mut segment_round = 0_usize;
 
-        for round in 0..FOREGROUND_MAX_TOOL_ROUNDS {
+        for _total_round in 0..max_total_rounds {
+            if segment_round >= FOREGROUND_MAX_TOOL_ROUNDS {
+                break;
+            }
+            let round = segment_round;
             if cancellation.is_cancelled() {
                 return Err(TurnExecutionError::Cancelled);
             }
@@ -5586,19 +5946,194 @@ impl HubBotEngine {
                 messages.push(LlmMessage::user(reminder));
                 rounds_since_todo_write = 0;
             }
-            let response = complete_with_transient_retry(
+            let compaction_config = TokenCompactionConfig::from_config(&context.config);
+            if let Some(outcome) = compact_messages_for_token_budget(
                 &llm,
-                &messages,
+                &mut messages,
+                base_messages_len,
+                &compaction_config,
+                &cancellation,
+                &self.pool,
+                brain_scope_key.as_deref(),
+                scope_job_id(brain_scope_key.as_deref()),
+                round,
+                "token_budget",
+                false,
+                &brain_redactor,
+                &request.text,
+            )
+            .await
+            {
+                handoff_state.note_compaction();
+                last_compaction_tokens_after = Some(outcome.tokens_after);
+                active_checkpoint = active_checkpoint.record_compaction(
+                    outcome.tokens_before,
+                    outcome.tokens_after,
+                    outcome.summary_preview.clone(),
+                );
+                tracing::info!(
+                    round = round + 1,
+                    tokens_before = outcome.tokens_before,
+                    tokens_after = outcome.tokens_after,
+                    dropped_messages = outcome.dropped_messages,
+                    "foreground token-budget compaction applied"
+                );
+            }
+
+            let open_steps = brain_scope_key
+                .as_deref()
+                .and_then(|scope_key| self.pool.read_working_plan(scope_key).ok().flatten())
+                .map(|plan| unfinished_working_plan_steps(&plan))
+                .unwrap_or_default();
+            let handoff_trigger = handoff_state.select_trigger(AutoHandoffTriggerInput {
+                max_depth: max_auto_handoff_depth,
+                pending_confirmation_open: !pending_confirmation.is_empty(),
+                routine_scope: matches!(active_checkpoint.scope, TurnScope::Routine { .. }),
+                compaction_saturation_count: handoff_saturation_count,
+                last_compaction_tokens_after,
+                compaction_trigger_threshold: compaction_config.trigger_threshold(),
+                zero_based_round: round,
+                max_rounds: FOREGROUND_MAX_TOOL_ROUNDS,
+                open_steps: &open_steps,
+            });
+            if let Some(trigger) = handoff_trigger {
+                let mut completed_evidence = external_tool_outcomes
+                    .iter()
+                    .rev()
+                    .take(6)
+                    .cloned()
+                    .collect::<Vec<_>>();
+                completed_evidence.reverse();
+                for detail in executed_tool_details.iter().rev().take(4) {
+                    if completed_evidence.len() >= 8 {
+                        break;
+                    }
+                    if !completed_evidence.iter().any(|item| item == detail) {
+                        completed_evidence.push(detail.clone());
+                    }
+                }
+                let mut entity_texts = vec![
+                    request.text.clone(),
+                    active_checkpoint.working_plan_context.clone(),
+                    active_checkpoint.turn_digest_context.clone(),
+                ];
+                entity_texts.extend(external_tool_outcomes.iter().cloned());
+                entity_texts.extend(
+                    messages
+                        .iter()
+                        .rev()
+                        .take(10)
+                        .map(|message| message.content.clone()),
+                );
+                let key_entities = collect_handoff_entities(&entity_texts);
+                let next_action = default_next_action(&open_steps);
+                let packet = build_handoff_packet(
+                    &request.text,
+                    &completed_evidence,
+                    open_steps.clone(),
+                    key_entities,
+                    &next_action,
+                    handoff_state.depth.saturating_add(1),
+                    max_auto_handoff_depth,
+                    trigger,
+                    &brain_redactor,
+                );
+                let packet_markdown = packet.render_markdown();
+                let packet_json = serde_json::to_string(&packet)
+                    .unwrap_or_else(|_| json!({"markdown": packet_markdown}).to_string());
+                if let Some(scope_key) = brain_scope_key.as_deref() {
+                    let input = HubBotHandoffInput {
+                        scope_key: scope_key.to_owned(),
+                        job_id: scope_job_id(Some(scope_key)),
+                        handoff_depth: packet.handoff_depth,
+                        trigger: trigger.to_owned(),
+                        packet_json,
+                    };
+                    if let Err(error) = self.pool.record_handoff(&input, &brain_redactor) {
+                        tracing::warn!(error = %error, trigger, "failed to persist auto-handoff audit row");
+                    }
+                }
+
+                let prior_stats = active_checkpoint.compaction_stats();
+                let handoff_scope = active_checkpoint.scope.clone();
+                let history_scope_room = match &handoff_scope {
+                    TurnScope::Foreground { room_id } => Some(room_id.clone()),
+                    _ => None,
+                };
+                *context = self.refresh_context_for_handoff(request, context).await;
+                peers = parse_peer_infos(&context.peers);
+                brain_redactor = secret_redactor_for_config(&context.config);
+                user_tz = context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned());
+                active_checkpoint = self
+                    .capture_scope_checkpoint(
+                        handoff_scope,
+                        context,
+                        history_scope_room.as_deref(),
+                        None,
+                    )
+                    .with_compaction_stats(prior_stats);
+                let prompt_assembly = self.assemble_checkpoint_prompt(
+                    context,
+                    &peers,
+                    request.voice_call,
+                    &request.text,
+                    &packet_markdown,
+                    &active_checkpoint,
+                );
+                base_messages = prompt_assembly.messages;
+                base_messages_len = base_messages.len();
+                messages = base_messages.clone();
+                handoff_state.advance_segment();
+                last_compaction_tokens_after = None;
+                seen_read_calls.clear();
+                seen_read_results.clear();
+                read_only_rounds_completed = 0;
+                rounds_since_todo_write = 0;
+                write_only_phase = false;
+                active_tools = tools.clone();
+                segment_round = 0;
+                tracing::info!(
+                    trigger,
+                    handoff_depth = handoff_state.depth,
+                    "foreground in-task auto-handoff reset the working context"
+                );
+                continue;
+            }
+            segment_round = segment_round.saturating_add(1);
+
+            let round_completion = complete_tool_round_with_overflow_retry(
+                &llm,
+                &mut messages,
+                base_messages_len,
                 &active_tools,
                 &cancellation,
                 "foreground-tool-round",
                 Some(&usage),
+                &self.pool,
+                brain_scope_key.as_deref(),
+                scope_job_id(brain_scope_key.as_deref()),
+                round,
+                &compaction_config,
+                &brain_redactor,
+                &request.text,
             )
             .await
             .map_err(|error| match error {
                 LlmError::Cancelled => TurnExecutionError::Cancelled,
                 other => TurnExecutionError::Engine(EngineError::Llm(other)),
             })?;
+            if let Some(outcome) = round_completion.overflow_compaction {
+                handoff_state.note_compaction();
+                last_compaction_tokens_after = Some(outcome.tokens_after);
+                active_checkpoint = active_checkpoint.record_compaction(
+                    outcome.tokens_before,
+                    outcome.tokens_after,
+                    outcome.summary_preview.clone(),
+                );
+            }
+            let response = round_completion.response;
             let stripped_text = strip_trailing_choice_blocks(&response.text);
             if response.tool_calls.is_empty() {
                 let truncated_fragment =
@@ -7143,6 +7678,52 @@ async fn run_background_job(
     }
 }
 
+fn background_prompt_context(context: &BrokerContext, report_plan_block: &str) -> BrokerContext {
+    let mut system_extra = context.config.system_prompt_extra.clone();
+    if !system_extra.trim().is_empty() {
+        system_extra.push_str("\n\n");
+    }
+    system_extra.push_str(
+        "지금은 무인 백그라운드 작업 세션입니다. 읽기 도구와 create_decision_card를 우선 사용하고, 정책상 허용된 안전 outreach만 수행하세요. 사람 확인 없이 destructive mutation을 시도하지 마세요.",
+    );
+    if !report_plan_block.is_empty() {
+        system_extra.push_str("\n\n");
+        system_extra.push_str(report_plan_block);
+    }
+    let prompt_config = HubBotConfig {
+        system_prompt_extra: system_extra,
+        ..context.config.clone()
+    };
+    BrokerContext {
+        config: prompt_config,
+        ..context.clone()
+    }
+}
+
+/// Fail-open live-context refresh for one in-task background handoff. Cached
+/// runtime credentials are overlaid exactly as they were for the initial
+/// segment, while tasks/peers/config metadata come from the newest fetch.
+async fn refresh_background_context_for_handoff(
+    runtime: &BackgroundRuntime,
+    current: &BrokerContext,
+) -> BrokerContext {
+    match runtime.broker.fetch_context().await {
+        Ok(mut fresh) => {
+            if fresh.config.canonical_provider() != "none" {
+                fresh.config = fresh.config.overlay_cached_credentials(&runtime.config);
+            }
+            fresh
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "background handoff context refresh failed; continuing with current broker context"
+            );
+            current.clone()
+        }
+    }
+}
+
 async fn run_background_job_inner(
     runtime: BackgroundRuntime,
     job: HubBotJobRecord,
@@ -7154,7 +7735,7 @@ async fn run_background_job_inner(
     if cancellation.is_cancelled() {
         return Err("cancelled".to_owned());
     }
-    let context = match runtime.broker.fetch_context().await {
+    let mut context = match runtime.broker.fetch_context().await {
         Ok(mut context) => {
             if context.config.canonical_provider() != "none" {
                 context.config = context.config.overlay_cached_credentials(&runtime.config);
@@ -7166,7 +7747,7 @@ async fn run_background_job_inner(
             ..BrokerContext::default()
         },
     };
-    let peers = parse_peer_infos(&context.peers);
+    let mut peers = parse_peer_infos(&context.peers);
     let llm = match HubBotLlmClient::from_config(&context.config) {
         Ok(client) => client,
         Err(error) => return Err(error.to_string()),
@@ -7223,25 +7804,7 @@ async fn run_background_job_inner(
         }
     }
 
-    let mut system_extra = context.config.system_prompt_extra.clone();
-    if !system_extra.trim().is_empty() {
-        system_extra.push_str("\n\n");
-    }
-    system_extra.push_str(
-        "지금은 무인 백그라운드 작업 세션입니다. 읽기 도구와 create_decision_card를 우선 사용하고, 정책상 허용된 안전 outreach만 수행하세요. 사람 확인 없이 destructive mutation을 시도하지 마세요.",
-    );
-    if !report_plan_block.is_empty() {
-        system_extra.push_str("\n\n");
-        system_extra.push_str(&report_plan_block);
-    }
-    let prompt_config = HubBotConfig {
-        system_prompt_extra: system_extra,
-        ..context.config.clone()
-    };
-    let prompt_context = BrokerContext {
-        config: prompt_config,
-        ..context.clone()
-    };
+    let mut prompt_context = background_prompt_context(&context, &report_plan_block);
     let prompt_engine = HubBotEngine::new(runtime.broker.clone(), runtime.pool.clone());
     let scope = TurnScope::BackgroundJob { job_id: job.id };
     let checkpoint = prompt_engine.capture_scope_checkpoint(
@@ -7270,6 +7833,7 @@ async fn run_background_job_inner(
         );
     }
     let mut base_messages = prompt_assembly.messages;
+    let mut base_messages_len = base_messages.len();
     let mut messages = base_messages.clone();
     let tools = hubbot_tool_definitions();
     let mut final_text = String::new();
@@ -7279,7 +7843,7 @@ async fn run_background_job_inner(
     let mut executed_tool_summaries: Vec<String> = Vec::new();
     let mut actual_tool_executions: usize = 0;
     let brain_scope_key = scope_key_for_turn_scope(&checkpoint.scope);
-    let brain_redactor = secret_redactor_for_config(&context.config);
+    let mut brain_redactor = secret_redactor_for_config(&context.config);
     let mut external_tool_outcomes: Vec<String> = Vec::new();
     let mut rounds_since_todo_write = 0_usize;
     let mut budget_ledger = if report_context.is_some() {
@@ -7290,8 +7854,21 @@ async fn run_background_job_inner(
     let mut needs_truncation_retry = false;
     let mut english_narration_retried = false;
     let mut english_narration_seen = false;
+    let mut active_checkpoint = checkpoint.clone();
+    let mut handoff_state = AutoHandoffState::default();
+    let mut last_compaction_tokens_after: Option<u64> = None;
+    let max_auto_handoff_depth = context.config.effective_max_auto_handoff_depth();
+    let handoff_saturation_count = context.config.effective_handoff_compact_saturation_count();
+    let max_total_rounds = BACKGROUND_JOB_MAX_TOOL_ROUNDS
+        .saturating_mul(usize::try_from(max_auto_handoff_depth).unwrap_or(0) + 1)
+        .saturating_add(usize::try_from(max_auto_handoff_depth).unwrap_or(0));
+    let mut segment_round = 0_usize;
 
-    for round in 0..BACKGROUND_JOB_MAX_TOOL_ROUNDS {
+    for _total_round in 0..max_total_rounds {
+        if segment_round >= BACKGROUND_JOB_MAX_TOOL_ROUNDS {
+            break;
+        }
+        let round = segment_round;
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }
@@ -7325,19 +7902,193 @@ async fn run_background_job_inner(
             rounds_since_todo_write = 0;
         }
 
-        let response = match complete_with_transient_retry(
+        let compaction_config = TokenCompactionConfig::from_config(&context.config);
+        if let Some(outcome) = compact_messages_for_token_budget(
             &llm,
-            &messages,
+            &mut messages,
+            base_messages_len,
+            &compaction_config,
+            &cancellation,
+            &runtime.pool,
+            brain_scope_key.as_deref(),
+            Some(job.id),
+            round,
+            "token_budget",
+            false,
+            &brain_redactor,
+            &job.prompt,
+        )
+        .await
+        {
+            handoff_state.note_compaction();
+            last_compaction_tokens_after = Some(outcome.tokens_after);
+            active_checkpoint = active_checkpoint.record_compaction(
+                outcome.tokens_before,
+                outcome.tokens_after,
+                outcome.summary_preview.clone(),
+            );
+            tracing::info!(
+                round = round + 1,
+                job_id = job.id,
+                tokens_before = outcome.tokens_before,
+                tokens_after = outcome.tokens_after,
+                dropped_messages = outcome.dropped_messages,
+                "background token-budget compaction applied"
+            );
+        }
+
+        let open_steps = brain_scope_key
+            .as_deref()
+            .and_then(|scope_key| runtime.pool.read_working_plan(scope_key).ok().flatten())
+            .map(|plan| unfinished_working_plan_steps(&plan))
+            .unwrap_or_default();
+        let handoff_trigger = handoff_state.select_trigger(AutoHandoffTriggerInput {
+            max_depth: max_auto_handoff_depth,
+            pending_confirmation_open: false,
+            routine_scope: matches!(active_checkpoint.scope, TurnScope::Routine { .. }),
+            compaction_saturation_count: handoff_saturation_count,
+            last_compaction_tokens_after,
+            compaction_trigger_threshold: compaction_config.trigger_threshold(),
+            zero_based_round: round,
+            max_rounds: BACKGROUND_JOB_MAX_TOOL_ROUNDS,
+            open_steps: &open_steps,
+        });
+        if let Some(trigger) = handoff_trigger {
+            let mut completed_evidence = external_tool_outcomes
+                .iter()
+                .rev()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>();
+            completed_evidence.reverse();
+            for detail in executed_tool_details.iter().rev().take(4) {
+                if completed_evidence.len() >= 8 {
+                    break;
+                }
+                if !completed_evidence.iter().any(|item| item == detail) {
+                    completed_evidence.push(detail.clone());
+                }
+            }
+            let mut entity_texts = vec![
+                job.prompt.clone(),
+                active_checkpoint.working_plan_context.clone(),
+                active_checkpoint.turn_digest_context.clone(),
+            ];
+            entity_texts.extend(external_tool_outcomes.iter().cloned());
+            entity_texts.extend(
+                messages
+                    .iter()
+                    .rev()
+                    .take(10)
+                    .map(|message| message.content.clone()),
+            );
+            let key_entities = collect_handoff_entities(&entity_texts);
+            let next_action = default_next_action(&open_steps);
+            let packet = build_handoff_packet(
+                &job.prompt,
+                &completed_evidence,
+                open_steps.clone(),
+                key_entities,
+                &next_action,
+                handoff_state.depth.saturating_add(1),
+                max_auto_handoff_depth,
+                trigger,
+                &brain_redactor,
+            );
+            let packet_markdown = packet.render_markdown();
+            let packet_json = serde_json::to_string(&packet)
+                .unwrap_or_else(|_| json!({"markdown": packet_markdown}).to_string());
+            if let Some(scope_key) = brain_scope_key.as_deref() {
+                let input = HubBotHandoffInput {
+                    scope_key: scope_key.to_owned(),
+                    job_id: Some(job.id),
+                    handoff_depth: packet.handoff_depth,
+                    trigger: trigger.to_owned(),
+                    packet_json,
+                };
+                if let Err(error) = runtime.pool.record_handoff(&input, &brain_redactor) {
+                    tracing::warn!(error = %error, job_id = job.id, trigger, "failed to persist auto-handoff audit row");
+                }
+            }
+
+            let prior_stats = active_checkpoint.compaction_stats();
+            let handoff_scope = active_checkpoint.scope.clone();
+            context = refresh_background_context_for_handoff(&runtime, &context).await;
+            prompt_context = background_prompt_context(&context, &report_plan_block);
+            peers = parse_peer_infos(&context.peers);
+            brain_redactor = secret_redactor_for_config(&context.config);
+            active_checkpoint = prompt_engine
+                .capture_scope_checkpoint(
+                    handoff_scope,
+                    &prompt_context,
+                    job.source_room_id.as_deref(),
+                    Some(&job),
+                )
+                .with_compaction_stats(prior_stats);
+            let handoff_user_message = format!(
+                "백그라운드 작업 #{} 자동 인계
+
+{}",
+                job.id, packet_markdown
+            );
+            let prompt_assembly = prompt_engine.assemble_checkpoint_prompt(
+                &prompt_context,
+                &peers,
+                false,
+                &job.prompt,
+                &handoff_user_message,
+                &active_checkpoint,
+            );
+            base_messages = prompt_assembly.messages;
+            base_messages_len = base_messages.len();
+            messages = base_messages.clone();
+            handoff_state.advance_segment();
+            last_compaction_tokens_after = None;
+            seen_read_calls.clear();
+            seen_read_results.clear();
+            rounds_since_todo_write = 0;
+            segment_round = 0;
+            tracing::info!(
+                trigger,
+                job_id = job.id,
+                handoff_depth = handoff_state.depth,
+                "background in-task auto-handoff reset the working context"
+            );
+            continue;
+        }
+        segment_round = segment_round.saturating_add(1);
+
+        let round_completion = match complete_tool_round_with_overflow_retry(
+            &llm,
+            &mut messages,
+            base_messages_len,
             &tools,
             &cancellation,
             "background-tool-round",
             Some(&usage),
+            &runtime.pool,
+            brain_scope_key.as_deref(),
+            Some(job.id),
+            round,
+            &compaction_config,
+            &brain_redactor,
+            &job.prompt,
         )
         .await
         {
-            Ok(response) => response,
+            Ok(completion) => completion,
             Err(error) => return Err(error.to_string()),
         };
+        if let Some(outcome) = round_completion.overflow_compaction {
+            handoff_state.note_compaction();
+            last_compaction_tokens_after = Some(outcome.tokens_after);
+            active_checkpoint = active_checkpoint.record_compaction(
+                outcome.tokens_before,
+                outcome.tokens_after,
+                outcome.summary_preview.clone(),
+            );
+        }
+        let response = round_completion.response;
         let stripped_text = strip_trailing_choice_blocks(&response.text);
         if response.tool_calls.is_empty() {
             let truncated_fragment =

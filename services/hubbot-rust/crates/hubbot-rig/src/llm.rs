@@ -460,6 +460,40 @@ pub enum LlmError {
     Provider(String),
 }
 
+/// Whether a provider error is a true prompt/context overflow rather than a
+/// rate-limit, quota, timeout, or transport failure. HTTP 429/TPM text is
+/// checked first so shared provider proxies cannot be misclassified merely
+/// because their error envelope mentions the context window.
+pub fn is_context_overflow_llm_error(error: &LlmError) -> bool {
+    let LlmError::Provider(message) = error else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    let rate_limited = lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("tokens per minute")
+        || lower.contains("tpm")
+        || lower.contains("quota");
+    if rate_limited {
+        return false;
+    }
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("prompt too long")
+        || lower.contains("input is too long")
+        || lower.contains("input token count exceeds")
+        || lower.contains("context window")
+        || lower.contains("context length")
+        || lower.contains("http 413")
+        || lower.contains("status 413")
+        || lower.contains("error 413")
+        || lower.contains("code: 413")
+        || lower.contains("code 413")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderKind {
     OpenAiCompatible,
@@ -2037,6 +2071,35 @@ mod tests {
 
     fn openai_client(base_url: String, timeout: Duration) -> HubBotLlmClient {
         HubBotLlmClient::new("openai", "glm-5.3", base_url, API_SECRET, timeout).expect("client")
+    }
+
+    #[test]
+    fn context_overflow_classifier_accepts_overflow_and_rejects_rate_limit() {
+        for message in [
+            "context_length_exceeded: maximum context length is 128000",
+            "This model's maximum context length is 8192 tokens",
+            "prompt is too long: 213432 tokens > 200000",
+            "HTTP 413 payload too large",
+        ] {
+            assert!(
+                is_context_overflow_llm_error(&LlmError::Provider(message.to_owned())),
+                "should classify overflow: {message}"
+            );
+        }
+        for message in [
+            "HTTP 429 rate limit exceeded",
+            "TPM rate limit reached, retry later",
+            "quota exhausted",
+            "internal server error",
+        ] {
+            assert!(
+                !is_context_overflow_llm_error(&LlmError::Provider(message.to_owned())),
+                "should reject non-overflow: {message}"
+            );
+        }
+        assert!(!is_context_overflow_llm_error(&LlmError::Timeout {
+            milliseconds: 1
+        }));
     }
 
     #[tokio::test]

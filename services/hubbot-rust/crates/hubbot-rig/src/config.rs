@@ -51,6 +51,167 @@ pub const MIN_SOFT_DETACH_MS: u64 = 50;
 /// Upper bound for any configured soft-detach threshold.
 pub const MAX_SOFT_DETACH_MS: u64 = 60_000;
 
+/// Default model context window used by token-budget compaction.
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
+/// Default response/workspace reserve subtracted from the context window.
+pub const DEFAULT_COMPACT_RESERVE_TOKENS: u64 = 16_384;
+/// Default token budget retained for the newest uncompressed conversation tail.
+pub const DEFAULT_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
+/// Default maximum depth for in-task automatic handoff resets.
+pub const DEFAULT_MAX_AUTO_HANDOFF_DEPTH: u32 = 2;
+/// Default number of compactions in one segment that saturates the segment.
+pub const DEFAULT_HANDOFF_COMPACT_SATURATION_COUNT: u32 = 2;
+
+pub const MIN_CONTEXT_WINDOW_TOKENS: u64 = 8_000;
+pub const MAX_CONTEXT_WINDOW_TOKENS: u64 = 1_000_000;
+pub const MIN_COMPACT_RESERVE_TOKENS: u64 = 1_024;
+pub const MAX_COMPACT_RESERVE_TOKENS: u64 = 200_000;
+pub const MIN_COMPACT_KEEP_RECENT_TOKENS: u64 = 1_024;
+pub const MAX_COMPACT_KEEP_RECENT_TOKENS: u64 = 200_000;
+pub const MAX_AUTO_HANDOFF_DEPTH_LIMIT: u32 = 3;
+pub const MIN_HANDOFF_COMPACT_SATURATION_COUNT: u32 = 1;
+pub const MAX_HANDOFF_COMPACT_SATURATION_COUNT: u32 = 5;
+
+/// Clamp the configured model context window into the supported range.
+pub fn clamp_context_window_tokens(value: u64) -> u64 {
+    value.clamp(MIN_CONTEXT_WINDOW_TOKENS, MAX_CONTEXT_WINDOW_TOKENS)
+}
+
+/// Clamp the completion/workspace reserve into the supported range.
+pub fn clamp_compact_reserve_tokens(value: u64) -> u64 {
+    value.clamp(MIN_COMPACT_RESERVE_TOKENS, MAX_COMPACT_RESERVE_TOKENS)
+}
+
+/// Clamp the retained recent-context token budget into the supported range.
+pub fn clamp_compact_keep_recent_tokens(value: u64) -> u64 {
+    value.clamp(
+        MIN_COMPACT_KEEP_RECENT_TOKENS,
+        MAX_COMPACT_KEEP_RECENT_TOKENS,
+    )
+}
+
+/// Clamp the automatic handoff depth into the supported range.
+pub fn clamp_max_auto_handoff_depth(value: u32) -> u32 {
+    value.min(MAX_AUTO_HANDOFF_DEPTH_LIMIT)
+}
+
+/// Clamp the compaction-saturation handoff threshold into the supported range.
+pub fn clamp_handoff_compact_saturation_count(value: u32) -> u32 {
+    value.clamp(
+        MIN_HANDOFF_COMPACT_SATURATION_COUNT,
+        MAX_HANDOFF_COMPACT_SATURATION_COUNT,
+    )
+}
+
+fn clamped_u64_from_lookup(
+    get: &impl Fn(&str) -> Option<String>,
+    name: &str,
+    default: u64,
+    clamp: fn(u64) -> u64,
+) -> u64 {
+    get(name)
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(clamp)
+        .unwrap_or(default)
+}
+
+fn bool_from_lookup(get: &impl Fn(&str) -> Option<String>, name: &str) -> Option<bool> {
+    get(name).map(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "on" | "yes"
+        )
+    })
+}
+
+/// Read `HUBBOT_CONTEXT_WINDOW_TOKENS` from a lookup function with clamping.
+pub fn context_window_tokens_from_lookup(get: impl Fn(&str) -> Option<String>) -> u64 {
+    clamped_u64_from_lookup(
+        &get,
+        "HUBBOT_CONTEXT_WINDOW_TOKENS",
+        DEFAULT_CONTEXT_WINDOW_TOKENS,
+        clamp_context_window_tokens,
+    )
+}
+
+/// Read `HUBBOT_COMPACT_RESERVE_TOKENS` from a lookup function with clamping.
+pub fn compact_reserve_tokens_from_lookup(get: impl Fn(&str) -> Option<String>) -> u64 {
+    clamped_u64_from_lookup(
+        &get,
+        "HUBBOT_COMPACT_RESERVE_TOKENS",
+        DEFAULT_COMPACT_RESERVE_TOKENS,
+        clamp_compact_reserve_tokens,
+    )
+}
+
+/// Read `HUBBOT_COMPACT_KEEP_RECENT_TOKENS` from a lookup function with clamping.
+pub fn compact_keep_recent_tokens_from_lookup(get: impl Fn(&str) -> Option<String>) -> u64 {
+    clamped_u64_from_lookup(
+        &get,
+        "HUBBOT_COMPACT_KEEP_RECENT_TOKENS",
+        DEFAULT_COMPACT_KEEP_RECENT_TOKENS,
+        clamp_compact_keep_recent_tokens,
+    )
+}
+
+/// Read `HUBBOT_COMPACT_LLM_SUMMARY` from a lookup function. The deterministic
+/// extractor remains the default; only explicit truthy values enable the
+/// optional model-written summary pass.
+pub fn compact_llm_summary_from_lookup(get: impl Fn(&str) -> Option<String>) -> bool {
+    bool_from_lookup(&get, "HUBBOT_COMPACT_LLM_SUMMARY").unwrap_or(false)
+}
+
+/// Read `HUBBOT_MAX_AUTO_HANDOFF_DEPTH` from a lookup function with clamping.
+pub fn max_auto_handoff_depth_from_lookup(get: impl Fn(&str) -> Option<String>) -> u32 {
+    let value = clamped_u64_from_lookup(
+        &get,
+        "HUBBOT_MAX_AUTO_HANDOFF_DEPTH",
+        u64::from(DEFAULT_MAX_AUTO_HANDOFF_DEPTH),
+        |value| value.min(u64::from(MAX_AUTO_HANDOFF_DEPTH_LIMIT)),
+    );
+    u32::try_from(value).unwrap_or(DEFAULT_MAX_AUTO_HANDOFF_DEPTH)
+}
+
+/// Read `HUBBOT_HANDOFF_COMPACT_SATURATION_COUNT` from a lookup function.
+pub fn handoff_compact_saturation_count_from_lookup(get: impl Fn(&str) -> Option<String>) -> u32 {
+    let value = clamped_u64_from_lookup(
+        &get,
+        "HUBBOT_HANDOFF_COMPACT_SATURATION_COUNT",
+        u64::from(DEFAULT_HANDOFF_COMPACT_SATURATION_COUNT),
+        |value| {
+            value.clamp(
+                u64::from(MIN_HANDOFF_COMPACT_SATURATION_COUNT),
+                u64::from(MAX_HANDOFF_COMPACT_SATURATION_COUNT),
+            )
+        },
+    );
+    u32::try_from(value).unwrap_or(DEFAULT_HANDOFF_COMPACT_SATURATION_COUNT)
+}
+
+fn default_context_window_tokens() -> u64 {
+    context_window_tokens_from_lookup(|name| std::env::var(name).ok())
+}
+
+fn default_compact_reserve_tokens() -> u64 {
+    compact_reserve_tokens_from_lookup(|name| std::env::var(name).ok())
+}
+
+fn default_compact_keep_recent_tokens() -> u64 {
+    compact_keep_recent_tokens_from_lookup(|name| std::env::var(name).ok())
+}
+
+fn default_compact_llm_summary() -> bool {
+    compact_llm_summary_from_lookup(|name| std::env::var(name).ok())
+}
+
+fn default_max_auto_handoff_depth() -> u32 {
+    max_auto_handoff_depth_from_lookup(|name| std::env::var(name).ok())
+}
+
+fn default_handoff_compact_saturation_count() -> u32 {
+    handoff_compact_saturation_count_from_lookup(|name| std::env::var(name).ok())
+}
+
 /// Generous per-LLM-request HTTP timeout for voice calls. A slow reasoning
 /// or tool round must never be severed mid-flight by the old 30s clamp.
 pub const DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS: u64 = 90_000;
@@ -188,6 +349,18 @@ pub struct HubBotConfig {
     pub decision_confidence_threshold: f64,
     #[serde(default = "default_decision_threshold")]
     pub decision_threshold: f64,
+    #[serde(default = "default_context_window_tokens")]
+    pub context_window_tokens: u64,
+    #[serde(default = "default_compact_reserve_tokens")]
+    pub compact_reserve_tokens: u64,
+    #[serde(default = "default_compact_keep_recent_tokens")]
+    pub compact_keep_recent_tokens: u64,
+    #[serde(default = "default_compact_llm_summary")]
+    pub compact_llm_summary: bool,
+    #[serde(default = "default_max_auto_handoff_depth")]
+    pub max_auto_handoff_depth: u32,
+    #[serde(default = "default_handoff_compact_saturation_count")]
+    pub handoff_compact_saturation_count: u32,
     #[serde(default = "default_voice_call_timeout_ms")]
     pub voice_call_timeout_ms: u64,
 }
@@ -219,6 +392,67 @@ impl HubBotConfig {
     /// Whether the watchdog is enabled after considering both field names.
     pub fn effective_watchdog_enabled(&self) -> bool {
         self.watchdog_enabled && self.proactive_watchdog
+    }
+
+    /// Effective context window after environment override and safety clamping.
+    pub fn effective_context_window_tokens(&self) -> u64 {
+        std::env::var("HUBBOT_CONTEXT_WINDOW_TOKENS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(self.context_window_tokens)
+            .clamp(MIN_CONTEXT_WINDOW_TOKENS, MAX_CONTEXT_WINDOW_TOKENS)
+    }
+
+    /// Effective reserve token budget after environment override and clamping.
+    pub fn effective_compact_reserve_tokens(&self) -> u64 {
+        std::env::var("HUBBOT_COMPACT_RESERVE_TOKENS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(self.compact_reserve_tokens)
+            .clamp(MIN_COMPACT_RESERVE_TOKENS, MAX_COMPACT_RESERVE_TOKENS)
+    }
+
+    /// Effective retained-tail budget after environment override and clamping.
+    pub fn effective_compact_keep_recent_tokens(&self) -> u64 {
+        std::env::var("HUBBOT_COMPACT_KEEP_RECENT_TOKENS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(self.compact_keep_recent_tokens)
+            .clamp(
+                MIN_COMPACT_KEEP_RECENT_TOKENS,
+                MAX_COMPACT_KEEP_RECENT_TOKENS,
+            )
+    }
+
+    /// Whether the optional LLM-written compaction summary is enabled.
+    pub fn effective_compact_llm_summary(&self) -> bool {
+        std::env::var("HUBBOT_COMPACT_LLM_SUMMARY")
+            .ok()
+            .map(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "on" | "yes"
+                )
+            })
+            .unwrap_or(self.compact_llm_summary)
+    }
+
+    /// Effective maximum automatic handoff depth after environment override.
+    pub fn effective_max_auto_handoff_depth(&self) -> u32 {
+        let value = std::env::var("HUBBOT_MAX_AUTO_HANDOFF_DEPTH")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(self.max_auto_handoff_depth);
+        clamp_max_auto_handoff_depth(value)
+    }
+
+    /// Effective compaction-saturation threshold after environment override.
+    pub fn effective_handoff_compact_saturation_count(&self) -> u32 {
+        let value = std::env::var("HUBBOT_HANDOFF_COMPACT_SATURATION_COUNT")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(self.handoff_compact_saturation_count);
+        clamp_handoff_compact_saturation_count(value)
     }
 
     /// Merge an authenticated turn configuration onto this (potentially
