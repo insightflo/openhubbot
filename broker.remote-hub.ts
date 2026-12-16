@@ -3057,6 +3057,15 @@ ensureHubBotRoutinesSchema(db);
 const hubBotRoutines = new HubBotRoutinesStore(db);
 
 const hubBotHostObject: HubBotHost = {
+  listSharedStates(filters?: Record<string, unknown>) {
+    return listSharedStates(filters ?? {}).states;
+  },
+  getHubCapabilities() {
+    return buildHubCapabilities();
+  },
+  recordSharedState(input) {
+    return recordSharedState(input);
+  },
   listPeers(): HubBotPeerView[] {
     return buildHubBotPeerViews(dashboardPeers() as unknown as Array<Record<string, unknown>>);
   },
@@ -5474,6 +5483,26 @@ function hubBotInternalHubSettings(): {
   };
 }
 
+function buildHubCapabilities(): Record<string, unknown> {
+  return {
+    hub_version: HUB_VERSION,
+    guide_url: "/guide",
+    mcp_url: "/mcp",
+    peer_direct_routes: HUB_PEER_DIRECT_ROUTES,
+    mcp_tools: HUB_MCP_TOOLS,
+    features: [
+      "shared_states와 bot_schedules를 자동 동기화하는 공용 SSOT 원장",
+      "Dashboard Schedule Tab(#schedLedgerStrip)에서 통합 일정 확인",
+      "비-/api 피어 직접 경로와 표준 User-Agent 지원",
+      "HubBot의 전체 방 읽기 전용 접근 및 CEO inbox(/api/inbox)",
+      "일정 깨우기 상관관계 연결 및 중복 제거",
+    ],
+  };
+}
+
+const HUB_PEER_DIRECT_ROUTES = ["GET /guide?format=md", "GET/POST /shared-states", "GET/POST /schedules", "PATCH /schedules/:id", "GET /bundle/peers_client.py"];
+const HUB_MCP_TOOLS = ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "list_schedules", "request_approval"];
+
 function buildHubBotInternalContext(): Record<string, unknown> {
   const config = loadHubBotConfig(hubBotSettingStore);
   // Dossier rows (dossier/fact) are serialized exactly once, under `dossiers` —
@@ -5497,6 +5526,8 @@ function buildHubBotInternalContext(): Record<string, unknown> {
   }));
   const publicConfig = publicHubBotConfig(hubBotSettingStore);
   return {
+    hub_version: HUB_VERSION,
+    hub_capabilities: buildHubCapabilities(),
     config: {
       ...publicConfig,
       user_timezone: config.user_timezone,
@@ -7764,9 +7795,10 @@ function patchSharedState(id: number, patch: Record<string, unknown>): SharedSta
 
 function buildHubOnboardingGuide(publicOrigin: string): Record<string, unknown> {
   const origin = publicOrigin.replace(/\/+$/, "");
+  const caps = buildHubCapabilities();
   const summary = "Discover peer routes at GET /guide?format=md and /mcp. Use GET /shared-states?active_only=1 to review active work, POST /shared-states or POST /record-shared-state to record progress, POST /list-shared-states to list through RPC, and GET /bundle/peers_client.py to download the client. record_shared_state automatically syncs scheduled work into the unified Schedule shown in the dashboard Schedule Tab.";
-  const markdown = `# Peers Bridge shared-state guide\n\nHub: ${origin}\nMCP: ${origin}/mcp\nGuide: ${origin}/guide\n\nPeer direct endpoints (authenticated with the hub Bearer token):\n- GET /guide?format=md\n- GET /shared-states?active_only=1\n- POST /shared-states\n- GET/POST /schedules; PATCH /schedules/:id\n- POST /record-shared-state\n- POST /list-shared-states\n- GET /bundle/peers_client.py\n\n1. Initialize MCP and call tools/list to discover current tools.\n2. Call list_peers and list_shared_states before planning work.\n3. Call record_shared_state whenever progress, a decision, or status changes; scheduled_at automatically links it to the unified Schedule shown in the dashboard Schedule Tab.\n4. Read or update schedules with GET/POST /schedules and PATCH /schedules/:id.\n5. Use list_rooms and send_message to coordinate; request_approval for human decisions.\n\nShared-state statuses: in_progress, decided, blocked, done, dropped.`;
-  return { version: HUB_VERSION, guide_url: "/guide", mcp_url: "/mcp", key_tools: ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "request_approval"], summary, markdown };
+  const markdown = `# Peers Bridge shared-state guide\n\nHub: ${origin}\nMCP: ${origin}${caps.mcp_url}\nGuide: ${origin}${caps.guide_url}\n\nPeer direct endpoints (authenticated with the hub Bearer token):\n${(caps.peer_direct_routes as string[]).map((route) => `- ${route}`).join("\n")}\n- GET /shared-states?active_only=1\n- POST /record-shared-state\n- POST /list-shared-states\n\n1. Initialize MCP and call tools/list to discover current tools.\n2. Call list_peers and list_shared_states before planning work.\n3. Call record_shared_state whenever progress, a decision, or status changes; scheduled_at automatically links it to the unified Schedule shown in the dashboard Schedule Tab.\n4. Read or update schedules with GET/POST /schedules and PATCH /schedules/:id.\n5. Use list_rooms and send_message to coordinate; request_approval for human decisions.\n\nShared-state statuses: in_progress, decided, blocked, done, dropped.`;
+  return { version: caps.hub_version, guide_url: caps.guide_url, mcp_url: caps.mcp_url, key_tools: [...caps.mcp_tools as string[]], summary, markdown };
 }
 
 function compactInternalSharedStates(): Array<Record<string, unknown>> {

@@ -647,7 +647,9 @@ export interface HubBotHistoryMessage {
 export interface HubBotSharedStateSummary { id?: number | string; topic?: string; bot_id?: string; bot_alias?: string; status?: string; summary?: string; next_action?: string; needs_ceo_decision?: boolean | number; schedule_id?: number | null; updated_at?: string; }
 
 export interface HubBotHost {
-  listSharedStates?(): HubBotSharedStateSummary[];
+  listSharedStates?(filters?: Record<string, unknown>): HubBotSharedStateSummary[];
+  getHubCapabilities?(): Record<string, unknown> | null;
+  recordSharedState?(input: Record<string, unknown>): Record<string, unknown>;
   listPeers(): HubBotPeerView[];
   listTasks(): HubBotTaskInfo[];
   listPendingApprovals(limit?: number): HubBotApprovalInfo[];
@@ -971,6 +973,8 @@ export type HubBotAction =
   | { type: "clear_unanswered"; bot_id?: string | null; all?: boolean }
   | { type: "save_shared_memory"; title: string; rule: string; scope?: string; tags?: string[] }
   | { type: "list_shared_memories" }
+  | { type: "list_shared_states"; active_only?: boolean; bot_id?: string; topic?: string; status?: string; needs_ceo_decision?: boolean; q?: string; limit?: number }
+  | { type: "record_shared_state"; topic: string; summary: string; bot_id?: string; status?: string; scheduled_at?: string; duration_min?: number; next_action?: string; needs_ceo_decision?: boolean; theme?: string; schedule_id?: number; task_id?: number; supersedes_id?: number }
   | { type: "delete_shared_memory"; memory_id: number }
   | { type: "plan_mission"; goal: string; title?: string; auto_plan?: boolean; steps?: unknown[] }
   | { type: "launch_mission"; mission_id: number; mission_title?: string; step_count?: number }
@@ -1080,6 +1084,7 @@ export type HubBotAction =
   | { type: "decide_approval"; approval_id: number; decision: "approve" | "reject" | "revise"; note?: string | null };
 
 const READ_ACTIONS = new Set([
+  "list_shared_states",
   "get_fleet_status",
   "list_tasks",
   "list_pending_approvals",
@@ -1101,6 +1106,7 @@ const READ_ACTIONS = new Set([
 ]);
 
 const MUTATING_ACTIONS = new Set([
+  "record_shared_state",
   "create_and_assign_task",
   "reassign_task",
   "send_message_to_bot",
@@ -1166,7 +1172,7 @@ export function evaluateHubBotAction(
   if (READ_ACTIONS.has(action.type)) return "allow";
   if (!MUTATING_ACTIONS.has(action.type)) return "deny";
   const target = botTargetOf(action);
-  if (target) {
+  if (target && action.type !== "record_shared_state") {
     if (target === HUBBOT_ID) return "deny";
     if (host) {
       const peer = host.listPeers().find((entry) => entry.id === target);
@@ -1200,6 +1206,17 @@ export function evaluateHubBotAction(
       if (!task || task.status !== "done") return "deny";
     }
   }
+  if (action.type === "record_shared_state") {
+    if (!action.topic.trim() || action.topic.trim().length > 120 || !action.summary.trim() || action.summary.trim().length > 600) return "deny";
+    if (action.status !== undefined && !["in_progress", "decided", "blocked", "done", "dropped"].includes(action.status)) return "deny";
+    if (action.scheduled_at !== undefined && !isValidHubBotScheduleTimestamp(action.scheduled_at)) return "deny";
+    if (action.duration_min !== undefined && !isValidHubBotScheduleDuration(action.duration_min)) return "deny";
+    if (action.next_action !== undefined && (typeof action.next_action !== "string" || action.next_action.length > 240)) return "deny";
+    for (const id of [action.schedule_id, action.task_id, action.supersedes_id]) {
+      if (id !== undefined && (!Number.isInteger(id) || id <= 0)) return "deny";
+    }
+  }
+  if (action.type === "list_shared_states" && action.limit !== undefined && (!Number.isInteger(action.limit) || action.limit < 1 || action.limit > 50)) return "deny";
   if (action.type === "save_shared_memory" && (!action.title?.trim() || !action.rule?.trim())) return "deny";
   if (action.type === "delete_shared_memory" && (!Number.isInteger(action.memory_id) || action.memory_id <= 0)) return "deny";
   if (action.type === "plan_mission" && !action.goal?.trim()) return "deny";
@@ -1264,7 +1281,7 @@ export function evaluateHubBotAction(
     if (!["approve", "reject", "revise"].includes(action.decision)) return "deny";
     if (action.decision === "revise" && !(action.note ?? "").trim()) return "deny";
   }
-  if (confirmBeforeAction && !confirmed) return "require_confirmation";
+  if (confirmBeforeAction && !confirmed && action.type !== "create_decision_card" && action.type !== "record_shared_state") return "require_confirmation";
   return "allow";
 }
 
@@ -1368,6 +1385,7 @@ export interface HubBotSystemPromptInput {
   systemPromptExtra?: string;
   currentTime?: { formatted: string; timezone: string };
   sharedStates?: readonly HubBotSharedStateSummary[];
+  hubCapabilities?: Record<string, unknown> | null;
 }
 
 /**
@@ -1419,6 +1437,7 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
     buildHubBotCoreOpsPrompt(),
     "",
     buildDefaultOperatingGuidelinesPrompt(),
+    ...(input.hubCapabilities ? ["", formatHubCapabilitiesContextBlock(input.hubCapabilities)] : []),
     ...(input.sharedStates?.length ? ["", formatSharedStatesContextBlock(input.sharedStates, input.currentTime?.timezone || "UTC")] : []),
     ...(activeMemories ? ["", activeMemories] : []),
     ...(skillSection ? ["", skillSection] : []),
@@ -1467,6 +1486,20 @@ export function formatIsoInUserTimeZone(raw: string, tzName = "UTC"): string {
   } catch {
     return raw;
   }
+}
+
+export function formatHubCapabilitiesContextBlock(caps: Record<string, unknown> | null | undefined): string {
+  if (!caps || typeof caps !== "object") return "";
+  const safe = {
+    hub_version: typeof caps.hub_version === "string" ? caps.hub_version : "",
+    guide_url: typeof caps.guide_url === "string" ? caps.guide_url : "/guide",
+    mcp_url: typeof caps.mcp_url === "string" ? caps.mcp_url : "/mcp",
+    peer_direct_routes: Array.isArray(caps.peer_direct_routes) ? caps.peer_direct_routes.filter((v): v is string => typeof v === "string").slice(0, 8) : [],
+    mcp_tools: Array.isArray(caps.mcp_tools) ? caps.mcp_tools.filter((v): v is string => typeof v === "string").slice(0, 12) : [],
+    features: Array.isArray(caps.features) ? caps.features.filter((v): v is string => typeof v === "string").slice(0, 5).map((v) => clip(redactSecrets(v), 180)) : [],
+  };
+  const block = `[허브 현재 버전 · 지원 기능 (자동 동기화)]\n${redactSecrets(JSON.stringify(safe))}`;
+  return block.slice(0, 1500);
 }
 
 export function formatSharedStatesContextBlock(states: readonly HubBotSharedStateSummary[], tzName = "UTC"): string {
@@ -1681,6 +1714,12 @@ export const HUBBOT_TOOLS: readonly HubBotToolSpec[] = [
     name: "list_shared_memories",
     description: "저장된 공유 운영 규칙(기억 카드) 목록을 조회합니다.",
     parameters: { type: "object", properties: {}, additionalProperties: false },
+  },
+  { name: "list_shared_states", description: "공용 SSOT 진행 원장을 조회합니다.", parameters: { type: "object", properties: { active_only: { type: "boolean" }, bot_id: { type: "string" }, topic: { type: "string" }, status: { type: "string" }, needs_ceo_decision: { type: "boolean" }, q: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 50 } }, additionalProperties: false } },
+  {
+    name: "record_shared_state",
+    description: "내부 공용 SSOT 진행 원장에 기록합니다. 일정 연동은 자동 처리됩니다.",
+    parameters: { type: "object", properties: { topic: { type: "string" }, summary: { type: "string" }, bot_id: { type: "string" }, status: { type: "string", enum: ["in_progress", "decided", "blocked", "done", "dropped"] }, scheduled_at: { type: "string" }, duration_min: { type: "number" }, next_action: { type: "string", maxLength: 240 }, needs_ceo_decision: { type: "boolean" }, theme: { type: "string" }, schedule_id: { type: "integer", minimum: 1 }, task_id: { type: "integer", minimum: 1 }, supersedes_id: { type: "integer", minimum: 1 } }, required: ["topic", "summary"], additionalProperties: false },
   },
   {
     name: "delete_shared_memory",
@@ -2123,6 +2162,29 @@ function actionFromToolCall(name: string, rawArguments: string): HubBotAction | 
       tags: Array.isArray(args.tags) ? args.tags.filter((tag): tag is string => typeof tag === "string") : [],
     };
     case "list_shared_memories": return { type: "list_shared_memories" };
+    case "list_shared_states": return {
+      type: "list_shared_states",
+      ...(typeof args.active_only === "boolean" ? { active_only: args.active_only } : {}),
+      ...(str("bot_id") ? { bot_id: str("bot_id") } : {}),
+      ...(str("topic") ? { topic: str("topic") } : {}),
+      ...(str("status") ? { status: str("status") } : {}),
+      ...(typeof args.needs_ceo_decision === "boolean" ? { needs_ceo_decision: args.needs_ceo_decision } : {}),
+      ...(str("q") ? { q: str("q") } : {}),
+      ...(args.limit !== undefined ? { limit: num("limit") } : {}),
+    };
+    case "record_shared_state": return {
+      type: "record_shared_state", topic: str("topic"), summary: str("summary"),
+      ...(str("bot_id") ? { bot_id: str("bot_id") } : {}),
+      ...(str("status") ? { status: str("status") } : {}),
+      ...(str("scheduled_at") ? { scheduled_at: str("scheduled_at") } : {}),
+      ...(args.duration_min !== undefined ? { duration_min: num("duration_min") } : {}),
+      ...(typeof args.next_action === "string" ? { next_action: args.next_action.trim() } : {}),
+      ...(typeof args.needs_ceo_decision === "boolean" ? { needs_ceo_decision: args.needs_ceo_decision } : {}),
+      ...(str("theme") ? { theme: str("theme") } : {}),
+      ...(args.schedule_id !== undefined ? { schedule_id: num("schedule_id") } : {}),
+      ...(args.task_id !== undefined ? { task_id: num("task_id") } : {}),
+      ...(args.supersedes_id !== undefined ? { supersedes_id: num("supersedes_id") } : {}),
+    };
     case "delete_shared_memory": return { type: "delete_shared_memory", memory_id: num("memory_id") };
     case "plan_mission": return {
       type: "plan_mission",
@@ -3081,6 +3143,8 @@ export interface HubBotDecisionRuntime {
 }
 
 const HUBBOT_TOOL_PROGRESS_LABELS: Record<string, string> = {
+  list_shared_states: "공유 진행 원장 확인 중…",
+  record_shared_state: "공유 진행 원장 기록 중…",
   list_peers: "봇 현황 확인 중…",
   get_status: "봇 현황 확인 중…",
   send_message: "봇에게 작업 전달 중…",
@@ -3122,6 +3186,8 @@ export const HUBBOT_ROUTINE_MAX_OUTREACH = 3;
 
 /** Read tools an unattended routine tick may execute without confirmation. */
 export const HUBBOT_ROUTINE_READ_TOOLS: readonly string[] = Object.freeze([
+  "list_shared_states",
+  "record_shared_state",
   "get_fleet_status",
   "list_tasks",
   "list_pending_approvals",
@@ -3406,6 +3472,9 @@ export class HubBotEngine {
     }
     let sharedStates: HubBotSharedStateSummary[] = [];
     try { sharedStates = this.host.listSharedStates?.() ?? []; } catch { sharedStates = []; }
+    let capabilities: Record<string, unknown> | null = null;
+    try { capabilities = this.host.getHubCapabilities?.() ?? null; } catch { capabilities = null; }
+    const capabilitiesBlock = formatHubCapabilitiesContextBlock(capabilities);
     const sharedStatesBlock = formatSharedStatesContextBlock(sharedStates, tzName);
     return [
       "당신은 peers 브릿지 허브의 내장 운영 비서 '허브봇'입니다.",
@@ -3417,6 +3486,7 @@ export class HubBotEngine {
       `• 최근 실행 요약: ${routine.last_summary ? clip(routine.last_summary, 400) : "없음"}`,
       "",
       buildHubBotCoreOpsPrompt(),
+      ...(capabilitiesBlock ? ["", capabilitiesBlock] : []),
       ...(sharedStatesBlock ? ["", sharedStatesBlock] : []),
       ...(activeMemories ? ["", activeMemories] : []),
       "",
@@ -4384,6 +4454,8 @@ export class HubBotEngine {
       case "plan_mission": return `미션 계획: "${clip(action.goal, 80)}"`;
       case "launch_mission": return `미션 #${action.mission_id} 실행`;
       case "list_shared_memories": return "공유 규칙 목록";
+      case "list_shared_states": return "공유 진행 원장";
+      case "record_shared_state": return `공유 진행 기록: ${clip(action.topic, 60)}`;
       case "list_missions": return "미션 현황";
       case "run_dream_cycle": return action.dry_run ? "Dreaming 미리보기" : "Dreaming 기억 통합";
       case "diagnose_stuck_task": return "막힌 작업 원인 진단";
@@ -4467,6 +4539,22 @@ export class HubBotEngine {
         });
       case "list_shared_memories":
         return await this.host.listSharedMemories();
+      case "list_shared_states": {
+        const { type: _type, ...filters } = action;
+        try {
+          const nonEmptyFilters = Object.keys(filters).length ? filters : undefined;
+          return { ok: true, message: JSON.stringify(this.host.listSharedStates?.(nonEmptyFilters) ?? []) };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : String(err) };
+        }
+      }
+      case "record_shared_state":
+        if (!this.host.recordSharedState) return { ok: false, message: "공유 진행 원장을 사용할 수 없습니다." };
+        try {
+          return { ok: true, message: JSON.stringify(this.host.recordSharedState({ ...action, bot_id: action.bot_id?.trim() || "hub" })) };
+        } catch (err) {
+          return { ok: false, message: err instanceof Error ? err.message : String(err) };
+        }
       case "delete_shared_memory":
         return await this.host.deleteSharedMemory({ memory_id: action.memory_id });
       case "plan_mission":
@@ -4756,6 +4844,7 @@ export class HubBotEngine {
       }
       return "⛔ 업무를 수정할 수 없습니다. 상태·우선순위·마감기한 값을 확인해 주세요.";
     }
+    if (action.type === "record_shared_state") return "⛔ 공유 진행 기록의 주제·요약·일정 값을 확인해 주세요.";
     if (action.type === "create_room") return "⛔ 방 이름과 최소 1명 이상의 멤버가 필요합니다.";
     if (action.type === "decide_approval") {
       if (action.decision === "revise" && !(action.note ?? "").trim()) {
@@ -5158,6 +5247,8 @@ export class HubBotEngine {
     }
     let sharedStates: HubBotSharedStateSummary[] = [];
     try { sharedStates = this.host.listSharedStates?.() ?? []; } catch { sharedStates = []; }
+    let hubCapabilities: Record<string, unknown> | null = null;
+    try { hubCapabilities = this.host.getHubCapabilities?.() ?? null; } catch { hubCapabilities = null; }
     return buildHubBotSystemPrompt({
       voiceCall,
       fleetSummary: this.fleetSummaryLine(),
@@ -5168,6 +5259,7 @@ export class HubBotEngine {
       systemPromptExtra: config.system_prompt_extra,
       currentTime: buildHubBotCurrentTimeContext(resolveHubBotUserTimeZone(config.user_timezone)),
       sharedStates,
+      hubCapabilities,
     });
   }
 
