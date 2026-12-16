@@ -21,9 +21,11 @@ import { createHash } from "node:crypto";
 import type { HubBotSettingStore } from "./hubbot_auth";
 import {
   isDefaultSharedMemory,
+  isMemoryEligibleForPeerDelivery,
   isOperationalRuleMemory,
   parseMemoryKind,
   type HubBotMemoryKind,
+  type MemoryDeliveryFilterOptions,
   type SharedMemoryCard,
 } from "./hubbot_ops";
 
@@ -600,12 +602,21 @@ export class HubBotSkillsManager {
    * expand the candidate set. Superseded cards surface only as `Avoid`
    * warnings when the query/tag neighbourhood touches them.
    */
-  buildMistologyPreflight(queryText: string, limit = 6): string {
+  buildMistologyPreflight(queryText: string, limit = 6, options: MemoryDeliveryFilterOptions = {}): string {
     const maxItems = Math.max(1, Math.min(12, Math.floor(limit) || 6));
     const nowMs = Date.now();
-    const active = this.activeMemories(nowMs).filter((card) => isOperationalRuleMemory(card, nowMs));
-    if (!active.length) return "";
-    const superseded = this.supersededMemories();
+    const activeRules = this.activeMemories(nowMs).filter((card) => isOperationalRuleMemory(card, nowMs));
+    if (!activeRules.length) return "";
+    const supersededRules = this.supersededMemories();
+    const forPeerDelivery = options.forPeerDelivery === true;
+    const targetPeer = options.targetPeer ?? null;
+    const active = forPeerDelivery
+      ? activeRules.filter((card) => isMemoryEligibleForPeerDelivery(card, targetPeer))
+      : activeRules;
+    const superseded = forPeerDelivery
+      ? supersededRules.filter((card) => isMemoryEligibleForPeerDelivery(card, targetPeer))
+      : supersededRules;
+    if (!active.length && !superseded.length) return "";
     const terms = tokenize(queryText);
     const all = [...active, ...superseded];
 

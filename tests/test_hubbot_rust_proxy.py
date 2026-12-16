@@ -736,13 +736,14 @@ class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
     target's 1:1 room — mirroring hubBotHostObject.sendMessageToBot.
     """
 
-    def _create_memory(self, title: str, rule: str) -> None:
+    def _create_memory(self, title: str, rule: str, **extra: Any) -> dict[str, Any]:
         status, payload = self.request(
             "POST",
             "/api/hubbot/memories",
-            {"title": title, "rule": rule, "active": True},
+            {"title": title, "rule": rule, "active": True, **extra},
         )
         self.assertEqual(status, 201, payload)
+        return payload["memory"]
 
     def test_hubbot_sender_single_target_direct_room_no_auto_task(self) -> None:
         bot = self.create_peer("Rust Bot")
@@ -815,6 +816,36 @@ class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
                 row[3],
             )
 
+    def test_hubbot_sender_to_ids_public_rooms_exclude_scoped_memories(self) -> None:
+        self._create_memory("공용 배포 규칙", "공용 배포 전에 테스트한다", scope="global")
+        self._create_memory("Room Bot A 전용 규칙", "alpha scoped secret", scope="Room Bot A / 인박스")
+        self._create_memory("Room Bot B 전용 규칙", "beta scoped secret", scope="Room Bot B / 인박스")
+        bot_a = self.create_peer("Room Bot A")
+        bot_b = self.create_peer("Room Bot B")
+
+        for room_id in ("all", "grp:ops-memory-test"):
+            with self.subTest(room_id=room_id):
+                status, payload = self.request(
+                    "POST",
+                    "/api/messages",
+                    {"from_id": "hubbot", "to_ids": [bot_a, bot_b], "room_id": room_id, "text": f"public room probe {room_id}"},
+                )
+                self.assertEqual(status, 201, payload)
+                self.assertEqual(payload["count"], 2)
+                for target in (bot_a, bot_b):
+                    row = self.sqlite_one(
+                        "SELECT text FROM messages WHERE to_id = ? AND room_id = ? ORDER BY id DESC LIMIT 1",
+                        (target, room_id),
+                    )
+                    self.assertIsNotNone(row)
+                    text = str(row[0])
+                    self.assertIn("공용 배포 규칙", text)
+                    self.assertIn("공용 배포 전에 테스트한다", text)
+                    self.assertNotIn("Room Bot A 전용 규칙", text)
+                    self.assertNotIn("alpha scoped secret", text)
+                    self.assertNotIn("Room Bot B 전용 규칙", text)
+                    self.assertNotIn("beta scoped secret", text)
+
     def test_hubbot_sender_self_loop_rejected(self) -> None:
         for body in (
             {"from_id": "hubbot", "to_id": "hubbot", "text": "self loop"},
@@ -867,6 +898,90 @@ class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
         self.assertIn("[공유 운영 규칙]", row[0])
         self.assertIn("배포 규칙", row[0])
         self.assertIn("배포 전 반드시 허브봇에게 보고한다", row[0])
+
+    def test_peer_delivery_filters_internal_and_scoped_memories(self) -> None:
+        self._create_memory(
+            "허브봇 권한 경계: 내부 운영",
+            "허브봇은 오케스트레이션만 수행한다",
+            scope="global",
+            tags=["권한경계", "허브봇"],
+        )
+        self._create_memory(
+            "부이 인박스 확인 루틴",
+            "인박스를 먼저 확인하고 보고한다",
+            scope="부이 / 인박스 확인 루틴",
+        )
+        self._create_memory("배포 규칙", "배포 전 반드시 허브봇에게 보고한다", scope="global")
+        bui = self.create_peer("부이")
+        pipi = self.create_peer("PiPi")
+        grok = self.create_peer("Grok Bot")
+
+        def send_text(target: str) -> str:
+            status, payload = self.request(
+                "POST",
+                "/api/messages",
+                {"from_id": "hubbot", "to_id": target, "text": "peer memory filter probe"},
+            )
+            self.assertEqual(status, 201, payload)
+            row = self.sqlite_one("SELECT text FROM messages WHERE id = ?", (int(payload["id"]),))
+            return str(row[0])
+
+        bui_text = send_text(bui)
+        self.assertIn("부이 인박스 확인 루틴", bui_text)
+        self.assertIn("인박스를 먼저 확인하고 보고한다", bui_text)
+        self.assertIn("배포 규칙", bui_text)
+        self.assertIn("배포 전 반드시 허브봇에게 보고한다", bui_text)
+        self.assertNotIn("허브봇 권한 경계: 내부 운영", bui_text)
+        self.assertNotIn("허브봇은 오케스트레이션만 수행한다", bui_text)
+
+        for other in (pipi, grok):
+            with self.subTest(other=other):
+                text = send_text(other)
+                self.assertIn("배포 규칙", text)
+                self.assertIn("배포 전 반드시 허브봇에게 보고한다", text)
+                self.assertNotIn("부이 인박스 확인 루틴", text)
+                self.assertNotIn("인박스를 먼저 확인하고 보고한다", text)
+                self.assertNotIn("허브봇 권한 경계: 내부 운영", text)
+                self.assertNotIn("허브봇은 오케스트레이션만 수행한다", text)
+
+    def test_peer_delivery_matches_openbot_host_agent_name(self) -> None:
+        self._create_memory(
+            "부이 인박스 확인 루틴",
+            "인박스를 먼저 확인하고 보고한다",
+            scope="부이 / 인박스 확인 루틴",
+        )
+        status, host = self.request(
+            "POST",
+            "/register",
+            {
+                "pid": os.getpid(),
+                "parent_pid": 1,
+                "logical_name": "OpenBot-Mac",
+                "cwd": "/host/OpenBot-Mac",
+                "git_root": None,
+                "tty": None,
+                "summary": "OpenBot host runtime",
+                "kind": "openbot-host",
+                "agents": [{"id": "bui001", "name": "부이"}],
+            },
+        )
+        self.assertEqual(status, 200, host)
+        bui = self.create_peer(
+            "OpenBot-Mac-agent-bui001",
+            kind="openbot",
+            host_id=str(host["id"]),
+            agent_id="bui001",
+        )
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_id": bui, "text": "host agent memory filter probe"},
+        )
+        self.assertEqual(status, 201, payload)
+        row = self.sqlite_one("SELECT text FROM messages WHERE id = ?", (int(payload["id"]),))
+        text = str(row[0])
+        self.assertIn("부이 인박스 확인 루틴", text)
+        self.assertIn("인박스를 먼저 확인하고 보고한다", text)
 
     def test_only_operational_user_rules_are_injected(self) -> None:
         bot = self.create_peer("Filtered Memory Bot")
