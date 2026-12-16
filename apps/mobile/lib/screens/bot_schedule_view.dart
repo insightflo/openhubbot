@@ -565,6 +565,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   Timer? _nowTimer;
 
   int get _activeFilterCount =>
+      (_statusFilter != 'all' ? 1 : 0) +
       (!_onlyScheduledBots ? 1 : 0) +
       (_themeFilter != null ? 1 : 0) +
       (_botFilter != null ? 1 : 0) +
@@ -857,9 +858,13 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     );
   }
 
-  Future<void> _openFilterSheet(List<String> themes) async {
+  Future<void> _openFilterSheet(
+    List<String> themes, {
+    required bool isTimeline,
+  }) async {
     final p = _KlicPalette.of(context);
     final s = AppStrings.of(context, widget.controller);
+    const statuses = <String>['all', 'pending', 'done', 'hold', 'deferred'];
     await showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
@@ -869,6 +874,9 @@ class _BotScheduleViewState extends State<BotScheduleView> {
         return StatefulBuilder(
           builder: (sheetCtx, setSheetState) {
             final activeCount = _activeFilterCount;
+            final sheetCounts = _countsFor(
+              _filteredBaseSchedules(applyDayFilter: !isTimeline),
+            );
             void updateFilters(VoidCallback fn) {
               setState(fn);
               setSheetState(() {});
@@ -931,6 +939,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                                 ),
                                 onPressed: () {
                                   updateFilters(() {
+                                    _statusFilter = 'all';
                                     _onlyScheduledBots = true;
                                     _themeFilter = null;
                                     _botFilter = null;
@@ -1004,6 +1013,117 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                               ),
                             ),
                           ),
+                        ),
+                        const SizedBox(height: 14),
+                        Text(
+                          s.t('상태 필터', 'Status filter'),
+                          style: TextStyle(
+                            fontSize: 12.5,
+                            fontWeight: FontWeight.w700,
+                            color: p.muted,
+                          ),
+                        ),
+                        const SizedBox(height: 8),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 8,
+                          children: [
+                            for (final status in statuses)
+                              Builder(
+                                builder: (context) {
+                                  final token = p.statusToken(status);
+                                  final selected = _statusFilter == status;
+                                  final count = sheetCounts.countForStatus(
+                                    status,
+                                  );
+                                  final label = _statusLabel(s, status);
+                                  final prefix = status == 'deferred'
+                                      ? '↪ '
+                                      : '';
+                                  return Semantics(
+                                    button: true,
+                                    selected: selected,
+                                    label: '$label $count',
+                                    child: InkWell(
+                                      key: ValueKey(
+                                        'schedule-status-chip-$status',
+                                      ),
+                                      borderRadius: BorderRadius.circular(999),
+                                      onTap: () => updateFilters(() {
+                                        _statusFilter = status;
+                                      }),
+                                      child: Container(
+                                        constraints: const BoxConstraints(
+                                          minHeight: 36,
+                                        ),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 11,
+                                          vertical: 6,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: selected
+                                              ? token.solidFill
+                                              : token.bg,
+                                          borderRadius: BorderRadius.circular(
+                                            999,
+                                          ),
+                                          border: Border.all(
+                                            color: selected
+                                                ? token.solidFill
+                                                : token.border,
+                                            width: 1.0,
+                                          ),
+                                        ),
+                                        child: Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            if (status != 'all') ...[
+                                              Container(
+                                                width: 6,
+                                                height: 6,
+                                                decoration: BoxDecoration(
+                                                  shape: BoxShape.circle,
+                                                  color: selected
+                                                      ? token.solidInk
+                                                      : token.accent,
+                                                ),
+                                              ),
+                                              const SizedBox(width: 5),
+                                            ],
+                                            Text(
+                                              '$prefix$label',
+                                              style: TextStyle(
+                                                fontSize: 12,
+                                                fontWeight: FontWeight.w700,
+                                                color: selected
+                                                    ? token.solidInk
+                                                    : token.fg,
+                                              ),
+                                            ),
+                                            const SizedBox(width: 4),
+                                            Text(
+                                              '$count',
+                                              style: TextStyle(
+                                                fontSize: 11.5,
+                                                fontWeight: FontWeight.w800,
+                                                color: selected
+                                                    ? token.solidInk
+                                                    : token.fg.withValues(
+                                                        alpha: 0.9,
+                                                      ),
+                                                fontFeatures: const [
+                                                  FontFeature.tabularFigures(),
+                                                ],
+                                              ),
+                                            ),
+                                          ],
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                },
+                              ),
+                          ],
                         ),
                         const SizedBox(height: 12),
                         Material(
@@ -1440,7 +1560,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                     timelineStart: timelineStart,
                     hourWidth: hourWidth,
                   ),
-                  _buildStatusFilterRow(p: p, s: s, counts: counts),
+                  if (_statusFilter != 'all')
+                    _buildActiveStatusBanner(p: p, s: s, counts: counts),
                   Divider(height: 1, thickness: 1, color: p.border),
                   Expanded(
                     child: _buildBody(
@@ -1474,11 +1595,10 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   }) {
     final activeFilters = _activeFilterCount;
     final viewToggle = Container(
-      padding: const EdgeInsets.all(1),
+      padding: const EdgeInsets.all(2),
       decoration: BoxDecoration(
         color: p.soft,
         borderRadius: BorderRadius.circular(10),
-        border: Border.all(color: p.border),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -1490,7 +1610,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
             child: Tooltip(
               message: s.t('일정 카드 보기', 'Schedule card view'),
               child: Material(
-                color: !isTimeline ? p.accent : Colors.transparent,
+                color: !isTimeline ? p.selected : Colors.transparent,
                 borderRadius: BorderRadius.circular(8),
                 child: InkWell(
                   key: const ValueKey('schedule-view-cards-btn'),
@@ -1512,7 +1632,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                           Icon(
                             Icons.view_agenda_outlined,
                             size: 16,
-                            color: !isTimeline ? p.accentInk : p.muted,
+                            color: !isTimeline ? p.accent : p.muted,
                           ),
                           if (isWide) ...[
                             const SizedBox(width: 4),
@@ -1521,7 +1641,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
-                                color: !isTimeline ? p.accentInk : p.ink,
+                                color: !isTimeline ? p.accent : p.ink,
                               ),
                             ),
                           ],
@@ -1540,7 +1660,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
             child: Tooltip(
               message: s.t('일정 타임라인 보기', 'Schedule timeline view'),
               child: Material(
-                color: isTimeline ? p.accent : Colors.transparent,
+                color: isTimeline ? p.selected : Colors.transparent,
                 borderRadius: BorderRadius.circular(8),
                 child: InkWell(
                   key: const ValueKey('schedule-view-timeline-btn'),
@@ -1570,7 +1690,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                           Icon(
                             Icons.view_timeline_outlined,
                             size: 16,
-                            color: isTimeline ? p.accentInk : p.muted,
+                            color: isTimeline ? p.accent : p.muted,
                           ),
                           if (isWide) ...[
                             const SizedBox(width: 4),
@@ -1579,7 +1699,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                               style: TextStyle(
                                 fontSize: 12,
                                 fontWeight: FontWeight.w700,
-                                color: isTimeline ? p.accentInk : p.ink,
+                                color: isTimeline ? p.accent : p.ink,
                               ),
                             ),
                           ],
@@ -1606,29 +1726,21 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       child: Tooltip(
         message: s.t('필터 및 검색', 'Filters & search'),
         child: Material(
-          color: activeFilters > 0 ? p.selected : p.soft,
+          color: activeFilters > 0 ? p.selected : Colors.transparent,
           borderRadius: BorderRadius.circular(10),
           child: InkWell(
             key: const ValueKey('schedule-filter-sheet-btn'),
             borderRadius: BorderRadius.circular(10),
-            onTap: () => _openFilterSheet(themes),
-            child: Container(
+            onTap: () => _openFilterSheet(themes, isTimeline: isTimeline),
+            child: SizedBox(
               width: 42,
               height: 44,
-              decoration: BoxDecoration(
-                borderRadius: BorderRadius.circular(10),
-                border: Border.all(
-                  color: activeFilters > 0
-                      ? p.accent.withValues(alpha: 0.55)
-                      : p.border,
-                ),
-              ),
               child: Stack(
                 alignment: Alignment.center,
                 children: [
                   Icon(
                     Icons.tune_rounded,
-                    size: 18,
+                    size: 19,
                     color: activeFilters > 0 ? p.accent : p.ink,
                   ),
                   if (activeFilters > 0)
@@ -1737,9 +1849,13 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       }
     }
 
+    final isViewingToday =
+        _isSameCalendarDay(_anchorDay, today) &&
+        (_selectedDay == null || _isSameCalendarDay(_selectedDay!, today));
+
     return Container(
       color: p.panel,
-      padding: const EdgeInsets.fromLTRB(6, 1, 10, 1),
+      padding: const EdgeInsets.fromLTRB(4, 2, 4, 4),
       child: SizedBox(
         height: 32,
         child: Row(
@@ -1760,61 +1876,11 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                 icon: Icon(Icons.chevron_left_rounded, color: p.ink, size: 19),
               ),
             ),
-            Semantics(
-              button: true,
-              label: s.t('오늘로 이동', 'Jump to today'),
-              child: TextButton(
-                key: const ValueKey('schedule-date-today-btn'),
-                style: TextButton.styleFrom(
-                  minimumSize: const Size(38, 30),
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 0,
-                  ),
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  foregroundColor: p.accent,
-                  backgroundColor: p.selected,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(8),
-                    side: BorderSide(color: p.accent.withValues(alpha: 0.28)),
-                  ),
-                ),
-                onPressed: _jumpToToday,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(
-                    s.t('오늘', 'Today'),
-                    maxLines: 1,
-                    style: const TextStyle(
-                      fontSize: 11.5,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            Semantics(
-              button: true,
-              label: s.t('다음 날짜로 이동', 'Next day'),
-              child: IconButton(
-                key: const ValueKey('schedule-date-next-btn'),
-                style: IconButton.styleFrom(
-                  minimumSize: const Size(30, 32),
-                  fixedSize: const Size(30, 32),
-                  padding: EdgeInsets.zero,
-                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                ),
-                tooltip: s.t('다음 날', 'Next day'),
-                onPressed: () => _shiftAnchorDays(1),
-                icon: Icon(Icons.chevron_right_rounded, color: p.ink, size: 19),
-              ),
-            ),
-            const SizedBox(width: 4),
             Expanded(
               child: ListView.separated(
                 scrollDirection: Axis.horizontal,
                 itemCount: days.length,
-                separatorBuilder: (_, _) => const SizedBox(width: 5),
+                separatorBuilder: (_, _) => const SizedBox(width: 4),
                 itemBuilder: (context, index) {
                   final day = days[index];
                   final isToday = _isSameCalendarDay(day, today);
@@ -1836,7 +1902,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                       key: ValueKey(
                         'schedule-day-pill-${day.year}-${_pad2(day.month)}-${_pad2(day.day)}',
                       ),
-                      borderRadius: BorderRadius.circular(8),
+                      borderRadius: BorderRadius.circular(999),
                       onTap: () {
                         setState(() {
                           if (_selectedDay != null &&
@@ -1852,20 +1918,13 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                       },
                       child: Container(
                         height: 30,
-                        padding: const EdgeInsets.symmetric(horizontal: 9),
+                        padding: const EdgeInsets.symmetric(horizontal: 10),
                         alignment: Alignment.center,
                         decoration: BoxDecoration(
                           color: isSelected
                               ? p.accent
-                              : (isToday ? p.selected : p.soft),
-                          borderRadius: BorderRadius.circular(8),
-                          border: Border.all(
-                            color: isSelected
-                                ? p.accent
-                                : (isToday
-                                      ? p.accent.withValues(alpha: 0.45)
-                                      : p.border),
-                          ),
+                              : (isToday ? p.selected : Colors.transparent),
+                          borderRadius: BorderRadius.circular(999),
                         ),
                         child: FittedBox(
                           fit: BoxFit.scaleDown,
@@ -1876,12 +1935,14 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                                 pillLabel,
                                 maxLines: 1,
                                 style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
+                                  fontSize: 12,
+                                  fontWeight: isSelected || isToday
+                                      ? FontWeight.w700
+                                      : FontWeight.w600,
                                   height: 1.1,
                                   color: isSelected
                                       ? p.accentInk
-                                      : (isToday ? p.accent : p.ink),
+                                      : (isToday ? p.accent : p.muted),
                                   fontFeatures: const [
                                     FontFeature.tabularFigures(),
                                   ],
@@ -1907,108 +1968,119 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                 },
               ),
             ),
+            if (!isViewingToday) ...[
+              const SizedBox(width: 4),
+              Semantics(
+                button: true,
+                label: s.t('오늘로 이동', 'Jump to today'),
+                child: TextButton(
+                  key: const ValueKey('schedule-date-today-btn'),
+                  style: TextButton.styleFrom(
+                    minimumSize: const Size(38, 30),
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 0,
+                    ),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    foregroundColor: p.accent,
+                    backgroundColor: p.selected,
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(999),
+                    ),
+                  ),
+                  onPressed: _jumpToToday,
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      s.t('오늘', 'Today'),
+                      maxLines: 1,
+                      style: const TextStyle(
+                        fontSize: 11.5,
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+            Semantics(
+              button: true,
+              label: s.t('다음 날짜로 이동', 'Next day'),
+              child: IconButton(
+                key: const ValueKey('schedule-date-next-btn'),
+                style: IconButton.styleFrom(
+                  minimumSize: const Size(30, 32),
+                  fixedSize: const Size(30, 32),
+                  padding: EdgeInsets.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                tooltip: s.t('다음 날', 'Next day'),
+                onPressed: () => _shiftAnchorDays(1),
+                icon: Icon(Icons.chevron_right_rounded, color: p.ink, size: 19),
+              ),
+            ),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildStatusFilterRow({
+  Widget _buildActiveStatusBanner({
     required _KlicPalette p,
     required AppStrings s,
     required BotSchedulesSummary counts,
   }) {
-    const statuses = <String>['all', 'pending', 'done', 'hold', 'deferred'];
+    final token = p.statusToken(_statusFilter);
+    final label = _statusLabel(s, _statusFilter);
+    final count = counts.countForStatus(_statusFilter);
+    final prefix = _statusFilter == 'deferred' ? '↪ ' : '';
     return Container(
       color: p.panel,
-      padding: const EdgeInsets.fromLTRB(10, 1, 10, 3),
-      child: SizedBox(
-        height: 34,
-        child: ListView.separated(
-          scrollDirection: Axis.horizontal,
-          itemCount: statuses.length,
-          separatorBuilder: (_, _) => const SizedBox(width: 6),
-          itemBuilder: (context, idx) {
-            final status = statuses[idx];
-            final token = p.statusToken(status);
-            final selected = _statusFilter == status;
-            final count = counts.countForStatus(status);
-            final label = _statusLabel(s, status);
-            final prefix = status == 'deferred' ? '↪ ' : '';
-
-            return Center(
-              child: Semantics(
-                button: true,
-                selected: selected,
-                label: '$label $count',
-                child: InkWell(
-                  key: ValueKey('schedule-status-chip-$status'),
-                  borderRadius: BorderRadius.circular(999),
-                  onTap: () => setState(() => _statusFilter = status),
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 28),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 9,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: selected ? token.solidFill : token.bg,
-                        borderRadius: BorderRadius.circular(999),
-                        border: Border.all(
-                          color: selected ? token.solidFill : token.border,
-                          width: 1.0,
-                        ),
-                      ),
-                      child: FittedBox(
-                        fit: BoxFit.scaleDown,
-                        child: Row(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            if (status != 'all') ...[
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: selected
-                                      ? token.solidInk
-                                      : token.accent,
-                                ),
-                              ),
-                              const SizedBox(width: 5),
-                            ],
-                            Text(
-                              '$prefix$label',
-                              style: TextStyle(
-                                fontSize: 11.5,
-                                fontWeight: FontWeight.w700,
-                                color: selected ? token.solidInk : token.fg,
-                              ),
-                            ),
-                            const SizedBox(width: 4),
-                            Text(
-                              '$count',
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontWeight: FontWeight.w800,
-                                color: selected
-                                    ? token.solidInk
-                                    : token.fg.withValues(alpha: 0.9),
-                                fontFeatures: const [
-                                  FontFeature.tabularFigures(),
-                                ],
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
+      padding: const EdgeInsets.fromLTRB(10, 0, 10, 5),
+      alignment: Alignment.centerLeft,
+      child: Semantics(
+        button: true,
+        label: s.t(
+          '$label $count 필터 해제',
+          'Clear $label $count status filter',
+        ),
+        child: InkWell(
+          key: const ValueKey('schedule-active-status-pill'),
+          borderRadius: BorderRadius.circular(999),
+          onTap: () => setState(() => _statusFilter = 'all'),
+          child: Container(
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+            decoration: BoxDecoration(
+              color: token.bg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: token.border),
+            ),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 6,
+                  height: 6,
+                  decoration: BoxDecoration(
+                    shape: BoxShape.circle,
+                    color: token.accent,
                   ),
                 ),
-              ),
-            );
-          },
+                const SizedBox(width: 5),
+                Text(
+                  '$prefix$label $count',
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w700,
+                    color: token.fg,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+                const SizedBox(width: 4),
+                Icon(Icons.close_rounded, size: 14, color: token.fg),
+              ],
+            ),
+          ),
         ),
       ),
     );

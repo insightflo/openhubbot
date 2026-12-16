@@ -436,7 +436,9 @@ void main() {
           findsWidgets,
         );
 
-        // Today Brief sheet uses KubaiSheetHeader + KubaiMenuCard
+        // Today Brief sheet (opened via More menu) uses KubaiSheetHeader + KubaiMenuCard
+        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('home-today-brief-btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('today-brief-sheet')), findsOneWidget);
@@ -445,7 +447,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('today-brief-close-btn')));
         await tester.pumpAndSettle();
 
-        // Command Palette sheet uses KubaiSheetHeader + KubaiMenuCard
+        // Command Palette sheet (opened via More menu) uses KubaiSheetHeader + KubaiMenuCard
+        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('home-command-sheet-btn')));
         await tester.pumpAndSettle();
         expect(
@@ -563,7 +567,7 @@ void main() {
         await tester.pumpWidget(wrap(BoardTab(controller: controller)));
         await tester.pumpAndSettle();
         expect(find.byType(KubaiDuoIcon), findsWidgets);
-        expect(find.byType(KubaiTabStrip<String>), findsOneWidget);
+        expect(find.byKey(const ValueKey('board-filter-status-all')), findsOneWidget);
         expect(tester.takeException(), isNull);
 
         // ChatsTab

@@ -663,6 +663,8 @@ class _HomeShellState extends State<HomeShell> {
             await _openActivityCenterSheet();
           case 'brief':
             await _openTodayBriefSheet();
+          case 'command':
+            await _openCommandPaletteSheet();
           case 'hub_switcher':
             await _openHubSwitcherSheet();
         }
@@ -719,6 +721,15 @@ class _HomeShellState extends State<HomeShell> {
     final action = await showAppModalBottomSheet<_HomeSheetAction>(
       context: context,
       builder: (_) => _CommandPaletteSheet(controller: widget.controller),
+    );
+    if (!mounted || action == null) return;
+    await _executeSheetAction(action);
+  }
+
+  Future<void> _openHomeMoreSheet() async {
+    final action = await showAppModalBottomSheet<_HomeSheetAction>(
+      context: context,
+      builder: (_) => _HomeMoreSheet(controller: widget.controller),
     );
     if (!mounted || action == null) return;
     await _executeSheetAction(action);
@@ -1152,9 +1163,18 @@ class _HomeShellState extends State<HomeShell> {
       child: const KubaiDuoIcon(KubaiIconName.bot, size: 22, active: true),
     );
 
+    final isLive = c.connectionState == HubConnectionState.live;
+    final showReconnectBtn =
+        c.connectionState == HubConnectionState.error ||
+        c.connectionState == HubConnectionState.disconnected ||
+        c.connectionState == HubConnectionState.reconnecting;
+    final activityCount =
+        c.pendingApprovals.length + c.totalUnreadCount + c.reviewTaskCount;
+
     return LayoutBuilder(
       builder: (context, constraints) {
         final isWide = constraints.maxWidth >= kTabletRailBreakpoint;
+        final titleBase = Theme.of(context).textTheme.titleMedium;
         return Scaffold(
           appBar: AppBar(
             backgroundColor: isDark
@@ -1189,7 +1209,7 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                     child: Padding(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 4,
+                        horizontal: 6,
                         vertical: 2,
                       ),
                       child: Column(
@@ -1200,126 +1220,80 @@ class _HomeShellState extends State<HomeShell> {
                             mainAxisSize: MainAxisSize.min,
                             children: [
                               Container(
-                                width: 7,
-                                height: 7,
+                                key: const ValueKey('home-hub-live-dot'),
+                                width: 8,
+                                height: 8,
                                 decoration: BoxDecoration(
-                                  color: AppColors.teal,
+                                  color: stateColor,
                                   shape: BoxShape.circle,
-                                  boxShadow: [
-                                    BoxShadow(
-                                      color: AppColors.teal.withValues(
-                                        alpha: 0.45,
-                                      ),
-                                      blurRadius: 5,
-                                    ),
-                                  ],
+                                  boxShadow: isLive
+                                      ? [
+                                          BoxShadow(
+                                            color: stateColor.withValues(
+                                              alpha: 0.4,
+                                            ),
+                                            blurRadius: 4,
+                                          ),
+                                        ]
+                                      : null,
                                 ),
                               ),
-                              const SizedBox(width: 5),
+                              const SizedBox(width: 7),
                               Flexible(
                                 child: Text(
                                   hub?.name ?? 'peers-bridge',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
-                                  style: const TextStyle(
-                                    fontSize: 14.5,
-                                    fontWeight: FontWeight.w700,
-                                    letterSpacing: -0.3,
-                                    height: 1.15,
-                                  ),
+                                  style: (titleBase ?? const TextStyle())
+                                      .copyWith(
+                                        fontWeight: FontWeight.w700,
+                                        letterSpacing: -0.3,
+                                        height: 1.15,
+                                      ),
                                 ),
                               ),
                               const SizedBox(width: 2),
                               Icon(
                                 Icons.keyboard_arrow_down_rounded,
-                                size: 16,
+                                size: 18,
                                 color: isDark
                                     ? AppColors.darkSoft
                                     : AppColors.slateLightText,
                               ),
                             ],
                           ),
-                          const SizedBox(height: 1),
-                          Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Flexible(
-                                child: Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color:
-                                        c.connectionState ==
-                                                HubConnectionState.live &&
-                                            isDark
-                                        ? AppColors.livePillBg
-                                        : stateColor.withValues(alpha: 0.14),
-                                    borderRadius: BorderRadius.circular(999),
-                                    border: Border.all(
-                                      color: stateColor.withValues(alpha: 0.48),
-                                    ),
-                                  ),
-                                  child: Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      Container(
-                                        width: 5,
-                                        height: 5,
-                                        decoration: BoxDecoration(
-                                          color: stateColor,
-                                          shape: BoxShape.circle,
-                                        ),
-                                      ),
-                                      const SizedBox(width: 3),
-                                      Flexible(
-                                        child: Text(
-                                          stateLabel,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 9.5,
-                                            fontWeight: FontWeight.w700,
-                                            letterSpacing: 0.15,
-                                            height: 1.1,
-                                            fontFeatures: const [
-                                              FontFeature.tabularFigures(),
-                                            ],
-                                            color:
-                                                c.connectionState ==
-                                                        HubConnectionState
-                                                            .live &&
-                                                    isDark
-                                                ? AppColors.livePillText
-                                                : stateColor,
-                                          ),
-                                        ),
-                                      ),
-                                    ],
-                                  ),
+                          if (!isLive) ...[
+                            const SizedBox(height: 2),
+                            Container(
+                              key: const ValueKey('home-hub-status-subtitle'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 6,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: stateColor.withValues(alpha: 0.14),
+                                borderRadius: BorderRadius.circular(999),
+                                border: Border.all(
+                                  color: stateColor.withValues(alpha: 0.45),
                                 ),
                               ),
-                              if (hub != null &&
-                                  constraints.maxWidth >= 420) ...[
-                                const SizedBox(width: 5),
-                                Flexible(
-                                  child: Text(
-                                    hub.url,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 10,
-                                      height: 1.15,
-                                      color: isDark
-                                          ? AppColors.darkMuted
-                                          : AppColors.slateLightText,
-                                    ),
-                                  ),
+                              child: Text(
+                                stateLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 9.5,
+                                  fontWeight: FontWeight.w700,
+                                  letterSpacing: 0.15,
+                                  height: 1.1,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                  color: stateColor,
                                 ),
-                              ],
-                            ],
-                          ),
+                              ),
+                            ),
+                          ],
                         ],
                       ),
                     ),
@@ -1328,65 +1302,6 @@ class _HomeShellState extends State<HomeShell> {
               ),
             ),
             actions: [
-              Semantics(
-                button: true,
-                label: s.t('오늘의 브리핑', 'Today brief'),
-                child: IconButton(
-                  key: const ValueKey('home-today-brief-btn'),
-                  style: IconButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
-                  ),
-                  tooltip: s.t('오늘의 브리핑', 'Today Brief'),
-                  icon: const KubaiDuoIcon(KubaiIconName.today, size: 21),
-                  onPressed: _openTodayBriefSheet,
-                ),
-              ),
-              Semantics(
-                button: true,
-                label: s.t('빠른 명령 팔레트', 'Quick command palette'),
-                child: IconButton(
-                  key: const ValueKey('home-command-sheet-btn'),
-                  style: IconButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
-                  ),
-                  tooltip: s.t('빠른 명령', 'Quick Commands'),
-                  icon: const KubaiDuoIcon(KubaiIconName.bolt, size: 21),
-                  onPressed: _openCommandPaletteSheet,
-                ),
-              ),
-              Semantics(
-                button: true,
-                label: s.t('활동 및 알림 센터', 'Activity and notifications center'),
-                child: IconButton(
-                  key: const Key('home-activity-btn'),
-                  style: IconButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
-                  ),
-                  tooltip: s.t('활동 센터', 'Activity center'),
-                  icon: Badge(
-                    isLabelVisible:
-                        (c.pendingApprovals.length +
-                            c.totalUnreadCount +
-                            c.reviewTaskCount) >
-                        0,
-                    backgroundColor: isDark
-                        ? AppColors.unreadBadgeDarkBg
-                        : AppColors.roseLightText,
-                    textColor: AppColors.unreadBadgeDarkFg,
-                    label: Text(
-                      '${c.pendingApprovals.length + c.totalUnreadCount + c.reviewTaskCount}',
-                    ),
-                    child: const KubaiDuoIcon(KubaiIconName.bell, size: 21),
-                  ),
-                  onPressed: _openActivityCenterSheet,
-                ),
-              ),
               Semantics(
                 button: true,
                 label: s.t('CEO 결정 인박스', 'CEO decision inbox'),
@@ -1425,7 +1340,34 @@ class _HomeShellState extends State<HomeShell> {
                   onPressed: _openGlobalSearchSheet,
                 ),
               ),
-              if (c.connectionState == HubConnectionState.error)
+              Semantics(
+                button: true,
+                label: activityCount > 0
+                    ? s.t(
+                        '더보기 메뉴 (알림 $activityCount건)',
+                        'More menu ($activityCount pending)',
+                      )
+                    : s.t('더보기 메뉴', 'More menu'),
+                child: IconButton(
+                  key: const ValueKey('home-more-menu-btn'),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    visualDensity: VisualDensity.standard,
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  tooltip: s.t('더보기', 'More'),
+                  icon: Badge(
+                    isLabelVisible: activityCount > 0,
+                    smallSize: 8,
+                    backgroundColor: isDark
+                        ? AppColors.unreadBadgeDarkBg
+                        : AppColors.roseLightText,
+                    child: const Icon(Icons.more_horiz_rounded, size: 22),
+                  ),
+                  onPressed: _openHomeMoreSheet,
+                ),
+              ),
+              if (showReconnectBtn)
                 IconButton(
                   key: const Key('home-reconnect-btn'),
                   style: IconButton.styleFrom(
@@ -4742,6 +4684,116 @@ class _QuickCreateTaskDialogState extends State<_QuickCreateTaskDialog> {
           child: Text(s.t('등록', 'Create')),
         ),
       ],
+    );
+  }
+}
+
+class _HomeMoreSheet extends StatelessWidget {
+  const _HomeMoreSheet({required this.controller});
+
+  final HubController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final s = AppStrings.of(context, controller);
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final iconColor = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+    final activityCount =
+        controller.pendingApprovals.length +
+        controller.totalUnreadCount +
+        controller.reviewTaskCount;
+
+    return AppSheetSafeArea(
+      key: const ValueKey('home-more-sheet'),
+      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+      child: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            KubaiSheetHeader(
+              title: s.t('더보기', 'More'),
+              icon: KubaiIconName.more,
+              accentColor: accent,
+              closeButtonKey: const ValueKey('home-more-close-btn'),
+              closeTooltip: s.t('닫기', 'Close'),
+              onClose: () => Navigator.of(context).pop(),
+            ),
+            const SizedBox(height: 8),
+            KubaiMenuCard(
+              children: [
+                KubaiMenuRow(
+                  key: const ValueKey('home-today-brief-btn'),
+                  icon: KubaiIconName.today,
+                  accentColor: accent,
+                  label: s.t('오늘의 브리핑', 'Today Brief'),
+                  subtitle: s.t(
+                    '핵심 지표·승인 대기·주요 업무 요약',
+                    'Daily KPIs, pending approvals & key tasks',
+                  ),
+                  semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
+                  onTap: () => Navigator.of(
+                    context,
+                  ).pop(const _OpenNestedSheetAction('brief')),
+                ),
+                KubaiMenuRow(
+                  key: const ValueKey('home-command-sheet-btn'),
+                  icon: KubaiIconName.bolt,
+                  accentColor: accent,
+                  label: s.t('빠른 명령', 'Quick Commands'),
+                  subtitle: s.t(
+                    '검색·탭 이동·테마 전환 빠르게 실행',
+                    'Jump tabs, search, or toggle theme',
+                  ),
+                  semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
+                  onTap: () => Navigator.of(
+                    context,
+                  ).pop(const _OpenNestedSheetAction('command')),
+                ),
+                KubaiMenuRow(
+                  key: const Key('home-activity-btn'),
+                  leading: Container(
+                    width: 32,
+                    height: 32,
+                    decoration: BoxDecoration(
+                      color: iconColor.withValues(alpha: 0.11),
+                      borderRadius: BorderRadius.circular(AppRadius.sm),
+                    ),
+                    child: Center(
+                      child: Badge(
+                        isLabelVisible: activityCount > 0,
+                        backgroundColor: isDark
+                            ? AppColors.unreadBadgeDarkBg
+                            : AppColors.roseLightText,
+                        textColor: AppColors.unreadBadgeDarkFg,
+                        label: Text('$activityCount'),
+                        child: KubaiDuoIcon(
+                          KubaiIconName.bell,
+                          size: 18,
+                          color: iconColor,
+                        ),
+                      ),
+                    ),
+                  ),
+                  label: s.t('활동 센터', 'Activity Center'),
+                  subtitle: s.t(
+                    '승인·미확인 대화·검토 업무 한눈에 확인',
+                    'Approvals, unread chats & tasks in review',
+                  ),
+                  semanticLabel: s.t(
+                    '활동 및 알림 센터',
+                    'Activity and notifications center',
+                  ),
+                  onTap: () => Navigator.of(
+                    context,
+                  ).pop(const _OpenNestedSheetAction('activity')),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
     );
   }
 }

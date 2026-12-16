@@ -693,11 +693,9 @@ Future<void> _runBoardGateway(
       ('topic', topic),
       ('popup', popup),
     ]);
-    _expectStrictTarget(
-      tester,
-      find.byKey(const Key('board-quick-add-btn')),
-      'board-quick-add-btn',
-    );
+    // Default top chrome hides quick-add row and keeps only 2 icon buttons.
+    expect(find.byKey(const Key('board-quick-add-field')), findsNothing);
+    expect(find.byKey(const Key('board-quick-add-btn')), findsNothing);
     _expectStrictTarget(
       tester,
       find.byKey(const ValueKey<String>('board-multifacet-btn')),
@@ -705,8 +703,8 @@ Future<void> _runBoardGateway(
     );
     _expectStrictTarget(
       tester,
-      find.byKey(const Key('board-view-toggle')),
-      'board-view-toggle',
+      find.byKey(const Key('board-overflow-menu')),
+      'board-overflow-menu',
     );
     _expectDebtTarget(
       tester,
@@ -720,15 +718,7 @@ Future<void> _runBoardGateway(
     );
     _expectClean(tester, trap, 'board touch targets');
 
-    await tester.tap(find.byKey(const Key('board-view-toggle')));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byKey(const Key('board-view-toggle')));
-    await tester.pumpAndSettle();
-    expect(find.byKey(ValueKey<String>('task-age-chip-$taskId')), findsWidgets);
-    await tester.tap(find.byKey(const Key('board-view-toggle')));
-    await tester.pumpAndSettle();
-    _expectClean(tester, trap, 'board timeline age chip state');
-
+    // Open Filter & Display sheet -> verify board-view-toggle >=48dp and cycle to timeline.
     await tester.tap(
       find.byKey(const ValueKey<String>('board-multifacet-btn')),
     );
@@ -737,10 +727,40 @@ Future<void> _runBoardGateway(
       find.byKey(const ValueKey<String>('board-multifacet-sheet')),
       findsOneWidget,
     );
+    _expectStrictTarget(
+      tester,
+      find.byKey(const Key('board-view-toggle')),
+      'board-view-toggle',
+    );
+    await tester.tap(find.byKey(const Key('board-view-toggle')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('board-view-toggle')));
+    await tester.pumpAndSettle();
     _expectClean(tester, trap, 'board multi-facet sheet');
+    await _closeSheetByKey(tester, 'board-multifacet-sheet');
+    expect(find.byKey(ValueKey<String>('task-age-chip-$taskId')), findsWidgets);
+    _expectClean(tester, trap, 'board timeline age chip state');
+
+    // Cycle back to board view via Filter & Display sheet.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('board-multifacet-btn')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('board-view-toggle')));
+    await tester.pumpAndSettle();
     await _closeSheetByKey(tester, 'board-multifacet-sheet');
     _expectClean(tester, trap, 'board multi-facet closed');
 
+    // Toggle quick-add via overflow menu -> verify >=48dp button + IME visibility.
+    await tester.tap(find.byKey(const Key('board-overflow-menu')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('board-toggle-quick-add-item')));
+    await tester.pumpAndSettle();
+    _expectStrictTarget(
+      tester,
+      find.byKey(const Key('board-quick-add-btn')),
+      'board-quick-add-btn',
+    );
     final quickAdd = find.byKey(const Key('board-quick-add-field'));
     await _focusWithIme(tester, quickAdd);
     _expectAboveIme(tester, quickAdd, 'board-quick-add-field');
@@ -847,11 +867,15 @@ Future<void> _runScheduleGateway(
       find.byKey(const ValueKey<String>('schedule-overflow-menu')),
       'schedule-overflow-menu',
     );
+    // Initial today view hides duplicate schedule-date-today-btn.
+    expect(
+      find.byKey(const ValueKey<String>('schedule-date-today-btn')),
+      findsNothing,
+    );
     for (final entry in const <(String, String)>[
       ('schedule-filter-sheet-btn', 'schedule-filter-sheet-btn'),
       ('schedule-date-prev-btn', 'schedule-date-prev-btn'),
       ('schedule-date-next-btn', 'schedule-date-next-btn'),
-      ('schedule-date-today-btn', 'schedule-date-today-btn'),
       ('schedule-view-cards-btn', 'schedule-view-cards-btn'),
       ('schedule-view-timeline-btn', 'schedule-view-timeline-btn'),
     ]) {
@@ -861,6 +885,24 @@ Future<void> _runScheduleGateway(
         entry.$2,
       );
     }
+    // Navigating away from today reveals schedule-date-today-btn meeting its ratchet floor.
+    await tester.tap(
+      find.byKey(const ValueKey<String>('schedule-date-next-btn')),
+    );
+    await tester.pumpAndSettle();
+    _expectDebtTarget(
+      tester,
+      find.byKey(const ValueKey<String>('schedule-date-today-btn')),
+      'schedule-date-today-btn',
+    );
+    await tester.tap(
+      find.byKey(const ValueKey<String>('schedule-date-today-btn')),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey<String>('schedule-date-today-btn')),
+      findsNothing,
+    );
     _expectClean(tester, trap, 'schedule touch targets');
 
     await tester.tap(

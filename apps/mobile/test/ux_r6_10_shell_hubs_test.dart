@@ -902,6 +902,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      final moreBtn = find.byKey(const ValueKey('home-more-menu-btn'));
+      expect(moreBtn, findsOneWidget);
+      expect(tester.getSize(moreBtn).width, greaterThanOrEqualTo(48));
+      expect(tester.getSize(moreBtn).height, greaterThanOrEqualTo(48));
+      await tester.tap(moreBtn);
+      await tester.pumpAndSettle();
+
       final briefBtn = find.byKey(const ValueKey('home-today-brief-btn'));
       expect(briefBtn, findsOneWidget);
       expect(tester.getSize(briefBtn).width, greaterThanOrEqualTo(48));
@@ -944,6 +951,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      final moreBtn = find.byKey(const ValueKey('home-more-menu-btn'));
+      expect(moreBtn, findsOneWidget);
+      expect(tester.getSize(moreBtn).width, greaterThanOrEqualTo(48));
+      expect(tester.getSize(moreBtn).height, greaterThanOrEqualTo(48));
+      await tester.tap(moreBtn);
+      await tester.pumpAndSettle();
+
       final cmdBtn = find.byKey(const ValueKey('home-command-sheet-btn'));
       expect(cmdBtn, findsOneWidget);
       expect(tester.getSize(cmdBtn).width, greaterThanOrEqualTo(48));
@@ -967,6 +981,8 @@ void main() {
       expect(prefs.getStringList('peers_bridge.cmdRecent'), ['cmd:toggle_theme']);
 
       // Re-open command sheet -> Recent section appears at top.
+      await tester.tap(moreBtn);
+      await tester.pumpAndSettle();
       await tester.tap(cmdBtn);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('command-recent-section')), findsOneWidget);
@@ -1026,7 +1042,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('hub-switcher-close-btn')));
         await tester.pumpAndSettle();
 
-        // Today Brief sheet
+        // Today Brief sheet (via More menu)
+        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('home-today-brief-btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('today-brief-sheet')), findsOneWidget);
@@ -1034,7 +1052,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('today-brief-close-btn')));
         await tester.pumpAndSettle();
 
-        // Command Palette sheet
+        // Command Palette sheet (via More menu)
+        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('home-command-sheet-btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('command-palette-sheet')), findsOneWidget);
@@ -1101,7 +1121,9 @@ void main() {
         expect(find.byType(NavigationBar), findsNothing);
         expect(tester.takeException(), isNull, reason: 'Tablet HomeShell in $mode');
 
-        // Open Today Brief on tablet (4-col KPI layout).
+        // Open Today Brief on tablet (4-col KPI layout) via More menu.
+        await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('home-today-brief-btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('today-brief-sheet')), findsOneWidget);
