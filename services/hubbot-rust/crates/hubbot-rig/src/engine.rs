@@ -1426,43 +1426,71 @@ fn contains_ascii_token_start(haystack_lower: &str, needle: &str) -> bool {
 
 fn contains_directive_or_mutation_term(text: &str) -> bool {
     let lowered = text.to_lowercase();
-    const KOREAN_COMMANDS: &[&str] = &[
-        "진행 지시",
-        "진행시켜",
-        "진행하라고",
-        "진행해",
-        "실행해",
-        "실행시켜",
-        "실행하라고",
-        "처리해",
-        "처리하라고",
-        "수정해",
-        "수정하라고",
-        "고쳐",
-        "작성해",
-        "만들어",
-        "적용해",
-        "커밋해",
-        "결제해",
-        "결제 진행",
-        "카드 등록해",
-        "삭제해",
-        "지워",
-        "재시작해",
-        "재기동해",
-        "배포해",
-        "배포 진행",
-        "푸시해",
-        "머지해",
-        "승인해",
-        "승인 처리",
-        "취소해",
-        "중단해",
-        "중지해",
-        "멈춰",
-        "꺼줘",
+    const MUTATION_ROOTS: &[&str] = &[
+        "진행",
+        "실행",
+        "처리",
+        "수정",
+        "작성",
+        "적용",
+        "커밋",
+        "결제",
+        "카드 등록",
+        "삭제",
+        "재시작",
+        "재기동",
+        "배포",
+        "푸시",
+        "머지",
+        "승인",
+        "취소",
+        "중단",
+        "중지",
     ];
-    if KOREAN_COMMANDS.iter().any(|term| lowered.contains(term)) {
+    const IMPERATIVE_SUFFIXES: &[&str] = &[
+        "해",
+        "하라고",
+        "하라는",
+        "하라",
+        "하세요",
+        "하셔",
+        "하십",
+        "하시기",
+        "하시고",
+        "시켜",
+        "시키",
+        " 지시",
+        "지시",
+        " 부탁",
+        "부탁",
+    ];
+    if MUTATION_ROOTS.iter().any(|root| {
+        IMPERATIVE_SUFFIXES
+            .iter()
+            .any(|suffix| lowered.contains(&format!("{root}{suffix}")))
+    }) || [
+        "결제 진행",
+        "배포 진행",
+        "승인 처리",
+        "고쳐",
+        "고치라고",
+        "고치세",
+        "만들어",
+        "만들라고",
+        "만드세",
+        "지워",
+        "지우라고",
+        "지우세",
+        "멈춰",
+        "멈추라고",
+        "멈추세",
+        "꺼줘",
+        "끄라고",
+        "끄세",
+    ]
+    .iter()
+    .any(|term| lowered.contains(term))
+    {
         return true;
     }
     const ASCII_COMMANDS: &[&str] = &[
@@ -1478,10 +1506,17 @@ fn contains_directive_or_mutation_term(text: &str) -> bool {
             if !token_start || !token_end {
                 return false;
             }
+            if *command == "rm" {
+                return true;
+            }
             let following = lowered[after_idx..].trim_start();
-            !["status", "check", "needed", "whether"]
-                .iter()
-                .any(|cue| following.starts_with(cue))
+            !["status", "check"].iter().any(|cue| {
+                following.strip_prefix(cue).is_some_and(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+                })
+            })
         })
     })
 }
@@ -17368,7 +17403,10 @@ mod tests {
             assert!(!is_user_directed_status_inquiry(user, outbound));
         }
         for text in [
-            "카드·결제 등 필요한 것을 구분해 주세요",
+            "CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요",
+            "Nebius 승인 도착 여부 확인 부탁드립니다",
+            "배포 완료됐는지 확인해봐",
+            "삭제 여부 확인해줘",
             "Nebius 승인 도착 여부 확인해봐",
             "배포 완료됐는지 물어봐",
             "취소 여부를 확인해 주세요",
@@ -17388,6 +17426,11 @@ mod tests {
         }
         for text in [
             "실행해",
+            "물어보고 바로 결제하라고 해",
+            "상황 확인 후 바로 카드 결제하세요.",
+            "카드 결제 부탁드립니다",
+            "바로 배포하시기 바랍니다. 결과 회신 주세요.",
+            "즉시 삭제하세요",
             "처리하라고",
             "수정하라고",
             "작성해",
@@ -17412,6 +17455,27 @@ mod tests {
                 "imperative: {text}"
             );
         }
+        for text in [
+            "deploy needed hotfix",
+            "pay needed invoice",
+            "deploy check-service",
+            "kill status-worker",
+        ] {
+            assert!(
+                contains_directive_or_mutation_term(text),
+                "ASCII imperative: {text}"
+            );
+        }
+        for text in ["deploy status?", "deploy check"] {
+            assert!(
+                !contains_directive_or_mutation_term(text),
+                "ASCII inquiry: {text}"
+            );
+        }
+        assert!(is_user_directed_status_inquiry(
+            "승인 도착 여부 확인 부탁드립니다",
+            "승인 도착 여부 확인 부탁드립니다"
+        ));
         assert!(
             is_user_directed_status_inquiry(
                 "해커톤한테 skill 상태 확인해봐",
@@ -17600,7 +17664,7 @@ mod tests {
                         200,
                         openai_response_tool(&[(
                             "send_message_to_bot",
-                            json!({"bot_id": "openbot-mac-1", "text": "PR #42 머지 진행해줘"}),
+                            json!({"bot_id": "openbot-mac-1", "text": "CEO 지시입니다. 카드 결제하세요. 완료 후 알려주세요."}),
                         )]),
                     ),
                     // Turn 7 (explicit resend within 5 min): NOT suppressed -> executes directly if inquiry
@@ -17700,7 +17764,7 @@ mod tests {
         // Turn 5: distinct explicit directive -> stages -> Turn 6: confirm_pending_batch NEVER blocks!
         let distinct = engine
             .handle_turn(turn_request(
-                "맥대표한테 PR #42 머지 진행하라고 전해줘",
+                "해커톤한테 바로 카드 결제하라고 전해줘",
                 cfg.clone(),
             ))
             .await;

@@ -275,6 +275,13 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
               liveRegression: isUserDirectedStatusInquiry(liveUser, liveOutbound),
               resendDetected: userRequestsOutreachResend(liveUser),
               approvalInquiry: isUserDirectedStatusInquiry("해커톤한테 Nebius 승인 도착 여부 확인해봐", "승인 도착 여부와 중단 사유를 알려주세요"),
+              imperativePhrasesBlocked: ["물어보고 바로 결제하라고 해", "바로 카드 결제하세요", "카드 결제 부탁드립니다", "즉시 삭제하세요"]
+                .every((text) => !isUserDirectedStatusInquiry("해커톤한테 상태 확인해봐", text)),
+              asciiBoundary: ["deploy needed hotfix", "pay needed invoice", "deploy check-service", "kill status-worker"]
+                .every((text) => !isUserDirectedStatusInquiry(`${text} 확인해봐`, `${text} 확인해봐`)) &&
+                ["deploy status?", "deploy check"].every((text) =>
+                  isUserDirectedStatusInquiry(`${text} 확인해봐`, `${text} 확인해봐`)),
+              approvalNounAllowed: isUserDirectedStatusInquiry("승인 도착 여부 확인 부탁드립니다", "승인 도착 여부 확인 부탁드립니다"),
               paymentCommandBlocked: !isUserDirectedStatusInquiry("해커톤한테 Token Factory 카드 결제해줘", "카드 결제해줘"),
               deployCommandBlocked: !isUserDirectedStatusInquiry("해커톤한테 바로 배포해줘", "바로 배포해줘"),
               directiveBlocked: !isUserDirectedStatusInquiry("해커톤한테 진행 지시 보내줘", "진행 지시 보내줘"),
@@ -310,7 +317,7 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
               { tool_calls: [{ id: "t8", name: "send_message_to_bot", args: { bot_id: "맥대표", text: "릴리스 노트 정리해줘" } }] },
               { content: "방금 발송 완료되어 회신을 대기 중입니다." },
               // 8) Distinct explicit directive within 5 min -> NOT suppressed -> stages -> confirm executes!
-              { tool_calls: [{ id: "t9", name: "send_message_to_bot", args: { bot_id: "openbot-mac-1", text: "PR #42 머지 진행해줘" } }] },
+              { tool_calls: [{ id: "t9", name: "send_message_to_bot", args: { bot_id: "openbot-mac-1", text: "CEO 지시입니다. 카드 결제하세요. 완료 후 알려주세요." } }] },
               // 9) Explicit resend within 5 min -> NOT suppressed -> executes directly if inquiry!
               { tool_calls: [{ id: "t10", name: "send_message_to_bot", args: { bot_id: "bot-hack", text: "진행 상황 다시 확인 부탁드립니다" } }] },
               { content: "다시 확인 메시지를 보냈습니다." },
@@ -395,7 +402,7 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
               const r7Complaint = await engine.handleMessage({ sender_id: "human", text: "이런것도 승인이 필요해?", config, mode: "autonomous" });
               const sentAfterComplaint = sent.length;
 
-              const r8Distinct = await engine.handleMessage({ sender_id: "human", text: "맥대표한테 PR #42 머지 진행하라고 전해줘", config, mode: "autonomous" });
+              const r8Distinct = await engine.handleMessage({ sender_id: "human", text: "해커톤한테 바로 카드 결제하라고 전해줘", config, mode: "autonomous" });
               const r8Confirm = await engine.handleMessage({ sender_id: "human", text: "확인", config, mode: "autonomous" });
               const sentAfterDistinctConfirm = sent.length;
 
@@ -432,6 +439,9 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
         self.assertTrue(data["helperChecks"]["liveRegression"])
         self.assertTrue(data["helperChecks"]["resendDetected"])
         self.assertTrue(data["helperChecks"]["approvalInquiry"])
+        self.assertTrue(data["helperChecks"]["imperativePhrasesBlocked"])
+        self.assertTrue(data["helperChecks"]["asciiBoundary"])
+        self.assertTrue(data["helperChecks"]["approvalNounAllowed"])
         self.assertTrue(data["helperChecks"]["paymentCommandBlocked"])
         self.assertTrue(data["helperChecks"]["deployCommandBlocked"])
         self.assertTrue(data["helperChecks"]["directiveBlocked"])
