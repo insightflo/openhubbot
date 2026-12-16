@@ -229,6 +229,13 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .ktm-room-row-wrap.ktm-room-hidden-completed .ktm-room-quick-acts{opacity:1;pointer-events:auto}
 .ktm-hidden-completed-task-rooms{display:flex;flex-direction:column;gap:3px;padding:2px 0 6px}
 .ktm-hidden-completed-task-rooms #ktmRestoreAllCompletedBtn{align-self:flex-start;margin:2px 6px 4px}
+.ktm-room-sec-group{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
+.ktm-room-sec-group .ktm-room-sec-title{min-width:0}
+.ktm-archived-unread-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;margin-left:5px;padding:0 4px;border-radius:999px;background:#ef4444;color:#ffffff;font:700 9px/1 ui-monospace,SFMono-Regular,monospace}
+.ktm-archived-group-rooms{display:flex;flex-direction:column;gap:3px;padding:2px 0 6px}
+.ktm-room-row-wrap.ktm-room-archived-group .ktm-room-item{padding-right:62px}
+.ktm-room-row-wrap.ktm-room-archived-group .ktm-room-quick-acts{opacity:1;pointer-events:auto}
+.ktm-room-qbtn.ktm-room-restore-btn{width:auto;min-width:42px;padding:0 7px;font-size:10px;font-weight:700;white-space:nowrap}
 .ktm-room-item{width:100%;display:flex;align-items:center;gap:10px;padding:9px 9px;margin:2px 0;border:1px solid transparent;border-radius:11px;background:transparent;color:var(--text);text-align:left;transition:opacity .15s,background .12s,border-color .12s}
 .ktm-room-item:hover{background:var(--pills-bg);border-color:transparent;color:var(--text)}
 .ktm-room-item:active{transform:none}
@@ -351,6 +358,7 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .ktm-head .ktm-head-acts .ktm-call-btn{color:var(--ktm-tab-accent-green);font-weight:600}
 .ktm-head .ktm-head-acts .ktm-call-btn:is(.calling,[aria-pressed="true"]){color:var(--ktm-tab-accent-green)}
 .ktm-head .ktm-head-acts .ktm-task-pill-btn{color:var(--ktm-tab-accent-teal);font-weight:600}
+.ktm-head .ktm-head-acts .ktm-archive-room-btn{color:var(--cyan);font-weight:600}
 .ktm-head .ktm-head-acts .ktm-delete-btn{color:var(--ktm-tab-accent-rose)}
 .ktm-head .ktm-head-acts button#ktmConfirmTaskDoneBtn{color:var(--ktm-tab-accent-green);font-weight:600}
 .ktm-head .ktm-head-acts button#ktmConfirmTaskDoneBtn.is-review{color:var(--ktm-tab-accent-amber)}
@@ -365,6 +373,7 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
  .ktm-head .ktm-head-acts .ktm-notify-btn:is(.is-muted,[aria-pressed="true"]):hover,.ktm-head .ktm-head-acts .ktm-mute-btn:is(.mute-active,.muted-on,[aria-pressed="true"]):hover{color:var(--ktm-tab-accent-amber)}
  .ktm-head .ktm-head-acts .ktm-call-btn:hover,.ktm-head .ktm-head-acts .ktm-call-btn:is(.calling,[aria-pressed="true"]):hover{color:var(--ktm-tab-accent-green)}
  .ktm-head .ktm-head-acts .ktm-task-pill-btn:hover{color:var(--ktm-tab-accent-teal)}
+ .ktm-head .ktm-head-acts .ktm-archive-room-btn:hover{color:var(--cyan)}
  .ktm-head .ktm-head-acts .ktm-delete-btn:hover{color:var(--ktm-tab-accent-rose)}
  .ktm-head .ktm-head-acts button#ktmConfirmTaskDoneBtn:hover{color:var(--ktm-tab-accent-green)}
  .ktm-head .ktm-head-acts button#ktmConfirmTaskDoneBtn.is-review:hover{color:var(--ktm-tab-accent-amber)}
@@ -4789,6 +4798,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <button type="button" id="ktmNextUnreadBtn" class="ktm-next-unread-btn" aria-label="다음 안 읽은 또는 확인 필요 대화방으로 이동 (Alt+Shift+↓)" title="다음 확인 필요 대화방 (Alt+Shift+↓)" hidden><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" fill="currentColor" fill-opacity="0.14"/></svg><span id="ktmNextUnreadLabel" class="ktm-btn-lbl">다음 확인</span><span id="ktmNextUnreadCount" class="ktm-next-unread-cnt ktm-btn-cnt">0</span></button>
     <button type="button" id="ktmTaskBoardBtn" class="ktm-task-pill-btn" hidden aria-label="업무 현황판에서 이 업무 보기" title="업무 현황판에서 이 업무 보기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="8" y="2" width="8" height="4" rx="1" fill="currentColor" fill-opacity="0.14"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 10h6"/><path class="ktm-ico-check" d="m9 15 2 2 4-4"/></svg><span class="ktm-btn-lbl">업무</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmHideTaskRoomBtn" class="ktm-task-pill-btn" hidden aria-label="목록에서 숨기기" title="완료 업무방 목록에서 숨기기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7z" fill="currentColor" fill-opacity="0.14"/><path d="M9.88 9.88a3 3 0 1 0 4.24 4.24"/><path d="m2 2 20 20"/></svg><span class="ktm-btn-lbl kub-lbl">숨기기</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
+    <button type="button" id="ktmArchiveGroupRoomBtn" class="ktm-archive-room-btn" hidden aria-pressed="false" aria-label="그룹방 보관" title="그룹방 보관 (대화 기록 유지)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M4 8h16v11a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8z" fill="currentColor" fill-opacity="0.14"/><path d="M3 4.5h18V8H3z"/><path d="M10 12h4"/></svg><span class="ktm-btn-lbl kub-lbl">보관</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmConfirmTaskDoneBtn" class="ktm-icon-btn" hidden aria-label="완료 확인" title="완료 확인"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><path d="m7.8 12.4 2.8 2.8 5.6-6"/></svg><span class="ktm-btn-lbl">완료 확인</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <div id="ktmScopeWrap" class="ktm-scope-pill" role="group" aria-label="전송 대상 범위" hidden><button type="button" data-scope="online" aria-pressed="true"><span class="ktm-btn-lbl">온라인만</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button><button type="button" data-scope="all" aria-pressed="false"><span class="ktm-btn-lbl">전체</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button></div>
     <button type="button" id="ktmAutoReadBtn" class="ktm-auto-read-btn" aria-pressed="false" aria-label="새 봇 메시지 자동 읽기 켜기" title="새 봇 메시지 자동 읽기 켜기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M11 5 6 9H2v6h4l5 4V5z" fill="currentColor" fill-opacity="0.14"/><path class="ktm-ico-wave ktm-ico-wave-1" d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path class="ktm-ico-wave ktm-ico-wave-2" d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg><span class="ktm-btn-lbl">자동읽기</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
@@ -11427,6 +11437,7 @@ function accept(data, meta = {}) {
  lastKnownPendingApprovalIds = pendingIds;
  syncRecentMessagesIntoRoomCache(latest.recent_messages);
  if (Array.isArray(latest.rooms)) syncServerRooms(latest.rooms);
+ if (Array.isArray(latest.hidden_group_room_ids) || archivedGroupRoomIds.size) syncArchivedGroupRoomsFromPayload(latest);
  if (typeof ensureHiddenTaskRoomPrefsLoaded === 'function') ensureHiddenTaskRoomPrefsLoaded();
  if (!paused) { displayed = latest; render(); }
  if (hasDeltaMeta && typeof deltaSync !== 'undefined' && (deltaSync.mode === 'delta' || meta.activateDelta === true)) {
@@ -19380,6 +19391,94 @@ const bookmarksStore = createBookmarksStore(typeof localStorage !== 'undefined' 
 const slashTemplatesStore = createSlashTemplatesStore(typeof localStorage !== 'undefined' ? localStorage : null, 'peers_bridge.slashTemplates');
 let chatDensity = 'comfortable';
 try { chatDensity = normalizeChatDensity(localStorage.getItem('peers_bridge.chatDensity')); } catch {}
+const ARCHIVED_GROUP_ROOMS_STORAGE_KEY = 'peers_bridge.archivedGroupRooms';
+const MAX_ARCHIVED_GROUP_ROOM_IDS = 2000;
+const ARCHIVED_GROUP_ROOM_ID_RE = /^grp:[A-Za-z0-9._-]{1,64}$/;
+function normalizeArchivedGroupRoomIds(raw) {
+ const seen = new Set(), ids = [];
+ for (const item of (Array.isArray(raw) ? raw : [])) {
+  if (ids.length >= MAX_ARCHIVED_GROUP_ROOM_IDS) break;
+  const id = text(item).trim();
+  if (!ARCHIVED_GROUP_ROOM_ID_RE.test(id) || seen.has(id)) continue;
+  seen.add(id);
+  ids.push(id);
+ }
+ return ids;
+}
+function loadArchivedGroupRoomIds() {
+ try {
+  const parsed = JSON.parse(localStorage.getItem(ARCHIVED_GROUP_ROOMS_STORAGE_KEY) || '[]');
+  return normalizeArchivedGroupRoomIds(Array.isArray(parsed) ? parsed : (parsed && parsed.hidden_group_room_ids));
+ } catch { return []; }
+}
+function saveArchivedGroupRoomIdsToStorage() {
+ try { localStorage.setItem(ARCHIVED_GROUP_ROOMS_STORAGE_KEY, JSON.stringify(archivedGroupRoomIdsList())); } catch {}
+}
+function unpinArchivedGroupRooms(ids) {
+ for (const id of (Array.isArray(ids) ? ids : [])) {
+  if (pinnedRoomsStore.has(id)) pinnedRoomsStore.toggle(id);
+ }
+}
+function archivedGroupRoomIdsList() {
+ return [...archivedGroupRoomIds];
+}
+function archivedGroupRoomIdsKey(ids) {
+ return (Array.isArray(ids) ? ids : []).join(',');
+}
+function setArchivedGroupRoomIds(rawIds) {
+ const ids = normalizeArchivedGroupRoomIds(rawIds);
+ const changed = archivedGroupRoomIdsKey(ids) !== archivedGroupRoomIdsKey(archivedGroupRoomIdsList());
+ if (!changed) return false;
+ archivedGroupRoomIds = new Set(ids);
+ unpinArchivedGroupRooms(ids);
+ saveArchivedGroupRoomIdsToStorage();
+ return true;
+}
+function syncArchivedGroupRoomsFromPayload(payload) {
+ return setArchivedGroupRoomIds(payload && Array.isArray(payload.hidden_group_room_ids) ? payload.hidden_group_room_ids : []);
+}
+function isGroupRoomArchived(roomId) {
+ return typeof roomId === 'string' && ARCHIVED_GROUP_ROOM_ID_RE.test(roomId) && archivedGroupRoomIds.has(roomId);
+}
+function renderArchivedGroupRoomState() {
+ renderMessengerSidebar();
+ if (typeof syncGroupRoomArchiveHeaderBtn === 'function') syncGroupRoomArchiveHeaderBtn();
+}
+function saveArchivedGroupRoomPrefs(rawIds, options = {}) {
+ archivedGroupRoomPrefsRevision += 1;
+ setArchivedGroupRoomIds(rawIds);
+ renderArchivedGroupRoomState();
+ if (options.sync === false) return;
+ const requestRevision = archivedGroupRoomPrefsRevision;
+ api('/api/rooms/hidden', {
+  method: 'PUT',
+  body: JSON.stringify({ hidden_group_room_ids: archivedGroupRoomIdsList() }),
+ }, generation).then(res => {
+  if (requestRevision !== archivedGroupRoomPrefsRevision || !res || !res.ok) return;
+  if (syncArchivedGroupRoomsFromPayload(res)) renderArchivedGroupRoomState();
+ }).catch(error => {
+  if (isHiddenTaskRoomsApiUnsupported(error)) return;
+ });
+}
+function archiveGroupRoom(roomId) {
+ const id = text(roomId).trim();
+ if (!ARCHIVED_GROUP_ROOM_ID_RE.test(id)) return;
+ if (pinnedRoomsStore.has(id)) pinnedRoomsStore.toggle(id);
+ const ids = archivedGroupRoomIdsList();
+ if (!ids.includes(id)) ids.push(id);
+ saveArchivedGroupRoomPrefs(ids);
+ showToast(t('그룹방을 보관했습니다.', 'Archived the group room.'), 'success');
+}
+function restoreArchivedGroupRoom(roomId) {
+ const id = text(roomId).trim();
+ if (!ARCHIVED_GROUP_ROOM_ID_RE.test(id) || !archivedGroupRoomIds.has(id)) return;
+ saveArchivedGroupRoomPrefs(archivedGroupRoomIdsList().filter(existingId => existingId !== id));
+ showToast(t('보관된 그룹방을 복원했습니다.', 'Restored the archived group room.'), 'success');
+}
+let archivedGroupRoomIds = new Set(loadArchivedGroupRoomIds());
+let showArchivedGroupRooms = false;
+let archivedGroupRoomPrefsRevision = 0;
+unpinArchivedGroupRooms(archivedGroupRoomIdsList());
 const HIDDEN_TASK_ROOMS_STORAGE_KEY = 'peers_bridge.hiddenTaskRooms';
 function normalizeHiddenTaskRoomPrefs(raw) {
  const source = raw && typeof raw === 'object' ? raw : {};
@@ -19421,13 +19520,15 @@ function isHiddenTaskRoomsApiUnsupported(error) {
 function ensureHiddenTaskRoomPrefsLoaded() {
  if (!token || hiddenTaskRoomPrefsLoadedFor === token) return;
  hiddenTaskRoomPrefsLoadedFor = token;
- const epoch = generation, revision = hiddenTaskRoomPrefsRevision;
+ const epoch = generation, revision = hiddenTaskRoomPrefsRevision, archivedRevision = archivedGroupRoomPrefsRevision;
  api('/api/rooms/hidden', { method: 'GET' }, epoch).then(res => {
   if (epoch !== generation || revision !== hiddenTaskRoomPrefsRevision || !res || !res.ok) return;
   hiddenTaskRoomPrefs = normalizeHiddenTaskRoomPrefs(res);
   saveHiddenTaskRoomPrefsToStorage();
+  if (archivedRevision === archivedGroupRoomPrefsRevision) syncArchivedGroupRoomsFromPayload(res);
   renderMessengerSidebar();
   syncTaskRoomHideHeaderBtn();
+  if (typeof syncGroupRoomArchiveHeaderBtn === 'function') syncGroupRoomArchiveHeaderBtn();
  }).catch(error => {
   if (isHiddenTaskRoomsApiUnsupported(error)) return;
  });
@@ -19442,6 +19543,7 @@ function saveHiddenTaskRoomPrefs(next, options = {}) {
  if (syncMode === 'none') return;
  if (syncMode === 'hide-completed') {
   const requestRevision = hiddenTaskRoomPrefsRevision;
+  const archivedRevision = archivedGroupRoomPrefsRevision;
   api('/api/rooms/hide-completed', { method: 'POST', body: JSON.stringify({}) }, generation).then(res => {
    if (requestRevision !== hiddenTaskRoomPrefsRevision || !res || !res.ok) return;
    const mergedIds = hiddenTaskRoomPrefs.hidden_room_ids.slice();
@@ -19454,18 +19556,24 @@ function saveHiddenTaskRoomPrefs(next, options = {}) {
    });
    hiddenTaskRoomPrefsRevision += 1;
    saveHiddenTaskRoomPrefsToStorage();
+   if (archivedRevision === archivedGroupRoomPrefsRevision) syncArchivedGroupRoomsFromPayload(res);
    renderMessengerSidebar();
    syncTaskRoomHideHeaderBtn();
+   if (typeof syncGroupRoomArchiveHeaderBtn === 'function') syncGroupRoomArchiveHeaderBtn();
   }).catch(() => {});
   return;
  }
+ const archivedRevision = archivedGroupRoomPrefsRevision;
  api('/api/rooms/hidden', {
   method: 'PUT',
   body: JSON.stringify({
    hidden_room_ids: hiddenTaskRoomPrefs.hidden_room_ids,
    auto_hide_completed: hiddenTaskRoomPrefs.auto_hide_completed,
   }),
- }, generation).catch(error => {
+ }, generation).then(res => {
+  if (!res || !res.ok) return;
+  if (archivedRevision === archivedGroupRoomPrefsRevision && syncArchivedGroupRoomsFromPayload(res)) renderArchivedGroupRoomState();
+ }).catch(error => {
   if (isHiddenTaskRoomsApiUnsupported(error)) return;
  });
 }
@@ -19512,6 +19620,26 @@ function syncTaskRoomHideHeaderBtn(cfg) {
  btn.title = hidden
   ? t('완료 업무방 목록에 다시 보이기', 'Restore the completed task room to the list')
   : t('완료 업무방 목록에서 숨기기', 'Hide the completed task room from the list');
+}
+function syncGroupRoomArchiveHeaderBtn(cfg) {
+ const btn = $('ktmArchiveGroupRoomBtn');
+ if (!btn) return;
+ const roomCfg = cfg || (activeRoomId ? roomConfig(activeRoomId) : null);
+ const roomId = roomCfg ? text(roomCfg.id).trim() : '';
+ const isInvitedGroupRoom = Boolean(roomCfg && roomCfg.type === 'group' && ARCHIVED_GROUP_ROOM_ID_RE.test(roomId));
+ btn.hidden = !isInvitedGroupRoom;
+ if (!isInvitedGroupRoom) return;
+ const archived = isGroupRoomArchived(roomId);
+ const label = archived ? t('보관 해제', 'Restore') : t('보관', 'Archive');
+ if (typeof setKubBtnLabel === 'function') setKubBtnLabel(btn, label);
+ else setKtmBtnLabel(btn, label);
+ const actionLabel = archived
+  ? t('보관된 그룹방을 활성 목록으로 복원', 'Restore the archived group room to the active list')
+  : t('그룹방을 보관함으로 이동 (대화 기록은 유지)', 'Move this group room to the archive (history is kept)');
+ btn.setAttribute('aria-label', actionLabel);
+ btn.setAttribute('aria-pressed', String(archived));
+ btn.title = actionLabel;
+ btn.dataset.roomId = roomId;
 }
 // --- Task Room Review Controls (header chip + 1-tap 완료 확인) ---
 function taskRoomStatusLabel(status) {
@@ -19654,6 +19782,9 @@ function renderMessengerSidebar() {
   hiddenTaskRoomPrefs.hidden_room_ids.join(','),
   hiddenTaskRoomPrefs.auto_hide_completed ? 1 : 0,
   showHiddenCompletedTaskRooms ? 1 : 0,
+  archivedGroupRoomIds.size,
+  archivedGroupRoomIdsList().join(','),
+  showArchivedGroupRooms ? 1 : 0,
   hubBotSidebarSignature(hbSidebar),
   pendingApprovals.map(a => text(a.id) + ':' + text(a.source_room_id) + ':' + text(a.requester_id)).join(','),
   me ? me.id : '',
@@ -19674,11 +19805,12 @@ function renderMessengerSidebar() {
  if (list.dataset.renderSig === sidebarSig) return;
  list.dataset.renderSig = sidebarSig;
  list.replaceChildren();
- const renderRoomRow = entry => {
+ const renderRoomRow = (entry, rowParent = list) => {
   const { cfg, avKind, avLabel, avColor, isOnline, unreadCnt, subtitle, lastTime, activityState, typingList, notifyMuted, bot, pendingApprovals: apCnt, hasDraft } = entry;
-  const isUserPinned = pinnedRoomSet.has(cfg.id);
+  const isArchivedGroupRow = isGroupRoomArchived(cfg.id);
+  const isUserPinned = !isArchivedGroupRow && pinnedRoomSet.has(cfg.id);
   const canPin = cfg.id !== 'all' && cfg.id !== 'history';
-  const rowWrap = el('div', 'ktm-room-row-wrap' + (entry.sidebarMuted ? ' ktm-room-hidden-completed' : ''));
+  const rowWrap = el('div', 'ktm-room-row-wrap' + (entry.sidebarMuted ? ' ktm-room-hidden-completed' : '') + (isArchivedGroupRow ? ' ktm-room-archived-group' : ''));
   const btn = el('button','ktm-room-item' + (activeRoomId === cfg.id ? ' active' : '') + (isOnline === false ? ' offline' : ''));
   btn.type = 'button';
   btn.dataset.roomId = cfg.id;
@@ -19771,9 +19903,9 @@ function renderMessengerSidebar() {
   rowWrap.append(btn);
   const isCompletedTaskRow = isTaskRoomHiddenCandidate(cfg.id, cfg.task);
   const isHiddenCompletedTaskRow = isCompletedTaskRow && isTaskRoomHiddenInSidebar(cfg.id, cfg.task);
-  if (canPin || (cfg.type === 'direct' && bot) || isCompletedTaskRow) {
+  if ((canPin && !isArchivedGroupRow) || (cfg.type === 'direct' && bot) || isCompletedTaskRow || isArchivedGroupRow) {
    const qActs = el('div', 'ktm-room-quick-acts');
-   if (canPin) {
+   if (canPin && !isArchivedGroupRow) {
     const qPin = el('button', 'ktm-room-qbtn', '📌');
     qPin.type = 'button';
     qPin.setAttribute('aria-pressed', String(isUserPinned));
@@ -19801,6 +19933,19 @@ function renderMessengerSidebar() {
     });
     qActs.append(qMute);
    }
+   if (isArchivedGroupRow) {
+    const qArchiveRestore = el('button', 'ktm-room-qbtn ktm-room-restore-btn', t('복원', 'Restore'));
+    qArchiveRestore.type = 'button';
+    qArchiveRestore.dataset.action = 'restore-group-room';
+    const archiveRestoreLbl = t('보관된 그룹방 ' + cfg.name + ' 복원', 'Restore archived group room ' + cfg.name);
+    qArchiveRestore.title = archiveRestoreLbl;
+    qArchiveRestore.setAttribute('aria-label', archiveRestoreLbl);
+    qArchiveRestore.addEventListener('click', ev => {
+     ev.stopPropagation();
+     restoreArchivedGroupRoom(cfg.id);
+    });
+    qActs.append(qArchiveRestore);
+   }
    if (isCompletedTaskRow) {
     const qTaskVisibility = el('button', 'ktm-room-qbtn', isHiddenCompletedTaskRow ? '↩' : '🙈');
     qTaskVisibility.type = 'button';
@@ -19820,7 +19965,7 @@ function renderMessengerSidebar() {
    }
    rowWrap.append(qActs);
   }
-  list.append(rowWrap);
+  rowParent.append(rowWrap);
  };
 
  const entries = [];
@@ -20033,7 +20178,7 @@ function renderMessengerSidebar() {
  }
 
  const hoistedIds = new Set();
- const needsYouEntries = sortRoomsByTriage(filteredEntries.filter(e => e.triage.needsYou));
+ const needsYouEntries = sortRoomsByTriage(filteredEntries.filter(e => e.triage.needsYou && (!isGroupRoomArchived(e.id) || (e.pendingApprovals || 0) > 0)));
  if ((ktmSidebarFilter === 'all' || ktmSidebarFilter === 'needs_you') && needsYouEntries.length) {
   const needsApproveRooms = needsYouEntries.filter(e => (e.pendingApprovals || 0) > 0 || e.activityState === 'waiting').length;
   const needsUnreadRooms = needsYouEntries.filter(e => (e.unreadCnt || 0) > 0).length;
@@ -20059,12 +20204,13 @@ function renderMessengerSidebar() {
   for (const e of hubPinnedItems) { hoistedIds.add(e.id); renderRoomRow(e); }
  }
  if (ktmSidebarFilter === 'unread' || ktmSidebarFilter === 'online') {
-  for (const e of sortRoomsByTriage(filteredEntries)) renderRoomRow(e);
+  for (const e of sortRoomsByTriage(filteredEntries.filter(e => !isGroupRoomArchived(e.id)))) renderRoomRow(e);
   return;
  }
 
  const remainingAfterNeeds = filteredEntries.filter(e => !hoistedIds.has(e.id));
- const partitioned = partitionSidebarRooms(remainingAfterNeeds, pinnedRoomIds);
+ const activePinnedRoomIds = pinnedRoomIds.filter(id => !isGroupRoomArchived(id));
+ const partitioned = partitionSidebarRooms(remainingAfterNeeds, activePinnedRoomIds);
  for (const e of partitioned.systemPinned) renderRoomRow(e);
  if (partitioned.userPinned.length) {
   list.append(el('div', 'ktm-room-sec ktm-room-sec-pinned', t('📌 고정됨 (' + partitioned.userPinned.length + ')', '📌 Pinned (' + partitioned.userPinned.length + ')')));
@@ -20145,10 +20291,47 @@ function renderMessengerSidebar() {
    list.append(hiddenWrap);
   }
  }
- const groupItems = bySection('group');
- if (groupItems.length) {
-  list.append(el('div','ktm-room-sec',t('초대 그룹 대화방','Invited Group Rooms')));
-  for (const e of groupItems) renderRoomRow(e);
+ const groupItemsAll = bySection('group');
+ const visibleGroupItems = groupItemsAll.filter(e => !isGroupRoomArchived(e.cfg.id));
+ const archivedGroupRooms = filteredEntries.filter(e => e.section === 'group' && isGroupRoomArchived(e.cfg.id));
+ const archivedGroupUnreadCount = archivedGroupRooms.reduce((sum, e) => sum + Math.max(0, Number(e.unreadCnt) || 0), 0);
+ if (visibleGroupItems.length || archivedGroupRooms.length) {
+  const groupSec = el('div','ktm-room-sec ktm-room-sec-group');
+  groupSec.append(el('span','ktm-room-sec-title',t('초대 그룹 대화방','Invited Group Rooms')));
+  if (archivedGroupRooms.length) {
+   const groupSecActs = el('div','ktm-task-room-sec-acts');
+   const toggleArchivedBtn = el('button', 'ktm-task-room-chip');
+   toggleArchivedBtn.type = 'button';
+   toggleArchivedBtn.id = 'ktmToggleArchivedGroupsBtn';
+   toggleArchivedBtn.setAttribute('aria-expanded', String(showArchivedGroupRooms));
+   toggleArchivedBtn.setAttribute('aria-controls', 'ktmArchivedGroupRooms');
+   toggleArchivedBtn.append(el('span', 'ktm-archived-toggle-label', t('보관된 그룹방 (' + archivedGroupRooms.length + ')', 'Archived groups (' + archivedGroupRooms.length + ')')));
+   if (archivedGroupUnreadCount > 0) {
+    const archivedUnreadBadge = el('span', 'ktm-archived-unread-badge', archivedGroupUnreadCount > 99 ? '99+' : String(archivedGroupUnreadCount));
+    archivedUnreadBadge.title = t('보관된 그룹방의 안 읽은 메시지 ' + archivedGroupUnreadCount + '개', archivedGroupUnreadCount + ' unread messages in archived group rooms');
+    archivedUnreadBadge.setAttribute('aria-label', archivedUnreadBadge.title);
+    toggleArchivedBtn.append(archivedUnreadBadge);
+   }
+   const toggleArchivedLbl = showArchivedGroupRooms
+    ? t('보관된 그룹방 목록 접기', 'Collapse archived group rooms')
+    : t('보관된 그룹방 목록 펼치기', 'Expand archived group rooms');
+   toggleArchivedBtn.setAttribute('aria-label', toggleArchivedLbl);
+   toggleArchivedBtn.title = toggleArchivedLbl;
+   toggleArchivedBtn.addEventListener('click', () => {
+    showArchivedGroupRooms = !showArchivedGroupRooms;
+    renderMessengerSidebar();
+   });
+   groupSecActs.append(toggleArchivedBtn);
+   groupSec.append(groupSecActs);
+  }
+  list.append(groupSec);
+  for (const e of visibleGroupItems) renderRoomRow(e);
+  if (showArchivedGroupRooms && archivedGroupRooms.length) {
+   const archivedWrap = el('div', 'ktm-archived-group-rooms');
+   archivedWrap.id = 'ktmArchivedGroupRooms';
+   for (const e of archivedGroupRooms) renderRoomRow({ ...e, sidebarMuted: true }, archivedWrap);
+   list.append(archivedWrap);
+  }
  }
  const directItems = sortRoomsByTriage(bySection('direct'));
  if (directItems.length || (!bots.length && !q)) {
@@ -20246,6 +20429,7 @@ function renderBookmarksPopover(roomId = activeRoomId) {
 }
 function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
  if (typeof syncTaskRoomHideHeaderBtn === 'function') syncTaskRoomHideHeaderBtn(cfg);
+ if (typeof syncGroupRoomArchiveHeaderBtn === 'function') syncGroupRoomArchiveHeaderBtn(cfg);
  if (typeof syncTaskHeaderReviewControls === 'function') syncTaskHeaderReviewControls(cfg && cfg.id);
  const readHubBotRoom = typeof isHubBotRoom === 'function' ? Boolean(isHubBotRoom(cfg.id)) : false;
  const readHubBotSnapshot = () => (typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null);
@@ -21575,6 +21759,14 @@ if ($('ktmHideTaskRoomBtn')) {
   if (!cfg || !isTaskRoomHiddenCandidate(cfg.id, cfg.task)) return;
   if (isTaskRoomHiddenInSidebar(cfg.id, cfg.task)) restoreCompletedTaskRoom(cfg.id);
   else hideCompletedTaskRoom(cfg.id);
+ });
+}
+if ($('ktmArchiveGroupRoomBtn')) {
+ $('ktmArchiveGroupRoomBtn').addEventListener('click', () => {
+  const cfg = roomConfig(activeRoomId);
+  if (!cfg || !ARCHIVED_GROUP_ROOM_ID_RE.test(text(cfg.id).trim())) return;
+  if (isGroupRoomArchived(cfg.id)) restoreArchivedGroupRoom(cfg.id);
+  else archiveGroupRoom(cfg.id);
  });
 }
 if ($('ktmConfirmTaskDoneBtn')) {
