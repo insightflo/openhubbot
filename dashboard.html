@@ -3081,7 +3081,23 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-empty-state p{margin:0;max-width:440px;font-size:12.5px;line-height:1.5;color:var(--sched-muted)}
 .sched-empty-actions{display:flex;align-items:center;justify-content:center;gap:8px;flex-wrap:wrap;margin-top:4px}
 .sched-empty-btn{padding:8px 11px}
-.sched-agenda-view{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:14px 16px max(24px,env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;background:var(--sched-surface)}
+.sched-agenda-view{flex:1;min-width:0;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:14px 16px max(24px,env(safe-area-inset-bottom));display:flex;flex-direction:column;gap:14px;background:var(--sched-surface)}
+.sched-agenda-rail{flex:0 0 var(--sched-bot-col,196px);width:var(--sched-bot-col,196px);min-width:0;min-height:0;box-sizing:border-box;overflow-y:auto;overscroll-behavior:contain;background:var(--sched-resource-bg);border-right:1px solid var(--sched-border);display:flex;flex-direction:column}
+.sched-agenda-rail-head{position:sticky;top:0;z-index:4;display:flex;align-items:center;justify-content:space-between;gap:8px;min-height:44px;padding:0 14px;border-bottom:1px solid var(--sched-border);background:var(--sched-resource-bg);font-size:11px;font-weight:750;color:var(--sched-muted);text-transform:uppercase;letter-spacing:.08em;flex:0 0 auto}
+.sched-agenda-rail-head-count{font-variant-numeric:tabular-nums;color:var(--sched-soft)}
+.sched-agenda-rail-list{display:flex;flex-direction:column;min-width:0}
+.sched-agenda-rail-row{width:100%;box-sizing:border-box;display:flex;align-items:center;flex-wrap:wrap;gap:6px 8px;min-height:54px;padding:9px 12px;border:0;border-bottom:1px solid var(--sched-grid-line);border-left:3px solid transparent;border-radius:0;background:transparent;color:var(--sched-text);text-align:left;font:inherit;cursor:pointer}
+.sched-agenda-rail-row:hover{background:var(--sched-surface-soft)}
+.sched-agenda-rail-row:focus-visible{outline:2px solid var(--sched-focus);outline-offset:-2px}
+.sched-agenda-rail-row.is-active{background:var(--klic-selected);border-left-color:var(--sched-accent);color:var(--sched-accent)}
+.sched-agenda-rail-row.is-active .sched-agenda-rail-name{color:var(--sched-accent)}
+.sched-agenda-rail-row.is-active .sched-agenda-rail-count{background:var(--sched-accent);border-color:var(--sched-accent);color:var(--sched-accent-text)}
+.sched-agenda-rail-main{display:flex;flex-direction:column;gap:2px;min-width:0;flex:1}
+.sched-agenda-rail-name{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12.5px;font-weight:700;color:var(--sched-text)}
+.sched-agenda-rail-sub{font-size:10.5px;font-weight:650;color:var(--sched-muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-variant-numeric:tabular-nums}
+.sched-agenda-rail-count{margin-left:auto;display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:22px;padding:0 6px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:750;color:var(--sched-soft);flex:0 0 auto;font-variant-numeric:tabular-nums}
+.sched-agenda-rail-load{order:10;flex:1 0 100%;display:flex;align-items:center;flex-wrap:wrap;gap:4px;min-width:0;font-size:10.5px;font-weight:700;line-height:1.3;color:var(--sched-muted);font-variant-numeric:tabular-nums}
+@media (min-width: 761px){.sched-agenda-load-strip{display:none}}
 .sched-agenda-load-strip{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border:1px solid var(--sched-border);border-radius:12px;background:var(--sched-surface-raised)}
 .sched-agenda-load-item{display:inline-flex;align-items:center;gap:5px;min-width:0;max-width:100%;padding:4px 7px;border-radius:999px;border:1px solid var(--sched-border);background:var(--sched-surface-soft);color:var(--sched-muted);font-size:11px;font-weight:700;line-height:1.25;font-variant-numeric:tabular-nums}
 .sched-agenda-load-item .sched-agenda-load-bot{max-width:92px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--sched-text)}
@@ -3259,6 +3275,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  .schedule-edit-dialog{width:100vw;max-width:100vw;max-height:92dvh;margin:auto 0 0 0;border-radius:18px 18px 0 0;border-left:0;border-right:0;border-bottom:0;padding-bottom:max(16px,env(safe-area-inset-bottom))}
  .sched-meta-row{grid-template-columns:1fr;gap:3px}
  .sched-edit-grid{grid-template-columns:1fr}
+ .sched-agenda-rail{display:none!important}
 }
 @media (prefers-reduced-motion: reduce){
  .schedule-inspector-drawer{transition:none!important}
@@ -3776,6 +3793,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
      </div>
     </div>
    </div>
+   <div id="schedAgendaRail" class="sched-agenda-rail" role="complementary" aria-label="봇별 일정 필터 목록" hidden></div>
    <div id="schedAgendaView" class="sched-agenda-view" aria-label="모바일 일정 카드 목록" hidden></div>
   </div>
  </section>
@@ -39755,6 +39773,186 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   if (hours > 0) return hours + 'h';
   return mins + 'm';
  };
+ const selectedBotFilter = String(st.botFilter || '').trim();
+ const railRawBots = Array.isArray(payload.allBots) ? payload.allBots : rawBots;
+ const railBotMap = new Map();
+ for (const b of railRawBots) {
+  if (!b || b.id == null) continue;
+  railBotMap.set(String(b.id), b);
+ }
+ if (selectedBotFilter && !railBotMap.has(selectedBotFilter)) {
+  const fallbackBot = botMap.get(selectedBotFilter) || { id: selectedBotFilter, name: selectedBotFilter, alias: selectedBotFilter, status: 'offline' };
+  railBotMap.set(selectedBotFilter, fallbackBot);
+ }
+ const railSchedulesSource = Array.isArray(payload.railSchedules) ? payload.railSchedules : schedules;
+ const railVisibleSchedules = [];
+ const railCountByBot = new Map();
+ const railMinutesByBot = new Map();
+ const railActiveBotIds = new Set();
+ for (const item of railSchedulesSource) {
+  if (!item || typeof item !== 'object') continue;
+  const startMs = Date.parse(item.scheduled_at);
+  if (!Number.isFinite(startMs)) continue;
+  const dur = Number(item.duration_min);
+  const durationMin = Number.isFinite(dur) && dur >= 15 ? Math.min(1440, Math.round(dur)) : 60;
+  const endMs = startMs + durationMin * 60000;
+  if (endMs <= rangeStartMs || startMs >= rangeEndMs) continue;
+  railVisibleSchedules.push(item);
+  const botKey = String(item.bot_id == null ? '' : item.bot_id);
+  if (botKey) {
+   railActiveBotIds.add(botKey);
+   railCountByBot.set(botKey, (railCountByBot.get(botKey) || 0) + 1);
+   railMinutesByBot.set(botKey, (railMinutesByBot.get(botKey) || 0) + durationMin);
+   if (!railBotMap.has(botKey)) railBotMap.set(botKey, { id: botKey, name: botKey, alias: botKey, status: 'offline' });
+  }
+ }
+ const railLoadSummary = computeLoad ? computeLoad(railVisibleSchedules, rangeStartMs, rangeEndMs) : null;
+ const botStatusKind = b => {
+  const s = String((b && b.status) || '').trim().toLowerCase();
+  if (s === 'busy' || s === 'working') return 'busy';
+  if (b && (b.online === true || s === 'online')) return 'online';
+  return 'offline';
+ };
+ const botDisplayName = b => String((b && (b.alias || b.name || b.id)) || '');
+ const allRailBots = Array.from(railBotMap.values()).sort((a, b) => {
+  const aCnt = railCountByBot.get(String(a.id)) || 0;
+  const bCnt = railCountByBot.get(String(b.id)) || 0;
+  const aHas = aCnt > 0 ? 1 : 0;
+  const bHas = bCnt > 0 ? 1 : 0;
+  if (aHas !== bHas) return bHas - aHas;
+  const aOn = botStatusKind(a) !== 'offline' ? 1 : 0;
+  const bOn = botStatusKind(b) !== 'offline' ? 1 : 0;
+  if (aOn !== bOn) return bOn - aOn;
+  return botDisplayName(a).localeCompare(botDisplayName(b));
+ });
+ const wantActiveOnly = Boolean(st.activeBotsOnly);
+ const activeRailBots = allRailBots.filter(b => {
+  const id = String(b.id);
+  return (railCountByBot.get(id) || 0) > 0 || (selectedBotFilter !== '' && id === selectedBotFilter);
+ });
+ const visibleRailBots = (wantActiveOnly && activeRailBots.length > 0) ? activeRailBots : allRailBots;
+ const railTotalBotCount = Array.isArray(payload.allBots) ? railBotMap.size : totalBotCount;
+ const railActiveBotCount = Array.isArray(payload.railSchedules) ? railActiveBotIds.size : activeBotCount;
+ const railEl = (typeof root.querySelector === 'function' && root.querySelector('#schedAgendaRail'))
+  || (typeof doc.getElementById === 'function' ? doc.getElementById('schedAgendaRail') : null);
+ if (railEl) {
+  railEl.setAttribute('aria-label', _t('봇별 일정 필터 목록', 'Bot schedule filter list'));
+  railEl.replaceChildren();
+  const railHead = doc.createElement('div');
+  railHead.className = 'sched-agenda-rail-head';
+  const railHeadTitle = doc.createElement('span');
+  railHeadTitle.textContent = _t('봇', 'Bots');
+  const railHeadCount = doc.createElement('span');
+  railHeadCount.className = 'sched-agenda-rail-head-count';
+  railHeadCount.textContent = String(visibleRailBots.length);
+  railHead.appendChild(railHeadTitle);
+  railHead.appendChild(railHeadCount);
+  railEl.appendChild(railHead);
+  const railList = doc.createElement('div');
+  railList.className = 'sched-agenda-rail-list';
+  let railTotalMin = 0;
+  if (railLoadSummary && railLoadSummary.byBot) {
+   for (const statsObj of Object.values(railLoadSummary.byBot)) {
+    railTotalMin += Number(statsObj && statsObj.totalMin) || 0;
+   }
+  } else {
+   for (const mins of railMinutesByBot.values()) railTotalMin += mins;
+  }
+  const railTotalCount = railVisibleSchedules.length;
+  const allBtn = doc.createElement('button');
+  allBtn.type = 'button';
+  allBtn.className = 'sched-agenda-rail-row' + (!selectedBotFilter ? ' is-active' : '');
+  allBtn.setAttribute('data-bot-id', '');
+  allBtn.setAttribute('aria-pressed', String(!selectedBotFilter));
+  const allDot = doc.createElement('span');
+  allDot.className = 'sched-status-dot';
+  allDot.setAttribute('aria-hidden', 'true');
+  allDot.style.color = 'var(--sched-accent)';
+  const allMain = doc.createElement('span');
+  allMain.className = 'sched-agenda-rail-main';
+  const allName = doc.createElement('span');
+  allName.className = 'sched-agenda-rail-name';
+  allName.textContent = _t('전체 봇', 'All bots');
+  const allSub = doc.createElement('span');
+  allSub.className = 'sched-agenda-rail-sub';
+  if (!loadComplete) {
+   allSub.textContent = _t('확인 중…', 'Checking…');
+  } else if (railTotalCount === 0) {
+   allSub.textContent = _t('0건 · 여유', '0 · Free');
+  } else {
+   allSub.textContent = (railTotalCount + _t('건', '')) + ' · ' + formatLoadMin(railTotalMin);
+  }
+  allMain.appendChild(allName);
+  allMain.appendChild(allSub);
+  const allCnt = doc.createElement('span');
+  allCnt.className = 'sched-agenda-rail-count';
+  allCnt.textContent = String(railTotalCount);
+  allBtn.appendChild(allDot);
+  allBtn.appendChild(allMain);
+  allBtn.appendChild(allCnt);
+  allBtn.addEventListener('click', () => {
+   if (typeof cb.onBotFilterChange === 'function') cb.onBotFilterChange('');
+  });
+  railList.appendChild(allBtn);
+  for (const bot of visibleRailBots) {
+   const botId = String(bot.id);
+   const isSelectedBot = selectedBotFilter !== '' && selectedBotFilter === botId;
+   const botCount = railCountByBot.get(botId) || 0;
+   const stats = railLoadSummary && railLoadSummary.byBot ? railLoadSummary.byBot[botId] : null;
+   const botTotalMin = stats ? (Number(stats.totalMin) || 0) : (railMinutesByBot.get(botId) || 0);
+   const statusKind = botStatusKind(bot);
+   const rowBtn = doc.createElement('button');
+   rowBtn.type = 'button';
+   rowBtn.className = 'sched-agenda-rail-row' + (isSelectedBot ? ' is-active' : '');
+   rowBtn.setAttribute('data-bot-id', botId);
+   rowBtn.setAttribute('aria-pressed', String(isSelectedBot));
+   const dot = doc.createElement('span');
+   dot.className = 'sched-status-dot';
+   dot.setAttribute('aria-hidden', 'true');
+   dot.setAttribute('data-bot-status', statusKind);
+   dot.style.color = statusKind === 'busy'
+    ? 'var(--sched-status-hold)'
+    : (statusKind === 'online' ? 'var(--sched-status-done)' : 'var(--sched-muted)');
+   const mainEl = doc.createElement('span');
+   mainEl.className = 'sched-agenda-rail-main';
+   const nameEl = doc.createElement('span');
+   nameEl.className = 'sched-agenda-rail-name';
+   const label = botDisplayName(bot);
+   nameEl.textContent = label;
+   const subEl = doc.createElement('span');
+   subEl.className = 'sched-agenda-rail-sub';
+   if (!loadComplete) {
+    subEl.textContent = _t('확인 중…', 'Checking…');
+   } else if (botCount === 0) {
+    subEl.textContent = _t('0건 · 여유', '0 · Free');
+   } else {
+    subEl.textContent = (botCount + _t('건', '')) + ' · ' + formatLoadMin(botTotalMin);
+   }
+   mainEl.appendChild(nameEl);
+   mainEl.appendChild(subEl);
+   const cntEl = doc.createElement('span');
+   cntEl.className = 'sched-agenda-rail-count';
+   cntEl.textContent = String(botCount);
+   rowBtn.appendChild(dot);
+   rowBtn.appendChild(mainEl);
+   rowBtn.appendChild(cntEl);
+   if (loadComplete && stats && stats.overlapMin > 0) {
+    const loadWrap = doc.createElement('span');
+    loadWrap.className = 'sched-agenda-rail-load';
+    const overlapPill = doc.createElement('span');
+    overlapPill.className = 'sched-bot-overlap-pill';
+    overlapPill.textContent = _t('중복 ', 'Overlap ') + formatLoadMin(stats.overlapMin);
+    loadWrap.appendChild(overlapPill);
+    rowBtn.appendChild(loadWrap);
+   }
+   rowBtn.title = label + ' · ' + subEl.textContent;
+   rowBtn.addEventListener('click', () => {
+    if (typeof cb.onBotFilterChange === 'function') cb.onBotFilterChange(isSelectedBot ? '' : botId);
+   });
+   railList.appendChild(rowBtn);
+  }
+  railEl.appendChild(railList);
+ }
  if (targetEl._schedChamferRO && typeof targetEl._schedChamferRO.disconnect === 'function') {
   targetEl._schedChamferRO.disconnect();
   targetEl._schedChamferRO = null;
@@ -39787,7 +39985,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   emptyBox.appendChild(desc);
   emptyBox.appendChild(actions);
   targetEl.appendChild(emptyBox);
-  return { renderedCards: 0, dayCount: 0, totalBotCount, activeBotCount, rangeStartMs, rangeEndMs, viewMode: 'agenda', dayKeys: [] };
+  return { renderedCards: 0, dayCount: 0, totalBotCount: railTotalBotCount, activeBotCount: railActiveBotCount, rangeStartMs, rangeEndMs, viewMode: 'agenda', dayKeys: [] };
  }
  if (loadSummary) {
   const strip = doc.createElement('div');
@@ -40019,8 +40217,8 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
  return {
   renderedCards,
   dayCount: dayKeys.length,
-  totalBotCount,
-  activeBotCount,
+  totalBotCount: railTotalBotCount,
+  activeBotCount: railActiveBotCount,
   rangeStartMs,
   rangeEndMs,
   viewMode: 'agenda',
@@ -41778,7 +41976,7 @@ function wireScheduleTimeblockGestures() {
 }
 
 function renderScheduleView() {
- if (schedulePointerGesture) {
+ if (typeof schedulePointerGesture !== 'undefined' && schedulePointerGesture) {
   scheduleRenderDeferred = true;
   return;
  }
@@ -41796,18 +41994,27 @@ function renderScheduleView() {
   : st.bots;
  const timelineScroll = $('schedTimelineScroll');
  const nowLine = $('schedNowLine');
+ const agendaRail = $('schedAgendaRail');
  const agendaView = $('schedAgendaView');
  const askHubbotSyncPrompt = '허브봇, 현재 진행 중인 업무와 대화 맥락을 바탕으로 봇별 일정표를 정리하고 누락된 일정을 등록해 주세요.';
  let meta;
  if (st.viewMode === 'agenda') {
   if (timelineScroll) timelineScroll.hidden = true;
   if (nowLine) nowLine.hidden = true;
+  if (agendaRail) agendaRail.hidden = false;
   if (agendaView) agendaView.hidden = false;
+  const railSchedules = filterScheduleItems(st.schedules, {
+   status: st.statusFilter,
+   theme: st.themeFilter,
+   query: st.searchQuery,
+  });
   meta = renderScheduleAgendaList(
    agendaView || $('scheduleSpace'),
    {
     schedules: filteredItems,
     bots: routeVisibleBots,
+    allBots: st.bots,
+    railSchedules,
     timezone: st.timezone,
    },
    {
@@ -41815,16 +42022,40 @@ function renderScheduleView() {
     selectedId: st.selectedId,
     tz: st.timezone,
     isComplete: st.isComplete,
+    botFilter: st.botFilter,
+    activeBotsOnly: st.activeBotsOnly,
    },
    {
     onSelect: (item, btn) => {
      openScheduleInspector(item, btn);
+    },
+    onBotFilterChange: nextBotId => {
+     if (typeof cancelSchedulePointerGesture === 'function') cancelSchedulePointerGesture();
+     st.botFilter = nextBotId || '';
+     const botSel = $('schedBotFilter');
+     if (botSel) {
+      try { botSel.value = st.botFilter; } catch {}
+      const botOpts = (botSel.options && botSel.options.length)
+       ? Array.from(botSel.options)
+       : (typeof botSel.querySelectorAll === 'function' ? Array.from(botSel.querySelectorAll('option')) : []);
+      for (const opt of botOpts) {
+       const optVal = opt.getAttribute('value') != null ? opt.getAttribute('value') : String(opt.value || '');
+       if (String(optVal) !== String(st.botFilter) && opt.selected) opt.selected = false;
+      }
+      for (const opt of botOpts) {
+       const optVal = opt.getAttribute('value') != null ? opt.getAttribute('value') : String(opt.value || '');
+       if (String(optVal) === String(st.botFilter)) opt.selected = true;
+      }
+     }
+     if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');
+     renderScheduleView();
     },
     onEmptyFill: () => openHubBotWithSchedulePrompt(askHubbotSyncPrompt),
     onEmptyAdd: () => openScheduleEditDialog(null),
    }
   );
  } else {
+  if (agendaRail) agendaRail.hidden = true;
   if (agendaView) agendaView.hidden = true;
   if (timelineScroll) timelineScroll.hidden = false;
   meta = renderScheduleTimelineGrid(
@@ -42262,7 +42493,7 @@ function wireScheduleDashboard() {
  }
  for (const chip of document.querySelectorAll('.sched-filter-chip[data-sched-status-filter]')) {
   chip.addEventListener('click', () => {
-   cancelSchedulePointerGesture();
+   if (typeof cancelSchedulePointerGesture === 'function') cancelSchedulePointerGesture();
    st.statusFilter = chip.getAttribute('data-sched-status-filter') || 'all';
    st.isComplete = false;
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
