@@ -7706,9 +7706,9 @@ function patchSharedState(id: number, patch: Record<string, unknown>): SharedSta
 
 function buildHubOnboardingGuide(publicOrigin: string): Record<string, unknown> {
   const origin = publicOrigin.replace(/\/+$/, "");
-  const summary = "Discover tools at /api/guide and /mcp. Call list_shared_states before planning, and record_shared_state whenever progress, decisions, or status changes.";
-  const markdown = `# Peers Bridge shared-state guide\n\nHub: ${origin}\nMCP: ${origin}/mcp\nGuide: ${origin}/api/guide\n\n1. Initialize MCP and call tools/list to discover current tools.\n2. Call list_peers and list_shared_states before planning work.\n3. Call record_shared_state whenever progress, a decision, or status changes.\n4. Use list_rooms and send_message to coordinate; request_approval for human decisions.\n\nShared-state statuses: in_progress, decided, blocked, done, dropped.`;
-  return { version: HUB_VERSION, guide_url: "/api/guide", mcp_url: "/mcp", key_tools: ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "request_approval"], summary, markdown };
+  const summary = "Discover peer routes at GET /guide?format=md and /mcp. Use GET /shared-states?active_only=1 to review active work, POST /shared-states or POST /record-shared-state to record progress, POST /list-shared-states to list through the RPC route, and GET /bundle/peers_client.py to download the client. Call list_shared_states before planning, and record_shared_state whenever progress, decisions, or status changes.";
+  const markdown = `# Peers Bridge shared-state guide\n\nHub: ${origin}\nMCP: ${origin}/mcp\nGuide: ${origin}/guide\n\nPeer direct endpoints (authenticated with the hub Bearer token):\n- GET /guide?format=md\n- GET /shared-states?active_only=1\n- POST /shared-states\n- POST /record-shared-state\n- POST /list-shared-states\n- GET /bundle/peers_client.py\n\n1. Initialize MCP and call tools/list to discover current tools.\n2. Call list_peers and list_shared_states before planning work.\n3. Call record_shared_state whenever progress, a decision, or status changes.\n4. Use list_rooms and send_message to coordinate; request_approval for human decisions.\n\nShared-state statuses: in_progress, decided, blocked, done, dropped.`;
+  return { version: HUB_VERSION, guide_url: "/guide", mcp_url: "/mcp", key_tools: ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "request_approval"], summary, markdown };
 }
 
 function compactInternalSharedStates(): Array<Record<string, unknown>> {
@@ -18314,6 +18314,23 @@ function shSingleQuote(val: string): string {
 }
 
 function inferPublicOrigin(req: Request, url: URL): string {
+  const forwardedHost = (req.headers.get("X-Forwarded-Host") ?? "").split(",")[0].trim();
+  const isSafeHost = (host: string): boolean => {
+    if (/^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(host)) return true;
+    if (!/^\[[0-9a-fA-F:.]+\](?::\d{1,5})?$/.test(host)) return false;
+    try {
+      return new URL(`http://${host}`).hostname.startsWith("[");
+    } catch {
+      return false;
+    }
+  };
+  if (forwardedHost) {
+    const forwardedProto = (req.headers.get("X-Forwarded-Proto") ?? "").split(",")[0].trim().toLowerCase();
+    const host = isSafeHost(forwardedHost) ? forwardedHost : url.host;
+    if (forwardedProto === "https" || forwardedProto === "http") return `${forwardedProto}://${host}`;
+    if (isSafeHost(forwardedHost)) return `https://${host}`;
+    return `${url.protocol.replace(/:$/, "")}://${url.host}`;
+  }
   const originHdr = (req.headers.get("Origin") ?? "").trim();
   if (/^https?:\/\/[^/\s]+$/i.test(originHdr)) return originHdr;
   const host = (req.headers.get("Host") ?? url.host ?? "").trim();
@@ -22648,7 +22665,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   }
   try {
     if (method === "GET" && path === "/api/guide") {
-      const guide = buildHubOnboardingGuide(url.origin);
+      const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
       const accept = req.headers.get("Accept") ?? "";
       const quality = (type: string): number => {
         const entry = accept.split(",").map((part) => part.trim()).find((part) => part.split(";")[0]?.trim() === type);
@@ -23888,8 +23905,8 @@ async function route(req: Request, url: URL): Promise<Response> {
           return recordVoiceWorkerHeartbeat(body);
         case "/register": {
           const registered = handleRegister(body);
-          const guide = buildHubOnboardingGuide(url.origin);
-          return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary } });
+          const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
+          return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } });
         }
         case "/heartbeat":
           return Response.json(handleHeartbeat(body));

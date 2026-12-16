@@ -362,7 +362,7 @@ class PeersClient:
         return str(self.state.get("peer_id") or "")
 
     def _headers(self, json_body: bool = True) -> dict[str, str]:
-        h = {"User-Agent": "peers-client/1.0"}
+        h = {"User-Agent": f"claude-peers-client/{CLIENT_VERSION}"}
         if json_body:
             h["Content-Type"] = "application/json"
         if self.broker_auth:
@@ -435,7 +435,7 @@ class PeersClient:
         body = b"".join(parts)
         headers = {
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "User-Agent": "peers-client/1.0",
+            "User-Agent": f"claude-peers-client/{CLIENT_VERSION}",
         }
         if self.broker_auth:
             headers["Authorization"] = self.broker_auth
@@ -957,7 +957,9 @@ class PeersClient:
             except urllib.error.HTTPError as exc:
                 if exc.code != 404:
                     raise
-            except ValueError:
+            except (ValueError, json.JSONDecodeError):
+                # A proxy/login redirect may return HTML instead of the manifest;
+                # treat it like an unavailable candidate and try the next route.
                 pass
         if manifest is None:
             manifest = {
@@ -985,7 +987,7 @@ class PeersClient:
             headers = self._headers(json_body=False)
             if entry_url.startswith("https://raw.githubusercontent.com/"):
                 fetch_url = entry_url
-                headers = {"User-Agent": "peers-client/1.0"}
+                headers = {"User-Agent": f"claude-peers-client/{CLIENT_VERSION}"}
             else:
                 if bundle_url_base == "/bundle":
                     if entry_url.startswith("/bundle/"):
@@ -1302,8 +1304,8 @@ def main(argv: list[str] | None = None) -> int:
         or ""
     ).strip()
     if args.cmd == "guide":
-        endpoint = f"{broker_url.rstrip('/')}/api/guide" + ("?format=md" if args.md else "")
-        headers = {"User-Agent": "peers-client/1.0"}
+        endpoint = f"{broker_url.rstrip('/')}/guide" + ("?format=md" if args.md else "")
+        headers = {"User-Agent": f"claude-peers-client/{CLIENT_VERSION}"}
         if broker_auth: headers["Authorization"] = _broker_auth_header(broker_auth)
         with urllib.request.urlopen(urllib.request.Request(endpoint, headers=headers), timeout=10) as response:
             text = response.read().decode("utf-8", errors="replace")
@@ -1313,9 +1315,9 @@ def main(argv: list[str] | None = None) -> int:
         params = {"bot_id": args.bot_id, "topic": args.topic, "status": args.status, "needs_ceo_decision": int(args.needs_ceo),
                   "active_only": int(not args.all), "limit": args.limit, "q": args.q}
         query = urllib.parse.urlencode({k: v for k, v in params.items() if v not in ("", None)})
-        headers = {"User-Agent": "peers-client/1.0"}
+        headers = {"User-Agent": f"claude-peers-client/{CLIENT_VERSION}"}
         if broker_auth: headers["Authorization"] = _broker_auth_header(broker_auth)
-        req = urllib.request.Request(f"{broker_url.rstrip('/')}/api/shared-states?{query}", headers=headers)
+        req = urllib.request.Request(f"{broker_url.rstrip('/')}/shared-states?{query}", headers=headers)
         with urllib.request.urlopen(req, timeout=10) as response: result = json.loads(response.read().decode("utf-8"))
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -1326,7 +1328,7 @@ def main(argv: list[str] | None = None) -> int:
             value = getattr(args, key)
             if value is not None: payload[key] = value
         client = PeersClient(broker_url=broker_url, broker_auth=broker_auth, name="", state_dir=Path(args.state_dir).expanduser() if args.state_dir else None, peer_id=args.peer_id)
-        print(json.dumps(client.request_json("POST", "/api/shared-states", payload), ensure_ascii=False, indent=2))
+        print(json.dumps(client.request_json("POST", "/shared-states", payload), ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "update":
         client = PeersClient(
@@ -1367,7 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
         for key in ("schedule_id", "task_id", "supersedes_id"):
             value = getattr(args, key)
             if value is not None: payload[key] = value
-        print(json.dumps(client.request_json("POST", "/api/shared-states", payload), ensure_ascii=False, indent=2))
+        print(json.dumps(client.request_json("POST", "/shared-states", payload), ensure_ascii=False, indent=2))
         return 0
     raw_agents = [a.strip() for a in (args.agents or os.environ.get("PEERS_SUB_AGENTS", "")).split(",") if a.strip()]
     client = PeersClient(
