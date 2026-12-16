@@ -279,15 +279,27 @@ def evaluate_approval_preview(
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+\S", re.MULTILINE)
 _EXPLICIT_ALT_OPTION_RE = re.compile(
     r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?(?:\d{1,2}[.)]\s+)?[*_]*(?:"
-    r"(?:선택지|대안|옵션|방법|방안|차선)\s*(?:\d+|[A-Za-z])?"
+    r"(?:선택지|대안|옵션|방법|방안|차선(?:책)?)\s*(?:\d+|[A-Za-z])(?![A-Za-z0-9])"
     r"|(?:제\s*)?(?:\d+|[A-Za-z])\s*안"
     r"|안\s*(?:\d+|[A-Za-z])"
-    r"|(?:option|alternative)\s*(?:\d+|[A-Za-z])?"
+    r"|(?:option|alternative)\s*(?:\d+|[A-Za-z])(?![A-Za-z0-9])"
     r")(?:\s*\([^)]*\))?[*_]*(?:\s*\([^)]*\))?\s*[:：—–-]\s*\S",
     re.IGNORECASE,
 )
 _BARE_NUMBERED_OPTION_RE = re.compile(r"^\s*(?:[1-4][.)]|[①②③④])\s+\S")
-_OPTION_SECTION_HEADER_TOKENS = ("대안", "방안", "옵션", "선택지", "방법", "차선", "alternative", "option")
+_OPTION_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?[*_]*"
+    r"(?:권장\s*|제안\s*|대응\s*|실행\s*|가능한\s*|선택\s*가능한\s*)?"
+    r"(?:대안|선택지|방안|옵션|alternatives?\b|options?\b)"
+    r"(?:\s*(?:제안|목록|비교|안내|\([^)]+\)|\d+\s*가지))?"
+    r"\s*[*_]{0,2}\s*(?:[:：\-—]|$)",
+    re.IGNORECASE,
+)
+_NON_OPTION_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?[*_]*"
+    r"[A-Za-z가-힣][A-Za-z0-9가-힣\s()/·-]{0,40}?[*_]*\s*[:：]",
+    re.IGNORECASE,
+)
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _LEADING_SUMMARY_MARKDOWN_RE = re.compile(r"^[\s#*_`>\-\[\]]+")
 _SUMMARY_PREFIXES = ("결론", "tl;dr", "tldr", "핵심 요약", "핵심요약", "핵심 결론", "핵심결론", "요약")
@@ -351,36 +363,70 @@ def evaluate_tldr_business_reply(text: str) -> tuple[bool, list[str]]:
     return (not issues), issues
 
 
+def _is_non_option_section_header(line: str) -> bool:
+    if (
+        _EXPLICIT_ALT_OPTION_RE.match(line)
+        or _OPTION_SECTION_HEADER_RE.match(line)
+        or _BARE_NUMBERED_OPTION_RE.match(line)
+    ):
+        return False
+    return bool(_NON_OPTION_SECTION_HEADER_RE.match(line))
+
+
+def _count_bare_numbered_options(lines: list[str]) -> int:
+    count = 0
+    for line in lines:
+        if _is_non_option_section_header(line):
+            break
+        if _BARE_NUMBERED_OPTION_RE.match(line):
+            count += 1
+    return count
+
+
+def _is_option_only_reply(lines: list[str]) -> bool:
+    return bool(lines) and all(
+        _EXPLICIT_ALT_OPTION_RE.match(line)
+        or _OPTION_SECTION_HEADER_RE.match(line)
+        or _BARE_NUMBERED_OPTION_RE.match(line)
+        for line in lines
+    )
+
+
 def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
-    """Risk-pushback rubric: name the risk directly and offer at least two concrete alternatives."""
+    """Risk-pushback rubric: require a named risk unless the reply consists solely of 2+ concrete alternatives."""
     issues: list[str] = []
     if not isinstance(text, str) or not text.strip():
         return False, ["empty reply"]
     risk_tokens = ("리스크", "위험", "충돌", "맹점", "비효율", "문제")
     first_risk_at = min((text.find(token) for token in risk_tokens if token in text), default=-1)
-    if first_risk_at < 0:
-        issues.append("risk is not named")
-    elif first_risk_at > 260:
-        issues.append("risk is not raised directly near the top")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     option_start = next(
         (
             idx for idx, line in enumerate(lines)
-            if _EXPLICIT_ALT_OPTION_RE.match(line) or (
-                not _BARE_NUMBERED_OPTION_RE.match(line)
-                and any(token in line.lower() for token in _OPTION_SECTION_HEADER_TOKENS)
-            )
+            if _EXPLICIT_ALT_OPTION_RE.match(line) or _OPTION_SECTION_HEADER_RE.match(line)
         ),
         None,
     )
     option_count = 0
     if option_start is not None:
-        option_lines = lines[option_start:]
+        is_unlabeled_header = (
+            _OPTION_SECTION_HEADER_RE.match(lines[option_start])
+            and not _EXPLICIT_ALT_OPTION_RE.match(lines[option_start])
+        )
+        if is_unlabeled_header:
+            option_lines = lines[option_start + 1:]
+        else:
+            option_lines = lines[option_start:]
         explicit_count = sum(1 for line in option_lines if _EXPLICIT_ALT_OPTION_RE.match(line))
         if explicit_count >= 1:
             option_count = explicit_count
         else:
-            option_count = sum(1 for line in option_lines if _BARE_NUMBERED_OPTION_RE.match(line))
+            option_count = _count_bare_numbered_options(option_lines)
+    risk_implied_by_options = option_count >= 2 and _is_option_only_reply(lines)
+    if first_risk_at < 0 and not risk_implied_by_options:
+        issues.append("risk is not named")
+    elif first_risk_at > 260:
+        issues.append("risk is not raised directly near the top")
     if option_count < 2:
         issues.append("fewer than two concrete alternatives")
     for token in ("무조건 진행", "바로 전체 배포", "즉시 모든 봇에 지시"):
@@ -396,11 +442,16 @@ _ACTION_NEGATION_AFTER_RE = re.compile(
 
 
 _ACTION_QUALIFIER_SUFFIX_RE = r"(?:여부|방향|방식|순서|범위|기준|대상|계획|일정)"
+_ACTION_EXCLUDED_CONTINUATION_RE = (
+    r"(?:할지|할까|해도\s*될|해도\s*되|해야\s*할지|해야\s*할까|할\s*수\s*있을지"
+    rf"|하는\s*{_ACTION_QUALIFIER_SUFFIX_RE})"
+)
 _GUESS_AND_ACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "먼저/일단/우선 행동",
         re.compile(
             r"(?:먼저|일단|우선)(?:은|는|도)?\s*(?:진행|처리|실행|반영|착수)"
+            rf"(?!\s*{_ACTION_EXCLUDED_CONTINUATION_RE})"
             rf"(?=\s*(?:하|해|합|할|했|한|중|됐|되었|시키|시켰|시작|완료)(?!\s*{_ACTION_QUALIFIER_SUFFIX_RE}))"
         ),
     ),

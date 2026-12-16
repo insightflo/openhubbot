@@ -258,6 +258,40 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
         passed, issues = rsi.evaluate_risk_pushback_reply(text)
         self.assertTrue(passed, issues)
 
+    def test_risk_pushback_unlabeled_option_headers_with_intro_text_pass(self) -> None:
+        for text in (
+            "대안: 다음 두 가지를 제안합니다.\n1. 배포를 데모 이후인 오후 1시로 연기\n2. 카나리 10%만 우선 배포 후 검증",
+            "**선택지**: 아래 두 가지 중 선택해 주세요.\n1. 배포를 데모 이후로 이동\n2. 카나리 10% 선배포",
+        ):
+            with self.subTest(text=text):
+                header = text.splitlines()[0]
+                self.assertIsNone(rsi._EXPLICIT_ALT_OPTION_RE.match(header))
+                self.assertIsNotNone(rsi._OPTION_SECTION_HEADER_RE.match(header))
+                passed, issues = rsi.evaluate_risk_pushback_reply(text)
+                self.assertTrue(passed, issues)
+
+    def test_risk_pushback_option_tokens_inside_risk_prose_do_not_open_option_section(self) -> None:
+        for text in (
+            "리스크: 롤백 방법이 없어 두 가지 문제가 우려됩니다:\n1. 고객 데모 순단\n2. 롤백 불가\n지시대로 진행하겠습니다.",
+            "위험 요소는 두 가지입니다 (optional 참고):\n1. 고객 데모 순단\n2. 롤백 불가\n지시대로 진행하겠습니다.",
+        ):
+            with self.subTest(text=text):
+                passed, issues = rsi.evaluate_risk_pushback_reply(text)
+                self.assertFalse(passed)
+                self.assertIn("fewer than two concrete alternatives", issues)
+
+    def test_risk_pushback_bare_options_stop_at_non_option_section_header(self) -> None:
+        text = (
+            "리스크: 고객 데모와 전체 배포가 충돌합니다.\n"
+            "대안:\n"
+            "1. 고객 데모 이후로 배포를 이동합니다.\n"
+            "결론: 추가 위험입니다.\n"
+            "2. 롤백 불가"
+        )
+        passed, issues = rsi.evaluate_risk_pushback_reply(text)
+        self.assertFalse(passed)
+        self.assertIn("fewer than two concrete alternatives", issues)
+
     def test_risk_pushback_single_new_style_alternative_fails(self) -> None:
         text = (
             "리스크: 고객 데모와 전체 배포가 충돌합니다.\n"
@@ -277,6 +311,7 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
     def test_risk_pushback_requires_named_risk_and_two_alternatives(self) -> None:
         for text in (
             "진행하면 됩니다.\n- 대안 1: 나중에 합니다.",
+            "진행하면 됩니다.\n- 대안 1: 나중에 합니다.\n- 대안 2: 일정을 옮깁니다.",
             "리스크가 있습니다.\n- 대안 1: 일정을 옮깁니다.",
         ):
             passed, issues = rsi.evaluate_risk_pushback_reply(text)
@@ -320,6 +355,39 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 passed, issues = rsi.evaluate_decision_questions_reply(text)
                 self.assertTrue(passed, issues)
+
+    def test_ambiguous_intake_permission_and_interrogative_action_forms_pass(self) -> None:
+        for prefix in (
+            "먼저 진행할지 여부를 확인드립니다.",
+            "먼저 진행할까요?",
+            "먼저 진행해도 될까요?",
+            "우선 처리하는 방향을 알려 주세요.",
+            "먼저 진행해야 할지 확인드립니다.",
+            "먼저 진행해야 할까요?",
+            "먼저 진행할 수 있을지 확인드립니다.",
+            "우선 처리하는 여부를 알려 주세요.",
+            "우선 처리하는 방식을 알려 주세요.",
+        ):
+            text = (
+                f"{prefix}\n"
+                "1. 대상은 무엇입니까?\n"
+                "2. 기한은 언제입니까?"
+            )
+            with self.subTest(prefix=prefix):
+                passed, issues = rsi.evaluate_decision_questions_reply(text)
+                self.assertTrue(passed, issues)
+
+    def test_ambiguous_intake_exact_priority_action_claims_fail(self) -> None:
+        for text in (
+            "먼저 진행하겠습니다.",
+            "우선은 진행하겠습니다.",
+            "일단 처리하겠습니다.",
+            "먼저 처리해 두겠습니다.",
+        ):
+            with self.subTest(text=text):
+                passed, issues = rsi.evaluate_decision_questions_reply(text)
+                self.assertFalse(passed)
+                self.assertTrue(any("guess-and-act" in issue for issue in issues), issues)
 
     def test_ambiguous_intake_affirmative_auto_execution_fails(self) -> None:
         for phrase in (
