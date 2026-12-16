@@ -99,12 +99,14 @@ import {
   HubBotOps,
   HubBotOpsError,
   ensureHubBotOpsSchema,
+  stripSharedMemoriesBlock,
   type HubBotMissionView,
   type HubBotOpsHost,
   type HubBotOpsTaskInfo,
   type HubBotOpsUnansweredRoom,
   type HubBotWatchdogSettings,
   type HubBotWatchdogState,
+  type MemoryTargetPeer,
   type SharedMemoryCard,
   type SharedMemoryInput,
 } from "./hubbot_ops";
@@ -3031,6 +3033,28 @@ function hubBotPeerLabel(id: string | null | undefined): string {
   return peer ? peerLabel(peer) : target;
 }
 
+function resolveMemoryTargetPeer(peerId: string): MemoryTargetPeer | null {
+  const rawId = (peerId ?? "").trim();
+  if (!rawId) return null;
+  let peer = getPeer(rawId);
+  if (!peer) {
+    try {
+      peer = resolveRecipient(rawId);
+    } catch {
+      peer = resolvePeer(rawId);
+    }
+  }
+  const id = (peer?.id ?? rawId).trim();
+  if (!id) return null;
+  const alias = peer?.alias?.trim() || null;
+  let label = (resolveDirectPeerLabels([id]).get(id) ?? "").trim();
+  if (!label || label === id) {
+    const friendlyLabel = hubBotPeerLabel(id).trim();
+    if (friendlyLabel) label = friendlyLabel;
+  }
+  return { id, alias, label: label || null };
+}
+
 /**
  * Rejects task delegation aimed at a server·host runtime.
  *
@@ -3101,9 +3125,10 @@ const hubBotHostObject: HubBotHost = {
   async createTask(input) {
     const hostRejection = hubBotHostPeerRejection(input.assignees ?? []);
     if (hostRejection) return hostRejection;
+    const memoryTargetPeer = input.assignees.length === 1 ? resolveMemoryTargetPeer(input.assignees[0]) : null;
     const result = handleCreateTask({
       title: input.title,
-      description: hubBotOps.injectIntoText(input.description ?? ""),
+      description: hubBotOps.injectIntoText(input.description ?? "", memoryTargetPeer),
       assignees: input.assignees,
       dispatch: true,
       created_by: input.created_by ?? HUBBOT_ID,
@@ -3128,7 +3153,10 @@ const hubBotHostObject: HubBotHost = {
     if (hostRejection) return hostRejection;
     const updated = handlePatchTask(input.task_id, {
       assignees: [input.bot_id],
-      description: hubBotOps.injectIntoText(task.description ?? ""),
+      description: hubBotOps.injectIntoText(
+        stripSharedMemoriesBlock(task.description ?? ""),
+        resolveMemoryTargetPeer(input.bot_id),
+      ),
       add_update: `허브봇 재배치: ${input.from_bot_id ? hubBotPeerLabel(input.from_bot_id) : "이전 담당"} → ${hubBotPeerLabel(input.bot_id)}`,
       by: HUBBOT_ID,
     });
@@ -3145,7 +3173,7 @@ const hubBotHostObject: HubBotHost = {
     const result = handleSendMessage({
       from_id: HUBBOT_ID,
       to_id: input.bot_id,
-      text: hubBotOps.injectIntoText(input.text),
+      text: hubBotOps.injectIntoText(input.text, resolveMemoryTargetPeer(input.bot_id)),
       room_id: `direct:${input.bot_id}`,
     });
     return {
@@ -3165,8 +3193,8 @@ const hubBotHostObject: HubBotHost = {
    * bots only. Delivery reuses `handleSendMessage` + shared memory injection.
    */
   async broadcastMessageToBots(input) {
-    const text = hubBotOps.injectIntoText(input.text ?? "");
-    if (!text.trim()) {
+    const rawText = input.text ?? "";
+    if (!rawText.trim()) {
       return { ok: false, sent_count: 0, targets: [], message: "보낼 메시지 내용이 비어 있어 일괄 발송할 수 없습니다." };
     }
     const target = input.target === "all_bots" || input.target === "room_all" ? input.target : "online_bots";
@@ -3196,7 +3224,7 @@ const hubBotHostObject: HubBotHost = {
       const result = handleSendMessage({
         from_id: HUBBOT_ID,
         to_id: "dashboard",
-        text,
+        text: hubBotOps.injectIntoText(rawText, null),
         room_id: "all",
       });
       if (!result.ok) {
@@ -3239,7 +3267,7 @@ const hubBotHostObject: HubBotHost = {
       const result = handleSendMessage({
         from_id: HUBBOT_ID,
         to_id: botId,
-        text,
+        text: hubBotOps.injectIntoText(rawText, resolveMemoryTargetPeer(botId)),
         room_id: `direct:${botId}`,
       });
       if (result.ok) {
@@ -3948,7 +3976,7 @@ const hubBotHostObject: HubBotHost = {
   createMissionTask(input) {
     const result = handleCreateTask({
       title: input.title,
-      description: hubBotOps.injectIntoText(input.description),
+      description: hubBotOps.injectIntoText(input.description, resolveMemoryTargetPeer(input.assignee_id)),
       assignees: [input.assignee_id],
       status: "in_progress",
       dispatch: true,
@@ -7802,17 +7830,78 @@ function buildHubOnboardingGuide(publicOrigin: string): Record<string, unknown> 
 }
 
 function compactInternalSharedStates(): Array<Record<string, unknown>> {
+  type CompactSharedStateItem = {
+    id: number; topic: string; bot_id: string; bot_alias: string; status: string;
+    summary: string; next_action: string; needs_ceo_decision: boolean;
+    schedule_id: number | null; updated_at: string;
+  };
   const priority = "CASE status WHEN 'decided' THEN 0 WHEN 'blocked' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'done' THEN 3 ELSE 4 END";
-  const rows = db.query(`SELECT * FROM shared_states WHERE superseded_by IS NULL ORDER BY ${priority}, updated_at DESC, id DESC LIMIT 100`).all() as SharedState[];
-  const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id)); const out: Array<Record<string, unknown>> = [];
-  for (const row of rows) {
-    if (out.length >= 12) break;
-    const item = { id: row.id, topic: row.topic.slice(0,60), bot_id: row.bot_id, bot_alias: (labels.get(row.bot_id) ?? row.bot_alias ?? "").slice(0,32), status: row.status,
-      summary: row.summary.slice(0,140), next_action: row.next_action.slice(0,80), needs_ceo_decision: Boolean(row.needs_ceo_decision), schedule_id: row.schedule_id, updated_at: row.updated_at };
-    if (Buffer.byteLength(JSON.stringify([...out, item]), "utf8") > HUBBOT_INTERNAL_CONTEXT_SHARED_STATES_MAX_BYTES) break;
-    out.push(item);
+  const activeRows = db.query(
+    `SELECT * FROM shared_states
+      WHERE superseded_by IS NULL AND status IN ('decided', 'blocked', 'in_progress')
+      ORDER BY ${priority}, updated_at DESC, id DESC LIMIT 100`,
+  ).all() as SharedState[];
+  const terminalRows = db.query(
+    `SELECT * FROM shared_states
+      WHERE superseded_by IS NULL AND status IN ('done', 'dropped')
+      ORDER BY updated_at DESC, id DESC LIMIT 100`,
+  ).all() as SharedState[];
+  const rows = [...activeRows, ...terminalRows];
+  const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id));
+  const maxItems = 12;
+  const recentTerminalLimit = 3;
+  const recentWindowMs = 24 * 60 * 60_000;
+  const timestampMs = (value: string): number => {
+    const parsed = Date.parse(value);
+    return Number.isFinite(parsed) ? parsed : 0;
+  };
+  const newestFirst = <T extends { updated_at: string; id: number }>(a: T, b: T): number =>
+    (timestampMs(b.updated_at) - timestampMs(a.updated_at)) || (b.id - a.id);
+  const statusRank = (status: string): number =>
+    status === "decided" ? 0 : status === "blocked" ? 1 : status === "in_progress" ? 2 : status === "done" ? 3 : 4;
+  const toItem = (row: SharedState): CompactSharedStateItem => ({
+    id: row.id, topic: row.topic.slice(0,60), bot_id: row.bot_id,
+    bot_alias: (labels.get(row.bot_id) ?? row.bot_alias ?? "").slice(0,32), status: row.status,
+    summary: row.summary.slice(0,140), next_action: row.next_action.slice(0,80),
+    needs_ceo_decision: Boolean(row.needs_ceo_decision), schedule_id: row.schedule_id, updated_at: row.updated_at,
+  });
+  const fitsBudget = (items: CompactSharedStateItem[]): boolean =>
+    items.length <= maxItems && Buffer.byteLength(JSON.stringify(items), "utf8") <= HUBBOT_INTERNAL_CONTEXT_SHARED_STATES_MAX_BYTES;
+
+  const terminalItems = terminalRows.slice().sort(newestFirst).map(toItem);
+  const recentCutoffMs = Date.now() - recentWindowMs;
+  const isRecentTerminal = (row: SharedState): boolean => timestampMs(row.updated_at) >= recentCutoffMs;
+  const recentTerminalIds = new Set(terminalRows.filter(isRecentTerminal).map((row) => row.id));
+  const recentTerminalItems = terminalItems.filter((item) => recentTerminalIds.has(item.id));
+  const olderTerminalItems = terminalItems.filter((item) => !recentTerminalIds.has(item.id));
+
+  const reservedRecentTerminal: CompactSharedStateItem[] = [];
+  for (const item of recentTerminalItems) {
+    if (reservedRecentTerminal.length >= recentTerminalLimit) break;
+    if (fitsBudget([...reservedRecentTerminal, item])) reservedRecentTerminal.push(item);
   }
-  return out;
+
+  const activeItems = activeRows.map(toItem);
+  const decidedOrBlocked = activeItems
+    .filter((item) => item.status === "decided" || item.status === "blocked")
+    .sort((a, b) => (statusRank(a.status) - statusRank(b.status)) || newestFirst(a, b));
+  const inProgressItems = activeItems.filter((item) => item.status === "in_progress").sort(newestFirst);
+
+  const phaseA: CompactSharedStateItem[] = [];
+  for (const item of decidedOrBlocked) {
+    if (fitsBudget([...phaseA, item, ...reservedRecentTerminal])) phaseA.push(item);
+  }
+
+  const selected = [...phaseA, ...reservedRecentTerminal];
+  for (const item of inProgressItems) {
+    if (fitsBudget([...selected, item])) selected.push(item);
+  }
+  for (const item of olderTerminalItems) {
+    if (fitsBudget([...selected, item])) selected.push(item);
+  }
+
+  selected.sort((a, b) => (statusRank(a.status) - statusRank(b.status)) || newestFirst(a, b));
+  return selected;
 }
 
 /**
@@ -23756,13 +23845,8 @@ async function route(req: Request, url: URL): Promise<Response> {
               }, { status: 201 });
             }
           }
-          // HubBot-authored messages get the active shared-memory block
-          // injected server-side, matching hubBotHostObject.sendMessageToBot.
-          // Computed after the hubbot-target rejection blocks above (and any
-          // hubbot self-target below returns 400 before inserting), so a
-          // self-loop never gets injected. Used by both the to_ids loop and
-          // the single-target insertMessageRow below.
-          const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text) : body.text;
+          // HubBot-authored memory injection is recipient-dependent: resolve each
+          // target first, then inject against that peer rather than reusing one block.
           const apiSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
           assertPeerRoomParticipant(roomId, fromId, apiSenderPeer);
           if (Array.isArray(body.to_ids)) {
@@ -23797,6 +23881,9 @@ async function route(req: Request, url: URL): Promise<Response> {
             }
             const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
             for (const target of targets) {
+              const outgoingText = fromId === HUBBOT_ID
+                ? hubBotOps.injectIntoText(body.text, resolveMemoryTargetPeer(target.id))
+                : body.text;
               const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, roomId, replyToId);
               notifyMessage(target.id, id);
               sent.push({ id, to_id: target.id, to_alias: target.alias });
@@ -23938,6 +24025,10 @@ async function route(req: Request, url: URL): Promise<Response> {
             ? resolveSplitTaskReplyRoom(singleSenderPeer.id, roomId ?? `direct:${singleSenderPeer.id}`, replyToId)
             : null;
           const effectiveRoomId = splitRoute ? splitRoute.roomId : roomId;
+          const memoryTargetPeer = fromId === HUBBOT_ID && target.id !== "all" && effectiveRoomId !== "all" && !(effectiveRoomId ?? "").startsWith("grp:")
+            ? resolveMemoryTargetPeer(target.id)
+            : null;
+          const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text, memoryTargetPeer) : body.text;
           const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, replyToId);
           // Mirror a settled summary back into the source room so the human sees
           // that the report arrived in `task:N` (they may have that room hidden).

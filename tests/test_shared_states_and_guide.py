@@ -206,6 +206,48 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         for request in captured:
             self.assertEqual(request.get_header("User-agent"), f"claude-peers-client/{client_module.CLIENT_VERSION}")
 
+    def test_recent_done_states_survive_long_active_backlog(self) -> None:
+        long_summary = "장기 실행 중인 한국어 작업 상태입니다. 세부 맥락과 다음 절차가 길게 누적되어도 최근 완료 항목은 사라지면 안 됩니다." * 2
+        long_next = "긴 후속 조치를 계속 이어서 기록하는 중입니다." * 3
+        for index in range(12):
+            status, payload = self.request(
+                "POST",
+                "/api/shared-states",
+                {
+                    "topic": f"장기 한글 진행 주제 {index}",
+                    "summary": f"{index}번 {long_summary}",
+                    "next_action": long_next,
+                    "bot_id": "hub",
+                    "status": "in_progress",
+                },
+            )
+            self.assertEqual(status, 201, payload)
+
+        done_topics = ["kwakdk77 배포 완료", "codegeist-2026 정리 완료"]
+        for topic in done_topics:
+            status, payload = self.request(
+                "POST",
+                "/api/shared-states",
+                {
+                    "topic": topic,
+                    "summary": f"{topic} — 방금 종료된 작업",
+                    "next_action": "",
+                    "bot_id": "hub",
+                    "status": "done",
+                },
+            )
+            self.assertEqual(status, 201, payload)
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        states = context["shared_states"]
+        encoded = json.dumps(states, ensure_ascii=False).encode("utf-8")
+        self.assertLessEqual(len(states), 12)
+        self.assertLessEqual(len(encoded), 4000)
+        rendered = json.dumps(states, ensure_ascii=False)
+        for topic in done_topics:
+            self.assertIn(topic, rendered)
+
     def test_context_limits_and_cli_without_name(self) -> None:
         for index in range(15):
             self.request("POST", "/api/shared-states", {"topic": f"topic-{index}-" + "T" * 100, "summary": "S" * 500, "next_action": "N" * 200, "bot_id": "hub"})

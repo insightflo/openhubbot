@@ -269,6 +269,17 @@ export interface SharedMemoryCard {
   last_used_at?: number | null;
 }
 
+export interface MemoryTargetPeer {
+  id?: string | null;
+  alias?: string | null;
+  label?: string | null;
+}
+
+export interface MemoryDeliveryFilterOptions {
+  forPeerDelivery?: boolean;
+  targetPeer?: MemoryTargetPeer | null;
+}
+
 export interface SharedMemoryInput {
   title: string;
   rule: string;
@@ -315,7 +326,7 @@ export interface HubBotMemoryHygiene {
  */
 export interface HubBotOpsSkillsBridge {
   isSkillEnabled(id: string): boolean;
-  buildMistologyPreflight(queryText: string, limit?: number): string;
+  buildMistologyPreflight(queryText: string, limit?: number, options?: MemoryDeliveryFilterOptions): string;
 }
 
 // ---------------------------------------------------------------------------
@@ -642,13 +653,55 @@ export function isOperationalRuleMemory(memory: SharedMemoryCard, nowMs = Date.n
   return Number.isFinite(parsedExpiry) && parsedExpiry > nowMs;
 }
 
+const HUBBOT_INTERNAL_MEMORY_TAGS: ReadonlySet<string> = new Set([
+  "허브봇",
+  "권한경계",
+  "루틴",
+  "보고형식",
+  "자율처리",
+  "확인질문금지",
+  "hubbot-internal",
+]);
+
+const HUBBOT_INTERNAL_MEMORY_PHRASES: readonly string[] = [
+  "허브봇 권한 경계",
+  "허브봇은 오케스트레이션",
+  "허브봇 자신의",
+  "매시간 일정표 확인",
+  "일정·루틴 처리 시",
+  "CEO 일정표 중심 운영",
+];
+
+export function isMemoryEligibleForPeerDelivery(
+  memory: SharedMemoryCard,
+  targetPeer?: MemoryTargetPeer | null,
+): boolean {
+  const scope = (memory.scope ?? "").trim().toLowerCase();
+  if (scope === "hubbot" || scope === "hubbot-internal") return false;
+  if ((memory.tags ?? []).some((tag) => HUBBOT_INTERNAL_MEMORY_TAGS.has((tag ?? "").trim().toLowerCase()))) return false;
+  const titleAndRule = `${memory.title ?? ""}\n${memory.rule ?? ""}`;
+  if (HUBBOT_INTERNAL_MEMORY_PHRASES.some((phrase) => titleAndRule.includes(phrase))) return false;
+  if (scope === "" || scope === "global" || scope === "all" || scope === "*") return true;
+  if (!targetPeer) return false;
+  const candidates = [targetPeer.id, targetPeer.alias, targetPeer.label]
+    .map((value) => (value ?? "").trim().toLowerCase())
+    .filter((value) => value.length > 0);
+  return candidates.some((candidate) =>
+    scope === candidate || scope.includes(candidate) || (scope.length >= 2 && candidate.includes(scope))
+  );
+}
+
 export function formatActiveSharedMemoriesBlock(
   memories: SharedMemoryCard[],
   maxItems = 8,
   maxChars = 1200,
+  options: MemoryDeliveryFilterOptions = {},
 ): string {
   const active = memories
     .filter((memory) => isOperationalRuleMemory(memory))
+    .filter((memory) => options.forPeerDelivery === true
+      ? isMemoryEligibleForPeerDelivery(memory, options.targetPeer ?? null)
+      : true)
     .sort((a, b) => Number(isDefaultSharedMemory(a)) - Number(isDefaultSharedMemory(b)))
     .slice(0, Math.max(1, maxItems));
   if (!active.length) return "";
@@ -661,6 +714,15 @@ export function formatActiveSharedMemoriesBlock(
     used += line.length + 1;
   }
   return lines.length > 1 ? lines.join("\n") : "";
+}
+
+export function stripSharedMemoriesBlock(text: string): string {
+  const value = text ?? "";
+  const marker = "[공유 운영 규칙]";
+  const markerIndex = value.lastIndexOf(marker);
+  if (markerIndex < 0) return value;
+  if (markerIndex !== 0 && value.slice(Math.max(0, markerIndex - 2), markerIndex) !== "\n\n") return value;
+  return value.slice(0, markerIndex).trimEnd();
 }
 
 export function appendSharedMemoriesBlock(text: string, block: string): string {
@@ -1478,12 +1540,19 @@ export class HubBotOps {
     return { created, skipped, memories: this.listMemories(false) };
   }
 
-  injectIntoText(text: string): string {
+  injectIntoText(text: string, targetPeer?: MemoryTargetPeer | null): string {
     try {
+      const deliveryOptions: MemoryDeliveryFilterOptions = { forPeerDelivery: true, targetPeer: targetPeer ?? null };
       if (this.skillsBridge?.isSkillEnabled("mistology")) {
-        return appendSharedMemoriesBlock(text ?? "", this.skillsBridge.buildMistologyPreflight(text ?? ""));
+        return appendSharedMemoriesBlock(
+          text ?? "",
+          this.skillsBridge.buildMistologyPreflight(text ?? "", undefined, deliveryOptions),
+        );
       }
-      return appendSharedMemoriesBlock(text ?? "", this.activeMemoriesBlock());
+      return appendSharedMemoriesBlock(
+        text ?? "",
+        formatActiveSharedMemoriesBlock(this.listMemories(true), 8, 1200, deliveryOptions),
+      );
     } catch {
       return (text ?? "").trim();
     }
