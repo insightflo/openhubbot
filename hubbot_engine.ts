@@ -364,6 +364,9 @@ export interface HubBotPeerView {
   summary?: string | null;
   /** Canonical classification: server host vs assignable agent bot vs human. */
   peer_category?: HubBotPeerCategory;
+  /** Explicit external-peer markers mirrored from broker peer rows. */
+  external?: boolean | number | null;
+  is_external?: boolean | number | null;
   managed?: boolean | number | null;
   active_tasks: number;
   unanswered_count: number;
@@ -964,6 +967,7 @@ export type HubBotAction =
   | { type: "recommend_bot" }
   | { type: "create_and_assign_task"; title: string; description?: string; bot_id: string; due_at?: string | null }
   | { type: "reassign_task"; task_id: number; bot_id: string; from_bot_id?: string | null }
+  | { type: "ask_bot_status"; bot_id: string; topic: string; question: string }
   | { type: "send_message_to_bot"; bot_id: string; text: string }
   | {
       type: "broadcast_message";
@@ -1112,6 +1116,7 @@ const MUTATING_ACTIONS = new Set([
   "create_and_assign_task",
   "reassign_task",
   "send_message_to_bot",
+  "ask_bot_status",
   "broadcast_message",
   "reconnect_bot",
   "clear_unanswered",
@@ -1164,6 +1169,35 @@ function peerMatchesHubBotTarget(peer: HubBotPeerView, target: string): boolean 
     .some((value) => (value ?? "").trim().toLowerCase() === needle);
 }
 
+/** Explicit external peer marker: external SaaS peers are never internal agent bots. */
+export function isExplicitExternalPeer(peer: HubBotPeerView | null | undefined): boolean {
+  if (!peer) return false;
+  if (peer.external === true || peer.external === 1 || peer.is_external === true || peer.is_external === 1) return true;
+  return [peer.kind, peer.role, peer.peer_category as unknown]
+    .some((value) => (typeof value === "string" ? value.trim().toLowerCase() : "") === "external");
+}
+
+/** Exact read-only wire framing used for one `ask_bot_status` broker dispatch. */
+export function formatAskBotStatusWireText(topic: string, question: string): string {
+  return `[상태 확인 요청 · ${topic.trim()}]\n${question.trim()}\n(현황·진행 상태 회신 전용 — 신규 작업 실행 금지)`;
+}
+
+function extractReferencedScheduleIds(text: string): number[] {
+  const ids: number[] = [];
+  const referencePattern = /(?:^|[^A-Za-z0-9])(?:일정|schedules?)\s*(?::\s*#?\s*|#\s*)(\d+)(?![:A-Za-z0-9])((?:\s*(?:[,/·&+]|및|와|과)\s*#\d+(?![:A-Za-z0-9]))*)/giu;
+  for (const match of text.matchAll(referencePattern)) {
+    const first = Number(match[1]);
+    if (!Number.isInteger(first) || first <= 0) continue;
+    if (!ids.includes(first)) ids.push(first);
+    for (const chained of (match[2] ?? "").matchAll(/#(\d+)(?![:A-Za-z0-9])/g)) {
+      const id = Number(chained[1]);
+      if (!Number.isInteger(id) || id <= 0) break;
+      if (!ids.includes(id)) ids.push(id);
+    }
+  }
+  return ids;
+}
+
 export function evaluateHubBotAction(
   action: HubBotAction | null | undefined,
   confirmBeforeAction: boolean,
@@ -1177,13 +1211,21 @@ export function evaluateHubBotAction(
   if (target && action.type !== "record_shared_state") {
     if (target === HUBBOT_ID) return "deny";
     if (host) {
-      const peer = host.listPeers().find((entry) => entry.id === target);
+      const peer = action.type === "ask_bot_status"
+        ? host.listPeers().find((entry) => peerMatchesHubBotTarget(entry, target))
+        : host.listPeers().find((entry) => entry.id === target);
       if (!peer) return "deny";
     }
   }
   if (action.type === "create_and_assign_task" && !action.title?.trim()) return "deny";
   if (action.type === "create_and_assign_task" && !isValidHubBotDueAtInput(action.due_at)) return "deny";
   if (action.type === "send_message_to_bot" && !action.text?.trim()) return "deny";
+  if (action.type === "ask_bot_status") {
+    if (!action.bot_id?.trim() || !action.topic?.trim() || !action.question?.trim()) return "deny";
+    if (!host) return "deny";
+    const peer = host.listPeers().find((entry) => peerMatchesHubBotTarget(entry, action.bot_id));
+    if (!peer || !isAssignableWorkerBot(peer) || isExplicitExternalPeer(peer)) return "deny";
+  }
   if (action.type === "broadcast_message") {
     if (!action.text?.trim()) return "deny";
     // Hosts, humans and HubBot itself are filtered out; an explicitly targeted
@@ -1416,13 +1458,14 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
     "예약·반복 자동화는 내장 **루틴 스케줄러**로 처리합니다. 사용자가 '매일 오전 9시에 브리핑해줘', '2시간마다 배포 상태 확인해줘', '루틴으로 해커톤 진행 상황 감시해줘'처럼 주기적/예약 실행을 요청하면 반드시 create_routine 도구를 사용하고, 절대 save_shared_memory로 대신하지 마세요.",
     "루틴은 브로커가 정해진 시각에 스스로 깨어나 실행합니다. '저는 예약된 백그라운드 작업을 할 수 없습니다'라고 답하지 말고 create_routine을 호출하세요.",
     "루틴 관리 도구: list_routines(목록·다음 실행 시각), update_routine(일시중지/재개/주기·시각·프롬프트·알림 변경), delete_routine(삭제), run_routine_now(이미 승인된 루틴을 지금 즉시 1회 실행).",
-    "루틴은 무인 실행이라 삭제(delete_*)·숨김(hide_*)·전체 공지(broadcast_message)를 쓰지 않고, 읽기 도구와 (allow_bot_outreach=true일 때만) 안전한 진행 독려(send_message_to_bot·create_and_assign_task·plan_mission·launch_mission·upsert_bot_schedule·update_bot_schedule_status, 실행당 최대 3건)만 씁니다.",
+    "루틴은 무인 실행이라 삭제(delete_*)·숨김(hide_*)·전체 공지(broadcast_message)를 쓰지 않고, 읽기 도구와 (allow_bot_outreach=true일 때만) 안전한 진행 독려(ask_bot_status·send_message_to_bot·create_and_assign_task·plan_mission·launch_mission·upsert_bot_schedule·update_bot_schedule_status, 실행당 최대 3건)만 씁니다.",
     "봇의 진행 여부·산출물·막힘을 판단하기 전에 업무 목록만 보지 말고 list_rooms·read_room_messages·search_messages로 실제 그룹방·업무방·1:1방 대화를 먼저 확인하세요. 방이 없으면 create_room으로 만들 수 있습니다.",
     "인프라 이상은 fleet_health_audit으로 구버전 호스트·봇(update_peer), 오프라인·API 끊김(reconnect_bot), 폭주(interrupt_peer)를 구분해 진단·제안하세요.",
     "업무 마감기한은 create_and_assign_task/update_task의 due_at(ISO-8601)으로 관리하고, 마감 임박·초과 업무는 먼저 확인해 보고하세요. 미션은 cancel_mission으로 중단할 수 있습니다.",
     "봇 보고에 사람 결정이 필요하면 create_decision_card로 결정 카드를 올리고, 결정이 나면 decide_approval로 요청 봇·원래 방에 즉시 회신해 폐루프를 닫으세요.",
     "사용자가 대기 중인 승인 카드의 승인·거절·수정 결정을 명시하면 텍스트 거절로 멈추지 말고 decide_approval을 호출하세요. 시스템이 '실행 전 확인이 필요합니다' 확인 카드를 만들어 서명받습니다.",
     "2대 이상의 봇 또는 전체 봇에게 같은 내용을 보낼 때는 send_message_to_bot을 반복하지 말고 broadcast_message를 1회만 호출하세요 (target: online_bots/all_bots/room_all, 특정 봇은 bot_ids). 서버·호스트와 사람은 자동 제외됩니다.",
+    "봇의 현황·진행 상태·보고를 확인할 때는 ask_bot_status(bot_id, topic, question)를 사용하세요. 이 읽기 전용 상태 확인은 대화 턴에서 서로 다른 내부 에이전트 봇 1~5대까지 확인 카드 없이 바로 실행됩니다. 작업 지시·수정·협업 요청은 send_message_to_bot(bot_id, text)로 보내며, 실행 전 확인이 켜져 있으면 항상 확인 카드를 거칩니다.",
     ...(voiceCall
       ? [
         "지금은 음성 통화 중입니다. 핵심 답을 먼저 1~3문장의 자연스러운 한국어 구어체로 말하세요.",
@@ -1650,6 +1693,20 @@ export const HUBBOT_TOOLS: readonly HubBotToolSpec[] = [
         text: { type: "string", description: "보낼 메시지" },
       },
       required: ["bot_id", "text"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "ask_bot_status",
+    description: "내부 에이전트 봇에게 현재 상태·진행 상황·보고를 묻는 읽기 전용 상태 확인입니다. 대화 턴에서는 서로 다른 내부 에이전트 봇 1~5대까지 확인 카드 없이 바로 실행됩니다. 작업 지시·수정·협업 요청에는 절대 사용하지 말고 send_message_to_bot을 사용하세요.",
+    parameters: {
+      type: "object",
+      properties: {
+        bot_id: { type: "string", description: "상태를 확인할 내부 에이전트 봇 id·별명·표시 이름" },
+        topic: { type: "string", description: "확인할 작업·주제 (예: Shipmas 해커톤)" },
+        question: { type: "string", description: "현황·진행 상태만 묻는 구체적 질문" },
+      },
+      required: ["bot_id", "topic", "question"],
       additionalProperties: false,
     },
   },
@@ -2145,6 +2202,13 @@ function actionFromToolCall(name: string, rawArguments: string): HubBotAction | 
         : {}),
     };
     case "reassign_task": return { type: "reassign_task", task_id: num("task_id"), bot_id: str("bot_id"), from_bot_id: str("from_bot_id") || null };
+    case "ask_bot_status": {
+      const botId = str("bot_id");
+      const topic = str("topic");
+      const question = str("question");
+      if (!botId || !topic || !question) return null;
+      return { type: "ask_bot_status", bot_id: botId, topic, question };
+    }
     case "send_message_to_bot": return { type: "send_message_to_bot", bot_id: str("bot_id"), text: str("text") };
     case "broadcast_message": {
       const botIds = Array.isArray(args.bot_ids)
@@ -2736,118 +2800,6 @@ function containsAsciiTokenStart(haystackLower: string, needle: string): boolean
   return false;
 }
 
-function containsDirectiveOrMutationTerm(text: string): boolean {
-  const lowered = (text ?? "").toLowerCase();
-  const mutationRoots = [
-    "진행", "실행", "처리", "수정", "작성", "적용", "커밋", "결제", "카드 등록",
-    "삭제", "재시작", "재기동", "배포", "푸시", "머지", "승인", "취소", "중단", "중지",
-  ];
-  const imperativeSuffixes = [
-    "해", "하라고", "하라는", "하라", "하세요", "하셔", "하십", "하시기", "하시고",
-    "시켜", "시키", " 지시", "지시", " 부탁", "부탁",
-  ];
-  const irregularCommands = [
-    "결제 진행", "배포 진행", "승인 처리", "고쳐", "고치라고", "고치세", "만들어",
-    "만들라고", "만드세", "지워", "지우라고", "지우세", "멈춰", "멈추라고", "멈추세",
-    "꺼줘", "끄라고", "끄세",
-  ];
-  if (
-    mutationRoots.some((root) => imperativeSuffixes.some((suffix) => lowered.includes(`${root}${suffix}`))) ||
-    irregularCommands.some((term) => lowered.includes(term))
-  ) return true;
-  const asciiCommands = ["kill", "delete", "deploy", "restart", "pay", "purchase", "rm"];
-  return asciiCommands.some((command) => {
-    let offset = 0;
-    while (offset < lowered.length) {
-      const idx = lowered.indexOf(command, offset);
-      if (idx < 0) return false;
-      const before = lowered[idx - 1];
-      const after = lowered[idx + command.length];
-      const tokenStart = idx === 0 || !/[a-z0-9]/.test(before);
-      const tokenEnd = after === undefined || !/[a-z0-9]/.test(after);
-      const following = lowered.slice(idx + command.length).trimStart();
-      const statusContext = command !== "rm" && ["status", "check"].some((cue) => {
-        if (!following.startsWith(cue)) return false;
-        const next = following[cue.length];
-        return next === undefined || (!/[a-z0-9_-]/.test(next));
-      });
-      if (tokenStart && tokenEnd && !statusContext) return true;
-      offset = idx + 1;
-    }
-    return false;
-  });
-}
-
-export function isBenignStatusInquiryText(outboundText: string): boolean {
-  if (!(outboundText ?? "").trim() || containsDirectiveOrMutationTerm(outboundText)) return false;
-  const lowered = outboundText.toLowerCase();
-  const koreanCues = [
-    "확인",
-    "상태",
-    "상황",
-    "진행",
-    "어디까지",
-    "어떻게 되",
-    "어떻게 돼",
-    "어때",
-    "됐나",
-    "됐어",
-    "완료됐",
-    "끝났",
-    "회신",
-    "응답",
-    "답변",
-    "알려줘",
-    "알려주",
-    "체크",
-    "물어",
-    "여쭤",
-    "문의",
-    "?",
-  ];
-  if (koreanCues.some((cue) => lowered.includes(cue))) return true;
-  return ["status", "progress", "check", "ping"].some((cue) => containsAsciiTokenStart(lowered, cue));
-}
-
-export function isUserDirectedStatusInquiry(userMessage: string, outboundText: string): boolean {
-  if (!(userMessage ?? "").trim() || !(outboundText ?? "").trim()) return false;
-  if (containsDirectiveOrMutationTerm(userMessage) || containsDirectiveOrMutationTerm(outboundText)) {
-    return false;
-  }
-  const lowered = userMessage.toLowerCase();
-  const negationOrComplaint = [
-    "하지 마",
-    "하지마",
-    "보내지 마",
-    "보내지마",
-    "물어보지 마",
-    "물어보지마",
-    "필요 없",
-    "필요없",
-    "필요해?",
-    "왜 또",
-  ];
-  if (negationOrComplaint.some((term) => lowered.includes(term))) return false;
-  const koreanInquiry = [
-    "확인해봐",
-    "확인해 봐",
-    "확인해줘",
-    "확인해 줘",
-    "확인 부탁",
-    "상황 확인",
-    "상태 확인",
-    "확인해",
-    "물어봐",
-    "물어보",
-    "여쭤",
-    "체크해",
-    "알아봐",
-    "문의해",
-  ];
-  if (koreanInquiry.some((term) => lowered.includes(term))) return true;
-  return ["ask ", "check with "].some((term) => containsAsciiTokenStart(lowered, term));
-}
-
 export function userRequestsOutreachResend(userMessage: string): boolean {
   const lowered = (userMessage ?? "").toLowerCase();
   return [
@@ -3153,6 +3105,7 @@ const HUBBOT_TOOL_PROGRESS_LABELS: Record<string, string> = {
   list_peers: "봇 현황 확인 중…",
   get_status: "봇 현황 확인 중…",
   send_message: "봇에게 작업 전달 중…",
+  ask_bot_status: "봇 진행 상태 확인 중…",
   broadcast_message: "전체 봇에게 일괄 전달 중…",
   delegate_task: "봇에게 작업 전달 중…",
   run_dream_cycle: "기억 통합 실행 중…",
@@ -3214,6 +3167,7 @@ export const HUBBOT_ROUTINE_READ_TOOLS: readonly string[] = Object.freeze([
 /** Safe, progress-driving outreach (only when `allow_bot_outreach === true`). */
 export const HUBBOT_ROUTINE_OUTREACH_TOOLS: readonly string[] = Object.freeze([
   "send_message_to_bot",
+  "ask_bot_status",
   "create_and_assign_task",
   "plan_mission",
   "launch_mission",
@@ -3249,6 +3203,58 @@ export class HubBotEngine {
     return (matched?.id ?? raw).trim().toLowerCase();
   }
 
+  private resolveAskBotStatusTarget(botId: string): { peer: HubBotPeerView; canonical_id: string } | null {
+    const raw = (botId ?? "").trim();
+    if (!raw) return null;
+    const peer = this.host.listPeers().find((entry) => peerMatchesHubBotTarget(entry, raw));
+    if (!peer || !isAssignableWorkerBot(peer) || isExplicitExternalPeer(peer)) return null;
+    const canonicalId = (peer.id ?? "").trim().toLowerCase();
+    return canonicalId ? { peer, canonical_id: canonicalId } : null;
+  }
+
+  private outreachDedupTextForAction(action: HubBotAction): string | null {
+    if (action.type === "send_message_to_bot") return action.text;
+    if (action.type === "ask_bot_status") return `${action.topic.trim()}\n${action.question.trim()}`;
+    return null;
+  }
+
+  private closedScheduleAskSkipResult(action: Extract<HubBotAction, { type: "ask_bot_status" }>, targetId: string): HubBotActionResult | null {
+    const referencedIds = extractReferencedScheduleIds(`${action.topic.trim()}\n${action.question.trim()}`);
+    if (!referencedIds.length || !this.host.listBotSchedules) return null;
+    let schedules: HubBotScheduleInfo[];
+    try {
+      schedules = this.host.listBotSchedules({ bot_id: targetId, status: "all", include_done: true, limit: 500 });
+    } catch {
+      return null;
+    }
+    const closed: Array<{ id: number; status: string }> = [];
+    for (const id of referencedIds) {
+      const row = schedules.find((schedule) => Number(schedule.id) === id);
+      if (!row) return null;
+      const status = String(row.status ?? "").trim().toLowerCase();
+      if (!["done", "dropped", "cancelled"].includes(status)) return null;
+      closed.push({ id, status });
+    }
+    const labels = closed.map((entry) => `#${entry.id}(${entry.status})`).join(", ");
+    return {
+      ok: true,
+      message: `일정 ${labels}은(는) 이미 완료·중단된 상태여서 중복 상태 확인 발송을 생략했습니다.`,
+      data: {
+        skipped: true,
+        reason: "referenced_schedules_closed",
+        schedule_ids: closed.map((entry) => entry.id),
+        schedule_statuses: closed,
+      },
+    };
+  }
+
+  private recordExecutedOutreachForAction(senderId: string, action: HubBotAction): void {
+    if (action.type !== "send_message_to_bot" && action.type !== "ask_bot_status") return;
+    const outboundText = this.outreachDedupTextForAction(action);
+    if (outboundText === null) return;
+    this.recordExecutedOutreach(senderId, action.bot_id, outboundText, action.type === "ask_bot_status");
+  }
+
   private pruneRecentOutreach(now: number): void {
     for (const [senderId, entries] of this.recentExecutedOutreach) {
       for (const [targetId, entry] of entries) {
@@ -3260,7 +3266,7 @@ export class HubBotEngine {
     }
   }
 
-  private recordExecutedOutreach(senderId: string, botId: string, outboundText: string): void {
+  private recordExecutedOutreach(senderId: string, botId: string, outboundText: string, wasStatusInquiry = false): void {
     const senderKey = (senderId ?? "").trim();
     const targetKey = this.canonicalOutreachTargetId(botId);
     if (!senderKey || !targetKey) return;
@@ -3274,7 +3280,7 @@ export class HubBotEngine {
     entries.set(targetKey, {
       timestamp_ms: now,
       normalized_text: normalizeOutreachText(outboundText),
-      was_status_inquiry: isBenignStatusInquiryText(outboundText),
+      was_status_inquiry: wasStatusInquiry,
     });
     while (entries.size > HUBBOT_OUTREACH_DEDUP_MAX_PER_SENDER) {
       let oldestKey: string | null = null;
@@ -3295,6 +3301,7 @@ export class HubBotEngine {
     userMessage: string,
     botId: string,
     outboundText: string,
+    isStatusInquiry = false,
   ): { canonical_target_id: string; elapsed_seconds: number; previous_was_status_inquiry: boolean } | null {
     if (userRequestsOutreachResend(userMessage)) return null;
     const senderKey = (senderId ?? "").trim();
@@ -3305,7 +3312,7 @@ export class HubBotEngine {
     const entry = this.recentExecutedOutreach.get(senderKey)?.get(targetKey);
     if (!entry) return null;
     const sameText = normalizeOutreachText(outboundText) === entry.normalized_text;
-    const isStatusPing = isBenignStatusInquiryText(outboundText);
+    const isStatusPing = isStatusInquiry;
     const noExplicitNewSend = !userExplicitlyDirectsNewMessage(userMessage);
     if (sameText || isStatusPing || noExplicitNewSend) {
       return {
@@ -3566,6 +3573,7 @@ export class HubBotEngine {
   private routineActionKey(action: HubBotAction): string {
     switch (action.type) {
       case "send_message_to_bot": return `send_message_to_bot:${action.bot_id}`;
+      case "ask_bot_status": return `ask_bot_status:${action.bot_id}`;
       case "create_and_assign_task": return `create_and_assign_task:${action.bot_id}`;
       case "plan_mission": return "plan_mission";
       case "launch_mission": return `launch_mission:${action.mission_id}`;
@@ -3628,7 +3636,7 @@ export class HubBotEngine {
           respond({ ok: false, error: `unknown tool ${toolName}` });
           continue;
         }
-        if (action.type === "send_message_to_bot" && outreachCount >= HUBBOT_ROUTINE_MAX_OUTREACH) {
+        if ((action.type === "send_message_to_bot" || action.type === "ask_bot_status") && outreachCount >= HUBBOT_ROUTINE_MAX_OUTREACH) {
           respond({ ok: false, error: `루틴 1회 실행당 봇 메시지는 최대 ${HUBBOT_ROUTINE_MAX_OUTREACH}건입니다.` });
           continue;
         }
@@ -3642,7 +3650,7 @@ export class HubBotEngine {
         }
         const execution = await this.executeAction(action, tzName);
         if (execution.ok) actions.push(this.routineActionKey(action));
-        if (action.type === "send_message_to_bot" && execution.ok) outreachCount += 1;
+        if ((action.type === "send_message_to_bot" || action.type === "ask_bot_status") && execution.ok) outreachCount += 1;
         respond({ ok: execution.ok, message: execution.message, data: execution.data ?? {} });
       }
     }
@@ -4247,6 +4255,11 @@ export class HubBotEngine {
     } else if (action.type === "reconnect_bot") {
       lines.push(`• 대상: ${this.labelForId(action.bot_id)}`);
       lines.push(`• 방식: ${action.mode === "restart" ? "재시작(restart)" : "재연결(probe)"}`);
+    } else if (action.type === "ask_bot_status") {
+      lines.push(`• 대상: ${this.labelForId(action.bot_id)}`);
+      lines.push(`• 주제: ${clip(action.topic, 100)}`);
+      lines.push(`• 질문: ${clip(action.question, 160)}`);
+      lines.push("• 형식: 읽기 전용 상태 확인 (신규 작업 실행 금지)");
     } else if (action.type === "send_message_to_bot") {
       lines.push(`• 대상: ${this.labelForId(action.bot_id)}`);
       lines.push(`• 내용: ${clip(action.text, 160)}`);
@@ -4445,6 +4458,7 @@ export class HubBotEngine {
     switch (action.type) {
       case "create_and_assign_task": return `업무 배정: "${clip(action.title, 80)}" → ${this.labelForId(action.bot_id)}`;
       case "reassign_task": return `업무 #${action.task_id} 재배치 → ${this.labelForId(action.bot_id)}`;
+      case "ask_bot_status": return `봇 상태 확인 → ${this.labelForId(action.bot_id)}`;
       case "send_message_to_bot": return `봇 메시지 발송 → ${this.labelForId(action.bot_id)}`;
       case "broadcast_message": {
         const plan = resolveHubBotBroadcast(action, this.host.listPeers());
@@ -4520,6 +4534,16 @@ export class HubBotEngine {
           bot_id: action.bot_id,
           from_bot_id: action.from_bot_id ?? null,
         });
+      case "ask_bot_status": {
+        const target = this.resolveAskBotStatusTarget(action.bot_id);
+        if (!target) return { ok: false, message: this.denialMessage(action) };
+        const closedScheduleSkip = this.closedScheduleAskSkipResult(action, target.peer.id);
+        if (closedScheduleSkip) return closedScheduleSkip;
+        return await this.host.sendMessageToBot({
+          bot_id: target.peer.id,
+          text: formatAskBotStatusWireText(action.topic, action.question),
+        });
+      }
       case "send_message_to_bot":
         return this.hostTargetRejection(action.bot_id) ?? await this.host.sendMessageToBot({ bot_id: action.bot_id, text: action.text });
       case "broadcast_message": {
@@ -4816,6 +4840,17 @@ export class HubBotEngine {
 
   /** Clear Korean refusal text for a governance-denied action. */
   private denialMessage(action: HubBotAction): string {
+    if (action.type === "ask_bot_status") {
+      if (!action.bot_id?.trim() || !action.topic?.trim() || !action.question?.trim()) {
+        return "⛔ 상태 확인에는 대상 봇(bot_id), 주제(topic), 질문(question)이 모두 필요합니다.";
+      }
+      const peer = this.host.listPeers().find((entry) => peerMatchesHubBotTarget(entry, action.bot_id));
+      if (!peer) return "⛔ 상태 확인 대상 봇을 찾을 수 없습니다. 내부 에이전트 봇의 정확한 id·별명·표시 이름으로 다시 시도해 주세요.";
+      if (isExplicitExternalPeer(peer)) return "⛔ 외부 피어에게는 ask_bot_status를 사용할 수 없습니다. 내부 에이전트 봇만 상태 확인할 수 있습니다.";
+      if (isHuman(peer)) return "⛔ 사람에게는 ask_bot_status를 사용할 수 없습니다. 내부 에이전트 봇만 상태 확인할 수 있습니다.";
+      if (!isAssignableWorkerBot(peer)) return "⛔ 서버·호스트 실행 환경은 상태 확인 대상이 아닙니다. 실제 내부 에이전트 봇을 지정해 주세요.";
+      return "⛔ 이 대상에는 ask_bot_status를 실행할 수 없습니다.";
+    }
     if (action.type === "broadcast_message") {
       const plan = resolveHubBotBroadcast(action, this.host.listPeers());
       if (!action.text?.trim()) return "⛔ 보낼 메시지 내용이 비어 있어 일괄 발송할 수 없습니다.";
@@ -4877,8 +4912,8 @@ export class HubBotEngine {
       return { text: pending.preview, staged: true, action_id: pending.id };
     }
     const result = await this.executeAction(action, tzName);
-    if (result.ok && action.type === "send_message_to_bot") {
-      this.recordExecutedOutreach(senderId, action.bot_id, action.text);
+    if (result.ok) {
+      this.recordExecutedOutreachForAction(senderId, action);
     }
     return { text: result.message };
   }
@@ -4920,8 +4955,8 @@ export class HubBotEngine {
           return { text: `⛔ 대기 중이던 작업을 실행할 수 없습니다.\n\n${this.denialMessage(pending.action)}` };
         }
         const result = await this.executeAction(pending.action, tzName);
-        if (result.ok && pending.action.type === "send_message_to_bot") {
-          this.recordExecutedOutreach(senderId, pending.action.bot_id, pending.action.text);
+        if (result.ok) {
+          this.recordExecutedOutreachForAction(senderId, pending.action);
         }
         return {
           text: result.ok
@@ -4945,8 +4980,8 @@ export class HubBotEngine {
             continue;
           }
           const result = await this.executeAction(action, tzName);
-          if (result.ok && action.type === "send_message_to_bot") {
-            this.recordExecutedOutreach(senderId, action.bot_id, action.text);
+          if (result.ok) {
+            this.recordExecutedOutreachForAction(senderId, action);
           }
           items.push({ ok: result.ok, summary, message: result.message });
         } catch (error) {
@@ -5342,6 +5377,7 @@ export class HubBotEngine {
     const timeoutMs = input.timeoutMs
       ?? (voiceCall ? HUBBOT_VOICE_LLM_TIMEOUT_MS : HUBBOT_LLM_TIMEOUT_DEFAULT_MS);
     let lastError = "";
+    const turnStatusInquiryTargets = new Set<string>();
     for (let round = 0; round < 5; round += 1) {
       if (input.signal?.aborted) throw new Error("LLM request aborted: superseded");
       input.onProgress?.(round === 0 ? "답변을 작성하고 있어요…" : "결과를 정리하고 있어요…");
@@ -5370,9 +5406,48 @@ export class HubBotEngine {
             || entry.action.type === "run_routine_now"
             || entry.action.type === "create_decision_card",
         );
-        const roundAllowsSingleInquiryRelaxation =
-          nonReadPlanned.length === 1
-          && nonReadPlanned[0]?.action?.type === "send_message_to_bot";
+        const statusInquiryPlanned = nonReadPlanned.filter(
+          (entry) => entry.action?.type === "ask_bot_status",
+        );
+        const roundIsPureStatusInquiry =
+          statusInquiryPlanned.length > 0
+          && statusInquiryPlanned.length === nonReadPlanned.length;
+        const statusTargetByAction = new Map<HubBotAction, string>();
+        let statusBatchTargetsValid = roundIsPureStatusInquiry;
+        let statusBatchHasTurnViolation = false;
+        if (roundIsPureStatusInquiry) {
+          const batchTargets = new Set<string>();
+          for (const entry of statusInquiryPlanned) {
+            const action = entry.action;
+            if (!action || action.type !== "ask_bot_status") {
+              statusBatchTargetsValid = false;
+              break;
+            }
+            const target = this.resolveAskBotStatusTarget(action.bot_id);
+            if (!target) {
+              statusBatchTargetsValid = false;
+              break;
+            }
+            statusTargetByAction.set(action, target.canonical_id);
+            if (
+              batchTargets.has(target.canonical_id)
+              || turnStatusInquiryTargets.has(target.canonical_id)
+              || turnStatusInquiryTargets.size + statusInquiryPlanned.length > 5
+            ) {
+              statusBatchHasTurnViolation = true;
+            }
+            batchTargets.add(target.canonical_id);
+          }
+        }
+        const roundAllowsStatusInquiryBypass = roundIsPureStatusInquiry
+          && statusBatchTargetsValid
+          && !statusBatchHasTurnViolation;
+        const turnGuardedStatusInquiryStaging = new Set<HubBotAction>();
+        if (roundIsPureStatusInquiry && statusBatchTargetsValid && statusBatchHasTurnViolation) {
+          for (const entry of statusInquiryPlanned) {
+            if (entry.action) turnGuardedStatusInquiryStaging.add(entry.action);
+          }
+        }
         for (const planned of plannedCalls) {
           const action = planned.action;
           input.onProgress?.(hubBotToolProgressLabel(planned.calls[0]?.name ?? ""));
@@ -5387,12 +5462,15 @@ export class HubBotEngine {
             }
             continue;
           }
-          if (action.type === "send_message_to_bot") {
+          const outreachText = this.outreachDedupTextForAction(action);
+          const skipStatusOutreachSuppression = action.type === "ask_bot_status" && turnGuardedStatusInquiryStaging.has(action);
+          if (outreachText !== null && !skipStatusOutreachSuppression) {
             const suppression = this.checkRecentOutreachSuppression(
               input.sender_id,
               input.text,
               action.bot_id,
-              action.text,
+              outreachText,
+              action.type === "ask_bot_status",
             );
             if (suppression) {
               const suppressedPayload = {
@@ -5414,13 +5492,13 @@ export class HubBotEngine {
               continue;
             }
           }
-          const relaxSingleStatusInquiry = roundAllowsSingleInquiryRelaxation
-            && action.type === "send_message_to_bot"
-            && isUserDirectedStatusInquiry(input.text, action.text);
+          const executeStatusInquiryWithoutConfirmation = roundAllowsStatusInquiryBypass
+            && action.type === "ask_bot_status"
+            && stagedActions.length === 0;
           const decision = evaluateHubBotAction(
             action,
             input.config.confirm_before_action,
-            relaxSingleStatusInquiry,
+            executeStatusInquiryWithoutConfirmation,
             this.host,
           );
           if (decision === "deny") {
@@ -5445,8 +5523,13 @@ export class HubBotEngine {
             continue;
           }
           const execution = await this.executeAction(action, tzName);
-          if (execution.ok && action.type === "send_message_to_bot") {
-            this.recordExecutedOutreach(input.sender_id, action.bot_id, action.text);
+          if (execution.ok) {
+            this.recordExecutedOutreachForAction(input.sender_id, action);
+            if (action.type === "ask_bot_status") {
+              const resolvedTarget = statusTargetByAction.get(action)
+                ?? this.resolveAskBotStatusTarget(action.bot_id)?.canonical_id;
+              if (resolvedTarget) turnStatusInquiryTargets.add(resolvedTarget);
+            }
           }
           for (const call of planned.calls) {
             messages.push({
