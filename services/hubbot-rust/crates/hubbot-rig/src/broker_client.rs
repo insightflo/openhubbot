@@ -80,6 +80,10 @@ pub struct BrokerContext {
     pub user_timezone: String,
     #[serde(default)]
     pub resolved_timezone: String,
+    #[serde(default)]
+    pub hub_version: Option<String>,
+    #[serde(default)]
+    pub hub_capabilities: Option<Value>,
 }
 
 /// Deserialization shadow capturing the nested `config.user_timezone` /
@@ -106,6 +110,8 @@ struct RawBrokerContext {
     current_time: Option<CurrentTimeContext>,
     user_timezone: String,
     resolved_timezone: String,
+    hub_version: Option<String>,
+    hub_capabilities: Option<Value>,
 }
 
 fn config_timezone(config: &Value, key: &str) -> Option<String> {
@@ -155,6 +161,8 @@ impl<'de> Deserialize<'de> for BrokerContext {
             current_time: raw.current_time,
             user_timezone,
             resolved_timezone,
+            hub_version: raw.hub_version,
+            hub_capabilities: raw.hub_capabilities,
         })
     }
 }
@@ -181,6 +189,8 @@ impl Default for BrokerContext {
             current_time: None,
             user_timezone: String::new(),
             resolved_timezone: String::new(),
+            hub_version: None,
+            hub_capabilities: None,
         }
     }
 }
@@ -511,6 +521,23 @@ impl BrokerClient {
     pub async fn delete_schedule(&self, id: i64) -> Result<Value, BrokerError> {
         self.send_json(self.request(Method::DELETE, &format!("/api/schedules/{id}")))
             .await
+    }
+
+    /// List shared-state SSOT ledger entries using the broker's query contract.
+    ///
+    /// `query` is passed through as URL-encoded query pairs (`active_only`,
+    /// `bot_id`, `status`, `topic`, `needs_ceo_decision`, `q`, `limit`).
+    pub async fn list_shared_states(
+        &self,
+        query: &[(String, String)],
+    ) -> Result<Value, BrokerError> {
+        self.send_json(self.request(Method::GET, "/api/shared-states").query(query))
+            .await
+    }
+
+    /// Record one shared-state SSOT ledger entry (`POST /api/shared-states`).
+    pub async fn record_shared_state(&self, payload: &Value) -> Result<Value, BrokerError> {
+        self.post_serialized("/api/shared-states", payload).await
     }
 
     /// Ask the broker to update/reconnect one peer installation.
@@ -1997,5 +2024,110 @@ mod tests {
             .await
             .expect_err("cancel_mission failure");
         assert!(error.to_string().contains("500"), "{error}");
+    }
+
+    #[test]
+    fn broker_context_deserializes_with_and_without_hub_version_and_capabilities() {
+        let legacy: BrokerContext = serde_json::from_value(json!({
+            "config": {"provider": "z.ai", "model": "glm-5.3"},
+            "mode": "autonomous"
+        }))
+        .expect("legacy broker context");
+        assert_eq!(legacy.hub_version, None);
+        assert_eq!(legacy.hub_capabilities, None);
+        assert_eq!(BrokerContext::default().hub_version, None);
+        assert_eq!(BrokerContext::default().hub_capabilities, None);
+
+        let modern: BrokerContext = serde_json::from_value(json!({
+            "config": {"provider": "z.ai", "model": "glm-5.3"},
+            "mode": "autonomous",
+            "hub_version": "0.9.42",
+            "hub_capabilities": {
+                "direct_peer_routes": ["GET /shared-states", "POST /shared-states"],
+                "features": ["shared_states_ssot", "unified_schedule_sync"]
+            }
+        }))
+        .expect("modern broker context");
+        assert_eq!(modern.hub_version.as_deref(), Some("0.9.42"));
+        assert_eq!(
+            modern
+                .hub_capabilities
+                .as_ref()
+                .and_then(|caps| caps.get("features"))
+                .and_then(Value::as_array)
+                .map(Vec::len),
+            Some(2)
+        );
+    }
+
+    #[tokio::test]
+    async fn shared_states_client_lists_with_encoded_query_and_records_payload() {
+        let (client, server) =
+            client_and_server(
+                |request| match (request.method.as_str(), request.path.as_str()) {
+                    ("GET", path) if path.starts_with("/api/shared-states") => (
+                        200,
+                        json!({
+                            "states": [{"id": 11, "topic": "배포", "status": "decided"}],
+                            "count": 1
+                        }),
+                    ),
+                    ("POST", "/api/shared-states") => (
+                        201,
+                        json!({
+                            "state": {"id": 12, "topic": "배포", "status": "decided"},
+                            "superseded_count": 1
+                        }),
+                    ),
+                    _ => (404, json!({"ok": false})),
+                },
+            )
+            .await;
+
+        let listed = client
+            .list_shared_states(&[
+                ("active_only".to_owned(), "1".to_owned()),
+                ("topic".to_owned(), "배포 계획".to_owned()),
+                ("limit".to_owned(), "10".to_owned()),
+            ])
+            .await
+            .expect("list_shared_states");
+        assert_eq!(listed["count"], json!(1));
+
+        let recorded = client
+            .record_shared_state(&json!({
+                "topic": "배포",
+                "summary": "v0.9.42 확정",
+                "status": "decided"
+            }))
+            .await
+            .expect("record_shared_state");
+        assert_eq!(recorded["state"]["id"], json!(12));
+
+        let reqs = server.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(reqs[0].method, "GET");
+        assert!(
+            reqs[0].path.starts_with("/api/shared-states?"),
+            "{}",
+            reqs[0].path
+        );
+        assert!(reqs[0].path.contains("active_only=1"), "{}", reqs[0].path);
+        assert!(reqs[0].path.contains("limit=10"), "{}", reqs[0].path);
+        assert!(
+            reqs[0].path.contains("topic=%EB%B0%B0%ED%8F%AC"),
+            "query must be URL-encoded: {}",
+            reqs[0].path
+        );
+        assert_eq!(reqs[1].method, "POST");
+        assert_eq!(reqs[1].path, "/api/shared-states");
+        assert_eq!(
+            serde_json::from_str::<Value>(&reqs[1].body).expect("post body"),
+            json!({
+                "topic": "배포",
+                "summary": "v0.9.42 확정",
+                "status": "decided"
+            })
+        );
     }
 }

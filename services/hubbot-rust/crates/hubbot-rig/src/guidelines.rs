@@ -300,6 +300,7 @@ pub struct SystemPromptInput {
     /// Compact `[현재 봇 일정표 요약]` block (max 15 rows) rendered when the
     /// broker context carries a non-empty schedule board.
     pub bot_schedules_block: String,
+    pub hub_capabilities_block: String,
     pub shared_states_block: String,
     /// `[현재 기준 시각]` block anchoring the user's local date/time/timezone
     /// at the top of BOTH chat and voice prompts.
@@ -372,6 +373,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     push_if_nonempty(&mut lines, &input.skill_section);
     push_if_nonempty(&mut lines, &input.jobs_context_block);
     push_if_nonempty(&mut lines, &input.pending_approvals_block);
+    push_if_nonempty(&mut lines, &input.hub_capabilities_block);
     push_if_nonempty(&mut lines, &input.shared_states_block);
     push_if_nonempty(&mut lines, &input.bot_schedules_block);
 
@@ -804,5 +806,24 @@ mod tests {
         assert!(!chat.contains(
             "음성 통화 중에도 방 기록·도구로 확인한 사실과 플랫폼 제약은 그대로 유지하세요."
         ));
+    }
+
+    #[test]
+    fn hub_capabilities_block_is_placed_immediately_before_shared_states_block() {
+        let caps = "[허브 현재 버전 · 지원 기능 (자동 동기화)]\n- 허브 버전: v0.9.42";
+        let shared = "[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]\n- [#1][확정] 배포: 완료";
+        let prompt = build_system_prompt(&SystemPromptInput {
+            current_time_block: "[현재 기준 시각] 2026-12-16 14:00 KST".to_owned(),
+            hub_capabilities_block: caps.to_owned(),
+            shared_states_block: shared.to_owned(),
+            ..SystemPromptInput::default()
+        });
+        let caps_pos = prompt.find(caps).expect("hub capabilities block");
+        let shared_pos = prompt.find(shared).expect("shared states block");
+        assert!(caps_pos < shared_pos);
+        assert!(prompt[caps_pos + caps.len()..shared_pos].trim().is_empty());
+
+        let default_prompt = build_system_prompt(&SystemPromptInput::default());
+        assert!(!default_prompt.contains("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
     }
 }
