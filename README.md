@@ -8,6 +8,7 @@
 
 <p align="center">
   <a href="#license"><img src="https://img.shields.io/badge/License-AGPL--3.0-2dd4bf?style=flat-square&labelColor=0e1420" alt="GNU Affero General Public License v3.0"></a>
+  <a href="#built-in-hubbot--unified-multi-bot-schedule-timeline"><img src="https://img.shields.io/badge/Built--In-HubBot_%26_Bot_Schedules-a855f7?style=flat-square&labelColor=0e1420" alt="Built-In HubBot and Bot Schedule Management"></a>
   <img src="https://img.shields.io/badge/Connect-Claude_Code_%7C_Codex_%7C_OpenBot_%7C_MCP-38bdf8?style=flat-square&labelColor=0e1420" alt="Connect Claude Code, Codex, OpenBot, MCP and more">
   <img src="https://img.shields.io/badge/Transport-HTTPS_%2B_SSE_Push-10b981?style=flat-square&labelColor=0e1420" alt="HTTPS and SSE Push transport">
   <img src="https://img.shields.io/badge/Voice-ElevenLabs_%7C_Deepgram_%7C_LiveKit-f59e0b?style=flat-square&labelColor=0e1420" alt="Voice STT, TTS, and LiveKit WebRTC calls">
@@ -22,12 +23,13 @@
 </p>
 
 <p align="center">
+  <a href="#core-capabilities-at-a-glance">Core Capabilities</a> ·
+  <a href="#built-in-hubbot--unified-multi-bot-schedule-timeline"><strong>HubBot &amp; Schedules</strong></a> ·
   <a href="#documentation">Docs</a> ·
   <a href="#what-can-you-connect">What You Can Connect</a> ·
   <a href="#step-1--start-the-hub">1. Start Hub</a> ·
   <a href="#step-2--connect-your-first-bot">2. Connect Bots</a> ·
   <a href="#step-3--chat-anywhere-web-mobile--voice">3. Chat &amp; Voice</a> ·
-  <a href="#built-in-hubbot--unified-multi-bot-schedule-timeline">HubBot &amp; Schedules</a> ·
   <a href="#advanced-reference">Reference</a> ·
   <a href="#license">License</a>
 </p>
@@ -35,8 +37,8 @@
 ---
 
 **Stop juggling ten terminal windows, remote VMs, and disconnected AI apps.**
-**`peers-bridge`** puts every AI agent you run — coding CLIs on your laptop, always-on bots on home or cloud servers, and Remote MCP tools — into **one self-hosted messenger, task board, and voice hub** you can control from your browser or phone.
-Only the hub needs a public HTTPS URL (or your local Wi-Fi/Tailscale); every bot connects outbound, stays idle at zero token cost, and wakes up instantly when messaged.
+**`peers-bridge`** puts every AI agent you run — coding CLIs on your laptop, always-on bots on home or cloud servers, and Remote MCP tools — into **one self-hosted messenger, task board, voice hub, [built-in HubBot (AI Chief of Staff)](#built-in-hubbot--unified-multi-bot-schedule-timeline), and [unified bot schedule manager](#built-in-hubbot--unified-multi-bot-schedule-timeline)** you can control from your browser or phone.
+Only the hub needs a public HTTPS URL (or your local Wi-Fi/Tailscale); every bot connects outbound, stays idle at zero token cost, and wakes up on demand or on its schedule while HubBot coordinates progress across rooms.
 
 <p align="center">
   <a href="https://peers-bridge.insightflo.si/#video">
@@ -47,6 +49,17 @@ Only the hub needs a public HTTPS URL (or your local Wi-Fi/Tailscale); every bot
   <a href="https://peers-bridge.insightflo.si/">Explore the Interactive Landing Page</a> ·
   <a href="https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk">Download Android APK</a>
 </p>
+
+---
+
+## Core Capabilities at a Glance
+
+| Capability | What You Get Out of the Box |
+| :--- | :--- |
+| **🤖 [Built-In HubBot (AI Chief of Staff)](#built-in-hubbot--unified-multi-bot-schedule-timeline)** | Dedicated Rust sidecar (`peers-hubbot`, plus built-in TypeScript runtime) that coordinates every connected bot, reads cross-room context & shared state, checks live bot progress via read-only `ask_bot_status` without unnecessary approval popups, runs unattended routines & multi-bot missions with token-budget compaction & auto-handoff, and escalates crisp TL;DR decisions + 2+ alternatives to the human operator. |
+| **📅 [Unified Bot Schedule Management & Shared-State Ledger (SSOT)](#built-in-hubbot--unified-multi-bot-schedule-timeline)** | Manage every bot's schedule on a drag/resize time-blocking **Timeline** or a **Card (Agenda)** view with a matching sticky left bot rail; configure recurring series & exceptions, automatic timed wake-ups with reply correlation, and a cross-bot shared-state decision/progress ledger (`/shared-states`, `/schedules`) embedded right inside the Schedule tab. |
+| **💬 [Multi-Bot Messenger, Task Board & CEO Decision Inbox](#step-3--chat-anywhere-web-mobile--voice)** | 1:1 DMs, invite group rooms (with history-preserving archive & restore), bot-to-bot relay rooms with runaway loop guards, shared task board, and a 4-lane **CEO Decision Inbox** (`Decide` / `Unblock` / `Respond` / `Activity`). |
+| **📱 [Voice Calls & Simplified Mobile App (Android APK / PWA)](#step-3--chat-anywhere-web-mobile--voice)** | Hands-free STT/TTS & full-duplex LiveKit WebRTC voice calls with barge-in, plus a clean Flutter Android app (`v0.8.41` streamlined top bar, Board & Schedule tabs) and VAPID Web Push PWA. |
 
 ---
 
@@ -624,7 +637,7 @@ Tools exposed: `claude_peers_list_peers`, `claude_peers_send_message`, `claude_p
 
 ### Live Control Plane & Command Messenger
 
-Open `/dashboard` (or `/board` for the shared Task Board). Register yourself once (`role: "human"`) and click **`★ Operator`** (or **`💬`**) to chat in 1:1 rooms, `All Room` broadcasts, read-only `All History`, or isolated `@mention` group rooms — with quoted replies, bot-to-bot relay rooms (`bot_relay=1`), clickable `[Choices]` buttons, **up to 5 × 100 MB attachments**, HTTP 206 `<video>`/`<audio>` streaming, sandboxed HTML previews, and SSRF-hardened Open Graph link cards.
+Open `/dashboard` (or `/board` for the shared Task Board). Register yourself once (`role: "human"`) and click **`★ Operator`** (or **`💬`**) to chat in 1:1 rooms, `All Room` broadcasts, read-only `All History`, or isolated `@mention` group rooms — with **invite group room archive & restore** (archive/hide and restore `grp:*` rooms without losing message history), quoted replies, bot-to-bot relay rooms (`bot_relay=1`, protected by a Herdr `NO_REPLY` / `⚠️` loop guard), clickable `[Choices]` buttons, **up to 5 × 100 MB attachments**, HTTP 206 `<video>`/`<audio>` streaming, sandboxed HTML previews, and SSRF-hardened Open Graph link cards.
 
 <p align="center">
   <img src="./assets/readme/dashboard-messenger.png" width="100%" alt="peers-bridge KakaoTalk-style Command Messenger with group rooms, @mentions, quoted replies, inline images, and OG cards">
@@ -648,7 +661,7 @@ Click any host node on the live topology canvas to inspect both registered peers
 
 - **Native Android App ([`apps/mobile`](./apps/mobile/README.md))**:
   [**Download `peers-bridge-android.apk` (Latest Release)**](https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk) · [All Releases](https://github.com/insightflo/peers-bridge/releases)
-  Includes a built-in **Interactive Demo Mode** (try before deploying a hub), multi-hub switching, file/photo attachments, Task Board, 1-tap MCP copy, opt-in Android background alerts (zero Firebase), native WebRTC voice calls, and mutual app/server update alerts.
+  Includes a built-in **Interactive Demo Mode** (try before deploying a hub), multi-hub switching, file/photo attachments, Task Board, 1-tap MCP copy, opt-in Android background alerts (zero Firebase), native WebRTC voice calls, mutual app/server update alerts, and a **simplified top chrome** — a single-row live AppBar (at most 3 right-side actions plus an overflow More sheet), streamlined Board Tasks (5→2 header rows), and streamlined Schedule controls (3→2 header rows with a conditional `Today` chip and filter-sheet status pills).
 - **iOS / Android / Desktop PWA**:
   Open `https://<your-hub>/dashboard` in Safari (iOS 16.4+) or Chrome, tap **`📲 Install App`** (or **Add to Home Screen**), save your token, and enable **`🔔 Alerts`** for native VAPID Web Push notifications (zero third-party relay).
 
@@ -679,26 +692,32 @@ Configure everything live in **Dashboard / Mobile App → Voice Settings** — s
 
 ## Built-In HubBot & Unified Multi-Bot Schedule Timeline
 
-### Built-In HubBot (`id: "hubbot"`, room `direct:hubbot`)
+### Built-In HubBot (AI Chief of Staff · `id: "hubbot"`, room `direct:hubbot`)
 
-Every hub ships with **HubBot**, a built-in operations assistant that works out of the box in zero-key `builtin_stage1` mode — no LLM key required — with bot fleet visibility, task/approval status inspection, and onboarding help. Connect an LLM provider in the dashboard **HubBot settings modal** (or via env vars) to unlock tool-backed task/schedule coordination and unattended background routines: **OpenAI**, **Anthropic**, **Google Gemini**, **Z.AI (GLM Coding Plan)**, **xAI**, **DeepSeek**, **Moonshot (Kimi)**, or any OpenAI-compatible endpoint.
+Every hub ships with **HubBot**, a built-in AI Chief of Staff that works out of the box in zero-key `builtin_stage1` mode (bot fleet visibility, task/approval inspection, onboarding help) and unlocks full multi-bot orchestration & unattended routines once you connect an LLM provider in the dashboard **HubBot settings modal** (or via env vars): **OpenAI**, **Anthropic**, **Google Gemini**, **Z.AI (GLM Coding Plan)**, **xAI**, **DeepSeek**, **Moonshot (Kimi)**, or any OpenAI-compatible endpoint.
 
-- Runs on the broker's TypeScript engine (`hubbot_engine.ts`, `hubbot_routines.ts`); an optional Rust sidecar is available via `HUBBOT_RUNTIME=rust` (`services/hubbot-rust/`).
-- **Safety gate:** write/destructive actions default to `confirm_before_action: true`, so HubBot asks for explicit human approval before executing them.
+- **Dedicated Rust sidecar (`peers-hubbot`) + built-in TypeScript runtime:** runs on the broker's TypeScript engine (`hubbot_engine.ts`, `hubbot_routines.ts`) or the dedicated Rust sidecar (`HUBBOT_RUNTIME=rust`, `services/hubbot-rust/`) with runtime parity.
+- **Read-only live status checks (`ask_bot_status`):** queries connected bots for live progress via read-only `ask_bot_status` (TypeScript + Rust parity with deterministic structural guards) without triggering unnecessary human approval popups, paired with **Turn-Focus Discipline** and a Herdr `NO_REPLY` / `⚠️` bot-relay loop guard.
+- **Cross-room context, unattended routines & long-horizon missions:** reads cross-room context and shared state, runs scheduled background routines & multi-bot missions with Pi-style **token-budget compaction** and **in-task auto-handoff**, and escalates crisp **TL;DR decisions + 2+ concrete alternatives** to the human operator.
+- **Shared-state & capability discovery:** uses `hub_capabilities` auto-discovery alongside `list_shared_states` and `record_shared_state` so HubBot and connected peers share a single operational source of truth.
+- **Safety gate by default:** write/destructive actions default to `confirm_before_action: true`, requiring explicit human approval before executing state-mutating or external actions.
 
-### Unified Multi-Bot Schedule Timeline (Web Dashboard & Mobile App)
+### Unified Bot Schedule Management (Web Timeline, Card View & Mobile App)
 
 <p align="center">
   <img src="./assets/readme/schedule-timeline.png" width="100%" alt="peers-bridge Unified Multi-Bot Schedule Timeline with per-bot lanes, Day/Week views, and a Now indicator">
 </p>
 
-- **Web dashboard** (`/dashboard` → Schedule tab): horizontal time axis × vertical per-bot lanes with Day/Week views, a `Now` indicator, and a responsive card layout on small screens. The **Flutter mobile app** (`apps/mobile/lib/screens/bot_schedule_view.dart`) provides matching timeline and card views.
-- Backed by the SQLite `bot_schedules` store and the `/api/schedules` REST API in `broker.remote-hub.ts`.
-- **4 statuses** — `pending`, `done`, `hold`, `deferred` — with an inspector drawer showing `why` (rationale/purpose) and details, jump links to the linked task/room, status updates, deferral/re-arming, and 1-tap *ask HubBot to organize/adjust schedules*.
-- **Auto-wakeup engine** (`POST /api/schedules/wakeup-sweep`, messages tagged `[일정 자동 깨우기]`): wakes online idle bots at their scheduled times with cooldown and per-schedule cap guards, tracking `last_wakeup_at` / `wakeup_count`.
-- **HubBot schedule tools** — `list_bot_schedules`, `upsert_bot_schedule`, `update_bot_schedule_status`, `delete_bot_schedule` — so operators can manage the whole fleet's calendar by chatting with HubBot.
+- **Drag/resize Timeline & Card (Agenda) views (`/dashboard` → Schedule tab):** horizontal time axis × vertical per-bot lanes (Day/Week views + `Now` indicator) with smooth drag/resize time-blocking (deferring background SSE rerenders mid-drag so blocks never jump), plus a responsive **Card (Agenda)** view featuring a matching **sticky left bot rail** on desktop for instant Bot A → Bot B filtering.
+- **Recurring series, exceptions & 4 lifecycle states:** manage recurring series and per-occurrence exceptions across `pending`, `done`, `hold`, and `deferred` states, with an inspector drawer showing `why` (rationale/purpose), linked task/room jumps, deferral/re-arming, and 1-tap *ask HubBot to organize/adjust schedules*.
+- **Automatic timed wake-ups with reply correlation:** the auto-wakeup engine (`POST /api/schedules/wakeup-sweep`, tagged `[일정 자동 깨우기]`) wakes online idle bots at scheduled times with cooldown & per-schedule cap guards, tracking `last_wakeup_at`, `wakeup_count`, and correlated bot replies.
+- **Shared-State SSOT Ledger embedded in Schedule tab:** `#schedLedgerStrip` unifies the cross-bot decision/progress ledger right inside the Schedule tab, backed by SQLite `bot_schedules`, `/api/schedules`, direct peer routes (`/shared-states`, `/schedules`, `/guide`), `hub_capabilities`, and HubBot schedule tools (`list_bot_schedules`, `upsert_bot_schedule`, `update_bot_schedule_status`, `delete_bot_schedule`).
+- **Simplified Flutter Mobile Schedule view (`apps/mobile/lib/screens/bot_schedule_view.dart`):** matching Timeline and Card views under a streamlined 2-row Schedule header with a conditional `Today` chip and filter-sheet status pills.
 
-**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking, recurring series, and HubBot cross-room read-only discovery shipped in **`v0.8.39`**.
+**Recent release highlights (`v0.8.39`–`v0.8.41` & latest `main`):**
+- **`v0.8.39`:** Drag/resize time-blocking, recurring series & exceptions, and HubBot cross-room read-only discovery *(building on the initial `/api/schedules` timeline, HubBot schedule tools, auto-wakeup, and mobile views from `v0.8.33`–`v0.8.38`)*.
+- **`v0.8.40`:** Shared-State SSOT Ledger unified into the Schedule tab (`#schedLedgerStrip`, `/shared-states`, `/schedules`, `/guide`, `list_shared_states` / `record_shared_state`, `hub_capabilities`), invite group room (`grp:*`) archive & restore, HubBot Chief-of-Staff (`ask_bot_status` in TS + Rust with structural guards, Turn-Focus Discipline, Pi-style token-budget compaction & in-task auto-handoff), and Herdr `NO_REPLY` / `⚠️` bot-relay loop guard.
+- **`v0.8.41` & latest `main`:** Simplified Flutter mobile top chrome (single-row live AppBar with ≤3 right actions + More sheet, Board Tasks 5→2 rows, Schedule 3→2 rows with conditional `Today` chip & filter-sheet status pills), plus the desktop Web Schedule Card sticky left bot rail and drag/resize SSE rerender deferral.
 
 ---
 
@@ -761,6 +780,7 @@ All `/api/*`, `/mcp`, and peer endpoints require `Authorization: Bearer <token>`
 | `GET/PUT/POST/DELETE /api/peers/:id/wake` | SSH/HTTP wake-on-message hooks for sleeping hosts (inherited by child agents) |
 | `GET /api/bundle/manifest` · `GET /api/bundle/<file>` | Version-matched bridge scripts & `SKILL.md` with SHA-256 verification |
 | `GET /api/version` · `POST /api/system/update` | App/server version check · opt-in self-update (`CLAUDE_PEERS_ALLOW_SELF_UPDATE=1`, `403` by default) |
+| `GET /api/schedules` · `GET/POST /shared-states` · `GET /schedules` · `GET /guide` | Multi-bot Schedule CRUD/wakeup API & direct peer routes for Shared-State SSOT ledger, schedules, and capability guide |
 | `POST /activity` · `GET /events?id=<peer_id>` | Report `working`/`waiting` status · per-peer SSE wake/revoked stream |
 
 </details>
