@@ -385,17 +385,26 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final viewToggle = find.byKey(const Key('board-view-toggle'));
         expect(find.byKey(const ValueKey('board-grouped-view')), findsOneWidget);
 
+        Future<void> toggleViewModeViaSheet() async {
+          await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+          await tester.pumpAndSettle();
+          final viewToggle = find.byKey(const Key('board-view-toggle'));
+          expect(viewToggle, findsOneWidget);
+          expect(tester.getSize(viewToggle).height, greaterThanOrEqualTo(48));
+          await tester.tap(viewToggle);
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
+          await tester.pumpAndSettle();
+        }
+
         // 1st tap -> compact list
-        await tester.tap(viewToggle);
-        await tester.pumpAndSettle();
+        await toggleViewModeViaSheet();
         expect(find.byKey(const ValueKey('board-compact-list')), findsOneWidget);
 
         // 2nd tap -> timeline view
-        await tester.tap(viewToggle);
-        await tester.pumpAndSettle();
+        await toggleViewModeViaSheet();
         expect(find.byKey(const ValueKey('board-view-timeline')), findsOneWidget);
 
         final prefs = await SharedPreferences.getInstance();
@@ -450,8 +459,7 @@ void main() {
         expect(find.byKey(const ValueKey('board-timeline-item-501')), findsOneWidget);
 
         // 3rd tap cycles back to board view.
-        await tester.tap(viewToggle);
-        await tester.pumpAndSettle();
+        await toggleViewModeViaSheet();
         expect(find.byKey(const ValueKey('board-grouped-view')), findsOneWidget);
       },
     );
@@ -558,6 +566,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        final moreBtn = find.byKey(const ValueKey('home-more-menu-btn'));
+        expect(moreBtn, findsOneWidget);
+        expect(tester.getSize(moreBtn).width, greaterThanOrEqualTo(48));
+        expect(tester.getSize(moreBtn).height, greaterThanOrEqualTo(48));
+        await tester.tap(moreBtn);
+        await tester.pumpAndSettle();
+
         final actBtn = find.byKey(const Key('home-activity-btn'));
         expect(actBtn, findsOneWidget);
         expect(tester.getSize(actBtn).width, greaterThanOrEqualTo(48));
@@ -602,6 +617,8 @@ void main() {
         await tester.pumpAndSettle();
 
         // Filter to Tasks -> tapping task #501 switches HomeShell to Board tab (index 1).
+        await tester.tap(moreBtn);
+        await tester.pumpAndSettle();
         await tester.tap(actBtn);
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('activity-filter-tasks')));
@@ -614,6 +631,8 @@ void main() {
         );
 
         // Filter to Rooms -> tapping room-ops opens ChatRoomScreen('room-ops').
+        await tester.tap(moreBtn);
+        await tester.pumpAndSettle();
         await tester.tap(actBtn);
         await tester.pumpAndSettle();
         final roomsChip = find.byKey(const ValueKey('activity-filter-rooms'));
@@ -881,7 +900,9 @@ void main() {
           await tester.tap(find.byKey(const Key('chats-mark-all-read-cancel-btn')));
           await tester.pumpAndSettle();
 
-          // 2) HomeShell Activity Center sheet at 360x640 @ 1.3x.
+          // 2) HomeShell Activity Center sheet (via More menu) at 360x640 @ 1.3x.
+          await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
+          await tester.pumpAndSettle();
           await tester.tap(find.byKey(const Key('home-activity-btn')));
           await tester.pumpAndSettle();
           expect(find.byKey(const Key('activity-center-sheet')), findsOneWidget);

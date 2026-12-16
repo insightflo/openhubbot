@@ -412,7 +412,9 @@ Summary line
         expect(find.byKey(const ValueKey('task-checklist-badge-402')), findsNothing);
         expect(find.byKey(const ValueKey('task-checklist-badge-403')), findsOneWidget);
 
-        // Group-By button >= 48x48dp.
+        // Group-By selector inside Filter & Display sheet >= 48x48dp.
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
         final groupBtn = find.byKey(const Key('board-groupby-btn'));
         expect(groupBtn, findsOneWidget);
         final groupBtnSize = tester.getSize(groupBtn);
@@ -420,9 +422,9 @@ Summary line
         expect(groupBtnSize.height, greaterThanOrEqualTo(48));
 
         // Switch to Priority swimlanes.
-        await tester.tap(groupBtn);
-        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('board-groupby-option-priority')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
         await tester.pumpAndSettle();
 
         final prefs = await SharedPreferences.getInstance();
@@ -475,9 +477,11 @@ Summary line
         );
 
         // Switch to Assignee swimlanes -> shows AlphaBot, BetaBot, and Unassigned.
-        await tester.tap(groupBtn);
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
         await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('board-groupby-option-assignee')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
         await tester.pumpAndSettle();
         expect(prefs.getString('peers_bridge.boardGroupBy'), 'assignee');
         expect(find.byKey(const ValueKey('board-swimlane-header-bot1')), findsOneWidget);
@@ -1178,10 +1182,12 @@ Summary line
           ).pop();
           await tester.pumpAndSettle();
 
-          // Switch BoardTab to Assignee swimlanes at 360x640 @ 1.3x.
-          await tester.tap(find.byKey(const Key('board-groupby-btn')));
+          // Switch BoardTab to Assignee swimlanes via Filter & Display sheet at 360x640 @ 1.3x.
+          await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
           await tester.pumpAndSettle();
           await tester.tap(find.byKey(const ValueKey('board-groupby-option-assignee')));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull, reason: 'BoardTab assignee swimlanes in $mode');
 

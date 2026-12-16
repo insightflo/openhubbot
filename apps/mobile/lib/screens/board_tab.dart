@@ -26,7 +26,7 @@ enum _BoardSort { newest, priority, status }
 
 enum _BoardGroupBy { status, priority, assignee }
 
-enum _BoardOverflowAction { copyLink }
+enum _BoardOverflowAction { toggleQuickAdd, analytics, exportMarkdown, copyLink }
 
 /// A parsed Markdown checklist item extracted from a task description.
 class TaskChecklistItem {
@@ -398,6 +398,7 @@ class _BoardTabState extends State<BoardTab> {
   List<_SavedBoardPreset> _savedPresets = const [];
   String? _activePresetId;
   bool _analyticsOpen = false;
+  bool _showQuickAdd = false;
   bool _sheetOpen = false;
   bool _quickAdding = false;
   final _quickAddCtrl = TextEditingController();
@@ -554,7 +555,7 @@ class _BoardTabState extends State<BoardTab> {
     }
   }
 
-  Future<void> _toggleViewMode() async {
+  Future<String> _toggleViewMode() async {
     final next = switch (_viewMode) {
       'board' => 'list',
       'list' => 'timeline',
@@ -566,6 +567,7 @@ class _BoardTabState extends State<BoardTab> {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString(_kBoardViewPrefKey, next);
     } catch (_) {}
+    return next;
   }
 
   Future<void> _setGroupBy(_BoardGroupBy next) async {
@@ -684,24 +686,30 @@ class _BoardTabState extends State<BoardTab> {
     }
   }
 
-  Future<void> _promptSavePreset() async {
+  Future<_SavedBoardPreset?> _promptSavePreset({
+    String? statusOverride,
+    bool? highOnlyOverride,
+    String? assigneeOverride,
+    bool hasAssigneeOverride = false,
+    _BoardSort? sortOverride,
+  }) async {
     final s = AppStrings.of(context, widget.controller);
     final name = await showDialog<String>(
       context: context,
       builder: (_) => _SaveBoardPresetDialog(s: s),
     );
-    if (name == null || name.trim().isEmpty || !mounted) return;
+    if (name == null || name.trim().isEmpty || !mounted) return null;
     final preset = _SavedBoardPreset(
       id: 'preset_${DateTime.now().microsecondsSinceEpoch}',
       name: name.trim(),
-      status: _statusFilter,
-      highOnly: _highPriorityOnly,
-      assignee: _assigneeFilter,
+      status: statusOverride ?? _statusFilter,
+      highOnly: highOnlyOverride ?? _highPriorityOnly,
+      assignee: hasAssigneeOverride ? assigneeOverride : _assigneeFilter,
       query: '',
-      sort: _sortBy,
+      sort: sortOverride ?? _sortBy,
     );
     await _persistSavedPresets([..._savedPresets, preset]);
-    if (!mounted) return;
+    if (!mounted) return preset;
     setState(() => _activePresetId = preset.id);
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
@@ -716,6 +724,7 @@ class _BoardTabState extends State<BoardTab> {
           ),
         ),
       );
+    return preset;
   }
 
   void _applyPreset(_SavedBoardPreset preset) {
@@ -842,14 +851,76 @@ class _BoardTabState extends State<BoardTab> {
           controller: widget.controller,
           tasks: widget.controller.tasks,
           assigneeIds: assigneeIds,
-          searchQuery: '',
+          searchQuery: _queryFilter,
           initial: _BoardMultiFilterSelection(
             status: _statusFilter,
             priority: _priorityFilter,
             assignee: _assigneeFilter,
             hasSubtasks: _hasSubtasksFilter,
             age: _ageFilter,
+            query: _queryFilter,
+            activePresetId: _activePresetId,
           ),
+          initialViewMode: _viewMode,
+          initialGroupBy: _groupBy,
+          initialSortBy: _sortBy,
+          savedPresets: _savedPresets,
+          onToggleViewMode: _toggleViewMode,
+          onGroupByChanged: _setGroupBy,
+          onSortChanged: (next) => setState(() {
+            _sortBy = next;
+            _activePresetId = null;
+          }),
+          onToggleBuiltinPreset: ({required id, required selected}) {
+            setState(() {
+              _queryFilter = '';
+              if (id == 'builtin_urgent') {
+                if (selected) {
+                  _statusFilter = 'all';
+                  _highPriorityOnly = true;
+                  _priorityFilter = 'high';
+                  _assigneeFilter = null;
+                  _hasSubtasksFilter = 'all';
+                  _ageFilter = 'any';
+                  _activePresetId = 'builtin_urgent';
+                } else {
+                  _highPriorityOnly = false;
+                  if (_priorityFilter == 'high') {
+                    _priorityFilter = 'all';
+                  }
+                  _activePresetId = null;
+                }
+              } else if (id == 'builtin_review') {
+                if (selected) {
+                  _statusFilter = 'review';
+                  _highPriorityOnly = false;
+                  _priorityFilter = 'all';
+                  _assigneeFilter = null;
+                  _hasSubtasksFilter = 'all';
+                  _ageFilter = 'any';
+                  _activePresetId = 'builtin_review';
+                } else {
+                  _statusFilter = 'all';
+                  _activePresetId = null;
+                }
+              }
+            });
+          },
+          onApplyCustomPreset: _applyPreset,
+          onDeleteCustomPreset: _deletePreset,
+          onSavePreset:
+              ({
+                required status,
+                required highOnly,
+                required assignee,
+                required sort,
+              }) => _promptSavePreset(
+                statusOverride: status,
+                highOnlyOverride: highOnly,
+                assigneeOverride: assignee,
+                hasAssigneeOverride: true,
+                sortOverride: sort,
+              ),
           matcher: _matchesBoardFilters,
         ),
       );
@@ -865,7 +936,8 @@ class _BoardTabState extends State<BoardTab> {
       _assigneeFilter = applied.assignee;
       _hasSubtasksFilter = applied.hasSubtasks;
       _ageFilter = applied.age;
-      _activePresetId = null;
+      _queryFilter = applied.query;
+      _activePresetId = applied.activePresetId;
     });
   }
 
@@ -1195,19 +1267,6 @@ class _BoardTabState extends State<BoardTab> {
     return sorted;
   }
 
-  String _sortLabel(AppStrings s, _BoardSort sort) => switch (sort) {
-    _BoardSort.newest => s.t('최신순', 'Newest'),
-    _BoardSort.priority => s.t('우선순위순', 'Priority'),
-    _BoardSort.status => s.t('상태순', 'Status'),
-  };
-
-  String _groupByLabel(AppStrings s, _BoardGroupBy groupBy) =>
-      switch (groupBy) {
-        _BoardGroupBy.status => s.t('상태별', 'Status'),
-        _BoardGroupBy.priority => s.t('우선순위별', 'Priority'),
-        _BoardGroupBy.assignee => s.t('담당자별', 'Assignee'),
-      };
-
   String _priorityLaneLabel(AppStrings s, String priority) =>
       switch (normalizeTaskPriority(priority)) {
         'high' => s.t('높음', 'High'),
@@ -1473,47 +1532,37 @@ class _BoardTabState extends State<BoardTab> {
       (
         'all',
         s.t(
-          '전체 (${widget.controller.tasks.length})',
-          'All (${widget.controller.tasks.length})',
+          '전체 ${widget.controller.tasks.length}',
+          'All ${widget.controller.tasks.length}',
         ),
       ),
       (
         'queued',
         s.t(
-          '대기 (${counts['queued'] ?? 0})',
-          'Queued (${counts['queued'] ?? 0})',
+          '대기 ${counts['queued'] ?? 0}',
+          'Queued ${counts['queued'] ?? 0}',
         ),
       ),
       (
         'in_progress',
         s.t(
-          '진행중 (${counts['in_progress'] ?? 0})',
-          'In Progress (${counts['in_progress'] ?? 0})',
+          '진행중 ${counts['in_progress'] ?? 0}',
+          'Active ${counts['in_progress'] ?? 0}',
         ),
       ),
       (
         'review',
         s.t(
-          '확인필요 (${counts['review'] ?? 0})',
-          'Review (${counts['review'] ?? 0})',
+          '검토 ${counts['review'] ?? 0}',
+          'Review ${counts['review'] ?? 0}',
         ),
       ),
       (
         'done',
-        s.t('완료 (${counts['done'] ?? 0})', 'Done (${counts['done'] ?? 0})'),
+        s.t('완료 ${counts['done'] ?? 0}', 'Done ${counts['done'] ?? 0}'),
       ),
     ];
 
-    final urgentPresetSelected =
-        _activePresetId == 'builtin_urgent' ||
-        (_statusFilter == 'all' &&
-            _highPriorityOnly &&
-            _assigneeFilter == null);
-    final reviewPresetSelected =
-        _activePresetId == 'builtin_review' ||
-        (_statusFilter == 'review' &&
-            !_highPriorityOnly &&
-            _assigneeFilter == null);
     final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final allTasks = widget.controller.tasks;
     final pendingSchedules = widget.controller.schedulesSummary?.pending ?? 0;
@@ -1557,7 +1606,7 @@ class _BoardTabState extends State<BoardTab> {
                       }
                     },
                     child: ConstrainedBox(
-                      constraints: BoxConstraints(minHeight: inline ? 40 : 38),
+                      constraints: const BoxConstraints(minHeight: 40),
                       child: Center(
                         child: Padding(
                           padding: EdgeInsets.symmetric(
@@ -1611,7 +1660,7 @@ class _BoardTabState extends State<BoardTab> {
                       }
                     },
                     child: ConstrainedBox(
-                      constraints: BoxConstraints(minHeight: inline ? 40 : 38),
+                      constraints: const BoxConstraints(minHeight: 40),
                       child: Center(
                         child: Padding(
                           padding: EdgeInsets.symmetric(
@@ -1698,201 +1747,121 @@ class _BoardTabState extends State<BoardTab> {
       );
     }
 
+    final hasNonStatusFilter =
+        _priorityFilter != 'all' ||
+        _assigneeFilter != null ||
+        _hasSubtasksFilter != 'all' ||
+        _ageFilter != 'any' ||
+        _activePresetId != null;
+
+    String activeFilterSummaryLabel() {
+      final parts = <String>[];
+      if (_activePresetId == 'builtin_urgent') {
+        parts.add(s.t('긴급 프리셋', 'Urgent'));
+      } else if (_activePresetId == 'builtin_review') {
+        parts.add(s.t('검토 프리셋', 'Review'));
+      } else if (_activePresetId != null) {
+        final match = _savedPresets.where((p) => p.id == _activePresetId);
+        if (match.isNotEmpty) parts.add(match.first.name);
+      }
+      if (parts.isEmpty) {
+        if (_priorityFilter != 'all') {
+          parts.add(_priorityLaneLabel(s, _priorityFilter));
+        }
+        if (_assigneeFilter != null) {
+          parts.add(
+            _assigneeFilter == _kUnassignedFilterValue
+                ? s.t('미지정', 'Unassigned')
+                : '@${widget.controller.peerLabelById(_assigneeFilter!)}',
+          );
+        }
+        if (_hasSubtasksFilter != 'all') {
+          parts.add(
+            _hasSubtasksFilter == 'yes'
+                ? s.t('체크리스트 있음', 'Has subtasks')
+                : s.t('체크리스트 없음', 'No subtasks'),
+          );
+        }
+        if (_ageFilter != 'any') {
+          parts.add(_ageFilter);
+        }
+      }
+      return parts.join(' · ');
+    }
+
     return Scaffold(
       body: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
+            padding: const EdgeInsets.fromLTRB(10, 2, 4, 0),
             child: Row(
               children: [
                 Expanded(child: buildModeSwitch(inline: true)),
-                const SizedBox(width: 2),
+                const SizedBox(width: 4),
                 Semantics(
                   button: true,
-                  label: switch (_viewMode) {
-                    'board' => s.t(
-                      '컴팩트 리스트 보기로 전환',
-                      'Switch to compact list view',
-                    ),
-                    'list' => s.t('타임라인 보기로 전환', 'Switch to timeline view'),
-                    _ => s.t('보드 보기로 전환', 'Switch to board view'),
-                  },
+                  label: activeMultiCount > 0
+                      ? s.t(
+                          '필터 및 보기 설정, $activeMultiCount개 활성',
+                          'Filter & display settings, $activeMultiCount active',
+                        )
+                      : s.t('필터 및 보기 설정', 'Filter & display settings'),
                   child: IconButton(
-                    key: const Key('board-view-toggle'),
+                    key: const ValueKey('board-multifacet-btn'),
                     style: IconButton.styleFrom(
                       minimumSize: const Size(48, 48),
                       padding: EdgeInsets.zero,
                       visualDensity: VisualDensity.standard,
                       tapTargetSize: MaterialTapTargetSize.padded,
                     ),
-                    tooltip: switch (_viewMode) {
-                      'board' => s.t('리스트 보기', 'Compact list'),
-                      'list' => s.t('타임라인 보기', 'Timeline view'),
-                      _ => s.t('보드 보기', 'Board view'),
-                    },
-                    icon: KubaiDuoIcon(
-                      switch (_viewMode) {
-                        'board' => KubaiIconName.list,
-                        'list' => KubaiIconName.calendar,
-                        _ => KubaiIconName.board,
-                      },
-                      size: 20,
-                      color: accentFg,
-                    ),
-                    onPressed: _toggleViewMode,
-                  ),
-                ),
-                Semantics(
-                  button: true,
-                  label: s.t(
-                    '그룹화: ${_groupByLabel(s, _groupBy)}',
-                    'Group by: ${_groupByLabel(s, _groupBy)}',
-                  ),
-                  child: PopupMenuButton<_BoardGroupBy>(
-                    key: const Key('board-groupby-btn'),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                      side: BorderSide(
-                        color: isDark
-                            ? AppColors.darkBorder
-                            : AppColors.lightBorder,
-                        width: 0.9,
-                      ),
-                    ),
-                    elevation: 6,
-                    tooltip: s.t(
-                      '그룹화 (${_groupByLabel(s, _groupBy)})',
-                      'Group by (${_groupByLabel(s, _groupBy)})',
-                    ),
-                    onSelected: _setGroupBy,
-                    itemBuilder: (_) => [
-                      for (final option in _BoardGroupBy.values)
-                        PopupMenuItem<_BoardGroupBy>(
-                          key: ValueKey('board-groupby-option-${option.name}'),
-                          value: option,
-                          child: KubaiPopupMenuRow(
-                            icon: _groupBy == option
-                                ? KubaiIconName.check
-                                : KubaiIconName.board,
-                            active: _groupBy == option,
-                            color: _groupBy == option ? accentFg : null,
-                            label: _groupByLabel(s, option),
-                          ),
-                        ),
-                    ],
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        minWidth: 48,
-                        minHeight: 48,
-                      ),
-                      child: Center(
-                        child: Stack(
-                          clipBehavior: Clip.none,
-                          children: [
-                            KubaiDuoIcon(
-                              KubaiIconName.board,
-                              size: 20,
-                              color: accentFg,
-                              active: _groupBy != _BoardGroupBy.status,
-                            ),
-                            if (_groupBy != _BoardGroupBy.status)
-                              Positioned(
-                                right: -3,
-                                top: -3,
-                                child: Container(
-                                  width: 7,
-                                  height: 7,
-                                  decoration: BoxDecoration(
-                                    color: isDark
-                                        ? AppColors.amber
-                                        : AppColors.amberLightText,
-                                    shape: BoxShape.circle,
-                                  ),
-                                ),
-                              ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                Semantics(
-                  button: true,
-                  label: s.t(
-                    '정렬: ${_sortLabel(s, _sortBy)}',
-                    'Sort: ${_sortLabel(s, _sortBy)}',
-                  ),
-                  child: PopupMenuButton<_BoardSort>(
-                    key: const Key('board-sort-btn'),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                      side: BorderSide(
-                        color: isDark
-                            ? AppColors.darkBorder
-                            : AppColors.lightBorder,
-                        width: 0.9,
-                      ),
-                    ),
-                    elevation: 6,
-                    tooltip: s.t(
-                      '정렬 (${_sortLabel(s, _sortBy)})',
-                      'Sort (${_sortLabel(s, _sortBy)})',
-                    ),
-                    onSelected: (value) => setState(() {
-                      _sortBy = value;
-                      _activePresetId = null;
-                    }),
-                    itemBuilder: (_) => [
-                      for (final option in _BoardSort.values)
-                        PopupMenuItem<_BoardSort>(
-                          key: ValueKey('board-sort-option-${option.name}'),
-                          value: option,
-                          child: KubaiPopupMenuRow(
-                            icon: _sortBy == option
-                                ? KubaiIconName.check
-                                : KubaiIconName.tune,
-                            active: _sortBy == option,
-                            color: _sortBy == option ? accentFg : null,
-                            label: _sortLabel(s, option),
-                          ),
-                        ),
-                    ],
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        minWidth: 48,
-                        minHeight: 48,
-                      ),
-                      child: Center(
-                        child: KubaiDuoIcon(
-                          KubaiIconName.tune,
+                    tooltip: s.t('필터 및 보기 설정', 'Filter & display'),
+                    icon: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        KubaiDuoIcon(
+                          KubaiIconName.filter,
                           size: 20,
                           color: accentFg,
-                          active: _sortBy != _BoardSort.newest,
+                          active:
+                              activeMultiCount > 0 ||
+                              _viewMode != 'board' ||
+                              _groupBy != _BoardGroupBy.status ||
+                              _sortBy != _BoardSort.newest,
                         ),
-                      ),
+                        if (activeMultiCount > 0)
+                          Positioned(
+                            right: -8,
+                            top: -6,
+                            child: Container(
+                              key: const ValueKey('board-multifacet-badge'),
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 5,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: accentFg,
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.pill,
+                                ),
+                              ),
+                              child: Text(
+                                '$activeMultiCount',
+                                style: TextStyle(
+                                  fontSize: 10,
+                                  fontWeight: FontWeight.w800,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                  color: isDark
+                                      ? AppColors.darkBg
+                                      : Colors.white,
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ),
-                  ),
-                ),
-                Semantics(
-                  button: true,
-                  label: s.t(
-                    '마크다운으로 내보내기',
-                    'Export filtered tasks as Markdown',
-                  ),
-                  child: IconButton(
-                    key: const Key('board-export-md-btn'),
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      padding: EdgeInsets.zero,
-                      visualDensity: VisualDensity.standard,
-                    ),
-                    tooltip: s.t('마크다운으로 내보내기', 'Export Markdown'),
-                    icon: KubaiDuoIcon(
-                      KubaiIconName.export,
-                      size: 20,
-                      color: accentFg,
-                    ),
-                    onPressed: () => _exportFilteredMarkdown(s, sortedTasks),
+                    onPressed: () => _showMultiFilterSheet(assigneeIds),
                   ),
                 ),
                 PopupMenuButton<_BoardOverflowAction>(
@@ -1900,18 +1869,65 @@ class _BoardTabState extends State<BoardTab> {
                   tooltip: s.t('보드 더보기', 'Board options'),
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(AppRadius.md),
+                    side: BorderSide(
+                      color: isDark
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                      width: 0.9,
+                    ),
                   ),
+                  elevation: 6,
                   onSelected: (value) {
-                    if (value == _BoardOverflowAction.copyLink) {
-                      unawaited(_copyBoardLink(s));
+                    switch (value) {
+                      case _BoardOverflowAction.toggleQuickAdd:
+                        setState(() => _showQuickAdd = !_showQuickAdd);
+                      case _BoardOverflowAction.analytics:
+                        unawaited(_toggleAnalyticsOpen());
+                      case _BoardOverflowAction.exportMarkdown:
+                        unawaited(_exportFilteredMarkdown(s, sortedTasks));
+                      case _BoardOverflowAction.copyLink:
+                        unawaited(_copyBoardLink(s));
                     }
                   },
                   itemBuilder: (_) => [
                     PopupMenuItem<_BoardOverflowAction>(
+                      key: const Key('board-toggle-quick-add-item'),
+                      value: _BoardOverflowAction.toggleQuickAdd,
+                      child: KubaiPopupMenuRow(
+                        icon: KubaiIconName.bolt,
+                        active: _showQuickAdd,
+                        color: accentFg,
+                        label: _showQuickAdd
+                            ? s.t('빠른 업무 추가 숨기기', 'Hide quick add')
+                            : s.t('빠른 업무 추가', 'Quick add task'),
+                      ),
+                    ),
+                    PopupMenuItem<_BoardOverflowAction>(
+                      key: const Key('board-analytics-toggle'),
+                      value: _BoardOverflowAction.analytics,
+                      child: KubaiPopupMenuRow(
+                        icon: KubaiIconName.today,
+                        active: _analyticsOpen,
+                        color: accentFg,
+                        label: _analyticsOpen
+                            ? s.t('업무 분석 숨기기', 'Hide analytics')
+                            : s.t('업무 분석', 'Analytics'),
+                      ),
+                    ),
+                    PopupMenuItem<_BoardOverflowAction>(
+                      key: const Key('board-export-md-btn'),
+                      value: _BoardOverflowAction.exportMarkdown,
+                      child: KubaiPopupMenuRow(
+                        icon: KubaiIconName.export,
+                        color: accentFg,
+                        label: s.t('Markdown 내보내기', 'Export Markdown'),
+                      ),
+                    ),
+                    PopupMenuItem<_BoardOverflowAction>(
                       key: const Key('board-copy-link-item'),
                       value: _BoardOverflowAction.copyLink,
                       child: KubaiPopupMenuRow(
-                        icon: KubaiIconName.export,
+                        icon: KubaiIconName.board,
                         color: accentFg,
                         label: s.t('링크 복사', 'Copy link'),
                       ),
@@ -1934,428 +1950,338 @@ class _BoardTabState extends State<BoardTab> {
               ],
             ),
           ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(14, 0, 14, 2),
-            child: _sheetOpen
-                ? const SizedBox(height: 48)
-                : Row(
-                    children: [
-                      Expanded(
-                        child: TextField(
-                          key: const Key('board-quick-add-field'),
-                          controller: _quickAddCtrl,
-                          textInputAction: TextInputAction.done,
-                          onSubmitted: (_) => _submitQuickAdd(),
-                          decoration: InputDecoration(
-                            hintText: s.t(
-                              '빠른 업무 추가 후 Enter…',
-                              'Quick add task title…',
-                            ),
-                            prefixIcon: const Padding(
-                              padding: EdgeInsets.all(12),
-                              child: KubaiDuoIcon(KubaiIconName.bolt, size: 17),
-                            ),
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              horizontal: 12,
-                              vertical: 10,
-                            ),
-                            border: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(AppRadius.md),
-                            ),
-                            enabledBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(AppRadius.md),
-                              borderSide: BorderSide(
-                                color: isDark
-                                    ? AppColors.darkBorderSubtle
-                                    : AppColors.lightBorder,
+          if (_showQuickAdd)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 2, 12, 2),
+              child: _sheetOpen
+                  ? const SizedBox(height: 48)
+                  : Row(
+                      children: [
+                        Expanded(
+                          child: TextField(
+                            key: const Key('board-quick-add-field'),
+                            controller: _quickAddCtrl,
+                            textInputAction: TextInputAction.done,
+                            onSubmitted: (_) => _submitQuickAdd(),
+                            decoration: InputDecoration(
+                              hintText: s.t(
+                                '빠른 업무 추가 후 Enter…',
+                                'Quick add task title…',
                               ),
-                            ),
-                            focusedBorder: OutlineInputBorder(
-                              borderRadius: BorderRadius.circular(AppRadius.md),
-                              borderSide: const BorderSide(
-                                color: AppColors.teal,
-                                width: 1.4,
-                              ),
-                            ),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 8),
-                      FilledButton.tonalIcon(
-                        key: const Key('board-quick-add-btn'),
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          visualDensity: VisualDensity.standard,
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 12,
-                            vertical: 8,
-                          ),
-                        ),
-                        onPressed: _quickAdding ? null : _submitQuickAdd,
-                        icon: const Icon(Icons.add_rounded, size: 18),
-                        label: Text(s.t('추가', 'Add')),
-                      ),
-                    ],
-                  ),
-          ),
-          ConstrainedBox(
-            constraints: const BoxConstraints(minHeight: 48),
-            child: SingleChildScrollView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
-              child: Row(
-                children: [
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: Semantics(
-                      button: true,
-                      label: activeMultiCount > 0
-                          ? s.t(
-                              '다중 필터 열기, $activeMultiCount개 활성',
-                              'Open multi-facet filters, $activeMultiCount active',
-                            )
-                          : s.t('다중 필터 열기', 'Open multi-facet filters'),
-                      child: Tooltip(
-                        message: s.t('필터', 'Filters'),
-                        child: OutlinedButton(
-                          key: const ValueKey('board-multifacet-btn'),
-                          style: OutlinedButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                            padding: const EdgeInsets.symmetric(horizontal: 12),
-                            shape: const StadiumBorder(),
-                            backgroundColor: activeMultiCount > 0
-                                ? accentFg.withValues(
-                                    alpha: isDark ? 0.16 : 0.12,
-                                  )
-                                : null,
-                            side: BorderSide(
-                              color: activeMultiCount > 0
-                                  ? accentFg.withValues(alpha: 0.6)
-                                  : (isDark
-                                        ? AppColors.darkBorder
-                                        : AppColors.lightBorder),
-                            ),
-                          ),
-                          onPressed: () => _showMultiFilterSheet(assigneeIds),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              KubaiDuoIcon(
-                                KubaiIconName.filter,
-                                size: 16,
-                                color: accentFg,
-                                active: activeMultiCount > 0,
-                              ),
-                              const SizedBox(width: 6),
-                              Text(
-                                s.t('필터', 'Filters'),
-                                style: TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w700,
-                                  color: accentFg,
+                              prefixIcon: const Padding(
+                                padding: EdgeInsets.all(12),
+                                child: KubaiDuoIcon(
+                                  KubaiIconName.bolt,
+                                  size: 17,
                                 ),
                               ),
-                              if (activeMultiCount > 0) ...[
-                                const SizedBox(width: 6),
-                                Container(
-                                  key: const ValueKey('board-multifacet-badge'),
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 6,
-                                    vertical: 1.5,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: accentFg,
-                                    borderRadius: BorderRadius.circular(
-                                      AppRadius.pill,
-                                    ),
-                                  ),
+                              suffixIcon: IconButton(
+                                key: const ValueKey('board-quick-add-close-btn'),
+                                tooltip: s.t('빠른 추가 닫기', 'Hide quick add'),
+                                icon: const Icon(Icons.close_rounded, size: 18),
+                                onPressed: () =>
+                                    setState(() => _showQuickAdd = false),
+                              ),
+                              isDense: true,
+                              contentPadding: const EdgeInsets.symmetric(
+                                horizontal: 12,
+                                vertical: 10,
+                              ),
+                              border: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.md,
+                                ),
+                              ),
+                              enabledBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.md,
+                                ),
+                                borderSide: BorderSide(
+                                  color: isDark
+                                      ? AppColors.darkBorderSubtle
+                                      : AppColors.lightBorder,
+                                ),
+                              ),
+                              focusedBorder: OutlineInputBorder(
+                                borderRadius: BorderRadius.circular(
+                                  AppRadius.md,
+                                ),
+                                borderSide: const BorderSide(
+                                  color: AppColors.teal,
+                                  width: 1.4,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton.tonalIcon(
+                          key: const Key('board-quick-add-btn'),
+                          style: FilledButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            visualDensity: VisualDensity.standard,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
+                          ),
+                          onPressed: _quickAdding ? null : _submitQuickAdd,
+                          icon: const Icon(Icons.add_rounded, size: 18),
+                          label: Text(s.t('추가', 'Add')),
+                        ),
+                      ],
+                    ),
+            ),
+          ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 40),
+            child: SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
+              child: Row(
+                children: [
+                  if (_queryFilter.trim().isNotEmpty)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: InputChip(
+                        key: const ValueKey('board-query-filter-chip'),
+                        visualDensity: VisualDensity.compact,
+                        showCheckmark: false,
+                        shape: const StadiumBorder(),
+                        avatar: const Icon(Icons.search_rounded, size: 15),
+                        label: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 140),
+                          child: Text(
+                            _queryFilter.trim(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 12,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                        deleteButtonTooltipMessage: s.t(
+                          '검색 필터 지우기',
+                          'Clear query filter',
+                        ),
+                        onDeleted: () => setState(() {
+                          _queryFilter = '';
+                          _activePresetId = null;
+                        }),
+                      ),
+                    ),
+                  if (hasNonStatusFilter &&
+                      MediaQuery.sizeOf(context).width < 600)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: InputChip(
+                        key: const ValueKey('board-active-filter-chip'),
+                        visualDensity: VisualDensity.compact,
+                        showCheckmark: false,
+                        selected: true,
+                        shape: const StadiumBorder(),
+                        label: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 160),
+                          child: Text(
+                            activeFilterSummaryLabel(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: accentFg,
+                            ),
+                          ),
+                        ),
+                        deleteButtonTooltipMessage: s.t(
+                          '필터 지우기',
+                          'Clear active filter',
+                        ),
+                        onPressed: () => setState(() {
+                          _priorityFilter = 'all';
+                          _highPriorityOnly = false;
+                          _assigneeFilter = null;
+                          _hasSubtasksFilter = 'all';
+                          _ageFilter = 'any';
+                          _activePresetId = null;
+                        }),
+                        onDeleted: () => setState(() {
+                          _priorityFilter = 'all';
+                          _highPriorityOnly = false;
+                          _assigneeFilter = null;
+                          _hasSubtasksFilter = 'all';
+                          _ageFilter = 'any';
+                          _activePresetId = null;
+                        }),
+                      ),
+                    ),
+                  for (final f in filters)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 2),
+                      child: Semantics(
+                        button: true,
+                        selected: _statusFilter == f.$1,
+                        label: f.$2,
+                        child: Material(
+                          color: _statusFilter == f.$1
+                              ? accentFg.withValues(alpha: isDark ? 0.18 : 0.12)
+                              : Colors.transparent,
+                          borderRadius: BorderRadius.circular(AppRadius.pill),
+                          child: InkWell(
+                            key: ValueKey('board-filter-status-${f.$1}'),
+                            borderRadius: BorderRadius.circular(AppRadius.pill),
+                            onTap: () => setState(() {
+                              _statusFilter = f.$1;
+                              _activePresetId = null;
+                            }),
+                            child: ConstrainedBox(
+                              constraints: const BoxConstraints(minHeight: 34),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 6,
+                                  vertical: 6,
+                                ),
+                                child: Center(
                                   child: Text(
-                                    '$activeMultiCount',
+                                    f.$2,
+                                    maxLines: 1,
                                     style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w800,
+                                      fontSize: 11.5,
+                                      fontWeight: _statusFilter == f.$1
+                                          ? FontWeight.w700
+                                          : FontWeight.w600,
                                       fontFeatures: const [
                                         FontFeature.tabularFigures(),
                                       ],
-                                      color: isDark
-                                          ? AppColors.darkBg
-                                          : Colors.white,
+                                      color: _statusFilter == f.$1
+                                          ? accentFg
+                                          : cs.onSurface.withValues(
+                                              alpha: isDark ? 0.76 : 0.72,
+                                            ),
                                     ),
                                   ),
                                 ),
-                              ],
-                            ],
+                              ),
+                            ),
                           ),
                         ),
                       ),
                     ),
-                  ),
-                  KubaiTabStrip<String>(
-                    padding: EdgeInsets.zero,
-                    minHeight: 48,
-                    scrollable: false,
-                    selectedValue: _statusFilter,
-                    onChanged: (value) => setState(() {
-                      _statusFilter = value;
-                      _activePresetId = null;
-                    }),
-                    items: [
-                      for (final f in filters)
-                        KubaiTabItem<String>(
-                          itemKey: ValueKey('board-filter-status-${f.$1}'),
-                          value: f.$1,
-                          label: f.$2,
-                          icon: switch (f.$1) {
-                            'queued' => KubaiIconName.history,
-                            'in_progress' => KubaiIconName.bolt,
-                            'review' => KubaiIconName.eye,
-                            'done' => KubaiIconName.check,
-                            _ => KubaiIconName.board,
-                          },
-                        ),
-                    ],
-                  ),
-                ],
-              ),
-            ),
-          ),
-          SizedBox(
-            height: 36,
-            child: ListView(
-              scrollDirection: Axis.horizontal,
-              padding: const EdgeInsets.symmetric(horizontal: 14),
-              children: [
-                if (_queryFilter.trim().isNotEmpty)
                   Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: InputChip(
-                      key: const ValueKey('board-query-filter-chip'),
+                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                    child: Container(
+                      width: 1,
+                      height: 16,
+                      color: isDark
+                          ? AppColors.darkBorderSubtle
+                          : AppColors.lightBorder,
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.only(right: 4),
+                    child: ChoiceChip(
+                      key: const ValueKey('board-filter-high'),
                       visualDensity: VisualDensity.compact,
+                      padding: const EdgeInsets.symmetric(horizontal: 4),
+                      labelPadding: const EdgeInsets.symmetric(horizontal: 3),
                       showCheckmark: false,
                       shape: const StadiumBorder(),
-                      avatar: const Icon(Icons.search_rounded, size: 15),
-                      label: ConstrainedBox(
-                        constraints: const BoxConstraints(maxWidth: 160),
-                        child: Text(
-                          _queryFilter.trim(),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
+                      label: Text(
+                        s.t('긴급 ($highCount)', 'High ($highCount)'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          fontWeight: FontWeight.w600,
+                          fontFeatures: const [FontFeature.tabularFigures()],
+                          color: _highPriorityOnly
+                              ? (isDark
+                                    ? AppColors.rose
+                                    : AppColors.roseLightText)
+                              : null,
+                        ),
+                      ),
+                      selected: _highPriorityOnly,
+                      onSelected: (v) => setState(() {
+                        _highPriorityOnly = v;
+                        _priorityFilter = v
+                            ? 'high'
+                            : (_priorityFilter == 'high'
+                                  ? 'all'
+                                  : _priorityFilter);
+                        _activePresetId = null;
+                      }),
+                    ),
+                  ),
+                  for (final aid in assigneeIds)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 4),
+                      child: ChoiceChip(
+                        key: ValueKey('board-filter-assignee-$aid'),
+                        visualDensity: VisualDensity.compact,
+                        padding: const EdgeInsets.symmetric(horizontal: 4),
+                        labelPadding: const EdgeInsets.symmetric(horizontal: 3),
+                        showCheckmark: false,
+                        shape: const StadiumBorder(),
+                        label: Text(
+                          '@${widget.controller.peerLabelById(aid)}',
                           style: const TextStyle(
-                            fontSize: 12,
+                            fontSize: 11,
                             fontWeight: FontWeight.w600,
                           ),
                         ),
-                      ),
-                      deleteButtonTooltipMessage: s.t(
-                        '검색 필터 지우기',
-                        'Clear query filter',
-                      ),
-                      onDeleted: () => setState(() {
-                        _queryFilter = '';
-                        _activePresetId = null;
-                      }),
-                    ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: ChoiceChip(
-                    key: const ValueKey('board-preset-builtin-urgent'),
-                    visualDensity: VisualDensity.compact,
-                    showCheckmark: false,
-                    shape: const StadiumBorder(),
-                    avatar: KubaiDuoIcon(
-                      KubaiIconName.flame,
-                      size: 15,
-                      color: isDark ? AppColors.rose : AppColors.roseLightText,
-                      active: urgentPresetSelected,
-                    ),
-                    label: Text(
-                      s.t('긴급 프리셋', 'Urgent'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: urgentPresetSelected
-                            ? (isDark
-                                  ? AppColors.rose
-                                  : AppColors.roseLightText)
-                            : null,
-                      ),
-                    ),
-                    selected: urgentPresetSelected,
-                    onSelected: (selected) {
-                      setState(() {
-                        _queryFilter = '';
-                        if (selected) {
-                          _statusFilter = 'all';
-                          _highPriorityOnly = true;
-                          _priorityFilter = 'high';
-                          _assigneeFilter = null;
-                          _hasSubtasksFilter = 'all';
-                          _ageFilter = 'any';
-                          _activePresetId = 'builtin_urgent';
-                        } else {
-                          _highPriorityOnly = false;
-                          if (_priorityFilter == 'high') {
-                            _priorityFilter = 'all';
-                          }
+                        selected: _assigneeFilter == aid,
+                        onSelected: (_) => setState(() {
+                          _assigneeFilter = _assigneeFilter == aid ? null : aid;
                           _activePresetId = null;
-                        }
-                      });
-                    },
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: ChoiceChip(
-                    key: const ValueKey('board-preset-builtin-review'),
-                    visualDensity: VisualDensity.compact,
-                    showCheckmark: false,
-                    shape: const StadiumBorder(),
-                    avatar: KubaiDuoIcon(
-                      KubaiIconName.eye,
-                      size: 15,
-                      color: AppColors.amberTextFor(
-                        Theme.of(context).brightness,
-                      ),
-                      active: reviewPresetSelected,
-                    ),
-                    label: Text(
-                      s.t('검토 프리셋', 'Review'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        color: reviewPresetSelected
-                            ? AppColors.amberTextFor(
-                                Theme.of(context).brightness,
-                              )
-                            : null,
+                        }),
                       ),
                     ),
-                    selected: reviewPresetSelected,
-                    onSelected: (selected) {
-                      setState(() {
-                        _queryFilter = '';
-                        if (selected) {
-                          _statusFilter = 'review';
-                          _highPriorityOnly = false;
+                  if (hasNonStatusFilter &&
+                      MediaQuery.sizeOf(context).width >= 600)
+                    Padding(
+                      padding: const EdgeInsets.only(left: 2),
+                      child: InputChip(
+                        key: const ValueKey('board-active-filter-chip'),
+                        visualDensity: VisualDensity.compact,
+                        showCheckmark: false,
+                        selected: true,
+                        shape: const StadiumBorder(),
+                        label: ConstrainedBox(
+                          constraints: const BoxConstraints(maxWidth: 160),
+                          child: Text(
+                            activeFilterSummaryLabel(),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 11.5,
+                              fontWeight: FontWeight.w700,
+                              color: accentFg,
+                            ),
+                          ),
+                        ),
+                        deleteButtonTooltipMessage: s.t(
+                          '필터 지우기',
+                          'Clear active filter',
+                        ),
+                        onPressed: () => setState(() {
                           _priorityFilter = 'all';
+                          _highPriorityOnly = false;
                           _assigneeFilter = null;
                           _hasSubtasksFilter = 'all';
                           _ageFilter = 'any';
-                          _activePresetId = 'builtin_review';
-                        } else {
-                          _statusFilter = 'all';
                           _activePresetId = null;
-                        }
-                      });
-                    },
-                  ),
-                ),
-                for (final preset in _savedPresets)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: InputChip(
-                      key: ValueKey('board-preset-custom-${preset.id}'),
-                      visualDensity: VisualDensity.compact,
-                      showCheckmark: false,
-                      shape: const StadiumBorder(),
-                      label: Text(
-                        preset.name,
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      selected: _activePresetId == preset.id,
-                      onSelected: (_) => _applyPreset(preset),
-                      deleteButtonTooltipMessage: s.t(
-                        '프리셋 삭제',
-                        'Delete preset',
-                      ),
-                      onDeleted: () => _deletePreset(preset),
-                    ),
-                  ),
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: ActionChip(
-                    key: const ValueKey('board-save-preset-btn'),
-                    visualDensity: VisualDensity.compact,
-                    shape: const StadiumBorder(),
-                    label: Text(
-                      s.t('+ 저장', '+ Save'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w700,
-                        color: accentFg,
+                        }),
+                        onDeleted: () => setState(() {
+                          _priorityFilter = 'all';
+                          _highPriorityOnly = false;
+                          _assigneeFilter = null;
+                          _hasSubtasksFilter = 'all';
+                          _ageFilter = 'any';
+                          _activePresetId = null;
+                        }),
                       ),
                     ),
-                    onPressed: _promptSavePreset,
-                  ),
-                ),
-                Padding(
-                  padding: const EdgeInsets.only(right: 6),
-                  child: ChoiceChip(
-                    key: const ValueKey('board-filter-high'),
-                    visualDensity: VisualDensity.compact,
-                    showCheckmark: false,
-                    shape: const StadiumBorder(),
-                    avatar: KubaiDuoIcon(
-                      KubaiIconName.flame,
-                      size: 15,
-                      color: isDark ? AppColors.rose : AppColors.roseLightText,
-                      active: _highPriorityOnly,
-                    ),
-                    label: Text(
-                      s.t('긴급 ($highCount)', 'High ($highCount)'),
-                      style: TextStyle(
-                        fontSize: 12,
-                        fontWeight: FontWeight.w600,
-                        fontFeatures: const [FontFeature.tabularFigures()],
-                        color: _highPriorityOnly
-                            ? (isDark
-                                  ? AppColors.rose
-                                  : AppColors.roseLightText)
-                            : null,
-                      ),
-                    ),
-                    selected: _highPriorityOnly,
-                    onSelected: (v) => setState(() {
-                      _highPriorityOnly = v;
-                      _priorityFilter = v
-                          ? 'high'
-                          : (_priorityFilter == 'high'
-                                ? 'all'
-                                : _priorityFilter);
-                      _activePresetId = null;
-                    }),
-                  ),
-                ),
-                for (final aid in assigneeIds)
-                  Padding(
-                    padding: const EdgeInsets.only(right: 6),
-                    child: ChoiceChip(
-                      key: ValueKey('board-filter-assignee-$aid'),
-                      visualDensity: VisualDensity.compact,
-                      showCheckmark: false,
-                      shape: const StadiumBorder(),
-                      label: Text(
-                        '@${widget.controller.peerLabelById(aid)}',
-                        style: const TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      selected: _assigneeFilter == aid,
-                      onSelected: (_) => setState(() {
-                        _assigneeFilter = _assigneeFilter == aid ? null : aid;
-                        _activePresetId = null;
-                      }),
-                    ),
-                  ),
-              ],
+                ],
+              ),
             ),
           ),
           Expanded(
@@ -2369,7 +2295,7 @@ class _BoardTabState extends State<BoardTab> {
                   ? ListView(
                       padding: const EdgeInsets.fromLTRB(14, 6, 14, 90),
                       children: [
-                        _buildAnalyticsCard(context, s),
+                        if (_analyticsOpen) _buildAnalyticsCard(context, s),
                         const SizedBox(height: 60),
                         Semantics(
                           liveRegion: true,
@@ -2427,14 +2353,14 @@ class _BoardTabState extends State<BoardTab> {
                   ? ListView.separated(
                       key: const ValueKey('board-compact-list'),
                       padding: const EdgeInsets.fromLTRB(14, 6, 14, 90),
-                      itemCount: sortedTasks.length + 1,
+                      itemCount: sortedTasks.length + (_analyticsOpen ? 1 : 0),
                       separatorBuilder: (_, _) => const SizedBox(height: 6),
-                      itemBuilder: (context, idx) => idx == 0
+                      itemBuilder: (context, idx) => _analyticsOpen && idx == 0
                           ? _buildAnalyticsCard(context, s)
                           : _buildCompactTaskRow(
                               context,
                               s,
-                              sortedTasks[idx - 1],
+                              sortedTasks[idx - (_analyticsOpen ? 1 : 0)],
                             ),
                     )
                   : _buildGroupedBoardView(context, s, sortedTasks),
@@ -2514,115 +2440,90 @@ class _BoardTabState extends State<BoardTab> {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Semantics(
-            button: true,
-            expanded: _analyticsOpen,
-            label: s.t(
-              '업무 분석 요약, 완료율 $completionPct%, 긴급 알림 $highAlertCount건',
-              'Board analytics summary, $completionPct% complete, $highAlertCount high alerts',
-            ),
-            child: InkWell(
-              key: const Key('board-analytics-toggle'),
-              borderRadius: BorderRadius.circular(AppRadius.lg),
-              onTap: _toggleAnalyticsOpen,
-              child: ConstrainedBox(
-                constraints: const BoxConstraints(minHeight: 48),
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 12,
-                    vertical: 8,
-                  ),
-                  child: Row(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+            child: Row(
+              children: [
+                Icon(Icons.analytics_outlined, size: 18, color: accentFg),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    crossAxisAlignment: WrapCrossAlignment.center,
                     children: [
-                      Icon(Icons.analytics_outlined, size: 18, color: accentFg),
-                      const SizedBox(width: 8),
-                      Expanded(
-                        child: Wrap(
-                          spacing: 8,
-                          runSpacing: 4,
-                          crossAxisAlignment: WrapCrossAlignment.center,
-                          children: [
-                            Text(
-                              s.t('업무 분석', 'Analytics'),
-                              style: const TextStyle(
-                                fontSize: 13,
-                                fontWeight: FontWeight.w700,
-                              ),
-                            ),
-                            Container(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 7,
-                                vertical: 2,
-                              ),
-                              decoration: BoxDecoration(
-                                color: doneColor.withValues(alpha: 0.14),
-                                borderRadius: BorderRadius.circular(
-                                  AppRadius.pill,
-                                ),
-                              ),
-                              child: Text(
-                                '$completionPct%',
-                                key: const Key(
-                                  'board-analytics-completion-pct',
-                                ),
-                                style: TextStyle(
-                                  fontSize: 11.5,
-                                  fontWeight: FontWeight.w700,
-                                  fontFeatures: const [
-                                    FontFeature.tabularFigures(),
-                                  ],
-                                  color: doneColor,
-                                ),
-                              ),
-                            ),
-                            if (highAlertCount > 0)
-                              Container(
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 7,
-                                  vertical: 2,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: highFg.withValues(alpha: 0.14),
-                                  borderRadius: BorderRadius.circular(
-                                    AppRadius.pill,
-                                  ),
-                                ),
-                                child: Text(
-                                  s.t(
-                                    '🔥 긴급 $highAlertCount',
-                                    '🔥 High $highAlertCount',
-                                  ),
-                                  key: const Key('board-analytics-high-count'),
-                                  style: TextStyle(
-                                    fontSize: 11,
-                                    fontWeight: FontWeight.w700,
-                                    fontFeatures: const [
-                                      FontFeature.tabularFigures(),
-                                    ],
-                                    color: highFg,
-                                  ),
-                                ),
-                              ),
-                          ],
+                      Text(
+                        s.t('업무 분석', 'Analytics'),
+                        style: const TextStyle(
+                          fontSize: 13,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
-                      Icon(
-                        _analyticsOpen
-                            ? Icons.expand_less_rounded
-                            : Icons.expand_more_rounded,
-                        size: 20,
-                        color: mutedColor,
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 7,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: doneColor.withValues(alpha: 0.14),
+                          borderRadius: BorderRadius.circular(AppRadius.pill),
+                        ),
+                        child: Text(
+                          '$completionPct%',
+                          key: const Key('board-analytics-completion-pct'),
+                          style: TextStyle(
+                            fontSize: 11.5,
+                            fontWeight: FontWeight.w700,
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                            color: doneColor,
+                          ),
+                        ),
                       ),
+                      if (highAlertCount > 0)
+                        Container(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 7,
+                            vertical: 2,
+                          ),
+                          decoration: BoxDecoration(
+                            color: highFg.withValues(alpha: 0.14),
+                            borderRadius: BorderRadius.circular(AppRadius.pill),
+                          ),
+                          child: Text(
+                            s.t(
+                              '🔥 긴급 $highAlertCount',
+                              '🔥 High $highAlertCount',
+                            ),
+                            key: const Key('board-analytics-high-count'),
+                            style: TextStyle(
+                              fontSize: 11,
+                              fontWeight: FontWeight.w700,
+                              fontFeatures: const [
+                                FontFeature.tabularFigures(),
+                              ],
+                              color: highFg,
+                            ),
+                          ),
+                        ),
                     ],
                   ),
                 ),
-              ),
+                IconButton(
+                  key: const Key('board-analytics-close-btn'),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(40, 40),
+                    visualDensity: VisualDensity.compact,
+                  ),
+                  tooltip: s.t('업무 분석 닫기', 'Close analytics'),
+                  icon: Icon(Icons.close_rounded, size: 18, color: mutedColor),
+                  onPressed: _toggleAnalyticsOpen,
+                ),
+              ],
             ),
           ),
-          if (_analyticsOpen)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-              child: Column(
+          Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+            child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   const Divider(height: 1),
@@ -3001,7 +2902,9 @@ class _BoardTabState extends State<BoardTab> {
       }
     }
 
-    final children = <Widget>[_buildAnalyticsCard(context, s)];
+    final children = <Widget>[
+      if (_analyticsOpen) _buildAnalyticsCard(context, s),
+    ];
     for (final lane in lanes) {
       final collapseId = '${_groupBy.name}:${lane.key}';
       final isCollapsed = _collapsedLanes.contains(collapseId);
@@ -3078,7 +2981,9 @@ class _BoardTabState extends State<BoardTab> {
       _ => isDark ? AppColors.darkSoft : AppColors.slateLightText,
     };
 
-    final children = <Widget>[_buildAnalyticsCard(context, s)];
+    final children = <Widget>[
+      if (_analyticsOpen) _buildAnalyticsCard(context, s),
+    ];
     for (final bucket in bucketOrder) {
       final items = buckets[bucket]!;
       if (items.isEmpty) continue;
@@ -3402,8 +3307,10 @@ class _BoardTabState extends State<BoardTab> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                _buildAnalyticsCard(context, s),
-                const SizedBox(height: 6),
+                if (_analyticsOpen) ...[
+                  _buildAnalyticsCard(context, s),
+                  const SizedBox(height: 6),
+                ],
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
@@ -3432,7 +3339,9 @@ class _BoardTabState extends State<BoardTab> {
           );
         }
 
-        final children = <Widget>[_buildAnalyticsCard(context, s)];
+        final children = <Widget>[
+          if (_analyticsOpen) _buildAnalyticsCard(context, s),
+        ];
         for (final st in activeStatuses) {
           children.add(
             _buildSectionHeader(context, s, st, buckets[st]!.length),
@@ -5418,6 +5327,8 @@ class _BoardMultiFilterSelection {
     required this.assignee,
     required this.hasSubtasks,
     required this.age,
+    this.query = '',
+    this.activePresetId,
   });
 
   final String status;
@@ -5425,6 +5336,8 @@ class _BoardMultiFilterSelection {
   final String? assignee;
   final String hasSubtasks;
   final String age;
+  final String query;
+  final String? activePresetId;
 }
 
 typedef _BoardTaskFilterMatcher =
@@ -5446,6 +5359,17 @@ class _BoardMultiFilterSheet extends StatefulWidget {
     required this.assigneeIds,
     required this.searchQuery,
     required this.initial,
+    required this.initialViewMode,
+    required this.initialGroupBy,
+    required this.initialSortBy,
+    required this.savedPresets,
+    required this.onToggleViewMode,
+    required this.onGroupByChanged,
+    required this.onSortChanged,
+    required this.onToggleBuiltinPreset,
+    required this.onApplyCustomPreset,
+    required this.onDeleteCustomPreset,
+    required this.onSavePreset,
     required this.matcher,
   });
 
@@ -5454,6 +5378,24 @@ class _BoardMultiFilterSheet extends StatefulWidget {
   final List<String> assigneeIds;
   final String searchQuery;
   final _BoardMultiFilterSelection initial;
+  final String initialViewMode;
+  final _BoardGroupBy initialGroupBy;
+  final _BoardSort initialSortBy;
+  final List<_SavedBoardPreset> savedPresets;
+  final Future<String> Function() onToggleViewMode;
+  final Future<void> Function(_BoardGroupBy next) onGroupByChanged;
+  final ValueChanged<_BoardSort> onSortChanged;
+  final void Function({required String id, required bool selected})
+  onToggleBuiltinPreset;
+  final ValueChanged<_SavedBoardPreset> onApplyCustomPreset;
+  final Future<void> Function(_SavedBoardPreset preset) onDeleteCustomPreset;
+  final Future<_SavedBoardPreset?> Function({
+    required String status,
+    required bool highOnly,
+    required String? assignee,
+    required _BoardSort sort,
+  })
+  onSavePreset;
   final _BoardTaskFilterMatcher matcher;
 
   @override
@@ -5466,6 +5408,12 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
   late String? _assignee;
   late String _hasSubtasks;
   late String _age;
+  late String _query;
+  late String? _activePresetId;
+  late String _viewMode;
+  late _BoardGroupBy _groupBy;
+  late _BoardSort _sortBy;
+  late List<_SavedBoardPreset> _presets;
 
   @override
   void initState() {
@@ -5475,6 +5423,12 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
     _assignee = widget.initial.assignee;
     _hasSubtasks = widget.initial.hasSubtasks;
     _age = widget.initial.age;
+    _query = widget.initial.query;
+    _activePresetId = widget.initial.activePresetId;
+    _viewMode = widget.initialViewMode;
+    _groupBy = widget.initialGroupBy;
+    _sortBy = widget.initialSortBy;
+    _presets = List<_SavedBoardPreset>.from(widget.savedPresets);
   }
 
   int _computeMatchCount() {
@@ -5488,7 +5442,7 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
         assignee: _assignee,
         hasSubtasks: _hasSubtasks,
         age: _age,
-        query: widget.searchQuery,
+        query: _query.trim().toLowerCase(),
         now: now,
       )) {
         count++;
@@ -5567,6 +5521,32 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
       ('24h', s.t('최근 24시간', '24h')),
       ('7d', s.t('최근 7일', '7d')),
     ];
+    final groupByOptions = <(_BoardGroupBy, String)>[
+      (_BoardGroupBy.status, s.t('상태별', 'Status')),
+      (_BoardGroupBy.priority, s.t('우선순위별', 'Priority')),
+      (_BoardGroupBy.assignee, s.t('담당자별', 'Assignee')),
+    ];
+    final sortOptions = <(_BoardSort, String)>[
+      (_BoardSort.newest, s.t('최신순', 'Newest')),
+      (_BoardSort.priority, s.t('우선순위순', 'Priority')),
+      (_BoardSort.status, s.t('상태순', 'Status')),
+    ];
+    final viewModeLabel = switch (_viewMode) {
+      'list' => s.t('리스트 보기', 'Compact list'),
+      'timeline' => s.t('타임라인 보기', 'Timeline view'),
+      _ => s.t('보드 보기', 'Board view'),
+    };
+    final viewModeIcon = switch (_viewMode) {
+      'list' => KubaiIconName.list,
+      'timeline' => KubaiIconName.calendar,
+      _ => KubaiIconName.board,
+    };
+    final urgentPresetSelected =
+        _activePresetId == 'builtin_urgent' ||
+        (_status == 'all' && _priority == 'high' && _assignee == null);
+    final reviewPresetSelected =
+        _activePresetId == 'builtin_review' ||
+        (_status == 'review' && _priority == 'all' && _assignee == null);
 
     return ConstrainedBox(
       constraints: BoxConstraints(maxHeight: maxSheetHeight),
@@ -5578,9 +5558,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             KubaiSheetHeader(
-              title: s.t('업무 다중 필터', 'Multi-Facet Filters'),
+              title: s.t('필터 및 보기 설정', 'Filter & Display'),
               icon: KubaiIconName.filter,
               accentColor: accent,
+              closeButtonKey: const ValueKey('board-multifacet-close-btn'),
               closeTooltip: s.t('닫기', 'Close'),
               onClose: () => Navigator.of(context).pop(),
             ),
@@ -5591,6 +5572,323 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
+                    _facetHeader(s.t('보기 방식', 'View mode')),
+                    Semantics(
+                      button: true,
+                      label: s.t(
+                        '보기 방식 전환: $viewModeLabel',
+                        'Switch view mode: $viewModeLabel',
+                      ),
+                      child: OutlinedButton(
+                        key: const Key('board-view-toggle'),
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(double.infinity, 48),
+                          visualDensity: VisualDensity.standard,
+                          tapTargetSize: MaterialTapTargetSize.padded,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 10,
+                          ),
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(AppRadius.md),
+                          ),
+                          side: BorderSide(
+                            color: accent.withValues(alpha: 0.45),
+                          ),
+                        ),
+                        onPressed: () async {
+                          final next = await widget.onToggleViewMode();
+                          if (!mounted) return;
+                          setState(() => _viewMode = next);
+                        },
+                        child: Row(
+                          children: [
+                            KubaiDuoIcon(
+                              viewModeIcon,
+                              size: 18,
+                              color: accent,
+                              active: true,
+                            ),
+                            const SizedBox(width: 10),
+                            Expanded(
+                              child: Text(
+                                viewModeLabel,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 13,
+                                  fontWeight: FontWeight.w700,
+                                  color: accent,
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 6),
+                            Text(
+                              s.t('전환', 'Switch'),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.w600,
+                                color: Theme.of(context)
+                                    .colorScheme
+                                    .onSurface
+                                    .withValues(alpha: 0.7),
+                              ),
+                            ),
+                            const SizedBox(width: 2),
+                            Icon(
+                              Icons.swap_horiz_rounded,
+                              size: 18,
+                              color: accent,
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    _facetHeader(s.t('그룹화', 'Group by')),
+                    Wrap(
+                      key: const Key('board-groupby-btn'),
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final opt in groupByOptions)
+                          _facetChip(
+                            chipKey: ValueKey(
+                              'board-groupby-option-${opt.$1.name}',
+                            ),
+                            label: opt.$2,
+                            selected: _groupBy == opt.$1,
+                            accent: accent,
+                            onTap: () {
+                              setState(() => _groupBy = opt.$1);
+                              unawaited(widget.onGroupByChanged(opt.$1));
+                            },
+                          ),
+                      ],
+                    ),
+                    _facetHeader(s.t('정렬', 'Sort')),
+                    Wrap(
+                      key: const Key('board-sort-btn'),
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        for (final opt in sortOptions)
+                          _facetChip(
+                            chipKey: ValueKey(
+                              'board-sort-option-${opt.$1.name}',
+                            ),
+                            label: opt.$2,
+                            selected: _sortBy == opt.$1,
+                            accent: accent,
+                            onTap: () {
+                              setState(() {
+                                _sortBy = opt.$1;
+                                _activePresetId = null;
+                              });
+                              widget.onSortChanged(opt.$1);
+                            },
+                          ),
+                      ],
+                    ),
+                    _facetHeader(s.t('프리셋', 'Presets')),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 6,
+                      children: [
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          child: ChoiceChip(
+                            key: const ValueKey('board-preset-builtin-urgent'),
+                            visualDensity: VisualDensity.standard,
+                            materialTapTargetSize: MaterialTapTargetSize.padded,
+                            showCheckmark: false,
+                            shape: const StadiumBorder(),
+                            avatar: KubaiDuoIcon(
+                              KubaiIconName.flame,
+                              size: 15,
+                              color: isDark
+                                  ? AppColors.rose
+                                  : AppColors.roseLightText,
+                              active: urgentPresetSelected,
+                            ),
+                            label: Text(
+                              s.t('긴급 프리셋', 'Urgent'),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: urgentPresetSelected
+                                    ? (isDark
+                                          ? AppColors.rose
+                                          : AppColors.roseLightText)
+                                    : null,
+                              ),
+                            ),
+                            selected: urgentPresetSelected,
+                            onSelected: (selected) {
+                              setState(() {
+                                _query = '';
+                                if (selected) {
+                                  _status = 'all';
+                                  _priority = 'high';
+                                  _assignee = null;
+                                  _hasSubtasks = 'all';
+                                  _age = 'any';
+                                  _activePresetId = 'builtin_urgent';
+                                } else {
+                                  if (_priority == 'high') _priority = 'all';
+                                  _activePresetId = null;
+                                }
+                              });
+                              widget.onToggleBuiltinPreset(
+                                id: 'builtin_urgent',
+                                selected: selected,
+                              );
+                            },
+                          ),
+                        ),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          child: ChoiceChip(
+                            key: const ValueKey('board-preset-builtin-review'),
+                            visualDensity: VisualDensity.standard,
+                            materialTapTargetSize: MaterialTapTargetSize.padded,
+                            showCheckmark: false,
+                            shape: const StadiumBorder(),
+                            avatar: KubaiDuoIcon(
+                              KubaiIconName.eye,
+                              size: 15,
+                              color: AppColors.amberTextFor(
+                                Theme.of(context).brightness,
+                              ),
+                              active: reviewPresetSelected,
+                            ),
+                            label: Text(
+                              s.t('검토 프리셋', 'Review'),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w600,
+                                color: reviewPresetSelected
+                                    ? AppColors.amberTextFor(
+                                        Theme.of(context).brightness,
+                                      )
+                                    : null,
+                              ),
+                            ),
+                            selected: reviewPresetSelected,
+                            onSelected: (selected) {
+                              setState(() {
+                                _query = '';
+                                if (selected) {
+                                  _status = 'review';
+                                  _priority = 'all';
+                                  _assignee = null;
+                                  _hasSubtasks = 'all';
+                                  _age = 'any';
+                                  _activePresetId = 'builtin_review';
+                                } else {
+                                  _status = 'all';
+                                  _activePresetId = null;
+                                }
+                              });
+                              widget.onToggleBuiltinPreset(
+                                id: 'builtin_review',
+                                selected: selected,
+                              );
+                            },
+                          ),
+                        ),
+                        for (final preset in _presets)
+                          ConstrainedBox(
+                            constraints: const BoxConstraints(
+                              minWidth: 48,
+                              minHeight: 48,
+                            ),
+                            child: InputChip(
+                              key: ValueKey('board-preset-custom-${preset.id}'),
+                              visualDensity: VisualDensity.standard,
+                              materialTapTargetSize:
+                                  MaterialTapTargetSize.padded,
+                              showCheckmark: false,
+                              shape: const StadiumBorder(),
+                              label: Text(
+                                preset.name,
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              selected: _activePresetId == preset.id,
+                              onSelected: (_) {
+                                setState(() {
+                                  _status = preset.status;
+                                  _priority = preset.highOnly ? 'high' : 'all';
+                                  _assignee = preset.assignee;
+                                  _hasSubtasks = 'all';
+                                  _age = 'any';
+                                  _query = '';
+                                  _sortBy = preset.sort;
+                                  _activePresetId = preset.id;
+                                });
+                                widget.onApplyCustomPreset(preset);
+                              },
+                              deleteButtonTooltipMessage: s.t(
+                                '프리셋 삭제',
+                                'Delete preset',
+                              ),
+                              onDeleted: () async {
+                                await widget.onDeleteCustomPreset(preset);
+                                if (!mounted) return;
+                                setState(() {
+                                  _presets.removeWhere(
+                                    (p) => p.id == preset.id,
+                                  );
+                                  if (_activePresetId == preset.id) {
+                                    _activePresetId = null;
+                                  }
+                                });
+                              },
+                            ),
+                          ),
+                        ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          child: ActionChip(
+                            key: const ValueKey('board-save-preset-btn'),
+                            visualDensity: VisualDensity.standard,
+                            materialTapTargetSize: MaterialTapTargetSize.padded,
+                            shape: const StadiumBorder(),
+                            label: Text(
+                              s.t('+ 저장', '+ Save'),
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.w700,
+                                color: accent,
+                              ),
+                            ),
+                            onPressed: () async {
+                              final saved = await widget.onSavePreset(
+                                status: _status,
+                                highOnly: _priority == 'high',
+                                assignee: _assignee,
+                                sort: _sortBy,
+                              );
+                              if (saved == null || !mounted) return;
+                              setState(() {
+                                _presets.add(saved);
+                                _activePresetId = saved.id;
+                              });
+                            },
+                          ),
+                        ),
+                      ],
+                    ),
                     _facetHeader(s.t('상태', 'Status')),
                     Wrap(
                       spacing: 8,
@@ -5602,7 +5900,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                             label: opt.$2,
                             selected: _status == opt.$1,
                             accent: accent,
-                            onTap: () => setState(() => _status = opt.$1),
+                            onTap: () => setState(() {
+                              _status = opt.$1;
+                              _activePresetId = null;
+                            }),
                           ),
                       ],
                     ),
@@ -5617,7 +5918,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                             label: opt.$2,
                             selected: _priority == opt.$1,
                             accent: accent,
-                            onTap: () => setState(() => _priority = opt.$1),
+                            onTap: () => setState(() {
+                              _priority = opt.$1;
+                              _activePresetId = null;
+                            }),
                           ),
                       ],
                     ),
@@ -5631,7 +5935,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                           label: s.t('전체', 'All'),
                           selected: _assignee == null,
                           accent: accent,
-                          onTap: () => setState(() => _assignee = null),
+                          onTap: () => setState(() {
+                            _assignee = null;
+                            _activePresetId = null;
+                          }),
                         ),
                         for (final aid in widget.assigneeIds)
                           _facetChip(
@@ -5639,9 +5946,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                             label: '@${widget.controller.peerLabelById(aid)}',
                             selected: _assignee == aid,
                             accent: accent,
-                            onTap: () => setState(
-                              () => _assignee = _assignee == aid ? null : aid,
-                            ),
+                            onTap: () => setState(() {
+                              _assignee = _assignee == aid ? null : aid;
+                              _activePresetId = null;
+                            }),
                           ),
                         _facetChip(
                           chipKey: const ValueKey(
@@ -5650,12 +5958,12 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                           label: s.t('미지정', 'Unassigned'),
                           selected: _assignee == _kUnassignedFilterValue,
                           accent: accent,
-                          onTap: () => setState(
-                            () =>
-                                _assignee = _assignee == _kUnassignedFilterValue
+                          onTap: () => setState(() {
+                            _assignee = _assignee == _kUnassignedFilterValue
                                 ? null
-                                : _kUnassignedFilterValue,
-                          ),
+                                : _kUnassignedFilterValue;
+                            _activePresetId = null;
+                          }),
                         ),
                       ],
                     ),
@@ -5670,7 +5978,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                             label: opt.$2,
                             selected: _hasSubtasks == opt.$1,
                             accent: accent,
-                            onTap: () => setState(() => _hasSubtasks = opt.$1),
+                            onTap: () => setState(() {
+                              _hasSubtasks = opt.$1;
+                              _activePresetId = null;
+                            }),
                           ),
                       ],
                     ),
@@ -5685,7 +5996,10 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                             label: opt.$2,
                             selected: _age == opt.$1,
                             accent: accent,
-                            onTap: () => setState(() => _age = opt.$1),
+                            onTap: () => setState(() {
+                              _age = opt.$1;
+                              _activePresetId = null;
+                            }),
                           ),
                       ],
                     ),
@@ -5712,6 +6026,8 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                         _assignee = null;
                         _hasSubtasks = 'all';
                         _age = 'any';
+                        _query = '';
+                        _activePresetId = null;
                       });
                     },
                     child: Text(s.t('초기화', 'Reset')),
@@ -5735,6 +6051,8 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                           assignee: _assignee,
                           hasSubtasks: _hasSubtasks,
                           age: _age,
+                          query: _query,
+                          activePresetId: _activePresetId,
                         ),
                       );
                     },

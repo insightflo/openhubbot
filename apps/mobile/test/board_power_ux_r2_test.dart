@@ -377,6 +377,13 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Quick-add row is hidden by default and revealed via overflow menu.
+      expect(find.byKey(const Key('board-quick-add-field')), findsNothing);
+      await tester.tap(find.byKey(const Key('board-overflow-menu')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('board-toggle-quick-add-item')));
+      await tester.pumpAndSettle();
+
       await tester.enterText(
         find.byKey(const Key('board-quick-add-field')),
         'Ship mobile telemetry',
@@ -410,8 +417,12 @@ void main() {
       // Default is grouped board view
       expect(find.byKey(const ValueKey('board-grouped-view')), findsOneWidget);
 
-      // Toggle to compact list view
+      // Toggle to compact list view via Filter & Display sheet
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('board-view-toggle')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('board-compact-list')), findsOneWidget);
 
@@ -419,9 +430,11 @@ void main() {
       expect(prefs.getString('peers_bridge.boardView'), 'list');
 
       // Sort by Priority -> Beta High Review (#11) must appear above Alpha Low Old (#10)
-      await tester.tap(find.byKey(const Key('board-sort-btn')));
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('board-sort-option-priority')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
       await tester.pumpAndSettle();
 
       final highY = tester.getTopLeft(find.byKey(const ValueKey('task-compact-row-11'))).dy;
@@ -429,9 +442,11 @@ void main() {
       expect(highY, lessThan(lowY));
 
       // Sort by Status -> Queued (#10) appears above Review (#11)
-      await tester.tap(find.byKey(const Key('board-sort-btn')));
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const ValueKey('board-sort-option-status')));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
       await tester.pumpAndSettle();
 
       final queuedY = tester.getTopLeft(find.byKey(const ValueKey('task-compact-row-10'))).dy;
@@ -470,14 +485,24 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      // Open Filter & Display sheet to access saved presets
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+      await tester.pumpAndSettle();
+
       // Built-in Urgent preset shows only high-priority #11
-      await tester.tap(find.byKey(const ValueKey('board-preset-builtin-urgent')));
+      final urgentPreset = find.byKey(const ValueKey('board-preset-builtin-urgent'));
+      await tester.ensureVisible(urgentPreset);
+      await tester.pumpAndSettle();
+      await tester.tap(urgentPreset);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('task-compact-row-11')), findsOneWidget);
       expect(find.byKey(const ValueKey('task-compact-row-10')), findsNothing);
 
       // Save custom preset via StatefulWidget dialog
-      await tester.tap(find.byKey(const ValueKey('board-save-preset-btn')));
+      final savePresetBtn = find.byKey(const ValueKey('board-save-preset-btn'));
+      await tester.ensureVisible(savePresetBtn);
+      await tester.pumpAndSettle();
+      await tester.tap(savePresetBtn);
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const Key('board-save-preset-name-field')),
@@ -486,28 +511,43 @@ void main() {
       await tester.tap(find.byKey(const Key('board-save-preset-confirm-btn')));
       await tester.pumpAndSettle();
 
-      expect(find.text('Urgent Watch'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const ValueKey('board-multifacet-sheet')),
+          matching: find.text('Urgent Watch'),
+        ),
+        findsOneWidget,
+      );
       final prefs = await SharedPreferences.getInstance();
       final savedRaw = prefs.getString('peers_bridge.boardSavedViews');
       expect(savedRaw, isNotNull);
       expect(savedRaw, contains('Urgent Watch'));
 
       // Switch to Review built-in preset, then tap custom preset to re-apply
-      await tester.tap(find.byKey(const ValueKey('board-preset-builtin-review')));
+      final reviewPreset = find.byKey(const ValueKey('board-preset-builtin-review'));
+      await tester.ensureVisible(reviewPreset);
+      await tester.pumpAndSettle();
+      await tester.tap(reviewPreset);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('task-compact-row-11')), findsOneWidget);
 
-      await tester.tap(find.text('Urgent Watch'));
+      final customChipFinder = find.descendant(
+        of: find.byKey(const ValueKey('board-multifacet-sheet')),
+        matching: find.text('Urgent Watch'),
+      );
+      await tester.ensureVisible(customChipFinder);
+      await tester.pumpAndSettle();
+      await tester.tap(customChipFinder);
       await tester.pumpAndSettle();
       expect(find.byKey(const ValueKey('task-compact-row-11')), findsOneWidget);
 
       // Delete custom preset
       final chip = tester.widget<InputChip>(
-        find.ancestor(of: find.text('Urgent Watch'), matching: find.byType(InputChip)),
+        find.ancestor(of: customChipFinder, matching: find.byType(InputChip)),
       );
       chip.onDeleted!();
       await tester.pumpAndSettle();
-      expect(find.text('Urgent Watch'), findsNothing);
+      expect(customChipFinder, findsNothing);
     });
 
     testWidgets('Task Detail Sheet edits fields/assignees, enforces follow-up guard, and jumps to source room', (tester) async {
@@ -685,17 +725,39 @@ void main() {
         expect(tester.takeException(), isNull);
 
         for (final key in const [
-          Key('board-view-toggle'),
-          Key('board-sort-btn'),
-          Key('board-quick-add-btn'),
+          ValueKey('board-multifacet-btn'),
+          Key('board-overflow-menu'),
         ]) {
           final size = tester.getSize(find.byKey(key));
           expect(size.width, greaterThanOrEqualTo(48.0));
           expect(size.height, greaterThanOrEqualTo(48.0));
         }
 
-        // Switch to compact list at 360x640 @ 1.3x
+        // Toggle quick-add via overflow menu and verify >=48dp touch target
+        await tester.tap(find.byKey(const Key('board-overflow-menu')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('board-toggle-quick-add-item')));
+        await tester.pumpAndSettle();
+        final quickAddSize = tester.getSize(
+          find.byKey(const Key('board-quick-add-btn')),
+        );
+        expect(quickAddSize.width, greaterThanOrEqualTo(48.0));
+        expect(quickAddSize.height, greaterThanOrEqualTo(48.0));
+
+        // Open Filter & Display sheet, verify >=48dp controls and switch to compact list
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
+        for (final key in const [
+          Key('board-view-toggle'),
+          Key('board-sort-btn'),
+        ]) {
+          final size = tester.getSize(find.byKey(key));
+          expect(size.width, greaterThanOrEqualTo(48.0));
+          expect(size.height, greaterThanOrEqualTo(48.0));
+        }
         await tester.tap(find.byKey(const Key('board-view-toggle')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull);
 
@@ -747,9 +809,15 @@ void main() {
       expect(find.text('4 tasks'), findsOneWidget);
 
       // Applying legacy preset with non-empty 'query' must NOT hide tasks.
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+      await tester.pumpAndSettle();
       final presetChip = find.byKey(const ValueKey('board-preset-custom-legacy_q'));
+      await tester.ensureVisible(presetChip);
+      await tester.pumpAndSettle();
       expect(presetChip, findsOneWidget);
       await tester.tap(presetChip);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('task-compact-row-10')), findsOneWidget);
@@ -758,7 +826,14 @@ void main() {
       expect(find.byKey(const ValueKey('task-compact-row-13')), findsOneWidget);
 
       // Filtering updates summary label to filtered/total format.
-      await tester.tap(find.byKey(const ValueKey('board-preset-builtin-urgent')));
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+      await tester.pumpAndSettle();
+      final urgentChip = find.byKey(const ValueKey('board-preset-builtin-urgent'));
+      await tester.ensureVisible(urgentChip);
+      await tester.pumpAndSettle();
+      await tester.tap(urgentChip);
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
       await tester.pumpAndSettle();
       expect(find.text('1/4 tasks'), findsOneWidget);
     });

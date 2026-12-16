@@ -931,19 +931,33 @@ void main() {
         expect(find.byKey(const ValueKey('schedule-card-1')), findsOneWidget);
         expect(find.byKey(const ValueKey('schedule-card-3')), findsOneWidget);
 
-        // Filter by 완료 (done) chip
+        // Filter by 완료 (done) chip inside schedule filter sheet
+        await tester.tap(
+          find.byKey(const ValueKey('schedule-filter-sheet-btn')),
+        );
+        await tester.pumpAndSettle();
         await tester.tap(
           find.byKey(const ValueKey('schedule-status-chip-done')),
         );
         await tester.pumpAndSettle();
+        await tester.tap(find.text('적용'));
+        await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('schedule-card-3')), findsOneWidget);
         expect(find.byKey(const ValueKey('schedule-card-1')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('schedule-active-status-pill')),
+          findsOneWidget,
+        );
 
-        // Reset to 전체 (all)
+        // Reset to 전체 (all) via 1-tap clearable active-status pill
         await tester.tap(
-          find.byKey(const ValueKey('schedule-status-chip-all')),
+          find.byKey(const ValueKey('schedule-active-status-pill')),
         );
         await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('schedule-active-status-pill')),
+          findsNothing,
+        );
         expect(find.byKey(const ValueKey('schedule-card-1')), findsOneWidget);
 
         // Tap card #1 to open Bottom-Sheet Inspector
@@ -1480,12 +1494,28 @@ void main() {
         ctrl.jumpTo(120.0);
         await tester.pump();
         await tester.tap(
+          find.byKey(const ValueKey('schedule-filter-sheet-btn')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
           find.byKey(const ValueKey('schedule-status-chip-pending')),
         );
         await tester.pumpAndSettle();
+        await tester.tap(find.text('적용'));
+        await tester.pumpAndSettle();
         expect(ctrl.offset, closeTo(120.0, 0.5));
 
-        // Tapping Today re-centers timeline around Now - 1h
+        // Navigate away from today so schedule-date-today-btn appears, then tap Today
+        expect(
+          find.byKey(const ValueKey('schedule-date-today-btn')),
+          findsNothing,
+        );
+        await tester.tap(find.byKey(const ValueKey('schedule-date-next-btn')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('schedule-date-today-btn')),
+          findsOneWidget,
+        );
         await tester.tap(find.byKey(const ValueKey('schedule-date-today-btn')));
         await tester.pumpAndSettle();
         expect(ctrl.offset, greaterThan(1000.0));

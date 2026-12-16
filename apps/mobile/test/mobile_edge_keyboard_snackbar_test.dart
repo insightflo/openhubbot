@@ -601,6 +601,12 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        // Reveal quick-add input via board overflow menu (hidden by default).
+        await tester.tap(find.byKey(const Key('board-overflow-menu')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('board-toggle-quick-add-item')));
+        await tester.pumpAndSettle();
+
         final quickAdd = find.byKey(const ValueKey('board-quick-add-field'));
         expect(quickAdd, findsOneWidget);
         await tester.tap(quickAdd);

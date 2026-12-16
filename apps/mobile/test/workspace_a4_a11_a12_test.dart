@@ -1674,8 +1674,17 @@ void main() {
         await expectBothTasksVisible();
 
         await applyHiddenQuery();
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
+        final urgentPreset = find.byKey(
+          const ValueKey('board-preset-builtin-urgent'),
+        );
+        await tester.ensureVisible(urgentPreset);
+        await tester.pumpAndSettle();
+        await tester.tap(urgentPreset);
+        await tester.pumpAndSettle();
         await tester.tap(
-          find.byKey(const ValueKey('board-preset-builtin-urgent')),
+          find.byKey(const ValueKey('board-multifacet-close-btn')),
         );
         await tester.pumpAndSettle();
         await expectBothTasksVisible();

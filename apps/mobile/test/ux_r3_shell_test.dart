@@ -497,7 +497,20 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Analytics card present with completion % (1/4 = 25%) and 1 High alert.
+        // Analytics card is hidden by default until opened via overflow menu.
+        expect(find.byKey(const Key('board-analytics-card')), findsNothing);
+        expect(find.byKey(const Key('board-analytics-status-bar')), findsNothing);
+
+        final overflowBtn = find.byKey(const Key('board-overflow-menu'));
+        expect(overflowBtn, findsOneWidget);
+        expect(tester.getSize(overflowBtn).width, greaterThanOrEqualTo(48));
+        expect(tester.getSize(overflowBtn).height, greaterThanOrEqualTo(48));
+        await tester.tap(overflowBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('board-analytics-toggle')));
+        await tester.pumpAndSettle();
+
+        // Analytics card now visible with completion % (1/4 = 25%), 1 High alert, and status bar.
         expect(find.byKey(const Key('board-analytics-card')), findsOneWidget);
         expect(
           tester.widget<Text>(find.byKey(const Key('board-analytics-completion-pct'))).data,
@@ -507,11 +520,6 @@ void main() {
           tester.widget<Text>(find.byKey(const Key('board-analytics-high-count'))).data,
           contains('1'),
         );
-
-        // Expand analytics card and verify persistence in SharedPreferences.
-        expect(find.byKey(const Key('board-analytics-status-bar')), findsNothing);
-        await tester.tap(find.byKey(const Key('board-analytics-toggle')));
-        await tester.pumpAndSettle();
         expect(find.byKey(const Key('board-analytics-status-bar')), findsOneWidget);
 
         final prefs = await SharedPreferences.getInstance();
@@ -535,7 +543,9 @@ void main() {
         expect(find.byKey(const ValueKey('task-card-201')), findsNothing);
         expect(find.byKey(const ValueKey('task-card-204')), findsNothing);
 
-        // Export Markdown button >= 48x48 copies only currently filtered tasks.
+        // Export Markdown item inside overflow menu copies only currently filtered tasks.
+        await tester.tap(overflowBtn);
+        await tester.pumpAndSettle();
         final exportBtn = find.byKey(const Key('board-export-md-btn'));
         expect(exportBtn, findsOneWidget);
         final exportSize = tester.getSize(exportBtn);
@@ -555,7 +565,9 @@ void main() {
         // Untoggle workload chip -> all 4 tasks visible, exporting includes `- [x]` done task #204.
         await tester.tap(bot2Chip);
         await tester.pumpAndSettle();
-        await tester.tap(exportBtn);
+        await tester.tap(overflowBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('board-export-md-btn')));
         await tester.pumpAndSettle();
 
         expect(copiedClipboardText, contains('- [x] [LOW] #204 Publish release notes'));
