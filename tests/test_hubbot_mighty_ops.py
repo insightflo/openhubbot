@@ -752,6 +752,12 @@ class InternalContextDietTests(MightyOpsTestCase):
                 "UPDATE peers SET summary = ?, managed = 1 WHERE id = ?",
                 (summary, bot_id),
             )
+            if i < 22:
+                display_alias = f"운영봇 {i + 1:02d}" if i < 8 else f"Ops Worker {i + 1:02d}"
+                self.sqlite_exec(
+                    "UPDATE peers SET alias = ?, alias_custom = ? WHERE id = ?",
+                    (display_alias, 1 if i < 8 else 0, bot_id),
+                )
             bots.append(bot_id)
 
         long_rule = "허브 운영 핵심 기준 및 상세 체크리스트: 배포 전 빌드/테스트 확인 후 간결하게 보고하고 이상 징후는 즉시 공유한다. " * 5
@@ -827,6 +833,17 @@ class InternalContextDietTests(MightyOpsTestCase):
                 from_alias="OwnerLoaded" if i % 2 == 0 else None,
             )
 
+        # 22 cross-peer direct rooms exercise the <=20 compact room cap while
+        # direct:hubbot remains exclusively in recent_messages.
+        for i, bot_id in enumerate(bots[:22]):
+            self.insert_message(
+                human,
+                bot_id,
+                f"cross-peer direct room note {i:02d}",
+                f"direct:{bot_id}",
+                sent_at=f"2026-12-02T00:00:{i:02d}.000Z",
+            )
+
         long_prompt = "Check all worker bots, stalled tasks, and pending approvals every hour and report concisely. " * 8
         long_routine_summary = "Previous hourly routine check summary: all workers healthy and tasks progressing normally. " * 5
         routine_ids: list[int] = []
@@ -874,9 +891,18 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertLess(payload_bytes, 50_000, f"internal/context bloated: {payload_bytes}B")
         self.assertLess(payload_bytes, 65_536)
 
-        # Gate-1 #1: empty top-level arrays remain present.
+        # Gate-1 #1: empty top-level arrays remain present; direct_rooms is
+        # intentionally populated here so the byte budget includes capped rows.
         self.assertEqual(context["pending_approvals"], [])
-        self.assertEqual(context["direct_rooms"], [])
+        direct_rooms = context["direct_rooms"]
+        self.assertEqual(len(direct_rooms), 20)
+        expected_capped_room_ids = {f"direct:{bot_id}" for bot_id in bots[2:22]}
+        self.assertEqual({room["id"] for room in direct_rooms}, expected_capped_room_ids)
+        self.assertNotIn("direct:hubbot", {room["id"] for room in direct_rooms})
+        for room in direct_rooms:
+            self.assertEqual(set(room.keys()), {"id", "peer_id", "name", "updated_at"})
+            self.assertNotIn("text", room)
+        self.assertIn("운영봇 03", {room["name"] for room in direct_rooms})
 
         # Gate-1 #4: peers drop managed/is_host_container, keep numeric counters,
         # omit null/empty optional string fields, and clip summary <= 80.

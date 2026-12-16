@@ -7538,14 +7538,48 @@ function filterChatRooms(rooms: ChatRoomPublic[], kind?: unknown, q?: unknown): 
   });
 }
 
+function resolveDirectPeerLabels(peerIds: string[]): Map<string, string> {
+  const uniqueIds: string[] = [];
+  const seen = new Set<string>();
+  for (const rawId of peerIds) {
+    const id = (rawId ?? "").trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    uniqueIds.push(id);
+    if (uniqueIds.length >= 200) break;
+  }
+  if (uniqueIds.length === 0) return new Map();
+  const placeholders = uniqueIds.map(() => "?").join(", ");
+  const rows = db.query(
+    `SELECT p.id, p.alias, p.alias_custom, ha.name AS agent_name
+       FROM peers p
+       LEFT JOIN host_agents ha
+         ON ha.host_id = p.host_id AND ha.agent_id = p.agent_id
+      WHERE p.id IN (${placeholders})`,
+  ).all(...uniqueIds) as Array<{
+    id: string;
+    alias: string | null;
+    alias_custom: number | boolean | null;
+    agent_name: string | null;
+  }>;
+  const labels = new Map<string, string>();
+  for (const row of rows) {
+    const customAlias = Boolean(row.alias_custom) && row.alias?.trim() ? row.alias.trim() : "";
+    labels.set(row.id, customAlias || row.agent_name?.trim() || row.alias?.trim() || row.id);
+  }
+  return labels;
+}
+
 /**
  * Hub-only read discovery for canonical direct-message rows. The scan is
  * bounded to the newest 5,000 message rows, so `created_at` is window-relative
  * rather than the room's first-ever timestamp. Legacy `room_id IS NULL`
  * direct messages remain readable through `peer=<name>` but are not listed.
  */
-function listDirectRooms(q?: string, limit = 200): ChatRoomPublic[] {
-  const boundedLimit = Number.isInteger(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 200;
+function listDirectRooms(q?: string, limit = 100): ChatRoomPublic[] {
+  const boundedLimit = Number.isInteger(limit) ? Math.max(1, Math.min(200, Math.trunc(limit))) : 100;
+  const needle = typeof q === "string" ? q.trim().toLowerCase() : "";
+  const scanLimit = needle ? 200 : boundedLimit;
   const rows = db.query(
     `SELECT room_id, MIN(sent_at) AS created_at, MAX(sent_at) AS updated_at, MAX(id) AS last_id
        FROM messages
@@ -7555,26 +7589,27 @@ function listDirectRooms(q?: string, limit = 200): ChatRoomPublic[] {
       GROUP BY room_id
       ORDER BY last_id DESC
       LIMIT ?`,
-  ).all(boundedLimit) as Array<{ room_id: string; created_at: string | null; updated_at: string | null; last_id: number }>;
-  // `peers` has no display_name column: dashboardPeers computes it as
-  // custom alias -> localized agent name -> alias -> raw peer id.
-  const labels = new Map(
-    dashboardPeers().map((peer) => [
-      peer.id,
-      (peer.alias_custom && peer.alias?.trim())
-        ? peer.alias.trim()
-        : (peer.agent_name?.trim() || peer.alias?.trim() || peer.id),
-    ]),
-  );
-  const needle = typeof q === "string" ? q.trim().toLowerCase() : "";
-  const fallback = new Date().toISOString();
-  const rooms: ChatRoomPublic[] = [];
+  ).all(scanLimit) as Array<{ room_id: string; created_at: string | null; updated_at: string | null; last_id: number }>;
+  const candidates: Array<{ row: (typeof rows)[number]; roomId: string; peerId: string }> = [];
   for (const row of rows) {
     const roomId = (row.room_id ?? "").trim();
     const peerId = roomId.slice("direct:".length).trim();
     if (!roomId.startsWith("direct:") || !peerId || roomId === "direct:hubbot") continue;
+    candidates.push({ row, roomId, peerId });
+  }
+  if (candidates.length === 0) return [];
+  // `peers` has no display_name column: resolve labels with the shared
+  // precedence custom alias -> localized agent name -> alias -> raw peer id.
+  const labels = resolveDirectPeerLabels(candidates.map((candidate) => candidate.peerId));
+  const fallback = new Date().toISOString();
+  const rooms: ChatRoomPublic[] = [];
+  for (const candidate of candidates) {
+    const { row, roomId, peerId } = candidate;
     const name = labels.get(peerId) ?? peerId;
-    if (needle && !roomId.toLowerCase().includes(needle) && !name.toLowerCase().includes(needle)) continue;
+    if (needle
+      && !roomId.toLowerCase().includes(needle)
+      && !peerId.toLowerCase().includes(needle)
+      && !name.toLowerCase().includes(needle)) continue;
     rooms.push({
       id: roomId,
       name,
@@ -7583,6 +7618,7 @@ function listDirectRooms(q?: string, limit = 200): ChatRoomPublic[] {
       created_at: row.created_at ?? row.updated_at ?? fallback,
       updated_at: row.updated_at ?? row.created_at ?? fallback,
     });
+    if (rooms.length >= boundedLimit) break;
   }
   return rooms;
 }
