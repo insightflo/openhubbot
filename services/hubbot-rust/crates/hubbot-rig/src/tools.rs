@@ -4348,35 +4348,72 @@ fn parse_schedule_id_digits(chars: &[char], mut cursor: usize) -> Option<(i64, u
     }
 }
 
+fn schedule_prefix_end(chars: &[char], start: usize) -> Option<usize> {
+    if let Some(end) = char_pattern_end(chars, start, "일정") {
+        return Some(end);
+    }
+    let end = char_pattern_end(chars, start, "schedule")?;
+    if end < chars.len() && chars[end].eq_ignore_ascii_case(&'s') {
+        Some(end + 1)
+    } else {
+        Some(end)
+    }
+}
+
+fn parse_initial_schedule_reference(chars: &[char], start: usize) -> Option<(i64, usize)> {
+    let mut cursor = skip_whitespace_chars(chars, schedule_prefix_end(chars, start)?);
+    if cursor < chars.len() && chars[cursor] == ':' {
+        cursor = skip_whitespace_chars(chars, cursor + 1);
+    }
+    if cursor < chars.len() && chars[cursor] == '#' {
+        cursor += 1;
+    }
+    parse_schedule_id_digits(chars, cursor)
+}
+
+fn schedule_chain_separator_end(chars: &[char], cursor: usize) -> Option<usize> {
+    if cursor >= chars.len() {
+        return None;
+    }
+    if matches!(chars[cursor], ',' | '/' | '·' | '&' | '+') {
+        return Some(cursor + 1);
+    }
+    ["및", "와", "과"]
+        .iter()
+        .find_map(|separator| char_pattern_end(chars, cursor, separator))
+}
+
+fn parse_chained_schedule_reference(chars: &[char], start: usize) -> Option<(i64, usize)> {
+    let separator_cursor = skip_whitespace_chars(chars, start);
+    let mut cursor = skip_whitespace_chars(
+        chars,
+        schedule_chain_separator_end(chars, separator_cursor)?,
+    );
+    if cursor < chars.len() && chars[cursor] == '#' {
+        cursor += 1;
+    }
+    parse_schedule_id_digits(chars, cursor)
+}
+
 fn extract_referenced_schedule_ids(text: &str) -> Vec<i64> {
     let chars: Vec<char> = text.chars().collect();
     let mut ids = Vec::new();
     let mut cursor = 0;
     while cursor < chars.len() {
-        let parsed = if let Some(mut digit_cursor) = char_pattern_end(&chars, cursor, "일정") {
-            digit_cursor = skip_whitespace_chars(&chars, digit_cursor);
-            if digit_cursor < chars.len() && chars[digit_cursor] == '#' {
-                parse_schedule_id_digits(&chars, digit_cursor + 1)
-            } else {
-                None
-            }
-        } else if let Some(mut separator_cursor) = char_pattern_end(&chars, cursor, "schedule") {
-            separator_cursor = skip_whitespace_chars(&chars, separator_cursor);
-            if separator_cursor < chars.len() && matches!(chars[separator_cursor], ':' | '#') {
-                let digit_cursor = skip_whitespace_chars(&chars, separator_cursor + 1);
-                parse_schedule_id_digits(&chars, digit_cursor)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-
-        if let Some((id, end)) = parsed {
+        if let Some((id, end)) = parse_initial_schedule_reference(&chars, cursor) {
             if !ids.contains(&id) {
                 ids.push(id);
             }
-            cursor = end;
+            let mut chain_end = end;
+            while let Some((chained_id, chained_end)) =
+                parse_chained_schedule_reference(&chars, chain_end)
+            {
+                if !ids.contains(&chained_id) {
+                    ids.push(chained_id);
+                }
+                chain_end = chained_end;
+            }
+            cursor = chain_end;
         } else {
             cursor += 1;
         }
@@ -4384,22 +4421,45 @@ fn extract_referenced_schedule_ids(text: &str) -> Vec<i64> {
     ids
 }
 
+fn contains_ascii_word(text: &str, needle: &str) -> bool {
+    let haystack = text.as_bytes();
+    let needle = needle.as_bytes();
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    (0..=haystack.len() - needle.len()).any(|start| {
+        let end = start + needle.len();
+        let before_ok = start == 0 || !haystack[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == haystack.len() || !haystack[end].is_ascii_alphanumeric();
+        &haystack[start..end] == needle && before_ok && after_ok
+    })
+}
+
 fn has_pending_status_check_marker(text: &str) -> bool {
     let lower = text.to_lowercase();
-    [
-        "pending",
-        "deferred",
-        "hold",
+    let has_korean_marker = [
         "미완료",
-        "지연",
-        "아직",
         "남아 있",
         "남아있",
         "끝난 건인지",
-        "확인 요청",
+        "아직 미완료",
+        "아직 진행",
+        "아직 대기",
+        "아직 안",
+        "미처리",
+        "지연 중",
+        "지연돼",
+        "지연되",
+        "보류 중",
+        "보류 상태",
+        "미이행",
     ]
     .iter()
-    .any(|marker| lower.contains(marker))
+    .any(|marker| lower.contains(marker));
+    has_korean_marker
+        || ["pending", "deferred", "hold"]
+            .iter()
+            .any(|marker| contains_ascii_word(&lower, marker))
 }
 
 fn schedule_rows(value: &Value) -> Vec<&Value> {
@@ -4420,50 +4480,54 @@ fn schedule_row_id(row: &Value) -> Option<i64> {
     id.as_str()?.trim().parse::<i64>().ok()
 }
 
-fn schedule_row_closed(row: &Value) -> bool {
+fn schedule_row_status(row: &Value) -> Option<&str> {
     row.get("status")
         .and_then(Value::as_str)
         .map(str::trim)
-        .is_some_and(|status| {
-            status.eq_ignore_ascii_case("done") || status.eq_ignore_ascii_case("cancelled")
-        })
+        .filter(|status| !status.is_empty())
+}
+
+fn schedule_row_closed_status(row: &Value) -> Option<&str> {
+    let status = schedule_row_status(row)?;
+    (status.eq_ignore_ascii_case("done") || status.eq_ignore_ascii_case("cancelled"))
+        .then_some(status)
 }
 
 async fn closed_schedule_nudge_skip_result(
     broker: &BrokerClient,
     text: &str,
+    target_id: &str,
 ) -> Option<ActionExecutionResult> {
     let referenced_ids = extract_referenced_schedule_ids(text);
     if referenced_ids.is_empty() || !has_pending_status_check_marker(text) {
         return None;
     }
-    let value = broker.list_schedules(&[]).await.ok()?;
+    let query = [("bot_id".to_owned(), target_id.to_owned())];
+    let value = broker.list_schedules(&query).await.ok()?;
     let rows = schedule_rows(&value);
-    let mut closed_ids = Vec::new();
-    let mut has_open_reference = false;
+    let mut closed_references = Vec::new();
     for id in referenced_ids {
-        let Some(row) = rows
+        let row = rows
             .iter()
             .copied()
-            .find(|row| schedule_row_id(row) == Some(id))
-        else {
-            continue;
-        };
-        if schedule_row_closed(row) {
-            closed_ids.push(id);
-        } else {
-            has_open_reference = true;
-        }
-    }
-    if closed_ids.is_empty() || has_open_reference {
-        return None;
+            .find(|row| schedule_row_id(row) == Some(id))?;
+        let status = schedule_row_closed_status(row)?;
+        closed_references.push((id, status.to_ascii_lowercase()));
     }
 
-    let labels = closed_ids
+    let labels = closed_references
         .iter()
-        .map(|id| format!("#{id}"))
+        .map(|(id, status)| format!("#{id}({status})"))
         .collect::<Vec<_>>()
         .join(", ");
+    let schedule_ids = closed_references
+        .iter()
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    let schedule_statuses = closed_references
+        .iter()
+        .map(|(id, status)| json!({"id": id, "status": status}))
+        .collect::<Vec<_>>();
     Some(ActionExecutionResult::success(
         format!(
             "일정 {}은(는) 이미 완료(done) 또는 취소(cancelled) 상태여서 중복 확인 메시지 발송을 생략했습니다.",
@@ -4472,7 +4536,8 @@ async fn closed_schedule_nudge_skip_result(
         json!({
             "skipped": true,
             "reason": "referenced_schedules_closed",
-            "schedule_ids": closed_ids,
+            "schedule_ids": schedule_ids,
+            "schedule_statuses": schedule_statuses,
         }),
     ))
 }
@@ -5841,10 +5906,12 @@ pub async fn execute_broker_action_with_jobs(
             }
         }
         HubBotAction::SendMessageToBot { bot_id, text } => {
-            if let Some(skip_result) = closed_schedule_nudge_skip_result(broker, text).await {
+            let target = resolve_peer_id(bot_id, &peers);
+            if let Some(skip_result) =
+                closed_schedule_nudge_skip_result(broker, text, &target).await
+            {
                 return skip_result;
             }
-            let target = resolve_peer_id(bot_id, &peers);
             match broker.send_message(&target, text, None).await {
                 Ok(response) => {
                     let message_id = message_id_from_response(&response);
@@ -7307,10 +7374,12 @@ mod tests {
     ) -> (BrokerClient, MockHttpServer) {
         client_and_server(
             move |request| match (request.method.as_str(), request.path.as_str()) {
-                ("GET", "/api/schedules") if schedule_status == 200 => {
+                ("GET", path) if path.starts_with("/api/schedules") && schedule_status == 200 => {
                     (200, json!({"schedules": rows.clone()}))
                 }
-                ("GET", "/api/schedules") => (schedule_status, json!({"error": "boom"})),
+                ("GET", path) if path.starts_with("/api/schedules") => {
+                    (schedule_status, json!({"error": "boom"}))
+                }
                 ("POST", "/api/messages") => (200, json!({"message_id": 42})),
                 _ => (404, json!({"error": "unexpected request"})),
             },
@@ -7319,10 +7388,14 @@ mod tests {
     }
 
     fn request_count(server: &MockHttpServer, method: &str, path: &str) -> usize {
+        let query_prefix = format!("{path}?");
         server
             .requests()
             .iter()
-            .filter(|request| request.method == method && request.path == path)
+            .filter(|request| {
+                request.method == method
+                    && (request.path == path || request.path.starts_with(&query_prefix))
+            })
             .count()
     }
 
@@ -10006,6 +10079,172 @@ mod tests {
         assert_eq!(server.requests().len(), before);
     }
 
+    #[test]
+    fn extracts_prefixed_and_chained_schedule_ids_without_bare_hashes() {
+        for (text, expected) in [
+            ("일정 #68, #61", vec![68, 61]),
+            ("일정 #68/#61", vec![68, 61]),
+            ("일정 #68·#61", vec![68, 61]),
+            ("schedule:#68, #61", vec![68, 61]),
+            ("schedule: #68", vec![68]),
+            ("schedule:#68", vec![68]),
+            ("schedule:68", vec![68]),
+            ("schedule :#68", vec![68]),
+            ("schedules #68", vec![68]),
+            ("일정: #68", vec![68]),
+            ("일정 #68 및 #61", vec![68, 61]),
+            ("일정 #68와 #61", vec![68, 61]),
+            ("일정 #68과 #61", vec![68, 61]),
+            ("일정 #68 + #61", vec![68, 61]),
+            ("일정 #68&61", vec![68, 61]),
+            ("업무 #68", Vec::new()),
+            ("PR #494", Vec::new()),
+        ] {
+            assert_eq!(
+                super::extract_referenced_schedule_ids(text),
+                expected,
+                "unexpected schedule ids for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn incomplete_status_markers_use_precise_words_and_boundaries() {
+        for text in [
+            "placeholder",
+            "threshold",
+            "stakeholder",
+            "uphold",
+            "확인 요청",
+            "아직",
+            "지연",
+        ] {
+            assert!(
+                !super::has_pending_status_check_marker(text),
+                "{text} must not be treated as an incomplete-status marker"
+            );
+        }
+        for text in [
+            "pending",
+            "deferred",
+            "hold",
+            "pending으로 남아 있음",
+            "미완료",
+            "아직 진행",
+            "지연 중",
+            "보류 상태",
+            "미이행",
+        ] {
+            assert!(
+                super::has_pending_status_check_marker(text),
+                "{text} must be treated as an incomplete-status marker"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_skips_colon_schedule_references_when_closed() {
+        for (text, status) in [
+            ("[HubBot check] schedule:#68 is still pending.", "done"),
+            (
+                "[HubBot check] schedule: #68 is still pending.",
+                "cancelled",
+            ),
+        ] {
+            let (client, server) =
+                freshness_client_and_server(vec![json!({"id": 68, "status": status})], 200).await;
+            let action = send_action("Hunter", text);
+            let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+            assert!(result.ok, "{}", result.message);
+            assert_eq!(result.data["skipped"], json!(true), "{result:?}");
+            assert!(
+                result.message.contains(&format!("#68({status})")),
+                "{}",
+                result.message
+            );
+            assert_eq!(request_count(&server, "POST", "/api/messages"), 0);
+            assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_sends_when_chained_schedule_is_still_open() {
+        let (client, server) = freshness_client_and_server(
+            vec![
+                json!({"id": 68, "status": "done"}),
+                json!({"id": 61, "status": "pending"}),
+            ],
+            200,
+        )
+        .await;
+        let action = send_action(
+            "Hunter",
+            "일정 #68, #61이 아직 pending으로 남아 있어 확인 요청합니다.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+    }
+
+    #[tokio::test]
+    async fn send_message_fails_open_when_any_chained_schedule_is_missing() {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+        let action = send_action(
+            "Hunter",
+            "일정 #68, #205가 pending으로 남아 있어 확인 요청합니다.",
+        );
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+    }
+
+    #[tokio::test]
+    async fn send_message_sends_follow_up_without_incomplete_status_marker() {
+        for text in [
+            "일정 #68 placeholder 반영 후 배포 전 확인 요청합니다",
+            "일정 #68 완료본 배포 전 확인 요청합니다",
+        ] {
+            let (client, server) =
+                freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+            let action = send_action("Hunter", text);
+            let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+            assert!(result.ok, "{}", result.message);
+            assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+            assert_eq!(request_count(&server, "GET", "/api/schedules"), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_message_scopes_live_schedule_lookup_to_target_bot() {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+        let action = send_action("Hunter", "[HubBot check] schedule:#68 is still pending.");
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        let schedule_paths = server
+            .requests()
+            .into_iter()
+            .filter(|request| {
+                request.method == "GET" && request.path.starts_with("/api/schedules?")
+            })
+            .map(|request| request.path)
+            .collect::<Vec<_>>();
+        assert_eq!(schedule_paths.len(), 1);
+        assert!(
+            schedule_paths[0].contains("bot_id=bot-1"),
+            "schedule lookup must be scoped to the resolved target bot: {}",
+            schedule_paths[0]
+        );
+    }
+
     #[tokio::test]
     async fn send_message_skips_status_nudge_when_referenced_schedule_is_done() {
         let (client, server) =
@@ -10096,7 +10335,7 @@ mod tests {
 
         assert!(result.ok, "{}", result.message);
         assert!(result.message.contains("#68"), "{}", result.message);
-        assert!(result.message.contains("done"), "{}", result.message);
+        assert!(result.message.contains("cancelled"), "{}", result.message);
         assert_eq!(request_count(&server, "POST", "/api/messages"), 0);
         assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
     }
