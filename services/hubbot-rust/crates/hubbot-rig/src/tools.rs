@@ -4348,11 +4348,25 @@ fn parse_schedule_id_digits(chars: &[char], mut cursor: usize) -> Option<(i64, u
     }
 }
 
+fn parse_positive_schedule_id(chars: &[char], cursor: usize) -> Option<(i64, usize)> {
+    let (id, end) = parse_schedule_id_digits(chars, cursor)?;
+    if id <= 0 {
+        return None;
+    }
+    if end < chars.len() && (chars[end] == ':' || chars[end].is_ascii_alphanumeric()) {
+        return None;
+    }
+    Some((id, end))
+}
+
 fn schedule_prefix_end(chars: &[char], start: usize) -> Option<usize> {
     if let Some(end) = char_pattern_end(chars, start, "일정") {
         return Some(end);
     }
     let end = char_pattern_end(chars, start, "schedule")?;
+    if start > 0 && chars[start - 1].is_ascii_alphanumeric() {
+        return None;
+    }
     if end < chars.len() && chars[end].eq_ignore_ascii_case(&'s') {
         Some(end + 1)
     } else {
@@ -4362,13 +4376,19 @@ fn schedule_prefix_end(chars: &[char], start: usize) -> Option<usize> {
 
 fn parse_initial_schedule_reference(chars: &[char], start: usize) -> Option<(i64, usize)> {
     let mut cursor = skip_whitespace_chars(chars, schedule_prefix_end(chars, start)?);
+    let mut has_delimiter = false;
     if cursor < chars.len() && chars[cursor] == ':' {
         cursor = skip_whitespace_chars(chars, cursor + 1);
+        has_delimiter = true;
     }
     if cursor < chars.len() && chars[cursor] == '#' {
         cursor += 1;
+        has_delimiter = true;
     }
-    parse_schedule_id_digits(chars, cursor)
+    if !has_delimiter {
+        return None;
+    }
+    parse_positive_schedule_id(chars, cursor)
 }
 
 fn schedule_chain_separator_end(chars: &[char], cursor: usize) -> Option<usize> {
@@ -4385,14 +4405,14 @@ fn schedule_chain_separator_end(chars: &[char], cursor: usize) -> Option<usize> 
 
 fn parse_chained_schedule_reference(chars: &[char], start: usize) -> Option<(i64, usize)> {
     let separator_cursor = skip_whitespace_chars(chars, start);
-    let mut cursor = skip_whitespace_chars(
+    let cursor = skip_whitespace_chars(
         chars,
         schedule_chain_separator_end(chars, separator_cursor)?,
     );
-    if cursor < chars.len() && chars[cursor] == '#' {
-        cursor += 1;
+    if cursor >= chars.len() || chars[cursor] != '#' {
+        return None;
     }
-    parse_schedule_id_digits(chars, cursor)
+    parse_positive_schedule_id(chars, cursor + 1)
 }
 
 fn extract_referenced_schedule_ids(text: &str) -> Vec<i64> {
@@ -10089,16 +10109,61 @@ mod tests {
             ("schedule: #68", vec![68]),
             ("schedule:#68", vec![68]),
             ("schedule:68", vec![68]),
+            ("schedule #68", vec![68]),
             ("schedule :#68", vec![68]),
             ("schedules #68", vec![68]),
+            ("일정:#68", vec![68]),
             ("일정: #68", vec![68]),
+            ("일정: 68", vec![68]),
             ("일정 #68 및 #61", vec![68, 61]),
             ("일정 #68와 #61", vec![68, 61]),
             ("일정 #68과 #61", vec![68, 61]),
             ("일정 #68 + #61", vec![68, 61]),
-            ("일정 #68&61", vec![68, 61]),
+            ("일정 #68&61", vec![68]),
             ("업무 #68", Vec::new()),
             ("PR #494", Vec::new()),
+        ] {
+            assert_eq!(
+                super::extract_referenced_schedule_ids(text),
+                expected,
+                "unexpected schedule ids for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn schedule_references_reject_counts_times_and_embedded_keywords() {
+        for text in [
+            "오늘 일정 2건이 아직 미완료",
+            "일정 13:00 배포가 아직 대기 중",
+            "reschedule: 2 items pending",
+            "일정 1건(#68)",
+            "schedule 2 items",
+            "xschedule:#68",
+            "일정 #0",
+            "일정 #68x",
+            "일정 #13:00",
+        ] {
+            assert_eq!(
+                super::extract_referenced_schedule_ids(text),
+                Vec::<i64>::new(),
+                "unexpected schedule ids for {text}"
+            );
+        }
+    }
+
+    #[test]
+    fn chained_schedule_references_require_hash_prefixed_ids() {
+        for (text, expected) in [
+            ("일정 #68, 13:00 예정 건이 아직 pending", vec![68]),
+            ("일정 #68과 2차 배포가 아직 진행 중", vec![68]),
+            ("일정 #68, #61", vec![68, 61]),
+            ("일정 #68/#61", vec![68, 61]),
+            ("일정 #68·#61", vec![68, 61]),
+            ("schedule:#68, #61", vec![68, 61]),
+            ("일정 #68, #0, #61", vec![68]),
+            ("일정 #68, #61x", vec![68]),
+            ("일정 #68&61", vec![68]),
         ] {
             assert_eq!(
                 super::extract_referenced_schedule_ids(text),
