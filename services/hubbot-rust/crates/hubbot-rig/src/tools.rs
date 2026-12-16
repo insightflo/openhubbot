@@ -948,7 +948,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "list_rooms",
-            "현재 채팅방 목록을 조회합니다. 진행 흔적을 찾을 때 업무 목록보다 먼저 사용하세요.",
+            "허브의 활성 채팅방(grp:*·task:*)과 필요 시 타 봇 1:1방(direct:<봇>) 목록을 조회합니다. kind(all/grp/task/direct)와 q로 좁히고, 미참여 방·타 봇 1:1방은 읽기 전용 근거 확인에만 사용합니다.",
             schema_object(
                 json!({
                     "kind": opt_str_schema("방 종류 필터(예: task, grp, direct)"),
@@ -959,7 +959,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "read_room_messages",
-            "특정 방 또는 봇 1:1방의 최근 메시지를 읽습니다.",
+            "특정 방의 최근 대화를 읽습니다. room_id(grp:*·task:*·direct:*·peer:*·all) 또는 봇 id/표시 이름을 주면 그 봇의 1:1방을 읽습니다. 미참여 그룹·업무방과 타 봇 1:1방도 읽기 전용 근거 확인용으로 조회할 수 있습니다.",
             schema_object(
                 json!({
                     "room_id": opt_str_schema("방 ID(grp:*, task:*, direct:*, peer:*, all)"),
@@ -971,7 +971,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "search_messages",
-            "서버 FTS5 인덱스로 전체 메시지를 검색합니다. 진행 흔적·근거 메시지를 찾을 때 사용하세요.",
+            "최근 메시지에서 키워드로 검색합니다. room_id를 주면 그 방 안에서만 찾습니다. 미참여 그룹·업무방과 타 봇 1:1방(direct:<봇>)에서도 읽기 전용 근거 확인용으로 과거 대화·산출물·막힘 언급을 찾을 때 사용하세요.",
             schema_object(
                 json!({
                     "query": str_schema("검색할 텍스트"),

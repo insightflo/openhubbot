@@ -213,6 +213,63 @@ class BotRoomsApiTests(unittest.TestCase):
         self.assertNotIn("grp:alias-sprint", self._room_ids_via("/rooms"))
         self.assertNotIn("grp:alias-sprint", self._room_ids_via("/api/rooms"))
 
+    def test_direct_kind_is_hub_only_and_excludes_hubbot(self) -> None:
+        bot_a = self._register_bot("DirectRoomA", pid=4121)
+        bot_b = self._register_bot("DirectRoomB", pid=4122)
+
+        # Backward compatibility: no-arg room listing is still the chat_rooms
+        # projection only, never direct-message discovery.
+        self.assertEqual(self._rooms_via("/api/rooms"), [])
+        self.assertEqual(self._rooms_via("/rooms"), [])
+
+        for from_id, to_id, room_id, text in (
+            (bot_b, bot_a, f"direct:{bot_a}", "worker direct progress"),
+            (bot_a, bot_b, f"direct:{bot_b}", "other worker direct progress"),
+            (bot_a, "hubbot", "direct:hubbot", "hubbot operating dm"),
+        ):
+            status, created = self._req(
+                "POST",
+                "/api/messages",
+                {"from_id": from_id, "to_id": to_id, "room_id": room_id, "text": text},
+            )
+            self.assertEqual(status, 201, created)
+
+        direct = self._rooms_via("/api/rooms?kind=direct")
+        direct_ids = {room["id"] for room in direct}
+        self.assertEqual(direct_ids, {f"direct:{bot_a}", f"direct:{bot_b}"})
+        self.assertNotIn("direct:hubbot", direct_ids)
+        for room in direct:
+            self.assertFalse(room["bot_relay"])
+            peer_id = room["members"][0]
+            self.assertTrue(room["id"].endswith(peer_id))
+            self.assertEqual(len(room["members"]), 1)
+            self.assertNotIn("message_count", room)
+
+        # q filtering is case-insensitive across id/name, and the /rooms alias
+        # intentionally shares the hub-only direct implementation.
+        filtered = self._rooms_via(f"/api/rooms?kind=direct&q={bot_a.upper()}")
+        self.assertEqual([room["id"] for room in filtered], [f"direct:{bot_a}"])
+        self.assertEqual(
+            {room["id"] for room in self._rooms_via("/rooms?kind=direct")},
+            direct_ids,
+        )
+        self.assertEqual(self._rooms_via("/api/rooms?kind=all"), [])
+
+        # S2: external peer-facing MCP and legacy RPC must keep rejecting direct.
+        peer = self._register_bot("DirectMcpPeer", pid=4123)
+        _, _, mcp_res = self._mcp_call(
+            peer,
+            {"jsonrpc": "2.0", "id": 91, "method": "tools/call",
+             "params": {"name": "list_rooms", "arguments": {"kind": "direct"}}},
+        )
+        self.assertTrue(mcp_res["result"]["isError"], mcp_res)
+        mcp_error = json.loads(mcp_res["result"]["content"][0]["text"])
+        self.assertIn("kind must be grp, task, or all", mcp_error["error"])
+
+        status, rpc_error = self._req("POST", "/list-rooms", {"kind": "direct"})
+        self.assertEqual(status, 400, rpc_error)
+        self.assertIn("kind must be grp, task, or all", rpc_error["message"])
+
     # --- legacy non-/api bot RPC routes ------------------------------------
     def test_legacy_list_create_and_update_room_rpc(self) -> None:
         bot_a = self._register_bot("RpcRoomA", pid=4111)

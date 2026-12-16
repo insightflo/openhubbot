@@ -31,10 +31,10 @@ OPS_PATH = REPO_ROOT / "hubbot_ops.ts"
 TOKEN = "test-hubbot-ops-token"
 
 # The broker idempotently auto-seeds the public default operating guidelines once
-# at startup (`hub_settings.hubbot_default_guidelines_seeded_v4`).
-# v4 = the 11 v3 guidelines + 2 Executive Secretary guidelines (user timezone &
-# tone, secretary action boundary).
-SEEDED_DEFAULT_GUIDELINE_COUNT = 13
+# at startup (`hub_settings.hubbot_default_guidelines_seeded_v5`).
+# v5 = 16 portable Rust/TS rules + cross-room read scope + service-style
+# intake/checkpoint rule. Legacy rows on upgraded hubs are never mutated.
+SEEDED_DEFAULT_GUIDELINE_COUNT = 18
 
 MOCK_CLI_STATUS_JSON = json.dumps(
     {

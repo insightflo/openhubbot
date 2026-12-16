@@ -55,6 +55,8 @@ pub struct BrokerContext {
     #[serde(default)]
     pub rooms: Vec<Value>,
     #[serde(default)]
+    pub direct_rooms: Vec<Value>,
+    #[serde(default)]
     pub memories: Vec<Value>,
     #[serde(default)]
     pub skills: Vec<Value>,
@@ -89,6 +91,7 @@ struct RawBrokerContext {
     tasks: Vec<Value>,
     schedules: Vec<Value>,
     rooms: Vec<Value>,
+    direct_rooms: Vec<Value>,
     memories: Vec<Value>,
     skills: Vec<Value>,
     routines: Vec<Value>,
@@ -136,6 +139,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             tasks: raw.tasks,
             schedules: raw.schedules,
             rooms: raw.rooms,
+            direct_rooms: raw.direct_rooms,
             memories: raw.memories,
             skills: raw.skills,
             routines: raw.routines,
@@ -160,6 +164,7 @@ impl Default for BrokerContext {
             tasks: Vec::new(),
             schedules: Vec::new(),
             rooms: Vec::new(),
+            direct_rooms: Vec::new(),
             memories: Vec::new(),
             skills: Vec::new(),
             routines: Vec::new(),

@@ -541,8 +541,16 @@ class InternalContextDietTests(MightyOpsTestCase):
         for task in fixture["open_tasks"]:
             self.assertIn(task["room_id"], room_ids)
 
-        # Additive keys present with sane shapes.
+        # Additive keys present with sane shapes. Cross-room discovery is a
+        # compact metadata-only summary and never includes direct:hubbot or text.
         self.assertEqual(context["pending_approvals"], [])
+        direct_rooms = context["direct_rooms"]
+        self.assertLessEqual(len(direct_rooms), 20)
+        self.assertEqual({room["id"] for room in direct_rooms}, {f"direct:{fixture['bot']}"})
+        for room in direct_rooms:
+            self.assertEqual(set(room.keys()), {"id", "peer_id", "name", "updated_at"})
+            self.assertNotIn("text", room)
+            self.assertNotEqual(room["id"], "direct:hubbot")
         self.assertEqual(set(context["hub_settings"].keys()), HUB_SETTINGS_KEYS)
         self.assertFalse(context["hub_settings"]["auto_task_enabled"])
         self.assertFalse(context["hub_settings"]["auto_split_task_enabled"])
@@ -862,11 +870,13 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertEqual(status, 200, context)
 
         payload_bytes = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        print(f"loaded-hub internal/context payload_bytes={payload_bytes}")
         self.assertLess(payload_bytes, 50_000, f"internal/context bloated: {payload_bytes}B")
         self.assertLess(payload_bytes, 65_536)
 
         # Gate-1 #1: empty top-level arrays remain present.
         self.assertEqual(context["pending_approvals"], [])
+        self.assertEqual(context["direct_rooms"], [])
 
         # Gate-1 #4: peers drop managed/is_host_container, keep numeric counters,
         # omit null/empty optional string fields, and clip summary <= 80.

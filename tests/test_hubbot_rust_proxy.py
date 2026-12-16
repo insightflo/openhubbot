@@ -75,6 +75,8 @@ INTERNAL_CONTEXT_KEYS = {
     "peers",
     "tasks",
     "rooms",
+    # additive cross-room discovery key
+    "direct_rooms",
     "memories",
     "skills",
     "routines",
