@@ -326,6 +326,7 @@ export const HUBBOT_CORE_OPS_PRINCIPLES: readonly string[] = [
   "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
   "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
   "음성 통화 중에는 마크다운 없이 1~3문장의 짧은 구어체로 답한다.",
+  "대화·계획·일정 판단 전 [확정 결정 · 공유 진척 (SSOT · 재질문 금지)]을 최우선 확인하고, 확정(decided)·완료(done)·중단/포기(dropped)로 기록된 사안은 절대 되묻거나 폐기된 구 계획으로 되돌리지 마라.",
 ];
 
 /** Always-embedded public `peers-bridge` ops knowledge block for the LLM prompt. */
@@ -643,7 +644,10 @@ export interface HubBotHistoryMessage {
   created_at: string;
 }
 
+export interface HubBotSharedStateSummary { id?: number | string; topic?: string; bot_id?: string; bot_alias?: string; status?: string; summary?: string; next_action?: string; needs_ceo_decision?: boolean | number; schedule_id?: number | null; updated_at?: string; }
+
 export interface HubBotHost {
+  listSharedStates?(): HubBotSharedStateSummary[];
   listPeers(): HubBotPeerView[];
   listTasks(): HubBotTaskInfo[];
   listPendingApprovals(limit?: number): HubBotApprovalInfo[];
@@ -1363,6 +1367,7 @@ export interface HubBotSystemPromptInput {
   skillSection?: string;
   systemPromptExtra?: string;
   currentTime?: { formatted: string; timezone: string };
+  sharedStates?: readonly HubBotSharedStateSummary[];
 }
 
 /**
@@ -1414,6 +1419,7 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
     buildHubBotCoreOpsPrompt(),
     "",
     buildDefaultOperatingGuidelinesPrompt(),
+    ...(input.sharedStates?.length ? ["", formatSharedStatesContextBlock(input.sharedStates, input.currentTime?.timezone || "UTC")] : []),
     ...(activeMemories ? ["", activeMemories] : []),
     ...(skillSection ? ["", skillSection] : []),
     "",
@@ -1461,6 +1467,24 @@ export function formatIsoInUserTimeZone(raw: string, tzName = "UTC"): string {
   } catch {
     return raw;
   }
+}
+
+export function formatSharedStatesContextBlock(states: readonly HubBotSharedStateSummary[], tzName = "UTC"): string {
+  if (!states.length) return "";
+  const priority: Record<string, number> = { decided: 0, blocked: 1, in_progress: 2, done: 3, dropped: 4 };
+  const idNumber = (id: number | string | undefined): number => typeof id === "number" ? id : Number(id ?? 0) || 0;
+  const statusKo: Record<string, string> = { decided: "확정", blocked: "막힘", in_progress: "진행중", done: "완료", dropped: "중단/포기" };
+  const rows = [...states].sort((a, b) => (priority[a.status ?? ""] ?? 5) - (priority[b.status ?? ""] ?? 5)
+    || (Date.parse(b.updated_at ?? "") || 0) - (Date.parse(a.updated_at ?? "") || 0)
+    || idNumber(b.id) - idNumber(a.id)).slice(0, 12);
+  return ["[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]", ...rows.map((state) => {
+    const clean = (value?: string, max = 100) => clip(redactSecrets(value ?? ""), max);
+    const topic = clean(state.topic, 60), summary = clean(state.summary, 160), next = clean(state.next_action, 100);
+    const label = state.bot_alias || state.bot_id || "";
+    const needs = state.needs_ceo_decision === true || (typeof state.needs_ceo_decision === "number" && state.needs_ceo_decision !== 0);
+    const ts = state.updated_at ? formatIsoInUserTimeZone(state.updated_at, tzName) : "";
+    return `- [#${state.id ?? ""}][${statusKo[state.status ?? ""] ?? state.status ?? ""}][${label}] ${topic}: ${summary}${next ? ` | 다음: ${next}` : ""}${needs ? " [CEO 결정 필요]" : ""}${ts ? ` (${ts})` : ""}`;
+  })].join("\n");
 }
 
 export function formatDueAtLabel(dueAt: string | null | undefined, now = Date.now(), tzName?: string): string {
@@ -3371,7 +3395,7 @@ export class HubBotEngine {
     ];
   }
 
-  private buildRoutineSystemPrompt(routine: HubBotRoutinePublic): string {
+  private buildRoutineSystemPrompt(routine: HubBotRoutinePublic, tzName = "UTC"): string {
     const notifyPolicy = routine.notify_policy;
     const allowOutreach = routine.allow_bot_outreach ? "허용" : "금지";
     let activeMemories = "";
@@ -3380,6 +3404,9 @@ export class HubBotEngine {
     } catch {
       activeMemories = "";
     }
+    let sharedStates: HubBotSharedStateSummary[] = [];
+    try { sharedStates = this.host.listSharedStates?.() ?? []; } catch { sharedStates = []; }
+    const sharedStatesBlock = formatSharedStatesContextBlock(sharedStates, tzName);
     return [
       "당신은 peers 브릿지 허브의 내장 운영 비서 '허브봇'입니다.",
       "지금은 사용자 채팅이 아니라 예약된 자동 루틴 실행입니다. 짧고 실행 중심적인 한국어 보고를 작성하세요.",
@@ -3390,6 +3417,7 @@ export class HubBotEngine {
       `• 최근 실행 요약: ${routine.last_summary ? clip(routine.last_summary, 400) : "없음"}`,
       "",
       buildHubBotCoreOpsPrompt(),
+      ...(sharedStatesBlock ? ["", sharedStatesBlock] : []),
       ...(activeMemories ? ["", activeMemories] : []),
       "",
       "[허용되는 도구]",
@@ -3481,7 +3509,7 @@ export class HubBotEngine {
     ]);
     const tools = HUBBOT_TOOLS.filter((tool) => allowedTools.has(tool.name));
     const messages: HubBotLLMMessage[] = [
-      { role: "system", content: this.buildRoutineSystemPrompt(routine) },
+      { role: "system", content: this.buildRoutineSystemPrompt(routine, tzName) },
       { role: "user", content: this.buildRoutineUserMessage(routine, tzName) },
     ];
     const actions: string[] = [];
@@ -5128,6 +5156,8 @@ export class HubBotEngine {
     } catch {
       activeMemories = "";
     }
+    let sharedStates: HubBotSharedStateSummary[] = [];
+    try { sharedStates = this.host.listSharedStates?.() ?? []; } catch { sharedStates = []; }
     return buildHubBotSystemPrompt({
       voiceCall,
       fleetSummary: this.fleetSummaryLine(),
@@ -5137,6 +5167,7 @@ export class HubBotEngine {
       skillSection,
       systemPromptExtra: config.system_prompt_extra,
       currentTime: buildHubBotCurrentTimeContext(resolveHubBotUserTimeZone(config.user_timezone)),
+      sharedStates,
     });
   }
 
