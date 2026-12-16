@@ -9,6 +9,7 @@ use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
 use crate::jobs::WorkingPlanStep;
 use crate::llm::LlmToolDef;
 use chrono::{DateTime, Utc};
+use chrono_tz::Tz;
 use hubbot_policy_core::{
     ACTION_APPROVAL, ACTION_PEER_INFRA, ACTION_READ, ACTION_ROOM_OR_ROUTINE, ACTION_SAFE_OUTREACH,
     ACTION_TASK_MUTATION, DECISION_ALLOW, DECISION_DENY, TARGET_AGENT_BOT, TARGET_HOST,
@@ -3023,10 +3024,34 @@ pub fn action_summary_with_context(
         }
         _ => {}
     }
-    action_summary_plain(action, peers.as_deref().unwrap_or(&[]))
+    let user_tz = ctx.and_then(BrokerContext::effective_user_timezone);
+    action_summary_plain(action, peers.as_deref().unwrap_or(&[]), user_tz.as_deref())
 }
 
-fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
+pub(crate) fn format_iso_in_user_tz(raw: &str, tz_name: &str) -> String {
+    let Ok(parsed) = DateTime::parse_from_rfc3339(raw) else {
+        return raw.to_owned();
+    };
+    let timezone = tz_name.parse::<Tz>().unwrap_or(chrono_tz::UTC);
+    let local = parsed.with_timezone(&timezone);
+    if tz_name == "Asia/Seoul" {
+        local.format("%Y-%m-%d %H:%M KST").to_string()
+    } else if timezone == chrono_tz::UTC {
+        local.format("%Y-%m-%d %H:%M UTC").to_string()
+    } else {
+        format!(
+            "{} (UTC{})",
+            local.format("%Y-%m-%d %H:%M"),
+            local.format("%:z")
+        )
+    }
+}
+
+fn action_summary_plain(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    user_tz: Option<&str>,
+) -> String {
     match action {
         HubBotAction::ListPeers => "피어 상태를 조회합니다".to_owned(),
         HubBotAction::ListRooms { .. } => "채팅방 목록을 조회합니다".to_owned(),
@@ -3112,7 +3137,10 @@ fn action_summary_plain(action: &HubBotAction, peers: &[PeerInfo]) -> String {
                 peer_label_for(bot_id, peers)
             );
             if let Some(due_at) = due_at.as_deref().filter(|value| !value.trim().is_empty()) {
-                summary.push_str(&format!(" (마감 {due_at})"));
+                let display_due = user_tz
+                    .map(|tz| format_iso_in_user_tz(due_at, tz))
+                    .unwrap_or_else(|| due_at.to_owned());
+                summary.push_str(&format!(" (마감 {display_due})"));
             }
             summary
         }
@@ -3351,7 +3379,7 @@ pub fn action_preview_lines_with_context(
     let lines = vec![action_summary_with_context(action, peers, ctx)];
     match ctx {
         Some(ctx) => action_preview_lines_with_room_context(action, peers, ctx, lines),
-        None => action_preview_lines_plain(action, peers, lines),
+        None => action_preview_lines_plain(action, peers, lines, None),
     }
 }
 
@@ -3496,7 +3524,10 @@ fn action_preview_lines_with_room_context(
             }
         }
         HubBotAction::DeleteRoom { .. } => {}
-        _ => return action_preview_lines_plain(action, peers, lines),
+        _ => {
+            let user_tz = ctx.effective_user_timezone();
+            return action_preview_lines_plain(action, peers, lines, user_tz.as_deref());
+        }
     }
     lines
 }
@@ -3505,6 +3536,7 @@ fn action_preview_lines_plain(
     action: &HubBotAction,
     peers: &[PeerInfo],
     mut lines: Vec<String>,
+    user_tz: Option<&str>,
 ) -> Vec<String> {
     match action {
         HubBotAction::SendMessageToBot { bot_id, .. } => {
@@ -3540,14 +3572,14 @@ fn action_preview_lines_plain(
                 lines.push(format!("우선순위: {priority}"));
             }
             if let Some(due_at) = due_at {
-                lines.push(format!(
-                    "마감: {}",
-                    if due_at.trim().is_empty() {
-                        "해제"
-                    } else {
-                        due_at
-                    }
-                ));
+                let display_due = if due_at.trim().is_empty() {
+                    "해제".to_owned()
+                } else {
+                    user_tz
+                        .map(|tz| format_iso_in_user_tz(due_at, tz))
+                        .unwrap_or_else(|| due_at.clone())
+                };
+                lines.push(format!("마감: {display_due}"));
             }
             if let Some(assignees) = assignees {
                 lines.push(format!("담당: {}", joined_labels(assignees, peers)));
@@ -3717,7 +3749,10 @@ fn action_preview_lines_plain(
             lines.push(format!("주제: {}", clip_chars(theme, 80)));
             lines.push(format!("할 일: {}", clip_chars(title, 100)));
             lines.push(format!("이유: {}", clip_chars(why, 120)));
-            lines.push(format!("예정 시각: {scheduled_at}"));
+            let display_scheduled = user_tz
+                .map(|tz| format_iso_in_user_tz(scheduled_at, tz))
+                .unwrap_or_else(|| scheduled_at.clone());
+            lines.push(format!("예정 시각: {display_scheduled}"));
             if let Some(duration_min) = duration_min {
                 lines.push(format!("예상 소요: {duration_min}분"));
             }
@@ -3751,7 +3786,10 @@ fn action_preview_lines_plain(
             lines.push(format!("일정: #{id}"));
             lines.push(format!("상태: {status}"));
             if let Some(scheduled_at) = scheduled_at {
-                lines.push(format!("예정 시각: {scheduled_at}"));
+                let display_scheduled = user_tz
+                    .map(|tz| format_iso_in_user_tz(scheduled_at, tz))
+                    .unwrap_or_else(|| scheduled_at.clone());
+                lines.push(format!("예정 시각: {display_scheduled}"));
             }
             if let Some(defer_reason) = defer_reason {
                 lines.push(format!("이연·보류 사유: {}", clip_chars(defer_reason, 120)));
@@ -10398,5 +10436,95 @@ mod tests {
         assert!(routine_tool_allowed("list_tasks", false));
         assert!(!routine_tool_allowed("send_message_to_bot", false));
         assert!(routine_tool_allowed("send_message_to_bot", true));
+    }
+
+    #[test]
+    fn action_summary_and_preview_localize_timestamps_only_with_context() {
+        let peers = vec![PeerInfo {
+            id: "openbot-mac-1".to_owned(),
+            alias: Some("맥대표".to_owned()),
+            kind: Some("agent".to_owned()),
+            status: Some("online".to_owned()),
+            ..PeerInfo::default()
+        }];
+        let ctx = BrokerContext {
+            user_timezone: "Asia/Seoul".to_owned(),
+            peers: vec![json!({
+                "id": "openbot-mac-1",
+                "alias": "맥대표",
+                "kind": "agent",
+                "status": "online"
+            })],
+            ..BrokerContext::default()
+        };
+
+        let iso = "2026-12-16T00:22:20Z".to_owned();
+        let create_task = HubBotAction::CreateAndAssignTask {
+            title: "오전 점검".to_owned(),
+            bot_id: "openbot-mac-1".to_owned(),
+            description: None,
+            due_at: Some(iso.clone()),
+        };
+        assert!(
+            action_summary_with_context(&create_task, &peers, None).contains(&iso),
+            "context-less summary must keep raw ISO"
+        );
+        assert!(
+            action_summary_with_context(&create_task, &peers, Some(&ctx))
+                .contains("2026-12-16 09:22 KST"),
+            "context-aware summary must localize to KST"
+        );
+
+        let update_task = HubBotAction::UpdateTask {
+            task_id: 7,
+            title: None,
+            status: None,
+            priority: None,
+            due_at: Some(iso.clone()),
+            assignees: None,
+            latest_update: None,
+        };
+        let plain_update = action_preview_lines_with_context(&update_task, &peers, None).join("\n");
+        let kst_update =
+            action_preview_lines_with_context(&update_task, &peers, Some(&ctx)).join("\n");
+        assert!(plain_update.contains(&iso));
+        assert!(kst_update.contains("2026-12-16 09:22 KST"));
+
+        let upsert_schedule = HubBotAction::UpsertBotSchedule {
+            id: None,
+            bot_id: "openbot-mac-1".to_owned(),
+            theme: "배포".to_owned(),
+            title: "오전 점검".to_owned(),
+            why: "일정 확인".to_owned(),
+            scheduled_at: iso.clone(),
+            duration_min: Some(30),
+            status: None,
+            details: None,
+            task_id: None,
+            room_id: None,
+            deferred_from: None,
+            defer_reason: None,
+        };
+        let plain_sched =
+            action_preview_lines_with_context(&upsert_schedule, &peers, None).join("\n");
+        let kst_sched =
+            action_preview_lines_with_context(&upsert_schedule, &peers, Some(&ctx)).join("\n");
+        assert!(plain_sched.contains(&iso));
+        assert!(kst_sched.contains("2026-12-16 09:22 KST"));
+
+        let update_status = HubBotAction::UpdateBotScheduleStatus {
+            id: 12,
+            status: "deferred".to_owned(),
+            scheduled_at: Some(iso.clone()),
+            defer_reason: None,
+            details: None,
+            why: None,
+        };
+        let plain_status =
+            action_preview_lines_with_context(&update_status, &peers, None).join("\n");
+        let kst_status =
+            action_preview_lines_with_context(&update_status, &peers, Some(&ctx)).join("\n");
+        assert!(plain_status.contains(&iso));
+        assert!(kst_status.contains("2026-12-16 09:22 KST"));
     }
 }
