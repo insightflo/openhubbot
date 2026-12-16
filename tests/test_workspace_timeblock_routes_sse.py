@@ -1087,7 +1087,7 @@ def _chrome_process_env() -> dict[str, str]:
             socket_path = dbus[len("unix:path="):].split(",", 1)[0]
             valid = os.path.exists(socket_path)
     if platform.system().lower() == "linux":
-        env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+        env["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/dev/null"
     elif dbus and not valid:
         env.pop("DBUS_SESSION_BUS_ADDRESS", None)
     return env
@@ -1244,7 +1244,7 @@ class ChromeHarness:
   localStorage.setItem('peers_bridge.reducedMotion','1');
   localStorage.setItem('peers_bridge.token', %s);
  } catch {}
- window.__esStats = {constructed:0, opens:0, errors:0, urls:[], instances:[], lastSeq:-1, lastEventType:''};
+ window.__esStats = {constructed:0, opens:0, errors:0, urls:[], instances:[], lastSeq:-1, lastEventType:'', events:[]};
  window.__chimeCount = 0;
  try {
   const NativeEventSource = window.EventSource;
@@ -1261,7 +1261,12 @@ class ChromeHarness:
     const observingListener = event => {
      const seq = Number(event && event.lastEventId);
      if (Number.isSafeInteger(seq) && seq >= 0) window.__esStats.lastSeq = Math.max(window.__esStats.lastSeq, seq);
-     window.__esStats.lastEventType = String(event && event.type || '');
+     const eventType = String(event && event.type || '');
+     window.__esStats.lastEventType = eventType;
+     const entry = {type:eventType, seq:Number.isSafeInteger(seq) ? seq : -1};
+     if (eventType === 'message') entry.data = String(event && event.data || '');
+     window.__esStats.events.push(entry);
+     if (window.__esStats.events.length > 300) window.__esStats.events.shift();
      if (typeof listener === 'function') return listener.call(this, event);
      if (listener && typeof listener.handleEvent === 'function') return listener.handleEvent(event);
      return undefined;
@@ -1471,6 +1476,8 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             ChromeHarness.wait_js(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].some(row => row.textContent.includes('delta-live-once-probe'))", timeout=5, description="real incoming message flow row")
             self.assertEqual(int(ChromeHarness.cdp.evaluate(session_id, "window.__chimeCount", timeout=5)), 1, "one live message must produce exactly one chime")
 
+            settled_seq = int(self.settle_delta_publication().get("event_seq") or 0)
+            ChromeHarness.wait_js(session_id, "window.__esStats.lastSeq >= %d" % settled_seq, timeout=5, description="first delta publication settled")
             live_seq = int(ChromeHarness.cdp.evaluate(session_id, "window.__esStats.lastSeq", timeout=5))
             self.assertGreaterEqual(live_seq, 0)
             replay_probe = {
@@ -1513,6 +1520,15 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             duplicate_rows = int(ChromeHarness.cdp.evaluate(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].filter(row => row.textContent.includes('dup-mutation-no-fire')).length", timeout=5))
             self.assertEqual(duplicate_rows, 1, "the same mutation_id must not produce a second live flow row")
 
+            ChromeHarness.close_page(context_id, target_id)
+            context_id = target_id = session_id = None
+            context_id, target_id, session_id = self.boot_dashboard(
+                "#board",
+                width=1280,
+                extra_prenav="try { localStorage.setItem('peers_bridge.soundAlert','1'); } catch {}",
+            )
+            ChromeHarness.wait_js(session_id, "window.__esStats.urls.some(url => url.includes('mode=delta'))", timeout=8, description="delta EventSource reboot")
+
             ChromeHarness.cdp.evaluate(session_id, "document.getElementById('openMessenger').click(); true", timeout=5)
             ChromeHarness.wait_js(session_id, "document.getElementById('messengerDialog') && document.getElementById('messengerDialog').open", timeout=5, description="messenger open")
             status, heartbeat = self.request("POST", "/heartbeat", {"id": bot_b, "backend_status": "degraded", "backend_error": "forced delivery failure probe"})
@@ -1544,9 +1560,15 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             pause_state = ChromeHarness.cdp.evaluate(session_id, "document.getElementById('pause').click(); ({pressed:document.getElementById('pause').getAttribute('aria-pressed'), noticeHidden:document.getElementById('pauseNotice').hidden, appPaused:document.getElementById('app').classList.contains('paused')})", timeout=5)
             self.assertEqual(pause_state, {"pressed": "true", "noticeHidden": False, "appPaused": True})
             paused_text = "paused-delta-message-probe"
+            pre_pause_seq = int(self.snapshot().get("event_seq") or 0)
             paused_msg = self.send_message("dashboard", paused_text, from_id=bot_a, room_id=f"direct:{bot_a}")
             self.assertTrue(paused_msg.get("ok"), paused_msg)
-            time.sleep(0.45)
+            ChromeHarness.wait_js(
+                session_id,
+                "window.__esStats.lastSeq >= %d && window.__esStats.events.some(item => item.type === 'message' && item.seq >= %d && String(item.data || '').includes(%s))" % (pre_pause_seq + 1, pre_pause_seq + 1, json.dumps(paused_text)),
+                timeout=5,
+                description="paused delta message arrival",
+            )
             paused_rows = int(ChromeHarness.cdp.evaluate(session_id, "[...document.querySelectorAll('#liveFlowList .live-flow-row')].filter(row => row.textContent.includes('paused-delta-message-probe')).length", timeout=5))
             self.assertEqual(paused_rows, 0, "paused mode must defer live flow rendering")
             ChromeHarness.cdp.evaluate(session_id, "document.getElementById('pause').click(); true", timeout=5)
@@ -1607,12 +1629,10 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             status, newer90 = self.patch_schedule(sched["id"], {"duration_min": 90, "expected_version": newer75["schedule"]["version"]})
             self.assertEqual(status, 200, newer90)
             self.assertGreater(newer90["schedule"]["version"], newer75["schedule"]["version"])
-            expected_end = (start + timedelta(minutes=90)).astimezone().strftime("%H:%M")
-            # The dashboard is explicitly emulated to Asia/Seoul; format the expected end there.
-            expected_end = (start + timedelta(minutes=90)).timestamp()
-            expected_end = datetime.fromtimestamp(expected_end, timezone.utc).astimezone().strftime("%H:%M")
-            # Prefer the browser's own Asia/Seoul formatting contract rather than host-local time.
-            expected_end = ChromeHarness.cdp.evaluate(session_id, "new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Seoul',hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(%d))" % int((start + timedelta(minutes=90)).timestamp() * 1000), timeout=5)
+            status, schedules_payload = self.request("GET", "/api/schedules")
+            self.assertEqual(status, 200, schedules_payload)
+            schedule_timezone = str(schedules_payload.get("timezone") or "UTC")
+            expected_end = ChromeHarness.cdp.evaluate(session_id, "new Intl.DateTimeFormat('en-GB',{timeZone:%s,hour:'2-digit',minute:'2-digit',hourCycle:'h23'}).format(new Date(%d))" % (json.dumps(schedule_timezone), int((start + timedelta(minutes=90)).timestamp() * 1000)), timeout=5)
             ChromeHarness.wait_js(session_id, "(() => { const card = %s; return !!card && card.title.includes(%s); })()" % (card_expr, json.dumps(str(expected_end))), timeout=10, description="newer schedule delta rendered in card")
 
             html = DASHBOARD_PATH.read_text(encoding="utf-8")
