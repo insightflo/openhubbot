@@ -3001,7 +3001,12 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 #schedSearchInput{width:190px}
 .sched-active-toggle{display:inline-flex;align-items:center;gap:6px;padding:6px 10px;white-space:nowrap;font-variant-numeric:tabular-nums;background:var(--sched-surface-soft);border-color:var(--sched-border);color:var(--sched-text)}
 .sched-active-toggle[aria-pressed="true"]{background:var(--klic-selected);border-color:var(--sched-accent);color:var(--sched-accent);font-weight:700}
-.schedule-body{position:relative;flex:1;min-height:0;display:flex;overflow:hidden;background:var(--sched-surface)}
+.sched-ledger-strip{flex-shrink:0;min-width:0;max-height:min(32dvh,240px);overflow-y:auto;padding:6px 12px;border-bottom:1px solid var(--border);background:var(--surface);color:var(--text)}
+.sched-ledger-head,.sched-ledger-title-row,.sched-ledger-tools,.sched-ledger-actions{display:flex;align-items:center;gap:7px;min-width:0}
+.sched-ledger-head{justify-content:space-between;flex-wrap:wrap}.sched-ledger-title-row h2{margin:0;font-size:13px;font-weight:750}.sched-ledger-count,.sched-ledger-ceo-badge{font-size:10px;font-weight:750;font-variant-numeric:tabular-nums;border:1px solid var(--border);border-radius:999px;padding:2px 7px}.sched-ledger-ceo-badge{color:var(--sched-status-hold-ink)}
+.sched-ledger-tools{flex:1 1 auto;justify-content:flex-end;flex-wrap:wrap}.sched-ledger-filters{display:flex;flex-wrap:wrap;gap:4px;min-width:0}.sched-ledger-filters button,.sched-ledger-actions button,.sched-ledger-card button,.sched-ledger-form button{border:1px solid var(--border);border-radius:999px;background:var(--bg);color:var(--text);font:inherit;font-size:10px;padding:4px 8px;cursor:pointer}.sched-ledger-filters button[aria-pressed="true"]{border-color:var(--sched-accent);color:var(--sched-accent);font-weight:750}.sched-ledger-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:6px;margin-top:6px;max-height:180px;overflow-y:auto;min-width:0}.sched-ledger-card{min-width:0;padding:7px 9px;border:1px solid var(--border);border-radius:9px;background:var(--bg);font-size:11px;overflow-wrap:anywhere}.sched-ledger-card-top,.sched-ledger-card-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px;color:var(--muted);font-size:10px}.sched-ledger-card h3{margin:3px 0;font-size:12px;overflow-wrap:anywhere}.sched-ledger-card p{margin:2px 0;line-height:1.35;overflow-wrap:anywhere}.sched-ledger-card .summary{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.sched-ledger-card time{font-variant-numeric:tabular-nums}.sched-ledger-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:6px;padding:8px;border:1px solid var(--border);border-radius:9px}.sched-ledger-form label{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:10px;color:var(--muted)}.sched-ledger-form input,.sched-ledger-form select,.sched-ledger-form textarea{box-sizing:border-box;max-width:100%;width:100%;min-width:0;padding:5px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font:inherit}.sched-ledger-form .wide{grid-column:span 2}.sched-ledger-form textarea{min-height:48px;resize:vertical}.sched-ledger-form .sched-ledger-check{flex-direction:row;align-items:center}.sched-ledger-form .sched-ledger-error{grid-column:1/-1;margin:0;color:var(--sched-status-hold-ink)}
+@media(max-width:760px){.sched-ledger-strip{padding:5px 8px}.sched-ledger-list{max-height:132px}.sched-ledger-form{grid-template-columns:repeat(2,minmax(0,1fr))}.sched-ledger-form .wide{grid-column:1/-1}.sched-ledger-tools{justify-content:flex-start}.schedule-body{min-height:180px}}
+.schedule-body{position:relative;flex:1;min-height:180px;display:flex;overflow:hidden;background:var(--sched-surface)}
 .sched-timeline-scroll{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;touch-action:pan-x pan-y;cursor:grab}
 .sched-timeline-scroll.is-panning{cursor:grabbing;user-select:none;-webkit-user-select:none}
 .sched-timeline-scroll.is-panning .sched-card{cursor:grabbing}
@@ -3726,6 +3731,22 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <p id="schedUnscheduledHint">업무를 끌어다 놓거나 선택한 뒤 시간 칸을 눌러 일정을 만드세요.</p>
    </div>
    <div id="schedUnscheduledList" class="sched-unscheduled-list" role="list" aria-label="일정 없는 업무 목록"></div>
+  </div>
+  <div id="schedLedgerStrip" class="sched-ledger-strip" role="region" aria-labelledby="schedLedgerTitle">
+   <div class="sched-ledger-head">
+    <div class="sched-ledger-title-row"><h2 id="schedLedgerTitle">확정 결정 · 공용 진척</h2><span id="schedLedgerCount" class="sched-ledger-count">0</span><span id="schedLedgerCeoBadge" class="sched-ledger-ceo-badge" hidden>CEO 결정 0</span></div>
+    <div class="sched-ledger-tools"><div class="sched-ledger-filters" role="group" aria-label="공유 진척 필터"><button type="button" data-sched-ledger-filter="active" aria-pressed="true">진행·확정</button><button type="button" data-sched-ledger-filter="in_progress" aria-pressed="false">진행중</button><button type="button" data-sched-ledger-filter="decided" aria-pressed="false">확정</button><button type="button" data-sched-ledger-filter="blocked" aria-pressed="false">막힘</button><button type="button" data-sched-ledger-filter="ceo" aria-pressed="false">CEO결정</button><button type="button" data-sched-ledger-filter="done" aria-pressed="false">완료</button><button type="button" data-sched-ledger-filter="all" aria-pressed="false">전체</button></div><div class="sched-ledger-actions"><button type="button" id="schedLedgerAddBtn">+ 기록</button><button type="button" id="schedLedgerToggleBtn" aria-expanded="false" aria-controls="schedLedgerList">펼치기</button></div></div>
+   </div>
+   <form id="schedLedgerForm" class="sched-ledger-form" hidden>
+    <label>주제<input name="topic" required maxlength="200" placeholder="주제"></label>
+    <label>상태<select name="status"><option value="in_progress">진행중</option><option value="decided">확정</option><option value="blocked">막힘</option><option value="done">완료</option><option value="dropped">중단</option></select></label>
+    <label class="wide">요약<textarea name="summary" required maxlength="2000" placeholder="배경과 현재 상황"></textarea></label>
+    <label class="wide">다음 행동<input name="next_action" maxlength="500" placeholder="다음 행동 (선택)"></label>
+    <label class="sched-ledger-check"><input type="checkbox" name="needs_ceo_decision">CEO 결정 필요</label>
+    <label>일정 시각<input type="datetime-local" name="scheduled_at"></label>
+    <button type="submit">저장</button><p class="sched-ledger-error" role="status" aria-live="polite"></p>
+   </form>
+   <div id="schedLedgerList" class="sched-ledger-list" hidden></div>
   </div>
   <div class="schedule-body">
    <div id="schedTimelineScroll" class="sched-timeline-scroll" tabindex="0" aria-label="봇별 일정 시간표">
@@ -18886,7 +18907,7 @@ function renderSharedStates() {
   }
  }
  const list = $('sharedStatesList');
- if (!list) { updateSharedStatesBadge(); return; }
+ if (!list) { updateSharedStatesBadge(); if (typeof renderSchedLedgerStrip === 'function') renderSchedLedgerStrip(); return; }
  list.textContent = '';
  const rows = sharedStatesState.rows.filter(row => {
   if (sharedStatesState.filter === 'needs_ceo') return Boolean(row && row.needs_ceo_decision);
@@ -18900,6 +18921,7 @@ function renderSharedStates() {
   empty.append(add);
   list.append(empty);
   updateSharedStatesBadge();
+  if (typeof renderSchedLedgerStrip === 'function') renderSchedLedgerStrip();
   return;
  }
  for (const row of rows) {
@@ -18940,6 +18962,7 @@ function renderSharedStates() {
   list.append(card);
  }
  updateSharedStatesBadge();
+ if (typeof renderSchedLedgerStrip === 'function') renderSchedLedgerStrip();
 }
 async function refreshSharedStates() {
  if (sharedStatesState.inFlight) return sharedStatesState.inFlight;
@@ -41900,6 +41923,7 @@ function setScheduleMode(open, pushUrl = true) {
   st.didAutoScrollDay = false;
   renderScheduleView();
   void loadSchedules();
+  void refreshSharedStates();
   if (!st.nowTimer) {
    st.nowTimer = setInterval(() => {
     if (!scheduleOpen) return;
@@ -42160,6 +42184,101 @@ function wireScheduleDashboard() {
 }
 wireScheduleDashboard();
 void dispatchWorkspaceRoute('boot');
+const schedLedgerState = { filter: 'active', expanded: null };
+function schedLedgerExpanded() {
+ if (schedLedgerState.expanded !== null) return schedLedgerState.expanded;
+ try { const saved = localStorage.getItem('schedLedgerExpanded'); if (saved !== null) return saved === '1'; } catch {}
+ return sharedStatesState.rows.some(row => row && !['done','dropped'].includes(String(row.status)));
+}
+function renderSchedLedgerStrip() {
+ const list = $('schedLedgerList'), count = $('schedLedgerCount'), ceoBadge = $('schedLedgerCeoBadge'), toggle = $('schedLedgerToggleBtn');
+ if (!list || typeof sharedStatesState === 'undefined') return;
+ const heading = $('schedLedgerTitle'); if (heading) heading.textContent = t('확정 결정 · 공용 진척','Decisions · Shared progress');
+ const addButton = $('schedLedgerAddBtn'); if (addButton) addButton.textContent = t('+ 기록','+ Record');
+ const ledgerForm = $('schedLedgerForm');
+ if (ledgerForm) {
+  const names = [['주제','Topic'],['상태','Status'],['요약','Summary'],['다음 행동','Next action'],['CEO 결정 필요','CEO decision needed'],['일정 시각','Schedule time']];
+  ledgerForm.querySelectorAll('label').forEach((label,index) => { const pair = names[index], node = label.firstChild; if (pair && node && node.nodeType === 3) node.textContent = t(pair[0],pair[1]); });
+  const topic = ledgerForm.elements.namedItem('topic'), summary = ledgerForm.elements.namedItem('summary'), next = ledgerForm.elements.namedItem('next_action');
+  if (topic) topic.placeholder = t('주제','Topic'); if (summary) summary.placeholder = t('배경과 현재 상황','Context and current status'); if (next) next.placeholder = t('다음 행동 (선택)','Next action (optional)');
+ }
+ const all = Array.isArray(sharedStatesState.rows) ? sharedStatesState.rows : [];
+ const active = all.filter(row => row && !['done','dropped'].includes(String(row.status)));
+ if (count) count.textContent = String(active.length);
+ const ceoCount = all.filter(row => row && row.needs_ceo_decision).length;
+ if (ceoBadge) { ceoBadge.hidden = ceoCount < 1; ceoBadge.textContent = t('CEO 결정 ' + ceoCount, 'CEO decision ' + ceoCount); }
+ const expanded = schedLedgerExpanded();
+ list.hidden = !expanded;
+ const form = $('schedLedgerForm');
+ if (!expanded && form) form.hidden = true;
+ if (toggle) { toggle.setAttribute('aria-expanded', String(expanded)); toggle.textContent = expanded ? t('접기','Collapse') : t('펼치기','Expand'); }
+ for (const button of document.querySelectorAll('[data-sched-ledger-filter]')) {
+  const id = button.getAttribute('data-sched-ledger-filter');
+  const labels = {active:['진행·확정','Active'],in_progress:['진행중','In progress'],decided:['확정','Decided'],blocked:['막힘','Blocked'],ceo:['CEO결정','CEO decisions'],done:['완료','Done'],all:['전체','All']};
+  const pair = labels[id]; if (pair) button.textContent = t(pair[0], pair[1]);
+  button.setAttribute('aria-pressed', String(schedLedgerState.filter === id));
+ }
+ list.replaceChildren();
+ const rows = all.filter(row => {
+  const status = String(row.status || '');
+  if (schedLedgerState.filter === 'active') return !['done','dropped'].includes(status);
+  if (schedLedgerState.filter === 'ceo') return Boolean(row.needs_ceo_decision);
+  if (schedLedgerState.filter === 'all') return true;
+  return status === schedLedgerState.filter;
+ });
+ for (const row of rows) {
+  const card = document.createElement('article'); card.className = 'sched-ledger-card';
+  const top = document.createElement('div'); top.className = 'sched-ledger-card-top';
+  const statusLabels = {in_progress:['진행중','In progress'],decided:['확정','Decided'],blocked:['막힘','Blocked'],done:['완료','Done'],dropped:['중단','Dropped']};
+  const pair = statusLabels[row.status] || [String(row.status || ''),String(row.status || '')];
+  const badge = document.createElement('span'); badge.textContent = t(pair[0],pair[1]); top.append(badge);
+  const bot = document.createElement('span'); bot.textContent = String(row.bot_alias || row.bot_id || t('공용','Shared')); top.append(bot);
+  if (row.needs_ceo_decision) { const ceo = document.createElement('span'); ceo.textContent = t('CEO 결정','CEO decision'); ceo.className = 'sched-ledger-ceo-badge'; top.append(ceo); }
+  card.append(top);
+  const title = document.createElement('h3'); title.textContent = String(row.topic || ''); card.append(title);
+  const summary = document.createElement('p'); summary.className = 'summary'; summary.textContent = String(row.summary || ''); card.append(summary);
+  if (row.next_action) { const next = document.createElement('p'); next.textContent = t('다음: ','Next: ') + String(row.next_action); card.append(next); }
+  const meta = document.createElement('div'); meta.className = 'sched-ledger-card-meta';
+  const stamp = String(row.updated_at || row.created_at || ''); const parsed = new Date(stamp); const time = document.createElement('time');
+  if (stamp && Number.isFinite(parsed.getTime())) { time.dateTime = parsed.toISOString(); time.textContent = parsed.toLocaleString(lang === 'en' ? 'en-US' : 'ko-KR', {timeZone:'Asia/Seoul',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}); }
+  meta.append(time);
+  if (row.schedule_id != null) { const chip = document.createElement('button'); chip.type = 'button'; chip.textContent = t('#일정 ','#Sched ') + String(row.schedule_id); chip.addEventListener('click', () => void openSchedLedgerSchedule(row.schedule_id, chip)); meta.append(chip); }
+  card.append(meta); list.append(card);
+ }
+}
+async function openSchedLedgerSchedule(id, chipBtn) {
+ if (!scheduleOpen) setScheduleMode(true, false);
+ const st = getScheduleState();
+ const local = (st.schedules || []).find(schedule => String(schedule.id) === String(id));
+ if (local) {
+  const selector = '.sched-card[data-schedule-id="' + CSS.escape(String(id)) + '"], .sched-agenda-card[data-schedule-id="' + CSS.escape(String(id)) + '"]';
+  const card = document.querySelector(selector); if (card) card.scrollIntoView({block:'center',inline:'center'});
+  openScheduleInspector(local, chipBtn); return;
+ }
+ try {
+  const resp = await api('/api/schedules/' + encodeURIComponent(String(id)));
+  if (!resp || !resp.schedule) throw new Error('Schedule not found');
+  upsertScheduleRouteRow(resp.schedule);
+  const date = Date.parse(resp.schedule.scheduled_at); if (Number.isFinite(date)) st.anchorDate = new Date(date);
+  openScheduleInspector(resp.schedule, chipBtn);
+  await loadSchedules({ silent: true });
+ } catch (error) { showToast(t('일정을 열지 못했습니다.','Could not open schedule.'), 'error'); }
+}
+function wireSchedLedgerStrip() {
+ const add = $('schedLedgerAddBtn'), toggle = $('schedLedgerToggleBtn'), form = $('schedLedgerForm');
+ if (add) add.addEventListener('click', () => { if (!schedLedgerExpanded()) { schedLedgerState.expanded = true; try { localStorage.setItem('schedLedgerExpanded','1'); } catch {} renderSchedLedgerStrip(); } if (form) { form.hidden = !form.hidden; if (!form.hidden) form.elements.namedItem('topic').focus(); } });
+ if (toggle) toggle.addEventListener('click', () => { schedLedgerState.expanded = !schedLedgerExpanded(); try { localStorage.setItem('schedLedgerExpanded', schedLedgerState.expanded ? '1' : '0'); } catch {} renderSchedLedgerStrip(); });
+ for (const button of document.querySelectorAll('[data-sched-ledger-filter]')) button.addEventListener('click', () => { schedLedgerState.filter = button.getAttribute('data-sched-ledger-filter') || 'active'; renderSchedLedgerStrip(); });
+ if (form) form.addEventListener('submit', async event => {
+  event.preventDefault(); const values = new FormData(form); const payload = {topic:String(values.get('topic') || '').trim(),status:String(values.get('status') || 'in_progress'),summary:String(values.get('summary') || '').trim(),next_action:String(values.get('next_action') || '').trim() || null,needs_ceo_decision:values.get('needs_ceo_decision') === 'on'};
+  const scheduledAt = String(values.get('scheduled_at') || ''); if (scheduledAt) payload.scheduled_at = new Date(scheduledAt).toISOString();
+  const errorNode = form.querySelector('.sched-ledger-error'); if (errorNode) errorNode.textContent = '';
+  try { await api('/api/shared-states', {method:'POST',body:JSON.stringify(payload)}); form.reset(); form.hidden = true; await Promise.all([refreshSharedStates(),loadSchedules({silent:true})]); }
+  catch (error) { if (errorNode) errorNode.textContent = t('기록을 저장하지 못했습니다.','Could not save record.'); }
+ });
+}
+wireSchedLedgerStrip();
+applyStaticLang();
 // --- Bot Schedule Timeline Dashboard (end) ---
 })();
 </script>
