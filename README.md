@@ -145,7 +145,7 @@ Open **`http://127.0.0.1:7899/dashboard`** (or `/board` for the Task Board). Ver
 ```bash
 TOKEN=$(awk -F= '/^CLAUDE_PEERS_BROKER_AUTH=/{sub(/^Bearer /, "", $2); print $2}' ~/.peers-bridge/hub.env)
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/health
-# → {"status":"ok","version":"0.8.38","peers":0}
+# → {"status":"ok","version":"0.8.39","peers":0}
 
 # Live version check (current hub VERSION + release metadata):
 curl -H "Authorization: Bearer $TOKEN" https://your-broker.example.com/api/version
@@ -698,7 +698,7 @@ Every hub ships with **HubBot**, a built-in operations assistant that works out 
 - **Auto-wakeup engine** (`POST /api/schedules/wakeup-sweep`, messages tagged `[일정 자동 깨우기]`): wakes online idle bots at their scheduled times with cooldown and per-schedule cap guards, tracking `last_wakeup_at` / `wakeup_count`.
 - **HubBot schedule tools** — `list_bot_schedules`, `upsert_bot_schedule`, `update_bot_schedule_status`, `delete_bot_schedule` — so operators can manage the whole fleet's calendar by chatting with HubBot.
 
-**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking and recurring series are available on `main` and slated for **`v0.8.39`**.
+**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking, recurring series, and HubBot cross-room read-only discovery shipped in **`v0.8.39`**.
 
 ---
 
