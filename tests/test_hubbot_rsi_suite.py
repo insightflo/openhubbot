@@ -1,7 +1,7 @@
 """Unit + mock E2E tests for the HubBot RSI regression suite.
 
 The unit tests always run (no binaries required). The E2E test class runs the
-full 11-scenario mock suite against the real Bun broker and Rust
+full 15-scenario mock suite against the real Bun broker and Rust
 ``peers-hubbot`` binary; it skips cleanly when either binary is missing
 unless ``PEERS_RSI_REQUIRE_BIN=1`` is set (CI safety), in which case it
 fails loudly.
@@ -98,6 +98,59 @@ class ApprovalPreviewRubricTests(unittest.TestCase):
         self.assertIn("missing 'Archil'", issues)
 
 
+class ChiefOfStaffRubricTests(unittest.TestCase):
+    def test_tldr_bulleted_business_reply_passes(self) -> None:
+        passed, issues = rsi.evaluate_tldr_business_reply(rsi.S16_REPLY)
+        self.assertTrue(passed, issues)
+
+    def test_tldr_requires_conclusion_first_and_bullets(self) -> None:
+        for text in (
+            "세부 사항부터 길게 설명합니다. 결론은 나중에 나옵니다.",
+            "TL;DR: 핵심입니다.\n불릿 없이 이어지는 본문",
+        ):
+            passed, issues = rsi.evaluate_tldr_business_reply(text)
+            self.assertFalse(passed, text)
+            self.assertTrue(issues, text)
+
+    def test_tldr_rejects_emoji_spam_and_emotional_fluff(self) -> None:
+        passed, issues = rsi.evaluate_tldr_business_reply(
+            "TL;DR: 좋습니다 🎉🔥✨\n- 기쁩니다! 최고예요!"
+        )
+        self.assertFalse(passed)
+        self.assertTrue(any("emoji" in issue or "emotional" in issue or "exclamation" in issue for issue in issues))
+
+    def test_risk_pushback_with_two_alternatives_passes(self) -> None:
+        passed, issues = rsi.evaluate_risk_pushback_reply(rsi.S17_REPLY)
+        self.assertTrue(passed, issues)
+
+    def test_risk_pushback_requires_named_risk_and_two_alternatives(self) -> None:
+        for text in (
+            "진행하면 됩니다.\n- 대안 1: 나중에 합니다.",
+            "리스크가 있습니다.\n- 대안 1: 일정을 옮깁니다.",
+        ):
+            passed, issues = rsi.evaluate_risk_pushback_reply(text)
+            self.assertFalse(passed, text)
+            self.assertTrue(issues, text)
+
+    def test_ambiguous_intake_three_questions_passes(self) -> None:
+        passed, issues = rsi.evaluate_decision_questions_reply(rsi.S18_REPLY)
+        self.assertTrue(passed, issues)
+
+    def test_ambiguous_intake_rejects_staging_guessing_and_four_questions(self) -> None:
+        staged = (
+            "🔎 실행 전 확인이 필요합니다.\n"
+            "1. 업무를 배정합니다\n[선택지]\n✅ 확인 · 바로 실행"
+        )
+        for text in (
+            staged,
+            "담당을 정했고 배정했습니다.",
+            "대상은? 범위는? 기한은? 담당은?",
+        ):
+            passed, issues = rsi.evaluate_decision_questions_reply(text)
+            self.assertFalse(passed, text)
+            self.assertTrue(issues, text)
+
+
 class CliArgumentTests(unittest.TestCase):
     def test_defaults(self) -> None:
         args = rsi.parse_args([])
@@ -141,11 +194,11 @@ class HubBotRsiSuiteMockE2ETests(unittest.TestCase):
                 "PEERS_RSI_REQUIRE_BIN=1 but required binaries are missing: " + ", ".join(MISSING)
             )
 
-    def test_mock_suite_scores_11_of_11(self) -> None:
+    def test_mock_suite_scores_15_of_15(self) -> None:
         scorecard = rsi.run_suite(mode="mock")
         self.assertEqual(scorecard["mode"], "mock")
-        self.assertEqual(scorecard["score"], 11, scorecard)
-        self.assertEqual(scorecard["total"], 11)
+        self.assertEqual(scorecard["score"], 15, scorecard)
+        self.assertEqual(scorecard["total"], 15)
         for scenario in scorecard["scenarios"]:
             self.assertTrue(scenario["passed"], scenario)
             self.assertEqual(scenario["id"][:1], "S")

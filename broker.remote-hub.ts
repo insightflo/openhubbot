@@ -4553,30 +4553,30 @@ const hubBotOps = new HubBotOps(db, hubBotOpsHost);
 const hubBotSkills = new HubBotSkillsManager(db, hubBotSettingStore);
 hubBotOps.setSkillsManager(hubBotSkills);
 
-/** `hub_settings` marker of the one-time startup auto-seed (v5 catalog). */
-const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v5";
+/** `hub_settings` marker of the one-time startup auto-seed (v6 catalog). */
+const HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY = "hubbot_default_guidelines_seeded_v6";
+/** Legacy v5 marker retained so startup can distinguish upgrades from fresh hubs. */
+const LEGACY_V5_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v5";
 
 /**
- * Idempotently seeds the public default operating guidelines. Only missing
- * `default:<id>` guidelines are created: existing user memories are never
- * modified and nothing is ever duplicated.
+ * Idempotently seeds the public default operating guidelines. Startup v5 → v6
+ * migration preserves operator deletions; the explicit on-demand restore path
+ * may recreate missing rows.
  */
-function seedDefaultHubBotGuidelines(): {
+function seedDefaultHubBotGuidelines(options: { preserveMissingV5Defaults?: boolean } = {}): {
   created: SharedMemoryCard[];
+  updated: SharedMemoryCard[];
   skipped: number;
   memories: SharedMemoryCard[];
 } {
-  return hubBotOps.seedDefaultGuidelines(HUBBOT_DEFAULT_GUIDELINES);
+  return hubBotOps.seedDefaultGuidelines(HUBBOT_DEFAULT_GUIDELINES, options);
 }
 
 /**
- * Runs ONCE per hub (guarded by the `hubbot_default_guidelines_seeded_v5`
- * marker) so a freshly created hub boots with the full public guideline set,
- * without ever resurrecting a guideline an operator deleted afterwards.
- *
- * Upgrades are additive-only: `seedDefaultHubBotGuidelines` skips every
- * already-present `default:<id>` guideline (and every title match), so existing
- * memories are never mutated, deactivated or duplicated.
+ * Runs ONCE per hub (guarded by the v6 marker). Fresh/pre-v5 hubs receive the
+ * complete catalog. On a v5 upgrade, untouched default rows are updated in
+ * place but missing defaults are treated as intentional operator deletions and
+ * are not resurrected.
  *
  * `POST /api/hubbot/memories/seed-defaults` (기본 지침 불러오기) stays the
  * explicit on-demand restore path.
@@ -4584,7 +4584,8 @@ function seedDefaultHubBotGuidelines(): {
 function ensureDefaultHubBotGuidelinesSeededOnce(): void {
   try {
     if ((hubBotSettingStore.getSetting(HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY) ?? "") === "1") return;
-    seedDefaultHubBotGuidelines();
+    const upgradingFromV5 = (hubBotSettingStore.getSetting(LEGACY_V5_SEED_MARKER_KEY) ?? "") === "1";
+    seedDefaultHubBotGuidelines({ preserveMissingV5Defaults: upgradingFromV5 });
     hubBotSettingStore.setSetting(HUBBOT_DEFAULT_GUIDELINES_SEEDED_KEY, "1");
   } catch {
     // Auto-seeding must never block broker startup.
@@ -6930,6 +6931,8 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
       ok: true,
       created: result.created,
       created_count: result.created.length,
+      updated: result.updated,
+      updated_count: result.updated.length,
       skipped: result.skipped,
       memories: result.memories,
     });
