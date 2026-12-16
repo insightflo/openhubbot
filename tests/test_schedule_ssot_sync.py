@@ -41,6 +41,9 @@ class ScheduleSsotSyncTests(BotScheduleTestCase):
         self.assertEqual(first["synced_schedule"]["source"], "shared_state")
         self.assertEqual(first["synced_schedule"]["why"], "ship")
         self.assertEqual(first["synced_schedule"]["duration_min"], 90)
+        self.assertRegex(first["synced_schedule"]["details"].splitlines()[-1], r"^\[공용원장 \d{2}/\d{2} \d{2}:\d{2} KST · in_progress\] work / 다음: ship$")
+        retry = self.request("POST", "/api/shared-states", body)[1]["synced_schedule"]
+        self.assertEqual(retry["revision"], first["synced_schedule"]["revision"])
         body["summary"] = "updated"
         body["scheduled_at"] = "2027-02-01T15:00:00Z"  # within the inclusive ±6h natural-key window
         second = self.request("POST", "/api/shared-states", body)[1]
@@ -67,6 +70,44 @@ class ScheduleSsotSyncTests(BotScheduleTestCase):
         self.assertIsNone(ambiguous["state"]["schedule_id"])
         hub = self.request("POST", "/api/shared-states", {"bot_id": "hub", "topic": "one topic", "summary": "no match"})[1]
         self.assertIsNone(hub["state"]["schedule_id"])
+
+    def test_status_only_transition_appends_note_bumps_revision_and_emits_delta(self):
+        bot = self.create_peer("transition-bot")
+        row = self.create_schedule(bot, title="transition", theme="transition")
+        stream = SSEClient(f"{self.base}/api/stream?mode=delta&token={TOKEN}")
+        self.streams.append(stream)
+        stream.next_event(timeout=3)
+        common = {"bot_id": bot, "topic": "transition", "summary": "same summary", "schedule_id": row["id"]}
+        first = self.request("POST", "/api/shared-states", {**common, "status": "in_progress"})[1]["synced_schedule"]
+        revision = first["revision"]
+        changed = self.request("POST", "/api/shared-states", {**common, "status": "decided"})[1]["synced_schedule"]
+        self.assertGreater(changed["revision"], revision)
+        self.assertEqual(len([line for line in changed["details"].splitlines() if "[공용원장" in line]), 2)
+        import queue
+        deadline = __import__("time").time() + 4
+        deltas = []
+        while __import__("time").time() < deadline:
+            try:
+                event, data = stream.next_event(timeout=.3)
+                if event == "schedule": deltas.append(data)
+            except queue.Empty: pass
+        self.assertTrue(any(item.get("schedule", {}).get("id") == row["id"] and item.get("schedule", {}).get("revision") == changed["revision"] for item in deltas))
+
+    def test_plain_details_do_not_suppress_first_shared_state_note(self):
+        bot = self.create_peer("plain-details-bot")
+        row = self.create_schedule(bot, title="plain", theme="plain", details="same summary")
+        changed = self.request("POST", "/api/shared-states", {"bot_id": bot, "topic": "plain", "summary": "same summary", "status": "in_progress", "schedule_id": row["id"]})[1]["synced_schedule"]
+        self.assertGreater(changed["revision"], row["revision"])
+        self.assertEqual(changed["details"].splitlines()[0], "same summary")
+        self.assertRegex(changed["details"].splitlines()[-1], r"^\[공용원장 \d{2}/\d{2} \d{2}:\d{2} KST · in_progress\] same summary$")
+
+    def test_missing_explicit_schedule_id_does_not_fall_through_to_scheduled_at(self):
+        bot = self.create_peer("missing-explicit-bot")
+        before = self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0]
+        result = self.request("POST", "/api/shared-states", {"bot_id": bot, "topic": "missing explicit", "summary": "do not create", "schedule_id": 987654321, "scheduled_at": "2027-02-01T10:00:00Z"})[1]
+        self.assertIsNone(result["state"]["schedule_id"])
+        self.assertNotIn("synced_schedule", result)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules")[0][0], before)
 
     def test_direct_schedule_routes_and_delete_remains_api_only(self):
         bot = self.create_peer("direct-schedule")

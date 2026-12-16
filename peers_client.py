@@ -1371,7 +1371,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0
     explicit_from = str(getattr(args, "from_id", "") or "").strip() if args.cmd in ("send", "notify", "reply") else ""
-    if not name and not explicit_from and not (args.cmd == "record-state" and args.peer_id) and not (os.environ.get("PEERS_STATE_DIR") or os.environ.get("CLAUDE_PEERS_STATE_DIR") or "").strip():
+    if not name and not explicit_from and not (args.cmd == "record-state" and args.peer_id) and not args.state_dir and not (os.environ.get("PEERS_STATE_DIR") or os.environ.get("CLAUDE_PEERS_STATE_DIR") or "").strip():
             herdr_dir, herdr_alias = _resolve_herdr_terminal_state()
             if herdr_dir is not None:
                 name = herdr_alias or f"herdr-{herdr_dir.name}"

@@ -7646,15 +7646,20 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
       ? null : normalizeBotScheduleTimestamp(input.scheduled_at);
     const duration = normalizeBotScheduleDuration(input.duration_min, 60);
     const theme = input.theme === undefined || input.theme === null || input.theme === "" ? topic : requiredBotScheduleText(input.theme, "theme");
-    if (explicitId) scheduleRow = getBotScheduleRow(explicitId);
-    if (!scheduleRow && scheduledAt) {
+    if (explicitId) {
+      scheduleRow = getBotScheduleRow(explicitId);
+    } else if (scheduledAt) {
       const bot = resolveBotScheduleBot(botId);
       const matched = findMatchingActiveBotSchedule(bot.id, normalizeBotScheduleKeyPart(theme), normalizeBotScheduleKeyPart(topic), Date.parse(scheduledAt));
       if (matched) scheduleRow = matched;
       else {
         const initialStatus = status === "blocked" ? "hold" : (status === "done" || status === "dropped" ? "done" : "pending");
         const why = (nextAction || summary).slice(0, 600);
-        const details = `${summary}${nextAction ? ` / 다음: ${nextAction}` : ""}`.slice(0, 2000);
+        const initialBody = `${status === "dropped" ? "[중단/종료] " : ""}${summary}${nextAction ? ` / 다음: ${nextAction}` : ""}`.slice(0, 700);
+        const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Seoul", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(now));
+        const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "00";
+        const kst = `${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`;
+        const details = `[공용원장 ${kst} KST · ${status}] ${initialBody}`;
         const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, source, created_by, updated_by, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
           [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, bot.id, bot.id, now, now]);
@@ -7674,10 +7679,14 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
       const nextStatus = mapped;
       const body = `${status === "dropped" ? "[중단/종료] " : ""}${summary}${nextAction ? ` / 다음: ${nextAction}` : ""}`;
       const noteBody = body.slice(0, 700);
-      const note = `[공용원장 ${new Date(now).toLocaleString("en-US", { timeZone: "Asia/Seoul", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false })} KST · ${status}] ${noteBody}`;
+      const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Seoul", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(now));
+      const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "00";
+      const kst = `${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`;
+      const note = `[공용원장 ${kst} KST · ${status}] ${noteBody}`;
       const details = scheduleRow.details ?? "";
       const trailing = details.split("\n").at(-1) ?? "";
-      const same = trailing.replace(/\[공용원장 \d{2}\/\d{2} \d{2}:\d{2} KST · /, "[공용원장 ").replace(/\[공용원장 [^\]]+\] /, "").trim() === note.replace(/\[공용원장 \d{2}\/\d{2} \d{2}:\d{2} KST · /, "[공용원장 ").replace(/\[공용원장 [^\]]+\] /, "").trim();
+      const match = trailing.match(/^\[공용원장 \d{2}\/\d{2} \d{2}:\d{2} KST · ([^\]]+)\] (.*)$/);
+      const same = match !== null && match[1] === status && match[2] === noteBody;
       let nextDetails = same ? details : `${details}${details ? "\n" : ""}${note}`;
       if (nextDetails.length > 2000) nextDetails = nextDetails.slice(-2000);
       if (nextStatus !== scheduleRow.status || nextDetails !== details) {
