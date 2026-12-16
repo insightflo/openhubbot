@@ -1929,6 +1929,184 @@ try {
             if session_id:
                 ChromeHarness.close_page(context_id, target_id)
 
+    def test_real_chrome_deferred_schedule_rerender_during_pointer_gesture(self) -> None:
+        fixture = self.browser_fixture()
+        sched = fixture["schedule"]
+        short = fixture["short"]
+        probe_prenav = r"""
+try {
+ window.__seenDeltaData = [];
+ window.__lastPointerId = 1;
+ document.addEventListener('pointerdown', ev => { window.__lastPointerId = ev.pointerId; }, true);
+ const PriorES = window.EventSource;
+ window.EventSource = function(url, cfg) {
+  const es = new PriorES(url, cfg);
+  es.addEventListener('schedule', ev => { window.__seenDeltaData.push(String(ev && ev.data || '')); });
+  return es;
+ };
+ window.EventSource.prototype = PriorES.prototype;
+} catch {}
+"""
+        context_id = target_id = session_id = None
+        try:
+            context_id, target_id, session_id = self.boot_dashboard("#schedule", width=1280, extra_prenav=probe_prenav)
+            self.wait_schedule_ready(session_id, 3)
+            original = self.get_schedule(sched["id"])
+            short_version = short["version"]
+
+            def trigger_interleaved_sse_update(title: str) -> str:
+                nonlocal short_version
+                status, patched = self.patch_schedule(short["id"], {"title": title, "expected_version": short_version})
+                self.assertEqual(status, 200, patched)
+                short_version = patched["schedule"]["version"]
+                ChromeHarness.wait_js(
+                    session_id,
+                    "window.__seenDeltaData.some(raw => raw.includes(%s))" % json.dumps(title),
+                    timeout=8,
+                    description=f"interleaved SSE delta for {title}",
+                )
+                return str(ChromeHarness.cdp.evaluate(
+                    session_id,
+                    "(document.querySelector('.sched-card[data-schedule-id=\"%d\"]') || {}).textContent || ''" % short["id"],
+                    timeout=5,
+                ))
+
+            # 1. Active resize + interleaved SSE rerender + lostpointercapture must not detach or cancel.
+            points = self.drag_points(session_id, sched["id"], ".sched-card-resize-grip")
+            x, y = points["x"], points["y"]
+            ChromeHarness.mouse(session_id, "mouseMoved", x, y)
+            ChromeHarness.mouse(session_id, "mousePressed", x, y)
+            for idx in range(1, 5):
+                ChromeHarness.mouse(session_id, "mouseMoved", x + 45 * idx / 4, y)
+                time.sleep(0.02)
+            ChromeHarness.wait_js(
+                session_id,
+                "Boolean(document.querySelector('.sched-card[data-schedule-id=\"%d\"].is-gesture-preview') && document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]'))" % sched["id"],
+                timeout=5,
+                description="active resize preview",
+            )
+            ChromeHarness.cdp.evaluate(session_id, "window.__dragCardRef = document.querySelector('.sched-card[data-schedule-id=\"%d\"]'); true" % sched["id"], timeout=5)
+            short_text = trigger_interleaved_sse_update("sse-during-resize")
+            self.assertNotIn("sse-during-resize", short_text, "renderScheduleView() must defer while pointer gesture is active")
+            still_attached = ChromeHarness.cdp.evaluate(session_id, """
+(() => {
+ const card = window.__dragCardRef;
+ if (card) {
+  card.dispatchEvent(new PointerEvent('lostpointercapture', { pointerId: window.__lastPointerId, bubbles: true }));
+ }
+ return {
+  connected: Boolean(card && card.isConnected),
+  sameNode: card === document.querySelector('.sched-card[data-schedule-id="%d"]'),
+  preview: Boolean(card && card.classList.contains('is-gesture-preview')),
+  overlay: Boolean(document.querySelector('.sched-card-op-overlay[data-timeblock-gesture="1"]')),
+ };
+})()
+""" % sched["id"], timeout=5)
+            self.assertEqual(still_attached, {"connected": True, "sameNode": True, "preview": True, "overlay": True}, still_attached)
+            ChromeHarness.mouse(session_id, "mouseReleased", x + 45, y)
+            _wait_for(lambda: self.get_schedule(sched["id"])["duration_min"] == original["duration_min"] + 15, timeout=8, description="resize commit after interleaved SSE rerender")
+            self.wait_timeline_card_settled(session_id, sched["id"], fixture["bot1"])
+            ChromeHarness.wait_js(
+                session_id,
+                "((document.querySelector('.sched-card[data-schedule-id=\"%d\"]') || {}).textContent || '').includes('sse-during-resize')" % short["id"],
+                timeout=5,
+                description="deferred SSE title rendered after resize commit",
+            )
+
+            # 2. Pre-threshold (sub-5px) pointerdown defers SSE rerender and flushes on pointerup.
+            after_resize = self.get_schedule(sched["id"])
+            points = self.drag_points(session_id, sched["id"], ".sched-card-move-grip")
+            x, y = points["x"], points["y"]
+            ChromeHarness.mouse(session_id, "mouseMoved", x, y)
+            ChromeHarness.mouse(session_id, "mousePressed", x, y)
+            ChromeHarness.cdp.evaluate(session_id, "window.__tapCardRef = document.querySelector('.sched-card[data-schedule-id=\"%d\"]'); true" % sched["id"], timeout=5)
+            short_text = trigger_interleaved_sse_update("sse-sub5px-flush")
+            self.assertNotIn("sse-sub5px-flush", short_text, "renderScheduleView() must defer between pointerdown and 5px threshold")
+            self.assertTrue(ChromeHarness.cdp.evaluate(session_id, "Boolean(window.__tapCardRef && window.__tapCardRef.isConnected)", timeout=5))
+            ChromeHarness.mouse(session_id, "mouseReleased", x, y)
+            ChromeHarness.wait_js(
+                session_id,
+                "((document.querySelector('.sched-card[data-schedule-id=\"%d\"]') || {}).textContent || '').includes('sse-sub5px-flush')" % short["id"],
+                timeout=5,
+                description="sub-5px tap deferred render flush",
+            )
+            ChromeHarness.cdp.evaluate(session_id, "const closeBtn = document.getElementById('schedInspCloseBtn'); if (closeBtn && !document.getElementById('scheduleInspectorDrawer').hidden) closeBtn.click(); true", timeout=5)
+
+            # 3. Dragged out and back to original slot (!changed, no PATCH) flushes deferred SSE render.
+            points = self.drag_points(session_id, sched["id"], ".sched-card-move-grip")
+            x, y = points["x"], points["y"]
+            ChromeHarness.mouse(session_id, "mouseMoved", x, y)
+            ChromeHarness.mouse(session_id, "mousePressed", x, y)
+            ChromeHarness.mouse(session_id, "mouseMoved", x + 45, y)
+            ChromeHarness.wait_js(session_id, "Boolean(document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]'))", timeout=5, description="active move before return")
+            ChromeHarness.mouse(session_id, "mouseMoved", x, y)
+            short_text = trigger_interleaved_sse_update("sse-noop-flush")
+            self.assertNotIn("sse-noop-flush", short_text)
+            ChromeHarness.mouse(session_id, "mouseReleased", x, y)
+            ChromeHarness.wait_js(
+                session_id,
+                "!document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]') && ((document.querySelector('.sched-card[data-schedule-id=\"%d\"]') || {}).textContent || '').includes('sse-noop-flush')" % short["id"],
+                timeout=5,
+                description="no-op drag deferred render flush",
+            )
+            self.assertEqual(self.get_schedule(sched["id"])["version"], after_resize["version"])
+
+            # 4. Escape cancel flushes deferred SSE render without PATCH.
+            points = self.drag_points(session_id, sched["id"], ".sched-card-move-grip")
+            x, y = points["x"], points["y"]
+            ChromeHarness.mouse(session_id, "mouseMoved", x, y)
+            ChromeHarness.mouse(session_id, "mousePressed", x, y)
+            ChromeHarness.mouse(session_id, "mouseMoved", x + 45, y)
+            ChromeHarness.wait_js(session_id, "Boolean(document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]'))", timeout=5, description="active move before Escape")
+            short_text = trigger_interleaved_sse_update("sse-escape-flush")
+            self.assertNotIn("sse-escape-flush", short_text)
+            ChromeHarness.key_escape(session_id)
+            ChromeHarness.mouse(session_id, "mouseReleased", x + 45, y)
+            ChromeHarness.wait_js(
+                session_id,
+                "!document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]') && ((document.querySelector('.sched-card[data-schedule-id=\"%d\"]') || {}).textContent || '').includes('sse-escape-flush')" % short["id"],
+                timeout=5,
+                description="Escape cancel deferred render flush",
+            )
+            self.assertEqual(self.get_schedule(sched["id"])["version"], after_resize["version"])
+
+            # 5. Window blur cancels active gesture and flushes deferred SSE render.
+            points = self.drag_points(session_id, sched["id"], ".sched-card-move-grip")
+            x, y = points["x"], points["y"]
+            ChromeHarness.mouse(session_id, "mouseMoved", x, y)
+            ChromeHarness.mouse(session_id, "mousePressed", x, y)
+            ChromeHarness.mouse(session_id, "mouseMoved", x + 45, y)
+            ChromeHarness.wait_js(session_id, "Boolean(document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]'))", timeout=5, description="active move before blur")
+            short_text = trigger_interleaved_sse_update("sse-blur-flush")
+            self.assertNotIn("sse-blur-flush", short_text)
+            ChromeHarness.cdp.evaluate(session_id, "window.dispatchEvent(new Event('blur')); true", timeout=5)
+            ChromeHarness.mouse(session_id, "mouseReleased", x + 45, y)
+            ChromeHarness.wait_js(
+                session_id,
+                "!document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]') && ((document.querySelector('.sched-card[data-schedule-id=\"%d\"]') || {}).textContent || '').includes('sse-blur-flush')" % short["id"],
+                timeout=5,
+                description="blur cancel deferred render flush",
+            )
+
+            # 6. Explicit view-mode navigation cancels a stuck gesture instead of blocking render.
+            points = self.drag_points(session_id, sched["id"], ".sched-card-move-grip")
+            x, y = points["x"], points["y"]
+            ChromeHarness.mouse(session_id, "mouseMoved", x, y)
+            ChromeHarness.mouse(session_id, "mousePressed", x, y)
+            ChromeHarness.mouse(session_id, "mouseMoved", x + 45, y)
+            ChromeHarness.wait_js(session_id, "Boolean(document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]'))", timeout=5, description="active move before view switch")
+            ChromeHarness.cdp.evaluate(session_id, "document.getElementById('schedViewWeekBtn').click(); true", timeout=5)
+            ChromeHarness.mouse(session_id, "mouseReleased", x + 45, y)
+            ChromeHarness.wait_js(
+                session_id,
+                "document.getElementById('schedViewWeekBtn').getAttribute('aria-pressed') === 'true' && !document.querySelector('.sched-card-op-overlay[data-timeblock-gesture=\"1\"]')",
+                timeout=8,
+                description="view-mode switch cancels stuck gesture",
+            )
+        finally:
+            if session_id:
+                ChromeHarness.close_page(context_id, target_id)
+
     def test_real_chrome_409_intervening_edit_and_500_rollback(self) -> None:
         fixture = self.browser_fixture()
         sched = fixture["schedule"]

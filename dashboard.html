@@ -25077,6 +25077,8 @@ setInterval(() => {
 // --- Dedicated Task Board Space (/board or #board) ---
 let boardOpen = location.pathname.startsWith('/board') || location.hash === '#board';
 let scheduleOpen = location.hash === '#schedule';
+let schedulePointerGesture = null;
+let scheduleRenderDeferred = false;
 let boardAssigneeFilter = '';
 let boardSearchQuery = '';
 let boardHighOnly = false;
@@ -40677,6 +40679,7 @@ async function maybeShiftScheduleEdge(scroller) {
  if (!scroller || !scheduleOpen || st.viewMode === 'agenda') return;
  if (st.isProgrammaticScroll || st.edgeShifting || st.loading) return;
  if (st.panHandler && st.panHandler.isDragging()) return;
+ if (schedulePointerGesture) return;
  const maxScroll = scroller.scrollWidth - scroller.clientWidth;
  if (maxScroll <= 40) return;
  const EDGE_PX = 160;
@@ -41547,7 +41550,6 @@ function formatScheduleTimeblockHm(ms) {
   return new Date(ms).toISOString().slice(11, 16);
  }
 }
-let schedulePointerGesture = null;
 function scheduleGestureItem(id) {
  const st = getScheduleState();
  return (Array.isArray(st.schedules) ? st.schedules : []).find(row => String(row && row.id) === String(id)) || null;
@@ -41597,8 +41599,14 @@ function clearScheduleGesturePreview(gesture) {
 }
 function cancelSchedulePointerGesture() {
  if (!schedulePointerGesture) return;
- clearScheduleGesturePreview();
+ const g = schedulePointerGesture;
+ try { g.card.releasePointerCapture(g.pointerId); } catch {}
+ clearScheduleGesturePreview(g);
  schedulePointerGesture = null;
+ if (scheduleRenderDeferred) {
+  scheduleRenderDeferred = false;
+  if (scheduleOpen) renderScheduleView();
+ }
 }
 function gestureScrollAdjustedDx(ev, g) {
  const scroller = $('schedTimelineScroll');
@@ -41657,8 +41665,13 @@ function finishSchedulePointerGesture(ev, cancelled) {
  const changed = g.nextStartMs !== g.originalStartMs || g.nextDurationMin !== g.originalDurationMin || String(g.targetBotId || g.item.bot_id) !== String(g.item.bot_id);
  if (!changed) {
   clearScheduleGesturePreview(g);
+  if (scheduleRenderDeferred) {
+   scheduleRenderDeferred = false;
+   if (scheduleOpen) renderScheduleView();
+  }
   return;
  }
+ scheduleRenderDeferred = false;
  const st = getScheduleState();
  st.suppressScheduleClickUntil = Date.now() + 350;
  void commitScheduleGestureEdit(g);
@@ -41720,14 +41733,16 @@ function wireScheduleTimeblockGestures() {
   const startMs = Date.parse(item.scheduled_at);
   if (!Number.isFinite(startMs)) return;
   cancelSchedulePointerGesture();
-  const rowEl = card.closest('.sched-grid-row');
-  const rect = card.getBoundingClientRect();
+  const liveCard = card.isConnected ? card : Array.from(document.querySelectorAll('#schedGrid .sched-card')).find(el => el.getAttribute('data-schedule-id') === String(item.id));
+  if (!liveCard) return;
+  const rowEl = liveCard.closest('.sched-grid-row');
+  const rect = liveCard.getBoundingClientRect();
   const scroller = $('schedTimelineScroll');
-  const timeEl = card.querySelector('.sched-card-time');
+  const timeEl = liveCard.querySelector('.sched-card-time');
   schedulePointerGesture = {
    type: grip.hasAttribute('data-resize') ? 'resize' : 'move',
    pointerId: ev.pointerId,
-   card,
+   card: liveCard,
    rowEl,
    rowRect: rowEl && typeof rowEl.getBoundingClientRect === 'function' ? rowEl.getBoundingClientRect() : null,
    item: {...item},
@@ -41753,9 +41768,7 @@ function wireScheduleTimeblockGestures() {
  }, { passive: false });
  document.addEventListener('pointerup', ev => finishSchedulePointerGesture(ev, false));
  document.addEventListener('pointercancel', ev => finishSchedulePointerGesture(ev, true));
- document.addEventListener('lostpointercapture', ev => {
-  if (schedulePointerGesture && ev.pointerId === schedulePointerGesture.pointerId && schedulePointerGesture.active) finishSchedulePointerGesture(ev, true);
- });
+ window.addEventListener('blur', () => cancelSchedulePointerGesture());
  document.addEventListener('keydown', ev => {
   if (ev.key === 'Escape' && schedulePointerGesture) {
    ev.preventDefault();
@@ -41765,6 +41778,10 @@ function wireScheduleTimeblockGestures() {
 }
 
 function renderScheduleView() {
+ if (schedulePointerGesture) {
+  scheduleRenderDeferred = true;
+  return;
+ }
  const st = getScheduleState();
  updateScheduleToolbarUi();
  if (typeof renderUnscheduledTimeblockTray === 'function') renderUnscheduledTimeblockTray();
@@ -42072,6 +42089,7 @@ async function loadSchedules(opts = {}) {
 }
 
 function jumpScheduleToToday() {
+ cancelSchedulePointerGesture();
  const st = getScheduleState();
  st.anchorDate = new Date();
  st.didAutoScrollDay = false;
@@ -42085,6 +42103,8 @@ function setScheduleMode(open, pushUrl = true) {
   setBoardMode(false, false);
  }
  scheduleOpen = next;
+ cancelSchedulePointerGesture();
+ if (!scheduleOpen) scheduleRenderDeferred = false;
  document.body.classList.toggle('schedule-mode', scheduleOpen);
  const space = $('scheduleSpace');
  if (space) space.classList.toggle('hidden', !scheduleOpen);
@@ -42166,6 +42186,7 @@ function wireScheduleDashboard() {
  if (toggleBtn) toggleBtn.addEventListener('click', () => setScheduleMode(!scheduleOpen));
  if ($('schedPrevBtn')) {
   $('schedPrevBtn').addEventListener('click', () => {
+   cancelSchedulePointerGesture();
    const deltaDays = st.viewMode === 'week' ? -7 : -1;
    st.anchorDate = new Date(st.anchorDate.getTime() + deltaDays * 86400000);
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   void loadSchedules();
@@ -42173,6 +42194,7 @@ function wireScheduleDashboard() {
  }
  if ($('schedNextBtn')) {
   $('schedNextBtn').addEventListener('click', () => {
+   cancelSchedulePointerGesture();
    const deltaDays = st.viewMode === 'week' ? 7 : 1;
    st.anchorDate = new Date(st.anchorDate.getTime() + deltaDays * 86400000);
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   void loadSchedules();
@@ -42181,6 +42203,7 @@ function wireScheduleDashboard() {
  if ($('schedTodayBtn')) $('schedTodayBtn').addEventListener('click', () => jumpScheduleToToday());
  if ($('schedViewDayBtn')) {
   $('schedViewDayBtn').addEventListener('click', () => {
+   cancelSchedulePointerGesture();
    st.userPickedView = true;
    st.viewMode = 'day';
    st.didAutoScrollDay = false;
@@ -42189,6 +42212,7 @@ function wireScheduleDashboard() {
  }
  if ($('schedViewWeekBtn')) {
   $('schedViewWeekBtn').addEventListener('click', () => {
+   cancelSchedulePointerGesture();
    st.userPickedView = true;
    st.viewMode = 'week';
    st.didAutoScrollDay = false;
@@ -42197,6 +42221,7 @@ function wireScheduleDashboard() {
  }
  if ($('schedViewAgendaBtn')) {
   $('schedViewAgendaBtn').addEventListener('click', () => {
+   cancelSchedulePointerGesture();
    st.userPickedView = true;
    st.viewMode = 'agenda';
    st.didAutoScrollDay = false;
@@ -42205,6 +42230,7 @@ function wireScheduleDashboard() {
  }
  if ($('schedActiveBotsToggle')) {
   $('schedActiveBotsToggle').addEventListener('click', () => {
+   cancelSchedulePointerGesture();
    st.activeBotsOnly = !st.activeBotsOnly;
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
@@ -42236,6 +42262,7 @@ function wireScheduleDashboard() {
  }
  for (const chip of document.querySelectorAll('.sched-filter-chip[data-sched-status-filter]')) {
   chip.addEventListener('click', () => {
+   cancelSchedulePointerGesture();
    st.statusFilter = chip.getAttribute('data-sched-status-filter') || 'all';
    st.isComplete = false;
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
@@ -42244,18 +42271,21 @@ function wireScheduleDashboard() {
  }
  if ($('schedBotFilter')) {
   $('schedBotFilter').addEventListener('change', () => {
+   cancelSchedulePointerGesture();
    st.botFilter = $('schedBotFilter').value || '';
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
  }
  if ($('schedThemeFilter')) {
   $('schedThemeFilter').addEventListener('change', () => {
+   cancelSchedulePointerGesture();
    st.themeFilter = $('schedThemeFilter').value || '';
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
  }
  if ($('schedSearchInput')) {
   $('schedSearchInput').addEventListener('input', () => {
+   cancelSchedulePointerGesture();
    st.searchQuery = $('schedSearchInput').value || '';
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('schedule');   renderScheduleView();
   });
