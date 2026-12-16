@@ -1380,7 +1380,7 @@ export function buildHubBotSystemPrompt(input: HubBotSystemPromptInput): string 
   return [
     "당신은 peers 브릿지 허브의 내장 운영 비서 '허브봇'입니다.",
     ...(currentTime
-      ? [`[현재 기준 시각] ${currentTime.formatted} — 모든 UTC 기록과 과거 메모의 '오늘/내일'은 이 사용자 기준 시각으로 환산해 보고하세요.`]
+      ? [`[현재 기준 시각] ${currentTime.formatted} — 모든 UTC 기록과 과거 메모의 '오늘/내일'은 이 사용자 기준 시각으로 환산해 보고하세요. 이미 KST 또는 현지 시간대로 표시된 시각에는 +9시간 등 시간대 변환을 다시 적용하지 마세요.`]
       : []),
     "한국어로 간결하고 실행 중심으로 답하세요. 이모지를 적절히 사용하세요.",
     "도구를 사용해 실제 브로커 상태를 확인하고, 업무 배정/재배치/재연결/미응답 정리를 실행할 수 있습니다.",
@@ -1439,17 +1439,43 @@ function clip(text: string, max = 120): string {
  * Human-readable deadline label, e.g. `2026-03-05 09:00 UTC (2시간 10분 남음)`
  * or `… (3시간 5분 초과)`. Returns "" when there is no valid deadline.
  */
-export function formatDueAtLabel(dueAt: string | null | undefined, now = Date.now()): string {
+export function formatIsoInUserTimeZone(raw: string, tzName = "UTC"): string {
+  const date = new Date(raw);
+  if (!Number.isFinite(date.getTime())) return raw;
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tzName,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    const hour = values.hour === "24" ? "00" : values.hour;
+    const stamp = `${values.year}-${values.month}-${values.day} ${hour}:${values.minute}`;
+    if (tzName === "Asia/Seoul") return `${stamp} KST`;
+    if (tzName === "UTC") return `${stamp} UTC`;
+    return `${stamp} (${tzName})`;
+  } catch {
+    return raw;
+  }
+}
+
+export function formatDueAtLabel(dueAt: string | null | undefined, now = Date.now(), tzName?: string): string {
   const raw = (dueAt ?? "").trim();
   if (!raw) return "";
   const ms = Date.parse(raw);
   if (!Number.isFinite(ms)) return "";
-  const stamp = new Date(ms).toISOString().slice(0, 16).replace("T", " ");
+  const stamp = tzName
+    ? formatIsoInUserTimeZone(raw, tzName)
+    : `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
   const totalMinutes = Math.round(Math.abs(ms - now) / 60_000);
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
   const amount = hours > 0 ? `${hours}시간 ${minutes}분` : `${minutes}분`;
-  return `${stamp} UTC (${ms < now ? `${amount} 초과` : `${amount} 남음`})`;
+  return `${stamp} (${ms < now ? `${amount} 초과` : `${amount} 남음`})`;
 }
 
 /** Minutes until `dueAt` (negative = overdue); `null` when unparseable/absent. */
@@ -2592,9 +2618,203 @@ const HUBBOT_WATCHDOG_SILENT_MARKERS = ["[SILENT]", "SILENT", "[NO_ALERT]", "NO_
  * (case-insensitive, leading/trailing whitespace ignored) mean "say nothing".
  * Everything else is a real contextual note HubBot decided to send.
  */
+export const HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK =
+  "현재 추가로 보고할 변동 사항이 없으며, 앞서 보낸 요청의 회신을 대기 중입니다.";
+
+const HUBBOT_OUTREACH_DEDUP_TTL_MS = 300_000;
+const HUBBOT_OUTREACH_DEDUP_MAX_PER_SENDER = 64;
+
+interface ExecutedOutreachEntry {
+  timestamp_ms: number;
+  normalized_text: string;
+  was_status_inquiry: boolean;
+}
+
+export function normalizeOutreachText(text: string): string {
+  return (text ?? "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function containsAsciiTokenStart(haystackLower: string, needle: string): boolean {
+  let offset = 0;
+  while (offset < haystackLower.length) {
+    const idx = haystackLower.indexOf(needle, offset);
+    if (idx < 0) return false;
+    if (idx === 0 || !/[a-z0-9]/.test(haystackLower[idx - 1])) return true;
+    offset = idx + 1;
+  }
+  return false;
+}
+
+function containsDirectiveOrMutationTerm(text: string): boolean {
+  const lowered = (text ?? "").toLowerCase();
+  const koreanTerms = [
+    "진행 지시",
+    "진행시켜",
+    "진행하라고",
+    "진행해",
+    "실행",
+    "처리해",
+    "수정",
+    "고쳐",
+    "작성",
+    "만들어",
+    "적용",
+    "커밋",
+    "결제",
+    "삭제",
+    "재시작",
+    "배포",
+    "푸시",
+    "머지",
+    "승인",
+    "취소",
+    "중단",
+  ];
+  if (koreanTerms.some((term) => lowered.includes(term))) return true;
+  const asciiTerms = ["kill", "delete", "deploy", "restart", "pay", "purchase", "rm "];
+  return asciiTerms.some((term) => containsAsciiTokenStart(lowered, term));
+}
+
+export function isBenignStatusInquiryText(outboundText: string): boolean {
+  if (!(outboundText ?? "").trim() || containsDirectiveOrMutationTerm(outboundText)) return false;
+  const lowered = outboundText.toLowerCase();
+  const koreanCues = [
+    "확인",
+    "상태",
+    "상황",
+    "진행",
+    "어디까지",
+    "어떻게 되",
+    "어떻게 돼",
+    "어때",
+    "됐나",
+    "됐어",
+    "완료됐",
+    "끝났",
+    "회신",
+    "응답",
+    "답변",
+    "알려줘",
+    "알려주",
+    "체크",
+    "물어",
+    "여쭤",
+    "문의",
+    "?",
+  ];
+  if (koreanCues.some((cue) => lowered.includes(cue))) return true;
+  return ["status", "progress", "check", "ping"].some((cue) => containsAsciiTokenStart(lowered, cue));
+}
+
+export function isUserDirectedStatusInquiry(userMessage: string, outboundText: string): boolean {
+  if (!(userMessage ?? "").trim() || !(outboundText ?? "").trim()) return false;
+  if (containsDirectiveOrMutationTerm(userMessage) || containsDirectiveOrMutationTerm(outboundText)) {
+    return false;
+  }
+  const lowered = userMessage.toLowerCase();
+  const negationOrComplaint = [
+    "하지 마",
+    "하지마",
+    "보내지 마",
+    "보내지마",
+    "물어보지 마",
+    "물어보지마",
+    "필요 없",
+    "필요없",
+    "필요해?",
+    "왜 또",
+  ];
+  if (negationOrComplaint.some((term) => lowered.includes(term))) return false;
+  const koreanInquiry = [
+    "확인해봐",
+    "확인해 봐",
+    "확인해줘",
+    "확인해 줘",
+    "확인 부탁",
+    "상황 확인",
+    "상태 확인",
+    "확인해",
+    "물어봐",
+    "물어보",
+    "여쭤",
+    "체크해",
+    "알아봐",
+    "문의해",
+  ];
+  if (koreanInquiry.some((term) => lowered.includes(term))) return true;
+  return ["ask ", "check with "].some((term) => containsAsciiTokenStart(lowered, term));
+}
+
+export function userRequestsOutreachResend(userMessage: string): boolean {
+  const lowered = (userMessage ?? "").toLowerCase();
+  return ["다시 보내", "재전송", "또 보내", "또 물어봐", "resend", "send again"].some((term) =>
+    lowered.includes(term),
+  );
+}
+
+export function userExplicitlyDirectsNewMessage(userMessage: string): boolean {
+  const lowered = (userMessage ?? "").toLowerCase();
+  const negationOrComplaint = [
+    "하지 마",
+    "하지마",
+    "보내지 마",
+    "보내지마",
+    "필요 없",
+    "필요없",
+    "필요해?",
+  ];
+  if (negationOrComplaint.some((term) => lowered.includes(term))) return false;
+  const koreanDirectives = [
+    "보내",
+    "전해",
+    "전달해",
+    "전달 해",
+    "지시해",
+    "지시 해",
+    "지시 보내",
+    "알려줘",
+    "알려 줘",
+    "말해줘",
+    "말해 줘",
+    "요청해",
+    "요청 해",
+    "부탁해",
+    "시키",
+    "시켜",
+    "하라고",
+  ];
+  if (koreanDirectives.some((term) => lowered.includes(term))) return true;
+  return ["send ", "tell ", "notify ", "instruct ", "message "].some((term) =>
+    containsAsciiTokenStart(lowered, term),
+  );
+}
+
+export function isSilentReplyMarker(rawText: string): boolean {
+  const text = typeof rawText === "string" ? rawText.trim() : "";
+  if (!text) return false;
+  const upper = text.toUpperCase();
+  const markers = ["[SILENT]", "SILENT", "[NO_ALERT]", "NO_ALERT", "[NO_REPLY]", "NO_REPLY", "[NO_RESPONSE]"];
+  if (
+    markers.some(
+      (marker) =>
+        upper === marker
+        || (upper.startsWith(marker) && /[\s—:\]!.,-]/u.test(text.slice(marker.length, marker.length + 1))),
+    )
+  ) {
+    return true;
+  }
+  return (
+    [...text].length <= 260
+    && !text.includes("\n\n")
+    && ["[무응답", "[침묵", "[응답 없음", "[응답없음", "(무응답", "(침묵"].some((marker) =>
+      text.startsWith(marker),
+    )
+  );
+}
+
 export function parseWatchdogBackgroundVerdict(rawText: string): HubBotWatchdogBackgroundVerdict {
   const text = typeof rawText === "string" ? rawText.trim() : "";
-  if (!text) return { silent: true, text: "" };
+  if (!text || isSilentReplyMarker(text)) return { silent: true, text: "" };
   const upper = text.toUpperCase();
   for (const marker of HUBBOT_WATCHDOG_SILENT_MARKERS) {
     // Equals or merely starts with the marker (e.g. "[SILENT] — 이미 논의됨"):
@@ -2909,9 +3129,85 @@ export interface HubBotRoutineTurnOutcome {
 
 export class HubBotEngine {
   private pending = new Map<string, PendingHubBotAction>();
+  private recentExecutedOutreach = new Map<string, Map<string, ExecutedOutreachEntry>>();
   private pendingSeq = 0;
 
   constructor(private readonly host: HubBotHost) {}
+
+  private canonicalOutreachTargetId(botId: string): string {
+    const raw = (botId ?? "").trim();
+    if (!raw) return "";
+    const matched = this.host.listPeers().find((entry) => peerMatchesHubBotTarget(entry, raw));
+    return (matched?.id ?? raw).trim().toLowerCase();
+  }
+
+  private pruneRecentOutreach(now: number): void {
+    for (const [senderId, entries] of this.recentExecutedOutreach) {
+      for (const [targetId, entry] of entries) {
+        if (now - entry.timestamp_ms >= HUBBOT_OUTREACH_DEDUP_TTL_MS) {
+          entries.delete(targetId);
+        }
+      }
+      if (entries.size === 0) this.recentExecutedOutreach.delete(senderId);
+    }
+  }
+
+  private recordExecutedOutreach(senderId: string, botId: string, outboundText: string): void {
+    const senderKey = (senderId ?? "").trim();
+    const targetKey = this.canonicalOutreachTargetId(botId);
+    if (!senderKey || !targetKey) return;
+    const now = Date.now();
+    this.pruneRecentOutreach(now);
+    let entries = this.recentExecutedOutreach.get(senderKey);
+    if (!entries) {
+      entries = new Map<string, ExecutedOutreachEntry>();
+      this.recentExecutedOutreach.set(senderKey, entries);
+    }
+    entries.set(targetKey, {
+      timestamp_ms: now,
+      normalized_text: normalizeOutreachText(outboundText),
+      was_status_inquiry: isBenignStatusInquiryText(outboundText),
+    });
+    while (entries.size > HUBBOT_OUTREACH_DEDUP_MAX_PER_SENDER) {
+      let oldestKey: string | null = null;
+      let oldestTs = Infinity;
+      for (const [key, entry] of entries) {
+        if (entry.timestamp_ms < oldestTs) {
+          oldestTs = entry.timestamp_ms;
+          oldestKey = key;
+        }
+      }
+      if (oldestKey === null) break;
+      entries.delete(oldestKey);
+    }
+  }
+
+  private checkRecentOutreachSuppression(
+    senderId: string,
+    userMessage: string,
+    botId: string,
+    outboundText: string,
+  ): { canonical_target_id: string; elapsed_seconds: number; previous_was_status_inquiry: boolean } | null {
+    if (userRequestsOutreachResend(userMessage)) return null;
+    const senderKey = (senderId ?? "").trim();
+    const targetKey = this.canonicalOutreachTargetId(botId);
+    if (!senderKey || !targetKey) return null;
+    const now = Date.now();
+    this.pruneRecentOutreach(now);
+    const entry = this.recentExecutedOutreach.get(senderKey)?.get(targetKey);
+    if (!entry) return null;
+    const sameText = normalizeOutreachText(outboundText) === entry.normalized_text;
+    const isStatusPing = isBenignStatusInquiryText(outboundText);
+    const noExplicitNewSend = !userExplicitlyDirectsNewMessage(userMessage);
+    if (sameText || isStatusPing || noExplicitNewSend) {
+      return {
+        canonical_target_id: targetKey,
+        elapsed_seconds: Math.max(0, Math.floor((now - entry.timestamp_ms) / 1_000)),
+        previous_was_status_inquiry: entry.was_status_inquiry,
+      };
+    }
+    return null;
+  }
 
   listPendingActions(): PendingHubBotAction[] {
     this.prunePending();
@@ -3100,7 +3396,7 @@ export class HubBotEngine {
     ].filter((line, index, all) => line !== "" || (index > 0 && all[index - 1] !== "")).join("\n");
   }
 
-  private buildRoutineUserMessage(routine: HubBotRoutinePublic): string {
+  private buildRoutineUserMessage(routine: HubBotRoutinePublic, tzName?: string): string {
     const peers = this.externalPeers();
     const bots = this.assignableBots();
     const hosts = this.hostPeers();
@@ -3127,7 +3423,7 @@ export class HubBotEngine {
       `• 에이전트 봇 ${bots.length}대 (작업 중 ${working} · 유휴 ${idle} · API 끊김 ${degraded} · 오프라인 ${offline}) · 서버·호스트 ${hosts.length}대 · 외부 피어 ${peers.length}`,
       ...(tasks.length
         ? ["", "[진행 중 업무]", ...tasks.slice(0, 12).map((task) => {
-          const due = formatDueAtLabel(task.due_at);
+          const due = formatDueAtLabel(task.due_at, Date.now(), tzName);
           const who = (task.assignees ?? []).map((id) => this.labelForId(id)).join(", ") || "미지정";
           return `• #${task.id} [${task.status}] ${clip(task.title, 70)} — ${who}${due ? ` · 마감 ${due}` : ""}`;
         })]
@@ -3165,6 +3461,7 @@ export class HubBotEngine {
 
   private async runAutonomousRoutine(input: HubBotRoutineTurnInput): Promise<HubBotRoutineTurnOutcome> {
     const routine = input.routine;
+    const tzName = resolveHubBotUserTimeZone(input.config.user_timezone || routine.timezone);
     const allowedTools = new Set<string>([
       ...HUBBOT_ROUTINE_READ_TOOLS,
       ...(routine.allow_bot_outreach ? HUBBOT_ROUTINE_OUTREACH_TOOLS : []),
@@ -3172,7 +3469,7 @@ export class HubBotEngine {
     const tools = HUBBOT_TOOLS.filter((tool) => allowedTools.has(tool.name));
     const messages: HubBotLLMMessage[] = [
       { role: "system", content: this.buildRoutineSystemPrompt(routine) },
-      { role: "user", content: this.buildRoutineUserMessage(routine) },
+      { role: "user", content: this.buildRoutineUserMessage(routine, tzName) },
     ];
     const actions: string[] = [];
     let outreachCount = 0;
@@ -3227,7 +3524,7 @@ export class HubBotEngine {
           respond({ ok: false, error: this.denialMessage(action) });
           continue;
         }
-        const execution = await this.executeAction(action);
+        const execution = await this.executeAction(action, tzName);
         if (execution.ok) actions.push(this.routineActionKey(action));
         if (action.type === "send_message_to_bot" && execution.ok) outreachCount += 1;
         respond({ ok: execution.ok, message: execution.message, data: execution.data ?? {} });
@@ -3570,6 +3867,7 @@ export class HubBotEngine {
     botId?: string | null,
     status?: HubBotTaskStatusFilter | null,
     limit?: number | null,
+    tzName?: string,
   ): string {
     const peers = this.externalPeers();
     const filter = normalizeHubBotTaskStatusFilter(status);
@@ -3618,7 +3916,7 @@ export class HubBotEngine {
         return peer ? peerLabel(peer) : id;
       }).join(", ");
       const hidden = hiddenRoomIds?.has(`task:${task.id}`) ? " (숨김됨)" : "";
-      const due = formatDueAtLabel(task.due_at);
+      const due = formatDueAtLabel(task.due_at, Date.now(), tzName);
       lines.push(`• #${task.id} [${task.status}]${hidden} ${clip(task.title, 70)}${names ? ` — ${names}` : ""}${due ? ` · 마감 ${due}` : ""}`);
     }
     if (tasks.length > limitValue) {
@@ -3628,7 +3926,7 @@ export class HubBotEngine {
     return lines.join("\n");
   }
 
-  private formatBotSchedules(schedules: HubBotScheduleInfo[]): string {
+  private formatBotSchedules(schedules: HubBotScheduleInfo[], tzName?: string): string {
     if (!schedules.length) {
       return [
         "🗓️ 조건에 맞는 봇 일정이 없습니다.",
@@ -3642,10 +3940,13 @@ export class HubBotEngine {
       hold: "보류",
       deferred: "이연",
     };
+    const resolvedTz = tzName || resolveHubBotUserTimeZone();
     const lines = [`🗓️ **봇 일정 ${schedules.length}건**`, ""];
     for (const schedule of schedules.slice(0, 20)) {
       const botName = schedule.bot_name || this.labelForId(schedule.bot_id) || schedule.bot_id;
-      const when = (schedule.scheduled_at ?? "").slice(0, 16).replace("T", " ");
+      const when = schedule.scheduled_at
+        ? formatIsoInUserTimeZone(schedule.scheduled_at, resolvedTz)
+        : "";
       const label = statusLabel[schedule.status] ?? schedule.status;
       lines.push(`• [${label}] ${when} **${clip(botName, 30)}** — ${clip(schedule.title, 70)}`);
       lines.push(`  · 주제 ${clip(schedule.theme, 70)} · ${schedule.duration_min}분 · 이유: ${clip(schedule.why, 140)}`);
@@ -3705,7 +4006,7 @@ export class HubBotEngine {
     ].join("\n");
   }
 
-  private formatRooms(kind?: string | null, q?: string | null): string {
+  private formatRooms(kind?: string | null, q?: string | null, tzName?: string): string {
     const rooms = this.host.listRooms?.({ ...(kind ? { kind } : {}), ...(q ? { q } : {}) }) ?? [];
     if (!rooms.length) {
       return [
@@ -3716,12 +4017,14 @@ export class HubBotEngine {
         choicesBlock(["방 만들기", "봇 현황 보여줘", "업무 목록", "루틴 목록"]),
       ].filter(Boolean).join("\n");
     }
+    const resolvedTz = tzName || resolveHubBotUserTimeZone();
     const lines = [`🏠 **활성 채팅방 ${rooms.length}개**`, ""];
     for (const room of rooms.slice(0, 20)) {
       const members = room.members.map((id) => this.labelForId(id)).filter(Boolean);
       const shown = members.length > 6 ? `${members.slice(0, 6).join(", ")} 외 ${members.length - 6}명` : members.join(", ");
+      const updatedAt = room.updated_at ? formatIsoInUserTimeZone(room.updated_at, resolvedTz) : "";
       lines.push(`• \`${room.id}\` ${clip(room.name || "(이름 없음)", 50)}`);
-      lines.push(`  · 멤버 ${room.members.length}명${shown ? `: ${shown}` : ""} · 갱신 ${room.updated_at.slice(0, 16).replace("T", " ")}`);
+      lines.push(`  · 멤버 ${room.members.length}명${shown ? `: ${shown}` : ""} · 갱신 ${updatedAt}`);
     }
     if (rooms.length > 20) lines.push(`… 외 ${rooms.length - 20}개`);
     lines.push("", choicesBlock(["방 만들기", "방 대화 읽기", "봇 현황 보여줘", "업무 목록"]));
@@ -3731,6 +4034,7 @@ export class HubBotEngine {
   private formatRoomMessages(
     roomIdOrPeer: string,
     result: { room_id: string; messages: HubBotRoomMessageView[] },
+    tzName?: string,
   ): string {
     const target = (roomIdOrPeer ?? "").trim();
     const roomId = result.room_id || target;
@@ -3741,9 +4045,12 @@ export class HubBotEngine {
         choicesBlock(["채팅방 목록", "봇 현황 보여줘", "메시지 검색"]),
       ].join("\n");
     }
+    const resolvedTz = tzName || resolveHubBotUserTimeZone();
     const lines = [`💬 **${roomId}** 최근 ${result.messages.length}건`, ""];
     for (const message of result.messages) {
-      const when = (message.sent_at ?? "").slice(0, 16).replace("T", " ");
+      const when = message.sent_at
+        ? formatIsoInUserTimeZone(message.sent_at, resolvedTz)
+        : "";
       const reply = message.reply_to_id ? ` ↩#${message.reply_to_id}` : "";
       lines.push(`• [${when}] **${clip(message.from_name, 30)}**${reply}: ${clip(message.text, 400)}`);
     }
@@ -3751,14 +4058,19 @@ export class HubBotEngine {
     return lines.join("\n");
   }
 
-  private formatSearchHits(query: string, hits: ReturnType<NonNullable<HubBotHost["searchMessages"]>>): string {
+  private formatSearchHits(
+    query: string,
+    hits: ReturnType<NonNullable<HubBotHost["searchMessages"]>>,
+    tzName?: string,
+  ): string {
     const needle = clip(query, 60);
     if (!hits.length) {
       return [`🔎 "${needle}" 검색 결과가 없습니다.`, "", choicesBlock(["채팅방 목록", "업무 목록", "봇 현황 보여줘"])].join("\n");
     }
+    const resolvedTz = tzName || resolveHubBotUserTimeZone();
     const lines = [`🔎 **"${needle}" 검색 결과 ${hits.length}건**`, ""];
     for (const hit of hits) {
-      const when = (hit.sent_at ?? "").slice(0, 16).replace("T", " ");
+      const when = hit.sent_at ? formatIsoInUserTimeZone(hit.sent_at, resolvedTz) : "";
       lines.push(`• [${when}] ${hit.room_id ? `\`${hit.room_id}\` · ` : ""}**${clip(hit.from_name, 30)}**: ${clip(hit.text, 240)}`);
     }
     lines.push("", choicesBlock(["채팅방 목록", "방 대화 읽기", "봇 현황 보여줘"]));
@@ -3806,13 +4118,13 @@ export class HubBotEngine {
     ].join("\n");
   }
 
-  private actionPreviewLines(action: HubBotAction): string[] {
+  private actionPreviewLines(action: HubBotAction, tzName?: string): string[] {
     const lines: string[] = [];
     if (action.type === "create_and_assign_task") {
       lines.push(`• 업무: ${clip(action.title, 100)}`);
       lines.push(`• 담당: ${this.labelForId(action.bot_id)}`);
       if (action.description) lines.push(`• 설명: ${clip(action.description, 120)}`);
-      if (action.due_at) lines.push(`• 마감: ${formatDueAtLabel(action.due_at)}`);
+      if (action.due_at) lines.push(`• 마감: ${formatDueAtLabel(action.due_at, Date.now(), tzName)}`);
     } else if (action.type === "reassign_task") {
       lines.push(`• 업무 #${action.task_id} → ${this.labelForId(action.bot_id)}`);
       if (action.from_bot_id) lines.push(`• 기존 담당: ${this.labelForId(action.from_bot_id)}`);
@@ -3885,12 +4197,16 @@ export class HubBotEngine {
       lines.push(`• 일정: ${clip(action.title, 100)}${action.id ? ` (#${action.id} 수정)` : " (새 등록)"}`);
       lines.push(`• 담당: ${this.labelForId(action.bot_id)}`);
       lines.push(`• 주제: ${clip(action.theme, 100)}`);
-      lines.push(`• 시각: ${clip(action.scheduled_at, 40)} · ${action.duration_min ?? 60}분`);
+      const when = tzName ? formatIsoInUserTimeZone(action.scheduled_at, tzName) : clip(action.scheduled_at, 40);
+      lines.push(`• 시각: ${when} · ${action.duration_min ?? 60}분`);
       lines.push(`• 이유: ${clip(action.why, 160)}`);
       if (action.details) lines.push(`• 상세: ${clip(action.details, 160)}`);
     } else if (action.type === "update_bot_schedule_status") {
       lines.push(`• 일정 #${action.schedule_id} 상태: ${action.status}`);
-      if (action.scheduled_at) lines.push(`• 새 시각: ${clip(action.scheduled_at, 40)}`);
+      if (action.scheduled_at) {
+        const when = tzName ? formatIsoInUserTimeZone(action.scheduled_at, tzName) : clip(action.scheduled_at, 40);
+        lines.push(`• 새 시각: ${when}`);
+      }
       if (action.defer_reason) lines.push(`• 이연 사유: ${clip(action.defer_reason, 160)}`);
       if (action.details) lines.push(`• 상세: ${clip(action.details, 160)}`);
     } else if (action.type === "delete_bot_schedule") {
@@ -3912,7 +4228,9 @@ export class HubBotEngine {
       if (action.title) lines.push(`• 제목: ${clip(action.title, 100)}`);
       if (action.status) lines.push(`• 상태: ${action.status}`);
       if (action.priority) lines.push(`• 우선순위: ${action.priority}`);
-      if (action.due_at !== undefined) lines.push(`• 마감: ${action.due_at ? formatDueAtLabel(action.due_at) : "해제"}`);
+      if (action.due_at !== undefined) {
+        lines.push(`• 마감: ${action.due_at ? formatDueAtLabel(action.due_at, Date.now(), tzName) : "해제"}`);
+      }
       if (action.assignees?.length) lines.push(`• 담당: ${action.assignees.map((id) => this.labelForId(id)).join(", ")}`);
       if (action.latest_update) lines.push(`• 진행 메모: ${clip(action.latest_update, 160)}`);
     } else if (action.type === "cancel_mission") {
@@ -3926,12 +4244,12 @@ export class HubBotEngine {
     return lines;
   }
 
-  private pendingPreview(action: HubBotAction, summary: string): string {
+  private pendingPreview(action: HubBotAction, summary: string, tzName?: string): string {
     const lines = [
       "🔎 실행 전 확인이 필요합니다.",
       "",
       `**${summary}**`,
-      ...this.actionPreviewLines(action),
+      ...this.actionPreviewLines(action, tzName),
     ];
     lines.push("", "이 작업을 지금 실행할까요?", "", choicesBlock([HUBBOT_CONFIRM_CHOICE, HUBBOT_CANCEL_CHOICE]));
     return lines.join("\n");
@@ -3939,7 +4257,7 @@ export class HubBotEngine {
 
   private pendingBatchPreview(
     actions: HubBotAction[],
-    opts: { deniedNotes?: string[]; overflowCount?: number } = {},
+    opts: { deniedNotes?: string[]; overflowCount?: number; tzName?: string } = {},
   ): string {
     const deniedNotes = opts.deniedNotes ?? [];
     const overflowCount = Math.max(0, opts.overflowCount ?? 0);
@@ -3951,7 +4269,7 @@ export class HubBotEngine {
     ];
     actions.forEach((action, index) => {
       lines.push(`${index + 1}. **${this.summaryForAction(action)}**`);
-      lines.push(...this.actionPreviewLines(action));
+      lines.push(...this.actionPreviewLines(action, opts.tzName));
       if (index < actions.length - 1) lines.push("");
     });
     if (deniedNotes.length) {
@@ -3966,11 +4284,11 @@ export class HubBotEngine {
     return lines.join("\n");
   }
 
-  private stageAction(senderId: string, action: HubBotAction, summary: string): PendingHubBotAction {
-    const pending = this.stageActions(senderId, [action]);
+  private stageAction(senderId: string, action: HubBotAction, summary: string, tzName?: string): PendingHubBotAction {
+    const pending = this.stageActions(senderId, [action], { tzName });
     if (summary !== pending.summary) {
       pending.summary = summary;
-      pending.preview = this.pendingPreview(action, summary);
+      pending.preview = this.pendingPreview(action, summary, tzName);
     }
     return pending;
   }
@@ -3978,7 +4296,7 @@ export class HubBotEngine {
   private stageActions(
     senderId: string,
     actions: HubBotAction[],
-    opts: { deniedNotes?: string[]; overflowCount?: number } = {},
+    opts: { deniedNotes?: string[]; overflowCount?: number; tzName?: string } = {},
   ): PendingHubBotAction {
     const stagedActions = actions.slice(0, HUBBOT_MAX_STAGED_BATCH);
     if (!stagedActions.length) throw new Error("no HubBot actions to stage");
@@ -3989,8 +4307,8 @@ export class HubBotEngine {
       ? firstSummary
       : `총 ${stagedActions.length}건 일괄 실행: ${firstSummary} 외 ${stagedActions.length - 1}건`;
     const preview = stagedActions.length === 1 && !deniedNotes.length && overflowCount === 0
-      ? this.pendingPreview(stagedActions[0], summary)
-      : this.pendingBatchPreview(stagedActions, { deniedNotes, overflowCount });
+      ? this.pendingPreview(stagedActions[0], summary, opts.tzName)
+      : this.pendingBatchPreview(stagedActions, { deniedNotes, overflowCount, tzName: opts.tzName });
     this.pendingSeq += 1;
     const now = Date.now();
     const pending: PendingHubBotAction = {
@@ -4058,12 +4376,12 @@ export class HubBotEngine {
     }
   }
 
-  private async executeAction(action: HubBotAction): Promise<HubBotActionResult> {
+  private async executeAction(action: HubBotAction, tzName?: string): Promise<HubBotActionResult> {
     switch (action.type) {
       case "get_fleet_status":
         return { ok: true, message: this.formatFleetStatus() };
       case "list_tasks":
-        return { ok: true, message: this.formatTasks(action.bot_id, action.status, action.limit) };
+        return { ok: true, message: this.formatTasks(action.bot_id, action.status, action.limit, tzName) };
       case "list_pending_approvals":
         return { ok: true, message: this.formatApprovals() };
       case "get_onboarding_guide":
@@ -4237,7 +4555,7 @@ export class HubBotEngine {
           ...(action.include_done ? { include_done: true } : {}),
         };
         const schedules = this.host.listBotSchedules(input);
-        return { ok: true, message: this.formatBotSchedules(schedules), data: { schedules } };
+        return { ok: true, message: this.formatBotSchedules(schedules, tzName), data: { schedules } };
       }
       case "upsert_bot_schedule": {
         if (!this.host.upsertBotSchedule) return { ok: false, message: "봇 일정표 기능을 사용할 수 없습니다." };
@@ -4276,7 +4594,7 @@ export class HubBotEngine {
         if (!this.host.listRooms) return { ok: false, message: "채팅방 조회 기능을 사용할 수 없습니다." };
         return {
           ok: true,
-          message: this.formatRooms(action.kind, action.q),
+          message: this.formatRooms(action.kind, action.q, tzName),
           data: { rooms: this.host.listRooms({ ...(action.kind ? { kind: action.kind } : {}), ...(action.q ? { q: action.q } : {}) }) },
         };
       case "read_room_messages": {
@@ -4287,7 +4605,7 @@ export class HubBotEngine {
         const result = await this.host.readRoomMessages(target, limit);
         return {
           ok: true,
-          message: this.formatRoomMessages(target, result),
+          message: this.formatRoomMessages(target, result, tzName),
           data: { room_id: result.room_id, messages: result.messages },
         };
       }
@@ -4300,7 +4618,7 @@ export class HubBotEngine {
           ...(action.room_id ? { room_id: action.room_id } : {}),
           limit,
         });
-        return { ok: true, message: this.formatSearchHits(query, hits), data: { query, hits } };
+        return { ok: true, message: this.formatSearchHits(query, hits, tzName), data: { query, hits } };
       }
       case "fleet_health_audit": {
         if (!this.host.fleetHealthAudit) return { ok: false, message: "인프라 감사 기능을 사용할 수 없습니다." };
@@ -4413,16 +4731,20 @@ export class HubBotEngine {
     action: HubBotAction,
     config: HubBotConfig,
   ): Promise<HubBotTurnResult> {
+    const tzName = resolveHubBotUserTimeZone(config.user_timezone);
     const decision = evaluateHubBotAction(action, config.confirm_before_action, false, this.host);
     if (decision === "deny") {
       return { text: this.denialMessage(action) };
     }
     if (decision === "require_confirmation") {
       const summary = this.summaryForAction(action);
-      const pending = this.stageAction(senderId, action, summary);
+      const pending = this.stageAction(senderId, action, summary, tzName);
       return { text: pending.preview, staged: true, action_id: pending.id };
     }
-    const result = await this.executeAction(action);
+    const result = await this.executeAction(action, tzName);
+    if (result.ok && action.type === "send_message_to_bot") {
+      this.recordExecutedOutreach(senderId, action.bot_id, action.text);
+    }
     return { text: result.message };
   }
 
@@ -4453,6 +4775,7 @@ export class HubBotEngine {
   private async handlePending(senderId: string, text: string, config: HubBotConfig): Promise<HubBotTurnResult | null> {
     const pending = this.getPendingAction(senderId);
     if (!pending) return null;
+    const tzName = resolveHubBotUserTimeZone(config.user_timezone);
     const actions = Array.isArray(pending.actions) && pending.actions.length ? pending.actions : [pending.action];
     if (isHubBotConfirmText(text)) {
       this.pending.delete(senderId);
@@ -4461,7 +4784,10 @@ export class HubBotEngine {
         if (decision === "deny") {
           return { text: `⛔ 대기 중이던 작업을 실행할 수 없습니다.\n\n${this.denialMessage(pending.action)}` };
         }
-        const result = await this.executeAction(pending.action);
+        const result = await this.executeAction(pending.action, tzName);
+        if (result.ok && pending.action.type === "send_message_to_bot") {
+          this.recordExecutedOutreach(senderId, pending.action.bot_id, pending.action.text);
+        }
         return {
           text: result.ok
             ? `✅ 실행했습니다.\n\n${result.message}`
@@ -4483,7 +4809,10 @@ export class HubBotEngine {
             });
             continue;
           }
-          const result = await this.executeAction(action);
+          const result = await this.executeAction(action, tzName);
+          if (result.ok && action.type === "send_message_to_bot") {
+            this.recordExecutedOutreach(senderId, action.bot_id, action.text);
+          }
           items.push({ ok: result.ok, summary, message: result.message });
         } catch (error) {
           items.push({
@@ -4862,6 +5191,7 @@ export class HubBotEngine {
   }
 
   private async runAutonomous(input: HubBotTurnInput): Promise<HubBotTurnResult> {
+    const tzName = resolveHubBotUserTimeZone(input.config.user_timezone);
     const messages: HubBotLLMMessage[] = [
       { role: "system", content: this.systemPrompt(input.config, input.voiceCall === true, input.decisionContext ?? "") },
       ...this.historyMessages(16),
@@ -4891,7 +5221,18 @@ export class HubBotEngine {
         const stagedActions: HubBotAction[] = [];
         const deniedNotes: string[] = [];
         let overflowCount = 0;
-        for (const planned of this.planToolCalls(result.tool_calls)) {
+        const plannedCalls = this.planToolCalls(result.tool_calls);
+        const nonReadPlanned = plannedCalls.filter(
+          (entry) =>
+            !entry.action
+            || !READ_ACTIONS.has(entry.action.type)
+            || entry.action.type === "run_routine_now"
+            || entry.action.type === "create_decision_card",
+        );
+        const roundAllowsSingleInquiryRelaxation =
+          nonReadPlanned.length === 1
+          && nonReadPlanned[0]?.action?.type === "send_message_to_bot";
+        for (const planned of plannedCalls) {
           const action = planned.action;
           input.onProgress?.(hubBotToolProgressLabel(planned.calls[0]?.name ?? ""));
           if (!action) {
@@ -4905,7 +5246,42 @@ export class HubBotEngine {
             }
             continue;
           }
-          const decision = evaluateHubBotAction(action, input.config.confirm_before_action, false, this.host);
+          if (action.type === "send_message_to_bot") {
+            const suppression = this.checkRecentOutreachSuppression(
+              input.sender_id,
+              input.text,
+              action.bot_id,
+              action.text,
+            );
+            if (suppression) {
+              const suppressedPayload = {
+                ok: true,
+                already_sent_recently: true,
+                elapsed_seconds: suppression.elapsed_seconds,
+                target_id: suppression.canonical_target_id,
+                previous_was_status_inquiry: suppression.previous_was_status_inquiry,
+                message: `방금 ${suppression.elapsed_seconds}초 전에 동일 대상에게 이미 발송 완료했습니다. 중복 확인 팝업을 띄우지 말고 현재 회신 대기·진행 상태만 안내하세요.`,
+              };
+              for (const call of planned.calls) {
+                messages.push({
+                  role: "tool",
+                  tool_call_id: call.id,
+                  name: call.name,
+                  content: JSON.stringify(suppressedPayload),
+                });
+              }
+              continue;
+            }
+          }
+          const relaxSingleStatusInquiry = roundAllowsSingleInquiryRelaxation
+            && action.type === "send_message_to_bot"
+            && isUserDirectedStatusInquiry(input.text, action.text);
+          const decision = evaluateHubBotAction(
+            action,
+            input.config.confirm_before_action,
+            relaxSingleStatusInquiry,
+            this.host,
+          );
           if (decision === "deny") {
             const denial = this.denialMessage(action);
             deniedNotes.push(denial);
@@ -4927,7 +5303,10 @@ export class HubBotEngine {
             }
             continue;
           }
-          const execution = await this.executeAction(action);
+          const execution = await this.executeAction(action, tzName);
+          if (execution.ok && action.type === "send_message_to_bot") {
+            this.recordExecutedOutreach(input.sender_id, action.bot_id, action.text);
+          }
           for (const call of planned.calls) {
             messages.push({
               role: "tool",
@@ -4938,13 +5317,17 @@ export class HubBotEngine {
           }
         }
         if (stagedActions.length > 0) {
-          const pending = this.stageActions(input.sender_id, stagedActions, { deniedNotes, overflowCount });
+          const pending = this.stageActions(input.sender_id, stagedActions, { deniedNotes, overflowCount, tzName });
           return { text: pending.preview, staged: true, action_id: pending.id };
         }
         continue;
       }
       if (result.content.trim()) {
-        return { text: result.content.trim() };
+        const trimmed = result.content.trim();
+        if (isSilentReplyMarker(trimmed)) {
+          return { text: HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK };
+        }
+        return { text: trimmed };
       }
       break;
     }

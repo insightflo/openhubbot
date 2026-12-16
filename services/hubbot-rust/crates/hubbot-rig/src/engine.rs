@@ -16,8 +16,8 @@ use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{DecisionEngine, DecisionMode, DecisionTelemetry, Tier0Intent};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
 use crate::jobs::{
-    BotReportTurnContext, HubBotJobInput, HubBotJobRecord, HubBotJobStatus, JobsError,
-    TurnDigestInput, WorkSessionPool, WorkingPlanWrite, format_job_start_ack,
+    BotReportTurnContext, HubBotJobInput, HubBotJobKind, HubBotJobRecord, HubBotJobStatus,
+    JobsError, TurnDigestInput, WorkSessionPool, WorkingPlanWrite, format_job_start_ack,
     format_jobs_context_block, render_working_plan_block, validate_scope_key,
 };
 use crate::llm::{
@@ -30,11 +30,11 @@ use crate::skills::render_active_skills_section;
 use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ToolSpec,
     action_live_preflight_error, action_preview_lines_with_context, action_summary_with_context,
-    denial_message, evaluate_action, execute_broker_action_with_jobs, hubbot_tool_definitions,
-    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_peer,
-    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
-    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
-    tool_spec,
+    denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
+    hubbot_tool_definitions, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
+    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
+    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    routine_tool_allowed as registry_routine_tool_allowed, tool_spec,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -1006,7 +1006,11 @@ fn format_direct_rooms_context_line(direct_rooms: &[Value]) -> String {
 /// sees the live bot schedule board on Round 0 without extra tool calls.
 /// Bot ids resolve against known peers so the model reads display names,
 /// never raw identifiers.
-fn format_bot_schedules_context_block(schedules: &[Value], peers: &[PeerInfo]) -> String {
+fn format_bot_schedules_context_block(
+    schedules: &[Value],
+    peers: &[PeerInfo],
+    user_tz: Option<&str>,
+) -> String {
     if schedules.is_empty() {
         return String::new();
     }
@@ -1041,6 +1045,8 @@ fn format_bot_schedules_context_block(schedules: &[Value], peers: &[PeerInfo]) -
             let raw = field(entry, &["scheduled_at"]);
             if raw.is_empty() {
                 "시각 미정".to_owned()
+            } else if let Some(tz) = user_tz {
+                format_iso_in_user_tz(&raw, tz)
             } else {
                 raw
             }
@@ -1380,9 +1386,322 @@ fn coalesce_parsed_calls(
     output
 }
 
+const OUTREACH_DEDUP_TTL_MS: u64 = 300_000;
+const OUTREACH_DEDUP_MAX_PER_SENDER: usize = 64;
+const FOREGROUND_SILENT_REPLY_FALLBACK: &str =
+    "현재 추가로 보고할 변동 사항이 없으며, 앞서 보낸 요청의 회신을 대기 중입니다.";
+
+#[derive(Clone, Debug)]
+struct ExecutedOutreachEntry {
+    timestamp_ms: u64,
+    normalized_text: String,
+    was_status_inquiry: bool,
+}
+
+#[derive(Clone, Debug)]
+struct OutreachSuppression {
+    canonical_target_id: String,
+    elapsed_secs: u64,
+    previous_was_status_inquiry: bool,
+}
+
+fn normalize_outreach_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn canonical_outreach_target_id(bot_id: &str, peers: &[PeerInfo]) -> String {
+    resolve_peer(bot_id, peers)
+        .map(|peer| peer.id.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| bot_id.trim().to_ascii_lowercase())
+}
+
+fn contains_ascii_token_start(haystack_lower: &str, needle: &str) -> bool {
+    haystack_lower
+        .match_indices(needle)
+        .any(|(idx, _)| idx == 0 || !haystack_lower.as_bytes()[idx - 1].is_ascii_alphanumeric())
+}
+
+fn contains_directive_or_mutation_term(text: &str) -> bool {
+    let lowered = text.to_lowercase();
+    const KOREAN_TERMS: &[&str] = &[
+        "진행 지시",
+        "진행시켜",
+        "진행하라고",
+        "진행해",
+        "실행",
+        "처리해",
+        "수정",
+        "고쳐",
+        "작성",
+        "만들어",
+        "적용",
+        "커밋",
+        "결제",
+        "삭제",
+        "재시작",
+        "배포",
+        "푸시",
+        "머지",
+        "승인",
+        "취소",
+        "중단",
+    ];
+    if KOREAN_TERMS.iter().any(|term| lowered.contains(term)) {
+        return true;
+    }
+    const ASCII_TERMS: &[&str] = &[
+        "kill", "delete", "deploy", "restart", "pay", "purchase", "rm ",
+    ];
+    ASCII_TERMS
+        .iter()
+        .any(|term| contains_ascii_token_start(&lowered, term))
+}
+
+fn is_benign_status_inquiry_text(outbound_text: &str) -> bool {
+    if outbound_text.trim().is_empty() || contains_directive_or_mutation_term(outbound_text) {
+        return false;
+    }
+    let lowered = outbound_text.to_lowercase();
+    const INQUIRY_CUES: &[&str] = &[
+        "확인",
+        "상태",
+        "상황",
+        "진행",
+        "어디까지",
+        "어떻게 되",
+        "어떻게 돼",
+        "어때",
+        "됐나",
+        "됐어",
+        "완료됐",
+        "끝났",
+        "회신",
+        "응답",
+        "답변",
+        "알려줘",
+        "알려주",
+        "체크",
+        "물어",
+        "여쭤",
+        "문의",
+        "?",
+    ];
+    if INQUIRY_CUES.iter().any(|cue| lowered.contains(cue)) {
+        return true;
+    }
+    ["status", "progress", "check", "ping"]
+        .iter()
+        .any(|cue| contains_ascii_token_start(&lowered, cue))
+}
+
+fn is_user_directed_status_inquiry(user_message: &str, outbound_text: &str) -> bool {
+    if user_message.trim().is_empty() || outbound_text.trim().is_empty() {
+        return false;
+    }
+    if contains_directive_or_mutation_term(user_message)
+        || contains_directive_or_mutation_term(outbound_text)
+    {
+        return false;
+    }
+    let lowered = user_message.to_lowercase();
+    const NEGATION_OR_COMPLAINT: &[&str] = &[
+        "하지 마",
+        "하지마",
+        "보내지 마",
+        "보내지마",
+        "물어보지 마",
+        "물어보지마",
+        "필요 없",
+        "필요없",
+        "필요해?",
+        "왜 또",
+    ];
+    if NEGATION_OR_COMPLAINT
+        .iter()
+        .any(|term| lowered.contains(term))
+    {
+        return false;
+    }
+    const KOREAN_INQUIRY: &[&str] = &[
+        "확인해봐",
+        "확인해 봐",
+        "확인해줘",
+        "확인해 줘",
+        "확인 부탁",
+        "상황 확인",
+        "상태 확인",
+        "확인해",
+        "물어봐",
+        "물어보",
+        "여쭤",
+        "체크해",
+        "알아봐",
+        "문의해",
+    ];
+    if KOREAN_INQUIRY.iter().any(|term| lowered.contains(term)) {
+        return true;
+    }
+    ["ask ", "check with "]
+        .iter()
+        .any(|term| contains_ascii_token_start(&lowered, term))
+}
+
+fn user_requests_outreach_resend(user_message: &str) -> bool {
+    let lowered = user_message.to_lowercase();
+    [
+        "다시 보내",
+        "재전송",
+        "또 보내",
+        "또 물어봐",
+        "resend",
+        "send again",
+    ]
+    .iter()
+    .any(|term| lowered.contains(term))
+}
+
+fn user_explicitly_directs_new_message(user_message: &str) -> bool {
+    let lowered = user_message.to_lowercase();
+    const NEGATION_OR_COMPLAINT: &[&str] = &[
+        "하지 마",
+        "하지마",
+        "보내지 마",
+        "보내지마",
+        "필요 없",
+        "필요없",
+        "필요해?",
+    ];
+    if NEGATION_OR_COMPLAINT
+        .iter()
+        .any(|term| lowered.contains(term))
+    {
+        return false;
+    }
+    const KOREAN_DIRECTIVES: &[&str] = &[
+        "보내",
+        "전해",
+        "전달해",
+        "전달 해",
+        "지시해",
+        "지시 해",
+        "지시 보내",
+        "알려줘",
+        "알려 줘",
+        "말해줘",
+        "말해 줘",
+        "요청해",
+        "요청 해",
+        "부탁해",
+        "시키",
+        "시켜",
+        "하라고",
+    ];
+    if KOREAN_DIRECTIVES.iter().any(|term| lowered.contains(term)) {
+        return true;
+    }
+    ["send ", "tell ", "notify ", "instruct ", "message "]
+        .iter()
+        .any(|term| contains_ascii_token_start(&lowered, term))
+}
+
+fn format_epoch_ms_in_user_tz(ms: i64, tz_name: &str) -> String {
+    DateTime::from_timestamp_millis(ms)
+        .map(|value| format_iso_in_user_tz(&value.to_rfc3339(), tz_name))
+        .unwrap_or_else(|| ms.to_string())
+}
+
+fn localize_json_timestamps_for_llm(value: &Value, tz_name: &str) -> Value {
+    const KEYS: &[&str] = &[
+        "sent_at",
+        "scheduled_at",
+        "due_at",
+        "created_at",
+        "updated_at",
+        "last_seen",
+        "next_run_at",
+        "last_run_at",
+        "replied_at",
+        "activity_updated_at",
+    ];
+    match value {
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(key, item)| {
+                    let localized = if KEYS.contains(&key.as_str()) {
+                        match item {
+                            Value::String(raw) => {
+                                Value::String(format_iso_in_user_tz(raw, tz_name))
+                            }
+                            Value::Number(number) => number
+                                .as_i64()
+                                .filter(|ms| (1_000_000_000_000..=9_999_999_999_999).contains(ms))
+                                .map(|ms| Value::String(format_epoch_ms_in_user_tz(ms, tz_name)))
+                                .unwrap_or_else(|| item.clone()),
+                            _ => localize_json_timestamps_for_llm(item, tz_name),
+                        }
+                    } else {
+                        localize_json_timestamps_for_llm(item, tz_name)
+                    };
+                    (key.clone(), localized)
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| localize_json_timestamps_for_llm(item, tz_name))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn is_silent_reply_marker(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    for marker in [
+        "[SILENT]",
+        "SILENT",
+        "[NO_ALERT]",
+        "NO_ALERT",
+        "[NO_REPLY]",
+        "NO_REPLY",
+        "[NO_RESPONSE]",
+    ] {
+        if upper == marker
+            || upper.strip_prefix(marker).is_some_and(|tail| {
+                tail.chars()
+                    .next()
+                    .is_some_and(|c| c.is_whitespace() || "—-:]!.,".contains(c))
+            })
+        {
+            return true;
+        }
+    }
+    trimmed.chars().count() <= 260
+        && !trimmed.contains("\n\n")
+        && [
+            "[무응답",
+            "[침묵",
+            "[응답 없음",
+            "[응답없음",
+            "(무응답",
+            "(침묵",
+        ]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
 fn format_tool_result_for_llm(
     tool_name: &str,
     result: &crate::tools::ActionExecutionResult,
+    user_tz: &str,
 ) -> String {
     let has_data = match &result.data {
         Value::Null => false,
@@ -1393,7 +1712,8 @@ fn format_tool_result_for_llm(
     if !has_data {
         return format!("[{tool_name}]\n{}", result.message);
     }
-    let data_json = serde_json::to_string(&result.data).unwrap_or_default();
+    let localized = localize_json_timestamps_for_llm(&result.data, user_tz);
+    let data_json = serde_json::to_string(&localized).unwrap_or_default();
     format!(
         "[{tool_name}]\n{}\n{}",
         result.message,
@@ -1442,6 +1762,7 @@ fn raw_redacted_tool_result_text(
     tool_name: &str,
     result: &crate::tools::ActionExecutionResult,
     redactor: &SecretRedactor,
+    user_tz: &str,
 ) -> String {
     let message = redactor.redact(&result.message);
     let has_data = match &result.data {
@@ -1453,7 +1774,8 @@ fn raw_redacted_tool_result_text(
     if !has_data {
         return format!("[{tool_name}]\n{message}");
     }
-    let redacted_data = redact_json_value(&result.data, redactor);
+    let localized_data = localize_json_timestamps_for_llm(&result.data, user_tz);
+    let redacted_data = redact_json_value(&localized_data, redactor);
     let data_json = serde_json::to_string(&redacted_data).unwrap_or_default();
     format!("[{tool_name}]\n{message}\n{data_json}")
 }
@@ -1469,8 +1791,9 @@ fn format_tool_result_for_llm_scoped(
     scope_key: Option<&str>,
     redactor: &SecretRedactor,
     call_id: &str,
+    user_tz: &str,
 ) -> String {
-    let raw = raw_redacted_tool_result_text(tool_name, result, redactor);
+    let raw = raw_redacted_tool_result_text(tool_name, result, redactor, user_tz);
     if raw.chars().count() > 4_000
         && let Some(scope_key) = scope_key
     {
@@ -2966,6 +3289,7 @@ pub struct HubBotEngine {
     pool: WorkSessionPool,
     foreground: Arc<Mutex<HashMap<String, ForegroundSlot>>>,
     pending_batches: Arc<Mutex<HashMap<String, PendingBatch>>>,
+    recent_executed_outreach: Arc<Mutex<HashMap<String, HashMap<String, ExecutedOutreachEntry>>>>,
     bot_reports: Arc<Mutex<VecDeque<BotReportInput>>>,
     bot_report_coalesce: Arc<Mutex<HashMap<String, BotReportCoalesce>>>,
     report_coalesce_ms: u64,
@@ -3022,6 +3346,7 @@ impl HubBotEngine {
             pool,
             foreground: Arc::new(Mutex::new(HashMap::new())),
             pending_batches: Arc::new(Mutex::new(HashMap::new())),
+            recent_executed_outreach: Arc::new(Mutex::new(HashMap::new())),
             bot_reports: Arc::new(Mutex::new(VecDeque::new())),
             bot_report_coalesce: Arc::new(Mutex::new(HashMap::new())),
             report_coalesce_ms: report_coalesce_ms_from_env(),
@@ -3071,6 +3396,83 @@ impl HubBotEngine {
 
     fn cached_auth_config(&self) -> Option<HubBotConfig> {
         lock_mutex(&self.last_auth_config).clone()
+    }
+
+    fn record_executed_outreach(
+        &self,
+        sender_id: &str,
+        bot_id: &str,
+        outbound_text: &str,
+        peers: &[PeerInfo],
+    ) {
+        let sender_key = sender_id.trim();
+        let target_key = canonical_outreach_target_id(bot_id, peers);
+        if sender_key.is_empty() || target_key.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        let mut guard = lock_mutex(&self.recent_executed_outreach);
+        guard.retain(|_, entries| {
+            entries
+                .retain(|_, entry| now.saturating_sub(entry.timestamp_ms) < OUTREACH_DEDUP_TTL_MS);
+            !entries.is_empty()
+        });
+        let sender_entries = guard.entry(sender_key.to_owned()).or_default();
+        sender_entries.insert(
+            target_key,
+            ExecutedOutreachEntry {
+                timestamp_ms: now,
+                normalized_text: normalize_outreach_text(outbound_text),
+                was_status_inquiry: is_benign_status_inquiry_text(outbound_text),
+            },
+        );
+        while sender_entries.len() > OUTREACH_DEDUP_MAX_PER_SENDER {
+            let Some(oldest_key) = sender_entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.timestamp_ms)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            sender_entries.remove(&oldest_key);
+        }
+    }
+
+    fn check_recent_outreach_suppression(
+        &self,
+        sender_id: &str,
+        user_message: &str,
+        bot_id: &str,
+        outbound_text: &str,
+        peers: &[PeerInfo],
+    ) -> Option<OutreachSuppression> {
+        if user_requests_outreach_resend(user_message) {
+            return None;
+        }
+        let sender_key = sender_id.trim();
+        let target_key = canonical_outreach_target_id(bot_id, peers);
+        if sender_key.is_empty() || target_key.is_empty() {
+            return None;
+        }
+        let now = now_ms();
+        let mut guard = lock_mutex(&self.recent_executed_outreach);
+        guard.retain(|_, entries| {
+            entries
+                .retain(|_, entry| now.saturating_sub(entry.timestamp_ms) < OUTREACH_DEDUP_TTL_MS);
+            !entries.is_empty()
+        });
+        let entry = guard.get(sender_key)?.get(&target_key)?;
+        let same_text = normalize_outreach_text(outbound_text) == entry.normalized_text;
+        let is_status_ping = is_benign_status_inquiry_text(outbound_text);
+        let no_explicit_new_send = !user_explicitly_directs_new_message(user_message);
+        if same_text || is_status_ping || no_explicit_new_send {
+            return Some(OutreachSuppression {
+                canonical_target_id: target_key,
+                elapsed_secs: now.saturating_sub(entry.timestamp_ms) / 1_000,
+                previous_was_status_inquiry: entry.was_status_inquiry,
+            });
+        }
+        None
     }
 
     /// The durable background work-session pool.
@@ -3801,7 +4203,11 @@ impl HubBotEngine {
                     if result.ok {
                         actions.push(routine_action_key(&action));
                     }
-                    let rendered = format_tool_result_for_llm(action.tool_name(), &result);
+                    let routine_user_tz = context
+                        .effective_user_timezone()
+                        .unwrap_or_else(|| "UTC".to_owned());
+                    let rendered =
+                        format_tool_result_for_llm(action.tool_name(), &result, &routine_user_tz);
                     tool_results.push(LlmToolResult {
                         call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -3882,8 +4288,7 @@ impl HubBotEngine {
         };
 
         let cleaned = clean_routine_reply(&raw_text);
-        let is_silent =
-            cleaned.is_empty() || cleaned.eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER);
+        let is_silent = cleaned.is_empty() || is_silent_reply_marker(&cleaned);
 
         if is_silent && meta.notify_policy != "always" {
             let summary = clip_chars(&format!("{} · 변경 사항 없음", meta.title), 400);
@@ -4361,6 +4766,9 @@ impl HubBotEngine {
         self.execute_turn_inner(request.clone(), cancellation, entered_work_phase, usage)
             .await
             .map(|mut output| {
+                if !output.staged && is_silent_reply_marker(&output.text) {
+                    output.text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
+                }
                 if request.voice_call {
                     output.text = sanitize_voice_reply(&output.text);
                     if output.staged {
@@ -4712,6 +5120,9 @@ impl HubBotEngine {
         let mut budget_ledger = TurnBudgetLedger::foreground_default();
         let brain_scope_key = scope_key_for_turn_scope(&checkpoint.scope);
         let brain_redactor = secret_redactor_for_config(&context.config);
+        let user_tz = context
+            .effective_user_timezone()
+            .unwrap_or_else(|| "UTC".to_owned());
         let mut external_tool_executions = 0_usize;
         let mut external_tool_outcomes: Vec<String> = Vec::new();
         let mut rounds_since_todo_write = 0_usize;
@@ -4839,6 +5250,16 @@ impl HubBotEngine {
                 }
             }
             let grouped_actions = coalesce_parsed_calls(parsed);
+            let non_read_actions: Vec<&HubBotAction> = grouped_actions
+                .iter()
+                .map(|(_, action)| action)
+                .filter(|action| !is_read_only_action(action) && !is_local_brain_action(action))
+                .collect();
+            let round_allows_single_inquiry_relaxation = !is_unattended_routine
+                && parse_error_count == 0
+                && pending_confirmation.is_empty()
+                && non_read_actions.len() == 1
+                && matches!(non_read_actions[0], HubBotAction::SendMessageToBot { .. });
             // Work phase (superseding on a new message) starts only on a
             // state-changing action, a spawned background job, or a tool-call
             // parse failure — never on a pure read-only lookup, so two rapid
@@ -4926,13 +5347,60 @@ impl HubBotEngine {
                     }
                     continue;
                 }
+                if !is_unattended_routine
+                    && let HubBotAction::SendMessageToBot { bot_id, text } = &action
+                    && let Some(suppression) = self.check_recent_outreach_suppression(
+                        &request.sender_id,
+                        &request.text,
+                        bot_id,
+                        text,
+                        &peers,
+                    )
+                {
+                    let message = format!(
+                        "방금 {}초 전에 동일 대상에게 이미 발송 완료했습니다. 중복 확인 팝업을 띄우지 말고 현재 회신 대기·진행 상태만 안내하세요.",
+                        suppression.elapsed_secs
+                    );
+                    let suppressed = crate::tools::ActionExecutionResult {
+                        ok: true,
+                        message: message.clone(),
+                        data: json!({
+                            "already_sent_recently": true,
+                            "elapsed_seconds": suppression.elapsed_secs,
+                            "target_id": suppression.canonical_target_id,
+                            "previous_was_status_inquiry": suppression.previous_was_status_inquiry,
+                        }),
+                    };
+                    let rendered =
+                        format_tool_result_for_llm(action.tool_name(), &suppressed, &user_tz);
+                    non_duplicate_non_confirm_count =
+                        non_duplicate_non_confirm_count.saturating_add(1);
+                    executed_tool_summaries.push(format!("[{}]\n{message}", action.tool_name()));
+                    executed_tool_details.push(rendered.clone());
+                    for (index, call) in group_calls {
+                        results_by_index[index] = Some(LlmToolResult {
+                            call_id: call.id,
+                            tool_name: call.name,
+                            content: rendered.clone(),
+                            is_error: false,
+                        });
+                    }
+                    continue;
+                }
                 // Policy evaluation, argument parsing, allowlist checks, and cache
                 // reuse are accounting-neutral: no ledger slot is debited for them.
+                let relax_single_status_inquiry = !is_unattended_routine
+                    && round_allows_single_inquiry_relaxation
+                    && matches!(
+                        &action,
+                        HubBotAction::SendMessageToBot { text, .. }
+                            if is_user_directed_status_inquiry(&request.text, text)
+                    );
                 let decision = evaluate_action(
                     &action,
                     &peers,
                     context.config.confirm_before_action,
-                    false,
+                    relax_single_status_inquiry,
                     is_unattended_routine,
                     false,
                 );
@@ -5003,7 +5471,8 @@ impl HubBotEngine {
                         action.tool_name(),
                         result.message
                     );
-                    let rendered_for_llm = format_tool_result_for_llm(action.tool_name(), &result);
+                    let rendered_for_llm =
+                        format_tool_result_for_llm(action.tool_name(), &result, &user_tz);
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
                     for (index, call) in group_calls {
@@ -5159,6 +5628,16 @@ impl HubBotEngine {
                         }
                         if result.ok {
                             external_tool_executions = external_tool_executions.saturating_add(1);
+                            if !is_unattended_routine
+                                && let HubBotAction::SendMessageToBot { bot_id, text } = &action
+                            {
+                                self.record_executed_outreach(
+                                    &request.sender_id,
+                                    bot_id,
+                                    text,
+                                    &peers,
+                                );
+                            }
                         }
                         external_tool_outcomes.push(format!(
                             "{}:{}",
@@ -5182,6 +5661,7 @@ impl HubBotEngine {
                             brain_scope_key.as_deref(),
                             &brain_redactor,
                             first_call_id,
+                            &user_tz,
                         );
                         executed_tool_summaries.push(summary_line);
                         executed_tool_details.push(rendered_for_llm.clone());
@@ -5302,6 +5782,7 @@ impl HubBotEngine {
                         brain_scope_key.as_deref(),
                         &brain_redactor,
                         first_call_id,
+                        &user_tz,
                     );
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
@@ -5520,6 +6001,9 @@ impl HubBotEngine {
         {
             text = ENGLISH_NARRATION_FOREGROUND_FALLBACK.to_owned();
         }
+        if !is_unattended_routine && is_silent_reply_marker(&text) {
+            text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
+        }
         record_verified_turn_digest(
             &self.pool,
             brain_scope_key.as_deref(),
@@ -5717,7 +6201,8 @@ impl HubBotEngine {
                 &context.rooms,
             ),
             bot_schedules_block: if include_long_context_details {
-                format_bot_schedules_context_block(&context.schedules, peers)
+                let user_tz = context.effective_user_timezone();
+                format_bot_schedules_context_block(&context.schedules, peers, user_tz.as_deref())
             } else {
                 String::new()
             },
@@ -5934,6 +6419,11 @@ impl HubBotEngine {
                     if let HubBotAction::StartBackgroundJob { .. } = action {
                         last_job_id = extract_job_id(&result.data).or(last_job_id);
                     }
+                    if result.ok
+                        && let HubBotAction::SendMessageToBot { bot_id, text } = action
+                    {
+                        self.record_executed_outreach(&batch.sender_id, bot_id, text, &peers);
+                    }
                     confirmation_outcomes.push(format!(
                         "{}:{}",
                         if result.ok { "ok" } else { "err" },
@@ -5987,10 +6477,11 @@ impl HubBotEngine {
 /// Whether one settled job is a digestion job whose model summary asked to
 /// stay silent, meaning no user-visible post should be made.
 fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
-    job.result_summary
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|summary| summary.eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER))
+    job.kind == HubBotJobKind::Background
+        && job
+            .result_summary
+            .as_deref()
+            .is_some_and(is_silent_reply_marker)
 }
 
 /// Format a bot's active schedules (`pending` / `hold` / `deferred`) into a
@@ -6530,7 +7021,11 @@ async fn run_background_job_inner(
                     action.tool_name(),
                     result.message
                 );
-                let rendered_for_llm = format_tool_result_for_llm(action.tool_name(), &result);
+                let job_user_tz = context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned());
+                let rendered_for_llm =
+                    format_tool_result_for_llm(action.tool_name(), &result, &job_user_tz);
                 executed_tool_summaries.push(summary_line);
                 executed_tool_details.push(rendered_for_llm.clone());
                 for (index, call) in group_calls {
@@ -6612,6 +7107,9 @@ async fn run_background_job_inner(
                     .first()
                     .map(|(_, call)| call.id.as_str())
                     .unwrap_or("unknown");
+                let job_user_tz = context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned());
                 let rendered_for_llm = format_tool_result_for_llm_scoped(
                     action.tool_name(),
                     &result,
@@ -6619,6 +7117,7 @@ async fn run_background_job_inner(
                     brain_scope_key.as_deref(),
                     &brain_redactor,
                     first_call_id,
+                    &job_user_tz,
                 );
                 executed_tool_summaries.push(summary_line);
                 executed_tool_details.push(rendered_for_llm.clone());
@@ -7892,7 +8391,12 @@ fn build_routine_system_prompt(
             sections.push(format!("[서버·호스트]\n{host_lines}"));
         }
 
-        let bot_schedules = format_bot_schedules_context_block(&context.schedules, peers);
+        let routine_user_tz = context.effective_user_timezone();
+        let bot_schedules = format_bot_schedules_context_block(
+            &context.schedules,
+            peers,
+            routine_user_tz.as_deref(),
+        );
         if !bot_schedules.trim().is_empty() {
             sections.push(bot_schedules);
         }
@@ -8146,7 +8650,7 @@ mod tests {
                 message: "ok".to_owned(),
                 data,
             };
-            let rendered = raw_redacted_tool_result_text(tool_name, &result, &redactor);
+            let rendered = raw_redacted_tool_result_text(tool_name, &result, &redactor, "UTC");
             assert!(rendered.contains("direct:bot-1"));
             assert!(
                 !rendered.contains(secret),
@@ -16706,5 +17210,491 @@ mod tests {
         assert!(second_turn_request.contains("첫 업무를 확인해줘"));
         assert!(second_turn_request.contains("list_tasks"));
         assert!(second_turn_request.contains("ok:list_tasks"));
+    }
+
+    #[test]
+    fn silent_markers_and_timezone_helpers_are_strict() {
+        assert!(!is_silent_reply_marker(""));
+        assert!(is_silent_reply_marker("[무응답 — 회신 대기 중]"));
+        assert!(!is_silent_reply_marker(
+            "맥대표가 아직 무응답 상태라 다시 확인하겠습니다."
+        ));
+        assert_eq!(
+            format_iso_in_user_tz("2026-12-16T00:22:20Z", "Asia/Seoul"),
+            "2026-12-16 09:22 KST"
+        );
+        assert_eq!(
+            format_iso_in_user_tz("not-a-date", "Asia/Seoul"),
+            "not-a-date"
+        );
+        let localized = localize_json_timestamps_for_llm(
+            &json!({"sent_at": "2026-12-16T00:22:20Z", "next_run_at": 0, "updated_at": 1797380540000_i64}),
+            "Asia/Seoul",
+        );
+        assert_eq!(localized["sent_at"], "2026-12-16 09:22 KST");
+        assert_eq!(localized["next_run_at"], 0);
+        assert_eq!(localized["updated_at"], "2026-12-16 09:22 KST");
+    }
+
+    #[test]
+    fn kst_localization_in_scoped_tool_results_and_schedules_context_block() {
+        let dir = TestTempDir::new();
+        let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 1, |_| {}).expect("pool");
+        let redactor = SecretRedactor::new(Vec::<String>::new());
+        let read_result = crate::tools::ActionExecutionResult {
+            ok: true,
+            message: "최근 메시지 1건".to_owned(),
+            data: json!({
+                "room_id": "direct:openbot-mac-1",
+                "messages": [{
+                    "id": 42,
+                    "from_id": "openbot-mac-1",
+                    "text": "점검 완료",
+                    "sent_at": "2026-12-16T00:22:20Z",
+                }],
+                "next_run_at": 1797380540000_i64,
+                "paused": {
+                    "next_run_at": 0
+                }
+            }),
+        };
+        let rendered = format_tool_result_for_llm_scoped(
+            "read_room_messages",
+            &read_result,
+            &pool,
+            Some("fg:direct:hubbot"),
+            &redactor,
+            "call_read_1",
+            "Asia/Seoul",
+        );
+        assert!(
+            rendered.contains("2026-12-16 09:22 KST"),
+            "scoped tool result must localize sent_at and 13-digit epoch-ms: {rendered}"
+        );
+        assert!(
+            !rendered.contains("2026-12-16T00:22:20Z"),
+            "raw UTC ISO must not leak to LLM: {rendered}"
+        );
+        assert!(
+            rendered.contains("\"next_run_at\":0"),
+            "zero paused next_run_at must stay untouched: {rendered}"
+        );
+
+        let peers = vec![PeerInfo {
+            id: "openbot-mac-1".to_owned(),
+            alias: Some("맥대표".to_owned()),
+            kind: Some("agent".to_owned()),
+            status: Some("online".to_owned()),
+            ..PeerInfo::default()
+        }];
+        let schedules = vec![json!({
+            "id": 7,
+            "status": "pending",
+            "scheduled_at": "2026-12-16T00:22:20Z",
+            "bot_id": "openbot-mac-1",
+            "theme": "배포",
+            "title": "오전 점검",
+            "why": "일정 확인"
+        })];
+        let block = format_bot_schedules_context_block(&schedules, &peers, Some("Asia/Seoul"));
+        assert!(
+            block.contains("[2026-12-16 09:22 KST]"),
+            "schedules context block must render KST: {block}"
+        );
+        assert!(!block.contains("00:22:20Z"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn single_peer_status_inquiry_executes_without_confirmation_and_blocks_directives_and_mixed_rounds()
+     {
+        assert!(is_user_directed_status_inquiry(
+            "해커톤한테 상태 확인해봐",
+            "현재 해커톤 진행 상황 확인 부탁드립니다"
+        ));
+        assert!(
+            is_user_directed_status_inquiry(
+                "해커톤한테 skill 상태 확인해봐",
+                "skill 상태 알려주세요"
+            ),
+            "word 'skill' must not false-match 'kill'"
+        );
+        assert!(!is_user_directed_status_inquiry(
+            "deveco 확인하고 맥대표에게 진행 지시 보내줘",
+            "deveco 진행 상황을 확인해줘"
+        ));
+        assert!(!is_user_directed_status_inquiry(
+            "해커톤한테 상태 확인해봐",
+            "지금 바로 코드 수정하고 커밋해줘"
+        ));
+        assert!(!is_user_directed_status_inquiry(
+            "이런것도 승인이 필요해?",
+            "진행 상황 확인 부탁드립니다"
+        ));
+
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    // Turn 1: single-peer user-directed status inquiry -> executes directly
+                    0 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-hack", "text": "해커톤 진행 상황 확인 부탁드립니다"}),
+                        )]),
+                    ),
+                    1 => (200, openai_response_text("해커톤 봇에 확인 요청을 보냈습니다.")),
+                    // Turn 2: directive prompt -> MUST stage
+                    2 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-mac", "text": "배포 실행해줘"}),
+                        )]),
+                    ),
+                    // Turn 3: mixed round (send + update_task) -> MUST stage
+                    3 => (
+                        200,
+                        openai_response_tool(&[
+                            (
+                                "send_message_to_bot",
+                                json!({"bot_id": "bot-hack", "text": "상태 확인"}),
+                            ),
+                            (
+                                "update_task",
+                                json!({"task_id": 7, "status": "in_progress"}),
+                            ),
+                        ]),
+                    ),
+                    // Turn 4: multi-bot fan-out -> MUST stage
+                    _ => (
+                        200,
+                        openai_response_tool(&[
+                            (
+                                "send_message_to_bot",
+                                json!({"bot_id": "bot-hack", "text": "상태 확인 A"}),
+                            ),
+                            (
+                                "send_message_to_bot",
+                                json!({"bot_id": "bot-mac", "text": "상태 확인 B"}),
+                            ),
+                        ]),
+                    ),
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {"confirm_before_action": true},
+                        "peers": [
+                            {"id": "human", "role": "human", "status": "online"},
+                            {"id": "bot-hack", "alias": "해커톤", "kind": "agent", "status": "online"},
+                            {"id": "bot-mac", "alias": "맥대표", "kind": "agent", "status": "online"}
+                        ],
+                        "tasks": [{"id": 7, "title": "배포 점검", "status": "queued"}],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/messages" {
+                (200, json!({"ok": true, "message_id": 101}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut cfg = test_config(&llm.url("/v1"));
+        cfg.confirm_before_action = true;
+
+        let r1 = engine
+            .handle_turn(turn_request("해커톤한테 상태 확인해봐", cfg.clone()))
+            .await;
+        assert!(
+            r1.ok && !r1.staged,
+            "single inquiry must execute directly: {r1:?}"
+        );
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path == "/api/messages")
+                .count(),
+            1
+        );
+
+        let r2 = engine
+            .handle_turn(turn_request(
+                "맥대표한테 배포 실행하라고 전해줘",
+                cfg.clone(),
+            ))
+            .await;
+        assert!(r2.staged, "directive send must still stage: {r2:?}");
+        let _ = engine.handle_turn(turn_request("취소", cfg.clone())).await;
+
+        let r3 = engine
+            .handle_turn(turn_request("해커톤한테 상태 확인해봐", cfg.clone()))
+            .await;
+        assert!(r3.staged, "mixed round must still stage: {r3:?}");
+        let _ = engine.handle_turn(turn_request("취소", cfg.clone())).await;
+
+        let r4 = engine
+            .handle_turn(turn_request("두 봇 상태 확인해봐", cfg.clone()))
+            .await;
+        assert!(r4.staged, "multi-bot fan-out must still stage: {r4:?}");
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path == "/api/messages")
+                .count(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn recent_outreach_dedup_suppresses_alias_and_complaint_and_never_blocks_confirm() {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    // Turn 1: stage directive sent via alias "맥대표"
+                    0 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "맥대표", "text": "릴리스 노트 정리해줘"}),
+                        )]),
+                    ),
+                    // Turn 3 (#5616 complaint): LLM tries canonical peer ID "openbot-mac-1"
+                    1 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "openbot-mac-1", "text": "릴리스 노트 정리해줘"}),
+                        )]),
+                    ),
+                    2 => (200, openai_response_text("방금 발송 완료되어 회신 대기 중입니다.")),
+                    // Turn 4 (benign inquiry ping within 5 min): suppressed by cooldown
+                    3 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "openbot-mac-1", "text": "지금 진행 상황 확인 부탁드립니다"}),
+                        )]),
+                    ),
+                    4 => (200, openai_response_text("방금 보낸 요청의 회신을 기다리는 중입니다.")),
+                    // Turn 5 (distinct explicit directive within 5 min): NOT suppressed -> stages!
+                    5 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "openbot-mac-1", "text": "PR #42 머지 진행해줘"}),
+                        )]),
+                    ),
+                    // Turn 7 (explicit resend within 5 min): NOT suppressed -> executes directly if inquiry
+                    6 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "openbot-mac-1", "text": "진행 상황 다시 확인 부탁드립니다"}),
+                        )]),
+                    ),
+                    _ => (200, openai_response_text("다시 확인 메시지를 보냈습니다.")),
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {"confirm_before_action": true},
+                        "peers": [
+                            {"id": "human", "role": "human", "status": "online"},
+                            {"id": "openbot-mac-1", "alias": "맥대표", "kind": "agent", "status": "online"}
+                        ],
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.path == "/api/messages" {
+                (200, json!({"ok": true, "message_id": 202}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let mut cfg = test_config(&llm.url("/v1"));
+        cfg.confirm_before_action = true;
+
+        // Turn 1: stage via alias "맥대표" -> Turn 2: confirm via confirm_pending_batch (records canonical ID)
+        let staged1 = engine
+            .handle_turn(turn_request(
+                "맥대표한테 릴리스 노트 정리해달라고 보내줘",
+                cfg.clone(),
+            ))
+            .await;
+        assert!(staged1.staged, "{staged1:?}");
+        let confirmed1 = engine.handle_turn(turn_request("확인", cfg.clone())).await;
+        assert!(confirmed1.ok && !confirmed1.staged, "{confirmed1:?}");
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path == "/api/messages")
+                .count(),
+            1
+        );
+
+        // Turn 3 (#5616): complaint turn with canonical ID -> suppressed, no duplicate popup
+        let complaint = engine
+            .handle_turn(turn_request("이런것도 승인이 필요해?", cfg.clone()))
+            .await;
+        assert!(complaint.ok && !complaint.staged, "{complaint:?}");
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path == "/api/messages")
+                .count(),
+            1
+        );
+        assert!(
+            llm.requests()[2]
+                .body
+                .contains("\\\"already_sent_recently\\\":true")
+                || llm.requests()[2]
+                    .body
+                    .contains("\"already_sent_recently\":true"),
+            "LLM must receive already_sent_recently tool feedback: {}",
+            llm.requests()[2].body
+        );
+
+        // Turn 4: benign inquiry ping within 5 min -> suppressed
+        let ping = engine
+            .handle_turn(turn_request("맥대표한테 상태 확인해봐", cfg.clone()))
+            .await;
+        assert!(ping.ok && !ping.staged, "{ping:?}");
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path == "/api/messages")
+                .count(),
+            1
+        );
+
+        // Turn 5: distinct explicit directive -> stages -> Turn 6: confirm_pending_batch NEVER blocks!
+        let distinct = engine
+            .handle_turn(turn_request(
+                "맥대표한테 PR #42 머지 진행하라고 전해줘",
+                cfg.clone(),
+            ))
+            .await;
+        assert!(
+            distinct.staged,
+            "distinct directive must stage: {distinct:?}"
+        );
+        let confirmed2 = engine.handle_turn(turn_request("확인", cfg.clone())).await;
+        assert!(confirmed2.ok && !confirmed2.staged, "{confirmed2:?}");
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path == "/api/messages")
+                .count(),
+            2
+        );
+
+        // Turn 7: explicit resend -> bypasses cooldown
+        let resend = engine
+            .handle_turn(turn_request(
+                "맥대표한테 상태 다시 보내줘 확인해봐",
+                cfg.clone(),
+            ))
+            .await;
+        assert!(resend.ok && !resend.staged, "{resend:?}");
+        assert_eq!(
+            broker
+                .requests()
+                .iter()
+                .filter(|req| req.path == "/api/messages")
+                .count(),
+            3
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foreground() {
+        let mut bg_job = HubBotJobRecord {
+            id: 1,
+            batch_id: None,
+            title: "bg".to_owned(),
+            prompt: "p".to_owned(),
+            kind: HubBotJobKind::Background,
+            source_room_id: None,
+            requested_by: None,
+            allow_safe_outreach: false,
+            status: HubBotJobStatus::Completed,
+            progress_detail: None,
+            steering_notes_json: "[]".to_owned(),
+            result_summary: Some(
+                "[무응답 — 맥대표에게 제가 보낸 확인 요청에 대한 회신 대기 중]".to_owned(),
+            ),
+            error: None,
+            reply_message_id: None,
+            created_at: Utc::now(),
+            started_at: None,
+            finished_at: None,
+            receipt: None,
+        };
+        assert!(is_silent_digest_result(&bg_job));
+        bg_job.result_summary = Some(String::new());
+        assert!(!is_silent_digest_result(&bg_job));
+        bg_job.kind = HubBotJobKind::DetachedTurn;
+        bg_job.result_summary = Some("[무응답 — 회신 대기 중]".to_owned());
+        assert!(
+            !is_silent_digest_result(&bg_job),
+            "DetachedTurn must never be silently swallowed"
+        );
+
+        let llm = MockHttpServer::start(|_| {
+            (
+                200,
+                openai_response_text(
+                    "[무응답 — 맥대표에게 제가 보낸 확인 요청에 대한 회신 대기 중]",
+                ),
+            )
+        })
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({"config": {}, "peers": [], "recent_messages": []}),
+                )
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let response = engine
+            .handle_turn(turn_request(
+                "방금 건 진행 어떻게 됐어?",
+                test_config(&llm.url("/v1")),
+            ))
+            .await;
+        assert!(response.ok, "{response:?}");
+        assert_eq!(response.text, FOREGROUND_SILENT_REPLY_FALLBACK);
     }
 }
