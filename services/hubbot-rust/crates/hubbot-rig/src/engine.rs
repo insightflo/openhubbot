@@ -1426,38 +1426,99 @@ fn contains_ascii_token_start(haystack_lower: &str, needle: &str) -> bool {
 
 fn contains_directive_or_mutation_term(text: &str) -> bool {
     let lowered = text.to_lowercase();
-    const KOREAN_TERMS: &[&str] = &[
-        "진행 지시",
-        "진행시켜",
-        "진행하라고",
-        "진행해",
+    const MUTATION_ROOTS: &[&str] = &[
+        "진행",
         "실행",
-        "처리해",
+        "처리",
         "수정",
-        "고쳐",
         "작성",
-        "만들어",
         "적용",
         "커밋",
         "결제",
+        "카드 등록",
         "삭제",
         "재시작",
+        "재기동",
         "배포",
         "푸시",
         "머지",
         "승인",
         "취소",
         "중단",
+        "중지",
     ];
-    if KOREAN_TERMS.iter().any(|term| lowered.contains(term)) {
+    const IMPERATIVE_SUFFIXES: &[&str] = &[
+        "해",
+        "하라고",
+        "하라는",
+        "하라",
+        "하세요",
+        "하셔",
+        "하십",
+        "하시기",
+        "하시고",
+        "시켜",
+        "시키",
+        " 지시",
+        "지시",
+        " 부탁",
+        "부탁",
+    ];
+    if MUTATION_ROOTS.iter().any(|root| {
+        IMPERATIVE_SUFFIXES
+            .iter()
+            .any(|suffix| lowered.contains(&format!("{root}{suffix}")))
+    }) || [
+        "결제 진행",
+        "배포 진행",
+        "승인 처리",
+        "고쳐",
+        "고치라고",
+        "고치세",
+        "만들어",
+        "만들라고",
+        "만드세",
+        "지워",
+        "지우라고",
+        "지우세",
+        "멈춰",
+        "멈추라고",
+        "멈추세",
+        "꺼줘",
+        "끄라고",
+        "끄세",
+    ]
+    .iter()
+    .any(|term| lowered.contains(term))
+    {
         return true;
     }
-    const ASCII_TERMS: &[&str] = &[
-        "kill", "delete", "deploy", "restart", "pay", "purchase", "rm ",
+    const ASCII_COMMANDS: &[&str] = &[
+        "kill", "delete", "deploy", "restart", "pay", "purchase", "rm",
     ];
-    ASCII_TERMS
-        .iter()
-        .any(|term| contains_ascii_token_start(&lowered, term))
+    ASCII_COMMANDS.iter().any(|command| {
+        lowered.match_indices(command).any(|(idx, matched)| {
+            let before = lowered[..idx].chars().next_back();
+            let after_idx = idx + matched.len();
+            let after = lowered[after_idx..].chars().next();
+            let token_start = before.is_none_or(|ch| !ch.is_ascii_alphanumeric());
+            let token_end = after.is_none_or(|ch| !ch.is_ascii_alphanumeric());
+            if !token_start || !token_end {
+                return false;
+            }
+            if *command == "rm" {
+                return true;
+            }
+            let following = lowered[after_idx..].trim_start();
+            !["status", "check"].iter().any(|cue| {
+                following.strip_prefix(cue).is_some_and(|rest| {
+                    rest.chars()
+                        .next()
+                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
+                })
+            })
+        })
+    })
 }
 
 fn is_benign_status_inquiry_text(outbound_text: &str) -> bool {
@@ -1556,6 +1617,12 @@ fn user_requests_outreach_resend(user_message: &str) -> bool {
         "재전송",
         "또 보내",
         "또 물어봐",
+        "다시 물어봐",
+        "다시 물어보",
+        "다시 확인",
+        "한 번 더 물어",
+        "한번 더 물어",
+        "ask again",
         "resend",
         "send again",
     ]
@@ -17307,9 +17374,107 @@ mod tests {
     #[tokio::test]
     async fn single_peer_status_inquiry_executes_without_confirmation_and_blocks_directives_and_mixed_rounds()
      {
+        let live_user = "아이씨. 뭔소리야. 헤커톤 한테 다시 물어봐.";
+        let live_outbound = "[허브봇 → 해커톤] CEO가 Shipmas 마감(12/20 16:59 KST) 기준으로 다시 확인을 요청했습니다. 2) 12/20 16:59 마감을 지킬 수 있는 대안 경로가 실제로 있는지, 있으면 지금 착수 가능한 것과 CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요.";
+        assert!(is_user_directed_status_inquiry(live_user, live_outbound));
+        assert!(user_requests_outreach_resend(live_user));
         assert!(is_user_directed_status_inquiry(
-            "해커톤한테 상태 확인해봐",
-            "현재 해커톤 진행 상황 확인 부탁드립니다"
+            "해커톤한테 Nebius 승인 도착 여부 확인해봐",
+            "승인 도착 여부와 중단 사유를 알려주세요"
+        ));
+        for phrase in [
+            "다시 물어봐",
+            "다시 물어보",
+            "다시 확인",
+            "한 번 더 물어",
+            "한번 더 물어",
+            "ask again",
+        ] {
+            assert!(
+                user_requests_outreach_resend(phrase),
+                "resend phrase: {phrase}"
+            );
+        }
+        for (user, outbound) in [
+            ("해커톤한테 Token Factory 카드 결제해줘", "카드 결제해줘"),
+            ("해커톤한테 바로 배포해줘", "바로 배포해줘"),
+            ("해커톤한테 진행 지시 보내줘", "진행 지시 보내줘"),
+        ] {
+            assert!(!is_user_directed_status_inquiry(user, outbound));
+        }
+        for text in [
+            "CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요",
+            "Nebius 승인 도착 여부 확인 부탁드립니다",
+            "배포 완료됐는지 확인해봐",
+            "삭제 여부 확인해줘",
+            "Nebius 승인 도착 여부 확인해봐",
+            "배포 완료됐는지 물어봐",
+            "취소 여부를 확인해 주세요",
+            "중단 사유를 알려주세요",
+            "삭제 여부 확인 부탁드립니다",
+            "수정 여부를 알려주세요",
+            "실행 상태를 확인해 주세요",
+            "머지됐는지 물어봐",
+            "푸시됐는지 확인해 주세요",
+            "커밋됐는지 확인해 주세요",
+            "재시작 여부를 알려주세요",
+        ] {
+            assert!(
+                !contains_directive_or_mutation_term(text),
+                "inquiry noun: {text}"
+            );
+        }
+        for text in [
+            "실행해",
+            "물어보고 바로 결제하라고 해",
+            "상황 확인 후 바로 카드 결제하세요.",
+            "카드 결제 부탁드립니다",
+            "바로 배포하시기 바랍니다. 결과 회신 주세요.",
+            "즉시 삭제하세요",
+            "처리하라고",
+            "수정하라고",
+            "작성해",
+            "적용해",
+            "커밋해",
+            "결제해",
+            "삭제해",
+            "재시작해",
+            "재기동해",
+            "배포해",
+            "푸시해",
+            "머지해",
+            "승인해",
+            "취소해",
+            "중단해",
+            "중지해",
+            "멈춰",
+            "꺼줘",
+        ] {
+            assert!(
+                contains_directive_or_mutation_term(text),
+                "imperative: {text}"
+            );
+        }
+        for text in [
+            "deploy needed hotfix",
+            "pay needed invoice",
+            "deploy check-service",
+            "kill status-worker",
+        ] {
+            assert!(
+                contains_directive_or_mutation_term(text),
+                "ASCII imperative: {text}"
+            );
+        }
+        for text in ["deploy status?", "deploy check"] {
+            assert!(
+                !contains_directive_or_mutation_term(text),
+                "ASCII inquiry: {text}"
+            );
+        }
+        assert!(is_user_directed_status_inquiry(
+            "승인 도착 여부 확인 부탁드립니다",
+            "승인 도착 여부 확인 부탁드립니다"
         ));
         assert!(
             is_user_directed_status_inquiry(
@@ -17342,7 +17507,7 @@ mod tests {
                         200,
                         openai_response_tool(&[(
                             "send_message_to_bot",
-                            json!({"bot_id": "bot-hack", "text": "해커톤 진행 상황 확인 부탁드립니다"}),
+                            json!({"bot_id": "bot-hack", "text": "[허브봇 → 해커톤] CEO가 Shipmas 마감(12/20 16:59 KST) 기준으로 다시 확인을 요청했습니다. 2) 12/20 16:59 마감을 지킬 수 있는 대안 경로가 실제로 있는지, 있으면 지금 착수 가능한 것과 CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요."}),
                         )]),
                     ),
                     1 => (200, openai_response_text("해커톤 봇에 확인 요청을 보냈습니다.")),
@@ -17413,7 +17578,10 @@ mod tests {
         cfg.confirm_before_action = true;
 
         let r1 = engine
-            .handle_turn(turn_request("해커톤한테 상태 확인해봐", cfg.clone()))
+            .handle_turn(turn_request(
+                "아이씨. 뭔소리야. 헤커톤 한테 다시 물어봐.",
+                cfg.clone(),
+            ))
             .await;
         assert!(
             r1.ok && !r1.staged,
@@ -17496,7 +17664,7 @@ mod tests {
                         200,
                         openai_response_tool(&[(
                             "send_message_to_bot",
-                            json!({"bot_id": "openbot-mac-1", "text": "PR #42 머지 진행해줘"}),
+                            json!({"bot_id": "openbot-mac-1", "text": "CEO 지시입니다. 카드 결제하세요. 완료 후 알려주세요."}),
                         )]),
                     ),
                     // Turn 7 (explicit resend within 5 min): NOT suppressed -> executes directly if inquiry
@@ -17596,7 +17764,7 @@ mod tests {
         // Turn 5: distinct explicit directive -> stages -> Turn 6: confirm_pending_batch NEVER blocks!
         let distinct = engine
             .handle_turn(turn_request(
-                "맥대표한테 PR #42 머지 진행하라고 전해줘",
+                "해커톤한테 바로 카드 결제하라고 전해줘",
                 cfg.clone(),
             ))
             .await;

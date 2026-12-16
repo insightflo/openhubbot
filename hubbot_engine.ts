@@ -2647,32 +2647,44 @@ function containsAsciiTokenStart(haystackLower: string, needle: string): boolean
 
 function containsDirectiveOrMutationTerm(text: string): boolean {
   const lowered = (text ?? "").toLowerCase();
-  const koreanTerms = [
-    "진행 지시",
-    "진행시켜",
-    "진행하라고",
-    "진행해",
-    "실행",
-    "처리해",
-    "수정",
-    "고쳐",
-    "작성",
-    "만들어",
-    "적용",
-    "커밋",
-    "결제",
-    "삭제",
-    "재시작",
-    "배포",
-    "푸시",
-    "머지",
-    "승인",
-    "취소",
-    "중단",
+  const mutationRoots = [
+    "진행", "실행", "처리", "수정", "작성", "적용", "커밋", "결제", "카드 등록",
+    "삭제", "재시작", "재기동", "배포", "푸시", "머지", "승인", "취소", "중단", "중지",
   ];
-  if (koreanTerms.some((term) => lowered.includes(term))) return true;
-  const asciiTerms = ["kill", "delete", "deploy", "restart", "pay", "purchase", "rm "];
-  return asciiTerms.some((term) => containsAsciiTokenStart(lowered, term));
+  const imperativeSuffixes = [
+    "해", "하라고", "하라는", "하라", "하세요", "하셔", "하십", "하시기", "하시고",
+    "시켜", "시키", " 지시", "지시", " 부탁", "부탁",
+  ];
+  const irregularCommands = [
+    "결제 진행", "배포 진행", "승인 처리", "고쳐", "고치라고", "고치세", "만들어",
+    "만들라고", "만드세", "지워", "지우라고", "지우세", "멈춰", "멈추라고", "멈추세",
+    "꺼줘", "끄라고", "끄세",
+  ];
+  if (
+    mutationRoots.some((root) => imperativeSuffixes.some((suffix) => lowered.includes(`${root}${suffix}`))) ||
+    irregularCommands.some((term) => lowered.includes(term))
+  ) return true;
+  const asciiCommands = ["kill", "delete", "deploy", "restart", "pay", "purchase", "rm"];
+  return asciiCommands.some((command) => {
+    let offset = 0;
+    while (offset < lowered.length) {
+      const idx = lowered.indexOf(command, offset);
+      if (idx < 0) return false;
+      const before = lowered[idx - 1];
+      const after = lowered[idx + command.length];
+      const tokenStart = idx === 0 || !/[a-z0-9]/.test(before);
+      const tokenEnd = after === undefined || !/[a-z0-9]/.test(after);
+      const following = lowered.slice(idx + command.length).trimStart();
+      const statusContext = command !== "rm" && ["status", "check"].some((cue) => {
+        if (!following.startsWith(cue)) return false;
+        const next = following[cue.length];
+        return next === undefined || (!/[a-z0-9_-]/.test(next));
+      });
+      if (tokenStart && tokenEnd && !statusContext) return true;
+      offset = idx + 1;
+    }
+    return false;
+  });
 }
 
 export function isBenignStatusInquiryText(outboundText: string): boolean {
@@ -2747,9 +2759,10 @@ export function isUserDirectedStatusInquiry(userMessage: string, outboundText: s
 
 export function userRequestsOutreachResend(userMessage: string): boolean {
   const lowered = (userMessage ?? "").toLowerCase();
-  return ["다시 보내", "재전송", "또 보내", "또 물어봐", "resend", "send again"].some((term) =>
-    lowered.includes(term),
-  );
+  return [
+    "다시 보내", "재전송", "또 보내", "또 물어봐", "다시 물어봐", "다시 물어보", "다시 확인",
+    "한 번 더 물어", "한번 더 물어", "ask again", "resend", "send again",
+  ].some((term) => lowered.includes(term));
 }
 
 export function userExplicitlyDirectsNewMessage(userMessage: string): boolean {
