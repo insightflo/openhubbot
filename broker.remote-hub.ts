@@ -5491,11 +5491,12 @@ function slimInternalContextTasks(): Array<Record<string, unknown>> {
   return [...open, ...done].map(clipTask);
 }
 
-/** Context diet: every room except hidden completed `task:*` rooms. */
+/** Context diet: every room except hidden completed `task:*` rooms and archived `grp:*` rooms. */
 function listInternalContextRooms(): ChatRoomPublic[] {
   const hidden = new Set(readHiddenTaskRoomPrefs().hidden_room_ids);
-  if (!hidden.size) return listChatRooms();
-  return listChatRooms().filter((room) => !hidden.has(room.id));
+  const archivedGroups = new Set(readArchivedGroupRoomPrefs().hidden_group_room_ids);
+  if (!hidden.size && !archivedGroups.size) return listChatRooms();
+  return listChatRooms().filter((room) => !hidden.has(room.id) && !archivedGroups.has(room.id));
 }
 
 /** Operator-facing hub settings surfaced to Rust HubBot (additive context key). */
@@ -7992,10 +7993,17 @@ function parseTaskRoomId(roomId: string | null | undefined): number | null {
 // --- Hidden completed task room preferences (hub_settings key-value store) ---
 const HIDDEN_TASK_ROOMS_SETTINGS_KEY = "ui_hidden_task_rooms";
 const MAX_HIDDEN_TASK_ROOM_IDS = 2000;
+const ARCHIVED_GROUP_ROOMS_SETTINGS_KEY = "ui_archived_group_rooms";
+const MAX_ARCHIVED_GROUP_ROOM_IDS = 2000;
+const ARCHIVED_GROUP_ROOM_ID_RE = /^grp:[A-Za-z0-9._-]{1,64}$/;
 
 interface HiddenTaskRoomPrefs {
   hidden_room_ids: string[];
   auto_hide_completed: boolean;
+}
+
+interface ArchivedGroupRoomPrefs {
+  hidden_group_room_ids: string[];
 }
 
 function defaultHiddenTaskRoomPrefs(): HiddenTaskRoomPrefs {
@@ -8044,6 +8052,48 @@ function writeHiddenTaskRoomPrefs(prefs: HiddenTaskRoomPrefs): HiddenTaskRoomPre
   return normalized;
 }
 
+function normalizeArchivedGroupRoomIds(raw: unknown): string[] {
+  const hiddenGroupRoomIds: string[] = [];
+  const seen = new Set<string>();
+  if (!Array.isArray(raw)) return hiddenGroupRoomIds;
+  for (const item of raw) {
+    if (hiddenGroupRoomIds.length >= MAX_ARCHIVED_GROUP_ROOM_IDS) break;
+    if (typeof item !== "string") continue;
+    const id = item.trim();
+    if (!ARCHIVED_GROUP_ROOM_ID_RE.test(id) || seen.has(id)) continue;
+    seen.add(id);
+    hiddenGroupRoomIds.push(id);
+  }
+  return hiddenGroupRoomIds;
+}
+
+function normalizeArchivedGroupRoomPrefs(raw: unknown): ArchivedGroupRoomPrefs {
+  const source = raw && typeof raw === "object" && !Array.isArray(raw)
+    ? raw as Record<string, unknown>
+    : {};
+  return { hidden_group_room_ids: normalizeArchivedGroupRoomIds(source.hidden_group_room_ids) };
+}
+
+function readArchivedGroupRoomPrefs(): ArchivedGroupRoomPrefs {
+  try {
+    const row = db.query("SELECT value FROM hub_settings WHERE key = ?").get(ARCHIVED_GROUP_ROOMS_SETTINGS_KEY) as
+      { value: string } | null;
+    if (!row?.value) return { hidden_group_room_ids: [] };
+    return normalizeArchivedGroupRoomPrefs(JSON.parse(row.value));
+  } catch {
+    return { hidden_group_room_ids: [] };
+  }
+}
+
+function writeArchivedGroupRoomPrefs(prefs: ArchivedGroupRoomPrefs): ArchivedGroupRoomPrefs {
+  const normalized = normalizeArchivedGroupRoomPrefs(prefs);
+  db.run(
+    "INSERT INTO hub_settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    [ARCHIVED_GROUP_ROOMS_SETTINGS_KEY, JSON.stringify(normalized)],
+  );
+  return normalized;
+}
+
 function hiddenTaskRoomPrefsJsonResponse(body: unknown, init?: ResponseInit): Response {
   const response = Response.json(body, init);
   response.headers.set("Cache-Control", "no-store");
@@ -8082,11 +8132,26 @@ async function hasTaskRoomPrefsAuth(req: Request): Promise<boolean> {
   return (HUB_TOKEN.length > 0 && validToken(bearerTokenFromRequest(req))) || Boolean(await verifyCloudflareAccess(req));
 }
 
+function hiddenRoomPrefsResponsePayload(
+  prefs: HiddenTaskRoomPrefs,
+  archivedGroupPrefs: ArchivedGroupRoomPrefs,
+  includeArchivedGroupRoomIds: boolean,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = { ok: true, ...prefs };
+  if (includeArchivedGroupRoomIds) payload.hidden_group_room_ids = archivedGroupPrefs.hidden_group_room_ids;
+  return payload;
+}
+
 async function handleGetHiddenTaskRooms(req: Request): Promise<Response> {
   if (!(await hasTaskRoomPrefsAuth(req))) {
     return hiddenTaskRoomPrefsJsonResponse({ error: "unauthorized" }, { status: 401 });
   }
-  return hiddenTaskRoomPrefsJsonResponse({ ok: true, ...readHiddenTaskRoomPrefs() });
+  const archivedGroupPrefs = readArchivedGroupRoomPrefs();
+  return hiddenTaskRoomPrefsJsonResponse(hiddenRoomPrefsResponsePayload(
+    readHiddenTaskRoomPrefs(),
+    archivedGroupPrefs,
+    archivedGroupPrefs.hidden_group_room_ids.length > 0,
+  ));
 }
 
 async function handlePutHiddenTaskRooms(req: Request): Promise<Response> {
@@ -8113,16 +8178,31 @@ async function handlePutHiddenTaskRooms(req: Request): Promise<Response> {
   if ("auto_hide_completed" in payload && typeof payload.auto_hide_completed !== "boolean") {
     throw new RequestValidationError("auto_hide_completed must be a boolean");
   }
+  if ("hidden_group_room_ids" in payload && !Array.isArray(payload.hidden_group_room_ids)) {
+    throw new RequestValidationError("hidden_group_room_ids must be an array of strings");
+  }
   const current = readHiddenTaskRoomPrefs();
-  const next = writeHiddenTaskRoomPrefs({
-    hidden_room_ids: "hidden_room_ids" in payload
-      ? payload.hidden_room_ids as string[]
-      : current.hidden_room_ids,
-    auto_hide_completed: "auto_hide_completed" in payload
-      ? payload.auto_hide_completed as boolean
-      : current.auto_hide_completed,
-  });
-  return hiddenTaskRoomPrefsJsonResponse({ ok: true, ...next });
+  const hasTaskRoomUpdate = "hidden_room_ids" in payload || "auto_hide_completed" in payload;
+  const next = hasTaskRoomUpdate
+    ? writeHiddenTaskRoomPrefs({
+      hidden_room_ids: "hidden_room_ids" in payload
+        ? payload.hidden_room_ids as string[]
+        : current.hidden_room_ids,
+      auto_hide_completed: "auto_hide_completed" in payload
+        ? payload.auto_hide_completed as boolean
+        : current.auto_hide_completed,
+    })
+    : current;
+  const hasArchivedGroupRoomUpdate = "hidden_group_room_ids" in payload;
+  const archivedGroupPrefs = hasArchivedGroupRoomUpdate
+    ? writeArchivedGroupRoomPrefs({ hidden_group_room_ids: payload.hidden_group_room_ids as string[] })
+    : readArchivedGroupRoomPrefs();
+  if (hasTaskRoomUpdate || hasArchivedGroupRoomUpdate) broadcastSnapshot();
+  return hiddenTaskRoomPrefsJsonResponse(hiddenRoomPrefsResponsePayload(
+    next,
+    archivedGroupPrefs,
+    hasArchivedGroupRoomUpdate || archivedGroupPrefs.hidden_group_room_ids.length > 0,
+  ));
 }
 
 async function handleHideCompletedTaskRooms(req: Request): Promise<Response> {
@@ -8131,12 +8211,17 @@ async function handleHideCompletedTaskRooms(req: Request): Promise<Response> {
   }
   await readOptionalJsonObject(req);
   const next = mergeHiddenTaskRoomIds(doneTaskRoomIds());
-  return hiddenTaskRoomPrefsJsonResponse({
-    ok: true,
-    added_count: next.added_count,
-    hidden_room_ids: next.hidden_room_ids,
-    auto_hide_completed: next.auto_hide_completed,
-  });
+  const archivedGroupPrefs = readArchivedGroupRoomPrefs();
+  const payload = hiddenRoomPrefsResponsePayload(
+    {
+      hidden_room_ids: next.hidden_room_ids,
+      auto_hide_completed: next.auto_hide_completed,
+    },
+    archivedGroupPrefs,
+    archivedGroupPrefs.hidden_group_room_ids.length > 0,
+  );
+  payload.added_count = next.added_count;
+  return hiddenTaskRoomPrefsJsonResponse(payload);
 }
 
 function formatTaskTopicRoomName(taskId: number, title: string): string {
@@ -17979,7 +18064,8 @@ function snapshot() {
     FROM messages`).get(new Date(Date.now() - 60_000).toISOString()) as {
       total: number; undelivered: number; per_min: number;
     };
-  return {
+  const archivedGroupRoomIds = readArchivedGroupRoomPrefs().hidden_group_room_ids;
+  const payload: Record<string, unknown> = {
     ts: new Date().toISOString(),
     server_version: HUB_VERSION,
     hub: {
@@ -18023,6 +18109,8 @@ function snapshot() {
     event_seq: eventSeq,
     stream_epoch: streamEpoch,
   };
+  if (archivedGroupRoomIds.length) payload.hidden_group_room_ids = archivedGroupRoomIds;
+  return payload;
 }
 
 function deltaEventFrame(seq: number, name: string, data: unknown): string {
