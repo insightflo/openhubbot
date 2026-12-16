@@ -2647,32 +2647,31 @@ function containsAsciiTokenStart(haystackLower: string, needle: string): boolean
 
 function containsDirectiveOrMutationTerm(text: string): boolean {
   const lowered = (text ?? "").toLowerCase();
-  const koreanTerms = [
-    "진행 지시",
-    "진행시켜",
-    "진행하라고",
-    "진행해",
-    "실행",
-    "처리해",
-    "수정",
-    "고쳐",
-    "작성",
-    "만들어",
-    "적용",
-    "커밋",
-    "결제",
-    "삭제",
-    "재시작",
-    "배포",
-    "푸시",
-    "머지",
-    "승인",
-    "취소",
-    "중단",
+  const koreanCommands = [
+    "진행 지시", "진행시켜", "진행하라고", "진행해", "실행해", "실행시켜", "실행하라고",
+    "처리해", "처리하라고", "수정해", "수정하라고", "고쳐", "작성해", "만들어", "적용해",
+    "커밋해", "결제해", "결제 진행", "카드 등록해", "삭제해", "지워", "재시작해", "재기동해",
+    "배포해", "배포 진행", "푸시해", "머지해", "승인해", "승인 처리", "취소해", "중단해",
+    "중지해", "멈춰", "꺼줘",
   ];
-  if (koreanTerms.some((term) => lowered.includes(term))) return true;
-  const asciiTerms = ["kill", "delete", "deploy", "restart", "pay", "purchase", "rm "];
-  return asciiTerms.some((term) => containsAsciiTokenStart(lowered, term));
+  if (koreanCommands.some((term) => lowered.includes(term))) return true;
+  const asciiCommands = ["kill", "delete", "deploy", "restart", "pay", "purchase", "rm"];
+  return asciiCommands.some((command) => {
+    let offset = 0;
+    while (offset < lowered.length) {
+      const idx = lowered.indexOf(command, offset);
+      if (idx < 0) return false;
+      const before = lowered[idx - 1];
+      const after = lowered[idx + command.length];
+      const tokenStart = idx === 0 || !/[a-z0-9]/.test(before);
+      const tokenEnd = after === undefined || !/[a-z0-9]/.test(after);
+      const following = lowered.slice(idx + command.length).trimStart();
+      const statusContext = ["status", "check", "needed", "whether"].some((cue) => following.startsWith(cue));
+      if (tokenStart && tokenEnd && !statusContext) return true;
+      offset = idx + 1;
+    }
+    return false;
+  });
 }
 
 export function isBenignStatusInquiryText(outboundText: string): boolean {
@@ -2747,9 +2746,10 @@ export function isUserDirectedStatusInquiry(userMessage: string, outboundText: s
 
 export function userRequestsOutreachResend(userMessage: string): boolean {
   const lowered = (userMessage ?? "").toLowerCase();
-  return ["다시 보내", "재전송", "또 보내", "또 물어봐", "resend", "send again"].some((term) =>
-    lowered.includes(term),
-  );
+  return [
+    "다시 보내", "재전송", "또 보내", "또 물어봐", "다시 물어봐", "다시 물어보", "다시 확인",
+    "한 번 더 물어", "한번 더 물어", "ask again", "resend", "send again",
+  ].some((term) => lowered.includes(term));
 }
 
 export function userExplicitlyDirectsNewMessage(userMessage: string): boolean {

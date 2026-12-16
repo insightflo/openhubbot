@@ -265,10 +265,19 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
               HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK,
               HubBotEngine,
               isUserDirectedStatusInquiry,
+              userRequestsOutreachResend,
             } from __ENGINE_PATH__;
 
+            const liveUser = "아이씨. 뭔소리야. 헤커톤 한테 다시 물어봐.";
+            const liveOutbound = "[허브봇 → 해커톤] CEO가 Shipmas 마감(12/20 16:59 KST) 기준으로 다시 확인을 요청했습니다. 2) 12/20 16:59 마감을 지킬 수 있는 대안 경로가 실제로 있는지, 있으면 지금 착수 가능한 것과 CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요.";
             const helperChecks = {
               inquiryOk: isUserDirectedStatusInquiry("해커톤한테 상태 확인해봐", "현재 해커톤 진행 상황 확인 부탁드립니다"),
+              liveRegression: isUserDirectedStatusInquiry(liveUser, liveOutbound),
+              resendDetected: userRequestsOutreachResend(liveUser),
+              approvalInquiry: isUserDirectedStatusInquiry("해커톤한테 Nebius 승인 도착 여부 확인해봐", "승인 도착 여부와 중단 사유를 알려주세요"),
+              paymentCommandBlocked: !isUserDirectedStatusInquiry("해커톤한테 Token Factory 카드 결제해줘", "카드 결제해줘"),
+              deployCommandBlocked: !isUserDirectedStatusInquiry("해커톤한테 바로 배포해줘", "바로 배포해줘"),
+              directiveBlocked: !isUserDirectedStatusInquiry("해커톤한테 진행 지시 보내줘", "진행 지시 보내줘"),
               skillWordSafe: isUserDirectedStatusInquiry("해커톤한테 skill 상태 확인해봐", "skill 상태 알려주세요"),
               directiveUserBlocked: isUserDirectedStatusInquiry("deveco 확인하고 맥대표에게 진행 지시 보내줘", "deveco 진행 상황을 확인해줘"),
               directiveOutboundBlocked: isUserDirectedStatusInquiry("해커톤한테 상태 확인해봐", "지금 바로 코드 수정하고 커밋해줘"),
@@ -281,7 +290,7 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
               // 1) Foreground silent marker rewrite (#5652)
               { content: "[무응답 — 맥대표에게 제가 보낸 확인 요청에 대한 회신 대기 중]" },
               // 2) Single-peer user-directed status inquiry -> direct execution without popup
-              { tool_calls: [{ id: "t1", name: "send_message_to_bot", args: { bot_id: "bot-hack", text: "해커톤 진행 상황 확인 부탁드립니다" } }] },
+              { tool_calls: [{ id: "t1", name: "send_message_to_bot", args: { bot_id: "bot-hack", text: liveOutbound } }] },
               { content: "해커톤 봇에 상태 확인을 요청했습니다." },
               // 3) Directive turn -> MUST stage
               { tool_calls: [{ id: "t2", name: "send_message_to_bot", args: { bot_id: "openbot-mac-1", text: "배포 실행해줘" } }] },
@@ -367,7 +376,7 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
               };
 
               const r1 = await engine.handleMessage({ sender_id: "human", text: "진행 상황 어때?", config, mode: "autonomous" });
-              const r2 = await engine.handleMessage({ sender_id: "human", text: "해커톤한테 상태 확인해봐", config, mode: "autonomous" });
+              const r2 = await engine.handleMessage({ sender_id: "human", text: liveUser, config, mode: "autonomous" });
               const sentAfterInquiry = sent.length;
 
               const r3 = await engine.handleMessage({ sender_id: "human", text: "맥대표한테 배포 실행하라고 전해줘", config, mode: "autonomous" });
@@ -420,6 +429,12 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
             """
         )
         self.assertTrue(data["helperChecks"]["inquiryOk"])
+        self.assertTrue(data["helperChecks"]["liveRegression"])
+        self.assertTrue(data["helperChecks"]["resendDetected"])
+        self.assertTrue(data["helperChecks"]["approvalInquiry"])
+        self.assertTrue(data["helperChecks"]["paymentCommandBlocked"])
+        self.assertTrue(data["helperChecks"]["deployCommandBlocked"])
+        self.assertTrue(data["helperChecks"]["directiveBlocked"])
         self.assertTrue(data["helperChecks"]["skillWordSafe"])
         self.assertFalse(data["helperChecks"]["directiveUserBlocked"])
         self.assertFalse(data["helperChecks"]["directiveOutboundBlocked"])
