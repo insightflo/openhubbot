@@ -91,6 +91,8 @@ INTERNAL_CONTEXT_KEYS = {
     "current_time",
     # Additive compact cross-bot shared-state ledger.
     "shared_states",
+    "hub_version",
+    "hub_capabilities",
 }
 
 
