@@ -42,6 +42,8 @@ pub struct PeerInfo {
     pub agent_id: Option<String>,
     pub role: Option<String>,
     pub peer_category: Option<String>,
+    pub external: Option<bool>,
+    pub is_external: Option<bool>,
     pub host_id: Option<String>,
     pub host_name: Option<String>,
     pub status: Option<String>,
@@ -92,6 +94,24 @@ impl PeerInfo {
         self.identity_values()
             .into_iter()
             .any(|value| value.eq_ignore_ascii_case(needle))
+    }
+
+    /// Whether broker metadata explicitly marks this peer as outside the
+    /// internal agent fleet. External-contact rows may still carry bot-like
+    /// fallback fields, so this check is deliberately independent of target
+    /// classification.
+    pub fn is_explicit_external(&self) -> bool {
+        if self.external == Some(true) || self.is_external == Some(true) {
+            return true;
+        }
+        [
+            self.kind.as_deref(),
+            self.role.as_deref(),
+            self.peer_category.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().eq_ignore_ascii_case("external"))
     }
 
     /// User-facing label. Internal identifiers are only a last-resort fallback.
@@ -205,6 +225,19 @@ pub fn classify_target_peer(target: &str, peers: &[PeerInfo]) -> u8 {
         .find(|peer| peer.matches_target(needle))
         .map(classify_peer_info)
         .unwrap_or(TARGET_UNKNOWN)
+}
+
+/// Resolve a target only when it is an internal, non-external agent bot.
+///
+/// This is the structural target contract for read-only status inquiries:
+/// aliases resolve to the canonical broker peer id, while humans, hosts,
+/// HubBot, unknown rows, and explicitly external contacts all fail closed.
+pub fn resolve_internal_agent_peer<'a>(
+    target: &str,
+    peers: &'a [PeerInfo],
+) -> Option<&'a PeerInfo> {
+    let peer = resolve_peer(target, peers)?;
+    (classify_peer_info(peer) == TARGET_AGENT_BOT && !peer.is_explicit_external()).then_some(peer)
 }
 
 /// Typed form of every HubBot COO tool action.
@@ -370,6 +403,11 @@ pub enum HubBotAction {
         peer_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         room_id: Option<String>,
+    },
+    AskBotStatus {
+        bot_id: String,
+        topic: String,
+        question: String,
     },
     SendMessageToBot {
         bot_id: String,
@@ -651,6 +689,7 @@ impl HubBotAction {
             Self::MessageBackgroundJob { .. } => "message_background_job",
             Self::CancelBackgroundJob { .. } => "cancel_background_job",
             Self::CreateDecisionCard { .. } => "create_decision_card",
+            Self::AskBotStatus { .. } => "ask_bot_status",
             Self::SendMessageToBot { .. } => "send_message_to_bot",
             Self::BroadcastMessage { .. } => "broadcast_message",
             Self::CreateAndAssignTask { .. } => "create_and_assign_task",
@@ -719,7 +758,9 @@ impl HubBotAction {
             | Self::TodoWrite { .. }
             | Self::ReadSpill { .. }
             | Self::PlanMission { .. } => ACTION_READ,
-            Self::SendMessageToBot { .. } | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
+            Self::AskBotStatus { .. }
+            | Self::SendMessageToBot { .. }
+            | Self::BroadcastMessage { .. } => ACTION_SAFE_OUTREACH,
             Self::CreateAndAssignTask { .. }
             | Self::UpdateTask { .. }
             | Self::ReassignTask { .. }
@@ -747,7 +788,8 @@ impl HubBotAction {
 
     fn primary_target(&self) -> Option<&str> {
         match self {
-            Self::SendMessageToBot { bot_id, .. }
+            Self::AskBotStatus { bot_id, .. }
+            | Self::SendMessageToBot { bot_id, .. }
             | Self::CreateAndAssignTask { bot_id, .. }
             | Self::ReassignTask { bot_id, .. }
             | Self::ReconnectBot { bot_id, .. } => Some(bot_id),
@@ -885,7 +927,7 @@ const fn outreach_opt_in(name: &'static str) -> ToolSpec {
     }
 }
 
-/// The complete 53-tool HubBot surface, in the same order as
+/// The complete 54-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -912,6 +954,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     read_control("message_background_job", false, false, false),
     read_control("cancel_background_job", false, false, false),
     read_control("create_decision_card", true, false, false),
+    outreach_opt_in("ask_bot_status"),
     outreach_opt_in("send_message_to_bot"),
     mutation("broadcast_message", ACTION_SAFE_OUTREACH, true),
     mutation("create_and_assign_task", ACTION_TASK_MUTATION, false),
@@ -1262,6 +1305,18 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "room_id": opt_str_schema("카드를 올릴 방 ID"),
                 }),
                 &["title"],
+            ),
+        ),
+        tool_def(
+            "ask_bot_status",
+            "Ask an internal agent bot for a read-only status/progress update or report (no confirmation card needed in interactive turns, up to 5 distinct bots/turn; NEVER use for work directives or edits — use send_message_to_bot for those).",
+            schema_object(
+                json!({
+                    "bot_id": str_schema("internal agent bot id/display name"),
+                    "topic": str_schema("status topic or report subject"),
+                    "question": str_schema("read-only status/progress question"),
+                }),
+                &["bot_id", "topic", "question"],
             ),
         ),
         tool_def(
@@ -1876,6 +1931,11 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             peer_id: opt_string_any(args, &["peer_id", "bot_id"]),
             room_id: opt_string(args, "room_id"),
         }),
+        "ask_bot_status" => Ok(HubBotAction::AskBotStatus {
+            bot_id: req_string(args, "bot_id", name)?,
+            topic: req_string(args, "topic", name)?,
+            question: req_string(args, "question", name)?,
+        }),
         "send_message_to_bot" => Ok(HubBotAction::SendMessageToBot {
             bot_id: req_string(args, "bot_id", name)?,
             text: req_string(args, "text", name)?,
@@ -2208,6 +2268,11 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         }
         HubBotAction::CancelBackgroundJob { job_id, .. } => positive_id(*job_id),
         HubBotAction::CreateDecisionCard { title, .. } => nonblank(title),
+        HubBotAction::AskBotStatus {
+            bot_id,
+            topic,
+            question,
+        } => nonblank(bot_id) && nonblank(topic) && nonblank(question),
         HubBotAction::SendMessageToBot { bot_id, text } => nonblank(bot_id) && nonblank(text),
         HubBotAction::BroadcastMessage { text, .. } => nonblank(text),
         HubBotAction::CreateAndAssignTask {
@@ -2558,6 +2623,14 @@ pub fn evaluate_action(
         is_unattended_routine,
         allow_safe_outreach,
     };
+    if let HubBotAction::AskBotStatus { bot_id, .. } = action {
+        let valid_internal_target = resolve_peer(bot_id, peers).is_some_and(|peer| {
+            classify_peer_info(peer) == TARGET_AGENT_BOT && !peer.is_explicit_external()
+        });
+        if !valid_internal_target {
+            return DECISION_DENY;
+        }
+    }
     if let HubBotAction::BroadcastMessage {
         text,
         target,
@@ -3254,6 +3327,16 @@ fn action_summary_plain(
         HubBotAction::CreateDecisionCard { title, .. } => {
             format!("결정 카드 '{}'을(를) 올립니다", clip_chars(title, 60))
         }
+        HubBotAction::AskBotStatus {
+            bot_id,
+            topic,
+            question,
+        } => format!(
+            "{}에게 '{}' 현황을 확인합니다: {}",
+            peer_label_for(bot_id, peers),
+            clip_chars(topic, 50),
+            clip_chars(question, 80)
+        ),
         HubBotAction::SendMessageToBot { bot_id, text } => format!(
             "{}에게 메시지를 보냅니다: {}",
             peer_label_for(bot_id, peers),
@@ -3692,6 +3775,15 @@ fn action_preview_lines_plain(
     user_tz: Option<&str>,
 ) -> Vec<String> {
     match action {
+        HubBotAction::AskBotStatus {
+            bot_id,
+            topic,
+            question,
+        } => {
+            lines.push(format!("대상: {}", peer_label_for(bot_id, peers)));
+            lines.push(format!("확인 주제: {}", clip_chars(topic, 80)));
+            lines.push(format!("확인 질문: {}", clip_chars(question, 120)));
+        }
         HubBotAction::SendMessageToBot { bot_id, .. } => {
             lines.push(format!("대상: {}", peer_label_for(bot_id, peers)));
         }
@@ -4137,7 +4229,8 @@ pub fn denial_message(action: &HubBotAction, peers: &[PeerInfo]) -> String {
         if target_class == TARGET_HOST
             && matches!(
                 action,
-                HubBotAction::SendMessageToBot { .. }
+                HubBotAction::AskBotStatus { .. }
+                    | HubBotAction::SendMessageToBot { .. }
                     | HubBotAction::CreateAndAssignTask { .. }
                     | HubBotAction::ReassignTask { .. }
             )
@@ -4155,6 +4248,11 @@ pub fn denial_message(action: &HubBotAction, peers: &[PeerInfo]) -> String {
             };
             return format!(
                 "⛔ {label}은(는) 서버·실행 환경 호스트라 업무 배정·대화 대상이 아닙니다.{child_hint}"
+            );
+        }
+        if resolve_peer(target, peers).is_some_and(PeerInfo::is_explicit_external) {
+            return format!(
+                "⛔ {label}은(는) 외부 연락처로 명시되어 있어 내부 상태 확인 도구 대상이 아닙니다."
             );
         }
         if target_class == TARGET_HUMAN {
@@ -4509,17 +4607,22 @@ fn schedule_row_status(row: &Value) -> Option<&str> {
 
 fn schedule_row_closed_status(row: &Value) -> Option<&str> {
     let status = schedule_row_status(row)?;
-    (status.eq_ignore_ascii_case("done") || status.eq_ignore_ascii_case("cancelled"))
-        .then_some(status)
+    (status.eq_ignore_ascii_case("done")
+        || status.eq_ignore_ascii_case("cancelled")
+        || status.eq_ignore_ascii_case("dropped"))
+    .then_some(status)
 }
 
 async fn closed_schedule_nudge_skip_result(
     broker: &BrokerClient,
     text: &str,
     target_id: &str,
+    require_pending_status_marker: bool,
 ) -> Option<ActionExecutionResult> {
     let referenced_ids = extract_referenced_schedule_ids(text);
-    if referenced_ids.is_empty() || !has_pending_status_check_marker(text) {
+    if referenced_ids.is_empty()
+        || (require_pending_status_marker && !has_pending_status_check_marker(text))
+    {
         return None;
     }
     let query = [("bot_id".to_owned(), target_id.to_owned())];
@@ -4550,7 +4653,7 @@ async fn closed_schedule_nudge_skip_result(
         .collect::<Vec<_>>();
     Some(ActionExecutionResult::success(
         format!(
-            "일정 {}은(는) 이미 완료(done) 또는 취소(cancelled) 상태여서 중복 확인 메시지 발송을 생략했습니다.",
+            "일정 {}은(는) 이미 완료(done)·취소(cancelled)·중단(dropped) 상태여서 중복 확인 메시지 발송을 생략했습니다.",
             labels
         ),
         json!({
@@ -5122,6 +5225,39 @@ fn delete_room_preflight_error(room_id: &str, rooms: &[Value]) -> Option<String>
     None
 }
 
+fn ask_bot_status_target_error(target: &str, peers: &[PeerInfo]) -> Option<String> {
+    let needle = target.trim();
+    if needle.is_empty() {
+        return Some("⛔ 상태를 확인할 내부 에이전트 봇을 지정해 주세요.".to_owned());
+    }
+    let Some(peer) = resolve_peer(needle, peers) else {
+        return Some(format!(
+            "⛔ 상태를 확인할 내부 에이전트 봇 '{needle}'을(를) 찾을 수 없습니다."
+        ));
+    };
+    if peer.is_explicit_external() {
+        return Some(format!(
+            "⛔ {}은(는) 외부 연락처로 명시되어 있어 내부 상태 확인 도구 대상이 아닙니다.",
+            peer.display_label()
+        ));
+    }
+    match classify_peer_info(peer) {
+        TARGET_AGENT_BOT => None,
+        TARGET_HOST => Some(format!(
+            "⛔ {}은(는) 서버·실행 환경 호스트라 상태 확인 대상이 아닙니다.",
+            peer.display_label()
+        )),
+        TARGET_HUMAN => Some(format!(
+            "⛔ {}은(는) 사람 계정이라 상태 확인 도구 대상이 아닙니다.",
+            peer.display_label()
+        )),
+        TARGET_HUBBOT => Some("⛔ 허브봇 자신은 상태 확인 도구 대상이 아닙니다.".to_owned()),
+        _ => Some(format!(
+            "⛔ '{needle}'은(는) 내부 에이전트 봇이 아니라 상태 확인 도구 대상이 아닙니다."
+        )),
+    }
+}
+
 /// Upfront (pre-staging) validation against the current broker context.
 ///
 /// Runs the approval preflight first, then refuses actions that are
@@ -5138,6 +5274,7 @@ pub fn action_preflight_error(
     }
     let peers = parse_peer_infos(&ctx.peers);
     match action {
+        HubBotAction::AskBotStatus { bot_id, .. } => ask_bot_status_target_error(bot_id, &peers),
         HubBotAction::CreateRoom { members, .. } => create_room_preflight_error(members, &peers),
         HubBotAction::UpsertBotSchedule { bot_id, .. } => {
             schedule_bot_target_error(bot_id, &peers).map(|error| format!("⛔ {error}"))
@@ -5925,10 +6062,48 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("결정 카드 생성", error),
             }
         }
+        HubBotAction::AskBotStatus {
+            bot_id,
+            topic,
+            question,
+        } => {
+            let target = resolve_peer_id(bot_id, &peers);
+            let freshness_text = format!("{}\n{}", topic.trim(), question.trim());
+            if let Some(skip_result) =
+                closed_schedule_nudge_skip_result(broker, &freshness_text, &target, false).await
+            {
+                return skip_result;
+            }
+            let outbound = format!(
+                "[상태 확인 요청 · {}]\n{}\n(현황·진행 상태 회신 전용 — 신규 작업 실행 금지)",
+                topic.trim(),
+                question.trim()
+            );
+            match broker.send_message(&target, &outbound, None).await {
+                Ok(response) => {
+                    let message_id = message_id_from_response(&response);
+                    ActionExecutionResult::success(
+                        format!(
+                            "{}에게 상태 확인 요청을 보냈습니다.",
+                            peer_label_for(bot_id, &peers)
+                        ),
+                        json!({
+                            "message_id": message_id,
+                            "to_id": target,
+                            "topic": topic.trim(),
+                            "question": question.trim(),
+                            "read_only_status_inquiry": true,
+                            "response": response,
+                        }),
+                    )
+                }
+                Err(error) => broker_error("봇 상태 확인 요청 전송", error),
+            }
+        }
         HubBotAction::SendMessageToBot { bot_id, text } => {
             let target = resolve_peer_id(bot_id, &peers);
             if let Some(skip_result) =
-                closed_schedule_nudge_skip_result(broker, text, &target).await
+                closed_schedule_nudge_skip_result(broker, text, &target, true).await
             {
                 return skip_result;
             }
@@ -7236,6 +7411,7 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
         "message_background_job" => json!({"job_id": 1, "message": "m"}),
         "cancel_background_job" => json!({"job_id": 1}),
         "create_decision_card" => json!({"title": "t"}),
+        "ask_bot_status" => json!({"bot_id": "bot-1", "topic": "t", "question": "q"}),
         "send_message_to_bot" => json!({"bot_id": "bot-1", "text": "t"}),
         "broadcast_message" => json!({"text": "t"}),
         "create_and_assign_task" => json!({"title": "t", "bot_id": "bot-1"}),
@@ -11331,11 +11507,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_registry_covers_exactly_53_unique_tools_matching_definitions() {
+    fn tool_registry_covers_exactly_54_unique_tools_matching_definitions() {
         assert_eq!(
             TOOL_REGISTRY.len(),
-            53,
-            "TOOL_REGISTRY must cover exactly 53 tools"
+            54,
+            "TOOL_REGISTRY must cover exactly 54 tools"
         );
         let mut seen = StdHashSet::new();
         for spec in TOOL_REGISTRY {
@@ -11349,8 +11525,8 @@ mod tests {
         let definitions = hubbot_tool_definitions();
         assert_eq!(
             definitions.len(),
-            53,
-            "tool definitions must expose 53 tools"
+            54,
+            "tool definitions must expose 54 tools"
         );
         let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
         let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -11390,7 +11566,7 @@ mod tests {
                 .count()
         };
         assert_eq!(count(ACTION_READ), 29, "ACTION_READ must cover exactly 29");
-        assert_eq!(count(ACTION_SAFE_OUTREACH), 2);
+        assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
         assert_eq!(count(ACTION_TASK_MUTATION), 5);
         assert_eq!(count(ACTION_PEER_INFRA), 5);
         assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 11);
@@ -11439,6 +11615,7 @@ mod tests {
 
         let opt_in: StdHashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
         let expected_opt_in: StdHashSet<&str> = [
+            "ask_bot_status",
             "send_message_to_bot",
             "upsert_bot_schedule",
             "update_bot_schedule_status",
@@ -11448,7 +11625,7 @@ mod tests {
         .collect();
         assert_eq!(
             opt_in, expected_opt_in,
-            "routine outreach opt-in must be exact 4"
+            "routine outreach opt-in must be exact 5"
         );
         assert!(
             !routine_tool_allowed("broadcast_message", true),

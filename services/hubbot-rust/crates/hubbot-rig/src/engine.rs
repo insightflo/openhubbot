@@ -42,13 +42,13 @@ use crate::tools::{
     action_live_preflight_error, action_preview_lines_with_context, action_summary_with_context,
     denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
     hubbot_tool_definitions, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
-    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
-    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    resolve_internal_agent_peer, resolve_peer, resolve_requester_display_label,
+    resolve_room_display_label, routine_base_tool_names, routine_outreach_opt_in_tool_names,
     routine_tool_allowed as registry_routine_tool_allowed, tool_spec,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
-    DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, clamp_staged_batch,
+    ACTION_READ, DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, clamp_staged_batch,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -1473,190 +1473,22 @@ fn contains_ascii_token_start(haystack_lower: &str, needle: &str) -> bool {
         .any(|(idx, _)| idx == 0 || !haystack_lower.as_bytes()[idx - 1].is_ascii_alphanumeric())
 }
 
-fn contains_directive_or_mutation_term(text: &str) -> bool {
-    let lowered = text.to_lowercase();
-    const MUTATION_ROOTS: &[&str] = &[
-        "진행",
-        "실행",
-        "처리",
-        "수정",
-        "작성",
-        "적용",
-        "커밋",
-        "결제",
-        "카드 등록",
-        "삭제",
-        "재시작",
-        "재기동",
-        "배포",
-        "푸시",
-        "머지",
-        "승인",
-        "취소",
-        "중단",
-        "중지",
-    ];
-    const IMPERATIVE_SUFFIXES: &[&str] = &[
-        "해",
-        "하라고",
-        "하라는",
-        "하라",
-        "하세요",
-        "하셔",
-        "하십",
-        "하시기",
-        "하시고",
-        "시켜",
-        "시키",
-        " 지시",
-        "지시",
-        " 부탁",
-        "부탁",
-    ];
-    if MUTATION_ROOTS.iter().any(|root| {
-        IMPERATIVE_SUFFIXES
-            .iter()
-            .any(|suffix| lowered.contains(&format!("{root}{suffix}")))
-    }) || [
-        "결제 진행",
-        "배포 진행",
-        "승인 처리",
-        "고쳐",
-        "고치라고",
-        "고치세",
-        "만들어",
-        "만들라고",
-        "만드세",
-        "지워",
-        "지우라고",
-        "지우세",
-        "멈춰",
-        "멈추라고",
-        "멈추세",
-        "꺼줘",
-        "끄라고",
-        "끄세",
-    ]
-    .iter()
-    .any(|term| lowered.contains(term))
-    {
-        return true;
+fn outreach_dedup_parts(action: &HubBotAction) -> Option<(&str, String, bool)> {
+    match action {
+        HubBotAction::SendMessageToBot { bot_id, text } => {
+            Some((bot_id.as_str(), text.clone(), false))
+        }
+        HubBotAction::AskBotStatus {
+            bot_id,
+            topic,
+            question,
+        } => Some((
+            bot_id.as_str(),
+            format!("{}\n{}", topic.trim(), question.trim()),
+            true,
+        )),
+        _ => None,
     }
-    const ASCII_COMMANDS: &[&str] = &[
-        "kill", "delete", "deploy", "restart", "pay", "purchase", "rm",
-    ];
-    ASCII_COMMANDS.iter().any(|command| {
-        lowered.match_indices(command).any(|(idx, matched)| {
-            let before = lowered[..idx].chars().next_back();
-            let after_idx = idx + matched.len();
-            let after = lowered[after_idx..].chars().next();
-            let token_start = before.is_none_or(|ch| !ch.is_ascii_alphanumeric());
-            let token_end = after.is_none_or(|ch| !ch.is_ascii_alphanumeric());
-            if !token_start || !token_end {
-                return false;
-            }
-            if *command == "rm" {
-                return true;
-            }
-            let following = lowered[after_idx..].trim_start();
-            !["status", "check"].iter().any(|cue| {
-                following.strip_prefix(cue).is_some_and(|rest| {
-                    rest.chars()
-                        .next()
-                        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_' && ch != '-')
-                })
-            })
-        })
-    })
-}
-
-fn is_benign_status_inquiry_text(outbound_text: &str) -> bool {
-    if outbound_text.trim().is_empty() || contains_directive_or_mutation_term(outbound_text) {
-        return false;
-    }
-    let lowered = outbound_text.to_lowercase();
-    const INQUIRY_CUES: &[&str] = &[
-        "확인",
-        "상태",
-        "상황",
-        "진행",
-        "어디까지",
-        "어떻게 되",
-        "어떻게 돼",
-        "어때",
-        "됐나",
-        "됐어",
-        "완료됐",
-        "끝났",
-        "회신",
-        "응답",
-        "답변",
-        "알려줘",
-        "알려주",
-        "체크",
-        "물어",
-        "여쭤",
-        "문의",
-        "?",
-    ];
-    if INQUIRY_CUES.iter().any(|cue| lowered.contains(cue)) {
-        return true;
-    }
-    ["status", "progress", "check", "ping"]
-        .iter()
-        .any(|cue| contains_ascii_token_start(&lowered, cue))
-}
-
-fn is_user_directed_status_inquiry(user_message: &str, outbound_text: &str) -> bool {
-    if user_message.trim().is_empty() || outbound_text.trim().is_empty() {
-        return false;
-    }
-    if contains_directive_or_mutation_term(user_message)
-        || contains_directive_or_mutation_term(outbound_text)
-    {
-        return false;
-    }
-    let lowered = user_message.to_lowercase();
-    const NEGATION_OR_COMPLAINT: &[&str] = &[
-        "하지 마",
-        "하지마",
-        "보내지 마",
-        "보내지마",
-        "물어보지 마",
-        "물어보지마",
-        "필요 없",
-        "필요없",
-        "필요해?",
-        "왜 또",
-    ];
-    if NEGATION_OR_COMPLAINT
-        .iter()
-        .any(|term| lowered.contains(term))
-    {
-        return false;
-    }
-    const KOREAN_INQUIRY: &[&str] = &[
-        "확인해봐",
-        "확인해 봐",
-        "확인해줘",
-        "확인해 줘",
-        "확인 부탁",
-        "상황 확인",
-        "상태 확인",
-        "확인해",
-        "물어봐",
-        "물어보",
-        "여쭤",
-        "체크해",
-        "알아봐",
-        "문의해",
-    ];
-    if KOREAN_INQUIRY.iter().any(|term| lowered.contains(term)) {
-        return true;
-    }
-    ["ask ", "check with "]
-        .iter()
-        .any(|term| contains_ascii_token_start(&lowered, term))
 }
 
 fn user_requests_outreach_resend(user_message: &str) -> bool {
@@ -4090,6 +3922,7 @@ impl HubBotEngine {
         bot_id: &str,
         outbound_text: &str,
         peers: &[PeerInfo],
+        was_status_inquiry: bool,
     ) {
         let sender_key = sender_id.trim();
         let target_key = canonical_outreach_target_id(bot_id, peers);
@@ -4109,7 +3942,7 @@ impl HubBotEngine {
             ExecutedOutreachEntry {
                 timestamp_ms: now,
                 normalized_text: normalize_outreach_text(outbound_text),
-                was_status_inquiry: is_benign_status_inquiry_text(outbound_text),
+                was_status_inquiry,
             },
         );
         while sender_entries.len() > OUTREACH_DEDUP_MAX_PER_SENDER {
@@ -4131,6 +3964,7 @@ impl HubBotEngine {
         bot_id: &str,
         outbound_text: &str,
         peers: &[PeerInfo],
+        was_status_inquiry: bool,
     ) -> Option<OutreachSuppression> {
         if user_requests_outreach_resend(user_message) {
             return None;
@@ -4149,9 +3983,8 @@ impl HubBotEngine {
         });
         let entry = guard.get(sender_key)?.get(&target_key)?;
         let same_text = normalize_outreach_text(outbound_text) == entry.normalized_text;
-        let is_status_ping = is_benign_status_inquiry_text(outbound_text);
         let no_explicit_new_send = !user_explicitly_directs_new_message(user_message);
-        if same_text || is_status_ping || no_explicit_new_send {
+        if same_text || was_status_inquiry || no_explicit_new_send {
             return Some(OutreachSuppression {
                 canonical_target_id: target_key,
                 elapsed_secs: now.saturating_sub(entry.timestamp_ms) / 1_000,
@@ -5913,6 +5746,7 @@ impl HubBotEngine {
             .unwrap_or_else(|| "UTC".to_owned());
         let mut external_tool_executions = 0_usize;
         let mut external_tool_outcomes: Vec<String> = Vec::new();
+        let mut turn_status_inquiry_targets: HashSet<String> = HashSet::new();
         let mut rounds_since_todo_write = 0_usize;
         let mut active_checkpoint = checkpoint.clone();
         let mut handoff_state = AutoHandoffState::default();
@@ -6227,16 +6061,43 @@ impl HubBotEngine {
                 }
             }
             let grouped_actions = coalesce_parsed_calls(parsed);
-            let non_read_actions: Vec<&HubBotAction> = grouped_actions
+            let round_non_read_kind_actions: Vec<&HubBotAction> = grouped_actions
                 .iter()
                 .map(|(_, action)| action)
-                .filter(|action| !is_read_only_action(action) && !is_local_brain_action(action))
+                .filter(|action| action.action_kind() != ACTION_READ)
                 .collect();
-            let round_allows_single_inquiry_relaxation = !is_unattended_routine
-                && parse_error_count == 0
+            let mut batch_canonical_targets: Vec<String> = Vec::new();
+            let mut batch_target_seen: HashSet<String> = HashSet::new();
+            let mut status_batch_targets_valid = !round_non_read_kind_actions.is_empty()
+                && round_non_read_kind_actions
+                    .iter()
+                    .all(|action| matches!(action, HubBotAction::AskBotStatus { .. }));
+            if status_batch_targets_valid {
+                for action in &round_non_read_kind_actions {
+                    let HubBotAction::AskBotStatus { bot_id, .. } = *action else {
+                        status_batch_targets_valid = false;
+                        break;
+                    };
+                    let Some(peer) = resolve_internal_agent_peer(bot_id, &peers) else {
+                        status_batch_targets_valid = false;
+                        break;
+                    };
+                    let canonical = peer.id.trim().to_ascii_lowercase();
+                    if canonical.is_empty()
+                        || turn_status_inquiry_targets.contains(&canonical)
+                        || !batch_target_seen.insert(canonical.clone())
+                    {
+                        status_batch_targets_valid = false;
+                        break;
+                    }
+                    batch_canonical_targets.push(canonical);
+                }
+            }
+            let round_allows_status_inquiry_batch = !is_unattended_routine
                 && pending_confirmation.is_empty()
-                && non_read_actions.len() == 1
-                && matches!(non_read_actions[0], HubBotAction::SendMessageToBot { .. });
+                && parse_error_count == 0
+                && status_batch_targets_valid
+                && turn_status_inquiry_targets.len() + batch_canonical_targets.len() <= 5;
             // Work phase (superseding on a new message) starts only on a
             // state-changing action, a spawned background job, or a tool-call
             // parse failure — never on a pure read-only lookup, so two rapid
@@ -6325,13 +6186,15 @@ impl HubBotEngine {
                     continue;
                 }
                 if !is_unattended_routine
-                    && let HubBotAction::SendMessageToBot { bot_id, text } = &action
+                    && let Some((bot_id, outreach_text, was_status_inquiry)) =
+                        outreach_dedup_parts(&action)
                     && let Some(suppression) = self.check_recent_outreach_suppression(
                         &request.sender_id,
                         &request.text,
                         bot_id,
-                        text,
+                        &outreach_text,
                         &peers,
+                        was_status_inquiry,
                     )
                 {
                     let message = format!(
@@ -6366,21 +6229,30 @@ impl HubBotEngine {
                 }
                 // Policy evaluation, argument parsing, allowlist checks, and cache
                 // reuse are accounting-neutral: no ledger slot is debited for them.
-                let relax_single_status_inquiry = !is_unattended_routine
-                    && round_allows_single_inquiry_relaxation
-                    && matches!(
-                        &action,
-                        HubBotAction::SendMessageToBot { text, .. }
-                            if is_user_directed_status_inquiry(&request.text, text)
-                    );
+                let status_inquiry_target_id = if round_allows_status_inquiry_batch {
+                    match &action {
+                        HubBotAction::AskBotStatus { bot_id, .. } => {
+                            resolve_internal_agent_peer(bot_id, &peers)
+                                .map(|peer| peer.id.trim().to_ascii_lowercase())
+                        }
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let decision = evaluate_action(
                     &action,
                     &peers,
                     context.config.confirm_before_action,
-                    relax_single_status_inquiry,
+                    status_inquiry_target_id.is_some(),
                     is_unattended_routine,
                     false,
                 );
+                if decision == DECISION_ALLOW
+                    && let Some(target_id) = status_inquiry_target_id
+                {
+                    turn_status_inquiry_targets.insert(target_id);
+                }
                 if is_local_brain_action(&action) {
                     round_had_todo_write = matches!(action, HubBotAction::TodoWrite { .. });
                     if decision != DECISION_ALLOW {
@@ -6606,13 +6478,15 @@ impl HubBotEngine {
                         if result.ok {
                             external_tool_executions = external_tool_executions.saturating_add(1);
                             if !is_unattended_routine
-                                && let HubBotAction::SendMessageToBot { bot_id, text } = &action
+                                && let Some((bot_id, outreach_text, was_status_inquiry)) =
+                                    outreach_dedup_parts(&action)
                             {
                                 self.record_executed_outreach(
                                     &request.sender_id,
                                     bot_id,
-                                    text,
+                                    &outreach_text,
                                     &peers,
+                                    was_status_inquiry,
                                 );
                             }
                         }
@@ -7418,9 +7292,16 @@ impl HubBotEngine {
                         last_job_id = extract_job_id(&result.data).or(last_job_id);
                     }
                     if result.ok
-                        && let HubBotAction::SendMessageToBot { bot_id, text } = action
+                        && let Some((bot_id, outreach_text, was_status_inquiry)) =
+                            outreach_dedup_parts(action)
                     {
-                        self.record_executed_outreach(&batch.sender_id, bot_id, text, &peers);
+                        self.record_executed_outreach(
+                            &batch.sender_id,
+                            bot_id,
+                            &outreach_text,
+                            &peers,
+                            was_status_inquiry,
+                        );
                     }
                     confirmation_outcomes.push(format!(
                         "{}:{}",
@@ -9350,6 +9231,9 @@ fn routine_tool_definitions(allow_bot_outreach: bool) -> Vec<LlmToolDef> {
 
 fn routine_action_key(action: &HubBotAction) -> String {
     match action {
+        HubBotAction::AskBotStatus { bot_id, .. } => {
+            format!("ask_bot_status:{bot_id}")
+        }
         HubBotAction::SendMessageToBot { bot_id, .. } => {
             format!("send_message_to_bot:{bot_id}")
         }
@@ -16704,7 +16588,7 @@ mod tests {
 
     #[test]
     fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-        assert_eq!(crate::tools::TOOL_REGISTRY.len(), 53);
+        assert_eq!(crate::tools::TOOL_REGISTRY.len(), 54);
         let mut seen = HashSet::new();
         for spec in crate::tools::TOOL_REGISTRY {
             assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -16737,15 +16621,15 @@ mod tests {
             .iter()
             .map(|spec| spec.name)
             .collect();
-        assert_eq!(def_names, registry_names, "53-tool bidirectional parity");
+        assert_eq!(def_names, registry_names, "54-tool bidirectional parity");
 
         let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
         assert_eq!(base.len(), 16, "routine base is exactly 16 tools");
         let opt_in: HashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
         assert_eq!(
             opt_in.len(),
-            4,
-            "routine outreach opt-in is exactly 4 tools"
+            5,
+            "routine outreach opt-in is exactly 5 tools"
         );
         assert!(base.is_disjoint(&opt_in));
 
@@ -18777,158 +18661,36 @@ mod tests {
     #[tokio::test]
     async fn single_peer_status_inquiry_executes_without_confirmation_and_blocks_directives_and_mixed_rounds()
      {
-        let live_user = "아이씨. 뭔소리야. 헤커톤 한테 다시 물어봐.";
-        let live_outbound = "[허브봇 → 해커톤] CEO가 Shipmas 마감(12/20 16:59 KST) 기준으로 다시 확인을 요청했습니다. 2) 12/20 16:59 마감을 지킬 수 있는 대안 경로가 실제로 있는지, 있으면 지금 착수 가능한 것과 CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요.";
-        assert!(is_user_directed_status_inquiry(live_user, live_outbound));
-        assert!(user_requests_outreach_resend(live_user));
-        assert!(is_user_directed_status_inquiry(
-            "해커톤한테 Nebius 승인 도착 여부 확인해봐",
-            "승인 도착 여부와 중단 사유를 알려주세요"
-        ));
-        for phrase in [
-            "다시 물어봐",
-            "다시 물어보",
-            "다시 확인",
-            "한 번 더 물어",
-            "한번 더 물어",
-            "ask again",
-        ] {
-            assert!(
-                user_requests_outreach_resend(phrase),
-                "resend phrase: {phrase}"
-            );
-        }
-        for (user, outbound) in [
-            ("해커톤한테 Token Factory 카드 결제해줘", "카드 결제해줘"),
-            ("해커톤한테 바로 배포해줘", "바로 배포해줘"),
-            ("해커톤한테 진행 지시 보내줘", "진행 지시 보내줘"),
-        ] {
-            assert!(!is_user_directed_status_inquiry(user, outbound));
-        }
-        for text in [
-            "CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요",
-            "Nebius 승인 도착 여부 확인 부탁드립니다",
-            "배포 완료됐는지 확인해봐",
-            "삭제 여부 확인해줘",
-            "Nebius 승인 도착 여부 확인해봐",
-            "배포 완료됐는지 물어봐",
-            "취소 여부를 확인해 주세요",
-            "중단 사유를 알려주세요",
-            "삭제 여부 확인 부탁드립니다",
-            "수정 여부를 알려주세요",
-            "실행 상태를 확인해 주세요",
-            "머지됐는지 물어봐",
-            "푸시됐는지 확인해 주세요",
-            "커밋됐는지 확인해 주세요",
-            "재시작 여부를 알려주세요",
-        ] {
-            assert!(
-                !contains_directive_or_mutation_term(text),
-                "inquiry noun: {text}"
-            );
-        }
-        for text in [
-            "실행해",
-            "물어보고 바로 결제하라고 해",
-            "상황 확인 후 바로 카드 결제하세요.",
-            "카드 결제 부탁드립니다",
-            "바로 배포하시기 바랍니다. 결과 회신 주세요.",
-            "즉시 삭제하세요",
-            "처리하라고",
-            "수정하라고",
-            "작성해",
-            "적용해",
-            "커밋해",
-            "결제해",
-            "삭제해",
-            "재시작해",
-            "재기동해",
-            "배포해",
-            "푸시해",
-            "머지해",
-            "승인해",
-            "취소해",
-            "중단해",
-            "중지해",
-            "멈춰",
-            "꺼줘",
-        ] {
-            assert!(
-                contains_directive_or_mutation_term(text),
-                "imperative: {text}"
-            );
-        }
-        for text in [
-            "deploy needed hotfix",
-            "pay needed invoice",
-            "deploy check-service",
-            "kill status-worker",
-        ] {
-            assert!(
-                contains_directive_or_mutation_term(text),
-                "ASCII imperative: {text}"
-            );
-        }
-        for text in ["deploy status?", "deploy check"] {
-            assert!(
-                !contains_directive_or_mutation_term(text),
-                "ASCII inquiry: {text}"
-            );
-        }
-        assert!(is_user_directed_status_inquiry(
-            "승인 도착 여부 확인 부탁드립니다",
-            "승인 도착 여부 확인 부탁드립니다"
-        ));
-        assert!(
-            is_user_directed_status_inquiry(
-                "해커톤한테 skill 상태 확인해봐",
-                "skill 상태 알려주세요"
-            ),
-            "word 'skill' must not false-match 'kill'"
-        );
-        assert!(!is_user_directed_status_inquiry(
-            "deveco 확인하고 맥대표에게 진행 지시 보내줘",
-            "deveco 진행 상황을 확인해줘"
-        ));
-        assert!(!is_user_directed_status_inquiry(
-            "해커톤한테 상태 확인해봐",
-            "지금 바로 코드 수정하고 커밋해줘"
-        ));
-        assert!(!is_user_directed_status_inquiry(
-            "이런것도 승인이 필요해?",
-            "진행 상황 확인 부탁드립니다"
-        ));
-
         let llm_calls = Arc::new(AtomicUsize::new(0));
         let llm = {
             let llm_calls = Arc::clone(&llm_calls);
             MockHttpServer::start(move |_| {
                 let call = llm_calls.fetch_add(1, Ordering::SeqCst);
                 match call {
-                    // Turn 1: single-peer user-directed status inquiry -> executes directly
+                    // Turn 1: one structural read-only status inquiry executes directly.
                     0 => (
                         200,
                         openai_response_tool(&[(
-                            "send_message_to_bot",
-                            json!({"bot_id": "bot-hack", "text": "[허브봇 → 해커톤] CEO가 Shipmas 마감(12/20 16:59 KST) 기준으로 다시 확인을 요청했습니다. 2) 12/20 16:59 마감을 지킬 수 있는 대안 경로가 실제로 있는지, 있으면 지금 착수 가능한 것과 CEO 결정(카드·결제 등)이 필요한 것을 구분해 주세요."}),
+                            "ask_bot_status",
+                            json!({"bot_id": "bot-hack", "topic": "Shipmas 마감", "question": "현재 진행 상태와 막힌 점을 알려주세요"}),
                         )]),
                     ),
                     1 => (200, openai_response_text("해커톤 봇에 확인 요청을 보냈습니다.")),
-                    // Turn 2: directive prompt -> MUST stage
+                    // Turn 2: even a status-looking send_message_to_bot payload MUST stage.
                     2 => (
                         200,
                         openai_response_tool(&[(
                             "send_message_to_bot",
-                            json!({"bot_id": "bot-mac", "text": "배포 실행해줘"}),
+                            json!({"bot_id": "bot-mac", "text": "상태 확인"}),
                         )]),
                     ),
-                    // Turn 3: mixed round (send + update_task) -> MUST stage
+                    // Turn 3: mixed write round -> all non-read actions stage normally.
                     3 => (
                         200,
                         openai_response_tool(&[
                             (
-                                "send_message_to_bot",
-                                json!({"bot_id": "bot-hack", "text": "상태 확인"}),
+                                "ask_bot_status",
+                                json!({"bot_id": "bot-mac", "topic": "배포", "question": "진행 상태를 알려주세요"}),
                             ),
                             (
                                 "update_task",
@@ -18936,20 +18698,21 @@ mod tests {
                             ),
                         ]),
                     ),
-                    // Turn 4: multi-bot fan-out -> MUST stage
-                    _ => (
+                    // Turn 4: two distinct internal bots are inside the <=5 structural fan-out budget.
+                    4 => (
                         200,
                         openai_response_tool(&[
                             (
-                                "send_message_to_bot",
-                                json!({"bot_id": "bot-hack", "text": "상태 확인 A"}),
+                                "ask_bot_status",
+                                json!({"bot_id": "bot-multi-a", "topic": "릴리스", "question": "진행 상태를 알려주세요"}),
                             ),
                             (
-                                "send_message_to_bot",
-                                json!({"bot_id": "bot-mac", "text": "상태 확인 B"}),
+                                "ask_bot_status",
+                                json!({"bot_id": "bot-multi-b", "topic": "릴리스", "question": "진행 상태를 알려주세요"}),
                             ),
                         ]),
                     ),
+                    _ => (200, openai_response_text("두 봇에 상태 확인 요청을 보냈습니다.")),
                 }
             })
             .await
@@ -18963,7 +18726,9 @@ mod tests {
                         "peers": [
                             {"id": "human", "role": "human", "status": "online"},
                             {"id": "bot-hack", "alias": "해커톤", "kind": "agent", "status": "online"},
-                            {"id": "bot-mac", "alias": "맥대표", "kind": "agent", "status": "online"}
+                            {"id": "bot-mac", "alias": "맥대표", "kind": "agent", "status": "online"},
+                            {"id": "bot-multi-a", "alias": "멀티A", "kind": "agent", "status": "online"},
+                            {"id": "bot-multi-b", "alias": "멀티B", "kind": "agent", "status": "online"}
                         ],
                         "tasks": [{"id": 7, "title": "배포 점검", "status": "queued"}],
                         "recent_messages": []
@@ -18982,49 +18747,73 @@ mod tests {
 
         let r1 = engine
             .handle_turn(turn_request(
-                "아이씨. 뭔소리야. 헤커톤 한테 다시 물어봐.",
+                "해커톤한테 Shipmas 진행 상태를 확인해줘",
                 cfg.clone(),
             ))
             .await;
         assert!(
             r1.ok && !r1.staged,
-            "single inquiry must execute directly: {r1:?}"
+            "single ask_bot_status inquiry must execute directly: {r1:?}"
         );
+        let message_payloads = broker
+            .requests()
+            .iter()
+            .filter(|req| req.method == "POST" && req.path == "/api/messages")
+            .map(|req| serde_json::from_str::<Value>(&req.body).expect("message body json"))
+            .collect::<Vec<_>>();
+        assert_eq!(message_payloads.len(), 1);
         assert_eq!(
-            broker
-                .requests()
-                .iter()
-                .filter(|req| req.path == "/api/messages")
-                .count(),
-            1
+            message_payloads[0]["text"],
+            json!(
+                "[상태 확인 요청 · Shipmas 마감]
+현재 진행 상태와 막힌 점을 알려주세요
+(현황·진행 상태 회신 전용 — 신규 작업 실행 금지)"
+            )
         );
 
         let r2 = engine
             .handle_turn(turn_request(
-                "맥대표한테 배포 실행하라고 전해줘",
+                "맥대표한테 상태 확인하라고 전해줘",
                 cfg.clone(),
             ))
             .await;
-        assert!(r2.staged, "directive send must still stage: {r2:?}");
+        assert!(
+            r2.staged,
+            "send_message_to_bot must always stage under confirmation mode: {r2:?}"
+        );
         let _ = engine.handle_turn(turn_request("취소", cfg.clone())).await;
 
         let r3 = engine
-            .handle_turn(turn_request("해커톤한테 상태 확인해봐", cfg.clone()))
+            .handle_turn(turn_request(
+                "맥대표 상태를 확인하고 업무를 진행 중으로 바꿔줘",
+                cfg.clone(),
+            ))
             .await;
         assert!(r3.staged, "mixed round must still stage: {r3:?}");
         let _ = engine.handle_turn(turn_request("취소", cfg.clone())).await;
 
         let r4 = engine
-            .handle_turn(turn_request("두 봇 상태 확인해봐", cfg.clone()))
+            .handle_turn(turn_request("멀티A와 멀티B 상태를 확인해줘", cfg.clone()))
             .await;
-        assert!(r4.staged, "multi-bot fan-out must still stage: {r4:?}");
-        assert_eq!(
-            broker
-                .requests()
+        assert!(
+            r4.ok && !r4.staged,
+            "two distinct internal status inquiries must execute directly: {r4:?}"
+        );
+        let message_payloads = broker
+            .requests()
+            .iter()
+            .filter(|req| req.method == "POST" && req.path == "/api/messages")
+            .map(|req| serde_json::from_str::<Value>(&req.body).expect("message body json"))
+            .collect::<Vec<_>>();
+        assert_eq!(message_payloads.len(), 3);
+        assert!(
+            message_payloads[1..]
                 .iter()
-                .filter(|req| req.path == "/api/messages")
-                .count(),
-            1
+                .all(|body| body["text"].as_str().is_some_and(|text| {
+                    text.starts_with("[상태 확인 요청 · 릴리스]")
+                        && text.contains("(현황·진행 상태 회신 전용 — 신규 작업 실행 금지)")
+                })),
+            "fan-out asks must carry read-only wire framing: {message_payloads:?}"
         );
     }
 
@@ -19053,12 +18842,12 @@ mod tests {
                         )]),
                     ),
                     2 => (200, openai_response_text("방금 발송 완료되어 회신 대기 중입니다.")),
-                    // Turn 4 (benign inquiry ping within 5 min): suppressed by cooldown
+                    // Turn 4 (structural ask_bot_status ping within 5 min): suppressed by cooldown
                     3 => (
                         200,
                         openai_response_tool(&[(
-                            "send_message_to_bot",
-                            json!({"bot_id": "openbot-mac-1", "text": "지금 진행 상황 확인 부탁드립니다"}),
+                            "ask_bot_status",
+                            json!({"bot_id": "openbot-mac-1", "topic": "릴리스 노트", "question": "지금 진행 상황을 알려주세요"}),
                         )]),
                     ),
                     4 => (200, openai_response_text("방금 보낸 요청의 회신을 기다리는 중입니다.")),
@@ -19070,12 +18859,12 @@ mod tests {
                             json!({"bot_id": "openbot-mac-1", "text": "CEO 지시입니다. 카드 결제하세요. 완료 후 알려주세요."}),
                         )]),
                     ),
-                    // Turn 7 (explicit resend within 5 min): NOT suppressed -> executes directly if inquiry
+                    // Turn 7 (explicit resend within 5 min): NOT suppressed -> executes directly
                     6 => (
                         200,
                         openai_response_tool(&[(
-                            "send_message_to_bot",
-                            json!({"bot_id": "openbot-mac-1", "text": "진행 상황 다시 확인 부탁드립니다"}),
+                            "ask_bot_status",
+                            json!({"bot_id": "openbot-mac-1", "topic": "릴리스 노트", "question": "진행 상황을 다시 알려주세요"}),
                         )]),
                     ),
                     _ => (200, openai_response_text("다시 확인 메시지를 보냈습니다.")),
@@ -19150,7 +18939,7 @@ mod tests {
             llm.requests()[2].body
         );
 
-        // Turn 4: benign inquiry ping within 5 min -> suppressed
+        // Turn 4: ask_bot_status ping within 5 min -> suppressed
         let ping = engine
             .handle_turn(turn_request("맥대표한테 상태 확인해봐", cfg.clone()))
             .await;
@@ -19270,4 +19059,5 @@ mod tests {
     }
 
     include!("engine_handoff_tests.rs");
+    include!("engine_status_tool_tests.rs");
 }
