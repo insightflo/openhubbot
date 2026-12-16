@@ -261,7 +261,7 @@ class DashboardDegradedRecoveryStaticTests(unittest.TestCase):
         self.assertIn("backend_error", sb_block)
 
         # renderRoomRow renders .ktm-av-dot.warn & .ktm-degraded-badge
-        rr_start = self.html.index("const renderRoomRow = entry => {")
+        rr_start = self.html.index("const renderRoomRow = (entry, rowParent = list) => {")
         rr_end = self.html.index("top.append(nameWrap", rr_start)
         rr_block = self.html[rr_start:rr_end]
         self.assertIn("ktm-av-dot warn", rr_block)

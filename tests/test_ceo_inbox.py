@@ -568,7 +568,7 @@ class CeoInboxDashboardStaticTests(unittest.TestCase):
         self.assertIn("$('ceoInboxBadge')", sync_source)
         self.assertIn("hasCeoInbox", sync_source)
         self.assertIn("Number(ceoText || 0) > 0 || ceoText.length > 0", sync_source)
-        self.assertIn("dot.hidden = !(hasUpdate || hasActivity || hasCeoInbox);", sync_source)
+        self.assertIn("dot.hidden = !(hasUpdate || hasActivity || hasCeoInbox || hasSharedStates);", sync_source)
 
         badge_source = _extract_function_source(self.html, "updateCeoInboxBadge")
         self.assertIn("if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();", badge_source)
@@ -1086,6 +1086,8 @@ function shouldPlaySoundChime() { return false; }
 function playNotificationChime() {}
 function syncRecentMessagesIntoRoomCache() {}
 function syncServerRooms() {}
+let archivedGroupRoomIds = new Set();
+function syncArchivedGroupRoomsFromPayload() { return false; }
 function ensureHiddenTaskRoomPrefsLoaded() {}
 function render() { if (boardOpen) renderBoard(); else renderTaskInspectorIfOpen(); }
 function renderBoard() { renderTaskInspectorIfOpen(); }
