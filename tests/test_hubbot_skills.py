@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 import unittest
 from typing import Any
 
@@ -308,6 +309,41 @@ class MistologyTests(HubBotOpsTestCase):
         # The same rule must never be injected twice.
         self.assertEqual(block.count("릴리스 전에는 자동 테스트를 반드시 실행한다"), 1)
         self.assertLessEqual(block.count("\n- "), 6, block)
+
+
+    def test_preflight_excludes_non_rules_expired_and_superseded_dossiers(self) -> None:
+        now_ms = int(time.time() * 1000)
+        excluded = [
+            ("Dossier leak token", "dossier detail", "dossier", now_ms + 48 * 60 * 60 * 1000),
+            ("Fact leak token", "fact detail", "fact", None),
+            ("Suppression leak token", "suppression detail", "suppression", None),
+            ("Expired rule leak token", "expired detail", "rule", now_ms - 1),
+        ]
+        for title, rule, kind, expires_at in excluded:
+            extra = {"kind": kind}
+            if expires_at is not None:
+                extra["expires_at"] = expires_at
+            self.create_memory(title, rule, **extra)
+        old = self.create_memory("Superseded dossier leak token", "old dossier detail", kind="dossier")
+        status, superseded = self.request(
+            "POST", f"/api/hubbot/memories/{old['id']}/supersede",
+            {"title": "Current dossier", "rule": "current dossier detail", "kind": "dossier"},
+        )
+        self.assertEqual(status, 201, superseded)
+        genuine = self.create_memory("Genuine user rule", "Keep the deploy leak token out of production", kind="rule")
+
+        human = self.create_peer("Owner", "human")
+        bot = self.create_peer("Preflight Filter Bot")
+        self.put_config({"confirm_before_action": False})
+        self.ask_hubbot(human, "deploy leak token 규칙으로 유휴 봇에 업무 배분", timeout=15.0)
+        tasks = [task for task in self.snapshot()["tasks"] if bot in (task.get("assignees") or [])]
+        self.assertTrue(tasks, "expected a task for the idle bot")
+        description = tasks[0]["description"]
+        self.assertIn(genuine["title"], description)
+        for title, *_ in excluded:
+            self.assertNotIn(title, description)
+        self.assertNotIn("Superseded dossier leak token", description)
+        self.assertNotIn("회피(", description)
 
 
 class DreamingTests(HubBotOpsTestCase):

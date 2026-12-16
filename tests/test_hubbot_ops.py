@@ -780,6 +780,15 @@ class SharedMemoryTests(HubBotOpsTestCase):
         listed = self.ask_hubbot(human, "공유 규칙 보여줘")
         self.assertIn("배포 규칙", listed["text"])
 
+    def test_dossier_memories_remain_available_outside_rule_injection(self) -> None:
+        dossier = self.create_memory("Hackathon dossier", "Hackathon venue and schedule facts", kind="dossier")
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        self.assertIn(dossier["id"], {row["id"] for row in context["dossiers"]})
+        status, search = self.request("GET", "/api/hubbot/memories/search?kind=dossier&q=Hackathon")
+        self.assertEqual(status, 200, search)
+        self.assertIn(dossier["id"], {row["id"] for row in search["memories"]})
+
     def test_memory_injected_once_into_hubbot_created_task(self) -> None:
         human = self.create_peer("Owner", "human")
         bot = self.create_peer("IdleBot")

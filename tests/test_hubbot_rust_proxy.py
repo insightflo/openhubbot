@@ -832,6 +832,20 @@ class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
         error_text = f"{payload.get('error', '')} {payload.get('message', '')}"
         self.assertIn("Sender peer not found", error_text)
 
+    def test_fresh_hubbot_defaults_are_not_injected_without_user_rules(self) -> None:
+        bot = self.create_peer("Default Only Bot")
+        status, defaults = self.request("GET", "/api/hubbot/memories?active_only=1")
+        self.assertEqual(status, 200, defaults)
+        self.assertEqual(len(defaults["memories"]), 18)
+        status, payload = self.request(
+            "POST",
+            "/api/messages",
+            {"from_id": "hubbot", "to_id": bot, "text": "fresh hub message"},
+        )
+        self.assertEqual(status, 201, payload)
+        row = self.sqlite_one("SELECT text FROM messages WHERE id = ?", (int(payload["id"]),))
+        self.assertNotIn("[공유 운영 규칙]", row[0])
+
     def test_hubbot_sender_injects_active_shared_memories(self) -> None:
         self._create_memory("배포 규칙", "배포 전 반드시 허브봇에게 보고한다")
         bot = self.create_peer("Inject Bot")
@@ -849,6 +863,39 @@ class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
         self.assertIn("[공유 운영 규칙]", row[0])
         self.assertIn("배포 규칙", row[0])
         self.assertIn("배포 전 반드시 허브봇에게 보고한다", row[0])
+
+    def test_only_operational_user_rules_are_injected(self) -> None:
+        bot = self.create_peer("Filtered Memory Bot")
+        now_ms = int(time.time() * 1000)
+        excluded = [
+            {"title": "Dossier leak token", "rule": "dossier detail", "kind": "dossier", "expires_at": now_ms + 48 * 60 * 60 * 1000},
+            {"title": "Fact leak token", "rule": "fact detail", "kind": "fact"},
+            {"title": "Suppression leak token", "rule": "suppression detail", "kind": "suppression"},
+            {"title": "Expired rule leak token", "rule": "expired detail", "kind": "rule", "expires_at": now_ms - 1},
+            {"title": "Old dossier leak token", "rule": "old dossier detail", "kind": "dossier"},
+        ]
+        ids = []
+        for memory in excluded:
+            status, payload = self.request(
+                "POST", "/api/hubbot/memories", {"title": memory["title"], "rule": memory["rule"], **memory}
+            )
+            self.assertEqual(status, 201, payload)
+            ids.append(payload["memory"]["id"])
+        status, superseded = self.request(
+            "POST", f"/api/hubbot/memories/{ids[-1]}/supersede", {"title": "New dossier", "rule": "current dossier", "kind": "dossier"}
+        )
+        self.assertEqual(status, 201, superseded)
+
+        status, payload = self.request(
+            "POST", "/api/messages", {"from_id": "hubbot", "to_id": bot, "text": "dossier leak token"}
+        )
+        self.assertEqual(status, 201, payload)
+        row = self.sqlite_one("SELECT text FROM messages WHERE id = ?", (int(payload["id"]),))
+        text = str(row[0])
+        self.assertNotIn("[공유 운영 규칙]", text)
+        for memory in excluded:
+            self.assertNotIn(memory["title"], text)
+        self.assertEqual(superseded["superseded"]["kind"], "dossier")
 
     def test_regular_bot_sender_not_injected(self) -> None:
         self._create_memory("배포 규칙", "배포 전 반드시 허브봇에게 보고한다")

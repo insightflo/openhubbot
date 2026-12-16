@@ -19,7 +19,13 @@
 import type { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
 import type { HubBotSettingStore } from "./hubbot_auth";
-import { isDefaultSharedMemory, type SharedMemoryCard } from "./hubbot_ops";
+import {
+  isDefaultSharedMemory,
+  isOperationalRuleMemory,
+  parseMemoryKind,
+  type HubBotMemoryKind,
+  type SharedMemoryCard,
+} from "./hubbot_ops";
 
 // ---------------------------------------------------------------------------
 // Built-in registry
@@ -230,6 +236,7 @@ export function ensureHubBotSkillsSchema(db: Database): void {
     ["verified", "INTEGER NOT NULL DEFAULT 0"],
     ["superseded_by", "INTEGER"],
     ["coupled_tags_json", "TEXT NOT NULL DEFAULT '[]'"],
+    ["expires_at", "INTEGER"],
   ] as const) {
     if (!hasColumn(db, "hubbot_memories", column)) {
       db.run(`ALTER TABLE hubbot_memories ADD COLUMN ${column} ${definition}`);
@@ -291,9 +298,9 @@ function tokenize(value: string): string[] {
 }
 
 function rowToMemory(row: Record<string, unknown>): SharedMemoryCard {
-  const kindRaw = String(row.kind ?? "rule");
-  const kind = kindRaw === "canon" || kindRaw === "mistake" ? kindRaw : "rule";
+  const kind: HubBotMemoryKind = parseMemoryKind(row.kind);
   const supersededBy = Number(row.superseded_by ?? 0);
+  const rawExp = Number(row.expires_at ?? 0);
   return {
     id: Number(row.id),
     title: String(row.title ?? ""),
@@ -305,6 +312,7 @@ function rowToMemory(row: Record<string, unknown>): SharedMemoryCard {
     created_at: Number(row.created_at ?? 0),
     updated_at: Number(row.updated_at ?? 0),
     kind,
+    expires_at: Number.isFinite(rawExp) && rawExp > 0 ? rawExp : null,
     evidence: String(row.evidence ?? ""),
     verified: Number(row.verified ?? 0) !== 0,
     superseded_by: Number.isFinite(supersededBy) && supersededBy > 0 ? supersededBy : null,
@@ -568,18 +576,21 @@ export class HubBotSkillsManager {
 
   // -- MISTOLOGY ----------------------------------------------------------
 
-  private activeMemories(): SharedMemoryCard[] {
+  private activeMemories(nowMs = Date.now()): SharedMemoryCard[] {
     const rows = this.db.query(
-      "SELECT * FROM hubbot_memories WHERE active = 1 ORDER BY updated_at DESC, id DESC",
-    ).all() as Array<Record<string, unknown>>;
+      "SELECT * FROM hubbot_memories WHERE active = 1 AND (expires_at IS NULL OR expires_at <= 0 OR expires_at > ?) AND (superseded_by IS NULL OR superseded_by <= 0) ORDER BY updated_at DESC, id DESC",
+    ).all(nowMs) as Array<Record<string, unknown>>;
     return rows.map(rowToMemory);
   }
 
   private supersededMemories(limit = 50): SharedMemoryCard[] {
     const rows = this.db.query(
-      "SELECT * FROM hubbot_memories WHERE active = 0 AND superseded_by IS NOT NULL ORDER BY updated_at DESC, id DESC LIMIT ?",
+      "SELECT * FROM hubbot_memories WHERE active = 0 AND superseded_by IS NOT NULL AND superseded_by > 0 ORDER BY updated_at DESC, id DESC LIMIT ?",
     ).all(limit) as Array<Record<string, unknown>>;
-    return rows.map(rowToMemory);
+    const avoidEligibleKinds: ReadonlySet<string> = new Set(["rule", "canon", "guideline", "mistake"]);
+    return rows.map(rowToMemory).filter((card) =>
+      avoidEligibleKinds.has(String(card.kind ?? "rule").trim().toLowerCase()) && !isDefaultSharedMemory(card)
+    );
   }
 
   /**
@@ -591,7 +602,8 @@ export class HubBotSkillsManager {
    */
   buildMistologyPreflight(queryText: string, limit = 6): string {
     const maxItems = Math.max(1, Math.min(12, Math.floor(limit) || 6));
-    const active = this.activeMemories();
+    const nowMs = Date.now();
+    const active = this.activeMemories(nowMs).filter((card) => isOperationalRuleMemory(card, nowMs));
     if (!active.length) return "";
     const superseded = this.supersededMemories();
     const terms = tokenize(queryText);
@@ -696,8 +708,7 @@ export class HubBotSkillsManager {
     if (!rule) throw new HubBotSkillsError("rule must be a non-empty string");
     if (title.length > 120) throw new HubBotSkillsError("title must be at most 120 characters");
     if (rule.length > 1000) throw new HubBotSkillsError("rule must be at most 1000 characters");
-    const kindRaw = asString(replacement.kind, 20) || oldCard.kind || "canon";
-    const kind = kindRaw === "canon" || kindRaw === "mistake" ? kindRaw : "rule";
+    const kind = parseMemoryKind(replacement.kind ?? oldCard.kind ?? "canon");
     const now = Date.now();
     const scope = asString(replacement.scope, 60) || oldCard.scope || "global";
     const tags = parseStringArray(replacement.tags ?? oldCard.tags);

@@ -242,7 +242,7 @@ export interface HubBotWatchdogScanResult {
  * cards; `suppression` silences false-positive briefing alerts, and
  * `dossier`/`fact` carry long-lived per-subject reference knowledge.
  */
-export type HubBotMemoryKind = "rule" | "canon" | "mistake" | "suppression" | "dossier" | "fact";
+export type HubBotMemoryKind = "rule" | "canon" | "guideline" | "mistake" | "suppression" | "dossier" | "fact";
 
 export interface SharedMemoryCard {
   id: number;
@@ -435,9 +435,9 @@ function parseTagsJson(raw: string | null | undefined): string[] {
   }
 }
 
-const MEMORY_KINDS: ReadonlySet<string> = new Set(["rule", "canon", "mistake", "suppression", "dossier", "fact"]);
+const MEMORY_KINDS: ReadonlySet<string> = new Set(["rule", "canon", "guideline", "mistake", "suppression", "dossier", "fact"]);
 
-function parseMemoryKind(raw: unknown): HubBotMemoryKind {
+export function parseMemoryKind(raw: unknown): HubBotMemoryKind {
   const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   return MEMORY_KINDS.has(value) ? (value as HubBotMemoryKind) : "rule";
 }
@@ -627,13 +627,28 @@ export function isDefaultSharedMemory(memory: SharedMemoryCard): boolean {
     || memory.tags.some((tag) => tag.trim().toLowerCase().startsWith("default:"));
 }
 
+const OPERATIONAL_RULE_MEMORY_KINDS: ReadonlySet<string> = new Set(["rule", "canon", "guideline"]);
+
+export function isOperationalRuleMemory(memory: SharedMemoryCard, nowMs = Date.now()): boolean {
+  const kind = String(memory.kind ?? "rule").trim().toLowerCase();
+  if (!memory.active || !memory.title.trim() || !memory.rule.trim()) return false;
+  if (!OPERATIONAL_RULE_MEMORY_KINDS.has(kind) || isDefaultSharedMemory(memory)) return false;
+  if (memory.superseded_by != null && Number(memory.superseded_by) > 0) return false;
+  const rawExpiry: unknown = memory.expires_at;
+  if (rawExpiry == null || rawExpiry === "") return true;
+  const numericExpiry = Number(rawExpiry);
+  if (Number.isFinite(numericExpiry)) return numericExpiry <= 0 || numericExpiry > nowMs;
+  const parsedExpiry = Date.parse(String(rawExpiry));
+  return Number.isFinite(parsedExpiry) && parsedExpiry > nowMs;
+}
+
 export function formatActiveSharedMemoriesBlock(
   memories: SharedMemoryCard[],
   maxItems = 8,
   maxChars = 1200,
 ): string {
   const active = memories
-    .filter((memory) => memory.active && memory.title.trim() && memory.rule.trim())
+    .filter((memory) => isOperationalRuleMemory(memory))
     .sort((a, b) => Number(isDefaultSharedMemory(a)) - Number(isDefaultSharedMemory(b)))
     .slice(0, Math.max(1, maxItems));
   if (!active.length) return "";
