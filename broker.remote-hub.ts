@@ -18314,6 +18314,23 @@ function shSingleQuote(val: string): string {
 }
 
 function inferPublicOrigin(req: Request, url: URL): string {
+  const forwardedHost = (req.headers.get("X-Forwarded-Host") ?? "").split(",")[0].trim();
+  const isSafeHost = (host: string): boolean => {
+    if (/^[a-zA-Z0-9.-]+(?::\d{1,5})?$/.test(host)) return true;
+    if (!/^\[[0-9a-fA-F:.]+\](?::\d{1,5})?$/.test(host)) return false;
+    try {
+      return new URL(`http://${host}`).hostname.startsWith("[");
+    } catch {
+      return false;
+    }
+  };
+  if (forwardedHost) {
+    const forwardedProto = (req.headers.get("X-Forwarded-Proto") ?? "").split(",")[0].trim().toLowerCase();
+    const host = isSafeHost(forwardedHost) ? forwardedHost : url.host;
+    if (forwardedProto === "https" || forwardedProto === "http") return `${forwardedProto}://${host}`;
+    if (isSafeHost(forwardedHost)) return `https://${host}`;
+    return `${url.protocol.replace(/:$/, "")}://${url.host}`;
+  }
   const originHdr = (req.headers.get("Origin") ?? "").trim();
   if (/^https?:\/\/[^/\s]+$/i.test(originHdr)) return originHdr;
   const host = (req.headers.get("Host") ?? url.host ?? "").trim();
@@ -23888,8 +23905,8 @@ async function route(req: Request, url: URL): Promise<Response> {
           return recordVoiceWorkerHeartbeat(body);
         case "/register": {
           const registered = handleRegister(body);
-          const guide = buildHubOnboardingGuide(url.origin);
-          return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary } });
+          const guide = buildHubOnboardingGuide(inferPublicOrigin(req, url));
+          return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary, markdown: guide.markdown } });
         }
         case "/heartbeat":
           return Response.json(handleHeartbeat(body));

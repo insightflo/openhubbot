@@ -435,7 +435,7 @@ class PeersClient:
         body = b"".join(parts)
         headers = {
             "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "User-Agent": "peers-client/1.0",
+            "User-Agent": f"claude-peers-client/{CLIENT_VERSION}",
         }
         if self.broker_auth:
             headers["Authorization"] = self.broker_auth
@@ -987,7 +987,7 @@ class PeersClient:
             headers = self._headers(json_body=False)
             if entry_url.startswith("https://raw.githubusercontent.com/"):
                 fetch_url = entry_url
-                headers = {"User-Agent": "peers-client/1.0"}
+                headers = {"User-Agent": f"claude-peers-client/{CLIENT_VERSION}"}
             else:
                 if bundle_url_base == "/bundle":
                     if entry_url.startswith("/bundle/"):
