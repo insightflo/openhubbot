@@ -16,6 +16,12 @@
 </p>
 
 <p align="center">
+  <a href="https://e2b.dev/startups" title="E2B for Startups">
+    <img src="https://img.shields.io/badge/SPONSORED%20BY-E2B%20FOR%20STARTUPS-ff3001?style=for-the-badge&labelColor=black" alt="E2B for Startups">
+  </a>
+</p>
+
+<p align="center">
   <a href="#documentation">Docs</a> ·
   <a href="#what-can-you-connect">What You Can Connect</a> ·
   <a href="#step-1--start-the-hub">1. Start Hub</a> ·
