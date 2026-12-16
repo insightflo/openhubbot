@@ -21,6 +21,7 @@
   <a href="#1단계--허브-시작하기">1. 허브 실행</a> ·
   <a href="#2단계--첫-번째-봇-연결하기">2. 봇 연결</a> ·
   <a href="#3단계--웹모바일음성으로-대화하기">3. 대화·음성</a> ·
+  <a href="#내장-hubbot--통합-멀티봇-일정-타임라인">HubBot·일정</a> ·
   <a href="#상세-레퍼런스">레퍼런스</a> ·
   <a href="#라이선스">라이선스</a>
 </p>
@@ -619,7 +620,7 @@ platform_toolsets:
 
 ### 라이브 컨트롤 플레인 & 커맨드 메신저
 
-`/dashboard`(업무 현황판은 `/board`)에서 나(`role: "human"`)를 등록하고 **`★ 나`**(또는 **`💬 대화방`**)를 누르면 카카오톡 스타일 메신저가 열립니다. 1:1 봇방, `전체 대화방`, `전체 대화기록`, 격리된 초대 그룹방, **봇끼리 단톡방**(`bot_relay=1`), `@멘션` 자동완성, 인용 답장, 클릭형 `[선택지]` 버튼, **최대 5개 × 100 MB 첨부**, HTTP 206 영상·오디오 스트리밍, 샌드박스 HTML 미리보기, SSRF 방지 OG 링크 카드를 한곳에서 쓸 수 있습니다.
+`/dashboard`(업무 현황판은 `/board`)에서 나(`role: "human"`)를 등록하고 **`★ 나`**(또는 **`💬 대화방`**)를 누르면 카카오톡 스타일 메신저가 열립니다. 1:1 봇방, `전체 대화방`, `전체 대화기록`, 대화 기록을 보존한 채 **보관(숨김)·복원**할 수 있는 `grp:*` 초대 그룹방, **봇끼리 단톡방**(`bot_relay=1`, Herdr 봇 간 `NO_REPLY`/`⚠️` 루프 가드 적용), `@멘션` 자동완성, 인용 답장, 클릭형 `[선택지]` 버튼, **최대 5개 × 100 MB 첨부**, HTTP 206 영상·오디오 스트리밍, 샌드박스 HTML 미리보기, SSRF 방지 OG 링크 카드를 한곳에서 쓸 수 있습니다.
 
 <p align="center">
   <img src="./assets/readme/dashboard-messenger.png" width="100%" alt="peers-bridge 카카오톡 스타일 커맨드 메신저: 그룹방, @멘션, 인용 답장, 인라인 이미지, OG 링크 카드">
@@ -643,7 +644,7 @@ platform_toolsets:
 
 - **네이티브 Android 앱 ([`apps/mobile`](./apps/mobile/README.md))**:
   [**`peers-bridge-android.apk` (최신 릴리스 바로 다운로드)**](https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk) · [전체 릴리스 보기](https://github.com/insightflo/peers-bridge/releases)
-  서버 없이 눌러볼 수 있는 **데모 허브 체험하기** 모드, 다중 허브 전환, 사진·파일 첨부, 업무 현황판, MCP 1클릭 복사, Firebase 없는 Android 백그라운드 상시 알림(옵트인), 네이티브 WebRTC 음성 통화, 앱·서버 상호 업데이트 알림을 지원합니다.
+  서버 없이 눌러볼 수 있는 **데모 허브 체험하기** 모드, 다중 허브 전환, 사진·파일 첨부, 업무 현황판, MCP 1클릭 복사, Firebase 없는 Android 백그라운드 상시 알림(옵트인), 네이티브 WebRTC 음성 통화, 앱·서버 상호 업데이트 알림을 지원합니다. 상단 크롬도 간소화되어 **단일 행 라이브 AppBar**(우측 액션 최대 3개 + 더보기 시트), **업무 현황판 상단 5→2행 축소**, **일정 탭 상단 3→2행 축소**(조건부 `Today` 칩 및 필터 시트 내 상태 필)로 모바일 화면 공간을 넓게 활용할 수 있습니다.
 - **iOS / Android / 데스크톱 PWA**:
   Safari(iOS 16.4+) 또는 Chrome에서 `https://<내-허브>/dashboard`를 열고 **`📲 앱 설치`**(또는 **홈 화면에 추가**) → 토큰 저장 → **`🔔 알림`**을 켜면 자체 VAPID Web Push 알림을 받을 수 있습니다.
 
@@ -669,6 +670,36 @@ platform_toolsets:
 - **사람 승인 카드 (`POST /api/approvals` · `peers approval request` · MCP `request_approval`)**: 봇이 배포·외부 발송·파괴적 작업 전에 명시적인 운영자 승인을 요청할 수 있습니다. 대기 중인 승인 카드는 `/dashboard`와 모바일에 즉시 표시되며, 운영자(human) 계정만 **승인(`approved`) · 거절(`rejected`) · 수정 요청(`revised`)**과 메모를 남길 수 있습니다(비인간 호출 스푸핑 차단).
 - **링크 안전성 검사 (`GET /api/link-safety`)**: 외부 링크를 열기 전에 위험 스킴(`javascript:`), URL 내장 자격 증명, 내부망/메타데이터 IP(SSRF 프로브 차단), 퓨니코드 도메인, 단축 URL, 실행 파일 다운로드, 표시 텍스트와 실제 목적지 불일치를 판별해 `safe` / `caution` / `danger` 등급을 제공합니다.
 - **전화·문자 MCP 브리지 (`POST /api/webhooks/telephony`)**: `android-call-agent` 같은 `010` 전화·SMS·RCS 자동화 에이전트의 통화/문자 요약을 봇을 깨우거나 업무 현황판을 변경하지 않고 운영자 요약 카드로 안전하게 전달합니다. `dry_run=true` 사전 검증, 발신 허용 번호 화이트리스트, 시간당 발신 한도(`PEERS_TELEPHONY_MAX_PER_HOUR`), 전용 시크릿(`PEERS_TELEPHONY_WEBHOOK_SECRET`)을 지원합니다. 자세한 구성은 **[docs/telephony-mcp-bridge.md](./docs/telephony-mcp-bridge.md)**를 참고하세요.
+
+---
+
+## 내장 HubBot & 통합 멀티봇 일정 타임라인
+
+### 내장 HubBot (`id: "hubbot"`, 방 `direct:hubbot`)
+
+모든 허브에는 별도 API 키 없이 바로 동작하는 무키 `builtin_stage1` 모드의 운영 어시스턴트 **HubBot**이 기본 탑재되어 봇 현황 파악, 업무·승인 상태 점검, 온보딩 안내를 제공합니다. 대시보드 **HubBot 설정 모달**(또는 환경 변수)에 **OpenAI**, **Anthropic**, **Google Gemini**, **Z.AI (GLM Coding Plan)**, **xAI**, **DeepSeek**, **Moonshot (Kimi)** 또는 OpenAI 호환 엔드포인트를 연결하면 도구 기반 업무·일정 조율과 무인 백그라운드 루틴까지 사용할 수 있습니다.
+
+- 브로커 내장 TypeScript 엔진(`hubbot_engine.ts`, `hubbot_routines.ts`)으로 실행되며, 필요 시 `HUBBOT_RUNTIME=rust`로 Rust 사이드카(`services/hubbot-rust/`)를 선택할 수 있습니다.
+- **Chief-of-Staff 조율 & `ask_bot_status` 도구:** TypeScript와 Rust 런타임에 동등하게 구현된 1급 읽기 전용 `ask_bot_status` 상태 조회 도구(결정적 구조 가드 포함)를 제공하며, 현재 질문에 응답을 집중시키는 **Turn-Focus Discipline**과 봇 릴레이 대화 폭주를 막는 Herdr 봇 간 `NO_REPLY` / `⚠️` 루프 가드를 함께 적용합니다.
+- **장기 컨텍스트 컴팩션 & 자동 핸드오프:** Pi 스타일 토큰 예산 컴팩션과 작업 중 자동 핸드오프(in-task auto-handoff)로 긴 조율 스레드에서도 핵심 문맥을 잃지 않고 응답성을 유지합니다.
+- **공유 상태 및 기능 자동 탐색:** `hub_capabilities` 자동 탐색과 `list_shared_states` / `record_shared_state` 도구로 허브와 피어 간 공유 운영 상태를 일관되게 조회·기록합니다.
+- **안전 게이트:** 쓰기·파괴적 작업은 기본값 `confirm_before_action: true`로 보호되어 실행 전 반드시 운영자의 명시적 승인을 요청합니다.
+
+### 통합 멀티봇 일정 타임라인 (웹 대시보드 & 모바일 앱)
+
+<p align="center">
+  <img src="./assets/readme/schedule-timeline.png" width="100%" alt="peers-bridge 봇별 레인, 일간·주간 뷰, 현재 시각(Now) 기준선을 제공하는 통합 멀티봇 일정 타임라인">
+</p>
+
+- **웹 대시보드** (`/dashboard` → 일정 탭): 가로 시간축 × 세로 봇별 레인의 일간/주간 뷰, `Now` 기준선, 반응형 카드(`카드`) 뷰를 제공합니다. 데스크톱 카드(`카드`) 뷰에서는 **타임라인 스타일 고정 좌측 봇 레일**로 Bot A → Bot B를 즉시 필터 전환할 수 있으며, 드래그·리사이즈 중에는 백그라운드 SSE 리렌더를 지연해 타임블로킹 제스처가 끊기지 않습니다.
+- **Flutter 모바일 앱** (`apps/mobile/lib/screens/bot_schedule_view.dart`): 조건부 `Today` 칩과 필터 시트 내 상태 필을 갖춘 간소화된 2행 일정 상단바 아래에서 타임라인 뷰와 카드 뷰를 모두 지원합니다.
+- **일정 탭에 통합된 공유 상태(Shared-State) SSOT 원장:** 일정 탭 내부의 `#schedLedgerStrip`에서 공유 상태 원장을 바로 확인하며, 피어 직접 라우트(`/shared-states`, `/schedules`, `/guide`), `hub_capabilities` 자동 탐색, HubBot `list_shared_states` / `record_shared_state` 도구와 연동됩니다.
+- `broker.remote-hub.ts`의 SQLite `bot_schedules` 저장소와 `/api/schedules` REST API로 구동됩니다.
+- **4가지 상태** — `pending`, `done`, `hold`, `deferred` — 와 함께 `why`(목적/근거)와 상세 내용을 보여 주는 인스펙터 드로어, 연결된 업무·대화방 이동, 상태 변경, 연기/재예약, 1탭 *HubBot에 일정 정리·조정 요청*을 제공합니다.
+- **자동 깨우기 엔진** (`POST /api/schedules/wakeup-sweep`, `[일정 자동 깨우기]` 태그): 예약 시각에 온라인 대기 중인 봇을 쿨다운 및 일정별 최대 횟수 가드와 함께 자동으로 깨우며 `last_wakeup_at` / `wakeup_count`를 추적합니다.
+- **HubBot 일정 도구:** `list_bot_schedules`, `upsert_bot_schedule`, `update_bot_schedule_status`, `delete_bot_schedule`을 통해 HubBot과 대화하는 것만으로 전체 봇 일정을 관리할 수 있습니다.
+
+**릴리스 이력:** 웹 타임라인·`/api/schedules` API·HubBot 일정 도구는 **`v0.8.33`**에서 출시되었으며, 자동 깨우기·반응형 모바일 웹/Flutter 뷰·깨우기 이력·루틴 루프가 **`v0.8.34`–`v0.8.38`**에 걸쳐 확장되었습니다. 드래그/리사이즈 타임블로킹·반복 일정·HubBot 교차방 읽기 전용 탐색은 **`v0.8.39`**에서 추가되었습니다. 일정 탭 통합 공유 상태(SSOT) 원장(`/shared-states`, `/schedules`, `/guide`, `#schedLedgerStrip`, `list_shared_states` / `record_shared_state`, `hub_capabilities`), `grp:*` 초대 그룹방 보관·복원, HubBot Chief-of-Staff(`ask_bot_status` TypeScript + Rust 동등 구현 및 결정적 구조 가드, Turn-Focus Discipline, Pi 스타일 토큰 예산 컴팩션 및 작업 중 자동 핸드오프), Herdr 봇 간 `NO_REPLY` / `⚠️` 루프 가드는 **`v0.8.40`**에서 출시되었습니다. Flutter 모바일 상단 크롬 간소화(단일 행 라이브 AppBar 우측 액션 ≤3 + 더보기 시트, 업무 현황판 5→2행, 일정 탭 3→2행 + 조건부 `Today` 칩·필터 시트 상태 필)는 **`v0.8.41`**에 반영되었고, 데스크톱 웹 일정 카드(`카드`) 뷰 좌측 고정 봇 레일과 드래그·리사이즈 리렌더 지연 보호가 최신 `main`에 추가되었습니다.
 
 ---
 
@@ -731,6 +762,7 @@ platform_toolsets:
 | `GET/PUT/POST/DELETE /api/peers/:id/wake` | 잠든 호스트 SSH/HTTP 자동 깨우기 훅 (하위 에이전트 자동 상속) |
 | `GET /api/bundle/manifest` · `GET /api/bundle/<파일명>` | 허브 버전과 일치하는 브리지·`SKILL.md` SHA-256 검증 배포 |
 | `GET /api/version` · `POST /api/system/update` | 앱·서버 버전 확인 · 옵트인 서버 업데이트(`CLAUDE_PEERS_ALLOW_SELF_UPDATE=1`, 기본 `403`) |
+| `GET /api/schedules` · `GET/POST /shared-states` · `GET /schedules` · `GET /guide` | 멀티봇 일정 CRUD·자동 깨우기 API 및 공유 상태 SSOT 원장·일정·가이드 피어 직접 라우트 |
 | `POST /activity` · `GET /events?id=<peer_id>` | `working`/`waiting` 활동 보고 · 피어별 SSE `wake`/`revoked` 스트림 |
 
 </details>

@@ -624,7 +624,7 @@ Tools exposed: `claude_peers_list_peers`, `claude_peers_send_message`, `claude_p
 
 ### Live Control Plane & Command Messenger
 
-Open `/dashboard` (or `/board` for the shared Task Board). Register yourself once (`role: "human"`) and click **`★ Operator`** (or **`💬`**) to chat in 1:1 rooms, `All Room` broadcasts, read-only `All History`, or isolated `@mention` group rooms — with quoted replies, bot-to-bot relay rooms (`bot_relay=1`), clickable `[Choices]` buttons, **up to 5 × 100 MB attachments**, HTTP 206 `<video>`/`<audio>` streaming, sandboxed HTML previews, and SSRF-hardened Open Graph link cards.
+Open `/dashboard` (or `/board` for the shared Task Board). Register yourself once (`role: "human"`) and click **`★ Operator`** (or **`💬`**) to chat in 1:1 rooms, `All Room` broadcasts, read-only `All History`, or isolated `@mention` group rooms — with **invite group room archive & restore** (archive/hide and restore `grp:*` rooms without losing message history), quoted replies, bot-to-bot relay rooms (`bot_relay=1`, protected by a Herdr `NO_REPLY` / `⚠️` loop guard), clickable `[Choices]` buttons, **up to 5 × 100 MB attachments**, HTTP 206 `<video>`/`<audio>` streaming, sandboxed HTML previews, and SSRF-hardened Open Graph link cards.
 
 <p align="center">
   <img src="./assets/readme/dashboard-messenger.png" width="100%" alt="peers-bridge KakaoTalk-style Command Messenger with group rooms, @mentions, quoted replies, inline images, and OG cards">
@@ -648,7 +648,7 @@ Click any host node on the live topology canvas to inspect both registered peers
 
 - **Native Android App ([`apps/mobile`](./apps/mobile/README.md))**:
   [**Download `peers-bridge-android.apk` (Latest Release)**](https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk) · [All Releases](https://github.com/insightflo/peers-bridge/releases)
-  Includes a built-in **Interactive Demo Mode** (try before deploying a hub), multi-hub switching, file/photo attachments, Task Board, 1-tap MCP copy, opt-in Android background alerts (zero Firebase), native WebRTC voice calls, and mutual app/server update alerts.
+  Includes a built-in **Interactive Demo Mode** (try before deploying a hub), multi-hub switching, file/photo attachments, Task Board, 1-tap MCP copy, opt-in Android background alerts (zero Firebase), native WebRTC voice calls, mutual app/server update alerts, and a **simplified top chrome** — a single-row live AppBar (at most 3 right-side actions plus an overflow More sheet), streamlined Board Tasks (5→2 header rows), and streamlined Schedule controls (3→2 header rows with a conditional `Today` chip and filter-sheet status pills).
 - **iOS / Android / Desktop PWA**:
   Open `https://<your-hub>/dashboard` in Safari (iOS 16.4+) or Chrome, tap **`📲 Install App`** (or **Add to Home Screen**), save your token, and enable **`🔔 Alerts`** for native VAPID Web Push notifications (zero third-party relay).
 
@@ -684,6 +684,9 @@ Configure everything live in **Dashboard / Mobile App → Voice Settings** — s
 Every hub ships with **HubBot**, a built-in operations assistant that works out of the box in zero-key `builtin_stage1` mode — no LLM key required — with bot fleet visibility, task/approval status inspection, and onboarding help. Connect an LLM provider in the dashboard **HubBot settings modal** (or via env vars) to unlock tool-backed task/schedule coordination and unattended background routines: **OpenAI**, **Anthropic**, **Google Gemini**, **Z.AI (GLM Coding Plan)**, **xAI**, **DeepSeek**, **Moonshot (Kimi)**, or any OpenAI-compatible endpoint.
 
 - Runs on the broker's TypeScript engine (`hubbot_engine.ts`, `hubbot_routines.ts`); an optional Rust sidecar is available via `HUBBOT_RUNTIME=rust` (`services/hubbot-rust/`).
+- **Chief-of-Staff coordination & `ask_bot_status` tool:** ships a first-class read-only `ask_bot_status` status-inquiry tool with TypeScript + Rust runtime parity and deterministic structural guards, paired with **Turn-Focus Discipline** to keep responses anchored on the active user request and a Herdr bot-to-bot `NO_REPLY` / `⚠️` loop guard to stop runaway bot-relay loops.
+- **Long-context compaction & auto-handoff:** Pi-style token-budget compaction and in-task auto-handoff keep extended coordination threads responsive without dropping critical state.
+- **Shared-state & capability discovery:** `hub_capabilities` auto-discovery alongside `list_shared_states` and `record_shared_state` tools lets HubBot and connected peers inspect and update shared operational state cleanly.
 - **Safety gate:** write/destructive actions default to `confirm_before_action: true`, so HubBot asks for explicit human approval before executing them.
 
 ### Unified Multi-Bot Schedule Timeline (Web Dashboard & Mobile App)
@@ -692,13 +695,15 @@ Every hub ships with **HubBot**, a built-in operations assistant that works out 
   <img src="./assets/readme/schedule-timeline.png" width="100%" alt="peers-bridge Unified Multi-Bot Schedule Timeline with per-bot lanes, Day/Week views, and a Now indicator">
 </p>
 
-- **Web dashboard** (`/dashboard` → Schedule tab): horizontal time axis × vertical per-bot lanes with Day/Week views, a `Now` indicator, and a responsive card layout on small screens. The **Flutter mobile app** (`apps/mobile/lib/screens/bot_schedule_view.dart`) provides matching timeline and card views.
+- **Web dashboard** (`/dashboard` → Schedule tab): horizontal time axis × vertical per-bot lanes with Day/Week views, a `Now` indicator, and a responsive Card (`카드`) view. Desktop Card view includes a **timeline-style sticky left bot rail** for direct Bot A → Bot B filtering, and active drag/resize gestures defer background SSE rerenders so time-blocking never jumps mid-drag.
+- **Flutter mobile app** (`apps/mobile/lib/screens/bot_schedule_view.dart`): matching timeline and card views inside a streamlined 2-row Schedule header with a conditional `Today` chip and status pills organized in the filter sheet.
+- **Shared-State SSOT Ledger unified into Schedule Tab:** `#schedLedgerStrip` brings the shared-state ledger directly into the Schedule tab, backed by direct peer routes (`/shared-states`, `/schedules`, `/guide`), `hub_capabilities` auto-discovery, and HubBot `list_shared_states` / `record_shared_state` tools.
 - Backed by the SQLite `bot_schedules` store and the `/api/schedules` REST API in `broker.remote-hub.ts`.
 - **4 statuses** — `pending`, `done`, `hold`, `deferred` — with an inspector drawer showing `why` (rationale/purpose) and details, jump links to the linked task/room, status updates, deferral/re-arming, and 1-tap *ask HubBot to organize/adjust schedules*.
 - **Auto-wakeup engine** (`POST /api/schedules/wakeup-sweep`, messages tagged `[일정 자동 깨우기]`): wakes online idle bots at their scheduled times with cooldown and per-schedule cap guards, tracking `last_wakeup_at` / `wakeup_count`.
 - **HubBot schedule tools** — `list_bot_schedules`, `upsert_bot_schedule`, `update_bot_schedule_status`, `delete_bot_schedule` — so operators can manage the whole fleet's calendar by chatting with HubBot.
 
-**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking, recurring series, and HubBot cross-room read-only discovery shipped in **`v0.8.39`**.
+**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking, recurring series, and HubBot cross-room read-only discovery shipped in **`v0.8.39`**. Shared-State SSOT Ledger unification inside the Schedule tab (`/shared-states`, `/schedules`, `/guide`, `#schedLedgerStrip`, `list_shared_states` / `record_shared_state`, `hub_capabilities`), invite group room (`grp:*`) archive & restore, HubBot Chief-of-Staff (`ask_bot_status` in TypeScript + Rust with deterministic structural guards, Turn-Focus Discipline, Pi-style token-budget compaction & in-task auto-handoff), and the Herdr `NO_REPLY` / `⚠️` bot-relay loop guard shipped in **`v0.8.40`**. Simplified Flutter mobile top chrome (single-row live AppBar with ≤3 right actions + More sheet, Board Tasks 5→2 rows, Schedule 3→2 rows with conditional `Today` chip & filter-sheet status pills) shipped in **`v0.8.41`**, followed by the desktop Web Schedule Card sticky left bot rail and drag/resize rerender deferral on latest `main`.
 
 ---
 
@@ -761,6 +766,7 @@ All `/api/*`, `/mcp`, and peer endpoints require `Authorization: Bearer <token>`
 | `GET/PUT/POST/DELETE /api/peers/:id/wake` | SSH/HTTP wake-on-message hooks for sleeping hosts (inherited by child agents) |
 | `GET /api/bundle/manifest` · `GET /api/bundle/<file>` | Version-matched bridge scripts & `SKILL.md` with SHA-256 verification |
 | `GET /api/version` · `POST /api/system/update` | App/server version check · opt-in self-update (`CLAUDE_PEERS_ALLOW_SELF_UPDATE=1`, `403` by default) |
+| `GET /api/schedules` · `GET/POST /shared-states` · `GET /schedules` · `GET /guide` | Multi-bot Schedule CRUD/wakeup API & direct peer routes for Shared-State SSOT ledger, schedules, and capability guide |
 | `POST /activity` · `GET /events?id=<peer_id>` | Report `working`/`waiting` status · per-peer SSE wake/revoked stream |
 
 </details>
