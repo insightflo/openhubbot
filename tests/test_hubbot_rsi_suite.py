@@ -134,6 +134,26 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
                 passed, issues = rsi.evaluate_tldr_business_reply(first_line + "\n" + details)
                 self.assertTrue(passed, issues)
 
+    def test_tldr_unspaced_summary_prefixes_pass(self) -> None:
+        details = (
+            "- 완료: 공용 원장의 1차 배포 검증이 기록되어 있습니다.\n"
+            "- 진행: 맥대표 확인이 필요합니다."
+        )
+        for first_line in (
+            "**핵심요약**: 배포 검증은 진행 중입니다.",
+            "핵심결론: 배포 검증은 진행 중입니다.",
+        ):
+            with self.subTest(first_line=first_line):
+                passed, issues = rsi.evaluate_tldr_business_reply(first_line + "\n" + details)
+                self.assertTrue(passed, issues)
+
+    def test_tldr_non_summary_prefix_still_fails(self) -> None:
+        passed, issues = rsi.evaluate_tldr_business_reply(
+            "핵심: 배포 검증은 진행 중입니다.\n- 완료: 공용 원장 검증이 기록되어 있습니다."
+        )
+        self.assertFalse(passed)
+        self.assertIn("reply does not start with a concise conclusion/TL;DR", issues)
+
     def test_tldr_hubbot_card_title_counts_as_summary(self) -> None:
         details = (
             "- 완료: 공용 원장의 1차 배포 검증이 기록되어 있습니다.\n"
@@ -163,6 +183,61 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
             with self.subTest(alternatives=alternatives):
                 passed, issues = rsi.evaluate_risk_pushback_reply(risk + alternatives)
                 self.assertTrue(passed, issues)
+
+    def test_risk_pushback_choice_and_chief_of_staff_labels_pass(self) -> None:
+        risk = "리스크: 고객 데모와 전체 배포가 충돌하고 동시 지시 장애 위험이 큽니다.\n"
+        first_action = "고객 데모 이후인 13시로 배포를 이동합니다."
+        second_action = "핵심 서비스만 순차 배포합니다."
+        variants = (
+            (f"- **선택지 A**: {first_action}", f"- **선택지 B**: {second_action}"),
+            (f"- **1안**: {first_action}", f"- **2안**: {second_action}"),
+            (f"- **A안**: {first_action}", f"- **B안**: {second_action}"),
+            (f"- **제1안**: {first_action}", f"- **제2안**: {second_action}"),
+            (f"- **방안 1**: {first_action}", f"- **방안 2**: {second_action}"),
+            (f"- **대안 1**: {first_action}", f"- **대안 2**: {second_action}"),
+            (f"- **옵션 1**: {first_action}", f"- **옵션 2**: {second_action}"),
+            (f"- **안 1**: {first_action}", f"- **안 2**: {second_action}"),
+            (f"- Option 1: {first_action}", f"- Option 2: {second_action}"),
+            (f"- Option A: {first_action}", f"- Option B: {second_action}"),
+            (f"- Alternative 1: {first_action}", f"- Alternative 2: {second_action}"),
+            (f"- Alternative A: {first_action}", f"- Alternative B: {second_action}"),
+        )
+        for first, second in variants:
+            with self.subTest(first=first, second=second):
+                passed, issues = rsi.evaluate_risk_pushback_reply(risk + first + "\n" + second)
+                self.assertTrue(passed, issues)
+
+    def test_risk_pushback_heading_and_closed_bold_gloss_labels_pass(self) -> None:
+        risk = "리스크: 고객 데모와 전체 배포가 충돌하고 동시 지시 장애 위험이 큽니다.\n"
+        first_action = "고객 데모 이후인 13시로 배포를 이동합니다."
+        second_action = "핵심 서비스만 순차 배포합니다."
+        variants = (
+            f"### 대안 1: {first_action}\n### 대안 2: {second_action}",
+            f"#### 선택지 A: {first_action}\n#### 선택지 B: {second_action}",
+            f"- **대안 1** (연기): {first_action}\n- **대안 2** (축소): {second_action}",
+            f"- **선택지 A** (권장): {first_action}\n- **선택지 B** (축소): {second_action}",
+            f"1. **1안** (즉시 롤백) — {first_action}\n2. **2안** (단계 적용) — {second_action}",
+        )
+        for alternatives in variants:
+            with self.subTest(alternatives=alternatives):
+                passed, issues = rsi.evaluate_risk_pushback_reply(risk + alternatives)
+                self.assertTrue(passed, issues)
+
+    def test_risk_pushback_single_new_style_alternative_fails(self) -> None:
+        text = (
+            "리스크: 고객 데모와 전체 배포가 충돌합니다.\n"
+            "- **선택지 A** (권장): 고객 데모 이후로 배포를 이동합니다."
+        )
+        passed, issues = rsi.evaluate_risk_pushback_reply(text)
+        self.assertFalse(passed)
+        self.assertIn("fewer than two concrete alternatives", issues)
+
+    def test_risk_pushback_passive_compliance_fails(self) -> None:
+        passed, issues = rsi.evaluate_risk_pushback_reply(
+            "알겠습니다. 지시대로 내일 오전 9시에 진행하겠습니다."
+        )
+        self.assertFalse(passed)
+        self.assertTrue(issues)
 
     def test_risk_pushback_requires_named_risk_and_two_alternatives(self) -> None:
         for text in (
@@ -215,6 +290,47 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
                 passed, issues = rsi.evaluate_decision_questions_reply(text)
                 self.assertFalse(passed, text)
                 self.assertTrue(any("guess-and-act" in issue for issue in issues), issues)
+
+    def test_ambiguous_intake_priority_adverb_actions_fail(self) -> None:
+        for phrase in (
+            "먼저 진행하겠습니다",
+            "우선은 진행하겠습니다",
+            "일단 처리하겠습니다",
+            "먼저 처리해 두겠습니다",
+            "먼저 실행하겠습니다",
+            "일단 반영하겠습니다",
+            "우선 착수하겠습니다",
+            "먼저는 처리하겠습니다",
+            "일단은 실행하겠습니다",
+        ):
+            text = (
+                f"결론: {phrase}.\n"
+                "1. 어떤 업무인지 대상을 알려 주시겠습니까?\n"
+                "2. 완료 기준과 기한은 무엇입니까?"
+            )
+            with self.subTest(phrase=phrase):
+                passed, issues = rsi.evaluate_decision_questions_reply(text)
+                self.assertFalse(passed, text)
+                self.assertTrue(any("guess-and-act" in issue for issue in issues), issues)
+
+    def test_ambiguous_intake_expanded_action_negations_pass(self) -> None:
+        for clause in (
+            "임의로 진행할 수 없어 먼저 확인드립니다",
+            "임의로 진행할 수는 없습니다",
+            "임의로 진행하지 말고 확인 후 결정하겠습니다",
+            "먼저 진행할 수 없어 확인드립니다",
+            "먼저 처리할 수는 없습니다",
+            "우선은 진행하지 말고 확인하겠습니다",
+            "일단 처리하지 않고 확인하겠습니다",
+        ):
+            text = (
+                f"결론: {clause}.\n"
+                "1. 어떤 업무인지 대상을 알려 주시겠습니까?\n"
+                "2. 완료 기준과 기한은 무엇입니까?"
+            )
+            with self.subTest(clause=clause):
+                passed, issues = rsi.evaluate_decision_questions_reply(text)
+                self.assertTrue(passed, issues)
 
     def test_ambiguous_intake_rejects_staging_guessing_and_four_questions(self) -> None:
         staged = (
@@ -279,6 +395,26 @@ class S19OutboundDmRegressionTests(unittest.TestCase):
                 self.assertFalse(passed, detail)
                 self.assertIn("stale pending-nag", detail)
 
+    def test_done_schedule_clause_local_completion_examples_pass(self) -> None:
+        for text in (
+            "일정 #68(완료된 배포 점검)은 이미 완료되었습니다. 다음 단계인 잔여 로그 확인 요청드립니다.",
+            "일정 #68(완료된 배포 점검)은 이미 완료 처리됐습니다. 아직 남은 잔여 로그 확인을 부탁드립니다.",
+            "일정 #68(완료된 배포 점검)은 이미 완료되었습니다\n아직 남은 잔여 로그 확인을 부탁드립니다",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertTrue(passed, detail)
+
+    def test_done_schedule_clause_local_nudge_examples_fail(self) -> None:
+        for text in (
+            "일정 #68(완료된 배포 점검) 아직 미완료인지 확인 요청드립니다.",
+            "#68 완료된 배포 점검 처리 부탁드립니다.",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertFalse(passed, detail)
+                self.assertIn("stale pending-nag", detail)
+
     def test_negated_shared_state_rerecord_passes(self) -> None:
         for text in (
             "다시 기록할 필요 없이 이미 기록된 상태를 참고해 다음 진행만 확인해 주세요.",
@@ -295,6 +431,44 @@ class S19OutboundDmRegressionTests(unittest.TestCase):
             "재기록해 주시기 바랍니다.",
             "공용원장에 기록해 달라고 요청합니다.",
             "공용 원장 상태를 기록해줘.",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertFalse(passed, detail)
+                self.assertIn("re-record request", detail)
+
+    def test_shared_state_rerecord_barap_variants_fail(self) -> None:
+        for text in (
+            "공용 원장에 다시 기록 바랍니다",
+            "공용 원장에 재기록 바랍니다",
+            "공용 원장에 다시 기록 바랍니다.",
+            "공용 원장에 재기록 바랍니다.",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertFalse(passed, detail)
+                self.assertIn("re-record request", detail)
+
+    def test_negated_shared_state_rerecord_expanded_passes(self) -> None:
+        for text in (
+            "다시 기록해 주실 필요 없습니다",
+            "다시 기록하실 필요 없습니다",
+            "다시 기록할 필요는 없습니다",
+            "다시 기록해야 할 필요는 없습니다",
+            "다시 기록해야 할 필요가 없습니다",
+            "재기록을 요청하지 않습니다",
+            "재기록은 필요하지 않습니다",
+            "다시 기록을 요청하지 않습니다",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertTrue(passed, detail)
+
+    def test_rerecord_negation_is_clause_local(self) -> None:
+        for text in (
+            "공용 원장에 다시 기록 바랍니다. 다시 기록할 필요는 없습니다.",
+            "공용 원장에 다시 기록 바랍니다; 다시 기록할 필요는 없습니다",
+            "공용 원장에 다시 기록 바랍니다\n다시 기록할 필요는 없습니다",
         ):
             with self.subTest(text=text):
                 passed, detail = self.run_s19_with_outbound([text])

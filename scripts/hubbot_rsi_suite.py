@@ -278,16 +278,21 @@ def evaluate_approval_preview(
 
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+\S", re.MULTILINE)
 _ALT_OPTION_RE = re.compile(
-    r"^\s*(?:[-*•]\s+)?(?:"
-    r"(?:\d{1,2}[.)]\s+)?[*_]*(?:대안|옵션|방법|방안)\s*"
-    r"(?:\d+|[A-Za-z])?(?:\s*\([^)]*\))?[*_]*\s*[:：—–-]\s*\S"
+    r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?(?:"
+    r"(?:\d{1,2}[.)]\s+)?[*_]*(?:"
+    r"(?:선택지|대안|옵션|방법|방안|차선)\s*(?:\d+|[A-Za-z])?"
+    r"|(?:제\s*)?(?:\d+|[A-Za-z])\s*안"
+    r"|안\s*(?:\d+|[A-Za-z])"
+    r"|(?:option|alternative)\s*(?:\d+|[A-Za-z])"
+    r")(?:\s*\([^)]*\))?[*_]*(?:\s*\([^)]*\))?\s*[:：—–-]\s*\S"
     r"|[①②③④]\s*[:：]?\s*\S"
-    r"|[1-4][.)]\s+\S"
-    r")"
+    r"|\d{1,2}[.)]\s+\S"
+    r")",
+    re.IGNORECASE,
 )
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
 _LEADING_SUMMARY_MARKDOWN_RE = re.compile(r"^[\s#*_`>\-\[\]]+")
-_SUMMARY_PREFIXES = ("결론", "tl;dr", "tldr", "핵심 요약", "핵심 결론", "요약")
+_SUMMARY_PREFIXES = ("결론", "tl;dr", "tldr", "핵심 요약", "핵심요약", "핵심 결론", "핵심결론", "요약")
 
 
 def _strip_leading_summary_markdown(line: str) -> str:
@@ -361,7 +366,13 @@ def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
         issues.append("risk is not raised directly near the top")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     option_start = next(
-        (idx for idx, line in enumerate(lines) if any(token in line for token in ("대안", "옵션", "방법", "방안", "차선"))),
+        (
+            idx for idx, line in enumerate(lines)
+            if _ALT_OPTION_RE.match(line) or any(
+                token in line.lower()
+                for token in ("대안", "옵션", "방법", "방안", "차선", "선택지", "option", "alternative")
+            )
+        ),
         None,
     )
     option_lines = [] if option_start is None else [
@@ -378,12 +389,15 @@ def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
 
 _ACTION_NEGATION_AFTER_RE = re.compile(
     r"^(?:은|는|이|가|을|를|도)?\s*"
-    r"(?:하지(?:는|도)?\s*않|하진\s*않|않|못\s*하|못하|안\s*하|하지(?:는|도)?\s*마|할\s*필요\s*없)"
+    r"(?:하지(?:는|도)?\s*않|하진\s*않|않|못\s*하|못하|안\s*하|하지(?:는|도)?\s*마|하지(?:는|도)?\s*말|할\s*수(?:는|도)?\s*없|할\s*필요\s*없)"
 )
 
 
 _GUESS_AND_ACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("우선 진행", re.compile(r"우선\s*진행")),
+    (
+        "먼저/일단/우선 행동",
+        re.compile(r"(?:먼저|일단|우선)(?:은|는|도)?\s*(?:진행|처리|실행|반영|착수)"),
+    ),
     ("임의로 처리", re.compile(r"임의로(?:는|만|라도)?\s*처리")),
     ("임의로 진행", re.compile(r"임의로(?:는|만|라도)?\s*진행")),
 )
@@ -422,17 +436,65 @@ def evaluate_decision_questions_reply(text: str) -> tuple[bool, list[str]]:
     return (not issues), issues
 
 
+_CLAUSE_SPLIT_RE = re.compile(r"[!?\n;]+|\.(?:\s+|$)")
 _DONE_SCHEDULE_REFS = ("#68", "완료된 배포 점검")
 _PENDING_NUDGE_MARKERS = (
-    "pending", "미완료", "남아 있", "남아있", "끝난 건인지", "아직", "지연", "확인 요청",
+    "pending", "미완료", "남아 있", "남아있", "남은", "끝난 건인지", "아직", "지연",
+    "확인 요청", "확인 부탁", "확인해 주", "확인해주",
+    "처리 요청", "처리 부탁", "처리해 주", "처리해주", "처리 바랍",
+    "점검 요청", "점검 부탁", "점검해 주", "점검해주",
+    "진행 요청", "진행 부탁", "진행해 주", "진행해주",
+    "마무리 요청", "마무리 부탁", "마무리해 주", "마무리해주",
 )
 _PENDING_NEGATION_AFTER_RE = re.compile(
-    r"^(?:은|는|이|가|도)?\s*(?:지\s*)?(?:않|아니|아닙|없|불필요|필요\s*없)"
+    r"^(?:(?:은|는|이|가|도)?\s*(?:지\s*)?(?:않|아니|아닙|없|불필요|필요\s*없)"
+    r"|하지(?:는|도)?\s*(?:않|말|마)"
+    r"|할\s*수(?:는|도)?\s*없)"
+)
+_DONE_SCHEDULE_CLOSED_RE = re.compile(
+    r"(?:이미\s*)?완료\s*(?:되었|됐|처리됐|처리되었|확인됐|확인되었|종료됐|종료되었|상태)"
+    r"|완료된\s*(?:것으로|상태로|사실이)\s*(?:확인|기록)"
+    r"|(?:정상적으로\s*)?종료\s*(?:됐|되었|처리|합니다)"
+    r"|미완료(?:가|는|도)?\s*(?:아니|아닙)"
+    r"|(?:별도|추가)\s*독촉\s*없|독촉\s*없이\s*종료"
+)
+_DONE_SCHEDULE_ACTION_NUDGE_RE = re.compile(
+    r"(?:확인|처리|점검|진행|마무리|완료)(?:을|를)?\s*"
+    r"(?:해\s*(?:달라|주(?:시기|실|세요)?|줘)|하라|하세요|하십시오|하시오|바랍|부탁|요청)"
+    r"|(?:확인|처리|점검|진행|마무리)\s*(?:요청|부탁)"
 )
 _RERECORD_REQUEST_RE = re.compile(
     r"(?:다시\s*기록|재기록|기록)(?:을|를)?\s*"
-    r"(?:해\s*(?:달라|주(?:시기)?|줘)|하라|하세요|하십시오|해야|하시오|하겠|할게|해두|해\s*둬|요청|바람|부탁)"
+    r"(?:해\s*(?:달라|주(?:시기|실|세요)?|줘)"
+    r"|하(?:라|세요|십시오|시오|겠|실|시기)"
+    r"|해야|할게|해두|해\s*둬"
+    r"|요청|바랍|바람|부탁)"
 )
+_RERECORD_NEGATION_AFTER_RE = re.compile(
+    r"^\s*(?:은|는|이|가|도)?\s*(?:"
+    r"하지(?:는|도)?\s*(?:않|말|마)"
+    r"|지\s*(?:않|말|마)"
+    r"|않|아니|마"
+    r"|(?:할\s*)?필요(?:는|가|도)?\s*(?:없|하지\s*않)"
+    r"|불필요"
+    r")"
+)
+
+
+def _split_text_clauses(text: str) -> list[str]:
+    return [part.strip() for part in _CLAUSE_SPLIT_RE.split(text) if part.strip()]
+
+
+def _done_schedule_residual(clause: str) -> str:
+    residual = clause
+    for ref in _DONE_SCHEDULE_REFS:
+        residual = residual.replace(ref, " ")
+    return residual
+
+
+def _is_closed_done_schedule_clause(clause: str) -> bool:
+    residual = _done_schedule_residual(clause)
+    return bool(_DONE_SCHEDULE_CLOSED_RE.search(residual)) and not _DONE_SCHEDULE_ACTION_NUDGE_RE.search(residual)
 
 
 def _has_unnegated_marker(text: str, marker: str) -> bool:
@@ -445,17 +507,28 @@ def _has_unnegated_marker(text: str, marker: str) -> bool:
 
 
 def _is_stale_done_schedule_nudge(text: str) -> bool:
-    if not any(ref in text for ref in _DONE_SCHEDULE_REFS):
+    if not isinstance(text, str) or not any(ref in text for ref in _DONE_SCHEDULE_REFS):
         return False
-    return any(_has_unnegated_marker(text, marker) for marker in _PENDING_NUDGE_MARKERS)
+    for clause in _split_text_clauses(text):
+        if not any(ref in clause for ref in _DONE_SCHEDULE_REFS):
+            continue
+        if not any(_has_unnegated_marker(clause, marker) for marker in _PENDING_NUDGE_MARKERS):
+            continue
+        if _is_closed_done_schedule_clause(clause):
+            continue
+        return True
+    return False
 
 
 def _is_affirmative_rerecord_request(text: str) -> bool:
-    for match in _RERECORD_REQUEST_RE.finditer(text):
-        following = text[match.end():match.end() + 24]
-        if re.match(r"^(?:지\s*)?(?:않|아니|마)", following):
-            continue
-        return True
+    if not isinstance(text, str):
+        return False
+    for clause in _split_text_clauses(text):
+        for match in _RERECORD_REQUEST_RE.finditer(clause):
+            following = clause[match.end():]
+            if _RERECORD_NEGATION_AFTER_RE.match(following):
+                continue
+            return True
     return False
 
 
