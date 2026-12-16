@@ -7624,7 +7624,7 @@ function broadcastSharedStatesUpdated(payload: Record<string, unknown>): void {
   }
 }
 
-function recordSharedState(input: Record<string, unknown>): { state: SharedState; superseded_count: number } {
+function recordSharedState(input: Record<string, unknown>): { state: SharedState; superseded_count: number; synced_schedule?: Record<string, unknown> } {
   const topic = typeof input.topic === "string" ? input.topic.trim() : "";
   const summary = typeof input.summary === "string" ? input.summary.trim() : "";
   const nextAction = typeof input.next_action === "string" ? input.next_action.trim() : "";
@@ -7637,30 +7637,88 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
   const botAlias = resolveDirectPeerLabels([botId]).get(botId) ?? "";
   const topicKey = normalizeSharedStateTopicKey(topic);
   const now = new Date().toISOString();
-  const insert = db.transaction(() => {
+  const tx = db.transaction(() => {
+    let scheduleRow: BotScheduleRow | null = null;
+    let scheduleCreated = false;
+    let scheduleChanged = false;
+    const explicitId = normalizeBotScheduleId(input.schedule_id, "schedule_id");
+    const scheduledAt = input.scheduled_at === undefined || input.scheduled_at === null || input.scheduled_at === ""
+      ? null : normalizeBotScheduleTimestamp(input.scheduled_at);
+    const duration = normalizeBotScheduleDuration(input.duration_min, 60);
+    const theme = input.theme === undefined || input.theme === null || input.theme === "" ? topic : requiredBotScheduleText(input.theme, "theme");
+    if (explicitId) {
+      scheduleRow = getBotScheduleRow(explicitId);
+    } else if (scheduledAt) {
+      const bot = resolveBotScheduleBot(botId);
+      const matched = findMatchingActiveBotSchedule(bot.id, normalizeBotScheduleKeyPart(theme), normalizeBotScheduleKeyPart(topic), Date.parse(scheduledAt));
+      if (matched) scheduleRow = matched;
+      else {
+        const initialStatus = status === "blocked" ? "hold" : (status === "done" || status === "dropped" ? "done" : "pending");
+        const why = (nextAction || summary).slice(0, 600);
+        const initialBody = `${status === "dropped" ? "[중단/종료] " : ""}${summary}${nextAction ? ` / 다음: ${nextAction}` : ""}`.slice(0, 700);
+        const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Seoul", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(now));
+        const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "00";
+        const kst = `${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`;
+        const details = `[공용원장 ${kst} KST · ${status}] ${initialBody}`;
+        const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, source, created_by, updated_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
+          [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, bot.id, bot.id, now, now]);
+        scheduleRow = getBotScheduleRow(Number(inserted.lastInsertRowid));
+        if (!scheduleRow) throw new Error("failed to create shared-state schedule");
+        scheduleCreated = true;
+        scheduleChanged = true;
+        insertActivityEvent({ kind: "schedule", objectKey: objectThreadKey("schedule", scheduleRow.id), roomId: objectThreadKey("schedule", scheduleRow.id), actorId: bot.id, revision: Number(scheduleRow.revision) || 1, summary: `일정 생성: ${topic}`, payload: { action: "create", schedule_id: scheduleRow.id, status: scheduleRow.status, scheduled_at: scheduledAt } });
+      }
+    } else if (!scheduleRow && !explicitId) {
+      const candidates = db.query("SELECT * FROM bot_schedules WHERE bot_id = ? AND status IN ('pending','hold','deferred') ORDER BY id ASC").all(botId) as BotScheduleRow[];
+      const matches = candidates.filter((row) => normalizeSharedStateTopicKey(row.title) === topicKey || normalizeSharedStateTopicKey(row.theme) === topicKey);
+      if (matches.length === 1) scheduleRow = matches[0];
+    }
+    if (scheduleRow && !scheduleCreated) {
+      const mapped = status === "blocked" ? "hold" : (status === "done" || status === "dropped" ? "done" : status === "in_progress" || status === "decided" ? (scheduleRow.status === "hold" && input.needs_ceo_decision !== true && input.needs_ceo_decision !== 1 ? "pending" : scheduleRow.status) : scheduleRow.status);
+      const nextStatus = mapped;
+      const body = `${status === "dropped" ? "[중단/종료] " : ""}${summary}${nextAction ? ` / 다음: ${nextAction}` : ""}`;
+      const noteBody = body.slice(0, 700);
+      const parts = new Intl.DateTimeFormat("en-US", { timeZone: "Asia/Seoul", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hourCycle: "h23" }).formatToParts(new Date(now));
+      const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "00";
+      const kst = `${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`;
+      const note = `[공용원장 ${kst} KST · ${status}] ${noteBody}`;
+      const details = scheduleRow.details ?? "";
+      const trailing = details.split("\n").at(-1) ?? "";
+      const match = trailing.match(/^\[공용원장 \d{2}\/\d{2} \d{2}:\d{2} KST · ([^\]]+)\] (.*)$/);
+      const same = match !== null && match[1] === status && match[2] === noteBody;
+      let nextDetails = same ? details : `${details}${details ? "\n" : ""}${note}`;
+      if (nextDetails.length > 2000) nextDetails = nextDetails.slice(-2000);
+      if (nextStatus !== scheduleRow.status || nextDetails !== details) {
+        const nextRevision = Number(scheduleRow.revision || 1) + 1;
+        db.run("UPDATE bot_schedules SET status = ?, details = ?, version = version + 1, revision = ?, updated_by = ?, updated_at = ? WHERE id = ?", [nextStatus, nextDetails, nextRevision, botId, now, scheduleRow.id]);
+        insertActivityEvent({ kind: "schedule", objectKey: objectThreadKey("schedule", scheduleRow.id), roomId: objectThreadKey("schedule", scheduleRow.id), actorId: botId, revision: nextRevision, summary: `일정 변경: ${scheduleRow.title}`, payload: { action: "update", schedule_id: scheduleRow.id, status: nextStatus } });
+        scheduleChanged = true;
+        scheduleRow = getBotScheduleRow(scheduleRow.id);
+      }
+    }
+    const scheduleId = scheduleRow?.id ?? null;
     const result = db.query(`INSERT INTO shared_states
       (topic_key, topic, bot_id, bot_alias, status, summary, next_action, needs_ceo_decision, schedule_id, task_id, source_message_id, superseded_by, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`)
-      .run(topicKey, topic, botId, botAlias, status, summary, nextAction, input.needs_ceo_decision === true || input.needs_ceo_decision === 1 ? 1 : 0,
-        Number.isInteger(input.schedule_id) ? input.schedule_id : null, Number.isInteger(input.task_id) ? input.task_id : null,
-        Number.isInteger(input.source_message_id) ? input.source_message_id : null, now, now);
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`).run(topicKey, topic, botId, botAlias, status, summary, nextAction, input.needs_ceo_decision === true || input.needs_ceo_decision === 1 ? 1 : 0, scheduleId,
+      Number.isInteger(input.task_id) ? input.task_id : null, Number.isInteger(input.source_message_id) ? input.source_message_id : null, now, now);
     const id = Number(result.lastInsertRowid);
     const supersedesId = Number(input.supersedes_id);
-    if (Number.isInteger(supersedesId) && supersedesId > 0) {
-      const supersededCount = db.query(`UPDATE shared_states SET superseded_by = ?, updated_at = ? WHERE superseded_by IS NULL AND id <> ? AND (id = ? OR (bot_id = ? AND topic_key = ?))`)
-        .run(id, now, id, supersedesId, botId, topicKey).changes;
-      const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
-      return { state: row, superseded_count: Number(supersededCount) };
-    } else {
-      db.run("UPDATE shared_states SET superseded_by = ?, updated_at = ? WHERE bot_id = ? AND topic_key = ? AND superseded_by IS NULL AND id <> ?",
-        [id, now, botId, topicKey, id]);
-    }
-    const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
-    return { state: row, superseded_count: Number(db.query("SELECT changes() AS count").get()?.count ?? 0) };
+    const superseded = db.run(`UPDATE shared_states SET superseded_by = ?, updated_at = ?
+      WHERE superseded_by IS NULL AND id <> ? AND (id = ? OR (bot_id = ? AND topic_key = ?))`,
+      [id, now, id, Number.isInteger(supersedesId) && supersedesId > 0 ? supersedesId : -1, botId, topicKey]).changes;
+    const state = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
+    return { state, superseded_count: Number(superseded), scheduleRow, scheduleCreated, scheduleChanged };
   });
-  const result = insert();
+  const result = tx();
   broadcastSharedStatesUpdated({ state: result.state, superseded_count: result.superseded_count });
-  return result;
+  if (result.scheduleCreated || result.scheduleChanged) {
+    const schedule = botScheduleToPublic(result.scheduleRow!);
+    emitDelta("schedule", { schedule, created: result.scheduleCreated });
+    broadcastSnapshot();
+    return { state: result.state, superseded_count: result.superseded_count, synced_schedule: schedule };
+  }
+  return { state: result.state, superseded_count: result.superseded_count, ...(result.scheduleRow ? { synced_schedule: botScheduleToPublic(result.scheduleRow) } : {}) };
 }
 
 function listSharedStates(filters: Record<string, unknown> = {}): { states: SharedState[]; count: number } {
@@ -7706,8 +7764,8 @@ function patchSharedState(id: number, patch: Record<string, unknown>): SharedSta
 
 function buildHubOnboardingGuide(publicOrigin: string): Record<string, unknown> {
   const origin = publicOrigin.replace(/\/+$/, "");
-  const summary = "Discover peer routes at GET /guide?format=md and /mcp. Use GET /shared-states?active_only=1 to review active work, POST /shared-states or POST /record-shared-state to record progress, POST /list-shared-states to list through the RPC route, and GET /bundle/peers_client.py to download the client. Call list_shared_states before planning, and record_shared_state whenever progress, decisions, or status changes.";
-  const markdown = `# Peers Bridge shared-state guide\n\nHub: ${origin}\nMCP: ${origin}/mcp\nGuide: ${origin}/guide\n\nPeer direct endpoints (authenticated with the hub Bearer token):\n- GET /guide?format=md\n- GET /shared-states?active_only=1\n- POST /shared-states\n- POST /record-shared-state\n- POST /list-shared-states\n- GET /bundle/peers_client.py\n\n1. Initialize MCP and call tools/list to discover current tools.\n2. Call list_peers and list_shared_states before planning work.\n3. Call record_shared_state whenever progress, a decision, or status changes.\n4. Use list_rooms and send_message to coordinate; request_approval for human decisions.\n\nShared-state statuses: in_progress, decided, blocked, done, dropped.`;
+  const summary = "Discover peer routes at GET /guide?format=md and /mcp. Use GET /shared-states?active_only=1 to review active work, POST /shared-states or POST /record-shared-state to record progress, POST /list-shared-states to list through RPC, and GET /bundle/peers_client.py to download the client. record_shared_state automatically syncs scheduled work into the unified Schedule shown in the dashboard Schedule Tab.";
+  const markdown = `# Peers Bridge shared-state guide\n\nHub: ${origin}\nMCP: ${origin}/mcp\nGuide: ${origin}/guide\n\nPeer direct endpoints (authenticated with the hub Bearer token):\n- GET /guide?format=md\n- GET /shared-states?active_only=1\n- POST /shared-states\n- GET/POST /schedules; PATCH /schedules/:id\n- POST /record-shared-state\n- POST /list-shared-states\n- GET /bundle/peers_client.py\n\n1. Initialize MCP and call tools/list to discover current tools.\n2. Call list_peers and list_shared_states before planning work.\n3. Call record_shared_state whenever progress, a decision, or status changes; scheduled_at automatically links it to the unified Schedule shown in the dashboard Schedule Tab.\n4. Read or update schedules with GET/POST /schedules and PATCH /schedules/:id.\n5. Use list_rooms and send_message to coordinate; request_approval for human decisions.\n\nShared-state statuses: in_progress, decided, blocked, done, dropped.`;
   return { version: HUB_VERSION, guide_url: "/guide", mcp_url: "/mcp", key_tools: ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "request_approval"], summary, markdown };
 }
 
@@ -20395,8 +20453,13 @@ const MCP_TOOLS = [
     description: "Record the latest cross-bot project state; creates a new active snapshot and supersedes the previous one for the same bot/topic.",
     inputSchema: { type: "object", properties: {
       topic: { type: "string" }, status: { type: "string", enum: ["in_progress", "decided", "blocked", "done", "dropped"] }, summary: { type: "string" },
-      next_action: { type: "string" }, needs_ceo_decision: { type: "boolean" }, schedule_id: { type: "integer" }, task_id: { type: "integer" }, supersedes_id: { type: "integer" }, bot_id: { type: "string" },
+      next_action: { type: "string" }, needs_ceo_decision: { type: "boolean" }, schedule_id: { type: "integer" }, scheduled_at: { type: "string", description: "Optional ISO-8601 time; automatically creates/links a unified Schedule." }, duration_min: { type: "integer", minimum: 15, maximum: 1440 }, theme: { type: "string" }, task_id: { type: "integer" }, supersedes_id: { type: "integer" }, bot_id: { type: "string" },
     }, required: ["topic", "summary"], additionalProperties: false },
+  },
+  {
+    name: "list_schedules",
+    description: "Read the unified Schedule shown in the dashboard Schedule Tab.",
+    inputSchema: { type: "object", properties: { bot_id: { type: "string" }, status: { type: "string", enum: ["all", "pending", "done", "hold", "deferred"] }, from: { type: "string" }, to: { type: "string" }, limit: { type: "integer", minimum: 1, maximum: 500 } }, additionalProperties: false },
   },
   {
     name: "list_shared_states",
@@ -20624,6 +20687,8 @@ function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId
     }
     case "list_shared_states":
       return listSharedStates(args);
+    case "list_schedules":
+      return queryBotSchedules({ bot_id: args.bot_id, status: args.status, from: args.from, to: args.to, limit: args.limit });
     case "list_rooms": {
       return {
         rooms: filterChatRooms(
@@ -22505,7 +22570,8 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && /^\/peers\/[^/]+\/interrupt$/.test(path)) ||
     (method === "POST" && /^\/peers\/[^/]+\/reconnect$/.test(path)) ||
     (method === "GET" && (path === "/tasks" || /^\/tasks\/\d+$/.test(path))) ||
-    (method === "GET" && /^\/schedules\/\d+$/.test(path)) ||
+    ((method === "GET" || method === "POST") && path === "/schedules") ||
+    ((method === "GET" || method === "PATCH") && /^\/schedules\/\d+$/.test(path)) ||
     (method === "POST" && path === "/tasks/split-from-room") ||
     ((method === "GET" || method === "PUT") && path === "/rooms/hidden") ||
     (method === "POST" && path === "/rooms/hide-completed") ||
@@ -22573,7 +22639,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       path = "/api/tasks";
     } else if (/^\/tasks\/\d+$/.test(path)) {
       path = `/api${path}`;
-    } else if (/^\/schedules\/\d+$/.test(path)) {
+    } else if (path === "/schedules" || /^\/schedules\/\d+$/.test(path)) {
       path = `/api${path}`;
     } else if (path === "/tasks/split-from-room") {
       path = "/api/tasks/split-from-room";
