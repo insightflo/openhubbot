@@ -145,7 +145,7 @@ const context={
  api:async (path,options={})=>{
   calls.push([path,options]);
   if(missing) {const error=new Error('missing');error.status=404;throw error;}
-  if(path.startsWith('/api/shared-states?')) return rows;
+  if(path.startsWith('/api/shared-states?')) return {states:rows,count:rows.length};
   if(path==='/api/shared-states' && options.method==='POST') {rows.push({id:8,...JSON.parse(options.body),bot_id:'b',created_at:'2025-01-02T00:00:00Z'});return {};}
   const id=Number(path.split('/').pop());
   if(options.method==='PATCH') {rows=rows.map(row=>row.id===id?{...row,...JSON.parse(options.body)}:row);return {};}
@@ -179,6 +179,38 @@ vm.runInNewContext(source + '\ninitSharedStates();', context);
 })().catch(error=>{console.error(error);process.exitCode=1;});
 '''
         result = subprocess.run([node, "-e", harness], input=__import__("json").dumps(feature), capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_connect_delta_tracks_shared_state_sequences_and_allows_unsequenced_events(self) -> None:
+        seq_start = self.html.index("function deltaSeqFromEvent(event, payload)")
+        seq_end = self.html.index("function mergeDeltaTaskIntoSnapshot", seq_start)
+        connect_start = self.html.index("function connectDelta(epoch, baseSeq, baseEpoch)")
+        connect_end = self.html.index("function connect(epoch)", connect_start)
+        source = self.html[seq_start:seq_end] + self.html[connect_start:connect_end]
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is required for connectDelta behavior test")
+        harness = r'''
+const vm = require('node:vm');
+const source = JSON.parse(require('node:fs').readFileSync(0, 'utf8'));
+const listeners = {};
+const stream = {addEventListener(name, fn) { listeners[name] = fn; }};
+let refreshes = 0, resyncs = 0;
+const context = {
+ EventSource: function() { return stream; }, URLSearchParams, API_BASE:'', token:'',
+ generation:1, source:null, deltaSync:{}, latest:null,
+ text:value=>value == null ? '' : String(value),
+ deltaStreamUrl:()=>'', scheduleSharedStatesRefresh(){refreshes++;},
+ resyncDeltaStream(){resyncs++;}, scheduleCeoInboxRefresh(){},
+};
+vm.runInNewContext(source, context);
+context.connectDelta(1, 4, 'epoch-a');
+listeners.shared_states_updated({data:JSON.stringify({event_seq:5,stream_epoch:'epoch-a'}),lastEventId:'',type:'shared_states_updated'});
+if (context.deltaSync.streamSeq !== 5 || context.deltaSync.lastAppliedSeq !== 5) throw new Error('sequenced event was not applied');
+listeners.shared_states_updated({data:'{}',lastEventId:'',type:'shared_states_updated'});
+if (refreshes !== 2 || resyncs !== 0) throw new Error('unsequenced event was not safely refreshed');
+'''
+        result = subprocess.run([node, "-e", harness], input=__import__("json").dumps(source), capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_dual_sse_handlers_are_outside_ordered_delta_handler(self) -> None:

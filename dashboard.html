@@ -5537,12 +5537,12 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  <nav id="sharedStatesFilters" class="shared-states-filters" aria-label="공유 진척 필터"></nav>
  <div class="shared-states-toolbar"><button type="button" id="toggleSharedStateFormBtn" class="primary">+ 새 기록</button></div>
  <form id="sharedStateForm" class="shared-state-form" hidden>
-  <label>주제<input name="topic" required maxlength="240"></label>
-  <label>상태<select name="status"><option value="decided">확정</option><option value="in_progress">진행중</option><option value="blocked">막힘</option><option value="done">완료</option><option value="dropped">중단</option></select></label>
-  <label>요약<textarea name="summary" required maxlength="4000"></textarea></label>
-  <label>다음 행동<input name="next_action" maxlength="1000"></label>
-  <label class="check"><input name="needs_ceo_decision" type="checkbox"> CEO 결정 필요</label>
-  <div class="shared-state-submit"><button type="submit" class="primary">저장</button><div id="sharedStateFormError" class="inline-status error" role="status" hidden></div></div>
+  <label><span id="sharedStateTopicLabel">주제</span><input name="topic" required maxlength="120" placeholder="주제를 입력하세요"></label>
+  <label><span id="sharedStateStatusLabel">상태</span><select name="status"><option value="decided">확정</option><option value="in_progress">진행중</option><option value="blocked">막힘</option><option value="done">완료</option><option value="dropped">중단</option></select></label>
+  <label><span id="sharedStateSummaryLabel">요약</span><textarea name="summary" required maxlength="600" placeholder="배경과 현재 상황을 요약하세요"></textarea></label>
+  <label><span id="sharedStateNextActionLabel">다음 행동</span><input name="next_action" maxlength="240" placeholder="다음 행동"></label>
+  <label class="check"><input name="needs_ceo_decision" type="checkbox"><span id="sharedStateCeoDecisionLabel">CEO 결정 필요</span></label>
+  <div class="shared-state-submit"><button id="sharedStateSubmitBtn" type="submit" class="primary">저장</button><div id="sharedStateFormError" class="inline-status error" role="status" hidden></div></div>
  </form>
  <div id="sharedStatesList" class="shared-states-list" aria-live="polite"></div>
  <div id="sharedStatesStatus" class="ceo-inbox-status" role="status" aria-live="polite"></div>
@@ -11810,7 +11810,23 @@ function connectDelta(epoch, baseSeq, baseEpoch) {
   stream.addEventListener(name, handleOrderedEvent);
  }
  stream.addEventListener('snapshot', () => { if (epoch === generation && source === stream) { scheduleCeoInboxRefresh(); scheduleSharedStatesRefresh(); } });
- stream.addEventListener('shared_states_updated', () => { if (epoch === generation && source === stream) scheduleSharedStatesRefresh(); });
+ stream.addEventListener('shared_states_updated', event => {
+  if (epoch !== generation || source !== stream) return;
+  let payload = null;
+  try { payload = JSON.parse(event.data || '{}'); } catch (_) {}
+  const seq = deltaSeqFromEvent(event, payload);
+  const eventEpoch = payload && payload.stream_epoch ? String(payload.stream_epoch) : '';
+  if (Number.isSafeInteger(seq)) {
+   if (eventEpoch && deltaSync.epoch && eventEpoch !== deltaSync.epoch) { void resyncDeltaStream(epoch, 'shared_states_epoch_mismatch'); return; }
+   if (seq > deltaSync.streamSeq + 1) { void resyncDeltaStream(epoch, 'shared_states_seq_gap'); return; }
+   if (seq === deltaSync.streamSeq + 1) {
+    deltaSync.streamSeq = seq;
+    if (deltaSync.resetBarrier) deltaSync.resetBarrier.queue.push({ type: 'shared_states_updated', payload, seq });
+    else deltaSync.lastAppliedSeq = seq;
+   }
+  }
+  scheduleSharedStatesRefresh();
+ });
 }
 function connect(epoch) {
  const bootSeq = latest ? Number(latest.event_seq) : NaN;
@@ -18835,6 +18851,27 @@ function updateSharedStatesBadge() {
 function renderSharedStates() {
  const title = $('sharedStatesTitle');
  if (title) title.textContent = t('공유 진척·결정', 'Shared State');
+ const close = $('sharedStatesClose');
+ if (close) close.setAttribute('aria-label', t('닫기', 'Close'));
+ const toggle = $('toggleSharedStateFormBtn');
+ if (toggle) toggle.textContent = t('+ 새 기록', '+ New record');
+ const labelText = (id, ko, en) => { const node = $(id); if (node) node.textContent = t(ko, en); };
+ labelText('sharedStateTopicLabel', '주제', 'Topic');
+ labelText('sharedStateStatusLabel', '상태', 'Status');
+ labelText('sharedStateSummaryLabel', '요약', 'Summary');
+ labelText('sharedStateNextActionLabel', '다음 행동', 'Next action');
+ labelText('sharedStateCeoDecisionLabel', 'CEO 결정 필요', 'CEO decision needed');
+ labelText('sharedStateSubmitBtn', '저장', 'Save');
+ const form = $('sharedStateForm');
+ if (form) {
+  const topic = form.elements.namedItem('topic'), summary = form.elements.namedItem('summary'), nextAction = form.elements.namedItem('next_action');
+  if (topic) topic.placeholder = t('주제를 입력하세요', 'Enter a topic');
+  if (summary) summary.placeholder = t('배경과 현재 상황을 요약하세요', 'Summarize the context and current situation');
+  if (nextAction) nextAction.placeholder = t('다음 행동', 'Next action');
+  const statusSelect = form.elements.namedItem('status');
+  const optionLabels = {decided:t('확정','Decided'),in_progress:t('진행중','In Progress'),blocked:t('막힘','Blocked'),done:t('완료','Done'),dropped:t('중단','Dropped')};
+  if (statusSelect && statusSelect.options) for (const option of statusSelect.options) if (optionLabels[option.value]) option.textContent = optionLabels[option.value];
+ }
  const sub = $('sharedStatesSub');
  if (sub) sub.textContent = t('팀의 진행 상황과 결정 기록', 'Team progress and decision ledger');
  const filters = $('sharedStatesFilters');
@@ -18907,7 +18944,7 @@ function renderSharedStates() {
 async function refreshSharedStates() {
  if (sharedStatesState.inFlight) return sharedStatesState.inFlight;
  const promise = api('/api/shared-states?active_only=1&limit=100').then(data => {
-  const rows = Array.isArray(data) ? data : (data && (data.items || data.shared_states || data.rows));
+  const rows = Array.isArray(data) ? data : (data && (data.states || data.items || data.shared_states || data.rows));
   sharedStatesState.rows = Array.isArray(rows) ? rows : [];
  }).catch(error => {
   if (error && error.status === 404) return;
