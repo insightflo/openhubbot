@@ -1360,6 +1360,9 @@ console.log(JSON.stringify({
 var _scheduleStateStore = null;
 var scheduleOpen = true;
 var boardOpen = false;
+let schedulePointerGesture = null;
+let scheduleRenderDeferred = false;
+const cancelSchedulePointerGesture = () => {};
 const t = (ko, en) => en;
 function updateSchedulePendingBadge() {}
 function updateScheduleToolbarUi() {}
@@ -1570,6 +1573,9 @@ console.log(JSON.stringify(out));
         prelude = r"""
 var _scheduleStateStore = null;
 var scheduleOpen = true;
+let schedulePointerGesture = null;
+let scheduleRenderDeferred = false;
+const cancelSchedulePointerGesture = () => {};
 const t = (ko, en) => en;
 function updateSchedulePendingBadge() {}
 function updateScheduleToolbarUi() {}
@@ -1652,6 +1658,9 @@ console.log(JSON.stringify({
         prelude = r"""
 var _scheduleStateStore = null;
 var scheduleOpen = true;
+let schedulePointerGesture = null;
+let scheduleRenderDeferred = false;
+const cancelSchedulePointerGesture = () => {};
 const t = (ko, en) => ko;
 function updateSchedulePendingBadge() {}
 function updateScheduleToolbarUi() {}
