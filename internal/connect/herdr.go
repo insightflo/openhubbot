@@ -380,7 +380,122 @@ func isHerdrBotPeerMessage(m hub.Message) bool {
 		return true
 	}
 	role := strings.ToLower(strings.TrimSpace(m.FromRole))
-	return role != "" && role != "human"
+	if role != "" && role != "human" {
+		return true
+	}
+	kind := strings.ToLower(strings.TrimSpace(m.FromKind))
+	return kind != "" && kind != "human" && kind != "system"
+}
+
+var herdrSilentSentinels = []string{
+	"NO_REPLY",
+	"SILENT",
+	"무응답",
+	"침묵",
+	"회신 불필요",
+}
+
+func IsHerdrSilentReply(text string) bool {
+	s := strings.TrimSpace(text)
+	if s == "" || strings.ContainsAny(s, "\r\n") || strings.Contains(s, "```") || strings.Contains(s, "~~~") {
+		return false
+	}
+	punctuationStripped := false
+	if strings.HasSuffix(s, ".") || strings.HasSuffix(s, "!") {
+		s = strings.TrimSpace(s[:len(s)-1])
+		punctuationStripped = true
+	}
+	if len(s) >= 2 {
+		matched := false
+		var inner string
+		switch {
+		case s[0] == '`' && s[len(s)-1] == '`':
+			matched = true
+			inner = s[1 : len(s)-1]
+		case s[0] == '(' && s[len(s)-1] == ')':
+			matched = true
+			inner = s[1 : len(s)-1]
+		case s[0] == '[' && s[len(s)-1] == ']':
+			matched = true
+			inner = s[1 : len(s)-1]
+		}
+		if matched {
+			s = strings.TrimSpace(inner)
+		}
+	}
+	if !punctuationStripped && (strings.HasSuffix(s, ".") || strings.HasSuffix(s, "!")) {
+		s = strings.TrimSpace(s[:len(s)-1])
+	}
+	if s == "" || strings.ContainsAny(s, "\r\n") {
+		return false
+	}
+	for _, sentinel := range herdrSilentSentinels {
+		if strings.EqualFold(s, sentinel) {
+			return true
+		}
+	}
+	return false
+}
+
+func herdrStripAndDetectSilentReply(raw string, recentSent ...string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if IsHerdrSilentReply(trimmed) {
+		return trimmed, true
+	}
+	stripped := StripAlreadySentReply(trimmed, recentSent...)
+	if IsHerdrSilentReply(stripped) {
+		return stripped, true
+	}
+	return stripped, false
+}
+
+var herdrAutomatedBounceRes = []*regexp.Regexp{
+	regexp.MustCompile(`^⚠️ \[[^\]\n]*\] 터미널\([^)\n]*\)에서 새 응답을 감지하지 못했습니다\.$`),
+	regexp.MustCompile(`^⚠️ \[[^\]\n]*\] 터미널\([^)\n]*\) 응답 대기 실패:.*$`),
+	regexp.MustCompile(`^⚠️ \[[^\]\n]*\] 터미널\([^)\n]*\) 전송 실패:.*$`),
+	regexp.MustCompile(`^⚠️ \[[^\]\n]*\] 자동 재개 실행 실패:.*$`),
+	regexp.MustCompile(`^⚠️ \[[^\]\n]*\] 자동 재개 응답이 비어 있습니다\.$`),
+	regexp.MustCompile(`^⏳ \[[^\]\n]*\] 아직 작업 진행 중입니다(?: \([^)\n]*\))?\. 완료되면 바로 답변 보낼게요\.$`),
+	regexp.MustCompile(`^⏳ \[[^\]\n]*\] 터미널\([^)\n]*\) 응답이 지연되고 있습니다 \(시간 초과\)\.$`),
+	regexp.MustCompile(`^⏳ \[[^\]\n]*\] 현재 터미널\([^)\n]*\)에서 다른 작업 진행 중이라 바로 받기 어렵습니다\. 작업이 끝나면 다시 보내주세요 \(바로 보내려면 앞에 !! 또는 !force 입력\)\.$`),
+	regexp.MustCompile(`^📨 \[[^\]\n]*\] 메인 세션 작업 중이라 터미널\([^)\n]*\) 입력 대기열에 전달했습니다\. 현재 턴이 끝나면 이어서 답변할게요\.$`),
+}
+
+func isHerdrAutomatedBounceReply(text string) bool {
+	for _, re := range herdrAutomatedBounceRes {
+		if re.MatchString(text) {
+			return true
+		}
+	}
+	return false
+}
+
+func ShouldSuppressHerdrInbound(m hub.Message) bool {
+	if !isHerdrBotPeerMessage(m) || len(m.Attachments) > 0 {
+		return false
+	}
+	text := strings.ReplaceAll(m.Text, "\r\n", "\n")
+	text = strings.ReplaceAll(text, "\r", "\n")
+	if forceRe.MatchString(text) || strings.Contains(text, "```") || strings.Contains(text, "~~~") {
+		return false
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	nonEmpty := 0
+	for _, paragraph := range strings.Split(text, "\n\n") {
+		para := strings.TrimSpace(paragraph)
+		if para == "" {
+			continue
+		}
+		nonEmpty++
+		if IsHerdrSilentReply(para) || isHerdrAutomatedBounceReply(para) {
+			continue
+		}
+		return false
+	}
+	return nonEmpty > 0
 }
 
 func formatHerdrBusyReply(alias, terminal string) string {
@@ -700,23 +815,23 @@ type HerdrAgent struct {
 	Activity            *ActivityStreamer
 	Logger              func(string)
 
-	dispatchMu         sync.Mutex
-	mu                 sync.Mutex
-	recentReplies      []string
-	deliveredIDs       map[int64]bool
-	dispatching        bool
-	dispatchingLive    bool
-	dispatchSeq        int64
-	bgWatch            *herdrBgWatch
-	interruptGen       int64
-	coalesceGen        int64
-	coalesceBuf        []herdrCoalesceItem
-	coalesceBuffered   map[int64]bool
-	coalesceDeadline   time.Time
-	coalesceFlushing   bool
-	coalesceInjecting  bool
-	coalesceNotifyCh   chan struct{}
-	pendingFollowups   []herdrFollowup
+	dispatchMu              sync.Mutex
+	mu                      sync.Mutex
+	recentReplies           []string
+	deliveredIDs            map[int64]bool
+	dispatching             bool
+	dispatchingLive         bool
+	dispatchSeq             int64
+	bgWatch                 *herdrBgWatch
+	interruptGen            int64
+	coalesceGen             int64
+	coalesceBuf             []herdrCoalesceItem
+	coalesceBuffered        map[int64]bool
+	coalesceDeadline        time.Time
+	coalesceFlushing        bool
+	coalesceInjecting       bool
+	coalesceNotifyCh        chan struct{}
+	pendingFollowups        []herdrFollowup
 	lastSummary             string
 	lastActivityState       string
 	lastActivityDetail      string
@@ -1222,7 +1337,28 @@ func (a *HerdrAgent) PollBackgroundFollowup(ctx context.Context) bool {
 		advanceOnly()
 		return false
 	}
-	reply := StripAlreadySentReply(strings.TrimSpace(st.FinalReply), a.recentReplySnapshot()...)
+	reply, silent := herdrStripAndDetectSilentReply(strings.TrimSpace(st.FinalReply), a.recentReplySnapshot()...)
+	if silent {
+		releaseHold := false
+		a.mu.Lock()
+		if a.bgWatch == w {
+			w.cursor = nextCur
+			w.marker = ""
+			w.lastRelayedEventID = st.FinalEventID
+			w.retryEventID = ""
+			w.retryCount = 0
+			if w.holdingActivity {
+				w.holdingActivity = false
+				releaseHold = true
+			}
+		}
+		a.mu.Unlock()
+		if releaseHold {
+			a.releaseBgWatchActivity(ctx)
+			a.safeSetActivity(ctx, "idle", "", false)
+		}
+		return false
+	}
 	if strings.TrimSpace(reply) == "" {
 		advanceOnly()
 		return false
@@ -1474,6 +1610,7 @@ func (a *HerdrAgent) replyPollInterval() time.Duration {
 
 type herdrWaitOutcome struct {
 	reply                string
+	silent               bool
 	timedOut             bool
 	interrupted          bool
 	stillWorking         bool
@@ -1669,8 +1806,15 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 		return out
 	}
 	finalTranscriptOutcome := func(st HerdrTranscriptState, nextCur any, screen string) herdrWaitOutcome {
+		reply := strings.TrimSpace(st.FinalReply)
+		silent := false
+		if silentReply, isSilent := herdrStripAndDetectSilentReply(reply, a.recentReplySnapshot()...); isSilent {
+			reply = silentReply
+			silent = true
+		}
 		return decorateOutcome(herdrWaitOutcome{
-			reply:          strings.TrimSpace(st.FinalReply),
+			reply:          reply,
+			silent:         silent,
 			lastScreen:     screen,
 			nextCursor:     nextCur,
 			cursorAdvanced: true,
@@ -1746,9 +1890,10 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 				return herdrWaitOutcome{}, false
 			}
 			raw := a.refineReply(before, after, marker)
-			if reply := StripAlreadySentReply(raw, a.recentReplySnapshot()...); strings.TrimSpace(reply) != "" {
+			if reply, silent := herdrStripAndDetectSilentReply(raw, a.recentReplySnapshot()...); strings.TrimSpace(reply) != "" {
 				return decorateOutcome(herdrWaitOutcome{
 					reply:      reply,
+					silent:     silent,
 					lastScreen: after,
 					nextCursor: txCursor,
 				}), true
@@ -1860,9 +2005,9 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 				if readErr == nil {
 					lastScreen = after
 					raw := a.refineReply(before, after, marker)
-					reply := StripAlreadySentReply(raw, a.recentReplySnapshot()...)
+					reply, silent := herdrStripAndDetectSilentReply(raw, a.recentReplySnapshot()...)
 					if strings.TrimSpace(reply) != "" {
-						return decorateOutcome(herdrWaitOutcome{reply: reply, lastScreen: after, nextCursor: txCursor}), nil
+						return decorateOutcome(herdrWaitOutcome{reply: reply, silent: silent, lastScreen: after, nextCursor: txCursor}), nil
 					}
 				}
 				stillWorking := (hasLastTx && lastTx.IsWorking) || (a.ScreenActivityFn != nil && a.ScreenActivityFn(lastScreen))
@@ -1988,7 +2133,7 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 			continue
 		}
 		raw := a.refineReply(before, after, marker)
-		reply := StripAlreadySentReply(raw, a.recentReplySnapshot()...)
+		reply, silent := herdrStripAndDetectSilentReply(raw, a.recentReplySnapshot()...)
 		if reply == "" {
 			if busy {
 				notePostWaitActive()
@@ -2015,7 +2160,7 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 		// Require the same idle output on two consecutive reads so a partial
 		// streaming answer is not returned as final.
 		if stableReads >= 1 {
-			return decorateOutcome(herdrWaitOutcome{reply: reply, lastScreen: after, nextCursor: txCursor}), nil
+			return decorateOutcome(herdrWaitOutcome{reply: reply, silent: silent, lastScreen: after, nextCursor: txCursor}), nil
 		}
 	}
 
@@ -2046,6 +2191,13 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 		lastScreen:   lastScreen,
 		nextCursor:   txCursor,
 	}), nil
+}
+
+func (a *HerdrAgent) formatOutcomeFallbackForSender(ctx context.Context, terminal string, out herdrWaitOutcome, senderMsg hub.Message) string {
+	if isHerdrBotPeerMessage(senderMsg) && out.waitErr == nil && !out.timedOut && !out.stillWorking {
+		return ""
+	}
+	return a.formatOutcomeFallback(ctx, terminal, out)
 }
 
 func (a *HerdrAgent) formatOutcomeFallback(ctx context.Context, terminal string, out herdrWaitOutcome) string {
@@ -2329,6 +2481,9 @@ func (a *HerdrAgent) popPendingFollowup(ctx context.Context, turnGen int64) (her
 }
 
 func (a *HerdrAgent) armPostTurnBackgroundWatch(fromID, roomID string, replyToID int64, turnCursor any, promptMarker string, outcome herdrWaitOutcome, mySeq, turnGen int64) {
+	if outcome.silent {
+		return
+	}
 	if a.DisableBgWatch || a.Transcripts == nil {
 		return
 	}
@@ -2558,15 +2713,17 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 	if !outcome.turnStarted {
 		a.clearConfirmedTranscript()
 	}
-	reply := StripAlreadySentReply(outcome.reply, a.recentReplySnapshot()...)
+	reply, silent := herdrStripAndDetectSilentReply(outcome.reply, a.recentReplySnapshot()...)
+	silent = silent || outcome.silent
+	outcome.silent = silent
 	isFallback := false
-	if strings.TrimSpace(reply) == "" {
-		if fb := a.formatOutcomeFallback(ctx, targetAddr, outcome); fb != "" {
+	if !silent && strings.TrimSpace(reply) == "" {
+		if fb := a.formatOutcomeFallbackForSender(ctx, targetAddr, outcome, m); fb != "" {
 			reply = fb
 			isFallback = true
 		}
 	}
-	if strings.TrimSpace(reply) != "" {
+	if !silent && strings.TrimSpace(reply) != "" {
 		reply = FormatChatFriendlyReply(reply)
 		replyRoom := AsyncReplyRoom(ctx, m.RoomID)
 		if _, err := a.Hub.SendMessage(ctx, m.FromID, reply, replyRoom, m.ID, false, nil); err != nil {
@@ -2604,15 +2761,17 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 		if !fuOut.turnStarted {
 			a.clearConfirmedTranscript()
 		}
-		fuReply := StripAlreadySentReply(fuOut.reply, a.recentReplySnapshot()...)
+		fuReply, fuSilent := herdrStripAndDetectSilentReply(fuOut.reply, a.recentReplySnapshot()...)
+		fuSilent = fuSilent || fuOut.silent
+		fuOut.silent = fuSilent
 		fuFallback := false
-		if strings.TrimSpace(fuReply) == "" {
-			if fb := a.formatOutcomeFallback(ctx, targetAddr, fuOut); fb != "" {
+		if !fuSilent && strings.TrimSpace(fuReply) == "" {
+			if fb := a.formatOutcomeFallbackForSender(ctx, targetAddr, fuOut, fu.msg); fb != "" {
 				fuReply = fb
 				fuFallback = true
 			}
 		}
-		if strings.TrimSpace(fuReply) != "" {
+		if !fuSilent && strings.TrimSpace(fuReply) != "" {
 			fuReply = FormatChatFriendlyReply(fuReply)
 			if _, err := a.Hub.SendMessage(ctx, fu.msg.FromID, fuReply, AsyncReplyRoom(ctx, fu.msg.RoomID), fu.msg.ID, false, nil); err != nil {
 				return err
@@ -2682,10 +2841,16 @@ func (a *HerdrAgent) dispatchClosedAgy(ctx context.Context, m hub.Message, promp
 
 	isFallback := false
 	reply = strings.TrimSpace(reply)
+	if _, silent := herdrStripAndDetectSilentReply(reply, a.recentReplySnapshot()...); silent {
+		return nil
+	}
 	if runErr != nil && reply == "" {
 		reply = fmt.Sprintf("⚠️ [%s] 자동 재개 실행 실패: %v", a.effectiveAlias(), runErr)
 		isFallback = true
 	} else if reply == "" {
+		if isHerdrBotPeerMessage(m) {
+			return nil
+		}
 		reply = fmt.Sprintf("⚠️ [%s] 자동 재개 응답이 비어 있습니다.", a.effectiveAlias())
 		isFallback = true
 	}
@@ -2708,6 +2873,11 @@ func (a *HerdrAgent) HandleMessages(ctx context.Context, msgs []hub.Message) err
 			continue
 		}
 		if a.isDeliveredOrBuffered(m) {
+			continue
+		}
+		if ShouldSuppressHerdrInbound(m) {
+			a.markDelivered(ctx, m)
+			a.log(fmt.Sprintf("[herdr:%s] suppressed inbound bot loop message id=%d from=%s", a.effectiveAlias(), m.ID, fromID))
 			continue
 		}
 
