@@ -1998,21 +1998,30 @@ fn format_hub_capabilities_context_block(
                     body_lines.push(format!("- 개요: {summary}"));
                 }
 
-                let mut routes = Vec::new();
-                for key in ["direct_peer_routes", "peer_routes", "routes", "endpoints"] {
-                    routes.extend(collect_capability_strings(map.get(key), redactor));
-                }
-                if routes.is_empty() {
-                    for key in ["guide_url", "mcp_url"] {
-                        if let Some(url) = map
-                            .get(key)
-                            .and_then(Value::as_str)
-                            .map(|s| sanitize_capability_text(s, redactor))
-                            .filter(|s| !s.is_empty())
-                        {
-                            routes.push(url);
-                        }
+                let mut entry_urls = Vec::new();
+                for key in ["guide_url", "mcp_url"] {
+                    if let Some(url) = map
+                        .get(key)
+                        .and_then(Value::as_str)
+                        .map(|s| sanitize_capability_text(s, redactor))
+                        .filter(|s| !s.is_empty())
+                    {
+                        entry_urls.push(url);
                     }
+                }
+                if !entry_urls.is_empty() {
+                    body_lines.push(format!("- 가이드/MCP: {}", entry_urls.join(", ")));
+                }
+
+                let mut routes = Vec::new();
+                for key in [
+                    "peer_direct_routes",
+                    "direct_peer_routes",
+                    "peer_routes",
+                    "routes",
+                    "endpoints",
+                ] {
+                    routes.extend(collect_capability_strings(map.get(key), redactor));
                 }
                 if !routes.is_empty() {
                     let preview = routes.into_iter().take(10).collect::<Vec<_>>().join(", ");
@@ -2041,6 +2050,7 @@ fn format_hub_capabilities_context_block(
                         "version",
                         "hub_version",
                         "summary",
+                        "peer_direct_routes",
                         "direct_peer_routes",
                         "peer_routes",
                         "routes",
@@ -9041,6 +9051,50 @@ mod tests {
             "hub_capabilities_block exceeded 1500 chars: {}",
             capped.chars().count()
         );
+    }
+
+    #[test]
+    fn hub_capabilities_context_renders_exact_broker_build_hub_capabilities_shape() {
+        let redactor = SecretRedactor::new([TEST_SECRET]);
+        let caps = json!({
+            "hub_version": "0.8.39",
+            "guide_url": "/guide",
+            "mcp_url": "/mcp",
+            "peer_direct_routes": [
+                "GET /guide?format=md",
+                "GET/POST /shared-states",
+                "GET/POST /schedules",
+                "PATCH /schedules/:id",
+                "GET /bundle/peers_client.py"
+            ],
+            "mcp_tools": [
+                "list_peers",
+                "record_shared_state",
+                "list_shared_states",
+                "list_schedules"
+            ],
+            "features": ["공용 원장 자동 동기화"]
+        });
+
+        let block = format_hub_capabilities_context_block(Some("0.8.39"), Some(&caps), &redactor);
+        assert_eq!(
+            block,
+            format_hub_capabilities_context_block(None, Some(&caps), &redactor)
+        );
+        assert!(block.starts_with("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
+        assert!(block.contains("v0.8.39"));
+        assert!(block.contains("/guide"));
+        assert!(block.contains("/mcp"));
+        assert!(block.contains("GET /guide?format=md"));
+        assert!(block.contains("GET/POST /shared-states"));
+        assert!(block.contains("GET/POST /schedules"));
+        assert!(block.contains("PATCH /schedules/:id"));
+        assert!(block.contains("GET /bundle/peers_client.py"));
+        assert!(block.contains("list_peers"));
+        assert!(block.contains("record_shared_state"));
+        assert!(block.contains("list_shared_states"));
+        assert!(block.contains("list_schedules"));
+        assert!(block.contains("공용 원장 자동 동기화"));
     }
 
     #[test]
