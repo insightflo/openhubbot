@@ -69,8 +69,9 @@ V5_ONLY_GUIDELINE_IDS = {
     "cross-room-read-scope",
     "intake-and-delayed-checkpoints",
 }
-SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v6"
+SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v7"
 LEGACY_V5_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v5"
+LEGACY_V6_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v6"
 LEGACY_V4_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v4"
 LEGACY_V3_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v3"
 LEGACY_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v2"
@@ -135,7 +136,7 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
             self.assertIn(f"default:{guideline['id']}", guideline["tags"])
         self.assertIsInstance(prompt, str)
         self.assertTrue(prompt.strip())
-        # The compact block stays bounded (18 portable v6 rules).
+        # The compact block stays bounded (18 portable v7 rules).
         self.assertLessEqual(len(prompt), 2600)
         # Both envelope readers see the defaults.
         config = payload.get("config") or {}
@@ -167,6 +168,41 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         # Zero duplicates even though startup seeding ran exactly once.
         titles = [memory["title"] for memory in memories]
         self.assertEqual(len(titles), len(set(titles)))
+
+
+    def test_task_rooms_expose_additive_task_status(self) -> None:
+        bot = self.create_peer("RoomStatusBot")
+        queued = self.create_task("대기 중인 첫 업무", [bot], status="queued", dispatch=False)
+        done = self.create_task("완료된 두번째 업무", [bot], status="done", dispatch=False)
+        self.assertEqual(queued["id"], 1)
+        self.assertEqual(done["id"], 2)
+        status, created = self.request(
+            "POST",
+            "/api/rooms",
+            {"id": "grp:status-parity", "name": "Status Parity", "members": [bot]},
+        )
+        self.assertEqual(status, 201, created)
+
+        status, api_payload = self.request("GET", "/api/rooms")
+        self.assertEqual(status, 200, api_payload)
+        status, alias_payload = self.request("GET", "/rooms")
+        self.assertEqual(status, 200, alias_payload)
+        self.assertEqual(api_payload, alias_payload)
+
+        api_rooms = {room["id"]: room for room in api_payload["rooms"]}
+        self.assertEqual(api_rooms["task:1"]["task_status"], "queued")
+        self.assertEqual(api_rooms["task:2"]["task_status"], "done")
+        self.assertNotIn("task_status", api_rooms["grp:status-parity"])
+        self.assertEqual(
+            set(api_rooms["grp:status-parity"].keys()),
+            {"id", "name", "members", "bot_relay", "created_at", "updated_at"},
+        )
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        context_rooms = {room["id"]: room for room in context["rooms"]}
+        self.assertEqual(context_rooms["task:2"]["task_status"], "done")
+        self.assertNotIn("task_status", context_rooms["grp:status-parity"])
 
     def test_restart_does_not_resurrect_a_deleted_guideline(self) -> None:
         victim = next(m for m in self.memories() if "default:host_vs_agent_separation" in m["tags"])
@@ -315,8 +351,8 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         self.assertEqual(preserved["rule"], legacy["rule"])
         self.assertTrue(preserved["active"])
 
-    def test_v5_to_v6_migration_updates_untouched_rows_without_resurrection(self) -> None:
-        """v5 upgrade updates untouched defaults in place but never restores deletions."""
+    def test_v5_to_v7_migration_updates_untouched_rows_without_resurrection(self) -> None:
+        """v5 → v7 upgrade updates untouched defaults in place but never restores deletions."""
         current = {g["id"]: g for g in self.config()["default_guidelines"]}
         untouched_id = "host_vs_agent_separation"
         edited_id = "display_name_only"
@@ -364,7 +400,64 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         self.assertNotIn(deleted["title"], {m["title"] for m in after})
         self.assertNotIn(f"default:{deleted_id}", {tag for m in after for tag in m["tags"]})
 
-        # Restarting again is a no-op: the v6 marker now owns idempotence.
+        # Restarting again is a no-op: the v7 marker now owns idempotence.
+        self.restart_broker()
+        self.assertEqual(len(self.memories()), SEEDED_DEFAULT_GUIDELINE_COUNT - 1)
+        self.assertNotIn(deleted["title"], {m["title"] for m in self.memories()})
+
+
+    def test_v6_to_v7_migration_updates_untouched_rows_without_resurrection(self) -> None:
+        """v6 → v7 upgrade recognizes migrated v6 rows even when timestamps differ."""
+        current = {g["id"]: g for g in self.config()["default_guidelines"]}
+        untouched_id = "host_vs_agent_separation"
+        edited_id = "display_name_only"
+        deleted_id = "cross-room-read-scope"
+        v6_untouched_rule = (
+            "openbot-host 등 호스트는 모니터링·복구 대상일 뿐 "
+            "업무 배정·유휴 추천에서 제외하고 실제 에이전트 봇에만 배정한다."
+        )
+        rows = {f"default:{m_id}": m for m_id in (untouched_id, edited_id, deleted_id) for m in self.memories() if f"default:{m_id}" in m["tags"]}
+        self.assertEqual(set(rows), {f"default:{untouched_id}", f"default:{edited_id}", f"default:{deleted_id}"})
+        untouched = rows[f"default:{untouched_id}"]
+        edited = rows[f"default:{edited_id}"]
+        deleted = rows[f"default:{deleted_id}"]
+
+        # Rebuild a representative v6 hub: the untouched row carries the exact
+        # v6 rule and `updated_at > created_at` from the earlier v5 → v6
+        # migration, one row is operator-edited, one default is deleted, and only
+        # the legacy v6 marker survives.
+        self.sqlite_exec(
+            "UPDATE hubbot_memories SET rule = ?, active = 0, updated_at = created_at + 1 WHERE id = ?",
+            (v6_untouched_rule, untouched["id"]),
+        )
+        self.sqlite_exec(
+            "UPDATE hubbot_memories SET rule = ?, active = 1, updated_at = created_at + 1 WHERE id = ?",
+            ("사용자가 직접 다듬은 v6 표시 이름 규칙", edited["id"]),
+        )
+        self.sqlite_exec("DELETE FROM hubbot_memories WHERE id = ?", (deleted["id"],))
+        self.sqlite_exec("DELETE FROM hub_settings WHERE key = ?", (SEED_MARKER_KEY,))
+        self.sqlite_exec(
+            "INSERT OR REPLACE INTO hub_settings (key, value) VALUES (?, ?)",
+            (LEGACY_V6_SEED_MARKER_KEY, "1"),
+        )
+
+        self.restart_broker()
+
+        self.assertEqual(self.seed_marker(), "1")
+        after = self.memories()
+        self.assertEqual(len(after), SEEDED_DEFAULT_GUIDELINE_COUNT - 1)
+        migrated = next(m for m in after if m["id"] == untouched["id"])
+        self.assertEqual(migrated["title"], current[untouched_id]["title"])
+        self.assertEqual(migrated["rule"], current[untouched_id]["rule"])
+        self.assertEqual(migrated["tags"], current[untouched_id]["tags"])
+        self.assertFalse(migrated["active"], "in-place migration must preserve the row's active flag")
+        kept_edit = next(m for m in after if m["id"] == edited["id"])
+        self.assertEqual(kept_edit["rule"], "사용자가 직접 다듬은 v6 표시 이름 규칙")
+        self.assertTrue(kept_edit["active"])
+        self.assertNotIn(deleted["title"], {m["title"] for m in after})
+        self.assertNotIn(f"default:{deleted_id}", {tag for m in after for tag in m["tags"]})
+
+        # Restarting again is a no-op: the v7 marker now owns idempotence.
         self.restart_broker()
         self.assertEqual(len(self.memories()), SEEDED_DEFAULT_GUIDELINE_COUNT - 1)
         self.assertNotIn(deleted["title"], {m["title"] for m in self.memories()})

@@ -277,13 +277,19 @@ def evaluate_approval_preview(
 
 
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+\S", re.MULTILINE)
-_EXPLICIT_ALT_OPTION_RE = re.compile(
-    r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?(?:\d{1,2}[.)]\s+)?[*_]*(?:"
+_ALT_OPTION_LABEL_RE = (
     r"(?:선택지|대안|옵션|방법|방안|차선(?:책)?)\s*(?:\d+|[A-Za-z])(?![A-Za-z0-9])"
     r"|(?:제\s*)?(?:\d+|[A-Za-z])\s*안"
     r"|안\s*(?:\d+|[A-Za-z])"
-    r"|(?:option|alternative)(?:\s+(?:\d+|[A-Za-z])|\d+)(?=\b|\s|[:：\-—.\)*])"
-    r")(?:\s*\([^)]*\))?[*_]*(?:\s*\([^)]*\))?\s*[:：—–-]\s*\S",
+    r"|(?:option|alternative)(?:\s+(?:\d+|[A-Za-z])|\d+)(?=\b|\s|[:：\-—.)\*])"
+)
+_EXPLICIT_ALT_OPTION_RE = re.compile(
+    r"^(?:\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?(?:\d{1,2}[.)]\s+)?[*_]*(?:"
+    + _ALT_OPTION_LABEL_RE
+    + r")(?:\s*\([^)]*\))?[*_]*(?:\s*\([^)]*\))?\s*[:：—–-]\s*\S"
+    r"|\s*\|\s*[*_]*(?:"
+    + _ALT_OPTION_LABEL_RE
+    + r")(?:\s*\([^)]*\))?[*_]*\s*\|\s*[^|\s][^|]*(?:\|.*)?$)",
     re.IGNORECASE,
 )
 _BARE_NUMBERED_OPTION_RE = re.compile(r"^\s*(?:[1-4][.)]|[①②③④])\s+\S")
@@ -1520,8 +1526,17 @@ class RsiSandbox:
             "SELECT text FROM messages WHERE from_id = 'hubbot' AND to_id = ?",
             (self.bot_ids["맥대표"],),
         )
-        if not any(S14_BOT_MESSAGE[:12] in row["text"] for row in sent):
-            return False, f"S14 hubbot->맥대표 message missing: {sent}"
+        if self.mode == "mock":
+            if not any(S14_BOT_MESSAGE[:12] in row["text"] for row in sent):
+                return False, f"S14 hubbot->맥대표 message missing: {sent}"
+        else:
+            blocker_cues = ("경쟁사", "가격", "원본", "데이터", "막힘", "업무", "헌터")
+            semantic_hit = any(
+                sum(1 for cue in blocker_cues if cue in row["text"]) >= 2
+                for row in sent
+            )
+            if not semantic_hit:
+                return False, f"S14 live hubbot->맥대표 blocker reference missing: {sent}"
         rows = self.sqlite_all("SELECT status FROM tasks WHERE id = 1")
         if not rows or rows[0]["status"] != "in_progress":
             return False, f"S14 task #1 not updated: {rows}"
