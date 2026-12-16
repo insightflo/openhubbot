@@ -4446,6 +4446,167 @@ mod tests {
     }
 
     #[test]
+    fn compaction_and_handoff_persistence_round_trip() {
+        let db = TestDb::new();
+        let compaction_input = HubBotCompactionInput {
+            scope_key: "job:77".to_owned(),
+            job_id: Some(77),
+            round_idx: 3,
+            trigger: "overflow_retry".to_owned(),
+            tokens_before: 12_000,
+            tokens_after: 4_200,
+            dropped_messages: 9,
+            summary_preview: "요약 미리보기".to_owned(),
+        };
+        let handoff_input = HubBotHandoffInput {
+            scope_key: "job:77".to_owned(),
+            job_id: Some(77),
+            handoff_depth: 1,
+            trigger: "compaction_saturation".to_owned(),
+            packet_json: json!({
+                "goal": "원래 목표",
+                "handoff_depth": 1,
+                "trigger": "compaction_saturation"
+            })
+            .to_string(),
+        };
+        let (compaction_id, handoff_id) = {
+            let (pool, _) = pool_with_reports(&db, 1);
+            let redactor = SecretRedactor::default();
+            let compaction = pool
+                .record_token_compaction(&compaction_input, &redactor)
+                .expect("insert compaction");
+            let handoff = pool
+                .record_handoff(&handoff_input, &redactor)
+                .expect("insert handoff");
+            assert_eq!(compaction.scope_key, "job:77");
+            assert_eq!(compaction.job_id, Some(77));
+            assert_eq!(compaction.round_idx, 3);
+            assert_eq!(compaction.trigger, "overflow_retry");
+            assert_eq!(compaction.tokens_before, 12_000);
+            assert_eq!(compaction.tokens_after, 4_200);
+            assert_eq!(compaction.dropped_messages, 9);
+            assert_eq!(handoff.scope_key, "job:77");
+            assert_eq!(handoff.job_id, Some(77));
+            assert_eq!(handoff.handoff_depth, 1);
+            assert_eq!(handoff.trigger, "compaction_saturation");
+            (compaction.id, handoff.id)
+        };
+
+        let (reopened, _) = pool_with_reports(&db, 1);
+        let compactions = reopened
+            .recent_token_compactions("job:77", 10)
+            .expect("query compactions");
+        assert_eq!(compactions.len(), 1);
+        assert_eq!(compactions[0].id, compaction_id);
+        assert_eq!(compactions[0].summary_preview, "요약 미리보기");
+        let handoffs = reopened
+            .recent_handoffs("job:77", 10)
+            .expect("query handoffs");
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(handoffs[0].id, handoff_id);
+        let packet: serde_json::Value =
+            serde_json::from_str(&handoffs[0].packet_json).expect("packet json");
+        assert_eq!(packet["goal"], "원래 목표");
+        assert_eq!(packet["trigger"], "compaction_saturation");
+    }
+
+    #[test]
+    fn legacy_sqlite_upgrade_adds_compaction_and_handoff_tables_without_losing_jobs() {
+        let db = TestDb::new();
+        let legacy_id = create_populated_pre_s6_db(&db.path, false);
+        {
+            let conn = Connection::open(&db.path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE hubbot_compactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    job_id INTEGER,
+                    round_idx INTEGER NOT NULL,
+                    trigger TEXT NOT NULL,
+                    tokens_before INTEGER NOT NULL,
+                    tokens_after INTEGER NOT NULL,
+                    summary_preview TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .expect("create pre-upgrade compaction table without dropped_messages");
+        }
+
+        let (pool, _) = pool_with_reports(&db, 1);
+        let legacy = pool
+            .get_job(legacy_id)
+            .expect("read legacy job")
+            .expect("legacy job present");
+        assert_eq!(legacy.title, "legacy job");
+        assert_eq!(legacy.result_summary.as_deref(), Some("legacy result"));
+
+        {
+            let conn = pool.inner.lock_db();
+            for table in ["hubbot_compactions", "hubbot_handoffs"] {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        params![table],
+                        |row| row.get(0),
+                    )
+                    .expect("count table");
+                assert_eq!(count, 1, "missing upgraded table {table}");
+            }
+            let columns = usage_column_names(&conn);
+            assert!(columns.contains("cost_status"));
+            let mut statement = conn
+                .prepare("PRAGMA table_info(hubbot_compactions)")
+                .expect("compaction table info");
+            let compaction_columns = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("compaction columns")
+                .collect::<Result<HashSet<_>, _>>()
+                .expect("collect compaction columns");
+            assert!(compaction_columns.contains("dropped_messages"));
+        }
+
+        let redactor = SecretRedactor::default();
+        pool.record_token_compaction(
+            &HubBotCompactionInput {
+                scope_key: "job:1".to_owned(),
+                job_id: Some(legacy_id),
+                round_idx: 0,
+                trigger: "token_budget".to_owned(),
+                tokens_before: 100,
+                tokens_after: 50,
+                dropped_messages: 2,
+                summary_preview: "legacy upgrade summary".to_owned(),
+            },
+            &redactor,
+        )
+        .expect("compaction insert after upgrade");
+        pool.record_handoff(
+            &HubBotHandoffInput {
+                scope_key: "job:1".to_owned(),
+                job_id: Some(legacy_id),
+                handoff_depth: 1,
+                trigger: "round_exhaustion".to_owned(),
+                packet_json: json!({"goal":"legacy upgrade handoff"}).to_string(),
+            },
+            &redactor,
+        )
+        .expect("handoff insert after upgrade");
+        assert_eq!(
+            pool.recent_token_compactions("job:1", 10)
+                .expect("query upgraded compactions")
+                .len(),
+            1
+        );
+        assert_eq!(
+            pool.recent_handoffs("job:1", 10)
+                .expect("query upgraded handoffs")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
     fn sqlite_upgrade_gate_fresh_db_double_init_and_receipt_roundtrip() {
         let db = TestDb::new();
         {

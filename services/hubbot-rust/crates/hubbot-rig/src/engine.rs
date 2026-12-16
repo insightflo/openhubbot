@@ -3672,7 +3672,7 @@ fn persist_token_compaction(
 async fn compact_messages_for_token_budget(
     llm: &HubBotLlmClient,
     messages: &mut Vec<LlmMessage>,
-    base_messages_len: usize,
+    base_messages_len: &mut usize,
     config: &TokenCompactionConfig,
     cancellation: &CancellationToken,
     pool: &WorkSessionPool,
@@ -3687,7 +3687,7 @@ async fn compact_messages_for_token_budget(
     if cancellation.is_cancelled() || (!force && !token_compaction_needed(messages, config)) {
         return None;
     }
-    let plan = plan_token_compaction(messages, base_messages_len, config.keep_recent_tokens)?;
+    let plan = plan_token_compaction(messages, *base_messages_len, config.keep_recent_tokens)?;
     let dropped = plan.dropped_messages(messages);
     if dropped.is_empty() {
         return None;
@@ -3704,6 +3704,7 @@ async fn compact_messages_for_token_budget(
         llm_summary.as_deref(),
     ));
     let outcome = apply_token_compaction(messages, &plan, summary)?;
+    *base_messages_len = 2;
     persist_token_compaction(
         pool, scope_key, job_id, round_idx, trigger, &outcome, redactor,
     );
@@ -3718,7 +3719,7 @@ async fn compact_messages_for_token_budget(
 async fn complete_tool_round_with_overflow_retry(
     llm: &HubBotLlmClient,
     messages: &mut Vec<LlmMessage>,
-    base_messages_len: usize,
+    base_messages_len: &mut usize,
     tools: &[LlmToolDef],
     cancellation: &CancellationToken,
     context_label: &str,
@@ -4752,7 +4753,7 @@ impl HubBotEngine {
                 );
             }
             let mut messages = prompt_assembly.messages;
-            let base_messages_len = messages.len();
+            let mut base_messages_len = messages.len();
             let routine_goal = if meta.prompt.trim().is_empty() {
                 meta.title.clone()
             } else {
@@ -4778,7 +4779,7 @@ impl HubBotEngine {
                 if let Some(outcome) = compact_messages_for_token_budget(
                     &llm,
                     &mut messages,
-                    base_messages_len,
+                    &mut base_messages_len,
                     &compaction_config,
                     &cancellation,
                     &self.pool,
@@ -4804,7 +4805,7 @@ impl HubBotEngine {
                 let round_completion = complete_tool_round_with_overflow_retry(
                     &llm,
                     &mut messages,
-                    base_messages_len,
+                    &mut base_messages_len,
                     &routine_tools,
                     &cancellation,
                     "routine-tool-round",
@@ -5950,7 +5951,7 @@ impl HubBotEngine {
             if let Some(outcome) = compact_messages_for_token_budget(
                 &llm,
                 &mut messages,
-                base_messages_len,
+                &mut base_messages_len,
                 &compaction_config,
                 &cancellation,
                 &self.pool,
@@ -6061,6 +6062,7 @@ impl HubBotEngine {
                     _ => None,
                 };
                 *context = self.refresh_context_for_handoff(request, context).await;
+                context.recent_messages.clear();
                 peers = parse_peer_infos(&context.peers);
                 brain_redactor = secret_redactor_for_config(&context.config);
                 user_tz = context
@@ -6106,7 +6108,7 @@ impl HubBotEngine {
             let round_completion = complete_tool_round_with_overflow_retry(
                 &llm,
                 &mut messages,
-                base_messages_len,
+                &mut base_messages_len,
                 &active_tools,
                 &cancellation,
                 "foreground-tool-round",
@@ -7906,7 +7908,7 @@ async fn run_background_job_inner(
         if let Some(outcome) = compact_messages_for_token_budget(
             &llm,
             &mut messages,
-            base_messages_len,
+            &mut base_messages_len,
             &compaction_config,
             &cancellation,
             &runtime.pool,
@@ -8025,11 +8027,19 @@ async fn run_background_job_inner(
                     Some(&job),
                 )
                 .with_compaction_stats(prior_stats);
+            let steering_carryover = if steering_notes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    "\n\n[인계 경계에서 보존된 작업 중 추가 지시]\n{}",
+                    steering_notes.join("\n")
+                )
+            };
             let handoff_user_message = format!(
                 "백그라운드 작업 #{} 자동 인계
 
-{}",
-                job.id, packet_markdown
+{}{}",
+                job.id, packet_markdown, steering_carryover
             );
             let prompt_assembly = prompt_engine.assemble_checkpoint_prompt(
                 &prompt_context,
@@ -8061,7 +8071,7 @@ async fn run_background_job_inner(
         let round_completion = match complete_tool_round_with_overflow_retry(
             &llm,
             &mut messages,
-            base_messages_len,
+            &mut base_messages_len,
             &tools,
             &cancellation,
             "background-tool-round",
@@ -19258,4 +19268,6 @@ mod tests {
         assert!(response.ok, "{response:?}");
         assert_eq!(response.text, FOREGROUND_SILENT_REPLY_FALLBACK);
     }
+
+    include!("engine_handoff_tests.rs");
 }
