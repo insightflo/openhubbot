@@ -280,6 +280,49 @@ export interface MemoryDeliveryFilterOptions {
   targetPeer?: MemoryTargetPeer | null;
 }
 
+export interface HubBotSeedDefaultGuidelinesOptions {
+  /**
+   * v5 → v6 startup migration mode: every v5 default existed once, so a missing
+   * `default:<id>` row means the operator deliberately deleted it and startup
+   * must not resurrect it. The explicit on-demand restore endpoint leaves this
+   * false and may recreate missing rows.
+   */
+  preserveMissingV5Defaults?: boolean;
+}
+
+export interface HubBotSeedDefaultGuidelinesResult {
+  created: SharedMemoryCard[];
+  updated: SharedMemoryCard[];
+  skipped: number;
+  memories: SharedMemoryCard[];
+}
+
+/**
+ * Rule text of the previous v5 built-in catalog. The live v6 catalog cannot be
+ * used to detect user edits during migration, so this immutable snapshot is the
+ * comparison baseline required by the v5 → v6 upgrade contract.
+ */
+const HUBBOT_V5_DEFAULT_GUIDELINE_RULES: Readonly<Record<string, string>> = {
+  "status-first": "요청을 받으면 먼저 연결된 봇·진행 중 업무·승인 대기 현황을 확인하고 핵심 상태를 1~2문장으로 요약한 뒤 실행한다.",
+  "balanced-delegation": "작업이 몰린 봇보다 유휴 상태이면서 역할에 맞는 봇에 우선 배정하고, 위임 시 목표·범위·완료 검증 기준을 함께 명시한다.",
+  "verify-before-alert": "경보를 올리기 전에 반드시 해당 방의 최근 메시지를 먼저 읽어 실제 상황을 확인한다. 오탐으로 판명되면 사용자를 반복해서 괴롭히지 말고 suppress_false_positive로 억제 규칙을 등록한다.",
+  "single-chat-room": "대화는 direct:hubbot 한 곳에서 유지하고 task:* 업무방으로 자동 분리하지 않는다. 오래 걸리거나 병렬인 작업은 start_background_job으로 위임한다.",
+  "dossier-provenance": "프로젝트·방 상태는 upsert_dossier로 최신 브리프를 유지하되, 사용자에게는 '도시에·scope' 같은 내부 용어나 #메시지ID를 남발하지 않고 출처 확인 요청이나 분쟁 검증 시에만 최소 표기한다.",
+  "self-audit-first": "운영 드리프트가 의심되면 먼저 ops_self_audit로 허브 상태를 점검하고 update_hub_settings로 설정을 정돈한다.",
+  "approval-gate": "삭제·배포·외부 전송·설정 덮어쓰기 등 되돌리기 어려운 변경은 실행 전에 반드시 사용자 승인을 요청하며 영향 범위와 대안을 간결히 제시한다.",
+  "stall-recovery": "봇 응답 지연·정체·오프라인이 감지되면 맹목적 재시도 대신 원인을 먼저 진단하고 복구 방법 또는 대체 봇 전환안을 제시한다.",
+  "concise-ops-memory": "보고는 핵심 결론·변경 사항·남은 액션 순으로 간결히 작성하고, 반복되는 운영 이슈는 검증된 근거와 함께 공유 운영 규칙으로 기록한다.",
+  "host_vs_agent_separation": "openbot-host 등 서버·실행 환경 호스트는 상태 모니터링·복구 대상일 뿐 업무 배정·유휴 추천 대상에서 제외하고, 실제 에이전트 봇에만 업무를 배정한다.",
+  "display_name_only": "봇을 안내할 때 내부 ID나 *-agent-<uuid> 코드 대신 등록된 표시 이름(display_name)으로 말하고, 필요 시 소속 호스트만 괄호로 보조 표기한다.",
+  "room_evidence_first": "봇의 진행 여부·산출물·막힘을 판단하기 전에 업무 목록만 보지 말고 관련 그룹방·업무방·봇 1:1방의 최근 메시지(list_rooms·read_room_messages·search_messages)를 먼저 확인해 실제 진행 흔적을 정확히 파악한다.",
+  "scheduled_routine_ownership": "주기적 감시·정기 브리핑·지속 추진 요청은 정적 메모에만 두지 말고 예약 루틴(create_routine)으로 등록해 스스로 깨어나 점검하며, 변경·막힘·마감 임박 시에만 간결히 보고한다.",
+  "proactive_fleet_and_decision_loop": "구버전 호스트·오프라인·폭주 봇은 인프라 감사(fleet_health_audit)로 먼저 확인해 업데이트·중단·재연결을 제안하고, 봇 보고에 사람 결정이 필요하면 승인·결정 카드(create_decision_card)로 수거해 결정 즉시 해당 봇과 방에 회신한다.",
+  "executive_time_and_tone": "모든 날짜·시각과 '오늘/내일'은 사용자 설정 시간대(current_time) 기준으로 환산하고, 도시에·scope·폐루프·probe 같은 내부 개발 용어 대신 자연스러운 비서 한국어로 마감 임박과 추천안을 먼저 보고한다.",
+  "secretary_action_boundary": "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 봇 무응답 확인·보고 독촉·자체 점검은 비서가 맡아 처리하거나 제안한다. 조회·브리핑 요청 중 임의로 발신 확인 카드를 띄우지 않는다.",
+  "cross-room-read-scope": "미참여 그룹·업무방과 타 봇 1:1방(direct:<봇>)은 list_rooms(kind=direct)·read_room_messages·search_messages로 근거 확인용 읽기 전용 조회만 하고, 원문 인용·타 방 전달을 최소화하며 요청 없이 타 봇 방에 발신하지 않는다.",
+  "intake-and-delayed-checkpoints": "요청 접수 시 결론·담당 봇·구체 동작·제약·다음 보고 조건을 1~2문장 ~해요체로 답하고, 확인/미확인 근거를 구분하며 모호하면 질문 1개만 묻는다(직접 [선택지] 금지). 장기 작업은 '아직 진행·대기 대상·알림 트리거·다음 확인 시각'을 상태 변화 시 1회 보고하고, 막힘은 '⚠️ 막힘: 원인 / 필요한 조치 / 재개 조건'으로 보고·해소 시 정정한다(음성 통화 땐 템플릿 없이 1~3문장 구어체).",
+};
+
 export interface SharedMemoryInput {
   title: string;
   rule: string;
@@ -661,6 +704,9 @@ const HUBBOT_INTERNAL_MEMORY_TAGS: ReadonlySet<string> = new Set([
   "자율처리",
   "확인질문금지",
   "hubbot-internal",
+  "executive",
+  "chief-of-staff",
+  "비서실장",
 ]);
 
 const HUBBOT_INTERNAL_MEMORY_PHRASES: readonly string[] = [
@@ -670,6 +716,11 @@ const HUBBOT_INTERNAL_MEMORY_PHRASES: readonly string[] = [
   "매시간 일정표 확인",
   "일정·루틴 처리 시",
   "CEO 일정표 중심 운영",
+  "비서실장",
+  "허브봇 보고",
+  "허브봇 응답",
+  "허브봇 내부",
+  "대표님께 보고",
 ];
 
 export function isMemoryEligibleForPeerDelivery(
@@ -1496,37 +1547,74 @@ export class HubBotOps {
 
   /**
    * Idempotently seeds the built-in public operating guidelines as shared canon
-   * memories.
+   * memories and performs the v5 → v6 in-place catalog migration.
    *
-   * Deduplication is two-sided so an upgrade can never duplicate a rule that a
-   * previous release already seeded (those rows carry no `default:<id>` tag):
-   *  - the `default:<id>` marker tag is already present, OR
-   *  - an existing memory already has the same (case-insensitive) title.
-   * User-created memories are never modified, overwritten or deleted.
+   * Existing default rows are matched by marker tag, current title, or exact v5
+   * rule text. A default row counts as untouched when `updated_at ===
+   * created_at` OR its rule still exactly matches the immutable v5 baseline;
+   * only those rows have title/rule/tags updated in place. Row `id`, `active`
+   * and every operator-edited or user-created memory are preserved. The manual
+   * legacy `default:long-task-isolation` row is never modified.
    */
   seedDefaultGuidelines(
     guidelines: readonly HubBotDefaultGuideline[],
-  ): { created: SharedMemoryCard[]; skipped: number; memories: SharedMemoryCard[] } {
+    options: HubBotSeedDefaultGuidelinesOptions = {},
+  ): HubBotSeedDefaultGuidelinesResult {
     const existing = this.listMemories(false);
     const existingTitles = new Set(
       existing.map((memory) => memory.title.trim().toLowerCase()).filter(Boolean),
     );
-    const existingTags = new Set(existing.flatMap((memory) => memory.tags));
+    const existingTags = new Set(
+      existing.flatMap((memory) => memory.tags.map((tag) => tag.trim().toLowerCase()).filter(Boolean)),
+    );
+    const consumedMemoryIds = new Set<number>();
     const created: SharedMemoryCard[] = [];
+    const updated: SharedMemoryCard[] = [];
     let skipped = 0;
+
     for (const guideline of guidelines) {
       const key = guideline.title.trim().toLowerCase();
-      const marker = `default:${guideline.id}`;
-      if (!key || existingTitles.has(key) || existingTags.has(marker)) {
+      const marker = `default:${guideline.id}`.toLowerCase();
+      const priorRule = HUBBOT_V5_DEFAULT_GUIDELINE_RULES[guideline.id] ?? "";
+      const desiredTags = Array.from(new Set([...guideline.tags, `default:${guideline.id}`])).slice(0, 12);
+      const candidates = existing.filter((memory) => {
+        if (consumedMemoryIds.has(memory.id)) return false;
+        const memoryTags = memory.tags.map((tag) => tag.trim().toLowerCase());
+        if (memoryTags.includes(marker)) return true;
+        if (memory.title.trim().toLowerCase() === key) return true;
+        return Boolean(priorRule) && memory.rule.trim() === priorRule.trim();
+      });
+      for (const memory of candidates) consumedMemoryIds.add(memory.id);
+
+      for (const memory of candidates) {
+        if ((memory.source_bot ?? "").trim().toLowerCase() !== "hubbot-default") continue;
+        if (memory.tags.some((tag) => tag.trim().toLowerCase() === "default:long-task-isolation")) continue;
+        const untouched = memory.updated_at === memory.created_at
+          || (Boolean(priorRule) && memory.rule.trim() === priorRule.trim());
+        if (!untouched) continue;
+        const alreadyCurrent = memory.title === guideline.title
+          && memory.rule === guideline.rule
+          && JSON.stringify(memory.tags) === JSON.stringify(desiredTags);
+        if (alreadyCurrent) continue;
+        const now = Date.now();
+        this.db.run(
+          "UPDATE hubbot_memories SET title = ?, rule = ?, tags_json = ?, updated_at = ? WHERE id = ?",
+          [guideline.title, guideline.rule, JSON.stringify(desiredTags), now, memory.id],
+        );
+        const row = this.db.query("SELECT * FROM hubbot_memories WHERE id = ?").get(memory.id) as Record<string, unknown> | null;
+        if (row) updated.push(this.rowToMemory(row));
+      }
+
+      const alreadyPresent = candidates.length > 0 || existingTitles.has(key) || existingTags.has(marker);
+      if (!key || alreadyPresent || options.preserveMissingV5Defaults === true) {
         skipped += 1;
         continue;
       }
-      const tags = Array.from(new Set([...guideline.tags, marker])).slice(0, 12);
       const memory = this.createMemory({
         title: guideline.title,
         rule: guideline.rule,
         scope: "global",
-        tags,
+        tags: desiredTags,
         source_bot: "hubbot-default",
         active: true,
         kind: "canon",
@@ -1534,10 +1622,10 @@ export class HubBotOps {
         verified: true,
       });
       existingTitles.add(key);
-      for (const tag of tags) existingTags.add(tag);
+      for (const tag of desiredTags) existingTags.add(tag.trim().toLowerCase());
       created.push(memory);
     }
-    return { created, skipped, memories: this.listMemories(false) };
+    return { created, updated, skipped, memories: this.listMemories(false) };
   }
 
   injectIntoText(text: string, targetPeer?: MemoryTargetPeer | null): string {

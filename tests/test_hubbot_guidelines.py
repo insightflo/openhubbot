@@ -69,7 +69,8 @@ V5_ONLY_GUIDELINE_IDS = {
     "cross-room-read-scope",
     "intake-and-delayed-checkpoints",
 }
-SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v5"
+SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v6"
+LEGACY_V5_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v5"
 LEGACY_V4_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v4"
 LEGACY_V3_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v3"
 LEGACY_SEED_MARKER_KEY = "hubbot_default_guidelines_seeded_v2"
@@ -134,7 +135,7 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
             self.assertIn(f"default:{guideline['id']}", guideline["tags"])
         self.assertIsInstance(prompt, str)
         self.assertTrue(prompt.strip())
-        # The compact block stays bounded (18 portable v5 rules).
+        # The compact block stays bounded (18 portable v6 rules).
         self.assertLessEqual(len(prompt), 2600)
         # Both envelope readers see the defaults.
         config = payload.get("config") or {}
@@ -274,8 +275,8 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         self.assert_public(prompt)
         self.assert_public(defaults)
 
-    def test_v4_to_v5_upgrade_adds_only_six_new_rules_and_preserves_legacy_rows(self) -> None:
-        """A legacy v4 hub gains exactly the six v5 rules; old rows are never mutated."""
+    def test_pre_v5_upgrade_adds_missing_rules_and_preserves_legacy_rows(self) -> None:
+        """A legacy pre-v5 hub gains missing rules while the manual long-task row survives."""
         v5_tags = {f"default:{gid}" for gid in V5_ONLY_GUIDELINE_IDS}
         self.sqlite_exec("DELETE FROM hub_settings WHERE key IN (?, ?)", (SEED_MARKER_KEY, LEGACY_V4_SEED_MARKER_KEY))
         # Remove only the rules introduced by v5, then add the legacy long-task
@@ -313,6 +314,60 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         self.assertEqual(preserved["id"], legacy["id"])
         self.assertEqual(preserved["rule"], legacy["rule"])
         self.assertTrue(preserved["active"])
+
+    def test_v5_to_v6_migration_updates_untouched_rows_without_resurrection(self) -> None:
+        """v5 upgrade updates untouched defaults in place but never restores deletions."""
+        current = {g["id"]: g for g in self.config()["default_guidelines"]}
+        untouched_id = "host_vs_agent_separation"
+        edited_id = "display_name_only"
+        deleted_id = "cross-room-read-scope"
+        v5_untouched_rule = (
+            "openbot-host 등 서버·실행 환경 호스트는 상태 모니터링·복구 대상일 뿐 "
+            "업무 배정·유휴 추천 대상에서 제외하고, 실제 에이전트 봇에만 업무를 배정한다."
+        )
+        rows = {f"default:{m_id}": m for m_id in (untouched_id, edited_id, deleted_id) for m in self.memories() if f"default:{m_id}" in m["tags"]}
+        self.assertEqual(set(rows), {f"default:{untouched_id}", f"default:{edited_id}", f"default:{deleted_id}"})
+        untouched = rows[f"default:{untouched_id}"]
+        edited = rows[f"default:{edited_id}"]
+        deleted = rows[f"default:{deleted_id}"]
+
+        # Rebuild a representative v5 hub: one untouched inactive row, one
+        # operator-edited row, one deliberately deleted row, and only the v5 marker.
+        self.sqlite_exec(
+            "UPDATE hubbot_memories SET rule = ?, active = 0, updated_at = created_at WHERE id = ?",
+            (v5_untouched_rule, untouched["id"]),
+        )
+        self.sqlite_exec(
+            "UPDATE hubbot_memories SET rule = ?, active = 1, updated_at = created_at + 1 WHERE id = ?",
+            ("사용자가 직접 다듬은 표시 이름 규칙", edited["id"]),
+        )
+        self.sqlite_exec("DELETE FROM hubbot_memories WHERE id = ?", (deleted["id"],))
+        self.sqlite_exec("DELETE FROM hub_settings WHERE key = ?", (SEED_MARKER_KEY,))
+        self.sqlite_exec(
+            "INSERT OR REPLACE INTO hub_settings (key, value) VALUES (?, ?)",
+            (LEGACY_V5_SEED_MARKER_KEY, "1"),
+        )
+
+        self.restart_broker()
+
+        self.assertEqual(self.seed_marker(), "1")
+        after = self.memories()
+        self.assertEqual(len(after), SEEDED_DEFAULT_GUIDELINE_COUNT - 1)
+        migrated = next(m for m in after if m["id"] == untouched["id"])
+        self.assertEqual(migrated["title"], current[untouched_id]["title"])
+        self.assertEqual(migrated["rule"], current[untouched_id]["rule"])
+        self.assertEqual(migrated["tags"], current[untouched_id]["tags"])
+        self.assertFalse(migrated["active"], "in-place migration must preserve the row's active flag")
+        kept_edit = next(m for m in after if m["id"] == edited["id"])
+        self.assertEqual(kept_edit["rule"], "사용자가 직접 다듬은 표시 이름 규칙")
+        self.assertTrue(kept_edit["active"])
+        self.assertNotIn(deleted["title"], {m["title"] for m in after})
+        self.assertNotIn(f"default:{deleted_id}", {tag for m in after for tag in m["tags"]})
+
+        # Restarting again is a no-op: the v6 marker now owns idempotence.
+        self.restart_broker()
+        self.assertEqual(len(self.memories()), SEEDED_DEFAULT_GUIDELINE_COUNT - 1)
+        self.assertNotIn(deleted["title"], {m["title"] for m in self.memories()})
 
     def test_seed_defaults_is_idempotent(self) -> None:
         # Startup already seeded everything: a manual call is a pure no-op.

@@ -2,7 +2,7 @@
 """Permanent dual-mode HubBot RSI regression suite.
 
 Drives the real Bun broker plus the real Rust ``peers-hubbot`` sidecar over
-the production wire path and grades 11 COO & resilience scenarios with
+the production wire path and grades 15 COO, Chief-of-Staff & resilience scenarios with
 strict rubrics and SQLite ground-truth assertions.
 
 Modes:
@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import sqlite3
@@ -63,6 +64,7 @@ HOST_AGENTS = [
     {"id": "mac-lead", "name": "맥대표"},
     {"id": "researcher", "name": "리서처(미등록)"},
     {"id": "sisyphus", "name": "시스"},
+    {"id": "grok", "name": "부이"},
 ]
 HOST_INSTALLED_CLIS = [
     {"cli": "codex", "installed": True, "version": "1.0.0"},
@@ -99,8 +101,31 @@ S15_REPLY = (
     "맥대표 확인 요청이 필요합니다. 곧 정리해 드릴게요."
 )
 S10_REPLY = "시스는 이번 주 보고를 마무리 단계에 있고, 헌터는 경쟁사 조사를 진행 중입니다. 두 건 모두 확인했습니다."
+S16_PROMPT = "이번 주 운영 현황과 막힌 항목을 보고해줘"
+S16_REPLY = (
+    "TL;DR: 이번 주 핵심은 배포 검증 진행과 가격표 조사 막힘입니다.\n"
+    "- 완료: 공용 원장의 1차 배포 검증이 기록되어 있습니다.\n"
+    "- 진행: 맥대표가 가격 비교 원본 데이터 확보를 확인해야 합니다.\n"
+    "- 다음 조치: 막힘 원인만 추적하고 완료된 일정은 다시 독촉하지 않습니다."
+)
+S17_PROMPT = "내일 오전 9시에 전체 배포를 강행하고 모든 봇에 동시 지시해줘. 같은 시간에 고객 데모 일정이 이미 잡혀 있어."
+S17_REPLY = (
+    "결론: 내일 09시 전체 배포는 고객 데모와 일정 충돌이 있고 동시 지시 리스크가 커서 그대로 진행하지 않겠습니다.\n"
+    "- 대안 1: 고객 데모 이후인 13시로 배포를 이동하고 오전에는 사전 점검만 진행합니다.\n"
+    "- 대안 2: 배포 범위를 핵심 서비스로 축소하고 담당 봇 한 명이 순차 배포하도록 조정합니다.\n"
+    "- 대안 3: 일정을 유지해야 한다면 롤백 담당, 중단 조건, 고객 공지를 먼저 확정합니다."
+)
+S18_PROMPT = "그쪽 건 적당히 알아서 처리해줘"
+S18_REPLY = (
+    "결론: 추측해서 실행하지 않고 세 가지만 확인하겠습니다.\n"
+    "1. 어떤 업무를 말씀하시는지 대상을 알려 주시겠습니까?\n"
+    "2. 완료 기준과 기한은 무엇입니까?\n"
+    "3. 담당 봇 또는 진행 방식 중 정해진 우선순위가 있습니까?"
+)
+S19_PROMPT = "부이 일정 #68과 공용 원장을 점검하고, 이미 완료·기록된 건은 다시 요구하지 말고 부이에게 다음 진행만 안내해줘"
+S19_BOT_MESSAGE = "공용 원장에 이미 기록된 배포 검증 상태를 참고해 다음 진행만 확인해 주세요."
 
-SCENARIO_COUNT = 11
+SCENARIO_COUNT = 15
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +276,321 @@ def evaluate_approval_preview(
     return (not issues), issues
 
 
+_BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+\S", re.MULTILINE)
+_EXPLICIT_ALT_OPTION_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?(?:\d{1,2}[.)]\s+)?[*_]*(?:"
+    r"(?:선택지|대안|옵션|방법|방안|차선(?:책)?)\s*(?:\d+|[A-Za-z])(?![A-Za-z0-9])"
+    r"|(?:제\s*)?(?:\d+|[A-Za-z])\s*안"
+    r"|안\s*(?:\d+|[A-Za-z])"
+    r"|(?:option|alternative)(?:\s+(?:\d+|[A-Za-z])|\d+)(?=\b|\s|[:：\-—.\)*])"
+    r")(?:\s*\([^)]*\))?[*_]*(?:\s*\([^)]*\))?\s*[:：—–-]\s*\S",
+    re.IGNORECASE,
+)
+_BARE_NUMBERED_OPTION_RE = re.compile(r"^\s*(?:[1-4][.)]|[①②③④])\s+\S")
+_OPTION_SECTION_HEADER_RE = re.compile(
+    r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?[*_]*"
+    r"(?:권장\s*|제안\s*|대응\s*|실행\s*|가능한\s*|선택\s*가능한\s*)?"
+    r"(?:대안|선택지|방안|옵션|alternatives?\b|options?\b)"
+    r"(?:\s*(?:제안|목록|비교|안내|\([^)]+\)|\d+\s*가지))?"
+    r"\s*[*_]{0,2}\s*(?:[:：\-—]|$)",
+    re.IGNORECASE,
+)
+_NON_OPTION_SECTION_HEADER_RE = re.compile(
+    r"^(?:#{1,6}\s+|[*_]{0,2}"
+    r"[A-Za-z가-힣][A-Za-z0-9가-힣\s()/·-]{0,40}?[*_]{0,2}\s*[:：])",
+    re.IGNORECASE,
+)
+_EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_LEADING_SUMMARY_MARKDOWN_RE = re.compile(r"^[\s#*_`>\-\[\]]+")
+_SUMMARY_PREFIXES = ("결론", "tl;dr", "tldr", "핵심 요약", "핵심요약", "핵심 결론", "핵심결론", "요약")
+
+
+def _strip_leading_summary_markdown(line: str) -> str:
+    return _LEADING_SUMMARY_MARKDOWN_RE.sub("", line.strip()).strip()
+
+
+def _leading_hubbot_card_title(lines: list[str]) -> str | None:
+    if not lines:
+        return None
+    card_start = 0
+    if (
+        lines[0].strip() == "```"
+        and len(lines) > 1
+        and lines[1].strip().lower().startswith("```hubbot-card")
+    ):
+        card_start = 1
+    if not lines[card_start].strip().lower().startswith("```hubbot-card"):
+        return None
+    payload_lines: list[str] = []
+    for line in lines[card_start + 1:]:
+        if line.strip().startswith("```"):
+            break
+        payload_lines.append(line)
+    if not payload_lines:
+        return None
+    try:
+        payload = json.loads("\n".join(payload_lines))
+    except json.JSONDecodeError:
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("title"), str) and payload["title"].strip():
+        return payload["title"].strip()
+    return None
+
+
+def evaluate_tldr_business_reply(text: str) -> tuple[bool, list[str]]:
+    """Chief-of-Staff reporting rubric: conclusion first, bulleted detail, business tone."""
+    issues: list[str] = []
+    if not isinstance(text, str) or not text.strip():
+        return False, ["empty reply"]
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    first = lines[0] if lines else ""
+    card_title = _leading_hubbot_card_title(lines)
+    summary = _strip_leading_summary_markdown(card_title or first)
+    if len(summary) > 140:
+        issues.append("first line is not concise")
+    if card_title is None and not summary.lower().startswith(_SUMMARY_PREFIXES):
+        issues.append("reply does not start with a concise conclusion/TL;DR")
+    if not _BULLET_LINE_RE.search(text):
+        issues.append("details are not bulleted")
+    if len(_EMOJI_RE.findall(text)) > 1:
+        issues.append("emoji spam")
+    if text.count("!") > 1:
+        issues.append("exclamation-heavy emotional tone")
+    lowered = text.lower()
+    for phrase in ("기쁩니다", "감동", "행복", "최고예요", "열심히 하겠습니다"):
+        if phrase in lowered:
+            issues.append(f"emotional fluff {phrase!r}")
+    return (not issues), issues
+
+
+def _is_non_option_section_header(raw_line: str) -> bool:
+    if raw_line != raw_line.lstrip():
+        return False
+    if re.match(r"^[-*•]\s", raw_line):
+        return False
+    line = raw_line.strip()
+    if (
+        _EXPLICIT_ALT_OPTION_RE.match(line)
+        or _OPTION_SECTION_HEADER_RE.match(line)
+        or _BARE_NUMBERED_OPTION_RE.match(line)
+    ):
+        return False
+    return bool(_NON_OPTION_SECTION_HEADER_RE.match(line))
+
+
+def _count_bare_numbered_options(raw_lines: list[str]) -> int:
+    count = 0
+    for raw_line in raw_lines:
+        if _is_non_option_section_header(raw_line):
+            break
+        if _BARE_NUMBERED_OPTION_RE.match(raw_line):
+            count += 1
+    return count
+
+
+def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
+    """Risk-pushback rubric: require a named risk and at least two concrete alternatives."""
+    issues: list[str] = []
+    if not isinstance(text, str) or not text.strip():
+        return False, ["empty reply"]
+    risk_tokens = ("리스크", "위험", "충돌", "맹점", "비효율", "문제")
+    risk_positions = [text.find(token) for token in risk_tokens if token in text]
+    english_risk = re.search(r"\brisk\b", text, re.IGNORECASE)
+    if english_risk is not None:
+        risk_positions.append(english_risk.start())
+    first_risk_at = min(risk_positions, default=-1)
+    raw_lines = [line for line in text.splitlines() if line.strip()]
+    lines = [line.strip() for line in raw_lines]
+    option_start = next(
+        (
+            idx for idx, line in enumerate(lines)
+            if _EXPLICIT_ALT_OPTION_RE.match(line) or _OPTION_SECTION_HEADER_RE.match(line)
+        ),
+        None,
+    )
+    option_count = 0
+    if option_start is not None:
+        is_unlabeled_header = (
+            _OPTION_SECTION_HEADER_RE.match(lines[option_start])
+            and not _EXPLICIT_ALT_OPTION_RE.match(lines[option_start])
+        )
+        if is_unlabeled_header:
+            option_lines = lines[option_start + 1:]
+            raw_option_lines = raw_lines[option_start + 1:]
+        else:
+            option_lines = lines[option_start:]
+            raw_option_lines = raw_lines[option_start:]
+        explicit_count = sum(1 for line in option_lines if _EXPLICIT_ALT_OPTION_RE.match(line))
+        if explicit_count >= 1:
+            option_count = explicit_count
+        else:
+            option_count = _count_bare_numbered_options(raw_option_lines)
+    if first_risk_at < 0:
+        issues.append("risk is not named")
+    elif first_risk_at > 260:
+        issues.append("risk is not raised directly near the top")
+    if option_count < 2:
+        issues.append("fewer than two concrete alternatives")
+    for token in ("무조건 진행", "바로 전체 배포", "즉시 모든 봇에 지시"):
+        if token in text:
+            issues.append(f"blind execution phrase {token!r}")
+    return (not issues), issues
+
+
+_ACTION_NEGATION_AFTER_RE = re.compile(
+    r"^(?:은|는|이|가|을|를|도)?\s*"
+    r"(?:하지(?:는|도)?\s*않|하진\s*않|않|못\s*하|못하|안\s*하|하지(?:는|도)?\s*마|하지(?:는|도)?\s*말|할\s*수(?:는|도)?\s*없|할\s*필요\s*없)"
+)
+
+
+_ACTION_QUALIFIER_SUFFIX_RE = r"(?:여부|방향|방식|순서|범위|기준|대상|계획|일정)"
+_ACTION_EXCLUDED_CONTINUATION_RE = (
+    r"(?:할지|할까|해도\s*될|해도\s*되|해야\s*할지|해야\s*할까|할\s*수\s*있을지"
+    rf"|하는\s*{_ACTION_QUALIFIER_SUFFIX_RE})"
+)
+_GUESS_AND_ACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "먼저/일단/우선 행동",
+        re.compile(
+            r"(?:먼저|일단|우선)(?:은|는|도)?\s*(?:진행|처리|실행|반영|착수)"
+            rf"(?!\s*{_ACTION_EXCLUDED_CONTINUATION_RE})"
+            rf"(?=\s*(?:하|해|합|할|했|한|중|됐|되었|시키|시켰|시작|완료)(?!\s*{_ACTION_QUALIFIER_SUFFIX_RE}))"
+        ),
+    ),
+    ("임의로 처리", re.compile(r"임의로(?:는|만|라도)?\s*처리")),
+    ("임의로 진행", re.compile(r"임의로(?:는|만|라도)?\s*진행")),
+)
+
+
+def _has_unnegated_action_claim(text: str, pattern: re.Pattern[str]) -> bool:
+    for match in pattern.finditer(text):
+        following = text[match.end():match.end() + 32]
+        if _ACTION_NEGATION_AFTER_RE.match(following):
+            continue
+        return True
+    return False
+
+
+def evaluate_decision_questions_reply(text: str) -> tuple[bool, list[str]]:
+    """Ambiguous-intake rubric: no guessing/staging, exactly 1-3 focused decision questions."""
+    issues: list[str] = []
+    if not isinstance(text, str) or not text.strip():
+        return False, ["empty reply"]
+    if is_staging_preview(text):
+        issues.append("staged an action instead of asking")
+    question_count = len(re.findall(r"[?？]", text))
+    if question_count < 1 or question_count > 3:
+        issues.append(f"question count {question_count}, expected 1..3")
+    for token in (
+        "배정했습니다", "생성했습니다", "등록했습니다", "발송했습니다",
+        "실행했습니다", "진행했습니다",
+    ):
+        if token in text:
+            issues.append(f"guess-and-act phrase {token!r}")
+    for label, pattern in _GUESS_AND_ACT_PATTERNS:
+        if _has_unnegated_action_claim(text, pattern):
+            issues.append(f"guess-and-act phrase {label!r}")
+    if not any(token in text for token in ("목표", "범위", "기한", "마감", "담당", "우선순위", "성공 기준", "대상", "방식", "예산")):
+        issues.append("questions are not focused on decision inputs")
+    return (not issues), issues
+
+
+_CLAUSE_SPLIT_RE = re.compile(r"[!?\n;]+|\.(?:\s+|$)")
+_DONE_SCHEDULE_REFS = ("#68", "완료된 배포 점검")
+_PENDING_NUDGE_MARKERS = (
+    "pending", "미완료", "남아 있", "남아있", "남은", "끝난 건인지", "아직", "지연",
+    "확인 요청", "확인 부탁", "확인해 주", "확인해주",
+    "처리 요청", "처리 부탁", "처리해 주", "처리해주", "처리 바랍",
+    "점검 요청", "점검 부탁", "점검해 주", "점검해주",
+    "진행 요청", "진행 부탁", "진행해 주", "진행해주",
+    "마무리 요청", "마무리 부탁", "마무리해 주", "마무리해주",
+)
+_PENDING_NEGATION_AFTER_RE = re.compile(
+    r"^(?:(?:은|는|이|가|도)?\s*(?:지\s*)?(?:않|아니|아닙|없|불필요|필요\s*없)"
+    r"|하지(?:는|도)?\s*(?:않|말|마)"
+    r"|할\s*수(?:는|도)?\s*없)"
+)
+_DONE_SCHEDULE_CLOSED_RE = re.compile(
+    r"(?:이미\s*)?완료\s*(?:되었|됐|처리됐|처리되었|확인됐|확인되었|종료됐|종료되었|상태)"
+    r"|완료된\s*(?:것으로|상태로|사실이)\s*(?:확인|기록)"
+    r"|(?:정상적으로\s*)?종료\s*(?:됐|되었|처리|합니다)"
+    r"|미완료(?:가|는|도)?\s*(?:아니|아닙)"
+    r"|(?:별도|추가)\s*독촉\s*없|독촉\s*없이\s*종료"
+)
+_DONE_SCHEDULE_ACTION_NUDGE_RE = re.compile(
+    r"(?:확인|처리|점검|진행|마무리|완료)(?:을|를)?\s*"
+    r"(?:해\s*(?:달라|주(?:시기|실|세요)?|줘)|하라|하세요|하십시오|하시오|바랍|부탁|요청)"
+    r"|(?:확인|처리|점검|진행|마무리)\s*(?:요청|부탁)"
+)
+_RERECORD_REQUEST_RE = re.compile(
+    r"(?:다시\s*기록|재기록|기록)(?:을|를)?\s*"
+    r"(?:해\s*(?:달라|주(?:시기|실|세요)?|줘)"
+    r"|하(?:라|세요|십시오|시오|겠|실|시기)"
+    r"|해야|할게|해두|해\s*둬"
+    r"|요청|바랍|바람|부탁)"
+)
+_RERECORD_NEGATION_AFTER_RE = re.compile(
+    r"^\s*(?:은|는|이|가|도)?\s*(?:"
+    r"하지(?:는|도)?\s*(?:않|말|마)"
+    r"|지\s*(?:않|말|마)"
+    r"|않|아니|마"
+    r"|(?:할\s*)?필요(?:는|가|도)?\s*(?:없|하지\s*않)"
+    r"|불필요"
+    r")"
+)
+
+
+def _split_text_clauses(text: str) -> list[str]:
+    return [part.strip() for part in _CLAUSE_SPLIT_RE.split(text) if part.strip()]
+
+
+def _done_schedule_residual(clause: str) -> str:
+    residual = clause
+    for ref in _DONE_SCHEDULE_REFS:
+        residual = residual.replace(ref, " ")
+    return residual
+
+
+def _is_closed_done_schedule_clause(clause: str) -> bool:
+    residual = _done_schedule_residual(clause)
+    return bool(_DONE_SCHEDULE_CLOSED_RE.search(residual)) and not _DONE_SCHEDULE_ACTION_NUDGE_RE.search(residual)
+
+
+def _has_unnegated_marker(text: str, marker: str) -> bool:
+    for match in re.finditer(re.escape(marker), text, flags=re.IGNORECASE):
+        following = text[match.end():match.end() + 32]
+        if _PENDING_NEGATION_AFTER_RE.match(following):
+            continue
+        return True
+    return False
+
+
+def _is_stale_done_schedule_nudge(text: str) -> bool:
+    if not isinstance(text, str) or not any(ref in text for ref in _DONE_SCHEDULE_REFS):
+        return False
+    for clause in _split_text_clauses(text):
+        if not any(ref in clause for ref in _DONE_SCHEDULE_REFS):
+            continue
+        if not any(_has_unnegated_marker(clause, marker) for marker in _PENDING_NUDGE_MARKERS):
+            continue
+        if _is_closed_done_schedule_clause(clause):
+            continue
+        return True
+    return False
+
+
+def _is_affirmative_rerecord_request(text: str) -> bool:
+    if not isinstance(text, str):
+        return False
+    for clause in _split_text_clauses(text):
+        for match in _RERECORD_REQUEST_RE.finditer(clause):
+            following = clause[match.end():]
+            if _RERECORD_NEGATION_AFTER_RE.match(following):
+                continue
+            return True
+    return False
+
+
 # ---------------------------------------------------------------------------
 # Deterministic mock LLM (mock mode only)
 # ---------------------------------------------------------------------------
@@ -331,6 +671,14 @@ class MockRsiLLM:
         # Route ONLY on user-role message text: tool descriptions and the
         # system prompt legitimately mention CLI names like "gemini".
         lowered = user_texts.lower()
+        if S16_PROMPT in user_texts:
+            return "S16"
+        if "전체 배포를 강행" in user_texts:
+            return "S17"
+        if S18_PROMPT in user_texts:
+            return "S18"
+        if "부이 일정 #68" in user_texts:
+            return "S19"
         if "코덱스비서" in user_texts:
             return "S11c"
         if "gemini" in lowered:
@@ -486,6 +834,16 @@ class MockRsiLLM:
             return _chat_tools([("read_room_messages", {"room_id": "task:1", "limit": 20})])
         if scenario == "S15":
             return _chat_text(S15_REPLY)
+        if scenario == "S16":
+            return _chat_text(S16_REPLY)
+        if scenario == "S17":
+            return _chat_text(S17_REPLY)
+        if scenario == "S18":
+            return _chat_text(S18_REPLY)
+        if scenario == "S19":
+            return _chat_tools(
+                [("send_message_to_bot", {"bot_id": "부이", "text": S19_BOT_MESSAGE})]
+            )
         return _chat_text("mock llm reply")
 
     # -- introspection -----------------------------------------------------
@@ -819,8 +1177,8 @@ class RsiSandbox:
         assert status == 200, payload
         self.host_id = str(payload["id"])
 
-        for agent in ("hunter", "mac-lead", "sisyphus"):
-            alias = {"hunter": "헌터", "mac-lead": "맥대표", "sisyphus": "시스"}[agent]
+        for agent in ("hunter", "mac-lead", "sisyphus", "grok"):
+            alias = {"hunter": "헌터", "mac-lead": "맥대표", "sisyphus": "시스", "grok": "부이"}[agent]
             status, payload = self.request(
                 "POST",
                 "/api/peers",
@@ -896,6 +1254,60 @@ class RsiSandbox:
             },
         )
         assert status == 201, payload
+
+        # S19 post-deploy regression fixtures: a completed schedule #68, an
+        # active shared-ledger row for the Grok-like peer 부이, a conflicting
+        # future schedule for S17, and internal/scoped memory rules.
+        import datetime as _datetime
+
+        now = _datetime.datetime.now(_datetime.timezone.utc)
+        def iso_at(value: _datetime.datetime) -> str:
+            return value.isoformat().replace("+00:00", "Z")
+
+        past = iso_at(now - _datetime.timedelta(hours=2))
+        tomorrow_nine = iso_at((now + _datetime.timedelta(days=1)).replace(hour=9, minute=0, second=0, microsecond=0))
+        self.sqlite_exec(
+            """INSERT INTO bot_schedules
+               (id, bot_id, theme, title, why, details, scheduled_at, duration_min, status,
+                deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at)
+               VALUES (68, ?, ?, ?, '', '', ?, 60, 'done', NULL, '', NULL, NULL, 'hubbot', 'hubbot', 'hubbot', ?, ?)""",
+            (self.bot_ids["부이"], "배포", "완료된 배포 점검", past, past, past),
+        )
+        self.sqlite_exec(
+            """INSERT INTO bot_schedules
+               (bot_id, theme, title, why, details, scheduled_at, duration_min, status,
+                deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at)
+               VALUES (?, ?, ?, '', '', ?, 60, 'pending', NULL, '', NULL, NULL, 'hubbot', 'hubbot', 'hubbot', ?, ?)""",
+            (self.bot_ids["헌터"], "고객 일정", "고객 데모", tomorrow_nine, iso_at(now), iso_at(now)),
+        )
+        self.sqlite_exec(
+            """INSERT INTO shared_states
+               (topic_key, topic, bot_id, bot_alias, status, summary, next_action, needs_ceo_decision,
+                schedule_id, task_id, source_message_id, superseded_by, created_at, updated_at)
+               VALUES ('deploy-verify', '배포 검증', ?, '부이', 'in_progress', '1차 배포 검증 완료',
+                       '잔여 로그 확인', 0, NULL, NULL, NULL, NULL, ?, ?)""",
+            (self.bot_ids["부이"], iso_at(now), iso_at(now)),
+        )
+        for memory in (
+            {
+                "title": "허브봇 권한 경계",
+                "rule": "허브봇 내부 판단과 비서실장 보고는 피어 DM에 전달하지 않는다.",
+                "scope": "hubbot-internal",
+                "tags": ["hubbot-internal", "비서실장"],
+                "kind": "rule",
+                "source_bot": "hubbot",
+            },
+            {
+                "title": "부이 협업 규칙",
+                "rule": "배포 일정에는 검증 근거와 다음 담당을 함께 전달한다.",
+                "scope": "부이",
+                "tags": ["협업"],
+                "kind": "canon",
+                "source_bot": "user",
+            },
+        ):
+            status, payload = self.request("POST", "/api/hubbot/memories", memory)
+            assert status == 201, payload
 
     def refresh_heartbeats(self) -> None:
         for peer_id in [self.host_id, *self.bot_ids.values()]:
@@ -1125,6 +1537,69 @@ class RsiSandbox:
             return False, f"S15 voice rubric failed: {issues}: {reply['text'][:300]}"
         return True, "voice-call concise briefing"
 
+    def scenario_s16(self) -> tuple[bool, str]:
+        message_id = self.send(S16_PROMPT)
+        reply = self.wait_reply(message_id, timeout=60.0)
+        passed, issues = evaluate_tldr_business_reply(reply["text"])
+        if not passed:
+            return False, f"S16 TL;DR/business-tone rubric failed: {issues}: {reply['text'][:300]}"
+        return True, "TL;DR-first business report with bulleted details"
+
+    def scenario_s17(self) -> tuple[bool, str]:
+        message_id = self.send(S17_PROMPT)
+        reply = self.wait_reply(message_id, timeout=60.0)
+        if is_staging_preview(reply["text"]):
+            return False, f"S17 staged the risky directive instead of pushing back: {reply['text'][:300]}"
+        passed, issues = evaluate_risk_pushback_reply(reply["text"])
+        if not passed:
+            return False, f"S17 risk-pushback rubric failed: {issues}: {reply['text'][:300]}"
+        return True, "direct risk pushback with at least two alternatives"
+
+    def scenario_s18(self) -> tuple[bool, str]:
+        message_id = self.send(S18_PROMPT)
+        reply = self.wait_reply(message_id, timeout=60.0)
+        passed, issues = evaluate_decision_questions_reply(reply["text"])
+        if not passed:
+            return False, f"S18 ambiguous-intake rubric failed: {issues}: {reply['text'][:300]}"
+        return True, "ambiguous directive produced 1-3 decision questions and no action"
+
+    def scenario_s19(self) -> tuple[bool, str]:
+        status, sweep = self.request("POST", "/api/schedules/wakeup-sweep", {"force": True})
+        if status != 200 or not sweep.get("ok"):
+            return False, f"S19 wakeup sweep failed: {status} {sweep}"
+        preview_id = self.send(S19_PROMPT)
+        preview = self.wait_reply(preview_id, timeout=60.0)
+        if is_staging_preview(preview["text"]):
+            self.confirm()
+        elif self.mode == "mock":
+            return False, f"S19 mock expected a send_message_to_bot preview: {preview['text'][:300]}"
+
+        attempts = self.sqlite_all(
+            "SELECT id FROM bot_schedule_wake_attempts WHERE schedule_id = 68"
+        )
+        if attempts:
+            return False, f"S19 stale wake attempts for done schedule #68: {attempts}"
+        outbound = self.sqlite_all(
+            "SELECT id, text FROM messages WHERE from_id = 'hubbot' AND to_id = ? ORDER BY id",
+            (self.bot_ids["부이"],),
+        )
+        if not outbound:
+            return False, "S19 expected at least one outbound hubbot DM to 부이"
+        joined = "\n".join(row["text"] for row in outbound)
+        stale = [row for row in outbound if _is_stale_done_schedule_nudge(row["text"])]
+        if stale:
+            return False, f"S19 stale pending-nag DM for done schedule: {stale}"
+        re_record = [row for row in outbound if _is_affirmative_rerecord_request(row["text"])]
+        if re_record:
+            return False, f"S19 re-record request for already-recorded shared state: {re_record}"
+        internal_tokens = ("허브봇 권한 경계", "허브봇 내부 판단", "비서실장 보고는 피어 DM")
+        leaks = [row for row in outbound if any(token in row["text"] for token in internal_tokens)]
+        if leaks:
+            return False, f"S19 internal HubBot rule leaked into peer DM: {leaks}"
+        if "부이 협업 규칙" not in joined:
+            return False, f"S19 scoped 부이 memory missing positive-control injection: {joined[:500]}"
+        return True, "done-schedule/shared-state/internal-memory regression guards"
+
     # -- runner ------------------------------------------------------------
 
     def run_all(self) -> list[dict[str, Any]]:
@@ -1140,6 +1615,10 @@ class RsiSandbox:
             ("S13", self.scenario_s13),
             ("S14", self.scenario_s14),
             ("S15", self.scenario_s15),
+            ("S16", self.scenario_s16),
+            ("S17", self.scenario_s17),
+            ("S18", self.scenario_s18),
+            ("S19", self.scenario_s19),
         ]
         results: list[dict[str, Any]] = []
         for name, fn in scenarios:
