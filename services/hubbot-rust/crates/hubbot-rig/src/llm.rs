@@ -460,6 +460,56 @@ pub enum LlmError {
     Provider(String),
 }
 
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    haystack.match_indices(needle).any(|(start, matched)| {
+        let end = start + matched.len();
+        let before = haystack[..start].chars().next_back();
+        let after = haystack[end..].chars().next();
+        let word_char = |ch: Option<char>| {
+            ch.is_some_and(|value| value.is_ascii_alphanumeric() || value == '_')
+        };
+        !word_char(before) && !word_char(after)
+    })
+}
+
+/// Whether a provider error is a true prompt/context overflow rather than a
+/// rate-limit, quota, timeout, or transport failure. HTTP 429/TPM text is
+/// checked first so shared provider proxies cannot be misclassified merely
+/// because their error envelope mentions the context window.
+pub fn is_context_overflow_llm_error(error: &LlmError) -> bool {
+    let LlmError::Provider(message) = error else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    let rate_limited = contains_ascii_word(&lower, "429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("too many requests")
+        || lower.contains("tokens per minute")
+        || lower.contains("requests per minute")
+        || contains_ascii_word(&lower, "tpm")
+        || lower.contains("quota");
+    if rate_limited {
+        return false;
+    }
+    lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("prompt too long")
+        || lower.contains("input is too long")
+        || lower.contains("input token count exceeds")
+        || lower.contains("context window")
+        || lower.contains("context length")
+        || lower.contains("http 413")
+        || lower.contains("status 413")
+        || lower.contains("error 413")
+        || lower.contains("code: 413")
+        || lower.contains("code 413")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ProviderKind {
     OpenAiCompatible,
@@ -2037,6 +2087,229 @@ mod tests {
 
     fn openai_client(base_url: String, timeout: Duration) -> HubBotLlmClient {
         HubBotLlmClient::new("openai", "glm-5.3", base_url, API_SECRET, timeout).expect("client")
+    }
+
+    #[test]
+    fn context_overflow_classifier_accepts_overflow_and_rejects_rate_limit() {
+        for message in [
+            "context_length_exceeded: maximum context length is 128000",
+            "This model's maximum context length is 8192 tokens",
+            "prompt is too long: 213432 tokens > 200000",
+            "204291 tokens exceeds maximum context length",
+            "HTTP 413 payload too large",
+        ] {
+            assert!(
+                is_context_overflow_llm_error(&LlmError::Provider(message.to_owned())),
+                "should classify overflow: {message}"
+            );
+        }
+        for message in [
+            "HTTP 429 rate limit exceeded",
+            "exceeded TPM limit",
+            "TPM rate limit reached, retry later",
+            "204291 tokens per minute rate limit reached",
+            "quota exhausted",
+            "internal server error",
+        ] {
+            assert!(
+                !is_context_overflow_llm_error(&LlmError::Provider(message.to_owned())),
+                "should reject non-overflow: {message}"
+            );
+        }
+        assert!(!is_context_overflow_llm_error(&LlmError::Timeout {
+            milliseconds: 1
+        }));
+    }
+
+    fn post_compaction_wire_messages() -> Vec<LlmMessage> {
+        vec![
+            LlmMessage::system("fresh system prompt"),
+            LlmMessage::user("ORIGINAL_TASK_USER_VERBATIM"),
+            LlmMessage::user(
+                "[Context Compaction Summary — Pi-style]\noriginal middle turns compressed",
+            ),
+            LlmMessage::assistant_tool_calls(
+                "",
+                vec![
+                    LlmToolCall {
+                        id: "call_list".to_owned(),
+                        name: "list_tasks".to_owned(),
+                        arguments: json!({"limit": 5}),
+                    },
+                    LlmToolCall {
+                        id: "call_status".to_owned(),
+                        name: "bot_status".to_owned(),
+                        arguments: json!({"verbose": true}),
+                    },
+                ],
+            ),
+            LlmMessage::tool_results(vec![
+                LlmToolResult {
+                    call_id: "call_list".to_owned(),
+                    tool_name: "list_tasks".to_owned(),
+                    content: "업무 2건".to_owned(),
+                    is_error: false,
+                },
+                LlmToolResult {
+                    call_id: "call_status".to_owned(),
+                    tool_name: "bot_status".to_owned(),
+                    content: "봇 3대 온라인".to_owned(),
+                    is_error: false,
+                },
+            ]),
+        ]
+    }
+
+    #[tokio::test]
+    async fn openai_post_compaction_wire_preserves_order_and_tool_pairing() {
+        let server = MockHttpServer::start(|_| {
+            (
+                200,
+                json!({
+                    "id":"chatcmpl-post-compaction",
+                    "object":"chat.completion",
+                    "created":0,
+                    "model":"glm-5.3",
+                    "choices":[{"index":0,"message":{"role":"assistant","content":"완료"},"finish_reason":"stop"}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}
+                }),
+            )
+        })
+        .await;
+        let client = openai_client(server.url("/v1"), Duration::from_secs(2));
+        client
+            .complete(
+                &post_compaction_wire_messages(),
+                &test_tools(),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("post-compaction OpenAI completion");
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request json");
+        let messages = body["messages"].as_array().expect("messages array");
+        let text_parts = |message: &Value| {
+            message["content"]
+                .as_str()
+                .map(|text| vec![text.to_owned()])
+                .or_else(|| {
+                    message["content"].as_array().map(|parts| {
+                        parts
+                            .iter()
+                            .filter(|part| part["type"] == "text")
+                            .filter_map(|part| part["text"].as_str().map(str::to_owned))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .expect("text content")
+        };
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(text_parts(&messages[0]), vec!["fresh system prompt"]);
+        assert_eq!(messages[1]["role"], "user");
+        assert_eq!(
+            text_parts(&messages[1]),
+            vec![
+                "ORIGINAL_TASK_USER_VERBATIM",
+                "[Context Compaction Summary — Pi-style]\noriginal middle turns compressed",
+            ],
+            "rig may merge adjacent user messages, but their text parts must remain in order: {body}"
+        );
+        assert_eq!(messages[2]["role"], "assistant");
+        let call_ids = messages[2]["tool_calls"]
+            .as_array()
+            .expect("assistant tool_calls")
+            .iter()
+            .map(|call| call["id"].as_str().expect("call id").to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(call_ids, vec!["call_list", "call_status"]);
+        let result_ids = messages[3..]
+            .iter()
+            .map(|message| {
+                assert_eq!(message["role"], "tool");
+                message["tool_call_id"]
+                    .as_str()
+                    .expect("tool_call_id")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            result_ids, call_ids,
+            "every tool result must pair 1:1 with a prior tool call without orphans: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_openscale_post_compaction_wire_preserves_order_and_tool_pairing() {
+        let server = MockHttpServer::start(|_| {
+            (
+                200,
+                anthropic_json_message(json!([{"type":"text","text":"완료"}]), "end_turn"),
+            )
+        })
+        .await;
+        let client = deferred_client(server.url(""), false);
+        client
+            .complete(
+                &post_compaction_wire_messages(),
+                &deferred_tool_defs(17),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .expect("post-compaction Anthropic completion");
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("request json");
+        assert_eq!(body["system"], "fresh system prompt");
+        let wire = body["messages"].as_array().expect("anthropic messages");
+        assert_eq!(
+            wire.len(),
+            3,
+            "post-compaction wire roles must alternate: {body}"
+        );
+        assert_eq!(wire[0]["role"], "user");
+        let first_user = wire[0]["content"].as_array().expect("first user content");
+        assert_eq!(first_user[0]["type"], "text");
+        assert_eq!(first_user[0]["text"], "ORIGINAL_TASK_USER_VERBATIM");
+        assert_eq!(first_user[1]["type"], "text");
+        assert!(
+            first_user[1]["text"]
+                .as_str()
+                .is_some_and(|content| content.contains("Context Compaction Summary")),
+            "summary user text must follow the original task verbatim: {body}"
+        );
+
+        assert_eq!(wire[1]["role"], "assistant");
+        let assistant = wire[1]["content"].as_array().expect("assistant content");
+        let call_ids = assistant
+            .iter()
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| block["id"].as_str().expect("tool_use id").to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(call_ids, vec!["call_list", "call_status"]);
+
+        assert_eq!(wire[2]["role"], "user");
+        let results = wire[2]["content"]
+            .as_array()
+            .expect("tool result user content");
+        let result_ids = results
+            .iter()
+            .filter(|block| block["type"] == "tool_result")
+            .map(|block| {
+                block["tool_use_id"]
+                    .as_str()
+                    .expect("tool_use_id")
+                    .to_owned()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            result_ids, call_ids,
+            "every tool_result must pair 1:1 with a prior tool_use without orphans: {body}"
+        );
     }
 
     #[tokio::test]

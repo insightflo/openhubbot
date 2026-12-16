@@ -322,6 +322,60 @@ pub struct ToolSpillRead {
     pub next_offset: usize,
 }
 
+/// Input for one durable token-compaction audit row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubBotCompactionInput {
+    pub scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    pub round_idx: u32,
+    pub trigger: String,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub dropped_messages: u32,
+    pub summary_preview: String,
+}
+
+/// Durable token-compaction audit row mirrored from `hubbot_compactions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubBotCompactionRecord {
+    pub id: i64,
+    pub scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    pub round_idx: u32,
+    pub trigger: String,
+    pub tokens_before: u64,
+    pub tokens_after: u64,
+    pub dropped_messages: u32,
+    pub summary_preview: String,
+    pub created_at: DateTime<Utc>,
+}
+
+/// Input for one durable in-task auto-handoff audit row.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubBotHandoffInput {
+    pub scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    pub handoff_depth: u32,
+    pub trigger: String,
+    pub packet_json: String,
+}
+
+/// Durable in-task handoff audit row mirrored from `hubbot_handoffs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HubBotHandoffRecord {
+    pub id: i64,
+    pub scope_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_id: Option<i64>,
+    pub handoff_depth: u32,
+    pub trigger: String,
+    pub packet_json: String,
+    pub created_at: DateTime<Utc>,
+}
+
 /// Immutable server-resolved plan step binding attached to a bot-report turn.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReportPlanBinding {
@@ -1858,6 +1912,161 @@ impl WorkSessionPool {
         ))
     }
 
+    /// Persist one token-compaction audit row. The lock is held only for the
+    /// synchronous SQLite insert and is never carried across an await point.
+    pub fn record_token_compaction(
+        &self,
+        input: &HubBotCompactionInput,
+        redactor: &SecretRedactor,
+    ) -> Result<HubBotCompactionRecord, JobsError> {
+        let scope_key = validate_scope_key(&input.scope_key)?;
+        let trigger = redact_clip(redactor, &input.trigger, 80);
+        let summary_preview = redact_clip(redactor, &input.summary_preview, 240);
+        if trigger.is_empty() || summary_preview.is_empty() {
+            return Err(JobsError::Validation(
+                "compaction trigger and summary_preview must not be empty".to_owned(),
+            ));
+        }
+        if let Some(job_id) = input.job_id
+            && job_id <= 0
+        {
+            return Err(JobsError::Validation(
+                "compaction job_id must be positive when present".to_owned(),
+            ));
+        }
+        let created = Utc::now();
+        let conn = self.inner.lock_db();
+        conn.execute(
+            "INSERT INTO hubbot_compactions (
+                scope_key, job_id, round_idx, trigger, tokens_before, tokens_after,
+                dropped_messages, summary_preview, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            params![
+                scope_key,
+                input.job_id,
+                i64::from(input.round_idx),
+                trigger,
+                i64::try_from(input.tokens_before).unwrap_or(i64::MAX),
+                i64::try_from(input.tokens_after).unwrap_or(i64::MAX),
+                i64::from(input.dropped_messages),
+                summary_preview,
+                format_time(created),
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        Ok(HubBotCompactionRecord {
+            id,
+            scope_key,
+            job_id: input.job_id,
+            round_idx: input.round_idx,
+            trigger,
+            tokens_before: input.tokens_before,
+            tokens_after: input.tokens_after,
+            dropped_messages: input.dropped_messages,
+            summary_preview,
+            created_at: created,
+        })
+    }
+
+    /// Persist one in-task auto-handoff audit row. `packet_json` must already
+    /// be valid JSON; it is redacted defensively before storage.
+    pub fn record_handoff(
+        &self,
+        input: &HubBotHandoffInput,
+        redactor: &SecretRedactor,
+    ) -> Result<HubBotHandoffRecord, JobsError> {
+        let scope_key = validate_scope_key(&input.scope_key)?;
+        let trigger = redact_clip(redactor, &input.trigger, 80);
+        if !matches!(
+            trigger.as_str(),
+            "compaction_saturation" | "round_exhaustion" | "soft_detach"
+        ) {
+            return Err(JobsError::Validation(
+                "handoff trigger must be compaction_saturation, round_exhaustion, or soft_detach"
+                    .to_owned(),
+            ));
+        }
+        if let Some(job_id) = input.job_id
+            && job_id <= 0
+        {
+            return Err(JobsError::Validation(
+                "handoff job_id must be positive when present".to_owned(),
+            ));
+        }
+        let packet_json = redactor.redact(&input.packet_json);
+        serde_json::from_str::<serde_json::Value>(&packet_json).map_err(|error| {
+            JobsError::Validation(format!("handoff packet_json must be valid JSON: {error}"))
+        })?;
+        let created = Utc::now();
+        let conn = self.inner.lock_db();
+        conn.execute(
+            "INSERT INTO hubbot_handoffs (
+                scope_key, job_id, handoff_depth, trigger, packet_json, created_at
+             ) VALUES (?, ?, ?, ?, ?, ?)",
+            params![
+                scope_key,
+                input.job_id,
+                i64::from(input.handoff_depth),
+                trigger,
+                packet_json,
+                format_time(created),
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        drop(conn);
+        Ok(HubBotHandoffRecord {
+            id,
+            scope_key,
+            job_id: input.job_id,
+            handoff_depth: input.handoff_depth,
+            trigger,
+            packet_json,
+            created_at: created,
+        })
+    }
+
+    /// Recent handoff audit rows for one scope, newest first.
+    pub fn recent_handoffs(
+        &self,
+        scope_key: &str,
+        limit: usize,
+    ) -> Result<Vec<HubBotHandoffRecord>, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT id, scope_key, job_id, handoff_depth, trigger, packet_json, created_at
+             FROM hubbot_handoffs
+             WHERE scope_key = ? ORDER BY id DESC LIMIT ?",
+        )?;
+        let rows = statement.query_map(
+            params![scope_key, i64::try_from(limit).unwrap_or(8)],
+            handoff_record_from_row,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
+    /// Recent token-compaction audit rows for one scope, newest first.
+    pub fn recent_token_compactions(
+        &self,
+        scope_key: &str,
+        limit: usize,
+    ) -> Result<Vec<HubBotCompactionRecord>, JobsError> {
+        let scope_key = validate_scope_key(scope_key)?;
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT id, scope_key, job_id, round_idx, trigger, tokens_before,
+                    tokens_after, dropped_messages, summary_preview, created_at
+             FROM hubbot_compactions
+             WHERE scope_key = ? ORDER BY id DESC LIMIT ?",
+        )?;
+        let rows = statement.query_map(
+            params![scope_key, i64::try_from(limit).unwrap_or(8)],
+            compaction_record_from_row,
+        )?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Save one full redacted tool output spill and prune this scope to the
     /// newest sixteen rows atomically.
     pub fn save_tool_spill(
@@ -2118,6 +2327,70 @@ fn tool_spill_from_row(row: &Row<'_>) -> rusqlite::Result<ToolSpill> {
     })
 }
 
+fn compaction_record_from_row(row: &Row<'_>) -> rusqlite::Result<HubBotCompactionRecord> {
+    let created_at: String = row.get("created_at")?;
+    let round_idx: i64 = row.get("round_idx")?;
+    let tokens_before: i64 = row.get("tokens_before")?;
+    let tokens_after: i64 = row.get("tokens_after")?;
+    let dropped_messages: i64 = row.get("dropped_messages")?;
+    Ok(HubBotCompactionRecord {
+        id: row.get("id")?,
+        scope_key: row.get("scope_key")?,
+        job_id: row.get("job_id")?,
+        round_idx: u32::try_from(round_idx).map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                format!("invalid compaction round index: {round_idx}").into(),
+            )
+        })?,
+        trigger: row.get("trigger")?,
+        tokens_before: u64::try_from(tokens_before).map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                format!("invalid compaction token count: {tokens_before}").into(),
+            )
+        })?,
+        tokens_after: u64::try_from(tokens_after).map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                format!("invalid compaction token count: {tokens_after}").into(),
+            )
+        })?,
+        dropped_messages: u32::try_from(dropped_messages).map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                format!("invalid compaction dropped count: {dropped_messages}").into(),
+            )
+        })?,
+        summary_preview: row.get("summary_preview")?,
+        created_at: parse_time(&created_at).map_err(invalid_sql_data)?,
+    })
+}
+
+fn handoff_record_from_row(row: &Row<'_>) -> rusqlite::Result<HubBotHandoffRecord> {
+    let created_at: String = row.get("created_at")?;
+    let handoff_depth: i64 = row.get("handoff_depth")?;
+    Ok(HubBotHandoffRecord {
+        id: row.get("id")?,
+        scope_key: row.get("scope_key")?,
+        job_id: row.get("job_id")?,
+        handoff_depth: u32::try_from(handoff_depth).map_err(|_| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Integer,
+                format!("invalid handoff depth: {handoff_depth}").into(),
+            )
+        })?,
+        trigger: row.get("trigger")?,
+        packet_json: row.get("packet_json")?,
+        created_at: parse_time(&created_at).map_err(invalid_sql_data)?,
+    })
+}
+
 #[derive(Default)]
 struct ReceiptSqlValues {
     input_tokens: Option<i64>,
@@ -2176,6 +2449,19 @@ fn ensure_usage_receipt_columns(conn: &Connection) -> Result<(), rusqlite::Error
         if !existing.contains(name) {
             conn.execute_batch(&format!("ALTER TABLE hubbot_jobs ADD COLUMN {definition}"))?;
         }
+    }
+    Ok(())
+}
+
+fn ensure_compaction_columns(conn: &Connection) -> Result<(), rusqlite::Error> {
+    let mut statement = conn.prepare("PRAGMA table_info(hubbot_compactions)")?;
+    let existing = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<HashSet<_>, _>>()?;
+    if !existing.contains("dropped_messages") {
+        conn.execute_batch(
+            "ALTER TABLE hubbot_compactions ADD COLUMN dropped_messages INTEGER NOT NULL DEFAULT 0",
+        )?;
     }
     Ok(())
 }
@@ -2258,9 +2544,35 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
         CREATE TABLE IF NOT EXISTS hubbot_report_watermarks (
             bot_id TEXT PRIMARY KEY,
             min_retained_report_id INTEGER NOT NULL
-        );",
+        );
+        CREATE TABLE IF NOT EXISTS hubbot_compactions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_key TEXT NOT NULL,
+            job_id INTEGER,
+            round_idx INTEGER NOT NULL,
+            trigger TEXT NOT NULL,
+            tokens_before INTEGER NOT NULL,
+            tokens_after INTEGER NOT NULL,
+            dropped_messages INTEGER NOT NULL,
+            summary_preview TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_compactions_scope_id
+            ON hubbot_compactions(scope_key, id DESC);
+        CREATE TABLE IF NOT EXISTS hubbot_handoffs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            scope_key TEXT NOT NULL,
+            job_id INTEGER,
+            handoff_depth INTEGER NOT NULL,
+            trigger TEXT NOT NULL,
+            packet_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_handoffs_scope_id
+            ON hubbot_handoffs(scope_key, id DESC);",
     )?;
-    ensure_usage_receipt_columns(conn)
+    ensure_usage_receipt_columns(conn)?;
+    ensure_compaction_columns(conn)
 }
 
 fn validate_input(input: &HubBotJobInput) -> Result<(), JobsError> {
@@ -4131,6 +4443,167 @@ mod tests {
                 .expect("count index");
             assert_eq!(count, 1, "missing index {index}");
         }
+    }
+
+    #[test]
+    fn compaction_and_handoff_persistence_round_trip() {
+        let db = TestDb::new();
+        let compaction_input = HubBotCompactionInput {
+            scope_key: "job:77".to_owned(),
+            job_id: Some(77),
+            round_idx: 3,
+            trigger: "overflow_retry".to_owned(),
+            tokens_before: 12_000,
+            tokens_after: 4_200,
+            dropped_messages: 9,
+            summary_preview: "요약 미리보기".to_owned(),
+        };
+        let handoff_input = HubBotHandoffInput {
+            scope_key: "job:77".to_owned(),
+            job_id: Some(77),
+            handoff_depth: 1,
+            trigger: "compaction_saturation".to_owned(),
+            packet_json: json!({
+                "goal": "원래 목표",
+                "handoff_depth": 1,
+                "trigger": "compaction_saturation"
+            })
+            .to_string(),
+        };
+        let (compaction_id, handoff_id) = {
+            let (pool, _) = pool_with_reports(&db, 1);
+            let redactor = SecretRedactor::default();
+            let compaction = pool
+                .record_token_compaction(&compaction_input, &redactor)
+                .expect("insert compaction");
+            let handoff = pool
+                .record_handoff(&handoff_input, &redactor)
+                .expect("insert handoff");
+            assert_eq!(compaction.scope_key, "job:77");
+            assert_eq!(compaction.job_id, Some(77));
+            assert_eq!(compaction.round_idx, 3);
+            assert_eq!(compaction.trigger, "overflow_retry");
+            assert_eq!(compaction.tokens_before, 12_000);
+            assert_eq!(compaction.tokens_after, 4_200);
+            assert_eq!(compaction.dropped_messages, 9);
+            assert_eq!(handoff.scope_key, "job:77");
+            assert_eq!(handoff.job_id, Some(77));
+            assert_eq!(handoff.handoff_depth, 1);
+            assert_eq!(handoff.trigger, "compaction_saturation");
+            (compaction.id, handoff.id)
+        };
+
+        let (reopened, _) = pool_with_reports(&db, 1);
+        let compactions = reopened
+            .recent_token_compactions("job:77", 10)
+            .expect("query compactions");
+        assert_eq!(compactions.len(), 1);
+        assert_eq!(compactions[0].id, compaction_id);
+        assert_eq!(compactions[0].summary_preview, "요약 미리보기");
+        let handoffs = reopened
+            .recent_handoffs("job:77", 10)
+            .expect("query handoffs");
+        assert_eq!(handoffs.len(), 1);
+        assert_eq!(handoffs[0].id, handoff_id);
+        let packet: serde_json::Value =
+            serde_json::from_str(&handoffs[0].packet_json).expect("packet json");
+        assert_eq!(packet["goal"], "원래 목표");
+        assert_eq!(packet["trigger"], "compaction_saturation");
+    }
+
+    #[test]
+    fn legacy_sqlite_upgrade_adds_compaction_and_handoff_tables_without_losing_jobs() {
+        let db = TestDb::new();
+        let legacy_id = create_populated_pre_s6_db(&db.path, false);
+        {
+            let conn = Connection::open(&db.path).expect("open legacy db");
+            conn.execute_batch(
+                "CREATE TABLE hubbot_compactions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    scope_key TEXT NOT NULL,
+                    job_id INTEGER,
+                    round_idx INTEGER NOT NULL,
+                    trigger TEXT NOT NULL,
+                    tokens_before INTEGER NOT NULL,
+                    tokens_after INTEGER NOT NULL,
+                    summary_preview TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );",
+            )
+            .expect("create pre-upgrade compaction table without dropped_messages");
+        }
+
+        let (pool, _) = pool_with_reports(&db, 1);
+        let legacy = pool
+            .get_job(legacy_id)
+            .expect("read legacy job")
+            .expect("legacy job present");
+        assert_eq!(legacy.title, "legacy job");
+        assert_eq!(legacy.result_summary.as_deref(), Some("legacy result"));
+
+        {
+            let conn = pool.inner.lock_db();
+            for table in ["hubbot_compactions", "hubbot_handoffs"] {
+                let count: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        params![table],
+                        |row| row.get(0),
+                    )
+                    .expect("count table");
+                assert_eq!(count, 1, "missing upgraded table {table}");
+            }
+            let columns = usage_column_names(&conn);
+            assert!(columns.contains("cost_status"));
+            let mut statement = conn
+                .prepare("PRAGMA table_info(hubbot_compactions)")
+                .expect("compaction table info");
+            let compaction_columns = statement
+                .query_map([], |row| row.get::<_, String>(1))
+                .expect("compaction columns")
+                .collect::<Result<HashSet<_>, _>>()
+                .expect("collect compaction columns");
+            assert!(compaction_columns.contains("dropped_messages"));
+        }
+
+        let redactor = SecretRedactor::default();
+        pool.record_token_compaction(
+            &HubBotCompactionInput {
+                scope_key: "job:1".to_owned(),
+                job_id: Some(legacy_id),
+                round_idx: 0,
+                trigger: "token_budget".to_owned(),
+                tokens_before: 100,
+                tokens_after: 50,
+                dropped_messages: 2,
+                summary_preview: "legacy upgrade summary".to_owned(),
+            },
+            &redactor,
+        )
+        .expect("compaction insert after upgrade");
+        pool.record_handoff(
+            &HubBotHandoffInput {
+                scope_key: "job:1".to_owned(),
+                job_id: Some(legacy_id),
+                handoff_depth: 1,
+                trigger: "round_exhaustion".to_owned(),
+                packet_json: json!({"goal":"legacy upgrade handoff"}).to_string(),
+            },
+            &redactor,
+        )
+        .expect("handoff insert after upgrade");
+        assert_eq!(
+            pool.recent_token_compactions("job:1", 10)
+                .expect("query upgraded compactions")
+                .len(),
+            1
+        );
+        assert_eq!(
+            pool.recent_handoffs("job:1", 10)
+                .expect("query upgraded handoffs")
+                .len(),
+            1
+        );
     }
 
     #[test]
