@@ -5518,6 +5518,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     pending_approvals: listHumanApprovals(50, "pending"),
     hub_settings: hubBotInternalHubSettings(),
     dossiers,
+    shared_states: compactInternalSharedStates(),
   };
 }
 
@@ -7191,6 +7192,28 @@ db.run(`
 `);
 
 db.run(`
+  CREATE TABLE IF NOT EXISTS shared_states (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    topic_key TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
+    bot_alias TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'in_progress',
+    summary TEXT NOT NULL,
+    next_action TEXT NOT NULL DEFAULT '',
+    needs_ceo_decision INTEGER NOT NULL DEFAULT 0,
+    schedule_id INTEGER,
+    task_id INTEGER,
+    source_message_id INTEGER,
+    superseded_by INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )
+`);
+db.run("CREATE INDEX IF NOT EXISTS idx_shared_states_active ON shared_states(superseded_by, updated_at DESC, id DESC)");
+db.run("CREATE INDEX IF NOT EXISTS idx_shared_states_topic_bot ON shared_states(bot_id, topic_key, superseded_by)");
+
+db.run(`
   CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     from_id TEXT NOT NULL,
@@ -7568,6 +7591,138 @@ function resolveDirectPeerLabels(peerIds: string[]): Map<string, string> {
     labels.set(row.id, customAlias || row.agent_name?.trim() || row.alias?.trim() || row.id);
   }
   return labels;
+}
+
+const SHARED_STATE_STATUSES = new Set(["in_progress", "decided", "blocked", "done", "dropped"]);
+const HUBBOT_INTERNAL_CONTEXT_SHARED_STATES_MAX_BYTES = 4000;
+
+type SharedState = {
+  id: number; topic_key: string; topic: string; bot_id: string; bot_alias: string;
+  status: string; summary: string; next_action: string; needs_ceo_decision: number;
+  schedule_id: number | null; task_id: number | null; source_message_id: number | null;
+  superseded_by: number | null; created_at: string; updated_at: string;
+};
+
+function normalizeSharedStateTopicKey(topic: string): string {
+  return topic.trim().replace(/\s+/g, " ").toLowerCase().slice(0, 80);
+}
+
+function sharedStateBotId(raw: unknown, fallback = "hub"): string {
+  const value = typeof raw === "string" ? raw.trim() : "";
+  if (!value) return fallback;
+  let recipient: ReturnType<typeof resolveRecipient> = null;
+  try { recipient = resolveRecipient(value); } catch { /* Keep unresolved or ambiguous identities as supplied. */ }
+  const peer = resolvePeer(value) ?? recipient;
+  return peer?.id ?? value;
+}
+
+function broadcastSharedStatesUpdated(payload: Record<string, unknown>): void {
+  emitDelta("shared_states_updated", payload);
+  if (dashboardSubscribers.size) {
+    const frame = event("shared_states_updated", payload);
+    for (const controller of dashboardSubscribers) push(controller, frame);
+  }
+}
+
+function recordSharedState(input: Record<string, unknown>): { state: SharedState; superseded_count: number } {
+  const topic = typeof input.topic === "string" ? input.topic.trim() : "";
+  const summary = typeof input.summary === "string" ? input.summary.trim() : "";
+  const nextAction = typeof input.next_action === "string" ? input.next_action.trim() : "";
+  const status = typeof input.status === "string" ? input.status.trim().toLowerCase() : "in_progress";
+  if (!topic || topic.length > 120) throw new RequestValidationError("topic must be 1..120 characters");
+  if (!summary || summary.length > 600) throw new RequestValidationError("summary must be 1..600 characters");
+  if (nextAction.length > 240) throw new RequestValidationError("next_action must be at most 240 characters");
+  if (!SHARED_STATE_STATUSES.has(status)) throw new RequestValidationError("invalid shared state status");
+  const botId = sharedStateBotId(input.bot_id);
+  const botAlias = resolveDirectPeerLabels([botId]).get(botId) ?? "";
+  const topicKey = normalizeSharedStateTopicKey(topic);
+  const now = new Date().toISOString();
+  const insert = db.transaction(() => {
+    const result = db.query(`INSERT INTO shared_states
+      (topic_key, topic, bot_id, bot_alias, status, summary, next_action, needs_ceo_decision, schedule_id, task_id, source_message_id, superseded_by, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`)
+      .run(topicKey, topic, botId, botAlias, status, summary, nextAction, input.needs_ceo_decision === true || input.needs_ceo_decision === 1 ? 1 : 0,
+        Number.isInteger(input.schedule_id) ? input.schedule_id : null, Number.isInteger(input.task_id) ? input.task_id : null,
+        Number.isInteger(input.source_message_id) ? input.source_message_id : null, now, now);
+    const id = Number(result.lastInsertRowid);
+    const supersedesId = Number(input.supersedes_id);
+    if (Number.isInteger(supersedesId) && supersedesId > 0) {
+      const supersededCount = db.query(`UPDATE shared_states SET superseded_by = ?, updated_at = ? WHERE superseded_by IS NULL AND id <> ? AND (id = ? OR (bot_id = ? AND topic_key = ?))`)
+        .run(id, now, id, supersedesId, botId, topicKey).changes;
+      const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
+      return { state: row, superseded_count: Number(supersededCount) };
+    } else {
+      db.run("UPDATE shared_states SET superseded_by = ?, updated_at = ? WHERE bot_id = ? AND topic_key = ? AND superseded_by IS NULL AND id <> ?",
+        [id, now, botId, topicKey, id]);
+    }
+    const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
+    return { state: row, superseded_count: Number(db.query("SELECT changes() AS count").get()?.count ?? 0) };
+  });
+  const result = insert();
+  broadcastSharedStatesUpdated({ state: result.state, superseded_count: result.superseded_count });
+  return result;
+}
+
+function listSharedStates(filters: Record<string, unknown> = {}): { states: SharedState[]; count: number } {
+  const clauses: string[] = [];
+  const params: (string | number)[] = [];
+  const rawBot = typeof filters.bot_id === "string" ? filters.bot_id.trim() : "";
+  if (rawBot) { clauses.push("bot_id = ?"); params.push(sharedStateBotId(rawBot, rawBot)); }
+  const topic = typeof filters.topic === "string" ? filters.topic.trim().toLowerCase() : "";
+  if (topic) { clauses.push("(lower(topic) LIKE ? OR lower(topic_key) LIKE ?)"); params.push(`%${topic}%`, `%${topic}%`); }
+  const status = typeof filters.status === "string" ? filters.status.trim().toLowerCase() : "";
+  if (status) { if (!SHARED_STATE_STATUSES.has(status)) throw new RequestValidationError("invalid shared state status"); clauses.push("status = ?"); params.push(status); }
+  if (filters.needs_ceo_decision === true || filters.needs_ceo_decision === 1 || filters.needs_ceo_decision === "true" || filters.needs_ceo_decision === "1") clauses.push("needs_ceo_decision = 1");
+  if (filters.active_only !== false && filters.active_only !== 0 && filters.active_only !== "false" && filters.active_only !== "0") clauses.push("superseded_by IS NULL");
+  const q = typeof filters.q === "string" ? filters.q.trim().toLowerCase() : "";
+  if (q) { clauses.push("(lower(topic) LIKE ? OR lower(summary) LIKE ? OR lower(next_action) LIKE ? OR lower(bot_alias) LIKE ?)"); for (let i=0;i<4;i++) params.push(`%${q}%`); }
+  const rawLimit = typeof filters.limit === "string" && filters.limit.trim() !== "" ? Number(filters.limit) : filters.limit;
+  const limit = Number.isInteger(rawLimit) ? Math.min(200, Math.max(1, Number(rawLimit))) : 50;
+  const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const rows = db.query(`SELECT * FROM shared_states ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...params, limit) as SharedState[];
+  const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id));
+  const states = rows.map((r) => ({ ...r, bot_alias: labels.get(r.bot_id) ?? r.bot_alias ?? "" }));
+  return { states, count: states.length };
+}
+
+function patchSharedState(id: number, patch: Record<string, unknown>): SharedState {
+  const current = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState | null;
+  if (!current) throw new PeerNotFoundError("Shared state not found");
+  const fields: string[] = []; const values: (string | number)[] = [];
+  for (const key of ["status", "summary", "next_action", "topic"] as const) {
+    if (!(key in patch)) continue;
+    const val = typeof patch[key] === "string" ? patch[key].trim() : "";
+    if (key === "status" && !SHARED_STATE_STATUSES.has(val)) throw new RequestValidationError("invalid shared state status");
+    if (key === "summary" && (!val || val.length > 600)) throw new RequestValidationError("summary must be 1..600 characters");
+    if (key === "next_action" && val.length > 240) throw new RequestValidationError("next_action must be at most 240 characters");
+    if (key === "topic" && (!val || val.length > 120)) throw new RequestValidationError("topic must be 1..120 characters");
+    fields.push(key === "topic" ? "topic = ?, topic_key = ?" : `${key} = ?`); values.push(val); if (key === "topic") values.push(normalizeSharedStateTopicKey(val));
+  }
+  if ("needs_ceo_decision" in patch) { if (![true, false, 0, 1].includes(patch.needs_ceo_decision as boolean | number)) throw new RequestValidationError("needs_ceo_decision must be boolean"); fields.push("needs_ceo_decision = ?"); values.push(patch.needs_ceo_decision === true || patch.needs_ceo_decision === 1 ? 1 : 0); }
+  if (fields.length) { fields.push("updated_at = ?"); values.push(new Date().toISOString(), id); db.run(`UPDATE shared_states SET ${fields.join(", ")} WHERE id = ?`, values); }
+  const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
+  broadcastSharedStatesUpdated({ state: row }); return row;
+}
+
+function buildHubOnboardingGuide(publicOrigin: string): Record<string, unknown> {
+  const origin = publicOrigin.replace(/\/+$/, "");
+  const summary = "Discover tools at /api/guide and /mcp. Call list_shared_states before planning, and record_shared_state whenever progress, decisions, or status changes.";
+  const markdown = `# Peers Bridge shared-state guide\n\nHub: ${origin}\nMCP: ${origin}/mcp\nGuide: ${origin}/api/guide\n\n1. Initialize MCP and call tools/list to discover current tools.\n2. Call list_peers and list_shared_states before planning work.\n3. Call record_shared_state whenever progress, a decision, or status changes.\n4. Use list_rooms and send_message to coordinate; request_approval for human decisions.\n\nShared-state statuses: in_progress, decided, blocked, done, dropped.`;
+  return { version: HUB_VERSION, guide_url: "/api/guide", mcp_url: "/mcp", key_tools: ["list_peers", "send_message", "list_rooms", "record_shared_state", "list_shared_states", "request_approval"], summary, markdown };
+}
+
+function compactInternalSharedStates(): Array<Record<string, unknown>> {
+  const priority = "CASE status WHEN 'decided' THEN 0 WHEN 'blocked' THEN 1 WHEN 'in_progress' THEN 2 WHEN 'done' THEN 3 ELSE 4 END";
+  const rows = db.query(`SELECT * FROM shared_states WHERE superseded_by IS NULL ORDER BY ${priority}, updated_at DESC, id DESC LIMIT 100`).all() as SharedState[];
+  const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id)); const out: Array<Record<string, unknown>> = [];
+  for (const row of rows) {
+    if (out.length >= 12) break;
+    const item = { id: row.id, topic: row.topic.slice(0,60), bot_id: row.bot_id, bot_alias: (labels.get(row.bot_id) ?? row.bot_alias ?? "").slice(0,32), status: row.status,
+      summary: row.summary.slice(0,140), next_action: row.next_action.slice(0,80), needs_ceo_decision: Boolean(row.needs_ceo_decision), schedule_id: row.schedule_id, updated_at: row.updated_at };
+    if (Buffer.byteLength(JSON.stringify([...out, item]), "utf8") > HUBBOT_INTERNAL_CONTEXT_SHARED_STATES_MAX_BYTES) break;
+    out.push(item);
+  }
+  return out;
 }
 
 /**
@@ -20219,6 +20374,22 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "record_shared_state",
+    description: "Record the latest cross-bot project state; creates a new active snapshot and supersedes the previous one for the same bot/topic.",
+    inputSchema: { type: "object", properties: {
+      topic: { type: "string" }, status: { type: "string", enum: ["in_progress", "decided", "blocked", "done", "dropped"] }, summary: { type: "string" },
+      next_action: { type: "string" }, needs_ceo_decision: { type: "boolean" }, schedule_id: { type: "integer" }, task_id: { type: "integer" }, supersedes_id: { type: "integer" }, bot_id: { type: "string" },
+    }, required: ["topic", "summary"], additionalProperties: false },
+  },
+  {
+    name: "list_shared_states",
+    description: "Read the latest shared project states before planning work.",
+    inputSchema: { type: "object", properties: {
+      bot_id: { type: "string" }, topic: { type: "string" }, status: { type: "string", enum: ["in_progress", "decided", "blocked", "done", "dropped"] },
+      needs_ceo_decision: { type: "boolean" }, active_only: { type: "boolean" }, limit: { type: "integer" }, q: { type: "string" },
+    }, additionalProperties: false },
+  },
+  {
     name: "create_room",
     description: "Create (or upsert) a chat room so this bot and other peers can collaborate in a shared group room. Members accept peer IDs, aliases, or display_names.",
     inputSchema: {
@@ -20429,6 +20600,13 @@ function executeMcpTool(name: string, args: Record<string, unknown>, boundPeerId
       if (args.due_at === null || typeof args.due_at === "string") patchBody.due_at = args.due_at;
       return { ok: true, task: handlePatchTask(tid, patchBody) };
     }
+    case "record_shared_state": {
+      const raw = args.bot_id ?? boundPeerId;
+      const bot_id = raw ? sharedStateBotId(raw) : "hub";
+      return recordSharedState({ ...args, bot_id });
+    }
+    case "list_shared_states":
+      return listSharedStates(args);
     case "list_rooms": {
       return {
         rooms: filterChatRooms(
@@ -20492,7 +20670,7 @@ function handleMcpRpcMessage(msg: Record<string, unknown>, boundPeerId: string):
             protocolVersion,
             capabilities: { tools: {} },
             serverInfo: { name: "peers-bridge", version: HUB_VERSION },
-            instructions: `peers-bridge hub MCP server for cross-agent messaging and Task Board collaboration.${boundNote} Call list_peers first to discover live bots.`,
+            instructions: `peers-bridge hub MCP server for cross-agent messaging and Task Board collaboration.${boundNote} Call list_peers first to discover live bots.\nCall list_shared_states before planning, and record_shared_state whenever progress, a decision, or status changes. See GET /api/guide for onboarding.`,
           }),
         };
       }
@@ -22303,6 +22481,9 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && (path === "/bundle/manifest" || /^\/bundle\/[^/]+$/.test(path))) ||
     ((method === "GET" || method === "POST") && path === "/approvals") ||
     (method === "GET" && path === "/inbox") ||
+    (method === "GET" && path === "/guide") ||
+    ((method === "GET" || method === "POST") && path === "/shared-states") ||
+    ((method === "PATCH" || method === "DELETE") && /^\/shared-states\/\d+$/.test(path)) ||
     (method === "POST" && /^\/approvals\/\d+\/cancel$/.test(path)) ||
     (method === "POST" && /^\/peers\/[^/]+\/interrupt$/.test(path)) ||
     (method === "POST" && /^\/peers\/[^/]+\/reconnect$/.test(path)) ||
@@ -22361,6 +22542,10 @@ async function route(req: Request, url: URL): Promise<Response> {
   if (clientDirectAlias) {
     if (path === "/bundle/manifest" || path.startsWith("/bundle/")) {
       path = `/api/bundle/${path.slice("/bundle/".length)}`;
+    } else if (path === "/guide") {
+      path = "/api/guide";
+    } else if (path === "/shared-states" || path.startsWith("/shared-states/")) {
+      path = `/api${path}`;
     } else if (path === "/inbox") {
       path = "/api/inbox";
     } else if (path === "/approvals") {
@@ -22446,6 +22631,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|decision\/test|decision\/local-install|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
+  const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
   const contentType = req.headers.get("Content-Type")?.toLowerCase() ?? "";
   const emptyOptionalBody = !contentType || (req.headers.get("Content-Length") ?? "") === "0";
   if (api && !isUpload && !isVoiceTranscribe && (method === "POST" || method === "PATCH" || method === "PUT") &&
@@ -22456,10 +22642,43 @@ async function route(req: Request, url: URL): Promise<Response> {
       !(isHubBotOptionalBodyPost && emptyOptionalBody) &&
       !(isHiddenTaskRoomsOptionalBodyPost && !contentType) &&
       !(isScheduleWakeupSweepOptionalBodyPost && !contentType) &&
+      !(isSharedStatesListRpc && emptyOptionalBody) &&
       !contentType.startsWith("application/json")) {
     return Response.json({ error: "unsupported_media_type" }, { status: 415 });
   }
   try {
+    if (method === "GET" && path === "/api/guide") {
+      const guide = buildHubOnboardingGuide(url.origin);
+      const accept = req.headers.get("Accept") ?? "";
+      const quality = (type: string): number => {
+        const entry = accept.split(",").map((part) => part.trim()).find((part) => part.split(";")[0]?.trim() === type);
+        const raw = entry?.split(";").map((part) => part.trim()).find((part) => part.startsWith("q="))?.slice(2);
+        return raw === undefined ? (entry ? 1 : 0) : (Number(raw) || 0);
+      };
+      const markdown = url.searchParams.get("format") === "md" || quality("text/markdown") > quality("application/json");
+      if (markdown) return new Response(String(guide.markdown), { headers: { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" } });
+      return Response.json(guide, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "GET" && path === "/api/shared-states") return Response.json(listSharedStates(Object.fromEntries(url.searchParams.entries())));
+    const sharedStateRoute = /^\/api\/shared-states\/(\d+)$/.exec(path);
+    if (method === "POST" && path === "/api/shared-states") {
+      const body = await readJsonObject(req);
+      const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
+      const result = recordSharedState({ ...body, bot_id: rawBot });
+      return Response.json({ ok: true, ...result }, { status: 201 });
+    }
+    if (sharedStateRoute && method === "PATCH") {
+      const body = await readJsonObject(req);
+      return Response.json({ ok: true, state: patchSharedState(Number(sharedStateRoute[1]), body) });
+    }
+    if (sharedStateRoute && method === "DELETE") {
+      const id = Number(sharedStateRoute[1]);
+      const exists = db.query("SELECT id FROM shared_states WHERE id = ?").get(id);
+      if (!exists) throw new PeerNotFoundError("Shared state not found");
+      db.run("DELETE FROM shared_states WHERE id = ?", [id]);
+      broadcastSharedStatesUpdated({ deleted_id: id });
+      return Response.json({ ok: true, deleted_id: id });
+    }
     if (path === "/mcp") {
       return await handleMcpRequest(req, url);
     }
@@ -23209,7 +23428,7 @@ async function route(req: Request, url: URL): Promise<Response> {
       return await handleHubBotRoute(req, url, path, method);
     }
     if (method === "POST" || method === "PATCH") {
-      const body = await req.json();
+      const body = await readJsonObject(req, { allowEmpty: isSharedStatesListRpc });
       if (!body || typeof body !== "object" || Array.isArray(body)) {
         throw new RequestValidationError("Expected a JSON object");
       }
@@ -23667,8 +23886,11 @@ async function route(req: Request, url: URL): Promise<Response> {
           return await testVoiceTtsConfig(body);
         case "/api/voice/worker-heartbeat":
           return recordVoiceWorkerHeartbeat(body);
-        case "/register":
-          return Response.json(handleRegister(body));
+        case "/register": {
+          const registered = handleRegister(body);
+          const guide = buildHubOnboardingGuide(url.origin);
+          return Response.json({ ...registered, hub_guide: { guide_url: guide.guide_url, mcp_url: guide.mcp_url, key_tools: guide.key_tools, summary: guide.summary } });
+        }
         case "/heartbeat":
           return Response.json(handleHeartbeat(body));
         case "/activity":
@@ -23725,6 +23947,12 @@ async function route(req: Request, url: URL): Promise<Response> {
             throw new RequestValidationError("id must be a positive integer");
           }
           return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body) });
+        case "/record-shared-state": {
+          const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
+          return Response.json({ ok: true, ...recordSharedState({ ...body, bot_id: rawBot }) }, { status: 201 });
+        }
+        case "/list-shared-states":
+          return Response.json(listSharedStates(body));
         case "/list-rooms": {
           const kind = typeof body.kind === "string" ? body.kind : undefined;
           const q = typeof body.q === "string" ? body.q : undefined;

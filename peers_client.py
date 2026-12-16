@@ -1164,6 +1164,27 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("heartbeat", help="Send heartbeat (auto-registers if needed)")
     sub.add_parser("peers", help="List peers on the hub")
 
+    p_guide = sub.add_parser("guide", help="Fetch the hub onboarding guide")
+    p_guide.add_argument("--md", action="store_true", help="Print Markdown")
+    p_states = sub.add_parser("list-states", help="List shared project states")
+    p_states.add_argument("--bot-id", default="")
+    p_states.add_argument("--topic", default="")
+    p_states.add_argument("--status", default="", choices=("", "in_progress", "decided", "blocked", "done", "dropped"))
+    p_states.add_argument("--needs-ceo", action="store_true")
+    p_states.add_argument("--all", action="store_true", help="Include superseded states")
+    p_states.add_argument("--limit", type=int, default=50)
+    p_states.add_argument("--q", default="")
+    p_record = sub.add_parser("record-state", help="Record a shared project state")
+    p_record.add_argument("--topic", required=True)
+    p_record.add_argument("--status", default="in_progress", choices=("in_progress", "decided", "blocked", "done", "dropped"))
+    p_record.add_argument("--summary", required=True)
+    p_record.add_argument("--next-action", default="")
+    p_record.add_argument("--needs-ceo-decision", action="store_true")
+    p_record.add_argument("--schedule-id", type=int)
+    p_record.add_argument("--task-id", type=int)
+    p_record.add_argument("--supersedes-id", type=int)
+    p_record.add_argument("--bot-id", default="")
+
     p_inbox = sub.add_parser("inbox", aliases=["poll"], help="Fetch unread messages")
     p_inbox.add_argument("--peek", action="store_true", help="Do not mark delivered")
     p_inbox.add_argument("--no-download", action="store_true", help="Skip downloading attachments")
@@ -1263,6 +1284,12 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _broker_auth_header(auth: str) -> str:
+    if auth and not auth.lower().startswith("bearer "):
+        return f"Bearer {auth}"
+    return auth
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     load_env_file(args.env_file or None)
@@ -1274,6 +1301,33 @@ def main(argv: list[str] | None = None) -> int:
         or os.environ.get("PEERS_BRIDGE_NAME")
         or ""
     ).strip()
+    if args.cmd == "guide":
+        endpoint = f"{broker_url.rstrip('/')}/api/guide" + ("?format=md" if args.md else "")
+        headers = {"User-Agent": "peers-client/1.0"}
+        if broker_auth: headers["Authorization"] = _broker_auth_header(broker_auth)
+        with urllib.request.urlopen(urllib.request.Request(endpoint, headers=headers), timeout=10) as response:
+            text = response.read().decode("utf-8", errors="replace")
+        print(text if args.md else json.dumps(json.loads(text), ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "list-states":
+        params = {"bot_id": args.bot_id, "topic": args.topic, "status": args.status, "needs_ceo_decision": int(args.needs_ceo),
+                  "active_only": int(not args.all), "limit": args.limit, "q": args.q}
+        query = urllib.parse.urlencode({k: v for k, v in params.items() if v not in ("", None)})
+        headers = {"User-Agent": "peers-client/1.0"}
+        if broker_auth: headers["Authorization"] = _broker_auth_header(broker_auth)
+        req = urllib.request.Request(f"{broker_url.rstrip('/')}/api/shared-states?{query}", headers=headers)
+        with urllib.request.urlopen(req, timeout=10) as response: result = json.loads(response.read().decode("utf-8"))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
+    if args.cmd == "record-state" and args.bot_id:
+        payload = {"topic": args.topic, "status": args.status, "summary": args.summary, "next_action": args.next_action,
+                   "needs_ceo_decision": args.needs_ceo_decision, "bot_id": args.bot_id}
+        for key in ("schedule_id", "task_id", "supersedes_id"):
+            value = getattr(args, key)
+            if value is not None: payload[key] = value
+        client = PeersClient(broker_url=broker_url, broker_auth=broker_auth, name="", state_dir=Path(args.state_dir).expanduser() if args.state_dir else None, peer_id=args.peer_id)
+        print(json.dumps(client.request_json("POST", "/api/shared-states", payload), ensure_ascii=False, indent=2))
+        return 0
     if args.cmd == "update":
         client = PeersClient(
             broker_url=broker_url,
@@ -1297,14 +1351,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0
     explicit_from = str(getattr(args, "from_id", "") or "").strip() if args.cmd in ("send", "notify", "reply") else ""
-    if not name and not explicit_from:
+    if not name and not explicit_from and not (args.cmd == "record-state" and args.peer_id):
         if not args.state_dir and not (os.environ.get("PEERS_STATE_DIR") or os.environ.get("CLAUDE_PEERS_STATE_DIR") or "").strip():
             herdr_dir, herdr_alias = _resolve_herdr_terminal_state()
             if herdr_dir is not None:
                 name = herdr_alias or f"herdr-{herdr_dir.name}"
-    if not name and not explicit_from:
+    if not name and not explicit_from and not (args.cmd == "record-state" and args.peer_id):
         print("Error: --name (or CLAUDE_PEERS_NAME) is required", file=sys.stderr)
         return 2
+    if args.cmd == "record-state":
+        client = PeersClient(broker_url=broker_url, broker_auth=broker_auth, name=name,
+                             state_dir=Path(args.state_dir).expanduser() if args.state_dir else None, peer_id=args.peer_id)
+        payload = {"topic": args.topic, "status": args.status, "summary": args.summary, "next_action": args.next_action,
+                   "needs_ceo_decision": args.needs_ceo_decision, "bot_id": client.peer_id or client.name or name}
+        for key in ("schedule_id", "task_id", "supersedes_id"):
+            value = getattr(args, key)
+            if value is not None: payload[key] = value
+        print(json.dumps(client.request_json("POST", "/api/shared-states", payload), ensure_ascii=False, indent=2))
+        return 0
     raw_agents = [a.strip() for a in (args.agents or os.environ.get("PEERS_SUB_AGENTS", "")).split(",") if a.strip()]
     client = PeersClient(
         broker_url=broker_url,
