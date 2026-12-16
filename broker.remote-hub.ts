@@ -7873,7 +7873,6 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
   const isRecentTerminal = (row: SharedState): boolean => timestampMs(row.updated_at) >= recentCutoffMs;
   const recentTerminalIds = new Set(terminalRows.filter(isRecentTerminal).map((row) => row.id));
   const recentTerminalItems = terminalItems.filter((item) => recentTerminalIds.has(item.id));
-  const olderTerminalItems = terminalItems.filter((item) => !recentTerminalIds.has(item.id));
 
   const reservedRecentTerminal: CompactSharedStateItem[] = [];
   for (const item of recentTerminalItems) {
@@ -7887,17 +7886,34 @@ function compactInternalSharedStates(): Array<Record<string, unknown>> {
     .sort((a, b) => (statusRank(a.status) - statusRank(b.status)) || newestFirst(a, b));
   const inProgressItems = activeItems.filter((item) => item.status === "in_progress").sort(newestFirst);
 
+  const seenIds = new Set<number>();
   const phaseA: CompactSharedStateItem[] = [];
   for (const item of decidedOrBlocked) {
-    if (fitsBudget([...phaseA, item, ...reservedRecentTerminal])) phaseA.push(item);
+    if (!seenIds.has(item.id) && fitsBudget([...phaseA, item, ...reservedRecentTerminal])) {
+      phaseA.push(item);
+      seenIds.add(item.id);
+    }
   }
 
-  const selected = [...phaseA, ...reservedRecentTerminal];
-  for (const item of inProgressItems) {
-    if (fitsBudget([...selected, item])) selected.push(item);
+  const selected = [...phaseA];
+  for (const item of reservedRecentTerminal) {
+    if (!seenIds.has(item.id) && fitsBudget([...selected, item])) {
+      selected.push(item);
+      seenIds.add(item.id);
+    }
   }
-  for (const item of olderTerminalItems) {
-    if (fitsBudget([...selected, item])) selected.push(item);
+  for (const item of inProgressItems) {
+    if (!seenIds.has(item.id) && fitsBudget([...selected, item])) {
+      selected.push(item);
+      seenIds.add(item.id);
+    }
+  }
+  for (const item of terminalItems) {
+    if (seenIds.has(item.id)) continue;
+    if (fitsBudget([...selected, item])) {
+      selected.push(item);
+      seenIds.add(item.id);
+    }
   }
 
   selected.sort((a, b) => (statusRank(a.status) - statusRank(b.status)) || newestFirst(a, b));
@@ -23881,8 +23897,11 @@ async function route(req: Request, url: URL): Promise<Response> {
             }
             const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
             for (const target of targets) {
+              const memoryTargetPeer = fromId === HUBBOT_ID && target.id !== "all" && roomId !== "all" && !(roomId ?? "").startsWith("grp:")
+                ? resolveMemoryTargetPeer(target.id)
+                : null;
               const outgoingText = fromId === HUBBOT_ID
-                ? hubBotOps.injectIntoText(body.text, resolveMemoryTargetPeer(target.id))
+                ? hubBotOps.injectIntoText(body.text, memoryTargetPeer)
                 : body.text;
               const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, roomId, replyToId);
               notifyMessage(target.id, id);

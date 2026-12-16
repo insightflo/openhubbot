@@ -816,6 +816,36 @@ class HubBotVirtualSenderTests(HubBotRustProxyTestCase):
                 row[3],
             )
 
+    def test_hubbot_sender_to_ids_public_rooms_exclude_scoped_memories(self) -> None:
+        self._create_memory("공용 배포 규칙", "공용 배포 전에 테스트한다", scope="global")
+        self._create_memory("Room Bot A 전용 규칙", "alpha scoped secret", scope="Room Bot A / 인박스")
+        self._create_memory("Room Bot B 전용 규칙", "beta scoped secret", scope="Room Bot B / 인박스")
+        bot_a = self.create_peer("Room Bot A")
+        bot_b = self.create_peer("Room Bot B")
+
+        for room_id in ("all", "grp:ops-memory-test"):
+            with self.subTest(room_id=room_id):
+                status, payload = self.request(
+                    "POST",
+                    "/api/messages",
+                    {"from_id": "hubbot", "to_ids": [bot_a, bot_b], "room_id": room_id, "text": f"public room probe {room_id}"},
+                )
+                self.assertEqual(status, 201, payload)
+                self.assertEqual(payload["count"], 2)
+                for target in (bot_a, bot_b):
+                    row = self.sqlite_one(
+                        "SELECT text FROM messages WHERE to_id = ? AND room_id = ? ORDER BY id DESC LIMIT 1",
+                        (target, room_id),
+                    )
+                    self.assertIsNotNone(row)
+                    text = str(row[0])
+                    self.assertIn("공용 배포 규칙", text)
+                    self.assertIn("공용 배포 전에 테스트한다", text)
+                    self.assertNotIn("Room Bot A 전용 규칙", text)
+                    self.assertNotIn("alpha scoped secret", text)
+                    self.assertNotIn("Room Bot B 전용 규칙", text)
+                    self.assertNotIn("beta scoped secret", text)
+
     def test_hubbot_sender_self_loop_rejected(self) -> None:
         for body in (
             {"from_id": "hubbot", "to_id": "hubbot", "text": "self loop"},

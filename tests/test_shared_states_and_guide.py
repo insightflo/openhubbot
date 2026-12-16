@@ -248,6 +248,39 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         for topic in done_topics:
             self.assertIn(topic, rendered)
 
+    def test_five_recent_done_states_fill_remaining_budget_without_duplicates(self) -> None:
+        active_topics = ["활성 결정 주제", "활성 진행 주제"]
+        active_payloads = [
+            {"topic": active_topics[0], "summary": "확정된 active 상태", "bot_id": "hub", "status": "decided"},
+            {"topic": active_topics[1], "summary": "진행 중인 active 상태", "bot_id": "hub", "status": "in_progress"},
+        ]
+        for payload in active_payloads:
+            status, created = self.request("POST", "/api/shared-states", payload)
+            self.assertEqual(status, 201, created)
+
+        done_topics = [f"최근 완료 주제 {index}" for index in range(5)]
+        done_ids: list[int] = []
+        for topic in done_topics:
+            status, created = self.request(
+                "POST",
+                "/api/shared-states",
+                {"topic": topic, "summary": f"{topic} summary", "bot_id": "hub", "status": "done"},
+            )
+            self.assertEqual(status, 201, created)
+            done_ids.append(created["state"]["id"])
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        states = context["shared_states"]
+        state_ids = [state["id"] for state in states]
+        self.assertEqual(len(state_ids), len(set(state_ids)), states)
+        self.assertLessEqual(len(states), 12)
+        self.assertLessEqual(len(json.dumps(states, ensure_ascii=False).encode("utf-8")), 4000)
+        for topic in active_topics + done_topics:
+            self.assertIn(topic, {state["topic"] for state in states})
+        for state_id in done_ids:
+            self.assertIn(state_id, state_ids)
+
     def test_context_limits_and_cli_without_name(self) -> None:
         for index in range(15):
             self.request("POST", "/api/shared-states", {"topic": f"topic-{index}-" + "T" * 100, "summary": "S" * 500, "next_action": "N" * 200, "bot_id": "hub"})
