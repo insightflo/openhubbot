@@ -31,6 +31,7 @@ MOVED_SECTION_BUTTON_IDS = {
         "exportBriefingBtn",
         "getStartedBtn",
         "openOnboardingBtn",
+        "openCeoInboxBtn",
     ],
     "mtmTitleView": [
         "toggleInstruments",
@@ -283,9 +284,9 @@ class DashboardHeaderFocusTests(unittest.TestCase):
             with self.subTest(top_button_id=btn.get("id")):
                 self.assertTrue(btn.get("aria-label", "").strip(), f"Missing aria-label on #{btn.get('id')}")
 
-    def test_more_tools_menu_contains_all_20_grouped_buttons_with_aria_and_no_duplicates(self) -> None:
+    def test_more_tools_menu_contains_all_21_grouped_buttons_with_aria_and_no_duplicates(self) -> None:
         menu_ids = [b.get("id", "") for b in self.parsed.menu_buttons]
-        self.assertEqual(len(menu_ids), 20, f"Expected 20 moved buttons in #moreToolsMenu, got {len(menu_ids)}")
+        self.assertEqual(len(menu_ids), 21, f"Expected 21 moved buttons in #moreToolsMenu, got {len(menu_ids)}")
         self.assertEqual(menu_ids, ALL_MOVED_IDS)
 
         # Zero duplicate IDs inside .top-actions

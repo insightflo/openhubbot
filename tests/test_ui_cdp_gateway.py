@@ -1172,9 +1172,10 @@ class UiCdpGatewayTest(unittest.TestCase):
     def assert_matrix_cell(self, surface, width, theme, lang):
         measured = self.valid_measurement(surface, width, theme, lang)
         self.assert_clean_report(measured)
-        xfail_cell = surface in {'chat', 'inbox'} and width == 1280 and lang == 'en'
-        if not xfail_cell:
-            self.assertLessEqual(measured['outerScrollWidth'], measured['clientWidth'], 'outer horizontal overflow')
+        # All 32 matrix cells strictly enforce zero outer horizontal overflow,
+        # including the chat/inbox en@1280 cells fixed by moving the inbox action
+        # into the overflow menu.
+        self.assertLessEqual(measured['outerScrollWidth'], measured['clientWidth'], 'outer horizontal overflow')
         if surface == 'chat':
             self.assertLessEqual(measured['logScrollWidth'], measured['logClientWidth'], 'chat log horizontal overflow')
             self.assertEqual(4, measured['rowCount'])
@@ -1336,25 +1337,21 @@ if bytes(payload) != b'PROBE':
             with self.subTest(surface='inbox', width=width, theme=theme, lang=lang):
                 self.assert_matrix_cell('inbox', width, theme, lang)
 
-    @unittest.expectedFailure
     def test_d2_chat_en_1280_dark_outer_overflow(self):
         measured = self.measurement('chat', 1280, 'dark', 'en')
         with self.subTest(surface='chat', width=1280, theme='dark', lang='en'):
             self.assertLessEqual(measured['outerScrollWidth'], measured['clientWidth'])
 
-    @unittest.expectedFailure
     def test_d2_chat_en_1280_light_outer_overflow(self):
         measured = self.measurement('chat', 1280, 'light', 'en')
         with self.subTest(surface='chat', width=1280, theme='light', lang='en'):
             self.assertLessEqual(measured['outerScrollWidth'], measured['clientWidth'])
 
-    @unittest.expectedFailure
     def test_d2_inbox_en_1280_dark_outer_overflow(self):
         measured = self.measurement('inbox', 1280, 'dark', 'en')
         with self.subTest(surface='inbox', width=1280, theme='dark', lang='en'):
             self.assertLessEqual(measured['outerScrollWidth'], measured['clientWidth'])
 
-    @unittest.expectedFailure
     def test_d2_inbox_en_1280_light_outer_overflow(self):
         measured = self.measurement('inbox', 1280, 'light', 'en')
         with self.subTest(surface='inbox', width=1280, theme='light', lang='en'):

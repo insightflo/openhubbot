@@ -1086,7 +1086,9 @@ def _chrome_process_env() -> dict[str, str]:
         if dbus.startswith("unix:path="):
             socket_path = dbus[len("unix:path="):].split(",", 1)[0]
             valid = os.path.exists(socket_path)
-    if dbus and not valid:
+    if platform.system().lower() == "linux":
+        env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+    elif dbus and not valid:
         env.pop("DBUS_SESSION_BUS_ADDRESS", None)
     return env
 
@@ -1849,12 +1851,25 @@ try {
 
             def capture_resize_preview() -> None:
                 nonlocal_resize = ChromeHarness.cdp.evaluate(session_id, """
-(() => {
- const card = document.querySelector('.sched-card[data-schedule-id="%d"]');
- const svg = card && card.querySelector('.sched-chamfer-svg');
- return card && svg ? {width: parseFloat(card.style.width), viewBox: svg.getAttribute('viewBox'), overlay: !!document.querySelector('.sched-card-op-overlay[data-timeblock-gesture="1"]')} : null;
-})()
-""" % sched["id"], timeout=5)
+(() => new Promise(resolve => {
+ const originalWidth = %.3f;
+ const read = () => {
+  const card = document.querySelector('.sched-card[data-schedule-id="%d"]');
+  const svg = card && card.querySelector('.sched-chamfer-svg');
+  return card && svg ? {width: parseFloat(card.style.width), viewBox: svg.getAttribute('viewBox'), overlay: !!document.querySelector('.sched-card-op-overlay[data-timeblock-gesture="1"]')} : null;
+ };
+ const deadline = performance.now() + 1200;
+ const sample = () => {
+  const value = read();
+  if (!value || value.width > originalWidth + 1 || performance.now() >= deadline) {
+   resolve(value);
+   return;
+  }
+  setTimeout(sample, 25);
+ };
+ sample();
+}))()
+""" % (float(points.get("width") or 0), sched["id"]), timeout=5)
                 resize_preview.update(nonlocal_resize or {})
 
             self.mouse_drag(session_id, points["x"], points["y"], 45, 0, before_release=capture_resize_preview)

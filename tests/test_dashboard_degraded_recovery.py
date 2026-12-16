@@ -305,7 +305,10 @@ class DashboardDegradedRecoveryStaticTests(unittest.TestCase):
 
         # Single DELIVERY_FAIL_PREFIXES constant + auto-clear on snapshot accept
         self.assertIn("const DELIVERY_FAIL_PREFIXES = [", self.html)
-        acc_start = self.html.index("function accept(data)")
+        acc_match = re.search(r"function accept\(data(?:,|\))", self.html)
+        self.assertIsNotNone(acc_match)
+        assert acc_match is not None
+        acc_start = acc_match.start()
         acc_end = self.html.index("async function refresh(", acc_start)
         self.assertIn("clearRecoveredRoomDeliveryFailures(latest.peers)", self.html[acc_start:acc_end])
 
