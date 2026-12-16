@@ -698,7 +698,7 @@ Every hub ships with **HubBot**, a built-in operations assistant that works out 
 - **Auto-wakeup engine** (`POST /api/schedules/wakeup-sweep`, messages tagged `[일정 자동 깨우기]`): wakes online idle bots at their scheduled times with cooldown and per-schedule cap guards, tracking `last_wakeup_at` / `wakeup_count`.
 - **HubBot schedule tools** — `list_bot_schedules`, `upsert_bot_schedule`, `update_bot_schedule_status`, `delete_bot_schedule` — so operators can manage the whole fleet's calendar by chatting with HubBot.
 
-**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking, recurring series, and HubBot cross-room read-only discovery shipped in **`v0.8.40`**.
+**Release attribution:** the web timeline, `/api/schedules` API, and HubBot schedule tools shipped in **`v0.8.33`**; auto-wakeup, the responsive mobile web + Flutter app views, wakeup history, and the routine loop expanded through **`v0.8.34`–`v0.8.38`**. Drag/resize time-blocking, recurring series, and HubBot cross-room read-only discovery shipped in **`v0.8.39`**.
 
 ---
 
