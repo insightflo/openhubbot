@@ -3274,6 +3274,30 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ceo-inbox-empty{margin:28px 10px;padding:24px 14px;border:1px dashed var(--border);border-radius:14px;color:var(--muted);text-align:center;line-height:1.5}
 .ceo-inbox-status{padding:8px 14px;border-top:1px solid var(--border);min-height:32px;font-size:11.5px;color:var(--muted);background:var(--chrome-bg)}
 .ceo-inbox-drawer .kt-approval-card{margin:0}
+.shared-states-drawer{position:fixed;top:0;right:0;bottom:0;z-index:calc(var(--z-drawer) + 3);width:min(480px,100vw);display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--border);box-shadow:-22px 0 58px rgba(0,0,0,.42);color:var(--text);transform:translateX(103%);opacity:0;pointer-events:none;transition:transform .18s ease,opacity .18s ease;padding-bottom:calc(10px + env(safe-area-inset-bottom, 0px));overflow:hidden}
+.shared-states-drawer.is-open{transform:translateX(0);opacity:1;pointer-events:auto}
+.shared-states-filters{display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);background:var(--panel-2)}
+.shared-states-filters button{min-height:30px;min-width:0;box-sizing:border-box;padding:5px 9px;font-size:11px}
+.shared-states-toolbar{padding:8px 12px 0}
+.shared-state-form{padding:10px 12px;display:grid;gap:9px;overflow-y:auto;border-bottom:1px solid var(--border)}
+.shared-state-form[hidden]{display:none}
+.shared-state-form>label:not(.check){display:grid;gap:4px;min-width:0;color:var(--soft);font-size:11px}
+.shared-state-form .check{margin:0}
+.shared-state-submit{display:flex;align-items:flex-start;gap:8px;flex-wrap:wrap}
+.shared-state-submit .inline-status{flex:1;margin:0}
+.shared-states-list{flex:1;min-height:0;overflow-y:auto;padding:12px;display:flex;flex-direction:column;gap:9px}
+.shared-state-card{min-width:0;padding:11px;border:1px solid var(--card-border);border-radius:12px;background:var(--card);overflow-wrap:anywhere}
+.shared-state-card h3{margin:8px 0 5px;font-size:13px;line-height:1.35;overflow-wrap:anywhere}
+.shared-state-card p{margin:5px 0;color:var(--soft);font-size:12px;white-space:pre-wrap;overflow-wrap:anywhere}
+.shared-state-card-top,.shared-state-card-meta,.shared-state-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.shared-state-chip,.shared-state-ceo{padding:2px 7px;border-radius:999px;border:1px solid var(--border);font-size:10px;font-weight:700}
+.shared-state-ceo{color:var(--amber);border-color:var(--warn-border)}
+.shared-state-card-meta{margin-top:7px;color:var(--muted);font-size:10.5px;font-variant-numeric:tabular-nums}
+.shared-state-actions{margin-top:9px}
+.shared-state-actions button{padding:5px 8px;font-size:10.5px}
+.shared-state-empty{margin:18px 4px;padding:22px 12px;text-align:center;border:1px dashed var(--border);border-radius:12px;color:var(--muted)}
+.shared-state-empty button{display:block;margin:12px auto 0}
+@media(max-width:560px){.shared-states-drawer{width:100vw}.shared-states-filters{gap:6px;padding:8px}.shared-states-filters button{font-size:10.5px;padding:5px 7px}}
 @media(max-width:560px){.ceo-inbox-drawer{width:100vw}.ceo-inbox-tabs{gap:4px;padding:8px}.ceo-inbox-tab{font-size:10.5px}}
 </style>
 </head>
@@ -3302,6 +3326,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
        <button type="button" id="getStartedBtn" class="get-started-btn mob-primary" aria-label="시작하기 3단 온보딩 열기" aria-haspopup="dialog" aria-controls="getStartedDialog" title="시작하기 (3단 온보딩 · 빠른 봇 생성 · 템플릿)" data-tip-ko="시작하기" data-tip-en="Get Started"><span class="kub-ico-slot btn-ico" data-kub-ico="rocket" aria-hidden="true"></span><span id="getStartedBtnLabel" class="btn-lbl kub-lbl">시작하기</span></button>
        <button type="button" id="openOnboardingBtn" class="mob-secondary" aria-label="빠른 시작 가이드 열기" title="처음 설치자 빠른 시작 가이드" data-tip-ko="시작 가이드" data-tip-en="Quick Start"><span class="kub-ico-slot" data-kub-ico="compass" aria-hidden="true"></span><span class="btn-lbl kub-lbl">시작</span></button>
        <button type="button" id="openCeoInboxBtn" class="ceo-inbox-launch mob-primary" aria-controls="ceoInboxDrawer" aria-expanded="false" aria-label="인박스 열기" title="인박스 열기" data-tip-ko="인박스" data-tip-en="Inbox"><svg class="ktm-ico kub-ico btn-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false"><path class="ktm-ico-duo" d="M4 5.5h16v10l-3 4H7l-3-4v-10z" fill="currentColor" fill-opacity="0.14"/><path d="M4 5.5h16v10l-3 4H7l-3-4v-10z"/><path d="M4 12.5h4l1.5 2h5l1.5-2h4"/><path d="M8 8.5h8"/></svg><span id="openCeoInboxLabel" class="btn-lbl kub-lbl"></span><span id="ceoInboxBadge" class="unread-dot" hidden>0</span></button>
+       <button type="button" id="openSharedStatesBtn" class="ceo-inbox-launch mob-primary" aria-controls="sharedStatesDrawer" aria-expanded="false" aria-label="공유 진척·결정 열기" title="공유 진척·결정 열기" data-tip-ko="공유 진척·결정" data-tip-en="Shared State"><span class="kub-ico-slot btn-ico" data-kub-ico="target" aria-hidden="true"></span><span id="openSharedStatesLabel" class="btn-lbl kub-lbl">공유 진척·결정</span><span id="sharedStatesBadge" class="unread-dot" hidden>0</span></button>
       </div>
      </div>
      <div class="mtm-section">
@@ -5507,6 +5532,21 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  </div>
  <div id="chatVisualLightboxStage" class="cv-lb-stage"></div>
 </dialog>
+<aside id="sharedStatesDrawer" class="shared-states-drawer" role="dialog" aria-modal="false" aria-labelledby="sharedStatesTitle" hidden>
+ <header class="ceo-inbox-head"><div><h2 id="sharedStatesTitle" class="ceo-inbox-title">공유 진척·결정</h2><p id="sharedStatesSub" class="ceo-inbox-sub">팀의 진행 상황과 결정 기록</p></div><button type="button" id="sharedStatesClose" class="ceo-inbox-close" aria-label="닫기">×</button></header>
+ <nav id="sharedStatesFilters" class="shared-states-filters" aria-label="공유 진척 필터"></nav>
+ <div class="shared-states-toolbar"><button type="button" id="toggleSharedStateFormBtn" class="primary">+ 새 기록</button></div>
+ <form id="sharedStateForm" class="shared-state-form" hidden>
+  <label><span id="sharedStateTopicLabel">주제</span><input name="topic" required maxlength="120" placeholder="주제를 입력하세요"></label>
+  <label><span id="sharedStateStatusLabel">상태</span><select name="status"><option value="decided">확정</option><option value="in_progress">진행중</option><option value="blocked">막힘</option><option value="done">완료</option><option value="dropped">중단</option></select></label>
+  <label><span id="sharedStateSummaryLabel">요약</span><textarea name="summary" required maxlength="600" placeholder="배경과 현재 상황을 요약하세요"></textarea></label>
+  <label><span id="sharedStateNextActionLabel">다음 행동</span><input name="next_action" maxlength="240" placeholder="다음 행동"></label>
+  <label class="check"><input name="needs_ceo_decision" type="checkbox"><span id="sharedStateCeoDecisionLabel">CEO 결정 필요</span></label>
+  <div class="shared-state-submit"><button id="sharedStateSubmitBtn" type="submit" class="primary">저장</button><div id="sharedStateFormError" class="inline-status error" role="status" hidden></div></div>
+ </form>
+ <div id="sharedStatesList" class="shared-states-list" aria-live="polite"></div>
+ <div id="sharedStatesStatus" class="ceo-inbox-status" role="status" aria-live="polite"></div>
+</aside>
 <aside id="ceoInboxDrawer" class="ceo-inbox-drawer" role="dialog" aria-modal="false" aria-labelledby="ceoInboxTitle" hidden>
  <header class="ceo-inbox-head">
   <div>
@@ -11553,7 +11593,8 @@ function connectLegacy(epoch) {
  let hasOpenedStream = false;
  let wasDisconnected = false;
  stream.onopen = () => { if (epoch !== generation || source !== stream) return; setConnection(true); status('globalError', ''); const initialOpen = !hasOpenedStream; hasOpenedStream = true; if (initialOpen) return; if (!wasDisconnected) return; wasDisconnected = false; refresh(epoch).catch(error => { if (epoch === generation) status('globalError', error.message); }); };
- stream.addEventListener('snapshot', event => { if (epoch !== generation || source !== stream) return; try { accept(JSON.parse(event.data)); scheduleCeoInboxRefresh(); status('globalError', ''); } catch { status('globalError', 'Could not read a broker snapshot. Waiting for the next update.'); } });
+ stream.addEventListener('snapshot', event => { if (epoch !== generation || source !== stream) return; try { accept(JSON.parse(event.data)); scheduleCeoInboxRefresh(); scheduleSharedStatesRefresh(); status('globalError', ''); } catch { status('globalError', 'Could not read a broker snapshot. Waiting for the next update.'); } });
+ stream.addEventListener('shared_states_updated', () => { if (epoch === generation && source === stream) scheduleSharedStatesRefresh(); });
  stream.addEventListener('message', event => {
   if (epoch !== generation || source !== stream) return;
   try {
@@ -11749,6 +11790,7 @@ function connectDelta(epoch, baseSeq, baseEpoch) {
     if (event.type === 'reset') {
      deltaSync.lastAppliedSeq = seq;
      scheduleCeoInboxRefresh();
+     scheduleSharedStatesRefresh();
      const barrier = { queue: [] };
      deltaSync.resetBarrier = barrier;
      void refreshDeltaAfterReset(epoch, barrier);
@@ -11767,7 +11809,24 @@ function connectDelta(epoch, baseSeq, baseEpoch) {
  for (const name of ['snapshot','reset','task','task_deleted','schedule','schedule_deleted','message','message_deleted','message_delivered']) {
   stream.addEventListener(name, handleOrderedEvent);
  }
- stream.addEventListener('snapshot', () => { if (epoch === generation && source === stream) scheduleCeoInboxRefresh(); });
+ stream.addEventListener('snapshot', () => { if (epoch === generation && source === stream) { scheduleCeoInboxRefresh(); scheduleSharedStatesRefresh(); } });
+ stream.addEventListener('shared_states_updated', event => {
+  if (epoch !== generation || source !== stream) return;
+  let payload = null;
+  try { payload = JSON.parse(event.data || '{}'); } catch (_) {}
+  const seq = deltaSeqFromEvent(event, payload);
+  const eventEpoch = payload && payload.stream_epoch ? String(payload.stream_epoch) : '';
+  if (Number.isSafeInteger(seq)) {
+   if (eventEpoch && deltaSync.epoch && eventEpoch !== deltaSync.epoch) { void resyncDeltaStream(epoch, 'shared_states_epoch_mismatch'); return; }
+   if (seq > deltaSync.streamSeq + 1) { void resyncDeltaStream(epoch, 'shared_states_seq_gap'); return; }
+   if (seq === deltaSync.streamSeq + 1) {
+    deltaSync.streamSeq = seq;
+    if (deltaSync.resetBarrier) deltaSync.resetBarrier.queue.push({ type: 'shared_states_updated', payload, seq });
+    else deltaSync.lastAppliedSeq = seq;
+   }
+  }
+  scheduleSharedStatesRefresh();
+ });
 }
 function connect(epoch) {
  const bootSeq = latest ? Number(latest.event_seq) : NaN;
@@ -15735,6 +15794,14 @@ function syncThemeButton() {
   btn.title = tip;
  }
 }
+const sharedStatesState = { rows: [], filter: 'all', open: false, timer: null, inFlight: null };
+const SHARED_STATE_FILTERS = [
+ { id: 'all', ko: '전체', en: 'All' },
+ { id: 'decided', ko: '확정', en: 'Decided' },
+ { id: 'in_progress', ko: '진행중', en: 'In Progress' },
+ { id: 'blocked', ko: '막힘', en: 'Blocked' },
+ { id: 'needs_ceo', ko: 'CEO 결정', en: 'Needs CEO' },
+];
 function applyStaticLang() {
  document.documentElement.lang = lang;
  const setTxt = (sel, ko, en) => { const n = document.querySelector(sel); if (n) n.textContent = t(ko, en); };
@@ -15764,6 +15831,10 @@ function applyStaticLang() {
  setTxt('#openCeoInboxLabel', '인박스', 'Inbox');
  setAria('openCeoInboxBtn', '인박스 열기', 'Open Inbox');
  setTitle('openCeoInboxBtn', '인박스 열기', 'Open Inbox');
+ setTxt('#openSharedStatesLabel', '공유 진척·결정', 'Shared State');
+ setAria('openSharedStatesBtn', '공유 진척·결정 열기', 'Open Shared State');
+ setTitle('openSharedStatesBtn', '공유 진척·결정 열기', 'Open Shared State');
+ if (typeof renderSharedStates === 'function') renderSharedStates();
  if (typeof renderCeoInbox === 'function') renderCeoInbox();
  setTxt('#toggleBoardLabel', '현황판', 'Board');
  setTxt('#toggleScheduleLabel', '일정', 'Schedule');
@@ -18764,6 +18835,189 @@ function renderCeoInbox() {
    : (generated ? t('업데이트 ', 'Updated ') + ceoInboxFmtTime(generated) : '');
  }
 }
+function sharedStateStatusLabel(statusValue) {
+ const labels = {decided:['확정','Decided'],in_progress:['진행중','In Progress'],blocked:['막힘','Blocked'],done:['완료','Done'],dropped:['중단','Dropped']};
+ const pair = labels[text(statusValue)] || [text(statusValue), text(statusValue)];
+ return t(pair[0], pair[1]);
+}
+function updateSharedStatesBadge() {
+ const count = sharedStatesState.rows.filter(row => row && row.needs_ceo_decision).length;
+ const badge = $('sharedStatesBadge');
+ if (badge) { badge.hidden = count < 1; badge.textContent = String(Math.min(count, 99)); }
+ const btn = $('openSharedStatesBtn');
+ if (btn) btn.setAttribute('aria-label', count ? t('공유 진척·결정 열기 (CEO 결정 ' + count + '건)', 'Open Shared State (' + count + ' need CEO decision)') : t('공유 진척·결정 열기', 'Open Shared State'));
+ if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();
+}
+function renderSharedStates() {
+ const title = $('sharedStatesTitle');
+ if (title) title.textContent = t('공유 진척·결정', 'Shared State');
+ const close = $('sharedStatesClose');
+ if (close) close.setAttribute('aria-label', t('닫기', 'Close'));
+ const toggle = $('toggleSharedStateFormBtn');
+ if (toggle) toggle.textContent = t('+ 새 기록', '+ New record');
+ const labelText = (id, ko, en) => { const node = $(id); if (node) node.textContent = t(ko, en); };
+ labelText('sharedStateTopicLabel', '주제', 'Topic');
+ labelText('sharedStateStatusLabel', '상태', 'Status');
+ labelText('sharedStateSummaryLabel', '요약', 'Summary');
+ labelText('sharedStateNextActionLabel', '다음 행동', 'Next action');
+ labelText('sharedStateCeoDecisionLabel', 'CEO 결정 필요', 'CEO decision needed');
+ labelText('sharedStateSubmitBtn', '저장', 'Save');
+ const form = $('sharedStateForm');
+ if (form) {
+  const topic = form.elements.namedItem('topic'), summary = form.elements.namedItem('summary'), nextAction = form.elements.namedItem('next_action');
+  if (topic) topic.placeholder = t('주제를 입력하세요', 'Enter a topic');
+  if (summary) summary.placeholder = t('배경과 현재 상황을 요약하세요', 'Summarize the context and current situation');
+  if (nextAction) nextAction.placeholder = t('다음 행동', 'Next action');
+  const statusSelect = form.elements.namedItem('status');
+  const optionLabels = {decided:t('확정','Decided'),in_progress:t('진행중','In Progress'),blocked:t('막힘','Blocked'),done:t('완료','Done'),dropped:t('중단','Dropped')};
+  if (statusSelect && statusSelect.options) for (const option of statusSelect.options) if (optionLabels[option.value]) option.textContent = optionLabels[option.value];
+ }
+ const sub = $('sharedStatesSub');
+ if (sub) sub.textContent = t('팀의 진행 상황과 결정 기록', 'Team progress and decision ledger');
+ const filters = $('sharedStatesFilters');
+ if (filters) {
+  filters.textContent = '';
+  for (const item of SHARED_STATE_FILTERS) {
+   const button = el('button', '', t(item.ko, item.en));
+   button.type = 'button';
+   button.setAttribute('aria-pressed', String(sharedStatesState.filter === item.id));
+   button.addEventListener('click', () => { sharedStatesState.filter = item.id; renderSharedStates(); });
+   filters.append(button);
+  }
+ }
+ const list = $('sharedStatesList');
+ if (!list) { updateSharedStatesBadge(); return; }
+ list.textContent = '';
+ const rows = sharedStatesState.rows.filter(row => {
+  if (sharedStatesState.filter === 'needs_ceo') return Boolean(row && row.needs_ceo_decision);
+  return sharedStatesState.filter === 'all' || text(row && row.status) === sharedStatesState.filter;
+ });
+ if (!rows.length) {
+  const empty = el('div', 'shared-state-empty', t('표시할 공유 진척·결정 기록이 없습니다.', 'No shared progress or decisions to show.'));
+  const add = el('button', 'primary', t('+ 새 공유 진척·결정 기록', '+ New Shared State record'));
+  add.type = 'button';
+  add.addEventListener('click', () => { const form = $('sharedStateForm'); if (form) { form.hidden = false; const topic = form.elements.namedItem('topic'); if (topic) topic.focus(); } });
+  empty.append(add);
+  list.append(empty);
+  updateSharedStatesBadge();
+  return;
+ }
+ for (const row of rows) {
+  const card = el('article', 'shared-state-card');
+  const top = el('div', 'shared-state-card-top');
+  top.append(el('span', 'shared-state-chip', sharedStateStatusLabel(row.status)));
+  top.append(el('span', 'shared-state-chip', text(row.bot_alias || row.bot_id || t('팀', 'Team'))));
+  if (row.needs_ceo_decision) top.append(el('span', 'shared-state-ceo', t('CEO 결정 필요', 'Needs CEO decision')));
+  card.append(top, el('h3', '', row.topic || ''));
+  card.append(el('p', '', row.summary || ''));
+  if (row.next_action) card.append(el('p', '', t('다음 행동: ', 'Next: ') + text(row.next_action)));
+  const meta = el('div', 'shared-state-card-meta');
+  const stamp = text(row.updated_at || row.created_at || '');
+  let localizedStamp = stamp;
+  const parsed = new Date(stamp);
+  if (stamp && Number.isFinite(parsed.getTime())) localizedStamp = parsed.toLocaleString(lang === 'en' ? 'en-US' : 'ko-KR', {month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'});
+  meta.append(el('time', '', localizedStamp));
+  card.append(meta);
+  const actions = el('div', 'shared-state-actions');
+  for (const action of [
+   {label:t('확정','Decide'), method:'PATCH', body:{status:'decided',needs_ceo_decision:false}},
+   {label:t('완료','Done'), method:'PATCH', body:{status:'done',needs_ceo_decision:false}},
+   {label:t('삭제','Delete'), method:'DELETE', body:null},
+  ]) {
+   const button = el('button', action.method === 'DELETE' ? 'danger' : '', action.label);
+   button.type = 'button';
+   button.addEventListener('click', async () => {
+    button.disabled = true;
+    try {
+     await api('/api/shared-states/' + encodeURIComponent(String(row.id)), {method:action.method, ...(action.body ? {body:JSON.stringify(action.body)} : {})});
+     await refreshSharedStates();
+    } catch (error) { const statusNode = $('sharedStatesStatus'); if (statusNode) statusNode.textContent = error && error.status === 404 ? '' : t('기록을 변경하지 못했습니다.', 'Could not update record.'); }
+    finally { button.disabled = false; }
+   });
+   actions.append(button);
+  }
+  card.append(actions);
+  list.append(card);
+ }
+ updateSharedStatesBadge();
+}
+async function refreshSharedStates() {
+ if (sharedStatesState.inFlight) return sharedStatesState.inFlight;
+ const promise = api('/api/shared-states?active_only=1&limit=100').then(data => {
+  const rows = Array.isArray(data) ? data : (data && (data.states || data.items || data.shared_states || data.rows));
+  sharedStatesState.rows = Array.isArray(rows) ? rows : [];
+ }).catch(error => {
+  if (error && error.status === 404) return;
+  if (error) { const statusNode = $('sharedStatesStatus'); if (statusNode) statusNode.textContent = t('기록을 불러오지 못했습니다.', 'Could not load shared states.'); }
+ }).finally(() => { sharedStatesState.inFlight = null; renderSharedStates(); });
+ sharedStatesState.inFlight = promise;
+ return promise;
+}
+function scheduleSharedStatesRefresh(delay = 220) {
+ if (sharedStatesState.timer) clearTimeout(sharedStatesState.timer);
+ sharedStatesState.timer = setTimeout(() => { sharedStatesState.timer = null; void refreshSharedStates(); }, delay);
+}
+function closeSharedStatesDrawer(restoreFocus = true) {
+ const drawer = $('sharedStatesDrawer');
+ const btn = $('openSharedStatesBtn');
+ sharedStatesState.open = false;
+ if (drawer) { drawer.classList.remove('is-open'); drawer.hidden = true; }
+ if (btn) btn.setAttribute('aria-expanded', 'false');
+ if (restoreFocus) {
+  let focusTarget = btn;
+  const isMobileWidth = typeof window !== 'undefined' && Number(window.innerWidth) <= 760;
+  if (isMobileWidth && btn && btn.offsetParent === null) focusTarget = $('mobileMenuBtn');
+  else if (!btn || btn.offsetParent === null) focusTarget = $('moreToolsBtn');
+  if (focusTarget && typeof focusTarget.focus === 'function') focusTarget.focus();
+ }
+}
+function openSharedStatesDrawer() {
+ if (typeof ceoInboxState !== 'undefined' && ceoInboxState.open) closeCeoInboxDrawer(false);
+ const drawer = $('sharedStatesDrawer');
+ const btn = $('openSharedStatesBtn');
+ if (!drawer) return;
+ sharedStatesState.open = true;
+ drawer.hidden = false;
+ requestAnimationFrame(() => { if (sharedStatesState.open) drawer.classList.add('is-open'); });
+ if (btn) btn.setAttribute('aria-expanded', 'true');
+ void refreshSharedStates();
+}
+function initSharedStates() {
+ const form = $('sharedStateForm');
+ const trigger = $('openSharedStatesBtn');
+ if (trigger) trigger.addEventListener('click', () => sharedStatesState.open ? closeSharedStatesDrawer() : openSharedStatesDrawer());
+ const close = $('sharedStatesClose');
+ if (close) close.addEventListener('click', () => closeSharedStatesDrawer());
+ const toggle = $('toggleSharedStateFormBtn');
+ if (toggle) toggle.addEventListener('click', () => { if (form) { form.hidden = !form.hidden; if (!form.hidden) form.elements.namedItem('topic').focus(); } });
+ if (form) form.addEventListener('submit', async event => {
+  event.preventDefault();
+  const errorNode = $('sharedStateFormError');
+  if (errorNode) { errorNode.hidden = true; errorNode.textContent = ''; }
+  const payload = {
+   topic: text(form.elements.namedItem('topic').value).trim(),
+   status: form.elements.namedItem('status').value,
+   summary: text(form.elements.namedItem('summary').value).trim(),
+   next_action: text(form.elements.namedItem('next_action').value).trim(),
+   needs_ceo_decision: Boolean(form.elements.namedItem('needs_ceo_decision').checked),
+  };
+  try {
+   await api('/api/shared-states', { method: 'POST', body: JSON.stringify(payload) });
+   form.reset(); form.hidden = true; await refreshSharedStates();
+  } catch (error) {
+   if (error && error.status === 404) return;
+   if (errorNode) { errorNode.textContent = t('기록을 저장하지 못했습니다.', 'Could not save record.'); errorNode.hidden = false; }
+  }
+ });
+ document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape' || event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+  if (document.querySelector('dialog[open]') || ($('moreToolsMenu') && !$('moreToolsMenu').hidden)) return;
+  if (sharedStatesState.open) { event.preventDefault(); closeSharedStatesDrawer(true); }
+ });
+ renderSharedStates();
+ void refreshSharedStates();
+}
+initSharedStates();
 async function refreshCeoInbox({ silent = false } = {}) {
  if (ceoInboxState.refreshInFlight) return ceoInboxState.refreshInFlight;
  const hasRenderedData = ceoInboxState.data != null;
@@ -18798,6 +19052,7 @@ function scheduleCeoInboxRefresh(delay = 220) {
  }, delay);
 }
 function openCeoInboxDrawer() {
+ if (typeof sharedStatesState !== 'undefined' && sharedStatesState.open) closeSharedStatesDrawer(false);
  const drawer = $('ceoInboxDrawer');
  const btn = $('openCeoInboxBtn');
  if (!drawer) return;
@@ -27130,12 +27385,14 @@ function renderMobileMenuSheet() {
  const inspOpen = !$('workspace')?.classList.contains('inspector-collapsed');
  const unreadTxt = !$('messengerUnread')?.hidden ? $('messengerUnread').textContent : '';
  const inboxTxt = !$('ceoInboxBadge')?.hidden ? $('ceoInboxBadge').textContent : '';
+ const sharedStatesTxt = !$('sharedStatesBadge')?.hidden ? $('sharedStatesBadge').textContent : '';
  const reviewTxt = !$('boardReviewBadge')?.hidden ? $('boardReviewBadge').textContent : '';
  const schedTxt = !$('schedulePendingBadge')?.hidden ? $('schedulePendingBadge').textContent : '';
  const items = [
   { kubIcon: 'command', label: t('명령 팔레트 (빠른 이동)', 'Command Palette'), meta: '⌘K', action: () => { openCommandPalette(); } },
   { kubIcon: 'chat', label: t('대화방 열기', 'Open Messenger'), meta: unreadTxt ? t(`미읽음 ${unreadTxt}`, `${unreadTxt} unread`) : '', target: 'openMessenger' },
   { kubIcon: 'inbox', label: t('인박스', 'Inbox'), meta: inboxTxt ? t(`확인 필요 ${inboxTxt}`, `${inboxTxt} need attention`) : '', target: 'openCeoInboxBtn' },
+  { kubIcon: 'target', label: t('공유 진척·결정', 'Shared State'), meta: sharedStatesTxt ? t(`CEO 결정 ${sharedStatesTxt}건`, `${sharedStatesTxt} need CEO decision`) : '', target: 'openSharedStatesBtn' },
   { kubIcon: 'board', label: t('업무 현황판', 'Task Board'), meta: reviewTxt ? t(`확인필요 ${reviewTxt}`, `${reviewTxt} review`) : (boardOpen ? t('열림', 'Open') : ''), target: 'toggleBoard' },
   { kubIcon: 'calendar', label: t('봇 일정표', 'Bot Schedule'), meta: schedTxt ? t(`미완료 ${schedTxt}`, `${schedTxt} pending`) : (scheduleOpen ? t('열림', 'Open') : ''), target: 'toggleSchedule' },
   { kubIcon: 'plus', label: t('새 봇 추가', 'Add New Bot'), meta: '', target: 'newPeer' },
@@ -33726,12 +33983,14 @@ function syncMoreToolsDot() {
  const updBadge = $('updateAppBadge');
  const actBadge = $('activityFeedBadge');
  const ceoBadge = $('ceoInboxBadge');
+ const sharedBadge = $('sharedStatesBadge');
+ const hasSharedStates = !!(sharedBadge && !sharedBadge.hidden && Number(sharedBadge.textContent || 0) > 0);
  const hasUpdate = !!(updBadge && !updBadge.hidden);
  const actNum = actBadge && !actBadge.hidden ? parseInt(actBadge.textContent || '0', 10) : 0;
  const hasActivity = !!(actBadge && !actBadge.hidden && (actNum > 0 || (actBadge.textContent || '').trim() !== '0'));
  const ceoText = ceoBadge ? (ceoBadge.textContent || '').trim() : '';
  const hasCeoInbox = !!(ceoBadge && !ceoBadge.hidden && (Number(ceoText || 0) > 0 || ceoText.length > 0));
- dot.hidden = !(hasUpdate || hasActivity || hasCeoInbox);
+ dot.hidden = !(hasUpdate || hasActivity || hasCeoInbox || hasSharedStates);
 }
 function openMoreToolsMenu() {
  const menu = $('moreToolsMenu');
@@ -33767,7 +34026,7 @@ function toggleMoreToolsMenu() {
 }
 const MORE_TOOLS_AUTOCLOSE_IDS = new Set([
  'todayOverviewBtn', 'activityFeedBtn', 'exportBriefingBtn', 'getStartedBtn', 'openCeoInboxBtn',
- 'openOnboardingBtn', 'telephonyAppBtn', 'hubbotAppBtn', 'installAppBtn', 'updateAppBtn',
+ 'openSharedStatesBtn', 'openOnboardingBtn', 'telephonyAppBtn', 'hubbotAppBtn', 'installAppBtn', 'updateAppBtn',
  'tokenButton', 'prefsExportBtn', 'prefsImportBtn',
 ]);
 if ($('moreToolsBtn')) {
