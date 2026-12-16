@@ -145,7 +145,11 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertEqual(json.loads(named.stdout)["state"]["bot_id"], "cli-bot-existing")
         self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM peers WHERE alias = 'cli-bot-existing'")[0], 0)
         env = os.environ.copy()
-        for key in ("CLAUDE_PEERS_NAME", "PEERS_BRIDGE_NAME", "PEERS_STATE_DIR", "CLAUDE_PEERS_STATE_DIR"):
+        for key in (
+            "CLAUDE_PEERS_NAME", "PEERS_BRIDGE_NAME", "PEERS_STATE_DIR", "CLAUDE_PEERS_STATE_DIR",
+            "HC_TERMINAL_ID", "HERDR_TERMINAL_ID", "CLAUDE_PEERS_PEER_ID", "PEERS_BRIDGE_PEER_ID",
+            "PEERS_PEER_ID", "CLAUDE_PEERS_BROKER_AUTH", "PEERS_BRIDGE_TOKEN",
+        ):
             env.pop(key, None)
         missing_identity = subprocess.run(
             [sys.executable, str(cli), "--broker-url", self.base, "record-state", "--topic", "missing identity", "--summary", "must fail"],
