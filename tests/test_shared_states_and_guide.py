@@ -46,7 +46,11 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertEqual(patch["state"]["topic_key"], "openscale 전환")
         status, explicit = self.request("POST", "/api/shared-states", {"topic": "다른 주제", "summary": "교차 주제 대체", "bot_id": bot_id, "supersedes_id": second["state"]["id"]})
         self.assertEqual(status, 201, explicit)
-        self.assertGreaterEqual(explicit["superseded_count"], 1)
+        self.assertEqual(explicit["state"]["superseded_by"], None)
+        self.assertEqual(explicit["superseded_count"], 1)
+        status, explicit_active = self.request("GET", "/api/shared-states?active_only=1")
+        self.assertEqual(status, 200, explicit_active)
+        self.assertTrue(any(state["id"] == explicit["state"]["id"] for state in explicit_active["states"]))
         status, deleted = self.request("DELETE", f"/api/shared-states/{explicit['state']['id']}")
         self.assertEqual(status, 200, deleted)
         self.assertEqual(deleted["deleted_id"], explicit["state"]["id"])
@@ -122,6 +126,15 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertEqual(guide.returncode, 0, guide.stderr)
         listed = subprocess.run(base_args + ["list-states", "--limit", "2"], capture_output=True, text=True, timeout=15)
         self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(len(json.loads(listed.stdout)["states"]), 2)
+        status, http_limited = self.request("GET", "/api/shared-states?limit=2")
+        self.assertEqual(status, 200, http_limited)
+        self.assertEqual(len(http_limited["states"]), 2)
+        raw_auth_args = [sys.executable, str(cli), "--broker-url", self.base, "--broker-auth", TOKEN]
+        raw_guide = subprocess.run(raw_auth_args + ["guide"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(raw_guide.returncode, 0, raw_guide.stderr)
+        raw_listed = subprocess.run(raw_auth_args + ["list-states", "--limit", "2"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(raw_listed.returncode, 0, raw_listed.stderr)
         recorded = subprocess.run(base_args + ["record-state", "--topic", "CLI topic", "--summary", "without name", "--bot-id", "cli-bot"], capture_output=True, text=True, timeout=15)
         self.assertEqual(recorded.returncode, 0, recorded.stderr)
         result = json.loads(recorded.stdout)
@@ -131,3 +144,11 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertEqual(named.returncode, 0, named.stderr)
         self.assertEqual(json.loads(named.stdout)["state"]["bot_id"], "cli-bot-existing")
         self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM peers WHERE alias = 'cli-bot-existing'")[0], 0)
+        env = os.environ.copy()
+        for key in ("CLAUDE_PEERS_NAME", "PEERS_BRIDGE_NAME", "PEERS_STATE_DIR", "CLAUDE_PEERS_STATE_DIR"):
+            env.pop(key, None)
+        missing_identity = subprocess.run(
+            [sys.executable, str(cli), "--broker-url", self.base, "record-state", "--topic", "missing identity", "--summary", "must fail"],
+            capture_output=True, text=True, timeout=15, env=env,
+        )
+        self.assertEqual(missing_identity.returncode, 2, missing_identity.stderr)

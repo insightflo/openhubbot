@@ -7610,7 +7610,9 @@ function normalizeSharedStateTopicKey(topic: string): string {
 function sharedStateBotId(raw: unknown, fallback = "hub"): string {
   const value = typeof raw === "string" ? raw.trim() : "";
   if (!value) return fallback;
-  const peer = resolvePeer(value) ?? resolveRecipient(value);
+  let recipient: ReturnType<typeof resolveRecipient> = null;
+  try { recipient = resolveRecipient(value); } catch { /* Keep unresolved or ambiguous identities as supplied. */ }
+  const peer = resolvePeer(value) ?? recipient;
   return peer?.id ?? value;
 }
 
@@ -7645,15 +7647,16 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
     const id = Number(result.lastInsertRowid);
     const supersedesId = Number(input.supersedes_id);
     if (Number.isInteger(supersedesId) && supersedesId > 0) {
-      db.run(`UPDATE shared_states SET superseded_by = ?, updated_at = ? WHERE superseded_by IS NULL AND (id = ? OR (bot_id = ? AND topic_key = ?))`,
-        [id, now, supersedesId, botId, topicKey]);
+      const supersededCount = db.query(`UPDATE shared_states SET superseded_by = ?, updated_at = ? WHERE superseded_by IS NULL AND id <> ? AND (id = ? OR (bot_id = ? AND topic_key = ?))`)
+        .run(id, now, id, supersedesId, botId, topicKey).changes;
+      const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
+      return { state: row, superseded_count: Number(supersededCount) };
     } else {
       db.run("UPDATE shared_states SET superseded_by = ?, updated_at = ? WHERE bot_id = ? AND topic_key = ? AND superseded_by IS NULL AND id <> ?",
         [id, now, botId, topicKey, id]);
     }
     const row = db.query("SELECT * FROM shared_states WHERE id = ?").get(id) as SharedState;
-    const changed = db.query("SELECT changes() AS count").get() as { count: number } | null;
-    return { state: row, superseded_count: Number(changed?.count ?? 0) };
+    return { state: row, superseded_count: Number(db.query("SELECT changes() AS count").get()?.count ?? 0) };
   });
   const result = insert();
   broadcastSharedStatesUpdated({ state: result.state, superseded_count: result.superseded_count });
@@ -7664,7 +7667,7 @@ function listSharedStates(filters: Record<string, unknown> = {}): { states: Shar
   const clauses: string[] = [];
   const params: (string | number)[] = [];
   const rawBot = typeof filters.bot_id === "string" ? filters.bot_id.trim() : "";
-  if (rawBot) { clauses.push("bot_id = ?"); params.push(resolvePeer(rawBot)?.id ?? rawBot); }
+  if (rawBot) { clauses.push("bot_id = ?"); params.push(sharedStateBotId(rawBot, rawBot)); }
   const topic = typeof filters.topic === "string" ? filters.topic.trim().toLowerCase() : "";
   if (topic) { clauses.push("(lower(topic) LIKE ? OR lower(topic_key) LIKE ?)"); params.push(`%${topic}%`, `%${topic}%`); }
   const status = typeof filters.status === "string" ? filters.status.trim().toLowerCase() : "";
@@ -7673,7 +7676,8 @@ function listSharedStates(filters: Record<string, unknown> = {}): { states: Shar
   if (filters.active_only !== false && filters.active_only !== 0 && filters.active_only !== "false" && filters.active_only !== "0") clauses.push("superseded_by IS NULL");
   const q = typeof filters.q === "string" ? filters.q.trim().toLowerCase() : "";
   if (q) { clauses.push("(lower(topic) LIKE ? OR lower(summary) LIKE ? OR lower(next_action) LIKE ? OR lower(bot_alias) LIKE ?)"); for (let i=0;i<4;i++) params.push(`%${q}%`); }
-  const limit = Math.max(1, Math.min(200, Number.isInteger(filters.limit) ? Number(filters.limit) : 50));
+  const rawLimit = typeof filters.limit === "string" && filters.limit.trim() !== "" ? Number(filters.limit) : filters.limit;
+  const limit = Number.isInteger(rawLimit) ? Math.min(200, Math.max(1, Number(rawLimit))) : 50;
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const rows = db.query(`SELECT * FROM shared_states ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`).all(...params, limit) as SharedState[];
   const labels = resolveDirectPeerLabels(rows.map((r) => r.bot_id));
@@ -23944,7 +23948,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           }
           return Response.json({ ok: true, task: handlePatchTask(Number(body.id), body) });
         case "/record-shared-state": {
-          const rawBot = body.bot_id || body.from_id || "hub";
+          const rawBot = body.bot_id || body.from_id || req.headers.get("X-Peers-Id") || req.headers.get("X-Peer-Id") || "hub";
           return Response.json({ ok: true, ...recordSharedState({ ...body, bot_id: rawBot }) }, { status: 201 });
         }
         case "/list-shared-states":

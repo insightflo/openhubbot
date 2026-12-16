@@ -1284,6 +1284,12 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _broker_auth_header(auth: str) -> str:
+    if auth and not auth.lower().startswith("bearer "):
+        return f"Bearer {auth}"
+    return auth
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     load_env_file(args.env_file or None)
@@ -1298,7 +1304,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "guide":
         endpoint = f"{broker_url.rstrip('/')}/api/guide" + ("?format=md" if args.md else "")
         headers = {"User-Agent": "peers-client/1.0"}
-        if broker_auth: headers["Authorization"] = broker_auth
+        if broker_auth: headers["Authorization"] = _broker_auth_header(broker_auth)
         with urllib.request.urlopen(urllib.request.Request(endpoint, headers=headers), timeout=10) as response:
             text = response.read().decode("utf-8", errors="replace")
         print(text if args.md else json.dumps(json.loads(text), ensure_ascii=False, indent=2))
@@ -1308,7 +1314,7 @@ def main(argv: list[str] | None = None) -> int:
                   "active_only": int(not args.all), "limit": args.limit, "q": args.q}
         query = urllib.parse.urlencode({k: v for k, v in params.items() if v not in ("", None)})
         headers = {"User-Agent": "peers-client/1.0"}
-        if broker_auth: headers["Authorization"] = broker_auth
+        if broker_auth: headers["Authorization"] = _broker_auth_header(broker_auth)
         req = urllib.request.Request(f"{broker_url.rstrip('/')}/api/shared-states?{query}", headers=headers)
         with urllib.request.urlopen(req, timeout=10) as response: result = json.loads(response.read().decode("utf-8"))
         print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -1345,24 +1351,24 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False))
         return 0
     explicit_from = str(getattr(args, "from_id", "") or "").strip() if args.cmd in ("send", "notify", "reply") else ""
-    if not name and not explicit_from:
+    if not name and not explicit_from and not (args.cmd == "record-state" and args.peer_id):
         if not args.state_dir and not (os.environ.get("PEERS_STATE_DIR") or os.environ.get("CLAUDE_PEERS_STATE_DIR") or "").strip():
             herdr_dir, herdr_alias = _resolve_herdr_terminal_state()
             if herdr_dir is not None:
                 name = herdr_alias or f"herdr-{herdr_dir.name}"
+    if not name and not explicit_from and not (args.cmd == "record-state" and args.peer_id):
+        print("Error: --name (or CLAUDE_PEERS_NAME) is required", file=sys.stderr)
+        return 2
     if args.cmd == "record-state":
+        client = PeersClient(broker_url=broker_url, broker_auth=broker_auth, name=name,
+                             state_dir=Path(args.state_dir).expanduser() if args.state_dir else None, peer_id=args.peer_id)
         payload = {"topic": args.topic, "status": args.status, "summary": args.summary, "next_action": args.next_action,
-                   "needs_ceo_decision": args.needs_ceo_decision, "bot_id": name}
+                   "needs_ceo_decision": args.needs_ceo_decision, "bot_id": client.peer_id or client.name or name}
         for key in ("schedule_id", "task_id", "supersedes_id"):
             value = getattr(args, key)
             if value is not None: payload[key] = value
-        client = PeersClient(broker_url=broker_url, broker_auth=broker_auth, name=name,
-                             state_dir=Path(args.state_dir).expanduser() if args.state_dir else None, peer_id=args.peer_id)
         print(json.dumps(client.request_json("POST", "/api/shared-states", payload), ensure_ascii=False, indent=2))
         return 0
-    if not name and not explicit_from:
-        print("Error: --name (or CLAUDE_PEERS_NAME) is required", file=sys.stderr)
-        return 2
     raw_agents = [a.strip() for a in (args.agents or os.environ.get("PEERS_SUB_AGENTS", "")).split(",") if a.strip()]
     client = PeersClient(
         broker_url=broker_url,
