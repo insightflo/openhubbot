@@ -3,6 +3,10 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import importlib.util
+import io
+import contextlib
+from unittest.mock import patch
 import sys
 import urllib.request
 from pathlib import Path
@@ -89,22 +93,56 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         status, direct_guide = self.request("GET", "/guide")
         self.assertEqual(status, 200, direct_guide)
         self.assertEqual(direct_guide["version"], guide["version"])
-        self.assertEqual(guide["guide_url"], "/api/guide")
+        self.assertEqual(guide["guide_url"], "/guide")
         self.assertIn("record_shared_state", guide["key_tools"])
-        request = urllib.request.Request(f"{self.base}/api/guide?format=md", headers={"Authorization": f"Bearer {TOKEN}"})
+        request = urllib.request.Request(f"{self.base}/guide?format=md", headers={"Authorization": f"Bearer {TOKEN}", "X-Forwarded-Proto": "https"})
         with urllib.request.urlopen(request) as response:
             self.assertIn("text/markdown", response.headers["Content-Type"])
-            self.assertIn("list_shared_states", response.read().decode())
+            markdown = response.read().decode()
+            self.assertIn("list_shared_states", markdown)
+            self.assertIn("https://", markdown)
+            self.assertIn("/shared-states", markdown)
+            self.assertIn("/guide?format=md", markdown)
         accept = urllib.request.Request(f"{self.base}/api/guide", headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/markdown;q=0.9, application/json;q=0.2"})
         with urllib.request.urlopen(accept) as response:
             self.assertIn("text/markdown", response.headers["Content-Type"])
         registered = {"logical_name": "GuideFresh", "pid": 1234, "cwd": "/tmp/guide"}
         status, fresh = self.request("POST", "/register", registered)
         self.assertEqual(status, 200, fresh)
-        self.assertEqual(fresh["hub_guide"]["guide_url"], "/api/guide")
+        self.assertEqual(fresh["hub_guide"]["guide_url"], "/guide")
         status, again = self.request("POST", "/register", {**registered, "pid": 1234, "peer_id": fresh["id"], "bridge_mode": "cloud"})
         self.assertEqual(status, 200, again)
         self.assertEqual(again["hub_guide"]["mcp_url"], "/mcp")
+
+    def test_cli_uses_peer_direct_routes_and_standard_user_agent(self) -> None:
+        spec = importlib.util.spec_from_file_location("peers_client_test", ROOT / "peers_client.py")
+        self.assertIsNotNone(spec and spec.loader)
+        client_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(client_module)
+        calls: list[urllib.request.Request] = []
+
+        class FakeResponse:
+            headers = {"Content-Type": "application/json"}
+            def __enter__(self): return self
+            def __exit__(self, *_args): return None
+            def read(self): return b'{"states": [], "state": {}}'
+
+        def fake_urlopen(request, **_kwargs):
+            calls.append(request)
+            return FakeResponse()
+
+        with patch.object(client_module.urllib.request, "urlopen", side_effect=fake_urlopen):
+            for command in (
+                ["guide"],
+                ["list-states"],
+                ["record-state", "--topic", "CLI route", "--summary", "test", "--bot-id", "cli-test"],
+            ):
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.assertEqual(client_module.main(["--broker-url", self.base, "--broker-auth", TOKEN, *command]), 0)
+
+        self.assertEqual([urllib.parse.urlsplit(req.full_url).path for req in calls], ["/guide", "/shared-states", "/shared-states"])
+        for req in calls:
+            self.assertEqual(req.get_header("User-agent"), f"claude-peers-client/{client_module.CLIENT_VERSION}")
 
     def test_context_limits_and_cli_without_name(self) -> None:
         for index in range(15):
