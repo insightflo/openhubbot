@@ -1074,13 +1074,9 @@ function setupExpression(theme) {
       await cdp.send('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1 }, sessionId);
     }
     async function tap(x, y) {
-      await cdp.send('Input.synthesizeTapGesture', {
-        x,
-        y,
-        tapCount: 1,
-        duration: 50,
-        gestureSourceType: 'touch',
-      }, sessionId);
+      const point = { x, y, radiusX: 2, radiusY: 2, force: 1, id: 1 };
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] }, sessionId);
+      await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] }, sessionId);
     }
     async function setupTheme(theme) {
       await mouseMove(2, 2);

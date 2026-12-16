@@ -1086,7 +1086,9 @@ def _chrome_process_env() -> dict[str, str]:
         if dbus.startswith("unix:path="):
             socket_path = dbus[len("unix:path="):].split(",", 1)[0]
             valid = os.path.exists(socket_path)
-    if dbus and not valid:
+    if platform.system().lower() == "linux":
+        env["DBUS_SESSION_BUS_ADDRESS"] = "disabled:"
+    elif dbus and not valid:
         env.pop("DBUS_SESSION_BUS_ADDRESS", None)
     return env
 
@@ -1564,6 +1566,8 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             baseline_requests = int(ChromeHarness.cdp.evaluate(session_id, "window.__inboxRequests", timeout=5))
             baseline_badge = ChromeHarness.cdp.evaluate(session_id, "({hidden:document.getElementById('ceoInboxBadge').hidden,text:document.getElementById('ceoInboxBadge').textContent})", timeout=5)
             self.assertTrue(baseline_badge["hidden"], baseline_badge)
+            baseline_more_tools_dot = ChromeHarness.cdp.evaluate(session_id, "document.getElementById('moreToolsDot').hidden", timeout=5)
+            self.assertTrue(baseline_more_tools_dot)
 
             status, created = self.request("POST", "/api/approvals", {
                 "requester_id": bot,
@@ -1573,6 +1577,7 @@ class RealChromeWorkspaceTests(BrokerTestCase):
             self.assertEqual(status, 201, created)
             ChromeHarness.wait_js(session_id, "window.__inboxRequests > %d" % baseline_requests, timeout=8, description="delta-triggered CEO inbox refresh")
             ChromeHarness.wait_js(session_id, "!document.getElementById('ceoInboxBadge').hidden && document.getElementById('ceoInboxBadge').textContent === '1'", timeout=8, description="CEO inbox badge live update")
+            ChromeHarness.wait_js(session_id, "!document.getElementById('moreToolsDot').hidden", timeout=8, description="more tools dot live update")
             label = str(ChromeHarness.cdp.evaluate(session_id, "document.getElementById('openCeoInboxBtn').getAttribute('aria-label') || ''", timeout=5))
             self.assertIn("1", label)
         finally:
@@ -1849,12 +1854,25 @@ try {
 
             def capture_resize_preview() -> None:
                 nonlocal_resize = ChromeHarness.cdp.evaluate(session_id, """
-(() => {
- const card = document.querySelector('.sched-card[data-schedule-id="%d"]');
- const svg = card && card.querySelector('.sched-chamfer-svg');
- return card && svg ? {width: parseFloat(card.style.width), viewBox: svg.getAttribute('viewBox'), overlay: !!document.querySelector('.sched-card-op-overlay[data-timeblock-gesture="1"]')} : null;
-})()
-""" % sched["id"], timeout=5)
+(() => new Promise(resolve => {
+ const originalWidth = %.3f;
+ const read = () => {
+  const card = document.querySelector('.sched-card[data-schedule-id="%d"]');
+  const svg = card && card.querySelector('.sched-chamfer-svg');
+  return card && svg ? {width: parseFloat(card.style.width), viewBox: svg.getAttribute('viewBox'), overlay: !!document.querySelector('.sched-card-op-overlay[data-timeblock-gesture="1"]')} : null;
+ };
+ const deadline = performance.now() + 1200;
+ const sample = () => {
+  const value = read();
+  if (!value || value.width > originalWidth + 1 || performance.now() >= deadline) {
+   resolve(value);
+   return;
+  }
+  setTimeout(sample, 25);
+ };
+ sample();
+}))()
+""" % (float(points.get("width") or 0), sched["id"]), timeout=5)
                 resize_preview.update(nonlocal_resize or {})
 
             self.mouse_drag(session_id, points["x"], points["y"], 45, 0, before_release=capture_resize_preview)

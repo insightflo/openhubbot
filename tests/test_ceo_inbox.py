@@ -563,6 +563,25 @@ class CeoInboxDashboardStaticTests(unittest.TestCase):
         self.assertIn("scheduleCeoInboxRefresh();", self.html)
         self.assertIn("void refreshCeoInbox();", self.html)
 
+    def test_more_tools_dot_surfaces_ceo_badge_and_close_restores_visible_menu_focus(self) -> None:
+        sync_source = _extract_function_source(self.html, "syncMoreToolsDot")
+        self.assertIn("$('ceoInboxBadge')", sync_source)
+        self.assertIn("hasCeoInbox", sync_source)
+        self.assertIn("Number(ceoText || 0) > 0 || ceoText.length > 0", sync_source)
+        self.assertIn("dot.hidden = !(hasUpdate || hasActivity || hasCeoInbox);", sync_source)
+
+        badge_source = _extract_function_source(self.html, "updateCeoInboxBadge")
+        self.assertIn("if (typeof syncMoreToolsDot === 'function') syncMoreToolsDot();", badge_source)
+
+        close_source = _extract_function_source(self.html, "closeCeoInboxDrawer")
+        self.assertIn("focusTarget.offsetParent === null", close_source)
+        self.assertIn("$('mobileMenuBtn')", close_source)
+        self.assertIn("$('moreToolsBtn')", close_source)
+        self.assertIn("window.innerWidth", close_source)
+        self.assertIn("<= 760", close_source)
+        self.assertLess(close_source.index("$('mobileMenuBtn')"), close_source.index("focusTarget.focus()"))
+        self.assertLess(close_source.index("$('moreToolsBtn')"), close_source.index("focusTarget.focus()"))
+
 
 class CeoInboxDashboardBehaviorTests(unittest.TestCase):
     @classmethod
