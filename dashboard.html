@@ -3744,6 +3744,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <label class="wide">다음 행동<input name="next_action" maxlength="500" placeholder="다음 행동 (선택)"></label>
     <label class="sched-ledger-check"><input type="checkbox" name="needs_ceo_decision"><span id="schedLedgerCeoLabel">CEO 결정 필요</span></label>
     <label>일정 시각<input type="datetime-local" name="scheduled_at"></label>
+    <label><span id="schedLedgerBotLabel">담당 봇</span><select name="bot_id"><option value="">허브/공통</option></select></label>
     <button type="submit" id="schedLedgerSubmitBtn">저장</button><p class="sched-ledger-error" role="status" aria-live="polite"></p>
    </form>
    <div id="schedLedgerList" class="sched-ledger-list" hidden></div>
@@ -42207,6 +42208,20 @@ function renderSchedLedgerStrip() {
   const names = [['주제','Topic'],['상태','Status'],['요약','Summary'],['다음 행동','Next action'],['CEO 결정 필요','CEO decision needed'],['일정 시각','Schedule time']];
   ledgerForm.querySelectorAll('label').forEach((label,index) => { const pair = names[index], node = label.firstChild; if (pair && node && node.nodeType === 3) node.textContent = t(pair[0],pair[1]); });
   const ceoLabel = $('schedLedgerCeoLabel'); if (ceoLabel) ceoLabel.textContent = t('CEO 결정 필요','CEO decision needed');
+  const botLabel = $('schedLedgerBotLabel'); if (botLabel) botLabel.textContent = t('담당 봇','Bot');
+  const botSelect = ledgerForm.elements.namedItem('bot_id');
+  if (botSelect) {
+   const selectedBot = String(botSelect.value || '');
+   const filterBot = String(($('schedBotFilter') && $('schedBotFilter').value) || '');
+   botSelect.replaceChildren();
+   const hubOption = document.createElement('option'); hubOption.value = ''; hubOption.textContent = t('허브/공통','Hub (general)'); botSelect.appendChild(hubOption);
+   for (const bot of (getScheduleState().bots || [])) {
+    if (!bot || !bot.id) continue;
+    const option = document.createElement('option'); option.value = String(bot.id); option.textContent = typeof peerLabel === 'function' ? peerLabel(bot) : String(bot.alias || bot.id); botSelect.appendChild(option);
+   }
+   const available = [...botSelect.options].some(option => option.value === selectedBot);
+   botSelect.value = available && selectedBot ? selectedBot : (filterBot && [...botSelect.options].some(option => option.value === filterBot) ? filterBot : '');
+  }
   const statuses = [['in_progress','진행중','In Progress'],['decided','확정','Decided'],['blocked','막힘','Blocked'],['done','완료','Done'],['dropped','중단','Dropped']];
   for (const [value, ko, en] of statuses) { const option = ledgerForm.querySelector('option[value="' + value + '"]'); if (option) option.textContent = t(ko,en); }
   const submit = $('schedLedgerSubmitBtn'); if (submit) submit.textContent = t('저장','Save');
@@ -42277,12 +42292,16 @@ async function openSchedLedgerSchedule(id, chipBtn) {
 }
 function wireSchedLedgerStrip() {
  const add = $('schedLedgerAddBtn'), toggle = $('schedLedgerToggleBtn'), form = $('schedLedgerForm');
- if (add) add.addEventListener('click', () => { const state = getSchedLedgerState(); if (!schedLedgerExpanded()) { state.expanded = true; try { localStorage.setItem('schedLedgerExpanded','1'); } catch {} renderSchedLedgerStrip(); } if (form) { form.hidden = !form.hidden; if (!form.hidden) form.elements.namedItem('topic').focus(); } });
+ if (add) add.addEventListener('click', () => { const state = getSchedLedgerState(); if (!schedLedgerExpanded()) { state.expanded = true; try { localStorage.setItem('schedLedgerExpanded','1'); } catch {} renderSchedLedgerStrip(); } if (form) { form.hidden = !form.hidden; if (!form.hidden) { renderSchedLedgerStrip(); form.elements.namedItem('topic').focus(); } } });
  if (toggle) toggle.addEventListener('click', () => { const state = getSchedLedgerState(); state.expanded = !schedLedgerExpanded(); try { localStorage.setItem('schedLedgerExpanded', state.expanded ? '1' : '0'); } catch {} renderSchedLedgerStrip(); });
  for (const button of document.querySelectorAll('[data-sched-ledger-filter]')) button.addEventListener('click', () => { getSchedLedgerState().filter = button.getAttribute('data-sched-ledger-filter') || 'active'; renderSchedLedgerStrip(); });
  if (form) form.addEventListener('submit', async event => {
   event.preventDefault(); const values = new FormData(form); const payload = {topic:String(values.get('topic') || '').trim(),status:String(values.get('status') || 'in_progress'),summary:String(values.get('summary') || '').trim(),next_action:String(values.get('next_action') || '').trim() || null,needs_ceo_decision:values.get('needs_ceo_decision') === 'on'};
-  const scheduledAt = String(values.get('scheduled_at') || ''); if (scheduledAt) payload.scheduled_at = new Date(scheduledAt).toISOString();
+  const scheduledAt = String(values.get('scheduled_at') || '');
+  let botId = String(form.elements.bot_id?.value || '').trim();
+  if (scheduledAt && !botId) { const workerOption = [...form.elements.bot_id.options].find(option => String(option.value || '').trim()); if (workerOption) botId = String(workerOption.value).trim(); }
+  if (botId) payload.bot_id = botId;
+  if (scheduledAt) payload.scheduled_at = new Date(scheduledAt).toISOString();
   const errorNode = form.querySelector('.sched-ledger-error'); if (errorNode) errorNode.textContent = '';
   try { await api('/api/shared-states', {method:'POST',body:JSON.stringify(payload)}); form.reset(); form.hidden = true; await Promise.all([refreshSharedStates(),loadSchedules({silent:true})]); }
   catch (error) { if (errorNode) errorNode.textContent = t('기록을 저장하지 못했습니다.','Could not save record.'); }

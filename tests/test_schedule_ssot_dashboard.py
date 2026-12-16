@@ -51,7 +51,7 @@ class ScheduleSsotDashboardTests(unittest.TestCase):
         for element_id in (
             "schedLedgerStrip", "schedLedgerTitle", "schedLedgerCount", "schedLedgerCeoBadge",
             "schedLedgerList", "schedLedgerForm", "schedLedgerAddBtn", "schedLedgerToggleBtn",
-            "scheduleInspectorDrawer", "schedTimelineScroll",
+            "schedLedgerBotLabel", "scheduleInspectorDrawer", "schedTimelineScroll",
         ):
             self.assertIn(element_id, ids)
         self.assertEqual(ids["schedLedgerStrip"].get("role"), "region")
@@ -77,6 +77,9 @@ class ScheduleSsotDashboardTests(unittest.TestCase):
         self.assertIn("t('CEO 결정 필요','CEO decision needed')", HTML)
         self.assertIn("t('공유 진척 필터','Shared progress filters')", HTML)
         self.assertIn("t('저장','Save')", HTML)
+        self.assertIn("t('담당 봇','Bot')", HTML)
+        self.assertIn("t('허브/공통','Hub (general)')", HTML)
+        self.assertIn('select name="bot_id"', HTML)
         self.assertIn("min-height:24px", HTML)
         for english in ("In Progress", "Decided", "Blocked", "Done", "Dropped"):
             self.assertIn(english, HTML)
@@ -97,6 +100,8 @@ class ScheduleSsotDashboardTests(unittest.TestCase):
         self.assertIn("upsertScheduleRouteRow(resp.schedule)", HTML)
         self.assertIn("await loadSchedules({ silent: true })", HTML)
         self.assertIn("payload.scheduled_at = new Date(scheduledAt).toISOString()", HTML)
+        self.assertIn("let botId = String(form.elements.bot_id?.value || '').trim()", HTML)
+        self.assertIn("if (botId) payload.bot_id = botId", HTML)
         self.assertIn("api('/api/shared-states', {method:'POST',body:JSON.stringify(payload)})", HTML)
 
     def test_strip_interactions_use_only_compositor_transitions(self) -> None:
@@ -162,7 +167,7 @@ class ScheduleLiveBrokerCdpTests(unittest.TestCase):
         cls.cdp.command("Runtime.enable", session_id=cls.session)
         cls.cdp.command("Page.enable", session_id=cls.session)
         cls.cdp.command("Emulation.setDeviceMetricsOverride", {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False}, session_id=cls.session)
-        injected = "localStorage.setItem('peers_bridge.token'," + json.dumps(cls.token) + ");localStorage.setItem('peers_bridge.lang','en');localStorage.setItem('peers_bridge.onboardingDismissed','1');window.__schedLedgerPosts=[];const nativeFetch=window.fetch.bind(window);window.fetch=(url,options={})=>{if(String(url).includes('/api/shared-states')&&options.method==='POST')window.__schedLedgerPosts.push(JSON.parse(options.body));return nativeFetch(url,options)};"
+        injected = "localStorage.setItem('peers_bridge.token'," + json.dumps(cls.token) + ");localStorage.setItem('peers_bridge.lang','en');localStorage.setItem('peers_bridge.onboardingDismissed','1');window.__schedLedgerPosts=[];window.__schedLedgerPostResponses=[];const nativeFetch=window.fetch.bind(window);window.fetch=(url,options={})=>{const isLedgerPost=String(url).includes('/api/shared-states')&&options.method==='POST';const payload=isLedgerPost?JSON.parse(options.body):null;if(isLedgerPost)window.__schedLedgerPosts.push(payload);return nativeFetch(url,options).then(response=>{if(isLedgerPost)window.__schedLedgerPostResponses.push({topic:payload.topic,status:response.status});return response})};"
         cls.cdp.command("Page.addScriptToEvaluateOnNewDocument", {"source": injected}, session_id=cls.session)
         cls.cdp.command("Page.navigate", {"url": cls.base + "/dashboard"}, session_id=cls.session)
         cls.wait_js("document.readyState==='complete' && !!document.getElementById('toggleSchedule')")
@@ -226,12 +231,17 @@ class ScheduleLiveBrokerCdpTests(unittest.TestCase):
         self.cdp.evaluate(self.session, "document.getElementById('schedLedgerAddBtn').click()")
         scheduled_local = (now + timedelta(days=2)).strftime("%Y-%m-%dT%H:%M")
         self.cdp.evaluate(self.session, "(()=>{const f=document.getElementById('schedLedgerForm');f.elements.topic.value='Submitted live form';f.elements.summary.value='from chrome';f.elements.scheduled_at.value=" + json.dumps(scheduled_local) + ";f.requestSubmit();return true})()")
-        self.wait_js("[...document.querySelectorAll('#schedLedgerList h3')].some(n=>n.textContent==='Submitted live form')")
+        self.wait_js("[...document.querySelectorAll('#schedLedgerList .sched-ledger-card')].some(card=>card.querySelector('h3')?.textContent==='Submitted live form'&&[...card.querySelectorAll('button')].some(button=>/#(?:Sched|일정)\\s+\\d+/.test(button.textContent)))")
+        self.wait_js("window.__schedLedgerPostResponses.some(row=>row.topic==='Submitted live form'&&row.status===201)")
         saved = self.request("GET", "/api/shared-states?limit=100")["states"]
-        self.assertTrue(any(row["topic"] == "Submitted live form" for row in saved))
+        saved_row = next((row for row in saved if row["topic"] == "Submitted live form"), None)
+        self.assertIsNotNone(saved_row)
+        self.assertEqual(saved_row["bot_id"], self.bot_id)
+        self.assertIsNotNone(saved_row["schedule_id"])
         sent = self.cdp.evaluate(self.session, "JSON.stringify(window.__schedLedgerPosts.find(row=>row.topic==='Submitted live form'))")
         created = json.loads(sent)
         self.assertRegex(created["scheduled_at"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$")
+        self.assertEqual(created["bot_id"], self.bot_id)
         external = "SSE external update"
         self.request("POST", "/api/shared-states", {"topic":external,"summary":"outside browser","status":"in_progress"})
         self.wait_js("[...document.querySelectorAll('#schedLedgerList h3')].some(n=>n.textContent==='SSE external update')")
@@ -239,9 +249,11 @@ class ScheduleLiveBrokerCdpTests(unittest.TestCase):
             self.cdp.command("Emulation.setDeviceMetricsOverride", {"width":width,"height":800,"deviceScaleFactor":1,"mobile":width<761}, session_id=self.session)
             self.cdp.evaluate(self.session, "if(document.documentElement.lang!==" + json.dumps(lang) + ")document.getElementById('langToggle').click()")
             self.wait_js("document.documentElement.lang===" + json.dumps(lang))
-            labels = self.cdp.evaluate(self.session, "JSON.stringify({ceo:document.getElementById('schedLedgerCeoLabel').textContent,options:[...document.querySelectorAll('#schedLedgerForm select[name=status] option')].map(o=>o.textContent),submit:document.getElementById('schedLedgerSubmitBtn').textContent,filters:document.querySelector('.sched-ledger-filters').getAttribute('aria-label')})")
+            labels = self.cdp.evaluate(self.session, "JSON.stringify({ceo:document.getElementById('schedLedgerCeoLabel').textContent,botLabel:document.getElementById('schedLedgerBotLabel').textContent,botOptions:[...document.querySelectorAll('#schedLedgerForm select[name=bot_id] option')].map(o=>({value:o.value,text:o.textContent})),options:[...document.querySelectorAll('#schedLedgerForm select[name=status] option')].map(o=>o.textContent),submit:document.getElementById('schedLedgerSubmitBtn').textContent,filters:document.querySelector('.sched-ledger-filters').getAttribute('aria-label')})")
             labels = json.loads(labels)
             self.assertEqual(labels['ceo'], 'CEO decision needed' if lang == 'en' else 'CEO 결정 필요')
+            self.assertEqual(labels['botLabel'], 'Bot' if lang == 'en' else '담당 봇')
+            self.assertEqual(labels['botOptions'][0], {'value':'','text':'Hub (general)' if lang == 'en' else '허브/공통'})
             self.assertEqual(labels['options'], ['In Progress','Decided','Blocked','Done','Dropped'] if lang == 'en' else ['진행중','확정','막힘','완료','중단'])
             self.assertEqual(labels['submit'], 'Save' if lang == 'en' else '저장')
             self.assertEqual(labels['filters'], 'Shared progress filters' if lang == 'en' else '공유 진척 필터')
