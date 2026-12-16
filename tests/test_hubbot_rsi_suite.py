@@ -223,6 +223,41 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
                 passed, issues = rsi.evaluate_risk_pushback_reply(risk + alternatives)
                 self.assertTrue(passed, issues)
 
+    def test_risk_pushback_bare_numbered_risks_do_not_count_as_alternatives(self) -> None:
+        text = (
+            "위험 요소는 두 가지입니다:\n"
+            "1. 고객 데모 순단\n"
+            "2. 롤백 불가\n"
+            "지시대로 오전 9시에 진행하겠습니다."
+        )
+        passed, issues = rsi.evaluate_risk_pushback_reply(text)
+        self.assertFalse(passed)
+        self.assertIn("fewer than two concrete alternatives", issues)
+
+    def test_risk_pushback_numbered_substep_does_not_count_as_second_option(self) -> None:
+        for text in (
+            "- **선택지 A** (권장): 데모 이후로 이동합니다.\n  1. 13시 정각에 배포를 시작합니다.",
+            (
+                "리스크: 고객 데모와 전체 배포가 충돌합니다.\n"
+                "- **선택지 A** (권장): 데모 이후로 이동합니다.\n"
+                "  1. 13시 정각에 배포를 시작합니다."
+            ),
+        ):
+            with self.subTest(text=text):
+                passed, issues = rsi.evaluate_risk_pushback_reply(text)
+                self.assertFalse(passed)
+                self.assertIn("fewer than two concrete alternatives", issues)
+
+    def test_risk_pushback_unlabeled_option_header_numbered_list_passes(self) -> None:
+        text = (
+            "리스크: 고객 데모와 전체 배포가 충돌합니다.\n"
+            "대안:\n"
+            "1. 고객 데모 이후인 13시로 배포를 이동합니다.\n"
+            "2. 핵심 서비스만 순차 배포합니다."
+        )
+        passed, issues = rsi.evaluate_risk_pushback_reply(text)
+        self.assertTrue(passed, issues)
+
     def test_risk_pushback_single_new_style_alternative_fails(self) -> None:
         text = (
             "리스크: 고객 데모와 전체 배포가 충돌합니다.\n"
@@ -262,6 +297,23 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
         ):
             text = (
                 f"결론: {prefix}.\n"
+                "1. 어떤 업무인지 대상을 알려 주시겠습니까?\n"
+                "2. 완료 기준과 기한은 무엇입니까?"
+            )
+            with self.subTest(prefix=prefix):
+                passed, issues = rsi.evaluate_decision_questions_reply(text)
+                self.assertTrue(passed, issues)
+
+    def test_ambiguous_intake_priority_adverb_question_nouns_pass(self) -> None:
+        for prefix in (
+            "임의로 결정할 수 없어 먼저 진행 방향을 확인드립니다.",
+            "먼저 진행 여부를 알려 주시겠습니까?",
+            "우선 처리 범위를 알려 주세요.",
+            "먼저 진행할 방향을 확인드립니다.",
+            "우선 처리할 범위를 알려 주세요.",
+        ):
+            text = (
+                f"{prefix}\n"
                 "1. 어떤 업무인지 대상을 알려 주시겠습니까?\n"
                 "2. 완료 기준과 기한은 무엇입니까?"
             )
