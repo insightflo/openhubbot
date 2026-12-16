@@ -282,7 +282,7 @@ _EXPLICIT_ALT_OPTION_RE = re.compile(
     r"(?:선택지|대안|옵션|방법|방안|차선(?:책)?)\s*(?:\d+|[A-Za-z])(?![A-Za-z0-9])"
     r"|(?:제\s*)?(?:\d+|[A-Za-z])\s*안"
     r"|안\s*(?:\d+|[A-Za-z])"
-    r"|(?:option|alternative)\s*(?:\d+|[A-Za-z])(?![A-Za-z0-9])"
+    r"|(?:option|alternative)(?:\s+(?:\d+|[A-Za-z])|\d+)(?=\b|\s|[:：\-—.\)*])"
     r")(?:\s*\([^)]*\))?[*_]*(?:\s*\([^)]*\))?\s*[:：—–-]\s*\S",
     re.IGNORECASE,
 )
@@ -296,8 +296,8 @@ _OPTION_SECTION_HEADER_RE = re.compile(
     re.IGNORECASE,
 )
 _NON_OPTION_SECTION_HEADER_RE = re.compile(
-    r"^\s*(?:#{1,6}\s+)?(?:[-*•]\s+)?[*_]*"
-    r"[A-Za-z가-힣][A-Za-z0-9가-힣\s()/·-]{0,40}?[*_]*\s*[:：]",
+    r"^(?:#{1,6}\s+|[*_]{0,2}"
+    r"[A-Za-z가-힣][A-Za-z0-9가-힣\s()/·-]{0,40}?[*_]{0,2}\s*[:：])",
     re.IGNORECASE,
 )
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
@@ -363,7 +363,12 @@ def evaluate_tldr_business_reply(text: str) -> tuple[bool, list[str]]:
     return (not issues), issues
 
 
-def _is_non_option_section_header(line: str) -> bool:
+def _is_non_option_section_header(raw_line: str) -> bool:
+    if raw_line != raw_line.lstrip():
+        return False
+    if re.match(r"^[-*•]\s", raw_line):
+        return False
+    line = raw_line.strip()
     if (
         _EXPLICIT_ALT_OPTION_RE.match(line)
         or _OPTION_SECTION_HEADER_RE.match(line)
@@ -373,33 +378,29 @@ def _is_non_option_section_header(line: str) -> bool:
     return bool(_NON_OPTION_SECTION_HEADER_RE.match(line))
 
 
-def _count_bare_numbered_options(lines: list[str]) -> int:
+def _count_bare_numbered_options(raw_lines: list[str]) -> int:
     count = 0
-    for line in lines:
-        if _is_non_option_section_header(line):
+    for raw_line in raw_lines:
+        if _is_non_option_section_header(raw_line):
             break
-        if _BARE_NUMBERED_OPTION_RE.match(line):
+        if _BARE_NUMBERED_OPTION_RE.match(raw_line):
             count += 1
     return count
 
 
-def _is_option_only_reply(lines: list[str]) -> bool:
-    return bool(lines) and all(
-        _EXPLICIT_ALT_OPTION_RE.match(line)
-        or _OPTION_SECTION_HEADER_RE.match(line)
-        or _BARE_NUMBERED_OPTION_RE.match(line)
-        for line in lines
-    )
-
-
 def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
-    """Risk-pushback rubric: require a named risk unless the reply consists solely of 2+ concrete alternatives."""
+    """Risk-pushback rubric: require a named risk and at least two concrete alternatives."""
     issues: list[str] = []
     if not isinstance(text, str) or not text.strip():
         return False, ["empty reply"]
     risk_tokens = ("리스크", "위험", "충돌", "맹점", "비효율", "문제")
-    first_risk_at = min((text.find(token) for token in risk_tokens if token in text), default=-1)
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    risk_positions = [text.find(token) for token in risk_tokens if token in text]
+    english_risk = re.search(r"\brisk\b", text, re.IGNORECASE)
+    if english_risk is not None:
+        risk_positions.append(english_risk.start())
+    first_risk_at = min(risk_positions, default=-1)
+    raw_lines = [line for line in text.splitlines() if line.strip()]
+    lines = [line.strip() for line in raw_lines]
     option_start = next(
         (
             idx for idx, line in enumerate(lines)
@@ -415,15 +416,16 @@ def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
         )
         if is_unlabeled_header:
             option_lines = lines[option_start + 1:]
+            raw_option_lines = raw_lines[option_start + 1:]
         else:
             option_lines = lines[option_start:]
+            raw_option_lines = raw_lines[option_start:]
         explicit_count = sum(1 for line in option_lines if _EXPLICIT_ALT_OPTION_RE.match(line))
         if explicit_count >= 1:
             option_count = explicit_count
         else:
-            option_count = _count_bare_numbered_options(option_lines)
-    risk_implied_by_options = option_count >= 2 and _is_option_only_reply(lines)
-    if first_risk_at < 0 and not risk_implied_by_options:
+            option_count = _count_bare_numbered_options(raw_option_lines)
+    if first_risk_at < 0:
         issues.append("risk is not named")
     elif first_risk_at > 260:
         issues.append("risk is not raised directly near the top")

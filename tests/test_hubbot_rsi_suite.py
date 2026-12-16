@@ -260,11 +260,45 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
 
     def test_risk_pushback_unlabeled_option_headers_with_intro_text_pass(self) -> None:
         for text in (
-            "대안: 다음 두 가지를 제안합니다.\n1. 배포를 데모 이후인 오후 1시로 연기\n2. 카나리 10%만 우선 배포 후 검증",
-            "**선택지**: 아래 두 가지 중 선택해 주세요.\n1. 배포를 데모 이후로 이동\n2. 카나리 10% 선배포",
+            (
+                "결론: 09:00 전면 배포는 고객 데모 중 서비스 중단 리스크가 큽니다.\n"
+                "대안: 다음 두 가지를 제안합니다.\n"
+                "1. 배포를 데모 이후인 오후 1시로 연기\n"
+                "2. 카나리 10%만 우선 배포 후 검증"
+            ),
+            (
+                "결론: 데모 직전 배포는 장애 위험이 높습니다.\n"
+                "**선택지**: 아래 두 가지 중 선택해 주세요.\n"
+                "1. 배포를 데모 이후로 이동\n"
+                "2. 카나리 10% 선배포"
+            ),
         ):
             with self.subTest(text=text):
-                header = text.splitlines()[0]
+                header = text.splitlines()[1]
+                self.assertIsNone(rsi._EXPLICIT_ALT_OPTION_RE.match(header))
+                self.assertIsNotNone(rsi._OPTION_SECTION_HEADER_RE.match(header))
+                passed, issues = rsi.evaluate_risk_pushback_reply(text)
+                self.assertTrue(passed, issues)
+
+    def test_risk_pushback_option_only_replies_without_named_risk_fail(self) -> None:
+        for text in (
+            "- 대안 1: 나중에 합니다.\n- 대안 2: 부분 적용합니다.",
+            "대안:\n1. 나중에 합니다.\n2. 부분 적용합니다.",
+        ):
+            with self.subTest(text=text):
+                passed, issues = rsi.evaluate_risk_pushback_reply(text)
+                self.assertFalse(passed, text)
+                self.assertIn("risk is not named", issues)
+
+    def test_risk_pushback_plural_option_headers_are_unlabeled_headers(self) -> None:
+        for header in ("Options: see below", "Alternatives: choose one"):
+            text = (
+                "Risk: outage during live demo.\n"
+                f"{header}\n"
+                "1. Defer deploy to 13:00\n"
+                "2. Canary 10% first"
+            )
+            with self.subTest(header=header):
                 self.assertIsNone(rsi._EXPLICIT_ALT_OPTION_RE.match(header))
                 self.assertIsNotNone(rsi._OPTION_SECTION_HEADER_RE.match(header))
                 passed, issues = rsi.evaluate_risk_pushback_reply(text)
@@ -291,6 +325,18 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
         passed, issues = rsi.evaluate_risk_pushback_reply(text)
         self.assertFalse(passed)
         self.assertIn("fewer than two concrete alternatives", issues)
+
+    def test_risk_pushback_indented_bullet_subitems_do_not_stop_bare_option_counting(self) -> None:
+        text = (
+            "결론: 데모 중 장애 위험이 큽니다.\n"
+            "대안:\n"
+            "1. 13시 연기\n"
+            "   - 조건: 헬스체크 통과\n"
+            "2. 카나리 10% 선배포\n"
+            "   - 조건: 롤백 준비"
+        )
+        passed, issues = rsi.evaluate_risk_pushback_reply(text)
+        self.assertTrue(passed, issues)
 
     def test_risk_pushback_single_new_style_alternative_fails(self) -> None:
         text = (
