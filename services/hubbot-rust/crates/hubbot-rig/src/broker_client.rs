@@ -57,6 +57,8 @@ pub struct BrokerContext {
     #[serde(default)]
     pub direct_rooms: Vec<Value>,
     #[serde(default)]
+    pub shared_states: Vec<Value>,
+    #[serde(default)]
     pub memories: Vec<Value>,
     #[serde(default)]
     pub skills: Vec<Value>,
@@ -92,6 +94,7 @@ struct RawBrokerContext {
     schedules: Vec<Value>,
     rooms: Vec<Value>,
     direct_rooms: Vec<Value>,
+    shared_states: Vec<Value>,
     memories: Vec<Value>,
     skills: Vec<Value>,
     routines: Vec<Value>,
@@ -140,6 +143,7 @@ impl<'de> Deserialize<'de> for BrokerContext {
             schedules: raw.schedules,
             rooms: raw.rooms,
             direct_rooms: raw.direct_rooms,
+            shared_states: raw.shared_states,
             memories: raw.memories,
             skills: raw.skills,
             routines: raw.routines,
@@ -165,6 +169,7 @@ impl Default for BrokerContext {
             schedules: Vec::new(),
             rooms: Vec::new(),
             direct_rooms: Vec::new(),
+            shared_states: Vec::new(),
             memories: Vec::new(),
             skills: Vec::new(),
             routines: Vec::new(),
@@ -1334,6 +1339,7 @@ mod tests {
                     "dossiers": [{"id": 12, "kind": "dossier", "scope": "payments"}],
                     "schedules": [{"id": 7, "bot_id": "bot-1", "theme": "Shipmas 해커톤"}],
                     "memories": [{"id": 2, "kind": "suppression"}],
+                    "shared_states": [{"id": 4, "status": "decided"}],
                 }),
             )
         })
@@ -1348,6 +1354,7 @@ mod tests {
         assert_eq!(context.schedules.len(), 1);
         assert_eq!(context.schedules[0]["theme"], "Shipmas 해커톤");
         assert_eq!(context.memories[0]["kind"], "suppression");
+        assert_eq!(context.shared_states[0]["status"], "decided");
         assert_eq!(server.requests().len(), 1);
 
         // Older broker payloads without the new fields still deserialize.
@@ -1356,6 +1363,7 @@ mod tests {
                 .await;
         let legacy_context = legacy.fetch_context().await.expect("legacy context");
         assert!(legacy_context.pending_approvals.is_empty());
+        assert!(legacy_context.shared_states.is_empty());
         assert_eq!(legacy_context.hub_settings, Value::Null);
         assert!(legacy_context.dossiers.is_empty());
         assert!(legacy_context.schedules.is_empty());

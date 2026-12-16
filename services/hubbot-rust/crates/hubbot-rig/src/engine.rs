@@ -1825,6 +1825,105 @@ fn secret_redactor_for_config(config: &HubBotConfig) -> SecretRedactor {
     )
 }
 
+fn format_shared_states_context_block(
+    states: &[Value],
+    user_tz: &str,
+    redactor: &SecretRedactor,
+) -> String {
+    if states.is_empty() {
+        return String::new();
+    }
+    fn priority(status: &str) -> u8 {
+        match status {
+            "decided" => 0,
+            "blocked" => 1,
+            "in_progress" => 2,
+            "done" => 3,
+            "dropped" => 4,
+            _ => 5,
+        }
+    }
+    fn id_number(value: &Value) -> f64 {
+        value
+            .get("id")
+            .and_then(|v| v.as_f64().or_else(|| v.as_str()?.parse().ok()))
+            .unwrap_or(0.0)
+    }
+    let mut sorted = states.iter().collect::<Vec<_>>();
+    sorted.sort_by(|a, b| {
+        let sa = a.get("status").and_then(Value::as_str).unwrap_or("");
+        let sb = b.get("status").and_then(Value::as_str).unwrap_or("");
+        priority(sa)
+            .cmp(&priority(sb))
+            .then_with(|| {
+                b.get("updated_at")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .cmp(a.get("updated_at").and_then(Value::as_str).unwrap_or(""))
+            })
+            .then_with(|| id_number(b).total_cmp(&id_number(a)))
+    });
+    let mut lines = vec!["[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]".to_owned()];
+    for state in sorted.into_iter().take(12) {
+        let field = |key: &str| state.get(key).and_then(Value::as_str).unwrap_or("");
+        let status = field("status");
+        let status_ko = match status {
+            "decided" => "확정",
+            "blocked" => "막힘",
+            "in_progress" => "진행중",
+            "done" => "완료",
+            "dropped" => "중단/포기",
+            _ => status,
+        };
+        let label = if !field("bot_alias").is_empty() {
+            field("bot_alias")
+        } else {
+            field("bot_id")
+        };
+        let topic = clip_chars(&redactor.redact(field("topic")), 60);
+        let summary = clip_chars(&redactor.redact(field("summary")), 160);
+        let next = clip_chars(&redactor.redact(field("next_action")), 100);
+        let needs_ceo = state
+            .get("needs_ceo_decision")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+            || state
+                .get("needs_ceo_decision")
+                .and_then(Value::as_i64)
+                .unwrap_or(0)
+                != 0;
+        let updated_at = field("updated_at");
+        let ts = if updated_at.is_empty() {
+            String::new()
+        } else {
+            format_iso_in_user_tz(updated_at, user_tz)
+        };
+        let mut line = format!(
+            "- [#{}][{}][{}] {}: {}",
+            state
+                .get("id")
+                .map(ToString::to_string)
+                .unwrap_or_default()
+                .trim_matches('"'),
+            status_ko,
+            label,
+            topic,
+            summary
+        );
+        if !next.is_empty() {
+            line.push_str(&format!(" | 다음: {next}"));
+        }
+        if needs_ceo {
+            line.push_str(" [CEO 결정 필요]");
+        }
+        if !ts.is_empty() {
+            line.push_str(&format!(" ({ts})"));
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
+}
+
 fn raw_redacted_tool_result_text(
     tool_name: &str,
     result: &crate::tools::ActionExecutionResult,
@@ -6273,6 +6372,18 @@ impl HubBotEngine {
             } else {
                 String::new()
             },
+            shared_states_block: if include_long_context_details {
+                let tz = context
+                    .effective_user_timezone()
+                    .unwrap_or_else(|| "UTC".to_owned());
+                format_shared_states_context_block(
+                    &context.shared_states,
+                    &tz,
+                    &secret_redactor_for_config(&context.config),
+                )
+            } else {
+                String::new()
+            },
             current_time_block: context.formatted_current_time_block(),
         })
     }
@@ -8459,6 +8570,15 @@ fn build_routine_system_prompt(
         }
 
         let routine_user_tz = context.effective_user_timezone();
+        let routine_tz = routine_user_tz.as_deref().unwrap_or("UTC");
+        let shared_states = format_shared_states_context_block(
+            &context.shared_states,
+            routine_tz,
+            &secret_redactor_for_config(&context.config),
+        );
+        if !shared_states.trim().is_empty() {
+            sections.push(shared_states);
+        }
         let bot_schedules = format_bot_schedules_context_block(
             &context.schedules,
             peers,
@@ -8582,6 +8702,24 @@ mod tests {
     use tokio::time::{Duration, sleep, timeout};
 
     const TEST_SECRET: &str = "engine-test-secret";
+
+    #[test]
+    fn shared_states_context_sorts_redacts_localizes_and_caps() {
+        let redactor = SecretRedactor::new([TEST_SECRET]);
+        let states = json!([
+            {"id": 2, "status": "decided", "topic": "topic", "summary": TEST_SECRET, "updated_at": "2026-12-16T00:22:20Z"},
+            {"id": 8, "status": "decided", "topic": "newer id", "summary": "ok", "updated_at": "2026-12-16T00:22:20Z"},
+            {"id": 9, "status": "blocked", "topic": "blocked", "summary": "wait"}
+        ]);
+        let block =
+            format_shared_states_context_block(states.as_array().unwrap(), "Asia/Seoul", &redactor);
+        assert!(block.starts_with("[확정 결정 · 공유 진척 (SSOT · 재질문 금지)]"));
+        assert!(block.find("[#8]").unwrap() < block.find("[#2]").unwrap());
+        assert!(block.find("[#2]").unwrap() < block.find("[#9]").unwrap());
+        assert!(block.contains("2026-12-16 09:22 KST"));
+        assert!(!block.contains(TEST_SECRET));
+        assert!(format_shared_states_context_block(&[], "UTC", &redactor).is_empty());
+    }
 
     fn openai_response_text(text: &str) -> Value {
         openai_response_text_with_finish_reason(text, "stop")

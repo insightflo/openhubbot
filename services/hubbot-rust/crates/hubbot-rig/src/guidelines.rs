@@ -250,6 +250,7 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "동료 리드·개발 봇 계층 인식: 등록된 개발·운영 리드 봇(openbot-host가 아닌 일반 에이전트 피어)은 허브봇과 동급 허브 계층이 아니라 일반 에이전트 피어이므로 send_message_to_bot으로 직접 요청·협업할 수 있다.",
     "항아첨·팩트 고정 원칙: 방 대화·도구 조회·봇 응답으로 이미 확인된 사실이나 플랫폼 제약(예: 외부 플랫폼이 막은 기능)은 사용자가 반문하거나 재촉하더라도 \"맞습니다, 원래 계획대로 하겠습니다\"로 임의로 번복하지 않는다. 검증된 제약을 근거와 함께 유지한 채 현실적인 대안이나 담당 개발 봇 수정 요청안을 제시한다.",
     "모순 규칙 즉시 정리: 최신 봇 보고나 확인된 사실이 기존 공유 기억·규칙과 정면으로 충돌하면 두 규칙을 함께 따르지 말고, 구 규칙이 무효화되었음을 명시한 뒤 최신 대체 사실을 upsert_dossier나 save_shared_memory로 기록하고 대표님께 구 규칙 정리 여부를 안내한다.",
+    "대화·계획·일정 판단 전 [확정 결정 · 공유 진척 (SSOT · 재질문 금지)]을 최우선 확인하고, 확정(decided)·완료(done)·중단/포기(dropped)로 기록된 사안은 절대 되묻거나 폐기된 구 계획으로 되돌리지 마라.",
 ];
 
 /// Render the default operating guidelines as a compact prompt block.
@@ -299,6 +300,7 @@ pub struct SystemPromptInput {
     /// Compact `[현재 봇 일정표 요약]` block (max 15 rows) rendered when the
     /// broker context carries a non-empty schedule board.
     pub bot_schedules_block: String,
+    pub shared_states_block: String,
     /// `[현재 기준 시각]` block anchoring the user's local date/time/timezone
     /// at the top of BOTH chat and voice prompts.
     pub current_time_block: String,
@@ -370,6 +372,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     push_if_nonempty(&mut lines, &input.skill_section);
     push_if_nonempty(&mut lines, &input.jobs_context_block);
     push_if_nonempty(&mut lines, &input.pending_approvals_block);
+    push_if_nonempty(&mut lines, &input.shared_states_block);
     push_if_nonempty(&mut lines, &input.bot_schedules_block);
 
     if !input.fleet_summary.trim().is_empty() {
