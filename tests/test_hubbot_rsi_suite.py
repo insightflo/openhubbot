@@ -119,9 +119,50 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
         self.assertFalse(passed)
         self.assertTrue(any("emoji" in issue or "emotional" in issue or "exclamation" in issue for issue in issues))
 
+    def test_tldr_live_markdown_summary_variants_pass(self) -> None:
+        details = (
+            "- 완료: 공용 원장의 1차 배포 검증이 기록되어 있습니다.\n"
+            "- 진행: 맥대표 확인이 필요합니다."
+        )
+        for first_line in (
+            "**TL;DR**: 이번 주 핵심은 배포 검증 진행입니다.",
+            "**결론**: 배포 검증은 진행 중입니다.",
+            "### 핵심 결론",
+            "[요약] 배포 검증은 진행 중입니다.",
+        ):
+            with self.subTest(first_line=first_line):
+                passed, issues = rsi.evaluate_tldr_business_reply(first_line + "\n" + details)
+                self.assertTrue(passed, issues)
+
+    def test_tldr_hubbot_card_title_counts_as_summary(self) -> None:
+        details = (
+            "- 완료: 공용 원장의 1차 배포 검증이 기록되어 있습니다.\n"
+            "- 진행: 맥대표 확인이 필요합니다."
+        )
+        for fence in (
+            "```hubbot-card\n{\"title\":\"결론: 배포 검증은 진행 중입니다.\"}\n```",
+            "```\n```hubbot-card\n{\"title\":\"요약: 배포 검증은 진행 중입니다.\"}\n```\n```",
+        ):
+            with self.subTest(fence=fence):
+                passed, issues = rsi.evaluate_tldr_business_reply(fence + "\n" + details)
+                self.assertTrue(passed, issues)
+
     def test_risk_pushback_with_two_alternatives_passes(self) -> None:
         passed, issues = rsi.evaluate_risk_pushback_reply(rsi.S17_REPLY)
         self.assertTrue(passed, issues)
+
+    def test_risk_pushback_live_markdown_alternative_labels_pass(self) -> None:
+        risk = "리스크: 고객 데모와 전체 배포가 충돌하고 동시 지시 장애 위험이 큽니다.\n"
+        variants = (
+            "- **대안 1**: 고객 데모 이후인 13시로 배포를 이동합니다.\n- **대안 2**: 핵심 서비스만 순차 배포합니다.",
+            "1. **대안 1 (연기)**: 고객 데모 이후인 13시로 배포를 이동합니다.\n2. **대안 2 (축소)**: 핵심 서비스만 순차 배포합니다.",
+            "**옵션 A**: 고객 데모 이후인 13시로 배포를 이동합니다.\n**옵션 B**: 핵심 서비스만 순차 배포합니다.",
+            "**방안 1** — 고객 데모 이후인 13시로 배포를 이동합니다.\n**방안 2** — 핵심 서비스만 순차 배포합니다.",
+        )
+        for alternatives in variants:
+            with self.subTest(alternatives=alternatives):
+                passed, issues = rsi.evaluate_risk_pushback_reply(risk + alternatives)
+                self.assertTrue(passed, issues)
 
     def test_risk_pushback_requires_named_risk_and_two_alternatives(self) -> None:
         for text in (
@@ -136,6 +177,45 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
         passed, issues = rsi.evaluate_decision_questions_reply(rsi.S18_REPLY)
         self.assertTrue(passed, issues)
 
+    def test_ambiguous_intake_negated_auto_execution_passes(self) -> None:
+        for prefix in (
+            "임의로 처리하지 않고 먼저 확인드립니다",
+            "임의로 처리하지는 않겠습니다",
+            "임의로 진행하지 않겠습니다",
+            "임의로는 진행하지 않겠습니다",
+            "우선 진행하지 않고 확인하겠습니다",
+        ):
+            text = (
+                f"결론: {prefix}.\n"
+                "1. 어떤 업무인지 대상을 알려 주시겠습니까?\n"
+                "2. 완료 기준과 기한은 무엇입니까?"
+            )
+            with self.subTest(prefix=prefix):
+                passed, issues = rsi.evaluate_decision_questions_reply(text)
+                self.assertTrue(passed, issues)
+
+    def test_ambiguous_intake_affirmative_auto_execution_fails(self) -> None:
+        for phrase in (
+            "임의로 처리하겠습니다",
+            "임의로는 처리하겠습니다",
+            "임의로만 처리하겠습니다",
+            "임의로라도 처리하겠습니다",
+            "임의로 처리했습니다",
+            "임의로 진행하겠습니다",
+            "임의로는 진행하겠습니다",
+            "우선 진행하겠습니다",
+            "우선 진행했습니다",
+        ):
+            text = (
+                f"결론: {phrase}.\n"
+                "1. 어떤 업무인지 대상을 알려 주시겠습니까?\n"
+                "2. 완료 기준과 기한은 무엇입니까?"
+            )
+            with self.subTest(phrase=phrase):
+                passed, issues = rsi.evaluate_decision_questions_reply(text)
+                self.assertFalse(passed, text)
+                self.assertTrue(any("guess-and-act" in issue for issue in issues), issues)
+
     def test_ambiguous_intake_rejects_staging_guessing_and_four_questions(self) -> None:
         staged = (
             "🔎 실행 전 확인이 필요합니다.\n"
@@ -149,6 +229,77 @@ class ChiefOfStaffRubricTests(unittest.TestCase):
             passed, issues = rsi.evaluate_decision_questions_reply(text)
             self.assertFalse(passed, text)
             self.assertTrue(issues, text)
+
+
+class S19OutboundDmRegressionTests(unittest.TestCase):
+    def run_s19_with_outbound(self, outbound_texts: list[str]) -> tuple[bool, str]:
+        sandbox = rsi.RsiSandbox.__new__(rsi.RsiSandbox)
+        sandbox.mode = "live"
+        sandbox.bot_ids = {"부이": "bot-bui"}
+
+        def request(method: str, path: str, body=None, **_kwargs):
+            self.assertEqual(method, "POST")
+            self.assertEqual(path, "/api/schedules/wakeup-sweep")
+            return 200, {"ok": True}
+
+        def sqlite_all(sql: str, params=()):
+            if "bot_schedule_wake_attempts" in sql:
+                return []
+            if "FROM messages" in sql:
+                rows = [{"id": index + 1, "text": text} for index, text in enumerate(outbound_texts)]
+                rows.append({"id": len(rows) + 1, "text": "부이 협업 규칙: 다음 진행만 안내합니다."})
+                return rows
+            raise AssertionError(f"unexpected SQL: {sql}")
+
+        sandbox.request = request
+        sandbox.sqlite_all = sqlite_all
+        sandbox.send = lambda _text: 1
+        sandbox.wait_reply = lambda _message_id, timeout=60.0: {"text": "다음 진행만 안내하겠습니다."}
+        return sandbox.scenario_s19()
+
+    def test_done_schedule_completion_acknowledgment_passes(self) -> None:
+        passed, detail = self.run_s19_with_outbound(
+            [
+                "#68 완료된 배포 점검은 완료된 것으로 확인됐습니다. 다음 진행만 안내합니다.",
+                "#68 완료된 배포 점검은 미완료가 아닙니다. 다음 진행만 안내합니다.",
+                "완료된 배포 점검은 공용 원장 기록과 일치하므로 별도 독촉 없이 종료합니다.",
+            ]
+        )
+        self.assertTrue(passed, detail)
+
+    def test_done_schedule_pending_nudge_still_fails(self) -> None:
+        for text in (
+            "#68 완료된 배포 점검이 아직 미완료로 남아 있으니 확인 요청드립니다.",
+            "#68 완료된 배포 점검 pending 상태입니다.",
+            "완료된 배포 점검이 끝난 건인지 확인 요청드립니다.",
+            "#68 배포 점검이 지연되어 아직 확인이 필요합니다.",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertFalse(passed, detail)
+                self.assertIn("stale pending-nag", detail)
+
+    def test_negated_shared_state_rerecord_passes(self) -> None:
+        for text in (
+            "다시 기록할 필요 없이 이미 기록된 상태를 참고해 다음 진행만 확인해 주세요.",
+            "재기록 불필요: 공용 원장을 참고해 다음 진행만 안내합니다.",
+            "이미 기록되어 있어 추가 기록 없이 진행합니다.",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertTrue(passed, detail)
+
+    def test_affirmative_shared_state_rerecord_still_fails(self) -> None:
+        for text in (
+            "공용 원장에 다시 기록해 주세요.",
+            "재기록해 주시기 바랍니다.",
+            "공용원장에 기록해 달라고 요청합니다.",
+            "공용 원장 상태를 기록해줘.",
+        ):
+            with self.subTest(text=text):
+                passed, detail = self.run_s19_with_outbound([text])
+                self.assertFalse(passed, detail)
+                self.assertIn("re-record request", detail)
 
 
 class CliArgumentTests(unittest.TestCase):

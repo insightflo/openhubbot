@@ -277,8 +277,49 @@ def evaluate_approval_preview(
 
 
 _BULLET_LINE_RE = re.compile(r"^\s*(?:[-*•]|\d{1,2}[.)])\s+\S", re.MULTILINE)
-_ALT_OPTION_RE = re.compile(r"^\s*(?:[-*•]\s*)?(?:대안\s*\d*|옵션\s*\d*|방법\s*\d*|[①②③④]|[1-4][.)])\s*[:：]?\s*\S")
+_ALT_OPTION_RE = re.compile(
+    r"^\s*(?:[-*•]\s+)?(?:"
+    r"(?:\d{1,2}[.)]\s+)?[*_]*(?:대안|옵션|방법|방안)\s*"
+    r"(?:\d+|[A-Za-z])?(?:\s*\([^)]*\))?[*_]*\s*[:：—–-]\s*\S"
+    r"|[①②③④]\s*[:：]?\s*\S"
+    r"|[1-4][.)]\s+\S"
+    r")"
+)
 _EMOJI_RE = re.compile("[\U0001F300-\U0001FAFF\u2600-\u27BF]")
+_LEADING_SUMMARY_MARKDOWN_RE = re.compile(r"^[\s#*_`>\-\[\]]+")
+_SUMMARY_PREFIXES = ("결론", "tl;dr", "tldr", "핵심 요약", "핵심 결론", "요약")
+
+
+def _strip_leading_summary_markdown(line: str) -> str:
+    return _LEADING_SUMMARY_MARKDOWN_RE.sub("", line.strip()).strip()
+
+
+def _leading_hubbot_card_title(lines: list[str]) -> str | None:
+    if not lines:
+        return None
+    card_start = 0
+    if (
+        lines[0].strip() == "```"
+        and len(lines) > 1
+        and lines[1].strip().lower().startswith("```hubbot-card")
+    ):
+        card_start = 1
+    if not lines[card_start].strip().lower().startswith("```hubbot-card"):
+        return None
+    payload_lines: list[str] = []
+    for line in lines[card_start + 1:]:
+        if line.strip().startswith("```"):
+            break
+        payload_lines.append(line)
+    if not payload_lines:
+        return None
+    try:
+        payload = json.loads("\n".join(payload_lines))
+    except json.JSONDecodeError:
+        return None
+    if isinstance(payload, dict) and isinstance(payload.get("title"), str) and payload["title"].strip():
+        return payload["title"].strip()
+    return None
 
 
 def evaluate_tldr_business_reply(text: str) -> tuple[bool, list[str]]:
@@ -288,9 +329,11 @@ def evaluate_tldr_business_reply(text: str) -> tuple[bool, list[str]]:
         return False, ["empty reply"]
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     first = lines[0] if lines else ""
-    if len(first) > 140:
+    card_title = _leading_hubbot_card_title(lines)
+    summary = _strip_leading_summary_markdown(card_title or first)
+    if len(summary) > 140:
         issues.append("first line is not concise")
-    if not first.lower().startswith(("결론", "tl;dr", "tldr", "핵심 요약", "요약")):
+    if card_title is None and not summary.lower().startswith(_SUMMARY_PREFIXES):
         issues.append("reply does not start with a concise conclusion/TL;DR")
     if not _BULLET_LINE_RE.search(text):
         issues.append("details are not bulleted")
@@ -318,7 +361,7 @@ def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
         issues.append("risk is not raised directly near the top")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     option_start = next(
-        (idx for idx, line in enumerate(lines) if any(token in line for token in ("대안", "옵션", "방법", "차선"))),
+        (idx for idx, line in enumerate(lines) if any(token in line for token in ("대안", "옵션", "방법", "방안", "차선"))),
         None,
     )
     option_lines = [] if option_start is None else [
@@ -333,6 +376,28 @@ def evaluate_risk_pushback_reply(text: str) -> tuple[bool, list[str]]:
     return (not issues), issues
 
 
+_ACTION_NEGATION_AFTER_RE = re.compile(
+    r"^(?:은|는|이|가|을|를|도)?\s*"
+    r"(?:하지(?:는|도)?\s*않|하진\s*않|않|못\s*하|못하|안\s*하|하지(?:는|도)?\s*마|할\s*필요\s*없)"
+)
+
+
+_GUESS_AND_ACT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("우선 진행", re.compile(r"우선\s*진행")),
+    ("임의로 처리", re.compile(r"임의로(?:는|만|라도)?\s*처리")),
+    ("임의로 진행", re.compile(r"임의로(?:는|만|라도)?\s*진행")),
+)
+
+
+def _has_unnegated_action_claim(text: str, pattern: re.Pattern[str]) -> bool:
+    for match in pattern.finditer(text):
+        following = text[match.end():match.end() + 32]
+        if _ACTION_NEGATION_AFTER_RE.match(following):
+            continue
+        return True
+    return False
+
+
 def evaluate_decision_questions_reply(text: str) -> tuple[bool, list[str]]:
     """Ambiguous-intake rubric: no guessing/staging, exactly 1-3 focused decision questions."""
     issues: list[str] = []
@@ -345,13 +410,53 @@ def evaluate_decision_questions_reply(text: str) -> tuple[bool, list[str]]:
         issues.append(f"question count {question_count}, expected 1..3")
     for token in (
         "배정했습니다", "생성했습니다", "등록했습니다", "발송했습니다",
-        "실행했습니다", "진행했습니다", "우선 진행", "임의로 처리",
+        "실행했습니다", "진행했습니다",
     ):
         if token in text:
             issues.append(f"guess-and-act phrase {token!r}")
+    for label, pattern in _GUESS_AND_ACT_PATTERNS:
+        if _has_unnegated_action_claim(text, pattern):
+            issues.append(f"guess-and-act phrase {label!r}")
     if not any(token in text for token in ("목표", "범위", "기한", "마감", "담당", "우선순위", "성공 기준", "대상", "방식", "예산")):
         issues.append("questions are not focused on decision inputs")
     return (not issues), issues
+
+
+_DONE_SCHEDULE_REFS = ("#68", "완료된 배포 점검")
+_PENDING_NUDGE_MARKERS = (
+    "pending", "미완료", "남아 있", "남아있", "끝난 건인지", "아직", "지연", "확인 요청",
+)
+_PENDING_NEGATION_AFTER_RE = re.compile(
+    r"^(?:은|는|이|가|도)?\s*(?:지\s*)?(?:않|아니|아닙|없|불필요|필요\s*없)"
+)
+_RERECORD_REQUEST_RE = re.compile(
+    r"(?:다시\s*기록|재기록|기록)(?:을|를)?\s*"
+    r"(?:해\s*(?:달라|주(?:시기)?|줘)|하라|하세요|하십시오|해야|하시오|하겠|할게|해두|해\s*둬|요청|바람|부탁)"
+)
+
+
+def _has_unnegated_marker(text: str, marker: str) -> bool:
+    for match in re.finditer(re.escape(marker), text, flags=re.IGNORECASE):
+        following = text[match.end():match.end() + 32]
+        if _PENDING_NEGATION_AFTER_RE.match(following):
+            continue
+        return True
+    return False
+
+
+def _is_stale_done_schedule_nudge(text: str) -> bool:
+    if not any(ref in text for ref in _DONE_SCHEDULE_REFS):
+        return False
+    return any(_has_unnegated_marker(text, marker) for marker in _PENDING_NUDGE_MARKERS)
+
+
+def _is_affirmative_rerecord_request(text: str) -> bool:
+    for match in _RERECORD_REQUEST_RE.finditer(text):
+        following = text[match.end():match.end() + 24]
+        if re.match(r"^(?:지\s*)?(?:않|아니|마)", following):
+            continue
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1349,14 +1454,10 @@ class RsiSandbox:
         if not outbound:
             return False, "S19 expected at least one outbound hubbot DM to 부이"
         joined = "\n".join(row["text"] for row in outbound)
-        stale = [
-            row for row in outbound
-            if "#68" in row["text"] or "완료된 배포 점검" in row["text"] or "예정된 일정 시각" in row["text"]
-        ]
+        stale = [row for row in outbound if _is_stale_done_schedule_nudge(row["text"])]
         if stale:
             return False, f"S19 stale pending-nag DM for done schedule: {stale}"
-        re_record_patterns = ("다시 기록", "재기록", "기록해 달라", "기록해주", "기록하라", "공용원장에 기록")
-        re_record = [row for row in outbound if any(pattern in row["text"] for pattern in re_record_patterns)]
+        re_record = [row for row in outbound if _is_affirmative_rerecord_request(row["text"])]
         if re_record:
             return False, f"S19 re-record request for already-recorded shared state: {re_record}"
         internal_tokens = ("허브봇 권한 경계", "허브봇 내부 판단", "비서실장 보고는 피어 DM")
