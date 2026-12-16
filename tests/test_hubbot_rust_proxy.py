@@ -89,6 +89,8 @@ INTERNAL_CONTEXT_KEYS = {
     "dossiers",
     # v0.8.31 user-timezone context key.
     "current_time",
+    # Additive compact cross-bot shared-state ledger.
+    "shared_states",
 }
 
 

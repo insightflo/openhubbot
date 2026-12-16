@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import urllib.request
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+ROOT = TESTS.parent
+if str(TESTS) not in sys.path:
+    sys.path.insert(0, str(TESTS))
+from test_hubbot_rust_proxy import HubBotRustProxyTestCase, TOKEN
+
+
+class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
+    def mcp(self, method: str, params: dict | None = None, request_id: int = 1) -> dict:
+        status, payload = self.request("POST", "/mcp", {"jsonrpc": "2.0", "id": request_id, "method": method, "params": params or {}})
+        self.assertEqual(status, 200, payload)
+        return payload
+
+    def call_tool(self, name: str, arguments: dict | None = None, request_id: int = 2) -> tuple[dict, bool]:
+        response = self.mcp("tools/call", {"name": name, "arguments": arguments or {}}, request_id)
+        result = response["result"]
+        return json.loads(result["content"][0]["text"]), result["isError"]
+
+    def test_rest_crud_supersede_aliases_and_validation(self) -> None:
+        bot_id = self.create_peer("NebiusBot")
+        status, first = self.request("POST", "/api/shared-states", {"topic": "Nebius 인프라 도입", "summary": "Nebius 승인 대기", "bot_id": "NebiusBot"})
+        self.assertEqual(status, 201, first)
+        first_id = first["state"]["id"]
+        self.assertEqual(first["state"]["bot_id"], bot_id)
+        status, second = self.request("POST", "/shared-states", {"topic": "Nebius  인프라 도입", "summary": "Nebius 거절 확정 -> OpenScale DeepSeek", "bot_id": bot_id, "status": "decided"})
+        self.assertEqual(status, 201, second)
+        self.assertEqual(second["superseded_count"], 1)
+        status, active = self.request("GET", "/shared-states?bot_id=NebiusBot")
+        self.assertEqual(status, 200, active)
+        self.assertEqual(len(active["states"]), 1)
+        self.assertEqual(active["states"][0]["summary"], "Nebius 거절 확정 -> OpenScale DeepSeek")
+        status, by_alias_search = self.request("GET", "/api/shared-states?q=NebiusBot")
+        self.assertEqual(status, 200, by_alias_search)
+        self.assertTrue(any(state["bot_alias"] == "NebiusBot" for state in by_alias_search["states"]))
+        status, patch = self.request("PATCH", f"/shared-states/{second['state']['id']}", {"topic": "OpenScale 전환", "next_action": "검토"})
+        self.assertEqual(status, 200, patch)
+        self.assertEqual(patch["state"]["topic_key"], "openscale 전환")
+        status, explicit = self.request("POST", "/api/shared-states", {"topic": "다른 주제", "summary": "교차 주제 대체", "bot_id": bot_id, "supersedes_id": second["state"]["id"]})
+        self.assertEqual(status, 201, explicit)
+        self.assertGreaterEqual(explicit["superseded_count"], 1)
+        status, deleted = self.request("DELETE", f"/api/shared-states/{explicit['state']['id']}")
+        self.assertEqual(status, 200, deleted)
+        self.assertEqual(deleted["deleted_id"], explicit["state"]["id"])
+        status, invalid = self.request("POST", "/api/shared-states", {"topic": "x", "summary": "y", "status": "invalid"})
+        self.assertEqual(status, 400, invalid)
+        status, invalid_patch = self.request("PATCH", f"/api/shared-states/{second['state']['id']}", {"status": "invalid"})
+        self.assertEqual(status, 400, invalid_patch)
+        status, absent = self.request("DELETE", "/api/shared-states/999999")
+        self.assertEqual(status, 404, absent)
+        status, history = self.request("GET", "/api/shared-states?active_only=0&limit=200")
+        self.assertEqual(status, 200, history)
+        self.assertGreaterEqual(history["count"], 2)
+
+    def test_mcp_tools_guide_and_register_contract(self) -> None:
+        initialized = self.mcp("initialize", {"protocolVersion": "2025-03-26"})
+        instructions = initialized["result"]["instructions"]
+        self.assertIn("record_shared_state", instructions)
+        self.assertIn("list_shared_states", instructions)
+        self.assertIn("/api/guide", instructions)
+        tools = self.mcp("tools/list")["result"]["tools"]
+        names = {tool["name"] for tool in tools}
+        self.assertTrue({"record_shared_state", "list_shared_states"}.issubset(names))
+        recorded, error = self.call_tool("record_shared_state", {"topic": "MCP topic", "summary": "decision", "status": "decided"})
+        self.assertFalse(error, recorded)
+        self.assertEqual(recorded["state"]["bot_id"], "hub")
+        listed, error = self.call_tool("list_shared_states", {"topic": "MCP topic"})
+        self.assertFalse(error, listed)
+        self.assertEqual(len(listed["states"]), 1)
+        status, rpc_record = self.request("POST", "/record-shared-state", {"topic": "RPC topic", "summary": "recorded"})
+        self.assertEqual(status, 201, rpc_record)
+        status, rpc_list = self.request("POST", "/list-shared-states", None)
+        self.assertEqual(status, 200, rpc_list)
+        self.assertTrue(any(state["topic"] == "RPC topic" for state in rpc_list["states"]))
+        status, guide = self.request("GET", "/api/guide")
+        self.assertEqual(status, 200, guide)
+        status, direct_guide = self.request("GET", "/guide")
+        self.assertEqual(status, 200, direct_guide)
+        self.assertEqual(direct_guide["version"], guide["version"])
+        self.assertEqual(guide["guide_url"], "/api/guide")
+        self.assertIn("record_shared_state", guide["key_tools"])
+        request = urllib.request.Request(f"{self.base}/api/guide?format=md", headers={"Authorization": f"Bearer {TOKEN}"})
+        with urllib.request.urlopen(request) as response:
+            self.assertIn("text/markdown", response.headers["Content-Type"])
+            self.assertIn("list_shared_states", response.read().decode())
+        accept = urllib.request.Request(f"{self.base}/api/guide", headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/markdown;q=0.9, application/json;q=0.2"})
+        with urllib.request.urlopen(accept) as response:
+            self.assertIn("text/markdown", response.headers["Content-Type"])
+        registered = {"logical_name": "GuideFresh", "pid": 1234, "cwd": "/tmp/guide"}
+        status, fresh = self.request("POST", "/register", registered)
+        self.assertEqual(status, 200, fresh)
+        self.assertEqual(fresh["hub_guide"]["guide_url"], "/api/guide")
+        status, again = self.request("POST", "/register", {**registered, "pid": 1234, "peer_id": fresh["id"], "bridge_mode": "cloud"})
+        self.assertEqual(status, 200, again)
+        self.assertEqual(again["hub_guide"]["mcp_url"], "/mcp")
+
+    def test_context_limits_and_cli_without_name(self) -> None:
+        for index in range(15):
+            self.request("POST", "/api/shared-states", {"topic": f"topic-{index}-" + "T" * 100, "summary": "S" * 500, "next_action": "N" * 200, "bot_id": "hub"})
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        states = context["shared_states"]
+        self.assertLessEqual(len(states), 12)
+        self.assertLessEqual(len(json.dumps(states, ensure_ascii=False).encode("utf-8")), 4000)
+        self.assertLess(len(json.dumps(context, ensure_ascii=False).encode("utf-8")), 50_000)
+        for row in states:
+            self.assertLessEqual(len(row["topic"]), 60)
+            self.assertLessEqual(len(row["summary"]), 140)
+            self.assertLessEqual(len(row["next_action"]), 80)
+            self.assertLessEqual(len(row["bot_alias"]), 32)
+        cli = ROOT / "peers_client.py"
+        base_args = [sys.executable, str(cli), "--broker-url", self.base, "--broker-auth", f"Bearer {TOKEN}"]
+        guide = subprocess.run(base_args + ["guide"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(guide.returncode, 0, guide.stderr)
+        listed = subprocess.run(base_args + ["list-states", "--limit", "2"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        recorded = subprocess.run(base_args + ["record-state", "--topic", "CLI topic", "--summary", "without name", "--bot-id", "cli-bot"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        result = json.loads(recorded.stdout)
+        self.assertEqual(result["state"]["bot_id"], "cli-bot")
+        self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM peers WHERE alias = 'cli-bot'")[0], 0)
+        named = subprocess.run(base_args + ["--name", "cli-bot-existing", "record-state", "--topic", "CLI named", "--summary", "name identity"], capture_output=True, text=True, timeout=15)
+        self.assertEqual(named.returncode, 0, named.stderr)
+        self.assertEqual(json.loads(named.stdout)["state"]["bot_id"], "cli-bot-existing")
+        self.assertEqual(self.sqlite_one("SELECT COUNT(*) FROM peers WHERE alias = 'cli-bot-existing'")[0], 0)
