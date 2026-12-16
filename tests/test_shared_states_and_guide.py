@@ -96,6 +96,11 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertEqual(direct_guide["version"], guide["version"])
         self.assertEqual(guide["guide_url"], "/guide")
         self.assertIn("record_shared_state", guide["key_tools"])
+        self.assertIn("bot_id", guide["summary"])
+        self.assertIn('"hub"', guide["summary"])
+        self.assertIn("bot_id", guide["markdown"])
+        self.assertIn('"hub"', guide["markdown"])
+        self.assertIn("cannot auto-create a schedule", guide["markdown"])
         forwarded_headers = {"Authorization": f"Bearer {TOKEN}", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "peers.insightflo.si"}
         json_request = urllib.request.Request(f"{self.base}/guide", headers=forwarded_headers)
         with urllib.request.urlopen(json_request) as response:
@@ -109,6 +114,9 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
             self.assertIn("https://peers.insightflo.si", markdown)
             self.assertIn("/shared-states", markdown)
             self.assertIn("/guide?format=md", markdown)
+            self.assertIn("bot_id", markdown)
+            self.assertIn('"hub"', markdown)
+            self.assertIn("cannot auto-create a schedule", markdown)
         accept = urllib.request.Request(f"{self.base}/api/guide", headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/markdown;q=0.9, application/json;q=0.2"})
         with urllib.request.urlopen(accept) as response:
             self.assertIn("text/markdown", response.headers["Content-Type"])
