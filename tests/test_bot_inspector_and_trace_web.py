@@ -59,6 +59,10 @@ TRACE_PURE_FUNCTIONS = (
     "sortBotPanelWorkTasks",
     "buildWorkStepsForTask",
     "buildKtTraceSummaryBar",
+    "snapshotTaskList",
+    "buildBotInspectorModel",
+    "resolveBotPanelTraceForTask",
+    "fetchBotInspectorSnapshot",
     "sideChatOwningBotId",
     "parseMarkdownChecklist",
 )
@@ -100,7 +104,11 @@ def _parse_root_vars(rule_body: str) -> dict[str, str]:
 
 def _extract_top_level_function(html: str, name: str) -> str:
     lines = html.split("\n")
-    starts = [i for i, line in enumerate(lines) if line.startswith(f"function {name}(")]
+    starts = [
+        i
+        for i, line in enumerate(lines)
+        if line.startswith(f"function {name}(") or line.startswith(f"async function {name}(")
+    ]
     if len(starts) != 1:
         raise AssertionError(f"expected exactly one column-0 definition of {name}, found {len(starts)}")
     start = starts[0]
@@ -555,6 +563,87 @@ console.log(JSON.stringify({ kpis }));
         self.assertEqual(kpis["llmCalls"], 2)
         self.assertEqual(kpis["toolCalls"], 2)
         self.assertEqual(kpis["errors"], 1)
+
+    def test_main_broker_contract_work_groups_spans_and_tokens(self) -> None:
+        script = _build_trace_harness(
+            self.html,
+            r"""
+const botPeers = () => peers().filter(p => p.role === 'bot');
+const peerLabel = p => p.alias || p.id;
+const online = () => true;
+const peerDegraded = () => false;
+const peerActivity = () => null;
+const snapshot = {
+  work_groups: {
+    today: [{ id: 11, title: 'today task' }],
+    yesterday: [{ id: 12, title: 'yesterday task' }],
+    earlier: [{ id: 13, title: 'earlier task' }],
+  },
+  shared_states: [{ id: 21, topic: 'launch', status: 'active' }],
+};
+const model = buildBotInspectorModel('bot-a', snapshot);
+const fallback = buildBotInspectorModel('bot-a', {
+  tasks: [{ id: 14, title: 'fallback task', updated_at: new Date().toISOString() }],
+  shared_states: [{ id: 24, topic: 'fallback ledger', status: 'active' }],
+});
+const spanTrace = {
+  total_ms: 900,
+  input_tokens: 1200,
+  output_tokens: 300,
+  cached_tokens: 450,
+  total_tokens: 1500,
+  spans: [
+    { kind: 'llm', name: 'plan', dur_ms: 500, input_tokens: 700, output_tokens: 200, cached_tokens: 100 },
+    { kind: 'tool', name: 'legacy', dur_ms: 200, tokens_in: 500, tokens_out: 100, cached_in: 40 },
+    { kind: 'tool', name: 'legacy-cache', dur_ms: 100, cached_input_tokens: 60 },
+  ],
+};
+const steps = normalizeTraceSteps(spanTrace);
+const kpis = computeTraceKpis(steps, spanTrace);
+const embeddedTrace = { spans: [{ kind: 'llm', name: 'embedded', input_tokens: 5 }] };
+const resolved = resolveBotPanelTraceForTask({ id: 99, trace: embeddedTrace });
+let response = null;
+const api = async () => response;
+response = { work_groups: { today: [] } };
+const acceptedWorkGroups = await fetchBotInspectorSnapshot('bot-a');
+response = { shared_states: [{ id: 22 }] };
+const acceptedSharedStates = await fetchBotInspectorSnapshot('bot-a');
+console.log(JSON.stringify({
+  workToday: model.tasks.today.map(tk => tk.id),
+  workYesterday: model.tasks.yesterday.map(tk => tk.id),
+  workEarlier: model.tasks.older.map(tk => tk.id),
+  ledgerIds: model.ledger.map(row => row.id),
+  fallbackToday: fallback.tasks.today.map(tk => tk.id),
+  fallbackLedgerIds: fallback.ledger.map(row => row.id),
+  spansLength: steps.length,
+  spanTokens: steps.map(st => [st.tokensIn, st.tokensOut, st.cachedIn]),
+  kpiTokens: [kpis.tokensIn, kpis.tokensOut, kpis.cachedIn, kpis.totalTokens],
+  kpiTotalMs: kpis.totalMs,
+  resolvedSame: resolved === embeddedTrace,
+  resolvedSteps: normalizeTraceSteps(resolved).length,
+  fetchAcceptsWorkGroups: Boolean(acceptedWorkGroups && acceptedWorkGroups.work_groups),
+  fetchAcceptsSharedStates: Boolean(acceptedSharedStates && Array.isArray(acceptedSharedStates.shared_states)),
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["workToday"], [11])
+        self.assertEqual(res["workYesterday"], [12])
+        self.assertEqual(res["workEarlier"], [13])
+        self.assertEqual(res["ledgerIds"], [21])
+        self.assertEqual(res["fallbackToday"], [14])
+        self.assertEqual(res["fallbackLedgerIds"], [24])
+        self.assertEqual(res["spansLength"], 3)
+        self.assertEqual(
+            res["spanTokens"],
+            [[700, 200, 100], [500, 100, 40], [None, None, 60]],
+        )
+        self.assertEqual(res["kpiTokens"], [1200, 300, 450, 1500])
+        self.assertEqual(res["kpiTotalMs"], 900)
+        self.assertTrue(res["resolvedSame"])
+        self.assertEqual(res["resolvedSteps"], 1)
+        self.assertTrue(res["fetchAcceptsWorkGroups"])
+        self.assertTrue(res["fetchAcceptsSharedStates"])
 
     def test_find_slowest_query_filter_and_axis_ticks(self) -> None:
         script = _build_trace_harness(

@@ -56,7 +56,9 @@ function traceFiniteNumber(value) {
 function normalizeTraceSteps(rawTrace) {
  const src = Array.isArray(rawTrace)
   ? rawTrace
-  : (rawTrace && typeof rawTrace === 'object' && Array.isArray(rawTrace.steps) ? rawTrace.steps : []);
+  : (rawTrace && typeof rawTrace === 'object'
+   ? (Array.isArray(rawTrace.spans) ? rawTrace.spans : (Array.isArray(rawTrace.steps) ? rawTrace.steps : []))
+   : []);
  const out = [];
  for (const s of src) {
   if (!s || typeof s !== 'object') continue;
@@ -72,9 +74,9 @@ function normalizeTraceSteps(rawTrace) {
    summary: text(s.summary != null ? s.summary : s.detail).trim(),
    startMs,
    durMs,
-   tokensIn: traceFiniteNumber(s.tokens_in),
-   tokensOut: traceFiniteNumber(s.tokens_out),
-   cachedIn: traceFiniteNumber(s.cached_in != null ? s.cached_in : s.cached_input_tokens),
+   tokensIn: traceFiniteNumber(s.input_tokens != null ? s.input_tokens : s.tokens_in),
+   tokensOut: traceFiniteNumber(s.output_tokens != null ? s.output_tokens : s.tokens_out),
+   cachedIn: traceFiniteNumber(s.cached_tokens != null ? s.cached_tokens : (s.cached_in != null ? s.cached_in : s.cached_input_tokens)),
    costUsd: traceFiniteNumber(s.cost_usd),
    error: text(s.error != null ? s.error : s.error_message).trim(),
   });
@@ -109,6 +111,7 @@ function computeTraceKpis(steps, rawTrace) {
   tokensIn: null,
   tokensOut: null,
   cachedIn: null,
+  totalTokens: null,
   llmCalls: 0,
   toolCalls: 0,
   errors: 0,
@@ -128,12 +131,14 @@ function computeTraceKpis(steps, rawTrace) {
   if (total != null) kpis.totalMs = Math.max(kpis.totalMs, total);
   const cost = traceFiniteNumber(rawTrace.cost_usd);
   if (cost != null) kpis.costUsd = cost;
-  const tin = traceFiniteNumber(rawTrace.tokens_in);
+  const tin = traceFiniteNumber(rawTrace.input_tokens != null ? rawTrace.input_tokens : rawTrace.tokens_in);
   if (tin != null) kpis.tokensIn = tin;
-  const tout = traceFiniteNumber(rawTrace.tokens_out);
+  const tout = traceFiniteNumber(rawTrace.output_tokens != null ? rawTrace.output_tokens : rawTrace.tokens_out);
   if (tout != null) kpis.tokensOut = tout;
-  const cached = traceFiniteNumber(rawTrace.cached_in != null ? rawTrace.cached_in : rawTrace.cached_input_tokens);
+  const cached = traceFiniteNumber(rawTrace.cached_tokens != null ? rawTrace.cached_tokens : (rawTrace.cached_in != null ? rawTrace.cached_in : rawTrace.cached_input_tokens));
   if (cached != null) kpis.cachedIn = cached;
+  const totalTokens = traceFiniteNumber(rawTrace.total_tokens);
+  if (totalTokens != null) kpis.totalTokens = totalTokens;
  }
  return kpis;
 }
@@ -280,7 +285,7 @@ function findLatestTraceForRoomId(roomId) {
  return best;
 }
 function resolveBotPanelTraceForTask(task) {
- if (task && task.trace && (Array.isArray(task.trace.steps) || Array.isArray(task.trace))) return task.trace;
+ if (task && task.trace && (Array.isArray(task.trace.spans) || Array.isArray(task.trace.steps) || Array.isArray(task.trace))) return task.trace;
  const tid = num(task && task.id);
  if (!tid) return null;
  return findLatestTraceForRoomId('task:' + tid);
@@ -361,8 +366,19 @@ function buildBotInspectorModel(peerId, snapshot) {
  };
  if (snapshot && typeof snapshot === 'object') {
   model.source = 'server';
-  const rawTasks = snapshotTaskList(snapshot, ['tasks', 'work', 'work_tasks']);
-  model.tasks = groupTasksByWorkDay(sortBotPanelWorkTasks(rawTasks), Date.now());
+  const workGroups = snapshot.work_groups && typeof snapshot.work_groups === 'object' ? snapshot.work_groups : null;
+  const hasWorkGroups = Boolean(workGroups && (Array.isArray(workGroups.today) || Array.isArray(workGroups.yesterday) || Array.isArray(workGroups.earlier) || Array.isArray(workGroups.older)));
+  if (hasWorkGroups) {
+   const groupList = value => (Array.isArray(value) ? value.filter(x => x && typeof x === 'object') : []);
+   model.tasks = {
+    today: sortBotPanelWorkTasks(groupList(workGroups.today)),
+    yesterday: sortBotPanelWorkTasks(groupList(workGroups.yesterday)),
+    older: sortBotPanelWorkTasks(groupList(Array.isArray(workGroups.earlier) ? workGroups.earlier : workGroups.older)),
+   };
+  } else {
+   const rawTasks = snapshotTaskList(snapshot, ['tasks', 'work', 'work_tasks']);
+   model.tasks = groupTasksByWorkDay(sortBotPanelWorkTasks(rawTasks), Date.now());
+  }
   const schedRows = snapshotTaskList(snapshot, ['schedules', 'bot_schedules']);
   model.schedules = schedRows.slice().sort((a, b) => (Date.parse(a.scheduled_at) || 0) - (Date.parse(b.scheduled_at) || 0));
   const schedCount = traceFiniteNumber(snapshot.scheduled_count);
@@ -382,7 +398,7 @@ function buildBotInspectorModel(peerId, snapshot) {
 async function fetchBotInspectorSnapshot(peerId) {
  try {
   const data = await api('/api/peers/' + encodeURIComponent(text(peerId)) + '/inspector');
-  if (data && typeof data === 'object' && (Array.isArray(data.tasks) || Array.isArray(data.schedules) || Array.isArray(data.approvals) || Array.isArray(data.ledger))) {
+  if (data && typeof data === 'object' && (Array.isArray(data.tasks) || Array.isArray(data.schedules) || Array.isArray(data.approvals) || Array.isArray(data.ledger) || Boolean(data.work_groups && typeof data.work_groups === 'object') || Array.isArray(data.shared_states))) {
    return data;
   }
   if (data && typeof data === 'object' && data.inspector && typeof data.inspector === 'object') return data.inspector;
@@ -888,7 +904,7 @@ function renderKtmTraceDialogKpis() {
  if (!kpisEl) return;
  kpisEl.replaceChildren();
  const k = ktmTraceState.kpis;
- const tokenTotal = (k.tokensIn != null || k.tokensOut != null) ? ((k.tokensIn || 0) + (k.tokensOut || 0)) : null;
+ const tokenTotal = k.totalTokens != null ? k.totalTokens : ((k.tokensIn != null || k.tokensOut != null) ? ((k.tokensIn || 0) + (k.tokensOut || 0)) : null);
  const cells = [
   { label: t('소요 시간', 'Elapsed'), value: formatTraceDuration(k.totalMs) },
   { label: t('비용', 'Cost'), value: formatTraceCost(k.costUsd) },
