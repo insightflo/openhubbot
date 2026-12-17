@@ -579,6 +579,7 @@ class _HubsTabState extends State<HubsTab> {
     final cs = Theme.of(context).colorScheme;
     final s = AppStrings.of(context, controller);
     final active = controller.activeHub;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
 
     return ListView(
       padding: const EdgeInsets.fromLTRB(16, 14, 16, 36),
@@ -589,15 +590,34 @@ class _HubsTabState extends State<HubsTab> {
           alignment: WrapAlignment.spaceBetween,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            Text(
-              s.t('저장된 허브', 'Saved Hubs'),
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                fontSize: 14,
-                fontWeight: FontWeight.w700,
-                letterSpacing: -0.2,
-              ),
+            Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                _PastelIconBadge(
+                  accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+                  size: 30,
+                  child: KubaiDuoIcon(
+                    KubaiIconName.hub,
+                    size: 17,
+                    color: isDark
+                        ? AppColors.teal
+                        : AppColors.chatUnreadLight,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Text(
+                    s.t('저장된 허브', 'Saved Hubs'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: -0.2,
+                    ),
+                  ),
+                ),
+              ],
             ),
             Wrap(
               spacing: 6,
@@ -981,21 +1001,48 @@ class _HubsTabState extends State<HubsTab> {
           ],
         ],
         const SizedBox(height: 12),
-        Text(
-          s.t('알림 · 푸시', 'Notifications & Push'),
-          key: _notificationsSectionKey,
-          style: const TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -0.2,
-          ),
+        Row(
+          children: [
+            _PastelIconBadge(
+              accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+              size: 30,
+              child: KubaiDuoIcon(
+                KubaiIconName.bell,
+                size: 17,
+                color: isDark
+                    ? AppColors.teal
+                    : AppColors.chatUnreadLight,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                s.t('알림 · 푸시', 'Notifications & Push'),
+                key: _notificationsSectionKey,
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.2,
+                ),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 8),
         Card(
           child: Column(
             children: [
               SwitchListTile(
-                secondary: const KubaiDuoIcon(KubaiIconName.bell, size: 21),
+                secondary: _PastelIconBadge(
+                  accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+                  child: KubaiDuoIcon(
+                    KubaiIconName.bell,
+                    size: 18,
+                    color: isDark
+                        ? AppColors.teal
+                        : AppColors.chatUnreadLight,
+                  ),
+                ),
                 title: Text(
                   s.t('봇 답장 · 업무 알림', 'Bot Reply & Task Alerts'),
                   style: const TextStyle(
@@ -1037,7 +1084,14 @@ class _HubsTabState extends State<HubsTab> {
               ),
               const Divider(height: 1, indent: 54),
               SwitchListTile(
-                secondary: const Icon(Icons.sync_lock_outlined, size: 21),
+                secondary: _PastelIconBadge(
+                  accent: isDark ? AppColors.cyan : AppColors.cyanLightText,
+                  child: Icon(
+                    Icons.sync_lock_outlined,
+                    size: 18,
+                    color: isDark ? AppColors.cyan : AppColors.cyanLightText,
+                  ),
+                ),
                 title: Text(
                   s.t(
                     '백그라운드 푸시 유지 (Android)',
@@ -1197,13 +1251,31 @@ class _HubsTabState extends State<HubsTab> {
           _buildPairingCard(context, s, active),
         ],
         const SizedBox(height: 18),
-        Text(
-          s.t('워크스페이스 환경설정', 'Workspace Preferences'),
-          style: const TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -0.2,
-          ),
+        Row(
+          children: [
+            _PastelIconBadge(
+              accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+              size: 30,
+              child: KubaiDuoIcon(
+                KubaiIconName.tune,
+                size: 17,
+                color: isDark
+                    ? AppColors.teal
+                    : AppColors.chatUnreadLight,
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                s.t('워크스페이스 환경설정', 'Workspace Preferences'),
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w700,
+                  letterSpacing: -0.2,
+                ),
+              ),
+            ),
+          ],
         ),
         const SizedBox(height: 8),
         Card(
@@ -1218,8 +1290,20 @@ class _HubsTabState extends State<HubsTab> {
                   children: [
                     Row(
                       children: [
-                        const Icon(Icons.home_outlined, size: 18),
-                        const SizedBox(width: 6),
+                        _PastelIconBadge(
+                          accent: isDark
+                              ? AppColors.teal
+                              : AppColors.chatUnreadLight,
+                          size: 26,
+                          child: Icon(
+                            Icons.home_outlined,
+                            size: 15,
+                            color: isDark
+                                ? AppColors.teal
+                                : AppColors.chatUnreadLight,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             s.t('기본 시작 탭', 'Default Startup Tab'),
@@ -1264,7 +1348,16 @@ class _HubsTabState extends State<HubsTab> {
               const Divider(height: 1),
               SwitchListTile(
                 key: const Key('hubs-ui-mode-toggle'),
-                secondary: const KubaiDuoIcon(KubaiIconName.tune, size: 21),
+                secondary: _PastelIconBadge(
+                  accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+                  child: KubaiDuoIcon(
+                    KubaiIconName.tune,
+                    size: 18,
+                    color: isDark
+                        ? AppColors.teal
+                        : AppColors.chatUnreadLight,
+                  ),
+                ),
                 title: Text(
                   s.t('고급 도구 표시', 'Show Advanced Tools'),
                   style: const TextStyle(
@@ -1292,8 +1385,18 @@ class _HubsTabState extends State<HubsTab> {
                   children: [
                     Row(
                       children: [
-                        const Icon(Icons.view_agenda_outlined, size: 18),
-                        const SizedBox(width: 6),
+                        _PastelIconBadge(
+                          accent: isDark ? AppColors.cyan : AppColors.cyanLightText,
+                          size: 26,
+                          child: Icon(
+                            Icons.view_agenda_outlined,
+                            size: 15,
+                            color: isDark
+                                ? AppColors.cyan
+                                : AppColors.cyanLightText,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             s.t('채팅 밀도', 'Chat Density'),
@@ -1367,8 +1470,20 @@ class _HubsTabState extends State<HubsTab> {
                   children: [
                     Row(
                       children: [
-                        const Icon(Icons.text_fields_rounded, size: 18),
-                        const SizedBox(width: 6),
+                        _PastelIconBadge(
+                          accent: isDark
+                              ? AppColors.violet
+                              : AppColors.violetLightText,
+                          size: 26,
+                          child: Icon(
+                            Icons.text_fields_rounded,
+                            size: 15,
+                            color: isDark
+                                ? AppColors.violet
+                                : AppColors.violetLightText,
+                          ),
+                        ),
+                        const SizedBox(width: 8),
                         Expanded(
                           child: Text(
                             s.t('글자 크기', 'Font Size'),
@@ -1462,7 +1577,14 @@ class _HubsTabState extends State<HubsTab> {
               const Divider(height: 1),
               SwitchListTile(
                 key: const ValueKey('hubs-sound-switch'),
-                secondary: const KubaiDuoIcon(KubaiIconName.sound, size: 21),
+                secondary: _PastelIconBadge(
+                  accent: isDark ? AppColors.amber : AppColors.amberLightText,
+                  child: KubaiDuoIcon(
+                    KubaiIconName.sound,
+                    size: 18,
+                    color: isDark ? AppColors.amber : AppColors.amberLightText,
+                  ),
+                ),
                 title: Text(
                   s.t('알림 효과음', 'Sound Effects'),
                   style: const TextStyle(
@@ -1483,7 +1605,16 @@ class _HubsTabState extends State<HubsTab> {
               const Divider(height: 1, indent: 54),
               SwitchListTile(
                 key: const ValueKey('hubs-haptics-switch'),
-                secondary: const Icon(Icons.vibration_outlined, size: 21),
+                secondary: _PastelIconBadge(
+                  accent: isDark ? AppColors.violet : AppColors.violetLightText,
+                  child: Icon(
+                    Icons.vibration_outlined,
+                    size: 18,
+                    color: isDark
+                        ? AppColors.violet
+                        : AppColors.violetLightText,
+                  ),
+                ),
                 title: Text(
                   s.t('햅틱 진동 피드백', 'Haptic Feedback'),
                   style: const TextStyle(
@@ -1504,7 +1635,14 @@ class _HubsTabState extends State<HubsTab> {
               const Divider(height: 1, indent: 54),
               SwitchListTile(
                 key: const ValueKey('hubs-quiet-hours-switch'),
-                secondary: const Icon(Icons.bedtime_outlined, size: 21),
+                secondary: _PastelIconBadge(
+                  accent: isDark ? AppColors.amber : AppColors.amberLightText,
+                  child: Icon(
+                    Icons.bedtime_outlined,
+                    size: 18,
+                    color: isDark ? AppColors.amber : AppColors.amberLightText,
+                  ),
+                ),
                 title: Text(
                   s.t('방해금지 시간 (DND)', 'Quiet Hours (DND)'),
                   style: const TextStyle(
@@ -5062,6 +5200,37 @@ class _QuickRegisterBotDialogState extends State<_QuickRegisterBotDialog> {
               : Text(s.t('등록', 'Register')),
         ),
       ],
+    );
+  }
+}
+
+/// Pastel-tinted rounded icon badge shared by HubsTab section headers and
+/// settings rows so the Manage area keeps one cute, cohesive accent treatment
+/// (mirrors the Kubai menu-row badge geometry: 32dp, [AppRadius.sm] corners,
+/// soft accent tint with a matching hairline border).
+class _PastelIconBadge extends StatelessWidget {
+  const _PastelIconBadge({required this.accent, required this.child, this.size = 32});
+
+  final Color accent;
+  final Widget child;
+  final double size;
+
+  @override
+  Widget build(BuildContext context) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      width: size,
+      height: size,
+      decoration: BoxDecoration(
+        color: accent.withValues(alpha: isDark ? 0.15 : 0.11),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+        border: Border.all(
+          color: accent.withValues(alpha: isDark ? 0.30 : 0.22),
+          width: 0.8,
+        ),
+      ),
+      alignment: Alignment.center,
+      child: child,
     );
   }
 }

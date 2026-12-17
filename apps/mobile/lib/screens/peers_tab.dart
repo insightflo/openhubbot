@@ -1915,6 +1915,30 @@ class _PeersTabState extends State<PeersTab> {
             ],
             Row(
               children: [
+                Container(
+                  width: 26,
+                  height: 26,
+                  decoration: BoxDecoration(
+                    color: (isDark ? AppColors.teal : AppColors.chatUnreadLight)
+                        .withValues(alpha: isDark ? 0.15 : 0.11),
+                    borderRadius: BorderRadius.circular(9),
+                    border: Border.all(
+                      color: (isDark
+                              ? AppColors.teal
+                              : AppColors.chatUnreadLight)
+                          .withValues(alpha: isDark ? 0.30 : 0.22),
+                      width: 0.8,
+                    ),
+                  ),
+                  child: Center(
+                    child: KubaiDuoIcon(
+                      KubaiIconName.bot,
+                      size: 15,
+                      color: isDark ? AppColors.teal : AppColors.chatUnreadLight,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
                 Expanded(
                   child: Text(
                     hasActiveFilter
@@ -2371,7 +2395,7 @@ class _PeersTabState extends State<PeersTab> {
           key: const ValueKey('peers-error-card'),
           color: errBg,
           shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(AppRadius.lg),
+            borderRadius: BorderRadius.circular(AppRadius.card),
             side: BorderSide(color: errBorder.withValues(alpha: 0.65)),
           ),
           child: Padding(
@@ -3527,7 +3551,7 @@ class _PeersTabState extends State<PeersTab> {
           : AppColors.teal.withValues(alpha: 0.06),
       child: InkWell(
         key: const ValueKey('peers-hubbot-card'),
-        borderRadius: BorderRadius.circular(AppRadius.lg),
+        borderRadius: BorderRadius.circular(AppRadius.card),
         onTap: () {
           Navigator.of(context).push(
             MaterialPageRoute(
@@ -3712,7 +3736,7 @@ class _PeersTabState extends State<PeersTab> {
           : null,
       child: InkWell(
         key: ValueKey('peer-card-${peer.id}'),
-        borderRadius: BorderRadius.circular(AppRadius.lg),
+        borderRadius: BorderRadius.circular(AppRadius.card),
         onTap: () => _showPeerQuickActionSheet(context, peer),
         child: Padding(
           padding: const EdgeInsets.all(14),

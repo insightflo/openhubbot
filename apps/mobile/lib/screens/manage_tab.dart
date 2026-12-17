@@ -72,7 +72,7 @@ class _ManageTabState extends State<ManageTab> {
     final activeFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final inactiveFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
     final trackBg = isDark ? AppColors.darkPanel : AppColors.lightBg;
-    final activeBg = isDark ? AppColors.darkCard : AppColors.lightCard;
+    final activeBg = isDark ? AppColors.primaryBg : const Color(0xFFE0F5F1);
     final borderColor = isDark ? AppColors.darkBorder : AppColors.lightBorder;
 
     Widget buildSegment({
@@ -91,17 +91,17 @@ class _ManageTabState extends State<ManageTab> {
           label: semanticLabel,
           child: Material(
             color: selected ? activeBg : Colors.transparent,
-            borderRadius: BorderRadius.circular(AppRadius.xs),
+            borderRadius: BorderRadius.circular(AppRadius.pill),
             child: InkWell(
               key: buttonKey,
-              borderRadius: BorderRadius.circular(AppRadius.xs),
+              borderRadius: BorderRadius.circular(AppRadius.pill),
               onTap: () => _selectSegment(index),
               child: ConstrainedBox(
                 constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
                 child: Center(
                   child: Padding(
                     padding: const EdgeInsets.symmetric(
-                      horizontal: 8,
+                      horizontal: 10,
                       vertical: 6,
                     ),
                     child: FittedBox(
@@ -153,10 +153,10 @@ class _ManageTabState extends State<ManageTab> {
             key: const Key('manage-segment-bar'),
             decoration: BoxDecoration(
               color: trackBg,
-              borderRadius: BorderRadius.circular(AppRadius.sm),
+              borderRadius: BorderRadius.circular(AppRadius.pill),
               border: Border.all(color: borderColor),
             ),
-            padding: const EdgeInsets.all(3),
+            padding: const EdgeInsets.all(4),
             child: Row(
               children: [
                 buildSegment(
