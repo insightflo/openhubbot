@@ -17,6 +17,8 @@ import '../services/web_auth_service.dart';
 
 enum HubConnectionState { disconnected, connecting, live, reconnecting, error }
 
+enum HubUiMode { simple, advanced }
+
 class OutboxItem {
   const OutboxItem({
     required this.id,
@@ -196,6 +198,7 @@ class HubController extends ChangeNotifier {
   static const _kThemeModeKey = 'peers_bridge.theme_mode.v1';
   static const _kFontScaleKey = 'peers_bridge.fontScale';
   static const _kDefaultTabKey = 'peers_bridge.defaultTab';
+  static const _kUiModeKey = 'peers_bridge.uiMode';
   static const _kSoundEnabledKey = 'peers_bridge.soundEnabled';
   static const _kHapticsEnabledKey = 'peers_bridge.hapticsEnabled';
   static const _kChatDensityKey = 'peers_bridge.chatDensity';
@@ -297,6 +300,10 @@ class HubController extends ChangeNotifier {
 
   int _defaultTabIndex = 0;
   int get defaultTabIndex => _defaultTabIndex;
+
+  HubUiMode _uiMode = HubUiMode.simple;
+  HubUiMode get uiMode => _uiMode;
+  bool get isAdvancedMode => _uiMode == HubUiMode.advanced;
 
   bool _soundEnabled = true;
   bool get soundEnabled => _soundEnabled;
@@ -1857,7 +1864,10 @@ class HubController extends ChangeNotifier {
     _fontScale = rawFontScale != null
         ? rawFontScale.clamp(0.9, 1.15).toDouble()
         : 1.0;
-    _defaultTabIndex = (prefs.getInt(_kDefaultTabKey) ?? 0).clamp(0, 3);
+    _defaultTabIndex = (prefs.getInt(_kDefaultTabKey) ?? 0).clamp(0, 2);
+    _uiMode = prefs.getString(_kUiModeKey) == 'advanced'
+        ? HubUiMode.advanced
+        : HubUiMode.simple;
     _soundEnabled = prefs.getBool(_kSoundEnabledKey) ?? true;
     _hapticsEnabled = prefs.getBool(_kHapticsEnabledKey) ?? true;
     final rawDensity = prefs.getString(_kChatDensityKey);
@@ -1978,11 +1988,21 @@ class HubController extends ChangeNotifier {
   }
 
   Future<void> setDefaultTabIndex(int index) async {
-    final clamped = index.clamp(0, 3);
+    final clamped = index.clamp(0, 2);
     _defaultTabIndex = clamped;
     notifyListeners();
     final prefs = await SharedPreferences.getInstance();
     await prefs.setInt(_kDefaultTabKey, clamped);
+  }
+
+  Future<void> setUiMode(HubUiMode mode) async {
+    _uiMode = mode;
+    notifyListeners();
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(
+      _kUiModeKey,
+      mode == HubUiMode.advanced ? 'advanced' : 'simple',
+    );
   }
 
   Future<void> setSoundEnabled(bool enabled) async {
@@ -2205,7 +2225,10 @@ class HubController extends ChangeNotifier {
     _fontScale = rawFontScale != null
         ? rawFontScale.clamp(0.9, 1.15).toDouble()
         : 1.0;
-    _defaultTabIndex = (prefs.getInt(_kDefaultTabKey) ?? 0).clamp(0, 3);
+    _defaultTabIndex = (prefs.getInt(_kDefaultTabKey) ?? 0).clamp(0, 2);
+    _uiMode = prefs.getString(_kUiModeKey) == 'advanced'
+        ? HubUiMode.advanced
+        : HubUiMode.simple;
     _soundEnabled = prefs.getBool(_kSoundEnabledKey) ?? true;
     _hapticsEnabled = prefs.getBool(_kHapticsEnabledKey) ?? true;
     final rawDensity = prefs.getString(_kChatDensityKey);
