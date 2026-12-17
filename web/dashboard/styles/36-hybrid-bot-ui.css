@@ -1,43 +1,4 @@
-/* --- Hybrid Bot-First UI: Live Bots Presence Rail + Cute/Clean Menu Polish --- */
-/* #ktmLiveBotsRail is dynamically mounted by js/34-messenger-live-bots-rail.js
-   as the top sibling of #ktmRoomList inside .ktm-sidebar. Rounded tactile
-   avatar buttons with a live status ring (.is-working / .is-online /
-   .is-idle); horizontally scrollable with zero page-level overflow at both
-   1280px and 360px (mobile collapses to a compact avatar-only strip). */
-
-.ktm-live-bots-rail{display:flex;flex-direction:row;align-items:flex-start;gap:2px;flex-shrink:0;min-width:0;padding:8px 8px 6px;border-bottom:1px solid var(--border-subtle);overflow-x:auto;overflow-y:hidden;overscroll-behavior-x:contain;scrollbar-width:none}
-.ktm-live-bots-rail::-webkit-scrollbar{display:none}
-.ktm-live-bots-rail[hidden]{display:none!important}
-.ktm-lb-btn{display:inline-flex;flex-direction:column;align-items:center;gap:3px;flex:0 0 auto;width:58px;min-width:0;padding:4px 2px 5px;border:1px solid transparent;border-radius:14px;background:transparent;color:var(--muted);text-align:center}
-.ktm-lb-av{position:relative;width:36px;height:36px;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;border-radius:999px}
-.ktm-lb-av .bot-av{width:30px;height:30px}
-.ktm-lb-av-fallback{width:30px;height:30px;display:inline-flex;align-items:center;justify-content:center;border-radius:999px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--text);font-size:12px;font-weight:700;line-height:1}
-.ktm-lb-ring{position:absolute;inset:-3px;border-radius:999px;border:2px solid var(--border-subtle);box-sizing:border-box;pointer-events:none}
-.ktm-lb-btn.is-online .ktm-lb-ring{border-color:var(--live-dot)}
-.ktm-lb-btn.is-idle .ktm-lb-ring{border-color:var(--amber)}
-.ktm-lb-btn.is-working .ktm-lb-ring{border-color:var(--cyan)}
-.ktm-lb-name{max-width:54px;min-width:0;font-size:9.5px;font-weight:600;line-height:1.25;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.ktm-lb-btn[aria-current="true"]{border-color:color-mix(in srgb,var(--teal) 45%,var(--border-subtle));background:color-mix(in srgb,var(--teal) 10%,transparent)}
-.ktm-lb-btn[aria-current="true"] .ktm-lb-name{color:var(--text)}
-@media (prefers-reduced-motion: no-preference){
- .ktm-lb-btn.is-working .ktm-lb-ring{animation:ktmLiveBotsRingPulse 1.7s ease-in-out infinite}
- .ktm-lb-btn:not(:disabled):active{transform:scale(.96)}
-}
-@keyframes ktmLiveBotsRingPulse{0%,100%{box-shadow:0 0 0 0 color-mix(in srgb,var(--cyan) 50%,transparent)}55%{box-shadow:0 0 0 4px color-mix(in srgb,var(--cyan) 0%,transparent)}}
-/* Pointer feedback inherits the app-wide button hover rule from the base
-   tokens layer, so this module declares no hover selectors of its own. */
-.ktm-lb-btn:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
-/* Mobile (<=760px): the sidebar becomes a horizontal strip, so the rail
-   collapses to compact avatar-only bubbles that never overflow the 360px
-   viewport (internal scroll, names move into aria-label). */
-@media (max-width:760px){
- .ktm-live-bots-rail{align-items:center;gap:3px;padding:0;border-bottom:0;max-width:46vw}
- .ktm-lb-btn{width:40px;gap:0;padding:2px;border-radius:999px}
- .ktm-lb-name{display:none}
- .ktm-lb-av{width:34px;height:34px}
- .ktm-lb-av .bot-av{width:28px;height:28px}
-}
-
+/* --- Hybrid Bot-First UI: Cute/Clean Menu Polish --- */
 /* Cohesive cute/clean polish: softer menu popover, chat pills, sidebar cards.
    Gentle rounded corners, subtle teal focus/active accents and refined
    spacing — DOM ids and CDP layout gates stay untouched. */
@@ -57,7 +18,4 @@
 .ktm-group-editor{border-radius:14px}
 @media (min-width:761px){
  .ktm-room-item{border-radius:13px}
-}
-@media (prefers-reduced-motion:reduce){
- .ktm-live-bots-rail *{transition:none!important;animation:none!important}
 }
