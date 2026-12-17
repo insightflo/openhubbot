@@ -125,7 +125,7 @@ dialog.ob-dialog{width:min(600px,calc(100vw - 24px))}dialog.ob-dialog .ob-foot .
 .kt-row.right .kt-quote{border-bottom-color:rgba(0,0,0,.16)}
 .kt-quote-who{display:block;font-size:11px;font-weight:700;line-height:1.25;margin-bottom:2px}
 .kt-quote-txt{display:block;font-size:11px;line-height:1.3;opacity:.75;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:340px}
-.ktm-reply-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:9px;border:1px solid var(--border);border-left:3px solid var(--cyan);background:var(--pills-bg)}
+.ktm-reply-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:9px;border:1px solid color-mix(in srgb,var(--cyan) 40%,var(--border));background:color-mix(in srgb,var(--cyan) 6%,var(--pills-bg))}
 .ktm-reply-info{min-width:0;flex:1;display:grid;gap:1px}
 .ktm-reply-info strong{font-size:11.5px;color:var(--text);line-height:1.25}
 .ktm-reply-info span{font-size:11px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -806,7 +806,7 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .board-col-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:10px;display:flex;flex-direction:column;gap:9px}
 .task-card{border:1px solid var(--card-border);border-radius:10px;background:var(--card-grad);padding:11px 12px;display:flex;flex-direction:column;gap:7px;transition:border-color .15s,transform .12s}
 .task-card:hover{border-color:var(--cyan)}
-.task-card.high{border-left:3px solid var(--rose)}
+.task-card.high{border-color:color-mix(in srgb,var(--rose) 55%,var(--border));background:color-mix(in srgb,var(--rose) 6%,var(--card))}
 .task-card.board-focus-highlight{border-color:var(--teal);box-shadow:0 0 0 2px color-mix(in srgb,var(--teal) 42%,transparent),0 8px 24px color-mix(in srgb,var(--teal) 22%,transparent);animation:taskFocusPulse 1.6s ease-out}
 @keyframes taskFocusPulse{0%{box-shadow:0 0 0 4px color-mix(in srgb,var(--teal) 65%,transparent)}100%{box-shadow:0 0 0 0 transparent}}
 .task-card-meta{display:flex;align-items:center;justify-content:space-between;gap:6px;font:10px ui-monospace,SFMono-Regular,monospace;color:var(--muted)}

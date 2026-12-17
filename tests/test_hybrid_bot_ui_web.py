@@ -425,5 +425,63 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
         self.assertIn("rBtn.setAttribute('aria-pressed', String(isOn));", self.js32)
 
 
+ROUNDED_CARD_NO_SLOP_SELECTORS = (
+    ".ktm-room-item.has-unread",
+    ".ktm-reply-bar",
+    ".task-card.high",
+    ".hrc-callout",
+    ".cqt-needs",
+    ".sched-insp-why",
+    ".voice-proposal-quote",
+)
+
+THICK_LEFT_SLOP_PATTERNS = (
+    re.compile(r"inset\s+3px\s+0\s+0"),
+    re.compile(r"inset\s+4px\s+0\s+0"),
+    re.compile(r"border-left:\s*3px"),
+    re.compile(r"border-left:\s*4px"),
+)
+
+
+class RoundedCardBorderSlopTests(unittest.TestCase):
+    """Regression: rounded cards must not use thick left-edge crescent borders.
+
+    Per user feedback ("테두리 끝을 살짝 두껍게 강조하는 건 AI slop"), rounded
+    cards use a clean uniform 1px border + subtle surface tint instead of a
+    3px/4px left stripe or inset left shadow.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.css = _extract_style_css(DASHBOARD_PATH.read_text(encoding="utf-8"))
+
+    def _rules_for(self, selector: str) -> list[str]:
+        rules: list[str] = []
+        for sel, body in re.findall(r"([^{}]+)\{([^{}]*)\}", self.css):
+            if any(selector in part for part in sel.split(",")):
+                rules.append(body)
+        return rules
+
+    def test_rounded_cards_have_no_thick_left_border_slop(self) -> None:
+        for selector in ROUNDED_CARD_NO_SLOP_SELECTORS:
+            rules = self._rules_for(selector)
+            self.assertTrue(rules, f"no CSS rule found for {selector}")
+            for body in rules:
+                for pat in THICK_LEFT_SLOP_PATTERNS:
+                    with self.subTest(selector=selector, pattern=pat.pattern):
+                        self.assertIsNone(
+                            pat.search(body),
+                            f"{selector} uses thick left-edge border slop: {body}",
+                        )
+
+    def test_sched_grid_lines_still_present(self) -> None:
+        # Calendar grid structure (vertical grid lines) stays untouched.
+        for selector in (".sched-day-band", ".sched-time-axis-cell.is-day-boundary", ".sched-slot.is-day-boundary"):
+            rules = self._rules_for(selector)
+            self.assertTrue(rules, f"no CSS rule found for {selector}")
+            joined = " ".join(rules)
+            self.assertIn("border-left:2px", joined, f"{selector} lost its calendar grid line")
+
+
 if __name__ == "__main__":
     unittest.main()
