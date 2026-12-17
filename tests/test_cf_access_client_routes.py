@@ -20,9 +20,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import cli_bridge
-import herdr_bridge
-import openbot_bridge
 import peers_client
 import service_bridge
 
@@ -435,9 +432,6 @@ class LegacyPlainTextBundleHub:
     def __init__(self) -> None:
         self.payloads = {
             "peers_client.py": b"# updated peers client\n",
-            "cli_bridge.py": b"# updated cli bridge\n",
-            "herdr_bridge.py": b"# updated herdr bridge\n",
-            "openbot_bridge.py": b"# updated openbot bridge\n",
             "service_bridge.py": b"# updated service bridge\n",
             "SKILL.md": b"# updated peers skill\n",
         }
@@ -577,9 +571,6 @@ class LegacyPlainTextBundleFallbackTests(unittest.TestCase):
 
     def test_bridges_fall_back_when_legacy_gets_are_plain_text(self) -> None:
         cases = [
-            ("cli", cli_bridge.self_update_from_hub, "cli_bridge.py"),
-            ("herdr", herdr_bridge.self_update_from_hub, "herdr_bridge.py"),
-            ("openbot", openbot_bridge.self_update_from_hub, "openbot_bridge.py"),
             ("service", service_bridge.self_update_from_hub, "service_bridge.py"),
         ]
         for label, update_func, adapter in cases:

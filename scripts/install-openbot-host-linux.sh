@@ -23,7 +23,8 @@ usage() {
 Usage: install-openbot-host-linux.sh [options]
 
 Options:
-  --repo <dir>        Repository checkout containing openbot_bridge.py
+  --repo <dir>        Repository checkout containing scripts/install.sh (used to
+                      install the peers CLI when it is not already on this host)
   --name <alias>      Host alias registered with the broker
   --broker-url <url>  Broker base URL
   --broker-auth <v>   Broker token or full Authorization value (never printed)
@@ -212,7 +213,6 @@ if [ $DRY_RUN -eq 0 ]; then
     [ "$(uname -s)" = 'Linux' ] || die 'this installer supports Linux; use --dry-run to inspect the plan on other systems'
     command -v systemctl >/dev/null 2>&1 || die 'systemctl is required'
     systemctl --user show-environment >/dev/null 2>&1 || die 'systemctl --user is unavailable; start a user session or fix systemd user support first'
-    [ -f "$REPO/openbot_bridge.py" ] || die "openbot_bridge.py not found in repo: $REPO"
     if [ $FORCE_DUPLICATE_OPENBOT -eq 0 ]; then
         CONFLICT_UNIT=''
         for scope in '' '--user'; do
@@ -236,6 +236,47 @@ if [ $DRY_RUN -eq 0 ]; then
     fi
 else
     say 'dry-run: no packages, files, downloads, or systemd state will be changed'
+fi
+
+# The OpenBot host daemon is the unified Go peers CLI (peers connect --openbot).
+# Locate an existing binary (PEERS_BIN, ~/.local/bin/peers, PATH) or install it
+# via scripts/install.sh from the repository checkout.
+resolve_peers_cli() {
+    if [ -n "${PEERS_BIN:-}" ]; then
+        [ -x "$PEERS_BIN" ] || die "PEERS_BIN is not an executable peers CLI: $PEERS_BIN"
+        PEERS_CLI=$PEERS_BIN
+        say "peers CLI: using PEERS_BIN=$PEERS_CLI"
+        return 0
+    fi
+    if [ -x "$HOME/.local/bin/peers" ]; then
+        PEERS_CLI="$HOME/.local/bin/peers"
+        say "peers CLI: using $PEERS_CLI"
+        return 0
+    fi
+    if command -v peers >/dev/null 2>&1; then
+        PEERS_CLI=$(command -v peers)
+        say "peers CLI: using $PEERS_CLI (from PATH)"
+        return 0
+    fi
+    return 1
+}
+
+install_peers_cli() {
+    if [ $DRY_RUN -eq 1 ]; then
+        say "would install the peers CLI via: sh $REPO/scripts/install.sh (default destination: \$HOME/.local/bin/peers)"
+        PEERS_CLI="$HOME/.local/bin/peers"
+        return 0
+    fi
+    install_sh="$REPO/scripts/install.sh"
+    [ -f "$install_sh" ] || die "peers CLI not found and $install_sh is missing; install the Go peers CLI first or point PEERS_BIN at it"
+    say "peers CLI not found; installing it with: sh $install_sh"
+    sh "$install_sh" || die "failed to install the peers CLI via $install_sh"
+    resolve_peers_cli || die 'peers CLI installation finished but the binary is still unavailable'
+    return 0
+}
+
+if ! resolve_peers_cli; then
+    install_peers_cli
 fi
 
 MACHINE=$(uname -m)
@@ -643,14 +684,14 @@ EOF
 
 BRIDGE_UNIT=$(cat <<EOF
 [Unit]
-Description=peers-bridge OpenBot host daemon
+Description=peers-bridge OpenBot host daemon (Go peers CLI)
 After=network-online.target
 StartLimitIntervalSec=120
 StartLimitBurst=5
 
 [Service]
 Environment="PEERS_BRIDGE_ENV_FILE=$ENV_FILE"
-ExecStart=/usr/bin/env python3 $REPO/openbot_bridge.py
+ExecStart=$PEERS_CLI connect --openbot
 Restart=always
 RestartSec=5
 
@@ -732,15 +773,11 @@ fi
 
 say 'next check: after OpenBot login, the host should appear as openbot-host in the dashboard'
 if [ $DRY_RUN -eq 1 ]; then
-    say "would run best-effort: python3 $REPO/openbot_bridge.py peers-list"
-elif command -v python3 >/dev/null 2>&1; then
-    if python3 "$REPO/openbot_bridge.py" peers-list >/dev/null 2>&1; then
-        say 'peers-list succeeded; the host should appear as openbot-host in the dashboard'
-    else
-        warn 'peers-list best-effort check failed; after OpenBot login, verify that the host appears as openbot-host in the dashboard'
-    fi
+    say "would run best-effort: $PEERS_CLI --env-file $ENV_FILE peers"
+elif "$PEERS_CLI" --env-file "$ENV_FILE" peers >/dev/null 2>&1; then
+    say 'peers CLI reached the hub; the host should appear as openbot-host in the dashboard once the bridge unit registers'
 else
-    warn 'python3 is unavailable, so the peers-list best-effort check could not run'
+    warn 'peers CLI best-effort check failed; after OpenBot login, verify that the host appears as openbot-host in the dashboard'
 fi
 
 if [ $VNC -eq 1 ]; then

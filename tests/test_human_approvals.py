@@ -19,10 +19,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import cli_bridge
-import grokbot_bridge
-import herdr_bridge
-import openbot_bridge
 import peers_client
 
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
@@ -738,109 +734,6 @@ class LiveBrokerTestCase(unittest.TestCase):
 
 
 class BridgeAndClientUnitTests(unittest.TestCase):
-    def test_openbot_format_task_includes_escalation_hint_for_bot_peer_message(self) -> None:
-        prompt = openbot_bridge._format_task(
-            {
-                "from_id": "bot-a",
-                "from_alias": "BotA",
-                "from_kind": "peer",
-                "from_role": "bot",
-                "sent_at": "2026-01-01T00:00:00Z",
-                "room_id": "peer:bot-a:bot-b",
-                "text": "확인 부탁",
-            }
-        )
-        self.assertIn("request_approval", prompt)
-        self.assertIn("approval-request", prompt)
-        self.assertIn("[승인요청]", prompt)
-
-    def test_cli_persona_and_compose_prompt_include_escalation_hint(self) -> None:
-        persona = cli_bridge.build_agent_persona("BotA", "claude")
-        self.assertIn("request_approval", persona)
-        prompt = cli_bridge.BotAgent._compose_prompt(
-            object(),
-            {
-                "from_alias": "BotA",
-                "from_role": "bot",
-                "room_id": "peer:bot-a:bot-b",
-                "text": "대표님 승인이 필요해",
-            },
-            [],
-        )
-        self.assertIn("request_approval", prompt)
-        self.assertIn("approval-request", prompt)
-
-    def test_herdr_format_prompt_includes_escalation_hint(self) -> None:
-        prompt, _marker = herdr_bridge.format_herdr_prompt(
-            {
-                "from_alias": "BotA",
-                "from_role": "bot",
-                "room_id": "peer:bot-a:bot-b",
-                "text": "승인 대기 중",
-            }
-        )
-        self.assertIn("request_approval", prompt)
-        self.assertIn("approval-request", prompt)
-
-    def test_grokbot_peer_dm_prompt_and_cold_start_human_fallback(self) -> None:
-        class FakeHub:
-            def __init__(self) -> None:
-                self.sent: list[dict] = []
-                self.prompt_message = {
-                    "id": 1,
-                    "from_id": "bot-a",
-                    "from_alias": "BotA",
-                    "from_kind": "service",
-                    "from_role": "bot",
-                    "to_id": "host-1",
-                    "room_id": "peer:bot-a:host-1",
-                    "text": "대표님 승인 대기 중이야.",
-                }
-
-            def post_json(self, path: str, payload: dict, timeout: float = 15.0) -> dict:
-                if path == "/poll-messages":
-                    return {"messages": [dict(self.prompt_message)]}
-                if path == "/list-peers":
-                    return {"peers": []}
-                if path == "/send-message":
-                    self.sent.append(dict(payload))
-                return {"ok": True}
-
-        class FakeCdp:
-            last_reply_was_reaction = False
-            last_before_keys: list[str] = []
-            last_delivered_keys: list[str] = []
-
-            def __init__(self) -> None:
-                self.prompts: list[str] = []
-
-            def list_bots(self) -> list[dict[str, str]]:
-                return []
-
-            def send_and_wait(self, bot_name, prompt, **kwargs):
-                self.prompts.append(prompt)
-                return "완료했습니다", []
-
-            def close(self) -> None:
-                return None
-
-        with tempfile.TemporaryDirectory() as td:
-            state_dir = Path(td).resolve()
-            hub = FakeHub()
-            cdp = FakeCdp()
-            daemon = grokbot_bridge.GrokBotBridgeDaemon(hub, cdp, state_dir=state_dir)
-            daemon.host_id = "host-1"
-            daemon._last_agent_refresh = time.monotonic()
-            self.assertEqual(daemon.poll_once(), 1)
-
-        self.assertTrue(cdp.prompts)
-        self.assertIn("이 대화창의 답장은 사용자(대시보드)에게 전달됩니다", cdp.prompts[0])
-        self.assertTrue(hub.sent)
-        final = hub.sent[-1]
-        self.assertEqual(final["to_id"], "human")
-        self.assertEqual(final["room_id"], "direct:host-1")
-        self.assertNotIn("reply_to_id", final)
-
     def test_peers_client_approval_request_method_and_parser(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             client = peers_client.PeersClient(

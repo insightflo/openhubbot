@@ -40,8 +40,11 @@ class InstallScriptTest(unittest.TestCase):
             repo.mkdir()
             home = Path(tmp) / "home"
             home.mkdir()
+            fake_peers = Path(tmp) / "peers"
+            self.write_executable(fake_peers, "#!/bin/sh\nexit 0\n")
             env = dict(os.environ)
             env["HOME"] = str(home)
+            env["PEERS_BIN"] = str(fake_peers)
             proc = self.run_installer(
                 "--dry-run",
                 "--name",
@@ -61,6 +64,7 @@ class InstallScriptTest(unittest.TestCase):
         self.assertIn("peers-x11vnc.service", out)
         self.assertIn("OpenBot.AppImage", out)
         self.assertIn("--appimage-extract", out)
+        self.assertIn("peers connect --openbot", out)
         self.assertTrue("fuse-libs" in out or "libfuse2" in out, out)
         self.assertIn("x11vnc -storepasswd", out)
         self.assertNotIn("secret123", proc.stdout + proc.stderr)
@@ -103,7 +107,6 @@ class InstallScriptTest(unittest.TestCase):
             home.mkdir()
             repo = tmp / "repo"
             repo.mkdir()
-            (repo / "openbot_bridge.py").write_text("print('peers-ok')\n", encoding="utf-8")
             dest = tmp / "dest"
 
             self.write_executable(
@@ -113,6 +116,7 @@ class InstallScriptTest(unittest.TestCase):
             self.write_executable(fakebin / "systemctl", "#!/bin/sh\nexit 0\n")
             self.write_executable(fakebin / "loginctl", "#!/bin/sh\nexit 0\n")
             self.write_executable(fakebin / "ldconfig", "#!/bin/sh\nexit 0\n")
+            self.write_executable(fakebin / "peers", "#!/bin/sh\nexit 0\n")
             self.write_executable(
                 fakebin / "curl",
                 """#!/bin/sh
@@ -179,6 +183,8 @@ JSON
             bridge_unit = (home / ".config/systemd/user/peers-openbot-bridge.service").read_text(encoding="utf-8")
             self.assertIn("RestartSec=5", bridge_unit)
             self.assertIn(f"PEERS_BRIDGE_ENV_FILE={home}/.config/peers-bridge/openbot-Test-Host.env", bridge_unit)
+            self.assertIn("connect --openbot", bridge_unit)
+            self.assertNotIn("openbot_bridge.py", bridge_unit)
             self.assertNotIn("~/.config", bridge_unit)
             env_file = home / ".config/peers-bridge/openbot-Test-Host.env"
             self.assertTrue(env_file.is_file())
@@ -194,7 +200,6 @@ JSON
             home.mkdir()
             fakebin.mkdir()
             repo.mkdir()
-            (repo / "openbot_bridge.py").write_text("# stub\n", encoding="utf-8")
 
             self.write_executable(fakebin / "uname", "#!/bin/sh\n[ \"$1\" = \"-m\" ] && echo x86_64 || echo Linux\n")
             self.write_executable(

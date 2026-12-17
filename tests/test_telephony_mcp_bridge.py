@@ -1097,7 +1097,7 @@ class HostedChildVersionInheritanceLiveTests(unittest.TestCase):
     def test_openbot_child_inherits_current_host_version_and_hides_stale_update_flag(self) -> None:
         with _live_broker() as (base, _port, token):
             assert token is not None
-            adapter = "openbot_bridge.py"
+            adapter = "service_bridge.py"
             bundle_sha256 = hashlib.sha256((REPO_ROOT / adapter).read_bytes()).hexdigest()
             status, host = _http_json(
                 f"{base}/register",
