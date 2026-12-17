@@ -115,13 +115,16 @@ class TestStructural(unittest.TestCase):
         self.assertTrue(contents["images"])
         for entry in contents["images"]:
             fname = entry["filename"]
-            w, h = (int(float(x)) for x in entry["size"].split("x"))
+            w, h = (float(x) for x in entry["size"].split("x"))
             scale = int(entry["scale"].rstrip("x"))
             path = os.path.join(IOS_APPICON, fname)
             with self.subTest(icon=fname):
                 self.assertTrue(os.path.isfile(path), path)
                 img = Image.open(path)
-                self.assertEqual(img.size, (w * scale, h * scale))
+                self.assertEqual(img.size, (round(w * scale), round(h * scale)))
+                if fname == "Icon-App-83.5x83.5@2x.png":
+                    self.assertEqual(img.size, (167, 167),
+                                     "83.5x83.5@2x must be exactly 167x167")
                 self.assertEqual(img.mode, "RGB", "iOS icons must be opaque RGB (no alpha)")
 
 
