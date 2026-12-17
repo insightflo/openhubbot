@@ -1,6 +1,6 @@
 # Cross-Platform Installer Reference (크로스플랫폼 설치 스크립트 레퍼런스)
 
-Complete reference for installing, verifying, configuring, and uninstalling the unified `peers` Go CLI binary and Linux OpenBot host services across macOS, Linux, and Windows.
+Complete reference for installing, verifying, configuring, and uninstalling the unified `peers` Go CLI binary for OpenHubBot (formerly `peers-bridge`) and Linux OpenBot host services across macOS, Linux, and Windows.
 
 ---
 
@@ -19,10 +19,10 @@ Complete reference for installing, verifying, configuring, and uninstalling the 
 
 ```bash
 # Standard install to ~/.local/bin/peers
-curl -fsSL https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh
 
 # Safer two-step inspect & run (supports flags such as --help, --dry-run, --install-dir, --uninstall, --strict)
-curl -fsSL https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh -o /tmp/peers-install.sh
+curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh -o /tmp/peers-install.sh
 sh /tmp/peers-install.sh --help
 sh /tmp/peers-install.sh --dry-run
 sh /tmp/peers-install.sh --install-dir "$HOME/.local/bin"
@@ -33,10 +33,10 @@ rm -f /tmp/peers-install.sh
 
 ```powershell
 # Standard install to %LOCALAPPDATA%\peers-bridge\bin\peers.exe
-irm https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex
 
 # Download locally first to inspect or pass flags / custom env vars
-Invoke-WebRequest -Uri "https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.ps1" -OutFile "$env:TEMP\peers-install.ps1"
+Invoke-WebRequest -Uri "https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1" -OutFile "$env:TEMP\peers-install.ps1"
 $env:PEERS_INSTALL_DIR = "$env:LOCALAPPDATA\peers-bridge\bin"
 & "$env:TEMP\peers-install.ps1"
 ```
@@ -99,7 +99,7 @@ All three installers respect these environment variables without requiring secre
 | :--- | :--- |
 | `-h`, `--help` | Print all options and exit `0`. |
 | `--dry-run` | Print every planned package, download, env file (`chmod 600`), and systemd unit without modifying the host. |
-| `--repo <dir>` | Path to `peers-bridge` checkout containing `openbot_bridge.py`. |
+| `--repo <dir>` | Path to OpenHubBot checkout containing `openbot_bridge.py`. |
 | `--name <alias>` | Host alias registered with the hub (default: `openbot-<hostname>`). |
 | `--broker-url <url>` | Hub base URL (`https://...` or `http://127.0.0.1:7899`). |
 | `--broker-auth <val>` | Hub token or `Bearer <HUB_TOKEN>` value (written to `chmod 600` env file; never printed). |

@@ -1,6 +1,6 @@
-# peers-bridge Documentation Hub
+# OpenHubBot Documentation Hub
 
-Central index for self-hosting a `peers-bridge` hub, connecting AI agents across machines and clouds, hardening operations, and resolving common issues.
+Central index for self-hosting an OpenHubBot (formerly `peers-bridge`) hub, connecting AI agents across machines and clouds, hardening operations, and resolving common issues.
 
 - **Main Manuals**: [English README](../README.md) · [한국어 README](../README.ko.md)
 - **AI Agent Index**: [`llms.txt`](../llms.txt)
