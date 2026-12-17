@@ -1,0 +1,4630 @@
+use super::hubbot_chat_tool_definitions;
+use super::hubbot_core_tool_definitions;
+use super::{
+    HubBotAction, PeerInfo, action_live_preflight_error, action_preflight_error,
+    action_preview_lines, action_preview_lines_with_context, action_summary,
+    action_summary_with_context, approval_preflight_error, classify_target_peer, coalesce_actions,
+    denial_message, evaluate_action, execute_broker_action, parse_peer_infos, parse_tool_call,
+};
+use super::{
+    TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
+    routine_outreach_opt_in_tool_names, routine_tool_allowed,
+};
+use crate::broker_client::{BrokerClient, BrokerContext};
+use crate::hubbot_tool_definitions;
+use crate::test_support::{MockHttpServer, RecordedRequest};
+use chrono::Utc;
+use hubbot_policy_core::{
+    ACTION_APPROVAL, ACTION_PEER_INFRA, ACTION_READ, ACTION_ROOM_OR_ROUTINE, ACTION_SAFE_OUTREACH,
+    ACTION_TASK_MUTATION,
+};
+use hubbot_policy_core::{
+    DECISION_ALLOW, DECISION_DENY, DECISION_REQUIRE_CONFIRMATION, TARGET_AGENT_BOT, TARGET_HOST,
+    TARGET_HUBBOT, TARGET_HUMAN, TARGET_UNKNOWN,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet as StdHashSet;
+
+const TOKEN: &str = "tools-test-secret-token";
+
+fn peer_rows() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "host-1",
+            "alias": "OpenBot-Host",
+            "display_name": "맥 호스트",
+            "kind": "openbot-host",
+            "role": "host",
+            "status": "online",
+            "client_version": "2.0.0"
+        }),
+        json!({
+            "id": "bot-1",
+            "alias": "Hunter",
+            "display_name": "헌터",
+            "agent_name": "헌터",
+            "kind": "openbot",
+            "role": "bot",
+            "peer_category": "agent_bot",
+            "status": "online",
+            "host_id": "host-1",
+            "host_name": "맥 호스트",
+            "client_version": "2.0.0"
+        }),
+        json!({
+            "id": "bot-2",
+            "alias": "Subs",
+            "display_name": "섭스",
+            "agent_name": "섭스",
+            "kind": "openbot",
+            "role": "bot",
+            "peer_category": "agent_bot",
+            "status": "offline",
+            "host_id": "host-1",
+            "host_name": "맥 호스트",
+            "client_version": "2.0.0"
+        }),
+        json!({
+            "id": "human",
+            "alias": "CEO",
+            "display_name": "대표",
+            "role": "human",
+            "peer_category": "human",
+            "status": "online"
+        }),
+        json!({
+            "id": "hubbot",
+            "alias": "HubBot",
+            "display_name": "허브봇",
+            "kind": "hubbot",
+            "status": "online"
+        }),
+    ]
+}
+
+fn peers() -> Vec<PeerInfo> {
+    parse_peer_infos(&peer_rows())
+}
+
+fn context() -> BrokerContext {
+    BrokerContext {
+        peers: peer_rows(),
+        briefing: json!({"hub_version": "2.0.0"}),
+        ..BrokerContext::default()
+    }
+}
+
+async fn client_and_server<F>(handler: F) -> (BrokerClient, MockHttpServer)
+where
+    F: Fn(&RecordedRequest) -> (u16, Value) + Send + Sync + 'static,
+{
+    let server = MockHttpServer::start(handler).await;
+    let client = BrokerClient::new(&server.base_url, TOKEN).expect("client");
+    (client, server)
+}
+
+fn send_action(target: &str, text: &str) -> HubBotAction {
+    HubBotAction::SendMessageToBot {
+        bot_id: target.to_owned(),
+        text: text.to_owned(),
+    }
+}
+
+async fn freshness_client_and_server(
+    rows: Vec<Value>,
+    schedule_status: u16,
+) -> (BrokerClient, MockHttpServer) {
+    client_and_server(
+        move |request| match (request.method.as_str(), request.path.as_str()) {
+            ("GET", path) if path.starts_with("/api/schedules") && schedule_status == 200 => {
+                (200, json!({"schedules": rows.clone()}))
+            }
+            ("GET", path) if path.starts_with("/api/schedules") => {
+                (schedule_status, json!({"error": "boom"}))
+            }
+            ("POST", "/api/messages") => (200, json!({"message_id": 42})),
+            _ => (404, json!({"error": "unexpected request"})),
+        },
+    )
+    .await
+}
+
+fn request_count(server: &MockHttpServer, method: &str, path: &str) -> usize {
+    let query_prefix = format!("{path}?");
+    server
+        .requests()
+        .iter()
+        .filter(|request| {
+            request.method == method
+                && (request.path == path || request.path.starts_with(&query_prefix))
+        })
+        .count()
+}
+
+fn assign_action(target: &str) -> HubBotAction {
+    HubBotAction::CreateAndAssignTask {
+        title: "배정 업무".to_owned(),
+        description: None,
+        bot_id: target.to_owned(),
+        due_at: None,
+    }
+}
+
+fn update_peer_action(target: &str) -> HubBotAction {
+    HubBotAction::UpdatePeer {
+        peer_id: target.to_owned(),
+    }
+}
+
+fn interrupt_action(target: &str) -> HubBotAction {
+    HubBotAction::InterruptPeer {
+        peer_id: target.to_owned(),
+        reason: None,
+    }
+}
+
+fn create_routine_action(title: &str) -> HubBotAction {
+    HubBotAction::CreateRoutine {
+        title: title.to_owned(),
+        prompt: "정기적으로 상태를 점검합니다".to_owned(),
+        schedule_kind: "interval".to_owned(),
+        interval_minutes: Some(30),
+        time_of_day: None,
+        days_of_week: None,
+        timezone: None,
+        notify_policy: None,
+        allow_bot_outreach: None,
+        quiet_hours_start: None,
+        quiet_hours_end: None,
+    }
+}
+
+fn evaluate_interactive(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    confirm_before_action: bool,
+    is_confirmed: bool,
+) -> u8 {
+    evaluate_action(
+        action,
+        peers,
+        confirm_before_action,
+        is_confirmed,
+        false,
+        false,
+    )
+}
+
+fn assert_interactive_confirmation_ladder(action: &HubBotAction, peers: &[PeerInfo]) {
+    assert_eq!(
+        DECISION_ALLOW,
+        evaluate_interactive(action, peers, false, false),
+        "{} should be allowed when confirmation is disabled",
+        action.tool_name()
+    );
+    assert_eq!(
+        DECISION_REQUIRE_CONFIRMATION,
+        evaluate_interactive(action, peers, true, false),
+        "{} should require confirmation before execution",
+        action.tool_name()
+    );
+    assert_eq!(
+        DECISION_ALLOW,
+        evaluate_interactive(action, peers, true, true),
+        "{} should be allowed after confirmation",
+        action.tool_name()
+    );
+}
+
+fn evaluate_unattended(action: &HubBotAction, peers: &[PeerInfo], allow_safe_outreach: bool) -> u8 {
+    evaluate_action(action, peers, false, false, true, allow_safe_outreach)
+}
+
+#[test]
+fn target_classification_covers_all_classes_and_identity_fields() {
+    let peers = peers();
+    let cases = [
+        ("host-1", TARGET_HOST),
+        ("OpenBot-Host", TARGET_HOST),
+        ("openbot-host", TARGET_HOST),
+        ("맥 호스트", TARGET_HOST),
+        ("bot-1", TARGET_AGENT_BOT),
+        ("Hunter", TARGET_AGENT_BOT),
+        ("헌터", TARGET_AGENT_BOT),
+        ("human", TARGET_HUMAN),
+        ("CEO", TARGET_HUMAN),
+        ("대표", TARGET_HUMAN),
+        ("hubbot", TARGET_HUBBOT),
+        ("HubBot", TARGET_HUBBOT),
+        ("direct:hubbot", TARGET_HUBBOT),
+        ("missing-bot", TARGET_UNKNOWN),
+        ("", TARGET_UNKNOWN),
+    ];
+    for (target, expected) in cases {
+        assert_eq!(
+            classify_target_peer(target, &peers),
+            expected,
+            "target {target}"
+        );
+    }
+}
+
+#[test]
+fn outreach_and_task_assignment_are_denied_on_hosts_but_gated_on_agents() {
+    let peers = peers();
+    for action in [
+        send_action("openbot-host", "상태를 확인해 주세요"),
+        assign_action("openbot-host"),
+    ] {
+        assert_eq!(
+            DECISION_DENY,
+            evaluate_interactive(&action, &peers, false, false),
+            "{} must stay denied on a host",
+            action.tool_name()
+        );
+        assert_eq!(
+            DECISION_DENY,
+            evaluate_interactive(&action, &peers, true, true),
+            "{} must stay denied on a host even after confirmation",
+            action.tool_name()
+        );
+    }
+
+    for action in [
+        send_action("헌터", "상태를 확인해 주세요"),
+        assign_action("Hunter"),
+    ] {
+        assert_interactive_confirmation_ladder(&action, &peers);
+    }
+}
+
+#[test]
+fn peer_infra_policy_allows_hosts_and_agents_but_denies_other_targets() {
+    let peers = peers();
+    for target in ["openbot-host", "헌터"] {
+        assert_interactive_confirmation_ladder(&update_peer_action(target), &peers);
+        assert_interactive_confirmation_ladder(&interrupt_action(target), &peers);
+    }
+
+    for target in ["human", "대표", "CEO", "hubbot", "HubBot", "missing-bot"] {
+        for action in [update_peer_action(target), interrupt_action(target)] {
+            assert_eq!(
+                DECISION_DENY,
+                evaluate_interactive(&action, &peers, true, true),
+                "{} must be denied for {target}",
+                action.tool_name()
+            );
+        }
+    }
+}
+
+#[test]
+fn denial_messages_resolve_display_names_aliases_and_unknown_targets() {
+    let peers = peers();
+    let host_display_message = denial_message(&send_action("맥 호스트", "ping"), &peers);
+    assert!(host_display_message.contains("맥 호스트"));
+    assert!(host_display_message.contains("헌터"));
+    assert!(host_display_message.contains("섭스"));
+    assert!(host_display_message.contains("서버·실행 환경 호스트"));
+
+    let host_alias_message = denial_message(&send_action("OpenBot-Host", "ping"), &peers);
+    assert_eq!(
+        host_display_message, host_alias_message,
+        "alias addressing should resolve to the same user-facing host denial"
+    );
+
+    let human_display_message = denial_message(&update_peer_action("대표"), &peers);
+    assert!(human_display_message.contains("대표"));
+    assert!(human_display_message.contains("사람 계정"));
+    let human_alias_message = denial_message(&interrupt_action("CEO"), &peers);
+    assert_eq!(
+        human_display_message, human_alias_message,
+        "alias addressing should resolve to the same human denial"
+    );
+
+    let hubbot_message = denial_message(&update_peer_action("HubBot"), &peers);
+    assert!(hubbot_message.contains("허브봇 자신"));
+
+    let unknown_message = denial_message(&interrupt_action("missing-bot"), &peers);
+    assert!(unknown_message.contains("missing-bot"));
+    assert!(unknown_message.contains("찾을 수 없습니다"));
+}
+
+#[test]
+fn unattended_routine_allows_reads_decision_cards_and_only_preapproved_outreach() {
+    let peers = peers();
+    let read_actions = [
+        HubBotAction::ListPeers,
+        HubBotAction::ReadRoomMessages {
+            room_id: Some("grp:ops".to_owned()),
+            peer: None,
+            limit: Some(5),
+        },
+        HubBotAction::CreateDecisionCard {
+            title: "승인이 필요합니다".to_owned(),
+            summary: None,
+            peer_id: None,
+            room_id: None,
+        },
+    ];
+    for action in read_actions {
+        assert_eq!(
+            DECISION_ALLOW,
+            evaluate_unattended(&action, &peers, false),
+            "{} should remain allowed for unattended routines",
+            action.tool_name()
+        );
+    }
+
+    let outreach = send_action("bot-1", "루틴 확인 메시지");
+    assert_eq!(
+        DECISION_ALLOW,
+        evaluate_unattended(&outreach, &peers, true),
+        "pre-approved safe outreach should be allowed"
+    );
+    assert_eq!(
+        DECISION_DENY,
+        evaluate_unattended(&outreach, &peers, false),
+        "unapproved safe outreach should stay denied"
+    );
+}
+
+#[test]
+fn unattended_routine_blocks_task_room_infra_routine_and_approval_mutations() {
+    let peers = peers();
+    let blocked_actions = vec![
+        assign_action("bot-1"),
+        HubBotAction::UpdateTask {
+            task_id: 7,
+            title: None,
+            status: Some("done".to_owned()),
+            priority: None,
+            due_at: None,
+            latest_update: None,
+            assignees: None,
+        },
+        HubBotAction::CreateRoom {
+            name: "운영방".to_owned(),
+            members: vec!["bot-1".to_owned()],
+            id: None,
+            bot_relay: false,
+        },
+        create_routine_action("차단되어야 할 루틴"),
+        HubBotAction::UpdateRoutine {
+            routine_id: 3,
+            title: None,
+            prompt: None,
+            schedule_kind: Some("daily".to_owned()),
+            interval_minutes: None,
+            time_of_day: Some("09:00".to_owned()),
+            days_of_week: None,
+            timezone: None,
+            notify_policy: None,
+            allow_bot_outreach: None,
+            quiet_hours_start: None,
+            quiet_hours_end: None,
+            enabled: Some(true),
+        },
+        HubBotAction::DeleteRoutine { routine_id: 3 },
+        HubBotAction::RunRoutineNow { routine_id: 3 },
+        HubBotAction::CancelMission { mission_id: 2 },
+        HubBotAction::SaveSharedMemory {
+            title: "운영 규칙".to_owned(),
+            rule: "검증된 규칙".to_owned(),
+            scope: None,
+            tags: vec![],
+        },
+        update_peer_action("bot-1"),
+        interrupt_action("bot-1"),
+        HubBotAction::DecideApproval {
+            approval_id: 8,
+            decision: "approve".to_owned(),
+            note: None,
+            selected_option: None,
+        },
+    ];
+
+    for action in blocked_actions {
+        assert_eq!(
+            DECISION_DENY,
+            evaluate_unattended(&action, &peers, true),
+            "{} must be blocked for unattended routines",
+            action.tool_name()
+        );
+    }
+}
+
+#[test]
+fn coalescing_merges_identical_messages_into_one_broadcast_in_first_position() {
+    let routine = create_routine_action("보존되어야 할 루틴");
+    let coalesced = coalesce_actions(vec![
+        send_action("bot-1", "같은 지시"),
+        routine.clone(),
+        send_action("bot-2", "같은 지시"),
+        send_action("bot-1", "다른 지시"),
+    ]);
+
+    assert_eq!(coalesced.len(), 3);
+    match &coalesced[0] {
+        HubBotAction::BroadcastMessage {
+            text,
+            target,
+            bot_ids,
+        } => {
+            assert_eq!(text, "같은 지시");
+            assert_eq!(target, "online_bots");
+            assert_eq!(bot_ids, &vec!["bot-1".to_owned(), "bot-2".to_owned()]);
+        }
+        other => panic!("expected broadcast, got {other:?}"),
+    }
+    assert_eq!(coalesced[1], routine);
+    assert_eq!(
+        coalesced[2],
+        send_action("bot-1", "다른 지시"),
+        "distinct message text must not be coalesced"
+    );
+}
+
+#[test]
+fn coalescing_preserves_distinct_create_routine_actions() {
+    let first = create_routine_action("첫 번째 루틴");
+    let second = HubBotAction::CreateRoutine {
+        title: "두 번째 루틴".to_owned(),
+        prompt: "다른 지시".to_owned(),
+        schedule_kind: "daily".to_owned(),
+        interval_minutes: None,
+        time_of_day: Some("09:00".to_owned()),
+        days_of_week: None,
+        timezone: Some("Asia/Seoul".to_owned()),
+        notify_policy: Some("errors".to_owned()),
+        allow_bot_outreach: Some(false),
+        quiet_hours_start: None,
+        quiet_hours_end: None,
+    };
+    let coalesced = coalesce_actions(vec![first.clone(), second.clone()]);
+    assert_eq!(coalesced, vec![first, second]);
+}
+
+#[test]
+fn parse_tool_call_round_trips_key_coo_tools() {
+    let cases: Vec<(&str, Value, HubBotAction)> = vec![
+        ("list_peers", json!({}), HubBotAction::ListPeers),
+        (
+            "list_rooms",
+            json!({"kind": "task", "q": "ops"}),
+            HubBotAction::ListRooms {
+                kind: Some("task".to_owned()),
+                q: Some("ops".to_owned()),
+            },
+        ),
+        (
+            "read_room_messages",
+            json!({"room_id": "grp:ops", "limit": 12}),
+            HubBotAction::ReadRoomMessages {
+                room_id: Some("grp:ops".to_owned()),
+                peer: None,
+                limit: Some(12),
+            },
+        ),
+        (
+            "search_messages",
+            json!({"query": "배포", "room_id": "grp:ops", "from_id": "bot-1", "since_hours": 48, "limit": 5}),
+            HubBotAction::SearchMessages {
+                query: "배포".to_owned(),
+                room_id: Some("grp:ops".to_owned()),
+                from_id: Some("bot-1".to_owned()),
+                since_hours: Some(48),
+                limit: Some(5),
+            },
+        ),
+        (
+            "start_background_job",
+            json!({"title": "조사", "prompt": "전체 단계를 조사", "allow_safe_outreach": true}),
+            HubBotAction::StartBackgroundJob {
+                title: "조사".to_owned(),
+                prompt: "전체 단계를 조사".to_owned(),
+                allow_safe_outreach: Some(true),
+            },
+        ),
+        (
+            "create_decision_card",
+            json!({"title": "배포 승인", "summary": "근거", "bot_id": "Hunter", "room_id": "task:7"}),
+            HubBotAction::CreateDecisionCard {
+                title: "배포 승인".to_owned(),
+                summary: Some("근거".to_owned()),
+                peer_id: Some("Hunter".to_owned()),
+                room_id: Some("task:7".to_owned()),
+            },
+        ),
+        (
+            "send_message_to_bot",
+            json!({"bot_id": "헌터", "text": "진행 상황을 알려주세요"}),
+            send_action("헌터", "진행 상황을 알려주세요"),
+        ),
+        (
+            "broadcast_message",
+            json!({"text": "전체 공지", "bot_ids": ["bot-1", "bot-2"]}),
+            HubBotAction::BroadcastMessage {
+                text: "전체 공지".to_owned(),
+                target: "online_bots".to_owned(),
+                bot_ids: vec!["bot-1".to_owned(), "bot-2".to_owned()],
+            },
+        ),
+        (
+            "create_and_assign_task",
+            json!({"title": "검증", "details": "테스트까지", "bot_id": "Hunter", "due_at": "2026-01-01T00:00:00Z"}),
+            HubBotAction::CreateAndAssignTask {
+                title: "검증".to_owned(),
+                description: Some("테스트까지".to_owned()),
+                bot_id: "Hunter".to_owned(),
+                due_at: Some("2026-01-01T00:00:00Z".to_owned()),
+            },
+        ),
+        (
+            "update_task",
+            json!({"task_id": "42", "status": "IN_PROGRESS", "priority": "HIGH", "assignees": ["bot-1", "헌터"], "due_at": "2026-01-01T00:00:00Z"}),
+            HubBotAction::UpdateTask {
+                task_id: 42,
+                title: None,
+                status: Some("in_progress".to_owned()),
+                priority: Some("high".to_owned()),
+                due_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                latest_update: None,
+                assignees: Some(vec!["bot-1".to_owned(), "헌터".to_owned()]),
+            },
+        ),
+        (
+            "update_peer",
+            json!({"bot_id": "OpenBot-Host"}),
+            update_peer_action("OpenBot-Host"),
+        ),
+        (
+            "interrupt_peer",
+            json!({"peer_id": "헌터", "reason": "정체"}),
+            HubBotAction::InterruptPeer {
+                peer_id: "헌터".to_owned(),
+                reason: Some("정체".to_owned()),
+            },
+        ),
+        (
+            "create_room",
+            json!({"name": "운영방", "members": ["bot-1", "human"], "id": "grp:ops", "bot_relay": true}),
+            HubBotAction::CreateRoom {
+                name: "운영방".to_owned(),
+                members: vec!["bot-1".to_owned(), "human".to_owned()],
+                id: Some("grp:ops".to_owned()),
+                bot_relay: true,
+            },
+        ),
+        (
+            "create_routine",
+            json!({"title": "주간 점검", "prompt": "상태를 점검", "schedule_kind": "weekly", "days_of_week": ["mon", "금"], "time_of_day": "09:30", "timezone": "Asia/Seoul", "notify_policy": "CHANGES", "allow_bot_outreach": true}),
+            HubBotAction::CreateRoutine {
+                title: "주간 점검".to_owned(),
+                prompt: "상태를 점검".to_owned(),
+                schedule_kind: "weekly".to_owned(),
+                interval_minutes: None,
+                time_of_day: Some("09:30".to_owned()),
+                days_of_week: Some(vec![1, 5]),
+                timezone: Some("Asia/Seoul".to_owned()),
+                notify_policy: Some("changes".to_owned()),
+                allow_bot_outreach: Some(true),
+                quiet_hours_start: None,
+                quiet_hours_end: None,
+            },
+        ),
+        (
+            "update_routine",
+            json!({"routine_id": 9, "enabled": false, "schedule_kind": "daily", "time_of_day": "08:00"}),
+            HubBotAction::UpdateRoutine {
+                routine_id: 9,
+                title: None,
+                prompt: None,
+                schedule_kind: Some("daily".to_owned()),
+                interval_minutes: None,
+                time_of_day: Some("08:00".to_owned()),
+                days_of_week: None,
+                timezone: None,
+                notify_policy: None,
+                allow_bot_outreach: None,
+                quiet_hours_start: None,
+                quiet_hours_end: None,
+                enabled: Some(false),
+            },
+        ),
+        (
+            "decide_approval",
+            json!({"approval_id": 44, "decision": "approved", "note": "진행", "selected_option": "옵션 A"}),
+            HubBotAction::DecideApproval {
+                approval_id: 44,
+                decision: "approve".to_owned(),
+                note: Some("진행".to_owned()),
+                selected_option: Some("옵션 A".to_owned()),
+            },
+        ),
+        ("ops_self_audit", json!({}), HubBotAction::OpsSelfAudit),
+        (
+            "upsert_dossier",
+            json!({"scope": "payments", "title": "결제 시스템 현황", "summary": "마이그레이션 80% 완료", "source_message_id": 3928, "ttl": 72}),
+            HubBotAction::UpsertDossier {
+                scope: "payments".to_owned(),
+                title: "결제 시스템 현황".to_owned(),
+                summary: "마이그레이션 80% 완료".to_owned(),
+                source_message_id: Some(3928),
+                ttl: Some(72),
+            },
+        ),
+        (
+            "suppress_false_positive",
+            json!({"scope": "bot-a", "title": "센서A 오탐", "reason": "재시작 중 노이즈", "source_message_id": 3926}),
+            HubBotAction::SuppressFalsePositive {
+                scope: "bot-a".to_owned(),
+                title: "센서A 오탐".to_owned(),
+                reason: "재시작 중 노이즈".to_owned(),
+                source_message_id: Some(3926),
+                ttl: None,
+            },
+        ),
+        (
+            "update_hub_settings",
+            json!({"auto_task_enabled": true, "hide_completed_rooms": false}),
+            HubBotAction::UpdateHubSettings {
+                auto_task_enabled: Some(true),
+                auto_split_task_enabled: None,
+                auto_hide_completed: None,
+                hide_completed_rooms: Some(false),
+            },
+        ),
+    ];
+
+    for (name, args, expected) in cases {
+        let parsed = parse_tool_call(name, &args).expect("tool call should parse");
+        assert_eq!(parsed, expected, "parsed action for {name}");
+        assert_eq!(parsed.tool_name(), name);
+        let serialized = serde_json::to_value(&parsed).expect("action should serialize");
+        let decoded: HubBotAction =
+            serde_json::from_value(serialized).expect("action should deserialize");
+        assert_eq!(decoded, parsed, "serde round-trip for {name}");
+    }
+}
+
+#[test]
+fn parse_tool_call_rejects_non_objects_missing_fields_bad_ids_and_unknown_tools() {
+    let cases = [
+        (
+            "send_message_to_bot",
+            json!([]),
+            "arguments must be a JSON object",
+        ),
+        (
+            "send_message_to_bot",
+            json!({"bot_id": "bot-1"}),
+            "missing or empty `text`",
+        ),
+        (
+            "update_task",
+            json!({"task_id": "not-a-number"}),
+            "missing or invalid `task_id`",
+        ),
+        ("not_a_tool", json!({}), "unknown HubBot tool"),
+    ];
+    for (name, args, expected) in cases {
+        let error = parse_tool_call(name, &args).expect_err("tool call should fail");
+        assert!(
+            error.contains(expected),
+            "error {error:?} should contain {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn evaluate_action_rejects_invalid_shapes_even_when_parse_succeeds() {
+    let peers = peers();
+    let zero_task = parse_tool_call("update_task", &json!({"task_id": 0}))
+        .expect("zero id parses before policy validation");
+    assert_eq!(
+        DECISION_DENY,
+        evaluate_interactive(&zero_task, &peers, false, false)
+    );
+
+    let revise_without_note = parse_tool_call(
+        "decide_approval",
+        &json!({"approval_id": 4, "decision": "revise"}),
+    )
+    .expect("missing revise note parses before policy validation");
+    assert_eq!(
+        DECISION_DENY,
+        evaluate_interactive(&revise_without_note, &peers, false, false)
+    );
+
+    let bad_routine_time = parse_tool_call(
+        "create_routine",
+        &json!({"title": "점검", "prompt": "지시", "schedule_kind": "daily", "time_of_day": "25:00"}),
+    )
+    .expect("invalid time parses before policy validation");
+    assert_eq!(
+        DECISION_DENY,
+        evaluate_interactive(&bad_routine_time, &peers, false, false)
+    );
+}
+
+#[tokio::test]
+async fn executes_read_room_messages_through_broker_and_resolves_room_targets() {
+    let (client, server) = client_and_server(|request| {
+        let messages = if request.path.contains("grp%3Aops") {
+            json!([
+                {"id": 1, "room_id": "grp:ops", "from_id": "human", "text": "시작", "sent_at": "2026-01-01T00:00:00Z"},
+                {"id": 2, "room_id": "grp:ops", "from_id": "bot-1", "text": "완료", "sent_at": "2026-01-01T00:01:00Z"}
+            ])
+        } else {
+            json!([
+                {"id": 3, "room_id": "direct:bot-1", "from_id": "bot-1", "text": "직접 보고", "sent_at": "2026-01-01T00:02:00Z"}
+            ])
+        };
+        (
+            200,
+            json!({"messages": messages, "has_more": false, "next_before_id": null}),
+        )
+    })
+    .await;
+    let ctx = context();
+
+    let room_result = execute_broker_action(
+        &HubBotAction::ReadRoomMessages {
+            room_id: Some("grp:ops".to_owned()),
+            peer: None,
+            limit: Some(7),
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(room_result.ok, "{}", room_result.message);
+    assert_eq!(room_result.data["room_id"], "grp:ops");
+    assert_eq!(
+        room_result.data["messages"]
+            .as_array()
+            .expect("messages array")
+            .len(),
+        2
+    );
+
+    let peer_result = execute_broker_action(
+        &HubBotAction::ReadRoomMessages {
+            room_id: None,
+            peer: Some("헌터".to_owned()),
+            limit: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(peer_result.ok, "{}", peer_result.message);
+    assert_eq!(peer_result.data["room_id"], "direct:bot-1");
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(requests[0].path, "/api/rooms/grp%3Aops/messages?limit=7");
+    assert_eq!(
+        requests[1].path,
+        "/api/rooms/direct%3Abot-1/messages?limit=15"
+    );
+}
+
+#[tokio::test]
+async fn executes_fleet_health_audit_from_context_without_network() {
+    let (client, server) = client_and_server(|_| (500, json!({"error": "unexpected"}))).await;
+    let mut ctx = context();
+    ctx.briefing = json!({"hub_version": "2.0.0"});
+    ctx.peers = vec![
+        json!({
+            "id": "host-1",
+            "display_name": "맥 호스트",
+            "kind": "openbot-host",
+            "status": "online",
+            "client_version": "1.4.0"
+        }),
+        json!({
+            "id": "bot-off",
+            "display_name": "오프라인 봇",
+            "role": "bot",
+            "status": "offline",
+            "last_seen": "2026-01-01T00:00:00Z"
+        }),
+        json!({
+            "id": "bot-degraded",
+            "display_name": "저하 봇",
+            "role": "bot",
+            "status": "online",
+            "backend_status": "degraded",
+            "backend_error": "api quota"
+        }),
+        json!({
+            "id": "bot-stale",
+            "display_name": "정체 봇",
+            "role": "bot",
+            "status": "online",
+            "activity": "working",
+            "activity_updated_at": "2000-01-01T00:00:00Z"
+        }),
+        json!({"id": "human", "role": "human", "status": "online"}),
+        json!({"id": "hubbot", "kind": "hubbot", "status": "online"}),
+    ];
+
+    let result =
+        execute_broker_action(&HubBotAction::FleetHealthAudit, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let audit = &result.data["audit"];
+    assert_eq!(
+        audit["outdated_peers"]
+            .as_array()
+            .expect("outdated peers")
+            .len(),
+        1
+    );
+    assert_eq!(audit["outdated_peers"][0]["category"], "host");
+    assert_eq!(
+        audit["offline_bots"]
+            .as_array()
+            .expect("offline bots")
+            .len(),
+        1
+    );
+    assert_eq!(
+        audit["degraded_bots"]
+            .as_array()
+            .expect("degraded bots")
+            .len(),
+        1
+    );
+    assert_eq!(
+        audit["stale_working_peers"]
+            .as_array()
+            .expect("stale peers")
+            .len(),
+        1
+    );
+    assert!(
+        server.requests().is_empty(),
+        "fleet audit is context-local and must not hit the broker"
+    );
+}
+
+#[tokio::test]
+async fn executes_update_peer_with_display_name_resolution() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "requested": "host-1"}))).await;
+    let result = execute_broker_action(
+        &update_peer_action("맥 호스트"),
+        &client,
+        &context(),
+        "human",
+    )
+    .await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["requested"], "host-1");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/peers/host-1/update");
+    assert_eq!(requests[0].body, "{}");
+}
+
+#[tokio::test]
+async fn executes_create_decision_card_with_resolved_requester_and_human_target() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": 12}))).await;
+    let action = HubBotAction::CreateDecisionCard {
+        title: "배포 승인".to_owned(),
+        summary: Some("검증 근거를 검토해 주세요".to_owned()),
+        peer_id: Some("Hunter".to_owned()),
+        room_id: Some("task:42".to_owned()),
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["id"], 12);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/approvals");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("approval body");
+    assert_eq!(body["requester_id"], "bot-1");
+    assert_eq!(body["target_human_id"], "human");
+    assert_eq!(body["title"], "배포 승인");
+    assert_eq!(body["summary"], "검증 근거를 검토해 주세요");
+    assert_eq!(body["source_room_id"], "task:42");
+}
+
+fn decide_action(approval_id: i64, decision: &str, note: Option<&str>) -> HubBotAction {
+    HubBotAction::DecideApproval {
+        approval_id,
+        decision: decision.to_owned(),
+        note: note.map(str::to_owned),
+        selected_option: None,
+    }
+}
+
+#[test]
+fn preflight_accepts_verified_human_actors_before_staging() {
+    let ctx = context();
+    // A peer listed with role "human" passes the human-identity check.
+    assert!(approval_preflight_error(&decide_action(7, "approve", None), &ctx, "human").is_none());
+    // The dashboard operator id is a verified human surface.
+    assert!(
+        approval_preflight_error(&decide_action(7, "reject", None), &ctx, "DASHBOARD").is_none()
+    );
+    // An empty pending list never blocks a positive approval id
+    // (keeps BrokerContext::default() callers compatible).
+    assert!(approval_preflight_error(&decide_action(9, "approve", None), &ctx, "human").is_none());
+}
+
+#[test]
+fn preflight_refuses_non_human_senders_before_staging() {
+    let ctx = context();
+    for actor in ["bot-1", "hubbot", "missing-peer", ""] {
+        let refusal = approval_preflight_error(&decide_action(7, "approve", None), &ctx, actor)
+            .unwrap_or_else(|| panic!("actor {actor:?} must be refused"));
+        assert!(
+            refusal.contains("사람 운영자만"),
+            "refusal must explain the human_only rule: {refusal}"
+        );
+    }
+}
+
+#[test]
+fn preflight_refuses_empty_revise_note_and_invalid_ids_upfront() {
+    let ctx = context();
+    let revise = approval_preflight_error(&decide_action(7, "revise", None), &ctx, "human")
+        .expect("empty revise note must be refused");
+    assert!(revise.contains("수정 사유"));
+    assert!(revise.contains("note"));
+
+    let zero_id = approval_preflight_error(&decide_action(0, "approve", None), &ctx, "human")
+        .expect("non-positive approval id must be refused");
+    assert!(zero_id.contains("1 이상"));
+}
+
+#[test]
+fn preflight_checks_approval_membership_only_when_pending_list_is_known() {
+    let human_actor = "human";
+    let mut pending = context();
+    pending.pending_approvals = vec![json!({"id": 7, "status": "pending"})];
+    assert!(
+        approval_preflight_error(&decide_action(7, "approve", None), &pending, human_actor)
+            .is_none()
+    );
+    let missing =
+        approval_preflight_error(&decide_action(8, "approve", None), &pending, human_actor)
+            .expect("unknown card id must be refused");
+    assert!(missing.contains("대기 중인 승인 목록에 없습니다"));
+
+    let mut decided = context();
+    decided.pending_approvals = vec![json!({"id": 7, "status": "approved"})];
+    let already =
+        approval_preflight_error(&decide_action(7, "approve", None), &decided, human_actor)
+            .expect("already-decided card must be refused");
+    assert!(already.contains("approved"));
+}
+
+#[tokio::test]
+async fn executes_decide_approval_with_broker_decision_mapping() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "status": "approved"}))).await;
+    let action = HubBotAction::DecideApproval {
+        approval_id: 44,
+        decision: "approve".to_owned(),
+        note: Some("진행하세요".to_owned()),
+        selected_option: Some("옵션 B".to_owned()),
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["status"], "approved");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/approvals/44/decide");
+    assert_eq!(
+        requests[0].headers.get("x-peer-id").map(String::as_str),
+        Some("human")
+    );
+    let body: Value = serde_json::from_str(&requests[0].body).expect("decision body");
+    assert_eq!(body["decision"], "approved");
+    assert_eq!(body["note"], "진행하세요");
+    assert_eq!(body["decided_by"], "human");
+    assert_eq!(body["selected_option"], "옵션 B");
+}
+
+#[tokio::test]
+async fn executes_create_routine_with_complete_schedule_payload() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 9}}))).await;
+    let action = parse_tool_call(
+        "create_routine",
+        &json!({
+            "title": "주간 함대 점검",
+            "prompt": "함대 상태를 점검하고 변화만 보고",
+            "schedule_kind": "weekly",
+            "days_of_week": ["mon", "금"],
+            "time_of_day": "09:30",
+            "timezone": "Asia/Seoul",
+            "notify_policy": "changes",
+            "allow_bot_outreach": true,
+            "quiet_hours_start": "22:00",
+            "quiet_hours_end": "07:00"
+        }),
+    )
+    .expect("routine action");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["routine"]["id"], 9);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/hubbot/routines");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("routine body");
+    assert_eq!(body["title"], "주간 함대 점검");
+    assert_eq!(body["prompt"], "함대 상태를 점검하고 변화만 보고");
+    assert_eq!(body["schedule_kind"], "weekly");
+    assert_eq!(body["days_of_week"], json!([1, 5]));
+    assert_eq!(body["time_of_day"], "09:30");
+    assert_eq!(body["timezone"], "Asia/Seoul");
+    assert_eq!(body["notify_policy"], "changes");
+    assert_eq!(body["allow_bot_outreach"], true);
+    assert_eq!(body["quiet_hours_start"], "22:00");
+    assert_eq!(body["quiet_hours_end"], "07:00");
+    assert!(body.get("interval_minutes").is_none());
+}
+
+#[tokio::test]
+async fn create_routine_timezone_falls_back_to_context_and_is_omitted_without_one() {
+    let routine_action = || {
+        parse_tool_call(
+            "create_routine",
+            &json!({
+                "title": "아침 점검",
+                "prompt": "상태 점검",
+                "schedule_kind": "daily",
+                "time_of_day": "09:00"
+            }),
+        )
+        .expect("routine action")
+    };
+
+    // No explicit arg and no context timezone: the field is omitted so
+    // the broker applies its own default — never a hardcoded region.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 1}}))).await;
+    let result = execute_broker_action(&routine_action(), &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert!(body.get("timezone").is_none());
+
+    // No explicit arg, but the context knows the user's timezone.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 2}}))).await;
+    let mut ctx = context();
+    ctx.user_timezone = "America/New_York".to_owned();
+    let result = execute_broker_action(&routine_action(), &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert_eq!(body["timezone"], "America/New_York");
+
+    // An explicit arg always wins over the context timezone.
+    let action = parse_tool_call(
+        "create_routine",
+        &json!({
+            "title": "저녁 점검",
+            "prompt": "상태 점검",
+            "schedule_kind": "daily",
+            "time_of_day": "20:00",
+            "timezone": "Europe/Berlin"
+        }),
+    )
+    .expect("routine action");
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "routine": {"id": 3}}))).await;
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("body");
+    assert_eq!(body["timezone"], "Europe/Berlin");
+}
+
+#[tokio::test]
+async fn executes_update_task_with_resolved_assignees() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "task": {"id": 42}}))).await;
+    let action = HubBotAction::UpdateTask {
+        task_id: 42,
+        title: Some("검증 완료".to_owned()),
+        status: Some("review".to_owned()),
+        priority: Some("high".to_owned()),
+        due_at: Some("2026-01-01T00:00:00Z".to_owned()),
+        latest_update: Some("테스트 통과".to_owned()),
+        assignees: Some(vec!["Hunter".to_owned(), "섭스".to_owned()]),
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["task"]["id"], 42);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "PATCH");
+    assert_eq!(requests[0].path, "/api/tasks/42");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
+    assert_eq!(body["by"], "hubbot");
+    assert_eq!(body["title"], "검증 완료");
+    assert_eq!(body["status"], "review");
+    assert_eq!(body["priority"], "high");
+    assert_eq!(body["due_at"], "2026-01-01T00:00:00Z");
+    assert_eq!(body["latest_update"], "테스트 통과");
+    assert_eq!(body["assignees"], json!(["bot-1", "bot-2"]));
+}
+
+#[tokio::test]
+async fn executes_create_and_assign_task_with_dispatch_parity() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 77}}))).await;
+    let action = HubBotAction::CreateAndAssignTask {
+        title: "배포 준비".to_owned(),
+        description: Some("릴리스 노트 작성".to_owned()),
+        bot_id: "Hunter".to_owned(),
+        due_at: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["task"]["id"], 77);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/tasks");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
+    assert_eq!(body["title"], "배포 준비");
+    assert_eq!(body["description"], "릴리스 노트 작성");
+    assert_eq!(body["assignees"], json!(["bot-1"]));
+    assert_eq!(body["created_by"], "hubbot");
+    // Legacy Bun parity: dispatching on creation wakes the assigned bot.
+    assert_eq!(body["dispatch"], true);
+    assert_eq!(body["from_id"], "hubbot");
+}
+
+#[test]
+fn tool_definitions_expose_new_mighty_ops_tools_and_search_filters() {
+    let definitions = hubbot_tool_definitions();
+    let names = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect::<Vec<_>>();
+    for expected in [
+        "search_messages",
+        "ops_self_audit",
+        "upsert_dossier",
+        "suppress_false_positive",
+        "update_hub_settings",
+    ] {
+        assert!(names.contains(&expected), "missing tool: {expected}");
+    }
+    let search = definitions
+        .iter()
+        .find(|definition| definition.name == "search_messages")
+        .expect("search definition");
+    let params = &search.parameters;
+    for field in ["query", "room_id", "from_id", "since_hours", "limit"] {
+        assert!(
+            params["properties"].get(field).is_some(),
+            "search schema missing field: {field}"
+        );
+    }
+    assert_eq!(params["required"], json!(["query"]));
+}
+
+#[tokio::test]
+async fn executes_search_messages_through_broker_fts5() {
+    let (client, server) = client_and_server(|request| {
+        assert!(request.path.starts_with("/api/hubbot/rooms/search?"));
+        (
+            200,
+            json!({
+                "ok": true,
+                "hits": [
+                    {"id": 3928, "room_id": "direct:hubbot", "from_name": "헌터", "text": "마이그레이션 80% 완료", "sent_at": "2026-01-01T00:00:00Z"}
+                ]
+            }),
+        )
+    })
+    .await;
+    let ctx = context();
+    let result = execute_broker_action(
+        &HubBotAction::SearchMessages {
+            query: "마이그레이션".to_owned(),
+            room_id: Some("direct:hubbot".to_owned()),
+            from_id: None,
+            since_hours: None,
+            limit: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["source"], "broker_fts5");
+    assert_eq!(result.data["count"], 1);
+    assert_eq!(result.data["hits"][0]["id"], 3928);
+    assert_eq!(result.data["hits"][0]["from_name"], "헌터");
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert!(requests[0].path.contains("q="));
+    assert!(requests[0].path.contains("room_id=direct%3Ahubbot"));
+    assert!(requests[0].path.contains("limit=15"));
+}
+
+#[tokio::test]
+async fn search_messages_falls_back_to_context_when_broker_route_missing() {
+    let (client, server) = client_and_server(|request| {
+        if request.path.starts_with("/api/hubbot/rooms/search") {
+            (404, json!({"error": "not_found"}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let mut ctx = context();
+    let recent_sent_at =
+        |hours_ago: i64| (Utc::now() - chrono::Duration::hours(hours_ago)).to_rfc3339();
+    ctx.recent_messages = vec![
+        json!({
+            "id": 3926,
+            "room_id": "direct:hubbot",
+            "from_id": "bot-1",
+            "text": "배포 마이그레이션 시작",
+            "sent_at": recent_sent_at(1)
+        }),
+        json!({
+            "id": 3928,
+            "room_id": "direct:hubbot",
+            "from_id": "bot-1",
+            "text": "배포 마이그레이션 80% 완료",
+            "sent_at": recent_sent_at(0)
+        }),
+        json!({
+            "id": 3930,
+            "room_id": "direct:hubbot",
+            "from_id": "bot-1",
+            "text": "배포 아주 오래된 마이그레이션 메모",
+            "sent_at": recent_sent_at(24 * 400)
+        }),
+        json!({
+            "id": 3931,
+            "room_id": "peer:bot-1:bot-2",
+            "from_id": "bot-1",
+            "text": "다른 방 마이그레이션",
+            "sent_at": recent_sent_at(0)
+        }),
+    ];
+    let result = execute_broker_action(
+        &HubBotAction::SearchMessages {
+            query: "마이그레이션".to_owned(),
+            room_id: Some("direct:hubbot".to_owned()),
+            from_id: Some("bot-1".to_owned()),
+            since_hours: Some(48),
+            limit: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["source"], "context_fallback");
+    assert_eq!(result.data["count"], 2);
+    assert!(result.message.contains("2건"));
+    let hit_ids: Vec<i64> = result.data["hits"]
+        .as_array()
+        .expect("hits array")
+        .iter()
+        .map(|hit| hit["id"].as_i64().unwrap_or_default())
+        .collect();
+    assert!(hit_ids.contains(&3926));
+    assert!(hit_ids.contains(&3928));
+    assert!(!hit_ids.contains(&3930), "ancient message must be filtered");
+    assert!(
+        !hit_ids.contains(&3931),
+        "other-room message must be filtered"
+    );
+    // The search route was attempted before falling back.
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.path.starts_with("/api/hubbot/rooms/search?"))
+    );
+}
+
+#[tokio::test]
+async fn executes_ops_self_audit_through_broker() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/hubbot/internal/self-audit");
+        (
+            200,
+            json!({"ok": true, "drift": [{"kind": "stale_dossier", "count": 3}]}),
+        )
+    })
+    .await;
+    let result =
+        execute_broker_action(&HubBotAction::OpsSelfAudit, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["drift"][0]["kind"], "stale_dossier");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn executes_upsert_dossier_with_dossier_memory_payload() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "memory": {"id": 55}}))).await;
+    let action = HubBotAction::UpsertDossier {
+        scope: "payments".to_owned(),
+        title: "결제 시스템 현황".to_owned(),
+        summary: "마이그레이션 80% 완료, 검증 대기".to_owned(),
+        source_message_id: Some(3928),
+        ttl: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("갱신했습니다"));
+    assert_eq!(result.data["memory"]["id"], 55);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/hubbot/memories");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("dossier body");
+    assert_eq!(body["kind"], "dossier");
+    assert_eq!(body["scope"], "payments");
+    assert_eq!(body["title"], "결제 시스템 현황");
+    assert_eq!(body["rule"], "마이그레이션 80% 완료, 검증 대기");
+    assert_eq!(body["source_message_id"], 3928);
+    assert_eq!(body["ttl_hours"], 48);
+    assert_eq!(body["upsert_by_scope"], true);
+}
+
+#[tokio::test]
+async fn executes_suppress_false_positive_with_suppression_payload() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "memory": {"id": 56}}))).await;
+    let action = HubBotAction::SuppressFalsePositive {
+        scope: "bot-a".to_owned(),
+        title: "센서A 오탐".to_owned(),
+        reason: "재시작 중 노이즈로 확인".to_owned(),
+        source_message_id: Some(3926),
+        ttl: Some(12),
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("등록했습니다"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/hubbot/memories");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("suppression body");
+    assert_eq!(body["kind"], "suppression");
+    assert_eq!(body["scope"], "bot-a");
+    assert_eq!(body["title"], "센서A 오탐");
+    assert_eq!(body["rule"], "재시작 중 노이즈로 확인");
+    assert_eq!(body["source_message_id"], 3926);
+    assert_eq!(body["ttl_hours"], 12);
+    assert_eq!(body["upsert_by_scope"], true);
+}
+
+#[tokio::test]
+async fn executes_update_hub_settings_with_partial_payload() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "auto_split_task_enabled": false}))).await;
+    let action = HubBotAction::UpdateHubSettings {
+        auto_task_enabled: None,
+        auto_split_task_enabled: Some(false),
+        auto_hide_completed: Some(true),
+        hide_completed_rooms: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["auto_split_task_enabled"], false);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/hubbot/internal/settings");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("settings body");
+    assert_eq!(body["auto_split_task_enabled"], false);
+    assert_eq!(body["auto_hide_completed"], true);
+    assert!(body.get("auto_task_enabled").is_none());
+    assert!(body.get("hide_completed_rooms").is_none());
+}
+
+fn schedule_upsert_action(bot_id: &str) -> HubBotAction {
+    HubBotAction::UpsertBotSchedule {
+        id: None,
+        bot_id: bot_id.to_owned(),
+        theme: "관제".to_owned(),
+        title: "시간별 상태 점검".to_owned(),
+        why: "정시 보고 누락을 막기 위해".to_owned(),
+        scheduled_at: "2026-03-01T10:00:00Z".to_owned(),
+        duration_min: Some(30),
+        status: None,
+        details: None,
+        task_id: None,
+        room_id: None,
+        deferred_from: None,
+        defer_reason: None,
+    }
+}
+
+#[test]
+fn schedule_tools_parse_round_trip_and_definitions_are_exposed() {
+    let list = parse_tool_call(
+        "list_bot_schedules",
+        &json!({"bot_id": "헌터", "status": "PENDING", "theme": "관제", "from": "2026-03-01T00:00:00Z", "to": "2026-03-02T00:00:00Z"}),
+    )
+    .expect("list parse");
+    match list {
+        HubBotAction::ListBotSchedules {
+            bot_id,
+            status,
+            theme,
+            from,
+            to,
+        } => {
+            assert_eq!(bot_id.as_deref(), Some("헌터"));
+            assert_eq!(status.as_deref(), Some("pending"));
+            assert_eq!(theme.as_deref(), Some("관제"));
+            assert_eq!(from.as_deref(), Some("2026-03-01T00:00:00Z"));
+            assert_eq!(to.as_deref(), Some("2026-03-02T00:00:00Z"));
+        }
+        other => panic!("unexpected action: {}", other.tool_name()),
+    }
+
+    let upsert = parse_tool_call(
+        "upsert_bot_schedule",
+        &json!({
+            "bot_id": "헌터",
+            "theme": "관제",
+            "title": "정시 상태 점검",
+            "why": "보고 누락 방지",
+            "scheduled_at": "2026-03-01T10:00:00Z",
+            "duration_min": 45,
+            "status": "HOLD",
+            "details": "세부",
+            "task_id": 7,
+            "room_id": "room-1",
+            "deferred_from": "2026-03-01T09:00:00Z",
+            "defer_reason": "선행 작업 지연"
+        }),
+    )
+    .expect("upsert parse");
+    match upsert {
+        HubBotAction::UpsertBotSchedule {
+            bot_id,
+            status,
+            duration_min,
+            task_id,
+            defer_reason,
+            ..
+        } => {
+            assert_eq!(bot_id, "헌터");
+            assert_eq!(status.as_deref(), Some("hold"));
+            assert_eq!(duration_min, Some(45));
+            assert_eq!(task_id, Some(7));
+            assert_eq!(defer_reason.as_deref(), Some("선행 작업 지연"));
+        }
+        other => panic!("unexpected action: {}", other.tool_name()),
+    }
+
+    let update = parse_tool_call(
+        "update_bot_schedule_status",
+        &json!({"id": 12, "status": "DEFERRED", "defer_reason": "의존 작업 지연", "scheduled_at": "2026-03-01T12:00:00Z"}),
+    )
+    .expect("update parse");
+    match update {
+        HubBotAction::UpdateBotScheduleStatus {
+            id,
+            status,
+            defer_reason,
+            ..
+        } => {
+            assert_eq!(id, 12);
+            assert_eq!(status, "deferred");
+            assert_eq!(defer_reason.as_deref(), Some("의존 작업 지연"));
+        }
+        other => panic!("unexpected action: {}", other.tool_name()),
+    }
+
+    let delete = parse_tool_call(
+        "delete_bot_schedule",
+        &json!({"id": 12, "reason": "중복 등록"}),
+    )
+    .expect("delete parse");
+    match delete {
+        HubBotAction::DeleteBotSchedule { id, reason } => {
+            assert_eq!(id, 12);
+            assert_eq!(reason.as_deref(), Some("중복 등록"));
+        }
+        other => panic!("unexpected action: {}", other.tool_name()),
+    }
+
+    // Serde tagged round-trips keep the snake_case type tags stable.
+    for action in [
+        schedule_upsert_action("bot-1"),
+        HubBotAction::ListBotSchedules {
+            bot_id: None,
+            status: None,
+            theme: None,
+            from: None,
+            to: None,
+        },
+        HubBotAction::UpdateBotScheduleStatus {
+            id: 3,
+            status: "done".to_owned(),
+            scheduled_at: None,
+            defer_reason: None,
+            details: None,
+            why: None,
+        },
+        HubBotAction::DeleteBotSchedule {
+            id: 3,
+            reason: None,
+        },
+    ] {
+        let value = serde_json::to_value(&action).expect("serialize");
+        let round: HubBotAction = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(round.tool_name(), action.tool_name());
+    }
+
+    let defs = hubbot_tool_definitions();
+    for (name, required) in [
+        ("list_bot_schedules", vec![]),
+        (
+            "upsert_bot_schedule",
+            vec!["bot_id", "theme", "title", "why", "scheduled_at"],
+        ),
+        ("update_bot_schedule_status", vec!["id", "status"]),
+        ("delete_bot_schedule", vec!["id"]),
+    ] {
+        let def = defs
+            .iter()
+            .find(|def| def.name == name)
+            .unwrap_or_else(|| panic!("missing tool def {name}"));
+        let required_json: Vec<&str> = def.parameters["required"]
+            .as_array()
+            .expect("required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(required_json, required, "{name} required");
+    }
+}
+
+#[test]
+fn upsert_bot_schedule_rejects_missing_why_invalid_status_and_bad_timestamp() {
+    let missing_why = parse_tool_call(
+        "upsert_bot_schedule",
+        &json!({
+            "bot_id": "헌터",
+            "theme": "관제",
+            "title": "점검",
+            "scheduled_at": "2026-03-01T10:00:00Z"
+        }),
+    );
+    assert!(missing_why.is_err(), "missing why must fail parsing");
+
+    for bad_status in ["blocked", "완료", ""] {
+        let mut action = schedule_upsert_action("bot-1");
+        if let HubBotAction::UpsertBotSchedule { status, .. } = &mut action {
+            *status = Some(bad_status.to_owned());
+        }
+        assert_eq!(
+            evaluate_interactive(&action, &peers(), false, false),
+            DECISION_DENY,
+            "invalid upsert status {bad_status:?} must be denied"
+        );
+        let update = HubBotAction::UpdateBotScheduleStatus {
+            id: 3,
+            status: bad_status.to_owned(),
+            scheduled_at: None,
+            defer_reason: None,
+            details: None,
+            why: None,
+        };
+        assert_eq!(
+            evaluate_interactive(&update, &peers(), false, false),
+            DECISION_DENY,
+            "invalid update status {bad_status:?} must be denied"
+        );
+    }
+
+    let mut bad_time = schedule_upsert_action("bot-1");
+    if let HubBotAction::UpsertBotSchedule { scheduled_at, .. } = &mut bad_time {
+        *scheduled_at = "내일 아침".to_owned();
+    }
+    assert_eq!(
+        evaluate_interactive(&bad_time, &peers(), false, false),
+        DECISION_DENY,
+        "non ISO-8601 scheduled_at must be denied"
+    );
+
+    let mut blank_why = schedule_upsert_action("bot-1");
+    if let HubBotAction::UpsertBotSchedule { why, .. } = &mut blank_why {
+        *why = "   ".to_owned();
+    }
+    assert_eq!(
+        evaluate_interactive(&blank_why, &peers(), false, false),
+        DECISION_DENY,
+        "blank why must be denied"
+    );
+}
+
+#[test]
+fn upsert_bot_schedule_preflight_refuses_host_human_hubbot_and_unknown_targets() {
+    let ctx = context();
+    for (target, needle) in [
+        ("openbot-host", "호스트"),
+        ("맥 호스트", "호스트"),
+        ("human", "사람 계정"),
+        ("대표", "사람 계정"),
+        ("hubbot", "허브봇 자신"),
+        ("missing-bot", "찾을 수 없습니다"),
+    ] {
+        let action = schedule_upsert_action(target);
+        let error = action_preflight_error(&action, &ctx, "human")
+            .unwrap_or_else(|| panic!("target {target} must be refused"));
+        assert!(
+            error.contains(needle),
+            "target {target} refusal should mention {needle}: {error}"
+        );
+    }
+    for target in ["bot-1", "헌터", "Hunter", "bot-2"] {
+        let action = schedule_upsert_action(target);
+        assert!(
+            action_preflight_error(&action, &ctx, "human").is_none(),
+            "valid bot target {target} must pass preflight"
+        );
+    }
+}
+
+#[test]
+fn schedule_actions_follow_safe_autoexec_and_delete_confirmation_policy() {
+    let peers = peers();
+    for action in [
+        schedule_upsert_action("bot-1"),
+        HubBotAction::UpdateBotScheduleStatus {
+            id: 3,
+            status: "done".to_owned(),
+            scheduled_at: None,
+            defer_reason: None,
+            details: None,
+            why: None,
+        },
+    ] {
+        assert_eq!(
+            evaluate_interactive(&action, &peers, true, false),
+            DECISION_ALLOW,
+            "{} must auto-execute without confirmation",
+            action.tool_name()
+        );
+        assert_eq!(
+            evaluate_unattended(&action, &peers, false),
+            DECISION_ALLOW,
+            "{} must stay allowed unattended",
+            action.tool_name()
+        );
+    }
+    assert_eq!(
+        evaluate_interactive(
+            &HubBotAction::ListBotSchedules {
+                bot_id: None,
+                status: None,
+                theme: None,
+                from: None,
+                to: None,
+            },
+            &peers,
+            true,
+            false
+        ),
+        DECISION_ALLOW
+    );
+
+    let delete = HubBotAction::DeleteBotSchedule {
+        id: 3,
+        reason: Some("중복 등록".to_owned()),
+    };
+    assert_interactive_confirmation_ladder(&delete, &peers);
+    assert_eq!(
+        evaluate_unattended(&delete, &peers, false),
+        DECISION_DENY,
+        "delete must be denied in unattended routines"
+    );
+}
+
+#[tokio::test]
+async fn executes_list_bot_schedules_with_filters() {
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({"schedules": [{"id": 9, "title": "정시 점검"}], "count": 1}),
+        )
+    })
+    .await;
+    let action = HubBotAction::ListBotSchedules {
+        bot_id: Some("bot-1".to_owned()),
+        status: Some("pending".to_owned()),
+        theme: Some("관제".to_owned()),
+        from: Some("2026-03-01T00:00:00Z".to_owned()),
+        to: Some("2026-03-02T00:00:00Z".to_owned()),
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("1건"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert!(requests[0].path.starts_with("/api/schedules?"));
+    for needle in [
+        "bot_id=bot-1",
+        "status=pending",
+        "theme=",
+        "from=2026-03-01",
+        "to=2026-03-02",
+    ] {
+        assert!(
+            requests[0].path.contains(needle),
+            "query missing {needle}: {}",
+            requests[0].path
+        );
+    }
+}
+
+#[tokio::test]
+async fn executes_upsert_bot_schedule_resolving_display_name() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "schedule": {"id": 21}}))).await;
+    let action = HubBotAction::UpsertBotSchedule {
+        id: None,
+        bot_id: "헌터".to_owned(),
+        theme: "관제".to_owned(),
+        title: "정시 상태 점검".to_owned(),
+        why: "보고 누락 방지".to_owned(),
+        scheduled_at: "2026-03-01T10:00:00Z".to_owned(),
+        duration_min: Some(45),
+        status: Some("pending".to_owned()),
+        details: Some("브리핑 포함".to_owned()),
+        task_id: Some(7),
+        room_id: Some("room-1".to_owned()),
+        deferred_from: None,
+        defer_reason: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("일정표에 저장했습니다"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/schedules");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("upsert body");
+    assert_eq!(
+        body["bot_id"], "bot-1",
+        "display name must resolve to peer id"
+    );
+    assert_eq!(body["theme"], "관제");
+    assert_eq!(body["title"], "정시 상태 점검");
+    assert_eq!(body["why"], "보고 누락 방지");
+    assert_eq!(body["scheduled_at"], "2026-03-01T10:00:00Z");
+    assert_eq!(body["duration_min"], 45);
+    assert_eq!(body["status"], "pending");
+    assert_eq!(body["details"], "브리핑 포함");
+    assert_eq!(body["task_id"], 7);
+    assert_eq!(body["room_id"], "room-1");
+}
+
+#[tokio::test]
+async fn executes_upsert_bot_schedule_refuses_host_target_before_http() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true}))).await;
+    let action = schedule_upsert_action("openbot-host");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(!result.ok, "host target must fail before any HTTP call");
+    assert!(result.message.contains("호스트"));
+    assert!(
+        server.requests().is_empty(),
+        "no HTTP request may be issued for a refused target"
+    );
+}
+
+#[tokio::test]
+async fn executes_update_bot_schedule_status_with_defer_reason() {
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({"ok": true, "schedule": {"id": 12, "status": "deferred"}}),
+        )
+    })
+    .await;
+    let action = HubBotAction::UpdateBotScheduleStatus {
+        id: 12,
+        status: "deferred".to_owned(),
+        scheduled_at: Some("2026-03-01T12:00:00Z".to_owned()),
+        defer_reason: Some("선행 작업 지연".to_owned()),
+        details: Some("오후로 이동".to_owned()),
+        why: None,
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("deferred"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "PATCH");
+    assert_eq!(requests[0].path, "/api/schedules/12");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("update body");
+    assert_eq!(body["status"], "deferred");
+    assert_eq!(body["scheduled_at"], "2026-03-01T12:00:00Z");
+    assert_eq!(body["defer_reason"], "선행 작업 지연");
+    assert_eq!(body["details"], "오후로 이동");
+    assert!(body.get("why").is_none());
+}
+
+#[tokio::test]
+async fn executes_delete_bot_schedule_with_delete_method() {
+    let (client, server) = client_and_server(|_| (200, json!({"ok": true, "deleted": 1}))).await;
+    let action = HubBotAction::DeleteBotSchedule {
+        id: 12,
+        reason: Some("중복 등록".to_owned()),
+    };
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("삭제했습니다"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "DELETE");
+    assert_eq!(requests[0].path, "/api/schedules/12");
+}
+
+#[test]
+fn mighty_ops_actions_are_safe_and_reject_blank_or_empty_shapes() {
+    let peers = peers();
+    let read_actions = [
+        HubBotAction::OpsSelfAudit,
+        HubBotAction::UpsertDossier {
+            scope: "payments".to_owned(),
+            title: "결제 현황".to_owned(),
+            summary: "요약".to_owned(),
+            source_message_id: Some(3928),
+            ttl: Some(48),
+        },
+        HubBotAction::SuppressFalsePositive {
+            scope: "bot-a".to_owned(),
+            title: "오탐".to_owned(),
+            reason: "근거".to_owned(),
+            source_message_id: None,
+            ttl: None,
+        },
+        HubBotAction::UpdateHubSettings {
+            auto_task_enabled: Some(true),
+            auto_split_task_enabled: None,
+            auto_hide_completed: None,
+            hide_completed_rooms: None,
+        },
+    ];
+    for action in read_actions {
+        // Safe auto-exec: allowed interactively, after confirmation prompts, and unattended.
+        assert_eq!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_ALLOW,
+            "{} must auto-execute",
+            action.tool_name()
+        );
+        assert_eq!(
+            evaluate_action(&action, &peers, true, false, true, false),
+            DECISION_ALLOW,
+            "{} must stay allowed unattended",
+            action.tool_name()
+        );
+    }
+
+    // A blank `scope` is rejected at the parse layer (req_string trims),
+    // which already denies the call before policy evaluation.
+    let blank_dossier = parse_tool_call(
+        "upsert_dossier",
+        &json!({"scope": "  ", "title": "t", "summary": "s"}),
+    );
+    assert!(
+        blank_dossier.is_err(),
+        "blank scope must be rejected before policy validation"
+    );
+
+    let empty_settings = HubBotAction::UpdateHubSettings {
+        auto_task_enabled: None,
+        auto_split_task_enabled: None,
+        auto_hide_completed: None,
+        hide_completed_rooms: None,
+    };
+    assert_eq!(
+        evaluate_action(&empty_settings, &peers, false, false, false, false),
+        DECISION_DENY
+    );
+}
+fn preview_ctx() -> BrokerContext {
+    BrokerContext {
+        pending_approvals: vec![json!({
+            "id": 7,
+            "status": "pending",
+            "title": "배포 승인",
+            "requester_alias": "헌터",
+            "source_room_id": "direct:abc-123",
+            "summary": "프로덕션 배포를 승인해 주세요.",
+            "options": ["지금 배포", "내일 배포"]
+        })],
+        ..BrokerContext::default()
+    }
+}
+
+#[test]
+fn decide_approval_preview_renders_full_sanitized_card_with_kr_decision() {
+    let peers: Vec<PeerInfo> = Vec::new();
+    let ctx = preview_ctx();
+    let lines =
+        action_preview_lines_with_context(&decide_action(7, "reject", None), &peers, Some(&ctx));
+    let joined = lines.join("\n");
+    assert!(joined.contains("카드 제목: 배포 승인"), "lines: {joined}");
+    assert!(joined.contains("요청자: 헌터"), "lines: {joined}");
+    assert!(joined.contains("관련 방: 1:1 대화방"), "lines: {joined}");
+    assert!(
+        !joined.contains("direct:"),
+        "raw room id must not leak: {joined}"
+    );
+    assert!(joined.contains("요약: 프로덕션 배포를 승인해 주세요."));
+    assert!(joined.contains("선택지: 지금 배포 / 내일 배포"));
+    assert!(joined.contains("결정: 거절"));
+
+    let summary =
+        action_summary_with_context(&decide_action(7, "approve", None), &peers, Some(&ctx));
+    assert!(
+        summary.contains("승인 카드 #7 「배포 승인」"),
+        "summary: {summary}"
+    );
+    assert!(summary.contains("승인합니다"));
+
+    // Legacy two-argument wrappers stay backward compatible.
+    let legacy = action_preview_lines(&decide_action(7, "revise", None), &peers);
+    assert!(legacy.join("\n").contains("결정: 수정 요청"));
+    assert_eq!(
+        action_summary(&decide_action(7, "approve", None), &peers),
+        action_summary_with_context(&decide_action(7, "approve", None), &peers, None)
+    );
+}
+
+#[test]
+fn decide_approval_preview_resolves_requester_and_room_from_peers_and_rooms() {
+    let peers = vec![PeerInfo {
+        id: "uztadmnp".to_owned(),
+        display_name: Some("OpenBot-Mac-해커톤".to_owned()),
+        ..PeerInfo::default()
+    }];
+    let ctx = BrokerContext {
+        peers: vec![json!({"id": "uztadmnp", "display_name": "OpenBot-Mac-해커톤"})],
+        rooms: vec![json!({"id": "grp:hackathon", "name": "해커톤 진행방"})],
+        pending_approvals: vec![json!({
+            "id": 9,
+            "status": "pending",
+            "title": "해커톤 결산 보고",
+            "requester_id": "uztadmnp",
+            "source_room_id": "grp:hackathon",
+            "summary": "해커톤 결과를 정리해 보고합니다.",
+            "options": ["승인"]
+        })],
+        ..BrokerContext::default()
+    };
+    let lines =
+        action_preview_lines_with_context(&decide_action(9, "approve", None), &peers, Some(&ctx));
+    let joined = lines.join("\n");
+    assert!(
+        joined.contains("요청자: OpenBot-Mac-해커톤"),
+        "preview: {joined}"
+    );
+    assert!(
+        joined.contains("관련 방: 해커톤 진행방"),
+        "preview: {joined}"
+    );
+    assert!(!joined.contains("uztadmnp"), "raw peer id leaked: {joined}");
+    assert!(
+        !joined.contains("grp:hackathon"),
+        "raw room id leaked: {joined}"
+    );
+}
+
+#[tokio::test]
+async fn list_pending_approvals_resolves_requester_and_room_names() {
+    let (client, _server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+    let ctx = BrokerContext {
+        peers: vec![json!({"id": "uztadmnp", "display_name": "OpenBot-Mac-해커톤"})],
+        rooms: vec![json!({"id": "grp:hackathon", "name": "해커톤 진행방"})],
+        pending_approvals: vec![json!({
+            "id": 9,
+            "status": "pending",
+            "title": "해커톤 결산 보고",
+            "requester_id": "uztadmnp",
+            "source_room_id": "grp:hackathon"
+        })],
+        ..BrokerContext::default()
+    };
+    let action = HubBotAction::ListPendingApprovals;
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(
+        result.data["approvals"][0]["requester"],
+        json!("OpenBot-Mac-해커톤")
+    );
+    assert_eq!(
+        result.data["approvals"][0]["source_room"],
+        json!("해커톤 진행방")
+    );
+}
+
+#[tokio::test]
+async fn list_pending_approvals_returns_sanitized_pending_cards() {
+    let (client, _server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+    let ctx = preview_ctx();
+    let action = HubBotAction::ListPendingApprovals;
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["count"], 1);
+    assert_eq!(result.data["approvals"][0]["title"], "배포 승인");
+    assert_eq!(result.data["approvals"][0]["requester"], "헌터");
+    assert_eq!(result.data["approvals"][0]["source_room"], "1:1 대화방");
+    assert_eq!(
+        result.data["approvals"][0]["options"],
+        json!(["지금 배포", "내일 배포"])
+    );
+
+    let empty = BrokerContext::default();
+    let none = execute_broker_action(&action, &client, &empty, "human").await;
+    assert!(none.ok);
+    assert_eq!(none.data["count"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// COO bot-provisioning & room-management tools
+// ---------------------------------------------------------------------------
+
+fn coo_peer_rows() -> Vec<Value> {
+    vec![
+        json!({
+            "id": "host-9",
+            "alias": "Lab-Host",
+            "display_name": "랩 호스트",
+            "kind": "openbot-host",
+            "role": "host",
+            "status": "online",
+            "agents": [
+                {"id": "agent-1", "name": "리서처"},
+                {"id": "agent-2", "name": "분석가"}
+            ],
+            "host_capabilities": {
+                "installed_clis": [
+                    {"cli": "claude", "installed": true, "version": "2.1.0"},
+                    {"cli": "codex", "installed": false},
+                    {"cli": "pi", "installed": true}
+                ]
+            },
+            "desired_cli_bots": [
+                {"alias": "lab-claude", "cli": "claude", "enabled": true}
+            ]
+        }),
+        json!({
+            "id": "bot-11",
+            "alias": "Researcher",
+            "display_name": "리서처봇",
+            "kind": "openbot",
+            "role": "bot",
+            "peer_category": "agent_bot",
+            "status": "online",
+            "host_id": "host-9",
+            "agent_id": "agent-1"
+        }),
+        json!({
+            "id": "bot-12",
+            "alias": "MacBot",
+            "display_name": "맥대표",
+            "kind": "openbot",
+            "role": "bot",
+            "peer_category": "agent_bot",
+            "status": "online",
+            "host_id": "host-9"
+        }),
+        json!({
+            "id": "human",
+            "alias": "CEO",
+            "display_name": "대표",
+            "role": "human",
+            "status": "online"
+        }),
+    ]
+}
+
+fn coo_context() -> BrokerContext {
+    BrokerContext {
+        peers: coo_peer_rows(),
+        rooms: vec![
+            json!({"id": "grp:ops", "name": "운영방", "members": ["bot-11", "human"]}),
+            json!({"id": "grp:dup-a", "name": "중복방", "members": ["bot-11"]}),
+            json!({"id": "grp:dup-b", "name": "중복방", "members": ["human"]}),
+            json!({"id": "task:9", "name": "업무방 9", "members": ["bot-11", "human"]}),
+        ],
+        ..BrokerContext::default()
+    }
+}
+
+fn register_action(host: &str, agent: &str) -> HubBotAction {
+    HubBotAction::RegisterHostAgent {
+        host_id: host.to_owned(),
+        agent_id: agent.to_owned(),
+        alias: None,
+        role: None,
+        summary: None,
+    }
+}
+
+fn add_cli_action(host: &str, cli: &str) -> HubBotAction {
+    HubBotAction::AddHostCliBot {
+        host_id: host.to_owned(),
+        alias: format!("lab-{cli}"),
+        cli: cli.to_owned(),
+        cwd: None,
+        agent_id: None,
+        auto_approve: None,
+        enabled: None,
+    }
+}
+
+fn update_room_action(room: &str) -> HubBotAction {
+    HubBotAction::UpdateRoom {
+        room_id: room.to_owned(),
+        name: None,
+        members: None,
+        add_members: None,
+        remove_members: None,
+        bot_relay: Some(true),
+    }
+}
+
+#[test]
+fn coo_tools_parse_round_trip_and_definitions_are_exposed() {
+    let cases: Vec<(&str, Value, HubBotAction)> = vec![
+        (
+            "list_host_capabilities",
+            json!({"host_id": "랩 호스트"}),
+            HubBotAction::ListHostCapabilities {
+                host_id: Some("랩 호스트".to_owned()),
+            },
+        ),
+        (
+            "register_host_agent",
+            json!({"host_id": "랩 호스트", "agent_id": "agent-2", "alias": "분석가", "role": "research", "summary": "조사 담당"}),
+            HubBotAction::RegisterHostAgent {
+                host_id: "랩 호스트".to_owned(),
+                agent_id: "agent-2".to_owned(),
+                alias: Some("분석가".to_owned()),
+                role: Some("research".to_owned()),
+                summary: Some("조사 담당".to_owned()),
+            },
+        ),
+        (
+            "add_host_cli_bot",
+            json!({"host_id": "랩 호스트", "alias": "lab-pi", "cli": "PI", "cwd": "/tmp/lab", "agent_id": "agent-2", "auto_approve": true, "enabled": false}),
+            HubBotAction::AddHostCliBot {
+                host_id: "랩 호스트".to_owned(),
+                alias: "lab-pi".to_owned(),
+                cli: "pi".to_owned(),
+                cwd: Some("/tmp/lab".to_owned()),
+                agent_id: Some("agent-2".to_owned()),
+                auto_approve: Some(true),
+                enabled: Some(false),
+            },
+        ),
+        (
+            "update_room",
+            json!({"room_id": "운영방", "name": "신규 운영방", "add_members": ["맥대표"], "remove_members": ["리서처봇"], "bot_relay": true}),
+            HubBotAction::UpdateRoom {
+                room_id: "운영방".to_owned(),
+                name: Some("신규 운영방".to_owned()),
+                members: None,
+                add_members: Some(vec!["맥대표".to_owned()]),
+                remove_members: Some(vec!["리서처봇".to_owned()]),
+                bot_relay: Some(true),
+            },
+        ),
+        (
+            "delete_room",
+            json!({"room_id": "grp:ops"}),
+            HubBotAction::DeleteRoom {
+                room_id: "grp:ops".to_owned(),
+            },
+        ),
+    ];
+
+    for (name, args, expected) in cases {
+        let parsed = parse_tool_call(name, &args).expect("coo tool should parse");
+        assert_eq!(parsed, expected, "parsed action for {name}");
+        assert_eq!(parsed.tool_name(), name);
+        let serialized = serde_json::to_value(&parsed).expect("serialize");
+        let decoded: HubBotAction = serde_json::from_value(serialized).expect("deserialize");
+        assert_eq!(decoded, parsed, "serde round-trip for {name}");
+    }
+
+    let definitions = hubbot_tool_definitions();
+    let names = definitions
+        .iter()
+        .map(|definition| definition.name.as_str())
+        .collect::<Vec<_>>();
+    for expected in [
+        "list_host_capabilities",
+        "register_host_agent",
+        "add_host_cli_bot",
+        "update_room",
+        "delete_room",
+    ] {
+        assert!(names.contains(&expected), "missing tool: {expected}");
+    }
+}
+
+#[test]
+fn coo_policy_gates_provisioning_and_room_management() {
+    let peers = parse_peer_infos(&coo_peer_rows());
+
+    // Read-only capability listing auto-executes everywhere.
+    let list = HubBotAction::ListHostCapabilities {
+        host_id: Some("랩 호스트".to_owned()),
+    };
+    assert_eq!(
+        evaluate_interactive(&list, &peers, false, false),
+        DECISION_ALLOW
+    );
+    assert_eq!(evaluate_unattended(&list, &peers, false), DECISION_ALLOW);
+
+    // Host provisioning is confirm-gated interactively and denied in
+    // autonomous routines.
+    for action in [
+        register_action("랩 호스트", "agent-2"),
+        add_cli_action("랩 호스트", "pi"),
+    ] {
+        assert_interactive_confirmation_ladder(&action, &peers);
+        assert_eq!(
+            evaluate_unattended(&action, &peers, true),
+            DECISION_DENY,
+            "{} must be denied unattended",
+            action.tool_name()
+        );
+    }
+
+    // Human/hubbot/unknown targets never pass policy.
+    for target in ["human", "대표", "hubbot", "missing-host"] {
+        for action in [
+            register_action(target, "agent-2"),
+            add_cli_action(target, "pi"),
+        ] {
+            assert_eq!(
+                evaluate_interactive(&action, &peers, true, true),
+                DECISION_DENY,
+                "{} must be denied for {target}",
+                action.tool_name()
+            );
+        }
+    }
+
+    // Room management is confirm-gated interactively, denied unattended.
+    for action in [
+        update_room_action("운영방"),
+        HubBotAction::DeleteRoom {
+            room_id: "grp:ops".to_owned(),
+        },
+    ] {
+        assert_interactive_confirmation_ladder(&action, &peers);
+        assert_eq!(evaluate_unattended(&action, &peers, false), DECISION_DENY);
+    }
+}
+
+#[test]
+fn coo_shape_validation_rejects_bad_cli_and_bad_agent_ids() {
+    let peers = parse_peer_infos(&coo_peer_rows());
+    let bad_cli = HubBotAction::AddHostCliBot {
+        host_id: "랩 호스트".to_owned(),
+        alias: "lab-x".to_owned(),
+        cli: "cursor".to_owned(),
+        cwd: None,
+        agent_id: None,
+        auto_approve: None,
+        enabled: None,
+    };
+    assert_eq!(
+        evaluate_interactive(&bad_cli, &peers, false, false),
+        DECISION_DENY,
+        "invalid CLI must be denied before policy"
+    );
+
+    let bad_agent_id = HubBotAction::RegisterHostAgent {
+        host_id: "랩 호스트".to_owned(),
+        agent_id: "Bad Agent!".to_owned(),
+        alias: None,
+        role: None,
+        summary: None,
+    };
+    assert_eq!(
+        evaluate_interactive(&bad_agent_id, &peers, false, false),
+        DECISION_DENY
+    );
+
+    let empty_update = HubBotAction::UpdateRoom {
+        room_id: "grp:ops".to_owned(),
+        name: None,
+        members: None,
+        add_members: None,
+        remove_members: None,
+        bot_relay: None,
+    };
+    assert_eq!(
+        evaluate_interactive(&empty_update, &peers, false, false),
+        DECISION_DENY,
+        "update_room without any mutation field must be denied"
+    );
+
+    let ambiguous = HubBotAction::UpdateRoom {
+        room_id: "grp:ops".to_owned(),
+        name: None,
+        members: Some(vec!["bot-11".to_owned()]),
+        add_members: Some(vec!["bot-12".to_owned()]),
+        remove_members: None,
+        bot_relay: None,
+    };
+    assert_eq!(
+        evaluate_interactive(&ambiguous, &peers, false, false),
+        DECISION_DENY
+    );
+}
+
+#[test]
+fn coo_previews_are_human_readable_without_raw_ids() {
+    let ctx = coo_context();
+    let peers = parse_peer_infos(&ctx.peers);
+
+    let register = register_action("랩 호스트", "agent-2");
+    let summary = action_summary_with_context(&register, &peers, Some(&ctx));
+    assert!(summary.contains("랩 호스트"), "summary: {summary}");
+    assert!(summary.contains("agent-2"));
+    assert!(summary.contains("분석가"), "default alias from agent name");
+    assert!(!summary.contains("host-9"), "raw host id must not leak");
+    let lines = action_preview_lines_with_context(&register, &peers, Some(&ctx));
+    let joined = lines.join("\n");
+    assert!(joined.contains("호스트: 랩 호스트"), "preview: {joined}");
+    assert!(joined.contains("하위 에이전트: agent-2"));
+    assert!(!joined.contains("host-9"));
+
+    let add = HubBotAction::AddHostCliBot {
+        host_id: "랩 호스트".to_owned(),
+        alias: "lab-pi".to_owned(),
+        cli: "pi".to_owned(),
+        cwd: Some("/tmp/lab".to_owned()),
+        agent_id: None,
+        auto_approve: None,
+        enabled: None,
+    };
+    let add_summary = action_summary_with_context(&add, &peers, Some(&ctx));
+    assert!(add_summary.contains("랩 호스트"));
+    assert!(add_summary.contains("pi CLI 봇 'lab-pi'"));
+    assert!(add_summary.contains("작업 경로: /tmp/lab"));
+    assert!(!add_summary.contains("host-9"));
+
+    let update = HubBotAction::UpdateRoom {
+        room_id: "운영방".to_owned(),
+        name: None,
+        members: None,
+        add_members: Some(vec!["맥대표".to_owned()]),
+        remove_members: Some(vec!["리서처봇".to_owned()]),
+        bot_relay: Some(true),
+    };
+    let update_summary = action_summary_with_context(&update, &peers, Some(&ctx));
+    assert!(
+        update_summary.contains("운영방"),
+        "summary: {update_summary}"
+    );
+    assert!(
+        !update_summary.contains("grp:ops"),
+        "raw room id must not leak"
+    );
+    let update_lines = action_preview_lines_with_context(&update, &peers, Some(&ctx));
+    let joined = update_lines.join("\n");
+    assert!(
+        joined.contains("현재 참여자: 리서처봇, 대표"),
+        "preview: {joined}"
+    );
+    assert!(joined.contains("추가: 맥대표"));
+    assert!(joined.contains("제외: 리서처봇"));
+    assert!(joined.contains("봇 릴레이: 허용"));
+    assert!(!joined.contains("grp:ops"));
+
+    let delete = HubBotAction::DeleteRoom {
+        room_id: "grp:ops".to_owned(),
+    };
+    let delete_summary = action_summary_with_context(&delete, &peers, Some(&ctx));
+    assert!(delete_summary.contains("운영방"));
+    assert!(delete_summary.contains("기존 메시지는 보존"));
+    assert!(!delete_summary.contains("grp:ops"));
+
+    let create = HubBotAction::CreateRoom {
+        name: "전략방".to_owned(),
+        members: vec!["리서처봇".to_owned(), "대표".to_owned()],
+        id: None,
+        bot_relay: false,
+    };
+    let create_summary = action_summary_with_context(&create, &peers, Some(&ctx));
+    assert!(
+        create_summary.contains("그룹방 '전략방'을(를) 만듭니다"),
+        "summary: {create_summary}"
+    );
+    let create_lines = action_preview_lines_with_context(&create, &peers, Some(&ctx));
+    assert!(create_lines.join("\n").contains("참여자: 리서처봇, 대표"));
+}
+
+#[test]
+fn add_host_cli_bot_preview_notes_offline_hosts() {
+    let mut ctx = coo_context();
+    ctx.peers[0]["status"] = json!("offline");
+    let peers = parse_peer_infos(&ctx.peers);
+    let action = add_cli_action("랩 호스트", "pi");
+    let summary = action_summary_with_context(&action, &peers, Some(&ctx));
+    assert!(
+        summary.contains("현재 오프라인이므로 연결 시 자동 반영"),
+        "summary: {summary}"
+    );
+}
+
+#[test]
+fn sync_preflight_refuses_room_and_member_violations_upfront() {
+    let ctx = coo_context();
+
+    // Ambiguous full-replace plus delta.
+    let ambiguous = HubBotAction::UpdateRoom {
+        room_id: "grp:ops".to_owned(),
+        name: None,
+        members: Some(vec!["bot-11".to_owned()]),
+        add_members: Some(vec!["bot-12".to_owned()]),
+        remove_members: None,
+        bot_relay: None,
+    };
+    let error = action_preflight_error(&ambiguous, &ctx, "human").expect("ambiguous");
+    assert!(error.contains("함께 지정할 수 없습니다"), "error: {error}");
+
+    // Unknown room.
+    let unknown = update_room_action("없는 방");
+    let error = action_preflight_error(&unknown, &ctx, "human").expect("unknown room");
+    assert!(error.contains("찾을 수 없습니다"), "error: {error}");
+
+    // Ambiguous duplicate room names.
+    let duplicate = update_room_action("중복방");
+    let error = action_preflight_error(&duplicate, &ctx, "human").expect("duplicate");
+    assert!(error.contains("여러 개"), "error: {error}");
+    assert!(error.contains("grp:dup-a"), "error: {error}");
+
+    // Non-group rooms.
+    let task_update = update_room_action("task:9");
+    let error = action_preflight_error(&task_update, &ctx, "human").expect("task update");
+    assert!(error.contains("task:"), "error: {error}");
+    let task_delete = HubBotAction::DeleteRoom {
+        room_id: "task:9".to_owned(),
+    };
+    let error = action_preflight_error(&task_delete, &ctx, "human").expect("task delete");
+    assert!(error.contains("hide_task_room"), "error: {error}");
+
+    // Hosts cannot be room members; unknown members are rejected; removing
+    // everyone empties the room.
+    let host_member = HubBotAction::UpdateRoom {
+        room_id: "grp:ops".to_owned(),
+        name: None,
+        members: None,
+        add_members: Some(vec!["랩 호스트".to_owned()]),
+        remove_members: None,
+        bot_relay: None,
+    };
+    let error = action_preflight_error(&host_member, &ctx, "human").expect("host member");
+    assert!(error.contains("참여자가 될 수 없습니다"), "error: {error}");
+
+    let unknown_member = HubBotAction::UpdateRoom {
+        room_id: "grp:ops".to_owned(),
+        name: None,
+        members: None,
+        add_members: Some(vec!["모르는봇".to_owned()]),
+        remove_members: None,
+        bot_relay: None,
+    };
+    let error = action_preflight_error(&unknown_member, &ctx, "human").expect("unknown member");
+    assert!(error.contains("찾을 수 없는 참여자"), "error: {error}");
+
+    let empty_room = HubBotAction::UpdateRoom {
+        room_id: "grp:ops".to_owned(),
+        name: None,
+        members: None,
+        add_members: None,
+        remove_members: Some(vec!["리서처봇".to_owned(), "대표".to_owned()]),
+        bot_relay: None,
+    };
+    let error = action_preflight_error(&empty_room, &ctx, "human").expect("empty room");
+    assert!(error.contains("1명 이상"), "error: {error}");
+
+    // CreateRoom preflight: empty, host, unknown.
+    let empty_create = HubBotAction::CreateRoom {
+        name: "방".to_owned(),
+        members: vec![],
+        id: None,
+        bot_relay: false,
+    };
+    let error = action_preflight_error(&empty_create, &ctx, "human").expect("empty create");
+    assert!(error.contains("1명 이상"), "error: {error}");
+    let host_create = HubBotAction::CreateRoom {
+        name: "방".to_owned(),
+        members: vec!["랩 호스트".to_owned()],
+        id: None,
+        bot_relay: false,
+    };
+    let error = action_preflight_error(&host_create, &ctx, "human").expect("host create");
+    assert!(error.contains("참여자가 될 수 없습니다"), "error: {error}");
+
+    // Valid update passes preflight.
+    let valid = HubBotAction::UpdateRoom {
+        room_id: "grp:ops".to_owned(),
+        name: None,
+        members: None,
+        add_members: Some(vec!["맥대표".to_owned()]),
+        remove_members: Some(vec!["리서처봇".to_owned()]),
+        bot_relay: None,
+    };
+    assert!(action_preflight_error(&valid, &ctx, "human").is_none());
+}
+
+#[test]
+fn sync_preflight_refuses_bad_host_provisioning_shapes() {
+    let ctx = coo_context();
+
+    // Non-host target.
+    let not_host = register_action("리서처봇", "agent-2");
+    let error = action_preflight_error(&not_host, &ctx, "human").expect("not a host");
+    assert!(error.contains("서버 호스트"), "error: {error}");
+
+    // Missing host.
+    let missing = add_cli_action("없는호스트", "pi");
+    let error = action_preflight_error(&missing, &ctx, "human").expect("missing host");
+    assert!(error.contains("찾을 수 없습니다"), "error: {error}");
+
+    // Reserved alias.
+    let reserved = HubBotAction::AddHostCliBot {
+        host_id: "랩 호스트".to_owned(),
+        alias: "HubBot".to_owned(),
+        cli: "pi".to_owned(),
+        cwd: None,
+        agent_id: None,
+        auto_approve: None,
+        enabled: None,
+    };
+    let error = action_preflight_error(&reserved, &ctx, "human").expect("reserved alias");
+    assert!(error.contains("예약된"), "error: {error}");
+
+    // Conflicting registered alias (alias and id only).
+    let conflict = HubBotAction::RegisterHostAgent {
+        host_id: "랩 호스트".to_owned(),
+        agent_id: "agent-2".to_owned(),
+        alias: Some("researcher".to_owned()),
+        role: None,
+        summary: None,
+    };
+    let error = action_preflight_error(&conflict, &ctx, "human").expect("alias conflict");
+    assert!(error.contains("이미 등록된 피어"), "error: {error}");
+
+    // Agent not reported by the context host.
+    let unknown_agent = register_action("랩 호스트", "agent-99");
+    let error = action_preflight_error(&unknown_agent, &ctx, "human").expect("bad agent");
+    assert!(error.contains("하위 에이전트 'agent-99'"), "error: {error}");
+
+    // Invalid CLI.
+    let bad_cli = HubBotAction::AddHostCliBot {
+        host_id: "랩 호스트".to_owned(),
+        alias: "lab-x".to_owned(),
+        cli: "cursor".to_owned(),
+        cwd: None,
+        agent_id: None,
+        auto_approve: None,
+        enabled: None,
+    };
+    let error = action_preflight_error(&bad_cli, &ctx, "human").expect("bad cli");
+    assert!(error.contains("opencode"), "error: {error}");
+
+    // Invalid agent_id format.
+    let bad_agent_id = HubBotAction::AddHostCliBot {
+        host_id: "랩 호스트".to_owned(),
+        alias: "lab-x".to_owned(),
+        cli: "pi".to_owned(),
+        cwd: None,
+        agent_id: Some("Bad Agent!".to_owned()),
+        auto_approve: None,
+        enabled: None,
+    };
+    let error = action_preflight_error(&bad_agent_id, &ctx, "human").expect("bad agent id");
+    assert!(error.contains("하위 에이전트 id"), "error: {error}");
+
+    // Valid provisioning passes.
+    assert!(
+        action_preflight_error(&register_action("랩 호스트", "agent-2"), &ctx, "human").is_none()
+    );
+    assert!(action_preflight_error(&add_cli_action("랩 호스트", "pi"), &ctx, "human").is_none());
+}
+
+#[tokio::test]
+async fn live_preflight_verifies_host_agents_and_installed_clis() {
+    let (client, server) = client_and_server(|request| {
+        assert!(request.path == "/api/peers", "path: {}", request.path);
+        (200, json!({"peers": coo_peer_rows()}))
+    })
+    .await;
+    let ctx = coo_context();
+
+    // Uninstalled CLI (codex reports installed: false) is refused upfront
+    // listing only the actually installed CLIs.
+    let codex = add_cli_action("랩 호스트", "codex");
+    let error = action_live_preflight_error(&codex, &ctx, &client, "human")
+        .await
+        .expect("uninstalled cli must be refused");
+    assert!(error.contains("설치되어 있지 않습니다"), "error: {error}");
+    assert!(error.contains("claude, pi"), "error: {error}");
+    assert!(!error.contains("codex,"), "error: {error}");
+
+    // Installed CLI passes.
+    assert!(
+        action_live_preflight_error(&add_cli_action("랩 호스트", "pi"), &ctx, &client, "human")
+            .await
+            .is_none()
+    );
+
+    // Already-registered agent is refused.
+    let duplicate_agent = register_action("랩 호스트", "agent-1");
+    let error = action_live_preflight_error(&duplicate_agent, &ctx, &client, "human")
+        .await
+        .expect("duplicate agent must be refused");
+    assert!(error.contains("이미 봇으로 등록"), "error: {error}");
+
+    // Unregistered agent passes.
+    assert!(
+        action_live_preflight_error(
+            &register_action("랩 호스트", "agent-2"),
+            &ctx,
+            &client,
+            "human"
+        )
+        .await
+        .is_none()
+    );
+
+    // Non-provisioning actions never hit the live peer list.
+    let before = server.requests().len();
+    assert!(
+        action_live_preflight_error(&update_room_action("grp:ops"), &ctx, &client, "human")
+            .await
+            .is_none()
+    );
+    assert!(
+        action_live_preflight_error(&HubBotAction::ListPeers, &ctx, &client, "human")
+            .await
+            .is_none()
+    );
+    assert_eq!(server.requests().len(), before);
+}
+
+#[tokio::test]
+async fn live_preflight_refuses_offline_hosts_and_broker_failures_cleanly() {
+    let mut offline_rows = coo_peer_rows();
+    offline_rows[0]["status"] = json!("offline");
+    let (client, _server) = client_and_server(move |request| {
+        assert!(request.path == "/api/peers");
+        (200, json!({"peers": offline_rows.clone()}))
+    })
+    .await;
+    let ctx = coo_context();
+    let offline = register_action("랩 호스트", "agent-2");
+    let error = action_live_preflight_error(&offline, &ctx, &client, "human")
+        .await
+        .expect("offline host must be refused");
+    assert!(error.contains("오프라인"), "error: {error}");
+
+    // Broker failure produces a clean Korean refusal, never silent staging.
+    let (failing, _server) = client_and_server(|_| (500, json!({"error": "boom"}))).await;
+    let error =
+        action_live_preflight_error(&add_cli_action("랩 호스트", "pi"), &ctx, &failing, "human")
+            .await
+            .expect("broker failure must be refused");
+    assert!(
+        error.contains("호스트 상태를 확인하지 못했습니다"),
+        "error: {error}"
+    );
+}
+
+#[tokio::test]
+async fn live_preflight_refuses_decide_approval_when_real_broker_has_zero_pending_approvals() {
+    let (client, server) = client_and_server(|_| (200, json!({"ok": true}))).await;
+    let decide = HubBotAction::DecideApproval {
+        approval_id: 6,
+        decision: "approve".to_owned(),
+        note: None,
+        selected_option: None,
+    };
+    // A real broker snapshot (mode="chat") with zero pending approvals
+    // must refuse decide_approval before staging — approval #6 cannot
+    // exist, so a staged card could only fail at the broker.
+    let mut real_ctx = coo_context();
+    real_ctx.mode = "chat".to_owned();
+    real_ctx.pending_approvals = Vec::new();
+    let error = action_live_preflight_error(&decide, &real_ctx, &client, "dashboard")
+        .await
+        .expect("zero pending approvals on a real broker must be refused");
+    assert!(error.contains("대기 중인 승인 카드가 없"), "error: {error}");
+    assert!(error.contains("#6"), "error: {error}");
+
+    // Bare unit-test contexts (no mode/hub_settings/briefing marker)
+    // keep the sync "unknown" semantics and never hit the broker.
+    let before = server.requests().len();
+    assert!(
+        action_live_preflight_error(&decide, &coo_context(), &client, "dashboard")
+            .await
+            .is_none(),
+        "backward compatibility: bare contexts keep unknown semantics"
+    );
+    assert_eq!(server.requests().len(), before);
+}
+
+#[test]
+fn extracts_prefixed_and_chained_schedule_ids_without_bare_hashes() {
+    for (text, expected) in [
+        ("일정 #68, #61", vec![68, 61]),
+        ("일정 #68/#61", vec![68, 61]),
+        ("일정 #68·#61", vec![68, 61]),
+        ("schedule:#68, #61", vec![68, 61]),
+        ("schedule: #68", vec![68]),
+        ("schedule:#68", vec![68]),
+        ("schedule:68", vec![68]),
+        ("schedule #68", vec![68]),
+        ("schedule :#68", vec![68]),
+        ("schedules #68", vec![68]),
+        ("일정:#68", vec![68]),
+        ("일정: #68", vec![68]),
+        ("일정: 68", vec![68]),
+        ("일정 #68 및 #61", vec![68, 61]),
+        ("일정 #68와 #61", vec![68, 61]),
+        ("일정 #68과 #61", vec![68, 61]),
+        ("일정 #68 + #61", vec![68, 61]),
+        ("일정 #68&61", vec![68]),
+        ("업무 #68", Vec::new()),
+        ("PR #494", Vec::new()),
+    ] {
+        assert_eq!(
+            super::extract_referenced_schedule_ids(text),
+            expected,
+            "unexpected schedule ids for {text}"
+        );
+    }
+}
+
+#[test]
+fn schedule_references_reject_counts_times_and_embedded_keywords() {
+    for text in [
+        "오늘 일정 2건이 아직 미완료",
+        "일정 13:00 배포가 아직 대기 중",
+        "reschedule: 2 items pending",
+        "일정 1건(#68)",
+        "schedule 2 items",
+        "xschedule:#68",
+        "일정 #0",
+        "일정 #68x",
+        "일정 #13:00",
+    ] {
+        assert_eq!(
+            super::extract_referenced_schedule_ids(text),
+            Vec::<i64>::new(),
+            "unexpected schedule ids for {text}"
+        );
+    }
+}
+
+#[test]
+fn chained_schedule_references_require_hash_prefixed_ids() {
+    for (text, expected) in [
+        ("일정 #68, 13:00 예정 건이 아직 pending", vec![68]),
+        ("일정 #68과 2차 배포가 아직 진행 중", vec![68]),
+        ("일정 #68, #61", vec![68, 61]),
+        ("일정 #68/#61", vec![68, 61]),
+        ("일정 #68·#61", vec![68, 61]),
+        ("schedule:#68, #61", vec![68, 61]),
+        ("일정 #68, #0, #61", vec![68]),
+        ("일정 #68, #61x", vec![68]),
+        ("일정 #68&61", vec![68]),
+    ] {
+        assert_eq!(
+            super::extract_referenced_schedule_ids(text),
+            expected,
+            "unexpected schedule ids for {text}"
+        );
+    }
+}
+
+#[test]
+fn incomplete_status_markers_use_precise_words_and_boundaries() {
+    for text in [
+        "placeholder",
+        "threshold",
+        "stakeholder",
+        "uphold",
+        "확인 요청",
+        "아직",
+        "지연",
+    ] {
+        assert!(
+            !super::has_pending_status_check_marker(text),
+            "{text} must not be treated as an incomplete-status marker"
+        );
+    }
+    for text in [
+        "pending",
+        "deferred",
+        "hold",
+        "pending으로 남아 있음",
+        "미완료",
+        "아직 진행",
+        "지연 중",
+        "보류 상태",
+        "미이행",
+    ] {
+        assert!(
+            super::has_pending_status_check_marker(text),
+            "{text} must be treated as an incomplete-status marker"
+        );
+    }
+}
+
+#[tokio::test]
+async fn send_message_skips_colon_schedule_references_when_closed() {
+    for (text, status) in [
+        ("[HubBot check] schedule:#68 is still pending.", "done"),
+        (
+            "[HubBot check] schedule: #68 is still pending.",
+            "cancelled",
+        ),
+    ] {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": status})], 200).await;
+        let action = send_action("Hunter", text);
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(result.data["skipped"], json!(true), "{result:?}");
+        assert!(
+            result.message.contains(&format!("#68({status})")),
+            "{}",
+            result.message
+        );
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 0);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+    }
+}
+
+#[tokio::test]
+async fn send_message_sends_when_chained_schedule_is_still_open() {
+    let (client, server) = freshness_client_and_server(
+        vec![
+            json!({"id": 68, "status": "done"}),
+            json!({"id": 61, "status": "pending"}),
+        ],
+        200,
+    )
+    .await;
+    let action = send_action(
+        "Hunter",
+        "일정 #68, #61이 아직 pending으로 남아 있어 확인 요청합니다.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+    assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+}
+
+#[tokio::test]
+async fn send_message_fails_open_when_any_chained_schedule_is_missing() {
+    let (client, server) =
+        freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+    let action = send_action(
+        "Hunter",
+        "일정 #68, #205가 pending으로 남아 있어 확인 요청합니다.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+    assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+}
+
+#[tokio::test]
+async fn send_message_sends_follow_up_without_incomplete_status_marker() {
+    for text in [
+        "일정 #68 placeholder 반영 후 배포 전 확인 요청합니다",
+        "일정 #68 완료본 배포 전 확인 요청합니다",
+    ] {
+        let (client, server) =
+            freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+        let action = send_action("Hunter", text);
+        let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+        assert!(result.ok, "{}", result.message);
+        assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+        assert_eq!(request_count(&server, "GET", "/api/schedules"), 0);
+    }
+}
+
+#[tokio::test]
+async fn send_message_scopes_live_schedule_lookup_to_target_bot() {
+    let (client, server) =
+        freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+    let action = send_action("Hunter", "[HubBot check] schedule:#68 is still pending.");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let schedule_paths = server
+        .requests()
+        .into_iter()
+        .filter(|request| request.method == "GET" && request.path.starts_with("/api/schedules?"))
+        .map(|request| request.path)
+        .collect::<Vec<_>>();
+    assert_eq!(schedule_paths.len(), 1);
+    assert!(
+        schedule_paths[0].contains("bot_id=bot-1"),
+        "schedule lookup must be scoped to the resolved target bot: {}",
+        schedule_paths[0]
+    );
+}
+
+#[tokio::test]
+async fn send_message_skips_status_nudge_when_referenced_schedule_is_done() {
+    let (client, server) =
+        freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+    let action = send_action(
+        "Hunter",
+        "[허브봇 확인] 일정 #68(13:00 KST 예정)이 아직 pending으로 남아 있어 확인 요청합니다.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("#68"), "{}", result.message);
+    assert!(result.message.contains("done"), "{}", result.message);
+    assert!(result.message.contains("생략"), "{}", result.message);
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 0);
+    assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+}
+
+#[tokio::test]
+async fn send_message_sends_status_nudge_when_referenced_schedule_is_pending() {
+    let (client, server) =
+        freshness_client_and_server(vec![json!({"id": 68, "status": "pending"})], 200).await;
+    let action = send_action(
+        "Hunter",
+        "[허브봇 확인] 일정 #68(13:00 KST 예정)이 아직 pending으로 남아 있어 확인 요청합니다.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(
+        result.message.contains("메시지를 보냈습니다"),
+        "{}",
+        result.message
+    );
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+    assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+}
+
+#[tokio::test]
+async fn send_message_sends_completion_report_without_status_check_marker() {
+    let (client, server) =
+        freshness_client_and_server(vec![json!({"id": 68, "status": "done"})], 200).await;
+    let action = send_action(
+        "Hunter",
+        "일정 #68 완료 확인했습니다. 다음 작업 진행해 주세요.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+    assert_eq!(
+        request_count(&server, "GET", "/api/schedules"),
+        0,
+        "completion reports must not pay the freshness-check round trip"
+    );
+}
+
+#[tokio::test]
+async fn send_message_sends_when_any_referenced_schedule_is_still_open() {
+    let (client, server) = freshness_client_and_server(
+        vec![
+            json!({"id": 68, "status": "done"}),
+            json!({"id": 61, "status": "pending"}),
+        ],
+        200,
+    )
+    .await;
+    let action = send_action(
+        "Hunter",
+        "[허브봇 확인] 일정 #68과 일정 #61이 아직 pending으로 남아 있어 확인 요청합니다.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+    assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+}
+
+#[tokio::test]
+async fn send_message_skips_case_insensitive_english_reference_when_cancelled() {
+    let (client, server) =
+        freshness_client_and_server(vec![json!({"id": 68, "status": "CANCELLED"})], 200).await;
+    let action = send_action(
+        "Hunter",
+        "[HubBot check] Schedule: 68 is still pending and needs confirmation.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("#68"), "{}", result.message);
+    assert!(result.message.contains("cancelled"), "{}", result.message);
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 0);
+    assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+}
+
+#[tokio::test]
+async fn send_message_fails_open_when_live_schedule_fetch_errors() {
+    let (client, server) = freshness_client_and_server(Vec::new(), 500).await;
+    let action = send_action(
+        "Hunter",
+        "[허브봇 확인] 일정 #68(13:00 KST 예정)이 아직 pending으로 남아 있어 확인 요청합니다.",
+    );
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(request_count(&server, "POST", "/api/messages"), 1);
+    assert_eq!(request_count(&server, "GET", "/api/schedules"), 1);
+}
+
+#[tokio::test]
+async fn broadcast_room_all_targets_dashboard_recipient_in_all_room() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/messages");
+        (200, json!({"message_id": 42}))
+    })
+    .await;
+    let action = HubBotAction::BroadcastMessage {
+        text: "전체 공지".to_owned(),
+        target: "room_all".to_owned(),
+        bot_ids: Vec::new(),
+    };
+    let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+    assert!(result.ok, "result: {:?}", result);
+    let body = &server.requests()[0].body;
+    assert!(
+        body.contains("\"to_id\":\"dashboard\""),
+        "must target the dashboard recipient, not a 404-ing 'all' peer: {body}"
+    );
+    assert!(
+        body.contains("\"room_id\":\"all\""),
+        "must scope the message to the 'all' public room: {body}"
+    );
+    assert!(!body.contains("\"to_id\":\"all\""), "body: {body}");
+}
+
+#[tokio::test]
+async fn live_preflight_treats_null_capabilities_as_unknown() {
+    let mut rows = coo_peer_rows();
+    rows[0].as_object_mut().unwrap().remove("host_capabilities");
+    let (client, _server) = client_and_server(move |_| (200, json!({"peers": rows.clone()}))).await;
+    let ctx = coo_context();
+    assert!(
+        action_live_preflight_error(
+            &add_cli_action("랩 호스트", "gemini"),
+            &ctx,
+            &client,
+            "human"
+        )
+        .await
+        .is_none(),
+        "null host_capabilities must not false-block"
+    );
+}
+
+#[tokio::test]
+async fn executes_list_host_capabilities_with_installed_filtering() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/peers");
+        (200, json!({"peers": coo_peer_rows()}))
+    })
+    .await;
+    let result = execute_broker_action(
+        &HubBotAction::ListHostCapabilities {
+            host_id: Some("랩 호스트".to_owned()),
+        },
+        &client,
+        &coo_context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert!(
+        result.message.contains("미등록 하위 에이전트 1개"),
+        "message: {}",
+        result.message
+    );
+    assert!(
+        result.message.contains("설치 CLI 2종"),
+        "message: {}",
+        result.message
+    );
+    let hosts = result.data["hosts"].as_array().expect("hosts").clone();
+    assert_eq!(hosts.len(), 1);
+    assert_eq!(hosts[0]["host_name"], "랩 호스트");
+    assert_eq!(hosts[0]["installed_clis"], json!(["claude", "pi"]));
+    let unregistered = hosts[0]["unregistered_agents"].as_array().unwrap().clone();
+    assert_eq!(unregistered.len(), 1);
+    assert_eq!(unregistered[0]["id"], "agent-2");
+    assert_eq!(unregistered[0]["name"], "분석가");
+    let registered = hosts[0]["registered_bots"].as_array().unwrap().clone();
+    assert_eq!(registered.len(), 2);
+    assert_eq!(hosts[0]["managed_cli_bots"][0]["alias"], "lab-claude");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn executes_register_host_agent_with_derived_alias() {
+    let (client, server) = client_and_server(|_| (201, json!({"ok": true, "id": "bot-13"}))).await;
+    let action = HubBotAction::RegisterHostAgent {
+        host_id: "랩 호스트".to_owned(),
+        agent_id: "agent-2".to_owned(),
+        alias: None,
+        role: Some("research".to_owned()),
+        summary: Some("조사 담당".to_owned()),
+    };
+    let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert!(
+        result.message.contains("분석가"),
+        "message: {}",
+        result.message
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/peers");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("peer body");
+    assert_eq!(body["alias"], "분석가");
+    assert_eq!(body["kind"], "openbot");
+    assert_eq!(body["host_id"], "host-9");
+    assert_eq!(body["agent_id"], "agent-2");
+    assert_eq!(body["role"], "research");
+    assert_eq!(body["summary"], "조사 담당");
+}
+
+#[tokio::test]
+async fn executes_add_host_cli_bot_with_upsert_payload_and_defaults() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hosts/host-9/cli-bots");
+        (
+            200,
+            json!({"ok": true, "host_id": "host-9", "desired_cli_bots": []}),
+        )
+    })
+    .await;
+    let action = HubBotAction::AddHostCliBot {
+        host_id: "랩 호스트".to_owned(),
+        alias: "lab-pi".to_owned(),
+        cli: "pi".to_owned(),
+        cwd: Some("/tmp/lab".to_owned()),
+        agent_id: Some("agent-2".to_owned()),
+        auto_approve: None,
+        enabled: None,
+    };
+    let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("pi CLI 봇 'lab-pi'"));
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("cli bot body");
+    assert_eq!(body["action"], "upsert");
+    assert_eq!(body["bot"]["alias"], "lab-pi");
+    assert_eq!(body["bot"]["cli"], "pi");
+    assert_eq!(body["bot"]["cwd"], "/tmp/lab");
+    assert_eq!(body["bot"]["agent_id"], "agent-2");
+    assert_eq!(body["bot"]["auto_approve"], false);
+    assert_eq!(body["bot"]["enabled"], true);
+}
+
+#[tokio::test]
+async fn executes_update_room_with_resolved_member_merging() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "PATCH");
+        assert_eq!(request.path, "/api/rooms/grp%3Aops");
+        (
+            200,
+            json!({"id": "grp:ops", "name": "운영방", "members": ["human", "bot-12"]}),
+        )
+    })
+    .await;
+    let action = HubBotAction::UpdateRoom {
+        room_id: "운영방".to_owned(),
+        name: None,
+        members: None,
+        add_members: Some(vec!["맥대표".to_owned()]),
+        remove_members: Some(vec!["리서처봇".to_owned()]),
+        bot_relay: Some(true),
+    };
+    let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("운영방"));
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("patch body");
+    assert_eq!(body["members"], json!(["human", "bot-12"]));
+    assert_eq!(body["bot_relay"], true);
+    assert!(body.get("name").is_none());
+}
+
+#[tokio::test]
+async fn executes_delete_room_resolving_group_room_names() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "DELETE");
+        assert_eq!(request.path, "/api/rooms/grp%3Aops");
+        (200, json!({"ok": true, "id": "grp:ops"}))
+    })
+    .await;
+    let action = HubBotAction::DeleteRoom {
+        room_id: "운영방".to_owned(),
+    };
+    let result = execute_broker_action(&action, &client, &coo_context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("운영방"));
+    assert!(result.message.contains("보존"));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn executes_hide_task_room_through_hidden_preference_routes() {
+    let (client, server) = client_and_server(|request| {
+        let response = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/rooms/hidden") => {
+                json!({"ok": true, "hidden_room_ids": ["task:7"], "auto_hide_completed": false})
+            }
+            ("PUT", "/api/rooms/hidden") => json!({"ok": true}),
+            _ => json!({"ok": false}),
+        };
+        (200, response)
+    })
+    .await;
+    let result = execute_broker_action(
+        &HubBotAction::HideTaskRoom { task_id: 9 },
+        &client,
+        &coo_context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("#9"), "message: {}", result.message);
+    assert_eq!(result.data["added_count"], 1);
+    let put: Value = serde_json::from_str(
+        &server
+            .requests()
+            .iter()
+            .find(|request| request.method == "PUT")
+            .expect("put request")
+            .body,
+    )
+    .expect("put body");
+    assert_eq!(put["hidden_room_ids"], json!(["task:7", "task:9"]));
+}
+
+#[tokio::test]
+async fn executes_hide_task_room_deduplicates_already_hidden_rooms() {
+    let (client, server) = client_and_server(|request| {
+        let response = match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/rooms/hidden") => {
+                json!({"ok": true, "hidden_room_ids": ["task:9"]})
+            }
+            ("PUT", "/api/rooms/hidden") => json!({"ok": true}),
+            _ => json!({"ok": false}),
+        };
+        (200, response)
+    })
+    .await;
+    let result = execute_broker_action(
+        &HubBotAction::HideTaskRoom { task_id: 9 },
+        &client,
+        &coo_context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert!(
+        result.message.contains("이미 숨겨져"),
+        "message: {}",
+        result.message
+    );
+    assert_eq!(result.data["added_count"], 0);
+    let put: Value = serde_json::from_str(
+        &server
+            .requests()
+            .iter()
+            .find(|request| request.method == "PUT")
+            .expect("put request")
+            .body,
+    )
+    .expect("put body");
+    assert_eq!(put["hidden_room_ids"], json!(["task:9"]));
+}
+
+#[tokio::test]
+async fn executes_hide_done_task_rooms_with_counts() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/rooms/hide-completed");
+        (200, json!({"ok": true, "added_count": 3, "hidden_room_ids": ["task:1", "task:2", "task:3"]}))
+    })
+    .await;
+    let result = execute_broker_action(
+        &HubBotAction::HideDoneTaskRooms,
+        &client,
+        &coo_context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert!(
+        result.message.contains("3개를 숨겼습니다"),
+        "message: {}",
+        result.message
+    );
+    assert!(
+        result.message.contains("총 3개"),
+        "message: {}",
+        result.message
+    );
+    assert_eq!(server.requests()[0].body, "{}");
+}
+
+#[tokio::test]
+async fn executes_run_routine_now_formats_queued_202_responses() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hubbot/routines/4/run");
+        let body: Value = serde_json::from_str(&request.body).expect("async body");
+        assert_eq!(body, json!({"async": true}));
+        (
+            202,
+            json!({
+                "ok": true,
+                "queued": true,
+                "routine_id": 4,
+                "title": "아침 브리핑",
+            }),
+        )
+    })
+    .await;
+    let result = execute_broker_action(
+        &HubBotAction::RunRoutineNow { routine_id: 4 },
+        &client,
+        &coo_context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(
+        result.message,
+        "루틴 #4 (아침 브리핑) 실행을 백그라운드에서 시작했습니다. 완료 결과는 루틴 실행 기록(및 알림 정책에 따라 대화방)에서 확인할 수 있습니다."
+    );
+    assert_eq!(server.requests().len(), 1);
+
+    let (client_no_title, _server_no_title) = client_and_server(|_| {
+        (
+            202,
+            json!({
+                "ok": true,
+                "queued": true,
+                "routine_id": 4,
+                "title": "   ",
+            }),
+        )
+    })
+    .await;
+    let result_no_title = execute_broker_action(
+        &HubBotAction::RunRoutineNow { routine_id: 4 },
+        &client_no_title,
+        &coo_context(),
+        "human",
+    )
+    .await;
+    assert!(result_no_title.ok, "{}", result_no_title.message);
+    assert_eq!(
+        result_no_title.message,
+        "루틴 #4 실행을 백그라운드에서 시작했습니다. 완료 결과는 루틴 실행 기록(및 알림 정책에 따라 대화방)에서 확인할 수 있습니다."
+    );
+}
+
+#[tokio::test]
+async fn executes_run_routine_now_preserves_legacy_sync_response_formatting() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hubbot/routines/4/run");
+        (
+            200,
+            json!({
+                "ok": true,
+                "routine": {"id": 4, "title": "아침 브리핑"},
+                "run": {"status": "ok"},
+            }),
+        )
+    })
+    .await;
+    let result = execute_broker_action(
+        &HubBotAction::RunRoutineNow { routine_id: 4 },
+        &client,
+        &coo_context(),
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.message, "루틴 #4을(를) 즉시 실행했습니다.");
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn mission_and_diagnose_tools_parse_and_enforce_policy() {
+    let defs = hubbot_tool_definitions();
+    for required in [
+        "list_missions",
+        "plan_mission",
+        "launch_mission",
+        "diagnose_stuck_task",
+    ] {
+        assert!(
+            defs.iter().any(|def| def.name == required),
+            "missing tool definition: {required}"
+        );
+    }
+
+    let list = parse_tool_call("list_missions", &json!({})).expect("list_missions");
+    assert_eq!(list.action_kind(), hubbot_policy_core::ACTION_READ);
+    assert!(super::is_read_only_inspection_tool("list_missions"));
+
+    let diag = parse_tool_call(
+        "diagnose_stuck_task",
+        &json!({"task_id": 12, "bot_id": "bot-1", "query": "배포"}),
+    )
+    .expect("diagnose_stuck_task");
+    assert_eq!(diag.action_kind(), hubbot_policy_core::ACTION_READ);
+    assert!(super::is_read_only_inspection_tool("diagnose_stuck_task"));
+
+    // Optional title: only goal is required; auto_plan defaults to true when steps omitted/empty.
+    let plan_no_title =
+        parse_tool_call("plan_mission", &json!({"goal": "서비스 배포 점검"})).expect("plan");
+    assert_eq!(plan_no_title.action_kind(), hubbot_policy_core::ACTION_READ);
+    assert!(!super::is_read_only_inspection_tool("plan_mission"));
+    assert_eq!(
+        plan_no_title,
+        HubBotAction::PlanMission {
+            title: None,
+            goal: "서비스 배포 점검".to_owned(),
+            steps: None,
+            auto_plan: true,
+        }
+    );
+
+    let plan_with_steps = parse_tool_call(
+        "plan_mission",
+        &json!({
+            "title": "배포 미션",
+            "goal": "릴리스 검증",
+            "steps": [{"title": "헬스 체크", "instruction": "확인"}]
+        }),
+    )
+    .expect("plan with steps");
+    assert_eq!(
+        plan_with_steps,
+        HubBotAction::PlanMission {
+            title: Some("배포 미션".to_owned()),
+            goal: "릴리스 검증".to_owned(),
+            steps: Some(vec![json!({"title": "헬스 체크", "instruction": "확인"})]),
+            auto_plan: false,
+        }
+    );
+
+    let plan_empty_steps = parse_tool_call(
+        "plan_mission",
+        &json!({"goal": "빈 단계 미션", "steps": []}),
+    )
+    .expect("plan with empty steps");
+    assert_eq!(
+        plan_empty_steps,
+        HubBotAction::PlanMission {
+            title: None,
+            goal: "빈 단계 미션".to_owned(),
+            steps: Some(vec![]),
+            auto_plan: true,
+        }
+    );
+
+    let plan_explicit_auto_with_steps = parse_tool_call(
+        "plan_mission",
+        &json!({
+            "goal": "명시 단계 + 자동 계획",
+            "steps": [{"title": "1단계"}],
+            "auto_plan": true
+        }),
+    )
+    .expect("explicit auto_plan with steps");
+    assert_eq!(
+        plan_explicit_auto_with_steps,
+        HubBotAction::PlanMission {
+            title: None,
+            goal: "명시 단계 + 자동 계획".to_owned(),
+            steps: Some(vec![json!({"title": "1단계"})]),
+            auto_plan: true,
+        }
+    );
+
+    let plan_explicit_false_empty_steps = parse_tool_call(
+        "plan_mission",
+        &json!({"goal": "명시 false", "steps": [], "auto_plan": false}),
+    )
+    .expect("explicit false auto_plan");
+    assert_eq!(
+        plan_explicit_false_empty_steps,
+        HubBotAction::PlanMission {
+            title: None,
+            goal: "명시 false".to_owned(),
+            steps: Some(vec![]),
+            auto_plan: false,
+        }
+    );
+
+    let launch =
+        parse_tool_call("launch_mission", &json!({"mission_id": 9})).expect("launch_mission");
+    assert_eq!(
+        launch.action_kind(),
+        hubbot_policy_core::ACTION_ROOM_OR_ROUTINE
+    );
+
+    let peers = peers();
+    // LaunchMission is strictly DENIED in unattended routines (even with allow_safe_outreach=true)
+    // and requires confirmation interactively when confirm_before_action=true.
+    assert_eq!(
+        evaluate_action(&launch, &peers, false, true, true, true),
+        DECISION_DENY
+    );
+    assert_eq!(
+        evaluate_action(&launch, &peers, true, false, false, true),
+        DECISION_REQUIRE_CONFIRMATION
+    );
+    assert_eq!(
+        evaluate_action(&launch, &peers, true, true, false, true),
+        DECISION_ALLOW
+    );
+
+    // Read/draft mission tools are allowed under policy.
+    for action in [&list, &diag, &plan_no_title] {
+        assert_eq!(
+            evaluate_action(action, &peers, false, true, true, true),
+            DECISION_ALLOW,
+            "{} must be allowed by policy",
+            action.tool_name()
+        );
+    }
+}
+
+#[tokio::test]
+async fn executes_list_plan_and_launch_mission_against_broker() {
+    let (client, server) =
+        client_and_server(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", "/api/hubbot/missions") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "missions": [
+                            {"id": 3, "title": "릴리스 점검", "status": "draft"}
+                        ]
+                    }),
+                ),
+                ("POST", "/api/hubbot/missions") => {
+                    let body: Value = serde_json::from_str(&request.body).expect("json body");
+                    assert!(
+                        body.get("title").is_none(),
+                        "title must be omitted when None so broker clips goal: {body}"
+                    );
+                    assert_eq!(body["goal"], json!("전체 봇 헬스 체크"));
+                    assert_eq!(body["auto_plan"], json!(true));
+                    (
+                        201,
+                        json!({
+                            "ok": true,
+                            "mission": {
+                                "id": 14,
+                                "title": "전체 봇 헬스 체크",
+                                "status": "draft",
+                                "steps": [{"index": 1, "title": "점검"}]
+                            }
+                        }),
+                    )
+                }
+                ("POST", "/api/hubbot/missions/14/launch") => {
+                    let body: Value = serde_json::from_str(&request.body).expect("launch body");
+                    assert_eq!(body, json!({}));
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "mission": {
+                                "id": 14,
+                                "title": "전체 봇 헬스 체크",
+                                "status": "running"
+                            }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false})),
+            },
+        )
+        .await;
+
+    let ctx = BrokerContext {
+        peers: peer_rows(),
+        ..BrokerContext::default()
+    };
+
+    let listed = execute_broker_action(&HubBotAction::ListMissions, &client, &ctx, "human").await;
+    assert!(listed.ok, "{}", listed.message);
+    assert!(listed.message.contains("미션 1건"));
+    assert!(listed.message.contains("#3"));
+
+    let planned = execute_broker_action(
+        &HubBotAction::PlanMission {
+            title: None,
+            goal: "전체 봇 헬스 체크".to_owned(),
+            steps: None,
+            auto_plan: true,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(planned.ok, "{}", planned.message);
+    assert!(planned.message.contains("#14"));
+    assert!(planned.message.contains("1단계"));
+
+    let launched = execute_broker_action(
+        &HubBotAction::LaunchMission { mission_id: 14 },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(launched.ok, "{}", launched.message);
+    assert!(launched.message.contains("미션 #14"));
+    assert_eq!(server.requests().len(), 3);
+}
+
+#[tokio::test]
+async fn executes_cancel_mission_success_against_broker() {
+    let (client, server) =
+        client_and_server(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/missions/8/cancel") => {
+                    let body: Value = serde_json::from_str(&request.body).expect("cancel body");
+                    assert_eq!(body, json!({}));
+                    (
+                        200,
+                        json!({
+                            "ok": true,
+                            "mission": {"id": 8, "title": "배포 검증", "status": "cancelled"}
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            },
+        )
+        .await;
+    let ctx = context();
+
+    let result = execute_broker_action(
+        &HubBotAction::CancelMission { mission_id: 8 },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("미션 #8"), "{}", result.message);
+    assert!(result.message.contains("배포 검증"), "{}", result.message);
+    assert_eq!(result.data["mission"]["status"], json!("cancelled"));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn cancel_mission_http_500_is_execution_failure() {
+    let (client, server) =
+        client_and_server(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/missions/8/cancel") => {
+                    (500, json!({"ok": false, "error": "broker_failed"}))
+                }
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            },
+        )
+        .await;
+    let ctx = context();
+
+    let result = execute_broker_action(
+        &HubBotAction::CancelMission { mission_id: 8 },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+
+    assert!(!result.ok, "unexpected success: {}", result.message);
+    assert!(
+        result.message.contains("미션 취소 실행 실패"),
+        "{}",
+        result.message
+    );
+    assert!(result.message.contains("500"), "{}", result.message);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn cancel_mission_is_denied_for_unattended_routines() {
+    let cancel = HubBotAction::CancelMission { mission_id: 8 };
+    assert_eq!(
+        evaluate_unattended(&cancel, &peers(), true),
+        DECISION_DENY,
+        "cancel_mission must remain denied in unattended routines"
+    );
+}
+
+#[tokio::test]
+async fn plan_mission_transmits_exact_depends_on_and_auto_plan_false() {
+    let steps = vec![
+        json!({"title": "준비", "instruction": "준비한다"}),
+        json!({"title": "실행", "instruction": "실행한다"}),
+        json!({"title": "결합", "instruction": "결과를 합친다", "depends_on": [1, 2]}),
+    ];
+    let expected_steps = Value::Array(steps.clone());
+    let (client, server) =
+        client_and_server(
+            move |request| match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/api/hubbot/missions") => {
+                    let body: Value = serde_json::from_str(&request.body).expect("plan body");
+                    assert_eq!(body["goal"], json!("3단계 배포"));
+                    assert_eq!(body["steps"], expected_steps);
+                    assert_eq!(body["steps"][2]["depends_on"], json!([1, 2]));
+                    assert_eq!(body["auto_plan"], json!(false));
+                    (
+                        201,
+                        json!({
+                            "ok": true,
+                            "mission": {
+                                "id": 21,
+                                "title": "3단계 배포",
+                                "status": "draft",
+                                "steps": [1, 2, 3]
+                            }
+                        }),
+                    )
+                }
+                _ => (404, json!({"ok": false, "error": "not_found"})),
+            },
+        )
+        .await;
+    let ctx = context();
+
+    let result = execute_broker_action(
+        &HubBotAction::PlanMission {
+            title: Some("3단계 배포".to_owned()),
+            goal: "3단계 배포".to_owned(),
+            steps: Some(steps),
+            auto_plan: false,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("#21"), "{}", result.message);
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn executes_diagnose_stuck_task_classifies_causes_and_caps_at_five() {
+    let (client, _server) = client_and_server(|request| {
+        if request.method == "GET" && request.path.starts_with("/api/tasks") {
+            (
+                200,
+                json!({
+                    "tasks": [
+                        {"id": 1, "title": "오프라인 담당 업무", "status": "in_progress", "assignees": ["bot-off"]},
+                        {"id": 2, "title": "승인 대기 업무", "status": "in_progress", "assignees": ["bot-idle"]},
+                        {"id": 3, "title": "응답 없는 업무", "status": "in_progress", "assignees": ["bot-idle"]},
+                        {"id": 4, "title": "미배정 업무", "status": "queued", "assignees": []},
+                        {"id": 5, "title": "정상 작업 업무", "status": "in_progress", "assignees": ["bot-work"]},
+                        {"id": 6, "title": "초과 6번째 업무", "status": "queued", "assignees": []},
+                        {"id": 7, "title": "완료 업무", "status": "done", "assignees": ["bot-off"]}
+                    ],
+                    "counts": {},
+                    "auto_task_enabled": true
+                }),
+            )
+        } else if request.method == "GET" && request.path.starts_with("/api/rooms/task%3A") {
+            (
+                200,
+                json!({
+                    "messages": [
+                        {
+                            "id": 100,
+                            "room_id": "task:3",
+                            "from_id": "hubbot",
+                            "text": "진행 상황 알려주세요",
+                            "sent_at": "2026-01-01T00:00:00Z"
+                        }
+                    ],
+                    "has_more": false
+                }),
+            )
+        } else {
+            (404, json!({"ok": false}))
+        }
+    })
+    .await;
+
+    let ctx = BrokerContext {
+        peers: vec![
+            json!({"id": "bot-off", "display_name": "오프봇", "kind": "openbot", "role": "bot", "status": "offline", "activity": "idle"}),
+            json!({"id": "bot-idle", "display_name": "아이들봇", "kind": "openbot", "role": "bot", "status": "online", "activity": "idle"}),
+            json!({"id": "bot-work", "display_name": "워킹봇", "kind": "openbot", "role": "bot", "status": "online", "activity": "working"}),
+        ],
+        pending_approvals: vec![json!({
+            "id": 99,
+            "title": "배포 승인",
+            "source_room_id": "task:2",
+            "status": "pending"
+        })],
+        ..BrokerContext::default()
+    };
+
+    let result = execute_broker_action(
+        &HubBotAction::DiagnoseStuckTask {
+            task_id: None,
+            bot_id: None,
+            query: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    let diagnoses = result.data["diagnoses"]
+        .as_array()
+        .expect("diagnoses array");
+    // Capped at top 5 open tasks (task #6 capped out, task #7 done excluded).
+    assert_eq!(diagnoses.len(), 5);
+    assert_eq!(diagnoses[0]["primary_cause"], json!("assignee_offline"));
+    assert_eq!(diagnoses[1]["primary_cause"], json!("pending_approval"));
+    assert_eq!(diagnoses[2]["primary_cause"], json!("no_recent_reply"));
+    assert_eq!(diagnoses[3]["primary_cause"], json!("unassigned"));
+    assert_eq!(diagnoses[4]["primary_cause"], json!("active_working"));
+}
+
+#[tokio::test]
+async fn diagnose_stuck_task_marks_online_idle_assignee_with_fresh_reply_on_track() {
+    let fresh_reply_at = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let (client, _server) = client_and_server(move |request| {
+        if request.method == "GET" && request.path.starts_with("/api/tasks") {
+            (
+                200,
+                json!({
+                    "tasks": [
+                        {"id": 8, "title": "정상 진행 업무", "status": "in_progress", "assignees": ["bot-fresh"]}
+                    ],
+                    "counts": {},
+                    "auto_task_enabled": true
+                }),
+            )
+        } else if request.method == "GET" && request.path.starts_with("/api/rooms/task%3A8") {
+            (
+                200,
+                json!({
+                    "messages": [
+                        {
+                            "id": 801,
+                            "room_id": "task:8",
+                            "from_id": "bot-fresh",
+                            "text": "방금 배포 로그를 확인했고 후속 작업 중입니다.",
+                            "sent_at": fresh_reply_at,
+                        }
+                    ],
+                    "has_more": false
+                }),
+            )
+        } else {
+            (404, json!({"ok": false}))
+        }
+    })
+    .await;
+
+    let ctx = BrokerContext {
+        peers: vec![json!({
+            "id": "bot-fresh",
+            "display_name": "프레시봇",
+            "kind": "openbot",
+            "role": "bot",
+            "status": "online",
+            "activity": "idle"
+        })],
+        pending_approvals: vec![],
+        ..BrokerContext::default()
+    };
+    let result = execute_broker_action(
+        &HubBotAction::DiagnoseStuckTask {
+            task_id: Some(8),
+            bot_id: None,
+            query: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(
+        result.data["diagnoses"][0]["primary_cause"],
+        json!("on_track")
+    );
+    assert_eq!(
+        result.data["diagnoses"][0]["causes"],
+        json!(["on_track"]),
+        "fresh assignee activity must not be misclassified as no_recent_reply: {}",
+        result.data
+    );
+}
+
+#[test]
+fn tool_registry_covers_exactly_54_unique_tools_matching_definitions() {
+    assert_eq!(
+        TOOL_REGISTRY.len(),
+        54,
+        "TOOL_REGISTRY must cover exactly 54 tools"
+    );
+    let mut seen = StdHashSet::new();
+    for spec in TOOL_REGISTRY {
+        assert!(seen.insert(spec.name), "duplicate tool: {}", spec.name);
+        assert!(
+            spec.budget_weight > 0,
+            "{} weight must be positive",
+            spec.name
+        );
+    }
+    let definitions = hubbot_tool_definitions();
+    assert_eq!(
+        definitions.len(),
+        54,
+        "tool definitions must expose 54 tools"
+    );
+    let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
+    let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
+    assert_eq!(
+        def_names, registry_names,
+        "registry and hubbot_tool_definitions drifted"
+    );
+}
+
+#[test]
+fn tool_registry_action_kind_matches_parsed_action_for_all_51_tools() {
+    for spec in TOOL_REGISTRY {
+        let args = minimal_valid_tool_args(spec.name);
+        let action = parse_tool_call(spec.name, &args)
+            .unwrap_or_else(|err| panic!("{} must parse with minimal args: {err}", spec.name));
+        assert_eq!(
+            action.tool_name(),
+            spec.name,
+            "parse round-trip drifted for {}",
+            spec.name
+        );
+        assert_eq!(
+            action.action_kind(),
+            spec.action_kind,
+            "action_kind drifted for {}",
+            spec.name
+        );
+    }
+}
+
+#[test]
+fn tool_registry_exact_policy_class_counts() {
+    let count = |kind: u8| {
+        TOOL_REGISTRY
+            .iter()
+            .filter(|s| s.action_kind == kind)
+            .count()
+    };
+    assert_eq!(count(ACTION_READ), 29, "ACTION_READ must cover exactly 29");
+    assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
+    assert_eq!(count(ACTION_TASK_MUTATION), 5);
+    assert_eq!(count(ACTION_PEER_INFRA), 5);
+    assert_eq!(count(ACTION_ROOM_OR_ROUTINE), 11);
+    assert_eq!(count(ACTION_APPROVAL), 1);
+    assert_eq!(
+        count(hubbot_policy_core::ACTION_DESTRUCTIVE),
+        0,
+        "deletes must never be reclassified as ACTION_DESTRUCTIVE"
+    );
+    let inspections = TOOL_REGISTRY
+        .iter()
+        .filter(|spec| spec.is_read_only_inspection)
+        .count();
+    assert_eq!(inspections, 16, "exactly 16 read-only inspections");
+}
+
+#[test]
+fn tool_registry_routine_allowlists_are_exact() {
+    let base: StdHashSet<&str> = routine_base_tool_names().into_iter().collect();
+    let expected_base: StdHashSet<&str> = [
+        "list_peers",
+        "list_rooms",
+        "read_room_messages",
+        "search_messages",
+        "fleet_health_audit",
+        "list_tasks",
+        "list_bot_schedules",
+        "list_shared_states",
+        "record_shared_state",
+        "list_routines",
+        "list_memories",
+        "list_pending_approvals",
+        "ops_self_audit",
+        "list_missions",
+        "diagnose_stuck_task",
+        "create_decision_card",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        base, expected_base,
+        "routine base allowlist must be exact 16"
+    );
+    assert!(!base.contains("list_background_jobs"));
+    assert!(!base.contains("list_host_capabilities"));
+
+    let opt_in: StdHashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
+    let expected_opt_in: StdHashSet<&str> = [
+        "ask_bot_status",
+        "send_message_to_bot",
+        "upsert_bot_schedule",
+        "update_bot_schedule_status",
+        "plan_mission",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(
+        opt_in, expected_opt_in,
+        "routine outreach opt-in must be exact 5"
+    );
+    assert!(
+        !routine_tool_allowed("broadcast_message", true),
+        "broadcast_message is never routine-allowed"
+    );
+    assert!(routine_tool_allowed("list_tasks", false));
+    assert!(!routine_tool_allowed("send_message_to_bot", false));
+    assert!(routine_tool_allowed("send_message_to_bot", true));
+}
+
+#[test]
+fn action_summary_and_preview_localize_timestamps_only_with_context() {
+    let peers = vec![PeerInfo {
+        id: "openbot-mac-1".to_owned(),
+        alias: Some("맥대표".to_owned()),
+        kind: Some("agent".to_owned()),
+        status: Some("online".to_owned()),
+        ..PeerInfo::default()
+    }];
+    let ctx = BrokerContext {
+        user_timezone: "Asia/Seoul".to_owned(),
+        peers: vec![json!({
+            "id": "openbot-mac-1",
+            "alias": "맥대표",
+            "kind": "agent",
+            "status": "online"
+        })],
+        ..BrokerContext::default()
+    };
+
+    let iso = "2026-12-16T00:22:20Z".to_owned();
+    let create_task = HubBotAction::CreateAndAssignTask {
+        title: "오전 점검".to_owned(),
+        bot_id: "openbot-mac-1".to_owned(),
+        description: None,
+        due_at: Some(iso.clone()),
+    };
+    assert!(
+        action_summary_with_context(&create_task, &peers, None).contains(&iso),
+        "context-less summary must keep raw ISO"
+    );
+    assert!(
+        action_summary_with_context(&create_task, &peers, Some(&ctx))
+            .contains("2026-12-16 09:22 KST"),
+        "context-aware summary must localize to KST"
+    );
+
+    let update_task = HubBotAction::UpdateTask {
+        task_id: 7,
+        title: None,
+        status: None,
+        priority: None,
+        due_at: Some(iso.clone()),
+        assignees: None,
+        latest_update: None,
+    };
+    let plain_update = action_preview_lines_with_context(&update_task, &peers, None).join("\n");
+    let kst_update = action_preview_lines_with_context(&update_task, &peers, Some(&ctx)).join("\n");
+    assert!(plain_update.contains(&iso));
+    assert!(kst_update.contains("2026-12-16 09:22 KST"));
+
+    let upsert_schedule = HubBotAction::UpsertBotSchedule {
+        id: None,
+        bot_id: "openbot-mac-1".to_owned(),
+        theme: "배포".to_owned(),
+        title: "오전 점검".to_owned(),
+        why: "일정 확인".to_owned(),
+        scheduled_at: iso.clone(),
+        duration_min: Some(30),
+        status: None,
+        details: None,
+        task_id: None,
+        room_id: None,
+        deferred_from: None,
+        defer_reason: None,
+    };
+    let plain_sched = action_preview_lines_with_context(&upsert_schedule, &peers, None).join("\n");
+    let kst_sched =
+        action_preview_lines_with_context(&upsert_schedule, &peers, Some(&ctx)).join("\n");
+    assert!(plain_sched.contains(&iso));
+    assert!(kst_sched.contains("2026-12-16 09:22 KST"));
+
+    let update_status = HubBotAction::UpdateBotScheduleStatus {
+        id: 12,
+        status: "deferred".to_owned(),
+        scheduled_at: Some(iso.clone()),
+        defer_reason: None,
+        details: None,
+        why: None,
+    };
+    let plain_status = action_preview_lines_with_context(&update_status, &peers, None).join("\n");
+    let kst_status =
+        action_preview_lines_with_context(&update_status, &peers, Some(&ctx)).join("\n");
+    assert!(plain_status.contains(&iso));
+    assert!(kst_status.contains("2026-12-16 09:22 KST"));
+
+    let record_state = HubBotAction::RecordSharedState {
+        topic: "릴리즈".to_owned(),
+        summary: "일정 확정".to_owned(),
+        status: Some("decided".to_owned()),
+        next_action: None,
+        needs_ceo_decision: None,
+        bot_id: Some("openbot-mac-1".to_owned()),
+        schedule_id: None,
+        scheduled_at: Some(iso.clone()),
+        duration_min: Some(60),
+        theme: None,
+        supersedes_id: None,
+        task_id: None,
+    };
+    let plain_ss = action_preview_lines_with_context(&record_state, &peers, None).join("\n");
+    let kst_ss = action_preview_lines_with_context(&record_state, &peers, Some(&ctx)).join("\n");
+    assert!(plain_ss.contains(&iso));
+    assert!(kst_ss.contains("2026-12-16 09:22 KST"));
+}
+
+#[test]
+fn shared_state_tools_parse_validate_policy_and_preflight() {
+    let defs = hubbot_tool_definitions();
+    let list_def = defs
+        .iter()
+        .find(|def| def.name == "list_shared_states")
+        .expect("list_shared_states def");
+    assert_eq!(list_def.parameters["required"], json!([]));
+    let record_def = defs
+        .iter()
+        .find(|def| def.name == "record_shared_state")
+        .expect("record_shared_state def");
+    assert_eq!(
+        record_def.parameters["required"],
+        json!(["topic", "summary"])
+    );
+
+    let parsed_list = parse_tool_call(
+        "list_shared_states",
+        &json!({
+            "active_only": false,
+            "status": "DECIDED",
+            "limit": 200
+        }),
+    )
+    .expect("parse list_shared_states");
+    assert_eq!(
+        parsed_list,
+        HubBotAction::ListSharedStates {
+            active_only: Some(false),
+            bot_id: None,
+            status: Some("decided".to_owned()),
+            topic: None,
+            needs_ceo_decision: None,
+            q: None,
+            limit: Some(50),
+        }
+    );
+    let clamped_low =
+        parse_tool_call("list_shared_states", &json!({"limit": 0})).expect("clamp low limit");
+    if let HubBotAction::ListSharedStates { limit, .. } = clamped_low {
+        assert_eq!(limit, Some(1));
+    } else {
+        panic!("expected ListSharedStates");
+    }
+
+    let peers = peers();
+    assert_eq!(
+        evaluate_action(&parsed_list, &peers, false, false, false, false),
+        DECISION_ALLOW
+    );
+    assert_eq!(
+        evaluate_action(&parsed_list, &peers, true, false, false, false),
+        DECISION_ALLOW
+    );
+    assert!(routine_tool_allowed("list_shared_states", false));
+    assert!(routine_tool_allowed("record_shared_state", false));
+
+    let bad_list_status = HubBotAction::ListSharedStates {
+        active_only: None,
+        bot_id: None,
+        status: Some("invalid".to_owned()),
+        topic: None,
+        needs_ceo_decision: None,
+        q: None,
+        limit: None,
+    };
+    assert_eq!(
+        evaluate_action(&bad_list_status, &peers, false, false, false, false),
+        DECISION_DENY
+    );
+
+    let valid_record = parse_tool_call(
+        "record_shared_state",
+        &json!({
+            "topic": "인프라 결정",
+            "summary": "A1 단독 배포 확정",
+            "next_action": "검증 실행",
+            "needs_ceo_decision": false
+        }),
+    )
+    .expect("parse record_shared_state");
+    assert_eq!(valid_record.primary_target(), None);
+    assert_eq!(
+        evaluate_action(&valid_record, &peers, false, false, false, false),
+        DECISION_ALLOW
+    );
+    assert_eq!(
+        evaluate_action(&valid_record, &peers, true, false, false, false),
+        DECISION_ALLOW
+    );
+
+    let invalid_cases = vec![
+        json!({"topic": "a".repeat(121), "summary": "ok"}),
+        json!({"topic": "ok", "summary": "b".repeat(601)}),
+        json!({"topic": "ok", "summary": "ok", "next_action": "c".repeat(241)}),
+        json!({"topic": "ok", "summary": "ok", "status": "bogus"}),
+        json!({"topic": "ok", "summary": "ok", "scheduled_at": "not-a-timestamp"}),
+        json!({"topic": "ok", "summary": "ok", "duration_min": 10}),
+        json!({"topic": "ok", "summary": "ok", "duration_min": 1441}),
+        json!({"topic": "ok", "summary": "ok", "schedule_id": 0}),
+        json!({"topic": "ok", "summary": "ok", "supersedes_id": -1}),
+        json!({"topic": "ok", "summary": "ok", "task_id": 0}),
+    ];
+    for case in invalid_cases {
+        let action = parse_tool_call("record_shared_state", &case).expect("parses shape");
+        assert_eq!(
+            evaluate_action(&action, &peers, false, false, false, false),
+            DECISION_DENY,
+            "expected deny for {case}"
+        );
+    }
+
+    let ctx = context();
+    let sched_missing_bot = parse_tool_call(
+        "record_shared_state",
+        &json!({
+            "topic": "배포",
+            "summary": "일정 연동",
+            "scheduled_at": "2026-12-16T10:00:00+09:00"
+        }),
+    )
+    .expect("parse missing bot");
+    assert!(action_preflight_error(&sched_missing_bot, &ctx, "human").is_some());
+
+    for bad_target in ["host-1", "human", "hubbot", "unknown-bot"] {
+        let sched_bad_bot = parse_tool_call(
+            "record_shared_state",
+            &json!({
+                "topic": "배포",
+                "summary": "일정 연동",
+                "bot_id": bad_target,
+                "scheduled_at": "2026-12-16T10:00:00+09:00"
+            }),
+        )
+        .expect("parse bad target bot");
+        assert!(
+            action_preflight_error(&sched_bad_bot, &ctx, "human").is_some(),
+            "expected preflight refusal for {bad_target}"
+        );
+    }
+
+    let sched_valid_bot = parse_tool_call(
+        "record_shared_state",
+        &json!({
+            "topic": "배포",
+            "summary": "일정 연동",
+            "bot_id": "헌터",
+            "scheduled_at": "2026-12-16T10:00:00+09:00"
+        }),
+    )
+    .expect("parse valid display_name bot");
+    assert!(action_preflight_error(&sched_valid_bot, &ctx, "human").is_none());
+
+    let sched_existing_id = parse_tool_call(
+        "record_shared_state",
+        &json!({
+            "topic": "배포",
+            "summary": "기존 일정 연동",
+            "schedule_id": 5,
+            "scheduled_at": "2026-12-16T10:00:00+09:00"
+        }),
+    )
+    .expect("parse existing schedule_id");
+    assert!(action_preflight_error(&sched_existing_id, &ctx, "human").is_none());
+}
+
+#[tokio::test]
+async fn executes_list_and_record_shared_states_with_default_status_and_bot_resolution() {
+    let (client, server) =
+        client_and_server(
+            |request| match (request.method.as_str(), request.path.as_str()) {
+                ("GET", path) if path.starts_with("/api/shared-states") => (
+                    200,
+                    json!({
+                        "states": [{"id": 1, "topic": "배포", "status": "decided"}],
+                        "count": 1
+                    }),
+                ),
+                ("POST", "/api/shared-states") => (
+                    201,
+                    json!({
+                        "state": {"id": 2, "topic": "배포", "status": "decided"},
+                        "superseded_count": 0
+                    }),
+                ),
+                _ => (404, json!({"ok": false})),
+            },
+        )
+        .await;
+    let ctx = context();
+
+    let list_res = execute_broker_action(
+        &HubBotAction::ListSharedStates {
+            active_only: None,
+            bot_id: Some("헌터".to_owned()),
+            status: Some("decided".to_owned()),
+            topic: Some("배포".to_owned()),
+            needs_ceo_decision: Some(true),
+            q: Some("v0.9".to_owned()),
+            limit: Some(120),
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(list_res.ok, "{}", list_res.message);
+
+    let record_default_status = execute_broker_action(
+        &HubBotAction::RecordSharedState {
+            topic: "배포".to_owned(),
+            summary: "v0.9.42 확정".to_owned(),
+            status: None,
+            next_action: Some("모니터링".to_owned()),
+            needs_ceo_decision: Some(false),
+            bot_id: Some("헌터".to_owned()),
+            schedule_id: None,
+            scheduled_at: None,
+            duration_min: None,
+            theme: None,
+            supersedes_id: None,
+            task_id: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(
+        record_default_status.ok,
+        "{}",
+        record_default_status.message
+    );
+
+    let blocked_host = execute_broker_action(
+        &HubBotAction::RecordSharedState {
+            topic: "배포".to_owned(),
+            summary: "호스트 일정 차단".to_owned(),
+            status: Some("in_progress".to_owned()),
+            next_action: None,
+            needs_ceo_decision: None,
+            bot_id: Some("host-1".to_owned()),
+            schedule_id: None,
+            scheduled_at: Some("2026-12-16T10:00:00+09:00".to_owned()),
+            duration_min: Some(30),
+            theme: None,
+            supersedes_id: None,
+            task_id: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(!blocked_host.ok);
+
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 2, "blocked host must not issue HTTP");
+    assert!(reqs[0].path.contains("active_only=1"), "{}", reqs[0].path);
+    assert!(reqs[0].path.contains("bot_id=bot-1"), "{}", reqs[0].path);
+    assert!(reqs[0].path.contains("status=decided"), "{}", reqs[0].path);
+    assert!(
+        reqs[0].path.contains("needs_ceo_decision=1"),
+        "{}",
+        reqs[0].path
+    );
+    assert!(reqs[0].path.contains("limit=50"), "{}", reqs[0].path);
+
+    let post_body: Value = serde_json::from_str(&reqs[1].body).expect("post body");
+    assert_eq!(post_body["status"], json!("decided"));
+    assert_eq!(post_body["bot_id"], json!("bot-1"));
+    assert_eq!(post_body["topic"], json!("배포"));
+    assert_eq!(post_body["summary"], json!("v0.9.42 확정"));
+    assert_eq!(post_body["next_action"], json!("모니터링"));
+}
+
+#[test]
+fn core_and_chat_tool_definitions_expose_exact_27_core_and_54_extended_surfaces() {
+    let core_defs = hubbot_core_tool_definitions();
+    assert_eq!(
+        core_defs.len(),
+        27,
+        "hubbot_core_tool_definitions must expose exactly 27 Core tools"
+    );
+    let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
+    let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
+        .iter()
+        .filter(|spec| spec.surface == ToolSurface::Core)
+        .map(|spec| spec.name)
+        .collect();
+    assert_eq!(
+        core_names, expected_registry_core_order,
+        "hubbot_core_tool_definitions must follow TOOL_REGISTRY order"
+    );
+
+    let core_set: StdHashSet<&str> = core_names.iter().copied().collect();
+    let expected_core_set: StdHashSet<&str> = [
+        // Inspection/Read & Local Brain (15)
+        "list_peers",
+        "list_rooms",
+        "read_room_messages",
+        "search_messages",
+        "list_tasks",
+        "list_bot_schedules",
+        "list_shared_states",
+        "list_pending_approvals",
+        "list_routines",
+        "list_memories",
+        "fleet_health_audit",
+        "ops_self_audit",
+        "diagnose_stuck_task",
+        "read_spill",
+        "todo_write",
+        // Outreach/Approval (4)
+        "ask_bot_status",
+        "send_message_to_bot",
+        "create_decision_card",
+        "decide_approval",
+        // Schedule/Ledger/Task/Memory mutations (8)
+        "upsert_bot_schedule",
+        "update_bot_schedule_status",
+        "delete_bot_schedule",
+        "record_shared_state",
+        "create_and_assign_task",
+        "update_task",
+        "upsert_dossier",
+        "save_shared_memory",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(core_set, expected_core_set, "Core tool set must match spec");
+    assert!(core_set.contains("todo_write"));
+
+    let chat_default = hubbot_chat_tool_definitions(false);
+    assert_eq!(chat_default.len(), 27);
+    let chat_default_set: StdHashSet<&str> =
+        chat_default.iter().map(|def| def.name.as_str()).collect();
+    for excluded in [
+        "plan_mission",
+        "launch_mission",
+        "register_host_agent",
+        "add_host_cli_bot",
+        "suppress_false_positive",
+    ] {
+        assert!(
+            !chat_default_set.contains(excluded),
+            "Extended-only tool `{excluded}` must be excluded when extended_tools=false"
+        );
+    }
+
+    let chat_extended = hubbot_chat_tool_definitions(true);
+    assert_eq!(chat_extended.len(), 54);
+    let chat_extended_set: StdHashSet<&str> =
+        chat_extended.iter().map(|def| def.name.as_str()).collect();
+    for extended in [
+        "plan_mission",
+        "launch_mission",
+        "register_host_agent",
+        "add_host_cli_bot",
+        "suppress_false_positive",
+    ] {
+        assert!(
+            chat_extended_set.contains(extended),
+            "Extended tool `{extended}` must be exposed when extended_tools=true"
+        );
+    }
+}
