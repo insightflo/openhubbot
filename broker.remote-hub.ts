@@ -54,11 +54,15 @@ import {
   type HubBotSettingStore,
 } from "./hubbot_auth";
 import {
+  HubBotEngine,
+  buildHubBotBackgroundWatchdogPrompt,
+  type HubBotHost,
+} from "./hubbot_engine";
+import {
   HUBBOT_DEFAULT_GUIDELINES,
   HUBBOT_ID,
   HUBBOT_NAME,
   HUBBOT_ROOM_ID,
-  HubBotEngine,
   buildDefaultOperatingGuidelinesPrompt,
   buildHubBotSnapshot,
   buildHubBotWelcomeMessage,
@@ -70,13 +74,12 @@ import {
   resolvePeerLabel,
   sanitizeHubBotVoiceReply,
   type HubBotFleetHealthAudit,
-  type HubBotHost,
   type HubBotMessageSearchHit,
   type HubBotPeerView,
   type HubBotRoomInfo,
   type HubBotRoomMessageView,
   type HubBotScheduleInfo,
-} from "./hubbot_engine";
+} from "./hubbot_shared.ts";
 import {
   HubBotOps,
   HubBotOpsError,
@@ -3062,6 +3065,29 @@ function hubBotHostPeerRejection(
 ensureHubBotRoutinesSchema(db);
 const hubBotRoutines = new HubBotRoutinesStore(db);
 
+function listHubBotPeers(): HubBotPeerView[] {
+  return buildHubBotPeerViews(dashboardPeers() as unknown as Array<Record<string, unknown>>);
+}
+
+function createHubBotMissionTask(input: { title: string; description: string; assignee_id: string; deferNotifications?: boolean }): {
+  task_id: number;
+  room_id: string;
+  flushNotifications?: () => void;
+} {
+  const result = handleCreateTask({
+    title: input.title,
+    description: hubBotOps.injectIntoText(input.description, resolveMemoryTargetPeer(input.assignee_id)),
+    assignees: [input.assignee_id],
+    status: "in_progress",
+    dispatch: true,
+    created_by: HUBBOT_ID,
+    from_id: HUBBOT_ID,
+    latest_update: "허브봇 미션 단계 실행",
+  }, HUBBOT_ID, { deferNotifications: input.deferNotifications === true });
+  const roomId = result.room?.id ?? result.task.room_id ?? `task:${result.task.id}`;
+  return { task_id: result.task.id, room_id: roomId, ...(result.flushNotifications ? { flushNotifications: result.flushNotifications } : {}) };
+}
+
 const hubBotHostObject: HubBotHost = {
   listSharedStates(filters?: Record<string, unknown>) {
     return listSharedStates(filters ?? {}).states;
@@ -3073,7 +3099,7 @@ const hubBotHostObject: HubBotHost = {
     return recordSharedState(input);
   },
   listPeers(): HubBotPeerView[] {
-    return buildHubBotPeerViews(dashboardPeers() as unknown as Array<Record<string, unknown>>);
+    return listHubBotPeers();
   },
   listTasks() {
     return listTasks(500).map((task) => ({
@@ -3956,18 +3982,7 @@ const hubBotHostObject: HubBotHost = {
     return { ok: true, message: hubBotEvolutionsMessage(evolutions), data: { evolutions } };
   },
   createMissionTask(input) {
-    const result = handleCreateTask({
-      title: input.title,
-      description: hubBotOps.injectIntoText(input.description, resolveMemoryTargetPeer(input.assignee_id)),
-      assignees: [input.assignee_id],
-      status: "in_progress",
-      dispatch: true,
-      created_by: HUBBOT_ID,
-      from_id: HUBBOT_ID,
-      latest_update: "허브봇 미션 단계 실행",
-    }, HUBBOT_ID, { deferNotifications: input.deferNotifications === true });
-    const roomId = result.room?.id ?? result.task.room_id ?? `task:${result.task.id}`;
-    return { task_id: result.task.id, room_id: roomId, ...(result.flushNotifications ? { flushNotifications: result.flushNotifications } : {}) };
+    return createHubBotMissionTask(input);
   },
 };
 const hubBotEngine = new HubBotEngine(hubBotHostObject);
@@ -4365,7 +4380,7 @@ const HUBBOT_WATCHDOG_STATE_KEY = "hubbot_watchdog_state_json";
 
 const hubBotOpsHost: HubBotOpsHost = {
   listPeers() {
-    return hubBotHostObject.listPeers();
+    return listHubBotPeers();
   },
   listTasks(): HubBotOpsTaskInfo[] {
     // One lightweight query: every room that currently holds an unanswered human
@@ -4524,7 +4539,7 @@ const hubBotOpsHost: HubBotOpsHost = {
     return deriveHubBotMode(loadHubBotConfig(hubBotSettingStore)) === "autonomous";
   },
   createMissionTask(input) {
-    return hubBotHostObject.createMissionTask(input);
+    return createHubBotMissionTask(input);
   },
 };
 
@@ -5155,6 +5170,47 @@ function recentHubBotHistory(limit = 24): Array<{ id: number; role: "assistant" 
   }));
 }
 
+type RustHubBotWatchdogTriageResponse = {
+  ok?: unknown;
+  silent?: unknown;
+  text?: unknown;
+  error?: unknown;
+};
+
+/**
+ * Rust-runtime background watchdog triage. This path is deliberately terminal:
+ * when the sidecar is silent, errors, or is unreachable the tick ends quietly
+ * instead of falling back into the Bun LLM engine.
+ */
+async function runRustHubBotWatchdogTriage(input: {
+  signals: Array<{ key: string; line: string }>;
+  briefingSummary?: string;
+  config: ReturnType<typeof loadHubBotConfig>;
+}): Promise<void> {
+  try {
+    const signals = (input.signals ?? [])
+      .map((signal) => ({ key: (signal?.key ?? "").trim(), line: (signal?.line ?? "").trim() }))
+      .filter((signal) => signal.line.length > 0);
+    if (!signals.length) return;
+    const prompt = buildHubBotBackgroundWatchdogPrompt(signals, input.briefingSummary);
+    const result = await callRustHubBot<RustHubBotWatchdogTriageResponse>("POST", "/internal/watchdog-triage", {
+      prompt,
+      trigger_text: prompt,
+      room_id: HUBBOT_ROOM_ID,
+      recent_messages: recentDirectHubBotMessages(12),
+      config: input.config,
+    }, { timeoutMs: hubBotRustTimeoutMs(90_000) });
+    if (!result.ok || result.status < 200 || result.status >= 300) return;
+    const data = result.data;
+    if (!data || data.ok !== true || data.silent === true) return;
+    const text = typeof data.text === "string" ? data.text.trim() : "";
+    if (!text) return;
+    hubBotOpsHost.postToHubChat(text);
+  } catch {
+    /* Fail-quiet: Rust watchdog triage never crashes or re-enters the Bun engine. */
+  }
+}
+
 async function handleHubBotRuntimeRoute(): Promise<Response> {
   const runtime = hubBotRuntime();
   let rustHealthy = false;
@@ -5281,7 +5337,7 @@ function recentDirectHubBotMessages(limit = HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSA
  * - Omits `null`/`""` optional string fields and clips `summary <= 80` chars.
  */
 function slimInternalContextPeers(): Array<Record<string, unknown>> {
-  const peers = hubBotHostObject.listPeers() as Array<
+  const peers = listHubBotPeers() as Array<
     HubBotPeerView & { last_seen?: string | number | null; activity_updated_at?: string | number | null }
   >;
   const optStringKeys = [
@@ -5603,7 +5659,7 @@ async function handleHubBotSelfAuditRoute(): Promise<Response> {
       ? probe.data
       : { ok: false, error: probe.ok ? `http_${probe.status}` : probe.error };
   }
-  const peers = hubBotHostObject.listPeers();
+  const peers = listHubBotPeers();
   const hostPeers = peers.filter((peer) => classifyHubBotPeerCategory(peer) === "host");
   const staleCutoffMs = Date.now() - Math.max(1, STALE_PEER_TIMEOUT_MS);
   const hostLabel = (peer: HubBotPeerView): string => peerLabel(peer) || peer.alias || peer.id;
@@ -5901,7 +5957,7 @@ function seedHubBotWelcome(): { ok: true; seeded: boolean; message: { id: number
     "SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY last_seen DESC LIMIT 1",
   ).get() as { id: string } | null;
   const target = human?.id ?? "dashboard";
-  const text = buildHubBotWelcomeMessage(hubBotHostObject.listPeers());
+  const text = buildHubBotWelcomeMessage(listHubBotPeers());
   const id = insertMessageRow(HUBBOT_ID, target, text, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
   markMessageDelivered(id);
   broadcastDashboardMessage(id);
@@ -6559,6 +6615,12 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
                 /* Best-effort: never surface a background failure to the HTTP caller. */
               })
               .finally(releaseTriage);
+          } else if (!manualInspect && hubBotRuntime() === "rust") {
+            void runRustHubBotWatchdogTriage({
+              signals: scan.fresh_alerts,
+              briefingSummary: scan.briefing.summary,
+              config,
+            }).finally(releaseTriage);
           } else {
             // Background tick — or manual inspection on the Bun runtime, where
             // `forceReport` guarantees a real report instead of [SILENT].
@@ -24267,7 +24329,7 @@ function runHubBotWatchdogTick(): void {
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     if (config.proactive_watchdog === false) return;
-    const external = hubBotHostObject.listPeers().filter(
+    const external = listHubBotPeers().filter(
       (peer) => peer.id !== HUBBOT_ID && (peer.role ?? "").toLowerCase() !== "human",
     );
     if (!external.length) return;
@@ -24291,15 +24353,24 @@ function runHubBotWatchdogTick(): void {
       hubBotOps.markWatchdogAlertsHandled(scan.fresh_alerts.map((alert) => alert.key));
       hubBotWatchdogLastBackgroundAt = now;
       hubBotWatchdogTriageInFlight = true;
-      void hubBotEngine.evaluateBackgroundWatchdog({
-        config,
-        signals: scan.fresh_alerts,
-        briefingSummary: scan.briefing.summary,
-      }).catch(() => {
-        /* Fail-quiet: a background tick never posts a mechanical fallback. */
-      }).finally(() => {
+      const releaseTriage = () => {
         hubBotWatchdogTriageInFlight = false;
-      });
+      };
+      if (hubBotRuntime() === "rust") {
+        void runRustHubBotWatchdogTriage({
+          signals: scan.fresh_alerts,
+          briefingSummary: scan.briefing.summary,
+          config,
+        }).finally(releaseTriage);
+      } else {
+        void hubBotEngine.evaluateBackgroundWatchdog({
+          config,
+          signals: scan.fresh_alerts,
+          briefingSummary: scan.briefing.summary,
+        }).catch(() => {
+          /* Fail-quiet: a background tick never posts a mechanical fallback. */
+        }).finally(releaseTriage);
+      }
       return;
     }
 

@@ -21,7 +21,7 @@ import {
   type HubBotPeerView,
   type HubBotTaskInfo,
   type HubBotDefaultGuideline,
-} from "./hubbot_engine";
+} from "./hubbot_shared.ts";
 
 // ---------------------------------------------------------------------------
 // Shared shapes

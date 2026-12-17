@@ -181,6 +181,8 @@ class MockRustHubBotServer:
         self.job_seq = 0
         self.turn_status = 200
         self.turn_payload: dict[str, Any] = {"ok": True, "text": "rust sidecar reply"}
+        self.watchdog_status = 200
+        self.watchdog_payload: dict[str, Any] = {"ok": True, "silent": True, "text": ""}
         self.routine_status = 200
         self.routine_payload: dict[str, Any] = {
             "ok": True,
@@ -261,6 +263,13 @@ class MockRustHubBotServer:
 
                 if parsed.path == "/internal/bot-report":
                     self._json(200, {"ok": True})
+                    return
+
+                if parsed.path == "/internal/watchdog-triage":
+                    with outer.lock:
+                        status = outer.watchdog_status
+                        payload = dict(outer.watchdog_payload)
+                    self._json(status, payload)
                     return
 
                 if parsed.path == "/internal/routine-run":
@@ -1243,6 +1252,144 @@ class ManualInspectionRegressionTests(HubBotRustProxyTestCase):
         self.assertIn("DevEco Code 배포 점검", joined)
         self.assertIn("Min", joined)
         self.assertIn("task:49", joined)
+
+
+class RustWatchdogTriageProxyTests(HubBotRustProxyTestCase):
+    """Non-force autonomous watchdog scans must use the Rust triage endpoint
+    without silently re-entering the Bun LLM watchdog path."""
+
+    def _triage_requests(self) -> list[dict[str, Any]]:
+        return self.rust.received("POST", "/internal/watchdog-triage")
+
+    def _create_stalled_task(self, bot_id: str) -> int:
+        status, payload = self.request(
+            "POST",
+            "/api/tasks",
+            {
+                "title": "Rust watchdog triage fixture",
+                "description": "non-force autonomous scan fixture",
+                "assignees": [bot_id],
+                "status": "in_progress",
+                "dispatch": False,
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        task_id = int(payload["task"]["id"])
+        self.sqlite_exec(
+            "UPDATE tasks SET updated_at = '2020-01-01T00:00:00.000Z' WHERE id = ?",
+            (task_id,),
+        )
+        return task_id
+
+    def _prepare_nonforce_fixture(self) -> tuple[MockLLMServer, int]:
+        self.create_peer("Owner", "human")
+        bot_id = self.create_peer("WatchBot")
+        mock = MockLLMServer()
+        self.use_mock_llm(mock)
+        task_id = self._create_stalled_task(bot_id)
+        return mock, task_id
+
+    def _post_nonforce_scan(self, task_id: int) -> dict[str, Any]:
+        status, scan = self.request(
+            "POST",
+            "/api/hubbot/watchdog/scan",
+            {"post_to_chat": True},
+        )
+        self.assertEqual(status, 200, scan)
+        self.assertTrue(scan["fresh_alerts"], scan)
+        self.assertIn(f"stalled:{task_id}", {alert["key"] for alert in scan["fresh_alerts"]})
+        self.assertTrue(scan["delegated_to_background"], scan)
+        return scan
+
+    def _trigger_nonforce_scan(self) -> tuple[MockLLMServer, int, dict[str, Any]]:
+        mock, task_id = self._prepare_nonforce_fixture()
+        baseline_count = len(self.messages())
+        scan = self._post_nonforce_scan(task_id)
+        return mock, baseline_count, scan
+
+    def _assert_triage_request_contract(self, request: dict[str, Any], scan: dict[str, Any]) -> None:
+        self.assertEqual(request["headers"].get("authorization"), f"Bearer {TOKEN}")
+        body = request["body"]
+        for key in ("prompt", "trigger_text", "room_id", "recent_messages", "config"):
+            self.assertIn(key, body)
+        first_line = str(scan["fresh_alerts"][0]["line"])
+        self.assertIn(first_line, str(body["prompt"]))
+        self.assertIn(first_line, str(body["trigger_text"]))
+        self.assertIn("[SILENT]", str(body["prompt"]))
+        self.assertEqual(body["room_id"], "direct:hubbot")
+        self.assertIsInstance(body["recent_messages"], list)
+        config = body.get("config")
+        self.assertIsInstance(config, dict)
+        self.assertEqual(config.get("provider"), "ollama")
+        self.assertEqual(config.get("model"), "mock-model")
+        self.assertEqual(config.get("api_key"), "sk-local-rust-proxy-test")
+
+    def test_nonforce_scan_routes_to_rust_and_silent_response_posts_nothing(self) -> None:
+        self.rust.watchdog_payload = {"ok": True, "silent": True, "text": ""}
+        mock, baseline_count, scan = self._trigger_nonforce_scan()
+
+        request = _wait_for(
+            lambda: self._triage_requests()[0] if self._triage_requests() else None,
+            timeout=10.0,
+            description="Rust /internal/watchdog-triage request",
+        )
+        self._assert_triage_request_contract(request, scan)
+        time.sleep(0.75)
+
+        self.assertEqual(len(self.messages()), baseline_count, self.messages())
+        self.assertFalse(mock.requests, "silent Rust watchdog triage fell back to the Bun LLM")
+
+    def test_nonforce_scan_posts_nonempty_rust_alert_to_hubbot_room(self) -> None:
+        self.rust.watchdog_payload = {"ok": True, "silent": False, "text": "Watchdog alert"}
+        mock, _baseline_count, scan = self._trigger_nonforce_scan()
+
+        request = _wait_for(
+            lambda: self._triage_requests()[0] if self._triage_requests() else None,
+            timeout=10.0,
+            description="Rust /internal/watchdog-triage request",
+        )
+        self._assert_triage_request_contract(request, scan)
+        message = _wait_for(
+            lambda: next(
+                (
+                    row
+                    for row in self.messages()
+                    if row.get("from_id") == "hubbot" and row.get("text") == "Watchdog alert"
+                ),
+                None,
+            ),
+            timeout=10.0,
+            description="HubBot watchdog alert post",
+        )
+        self.assertEqual(message["room_id"], "direct:hubbot")
+        self.assertFalse(mock.requests, "successful Rust watchdog triage fell back to the Bun LLM")
+
+    def test_nonforce_scan_rust_http_500_fails_quiet_without_bun_fallback(self) -> None:
+        self.rust.watchdog_status = 500
+        self.rust.watchdog_payload = {"ok": False, "silent": True, "text": "", "error": "forced rust failure"}
+        mock, baseline_count, _scan = self._trigger_nonforce_scan()
+
+        _wait_for(
+            lambda: self._triage_requests()[0] if self._triage_requests() else None,
+            timeout=10.0,
+            description="failed Rust /internal/watchdog-triage request",
+        )
+        time.sleep(0.75)
+
+        self.assertEqual(len(self.messages()), baseline_count, self.messages())
+        self.assertFalse(mock.requests, "HTTP 500 Rust watchdog triage fell back to the Bun LLM")
+
+    def test_nonforce_scan_unreachable_rust_fails_quiet_without_bun_fallback(self) -> None:
+        mock, task_id = self._prepare_nonforce_fixture()
+        baseline_count = len(self.messages())
+        self.rust.close()
+        self._post_nonforce_scan(task_id)
+
+        time.sleep(1.0)
+
+        self.assertTrue(self.broker.poll() is None, "broker crashed after Rust watchdog triage became unreachable")
+        self.assertEqual(len(self.messages()), baseline_count, self.messages())
+        self.assertFalse(mock.requests, "unreachable Rust watchdog triage fell back to the Bun LLM")
 
 
 class RustRoutineProxyTests(HubBotRustProxyTestCase):
