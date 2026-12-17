@@ -9,12 +9,14 @@ __pycache__
 .commandcode
 .herdr
 node_modules
+services/hubbot-rust/target
 tests
 assets/*
 !assets/pwa
 scripts/*
 !scripts/install.sh
 !scripts/install.ps1
+!scripts/docker-entrypoint.sh
 docs/*
 !docs/privacy.html
 *.log
