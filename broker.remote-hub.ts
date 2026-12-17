@@ -31,6 +31,7 @@ import {
 import { RequestValidationError, assertPublicHttpUrl, fetchOgPreview, inspectLinkSafety } from "./broker/link_preview";
 import { bearerTokenFromRequest, createTelephonyModule } from "./broker/telephony";
 import { createVoiceModule, utf8Bytes } from "./broker/voice";
+import { createInspectorModule, sanitizeTracePayload } from "./broker/inspector";
 import { isIPv6 } from "node:net";
 import { existsSync, mkdirSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join, posix, resolve } from "node:path";
@@ -198,6 +199,7 @@ interface SendMessageRequest {
   proactive?: boolean;
   voice_call?: boolean;
   from_pid?: number;
+  trace?: Record<string, unknown> | null;
 }
 
 interface PollMessagesRequest {
@@ -3114,12 +3116,13 @@ function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; m
   if (!text) throw new RequestValidationError("text must not be empty");
   const roomId = normalizeRoomId(body.room_id) ?? HUBBOT_ROOM_ID;
   const replyToId = normalizeReplyToId(body.reply_to_id);
+  const trace = optionalTraceRecord(body.trace);
   let toId = typeof body.to_id === "string" ? body.to_id.trim() : "";
   if (!toId) {
     const directTarget = roomId.startsWith("direct:") ? roomId.slice("direct:".length).trim() : "";
     toId = directTarget && directTarget !== HUBBOT_ID ? directTarget : resolvePrimaryHumanRecipient().id;
   }
-  const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId);
+  const id = insertMessageRow(HUBBOT_ID, toId, text, HUBBOT_NAME, "peer", [], roomId, replyToId, null, null, trace);
   markMessageDelivered(id);
   broadcastDashboardMessage(id);
   broadcastSnapshot();
@@ -3324,7 +3327,7 @@ async function processHubBotBotReport(input: {
   } catch { /* a relay failure must never break the bot's message path */ }
 }
 
-async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean }): Promise<void> {
+async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; trace?: Record<string, unknown> | null }): Promise<void> {
   // Only an explicit voice_call: true activates voice mode. Omitted (e.g. plain
   // text POST /api/messages from Web/Mobile) or false is ALWAYS normal text chat —
   // never the sticky 30-min hubBotVoiceCallUntil TTL, which previously
@@ -3336,7 +3339,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
     const config = loadHubBotConfig(hubBotSettingStore);
     const mode = deriveHubBotMode(config);
     if (hubBotRuntime() === "rust") {
-      const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown }>("POST", "/internal/turn", {
+      const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown; trace?: unknown }>("POST", "/internal/turn", {
         sender_id: input.senderId,
         text: input.text,
         message_id: input.userMessageId,
@@ -3357,6 +3360,10 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           // voiceCall === true) and we return — no Bun fallback for detached jobs.
           const sanitized = voiceCall ? sanitizeHubBotVoiceReply(text) : text;
           const replyText = (sanitized ?? "").trim() || text;
+          // The Rust engine's execution trace (when returned) is persisted with the
+          // reply so the Bot Inspector can render the turn's spans; a caller-supplied
+          // trace is the fallback when the sidecar reports none.
+          const replyTrace = optionalTraceRecord(data?.trace) ?? input.trace ?? undefined;
           const replyId = insertMessageRow(
             HUBBOT_ID,
             input.senderId,
@@ -3366,6 +3373,9 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             [],
             HUBBOT_ROOM_ID,
             input.userMessageId,
+            null,
+            null,
+            replyTrace,
           );
           markMessageDelivered(replyId);
           broadcastDashboardMessage(replyId);
@@ -4030,7 +4040,7 @@ async function runManualHubBotInspection(
   const combinedSignals = collectManualInspectionSignals(scan);
   const prompt = buildManualInspectionPrompt(scan);
   try {
-    const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown }>("POST", "/internal/turn", {
+    const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; trace?: unknown }>("POST", "/internal/turn", {
       sender_id: senderId,
       text: prompt,
       message_id: null,
@@ -4043,7 +4053,7 @@ async function runManualHubBotInspection(
       const data = rustResult.data;
       const reply = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
       if (reply) {
-        const replyId = insertMessageRow(HUBBOT_ID, senderId, reply, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null);
+        const replyId = insertMessageRow(HUBBOT_ID, senderId, reply, HUBBOT_NAME, "peer", [], HUBBOT_ROOM_ID, null, null, null, optionalTraceRecord(data?.trace));
         markMessageDelivered(replyId);
         broadcastDashboardMessage(replyId);
         broadcastSnapshot();
@@ -4556,6 +4566,11 @@ if (!hasColumn("messages", "replied_at")) {
 }
 if (!hasColumn("messages", "unanswered_cleared_at")) {
   db.run("ALTER TABLE messages ADD COLUMN unanswered_cleared_at TEXT");
+}
+// Standard message execution trace (additive, nullable): JSON produced exclusively by
+// insertMessageRow after sanitizeTracePayload validation, surfaced as `trace` on reads.
+if (!hasColumn("messages", "trace_json")) {
+  db.run("ALTER TABLE messages ADD COLUMN trace_json TEXT");
 }
 const unansweredIdxRow = db.query(
   "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = 'idx_messages_unanswered'",
@@ -6307,17 +6322,18 @@ function deliverObjectThreadMessagePlan(input: {
   attachments: AttachmentRef[];
   roomId: string | null;
   replyToId: number | null;
+  trace?: Record<string, unknown> | null;
 }): { mode: "note"; messageId: number; targetId: string } | { mode: "send"; sent: { id: number; to_id: string; to_alias: string | null }[] } {
   if (input.plan.mode === "note") {
     const targetId = input.plan.targetId;
-    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId);
+    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId, null, null, input.trace ?? undefined);
     notifyMessage(targetId, messageId);
     return { mode: "note", messageId, targetId };
   }
   const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
   for (const targetId of input.plan.targetIds) {
     const targetPeer = targetId === "dashboard" ? null : getPeer(targetId);
-    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId);
+    const messageId = insertMessageRow(input.fromId, targetId, input.text, input.fromAlias, input.fromKind, input.attachments, input.roomId, input.replyToId, null, null, input.trace ?? undefined);
     notifyMessage(targetId, messageId);
     sent.push({ id: messageId, to_id: targetId, to_alias: targetPeer?.alias ?? (targetId === "dashboard" ? "Dashboard" : null) });
   }
@@ -11693,8 +11709,8 @@ const selectPeersByGitRoot = db.prepare(`
 `);
 
 const insertMessage = db.prepare(`
-  INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id, unanswered_cleared_at)
-  VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+  INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id, unanswered_cleared_at, trace_json)
+  VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
 `);
 
 const insertSettledMessage = db.prepare(`
@@ -11835,14 +11851,18 @@ type MessageRow = Message & {
   reply_to_from_id?: string | null;
   reply_to_alias?: string | null;
   reply_to_text?: string | null;
+  trace_json?: string | null;
 };
 
 // Every message payload the broker hands out carries `attachments` as a parsed array.
-type MessageWithAttachments = Omit<MessageRow, "attachments" | "room_name" | "task_id" | "task_title"> & {
+// `trace_json` never leaks raw: it is destructured out in toMessage and exposed only
+// as a parsed `trace` object when non-empty (key omitted otherwise).
+type MessageWithAttachments = Omit<MessageRow, "attachments" | "room_name" | "task_id" | "task_title" | "trace_json"> & {
   attachments: AttachmentRef[];
   room_name?: string;
   task_id?: number;
   task_title?: string;
+  trace?: Record<string, unknown>;
 };
 
 function parseAttachments(json: string | null | undefined): AttachmentRef[] {
@@ -11877,8 +11897,29 @@ function normalizeLiteralNewlines(raw: string): string {
   return parts.join("");
 }
 
+/** Parses the stored `messages.trace_json` into a public `trace` object (null when absent/empty/invalid). */
+function parseStoredTrace(raw: string | null | undefined): Record<string, unknown> | null {
+  if (typeof raw !== "string" || !raw.trim()) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    return Object.keys(record).length > 0 ? record : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Narrows an untyped request-body `trace` into an optional record for insertMessageRow. */
+function optionalTraceRecord(raw: unknown): Record<string, unknown> | undefined {
+  return raw !== null && typeof raw === "object" && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : undefined;
+}
+
 function toMessage(row: MessageRow): MessageWithAttachments {
-  const { attachments, text, room_name, task_id, task_title, ...rest } = row;
+  // `trace_json` MUST be destructured out before `...rest` so `SELECT m.*` rows never leak it.
+  const { attachments, text, room_name, task_id, task_title, trace_json, ...rest } = row;
   const out: MessageWithAttachments = {
     ...rest,
     text: normalizeLiteralNewlines(text),
@@ -11894,18 +11935,25 @@ function toMessage(row: MessageRow): MessageWithAttachments {
   if (typeof task_title === "string" && task_title.trim() !== "") {
     out.task_title = task_title;
   }
+  const trace = parseStoredTrace(trace_json);
+  if (trace) out.trace = trace;
   return out;
 }
 
 function insertMessageRow(fromId: string, toId: string, text: string, fromAlias: string | null,
   fromKind: string, attachments: AttachmentRef[], roomId: string | null = null,
   replyToId: number | null = null, unansweredClearedAt: string | null = null,
-  provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null } | null = null): number {
+  provenance: { reply_to_inferred?: number | null; reply_to_suppressed?: number | null; source_room_id?: string | null } | null = null,
+  trace?: Record<string, unknown> | null): number {
   const normalizedText = normalizeLiteralNewlines(text);
   const now = new Date().toISOString();
+  // Every write path funnels traces through the shared sanitizer (32 KiB cap,
+  // span caps, KPI allow-list) before persistence; invalid traces store NULL.
+  const sanitizedTrace = trace ? sanitizeTracePayload(trace) : null;
+  const traceJson = sanitizedTrace ? JSON.stringify(sanitizedTrace) : null;
   const messageId = db.transaction(() => {
     const inserted = insertMessage.run(fromId, toId, normalizedText, now, fromAlias, fromKind,
-      attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt);
+      attachments.length ? JSON.stringify(attachments) : null, roomId, replyToId, unansweredClearedAt, traceJson);
     const insertedMessageId = Number(inserted.lastInsertRowid);
     if (provenance) {
       db.run(
@@ -14087,15 +14135,16 @@ function handleSendMessage(
     const attachments = resolveAttachmentIds(body.attachments);
     const fromAlias = sender?.alias ?? (body.from_id === "dashboard" ? "Dashboard" : null);
     const fromKind = sender ? "peer" : "system";
+    const trace = body.trace ?? undefined;
     if (objectPlan.mode === "note") {
-      const messageId = insertMessageRow(body.from_id, objectPlan.targetId, body.text, fromAlias, fromKind, attachments, hubBotRoomCandidate, replyToId);
+      const messageId = insertMessageRow(body.from_id, objectPlan.targetId, body.text, fromAlias, fromKind, attachments, hubBotRoomCandidate, replyToId, null, null, trace);
       notifyMessage(objectPlan.targetId, messageId);
       return { ok: true, message_id: messageId, to_id: objectPlan.targetId, room_id: hubBotRoomCandidate, accepted_as: "object_note" };
     }
     const targetId = objectPlan.targetIds[0];
     if (!targetId) return { ok: false, error: "object_thread_target_unavailable" };
     const target = targetId === "dashboard" ? null : getPeer(targetId);
-    const messageId = insertMessageRow(body.from_id, targetId, body.text, fromAlias, fromKind, attachments, hubBotRoomCandidate, replyToId);
+    const messageId = insertMessageRow(body.from_id, targetId, body.text, fromAlias, fromKind, attachments, hubBotRoomCandidate, replyToId, null, null, trace);
     notifyMessage(targetId, messageId);
     return { ok: true, message_id: messageId, to_id: targetId, to_alias: target?.alias ?? (targetId === "dashboard" ? "Dashboard" : null), room_id: hubBotRoomCandidate };
   }
@@ -14279,7 +14328,7 @@ function handleSendMessage(
   }
   assertPeerRoomParticipant(roomId, body.from_id, sender);
   const id = insertMessageRow(body.from_id, target.id, body.text, sender?.alias ?? null,
-    sender ? "peer" : "system", attachments, roomId, replyToId);
+    sender ? "peer" : "system", attachments, roomId, replyToId, null, null, body.trace ?? undefined);
   // A bot posting into a not-yet-registered `grp:*` room registers it on the fly so
   // the new group is immediately visible in the app and web dashboard.
   if (roomId && roomId.startsWith("grp:")) {
@@ -15146,7 +15195,7 @@ function dashboardPeers() {
 }
 
 const messageProjection = `SELECT m.id, m.from_id, m.from_alias, m.from_kind,
-  m.to_id, p.alias AS to_alias, m.text, m.sent_at, m.delivered, m.replied_at, m.unanswered_cleared_at, m.attachments, m.room_id,
+  m.to_id, p.alias AS to_alias, m.text, m.sent_at, m.delivered, m.replied_at, m.unanswered_cleared_at, m.trace_json, m.attachments, m.room_id,
   m.reply_to_id, r.from_id AS reply_to_from_id, COALESCE(rp.alias, r.from_alias) AS reply_to_alias,
   SUBSTR(r.text, 1, 200) AS reply_to_text,
   ${messageRoomMetaCols}
@@ -18906,6 +18955,16 @@ const telephony = createTelephonyModule({
   voiceOwnerScope: voice.voiceOwnerScope,
   utf8Bytes,
 });
+// Bot Inspector subsystem (broker/inspector.ts): the read-only per-bot
+// inspector behind GET /api/peers/:id/inspector, created with this broker's
+// runtime deps injected, keeping the module decoupled from broker internals.
+const inspector = createInspectorModule({
+  db,
+  getPeer,
+  resolvePeer,
+  hubBotRuntime,
+  callRustHubBot,
+});
 const SERVICE_WORKER_JS = `const SHELL_CACHE = "peers-bridge-shell-v2";
 const SHELL_URLS = [
   "/dashboard",
@@ -19466,6 +19525,12 @@ async function route(req: Request, url: URL): Promise<Response> {
         const parsedBefore = rawBefore !== null && rawBefore.trim() !== "" ? Number(rawBefore) : null;
         const beforeId = parsedBefore !== null && Number.isInteger(parsedBefore) && parsedBefore > 0 ? parsedBefore : null;
         return queryRoomMessagesResponse(decodedRoom, limit, beforeId);
+      }
+      // Read-only Bot Inspector ("hubbot" or any registered peer id/alias). The
+      // global bearer-token gate above already protects this endpoint.
+      const inspectorRoute = /^\/api\/peers\/([^/]+)\/inspector$/.exec(path);
+      if (inspectorRoute) {
+        return await inspector.handleInspectorRequest(decodeURIComponent(inspectorRoute[1]));
       }
       switch (path) {
         case "/api/peers":
@@ -20118,6 +20183,7 @@ async function route(req: Request, url: URL): Promise<Response> {
           }
           const attachments = resolveAttachmentIds(body.attachments);
           const requestedRoomId = normalizeRoomId(body.room_id);
+          const bodyTrace = optionalTraceRecord(body.trace);
           let roomId = requestedRoomId;
           const replyToId = normalizeReplyToId(body.reply_to_id);
           const objectSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
@@ -20134,7 +20200,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             const objectText = normalizeLiteralNewlines(body.text);
             if (objectPlan.mode === "note") {
               const noteTarget = objectPlan.targetId;
-              const noteId = insertMessageRow(fromId, noteTarget, objectText, fromAlias, fromKind, attachments, roomId, replyToId);
+              const noteId = insertMessageRow(fromId, noteTarget, objectText, fromAlias, fromKind, attachments, roomId, replyToId, null, null, bodyTrace);
               notifyMessage(noteTarget, noteId);
               return Response.json({
                 ok: true,
@@ -20151,7 +20217,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
             for (const targetId of objectPlan.targetIds) {
               const targetPeer = targetId === "dashboard" ? null : getPeer(targetId);
-              const objectMessageId = insertMessageRow(fromId, targetId, objectText, fromAlias, fromKind, attachments, roomId, replyToId);
+              const objectMessageId = insertMessageRow(fromId, targetId, objectText, fromAlias, fromKind, attachments, roomId, replyToId, null, null, bodyTrace);
               notifyMessage(targetId, objectMessageId);
               sent.push({ id: objectMessageId, to_id: targetId, to_alias: targetPeer?.alias ?? (targetId === "dashboard" ? "Dashboard" : null) });
             }
@@ -20255,7 +20321,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               const outgoingText = fromId === HUBBOT_ID
                 ? hubBotOps.injectIntoText(body.text, memoryTargetPeer)
                 : body.text;
-              const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, targetRoomId, targetReplyToId);
+              const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, targetRoomId, targetReplyToId, null, null, bodyTrace);
               notifyMessage(target.id, id);
               sent.push({
                 id,
@@ -20317,6 +20383,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                 attachments,
                 roomId,
                 replyToId,
+                trace: bodyTrace,
               });
               if (delivered.mode === "note") {
                 return Response.json({
@@ -20417,7 +20484,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             ? resolveMemoryTargetPeer(target.id)
             : null;
           const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text, memoryTargetPeer) : body.text;
-          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId);
+          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId, null, null, bodyTrace);
           // Mirror a settled summary back into the source room so the human sees
           // that the report arrived in `task:N` (they may have that room hidden).
           const mirrorTaskId = parseTaskRoomId(effectiveRoomId);
