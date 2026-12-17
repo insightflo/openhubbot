@@ -1220,8 +1220,8 @@ class _HomeShellState extends State<HomeShell> {
             title: Semantics(
               button: true,
               label: s.t(
-                '허브 전환: ${hub?.name ?? 'peers-bridge'}',
-                'Switch hub: ${hub?.name ?? 'peers-bridge'}',
+                '허브 전환: ${hub?.name ?? 'OpenHubBot'}',
+                'Switch hub: ${hub?.name ?? 'OpenHubBot'}',
               ),
               child: Tooltip(
                 message: s.t('허브 빠른 전환', 'Quick switch hub'),
@@ -1268,7 +1268,7 @@ class _HomeShellState extends State<HomeShell> {
                               const SizedBox(width: 7),
                               Flexible(
                                 child: Text(
-                                  hub?.name ?? 'peers-bridge',
+                                  hub?.name ?? 'OpenHubBot',
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: (titleBase ?? const TextStyle())
@@ -1757,8 +1757,8 @@ class _GithubStarBanner extends StatelessWidget {
               Expanded(
                 child: Text(
                   s.t(
-                    'peers-bridge가 도움이 되셨나요? GitHub Star로 응원해 주세요!',
-                    'Finding peers-bridge helpful? Support us with a GitHub Star!',
+                    'OpenHubBot이 도움이 되셨나요? GitHub Star로 응원해 주세요!',
+                    'Finding OpenHubBot helpful? Support us with a GitHub Star!',
                   ),
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,

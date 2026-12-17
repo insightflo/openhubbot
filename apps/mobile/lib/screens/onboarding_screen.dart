@@ -651,7 +651,7 @@ class _OnboardingScreenState extends State<OnboardingScreen>
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       const Text(
-                        'peers-bridge',
+                        'OpenHubBot',
                         style: TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.w700,

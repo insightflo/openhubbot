@@ -128,7 +128,7 @@ class _PeersBridgeAppState extends State<PeersBridgeApp>
       listenable: controller,
       builder: (context, _) {
         return MaterialApp(
-          title: 'peers-bridge',
+          title: 'OpenHubBot',
           debugShowCheckedModeBanner: false,
           themeMode: controller.themeMode,
           theme: _lightTheme,
