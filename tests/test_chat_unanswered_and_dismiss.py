@@ -833,7 +833,10 @@ function setupExpression(theme) {
       return acts;
     }
     function reactRow(rowKey) {
-      const rr = makeEl('div', 'kt-react-row');
+      // Fixture models the row in its visible state: the default (un-reacted)
+      // quick-reaction row is hidden by CSS (CEO feedback) and only renders
+      // once a reaction is active (has-active-reactions).
+      const rr = makeEl('div', 'kt-react-row has-active-reactions');
       rr.setAttribute('role', 'group');
       rr.setAttribute('aria-label', '빠른 반응');
       REACTIONS.forEach((emoji, idx) => {

@@ -488,7 +488,7 @@ function applyTtsBtnState(btn, state) {
  btn.classList.toggle('tts-loading', isLoading);
  btn.classList.toggle('tts-playing', isPlaying);
  btn.setAttribute('aria-pressed', String(isLoading || isPlaying));
- btn.textContent = isLoading ? '⏳' : (isPlaying ? '⏹' : '🔊');
+ setSpeakBtnIcon(btn, isLoading ? 'loading' : (isPlaying ? 'playing' : 'idle'));
  btn.title = isPlaying
   ? t('음성 재생 중지', 'Stop reading aloud')
   : (isLoading
