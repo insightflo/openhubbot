@@ -8,6 +8,7 @@ import tempfile
 import time
 import unittest
 import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
@@ -132,6 +133,24 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
     def _canonical_peer_room(self, a: str, b: str) -> str:
         lo, hi = sorted((a, b))
         return f"peer:{lo}:{hi}"
+
+    def _mcp_tool(self, peer_id: str, request_id: int, name: str, arguments: dict) -> dict:
+        status, res = self._req(
+            "POST",
+            f"/mcp?peer={urllib.parse.quote(peer_id)}",
+            {
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            },
+            expected=200,
+        )
+        self.assertEqual(status, 200)
+        result = res["result"]
+        payload = json.loads(result["content"][0]["text"])
+        self.assertFalse(result.get("isError"), payload)
+        return payload
 
     # ------------------------------------------------------------------
     # 1. Approval Room Preservation & Decide Identity Guards
@@ -831,6 +850,420 @@ class RoutingAndIdentityGuardsTests(unittest.TestCase):
         self.assertEqual(by_id[grp_tid]["status"], "in_progress")
         self.assertEqual(by_id[topic_tid]["latest_message_id"], topic_latest)
         self.assertNotEqual(by_id[topic_tid]["status"], "review")
+
+    # ------------------------------------------------------------------
+    # 5. Bot-to-Bot `direct:` Room Canonicalization Guard
+    # ------------------------------------------------------------------
+
+    def test_bot_to_bot_api_messages_direct_room_canonicalizes_to_peer_and_drops_cross_room_reply(self) -> None:
+        direct_b = f"direct:{self.bot_b}"
+        direct_a = f"direct:{self.bot_a}"
+        peer_ab = self._canonical_peer_room(self.bot_a, self.bot_b)
+
+        # Seed a legitimate Human -> Bot B message in direct:<bot_b>
+        _, seed = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.human,
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "text": "대표님-그록 1:1 시드 메시지",
+                "auto_task": False,
+            },
+            expected=201,
+        )
+        seed_id = seed["id"]
+
+        # Incident #6302 repro: Bot A posts to Bot B with room_id="direct:<bot_b>" and cross-room reply_to_id
+        _, sent = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "reply_to_id": seed_id,
+                "text": "헌터->그록 direct 오염 시도 #6302",
+            },
+            expected=201,
+        )
+        self.assertEqual(sent["room_id"], peer_ab)
+        self.assertIsNone(sent["reply_to_id"])
+        row = self._message_by_id(sent["id"])
+        self.assertEqual(row["room_id"], peer_ab)
+        self.assertIsNone(row["reply_to_id"])
+
+        # Bot A -> Bot B with sender's own direct:<bot_a> also canonicalizes to peer:<sorted(A,B)>
+        _, sent_own = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_id": self.bot_b,
+                "room_id": direct_a,
+                "text": "헌터->그록 자기 direct방 지정 시도",
+            },
+            expected=201,
+        )
+        self.assertEqual(sent_own["room_id"], peer_ab)
+        self.assertEqual(self._message_by_id(sent_own["id"])["room_id"], peer_ab)
+
+        # Bot A -> Bot B with omitted room_id auto-canonicalizes to peer:<sorted(A,B)>,
+        # and preserves reply_to_id when parent is already in peer:<sorted(A,B)>
+        _, sent_omitted = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_id": self.bot_b,
+                "reply_to_id": sent["id"],
+                "text": "헌터->그록 room_id 생략 후속 답장",
+            },
+            expected=201,
+        )
+        self.assertEqual(sent_omitted["room_id"], peer_ab)
+        self.assertEqual(sent_omitted["reply_to_id"], sent["id"])
+        row_omitted = self._message_by_id(sent_omitted["id"])
+        self.assertEqual(row_omitted["room_id"], peer_ab)
+        self.assertEqual(row_omitted["reply_to_id"], sent["id"])
+
+        # direct:<bot_b> contains ONLY the original Human -> Bot B seed (0 leaked bot-to-bot rows)
+        direct_b_msgs = [m for m in self._messages() if m["room_id"] == direct_b]
+        self.assertEqual([m["id"] for m in direct_b_msgs], [seed_id])
+        # direct:<bot_a> has 0 leaked rows
+        self.assertEqual([m for m in self._messages() if m["room_id"] == direct_a], [])
+
+    def test_bot_to_bot_api_messages_to_ids_canonicalizes_direct_and_omitted_room(self) -> None:
+        direct_b = f"direct:{self.bot_b}"
+        direct_c = f"direct:{self.bot_c}"
+        peer_ab = self._canonical_peer_room(self.bot_a, self.bot_b)
+        peer_ac = self._canonical_peer_room(self.bot_a, self.bot_c)
+
+        _, seed = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.human,
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "text": "대표님 시드 (to_ids 검증)",
+                "auto_task": False,
+            },
+            expected=201,
+        )
+
+        # Single-target to_ids with explicit direct:<bot_b> + cross-room reply_to_id
+        _, batch1 = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_ids": [self.bot_b],
+                "room_id": direct_b,
+                "reply_to_id": seed["id"],
+                "text": "to_ids 단건 direct 오염 시도",
+            },
+            expected=201,
+        )
+        self.assertEqual(batch1["count"], 1)
+        self.assertEqual(batch1["room_id"], peer_ab)
+        self.assertIsNone(batch1["reply_to_id"])
+        row1 = self._message_by_id(batch1["sent"][0]["id"])
+        self.assertEqual(row1["room_id"], peer_ab)
+        self.assertIsNone(row1["reply_to_id"])
+
+        # Single-target to_ids with omitted room_id
+        _, batch2 = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_ids": [self.bot_b],
+                "text": "to_ids 단건 room_id 생략",
+            },
+            expected=201,
+        )
+        self.assertEqual(batch2["count"], 1)
+        self.assertEqual(batch2["room_id"], peer_ab)
+        self.assertEqual(self._message_by_id(batch2["sent"][0]["id"])["room_id"], peer_ab)
+
+        # Multi-target to_ids with direct:<bot_b> canonicalizes each target to its own peer room
+        _, batch3 = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_ids": [self.bot_b, self.bot_c],
+                "room_id": direct_b,
+                "text": "to_ids 다건 direct 오염 시도",
+            },
+            expected=201,
+        )
+        self.assertEqual(batch3["count"], 2)
+        sent_rooms = {item["to_id"]: self._message_by_id(item["id"])["room_id"] for item in batch3["sent"]}
+        self.assertEqual(sent_rooms, {self.bot_b: peer_ab, self.bot_c: peer_ac})
+
+        # Verify 0 leaked rows in direct:<bot_b> and direct:<bot_c>
+        self.assertEqual([m["id"] for m in self._messages() if m["room_id"] == direct_b], [seed["id"]])
+        self.assertEqual([m for m in self._messages() if m["room_id"] == direct_c], [])
+
+    def test_bot_to_bot_send_message_proactive_and_mcp_paths_canonicalize_direct_room(self) -> None:
+        direct_b = f"direct:{self.bot_b}"
+        peer_ab = self._canonical_peer_room(self.bot_a, self.bot_b)
+
+        # Seed a Bot B -> Human reply inside direct:<bot_b>
+        self._req(
+            "POST",
+            "/send-message",
+            {
+                "from_id": self.bot_b,
+                "to_id": self.human,
+                "room_id": direct_b,
+                "text": "그록->대표님 1:1 보고",
+            },
+            expected=200,
+        )
+        bot_b_human_msg = next(m for m in self._messages() if m["text"] == "그록->대표님 1:1 보고")
+        self.assertEqual(bot_b_human_msg["room_id"], direct_b)
+
+        # 1) POST /send-message with direct:<bot_b> + cross-room reply_to_id
+        self._req(
+            "POST",
+            "/send-message",
+            {
+                "from_id": self.bot_a,
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "reply_to_id": bot_b_human_msg["id"],
+                "text": "send-message direct 오염 시도",
+            },
+            expected=200,
+        )
+        sm_row = next(m for m in self._messages() if m["text"] == "send-message direct 오염 시도")
+        self.assertEqual(sm_row["room_id"], peer_ab)
+        self.assertIsNone(sm_row["reply_to_id"])
+
+        # 2) POST /api/proactive with direct:<bot_b>
+        _, pro_res = self._req(
+            "POST",
+            "/api/proactive",
+            {
+                "from_id": self.bot_a,
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "text": "proactive direct 오염 시도",
+            },
+            expected=200,
+        )
+        self.assertEqual(pro_res["room_id"], peer_ab)
+        self.assertEqual(self._message_by_id(pro_res["message_id"])["room_id"], peer_ab)
+
+        # 3) MCP send_message with direct:<bot_b>
+        self._mcp_tool(
+            self.bot_a,
+            101,
+            "send_message",
+            {
+                "to": self.bot_b,
+                "room_id": direct_b,
+                "text": "mcp send_message direct 오염 시도",
+            },
+        )
+        mcp_send_row = next(m for m in self._messages() if m["text"] == "mcp send_message direct 오염 시도")
+        self.assertEqual(mcp_send_row["room_id"], peer_ab)
+
+        # 4) MCP reply_message replying to Bot B's direct:<bot_b> message
+        self._mcp_tool(
+            self.bot_a,
+            102,
+            "reply_message",
+            {
+                "message_id": bot_b_human_msg["id"],
+                "text": "mcp reply_message direct 오염 시도",
+            },
+        )
+        mcp_reply_row = next(m for m in self._messages() if m["text"] == "mcp reply_message direct 오염 시도")
+        self.assertEqual(mcp_reply_row["room_id"], peer_ab)
+        self.assertIsNone(mcp_reply_row["reply_to_id"])
+
+        # direct:<bot_b> still contains ONLY Bot B's original message to Human
+        direct_b_msgs = [m for m in self._messages() if m["room_id"] == direct_b]
+        self.assertEqual([m["id"] for m in direct_b_msgs], [bot_b_human_msg["id"]])
+
+    def test_direct_room_canonicalization_exempt_paths_stay_intact(self) -> None:
+        direct_a = f"direct:{self.bot_a}"
+        direct_b = f"direct:{self.bot_b}"
+
+        # 1) Human -> Bot B in direct:<bot_b>
+        _, h_to_b = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.human,
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "text": "대표님->그록 정상 direct",
+                "auto_task": False,
+            },
+            expected=201,
+        )
+        self.assertEqual(h_to_b["room_id"], direct_b)
+        self.assertEqual(self._message_by_id(h_to_b["id"])["room_id"], direct_b)
+
+        # 2) Dashboard (system, omitted from_id) -> Bot B in direct:<bot_b>
+        _, dash_to_b = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "text": "대시보드->그록 정상 direct",
+                "auto_task": False,
+            },
+            expected=201,
+        )
+        self.assertEqual(dash_to_b["room_id"], direct_b)
+        self.assertEqual(self._message_by_id(dash_to_b["id"])["room_id"], direct_b)
+
+        # 3) HubBot -> Bot B in direct:<bot_b> (explicit and omitted room_id)
+        _, hub_to_b = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": "hubbot",
+                "to_id": self.bot_b,
+                "room_id": direct_b,
+                "text": "허브봇->그록 정상 direct",
+            },
+            expected=201,
+        )
+        self.assertEqual(hub_to_b["room_id"], direct_b)
+        self.assertEqual(self._message_by_id(hub_to_b["id"])["room_id"], direct_b)
+
+        _, hub_to_b_default = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": "hubbot",
+                "to_id": self.bot_b,
+                "text": "허브봇->그록 기본 direct",
+            },
+            expected=201,
+        )
+        self.assertEqual(hub_to_b_default["room_id"], direct_b)
+        self.assertEqual(self._message_by_id(hub_to_b_default["id"])["room_id"], direct_b)
+
+        # 4) Bot A -> Human in direct:<bot_a> via /api/messages and /send-message
+        _, a_to_h_api = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_id": self.human,
+                "room_id": direct_a,
+                "text": "헌터->대표님 API direct",
+            },
+            expected=201,
+        )
+        self.assertEqual(a_to_h_api["room_id"], direct_a)
+        self.assertEqual(self._message_by_id(a_to_h_api["id"])["room_id"], direct_a)
+
+        self._req(
+            "POST",
+            "/send-message",
+            {
+                "from_id": self.bot_a,
+                "to_id": self.human,
+                "room_id": direct_a,
+                "text": "헌터->대표님 send-message direct",
+            },
+            expected=200,
+        )
+        a_to_h_sm = next(m for m in self._messages() if m["text"] == "헌터->대표님 send-message direct")
+        self.assertEqual(a_to_h_sm["room_id"], direct_a)
+
+        # 5) Bot A -> HubBot in direct:hubbot (handled by HubBot report path, never peer:-canonicalized)
+        _, a_to_hub = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": self.bot_a,
+                "to_id": "hubbot",
+                "room_id": "direct:hubbot",
+                "text": "헌터->허브봇 정상 보고",
+            },
+            expected=201,
+        )
+        self.assertEqual(a_to_hub["to_id"], "hubbot")
+        self.assertEqual(a_to_hub["room_id"], "direct:hubbot")
+        hub_row = self._message_by_id(a_to_hub["id"])
+        self.assertEqual(hub_row["to_id"], "hubbot")
+        self.assertEqual(hub_row["room_id"], direct_a)
+        self.assertFalse(str(hub_row["room_id"]).startswith("peer:"))
+
+        _, a_to_hub_sm = self._req(
+            "POST",
+            "/send-message",
+            {
+                "from_id": self.bot_a,
+                "to_id": "hubbot",
+                "room_id": "direct:hubbot",
+                "text": "헌터->허브봇 send-message 보고",
+            },
+            expected=200,
+        )
+        self.assertTrue(a_to_hub_sm["ok"])
+        self.assertEqual(a_to_hub_sm["to_id"], "hubbot")
+        self.assertEqual(a_to_hub_sm["room_id"], "direct:hubbot")
+        hub_sm_row = self._message_by_id(a_to_hub_sm["message_id"])
+        self.assertEqual(hub_sm_row["room_id"], direct_a)
+        self.assertFalse(str(hub_sm_row["room_id"]).startswith("peer:"))
+
+        # 6) Bot A -> Bot B in grp:*, task:*, and all (single, to_ids, and /send-message)
+        for exempt_room in ("grp:ops-sync", "task:42", "all"):
+            _, r_api = self._req(
+                "POST",
+                "/api/messages",
+                {
+                    "from_id": self.bot_a,
+                    "to_id": self.bot_b,
+                    "room_id": exempt_room,
+                    "text": f"헌터->그록 API {exempt_room}",
+                },
+                expected=201,
+            )
+            self.assertEqual(r_api["room_id"], exempt_room)
+            self.assertEqual(self._message_by_id(r_api["id"])["room_id"], exempt_room)
+
+            _, r_batch = self._req(
+                "POST",
+                "/api/messages",
+                {
+                    "from_id": self.bot_a,
+                    "to_ids": [self.bot_b, self.bot_c],
+                    "room_id": exempt_room,
+                    "text": f"헌터->봇들 to_ids {exempt_room}",
+                },
+                expected=201,
+            )
+            self.assertEqual(r_batch["room_id"], exempt_room)
+            for item in r_batch["sent"]:
+                self.assertEqual(self._message_by_id(item["id"])["room_id"], exempt_room)
+
+            self._req(
+                "POST",
+                "/send-message",
+                {
+                    "from_id": self.bot_a,
+                    "to_id": self.bot_b,
+                    "room_id": exempt_room,
+                    "text": f"헌터->그록 send-message {exempt_room}",
+                },
+                expected=200,
+            )
+            sm_exempt = next(m for m in self._messages() if m["text"] == f"헌터->그록 send-message {exempt_room}")
+            self.assertEqual(sm_exempt["room_id"], exempt_room)
 
 
 if __name__ == "__main__":

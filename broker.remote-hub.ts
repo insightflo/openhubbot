@@ -16798,6 +16798,65 @@ function handleListPeers(body: ListPeersRequest): PeerWithAlias[] {
   });
 }
 
+function canonicalPeerRoomId(peerA: string, peerB: string): string {
+  const pair = [peerA, peerB].sort();
+  return `peer:${pair[0]}:${pair[1]}`;
+}
+
+// Guard against non-human bot-to-bot messages leaking into another bot's
+// Human↔Bot 1:1 `direct:<bot>` room (or omitting `room_id`). Canonicalizes
+// those sends to `peer:<sorted(from,target)>` and drops cross-room `reply_to_id`.
+function canonicalizeBotToBotDirectRoom(input: {
+  fromId: string;
+  fromKind: string;
+  senderPeer: { id: string; role?: string | null } | null;
+  targetPeer: { id: string; role?: string | null } | null;
+  roomId: string | null;
+  replyToId: number | null;
+}): { roomId: string | null; replyToId: number | null; canonicalized: boolean } {
+  const { fromId, fromKind, senderPeer, targetPeer, roomId, replyToId } = input;
+  if (fromKind !== "peer") {
+    return { roomId, replyToId, canonicalized: false };
+  }
+  if (!fromId || fromId === "dashboard" || fromId === HUBBOT_ID) {
+    return { roomId, replyToId, canonicalized: false };
+  }
+  if (!senderPeer || (senderPeer.role ?? "").toLowerCase() === "human") {
+    return { roomId, replyToId, canonicalized: false };
+  }
+  if (
+    !targetPeer ||
+    !targetPeer.id ||
+    targetPeer.id === "dashboard" ||
+    targetPeer.id === "all" ||
+    isHubBotTargetAddress(targetPeer.id) ||
+    (targetPeer.role ?? "").toLowerCase() === "human"
+  ) {
+    return { roomId, replyToId, canonicalized: false };
+  }
+  if (fromId === targetPeer.id) {
+    return { roomId, replyToId, canonicalized: false };
+  }
+  // Group, task, object-thread (`schedule:*`, `approval:*`), `all`, and already-`peer:` rooms are exempt.
+  if (roomId && !roomId.startsWith("direct:")) {
+    return { roomId, replyToId, canonicalized: false };
+  }
+  if (roomId && isHubBotTargetAddress(targetPeer.id, roomId)) {
+    return { roomId, replyToId, canonicalized: false };
+  }
+
+  const nextRoomId = canonicalPeerRoomId(fromId, targetPeer.id);
+  let nextReplyToId = replyToId;
+  if (nextReplyToId !== null) {
+    const parent = db.query("SELECT room_id FROM messages WHERE id = ?").get(nextReplyToId) as { room_id: string | null } | null;
+    const parentRoom = parent?.room_id ? normalizeRoomId(parent.room_id) : null;
+    if ((roomId && roomId !== nextRoomId) || parentRoom !== nextRoomId) {
+      nextReplyToId = null;
+    }
+  }
+  return { roomId: nextRoomId, replyToId: nextReplyToId, canonicalized: true };
+}
+
 function handleSendMessage(
   body: SendMessageRequest,
 ): { ok: boolean; error?: string; message_id?: number; to_id?: string; to_alias?: string | null; room_id?: string | null; accepted_as?: string } {
@@ -16814,7 +16873,7 @@ function handleSendMessage(
     ? body.to_id.trim()
     : (typeof rawBody.to === "string" ? rawBody.to.trim() : "");
   const hubBotRoomCandidate = normalizeRoomId(rawBody.room_id);
-  const replyToId = normalizeReplyToId(rawBody.reply_to_id);
+  let replyToId = normalizeReplyToId(rawBody.reply_to_id);
   const objectPlan = planObjectThreadMessage({
     roomId: hubBotRoomCandidate,
     requestedTargetIds: rawToId ? [rawToId] : [],
@@ -16994,21 +17053,19 @@ function handleSendMessage(
       }
     }
   }
-  // Tag direct bot-to-bot messages with canonical `peer:<sortedA>:<sortedB>` room
-  // so every client (Web, PWA, Android foreground/background) unambiguously treats
-  // them as bot-to-bot chatter and suppresses push notifications & unread badges.
-  if (
-    !roomId &&
-    sender &&
-    sender.id !== target.id &&
-    sender.id !== "dashboard" &&
-    target.id !== "dashboard" &&
-    senderRole !== "human" &&
-    !targetIsHuman
-  ) {
-    const pair = [sender.id, target.id].sort();
-    roomId = `peer:${pair[0]}:${pair[1]}`;
-  }
+  // Tag direct/unscoped bot-to-bot messages with canonical `peer:<sortedA>:<sortedB>`
+  // so bot-to-bot traffic never leaks into a Human↔Bot `direct:<bot>` room and
+  // every client (Web, PWA, Android) suppresses push notifications & unread badges.
+  const botRoomGuard = canonicalizeBotToBotDirectRoom({
+    fromId: body.from_id,
+    fromKind: sender ? "peer" : "system",
+    senderPeer: sender,
+    targetPeer: target,
+    roomId,
+    replyToId,
+  });
+  roomId = botRoomGuard.roomId;
+  replyToId = botRoomGuard.replyToId;
   // A bot answering a message that was split into `task:N` must reply there,
   // not back into the room the in-flight turn originally belonged to.
   const preRouteRoomId = roomId;
@@ -23999,18 +24056,39 @@ async function route(req: Request, url: URL): Promise<Response> {
               }
               throw new RequestValidationError("at least one recipient distinct from sender is required");
             }
-            const sent: { id: number; to_id: string; to_alias: string | null }[] = [];
+            const sent: { id: number; to_id: string; to_alias: string | null; room_id?: string | null; reply_to_id?: number | null }[] = [];
+            const effectiveRooms = new Set<string | null>();
+            const effectiveReplies = new Set<number | null>();
             for (const target of targets) {
-              const memoryTargetPeer = fromId === HUBBOT_ID && target.id !== "all" && roomId !== "all" && !(roomId ?? "").startsWith("grp:")
+              const guarded = canonicalizeBotToBotDirectRoom({
+                fromId,
+                fromKind,
+                senderPeer: apiSenderPeer,
+                targetPeer: target,
+                roomId,
+                replyToId,
+              });
+              const targetRoomId = guarded.roomId;
+              const targetReplyToId = guarded.replyToId;
+              effectiveRooms.add(targetRoomId);
+              effectiveReplies.add(targetReplyToId);
+              const memoryTargetPeer = fromId === HUBBOT_ID && target.id !== "all" && targetRoomId !== "all" && !(targetRoomId ?? "").startsWith("grp:")
                 ? resolveMemoryTargetPeer(target.id)
                 : null;
               const outgoingText = fromId === HUBBOT_ID
                 ? hubBotOps.injectIntoText(body.text, memoryTargetPeer)
                 : body.text;
-              const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, roomId, replyToId);
+              const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, targetRoomId, targetReplyToId);
               notifyMessage(target.id, id);
-              sent.push({ id, to_id: target.id, to_alias: target.alias });
+              sent.push({
+                id,
+                to_id: target.id,
+                to_alias: target.alias,
+                ...(guarded.canonicalized ? { room_id: targetRoomId, reply_to_id: targetReplyToId } : {}),
+              });
             }
+            const responseRoomId = effectiveRooms.size === 1 ? [...effectiveRooms][0] : null;
+            const responseReplyToId = effectiveReplies.size === 1 ? [...effectiveReplies][0] : null;
             const senderPeer = fromKind === "peer" ? getPeer(fromId) : null;
             if ((fromKind === "system" || (senderPeer?.role ?? "").toLowerCase() === "human") && sent.length > 0 && body.auto_task !== false) {
               recordAutoTaskForHumanMessage({
@@ -24023,7 +24101,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                 explicitTrigger: body.create_task === true,
               });
             }
-            return Response.json({ ok: true, sent, count: sent.length, from_id: fromId, from_alias: fromAlias, room_id: roomId, reply_to_id: replyToId }, { status: 201 });
+            return Response.json({ ok: true, sent, count: sent.length, from_id: fromId, from_alias: fromAlias, room_id: responseRoomId, reply_to_id: responseReplyToId }, { status: 201 });
           }
           if (body.to_id !== undefined && body.to_id !== null && typeof body.to_id !== "string") {
             throw new RequestValidationError("to_id and text must be strings");
@@ -24141,18 +24219,28 @@ async function route(req: Request, url: URL): Promise<Response> {
             roomId = `direct:${target.id}`;
           }
           const singleSenderPeer = fromKind === "peer" ? getPeer(fromId) : null;
+          const botRoomGuard = canonicalizeBotToBotDirectRoom({
+            fromId,
+            fromKind,
+            senderPeer: singleSenderPeer,
+            targetPeer: target,
+            roomId,
+            replyToId,
+          });
+          roomId = botRoomGuard.roomId;
+          const effectiveReplyToId = botRoomGuard.replyToId;
           // Split-task replies from a bot land in `task:N` instead of the room the
           // split was carved out of (see resolveSplitTaskReplyRoom).
           const preRouteRoomId = roomId;
           const splitRoute = singleSenderPeer && (singleSenderPeer.role ?? "").toLowerCase() !== "human"
-            ? resolveSplitTaskReplyRoom(singleSenderPeer.id, roomId ?? `direct:${singleSenderPeer.id}`, replyToId)
+            ? resolveSplitTaskReplyRoom(singleSenderPeer.id, roomId ?? `direct:${singleSenderPeer.id}`, effectiveReplyToId)
             : null;
           const effectiveRoomId = splitRoute ? splitRoute.roomId : roomId;
           const memoryTargetPeer = fromId === HUBBOT_ID && target.id !== "all" && effectiveRoomId !== "all" && !(effectiveRoomId ?? "").startsWith("grp:")
             ? resolveMemoryTargetPeer(target.id)
             : null;
           const outgoingText = fromId === HUBBOT_ID ? hubBotOps.injectIntoText(body.text, memoryTargetPeer) : body.text;
-          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, replyToId);
+          const id = insertMessageRow(fromId, target.id, outgoingText, fromAlias, fromKind, attachments, effectiveRoomId, effectiveReplyToId);
           // Mirror a settled summary back into the source room so the human sees
           // that the report arrived in `task:N` (they may have that room hidden).
           const mirrorTaskId = parseTaskRoomId(effectiveRoomId);
@@ -24165,7 +24253,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               senderAlias: fromAlias,
               targetId: target.id,
               text: body.text,
-              replyToId,
+              replyToId: effectiveReplyToId,
               isSystemNote: false,
             });
           }
@@ -24175,15 +24263,15 @@ async function route(req: Request, url: URL): Promise<Response> {
               targets: [target],
               text: body.text,
               roomId: effectiveRoomId,
-              replyToId,
+              replyToId: effectiveReplyToId,
               firstMessageId: id,
               explicitTrigger: body.create_task === true,
             });
           } else if (singleSenderPeer && (singleSenderPeer.role ?? "").toLowerCase() !== "human" && ((target.role ?? "").toLowerCase() === "human" || target.id === "dashboard")) {
-            advanceTasksOnBotReply({ botId: singleSenderPeer.id, roomId: effectiveRoomId, replyToId, msgId: id, text: body.text });
+            advanceTasksOnBotReply({ botId: singleSenderPeer.id, roomId: effectiveRoomId, replyToId: effectiveReplyToId, msgId: id, text: body.text });
           }
           notifyMessage(target.id, id);
-          return Response.json({ ok: true, id, from_id: fromId, from_alias: fromAlias, to_id: target.id, to_alias: target.alias, room_id: effectiveRoomId, reply_to_id: replyToId }, { status: 201 });
+          return Response.json({ ok: true, id, from_id: fromId, from_alias: fromAlias, to_id: target.id, to_alias: target.alias, room_id: effectiveRoomId, reply_to_id: effectiveReplyToId }, { status: 201 });
         }
         case "/api/ack-messages":
           return Response.json(handleAckMessages(body));
