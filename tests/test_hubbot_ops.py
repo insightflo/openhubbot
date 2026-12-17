@@ -3350,13 +3350,20 @@ class LLMTimeoutDefaultsTests(unittest.TestCase):
 
     Raising the default to 120s must not touch the 20s connectivity probe, and a
     timeout must never be reported as a broken AI connection. These are source
-    contracts because the behaviour lives in TypeScript.
+    contracts across hubbot_auth.ts, hubbot_engine.ts, and the Rust
+    engine/config SSOT (voice timeout default).
     """
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.auth_source = (REPO_ROOT / "hubbot_auth.ts").read_text(encoding="utf-8")
         cls.engine_source = (REPO_ROOT / "hubbot_engine.ts").read_text(encoding="utf-8")
+        cls.rust_config_source = (
+            REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/config.rs"
+        ).read_text(encoding="utf-8")
+        cls.rust_engine_source = (
+            REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/engine.rs"
+        ).read_text(encoding="utf-8")
 
     def test_default_llm_timeout_constant_is_120_seconds(self) -> None:
         self.assertIn("export const HUBBOT_LLM_TIMEOUT_DEFAULT_MS = 120_000;", self.auth_source)
@@ -3370,8 +3377,14 @@ class LLMTimeoutDefaultsTests(unittest.TestCase):
         # Voice turns are non-aborting: a generous 90s budget keeps real work
         # (Rust job, long TTS/LLM stages) from being killed at 30s mid-turn.
         self.assertIn("export const HUBBOT_VOICE_LLM_TIMEOUT_MS = 90_000;", self.auth_source)
-        self.assertIn("HUBBOT_VOICE_LLM_TIMEOUT_MS", self.engine_source)
-        self.assertIn("voiceCall ? HUBBOT_VOICE_LLM_TIMEOUT_MS", self.engine_source)
+        self.assertIn(
+            "pub const DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS: u64 = 90_000;",
+            self.rust_config_source,
+        )
+        self.assertIn(
+            "client.with_timeout(Duration::from_millis(DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS))",
+            self.rust_engine_source,
+        )
 
     def test_connection_probe_keeps_its_own_20_second_budget(self) -> None:
         self.assertIn("{ timeoutMs: 20_000, ...opts }", self.auth_source)

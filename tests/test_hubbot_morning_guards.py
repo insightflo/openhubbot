@@ -24,10 +24,12 @@ from typing import Any
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 ENGINE_TS = REPO_ROOT / "hubbot_engine.ts"
+SHARED_TS = REPO_ROOT / "hubbot_shared.ts"
 
 
 def _run_bun_ts(script: str) -> dict[str, Any]:
     rendered = script.replace("__ENGINE_PATH__", json.dumps(str(ENGINE_TS)))
+    rendered = rendered.replace("__SHARED_PATH__", json.dumps(str(SHARED_TS)))
     proc = subprocess.run(
         ["bun", "-e", rendered],
         cwd=str(REPO_ROOT),
@@ -53,7 +55,7 @@ class HubBotMorningGuardsTsParityTests(unittest.TestCase):
             import {
               isSilentReplyMarker,
               parseWatchdogBackgroundVerdict,
-            } from __ENGINE_PATH__;
+            } from __SHARED_PATH__;
 
             const samples = {
               empty: isSilentReplyMarker(""),

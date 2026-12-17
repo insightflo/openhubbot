@@ -33,7 +33,8 @@ from typing import Any, Callable
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 ROUTINES_PATH = REPO_ROOT / "hubbot_routines.ts"
-ENGINE_PATH = REPO_ROOT / "hubbot_engine.ts"
+RUST_ENGINE_PATH = REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/engine.rs"
+RUST_GUIDELINES_PATH = REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/guidelines.rs"
 TOKEN = "test-hubbot-routines-token"
 KST = timezone(timedelta(hours=9))
 
@@ -1342,7 +1343,8 @@ class RoutineSourceContractsTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        cls.engine_source = ENGINE_PATH.read_text(encoding="utf-8")
+        cls.rust_engine_source = RUST_ENGINE_PATH.read_text(encoding="utf-8")
+        cls.rust_guidelines_source = RUST_GUIDELINES_PATH.read_text(encoding="utf-8")
         cls.broker_source = BROKER_PATH.read_text(encoding="utf-8")
         cls.routines_source = ROUTINES_PATH.read_text(encoding="utf-8")
 
@@ -1351,15 +1353,29 @@ class RoutineSourceContractsTests(unittest.TestCase):
         self.assertIn("hubbot_routines.ts", lines[4])
 
     def test_engine_documents_the_routine_scheduler_over_memory(self) -> None:
-        self.assertIn("루틴 스케줄러", self.engine_source)
-        self.assertIn("create_routine", self.engine_source)
-        self.assertIn("save_shared_memory로 대신하지 마세요", self.engine_source)
-        self.assertIn("HUBBOT_ROUTINE_MAX_OUTREACH = 3", self.engine_source)
+        # Rust SSOT: unattended routine outreach is hard-capped at 3 bot
+        # messages, shared-memory writes are forbidden during routine runs
+        # (the routine scheduler is the only sanctioned automation path), and
+        # the guidelines route recurring automation to `create_routine`.
+        self.assertIn("const HUBBOT_ROUTINE_MAX_OUTREACH: usize = 3;", self.rust_engine_source)
+        self.assertIn(
+            "루틴 1회 실행당 봇 메시지는 최대 {HUBBOT_ROUTINE_MAX_OUTREACH}건입니다.",
+            self.rust_engine_source,
+        )
+        self.assertIn("공유 기억 저장", self.rust_engine_source)
+        self.assertIn(
+            "예약·반복 자동화는 create_routine으로 처리하고",
+            self.rust_guidelines_source,
+        )
 
     def test_engine_routine_turn_is_isolated_from_interactive_abort(self) -> None:
-        start = self.engine_source.index("async executeRoutineTurn")
-        body = self.engine_source[start:start + 1200]
-        self.assertNotIn("input.signal", body)
+        start = self.rust_engine_source.index("pub async fn execute_routine_turn(")
+        body = self.rust_engine_source[start : start + 1200]
+        self.assertIn("request: RoutineRunRequest", body)
+        self.assertNotIn("CancellationToken", body)
+        # Unattended turns end by their own internal deadline budget, never by
+        # an interactive user abort signal.
+        self.assertIn("ROUTINE_DEADLINE_SAFETY_MARGIN_MS", body)
 
     def test_broker_alias_and_optional_body_registration(self) -> None:
         self.assertIn('path === "/hubbot/routines"', self.broker_source)
