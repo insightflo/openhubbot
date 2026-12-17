@@ -1434,6 +1434,7 @@ class BotAvatarWidget extends StatefulWidget {
   const BotAvatarWidget({
     super.key,
     this.peer,
+    this.peerId,
     this.characterOverride,
     this.shapeOverride,
     this.colorOverride,
@@ -1448,6 +1449,11 @@ class BotAvatarWidget extends StatefulWidget {
   });
 
   final PeerInfo? peer;
+
+  /// Logical peer id for identity-only lookups (e.g. `'hubbot'`) when no full
+  /// [PeerInfo] exists — HubBot is virtual and lives on the controller, not
+  /// in the peer list.
+  final String? peerId;
   final String? characterOverride;
   final String? shapeOverride;
   final String? colorOverride;
@@ -1492,6 +1498,23 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
       );
     }
     return BotSlimeState.online;
+  }
+
+  /// Path of the bundled Concept A HubBot character avatar PNG.
+  static const String kHubBotConceptAAsset =
+      'assets/images/hubbot_avatar_a.png';
+
+  /// True when this widget renders HubBot and no explicit non-hubbot
+  /// character override was requested, in which case the Concept A character
+  /// PNG is preferred over the vector slime.
+  bool get _prefersHubBotConceptAImage {
+    final cleanPeerId =
+        (widget.peerId ?? widget.peer?.id ?? '').trim().toLowerCase();
+    final rawChar = (widget.characterOverride ?? '').trim().toLowerCase();
+    final isHubBot = cleanPeerId == 'hubbot' || rawChar == 'hubbot';
+    final hasExplicitOtherCharacter =
+        rawChar.isNotEmpty && rawChar != 'hubbot';
+    return isHubBot && !hasExplicitOtherCharacter;
   }
 
   String _resolvedCharacter() {
@@ -1575,6 +1598,37 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     super.dispose();
   }
 
+  /// Builds the frameless vector slime visual used standalone and as the
+  /// graceful fallback when the Concept A HubBot PNG fails to load (e.g. in
+  /// widget tests without a real asset bundle).
+  Widget _buildVectorSlimeVisual({
+    required String character,
+    required String shape,
+    required BotAvatarColorSpec palette,
+    required BotSlimeState slimeState,
+    required bool shouldAnimate,
+    required double phaseOffset,
+  }) {
+    return SizedBox(
+      width: widget.size,
+      height: widget.size,
+      child: RepaintBoundary(
+        child: CustomPaint(
+          size: Size.square(widget.size),
+          painter: SlimeAvatarPainter(
+            character: character,
+            shape: shape,
+            palette: palette,
+            slimeState: slimeState,
+            phaseOffset: phaseOffset,
+            animate: shouldAnimate,
+            animation: shouldAnimate ? _controller : null,
+          ),
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final resolved = widget.peer != null
@@ -1605,24 +1659,35 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     final shouldAnimate = _shouldRunContinuousTicker(context);
     final phaseOffset = _phaseOffsetFor(character);
 
-    Widget visual = SizedBox(
-      width: widget.size,
-      height: widget.size,
-      child: RepaintBoundary(
-        child: CustomPaint(
-          size: Size.square(widget.size),
-          painter: SlimeAvatarPainter(
+    Widget visual = _prefersHubBotConceptAImage
+        ? SizedBox(
+            width: widget.size,
+            height: widget.size,
+            child: ClipOval(
+              child: Image.asset(
+                kHubBotConceptAAsset,
+                width: widget.size,
+                height: widget.size,
+                fit: BoxFit.cover,
+                errorBuilder: (_, _, _) => _buildVectorSlimeVisual(
+                  character: character,
+                  shape: shape,
+                  palette: palette,
+                  slimeState: slimeState,
+                  shouldAnimate: shouldAnimate,
+                  phaseOffset: phaseOffset,
+                ),
+              ),
+            ),
+          )
+        : _buildVectorSlimeVisual(
             character: character,
             shape: shape,
             palette: palette,
             slimeState: slimeState,
+            shouldAnimate: shouldAnimate,
             phaseOffset: phaseOffset,
-            animate: shouldAnimate,
-            animation: shouldAnimate ? _controller : null,
-          ),
-        ),
-      ),
-    );
+          );
 
     if (effectiveOffline) {
       visual = Opacity(opacity: widget.isOffline ? 0.76 : 0.84, child: visual);
