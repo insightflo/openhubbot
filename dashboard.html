@@ -3121,6 +3121,10 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-agenda-empty{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:10px;margin:20px 0;padding:24px 18px;border:1px dashed var(--sched-border);border-radius:14px;background:var(--sched-surface-soft);text-align:center}
 .sched-agenda-empty h2{margin:0;font-size:15px;color:var(--sched-text)}
 .sched-agenda-empty p{margin:0;max-width:420px;font-size:12.5px;line-height:1.5;color:var(--sched-muted)}
+.sched-agenda-upcoming{display:flex;flex-direction:column;gap:8px;margin-top:6px;padding-top:12px;border-top:1px dashed var(--sched-border);min-width:0}
+.sched-agenda-upcoming-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:4px 4px 6px;min-width:0}
+.sched-agenda-upcoming-title{font-size:12.5px;font-weight:800;color:var(--sched-soft);letter-spacing:.01em;font-variant-numeric:tabular-nums;min-width:0}
+.sched-agenda-upcoming-range{display:inline-flex;align-items:center;padding:2px 8px;border-radius:999px;background:var(--sched-surface-soft);border:1px solid var(--sched-border);font-size:11px;font-weight:750;color:var(--sched-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
 .sched-sheet-handle{display:none;width:38px;height:4px;border-radius:999px;background:var(--sched-border-strong);margin:8px auto 0;flex:0 0 auto}
 .schedule-inspector-drawer{position:fixed;top:0;right:0;bottom:0;z-index:36;width:min(420px,100vw);display:flex;flex-direction:column;background:var(--sched-surface-raised);border-left:1px solid var(--sched-border);box-shadow:-18px 0 42px rgba(0,0,0,.28);color:var(--sched-text);transform:translateX(102%);opacity:0;pointer-events:none;transition:transform 150ms ease,opacity 150ms ease}
 .schedule-inspector-drawer.is-open{transform:translateX(0);opacity:1;pointer-events:auto}
@@ -11722,6 +11726,11 @@ function applyDeltaScheduleRow(payload) {
    }
    if (typeof compareScheduleDisplayRows === 'function') st.schedules.sort(compareScheduleDisplayRows);
   }
+  if (st && Array.isArray(st.upcomingSchedules)) {
+   const idKey = String(schedule.id);
+   const uIdx = st.upcomingSchedules.findIndex(row => String(row && row.id) === idKey);
+   if (uIdx >= 0) st.upcomingSchedules[uIdx] = {...st.upcomingSchedules[uIdx], ...schedule};
+  }
   if (typeof requestScheduleWindowReload === 'function') requestScheduleWindowReload('delta-schedule');
  } catch {}
 }
@@ -11731,6 +11740,7 @@ function removeDeltaScheduleRow(payload) {
  try {
   const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
   if (st && Array.isArray(st.schedules)) st.schedules = st.schedules.filter(row => String(row && row.id) !== id);
+  if (st && Array.isArray(st.upcomingSchedules)) st.upcomingSchedules = st.upcomingSchedules.filter(row => String(row && row.id) !== id);
   if (typeof requestScheduleWindowReload === 'function') requestScheduleWindowReload('delta-schedule-delete');
  } catch {}
 }
@@ -39705,6 +39715,16 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   return pad2(p.hour) + ':' + pad2(p.minute);
  };
  const weekdaysKo = ['일', '월', '화', '수', '목', '금', '토'];
+ const weekdaysEn = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+ const formatMd = ms => {
+  const p = getTzParts(ms);
+  return pad2(p.month) + '/' + pad2(p.day);
+ };
+ const formatDateTimeLabel = ms => {
+  const p = getTzParts(ms);
+  const dow = new Date(Date.UTC(p.year, p.month - 1, p.day)).getUTCDay();
+  return pad2(p.month) + '/' + pad2(p.day) + ' (' + _t(weekdaysKo[dow], weekdaysEn[dow]) + ') ' + pad2(p.hour) + ':' + pad2(p.minute);
+ };
  const statusLabels = { pending: '미완료', done: '완료', hold: '보류', deferred: '이연' };
  const anchorInput = st.anchorDate != null ? (st.anchorDate instanceof Date ? st.anchorDate.getTime() : Date.parse(st.anchorDate)) : nowMs;
  const anchorMs = Number.isFinite(anchorInput) ? anchorInput : nowMs;
@@ -39957,6 +39977,205 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   targetEl._schedChamferRO.disconnect();
   targetEl._schedChamferRO = null;
  }
+ const rawUpcoming = Array.isArray(payload.upcomingSchedules) ? payload.upcomingSchedules : [];
+ const upcomingItems = [];
+ const primaryIds = new Set();
+ for (const pEntry of prepared) {
+  if (pEntry && pEntry.item && pEntry.item.id != null) primaryIds.add(String(pEntry.item.id));
+ }
+ const seenUpcomingIds = new Set();
+ for (const item of rawUpcoming) {
+  if (!item || typeof item !== 'object') continue;
+  const startMs = Date.parse(item.scheduled_at);
+  if (!Number.isFinite(startMs) || startMs < rangeEndMs) continue;
+  const itemId = item.id != null ? String(item.id) : '';
+  if (itemId && (primaryIds.has(itemId) || seenUpcomingIds.has(itemId))) continue;
+  const dur = Number(item.duration_min);
+  const durationMin = Number.isFinite(dur) && dur >= 15 ? Math.min(1440, Math.round(dur)) : 60;
+  const endMs = startMs + durationMin * 60000;
+  if (itemId) seenUpcomingIds.add(itemId);
+  upcomingItems.push({ item, startMs, endMs, durationMin });
+ }
+ upcomingItems.sort((a, b) => (a.startMs - b.startMs) || (a.endMs - b.endMs) || String(a.item.id || '').localeCompare(String(b.item.id || '')));
+ const svgNs = 'http://www.w3.org/2000/svg';
+ const buildAgendaChamferGeom = (rawW, rawH) => {
+  const w = Math.max(24, Math.round((Number(rawW) || 320) * 100) / 100);
+  const h = Math.max(24, Math.round((Number(rawH) || 76) * 100) / 100);
+  const c = 10;
+  const r = 7;
+  const pad = 0.75;
+  const gap = 3;
+  const fmt = n => String(Math.round(n * 100) / 100);
+  const d = [
+   'M ' + fmt(pad + r) + ' ' + fmt(pad),
+   'L ' + fmt(w - pad - c) + ' ' + fmt(pad),
+   'L ' + fmt(w - pad) + ' ' + fmt(pad + c),
+   'L ' + fmt(w - pad) + ' ' + fmt(h - pad - r),
+   'Q ' + fmt(w - pad) + ' ' + fmt(h - pad) + ' ' + fmt(w - pad - r) + ' ' + fmt(h - pad),
+   'L ' + fmt(pad + r) + ' ' + fmt(h - pad),
+   'Q ' + fmt(pad) + ' ' + fmt(h - pad) + ' ' + fmt(pad) + ' ' + fmt(h - pad - r),
+   'L ' + fmt(pad) + ' ' + fmt(pad + r),
+   'Q ' + fmt(pad) + ' ' + fmt(pad) + ' ' + fmt(pad + r) + ' ' + fmt(pad),
+   'Z',
+  ].join(' ');
+  const pts = fmt(w - c + gap) + ',' + fmt(pad) + ' ' + fmt(w - pad) + ',' + fmt(pad) + ' ' + fmt(w - pad) + ',' + fmt(c - gap);
+  return { w: fmt(w), h: fmt(h), d, pts };
+ };
+ const defaultAgendaGeom = buildAgendaChamferGeom(320, 76);
+ let agendaRo = null;
+ const ensureAgendaRo = () => {
+  if (agendaRo || typeof ResizeObserver !== 'function') return agendaRo;
+  agendaRo = new ResizeObserver(entries => {
+   for (const entry of entries) {
+    const el = entry && entry.target;
+    if (!el || typeof el.querySelector !== 'function') continue;
+    const svgEl = el.querySelector('.sched-chamfer-svg');
+    if (!svgEl) continue;
+    const box = entry && entry.borderBoxSize && entry.borderBoxSize[0];
+    const bw = Math.round(box ? box.inlineSize : (el.offsetWidth || (entry && entry.contentRect ? entry.contentRect.width : 0)));
+    const bh = Math.round(box ? box.blockSize : (el.offsetHeight || (entry && entry.contentRect ? entry.contentRect.height : 0)));
+    if (bw < 24 || bh < 24) continue;
+    const g = buildAgendaChamferGeom(bw, bh);
+    svgEl.setAttribute('viewBox', '0 0 ' + g.w + ' ' + g.h);
+    const bgP = svgEl.querySelector('.sched-chamfer-bg');
+    const hvP = svgEl.querySelector('.sched-chamfer-hover');
+    const trI = svgEl.querySelector('.sched-chamfer-tri');
+    const trA = svgEl.querySelector('.sched-chamfer-tri-active');
+    if (bgP) bgP.setAttribute('d', g.d);
+    if (hvP) hvP.setAttribute('d', g.d);
+    if (trI) trI.setAttribute('points', g.pts);
+    if (trA) trA.setAttribute('points', g.pts);
+   }
+  });
+  targetEl._schedChamferRO = agendaRo;
+  return agendaRo;
+ };
+ const buildAgendaCardElement = (entry, timeText) => {
+  const item = entry.item;
+  const statusRaw = String(item.status || 'pending').trim().toLowerCase();
+  const status = (statusRaw === 'done' || statusRaw === 'hold' || statusRaw === 'deferred') ? statusRaw : 'pending';
+  const isSelected = st.selectedId != null && String(st.selectedId) !== '' && String(item.id) === String(st.selectedId);
+  const botKey = String(item.bot_id == null ? '' : item.bot_id);
+  const botObj = botMap.get(botKey) || railBotMap.get(botKey);
+  const botLabel = botObj ? String(botObj.alias || botObj.name || botObj.id) : String(item.bot_id || '—');
+  const themeText = String(item.theme || '').trim();
+  const titleText = String(item.title || '').trim();
+  const whyText = String(item.why || '').trim();
+  const btn = doc.createElement('button');
+  btn.type = 'button';
+  btn.className = 'sched-agenda-card sched-st-' + status + (isSelected ? ' is-selected' : '');
+  btn.setAttribute('data-schedule-id', String(item.id == null ? '' : item.id));
+  btn.setAttribute('data-schedule-status', status);
+  btn.setAttribute('data-schedule-bot', botKey);
+  btn.setAttribute('aria-pressed', String(isSelected));
+  const ariaParts = [timeText, botLabel];
+  if (themeText) ariaParts.push('[' + themeText + ']');
+  if (titleText) ariaParts.push(titleText);
+  ariaParts.push(statusLabels[status] || status);
+  btn.setAttribute('aria-label', ariaParts.join(' · '));
+  const chamferSvg = doc.createElementNS(svgNs, 'svg');
+  chamferSvg.setAttribute('class', 'sched-chamfer-svg');
+  chamferSvg.setAttribute('aria-hidden', 'true');
+  chamferSvg.setAttribute('viewBox', '0 0 ' + defaultAgendaGeom.w + ' ' + defaultAgendaGeom.h);
+  chamferSvg.setAttribute('preserveAspectRatio', 'none');
+  const bgPath = doc.createElementNS(svgNs, 'path');
+  bgPath.setAttribute('class', 'sched-chamfer-bg');
+  bgPath.setAttribute('d', defaultAgendaGeom.d);
+  bgPath.setAttribute('vector-effect', 'non-scaling-stroke');
+  const hoverPath = doc.createElementNS(svgNs, 'path');
+  hoverPath.setAttribute('class', 'sched-chamfer-hover');
+  hoverPath.setAttribute('d', defaultAgendaGeom.d);
+  hoverPath.setAttribute('vector-effect', 'non-scaling-stroke');
+  const triIdle = doc.createElementNS(svgNs, 'polygon');
+  triIdle.setAttribute('class', 'sched-chamfer-tri');
+  triIdle.setAttribute('points', defaultAgendaGeom.pts);
+  const triActive = doc.createElementNS(svgNs, 'polygon');
+  triActive.setAttribute('class', 'sched-chamfer-tri-active');
+  triActive.setAttribute('points', defaultAgendaGeom.pts);
+  chamferSvg.appendChild(bgPath);
+  chamferSvg.appendChild(hoverPath);
+  chamferSvg.appendChild(triIdle);
+  chamferSvg.appendChild(triActive);
+  btn.appendChild(chamferSvg);
+  const topRow = doc.createElement('span');
+  topRow.className = 'sched-agenda-card-top';
+  const timeEl = doc.createElement('span');
+  timeEl.className = 'sched-agenda-time sched-time';
+  timeEl.textContent = timeText;
+  topRow.appendChild(timeEl);
+  const botBadge = doc.createElement('span');
+  botBadge.className = 'sched-agenda-bot';
+  const dot = doc.createElement('span');
+  dot.className = 'sched-card-status-dot';
+  dot.setAttribute('aria-hidden', 'true');
+  const radar = doc.createElement('span');
+  radar.className = 'sched-radar-ring';
+  radar.setAttribute('aria-hidden', 'true');
+  dot.appendChild(radar);
+  const botNameSpan = doc.createElement('span');
+  botNameSpan.textContent = botLabel;
+  botBadge.appendChild(dot);
+  botBadge.appendChild(botNameSpan);
+  topRow.appendChild(botBadge);
+  if (themeText) {
+   const themeEl = doc.createElement('span');
+   themeEl.className = 'sched-agenda-theme';
+   themeEl.textContent = themeText;
+   topRow.appendChild(themeEl);
+  }
+  if (status === 'deferred') {
+   const defEl = doc.createElement('span');
+   defEl.className = 'sched-agenda-deferred';
+   defEl.setAttribute('aria-hidden', 'true');
+   defEl.textContent = '↪';
+   topRow.appendChild(defEl);
+  }
+  btn.appendChild(topRow);
+  const titleEl = doc.createElement('span');
+  titleEl.className = 'sched-agenda-title';
+  titleEl.textContent = titleText || '—';
+  btn.appendChild(titleEl);
+  if (whyText) {
+   const whyEl = doc.createElement('span');
+   whyEl.className = 'sched-agenda-why';
+   whyEl.textContent = whyText;
+   btn.appendChild(whyEl);
+  }
+  btn.addEventListener('click', event => {
+   if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
+   if (typeof cb.onSelect === 'function') cb.onSelect(item, btn);
+  });
+  return btn;
+ };
+ function appendUpcomingAgendaSection(hostEl, upcomingList) {
+  if (!hostEl || !Array.isArray(upcomingList) || !upcomingList.length) return;
+  const sectionEl = doc.createElement('section');
+  sectionEl.className = 'sched-agenda-upcoming';
+  sectionEl.setAttribute('aria-label', _t('다가오는 예정 일정', 'Upcoming schedules'));
+  const headEl = doc.createElement('div');
+  headEl.className = 'sched-agenda-upcoming-head';
+  const titleSpan = doc.createElement('span');
+  titleSpan.className = 'sched-agenda-upcoming-title';
+  titleSpan.textContent = _t('다가오는 예정 (' + upcomingList.length + '건)', 'Upcoming (' + upcomingList.length + ')');
+  const firstMd = formatMd(upcomingList[0].startMs);
+  const lastMd = formatMd(upcomingList[upcomingList.length - 1].startMs);
+  const rangeSpan = doc.createElement('span');
+  rangeSpan.className = 'sched-agenda-upcoming-range';
+  rangeSpan.textContent = firstMd === lastMd ? firstMd : (firstMd + ' ~ ' + lastMd);
+  headEl.appendChild(titleSpan);
+  headEl.appendChild(rangeSpan);
+  sectionEl.appendChild(headEl);
+  const listEl = doc.createElement('div');
+  listEl.className = 'sched-agenda-list';
+  const ro = ensureAgendaRo();
+  for (const entry of upcomingList) {
+   const btn = buildAgendaCardElement(entry, formatDateTimeLabel(entry.startMs));
+   listEl.appendChild(btn);
+   if (ro) ro.observe(btn);
+  }
+  sectionEl.appendChild(listEl);
+  hostEl.appendChild(sectionEl);
+ }
  targetEl.replaceChildren();
  if (!prepared.length) {
   const emptyBox = doc.createElement('div');
@@ -39985,7 +40204,8 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   emptyBox.appendChild(desc);
   emptyBox.appendChild(actions);
   targetEl.appendChild(emptyBox);
-  return { renderedCards: 0, dayCount: 0, totalBotCount: railTotalBotCount, activeBotCount: railActiveBotCount, rangeStartMs, rangeEndMs, viewMode: 'agenda', dayKeys: [] };
+  appendUpcomingAgendaSection(targetEl, upcomingItems);
+  return { renderedCards: 0, dayCount: 0, totalBotCount: railTotalBotCount, activeBotCount: railActiveBotCount, rangeStartMs, rangeEndMs, viewMode: 'agenda', dayKeys: [], upcomingCount: upcomingItems.length };
  }
  if (loadSummary) {
   const strip = doc.createElement('div');
@@ -40035,56 +40255,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
  }
  const dayKeys = [];
  let renderedCards = 0;
- const svgNs = 'http://www.w3.org/2000/svg';
- const buildAgendaChamferGeom = (rawW, rawH) => {
-  const w = Math.max(24, Math.round((Number(rawW) || 320) * 100) / 100);
-  const h = Math.max(24, Math.round((Number(rawH) || 76) * 100) / 100);
-  const c = 10;
-  const r = 7;
-  const pad = 0.75;
-  const gap = 3;
-  const fmt = n => String(Math.round(n * 100) / 100);
-  const d = [
-   'M ' + fmt(pad + r) + ' ' + fmt(pad),
-   'L ' + fmt(w - pad - c) + ' ' + fmt(pad),
-   'L ' + fmt(w - pad) + ' ' + fmt(pad + c),
-   'L ' + fmt(w - pad) + ' ' + fmt(h - pad - r),
-   'Q ' + fmt(w - pad) + ' ' + fmt(h - pad) + ' ' + fmt(w - pad - r) + ' ' + fmt(h - pad),
-   'L ' + fmt(pad + r) + ' ' + fmt(h - pad),
-   'Q ' + fmt(pad) + ' ' + fmt(h - pad) + ' ' + fmt(pad) + ' ' + fmt(h - pad - r),
-   'L ' + fmt(pad) + ' ' + fmt(pad + r),
-   'Q ' + fmt(pad) + ' ' + fmt(pad) + ' ' + fmt(pad + r) + ' ' + fmt(pad),
-   'Z',
-  ].join(' ');
-  const pts = fmt(w - c + gap) + ',' + fmt(pad) + ' ' + fmt(w - pad) + ',' + fmt(pad) + ' ' + fmt(w - pad) + ',' + fmt(c - gap);
-  return { w: fmt(w), h: fmt(h), d, pts };
- };
- const defaultAgendaGeom = buildAgendaChamferGeom(320, 76);
- const agendaRo = typeof ResizeObserver === 'function'
-  ? new ResizeObserver(entries => {
-   for (const entry of entries) {
-    const el = entry && entry.target;
-    if (!el || typeof el.querySelector !== 'function') continue;
-    const svgEl = el.querySelector('.sched-chamfer-svg');
-    if (!svgEl) continue;
-    const box = entry && entry.borderBoxSize && entry.borderBoxSize[0];
-    const bw = Math.round(box ? box.inlineSize : (el.offsetWidth || (entry && entry.contentRect ? entry.contentRect.width : 0)));
-    const bh = Math.round(box ? box.blockSize : (el.offsetHeight || (entry && entry.contentRect ? entry.contentRect.height : 0)));
-    if (bw < 24 || bh < 24) continue;
-    const g = buildAgendaChamferGeom(bw, bh);
-    svgEl.setAttribute('viewBox', '0 0 ' + g.w + ' ' + g.h);
-    const bgP = svgEl.querySelector('.sched-chamfer-bg');
-    const hvP = svgEl.querySelector('.sched-chamfer-hover');
-    const trI = svgEl.querySelector('.sched-chamfer-tri');
-    const trA = svgEl.querySelector('.sched-chamfer-tri-active');
-    if (bgP) bgP.setAttribute('d', g.d);
-    if (hvP) hvP.setAttribute('d', g.d);
-    if (trI) trI.setAttribute('points', g.pts);
-    if (trA) trA.setAttribute('points', g.pts);
-   }
-  })
-  : null;
- if (agendaRo) targetEl._schedChamferRO = agendaRo;
+ const ro = ensureAgendaRo();
  for (const band of dayBands) {
   if (!band.items.length) continue;
   dayKeys.push(band.dayKey);
@@ -40113,107 +40284,16 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   const listEl = doc.createElement('div');
   listEl.className = 'sched-agenda-list';
   for (const entry of band.items) {
-   const item = entry.item;
-   const statusRaw = String(item.status || 'pending').trim().toLowerCase();
-   const status = (statusRaw === 'done' || statusRaw === 'hold' || statusRaw === 'deferred') ? statusRaw : 'pending';
-   const isSelected = st.selectedId != null && String(st.selectedId) !== '' && String(item.id) === String(st.selectedId);
-   const botObj = botMap.get(String(item.bot_id == null ? '' : item.bot_id));
-   const botLabel = botObj ? String(botObj.alias || botObj.name || botObj.id) : String(item.bot_id || '—');
    const timeRange = formatHm(entry.startMs) + '–' + formatHm(entry.endMs);
-   const themeText = String(item.theme || '').trim();
-   const titleText = String(item.title || '').trim();
-   const whyText = String(item.why || '').trim();
-   const btn = doc.createElement('button');
-   btn.type = 'button';
-   btn.className = 'sched-agenda-card sched-st-' + status + (isSelected ? ' is-selected' : '');
-   btn.setAttribute('data-schedule-id', String(item.id == null ? '' : item.id));
-   btn.setAttribute('data-schedule-status', status);
-   btn.setAttribute('data-schedule-bot', String(item.bot_id == null ? '' : item.bot_id));
-   btn.setAttribute('aria-pressed', String(isSelected));
-   const ariaParts = [timeRange, botLabel];
-   if (themeText) ariaParts.push('[' + themeText + ']');
-   if (titleText) ariaParts.push(titleText);
-   ariaParts.push(statusLabels[status] || status);
-   btn.setAttribute('aria-label', ariaParts.join(' · '));
-   const chamferSvg = doc.createElementNS(svgNs, 'svg');
-   chamferSvg.setAttribute('class', 'sched-chamfer-svg');
-   chamferSvg.setAttribute('aria-hidden', 'true');
-   chamferSvg.setAttribute('viewBox', '0 0 ' + defaultAgendaGeom.w + ' ' + defaultAgendaGeom.h);
-   chamferSvg.setAttribute('preserveAspectRatio', 'none');
-   const bgPath = doc.createElementNS(svgNs, 'path');
-   bgPath.setAttribute('class', 'sched-chamfer-bg');
-   bgPath.setAttribute('d', defaultAgendaGeom.d);
-   bgPath.setAttribute('vector-effect', 'non-scaling-stroke');
-   const hoverPath = doc.createElementNS(svgNs, 'path');
-   hoverPath.setAttribute('class', 'sched-chamfer-hover');
-   hoverPath.setAttribute('d', defaultAgendaGeom.d);
-   hoverPath.setAttribute('vector-effect', 'non-scaling-stroke');
-   const triIdle = doc.createElementNS(svgNs, 'polygon');
-   triIdle.setAttribute('class', 'sched-chamfer-tri');
-   triIdle.setAttribute('points', defaultAgendaGeom.pts);
-   const triActive = doc.createElementNS(svgNs, 'polygon');
-   triActive.setAttribute('class', 'sched-chamfer-tri-active');
-   triActive.setAttribute('points', defaultAgendaGeom.pts);
-   chamferSvg.appendChild(bgPath);
-   chamferSvg.appendChild(hoverPath);
-   chamferSvg.appendChild(triIdle);
-   chamferSvg.appendChild(triActive);
-   btn.appendChild(chamferSvg);
-   const topRow = doc.createElement('span');
-   topRow.className = 'sched-agenda-card-top';
-   const timeEl = doc.createElement('span');
-   timeEl.className = 'sched-agenda-time sched-time';
-   timeEl.textContent = timeRange;
-   topRow.appendChild(timeEl);
-   const botBadge = doc.createElement('span');
-   botBadge.className = 'sched-agenda-bot';
-   const dot = doc.createElement('span');
-   dot.className = 'sched-card-status-dot';
-   dot.setAttribute('aria-hidden', 'true');
-   const radar = doc.createElement('span');
-   radar.className = 'sched-radar-ring';
-   radar.setAttribute('aria-hidden', 'true');
-   dot.appendChild(radar);
-   const botNameSpan = doc.createElement('span');
-   botNameSpan.textContent = botLabel;
-   botBadge.appendChild(dot);
-   botBadge.appendChild(botNameSpan);
-   topRow.appendChild(botBadge);
-   if (themeText) {
-    const themeEl = doc.createElement('span');
-    themeEl.className = 'sched-agenda-theme';
-    themeEl.textContent = themeText;
-    topRow.appendChild(themeEl);
-   }
-   if (status === 'deferred') {
-    const defEl = doc.createElement('span');
-    defEl.className = 'sched-agenda-deferred';
-    defEl.setAttribute('aria-hidden', 'true');
-    defEl.textContent = '↪';
-    topRow.appendChild(defEl);
-   }
-   btn.appendChild(topRow);
-   const titleEl = doc.createElement('span');
-   titleEl.className = 'sched-agenda-title';
-   titleEl.textContent = titleText || '—';
-   btn.appendChild(titleEl);
-   if (whyText) {
-    const whyEl = doc.createElement('span');
-    whyEl.className = 'sched-agenda-why';
-    whyEl.textContent = whyText;
-    btn.appendChild(whyEl);
-   }
-   btn.addEventListener('click', event => {
-    if (event && typeof event.stopPropagation === 'function') event.stopPropagation();
-    if (typeof cb.onSelect === 'function') cb.onSelect(item, btn);
-   });
+   const btn = buildAgendaCardElement(entry, timeRange);
    listEl.appendChild(btn);
-   if (agendaRo) agendaRo.observe(btn);
+   if (ro) ro.observe(btn);
    renderedCards += 1;
   }
   groupEl.appendChild(listEl);
   targetEl.appendChild(groupEl);
  }
+ appendUpcomingAgendaSection(targetEl, upcomingItems);
  return {
   renderedCards,
   dayCount: dayKeys.length,
@@ -40223,6 +40303,7 @@ function renderScheduleAgendaList(container, data, state, callbacks) {
   rangeEndMs,
   viewMode: 'agenda',
   dayKeys,
+  upcomingCount: upcomingItems.length,
  };
 }
 
@@ -40488,6 +40569,7 @@ function getScheduleState() {
    mobileFiltersOpen: false,
    timezone: 'Asia/Seoul',
    schedules: [],
+   upcomingSchedules: [],
    bots: [],
    counts: { all: 0, pending: 0, done: 0, hold: 0, deferred: 0 },
    themes: [],
@@ -42008,10 +42090,64 @@ function renderScheduleView() {
    theme: st.themeFilter,
    query: st.searchQuery,
   });
+  const computeAgendaWindowEndMs = () => {
+   if (typeof scheduleQueryWindow === 'function') {
+    const qWin = scheduleQueryWindow(st.timezone);
+    const parsed = qWin && qWin.to ? Date.parse(qWin.to) : NaN;
+    if (Number.isFinite(parsed)) return parsed;
+   }
+   const tz = st.timezone || 'Asia/Seoul';
+   const baseMs = st.anchorDate instanceof Date ? st.anchorDate.getTime() : (Date.parse(st.anchorDate) || Date.now());
+   const partsOf = ms => {
+    try {
+     const parts = new Intl.DateTimeFormat('en-CA', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' }).formatToParts(new Date(ms));
+     const m = {};
+     for (const p of parts) if (p.type !== 'literal') m[p.type] = Number(p.value);
+     return { year: m.year || 2026, month: m.month || 1, day: m.day || 1, hour: m.hour || 0, minute: m.minute || 0, second: m.second || 0 };
+    } catch {
+     const d = new Date(ms);
+     return { year: d.getUTCFullYear(), month: d.getUTCMonth() + 1, day: d.getUTCDate(), hour: d.getUTCHours(), minute: d.getUTCMinutes(), second: d.getUTCSeconds() };
+    }
+   };
+   const p = partsOf(baseMs);
+   const nextEndDay = new Date(Date.UTC(p.year, p.month - 1, p.day + 2));
+   const guess = Date.UTC(nextEndDay.getUTCFullYear(), nextEndDay.getUTCMonth(), nextEndDay.getUTCDate(), 0, 0, 0, 0);
+   const p1 = partsOf(guess);
+   const s1 = guess - (Date.UTC(p1.year, p1.month - 1, p1.day, p1.hour, p1.minute, p1.second, 0) - guess);
+   const p2 = partsOf(s1);
+   return s1 - (Date.UTC(p2.year, p2.month - 1, p2.day, p2.hour, p2.minute, p2.second, 0) - guess);
+  };
+  const windowEndMs = computeAgendaWindowEndMs();
+  const primaryIds = new Set();
+  for (const row of (Array.isArray(st.schedules) ? st.schedules : [])) {
+   if (row && row.id != null) primaryIds.add(String(row.id));
+  }
+  const statusFilterNorm = String(st.statusFilter || 'all').trim().toLowerCase() || 'all';
+  const filteredUpcoming = filterScheduleItems(Array.isArray(st.upcomingSchedules) ? st.upcomingSchedules : [], {
+   status: statusFilterNorm === 'all' ? '' : statusFilterNorm,
+   theme: st.themeFilter,
+   query: st.searchQuery,
+   bot_id: st.botFilter,
+  });
+  const seenUpcomingIds = new Set();
+  const upcomingItems = filteredUpcoming
+   .filter(item => {
+    if (!item || typeof item !== 'object') return false;
+    const itemId = item.id != null ? String(item.id) : '';
+    if (itemId && (primaryIds.has(itemId) || seenUpcomingIds.has(itemId))) return false;
+    const startMs = Date.parse(item.scheduled_at);
+    if (!Number.isFinite(startMs) || (Number.isFinite(windowEndMs) && startMs < windowEndMs)) return false;
+    const itemStatus = String(item.status || 'pending').trim().toLowerCase();
+    if (statusFilterNorm === 'all' && itemStatus === 'done') return false;
+    if (itemId) seenUpcomingIds.add(itemId);
+    return true;
+   })
+   .sort((a, b) => (Date.parse(a.scheduled_at) - Date.parse(b.scheduled_at)) || String(a.id == null ? '' : a.id).localeCompare(String(b.id == null ? '' : b.id)));
   meta = renderScheduleAgendaList(
    agendaView || $('scheduleSpace'),
    {
     schedules: filteredItems,
+    upcomingSchedules: upcomingItems,
     bots: routeVisibleBots,
     allBots: st.bots,
     railSchedules,
@@ -42097,7 +42233,7 @@ function renderScheduleView() {
  st.lastGridMeta = meta;
  updateScheduleActiveBotsToggle(meta);
  if (st.inspectorOpen && st.selectedId) {
-  const fresh = (st.schedules || []).find(s => String(s.id) === String(st.selectedId));
+  const fresh = [...(st.schedules || []), ...(st.upcomingSchedules || [])].find(s => String(s.id) === String(st.selectedId));
   if (fresh) {
    renderScheduleInspectorContent(
     fresh,
@@ -42299,6 +42435,7 @@ async function loadSchedules(opts = {}) {
     requestAnimationFrame(autoScrollScheduleDayView);
    }
   }
+  if (scheduleOpen && st.viewMode === 'agenda' && typeof loadUpcomingSchedules === 'function') void loadUpcomingSchedules(win, gen);
  } catch (err) {
   if (st.loadRequestGen === gen) {
    st.isComplete = false;
@@ -42317,6 +42454,26 @@ async function loadSchedules(opts = {}) {
    }
   }
  }
+}
+
+async function loadUpcomingSchedules(win, gen) {
+ const st = getScheduleState();
+ const fromMs = win && win.to ? Date.parse(win.to) : NaN;
+ if (!Number.isFinite(fromMs)) {
+  if (gen === st.loadRequestGen) st.upcomingSchedules = [];
+  return;
+ }
+ const fromIso = String(win.to);
+ const toIso = new Date(fromMs + 30 * 86400000).toISOString();
+ try {
+  const resp = await api('/api/schedules?from=' + encodeURIComponent(fromIso) + '&to=' + encodeURIComponent(toIso) + '&limit=100');
+  if (gen !== st.loadRequestGen) return;
+  st.upcomingSchedules = (resp && resp.ok !== false && Array.isArray(resp.schedules)) ? resp.schedules : [];
+ } catch {
+  if (gen !== st.loadRequestGen) return;
+  st.upcomingSchedules = [];
+ }
+ if (scheduleOpen && st.viewMode === 'agenda') renderScheduleView();
 }
 
 function jumpScheduleToToday() {
