@@ -82,6 +82,24 @@ async function confirmTaskDoneFromHeader() {
  }
 }
 // --- End Task Room Review Controls ---
+// --- Left Sidebar Bot Side-Chat Tree (Track 3): single-bot task rooms nest under the bot's 1:1 entry ---
+const sideChatOpenBranchBotIds = new Set();
+function sideChatOwningBotId(cfg) {
+ if (!cfg || !cfg.isTaskRoom) return '';
+ const task = cfg.task || null;
+ const taskDirectRoom = text(task && task.room_id).trim();
+ if (taskDirectRoom.startsWith('direct:')) {
+  const pid = taskDirectRoom.slice(7);
+  const p = peers().find(x => x.id === pid);
+  if (p && !isHuman(p)) return pid;
+ }
+ if (Array.isArray(cfg.members) && cfg.members.length === 1) {
+  const memberId = text(cfg.members[0]).trim();
+  const p = memberId ? peers().find(x => x.id === memberId) : null;
+  if (p && !isHuman(p)) return memberId;
+ }
+ return '';
+}
 function renderMessengerSidebar() {
  const me = mePeer(), bots = botPeers(), list = $('ktmRoomList');
  $('ktmMeBanner').hidden = !!me;
@@ -323,6 +341,60 @@ function renderMessengerSidebar() {
    rowWrap.append(qActs);
   }
   rowParent.append(rowWrap);
+ };
+ // Track 3 side-chat tree: collapsible nested task rooms under this bot's 1:1 entry.
+ const buildSideChatBranchForDirect = (directEntry, nestedTaskEntries) => {
+  const botId = directEntry.bot ? text(directEntry.bot.id).trim() : '';
+  if (!botId) return null;
+  const children = nestedTaskEntries.filter(e => sideChatOwningBotId(e.cfg) === botId);
+  if (!children.length) return null;
+  const hasActiveChild = children.some(e => e.cfg.id === activeRoomId);
+  const isOpen = hasActiveChild || sideChatOpenBranchBotIds.has(botId);
+  const childWrapId = 'ktmSideChatChildren-' + botId.replace(/[^A-Za-z0-9._-]/g, '_');
+  const branch = el('div', 'ktm-sidechat-branch' + (isOpen ? ' is-open' : ''));
+  const actsRow = el('div', 'ktm-sidechat-acts');
+  const toggle = el('button', 'ktm-sidechat-toggle');
+  toggle.type = 'button';
+  toggle.setAttribute('aria-expanded', String(isOpen));
+  toggle.setAttribute('aria-controls', childWrapId);
+  const unreadTotal = children.reduce((sum, e) => sum + Math.max(0, Number(e.unreadCnt) || 0), 0);
+  const toggleLbl = t('사이드 채팅 ' + children.length + '건', children.length + ' side chats');
+  toggle.setAttribute('aria-label', t(directEntry.cfg.name + ' 사이드 채팅 ' + children.length + '건 펼치기/접기', 'Toggle ' + children.length + ' side chats under ' + directEntry.cfg.name));
+  toggle.append(el('span', 'ktm-sidechat-caret', isOpen ? '▾' : '▸'), el('span', '', toggleLbl));
+  if (unreadTotal > 0) {
+   const unreadDot = el('span', 'unread-dot', unreadTotal > 99 ? '99+' : String(unreadTotal));
+   unreadDot.title = t('사이드 채팅 안 읽은 메시지 ' + unreadTotal + '건', unreadTotal + ' unread side-chat messages');
+   unreadDot.setAttribute('aria-label', unreadDot.title);
+   toggle.append(unreadDot);
+  }
+  toggle.addEventListener('click', () => {
+   const nextOpen = !branch.classList.contains('is-open');
+   branch.classList.toggle('is-open', nextOpen);
+   toggle.setAttribute('aria-expanded', String(nextOpen));
+   if (nextOpen) sideChatOpenBranchBotIds.add(botId);
+   else sideChatOpenBranchBotIds.delete(botId);
+  });
+  actsRow.append(toggle);
+  const addBtn = el('button', 'ktm-sidechat-add-btn', '+');
+  addBtn.type = 'button';
+  const addLbl = t(directEntry.cfg.name + '에 새 사이드 채팅(업무 주제방) 만들기', 'Create a new side chat (task topic room) with ' + directEntry.cfg.name);
+  addBtn.setAttribute('aria-label', addLbl);
+  addBtn.title = addLbl;
+  addBtn.addEventListener('click', ev => {
+   ev.stopPropagation();
+   if (typeof openSplitTopicDialog === 'function') openSplitTopicDialog({ roomId: directEntry.cfg.id, triggerEl: addBtn });
+  });
+  actsRow.append(addBtn);
+  branch.append(actsRow);
+  const childWrap = el('div', 'ktm-sidechat-children');
+  childWrap.id = childWrapId;
+  for (const child of children) {
+   const childRow = el('div', 'ktm-sidechat-child');
+   renderRoomRow(child, childRow);
+   childWrap.append(childRow);
+  }
+  branch.append(childWrap);
+  return branch;
  };
 
  const entries = [];
@@ -605,6 +677,18 @@ function renderMessengerSidebar() {
  const bySection = sec => filteredEntries.filter(e => e.section === sec && !hoistedIds.has(e.id));
  const taskItemsAll = bySection('task');
  const taskItems = taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
+ const sideChatNestedTaskRoomIds = new Set();
+ const sideChatNestedTaskEntries = [];
+ if (!isMobileViewport()) {
+  for (const e of taskItems) {
+   const ownerBotId = sideChatOwningBotId(e.cfg);
+   if (ownerBotId) {
+    sideChatNestedTaskRoomIds.add(e.cfg.id);
+    sideChatNestedTaskEntries.push(e);
+   }
+  }
+ }
+ const standaloneTaskItems = taskItems.filter(e => !sideChatNestedTaskRoomIds.has(e.cfg.id));
  const visibleCompletedTaskRooms = taskItems.filter(e => isTaskRoomHiddenCandidate(e.cfg.id, e.cfg.task));
  const hiddenCompletedTaskRooms = taskItemsAll.filter(e => isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
  if (taskItems.length || hiddenCompletedTaskRooms.length) {
@@ -655,7 +739,7 @@ function renderMessengerSidebar() {
   }
   if (taskSecActs.childNodes.length) taskSec.append(taskSecActs);
   list.append(taskSec);
-  for (const e of taskItems) renderRoomRow(e);
+  for (const e of standaloneTaskItems) renderRoomRow(e);
   if (showHiddenCompletedTaskRooms && hiddenCompletedTaskRooms.length) {
    const hiddenWrap = el('div', 'ktm-hidden-completed-task-rooms');
    hiddenWrap.id = 'ktmHiddenCompletedTaskRooms';
@@ -734,7 +818,13 @@ function renderMessengerSidebar() {
    emptyBox.append(acts);
    list.append(emptyBox);
   } else {
-   for (const e of directItems) renderRoomRow(e);
+   for (const e of directItems) {
+    renderRoomRow(e);
+    if (!isMobileViewport() && sideChatNestedTaskEntries.length && e.bot && e.cfg.type === 'direct') {
+     const branch = buildSideChatBranchForDirect(e, sideChatNestedTaskEntries);
+     if (branch) list.append(branch);
+    }
+   }
   }
  }
  const peerItems = bySection('peer');
@@ -1564,6 +1654,10 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
     });
     acts.append(splitBtn);
    }
+   if (!item.fromMe && item.raw && item.raw.trace && typeof buildKtTraceSummaryBar === 'function') {
+    const traceBarWrap = buildKtTraceSummaryBar(item, cfg);
+    if (traceBarWrap) col.append(traceBarWrap);
+   }
    wrap.append(bubble,meta,acts);
    col.append(wrap);
    if (unansRow) col.append(unansRow);
@@ -1658,6 +1752,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  if (typeof renderThreadDrawerIfOpen === 'function') renderThreadDrawerIfOpen();
  if (typeof renderGalleryDrawerIfOpen === 'function') renderGalleryDrawerIfOpen();
  if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
+ if (typeof renderKtmBotPanelIfOpen === 'function') renderKtmBotPanelIfOpen();
 }
 function syncTypingHost(log, typingPeers) {
  let host = log.querySelector('.kt-typing-host');
@@ -2004,6 +2099,11 @@ $('messengerDialog').addEventListener('cancel', event => {
  if ($('ktmGoalEditForm') && !$('ktmGoalEditForm').hidden) {
   event.preventDefault();
   if (typeof closeKtmGoalEditor === 'function') closeKtmGoalEditor(true);
+  return;
+ }
+ if ($('ktmBotPanel') && !$('ktmBotPanel').hidden) {
+  event.preventDefault();
+  if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(true);
  }
 });
 $('messengerDialog').addEventListener('close',() => {
@@ -2019,6 +2119,7 @@ $('messengerDialog').addEventListener('close',() => {
  if (typeof closeThreadDrawer === 'function') closeThreadDrawer(false);
  if (typeof closeGalleryDrawer === 'function') closeGalleryDrawer(false);
  if (typeof closeSlashMenu === 'function') closeSlashMenu();
+ if (typeof closeKtmBotPanel === 'function') closeKtmBotPanel(false);
  resetAutoReadBaseline();
  if (voiceCallState.active) void endVoiceCall({ silent: true });
 });

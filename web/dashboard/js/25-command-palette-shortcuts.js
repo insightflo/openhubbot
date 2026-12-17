@@ -163,6 +163,17 @@ function getCommandPaletteRegistry(ctx) {
    run: () => { closeMessengerIfOpenForNav(); if (typeof setScheduleMode === 'function') setScheduleMode(!ctx.scheduleMode); },
   },
   {
+   id: 'act:toggle-bot-panel',
+   kubIcon: 'panel',
+   title: t('봇 인스펙터 패널', 'Bot Inspector Panel'),
+   subtitle: t('활성 대화방 봇의 작업·예약·승인·원장 확인', 'Inspect the active room bot\'s work, schedules, approvals, and ledger'),
+   keywords: 'bot inspector panel trace waterfall 봇 인스펙터 패널 작업 예약 승인 원장 트레이스',
+   run: () => {
+    if (!ctx.messengerOpen) openMessengerRoom(ctx.activeRoomId);
+    if (typeof toggleKtmBotPanel === 'function') toggleKtmBotPanel();
+   },
+  },
+  {
    id: 'act:switch-map',
    kubIcon: 'network',
    title: t('토폴로지 맵 보기', 'Switch to Topology Map'),

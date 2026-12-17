@@ -977,6 +977,8 @@ function syncSplitPaneLayout() {
  const isActive = messengerSplitMode !== 'off' && isDesktopSplitEligible();
  if (dlg) dlg.classList.toggle('split-open', isActive);
  if (pane) pane.hidden = !isActive;
+ // Track 3: split pane and bot inspector panel are mutually exclusive surfaces.
+ if (isActive && typeof closeKtmBotPanel === 'function' && $('ktmBotPanel') && !$('ktmBotPanel').hidden) closeKtmBotPanel(false);
  if (btn) {
   btn.setAttribute('aria-pressed', String(isActive));
   const modeTxt = messengerSplitMode === 'board'
@@ -1519,6 +1521,8 @@ function syncR4StaticLang() {
  setNodeAria('ktmSplitRoomSelect', '보조 대화방 선택', 'Select secondary room');
  setNodeTxt('ktmSplitSwitchRoomBtn', '이 방으로', 'Switch to this room');
  setNodeAria('ktmSplitSwitchRoomBtn', '선택한 보조 대화방으로 전환', 'Switch to selected secondary room');
+
+ if (typeof syncBotPanelTraceStaticLang === 'function') syncBotPanelTraceStaticLang();
 
  setNodeTxt('codeArtifactViewDiagramBtn', '다이어그램', 'Diagram');
  setNodeAria('codeArtifactViewDiagramBtn', '렌더링된 다이어그램 보기', 'View rendered diagram');
