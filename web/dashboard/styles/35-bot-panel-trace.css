@@ -118,13 +118,13 @@
 .kt-trace-name{min-width:0;flex:1;font-size:10.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kt-trace-slow-badge{flex-shrink:0;display:inline-flex;align-items:center;padding:0 6px;height:15px;font-size:9px;font-weight:700;border-radius:999px;border:1px solid var(--wait-stroke);background:var(--wait-bg);color:var(--wait-text)}
 .kt-trace-track{position:relative;height:10px;grid-column:2;border-radius:4px;background:var(--panel-2);border:1px solid var(--border-subtle);overflow:hidden}
-.kt-trace-bar{position:absolute;top:1px;bottom:1px;min-width:3px;border-radius:3px}
-.kt-trace-bar.k-llm{background:var(--cyan)}
-.kt-trace-bar.k-tool{background:var(--teal)}
-.kt-trace-bar.k-wait{background:var(--amber)}
-.kt-trace-bar.k-handoff{background:var(--accent)}
-.kt-trace-bar.k-error{background:var(--rose)}
-.kt-trace-bar.k-step{background:var(--muted)}
+.kt-trace-track > .kt-trace-bar{position:absolute;top:1px;bottom:1px;min-width:3px;border-radius:3px}
+.kt-trace-track > .kt-trace-bar.k-llm{background:var(--cyan)}
+.kt-trace-track > .kt-trace-bar.k-tool{background:var(--teal)}
+.kt-trace-track > .kt-trace-bar.k-wait{background:var(--amber)}
+.kt-trace-track > .kt-trace-bar.k-handoff{background:var(--accent)}
+.kt-trace-track > .kt-trace-bar.k-error{background:var(--rose)}
+.kt-trace-track > .kt-trace-bar.k-step{background:var(--muted)}
 .kt-trace-dur{font-size:10px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
 .kt-trace-row-detail{grid-column:1 / -1;margin:1px 2px 3px;padding:8px 10px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--panel-2)}
 .kt-trace-row-detail[hidden]{display:none!important}
@@ -149,7 +149,7 @@
 
 /* Message-bubble top collapsible trace summary bar */
 .kt-trace-wrap{display:flex;flex-direction:column;gap:3px;margin:1px 0 3px;min-width:0;max-width:100%}
-.kt-trace-bar{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.kt-trace-bar{position:static;display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;margin:2px 0 4px}
 .kt-trace-toggle{display:inline-flex;align-items:center;gap:4px;min-height:22px;padding:1px 9px;font-size:10.5px;font-weight:600;color:var(--muted);background:transparent;border:1px solid var(--border-subtle);border-radius:999px;font-variant-numeric:tabular-nums}
 .kt-trace-toggle .kt-trace-caret{font-size:9px;line-height:1}
 .kt-trace-toggle[aria-expanded="true"]{color:var(--text);border-color:var(--ktm-tab-border);background:var(--panel-2)}
