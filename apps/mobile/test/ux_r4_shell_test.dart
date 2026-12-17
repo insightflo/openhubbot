@@ -925,8 +925,10 @@ Summary line
       expect(c1.soundEnabled, isTrue);
       expect(c1.hapticsEnabled, isTrue);
 
-      await c1.setDefaultTabIndex(99); // clamps to 3
-      expect(c1.defaultTabIndex, 3);
+      await c1.setDefaultTabIndex(99); // clamps to 2
+      expect(c1.defaultTabIndex, 2);
+      await c1.setDefaultTabIndex(3); // legacy tab 3 clamps to 2
+      expect(c1.defaultTabIndex, 2);
       await c1.setDefaultTabIndex(2);
       expect(c1.defaultTabIndex, 2);
       await c1.setChatDensity('compact');
@@ -1033,14 +1035,15 @@ Summary line
         await tester.pumpAndSettle();
         expect(card, findsOneWidget);
 
-        // Default tab chips >= 48x48dp.
-        for (var i = 0; i < 4; i++) {
+        // Default tab chips (0..2) >= 48x48dp.
+        for (var i = 0; i < 3; i++) {
           final chip = find.byKey(ValueKey('hubs-default-tab-$i'));
           expect(chip, findsOneWidget);
           final size = tester.getSize(chip);
           expect(size.width, greaterThanOrEqualTo(48));
           expect(size.height, greaterThanOrEqualTo(48));
         }
+        expect(find.byKey(const ValueKey('hubs-default-tab-3')), findsNothing);
         await tester.tap(find.byKey(const ValueKey('hubs-default-tab-1')));
         await tester.pumpAndSettle();
         expect(controller.defaultTabIndex, 1);
@@ -1246,8 +1249,8 @@ Summary line
             reason: 'PeersTab inline CLI 1-tap chips in $mode',
           );
 
-          // 3) HubsTab scrolled through Workspace Preferences card.
-          await tester.tap(find.byIcon(Icons.hub_outlined));
+          // 3) HubsTab scrolled through Workspace Preferences card via ManageTab segment.
+          await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
           await tester.pumpAndSettle();
           final hapticsSwitch = find.byKey(const ValueKey('hubs-haptics-switch'));
           await tester.scrollUntilVisible(

@@ -21,7 +21,7 @@ import 'board_tab.dart';
 import 'chat_room_screen.dart';
 import 'chats_tab.dart';
 import 'hubs_tab.dart';
-import 'peers_tab.dart';
+import 'manage_tab.dart';
 
 const String kCommandRecentPrefKey = 'peers_bridge.cmdRecent';
 const double kTabletRailBreakpoint = 840.0;
@@ -46,6 +46,7 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
+  int _manageSegment = 0;
   bool _hasExplicitTabOverride = false;
   bool _appliedPersistedDefaultTab = false;
   StreamSubscription<String>? _localNotifSub;
@@ -66,14 +67,14 @@ class _HomeShellState extends State<HomeShell> {
     _lastActiveHubId = widget.controller.activeHub?.id;
     widget.controller.addListener(_onControllerApprovalLinkStateChanged);
     if (widget.initialTabIndex != null) {
-      _tabIndex = widget.initialTabIndex!.clamp(0, 3);
+      _tabIndex = widget.initialTabIndex!.clamp(0, 2);
       _hasExplicitTabOverride = true;
       _appliedPersistedDefaultTab = true;
     } else if (widget.controller.initialized) {
-      _tabIndex = widget.controller.defaultTabIndex.clamp(0, 3);
+      _tabIndex = widget.controller.defaultTabIndex.clamp(0, 2);
       _appliedPersistedDefaultTab = true;
     } else {
-      _tabIndex = widget.controller.defaultTabIndex.clamp(0, 3);
+      _tabIndex = widget.controller.defaultTabIndex.clamp(0, 2);
       widget.controller.addListener(_onControllerUpdatedForDefaultTab);
     }
     _localNotifSub = NotificationService.instance.onNotificationTap.listen(
@@ -96,15 +97,24 @@ class _HomeShellState extends State<HomeShell> {
     );
   }
 
-  void _selectTab(int index, {bool explicitOverride = true}) {
-    final next = index.clamp(0, 3);
+  void _selectTab(
+    int index, {
+    bool explicitOverride = true,
+    int? manageSegment,
+  }) {
+    final next = index.clamp(0, 2);
     if (next != _tabIndex) _pendingApprovalObjectId = null;
     _dismissKeyboard();
     if (explicitOverride) {
       _hasExplicitTabOverride = true;
     }
     if (!mounted) return;
-    setState(() => _tabIndex = next);
+    setState(() {
+      _tabIndex = next;
+      if (manageSegment != null) {
+        _manageSegment = manageSegment.clamp(0, 1);
+      }
+    });
   }
 
   void _onControllerUpdatedForDefaultTab() {
@@ -115,7 +125,7 @@ class _HomeShellState extends State<HomeShell> {
     if (!widget.controller.initialized) return;
     _appliedPersistedDefaultTab = true;
     widget.controller.removeListener(_onControllerUpdatedForDefaultTab);
-    final nextTab = widget.controller.defaultTabIndex.clamp(0, 3);
+    final nextTab = widget.controller.defaultTabIndex.clamp(0, 2);
     if (mounted && nextTab != _tabIndex) {
       _selectTab(nextTab, explicitOverride: false);
     }
@@ -216,7 +226,7 @@ class _HomeShellState extends State<HomeShell> {
       if (!_appliedPersistedDefaultTab && !_hasExplicitTabOverride) {
         if (widget.controller.initialized) {
           _appliedPersistedDefaultTab = true;
-          final nextTab = widget.controller.defaultTabIndex.clamp(0, 3);
+          final nextTab = widget.controller.defaultTabIndex.clamp(0, 2);
           if (nextTab != _tabIndex) {
             _dismissKeyboard();
             _tabIndex = nextTab;
@@ -435,7 +445,7 @@ class _HomeShellState extends State<HomeShell> {
         if (reconnected != true &&
             lastTestResult != null &&
             !lastTestResult!.ok) {
-          _selectTab(3);
+          _selectTab(2, manageSegment: 1);
         }
         return;
       }
@@ -624,9 +634,9 @@ class _HomeShellState extends State<HomeShell> {
                 ChatRoomScreen(controller: widget.controller, roomId: roomId),
           ),
         );
-      case _OpenTabSheetAction(:final tabIndex):
+      case _OpenTabSheetAction(:final tabIndex, :final manageSegment):
         _pendingApprovalObjectId = null;
-        _selectTab(tabIndex);
+        _selectTab(tabIndex, manageSegment: manageSegment);
       case _OpenBoardIntentSheetAction(:final taskId, :final openScheduleMode):
         _pendingApprovalObjectId = null;
         _selectTab(1);
@@ -657,6 +667,8 @@ class _HomeShellState extends State<HomeShell> {
         await _openQuickCreateTaskDialog();
       case _OpenNestedSheetAction(:final target):
         switch (target) {
+          case 'ceo_inbox':
+            await _openCeoInboxSheet();
           case 'search':
             await _openGlobalSearchSheet();
           case 'activity':
@@ -892,7 +904,7 @@ class _HomeShellState extends State<HomeShell> {
                     }
                   }
                 : null,
-            onOpenHubTab: () => _selectTab(3),
+            onOpenHubTab: () => _selectTab(2, manageSegment: 1),
             onDismiss: c.dismissUpdateBanner,
           ),
         if (!showAnyUpdateBanner &&
@@ -941,7 +953,7 @@ class _HomeShellState extends State<HomeShell> {
                   }
                 : null,
             onRetry: c.connectActiveHub,
-            onOpenHubSettings: () => _selectTab(3),
+            onOpenHubSettings: () => _selectTab(2, manageSegment: 1),
           ),
         if (c.notificationsEnabled &&
             c.permissionStatus != null &&
@@ -1091,9 +1103,15 @@ class _HomeShellState extends State<HomeShell> {
             children: [
               ChatsTab(controller: c),
               BoardTab(controller: c, navigationIntent: _boardNavigationIntent),
-              PeersTab(controller: c),
-              HubsTab(
+              ManageTab(
                 controller: c,
+                segmentIndex: _manageSegment,
+                onSegmentChanged: (seg) {
+                  final next = seg.clamp(0, 1);
+                  if (_manageSegment != next) {
+                    setState(() => _manageSegment = next);
+                  }
+                },
                 launcher: widget.launcher,
                 isPlayStoreBuild: isPlayStore,
                 onOpenTab: (i) => _selectTab(i),
@@ -1144,24 +1162,33 @@ class _HomeShellState extends State<HomeShell> {
       label: Text('${c.reviewTaskCount}'),
       child: const KubaiDuoIcon(KubaiIconName.board, size: 22, active: true),
     );
-    final botsBadgeIcon = Badge(
-      isLabelVisible: c.onlineBots.isNotEmpty,
-      backgroundColor: isDark ? AppColors.emerald : AppColors.emeraldLightText,
-      textColor: isDark ? AppColors.darkBg : Colors.white,
-      label: Text('${c.onlineBots.length}'),
+    final manageBadgeIcon = Badge(
+      isLabelVisible: c.pendingApprovals.isNotEmpty,
+      backgroundColor: isDark
+          ? AppColors.unreadBadgeDarkBg
+          : AppColors.roseLightText,
+      textColor: AppColors.unreadBadgeDarkFg,
+      label: Text('${c.pendingApprovals.length}'),
       child: const KubaiDuoIcon(
-        KubaiIconName.bot,
+        KubaiIconName.tune,
         size: 22,
         compatIcon: Icons.smart_toy_outlined,
       ),
     );
-    final botsSelectedBadgeIcon = Badge(
-      isLabelVisible: c.onlineBots.isNotEmpty,
-      backgroundColor: isDark ? AppColors.emerald : AppColors.emeraldLightText,
-      textColor: isDark ? AppColors.darkBg : Colors.white,
-      label: Text('${c.onlineBots.length}'),
-      child: const KubaiDuoIcon(KubaiIconName.bot, size: 22, active: true),
+    final manageSelectedBadgeIcon = Badge(
+      isLabelVisible: c.pendingApprovals.isNotEmpty,
+      backgroundColor: isDark
+          ? AppColors.unreadBadgeDarkBg
+          : AppColors.roseLightText,
+      textColor: AppColors.unreadBadgeDarkFg,
+      label: Text('${c.pendingApprovals.length}'),
+      child: const KubaiDuoIcon(
+        KubaiIconName.tune,
+        size: 22,
+        active: true,
+      ),
     );
+    final showInboxInAppBar = c.inboxActionCount > 0 || c.isAdvancedMode;
 
     final isLive = c.connectionState == HubConnectionState.live;
     final showReconnectBtn =
@@ -1302,29 +1329,30 @@ class _HomeShellState extends State<HomeShell> {
               ),
             ),
             actions: [
-              Semantics(
-                button: true,
-                label: s.t('CEO 결정 인박스', 'CEO decision inbox'),
-                child: IconButton(
-                  key: const Key('home-ceo-inbox-btn'),
-                  style: IconButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    visualDensity: VisualDensity.standard,
-                    tapTargetSize: MaterialTapTargetSize.padded,
+              if (showInboxInAppBar)
+                Semantics(
+                  button: true,
+                  label: s.t('CEO 결정 인박스', 'CEO decision inbox'),
+                  child: IconButton(
+                    key: const Key('home-ceo-inbox-btn'),
+                    style: IconButton.styleFrom(
+                      minimumSize: const Size(48, 48),
+                      visualDensity: VisualDensity.standard,
+                      tapTargetSize: MaterialTapTargetSize.padded,
+                    ),
+                    tooltip: s.t('CEO 인박스', 'CEO Inbox'),
+                    icon: Badge(
+                      isLabelVisible: c.inboxActionCount > 0,
+                      backgroundColor: isDark
+                          ? AppColors.unreadBadgeDarkBg
+                          : AppColors.roseLightText,
+                      textColor: AppColors.unreadBadgeDarkFg,
+                      label: Text('${c.inboxActionCount}'),
+                      child: const Icon(Icons.inbox_rounded, size: 21),
+                    ),
+                    onPressed: _openCeoInboxSheet,
                   ),
-                  tooltip: s.t('CEO 인박스', 'CEO Inbox'),
-                  icon: Badge(
-                    isLabelVisible: c.inboxActionCount > 0,
-                    backgroundColor: isDark
-                        ? AppColors.unreadBadgeDarkBg
-                        : AppColors.roseLightText,
-                    textColor: AppColors.unreadBadgeDarkFg,
-                    label: Text('${c.inboxActionCount}'),
-                    child: const Icon(Icons.inbox_rounded, size: 21),
-                  ),
-                  onPressed: _openCeoInboxSheet,
                 ),
-              ),
               Semantics(
                 button: true,
                 label: s.t('전체 검색', 'Global search'),
@@ -1419,22 +1447,9 @@ class _HomeShellState extends State<HomeShell> {
                           label: Text(s.t('현황판', 'Board')),
                         ),
                         NavigationRailDestination(
-                          icon: botsBadgeIcon,
-                          selectedIcon: botsSelectedBadgeIcon,
-                          label: Text(s.t('봇', 'Bots')),
-                        ),
-                        NavigationRailDestination(
-                          icon: const KubaiDuoIcon(
-                            KubaiIconName.hub,
-                            size: 22,
-                            compatIcon: Icons.hub_outlined,
-                          ),
-                          selectedIcon: const KubaiDuoIcon(
-                            KubaiIconName.hub,
-                            size: 22,
-                            active: true,
-                          ),
-                          label: Text(s.t('허브', 'Hubs')),
+                          icon: manageBadgeIcon,
+                          selectedIcon: manageSelectedBadgeIcon,
+                          label: Text(s.t('봇·설정', 'Manage')),
                         ),
                       ],
                     ),
@@ -1477,22 +1492,9 @@ class _HomeShellState extends State<HomeShell> {
                         label: s.t('현황판', 'Board'),
                       ),
                       NavigationDestination(
-                        icon: botsBadgeIcon,
-                        selectedIcon: botsSelectedBadgeIcon,
-                        label: s.t('봇', 'Bots'),
-                      ),
-                      NavigationDestination(
-                        icon: const KubaiDuoIcon(
-                          KubaiIconName.hub,
-                          size: 22,
-                          compatIcon: Icons.hub_outlined,
-                        ),
-                        selectedIcon: const KubaiDuoIcon(
-                          KubaiIconName.hub,
-                          size: 22,
-                          active: true,
-                        ),
-                        label: s.t('허브', 'Hubs'),
+                        icon: manageBadgeIcon,
+                        selectedIcon: manageSelectedBadgeIcon,
+                        label: s.t('봇·설정', 'Manage'),
                       ),
                     ],
                   ),
@@ -2039,9 +2041,10 @@ class _OpenRoomSheetAction extends _HomeSheetAction {
 }
 
 class _OpenTabSheetAction extends _HomeSheetAction {
-  const _OpenTabSheetAction(this.tabIndex);
+  const _OpenTabSheetAction(this.tabIndex, {this.manageSegment});
 
   final int tabIndex;
+  final int? manageSegment;
 }
 
 class _OpenBoardIntentSheetAction extends _HomeSheetAction {
@@ -3909,8 +3912,9 @@ class _HubSwitcherSheet extends StatelessWidget {
                       visualDensity: VisualDensity.standard,
                       tapTargetSize: MaterialTapTargetSize.padded,
                     ),
-                    onPressed: () =>
-                        Navigator.of(context).pop(const _OpenTabSheetAction(3)),
+                    onPressed: () => Navigator.of(
+                      context,
+                    ).pop(const _OpenTabSheetAction(2, manageSegment: 1)),
                     icon: const KubaiDuoIcon(KubaiIconName.tune, size: 18),
                     label: Text(s.t('허브 관리 열기', 'Manage Hubs')),
                   ),
@@ -4695,105 +4699,184 @@ class _HomeMoreSheet extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final s = AppStrings.of(context, controller);
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
-    final iconColor = isDark ? AppColors.darkSoft : AppColors.slateLightText;
-    final activityCount =
-        controller.pendingApprovals.length +
-        controller.totalUnreadCount +
-        controller.reviewTaskCount;
+    return ListenableBuilder(
+      listenable: controller,
+      builder: (context, _) {
+        final s = AppStrings.of(context, controller);
+        final isDark = Theme.of(context).brightness == Brightness.dark;
+        final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+        final iconColor = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+        final activityCount =
+            controller.pendingApprovals.length +
+            controller.totalUnreadCount +
+            controller.reviewTaskCount;
+        final inboxCount = controller.inboxActionCount;
 
-    return AppSheetSafeArea(
-      key: const ValueKey('home-more-sheet'),
-      padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
-      child: SingleChildScrollView(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            KubaiSheetHeader(
-              title: s.t('더보기', 'More'),
-              icon: KubaiIconName.more,
-              accentColor: accent,
-              closeButtonKey: const ValueKey('home-more-close-btn'),
-              closeTooltip: s.t('닫기', 'Close'),
-              onClose: () => Navigator.of(context).pop(),
-            ),
-            const SizedBox(height: 8),
-            KubaiMenuCard(
+        return AppSheetSafeArea(
+          key: const ValueKey('home-more-sheet'),
+          padding: const EdgeInsets.fromLTRB(16, 12, 16, 16),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                KubaiMenuRow(
-                  key: const ValueKey('home-today-brief-btn'),
-                  icon: KubaiIconName.today,
+                KubaiSheetHeader(
+                  title: s.t('더보기', 'More'),
+                  icon: KubaiIconName.more,
                   accentColor: accent,
-                  label: s.t('오늘의 브리핑', 'Today Brief'),
-                  subtitle: s.t(
-                    '핵심 지표·승인 대기·주요 업무 요약',
-                    'Daily KPIs, pending approvals & key tasks',
-                  ),
-                  semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
-                  onTap: () => Navigator.of(
-                    context,
-                  ).pop(const _OpenNestedSheetAction('brief')),
+                  closeButtonKey: const ValueKey('home-more-close-btn'),
+                  closeTooltip: s.t('닫기', 'Close'),
+                  onClose: () => Navigator.of(context).pop(),
                 ),
-                KubaiMenuRow(
-                  key: const ValueKey('home-command-sheet-btn'),
-                  icon: KubaiIconName.bolt,
-                  accentColor: accent,
-                  label: s.t('빠른 명령', 'Quick Commands'),
-                  subtitle: s.t(
-                    '검색·탭 이동·테마 전환 빠르게 실행',
-                    'Jump tabs, search, or toggle theme',
-                  ),
-                  semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
-                  onTap: () => Navigator.of(
-                    context,
-                  ).pop(const _OpenNestedSheetAction('command')),
-                ),
-                KubaiMenuRow(
-                  key: const Key('home-activity-btn'),
-                  leading: Container(
-                    width: 32,
-                    height: 32,
-                    decoration: BoxDecoration(
-                      color: iconColor.withValues(alpha: 0.11),
-                      borderRadius: BorderRadius.circular(AppRadius.sm),
-                    ),
-                    child: Center(
-                      child: Badge(
-                        isLabelVisible: activityCount > 0,
-                        backgroundColor: isDark
-                            ? AppColors.unreadBadgeDarkBg
-                            : AppColors.roseLightText,
-                        textColor: AppColors.unreadBadgeDarkFg,
-                        label: Text('$activityCount'),
-                        child: KubaiDuoIcon(
-                          KubaiIconName.bell,
-                          size: 18,
-                          color: iconColor,
+                const SizedBox(height: 8),
+                KubaiMenuCard(
+                  children: [
+                    KubaiMenuRow(
+                      key: const Key('home-more-ceo-inbox-btn'),
+                      leading: Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: accent.withValues(alpha: 0.12),
+                          borderRadius: BorderRadius.circular(AppRadius.sm),
+                        ),
+                        child: Center(
+                          child: Badge(
+                            isLabelVisible: inboxCount > 0,
+                            backgroundColor: isDark
+                                ? AppColors.unreadBadgeDarkBg
+                                : AppColors.roseLightText,
+                            textColor: AppColors.unreadBadgeDarkFg,
+                            label: Text('$inboxCount'),
+                            child: Icon(
+                              Icons.inbox_rounded,
+                              size: 18,
+                              color: accent,
+                            ),
+                          ),
                         ),
                       ),
+                      label: s.t('확인할 일 (CEO 인박스)', 'Decision Inbox'),
+                      subtitle: s.t(
+                        '승인 요청·막힘 해제·답변 필요 항목 확인',
+                        'Review approvals, blockers & pending replies',
+                      ),
+                      semanticLabel: s.t(
+                        '확인할 일 (CEO 인박스)',
+                        'Decision Inbox',
+                      ),
+                      onTap: () => Navigator.of(
+                        context,
+                      ).pop(const _OpenNestedSheetAction('ceo_inbox')),
                     ),
-                  ),
-                  label: s.t('활동 센터', 'Activity Center'),
-                  subtitle: s.t(
-                    '승인·미확인 대화·검토 업무 한눈에 확인',
-                    'Approvals, unread chats & tasks in review',
-                  ),
-                  semanticLabel: s.t(
-                    '활동 및 알림 센터',
-                    'Activity and notifications center',
-                  ),
-                  onTap: () => Navigator.of(
-                    context,
-                  ).pop(const _OpenNestedSheetAction('activity')),
+                    KubaiMenuRow(
+                      key: const ValueKey('home-today-brief-btn'),
+                      icon: KubaiIconName.today,
+                      accentColor: accent,
+                      label: s.t('오늘의 브리핑', 'Today Brief'),
+                      subtitle: s.t(
+                        '핵심 지표·승인 대기·주요 업무 요약',
+                        'Daily KPIs, pending approvals & key tasks',
+                      ),
+                      semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
+                      onTap: () => Navigator.of(
+                        context,
+                      ).pop(const _OpenNestedSheetAction('brief')),
+                    ),
+                    KubaiMenuRow(
+                      key: const ValueKey('home-command-sheet-btn'),
+                      icon: KubaiIconName.bolt,
+                      accentColor: accent,
+                      label: s.t('빠른 명령', 'Quick Commands'),
+                      subtitle: s.t(
+                        '검색·탭 이동·테마 전환 빠르게 실행',
+                        'Jump tabs, search, or toggle theme',
+                      ),
+                      semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
+                      onTap: () => Navigator.of(
+                        context,
+                      ).pop(const _OpenNestedSheetAction('command')),
+                    ),
+                    KubaiMenuRow(
+                      key: const Key('home-activity-btn'),
+                      leading: Container(
+                        width: 32,
+                        height: 32,
+                        decoration: BoxDecoration(
+                          color: iconColor.withValues(alpha: 0.11),
+                          borderRadius: BorderRadius.circular(AppRadius.sm),
+                        ),
+                        child: Center(
+                          child: Badge(
+                            isLabelVisible: activityCount > 0,
+                            backgroundColor: isDark
+                                ? AppColors.unreadBadgeDarkBg
+                                : AppColors.roseLightText,
+                            textColor: AppColors.unreadBadgeDarkFg,
+                            label: Text('$activityCount'),
+                            child: KubaiDuoIcon(
+                              KubaiIconName.bell,
+                              size: 18,
+                              color: iconColor,
+                            ),
+                          ),
+                        ),
+                      ),
+                      label: s.t('활동 센터', 'Activity Center'),
+                      subtitle: s.t(
+                        '승인·미확인 대화·검토 업무 한눈에 확인',
+                        'Approvals, unread chats & tasks in review',
+                      ),
+                      semanticLabel: s.t(
+                        '활동 및 알림 센터',
+                        'Activity and notifications center',
+                      ),
+                      onTap: () => Navigator.of(
+                        context,
+                      ).pop(const _OpenNestedSheetAction('activity')),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 10),
+                KubaiMenuCard(
+                  children: [
+                    SwitchListTile(
+                      key: const Key('home-ui-mode-toggle'),
+                      secondary: KubaiDuoIcon(
+                        KubaiIconName.tune,
+                        size: 20,
+                        color: iconColor,
+                      ),
+                      title: Text(
+                        s.t('고급 도구 표시', 'Show Advanced Tools'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      subtitle: Text(
+                        s.t(
+                          '항상 상단바에 CEO 인박스 및 고급 제어 표시',
+                          'Always show CEO Inbox & power controls in top bar',
+                        ),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(fontSize: 12),
+                      ),
+                      value: controller.isAdvancedMode,
+                      onChanged: (v) => controller.setUiMode(
+                        v ? HubUiMode.advanced : HubUiMode.simple,
+                      ),
+                    ),
+                  ],
                 ),
               ],
             ),
-          ],
-        ),
-      ),
+          ),
+        );
+      },
     );
   }
 }

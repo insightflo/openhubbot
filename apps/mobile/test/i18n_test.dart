@@ -347,10 +347,12 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('대화방'), findsOneWidget);
-      expect(find.text('허브'), findsOneWidget);
+      expect(find.text('봇·설정'), findsOneWidget);
 
-      // Navigate to Hubs tab
-      await tester.tap(find.text('허브'));
+      // Navigate to Manage tab -> Hubs & Settings segment
+      await tester.tap(find.text('봇·설정'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
       await tester.pumpAndSettle();
 
       await tester.scrollUntilVisible(
@@ -372,10 +374,28 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(controller.appLanguage, AppLanguage.en);
-      expect(find.text('Chats'), findsOneWidget);
-      expect(find.text('Board'), findsOneWidget);
-      expect(find.text('Bots'), findsOneWidget);
-      expect(find.text('Hubs'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('Chats'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('Board'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('Manage'),
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('Hubs & Settings'), findsOneWidget);
       expect(find.text('Language / 언어'), findsOneWidget);
 
       // Switch to System with en_US test dispatcher locale -> remains English
@@ -390,13 +410,25 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(controller.appLanguage, AppLanguage.system);
-      expect(find.text('Chats'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('Chats'),
+        ),
+        findsOneWidget,
+      );
 
       // Switch back to Korean
       await tester.tap(find.text('한국어'));
       await tester.pumpAndSettle();
       expect(controller.appLanguage, AppLanguage.ko);
-      expect(find.text('대화방'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('대화방'),
+        ),
+        findsOneWidget,
+      );
     });
 
     testWidgets('PeersTab edit sheet pre-fills displayed label for default peer and custom alias for custom peer', (tester) async {

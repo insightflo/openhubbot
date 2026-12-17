@@ -877,8 +877,10 @@ void main() {
           expect(find.byKey(const Key('board-analytics-status-bar')), findsOneWidget);
           expect(tester.takeException(), isNull, reason: 'step 3 BoardTab');
 
-          // 4) Switch to HubsTab & scroll to Font Size SegmentedButton
-          await tester.tap(find.byIcon(Icons.hub_outlined));
+          // 4) Switch to ManageTab -> HubsTab & scroll to Font Size SegmentedButton
+          await tester.tap(find.byIcon(Icons.smart_toy_outlined));
+          await tester.pumpAndSettle();
+          await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
           await tester.pumpAndSettle();
           final fontSelector = find.byKey(const ValueKey('hubs-font-scale-selector'));
           await tester.scrollUntilVisible(

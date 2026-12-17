@@ -29,6 +29,7 @@ const Set<String> kBackupAllowlistedPrefKeys = <String>{
   'peers_bridge.theme_mode.v1',
   'peers_bridge.fontScale',
   'peers_bridge.defaultTab',
+  'peers_bridge.uiMode',
   'peers_bridge.soundEnabled',
   'peers_bridge.hapticsEnabled',
   'peers_bridge.chatDensity',
@@ -1238,10 +1239,9 @@ class _HubsTabState extends State<HubsTab> {
                         runSpacing: 6,
                         children: [
                           for (final tab in [
-                            (0, s.t('채팅', 'Chats')),
+                            (0, s.t('대화방', 'Chats')),
                             (1, s.t('현황판', 'Board')),
-                            (2, s.t('봇', 'Peers')),
-                            (3, s.t('허브', 'Hubs')),
+                            (2, s.t('봇·설정', 'Manage')),
                           ])
                             ChoiceChip(
                               key: ValueKey('hubs-default-tab-${tab.$1}'),
@@ -1259,6 +1259,29 @@ class _HubsTabState extends State<HubsTab> {
                       ),
                     ),
                   ],
+                ),
+              ),
+              const Divider(height: 1),
+              SwitchListTile(
+                key: const Key('hubs-ui-mode-toggle'),
+                secondary: const KubaiDuoIcon(KubaiIconName.tune, size: 21),
+                title: Text(
+                  s.t('고급 도구 표시', 'Show Advanced Tools'),
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+                subtitle: Text(
+                  s.t(
+                    '항상 상단바에 CEO 인박스와 고급 제어 표시',
+                    'Always keep CEO Inbox and power controls in the top bar',
+                  ),
+                  style: const TextStyle(fontSize: 12),
+                ),
+                value: controller.isAdvancedMode,
+                onChanged: (v) => controller.setUiMode(
+                  v ? HubUiMode.advanced : HubUiMode.simple,
                 ),
               ),
               const Divider(height: 1),

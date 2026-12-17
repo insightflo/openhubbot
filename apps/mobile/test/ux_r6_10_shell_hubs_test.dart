@@ -828,7 +828,7 @@ void main() {
   });
 
   group('R9 #91 & R10 #100–#102 — Tablet NavigationRail, Today Brief, Command Sheet & Deep-Link Polish', () {
-    testWidgets('Tablet 1024x768 renders NavigationRail (all 4 destinations & WCAG AA badges) instead of NavigationBar', (tester) async {
+    testWidgets('Tablet 1024x768 renders NavigationRail (all 3 destinations & WCAG AA badges) instead of NavigationBar', (tester) async {
       tester.view.physicalSize = const Size(1024, 768);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.reset);
@@ -855,7 +855,7 @@ void main() {
       expect(find.byType(NavigationBar), findsNothing);
 
       final rail = tester.widget<NavigationRail>(find.byType(NavigationRail));
-      expect(rail.destinations.length, 4);
+      expect(rail.destinations.length, 3);
 
       // Verify rail badges meet WCAG AA >= 4.5:1.
       final railBadges = tester.widgetList<Badge>(
@@ -1062,8 +1062,10 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('command-palette-close-btn')));
         await tester.pumpAndSettle();
 
-        // HubsTab: pairing, onboarding, workspace prefs + quiet hours + backup card
-        await tester.tap(find.byIcon(Icons.hub_outlined));
+        // ManageTab -> HubsTab: pairing, onboarding, workspace prefs + quiet hours + backup card
+        await tester.tap(find.byIcon(Icons.smart_toy_outlined));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
         await tester.pumpAndSettle();
         final hubsScroll = find.descendant(
           of: find.byType(HubsTab),
@@ -1131,11 +1133,13 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('today-brief-close-btn')));
         await tester.pumpAndSettle();
 
-        // Switch to HubsTab via NavigationRail.
+        // Switch to ManageTab -> HubsTab via NavigationRail.
         await tester.tap(find.descendant(
           of: find.byType(NavigationRail),
-          matching: find.byIcon(Icons.hub_outlined),
+          matching: find.byIcon(Icons.smart_toy_outlined),
         ));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
         await tester.pumpAndSettle();
         expect(tester.takeException(), isNull, reason: 'Tablet HubsTab in $mode');
       });
