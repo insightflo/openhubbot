@@ -3578,6 +3578,24 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 @media (min-width:761px){
  .ktm-room-item{border-radius:13px}
 }
+
+/* --- Room header: #ktmClose pinned to the far right of the title row (CEO feedback) --- */
+/* Title row always spans the full .ktm-head-left width; the close button rides its end. */
+.ktm-title-row{width:100%}
+.ktm-title-row #ktmClose{display:inline-flex;align-items:center;justify-content:center;margin-left:auto;flex-shrink:0;min-width:32px;min-height:32px;padding:5px 8px;border:1px solid transparent;border-radius:9px;background:transparent;color:var(--ktm-tab-text);transition:none}
+.ktm-title-row #ktmClose .ktm-ico{width:15px;height:15px;flex-shrink:0;display:block;pointer-events:none}
+.ktm-title-row #ktmClose:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+/* Narrow/mobile web (Samsung Browser 360-430px): keep the title row single-line so the
+   close button never overlaps the title, Online badge, or the wrapped action strip below. */
+@media (max-width:760px){
+ .ktm-title-row{flex-wrap:nowrap}
+ .ktm-title-row #ktmClose{min-width:34px;min-height:34px;padding:4px 7px}
+}
+
+/* --- Room goal toolbar button (target ◎ icon in .ktm-head-acts) --- */
+/* Goal bar is hidden by default; this toggle reveals it. Subtle accent when a goal is saved. */
+.ktm-head .ktm-head-acts .ktm-goal-btn[data-has-goal="true"]{color:var(--ktm-tab-accent-teal)}
+.ktm-head .ktm-head-acts .ktm-goal-btn[data-has-goal="true"] .ktm-ico-duo{fill-opacity:.22}
 </style>
 </head>
 <body>
@@ -5059,6 +5077,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
       <button type="submit" id="ktmRenameSave" class="primary">저장</button>
       <button type="button" id="ktmRenameCancel">취소</button>
      </form>
+     <button type="button" id="ktmClose" class="ktm-close-btn ktm-icon-tab" aria-label="Close" title="닫기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
     </div>
     <div id="ktmChips" class="ktm-chips"></div>
    </div>
@@ -5088,7 +5107,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <button type="button" id="chatQuickToolsBellBtn" class="cqt-bell-btn ktm-icon-tab" aria-label="알림 및 빠른 도구" aria-haspopup="dialog" aria-expanded="false" aria-controls="chatQuickToolsPopover" title="알림 및 빠른 도구"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-bell"><path class="ktm-ico-duo" d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" fill="currentColor" fill-opacity="0.14"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></g></svg><span class="cqt-bell-dot" aria-hidden="true"></span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="4.5" y="7.5" width="15" height="11.5" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="M12 4v3.5M9.5 12.5v1.2M14.5 12.5v1.2M9.5 16h5"/></svg><span class="ktm-btn-lbl kub-lbl">AI 두뇌 설정</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmVoiceReviewBtn" class="ktm-icon-tab" aria-label="음성 근거 제안 검토" aria-haspopup="dialog" aria-controls="voiceReviewDrawer" title="음성 통화 근거와 작업 제안 검토"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M12 3v10m0 0a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v4a3 3 0 0 0 3 3Z" fill="currentColor" fill-opacity="0.14"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/><path d="m8 21 8-3"/></svg><span class="ktm-btn-lbl">음성 제안</span></button>
-    <button type="button" id="ktmClose" class="ktm-close-btn ktm-icon-tab" aria-label="Close" title="닫기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
+    <button type="button" id="ktmGoalToolbarBtn" class="ktm-goal-btn ktm-icon-tab" aria-label="대화방 목표 설정" aria-expanded="false" aria-controls="ktmGoalBar" title="대화방 목표 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="0.5" fill="currentColor" stroke="none"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
    </div>
   </header>
   <div id="chatQuickToolsPopover" class="cqt-popover" role="dialog" aria-label="알림 및 빠른 도구" hidden></div>
@@ -5107,7 +5126,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <button type="button" id="ktmRoomSearchNext" aria-label="다음 검색 결과" title="다음 (Enter)">↓</button>
    <button type="button" id="ktmRoomSearchClose" aria-label="검색 닫기" title="닫기 (Esc)">×</button>
   </div>
-  <div id="ktmGoalBar" class="ktm-goal-bar" role="region" aria-label="대화방 목표 및 고정 공지">
+  <div id="ktmGoalBar" class="ktm-goal-bar" role="region" aria-label="대화방 목표 및 고정 공지" hidden>
    <div id="ktmGoalView" class="ktm-goal-view">
     <button type="button" id="ktmGoalToggleBtn" class="ktm-goal-toggle" aria-expanded="true" aria-controls="ktmGoalText" aria-label="대화방 목표 접기 또는 펼치기"><span class="kub-ico-slot" data-kub-ico="target" data-kub-size="sm" aria-hidden="true"></span></button>
     <span id="ktmGoalText" class="ktm-goal-text is-empty">목표 없음</span>
@@ -33851,6 +33870,8 @@ if ($('taskTemplateDelBtn')) {
 }
 
 // #48: Per-Room Goal / Pinned Announcement Bar
+// Goal bar is hidden by default (CEO feedback); toggled via #ktmGoalToolbarBtn in the header acts.
+let ktmGoalBarVisible = false;
 function closeKtmGoalEditor(restoreFocus = false) {
  const form = $('ktmGoalEditForm'), view = $('ktmGoalView');
  if (form) form.hidden = true;
@@ -33862,9 +33883,14 @@ function renderKtmGoalBar(roomId = activeRoomId) {
  const editBtn = $('ktmGoalEditBtn'), clearBtn = $('ktmGoalClearBtn');
  if (!bar || !txtEl) return;
  const rid = String(roomId || '');
- if (!rid || rid === 'history') { bar.hidden = true; return; }
- bar.hidden = false;
  const entry = roomGoalsStore.get(rid);
+ const goalToolbarBtn = $('ktmGoalToolbarBtn');
+ if (!rid || rid === 'history') { bar.hidden = true; if (goalToolbarBtn) goalToolbarBtn.setAttribute('aria-expanded', 'false'); return; }
+ bar.hidden = !ktmGoalBarVisible;
+ if (goalToolbarBtn) {
+  goalToolbarBtn.setAttribute('aria-expanded', String(ktmGoalBarVisible));
+  goalToolbarBtn.setAttribute('data-has-goal', entry && entry.text ? 'true' : 'false');
+ }
  const collapsed = Boolean(entry && entry.collapsed);
  bar.classList.toggle('is-collapsed', collapsed);
  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(!collapsed));
@@ -33881,6 +33907,16 @@ function renderKtmGoalBar(roomId = activeRoomId) {
   if (editBtn) { setKubSlotIcon(editBtn, 'plus', 'sm'); setKubBtnLabel(editBtn, t('목표 설정', 'Set goal')); }
   if (clearBtn) clearBtn.hidden = true;
  }
+}
+if ($('ktmGoalToolbarBtn')) {
+ $('ktmGoalToolbarBtn').addEventListener('click', () => {
+  ktmGoalBarVisible = !ktmGoalBarVisible;
+  renderKtmGoalBar(activeRoomId);
+  if (ktmGoalBarVisible) {
+   const entry = roomGoalsStore.get(activeRoomId);
+   if ((!entry || !entry.text) && $('ktmGoalEditBtn')) $('ktmGoalEditBtn').focus();
+  }
+ });
 }
 if ($('ktmGoalToggleBtn')) {
  $('ktmGoalToggleBtn').addEventListener('click', () => {
