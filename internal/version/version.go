@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-var Version = "0.8.41"
+var Version = "0.8.42"
 
 // bootExecutableSHA256 is the SHA-256 of the executable image this process
 // started from. It is captured once at boot so that a later replacement of the
