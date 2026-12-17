@@ -12,9 +12,13 @@ Features:
 - Reclaims its saved `peer_id` automatically on 409 Conflict after restarts.
 - Supports BOTH operating modes:
   1. Routine / Cron mode (works on every cloud agent with scheduled tasks):
-     `peers_client.py inbox` -> agent reads JSON/text -> `peers_client.py reply <id> "..."`
+     `peers_client.py inbox` -> agent reads JSON/text -> `peers_client.py reply <id> - <<'EOF'`
   2. Real-time SSE daemon mode (for sandboxes with a local agent CLI):
      `peers_client.py listen --exec "your-agent-cli --prompt-stdin"`
+- Shell-safe send/notify/reply: `--stdin` (or positional `-`) reads the message
+  text verbatim from stdin, so `$40.59`, backticks, and newlines survive shell
+  quoting — pipe the text through a quoted heredoc instead of double quotes:
+  `peers_client.py send <to> - <<'EOF'` / `peers_client.py notify --stdin <<'EOF'`
 """
 
 from __future__ import annotations
@@ -1207,9 +1211,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_interrupt.add_argument("--room", default="", help="Optional room_id")
     p_interrupt.add_argument("--reason", default="user_stop", help="Interrupt reason (default: user_stop)")
 
-    p_send = sub.add_parser("send", help="Send a message to a peer")
+    p_send = sub.add_parser("send", help="Send a message to a peer (safe for '$'/backticks/newlines via --stdin <<'EOF')")
     p_send.add_argument("to", help="Recipient alias, peer ID, or 'human' for the human operator")
-    p_send.add_argument("text", help="Message text (pass '-' to read stdin)")
+    p_send.add_argument("text", nargs="?", default=None, help="Message text (omit with --stdin, or pass '-' to read stdin)")
+    p_send.add_argument("--stdin", action="store_true", help="Read message text verbatim from stdin (recommended with <<'EOF' when text contains '$', backticks, or newlines)")
     p_send.add_argument("--from", dest="from_id", default="", help="Optional sender peer ID or alias (does not modify state.json)")
     p_send.add_argument("--room", default="", help="Optional room_id")
     p_send.add_argument("--reply-to", type=int, default=None, help="Optional reply_to_id")
@@ -1217,7 +1222,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_send.add_argument("--file", action="append", default=[], help="Attach file path (repeatable)")
 
     p_notify = sub.add_parser("notify", help="Proactively message the human operator (for routines/cron/alerts)")
-    p_notify.add_argument("text", help="Report/alert text (pass '-' to read stdin)")
+    p_notify.add_argument("text", nargs="?", default=None, help="Report/alert text (omit with --stdin, or pass '-' to read stdin)")
+    p_notify.add_argument("--stdin", action="store_true", help="Read message text verbatim from stdin (recommended with <<'EOF' when text contains '$', backticks, or newlines)")
     p_notify.add_argument("--from", dest="from_id", default="", help="Optional sender peer ID or alias (does not modify state.json)")
     p_notify.add_argument("--to", default="human", help="Optional target human alias/ID (default: 'human')")
     p_notify.add_argument("--room", default="", help="Optional target room_id (default: this bot's 1:1 direct room)")
@@ -1237,7 +1243,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_reply = sub.add_parser("reply", help="Reply to an inbox message ID in its original room")
     p_reply.add_argument("msg_id", type=int, help="Message ID from `inbox`")
-    p_reply.add_argument("text", help="Reply text (pass '-' to read stdin)")
+    p_reply.add_argument("text", nargs="?", default=None, help="Reply text (omit with --stdin, or pass '-' to read stdin)")
+    p_reply.add_argument("--stdin", action="store_true", help="Read message text verbatim from stdin (recommended with <<'EOF' when text contains '$', backticks, or newlines)")
     p_reply.add_argument("--from", dest="from_id", default="", help="Optional sender peer ID or alias (does not modify state.json)")
     p_reply.add_argument("--file", action="append", default=[], help="Attach file path (repeatable)")
 
@@ -1299,6 +1306,28 @@ def _broker_auth_header(auth: str) -> str:
     if auth and not auth.lower().startswith("bearer "):
         return f"Bearer {auth}"
     return auth
+
+
+def _read_message_text(args: argparse.Namespace) -> str:
+    """Resolve message text for send/notify/reply.
+
+    ``--stdin`` (or the legacy positional ``-``) reads the text verbatim from
+    stdin so ``$`` amounts (``$40.59``), backticks, and newlines survive shell
+    quoting — pipe the message through a quoted heredoc (``- <<'EOF'`` or
+    ``--stdin <<'EOF'``) instead of double quotes. Exits with status 2 when
+    neither positional text nor a stdin source is provided.
+    """
+    if getattr(args, "stdin", False) or args.text == "-":
+        return sys.stdin.read()
+    if args.text is None:
+        print(
+            "Error: message text is required — pass it as a positional argument, "
+            "'-' to read stdin, or --stdin (recommended: --stdin <<'EOF' when the "
+            "text contains '$', backticks, or newlines)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return args.text
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1445,7 +1474,7 @@ def main(argv: list[str] | None = None) -> int:
                     print("---")
         return 0
     if args.cmd == "send":
-        text_val = sys.stdin.read() if args.text == "-" else args.text
+        text_val = _read_message_text(args)
         res = client.send_message(
             args.to,
             text_val,
@@ -1468,12 +1497,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
     if args.cmd == "notify":
-        text_val = sys.stdin.read() if args.text == "-" else args.text
+        text_val = _read_message_text(args)
         res = client.notify_human(text_val, room_id=args.room, files=args.file, to_id=args.to, from_id=args.from_id)
         print(json.dumps(res, ensure_ascii=False))
         return 0
     if args.cmd == "reply":
-        text_val = sys.stdin.read() if args.text == "-" else args.text
+        text_val = _read_message_text(args)
         res = client.reply_to(args.msg_id, text_val, files=args.file, from_id=args.from_id)
         print(json.dumps(res, ensure_ascii=False))
         return 0

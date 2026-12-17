@@ -77,6 +77,8 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertIn("/api/guide", instructions)
         self.assertIn("1-line summary", instructions)
         self.assertIn("walls of text", instructions)
+        self.assertIn("'$' amounts", instructions)
+        self.assertIn("<<'EOF'", instructions)
         tools = self.mcp("tools/list")["result"]["tools"]
         names = {tool["name"] for tool in tools}
         self.assertTrue({"record_shared_state", "list_shared_states"}.issubset(names))
@@ -102,13 +104,19 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertIn('"hub"', guide["summary"])
         self.assertIn("Message readability", guide["summary"])
         self.assertIn("wall of text", guide["summary"])
+        self.assertIn("Shell safety", guide["summary"])
+        self.assertIn("<<'EOF'", guide["summary"])
         self.assertIn("bot_id", guide["markdown"])
         self.assertIn('"hub"', guide["markdown"])
         self.assertIn("cannot auto-create a schedule", guide["markdown"])
         self.assertIn("Message readability", guide["markdown"])
         self.assertIn("wall of text", guide["markdown"])
+        self.assertIn("7. Shell safety", guide["markdown"])
+        self.assertIn("<<'EOF'", guide["markdown"])
         self.assertIn("Message readability", direct_guide["summary"])
         self.assertIn("Message readability", direct_guide["markdown"])
+        self.assertIn("Shell safety", direct_guide["summary"])
+        self.assertIn("Shell safety", direct_guide["markdown"])
         forwarded_headers = {"Authorization": f"Bearer {TOKEN}", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "peers.insightflo.si"}
         json_request = urllib.request.Request(f"{self.base}/guide", headers=forwarded_headers)
         with urllib.request.urlopen(json_request) as response:
@@ -127,6 +135,8 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
             self.assertIn("cannot auto-create a schedule", markdown)
             self.assertIn("Message readability", markdown)
             self.assertIn("wall of text", markdown)
+            self.assertIn("Shell safety", markdown)
+            self.assertIn("<<'EOF'", markdown)
         accept = urllib.request.Request(f"{self.base}/api/guide", headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/markdown;q=0.9, application/json;q=0.2"})
         with urllib.request.urlopen(accept) as response:
             self.assertIn("text/markdown", response.headers["Content-Type"])
@@ -143,12 +153,18 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertIn("https://peers.insightflo.si/mcp", fresh["hub_guide"]["markdown"])
         self.assertIn("Message readability", fresh["hub_guide"]["summary"])
         self.assertIn("Message readability", fresh["hub_guide"]["markdown"])
+        self.assertIn("Shell safety", fresh["hub_guide"]["summary"])
+        self.assertIn("Shell safety", fresh["hub_guide"]["markdown"])
+        self.assertIn("<<'EOF'", fresh["hub_guide"]["markdown"])
         skill_request = urllib.request.Request(f"{self.base}/bundle/SKILL.md", headers={"Authorization": f"Bearer {TOKEN}"})
         with urllib.request.urlopen(skill_request) as response:
             skill_md = response.read().decode("utf-8")
         self.assertIn("Message Readability", skill_md)
         self.assertIn("1-line summary", skill_md)
         self.assertIn("wall of text", skill_md)
+        self.assertIn("Shell Safety", skill_md)
+        self.assertIn("<<'EOF'", skill_md)
+        self.assertIn("$40.59", skill_md)
         invalid_forwarded = {"Authorization": f"Bearer {TOKEN}", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "bad host/evil"}
         fallback_request = urllib.request.Request(f"{self.base}/guide", headers=invalid_forwarded)
         with urllib.request.urlopen(fallback_request) as response:
@@ -158,6 +174,129 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         status, again = self.request("POST", "/register", {**registered, "pid": 1234, "peer_id": fresh["id"], "bridge_mode": "cloud"})
         self.assertEqual(status, 200, again)
         self.assertEqual(again["hub_guide"]["mcp_url"], "/mcp")
+
+    def test_cli_stdin_flag_preserves_dollar_amounts_verbatim(self) -> None:
+        spec = importlib.util.spec_from_file_location("peers_client_stdin_test", ROOT / "peers_client.py")
+        self.assertIsNotNone(spec and spec.loader)
+        client_module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(client_module)
+        sent_bodies: list[dict] = []
+
+        class FakeResponse:
+            headers = {"Content-Type": "application/json"}
+
+            def __init__(self, body: bytes):
+                self.body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return None
+
+            def read(self):
+                return self.body
+
+        def fake_urlopen(request, **_kwargs):
+            if request.get_method() == "POST" and urllib.parse.urlsplit(request.full_url).path == "/send-message":
+                sent_bodies.append(json.loads(request.data.decode("utf-8")))
+                return FakeResponse(b'{"ok": true, "message_id": 9001}')
+            return FakeResponse(b'{"ok": true, "id": "peer-stdin-test", "peers": []}')
+
+        dollar_text = "일일 정산 리포트:\n- 구독: $19.99\n- 수수료: $0.20\n- 합계: $40.59"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_dir = Path(temp_dir) / "state"
+            state_dir.mkdir()
+            (state_dir / "state.json").write_text(
+                json.dumps(
+                    {
+                        "peer_id": "peer-stdin-test",
+                        "alias": "stdin-bot",
+                        "inbox_index": {
+                            "101": {
+                                "from_id": "peer-target",
+                                "from_alias": "DollarTarget",
+                                "room_id": "direct:peer-target",
+                                "sent_at": "",
+                            }
+                        },
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            base_args = ["--broker-url", self.base, "--broker-auth", TOKEN, "--state-dir", str(state_dir), "--name", "stdin-bot"]
+            with patch.object(client_module.urllib.request, "urlopen", side_effect=fake_urlopen):
+                for argv in (
+                    ["send", "DollarTarget", "--stdin"],
+                    ["send", "DollarTarget", "-"],
+                    ["notify", "--stdin"],
+                    ["reply", "101", "--stdin"],
+                    ["reply", "101", "-"],
+                ):
+                    with self.subTest(argv=argv):
+                        with patch.object(client_module.sys, "stdin", io.StringIO(dollar_text)):
+                            with contextlib.redirect_stdout(io.StringIO()):
+                                self.assertEqual(client_module.main([*base_args, *argv]), 0)
+                for argv in (["send", "DollarTarget"], ["notify"], ["reply", "101"]):
+                    with self.subTest(argv=argv):
+                        with contextlib.redirect_stderr(io.StringIO()) as stderr:
+                            with self.assertRaises(SystemExit) as caught:
+                                client_module.main([*base_args, *argv])
+                        self.assertEqual(caught.exception.code, 2)
+                        self.assertIn("--stdin", stderr.getvalue())
+
+        self.assertEqual(len(sent_bodies), 5)
+        for body in sent_bodies:
+            self.assertEqual(body["text"], dollar_text)
+            for amount in ("$40.59", "$19.99", "$0.20"):
+                self.assertIn(amount, body["text"])
+            self.assertNotIn("bash.20", body["text"])
+        self.assertEqual(sent_bodies[2]["to_id"], "human")
+        self.assertTrue(sent_bodies[2].get("proactive"))
+        self.assertEqual(sent_bodies[3]["reply_to_id"], 101)
+        self.assertEqual(sent_bodies[3]["to_id"], "peer-target")
+        self.assertEqual(sent_bodies[3]["room_id"], "direct:peer-target")
+
+    def test_cli_stdin_roundtrip_preserves_dollar_amounts(self) -> None:
+        target_id = self.create_peer("DollarTarget")
+        cli = ROOT / "peers_client.py"
+        dollar_text = "일일 정산 리포트:\n- 구독: $19.99\n- 수수료: $0.20\n- 합계: $40.59"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            state_dir = Path(temp_dir) / "state"
+            base_args = [
+                sys.executable,
+                str(cli),
+                "--broker-url",
+                self.base,
+                "--broker-auth",
+                TOKEN,
+                "--state-dir",
+                str(state_dir),
+                "--name",
+                "stdin-e2e",
+            ]
+            for flag_form in ("--stdin", "-"):
+                sent = subprocess.run(
+                    base_args + ["send", "DollarTarget", flag_form],
+                    input=dollar_text,
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(sent.returncode, 0, sent.stderr)
+            missing = subprocess.run(
+                base_args + ["send", "DollarTarget"],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(missing.returncode, 2, missing.stderr)
+            self.assertIn("--stdin", missing.stderr)
+        status, polled = self.request("POST", "/poll-messages", {"id": target_id, "mark_delivered": False})
+        self.assertEqual(status, 200, polled)
+        texts = [str(msg.get("text") or "") for msg in (polled.get("messages") or [])]
+        self.assertEqual(texts.count(dollar_text), 2, texts)
 
     def test_cli_uses_peer_direct_routes_and_standard_user_agent(self) -> None:
         spec = importlib.util.spec_from_file_location("peers_client_test", ROOT / "peers_client.py")
