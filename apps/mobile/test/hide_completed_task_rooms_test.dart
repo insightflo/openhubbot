@@ -340,7 +340,16 @@ void main() {
       await _pumpChats(tester, controller);
       expect(_taskRow(1), findsOneWidget);
       expect(_taskRow(2), findsOneWidget);
+      // The reskin's taller room cards keep the list lazy; drag row 3
+      // into the viewport, verify it, then return to the top so the
+      // row-1 long-press target stays tappable.
+      final roomList = find.byType(ListView).first;
+      await tester.drag(roomList, const Offset(0, -240));
+      await tester.pumpAndSettle();
       expect(_taskRow(3), findsOneWidget);
+      await tester.drag(roomList, const Offset(0, 240));
+      await tester.pumpAndSettle();
+      expect(_taskRow(1), findsOneWidget);
 
       // Permanent trailing 👁 icons are gone; hide lives in the long-press sheet.
       expect(find.byKey(const ValueKey('hide-task-room-task:1')), findsNothing);
@@ -548,7 +557,11 @@ void main() {
         find.descendant(of: _taskRow(5), matching: find.text('1')),
         findsNothing,
       );
-      // ... while multi-assignee rooms still show their count.
+      // ... while multi-assignee rooms still show their count. Row 3 sits
+      // below the fold with the reskin card heights, so scroll it into view
+      // before asserting the "2" badge.
+      await tester.drag(find.byType(ListView).first, const Offset(0, -240));
+      await tester.pumpAndSettle();
       expect(
         find.descendant(of: _taskRow(3), matching: find.text('2')),
         findsOneWidget,

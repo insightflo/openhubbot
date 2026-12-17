@@ -784,7 +784,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Default Comfortable: avatar 36x36, bubble padding 11.5x8.
+        // Default Comfortable: avatar 36x36, bubble padding 14x10 (reskin).
         final comfyAvatarSize = tester.getSize(
           find.byKey(const ValueKey('msg-avatar-1')),
         );
@@ -795,7 +795,7 @@ void main() {
         );
         expect(
           comfyBubble.padding,
-          const EdgeInsets.symmetric(horizontal: 11.5, vertical: 8),
+          const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         );
 
         // Toggle to Compact via AppBar PopupMenuButton.
@@ -814,7 +814,7 @@ void main() {
         );
         expect(
           compactBubble.padding,
-          const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
+          const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         );
 
         final prefs = await SharedPreferences.getInstance();

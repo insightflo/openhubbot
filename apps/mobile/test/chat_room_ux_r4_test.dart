@@ -785,6 +785,12 @@ void main() {
         await tester.pumpAndSettle();
 
         // 1) Short plain message: NO Read Fullscreen action.
+        // The timeline is reversed and the taller reskin bubbles keep it
+        // lazy; drag down to reveal the oldest bubble before long-pressing.
+        final timeline = find.byType(ListView).first;
+        await tester.drag(timeline, const Offset(0, 400));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('msg-bubble-30')), findsOneWidget);
         await tester.longPress(find.byKey(const ValueKey('msg-bubble-30')));
         await tester.pumpAndSettle();
         expect(
@@ -1149,7 +1155,7 @@ void main() {
                 find.byKey(const ValueKey('msg-bubble-1')),
               )
               .padding,
-          const EdgeInsets.symmetric(horizontal: 11.5, vertical: 8),
+          const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         );
 
         // Toggle density from ChatRoomScreen overflow menu -> updates HubController immediately.
@@ -1169,7 +1175,7 @@ void main() {
                 find.byKey(const ValueKey('msg-bubble-1')),
               )
               .padding,
-          const EdgeInsets.symmetric(horizontal: 9, vertical: 5.5),
+          const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
         );
         final prefs = await SharedPreferences.getInstance();
         expect(prefs.getString('peers_bridge.chatDensity'), 'compact');
@@ -1189,7 +1195,7 @@ void main() {
                 find.byKey(const ValueKey('msg-bubble-1')),
               )
               .padding,
-          const EdgeInsets.symmetric(horizontal: 11.5, vertical: 8),
+          const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
         );
 
         await controller.setChatDensity('compact');
