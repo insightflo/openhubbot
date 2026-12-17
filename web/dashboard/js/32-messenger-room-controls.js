@@ -168,7 +168,7 @@ function renderMessengerSidebar() {
   const isUserPinned = !isArchivedGroupRow && pinnedRoomSet.has(cfg.id);
   const canPin = cfg.id !== 'all' && cfg.id !== 'history';
   const rowWrap = el('div', 'ktm-room-row-wrap' + (entry.sidebarMuted ? ' ktm-room-hidden-completed' : '') + (isArchivedGroupRow ? ' ktm-room-archived-group' : ''));
-  const btn = el('button','ktm-room-item' + (activeRoomId === cfg.id ? ' active' : '') + (isOnline === false ? ' offline' : ''));
+  const btn = el('button','ktm-room-item' + (activeRoomId === cfg.id ? ' active' : '') + (isOnline === false ? ' offline' : '') + ((entry.unreadCnt || 0) > 0 ? ' has-unread' : ''));
   btn.type = 'button';
   btn.dataset.roomId = cfg.id;
   const sidebarSlimeState = (activityState === 'working' || activityState === 'waiting' || (typingList && typingList.length > 0)) ? 'busy' : undefined;
@@ -333,6 +333,7 @@ function renderMessengerSidebar() {
    unreadCount: rawEntry.unreadCnt || 0,
    activity: rawEntry.activityState || '',
    isOnline: rawEntry.filterOnline === true,
+   isTaskReview: !!rawEntry.isTaskReview,
   });
   entries.push({ ...rawEntry, triage });
  };
@@ -415,6 +416,7 @@ function renderMessengerSidebar() {
   const cfg = roomConfig(tr.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
   const unreadCnt = unreadForMe(raw).length;
   const trTyping = roomTypingPeers(cfg, raw);
+  const isTaskReview = Boolean(cfg.isTaskRoom && cfg.task && String(cfg.task.status || '').trim().toLowerCase() === 'review');
   const taskSub = last
    ? clipText(last.text, 26)
    : (cfg.task && text(cfg.task.latest_update).trim()
@@ -431,6 +433,7 @@ function renderMessengerSidebar() {
    activityState: memberActivity(cfg.members), typingList: trTyping, notifyMuted: false, bot: null,
    pendingApprovals: pendingApprovalsByRoom.get(cfg.id) || 0, unansweredCount: 0,
    hasDraft: draftStore.has(cfg.id),
+   isTaskReview,
    haystack: (cfg.name + ' ' + cfg.members.map(id => displayName(id)).join(' ') + ' ' + taskSub).toLowerCase(),
   });
  }
@@ -503,7 +506,7 @@ function renderMessengerSidebar() {
  const q = ktmSidebarQuery.trim().toLowerCase();
  const matchesFilter = e => {
   if (q && !e.haystack.includes(q)) return false;
-  if (ktmSidebarFilter === 'needs_you') return e.triage.needsYou;
+  if (ktmSidebarFilter === 'needs_you') return e.triage.needsAction;
   if (ktmSidebarFilter === 'unread') return e.unreadCnt > 0;
   if (ktmSidebarFilter === 'online') return e.filterOnline === true;
   return true;
@@ -535,32 +538,55 @@ function renderMessengerSidebar() {
  }
 
  const hoistedIds = new Set();
- const needsYouEntries = sortRoomsByTriage(filteredEntries.filter(e => e.triage.needsYou && (!isGroupRoomArchived(e.id) || (e.pendingApprovals || 0) > 0)));
- if ((ktmSidebarFilter === 'all' || ktmSidebarFilter === 'needs_you') && needsYouEntries.length) {
-  const needsApproveRooms = needsYouEntries.filter(e => (e.pendingApprovals || 0) > 0 || e.activityState === 'waiting').length;
-  const needsUnreadRooms = needsYouEntries.filter(e => (e.unreadCnt || 0) > 0).length;
-  const needsBotReplyRooms = needsYouEntries.filter(e => (e.unansweredCount || 0) > 0).length;
+ const needsActionEntries = sortRoomsByTriage(filteredEntries.filter(e => e.triage.needsAction && (!isGroupRoomArchived(e.id) || (e.pendingApprovals || 0) > 0)));
+ if ((ktmSidebarFilter === 'all' || ktmSidebarFilter === 'needs_you') && needsActionEntries.length) {
+  const needsApproveRooms = needsActionEntries.filter(e => (e.pendingApprovals || 0) > 0 || e.activityState === 'waiting').length;
+  const needsReviewRooms = needsActionEntries.filter(e => e.isTaskReview).length;
+  const needsBotReplyRooms = needsActionEntries.filter(e => (e.unansweredCount || 0) > 0).length;
   const needsPartsKo = [], needsPartsEn = [];
   if (needsApproveRooms > 0) { needsPartsKo.push('내 승인 ' + needsApproveRooms); needsPartsEn.push('Your approval ' + needsApproveRooms); }
-  if (needsUnreadRooms > 0) { needsPartsKo.push('안 읽음 ' + needsUnreadRooms); needsPartsEn.push('Unread ' + needsUnreadRooms); }
+  if (needsReviewRooms > 0) { needsPartsKo.push('검토 대기 ' + needsReviewRooms); needsPartsEn.push('In review ' + needsReviewRooms); }
   if (needsBotReplyRooms > 0) { needsPartsKo.push('봇 답장 대기 ' + needsBotReplyRooms); needsPartsEn.push('Awaiting bot ' + needsBotReplyRooms); }
   const needsSecEl = el('div', 'ktm-room-sec ktm-room-sec-triage');
-  needsSecEl.append(el('span', 'ktm-room-sec-title', t('확인 필요 (' + needsYouEntries.length + ')', 'Needs You (' + needsYouEntries.length + ')')));
+  needsSecEl.append(el('span', 'ktm-room-sec-title', t('확인 필요 (' + needsActionEntries.length + ')', 'Needs You (' + needsActionEntries.length + ')')));
   if (needsPartsKo.length) needsSecEl.append(el('span', 'ktm-room-sec-sub', t(needsPartsKo.join(' · '), needsPartsEn.join(' · '))));
   list.append(needsSecEl);
-  for (const e of needsYouEntries) {
+  for (const e of needsActionEntries) {
    hoistedIds.add(e.id);
    renderRoomRow(e);
   }
  }
 
  if (ktmSidebarFilter === 'needs_you') return;
+
+ // Section 2 — 안 읽음 (Unread): unread-only rooms right below 확인 필요.
+ const renderUnreadSection = unreadEntries => {
+  if (!unreadEntries.length) return;
+  const unreadTotal = unreadEntries.reduce((sum, e) => sum + Math.max(0, Number(e.unreadCnt) || 0), 0);
+  const unreadSecEl = el('div', 'ktm-room-sec ktm-room-sec-unread');
+  unreadSecEl.append(el('span', 'ktm-room-sec-title', t('안 읽음 (' + unreadEntries.length + ')', 'Unread (' + unreadEntries.length + ')')));
+  unreadSecEl.append(el('span', 'ktm-room-sec-sub', t('새 메시지 ' + unreadTotal + '건', unreadTotal + ' new')));
+  list.append(unreadSecEl);
+  for (const e of unreadEntries) {
+   hoistedIds.add(e.id);
+   renderRoomRow(e);
+  }
+ };
+ if (ktmSidebarFilter === 'all') {
+  const unreadEntries = sortRoomsByTriage(filteredEntries.filter(e => !hoistedIds.has(e.id) && e.triage.triageGroup === 'unread' && !isGroupRoomArchived(e.id)));
+  renderUnreadSection(unreadEntries);
+ }
+
  const hubPinnedItems = filteredEntries.filter(e => e.section === 'hub');
  if (hubPinnedItems.length) {
   list.append(el('div','ktm-room-sec ktm-room-sec-hubbot',t('내장 AI 비서','Built-in AI Assistant')));
   for (const e of hubPinnedItems) { hoistedIds.add(e.id); renderRoomRow(e); }
  }
- if (ktmSidebarFilter === 'unread' || ktmSidebarFilter === 'online') {
+ if (ktmSidebarFilter === 'unread') {
+  renderUnreadSection(sortRoomsByTriage(filteredEntries.filter(e => !isGroupRoomArchived(e.id) && !hoistedIds.has(e.id))));
+  return;
+ }
+ if (ktmSidebarFilter === 'online') {
   for (const e of sortRoomsByTriage(filteredEntries.filter(e => !isGroupRoomArchived(e.id)))) renderRoomRow(e);
   return;
  }

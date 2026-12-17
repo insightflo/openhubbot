@@ -343,6 +343,116 @@ console.log(JSON.stringify({ order: sorted.map(e => e.id), needsFlags }));
         self.assertFalse(res["needsFlags"]["idle_online"])
         self.assertFalse(res["needsFlags"]["offline"])
 
+    def test_w2_triage_backcompat_needs_action_and_triage_group(self) -> None:
+        res = _run_node_json(
+            self.helpers
+            + r"""
+function legacyRoomTriageScore(meta) {
+ const m = meta || {};
+ const pendingApprovals = Math.max(0, Number(m.pendingApprovals) || 0);
+ const unansweredCount = Math.max(0, Number(m.unansweredCount) || 0);
+ const unreadCount = Math.max(0, Number(m.unreadCount) || 0);
+ const act = String(m.activity || '').toLowerCase();
+ const isWaiting = act === 'waiting';
+ const isWorking = act === 'working';
+ const isOnline = m.isOnline === true;
+ let score = 0;
+ if (pendingApprovals > 0) {
+  score = 500000 + Math.min(999, pendingApprovals) * 100 + Math.min(999, unansweredCount) * 10 + Math.min(999, unreadCount);
+ } else if (isWaiting || unansweredCount > 0) {
+  score = 400000 + (isWaiting ? 5000 : 0) + Math.min(999, unansweredCount) * 50 + Math.min(999, unreadCount);
+ } else if (unreadCount > 0) {
+  score = 300000 + Math.min(9999, unreadCount) * 10;
+ } else if (isWorking) {
+  score = 200000;
+ } else if (isOnline) {
+  score = 100000;
+ }
+ return score;
+}
+// Legacy inputs (isTaskReview falsy) must keep identical scores, needsYou flags, and sort order.
+const legacyMetas = [
+ { id: 'offline', pendingApprovals: 0, unansweredCount: 0, unreadCount: 0, activity: 'idle', isOnline: false, lastTs: 900 },
+ { id: 'idle_online', pendingApprovals: 0, unansweredCount: 0, unreadCount: 0, activity: 'idle', isOnline: true, lastTs: 800 },
+ { id: 'working', pendingApprovals: 0, unansweredCount: 0, unreadCount: 0, activity: 'working', isOnline: true, lastTs: 700 },
+ { id: 'unread', pendingApprovals: 0, unansweredCount: 0, unreadCount: 2, activity: 'idle', isOnline: true, lastTs: 600 },
+ { id: 'unanswered', pendingApprovals: 0, unansweredCount: 1, unreadCount: 0, activity: 'idle', isOnline: true, lastTs: 500 },
+ { id: 'waiting', pendingApprovals: 0, unansweredCount: 0, unreadCount: 0, activity: 'waiting', isOnline: true, lastTs: 400 },
+ { id: 'approval', pendingApprovals: 1, unansweredCount: 0, unreadCount: 0, activity: 'idle', isOnline: true, lastTs: 300 },
+ { id: 'mixed', pendingApprovals: 0, unansweredCount: 4, unreadCount: 5, activity: 'waiting', isOnline: false, lastTs: 200 },
+];
+const legacyBackCompat = legacyMetas.map(m => {
+ const got = computeRoomTriageScore(m);
+ const pa = Math.max(0, Number(m.pendingApprovals) || 0);
+ const unans = Math.max(0, Number(m.unansweredCount) || 0);
+ const unread = Math.max(0, Number(m.unreadCount) || 0);
+ const waiting = String(m.activity || '').toLowerCase() === 'waiting';
+ return {
+  id: m.id,
+  scoreEqual: got.score === legacyRoomTriageScore(m),
+  needsYouEqual: got.needsYou === (pa > 0 || waiting || unans > 0 || unread > 0),
+  needsActionEqual: got.needsAction === (pa > 0 || waiting || unans > 0),
+ };
+});
+const groups = {
+ approval: computeRoomTriageScore({ pendingApprovals: 2 }),
+ review: computeRoomTriageScore({ isTaskReview: true }),
+ waiting: computeRoomTriageScore({ activity: 'waiting' }),
+ unanswered: computeRoomTriageScore({ unansweredCount: 3 }),
+ unreadOnlyDirect: computeRoomTriageScore({ unreadCount: 4, activity: 'idle' }),
+ unreadGroup: computeRoomTriageScore({ unreadCount: 5, activity: '' }),
+ inProgressTaskUnread: computeRoomTriageScore({ unreadCount: 1, activity: 'working', isTaskReview: false }),
+ unreadWithReview: computeRoomTriageScore({ unreadCount: 2, isTaskReview: true }),
+ normal: computeRoomTriageScore({ activity: 'working' }),
+ normalOnline: computeRoomTriageScore({ isOnline: true }),
+};
+const sortedWithReview = sortRoomsByTriage([
+ { id: 'unread', pendingApprovals: 0, unansweredCount: 0, unreadCount: 3, activity: 'idle', isOnline: true, lastTs: 10 },
+ { id: 'unanswered', pendingApprovals: 0, unansweredCount: 1, unreadCount: 0, activity: 'idle', isOnline: true, lastTs: 10 },
+ { id: 'waiting', pendingApprovals: 0, unansweredCount: 0, unreadCount: 0, activity: 'waiting', isOnline: true, lastTs: 10 },
+ { id: 'review', pendingApprovals: 0, unansweredCount: 0, unreadCount: 0, activity: 'idle', isTaskReview: true, lastTs: 10 },
+ { id: 'approval', pendingApprovals: 1, unansweredCount: 0, unreadCount: 0, activity: 'idle', isOnline: true, lastTs: 10 },
+]);
+console.log(JSON.stringify({
+ legacyBackCompat,
+ groups: Object.fromEntries(Object.entries(groups).map(([k, v]) => [k, { tier: v.tier, score: v.score, needsYou: v.needsYou, needsAction: v.needsAction, triageGroup: v.triageGroup }])),
+ sortedWithReview: sortedWithReview.map(e => e.id),
+}));
+"""
+        )
+        for row in res["legacyBackCompat"]:
+            with self.subTest(legacy_id=row["id"]):
+                self.assertTrue(row["scoreEqual"])
+                self.assertTrue(row["needsYouEqual"])
+                self.assertTrue(row["needsActionEqual"])
+        groups = res["groups"]
+        for key in ("approval", "review", "waiting", "unanswered", "unreadWithReview"):
+            with self.subTest(group=key):
+                self.assertEqual(groups[key]["triageGroup"], "action")
+                self.assertTrue(groups[key]["needsAction"])
+                self.assertTrue(groups[key]["needsYou"])
+        for key in ("unreadOnlyDirect", "unreadGroup", "inProgressTaskUnread"):
+            with self.subTest(group=key):
+                self.assertEqual(groups[key]["triageGroup"], "unread")
+                self.assertFalse(groups[key]["needsAction"])
+                self.assertTrue(groups[key]["needsYou"])
+        for key in ("normal", "normalOnline"):
+            with self.subTest(group=key):
+                self.assertEqual(groups[key]["triageGroup"], "normal")
+                self.assertFalse(groups[key]["needsAction"])
+                self.assertFalse(groups[key]["needsYou"])
+        # Review tasks sit in tier 4 between approvals and waiting/unanswered rooms.
+        self.assertEqual(groups["approval"]["tier"], 5)
+        self.assertEqual(groups["review"]["tier"], 4)
+        self.assertEqual(groups["review"]["score"], 408000)
+        self.assertEqual(groups["waiting"]["score"], 405000)
+        self.assertEqual(groups["unanswered"]["score"], 400150)
+        self.assertEqual(groups["unreadOnlyDirect"]["tier"], 3)
+        self.assertEqual(
+            res["sortedWithReview"],
+            ["approval", "review", "waiting", "unanswered", "unread"],
+        )
+
     def test_w3_task_title_extraction_and_board_filters(self) -> None:
         res = _run_node_json(
             self.helpers

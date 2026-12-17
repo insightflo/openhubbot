@@ -712,18 +712,21 @@ function computeRoomTriageScore(meta) {
  const unansweredCount = Math.max(0, Number(m.unansweredCount) || 0);
  const unreadCount = Math.max(0, Number(m.unreadCount) || 0);
  const act = String(m.activity || '').toLowerCase();
+ const isTaskReview = Boolean(m.isTaskReview);
  const isWaiting = act === 'waiting';
  const isWorking = act === 'working';
  const isOnline = m.isOnline === true;
- const needsYou = pendingApprovals > 0 || isWaiting || unansweredCount > 0 || unreadCount > 0;
+ const needsYou = pendingApprovals > 0 || isTaskReview || isWaiting || unansweredCount > 0 || unreadCount > 0;
+ const needsAction = pendingApprovals > 0 || isTaskReview || isWaiting || unansweredCount > 0;
+ const triageGroup = needsAction ? 'action' : (unreadCount > 0 ? 'unread' : 'normal');
  let tier = 0;
  let score = 0;
  if (pendingApprovals > 0) {
   tier = 5;
   score = 500000 + Math.min(999, pendingApprovals) * 100 + Math.min(999, unansweredCount) * 10 + Math.min(999, unreadCount);
- } else if (isWaiting || unansweredCount > 0) {
+ } else if (isWaiting || isTaskReview || unansweredCount > 0) {
   tier = 4;
-  score = 400000 + (isWaiting ? 5000 : 0) + Math.min(999, unansweredCount) * 50 + Math.min(999, unreadCount);
+  score = 400000 + (isWaiting ? 5000 : 0) + (isTaskReview ? 8000 : 0) + Math.min(999, unansweredCount) * 50 + Math.min(999, unreadCount);
  } else if (unreadCount > 0) {
   tier = 3;
   score = 300000 + Math.min(9999, unreadCount) * 10;
@@ -734,7 +737,7 @@ function computeRoomTriageScore(meta) {
   tier = 1;
   score = 100000;
  }
- return { score, tier, needsYou };
+ return { score, tier, needsYou, needsAction, triageGroup };
 }
 function sortRoomsByTriage(entries) {
  return (Array.isArray(entries) ? entries : []).slice().sort((a, b) => {

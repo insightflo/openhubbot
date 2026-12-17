@@ -1613,7 +1613,7 @@ function applyStaticLang() {
   for (const b of $('ktmSidebarFilters').querySelectorAll('button[data-filter]')) {
    const pair = sideFilterLabels[b.dataset.filter];
    if (pair) b.textContent = t(pair[0], pair[1]);
-   if (b.dataset.filter === 'needs_you') b.title = t('내 승인 대기 · 안 읽음 · 봇 답장 대기 방 보기', 'Show rooms with your approvals, unread messages, or awaiting bot replies');
+   if (b.dataset.filter === 'needs_you') b.title = t('승인 대기 · 검토 대기 · 봇 답장 대기 방 보기', 'Show rooms with pending approvals, tasks in review, or awaiting bot replies');
   }
  }
  setAria('boardSearch', '업무 검색', 'Search tasks');
