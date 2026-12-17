@@ -3638,6 +3638,37 @@ console.log(JSON.stringify({
 """
 
 
+class WatchdogSharedPromptTests(unittest.TestCase):
+    """The watchdog triage prompt is a pure shared export, independent of the TS engine."""
+
+    def test_shared_module_exports_watchdog_prompt_and_renders_signals(self) -> None:
+        script = """
+import { buildHubBotBackgroundWatchdogPrompt } from %s;
+const prompt = buildHubBotBackgroundWatchdogPrompt(
+  [{ key: "degraded:paybot", line: "- 결제봇 API 끊김" }],
+  "승인 대기 1건",
+);
+console.log(JSON.stringify({ exported: typeof buildHubBotBackgroundWatchdogPrompt, prompt }));
+""" % json.dumps(str(REPO_ROOT / "hubbot_shared.ts"))
+        proc = subprocess.run(
+            ["bun", "-e", script],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+            cwd=REPO_ROOT,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        out = json.loads(proc.stdout.strip().splitlines()[-1])
+        self.assertEqual(out["exported"], "function")
+        prompt = out["prompt"]
+        self.assertTrue(prompt.strip())
+        self.assertIn("[백그라운드 허브 모니터링 신호]", prompt)
+        self.assertIn("- 결제봇 API 끊김", prompt)
+        self.assertIn("브리핑 요약: 승인 대기 1건", prompt)
+        self.assertIn("[SILENT]", prompt)
+
+
 class WatchdogBackgroundVerdictTests(unittest.TestCase):
     """`parseWatchdogBackgroundVerdict` decides silence vs. one real note."""
 

@@ -13,7 +13,7 @@ concurrency:
 jobs:
   pytest:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     defaults:
       run:
         working-directory: peers_bridge
@@ -32,6 +32,19 @@ jobs:
       - name: Set up Bun
         uses: oven-sh/setup-bun@v2
 
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.1"
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "peers_bridge/services/hubbot-rust -> target"
+
+      - name: Build peers-hubbot binary
+        run: cargo build --manifest-path services/hubbot-rust/Cargo.toml -p peers-hubbot
+
       - name: Install linkedom for web DOM behavior tests
         run: bun install -g linkedom && test -d "${BUN_INSTALL:-$HOME/.bun}/install/global/node_modules/linkedom"
 
@@ -39,6 +52,9 @@ jobs:
         run: python -m pip install --upgrade pip pytest
 
       - name: Run pytest suite
+        env:
+          PEERS_HUBBOT_BIN: ${{ github.workspace }}/peers_bridge/services/hubbot-rust/target/debug/peers-hubbot
+          PEERS_RSI_REQUIRE_BIN: "1"
         run: pytest tests/ --ignore=tests/test_ui_cdp_gateway.py -q
 
   ui-cdp-gateway:
