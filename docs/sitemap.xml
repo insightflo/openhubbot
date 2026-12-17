@@ -1,67 +1,67 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url>
-    <loc>https://peers-bridge.insightflo.si/</loc>
+    <loc>https://openhubbot.com/</loc>
     <changefreq>weekly</changefreq>
     <priority>1.0</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/?lang=ko</loc>
+    <loc>https://openhubbot.com/?lang=ko</loc>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/?lang=en</loc>
+    <loc>https://openhubbot.com/?lang=en</loc>
     <changefreq>weekly</changefreq>
     <priority>0.9</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/quickstart-60s.html</loc>
+    <loc>https://openhubbot.com/quickstart-60s.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/install.html</loc>
+    <loc>https://openhubbot.com/install.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/local-hub.html</loc>
+    <loc>https://openhubbot.com/local-hub.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/coolify.html</loc>
+    <loc>https://openhubbot.com/coolify.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/hermes-bot.html</loc>
+    <loc>https://openhubbot.com/hermes-bot.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/telephony-mcp-bridge.html</loc>
+    <loc>https://openhubbot.com/telephony-mcp-bridge.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/security-hardening.html</loc>
+    <loc>https://openhubbot.com/security-hardening.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/storage-and-backup.html</loc>
+    <loc>https://openhubbot.com/storage-and-backup.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/troubleshooting.html</loc>
+    <loc>https://openhubbot.com/troubleshooting.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>https://peers-bridge.insightflo.si/privacy.html</loc>
+    <loc>https://openhubbot.com/privacy.html</loc>
     <changefreq>monthly</changefreq>
     <priority>0.5</priority>
   </url>
