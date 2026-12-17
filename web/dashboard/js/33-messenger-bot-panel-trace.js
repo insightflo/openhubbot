@@ -809,8 +809,8 @@ function openKtmWorkStepDialog(task, triggerEl = null) {
  ktmWorkStepState.trace = resolveBotPanelTraceForTask(task);
  ktmWorkStepState.returnFocus = triggerEl || document.activeElement;
  ktmWorkStepState.suppressFocusRestore = false;
- renderKtmWorkStepDialog();
  if (!dlg.open) dlg.showModal();
+ renderKtmWorkStepDialog();
  const closeBtn = $('ktmWorkStepCloseBtn');
  if (closeBtn) closeBtn.focus();
 }
@@ -935,8 +935,8 @@ function openKtmTraceDialog(rawTrace, opts = {}, triggerEl = null) {
  ktmTraceState.returnFocus = triggerEl || document.activeElement;
  ktmTraceState.suppressFocusRestore = false;
  if ($('ktmTraceSearch')) $('ktmTraceSearch').value = '';
- renderKtmTraceDialog();
  if (!dlg.open) dlg.showModal();
+ renderKtmTraceDialog();
  const search = $('ktmTraceSearch');
  if (search) search.focus();
 }
