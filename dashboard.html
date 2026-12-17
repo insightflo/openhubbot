@@ -8782,19 +8782,6 @@ function createRecentCommandsStore(storage, storageKey = 'peers_bridge.cmdRecent
   },
  };
 }
-function splitHighlightSegments(str, query) {
- const textStr = String(str == null ? '' : str);
- const q = String(query == null ? '' : query).trim();
- if (!q || !textStr) return [{ text: textStr, match: false }];
- const lower = textStr.toLowerCase(), ql = q.toLowerCase();
- const idx = lower.indexOf(ql);
- if (idx < 0) return [{ text: textStr, match: false }];
- const out = [];
- if (idx > 0) out.push({ text: textStr.slice(0, idx), match: false });
- out.push({ text: textStr.slice(idx, idx + ql.length), match: true });
- if (idx + ql.length < textStr.length) out.push({ text: textStr.slice(idx + ql.length), match: false });
- return out;
-}
 // --- End R6-10 UX Pure Helpers ---
 // --- Post-v0.8.0 UX Pure Helpers ---
 const ONBOARDING_BOT_TEMPLATES = Object.freeze([
@@ -10479,7 +10466,6 @@ async function uploadFiles(fileList, statusId) {
  for (const [index, file] of files.entries()) { status(statusId, 'Uploading ' + (index + 1) + '/' + files.length + ' · ' + text(file.name), 'progress'); const data = new FormData(); data.append('file', file); const result = await api('/api/attachments', {method: 'POST', body: data}); ids.push(result.id); }
  return ids;
 }
-function pickedFiles(form) { const input = form.elements.namedItem('files'); return input && input.files ? [...input.files] : []; }
 let token = ''; try { token = localStorage.getItem('peers_bridge.token') || ''; } catch { status('globalError', 'Browser storage is unavailable. Tokens will be kept only for this page session.'); }
 let pairLinks = 'on', messageBubbles = 'on';
 try {
@@ -11934,12 +11920,6 @@ function closePairPopover(restoreFocus = true) {
  popover.hidden = true;
  pairPopoverState = {from_id:'',to_id:'',left_id:'',right_id:'',returnFocus:null};
  if (restoreFocus && hadFocusInside && target && document.contains(target) && typeof target.focus === 'function') target.focus();
-}
-function clockTime(value) {
- const stamp = Date.parse(value);
- if (!Number.isFinite(stamp)) return '';
- const date = new Date(stamp);
- return [date.getHours(),date.getMinutes(),date.getSeconds()].map(part => String(part).padStart(2,'0')).join(':');
 }
 function chatDayKey(value) {
  const stamp = Date.parse(value);
@@ -34972,12 +34952,6 @@ function hubBotDecisionModeFromConfig(cfg) {
 function hubBotDecisionEnabledForMode(mode) {
  return hubBotDecisionMode(mode) !== 'off';
 }
-function hubBotDecisionModeLabel(mode) {
- const m = hubBotDecisionMode(mode);
- if (m === 'shadow') return t('관찰 모드', 'Shadow');
- if (m === 'on') return t('적용', 'On');
- return t('끄기', 'Off');
-}
 function hubBotDecisionProviderEntry(raw) {
  const src = hubBotPlainObject(raw);
  if (!src) return null;
@@ -37027,71 +37001,6 @@ function hubBotRoutineTimezoneValue() {
   if (zone) return text(zone).trim();
  } catch {}
  return 'UTC';
-}
-function usageReceiptNumber(value, integerOnly = true) {
- const n = typeof value === 'number' ? value : (typeof value === 'string' && value.trim() !== '' ? Number(value) : Number.NaN);
- if (!Number.isFinite(n) || n < 0) return null;
- if (integerOnly && !Number.isSafeInteger(n)) return null;
- return n;
-}
-function usageReceiptText(value) {
- const out = text(value).trim();
- return out || null;
-}
-function normalizeUsageReceipt(raw) {
- const src = hubBotPlainObject(raw);
- if (!src) return null;
- const nested = hubBotPlainObject(src.receipt);
- const keys = ['input_tokens', 'output_tokens', 'total_tokens', 'tool_calls', 'duration_ms', 'provider', 'model', 'cost_usd', 'cost_status'];
- const valueOf = key => {
-  if (nested && Object.prototype.hasOwnProperty.call(nested, key)) return nested[key];
-  return Object.prototype.hasOwnProperty.call(src, key) ? src[key] : undefined;
- };
- const present = keys.some(key => {
-  const value = valueOf(key);
-  return value !== undefined && value !== null && !(typeof value === 'string' && value.trim() === '');
- });
- if (!present) return null;
- const rawCost = valueOf('cost_usd');
- const cost = typeof rawCost === 'number' ? rawCost : (typeof rawCost === 'string' && rawCost.trim() !== '' ? Number(rawCost) : Number.NaN);
- const costStatus = text(valueOf('cost_status')).trim().toLowerCase();
- const validKnownCost = costStatus === 'known' && Number.isFinite(cost) && cost >= 0;
- return {
-  input_tokens: usageReceiptNumber(valueOf('input_tokens')),
-  output_tokens: usageReceiptNumber(valueOf('output_tokens')),
-  total_tokens: usageReceiptNumber(valueOf('total_tokens')),
-  tool_calls: usageReceiptNumber(valueOf('tool_calls')),
-  duration_ms: usageReceiptNumber(valueOf('duration_ms')),
-  provider: usageReceiptText(valueOf('provider')),
-  model: usageReceiptText(valueOf('model')),
-  cost_usd: validKnownCost ? cost : null,
-  cost_status: validKnownCost ? 'known' : 'unknown',
- };
-}
-function formatUsageReceiptBadge(receipt, isKo) {
- const src = hubBotPlainObject(receipt);
- if (!src) return '';
- const ko = isKo === true;
- const parts = [];
- const inputTokens = usageReceiptNumber(src.input_tokens);
- const outputTokens = usageReceiptNumber(src.output_tokens);
- const totalTokens = usageReceiptNumber(src.total_tokens);
- if (inputTokens !== null && outputTokens !== null) parts.push((ko ? '토큰 ' : 'tokens ') + inputTokens + '/' + outputTokens);
- else if (totalTokens !== null) parts.push((ko ? '토큰 ' : 'tokens ') + totalTokens);
- else parts.push(ko ? '토큰 미제공' : 'Tokens unknown');
- const toolCalls = usageReceiptNumber(src.tool_calls);
- if (toolCalls !== null) parts.push((ko ? '도구 ' : 'tools ') + toolCalls);
- const durationMs = usageReceiptNumber(src.duration_ms);
- if (durationMs !== null) {
-  parts.push(durationMs >= 1000 ? ((durationMs / 1000).toFixed(durationMs % 1000 === 0 ? 0 : 1) + 's') : (durationMs + 'ms'));
- }
- const model = usageReceiptText(src.model);
- if (model) parts.push(model);
- const rawCost = src.cost_usd;
- const cost = typeof rawCost === 'number' ? rawCost : (typeof rawCost === 'string' && rawCost.trim() !== '' ? Number(rawCost) : Number.NaN);
- const validKnownCost = text(src.cost_status).trim().toLowerCase() === 'known' && Number.isFinite(cost) && cost >= 0;
- parts.push(validKnownCost ? ('$' + cost.toFixed(4)) : (ko ? '비용 미제공' : 'Cost unknown'));
- return parts.join(' · ');
 }
 function normalizeHubBotRoutineRun(raw) {
  const src = hubBotPlainObject(raw) || {};
