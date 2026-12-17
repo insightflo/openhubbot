@@ -56,7 +56,9 @@ import {
   clip,
   extractHubBotCard,
   formatAskBotStatusWireText,
+  formatDueAtLabel,
   formatHubBotCardBlock,
+  formatIsoInUserTimeZone,
   hasExplicitBroadcastIds,
   hostAssignmentRejectionMessage,
   hostChildAgentBots,
@@ -115,7 +117,9 @@ export {
   cleanPeerSummaryLabel,
   extractHubBotCard,
   formatAskBotStatusWireText,
+  formatDueAtLabel,
   formatHubBotCardBlock,
+  formatIsoInUserTimeZone,
   hasExplicitBroadcastIds,
   hostAssignmentRejectionMessage,
   hostChildAgentBots,
@@ -973,34 +977,6 @@ function isDegraded(peer: HubBotPeerView): boolean {
 }
 
 
-/**
- * Human-readable deadline label, e.g. `2026-03-05 09:00 UTC (2시간 10분 남음)`
- * or `… (3시간 5분 초과)`. Returns "" when there is no valid deadline.
- */
-export function formatIsoInUserTimeZone(raw: string, tzName = "UTC"): string {
-  const date = new Date(raw);
-  if (!Number.isFinite(date.getTime())) return raw;
-  try {
-    const parts = new Intl.DateTimeFormat("en-CA", {
-      timeZone: tzName,
-      year: "numeric",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hourCycle: "h23",
-    }).formatToParts(date);
-    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
-    const hour = values.hour === "24" ? "00" : values.hour;
-    const stamp = `${values.year}-${values.month}-${values.day} ${hour}:${values.minute}`;
-    if (tzName === "Asia/Seoul") return `${stamp} KST`;
-    if (tzName === "UTC") return `${stamp} UTC`;
-    return `${stamp} (${tzName})`;
-  } catch {
-    return raw;
-  }
-}
-
 export function formatHubCapabilitiesContextBlock(caps: Record<string, unknown> | null | undefined): string {
   if (!caps || typeof caps !== "object") return "";
   const safe = {
@@ -1031,21 +1007,6 @@ export function formatSharedStatesContextBlock(states: readonly HubBotSharedStat
     const ts = state.updated_at ? formatIsoInUserTimeZone(state.updated_at, tzName) : "";
     return `- [#${state.id ?? ""}][${statusKo[state.status ?? ""] ?? state.status ?? ""}][${label}] ${topic}: ${summary}${next ? ` | 다음: ${next}` : ""}${needs ? " [CEO 결정 필요]" : ""}${ts ? ` (${ts})` : ""}`;
   })].join("\n");
-}
-
-export function formatDueAtLabel(dueAt: string | null | undefined, now = Date.now(), tzName?: string): string {
-  const raw = (dueAt ?? "").trim();
-  if (!raw) return "";
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return "";
-  const stamp = tzName
-    ? formatIsoInUserTimeZone(raw, tzName)
-    : `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
-  const totalMinutes = Math.round(Math.abs(ms - now) / 60_000);
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  const amount = hours > 0 ? `${hours}시간 ${minutes}분` : `${minutes}분`;
-  return `${stamp} (${ms < now ? `${amount} 초과` : `${amount} 남음`})`;
 }
 
 /** Minutes until `dueAt` (negative = overdue); `null` when unparseable/absent. */

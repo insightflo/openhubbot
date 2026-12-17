@@ -570,6 +570,49 @@ export function normalizeHubBotDueAt(value: unknown): string | null | undefined 
   return new Date(ms).toISOString();
 }
 
+export function formatIsoInUserTimeZone(raw: string, tzName = "UTC"): string {
+  const date = new Date(raw);
+  if (!Number.isFinite(date.getTime())) return raw;
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tzName,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hourCycle: "h23",
+    }).formatToParts(date);
+    const values = Object.fromEntries(parts.map((part) => [part.type, part.value]));
+    const hour = values.hour === "24" ? "00" : values.hour;
+    const stamp = `${values.year}-${values.month}-${values.day} ${hour}:${values.minute}`;
+    if (tzName === "Asia/Seoul") return `${stamp} KST`;
+    if (tzName === "UTC") return `${stamp} UTC`;
+    return `${stamp} (${tzName})`;
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Human-readable deadline label, e.g. `2026-03-05 09:00 UTC (2시간 10분 남음)`
+ * or `… (3시간 5분 초과)`. Returns "" when there is no valid deadline.
+ */
+export function formatDueAtLabel(dueAt: string | null | undefined, now = Date.now(), tzName?: string): string {
+  const raw = (dueAt ?? "").trim();
+  if (!raw) return "";
+  const ms = Date.parse(raw);
+  if (!Number.isFinite(ms)) return "";
+  const stamp = tzName
+    ? formatIsoInUserTimeZone(raw, tzName)
+    : `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
+  const totalMinutes = Math.round(Math.abs(ms - now) / 60_000);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  const amount = hours > 0 ? `${hours}시간 ${minutes}분` : `${minutes}분`;
+  return `${stamp} (${ms < now ? `${amount} 초과` : `${amount} 남음`})`;
+}
+
 export const HUBBOT_TASK_LIST_DEFAULT_LIMIT = 12;
 export const HUBBOT_TASK_LIST_MAX_LIMIT = 50;
 
