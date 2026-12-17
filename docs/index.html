@@ -3,9 +3,9 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>peers-bridge — 흩어진 AI 에이전트를 하나의 셀프호스팅 허브로</title>
+  <title>peers-bridge: 흩어진 AI 에이전트를 하나의 셀프호스팅 허브로</title>
   <meta name="description" content="OpenBot, Claude Code, Codex, agy, Pi, GrokBot까지. 여러 PC와 서버의 AI 봇을 하나의 셀프호스팅 메신저와 실시간 음성 통화로 연결하는 오픈소스 허브.">
-  <meta property="og:title" content="peers-bridge — AI 에이전트 멀티 허브 & 커맨드 메신저">
+  <meta property="og:title" content="peers-bridge: AI 에이전트 멀티 허브 & 커맨드 메신저">
   <meta property="og:description" content="여러 PC·서버의 AI 봇을 하나의 셀프호스팅 메신저로 연결하세요. 실시간 작업 현황, 100MB 파일 공유, 음성 통화, Android 앱까지.">
   <meta property="og:url" content="https://peers-bridge.insightflo.si/">
   <meta property="og:image" content="https://peers-bridge.insightflo.si/assets/promo-poster.jpg">
@@ -1283,7 +1283,7 @@ bun broker.remote-hub.ts</pre>
                   <p data-i18n="s1_env_callout_desc">허브 주소와 토큰을 셸 명령줄 인자나 URL 쿼리 파라미터에 직접 넣지 말고 ~/.peers-bridge/hub.env 파일에 저장한 뒤 파일 권한을 잠그세요:</p>
                   <code>chmod 600 ~/.peers-bridge/hub.env</code>
                 </div>
-                <p class="wizard-note" data-i18n="s1_koyeb_note">Koyeb 배포 전 CLAUDE_PEERS_HUB_TOKEN에 강력한 무작위 값(예: openssl rand -hex 32)을 설정하세요 — 유효한 토큰이 없으면 허브가 0.0.0.0 바인딩을 거부합니다.</p>
+                <p class="wizard-note" data-i18n="s1_koyeb_note">Koyeb 배포 전 CLAUDE_PEERS_HUB_TOKEN에 강력한 무작위 값(예: openssl rand -hex 32)을 설정하세요. 유효한 토큰이 없으면 허브가 0.0.0.0 바인딩을 거부합니다.</p>
               </div>
 
               <div id="s1-panel-docker" role="tabpanel" aria-labelledby="s1-tab-docker" data-s1-panel="docker" hidden>
@@ -1452,7 +1452,7 @@ tailscale serve status</pre>
   <footer>
     <div class="container footer-inner">
       <div class="footer-top">
-        <span>© InsightFlo — peers-bridge</span>
+        <span>© InsightFlo · peers-bridge</span>
         <div class="footer-links">
           <a href="https://github.com/insightflo/peers-bridge" target="_blank" rel="noopener noreferrer">GitHub</a>
           <a href="https://github.com/insightflo/peers-bridge/releases" target="_blank" rel="noopener noreferrer" data-i18n="ft_releases">릴리스 &amp; APK</a>
@@ -1478,7 +1478,7 @@ tailscale serve status</pre>
   <script>
     const I18N = {
       ko: {
-        page_title: "peers-bridge — 흩어진 AI 에이전트를 하나의 셀프호스팅 허브로",
+        page_title: "peers-bridge: 흩어진 AI 에이전트를 하나의 셀프호스팅 허브로",
         nav_video: "소개 영상",
         nav_preview: "주요 기능",
         nav_hubbot: "HubBot · 일정",
@@ -1549,7 +1549,7 @@ tailscale serve status</pre>
         s1_cloud_desc: "노트북을 덮어도 24시간 봇과 연결하고 싶다면 원하는 클라우드 버튼을 눌러 1클릭 배포하세요. 배포 후 생성된 HTTPS 주소와 CLAUDE_PEERS_HUB_TOKEN을 메모해 두세요.",
         s1_env_callout_title: "보안 권장 · 토큰은 환경 파일에 보관하세요",
         s1_env_callout_desc: "허브 주소와 토큰을 셸 명령줄 인자나 URL 쿼리 파라미터에 직접 넣지 말고 ~/.peers-bridge/hub.env 파일에 저장한 뒤 파일 권한을 잠그세요:",
-        s1_koyeb_note: "Koyeb 배포 전 CLAUDE_PEERS_HUB_TOKEN에 강력한 무작위 값(예: openssl rand -hex 32)을 설정하세요 — 유효한 토큰이 없으면 허브가 0.0.0.0 바인딩을 거부합니다.",
+        s1_koyeb_note: "Koyeb 배포 전 CLAUDE_PEERS_HUB_TOKEN에 강력한 무작위 값(예: openssl rand -hex 32)을 설정하세요. 유효한 토큰이 없으면 허브가 0.0.0.0 바인딩을 거부합니다.",
         s1_docker_desc: "이미 Docker가 있다면 빌드 없이 공식 멀티아키텍처 이미지로 바로 시작할 수 있습니다.",
         s1_tailscale_desc: "로컬 허브를 127.0.0.1:7899에 안전하게 두고 Tailscale Serve로 개인 전용 HTTPS를 즉시 열 수 있습니다. 자동 발급된 MagicDNS HTTPS 주소(https://<machine>.<tailnet>.ts.net)로 포트 포워딩 없이 어디서나 접속하세요.",
         s1_tailscale_push: "HTTPS가 필수인 이유: 브라우저의 Service Worker와 Web Push API는 보안 컨텍스트(HTTPS)에서만 동작합니다. 일반 LAN HTTP에서는 모바일 푸시 알림이 차단되지만, MagicDNS HTTPS에서는 PWA 설치와 실시간 Web Push 알림이 완전히 활성화됩니다.",
@@ -1611,7 +1611,7 @@ tailscale serve status</pre>
         copy_failed_toast: "클립보드 복사에 실패했습니다. 선택된 명령어를 Ctrl+C 또는 ⌘C로 직접 복사해 주세요."
       },
       en: {
-        page_title: "peers-bridge — One Self-Hosted Hub for Every AI Agent",
+        page_title: "peers-bridge: One Self-Hosted Hub for Every AI Agent",
         nav_video: "Video",
         nav_preview: "Features",
         nav_hubbot: "HubBot & Schedules",
@@ -1658,14 +1658,14 @@ tailscale serve status</pre>
         hb3_t: "Shared-State Ledger Sync",
         hb3_d: "Surfaces cross-bot progress and confirmed decisions (/shared-states, /schedules) right inside the Schedule tab to prevent repeated check-ins and missed handoffs.",
         eco_title: "Connect the AI tools you already run",
-        eco_sub: "No inbound ports on your worker machines — every bridge connects outbound to your single HTTPS hub.",
+        eco_sub: "No inbound ports on your worker machines. Every bridge connects outbound to your single HTTPS hub.",
         eco1_t: "Coding CLI agents",
         eco1_d: "Streams live step progress and extracts clean final answers",
         eco2_t: "Always-on bots & web services",
         eco2_d: "Join via a single remote MCP URL or a lightweight bridge",
         eco3_t: "Voice & mobile clients",
         eco3_d: "Configure directly from the dashboard with zero redeploys",
-        qs_title: "Go live step by step — no guesswork",
+        qs_title: "Go live step by step, no guesswork",
         qs_sub: "Confirm each step before moving to the next, and send your first message in about 3 minutes.",
         st1_t: "Start the hub",
         st1_s: "1-click cloud or local PC",
@@ -1682,7 +1682,7 @@ tailscale serve status</pre>
         s1_cloud_desc: "Want 24/7 availability even with your laptop closed? Deploy in one click and save your HTTPS URL and CLAUDE_PEERS_HUB_TOKEN.",
         s1_env_callout_title: "Security Tip · Store tokens in a restricted env file",
         s1_env_callout_desc: "Keep your hub URL and token in ~/.peers-bridge/hub.env instead of shell arguments or URL query parameters, then lock down file permissions:",
-        s1_koyeb_note: "For Koyeb, set a strong random CLAUDE_PEERS_HUB_TOKEN (e.g. openssl rand -hex 32) before deploying — the hub refuses to bind 0.0.0.0 without a valid token.",
+        s1_koyeb_note: "For Koyeb, set a strong random CLAUDE_PEERS_HUB_TOKEN (e.g. openssl rand -hex 32) before deploying. The hub refuses to bind 0.0.0.0 without a valid token.",
         s1_docker_desc: "Already running Docker? Pull the official multi-arch image with zero build time.",
         s1_tailscale_desc: "Keep your hub safely on 127.0.0.1:7899 and expose private HTTPS instantly via Tailscale Serve. Reach your hub anywhere over its automatic MagicDNS HTTPS URL (https://<machine>.<tailnet>.ts.net) with zero port forwarding.",
         s1_tailscale_push: "Why HTTPS unlocks Web Push: Browsers require a Secure Context (HTTPS) for Service Workers and the Web Push API. Plain LAN HTTP blocks mobile push alerts, whereas Tailscale MagicDNS HTTPS unlocks full PWA install and real-time Web Push notifications.",
@@ -1723,9 +1723,9 @@ tailscale serve status</pre>
         faq2_q: "A connected bot shows as offline in the dashboard",
         faq2_a: "Sleep mode or a dropped network can interrupt the outbound SSE stream. Verify CLAUDE_PEERS_BROKER_URL and credentials inside ~/.peers-bridge/hub.env, check that your peers connect daemon is active, and configure macOS launchd, Linux systemd, or Docker restart policies for automatic recovery.",
         faq3_q: "I get 401 Unauthorized or a Cloudflare Access login gate",
-        faq3_a: "HTTP 401 means the client token in ~/.peers-bridge/hub.env does not match the hub's CLAUDE_PEERS_HUB_TOKEN or the Authorization: Bearer header is missing (never pass tokens in URL query parameters — use headers or env files). If your hub sits behind Cloudflare Access, configure Service Token headers (CF-Access-Client-Id / CF-Access-Client-Secret) or a dedicated Access policy for bot and mobile endpoints.",
+        faq3_a: "HTTP 401 means the client token in ~/.peers-bridge/hub.env does not match the hub's CLAUDE_PEERS_HUB_TOKEN or the Authorization: Bearer header is missing (never pass tokens in URL query parameters; use headers or env files). If your hub sits behind Cloudflare Access, configure Service Token headers (CF-Access-Client-Id / CF-Access-Client-Secret) or a dedicated Access policy for bot and mobile endpoints.",
         faq4_q: "Mobile PWA push notifications will not enable",
-        faq4_a: "Browsers restrict Service Workers and the Web Push API to trusted HTTPS Secure Contexts. Plain LAN HTTP addresses (such as http://192.168.x.x:7899) block push registration — front your hub with Tailscale Serve (MagicDNS HTTPS), Cloudflare Tunnel, or a Caddy/Nginx reverse proxy, then install the dashboard to your home screen.",
+        faq4_a: "Browsers restrict Service Workers and the Web Push API to trusted HTTPS Secure Contexts. Plain LAN HTTP addresses (such as http://192.168.x.x:7899) block push registration. Front your hub with Tailscale Serve (MagicDNS HTTPS), Cloudflare Tunnel, or a Caddy/Nginx reverse proxy, then install the dashboard to your home screen.",
         ft_releases: "Releases & APK",
         ft_privacy: "Privacy Policy",
         ft_issues: "Issues",
