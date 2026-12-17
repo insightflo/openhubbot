@@ -70,7 +70,13 @@ const HUBBOT_ROUTINE_MAX_PLAN_MISSIONS: usize = 1;
 const DEFAULT_ROUTINE_TIMEOUT_MS: u64 = 300_000;
 const ROUTINE_DEADLINE_SAFETY_MARGIN_MS: u64 = 10_000;
 const MIN_ROUTINE_INTERNAL_BUDGET_MS: u64 = 15_000;
+const ROUTINE_SYNTHESIS_RESERVE_MS: u64 = 65_000;
+const ROUTINE_SYNTHESIS_EVIDENCE_MAX_CHARS: usize = 16_000;
+const ROUTINE_SYNTHESIS_ITEM_MAX_CHARS: usize = 3_200;
 const ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT: Duration = Duration::from_secs(15);
+const ROUTINE_READONLY_CACHE_HINT: &str = "[캐시 재사용] 이번 루틴에서 이미 동일 조건으로 조회한 결과입니다. 중복 조회 대신 수집된 근거로 최종 요약을 작성하세요.\n";
+const ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION: &str = "실행 마감 시각이 임박했습니다. 추가 도구 호출 없이 지금까지 수집한 근거만으로 즉시 최종 보고를 작성하세요.";
+const ROUTINE_ROUNDS_EXHAUSTED_WRAP_UP_INSTRUCTION: &str = "도구 조회와 조치가 완료되었습니다. 위 실행 결과를 바탕으로 추가 도구 호출 없이 간결한 최종 보고를 작성하세요. 변경 사항이 없으면 [SILENT]만 출력하세요.";
 /// Phase 2 unattended routine allowlists are derived from the single
 /// policy-coupled `TOOL_REGISTRY` in `tools.rs`. The base list is the fifteen
 /// inspections minus `list_background_jobs` and `list_host_capabilities`, plus
@@ -2476,6 +2482,93 @@ fn compact_routine_tool_results(
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RoutineToolEvidence {
+    tool_name: String,
+    is_error: bool,
+    content: String,
+}
+
+fn routine_synthesis_reserve_ms(budget_ms: u64) -> u64 {
+    ROUTINE_SYNTHESIS_RESERVE_MS.min(budget_ms / 4)
+}
+
+fn routine_readonly_cache_key(action: &HubBotAction, raw_args: &Value) -> (String, String) {
+    let canonical_args = serde_json::to_string(action).unwrap_or_else(|_| raw_args.to_string());
+    (action.tool_name().to_owned(), canonical_args)
+}
+
+/// Build an Anthropic-safe, tool-block-free message sequence for a final
+/// text-only routine synthesis call (`tools: &[]`).
+///
+/// Anthropic `/v1/messages` returns HTTP 400 if `tools` is omitted while
+/// `messages` still contains `tool_use` or `tool_result` blocks. Keeping only
+/// the plain base `System`/`User` messages and appending one bounded `User`
+/// message with collected tool outputs guarantees wire-format safety across
+/// Anthropic, OpenAI, Gemini, and Ollama.
+fn build_routine_synthesis_messages(
+    base_messages: &[LlmMessage],
+    gathered_tool_evidence: &[RoutineToolEvidence],
+    wrap_up_reason: &str,
+) -> Vec<LlmMessage> {
+    let mut synth_messages: Vec<LlmMessage> = base_messages
+        .iter()
+        .filter(|message| {
+            matches!(message.role, LlmRole::System | LlmRole::User)
+                && message.tool_calls.is_empty()
+                && message.tool_results.is_empty()
+        })
+        .cloned()
+        .collect();
+
+    let mut evidence_blocks = Vec::new();
+    let mut used_chars: usize = 0;
+    let mut omitted_count: usize = 0;
+
+    for (index, item) in gathered_tool_evidence.iter().enumerate() {
+        let status_label = if item.is_error { "오류" } else { "성공" };
+        let clipped_body = clip_chars(item.content.trim(), ROUTINE_SYNTHESIS_ITEM_MAX_CHARS);
+        let entry = format!(
+            "[도구 실행 #{}: {} ({})]\n{}",
+            index + 1,
+            item.tool_name,
+            status_label,
+            clipped_body
+        );
+        let entry_chars = entry.chars().count();
+        if used_chars.saturating_add(entry_chars) > ROUTINE_SYNTHESIS_EVIDENCE_MAX_CHARS {
+            let remaining = ROUTINE_SYNTHESIS_EVIDENCE_MAX_CHARS.saturating_sub(used_chars);
+            if remaining >= 200 {
+                evidence_blocks.push(clip_chars(&entry, remaining));
+                used_chars = ROUTINE_SYNTHESIS_EVIDENCE_MAX_CHARS;
+            } else {
+                omitted_count += 1;
+            }
+            continue;
+        }
+        used_chars = used_chars.saturating_add(entry_chars);
+        evidence_blocks.push(entry);
+    }
+
+    let mut user_sections = Vec::new();
+    if !evidence_blocks.is_empty() {
+        let mut evidence_text = format!(
+            "지금까지 실행한 도구 결과 요약:\n\n{}",
+            evidence_blocks.join("\n\n")
+        );
+        if omitted_count > 0 {
+            evidence_text.push_str(&format!(
+                "\n\n(추가 도구 결과 {omitted_count}건은 길이 제한으로 생략됨)"
+            ));
+        }
+        user_sections.push(evidence_text);
+    }
+    user_sections.push(wrap_up_reason.to_owned());
+
+    synth_messages.push(LlmMessage::user(user_sections.join("\n\n")));
+    synth_messages
+}
+
 fn is_suspicious_truncated_fragment(text: &str, truncated: bool) -> bool {
     if text.trim().eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER) {
         return false;
@@ -4560,8 +4653,11 @@ impl HubBotEngine {
 
         let mut actions: Vec<String> = Vec::new();
         let cancellation = CancellationToken::new();
+        let budget_ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        let synthesis_reserve_ms = routine_synthesis_reserve_ms(budget_ms);
 
         let loop_result = tokio::time::timeout(budget, async {
+            let deadline = Instant::now() + budget;
             let context_timeout = ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT.min(budget);
             let context = tokio::time::timeout(context_timeout, self.broker.fetch_context())
                 .await
@@ -4598,10 +4694,34 @@ impl HubBotEngine {
             let compaction_scope_key = job_id.map(|id| format!("job:{id}"));
 
             let mut budget_ledger = TurnBudgetLedger::routine_default();
+            let mut readonly_tool_cache: HashMap<(String, String), String> = HashMap::new();
+            let mut gathered_tool_evidence: Vec<RoutineToolEvidence> = Vec::new();
+            let mut executed_tool_calls: usize = 0;
             let mut final_text = String::new();
             let mut exhausted_tool_rounds = true;
+            let mut synthesis_wrap_up_reason = ROUTINE_ROUNDS_EXHAUSTED_WRAP_UP_INSTRUCTION;
 
             for round in 0..MAX_ROUTINE_TOOL_ROUNDS {
+                if round > 0 && executed_tool_calls > 0 {
+                    let remaining_ms = u64::try_from(
+                        deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis(),
+                    )
+                    .unwrap_or(u64::MAX);
+                    if remaining_ms <= synthesis_reserve_ms {
+                        tracing::info!(
+                            routine_id = meta.id,
+                            round = round + 1,
+                            remaining_ms,
+                            synthesis_reserve_ms,
+                            executed_tool_calls,
+                            "routine entering deadline-aware final synthesis mode"
+                        );
+                        synthesis_wrap_up_reason = ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION;
+                        break;
+                    }
+                }
                 if round >= 1 {
                     compact_routine_tool_results(
                         &mut messages,
@@ -4739,6 +4859,21 @@ impl HubBotEngine {
                     }
 
                     let spec = registry_spec_for(&action);
+                    let cache_key = spec
+                        .is_read_only_inspection
+                        .then(|| routine_readonly_cache_key(&action, &call.arguments));
+                    if let Some(key) = cache_key.as_ref()
+                        && let Some(cached) = readonly_tool_cache.get(key)
+                    {
+                        tool_results.push(LlmToolResult {
+                            call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: format!("{ROUTINE_READONLY_CACHE_HINT}{cached}"),
+                            is_error: false,
+                        });
+                        continue;
+                    }
+
                     // Affordability is checked after parsing, allowlist validation,
                     // and policy evaluation but before any dispatch. The commit is
                     // deliberately retained even if the broker response is lost, so a
@@ -4764,6 +4899,9 @@ impl HubBotEngine {
                         None,
                     )
                     .await;
+                    if !spec.is_read_only_inspection {
+                        readonly_tool_cache.clear();
+                    }
                     if result.ok {
                         actions.push(routine_action_key(&action));
                     }
@@ -4772,6 +4910,17 @@ impl HubBotEngine {
                         .unwrap_or_else(|| "UTC".to_owned());
                     let rendered =
                         format_tool_result_for_llm(action.tool_name(), &result, &routine_user_tz);
+                    if let Some(key) = cache_key
+                        && result.ok
+                    {
+                        readonly_tool_cache.insert(key, rendered.clone());
+                    }
+                    executed_tool_calls += 1;
+                    gathered_tool_evidence.push(RoutineToolEvidence {
+                        tool_name: action.tool_name().to_owned(),
+                        is_error: !result.ok,
+                        content: rendered.clone(),
+                    });
                     tool_results.push(LlmToolResult {
                         call_id: call.id.clone(),
                         tool_name: call.name.clone(),
@@ -4788,12 +4937,15 @@ impl HubBotEngine {
             }
 
             if exhausted_tool_rounds && final_text.trim().is_empty() {
-                messages.push(LlmMessage::user(
-                    "도구 조회와 조치가 완료되었습니다. 위 실행 결과를 바탕으로 추가 도구 호출 없이 간결한 최종 보고를 작성하세요. 변경 사항이 없으면 [SILENT]만 출력하세요.",
-                ));
+                let base_end = base_messages_len.min(messages.len());
+                let synth_messages = build_routine_synthesis_messages(
+                    &messages[..base_end],
+                    &gathered_tool_evidence,
+                    synthesis_wrap_up_reason,
+                );
                 let synth = complete_with_transient_retry(
                     &llm,
-                    &messages,
+                    &synth_messages,
                     &[],
                     &cancellation,
                     "routine-final-summary",
@@ -19060,4 +19212,5 @@ mod tests {
 
     include!("engine_handoff_tests.rs");
     include!("engine_status_tool_tests.rs");
+    include!("engine_routine_deadline_tests.rs");
 }
