@@ -1,4 +1,4 @@
-use crate::llm::{UsageReceipt, normalize_usage_receipt};
+use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -176,6 +176,10 @@ pub struct HubBotJobRecord {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receipt: Option<UsageReceipt>,
+    /// Parsed execution trace (`trace_json` column). Corrupt JSON parses to
+    /// `None` so a damaged row never breaks `GET /internal/jobs`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TurnTrace>,
 }
 
 impl HubBotJobRecord {
@@ -682,6 +686,7 @@ pub type JobExecutionResult = Result<String, String>;
 pub struct JobExecutionOutcome {
     pub result: JobExecutionResult,
     pub receipt: Option<UsageReceipt>,
+    pub trace: Option<TurnTrace>,
 }
 
 impl JobExecutionOutcome {
@@ -689,6 +694,7 @@ impl JobExecutionOutcome {
         Self {
             result,
             receipt: None,
+            trace: None,
         }
     }
 }
@@ -884,7 +890,7 @@ impl PoolInner {
                 Err(error) => TerminalOutcome::Failed { error },
             }
         };
-        if let Err(error) = self.settle_job(id, terminal, outcome.receipt) {
+        if let Err(error) = self.settle_job(id, terminal, outcome.receipt, outcome.trace) {
             tracing::error!(job_id = id, error = %error, "failed to settle HubBot job");
         }
     }
@@ -894,6 +900,7 @@ impl PoolInner {
         id: i64,
         terminal: TerminalOutcome,
         receipt: Option<UsageReceipt>,
+        trace: Option<TurnTrace>,
     ) -> Result<bool, JobsError> {
         let now = Utc::now();
         {
@@ -908,12 +915,15 @@ impl PoolInner {
             let (status, result_summary, error) = terminal.parts();
             let receipt = receipt.map(normalize_usage_receipt);
             let receipt_values = receipt_sql_values(receipt.as_ref());
+            let trace_json = trace
+                .as_ref()
+                .and_then(|trace| serde_json::to_string(trace).ok());
             let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = ?, result_summary = ?, error = ?, finished_at = ?,
                      input_tokens = ?, output_tokens = ?, total_tokens = ?,
                      tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
-                     cost_usd = ?, cost_status = ?
+                     cost_usd = ?, cost_status = ?, trace_json = ?
                  WHERE id = ? AND status IN ('queued','running')",
                 params![
                     status.as_str(),
@@ -929,6 +939,7 @@ impl PoolInner {
                     receipt_values.model,
                     receipt_values.cost_usd,
                     receipt_values.cost_status,
+                    trace_json,
                     id,
                 ],
             )?;
@@ -1230,7 +1241,8 @@ impl WorkSessionPool {
 
     /// Finish a synchronous tracked routine job directly in SQLite without
     /// calling `settle_job` so the pool's `on_report` chat auto-post callback
-    /// is never triggered. This legacy entry point has no usage receipt.
+    /// is never triggered. This legacy entry point has no usage receipt or
+    /// trace.
     pub fn finish_sync_routine_job(
         &self,
         id: i64,
@@ -1246,6 +1258,7 @@ impl WorkSessionPool {
             error,
             reply_message_id,
             None,
+            None,
         )
     }
 
@@ -1254,6 +1267,7 @@ impl WorkSessionPool {
     /// drop cleanup can never overwrite a row that was already settled or
     /// cancelled. Terminal rows are returned unchanged; only a genuinely
     /// missing id is `NotFound`.
+    #[allow(clippy::too_many_arguments)]
     pub fn finish_sync_routine_job_with_receipt(
         &self,
         id: i64,
@@ -1262,6 +1276,7 @@ impl WorkSessionPool {
         error: Option<&str>,
         reply_message_id: Option<i64>,
         receipt: Option<UsageReceipt>,
+        trace: Option<TurnTrace>,
     ) -> Result<HubBotJobRecord, JobsError> {
         let status = if ok {
             HubBotJobStatus::Completed
@@ -1273,13 +1288,16 @@ impl WorkSessionPool {
             let conn = self.inner.lock_db();
             let receipt = receipt.map(normalize_usage_receipt);
             let receipt_values = receipt_sql_values(receipt.as_ref());
+            let trace_json = trace
+                .as_ref()
+                .and_then(|trace| serde_json::to_string(trace).ok());
             let updated = conn.execute(
                 "UPDATE hubbot_jobs
                  SET status = ?, progress_detail = NULL, result_summary = ?, error = ?,
                      reply_message_id = ?, finished_at = ?,
                      input_tokens = ?, output_tokens = ?, total_tokens = ?,
                      tool_calls = ?, duration_ms = ?, provider = ?, model = ?,
-                     cost_usd = ?, cost_status = ?
+                     cost_usd = ?, cost_status = ?, trace_json = ?
                  WHERE id = ? AND status IN ('queued','running')",
                 params![
                     status.as_str(),
@@ -1296,6 +1314,7 @@ impl WorkSessionPool {
                     receipt_values.model,
                     receipt_values.cost_usd,
                     receipt_values.cost_status,
+                    trace_json,
                     id,
                 ],
             )?;
@@ -1383,7 +1402,7 @@ impl WorkSessionPool {
             .unwrap_or("cancelled by operator")
             .to_owned();
         self.inner
-            .settle_job(id, TerminalOutcome::Cancelled { reason }, None)?;
+            .settle_job(id, TerminalOutcome::Cancelled { reason }, None, None)?;
         self.inner.require_job(id)
     }
 
@@ -2434,7 +2453,7 @@ fn ensure_usage_receipt_columns(conn: &Connection) -> Result<(), rusqlite::Error
     let existing = statement
         .query_map([], |row| row.get::<_, String>(1))?
         .collect::<Result<HashSet<_>, _>>()?;
-    const COLUMNS: [(&str, &str); 9] = [
+    const COLUMNS: [(&str, &str); 10] = [
         ("input_tokens", "input_tokens INTEGER"),
         ("output_tokens", "output_tokens INTEGER"),
         ("total_tokens", "total_tokens INTEGER"),
@@ -2444,6 +2463,10 @@ fn ensure_usage_receipt_columns(conn: &Connection) -> Result<(), rusqlite::Error
         ("model", "model TEXT"),
         ("cost_usd", "cost_usd REAL"),
         ("cost_status", "cost_status TEXT"),
+        // Full TurnTrace timeline. Cached tokens, llm_calls, and error_count
+        // live here rather than as extra usage-receipt columns so
+        // `all_usage_columns_null` keeps its exact nine-column contract.
+        ("trace_json", "trace_json TEXT"),
     ];
     for (name, definition) in COLUMNS {
         if !existing.contains(name) {
@@ -2666,7 +2689,7 @@ const JOB_SELECT: &str = "SELECT id, batch_id, title, prompt, kind, source_room_
     requested_by, allow_safe_outreach, status, progress_detail, steering_notes_json,
     result_summary, error, reply_message_id, created_at, started_at, finished_at,
     input_tokens, output_tokens, total_tokens, tool_calls, duration_ms,
-    provider, model, cost_usd, cost_status
+    provider, model, cost_usd, cost_status, trace_json
     FROM hubbot_jobs";
 
 fn record_from_row(row: &Row<'_>) -> Result<HubBotJobRecord, rusqlite::Error> {
@@ -2708,6 +2731,9 @@ fn record_from_row(row: &Row<'_>) -> Result<HubBotJobRecord, rusqlite::Error> {
             model,
             cost_usd,
             cost_status: cost_status.unwrap_or_else(|| "unknown".to_owned()),
+            // Prompt-cache reads are persisted inside `trace_json` on the
+            // TurnTrace, never as a dedicated receipt column.
+            cached_tokens: None,
         }))
     };
     Ok(HubBotJobRecord {
@@ -2735,6 +2761,9 @@ fn record_from_row(row: &Row<'_>) -> Result<HubBotJobRecord, rusqlite::Error> {
             .transpose()
             .map_err(invalid_sql_data)?,
         receipt,
+        trace: row
+            .get::<_, Option<String>>("trace_json")?
+            .and_then(|raw| serde_json::from_str(&raw).ok()),
     })
 }
 
@@ -2941,6 +2970,7 @@ fn clip(value: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::TraceSpan;
     use serde_json::json;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -3297,6 +3327,7 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             receipt: None,
+            trace: None,
         };
         assert!(format_jobs_context_block(std::slice::from_ref(&job)).contains("#7"));
         assert!(format_job_start_ack(&job).contains("#7"));
@@ -3325,6 +3356,7 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             receipt: None,
+            trace: None,
         };
         let completed = base(
             HubBotJobKind::DetachedTurn,
@@ -3409,6 +3441,7 @@ mod tests {
             started_at: Some(now),
             finished_at: Some(now),
             receipt: None,
+            trace: None,
         };
 
         let digest_completed = make_job(
@@ -4449,6 +4482,7 @@ mod tests {
             model: Some("test-model".to_owned()),
             cost_usd: None,
             cost_status: "unknown".to_owned(),
+            cached_tokens: None,
         }
     }
 
@@ -4737,6 +4771,7 @@ mod tests {
                     None,
                     None,
                     Some(receipt.clone()),
+                    None,
                 )
                 .expect("finish with receipt");
             assert_eq!(finished.receipt, Some(receipt.clone()));
@@ -4752,6 +4787,175 @@ mod tests {
         let conn = reopened.inner.lock_db();
         assert_usage_columns_present(&conn);
         assert_job_indexes_exist(&conn);
+    }
+
+    fn sample_turn_trace() -> TurnTrace {
+        TurnTrace {
+            version: TurnTrace::VERSION,
+            duration_ms: 42,
+            cost_usd: Some(0.25),
+            cost_status: "known".to_owned(),
+            input_tokens: 100,
+            output_tokens: 20,
+            total_tokens: 120,
+            cached_tokens: 64,
+            llm_calls: 2,
+            tool_calls: 3,
+            error_count: 1,
+            provider: Some("z.ai".to_owned()),
+            model: Some("glm-5.3".to_owned()),
+            actor_label: "job:9".to_owned(),
+            spans: vec![TraceSpan {
+                id: "s1".to_owned(),
+                kind: "llm".to_owned(),
+                label: "glm-5.3 · background · round 1".to_owned(),
+                start_ms: 0,
+                duration_ms: 12,
+                status: "ok".to_owned(),
+                summary: "in=100 out=20 cached=64".to_owned(),
+                detail: Some("한국어 상세 로그".to_owned()),
+            }],
+        }
+    }
+
+    #[test]
+    fn trace_json_persists_and_reads_back_through_finish_and_reopen() {
+        let db = TestDb::new();
+        let trace = sample_turn_trace();
+        let job_id = {
+            let (pool, _) = pool_with_reports(&db, 1);
+            let job = pool
+                .begin_sync_routine_job(HubBotJobInput::background("trace", "prompt"))
+                .expect("begin sync routine");
+            let finished = pool
+                .finish_sync_routine_job_with_receipt(
+                    job.id,
+                    true,
+                    Some("done with trace"),
+                    None,
+                    None,
+                    Some(sample_usage_receipt()),
+                    Some(trace.clone()),
+                )
+                .expect("finish with trace");
+            assert_eq!(finished.trace, Some(trace.clone()));
+            job.id
+        };
+
+        // The settled row reads back with the parsed trace after reopen.
+        let (reopened, _) = pool_with_reports(&db, 1);
+        let persisted = reopened
+            .get_job(job_id)
+            .expect("get reopened job")
+            .expect("persisted job");
+        assert_eq!(persisted.trace, Some(trace));
+
+        // A job settled without a trace keeps the column NULL and the field
+        // absent from the serialized record.
+        let plain = reopened
+            .begin_sync_routine_job(HubBotJobInput::background("no trace", "prompt"))
+            .expect("begin plain job");
+        let settled = reopened
+            .finish_sync_routine_job_with_receipt(
+                plain.id,
+                true,
+                Some("done"),
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("finish plain job");
+        assert_eq!(settled.trace, None);
+        let wire = serde_json::to_value(&settled).expect("serialize settled record");
+        assert!(wire.get("trace").is_none());
+
+        // Corrupt trace_json parses to None so GET /internal/jobs never breaks.
+        {
+            let conn = Connection::open(&db.path).expect("open corrupt db");
+            conn.execute(
+                "UPDATE hubbot_jobs SET trace_json = ? WHERE id = ?",
+                params!["{not-json", job_id],
+            )
+            .expect("corrupt trace_json");
+        }
+        let damaged = reopened
+            .get_job(job_id)
+            .expect("get damaged job")
+            .expect("damaged job");
+        assert_eq!(damaged.trace, None);
+        assert_eq!(damaged.result_summary.as_deref(), Some("done with trace"));
+    }
+
+    #[tokio::test]
+    async fn settled_jobs_persist_executor_trace_json_on_success_and_failure() {
+        let db = TestDb::new();
+        let (pool, _) = pool_with_reports(&db, 1);
+        let success_trace = sample_turn_trace();
+        let success_receipt = sample_usage_receipt();
+        let failure_trace = sample_turn_trace();
+        let failure_receipt = sample_usage_receipt();
+
+        let success = pool
+            .enqueue(
+                HubBotJobInput::background("success", "prompt"),
+                move |_job, _token, _rx| {
+                    let trace = success_trace.clone();
+                    let receipt = success_receipt.clone();
+                    async move {
+                        JobExecutionOutcome {
+                            result: Ok("completed".to_owned()),
+                            receipt: Some(receipt),
+                            trace: Some(trace),
+                        }
+                    }
+                },
+            )
+            .expect("enqueue success");
+        let failure = pool
+            .enqueue(
+                HubBotJobInput::background("failure", "prompt"),
+                move |_job, _token, _rx| {
+                    let trace = failure_trace.clone();
+                    let receipt = failure_receipt.clone();
+                    async move {
+                        JobExecutionOutcome {
+                            result: Err("failed after one billed round".to_owned()),
+                            receipt: Some(receipt),
+                            trace: Some(trace),
+                        }
+                    }
+                },
+            )
+            .expect("enqueue failure");
+
+        wait_until(|| {
+            pool.get_job(success.id)
+                .ok()
+                .flatten()
+                .is_some_and(|job| job.status.is_terminal())
+                && pool
+                    .get_job(failure.id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|job| job.status.is_terminal())
+        })
+        .await;
+
+        // Both terminal paths persist the executor-supplied trace through
+        // settle_job's trace_json column write.
+        let success_row = pool
+            .get_job(success.id)
+            .expect("success row query")
+            .expect("success row");
+        assert_eq!(success_row.status, HubBotJobStatus::Completed);
+        assert_eq!(success_row.trace, Some(sample_turn_trace()));
+        let failure_row = pool
+            .get_job(failure.id)
+            .expect("failure row query")
+            .expect("failure row");
+        assert_eq!(failure_row.status, HubBotJobStatus::Failed);
+        assert_eq!(failure_row.trace, Some(sample_turn_trace()));
     }
 
     #[test]
@@ -4798,6 +5002,7 @@ mod tests {
                 Some("partial failure"),
                 None,
                 Some(receipt.clone()),
+                None,
             )
             .expect("finish new job");
         drop(reopened);
@@ -4856,6 +5061,7 @@ mod tests {
                 None,
                 None,
                 Some(first_receipt.clone()),
+                None,
             )
             .expect("first finish");
         let late = pool
@@ -4866,6 +5072,7 @@ mod tests {
                 Some("late failure must not overwrite"),
                 None,
                 Some(second_receipt),
+                None,
             )
             .expect("late finish returns terminal row");
         assert_eq!(late.status, HubBotJobStatus::Completed);
@@ -4899,6 +5106,7 @@ mod tests {
                 Some("late routine failure"),
                 None,
                 Some(sample_usage_receipt()),
+                None,
             )
             .expect("late finish");
         assert_eq!(late.status, HubBotJobStatus::Cancelled);
@@ -4941,6 +5149,7 @@ mod tests {
                     None,
                     None,
                     Some(receipt),
+                    None,
                 )
                 .expect("finish cost matrix job");
             let persisted = finished.receipt.expect("persisted receipt");
@@ -4969,6 +5178,7 @@ mod tests {
                         JobExecutionOutcome {
                             result: Ok("completed".to_owned()),
                             receipt: Some(receipt),
+                            trace: None,
                         }
                     }
                 },
@@ -4988,6 +5198,7 @@ mod tests {
                         JobExecutionOutcome {
                             result: Err("failed after one billed round".to_owned()),
                             receipt: Some(receipt),
+                            trace: None,
                         }
                     }
                 },

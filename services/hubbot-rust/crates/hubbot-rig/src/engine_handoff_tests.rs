@@ -145,6 +145,7 @@
             &overflow_compaction_config(),
             &SecretRedactor::default(),
             "ORIGINAL_TASK_USER_FOR_OVERFLOW",
+            None,
         )
         .await;
         let recovered = match recovered {
@@ -208,6 +209,7 @@
             &overflow_compaction_config(),
             &SecretRedactor::default(),
             "ORIGINAL_TASK_USER_FOR_OVERFLOW",
+            None,
         )
         .await;
         let Err(error) = failed else {
@@ -262,6 +264,7 @@
             true,
             &redactor,
             original_task_user,
+            None,
         )
         .await
         .expect("first forced compaction");
@@ -295,6 +298,7 @@
             true,
             &redactor,
             original_task_user,
+            None,
         )
         .await
         .expect("second forced compaction");

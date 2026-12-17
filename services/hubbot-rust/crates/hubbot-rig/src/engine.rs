@@ -31,8 +31,10 @@ use crate::jobs::{
 };
 use crate::llm::{
     HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
-    SharedUsageAccumulator, UsageReceipt, finish_shared_usage, is_context_overflow_llm_error,
-    new_shared_usage_accumulator, record_shared_llm_response, record_shared_tool_calls,
+    LlmTurnResponse, SharedTraceRecorder, SharedUsageAccumulator, TurnTrace, UsageReceipt,
+    finish_shared_trace, finish_shared_usage, is_context_overflow_llm_error, lock_trace_recorder,
+    new_shared_usage_accumulator, new_trace_recorder, record_shared_llm_response,
+    record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::redact::SecretRedactor;
 use crate::skills::render_active_skills_section;
@@ -660,6 +662,10 @@ pub struct HubBotTurnResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_id: Option<i64>,
     pub detached: bool,
+    /// Execution trace (span timeline, tokens, cached tokens, call counts)
+    /// for turns that completed in the foreground.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TurnTrace>,
 }
 
 impl HubBotTurnResponse {
@@ -671,6 +677,7 @@ impl HubBotTurnResponse {
             action_id: None,
             job_id: None,
             detached: false,
+            trace: None,
         }
     }
 
@@ -682,6 +689,7 @@ impl HubBotTurnResponse {
             action_id: None,
             job_id: None,
             detached,
+            trace: None,
         }
     }
 
@@ -693,6 +701,7 @@ impl HubBotTurnResponse {
             action_id: None,
             job_id: None,
             detached: false,
+            trace: None,
         }
     }
 }
@@ -837,6 +846,7 @@ struct TurnExecutionOutput {
     staged: bool,
     action_id: Option<String>,
     job_id: Option<i64>,
+    trace: Option<TurnTrace>,
 }
 
 #[derive(Debug)]
@@ -1233,6 +1243,7 @@ fn friendly_detached_error_message(error: &TurnExecutionError) -> String {
 fn detached_turn_job_outcome(
     outcome: &TurnExecutionResult,
     receipt: Option<UsageReceipt>,
+    trace: Option<TurnTrace>,
 ) -> crate::jobs::JobExecutionOutcome {
     let result = match outcome {
         Ok(output) => Ok(if output.text.trim().is_empty() {
@@ -1242,7 +1253,11 @@ fn detached_turn_job_outcome(
         }),
         Err(error) => Err(friendly_detached_error_message(error)),
     };
-    crate::jobs::JobExecutionOutcome { result, receipt }
+    crate::jobs::JobExecutionOutcome {
+        result,
+        receipt,
+        trace,
+    }
 }
 
 fn is_read_only_action(action: &HubBotAction) -> bool {
@@ -3490,6 +3505,177 @@ fn build_truncation_retry_messages(
     messages
 }
 
+/// Span kind and status vocabulary shared by all turn loops.
+const TRACE_KIND_LLM: &str = "llm";
+const TRACE_KIND_TOOL: &str = "tool";
+const TRACE_KIND_HANDOFF: &str = "handoff";
+const TRACE_KIND_ERROR: &str = "error";
+const TRACE_STATUS_OK: &str = "ok";
+const TRACE_STATUS_ERROR: &str = "error";
+
+/// Span label for one LLM call: model plus the loop-local context/round.
+fn llm_span_label(model: &str, context_label: &str, round: usize) -> String {
+    format!("{model} · {context_label} · round {}", round + 1)
+}
+
+/// Compact summary of one completed LLM call for the trace timeline.
+fn llm_span_summary(response: &LlmTurnResponse) -> String {
+    let tokens = |name: &str, value: Option<u64>| {
+        value
+            .map(|value| format!("{name}={value}"))
+            .unwrap_or_else(|| format!("{name}=?"))
+    };
+    let mut parts = vec![
+        tokens("in", response.input_tokens),
+        tokens("out", response.output_tokens),
+        tokens("cached", response.cached_tokens),
+    ];
+    if !response.tool_calls.is_empty() {
+        parts.push(format!("tools={}", response.tool_calls.len()));
+    }
+    parts.join(" ")
+}
+
+/// Record one `kind="llm"` span around a completed LLM call. The summary
+/// carries the provider usage counters (including prompt-cache reads) so the
+/// waterfall shows token flow even without expanding detail.
+#[allow(clippy::too_many_arguments)]
+fn record_llm_span(
+    trace: Option<&SharedTraceRecorder>,
+    model: &str,
+    context_label: &str,
+    round: usize,
+    start_ms: u64,
+    duration_ms: u64,
+    response: Option<&LlmTurnResponse>,
+    error: Option<&LlmError>,
+) {
+    let Some(trace) = trace else {
+        return;
+    };
+    let (status, summary) = match (response, error) {
+        (Some(response), _) => (TRACE_STATUS_OK, llm_span_summary(response)),
+        (None, Some(error)) => (TRACE_STATUS_ERROR, clip_chars(&error.to_string(), 280)),
+        (None, None) => (TRACE_STATUS_ERROR, "llm call failed".to_owned()),
+    };
+    lock_trace_recorder(trace).record_span(
+        TRACE_KIND_LLM,
+        &llm_span_label(model, context_label, round),
+        start_ms,
+        duration_ms,
+        status,
+        &summary,
+        None,
+    );
+}
+
+/// Record one `kind="tool"` span around a tool execution with the tool name
+/// as the label, an ok/error status, and a compact detail payload.
+fn record_tool_span(
+    trace: Option<&SharedTraceRecorder>,
+    tool_name: &str,
+    start_ms: u64,
+    duration_ms: u64,
+    ok: bool,
+    summary: &str,
+    detail: Option<&str>,
+) {
+    let Some(trace) = trace else {
+        return;
+    };
+    lock_trace_recorder(trace).record_span(
+        TRACE_KIND_TOOL,
+        tool_name,
+        start_ms,
+        duration_ms,
+        if ok {
+            TRACE_STATUS_OK
+        } else {
+            TRACE_STATUS_ERROR
+        },
+        summary,
+        detail,
+    );
+}
+
+/// Record one `kind="handoff"` span for an in-task auto-handoff context reset.
+fn record_handoff_span(
+    trace: Option<&SharedTraceRecorder>,
+    trigger: &str,
+    depth: u32,
+    start_ms: u64,
+    duration_ms: u64,
+) {
+    let Some(trace) = trace else {
+        return;
+    };
+    lock_trace_recorder(trace).record_span(
+        TRACE_KIND_HANDOFF,
+        &format!("auto-handoff · {trigger}"),
+        start_ms,
+        duration_ms,
+        TRACE_STATUS_OK,
+        &format!("handoff depth {depth} reset the working context"),
+        None,
+    );
+}
+
+/// Record one `kind="error"` span for a loop-level failure that no other
+/// span captured (deadline overrun, aborted execution, and similar events).
+fn record_error_span(
+    trace: Option<&SharedTraceRecorder>,
+    label: &str,
+    start_ms: u64,
+    duration_ms: u64,
+    message: &str,
+) {
+    let Some(trace) = trace else {
+        return;
+    };
+    lock_trace_recorder(trace).record_span(
+        TRACE_KIND_ERROR,
+        label,
+        start_ms,
+        duration_ms,
+        TRACE_STATUS_ERROR,
+        message,
+        None,
+    );
+}
+
+fn now_offset(trace: Option<&SharedTraceRecorder>) -> u64 {
+    trace.map(trace_elapsed_ms).unwrap_or(0)
+}
+
+/// Record one loop-level `kind="error"` span covering a whole failed turn
+/// or job execution that no finer-grained span captured.
+fn record_turn_level_error_span(trace: &SharedTraceRecorder, label: &str, message: &str) {
+    record_error_span(Some(trace), label, 0, trace_elapsed_ms(trace), message);
+}
+
+/// Finish the worker-owned shared trace for one foreground turn execution,
+/// recording the loop-level error span first when the turn failed.
+fn finish_worker_turn_trace(
+    trace: &SharedTraceRecorder,
+    outcome: &TurnExecutionResult,
+    receipt: Option<&UsageReceipt>,
+    actor_label: &str,
+) -> TurnTrace {
+    if let Err(error) = outcome {
+        record_turn_level_error_span(trace, "turn", &error.display_message());
+    }
+    finish_shared_trace(trace, receipt, actor_label)
+}
+
+/// Attach a finished trace to a successful turn output so the foreground
+/// response and the detached job outcome share one execution timeline.
+fn attach_outcome_trace(mut outcome: TurnExecutionResult, trace: TurnTrace) -> TurnExecutionResult {
+    if let Ok(output) = outcome.as_mut() {
+        output.trace = Some(trace);
+    }
+    outcome
+}
+
 async fn run_concise_truncation_retry(
     llm: &HubBotLlmClient,
     base_messages: &[LlmMessage],
@@ -3497,16 +3683,28 @@ async fn run_concise_truncation_retry(
     cancellation: CancellationToken,
     context_label: &str,
     usage: Option<&SharedUsageAccumulator>,
+    trace: Option<&SharedTraceRecorder>,
 ) -> Result<Option<String>, LlmError> {
     if cancellation.is_cancelled() {
         return Err(LlmError::Cancelled);
     }
     let retry_messages = build_truncation_retry_messages(base_messages, executed_tool_details);
+    let span_start = now_offset(trace);
     match llm.complete(&retry_messages, &[], None, cancellation).await {
         Ok(retry) => {
             if let Some(usage) = usage {
                 record_shared_llm_response(usage, &retry);
             }
+            record_llm_span(
+                trace,
+                &retry.model,
+                context_label,
+                0,
+                span_start,
+                now_offset(trace).saturating_sub(span_start),
+                Some(&retry),
+                None,
+            );
             let cleaned = strip_trailing_choice_blocks(&retry.text);
             if !cleaned.trim().is_empty()
                 && !is_suspicious_truncated_fragment(&cleaned, retry.truncated)
@@ -3524,6 +3722,16 @@ async fn run_concise_truncation_retry(
         }
         Err(LlmError::Cancelled) => Err(LlmError::Cancelled),
         Err(error) => {
+            record_llm_span(
+                trace,
+                llm.model_name(),
+                context_label,
+                0,
+                span_start,
+                now_offset(trace).saturating_sub(span_start),
+                None,
+                Some(&error),
+            );
             tracing::warn!(
                 context = context_label,
                 error = %error,
@@ -3570,6 +3778,9 @@ fn is_transient_llm_error(error: &LlmError) -> bool {
 
 /// One cancellable LLM completion with a single automatic retry on a
 /// transient timeout/5xx transport error (never on cancellation or 4xx).
+/// Each attempt (including the retry) is recorded as one `kind="llm"` span
+/// on the shared trace recorder when one is supplied.
+#[allow(clippy::too_many_arguments)]
 async fn complete_with_transient_retry(
     llm: &HubBotLlmClient,
     messages: &[LlmMessage],
@@ -3577,7 +3788,10 @@ async fn complete_with_transient_retry(
     cancellation: &CancellationToken,
     context_label: &str,
     usage: Option<&SharedUsageAccumulator>,
-) -> Result<crate::llm::LlmTurnResponse, LlmError> {
+    trace: Option<&SharedTraceRecorder>,
+    round: usize,
+) -> Result<LlmTurnResponse, LlmError> {
+    let span_start = now_offset(trace);
     let first = llm
         .complete(messages, tools, None, cancellation.clone())
         .await;
@@ -3586,9 +3800,31 @@ async fn complete_with_transient_retry(
             if let Some(usage) = usage {
                 record_shared_llm_response(usage, &response);
             }
+            record_llm_span(
+                trace,
+                &response.model,
+                context_label,
+                round,
+                span_start,
+                now_offset(trace).saturating_sub(span_start),
+                Some(&response),
+                None,
+            );
             return Ok(response);
         }
-        Err(error) => error,
+        Err(error) => {
+            record_llm_span(
+                trace,
+                llm.model_name(),
+                context_label,
+                round,
+                span_start,
+                now_offset(trace).saturating_sub(span_start),
+                None,
+                Some(&error),
+            );
+            error
+        }
     };
     if !is_transient_llm_error(&error) || cancellation.is_cancelled() {
         return Err(error);
@@ -3603,13 +3839,41 @@ async fn complete_with_transient_retry(
         _ = cancellation.cancelled() => return Err(LlmError::Cancelled),
         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
     }
-    let response = llm
+    let retry_start = now_offset(trace);
+    let retry = llm
         .complete(messages, tools, None, cancellation.clone())
-        .await?;
-    if let Some(usage) = usage {
-        record_shared_llm_response(usage, &response);
+        .await;
+    match retry {
+        Ok(response) => {
+            if let Some(usage) = usage {
+                record_shared_llm_response(usage, &response);
+            }
+            record_llm_span(
+                trace,
+                &response.model,
+                context_label,
+                round,
+                retry_start,
+                now_offset(trace).saturating_sub(retry_start),
+                Some(&response),
+                None,
+            );
+            Ok(response)
+        }
+        Err(error) => {
+            record_llm_span(
+                trace,
+                llm.model_name(),
+                context_label,
+                round,
+                retry_start,
+                now_offset(trace).saturating_sub(retry_start),
+                None,
+                Some(&error),
+            );
+            Err(error)
+        }
     }
-    Ok(response)
 }
 
 /// Successful round completion plus observability for the one forced
@@ -3650,6 +3914,8 @@ fn persist_token_compaction(
 /// function is intentionally shared by foreground, background, and routine
 /// loops so their wire-safety, redaction, fallback, and persistence contracts
 /// remain identical. No lock is held across the optional LLM-summary await.
+/// When a trace recorder is supplied, the optional LLM compaction summary is
+/// recorded as one `kind="llm"` span.
 #[allow(clippy::too_many_arguments)]
 async fn compact_messages_for_token_budget(
     llm: &HubBotLlmClient,
@@ -3665,6 +3931,7 @@ async fn compact_messages_for_token_budget(
     force: bool,
     redactor: &SecretRedactor,
     goal: &str,
+    trace: Option<&SharedTraceRecorder>,
 ) -> Option<TokenCompactionOutcome> {
     if cancellation.is_cancelled() || (!force && !token_compaction_needed(messages, config)) {
         return None;
@@ -3675,7 +3942,26 @@ async fn compact_messages_for_token_budget(
         return None;
     }
     let llm_summary = if config.llm_summary {
-        try_llm_compaction_summary(llm, &dropped, redactor, cancellation).await
+        let span_start = now_offset(trace);
+        let summary = try_llm_compaction_summary(llm, &dropped, redactor, cancellation).await;
+        if let Some(trace) = trace {
+            // A missing summary is best-effort (disabled or failed quietly
+            // inside the compaction helper), not an error event.
+            let payload = match summary.as_deref() {
+                Some(text) => clip_chars(text, 280),
+                None => "compaction summary unavailable".to_owned(),
+            };
+            lock_trace_recorder(trace).record_span(
+                TRACE_KIND_LLM,
+                &llm_span_label(llm.model_name(), "compaction-summary", round_idx),
+                span_start,
+                now_offset(Some(trace)).saturating_sub(span_start),
+                TRACE_STATUS_OK,
+                &payload,
+                None,
+            );
+        }
+        summary
     } else {
         None
     };
@@ -3696,7 +3982,8 @@ async fn compact_messages_for_token_budget(
 /// Complete one tool round, and on a genuine provider context-overflow error
 /// run exactly one tightened forced-compaction pass and retry the round once.
 /// Rate limits and transient transport errors keep their existing semantics;
-/// the retry does not reset any turn budget or tool-round accounting.
+/// the retry does not reset any turn budget or tool-round accounting. Every
+/// LLM attempt is recorded as one `kind="llm"` span on the trace recorder.
 #[allow(clippy::too_many_arguments)]
 async fn complete_tool_round_with_overflow_retry(
     llm: &HubBotLlmClient,
@@ -3713,9 +4000,19 @@ async fn complete_tool_round_with_overflow_retry(
     compaction_config: &TokenCompactionConfig,
     redactor: &SecretRedactor,
     goal: &str,
+    trace: Option<&SharedTraceRecorder>,
 ) -> Result<RoundToolCompletion, LlmError> {
-    match complete_with_transient_retry(llm, messages, tools, cancellation, context_label, usage)
-        .await
+    match complete_with_transient_retry(
+        llm,
+        messages,
+        tools,
+        cancellation,
+        context_label,
+        usage,
+        trace,
+        round_idx,
+    )
+    .await
     {
         Ok(response) => {
             return Ok(RoundToolCompletion {
@@ -3751,17 +4048,47 @@ async fn complete_tool_round_with_overflow_retry(
         true,
         redactor,
         goal,
+        trace,
     )
     .await;
     // This second invocation is the one and only overflow retry. It deliberately
     // bypasses the transient-error wrapper so the overflow path cannot grow
     // into a nested retry chain; usage accounting stays identical.
-    let response = llm
+    let retry_start = now_offset(trace);
+    let retry = llm
         .complete(messages, tools, None, cancellation.clone())
-        .await?;
-    if let Some(usage) = usage {
-        record_shared_llm_response(usage, &response);
-    }
+        .await;
+    let response = match retry {
+        Ok(response) => {
+            if let Some(usage) = usage {
+                record_shared_llm_response(usage, &response);
+            }
+            record_llm_span(
+                trace,
+                &response.model,
+                context_label,
+                round_idx,
+                retry_start,
+                now_offset(trace).saturating_sub(retry_start),
+                Some(&response),
+                None,
+            );
+            response
+        }
+        Err(error) => {
+            record_llm_span(
+                trace,
+                llm.model_name(),
+                context_label,
+                round_idx,
+                retry_start,
+                now_offset(trace).saturating_sub(retry_start),
+                None,
+                Some(&error),
+            );
+            return Err(error);
+        }
+    };
     Ok(RoundToolCompletion {
         response,
         overflow_compaction,
@@ -3999,8 +4326,12 @@ impl HubBotEngine {
             }
             let broker = Arc::clone(&report_broker);
             tokio::spawn(async move {
+                // Batch reports coalesce several jobs; carry the most recent
+                // sibling's trace so the posted reply still exposes one
+                // representative execution timeline.
+                let trace = report.jobs.iter().rev().find_map(|job| job.trace.as_ref());
                 if let Err(error) = broker
-                    .post_hubbot_message(&report.text, Some(HUBBOT_ROOM_ID), None, None)
+                    .post_hubbot_message(&report.text, Some(HUBBOT_ROOM_ID), None, None, trace)
                     .await
                 {
                     tracing::warn!(error = %error, "failed to post HubBot job report");
@@ -4785,9 +5116,16 @@ impl HubBotEngine {
             .ok()
             .map(|job| job.id);
         let usage = new_shared_usage_accumulator();
+        let trace = new_trace_recorder();
         let run_started = Instant::now();
-        let mut job_guard =
-            SyncRoutineJobGuard::new(self.pool.clone(), job_id, usage.clone(), run_started);
+        let mut job_guard = SyncRoutineJobGuard::new(
+            self.pool.clone(),
+            job_id,
+            usage.clone(),
+            trace.clone(),
+            run_started,
+        );
+        let actor_label = format!("routine:{}", meta.trigger);
 
         let mut actions: Vec<String> = Vec::new();
         let cancellation = CancellationToken::new();
@@ -4881,6 +5219,7 @@ impl HubBotEngine {
                     false,
                     &routine_redactor,
                     &routine_goal,
+                    Some(&trace),
                 )
                 .await
                 {
@@ -4908,6 +5247,7 @@ impl HubBotEngine {
                     &compaction_config,
                     &routine_redactor,
                     &routine_goal,
+                    Some(&trace),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -5029,6 +5369,7 @@ impl HubBotEngine {
                         continue;
                     }
                     record_shared_tool_calls(&usage, 1);
+                    let tool_start = trace_elapsed_ms(&trace);
                     let result = execute_broker_action_with_jobs(
                         &action,
                         &self.broker,
@@ -5037,17 +5378,26 @@ impl HubBotEngine {
                         None,
                     )
                     .await;
+                    let routine_user_tz = context
+                        .effective_user_timezone()
+                        .unwrap_or_else(|| "UTC".to_owned());
+                    let rendered =
+                        format_tool_result_for_llm(action.tool_name(), &result, &routine_user_tz);
+                    record_tool_span(
+                        Some(&trace),
+                        action.tool_name(),
+                        tool_start,
+                        trace_elapsed_ms(&trace).saturating_sub(tool_start),
+                        result.ok,
+                        &clip_chars(&result.message, 280),
+                        Some(&rendered),
+                    );
                     if !spec.is_read_only_inspection {
                         readonly_tool_cache.clear();
                     }
                     if result.ok {
                         actions.push(routine_action_key(&action));
                     }
-                    let routine_user_tz = context
-                        .effective_user_timezone()
-                        .unwrap_or_else(|| "UTC".to_owned());
-                    let rendered =
-                        format_tool_result_for_llm(action.tool_name(), &result, &routine_user_tz);
                     if let Some(key) = cache_key
                         && result.ok
                     {
@@ -5088,6 +5438,8 @@ impl HubBotEngine {
                     &cancellation,
                     "routine-final-summary",
                     Some(&usage),
+                    Some(&trace),
+                    0,
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -5103,7 +5455,22 @@ impl HubBotEngine {
             Ok(Err(error)) => {
                 let summary = clip_chars(&error, 400);
                 let receipt = job_guard.receipt();
-                job_guard.finish(false, None, Some(&summary), None, receipt.clone());
+                record_error_span(
+                    Some(&trace),
+                    "routine",
+                    0,
+                    trace_elapsed_ms(&trace),
+                    &summary,
+                );
+                let turn_trace = job_guard.turn_trace(&receipt, &actor_label);
+                job_guard.finish(
+                    false,
+                    None,
+                    Some(&summary),
+                    None,
+                    receipt.clone(),
+                    Some(turn_trace),
+                );
                 return RoutineRunResponse {
                     ok: false,
                     started: true,
@@ -5126,7 +5493,22 @@ impl HubBotEngine {
                     400,
                 );
                 let receipt = job_guard.receipt();
-                job_guard.finish(false, None, Some(&summary), None, receipt.clone());
+                record_error_span(
+                    Some(&trace),
+                    "routine-deadline",
+                    0,
+                    trace_elapsed_ms(&trace),
+                    &summary,
+                );
+                let turn_trace = job_guard.turn_trace(&receipt, &actor_label);
+                job_guard.finish(
+                    false,
+                    None,
+                    Some(&summary),
+                    None,
+                    receipt.clone(),
+                    Some(turn_trace),
+                );
                 return RoutineRunResponse {
                     ok: false,
                     started: true,
@@ -5147,7 +5529,15 @@ impl HubBotEngine {
         if is_silent && meta.notify_policy != "always" {
             let summary = clip_chars(&format!("{} · 변경 사항 없음", meta.title), 400);
             let receipt = job_guard.receipt();
-            job_guard.finish(true, Some(&summary), None, None, receipt.clone());
+            let turn_trace = Some(job_guard.turn_trace(&receipt, &actor_label));
+            job_guard.finish(
+                true,
+                Some(&summary),
+                None,
+                None,
+                receipt.clone(),
+                turn_trace,
+            );
             return RoutineRunResponse {
                 ok: true,
                 started: true,
@@ -5185,9 +5575,20 @@ impl HubBotEngine {
             clip_chars(&meta.title, 80),
             body
         );
+        // The receipt/trace snapshot is taken just before posting so the
+        // routine's `⏰ [루틴]` chat post and the durable `trace_json` row
+        // describe the same execution.
+        let receipt = job_guard.receipt();
+        let turn_trace = job_guard.turn_trace(&receipt, &actor_label);
         let (posted, reply_message_id) = match self
             .broker
-            .post_hubbot_message(&post_text, Some(HUBBOT_ROOM_ID), None, None)
+            .post_hubbot_message(
+                &post_text,
+                Some(HUBBOT_ROOM_ID),
+                None,
+                None,
+                Some(&turn_trace),
+            )
             .await
         {
             Ok(resp) => {
@@ -5209,13 +5610,13 @@ impl HubBotEngine {
         };
 
         let summary = clip_chars(&body, 400);
-        let receipt = job_guard.receipt();
         job_guard.finish(
             true,
             Some(&summary),
             None,
             reply_message_id,
             receipt.clone(),
+            Some(turn_trace),
         );
         RoutineRunResponse {
             ok: true,
@@ -5300,6 +5701,9 @@ impl HubBotEngine {
             let worker_entered = Arc::clone(&entered_work_phase);
             let usage = new_shared_usage_accumulator();
             let worker_usage = usage.clone();
+            let trace = new_trace_recorder();
+            let worker_trace = trace.clone();
+            let actor_label = format!("chat:{}", request.sender_id);
             let handle = tokio::spawn(async move {
                 let started = Instant::now();
                 let outcome = engine
@@ -5308,11 +5712,14 @@ impl HubBotEngine {
                         worker_token,
                         worker_entered,
                         worker_usage.clone(),
+                        worker_trace.clone(),
                     )
                     .await;
                 let receipt =
                     finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
-                detached_turn_job_outcome(&outcome, Some(receipt))
+                let turn_trace =
+                    finish_worker_turn_trace(&worker_trace, &outcome, Some(&receipt), &actor_label);
+                detached_turn_job_outcome(&outcome, Some(receipt), Some(turn_trace))
             });
             match self.pool.register_detached(input, token.clone(), handle) {
                 Ok(job) => {
@@ -5342,6 +5749,7 @@ impl HubBotEngine {
                         action_id: None,
                         job_id: Some(job.id),
                         detached: true,
+                        trace: None,
                     };
                 }
                 Err(error) => {
@@ -5369,6 +5777,9 @@ impl HubBotEngine {
         let worker_completed = Arc::clone(&completed);
         let usage = new_shared_usage_accumulator();
         let worker_usage = usage.clone();
+        let trace = new_trace_recorder();
+        let worker_trace = trace.clone();
+        let actor_label = format!("chat:{}", request.sender_id);
         let handle = tokio::spawn(async move {
             let started = Instant::now();
             let outcome = engine
@@ -5377,12 +5788,16 @@ impl HubBotEngine {
                     worker_token,
                     worker_entered,
                     worker_usage.clone(),
+                    worker_trace.clone(),
                 )
                 .await;
             worker_completed.store(true, Ordering::SeqCst);
             let receipt = finish_shared_usage(&worker_usage, started.elapsed().as_millis() as u64);
-            let job_outcome = detached_turn_job_outcome(&outcome, Some(receipt));
-            let _ = result_tx.send(outcome);
+            let turn_trace =
+                finish_worker_turn_trace(&worker_trace, &outcome, Some(&receipt), &actor_label);
+            let job_outcome =
+                detached_turn_job_outcome(&outcome, Some(receipt), Some(turn_trace.clone()));
+            let _ = result_tx.send(attach_outcome_trace(outcome, turn_trace));
             job_outcome
         });
         let handle_slot = Arc::new(Mutex::new(Some(handle)));
@@ -5471,6 +5886,7 @@ impl HubBotEngine {
                         action_id: None,
                         job_id,
                         detached: true,
+                        trace: None,
                     }
                 }
             }
@@ -5518,6 +5934,7 @@ impl HubBotEngine {
                 action_id: output.action_id,
                 job_id: output.job_id,
                 detached: false,
+                trace: output.trace,
             },
             Ok(Err(error)) => match error {
                 // A cancelled turn is not a detach: no background job was
@@ -5621,30 +6038,37 @@ impl HubBotEngine {
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
         usage: SharedUsageAccumulator,
+        trace: SharedTraceRecorder,
     ) -> TurnExecutionResult {
         // The soft progress-detach threshold is raced in handle_turn; the
         // turn itself is never aborted on a timer. Voice sanitization stays
         // here (not in the caller) so a detached turn's completion report is
         // always voice-sanitized before it is posted.
-        self.execute_turn_inner(request.clone(), cancellation, entered_work_phase, usage)
-            .await
-            .map(|mut output| {
-                if !output.staged && is_silent_reply_marker(&output.text) {
-                    output.text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
+        self.execute_turn_inner(
+            request.clone(),
+            cancellation,
+            entered_work_phase,
+            usage,
+            trace,
+        )
+        .await
+        .map(|mut output| {
+            if !output.staged && is_silent_reply_marker(&output.text) {
+                output.text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
+            }
+            if request.voice_call {
+                output.text = sanitize_voice_reply(&output.text);
+                if output.staged {
+                    // Voice calls never speak card menus; the staged batch remains
+                    // available for the next text confirmation, but the spoken
+                    // reply only states that confirmation is needed.
+                    output.text = sanitize_voice_reply(
+                        "실행 전 확인이 필요합니다. 화면의 확인 버튼이나 '확인'이라고 답해 주세요.",
+                    );
                 }
-                if request.voice_call {
-                    output.text = sanitize_voice_reply(&output.text);
-                    if output.staged {
-                        // Voice calls never speak card menus; the staged batch remains
-                        // available for the next text confirmation, but the spoken
-                        // reply only states that confirmation is needed.
-                        output.text = sanitize_voice_reply(
-                            "실행 전 확인이 필요합니다. 화면의 확인 버튼이나 '확인'이라고 답해 주세요.",
-                        );
-                    }
-                }
-                output
-            })
+            }
+            output
+        })
     }
 
     async fn execute_turn_inner(
@@ -5653,6 +6077,7 @@ impl HubBotEngine {
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
         usage: SharedUsageAccumulator,
+        trace: SharedTraceRecorder,
     ) -> TurnExecutionResult {
         if cancellation.is_cancelled() {
             return Err(TurnExecutionError::Cancelled);
@@ -5667,7 +6092,7 @@ impl HubBotEngine {
         }
         if is_confirm_text(&request.text) {
             if let Some(output) = self
-                .confirm_pending_batch(&request, cancellation.clone(), entered_work_phase)
+                .confirm_pending_batch(&request, cancellation.clone(), entered_work_phase, &trace)
                 .await?
             {
                 return Ok(output);
@@ -5695,6 +6120,7 @@ impl HubBotEngine {
             entered_work_phase,
             false,
             usage,
+            trace,
         )
         .await
     }
@@ -5838,6 +6264,7 @@ impl HubBotEngine {
         entered_work_phase: Arc<AtomicBool>,
         is_unattended_routine: bool,
         usage: SharedUsageAccumulator,
+        trace: SharedTraceRecorder,
     ) -> TurnExecutionResult {
         let mut peers = parse_peer_infos(&context.peers);
         let llm = self
@@ -5936,6 +6363,7 @@ impl HubBotEngine {
                 false,
                 &brain_redactor,
                 &request.text,
+                Some(&trace),
             )
             .await
             {
@@ -5972,6 +6400,7 @@ impl HubBotEngine {
                 open_steps: &open_steps,
             });
             if let Some(trigger) = handoff_trigger {
+                let handoff_start = trace_elapsed_ms(&trace);
                 let mut completed_evidence = external_tool_outcomes
                     .iter()
                     .rev()
@@ -6075,6 +6504,13 @@ impl HubBotEngine {
                     handoff_depth = handoff_state.depth,
                     "foreground in-task auto-handoff reset the working context"
                 );
+                record_handoff_span(
+                    Some(&trace),
+                    trigger,
+                    handoff_state.depth,
+                    handoff_start,
+                    trace_elapsed_ms(&trace).saturating_sub(handoff_start),
+                );
                 continue;
             }
             segment_round = segment_round.saturating_add(1);
@@ -6094,6 +6530,7 @@ impl HubBotEngine {
                 &compaction_config,
                 &brain_redactor,
                 &request.text,
+                Some(&trace),
             )
             .await
             .map_err(|error| match error {
@@ -6448,6 +6885,7 @@ impl HubBotEngine {
                         continue;
                     }
                     record_shared_tool_calls(&usage, group_calls.len());
+                    let tool_start = trace_elapsed_ms(&trace);
                     let result = execute_local_brain_action(
                         &action,
                         &self.pool,
@@ -6463,6 +6901,15 @@ impl HubBotEngine {
                     );
                     let rendered_for_llm =
                         format_tool_result_for_llm(action.tool_name(), &result, &user_tz);
+                    record_tool_span(
+                        Some(&trace),
+                        action.tool_name(),
+                        tool_start,
+                        trace_elapsed_ms(&trace).saturating_sub(tool_start),
+                        result.ok,
+                        &clip_chars(&result.message, 280),
+                        Some(&rendered_for_llm),
+                    );
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
                     for (index, call) in group_calls {
@@ -6605,6 +7052,7 @@ impl HubBotEngine {
                             continue;
                         }
                         record_shared_tool_calls(&usage, group_calls.len());
+                        let tool_start = trace_elapsed_ms(&trace);
                         let result = execute_broker_action_with_jobs(
                             &action,
                             &self.broker,
@@ -6654,6 +7102,15 @@ impl HubBotEngine {
                             &brain_redactor,
                             first_call_id,
                             &user_tz,
+                        );
+                        record_tool_span(
+                            Some(&trace),
+                            action.tool_name(),
+                            tool_start,
+                            trace_elapsed_ms(&trace).saturating_sub(tool_start),
+                            result.ok,
+                            &clip_chars(&result.message, 280),
+                            Some(&rendered_for_llm),
                         );
                         executed_tool_summaries.push(summary_line);
                         executed_tool_details.push(rendered_for_llm.clone());
@@ -6718,6 +7175,10 @@ impl HubBotEngine {
             // immutable for reads, so a per-round snapshot is race-free;
             // `execute_broker_action_with_jobs` itself is left untouched.
             if !deferred_round_reads.is_empty() {
+                // Concurrent reads share one timeline window: the span for each
+                // read starts when the batch dispatches and ends when its
+                // joined result is reassembled below.
+                let reads_window_start = trace_elapsed_ms(&trace);
                 let ctx_snapshot = Arc::new(context.clone());
                 let actor_id = request.sender_id.clone();
                 let mut read_tasks: JoinSet<JoinedReadResult> = JoinSet::new();
@@ -6775,6 +7236,15 @@ impl HubBotEngine {
                         &brain_redactor,
                         first_call_id,
                         &user_tz,
+                    );
+                    record_tool_span(
+                        Some(&trace),
+                        action.tool_name(),
+                        reads_window_start,
+                        trace_elapsed_ms(&trace).saturating_sub(reads_window_start),
+                        result.ok,
+                        &clip_chars(&result.message, 280),
+                        Some(&rendered_for_llm),
                     );
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
@@ -6902,6 +7372,7 @@ impl HubBotEngine {
                 cancellation.clone(),
                 "foreground",
                 Some(&usage),
+                Some(&trace),
             )
             .await
             .map_err(|error| match error {
@@ -6940,6 +7411,8 @@ impl HubBotEngine {
                 &cancellation,
                 "foreground-synthesis",
                 Some(&usage),
+                Some(&trace),
+                0,
             )
             .await
             {
@@ -6971,6 +7444,7 @@ impl HubBotEngine {
                     cancellation.clone(),
                     "foreground-synthesis",
                     Some(&usage),
+                    Some(&trace),
                 )
                 .await
                 .map_err(|error| match error {
@@ -7344,6 +7818,7 @@ impl HubBotEngine {
             staged: true,
             action_id: Some(id),
             job_id: None,
+            trace: None,
         }
     }
 
@@ -7363,6 +7838,7 @@ impl HubBotEngine {
         request: &HubBotTurnRequest,
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
+        trace: &SharedTraceRecorder,
     ) -> Result<Option<TurnExecutionOutput>, TurnExecutionError> {
         self.prune_expired_batches();
         let Some(batch) = lock_mutex(&self.pending_batches).remove(&request.sender_id) else {
@@ -7422,6 +7898,7 @@ impl HubBotEngine {
                 if let Err(denial) = budget_ledger.try_commit(spec) {
                     (false, budget_denial_tool_content(&denial))
                 } else {
+                    let tool_start = trace_elapsed_ms(trace);
                     let result = execute_broker_action_with_jobs(
                         action,
                         &self.broker,
@@ -7450,6 +7927,15 @@ impl HubBotEngine {
                         if result.ok { "ok" } else { "err" },
                         action.tool_name()
                     ));
+                    record_tool_span(
+                        Some(trace),
+                        action.tool_name(),
+                        tool_start,
+                        trace_elapsed_ms(trace).saturating_sub(tool_start),
+                        result.ok,
+                        &clip_chars(&result.message, 280),
+                        None,
+                    );
                     (result.ok, result.message)
                 }
             } else {
@@ -7491,6 +7977,7 @@ impl HubBotEngine {
             staged: false,
             action_id: Some(batch.id),
             job_id: last_job_id,
+            trace: None,
         }))
     }
 }
@@ -7684,7 +8171,9 @@ async fn run_background_job(
     report_context: Option<BotReportTurnContext>,
 ) -> crate::jobs::JobExecutionOutcome {
     let usage = new_shared_usage_accumulator();
+    let trace = new_trace_recorder();
     let started = Instant::now();
+    let actor_label = format!("job:{}", job.id);
     let result = run_background_job_inner(
         runtime,
         job,
@@ -7692,14 +8181,18 @@ async fn run_background_job(
         steering,
         report_context,
         usage.clone(),
+        trace.clone(),
     )
     .await;
+    let receipt = finish_shared_usage(&usage, started.elapsed().as_millis() as u64);
+    if let Err(error) = &result {
+        record_turn_level_error_span(&trace, "job", error);
+    }
+    let turn_trace = finish_shared_trace(&trace, Some(&receipt), &actor_label);
     crate::jobs::JobExecutionOutcome {
         result,
-        receipt: Some(finish_shared_usage(
-            &usage,
-            started.elapsed().as_millis() as u64,
-        )),
+        receipt: Some(receipt),
+        trace: Some(turn_trace),
     }
 }
 
@@ -7756,6 +8249,7 @@ async fn run_background_job_inner(
     mut steering: mpsc::Receiver<String>,
     report_context: Option<BotReportTurnContext>,
     usage: SharedUsageAccumulator,
+    trace: SharedTraceRecorder,
 ) -> crate::jobs::JobExecutionResult {
     if cancellation.is_cancelled() {
         return Err("cancelled".to_owned());
@@ -7942,6 +8436,7 @@ async fn run_background_job_inner(
             false,
             &brain_redactor,
             &job.prompt,
+            Some(&trace),
         )
         .await
         {
@@ -7979,6 +8474,7 @@ async fn run_background_job_inner(
             open_steps: &open_steps,
         });
         if let Some(trigger) = handoff_trigger {
+            let handoff_start = trace_elapsed_ms(&trace);
             let mut completed_evidence = external_tool_outcomes
                 .iter()
                 .rev()
@@ -8087,6 +8583,13 @@ async fn run_background_job_inner(
                 handoff_depth = handoff_state.depth,
                 "background in-task auto-handoff reset the working context"
             );
+            record_handoff_span(
+                Some(&trace),
+                trigger,
+                handoff_state.depth,
+                handoff_start,
+                trace_elapsed_ms(&trace).saturating_sub(handoff_start),
+            );
             continue;
         }
         segment_round = segment_round.saturating_add(1);
@@ -8106,6 +8609,7 @@ async fn run_background_job_inner(
             &compaction_config,
             &brain_redactor,
             &job.prompt,
+            Some(&trace),
         )
         .await
         {
@@ -8253,6 +8757,7 @@ async fn run_background_job_inner(
                     continue;
                 }
                 record_shared_tool_calls(&usage, group_calls.len());
+                let tool_start = trace_elapsed_ms(&trace);
                 let result = execute_local_brain_action(
                     &action,
                     &runtime.pool,
@@ -8271,6 +8776,15 @@ async fn run_background_job_inner(
                     .unwrap_or_else(|| "UTC".to_owned());
                 let rendered_for_llm =
                     format_tool_result_for_llm(action.tool_name(), &result, &job_user_tz);
+                record_tool_span(
+                    Some(&trace),
+                    action.tool_name(),
+                    tool_start,
+                    trace_elapsed_ms(&trace).saturating_sub(tool_start),
+                    result.ok,
+                    &clip_chars(&result.message, 280),
+                    Some(&rendered_for_llm),
+                );
                 executed_tool_summaries.push(summary_line);
                 executed_tool_details.push(rendered_for_llm.clone());
                 for (index, call) in group_calls {
@@ -8331,6 +8845,7 @@ async fn run_background_job_inner(
                     continue;
                 }
                 record_shared_tool_calls(&usage, group_calls.len());
+                let tool_start = trace_elapsed_ms(&trace);
                 let result = execute_broker_action_with_jobs(
                     &action,
                     &runtime.broker,
@@ -8363,6 +8878,15 @@ async fn run_background_job_inner(
                     &brain_redactor,
                     first_call_id,
                     &job_user_tz,
+                );
+                record_tool_span(
+                    Some(&trace),
+                    action.tool_name(),
+                    tool_start,
+                    trace_elapsed_ms(&trace).saturating_sub(tool_start),
+                    result.ok,
+                    &clip_chars(&result.message, 280),
+                    Some(&rendered_for_llm),
                 );
                 executed_tool_summaries.push(summary_line);
                 executed_tool_details.push(rendered_for_llm.clone());
@@ -8433,6 +8957,7 @@ async fn run_background_job_inner(
             cancellation.clone(),
             "background",
             Some(&usage),
+            Some(&trace),
         )
         .await
         {
@@ -8467,6 +8992,8 @@ async fn run_background_job_inner(
             &cancellation,
             "background-synthesis",
             Some(&usage),
+            Some(&trace),
+            0,
         )
         .await
         {
@@ -8500,6 +9027,7 @@ async fn run_background_job_inner(
                 cancellation.clone(),
                 "background-synthesis",
                 Some(&usage),
+                Some(&trace),
             )
             .await
             {
@@ -9533,6 +10061,7 @@ struct SyncRoutineJobGuard {
     pool: WorkSessionPool,
     job_id: Option<i64>,
     usage: SharedUsageAccumulator,
+    trace: SharedTraceRecorder,
     started: Instant,
 }
 
@@ -9541,12 +10070,14 @@ impl SyncRoutineJobGuard {
         pool: WorkSessionPool,
         job_id: Option<i64>,
         usage: SharedUsageAccumulator,
+        trace: SharedTraceRecorder,
         started: Instant,
     ) -> Self {
         Self {
             pool,
             job_id,
             usage,
+            trace,
             started,
         }
     }
@@ -9555,6 +10086,12 @@ impl SyncRoutineJobGuard {
         finish_shared_usage(&self.usage, self.started.elapsed().as_millis() as u64)
     }
 
+    /// Non-destructive wire trace snapshot for the routine's chat post.
+    fn turn_trace(&self, receipt: &UsageReceipt, actor_label: &str) -> TurnTrace {
+        finish_shared_trace(&self.trace, Some(receipt), actor_label)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn finish(
         &mut self,
         ok: bool,
@@ -9562,6 +10099,7 @@ impl SyncRoutineJobGuard {
         error: Option<&str>,
         reply_message_id: Option<i64>,
         receipt: UsageReceipt,
+        trace: Option<TurnTrace>,
     ) {
         if let Some(id) = self.job_id.take()
             && let Err(err) = self.pool.finish_sync_routine_job_with_receipt(
@@ -9571,6 +10109,7 @@ impl SyncRoutineJobGuard {
                 error,
                 reply_message_id,
                 Some(receipt),
+                trace,
             )
         {
             tracing::warn!(job_id = id, error = %err, "failed to finish sync routine job");
@@ -9581,6 +10120,7 @@ impl SyncRoutineJobGuard {
 impl Drop for SyncRoutineJobGuard {
     fn drop(&mut self) {
         if let Some(id) = self.job_id.take() {
+            // Aborted before completion: no trace is persisted for the drop path.
             let _ = self.pool.finish_sync_routine_job_with_receipt(
                 id,
                 false,
@@ -9588,6 +10128,7 @@ impl Drop for SyncRoutineJobGuard {
                 Some("routine execution aborted before completion"),
                 None,
                 Some(self.receipt()),
+                None,
             );
         }
     }

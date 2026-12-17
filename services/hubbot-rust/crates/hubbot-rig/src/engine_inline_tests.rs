@@ -1,5 +1,6 @@
 use super::*;
 use crate::jobs::HubBotJobKind;
+use crate::llm::TraceRecorder;
 use crate::test_support::MockHttpServer;
 use serde_json::json;
 use std::sync::atomic::AtomicUsize;
@@ -9230,6 +9231,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
         started_at: None,
         finished_at: None,
         receipt: None,
+        trace: None,
     };
     assert!(is_silent_digest_result(&bg_job));
     bg_job.result_summary = Some(String::new());
@@ -9373,6 +9375,44 @@ async fn foreground_and_background_turns_advertise_27_core_by_default_and_54_whe
             );
         }
     }
+}
+
+#[test]
+fn hubbot_turn_response_serializes_optional_turn_trace() {
+    // Without a trace the wire shape is unchanged for existing consumers.
+    let plain = HubBotTurnResponse::text("안녕하세요");
+    let wire = serde_json::to_value(&plain).expect("serialize plain response");
+    assert!(wire.get("trace").is_none());
+    assert_eq!(wire["ok"], json!(true));
+    assert_eq!(wire["text"], json!("안녕하세요"));
+    assert_eq!(wire["detached"], json!(false));
+
+    // With a trace the full timeline rides on the foreground turn response.
+    let mut recorder = TraceRecorder::new();
+    recorder.record_span("tool", "send_dm", 3, 42, "ok", "전송 성공", Some("상세"));
+    recorder.record_span(
+        "llm",
+        "glm-5.3 · round 2",
+        50,
+        12,
+        "error",
+        "provider 5xx",
+        None,
+    );
+    let trace = recorder.finish(None, "chat:human");
+    let traced = HubBotTurnResponse {
+        trace: Some(trace.clone()),
+        ..plain
+    };
+    let wire = serde_json::to_value(&traced).expect("serialize traced response");
+    let parsed =
+        serde_json::from_value::<TurnTrace>(wire["trace"].clone()).expect("trace round trip");
+    assert_eq!(parsed, trace);
+    assert_eq!(wire["trace"]["version"], json!(1));
+    assert_eq!(wire["trace"]["llm_calls"], json!(1));
+    assert_eq!(wire["trace"]["tool_calls"], json!(1));
+    assert_eq!(wire["trace"]["error_count"], json!(1));
+    assert_eq!(wire["trace"]["spans"].as_array().expect("spans").len(), 2);
 }
 
 include!("engine_handoff_tests.rs");
