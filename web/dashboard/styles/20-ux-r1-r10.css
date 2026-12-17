@@ -52,7 +52,13 @@
 .ktm-filter-pill[aria-pressed="true"]{background:var(--btn-active-bg);border-color:var(--btn-active-border);color:var(--btn-active-text)}
 .ktm-room-sec-triage{color:var(--amber);display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}
 :root[data-theme="light"] .ktm-room-sec-triage{color:#b45309}
+.ktm-room-sec-unread{color:var(--cyan);display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}
+:root[data-theme="light"] .ktm-room-sec-unread{color:#0369a1}
 .ktm-room-sec-sub{font-size:10px;font-weight:600;opacity:.88;white-space:nowrap}
+.ktm-room-item.has-unread{box-shadow:inset 3px 0 0 var(--accent,#38bdf8);background:color-mix(in srgb,var(--accent,#38bdf8) 9%,transparent)}
+.ktm-room-item.has-unread:hover{background:color-mix(in srgb,var(--accent,#38bdf8) 12%,var(--pills-bg))}
+.ktm-room-item.has-unread.active{background:var(--btn-active-bg);border-color:var(--btn-active-border)}
+.ktm-room-item.has-unread .ktm-room-name{font-weight:700}
 .ktm-draft-badge{display:inline-flex;align-items:center;padding:1px 5px;border-radius:4px;font-size:9.5px;font-weight:700;line-height:1.25;flex-shrink:0;background:var(--notice-bg);color:var(--notice-text);border:1px solid var(--warn-border);vertical-align:middle}
 .ktm-approval-pill{display:inline-flex;align-items:center;padding:1px 5px;border-radius:999px;font-size:9.5px;font-weight:700;line-height:1.2;flex-shrink:0;background:var(--wait-bg);color:var(--wait-text);border:1px solid var(--wait-stroke);vertical-align:middle}
 .ktm-room-search{display:flex;align-items:center;gap:6px;padding:7px 14px;border-bottom:1px solid var(--border);background:var(--panel-card-head);flex-shrink:0}
@@ -289,6 +295,8 @@
  .board-list-wrap{padding:8px 10px max(76px,env(safe-area-inset-bottom,0px))}
  .ktm-log,.ktm-log.density-compact{padding-top:34px}
  .ktm-room-row-wrap .ktm-room-item{padding-right:9px}
+ .ktm-room-item.has-unread{box-shadow:none;border-color:var(--accent,#38bdf8)}
+ .ktm-room-item.has-unread.active{border-color:var(--accent,#38bdf8)}
  .ktm-room-quick-acts{display:none}
  .ktm-composer-toolbar{gap:3px}
  .ktm-fmt-toggle-btn{font-size:12.5px;line-height:1.12}
