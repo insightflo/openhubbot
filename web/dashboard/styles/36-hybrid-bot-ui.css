@@ -91,3 +91,49 @@
    (`.has-active-reactions` is toggled in 32-messenger-room-controls.js). The
    chips stay in the DOM so reaction store / CDP counts keep working. */
 .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}
+
+/* --- Chat toolbar: scrollbar-free .ktm-head-acts + 도구 편집 customizer --- */
+/* Hidden horizontal scrollbar keeps the tab strip visually clean while it stays
+   scrollable on narrow viewports; unchecked tools collapse via [data-tool-hidden]. */
+.ktm-head-acts{scrollbar-width:none;-ms-overflow-style:none}
+.ktm-head-acts::-webkit-scrollbar{display:none}
+.ktm-head-acts [data-tool-hidden="true"]{display:none !important}
+#ktmToolbarEditPopover .ktm-toolbar-edit-head-acts{display:inline-flex;align-items:center;gap:6px}
+#ktmToolbarEditPopover .ktm-toolbar-edit-reset{padding:3px 9px;font-size:11px;font-weight:600;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--soft)}
+#ktmToolbarEditPopover .ktm-toolbar-edit-reset:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+@media (hover: hover){
+ #ktmToolbarEditPopover .ktm-toolbar-edit-reset:hover{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+}
+#ktmToolbarEditPopover .ktm-toolbar-edit-list{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:8px;display:grid;gap:4px;align-content:start}
+.ktm-toolbar-edit-row{display:flex;align-items:center;gap:8px;min-height:32px;padding:5px 8px;border-radius:9px;border:1px solid transparent;cursor:pointer}
+.ktm-toolbar-edit-row:focus-within{outline:2px solid var(--teal);outline-offset:-2px}
+.ktm-toolbar-edit-row input[type="checkbox"]{width:15px;height:15px;margin:0;flex-shrink:0;accent-color:var(--teal)}
+.ktm-toolbar-edit-row .kub-ico{width:15px;height:15px;flex-shrink:0}
+.ktm-toolbar-edit-name{font-size:12.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-toolbar-edit-name-en{margin-left:auto;font-size:11px;color:var(--soft);flex-shrink:0}
+@media (hover: hover){
+ .ktm-toolbar-edit-row:hover{background:var(--kt-head-btn-bg);border-color:var(--border-subtle)}
+}
+
+/* --- Inline participant chips in .ktm-title-row: 1 representative + members popover --- */
+/* Zero empty second line: the chips strip is a compact inline flex that collapses
+   entirely when empty, and only 1 representative participant is ever rendered. */
+.ktm-title-row .ktm-chips{display:inline-flex;align-items:center;gap:5px;flex-wrap:nowrap;min-width:0;margin:0;padding:0}
+.ktm-chips:empty{display:none}
+@media (max-width:760px){
+ .ktm-title-row .ktm-chips{display:none}
+}
+.ktm-title-row .ktm-chips .ktm-member-rep-btn{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;max-width:200px;min-height:22px;padding:2.5px 9px;border-radius:999px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--kt-head-text);font-size:11px;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden}
+.ktm-title-row .ktm-chips .ktm-member-rep-btn i{width:6px;height:6px;border-radius:50%;flex-shrink:0}
+.ktm-title-row .ktm-chips .ktm-member-rep-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+@media (hover: hover){
+ .ktm-title-row .ktm-chips .ktm-member-rep-btn:hover{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+}
+.ktm-members-popover .ktm-member-row{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:7px 9px;border-radius:9px;border:1px solid transparent;background:transparent;text-align:left}
+.ktm-members-popover .ktm-member-row i{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.ktm-members-popover .ktm-member-name{font-size:12.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-members-popover .ktm-member-status{margin-left:auto;font-size:11px;color:var(--soft);flex-shrink:0}
+.ktm-members-popover .ktm-member-row:focus-visible{outline:2px solid var(--teal);outline-offset:-2px}
+@media (hover: hover){
+ .ktm-members-popover .ktm-member-row:hover{background:var(--kt-head-btn-bg);border-color:var(--border-subtle)}
+}
