@@ -22,9 +22,14 @@ is_loopback_rust_url() {
     return 1
 }
 
-runtime=$(printf '%s' "${HUBBOT_RUNTIME:-}" | tr '[:upper:]' '[:lower:]')
+# Rust-only HubBot runtime (Phase 3A-2b final cutover): the in-process TS
+# engine was removed, so the Rust sidecar starts by default whenever the Rust
+# sidecar URL is unset or loopback. HUBBOT_RUNTIME is a deprecated no-op.
+# Explicit opt-out: HUBBOT_AUTO_START_RUST=0 (a non-loopback HUBBOT_RUST_URL
+# also skips local startup because the sidecar runs elsewhere).
+auto_start_rust=$(printf '%s' "${HUBBOT_AUTO_START_RUST:-1}" | tr '[:upper:]' '[:lower:]')
 
-if { [ "$runtime" = "rust" ] || [ "${HUBBOT_AUTO_START_RUST:-}" = "1" ]; } && is_loopback_rust_url "${HUBBOT_RUST_URL:-}"; then
+if [ "$auto_start_rust" != "0" ] && is_loopback_rust_url "${HUBBOT_RUST_URL:-}"; then
     if [ -z "${HUBBOT_BROKER_URL:-}" ]; then
         broker_port=${CLAUDE_PEERS_PORT:-${PORT:-7899}}
         export HUBBOT_BROKER_URL="http://127.0.0.1:${broker_port}"

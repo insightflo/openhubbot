@@ -43,7 +43,7 @@ SOFTWARE.
 ## OpenMausBot
 
 - **Source**: https://github.com/milind-soni/OpenMausBot
-- **Affected files**: `hubbot_auth.ts`, `hubbot_engine.ts` (dual-auth provider catalog, official-CLI subscription login/device-code parsing, and the autonomous HubBot loop are design-inspired by OpenMausBot)
+- **Affected files**: `hubbot_auth.ts` (dual-auth provider catalog, official-CLI subscription login/device-code parsing, and the original autonomous HubBot loop design — since moved to the Rust `peers-hubbot` sidecar — were design-inspired by OpenMausBot)
 - **License**: Apache License 2.0
 
 ```text

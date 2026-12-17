@@ -52,13 +52,16 @@ class DockerfileTests(unittest.TestCase):
             "broker.remote-hub.ts",
             "hubbot_auth.ts",
             "hubbot_shared.ts",
-            "hubbot_engine.ts",
             "hubbot_ops.ts",
             "hubbot_skills.ts",
             "hubbot_routines.ts",
             "dashboard.html",
         ):
             self.assertIn(filename, copy_line)
+        # 3A-2b final cutover: the legacy TS engine must not ship in the image.
+        self.assertNotIn("hubbot_engine.ts", copy_line)
+        self.assertNotIn("hubbot_engine.ts", self.source)
+        self.assertNotIn("hubbot_engine", self.source)
         self.assertIn("COPY broker /app/broker", self.source)
 
 
@@ -70,10 +73,11 @@ class EntrypointTests(unittest.TestCase):
         mode = ENTRYPOINT.stat().st_mode
         self.assertTrue(mode & stat.S_IXUSR, "docker-entrypoint.sh must be executable")
 
-    def test_default_passthrough_execs_command(self) -> None:
+    def test_opt_out_passthrough_execs_command(self) -> None:
         env = os.environ.copy()
-        for name in ("HUBBOT_RUNTIME", "HUBBOT_AUTO_START_RUST", "HUBBOT_RUST_URL"):
+        for name in ("HUBBOT_RUNTIME", "HUBBOT_RUST_URL"):
             env.pop(name, None)
+        env["HUBBOT_AUTO_START_RUST"] = "0"
         proc = subprocess.run(
             [str(ENTRYPOINT), "/bin/sh", "-c", "printf '%s' passthrough-ok"],
             cwd=REPO_ROOT,
@@ -86,6 +90,32 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual(proc.stdout, "passthrough-ok")
         self.assertEqual(proc.stderr, "")
+
+    def test_default_starts_rust_sidecar(self) -> None:
+        # 3A-2b final cutover: with no explicit opt-out the entrypoint starts the
+        # Rust sidecar by default whenever the sidecar URL is unset/loopback.
+        source = ENTRYPOINT.read_text(encoding="utf-8")
+        self.assertIn('auto_start_rust=$(printf \'%s\' "${HUBBOT_AUTO_START_RUST:-1}"', source)
+        self.assertIn('[ "$auto_start_rust" != "0" ]', source)
+        self.assertIn('is_loopback_rust_url "${HUBBOT_RUST_URL:-}"', source)
+        # The deprecated HUBBOT_RUNTIME gate must no longer control startup.
+        self.assertNotIn('runtime=$(printf', source)
+        # Even with a missing sidecar binary the app command still runs (the
+        # background launch failure must never block the foreground app).
+        env = os.environ.copy()
+        for name in ("HUBBOT_RUNTIME", "HUBBOT_AUTO_START_RUST", "HUBBOT_RUST_URL"):
+            env.pop(name, None)
+        proc = subprocess.run(
+            [str(ENTRYPOINT), "/bin/sh", "-c", "printf '%s' app-still-runs"],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, "app-still-runs")
 
     def test_sidecar_wiring_is_present(self) -> None:
         source = ENTRYPOINT.read_text(encoding="utf-8")

@@ -2,7 +2,7 @@ FROM rust:1.97.1-slim-bookworm AS rust-builder
 COPY services/hubbot-rust/ /build/
 RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev && rm -rf /var/lib/apt/lists/* && cd /build && cargo build --release -p peers-hubbot && mkdir -p /app/bin && cp /build/target/release/peers-hubbot /app/bin/peers-hubbot
 FROM oven/bun:1-slim
-COPY VERSION broker.remote-hub.ts hubbot_auth.ts hubbot_shared.ts hubbot_engine.ts hubbot_ops.ts hubbot_skills.ts hubbot_routines.ts dashboard.html peers_client.py service_bridge.py /app/
+COPY VERSION broker.remote-hub.ts hubbot_auth.ts hubbot_shared.ts hubbot_ops.ts hubbot_skills.ts hubbot_routines.ts dashboard.html peers_client.py service_bridge.py /app/
 COPY broker /app/broker
 COPY skills/peers/SKILL.md /app/skills/peers/SKILL.md
 COPY scripts/install.sh scripts/install.ps1 /app/scripts/

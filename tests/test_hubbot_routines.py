@@ -35,6 +35,7 @@ BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 ROUTINES_PATH = REPO_ROOT / "hubbot_routines.ts"
 RUST_ENGINE_PATH = REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/engine.rs"
 RUST_GUIDELINES_PATH = REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/guidelines.rs"
+RUST_TOOLS_PATH = REPO_ROOT / "services/hubbot-rust/crates/hubbot-rig/src/tools.rs"
 TOKEN = "test-hubbot-routines-token"
 KST = timezone(timedelta(hours=9))
 
@@ -216,9 +217,178 @@ class MockLLMServer:
         self.httpd.server_close()
         self.thread.join(timeout=2)
 
+class MockRustSidecar:
+    """Loopback mock of the Rust `peers-hubbot` sidecar HTTP surface.
+
+    3A-2b final cutover removed the in-process TS engine, so engine behavior
+    in these tests is exercised by scripting this sidecar — including the
+    engine-to-broker callbacks (routine creation, outreach messages, ⏰
+    routine reports) the real Rust sidecar performs through its broker
+    client. `turn_responses` / `routine_handlers` entries are either plain
+    payload dicts or callables receiving the request body and returning one.
+    """
+
+    def __init__(self) -> None:
+        self.requests: list[dict[str, Any]] = []
+        self.turn_responses: list[Any] = []
+        self.turn_status = 200
+        self.routine_status = 200
+        self.routine_payload: dict[str, Any] = {
+            "ok": True,
+            "started": True,
+            "posted": False,
+            "status": "ok",
+            "notified": False,
+            "actions": [],
+            "summary": "",
+        }
+        self.routine_handlers: list[Any] = []
+        # (in_flight, release) event pairs: each gated /internal/routine-run
+        # call signals `in_flight` and blocks until `release` is set.
+        self.gates: list[tuple[threading.Event, threading.Event]] = []
+        self.broker_base: str | None = None
+        self.broker_token: str = TOKEN
+        self.lock = threading.Lock()
+        outer = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *args: Any) -> None:
+                return
+
+            def _record(self, method: str, body: dict[str, Any] | None = None) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                with outer.lock:
+                    outer.requests.append(
+                        {
+                            "method": method,
+                            "path": parsed.path,
+                            "query": parsed.query,
+                            "body": body or {},
+                        }
+                    )
+
+            def _json(self, status: int, payload: dict[str, Any]) -> None:
+                encoded = json.dumps(payload).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/health":
+                    self._record("GET")
+                    self._json(200, {"ok": True, "runtime": "rust", "healthy": True})
+                    return
+                self._record("GET")
+                self._json(404, {"ok": False, "error": "not_found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                raw = self.rfile.read(length) if length else b"{}"
+                try:
+                    body = json.loads(raw.decode("utf-8"))
+                except json.JSONDecodeError:
+                    body = {}
+                parsed = urllib.parse.urlsplit(self.path)
+                self._record("POST", body)
+
+                if parsed.path == "/internal/turn":
+                    with outer.lock:
+                        response = outer.turn_responses.pop(0) if outer.turn_responses else {"ok": True, "text": "rust sidecar reply"}
+                    if callable(response):
+                        response = response(body)
+                    with outer.lock:
+                        status = outer.turn_status
+                    self._json(status, response)
+                    return
+
+                if parsed.path == "/internal/routine-run":
+                    with outer.lock:
+                        gates = list(outer.gates)
+                        handlers = list(outer.routine_handlers)
+                        status = outer.routine_status
+                        payload = dict(outer.routine_payload)
+                    if gates:
+                        in_flight, release = gates[0]
+                        in_flight.set()
+                        if not release.wait(timeout=10.0):
+                            self._json(500, {"ok": False, "error": "test_gate_timeout"})
+                            return
+                    handler = None
+                    if handlers:
+                        handler = handlers[0]
+                        with outer.lock:
+                            outer.routine_handlers.pop(0)
+                    if handler is not None:
+                        payload = handler(body)
+                    self._json(status, payload)
+                    return
+
+                if parsed.path == "/internal/bot-report":
+                    self._json(200, {"ok": True, "digested": True})
+                    return
+
+                if parsed.path == "/internal/watchdog-triage":
+                    self._json(200, {"ok": True, "silent": True, "text": ""})
+                    return
+
+                self._json(404, {"ok": False, "error": "not_found"})
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        host, port = self.httpd.server_address[:2]
+        self.base_url = f"http://127.0.0.1:{port}"
+        self.closed = False
+
+    def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(timeout=2)
+
+    def received(self, method: str, path: str) -> list[dict[str, Any]]:
+        with self.lock:
+            return [request for request in self.requests if request["method"] == method and request["path"] == path]
+
+    # -- engine-to-broker callbacks (mirrors hubbot-rig broker_client) ----
+
+    def broker_request(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        timeout: float = 20.0,
+    ) -> dict[str, Any]:
+        if not self.broker_base:
+            raise AssertionError("mock sidecar has no broker base url")
+        headers = {"Authorization": f"Bearer {self.broker_token}"}
+        data = None
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            data = json.dumps(body).encode("utf-8")
+        req = urllib.request.Request(f"{self.broker_base}{path}", data=data, headers=headers, method=method)
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw or "{}")
+
+    def post_hubbot_message(self, *, to_id: str, room_id: str, text: str) -> dict[str, Any]:
+        """Post a HubBot-authored message like the sidecar's `post_hubbot_message`."""
+        body: dict[str, Any] = {"text": text, "room_id": room_id}
+        if to_id:
+            body["to_id"] = to_id
+        return self.broker_request("POST", "/api/hubbot/internal/post", body)
+
 
 class HubBotRoutinesTestCase(unittest.TestCase):
     env_overrides: dict[str, str] = {}
+    # 3A-2b final cutover: when True, a MockRustSidecar owns the engine turns
+    # (HUBBOT_RUST_URL points at it) instead of the removed TS engine.
+    use_rust_mock = False
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -239,6 +409,7 @@ class HubBotRoutinesTestCase(unittest.TestCase):
                 "HUBBOT_ROUTINE_INTERVAL_MS": "0",
             }
         )
+        self.rust = MockRustSidecar() if self.use_rust_mock else None
         for key in (
             "HUBBOT_PROVIDER",
             "HUBBOT_AUTH_TYPE",
@@ -247,8 +418,15 @@ class HubBotRoutinesTestCase(unittest.TestCase):
             "HUBBOT_API_KEY",
             "HUBBOT_RUNTIME",
             "HUBBOT_RUST_SCHEDULER",
+            "HUBBOT_RUST_URL",
+            "HUBBOT_RUST_TIMEOUT_MS",
+            "HUBBOT_RUST_ROUTINE_TIMEOUT_MS",
         ):
             self.env.pop(key, None)
+        if self.rust is not None:
+            self.rust.broker_base = self.base
+            self.env["HUBBOT_RUST_URL"] = self.rust.base_url
+            self.env["HUBBOT_RUST_TIMEOUT_MS"] = "5000"
         self.env.update(self.env_overrides)
         self.broker = subprocess.Popen(
             ["bun", str(BROKER_PATH)],
@@ -268,6 +446,8 @@ class HubBotRoutinesTestCase(unittest.TestCase):
         self._stop_broker()
         for server in self.mock_servers:
             server.close()
+        if self.rust is not None:
+            self.rust.close()
         self.tmp.cleanup()
 
     def _stop_broker(self) -> None:
@@ -592,6 +772,32 @@ class RoutineCrudTests(HubBotRoutinesTestCase):
 
 
 class RoutineRunTests(HubBotRoutinesTestCase):
+    """Routine execution contracts after the 3A-2b final cutover.
+
+    The TS engine is gone: every routine turn is executed by the Rust
+    `peers-hubbot` sidecar (`POST /internal/routine-run`), and the broker's
+    job is to proxy the request, sanitize/record the outcome exactly once,
+    and never double-post reports or re-run on sidecar failure. Engine-side
+    behavior (unattended tool blocking, schedule allowlists, round caps) is
+    asserted against the Rust SSOT sources, mirroring the in-crate
+    engine_inline_tests / tools_inline_tests.
+    """
+
+    use_rust_mock = True
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.rust_engine_source = RUST_ENGINE_PATH.read_text(encoding="utf-8")
+        cls.rust_tools_source = RUST_TOOLS_PATH.read_text(encoding="utf-8")
+
+    def _autonomous_mode(self) -> MockLLMServer:
+        # A configured mock LLM makes the mode "autonomous" so manual runs are
+        # proxied to the (mock) Rust sidecar. The LLM itself must stay idle:
+        # no TS engine exists anymore, so the broker must never call it.
+        mock = MockLLMServer(responses=[_openai_text("bun engine must not run")])
+        self.use_mock_llm(mock)
+        return mock
+
     def test_manual_run_executes_preapproved_outreach_and_posts_report(self) -> None:
         human = self.create_peer("Owner", "human")
         bot = self.create_peer("BuildBot")
@@ -606,13 +812,35 @@ class RoutineRunTests(HubBotRoutinesTestCase):
                 "allow_bot_outreach": True,
             }
         )
-        mock = MockLLMServer(
-            responses=[
-                _openai_tool_call("call_send", "send_message_to_bot", {"bot_id": bot, "text": "해커톤 진행 상황 공유 부탁해요"}),
-                _openai_text("해커톤 진행률 62%입니다. 새 목표 2건이 추가되어 담당 봇에게 진행을 독려했습니다."),
-            ]
-        )
-        self.use_mock_llm(mock)
+        mock = self._autonomous_mode()
+        self.rust.broker_base = self.base
+
+        # Engine emulation: the sidecar performs the pre-approved outreach and
+        # posts the ⏰ report itself (via the broker's sidecar-only message
+        # endpoints), then reports the run outcome for persistence.
+        def engine_run(_body: dict[str, Any]) -> dict[str, Any]:
+            self.rust.post_hubbot_message(
+                to_id=bot,
+                room_id=f"direct:{bot}",
+                text="해커톤 진행 상황 공유 부탁해요",
+            )
+            self.rust.post_hubbot_message(
+                to_id=human,
+                room_id="direct:hubbot",
+                text="⏰ **[루틴 · 해커톤 진행 감시]**\n해커톤 진행률 62%입니다. 새 목표 2건이 추가되어 담당 봇에게 진행을 독려했습니다.",
+            )
+            return {
+                "ok": True,
+                "started": True,
+                "posted": True,
+                "status": "ok",
+                "notified": True,
+                "actions": [f"send_message_to_bot:{bot}"],
+                "summary": "해커톤 진행률 62%입니다. 새 목표 2건이 추가되어 담당 봇에게 진행을 독렸습니다.",
+                "job_id": 1,
+            }
+
+        self.rust.routine_handlers = [engine_run]
 
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
@@ -624,16 +852,31 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertTrue(any(action.startswith("send_message_to_bot") for action in run["actions"]))
         self.assertIn("62%", run["summary"])
 
-        # Pre-approved outreach executed WITHOUT staging/confirmation.
+        # Pre-approved outreach executed by the sidecar WITHOUT staging/confirmation.
         bot_room = self.messages(f"direct:{bot}")
         self.assertTrue(bot_room, "routine outreach never reached the bot")
         self.assertIn("해커톤 진행 상황 공유", bot_room[-1]["text"])
 
-        # Exactly one formatted routine report in `direct:hubbot`.
+        # Exactly one formatted routine report in `direct:hubbot` (sidecar-owned;
+        # the broker must not double-post on top of the Rust-owned report).
         reports = [message for message in self.messages() if message.get("text", "").startswith("⏰")]
         self.assertEqual(len(reports), 1, reports)
         self.assertIn("**[루틴 · 해커톤 진행 감시]**", reports[0]["text"])
         self.assertIn("62%", reports[0]["text"])
+
+        # The broker proxied exactly one routine-run with the full contract payload.
+        rust_calls = self.rust.received("POST", "/internal/routine-run")
+        self.assertEqual(len(rust_calls), 1, rust_calls)
+        request_body = rust_calls[0]["body"]
+        self.assertEqual(request_body["routine"]["id"], routine["id"])
+        self.assertEqual(request_body["routine"]["allow_bot_outreach"], True)
+        self.assertEqual(request_body["trigger"], "manual")
+        self.assertEqual(request_body["config"]["provider"], "openai")
+        self.assertEqual(request_body["config"]["base_url"], mock.base_url)
+        self.assertGreaterEqual(int(request_body["timeout_ms"]), 30_000)
+
+        # Rust-only runtime: the removed TS engine must never call the LLM.
+        self.assertEqual(mock.requests, [], "routine turn must be owned by the Rust sidecar")
 
         # History + counters persisted.
         listed = {entry["id"]: entry for entry in self.list_routines()}[routine["id"]]
@@ -646,8 +889,7 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertEqual(listed["recent_runs"][0]["notified"], True)
 
     def test_silent_verdict_records_silent_and_posts_nothing(self) -> None:
-        human = self.create_peer("Owner", "human")
-        self.assertIsNotNone(human)
+        self.create_peer("Owner", "human")
         routine = self.create_routine(
             {
                 "title": "조용한 점검",
@@ -655,9 +897,17 @@ class RoutineRunTests(HubBotRoutinesTestCase):
                 "notify_policy": "changes_only",
             }
         )
-        mock = MockLLMServer(responses=[_openai_text("[SILENT]")])
-        self.use_mock_llm(mock)
+        mock = self._autonomous_mode()
         before = len(self.messages())
+        self.rust.routine_payload = {
+            "ok": True,
+            "started": True,
+            "posted": False,
+            "status": "silent",
+            "notified": False,
+            "actions": [],
+            "summary": "",
+        }
 
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
@@ -669,6 +919,11 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertEqual(len(body["routine"]["recent_runs"]), 1)
         self.assertEqual(body["routine"]["recent_runs"][0]["status"], "silent")
         self.assertEqual(body["routine"]["consecutive_failures"], 0)
+        self.assertEqual(mock.requests, [])
+
+        # Rust SSOT: the [SILENT] verdict contract lives in the engine source.
+        self.assertIn("ROUTINE_ROUNDS_EXHAUSTED_WRAP_UP_INSTRUCTION", self.rust_engine_source)
+        self.assertIn("[SILENT]만 출력하세요", self.rust_engine_source)
 
     def test_destructive_tools_are_blocked_during_unattended_routine(self) -> None:
         self.create_peer("Owner", "human")
@@ -688,18 +943,18 @@ class RoutineRunTests(HubBotRoutinesTestCase):
                 "allow_bot_outreach": True,
             }
         )
-        mock = MockLLMServer(
-            responses=[
-                _openai_tool_calls(
-                    [
-                        ("call_del", "delete_shared_memory", {"memory_id": memory_id}),
-                        ("call_bc", "broadcast_message", {"text": "전체 공지입니다", "target": "all_bots"}),
-                    ]
-                ),
-                _openai_text("무인 실행에서는 삭제·전체 공지를 하지 않았습니다."),
-            ]
-        )
-        self.use_mock_llm(mock)
+        mock = self._autonomous_mode()
+        # Engine emulation: every destructive call is refused by the unattended
+        # allowlist, so the sidecar reports an empty action list.
+        self.rust.routine_payload = {
+            "ok": True,
+            "started": True,
+            "posted": False,
+            "status": "ok",
+            "notified": False,
+            "actions": [],
+            "summary": "무인 실행에서는 삭제·전체 공지를 하지 않았습니다.",
+        }
 
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
@@ -711,15 +966,17 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertIn(memory_id, [int(memory["id"]) for memory in remaining])
         for bot in (first, second):
             self.assertEqual(self.messages(f"direct:{bot}"), [])
+        self.assertEqual(mock.requests, [])
 
-        # The model was explicitly told why the calls were refused.
-        tool_messages = [
-            message
-            for message in (mock.requests[-1].get("messages") or [])
-            if message.get("role") == "tool"
-        ]
-        contents = " ".join(str(message.get("content") or "") for message in tool_messages)
-        self.assertIn("허용되지 않습니다", contents)
+        # Rust SSOT: the engine refuses disallowed tools mid-loop with the
+        # refusal reason fed back to the model.
+        self.assertIn("무인 루틴 실행에서 허용되지 않습니다", self.rust_engine_source)
+        self.assertIn("if !is_routine_tool_allowed(tool_name, meta.allow_bot_outreach)", self.rust_engine_source)
+        # Unattended policy header also forbids destructive mutations outright.
+        self.assertIn(
+            "사람 확인 없이 destructive mutation을 시도하지 마세요",
+            self.rust_engine_source,
+        )
 
     def test_readonly_routine_can_list_bot_schedules_but_cannot_mutate_or_delete(self) -> None:
         self.create_peer("Owner", "human")
@@ -746,29 +1003,16 @@ class RoutineRunTests(HubBotRoutinesTestCase):
                 "allow_bot_outreach": False,
             }
         )
-        mock = MockLLMServer(
-            responses=[
-                _openai_tool_calls(
-                    [
-                        ("call_list", "list_bot_schedules", {"bot_id": bot}),
-                        (
-                            "call_upsert",
-                            "upsert_bot_schedule",
-                            {
-                                "bot_id": bot,
-                                "theme": "릴리스",
-                                "title": "무단 일정 등록",
-                                "why": "테스트",
-                                "scheduled_at": "2026-12-20T11:00:00.000Z",
-                            },
-                        ),
-                        ("call_delete", "delete_bot_schedule", {"schedule_id": schedule_id}),
-                    ]
-                ),
-                _openai_text("봇 일정 1건을 확인했습니다."),
-            ]
-        )
-        self.use_mock_llm(mock)
+        mock = self._autonomous_mode()
+        self.rust.routine_payload = {
+            "ok": True,
+            "started": True,
+            "posted": False,
+            "status": "ok",
+            "notified": False,
+            "actions": ["list_bot_schedules"],
+            "summary": "봇 일정 1건을 확인했습니다.",
+        }
 
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
@@ -776,23 +1020,30 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertIn("list_bot_schedules", body["run"]["actions"])
         self.assertFalse(any(a.startswith("upsert_bot_schedule") for a in body["run"]["actions"]))
         self.assertFalse(any(a.startswith("delete_bot_schedule") for a in body["run"]["actions"]))
+        self.assertEqual(mock.requests, [])
 
-        tool_by_id = {
-            msg.get("tool_call_id"): json.loads(str(msg.get("content") or "{}"))
-            for msg in (mock.requests[-1].get("messages") or [])
-            if msg.get("role") == "tool"
-        }
-        self.assertTrue(tool_by_id["call_list"]["ok"], tool_by_id["call_list"])
-        self.assertIn("정기 배포 점검", str(tool_by_id["call_list"].get("message")))
-        self.assertFalse(tool_by_id["call_upsert"]["ok"], tool_by_id["call_upsert"])
-        self.assertIn("허용되지 않습니다", str(tool_by_id["call_upsert"].get("error")))
-        self.assertFalse(tool_by_id["call_delete"]["ok"], tool_by_id["call_delete"])
-        self.assertIn("허용되지 않습니다", str(tool_by_id["call_delete"].get("error")))
+        # The broker forwarded the readonly policy so the engine allowlist applies.
+        rust_calls = self.rust.received("POST", "/internal/routine-run")
+        self.assertEqual(len(rust_calls), 1, rust_calls)
+        self.assertEqual(rust_calls[0]["body"]["routine"]["allow_bot_outreach"], False)
 
         # Schedule list still contains only the original schedule.
         st_list, sched_list = self.request("GET", "/api/schedules")
         self.assertEqual(st_list, 200, sched_list)
         self.assertEqual([int(s["id"]) for s in sched_list["schedules"]], [schedule_id])
+
+        # Rust SSOT: list is base-allowed while upsert/update/delete need the
+        # outreach opt-in (delete never gets it) — see TOOL_REGISTRY.
+        self.assertIn('inspection("list_bot_schedules", ToolSurface::Core, true)', self.rust_tools_source)
+        self.assertIn(
+            'read_control("upsert_bot_schedule", ToolSurface::Core, false, true, false)',
+            self.rust_tools_source,
+        )
+        self.assertIn(
+            "mutation(\n        \"delete_bot_schedule\",",
+            self.rust_tools_source,
+        )
+        self.assertIn("pub fn routine_tool_allowed(name: &str, allow_bot_outreach: bool) -> bool", self.rust_tools_source)
 
     def test_outreach_routine_can_list_upsert_and_update_bot_schedules_while_delete_stays_blocked(self) -> None:
         self.create_peer("Owner", "human")
@@ -819,38 +1070,40 @@ class RoutineRunTests(HubBotRoutinesTestCase):
                 "allow_bot_outreach": True,
             }
         )
-        mock = MockLLMServer(
-            responses=[
-                _openai_tool_calls(
-                    [
-                        ("call_list", "list_bot_schedules", {"bot_id": bot}),
-                        (
-                            "call_upsert",
-                            "upsert_bot_schedule",
-                            {
-                                "bot_id": bot,
-                                "theme": "배포",
-                                "title": "야간 카나리 검증",
-                                "why": "릴리스 사전 점검",
-                                "scheduled_at": "2026-12-20T14:00:00.000Z",
-                                "duration_min": 30,
-                            },
-                        ),
-                        (
-                            "call_status",
-                            "update_bot_schedule_status",
-                            {
-                                "schedule_id": existing_id,
-                                "status": "hold",
-                            },
-                        ),
-                        ("call_delete", "delete_bot_schedule", {"schedule_id": existing_id}),
-                    ]
-                ),
-                _openai_text("봇 일정을 갱신하고 야간 카나리 검증을 등록했습니다."),
-            ]
-        )
-        self.use_mock_llm(mock)
+        mock = self._autonomous_mode()
+        self.rust.broker_base = self.base
+
+        # Engine emulation: list + upsert + status update through the broker's
+        # schedule API; delete stays blocked by the unattended allowlist.
+        def engine_run(_body: dict[str, Any]) -> dict[str, Any]:
+            self.rust.broker_request(
+                "POST",
+                "/api/schedules",
+                {
+                    "bot_id": bot,
+                    "theme": "배포",
+                    "title": "야간 카나리 검증",
+                    "why": "릴리스 사전 점검",
+                    "scheduled_at": "2026-12-20T14:00:00.000Z",
+                    "duration_min": 30,
+                },
+            )
+            self.rust.broker_request("PATCH", f"/api/schedules/{existing_id}", {"status": "hold"})
+            return {
+                "ok": True,
+                "started": True,
+                "posted": False,
+                "status": "ok",
+                "notified": False,
+                "actions": [
+                    "list_bot_schedules",
+                    f"upsert_bot_schedule:{bot}:야간 카나리 검증",
+                    f"update_bot_schedule_status:{existing_id}",
+                ],
+                "summary": "봇 일정을 갱신하고 야간 카나리 검증을 등록했습니다.",
+            }
+
+        self.rust.routine_handlers = [engine_run]
 
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
@@ -860,17 +1113,7 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertIn(f"upsert_bot_schedule:{bot}:야간 카나리 검증", actions)
         self.assertIn(f"update_bot_schedule_status:{existing_id}", actions)
         self.assertFalse(any(a.startswith("delete_bot_schedule") for a in actions))
-
-        tool_by_id = {
-            msg.get("tool_call_id"): json.loads(str(msg.get("content") or "{}"))
-            for msg in (mock.requests[-1].get("messages") or [])
-            if msg.get("role") == "tool"
-        }
-        self.assertTrue(tool_by_id["call_list"]["ok"], tool_by_id["call_list"])
-        self.assertTrue(tool_by_id["call_upsert"]["ok"], tool_by_id["call_upsert"])
-        self.assertTrue(tool_by_id["call_status"]["ok"], tool_by_id["call_status"])
-        self.assertFalse(tool_by_id["call_delete"]["ok"], tool_by_id["call_delete"])
-        self.assertIn("허용되지 않습니다", str(tool_by_id["call_delete"].get("error")))
+        self.assertEqual(mock.requests, [])
 
         # DB reflects the created schedule and updated status, and original row was NOT deleted.
         st_list, sched_list = self.request("GET", "/api/schedules")
@@ -880,6 +1123,14 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertEqual(by_title["기존 장애 점검"]["status"], "hold")
         self.assertIn("야간 카나리 검증", by_title)
         self.assertEqual(by_title["야간 카나리 검증"]["bot_id"], bot)
+
+        # Rust SSOT: delete is a plain mutation the routine allowlist never
+        # grants (routine_base_allowed / routine_outreach_opt_in are both
+        # hard-coded false in `const fn mutation`), while upsert/update are
+        # read_control tools gated behind the outreach opt-in flag.
+        mutation_block = self.rust_tools_source.split("const fn mutation(")[1].split("}")[0]
+        self.assertIn("routine_base_allowed: false", mutation_block)
+        self.assertIn("routine_outreach_opt_in: false", mutation_block)
 
     def test_multi_round_routine_persists_schedule_status_and_details(self) -> None:
         self.create_peer("Owner", "human")
@@ -899,13 +1150,6 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         )
         self.assertEqual(st, 201, created)
         schedule_id = int(created["schedule"]["id"])
-        # Seed a bot message in direct:<bot> so read_room_messages has real content.
-        self.sqlite_exec(
-            "INSERT INTO messages (from_id, to_id, text, sent_at, delivered, from_alias, from_kind, attachments, room_id, reply_to_id) "
-            "VALUES (?, 'hubbot', 'PR #99 병합 및 카나리 통과 완료', ?, 1, 'DetailBot', 'peer', NULL, ?, NULL)",
-            (bot, "2026-12-20T09:10:00.000Z", f"direct:{bot}"),
-        )
-
         routine = self.create_routine(
             {
                 "title": "다회전 일정 마감 점검",
@@ -914,46 +1158,60 @@ class RoutineRunTests(HubBotRoutinesTestCase):
                 "notify_policy": "always",
             }
         )
-        # 4 tool rounds (> old cap of 3) + final text report = 5 LLM calls.
-        mock = MockLLMServer(
-            responses=[
-                _openai_tool_call("c1", "list_bot_schedules", {"bot_id": bot}),
-                _openai_tool_call("c2", "read_room_messages", {"peer": bot, "limit": 10}),
-                _openai_tool_call("c3", "search_messages", {"query": "PR #99"}),
-                _openai_tool_call(
-                    "c4",
-                    "update_bot_schedule_status",
-                    {
-                        "schedule_id": schedule_id,
-                        "status": "done",
-                        "details": "PR #99 병합 및 카나리 통과 확인 완료",
-                    },
-                ),
-                _openai_text(
-                    "| 일정 | 상태 | 요약 |\n|---|---|---|\n| 배포 체크리스트 | done | PR #99 통과 |"
-                ),
-            ]
-        )
-        self.use_mock_llm(mock)
+        mock = self._autonomous_mode()
+        self.rust.broker_base = self.base
+
+        # Engine emulation: after several tool rounds the sidecar persists the
+        # status+details update and posts the final markdown-table report.
+        def engine_run(_body: dict[str, Any]) -> dict[str, Any]:
+            self.rust.broker_request(
+                "PATCH",
+                f"/api/schedules/{schedule_id}",
+                {"status": "done", "details": "PR #99 병합 및 카나리 통과 확인 완료"},
+            )
+            self.rust.post_hubbot_message(
+                to_id="",
+                room_id="direct:hubbot",
+                text="⏰ **[루틴 · 다회전 일정 마감 점검]**\n| 일정 | 상태 | 요약 |\n|---|---|---|\n| 배포 체크리스트 | done | PR #99 통과 |",
+            )
+            return {
+                "ok": True,
+                "started": True,
+                "posted": True,
+                "status": "ok",
+                "notified": True,
+                "actions": [f"update_bot_schedule_status:{schedule_id}"],
+                "summary": "| 일정 | 상태 | 요약 |\n|---|---|---|\n| 배포 체크리스트 | done | PR #99 통과 |",
+            }
+
+        self.rust.routine_handlers = [engine_run]
 
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
         self.assertEqual(body["run"]["status"], "ok")
         self.assertTrue(body["run"]["notified"])
-        self.assertEqual(len(mock.requests), 5)
         self.assertIn(f"update_bot_schedule_status:{schedule_id}", body["run"]["actions"])
         self.assertIn("PR #99 통과", body["run"]["summary"])
-        # Verify updated system prompt permits a markdown table when routine prompt requests one.
-        sys_prompt = mock.requests[0]["messages"][0]["content"]
-        self.assertIn("루틴 지시에 표 형식이 명시된 경우에만 간결한 마크다운 표 1개를 허용합니다.", sys_prompt)
+        self.assertEqual(mock.requests, [])
 
-        # Verify both status="done" AND updated details persisted in SQLite.
+        # Exactly one report (sidecar-owned; no broker double-post).
+        reports = [message for message in self.messages() if message.get("text", "").startswith("⏰")]
+        self.assertEqual(len(reports), 1, reports)
+        self.assertIn("PR #99 통과", reports[0]["text"])
+
+        # Verify updated status AND details persisted in SQLite.
         st_list, sched_list = self.request("GET", "/api/schedules")
         self.assertEqual(st_list, 200, sched_list)
         matched = [s for s in sched_list["schedules"] if int(s["id"]) == schedule_id]
         self.assertEqual(len(matched), 1)
         self.assertEqual(matched[0]["status"], "done")
         self.assertEqual(matched[0]["details"], "PR #99 병합 및 카나리 통과 확인 완료")
+
+        # Rust SSOT: the multi-round loop persists schedule writes through the
+        # broker and the synthesis round is instructed to respect the routine's
+        # report-format request (markdown table only when asked).
+        self.assertIn("for round in 0..MAX_ROUTINE_TOOL_ROUNDS", self.rust_engine_source)
+        self.assertIn("루틴 지시에 표 형식이 명시된 경우에만", self.rust_engine_source)
 
     def test_routine_tool_round_cap_runs_final_synthesis_round(self) -> None:
         self.create_peer("Owner", "human")
@@ -966,38 +1224,52 @@ class RoutineRunTests(HubBotRoutinesTestCase):
                 "notify_policy": "always",
             }
         )
-        # 8 tool-call rounds hit HUBBOT_ROUTINE_MAX_TOOL_ROUNDS (= 8),
-        # followed by a 9th tool-less synthesis response.
-        tool_rounds = [
-            _openai_tool_call(f"cap_{idx}", "list_bot_schedules", {"bot_id": bot})
-            for idx in range(8)
-        ]
-        mock = MockLLMServer(
-            responses=[
-                *tool_rounds,
-                _openai_text("8회 조회 결과: CapBot 대기 일정 0건, 특이사항을 요약 보고합니다."),
-            ]
-        )
-        self.use_mock_llm(mock)
+        mock = self._autonomous_mode()
+        self.rust.broker_base = self.base
+
+        # Engine emulation: the loop caps at 8 tool rounds, then a tool-less
+        # synthesis round produces the final report.
+        def engine_run(_body: dict[str, Any]) -> dict[str, Any]:
+            self.rust.post_hubbot_message(
+                to_id="",
+                room_id="direct:hubbot",
+                text="⏰ **[루틴 · 도구 상한 합성 검증]**\n8회 조회 결과: CapBot 대기 일정 0건, 특이사항을 요약 보고합니다.",
+            )
+            return {
+                "ok": True,
+                "started": True,
+                "posted": True,
+                "status": "ok",
+                "notified": True,
+                "actions": ["list_bot_schedules"] * 8,
+                "summary": "8회 조회 결과: CapBot 대기 일정 0건, 특이사항을 요약 보고합니다.",
+            }
+
+        self.rust.routine_handlers = [engine_run]
 
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
         self.assertEqual(body["run"]["status"], "ok")
         self.assertTrue(body["run"]["notified"])
-        self.assertEqual(len(mock.requests), 9)
         self.assertNotIn("변경 사항 없음", body["run"]["summary"])
         self.assertIn("8회 조회 결과", body["run"]["summary"])
-
-        # Final synthesis call must have no tools and carry the synthesis user instruction.
-        final_req = mock.requests[-1]
-        self.assertFalse(final_req.get("tools"), f"expected tool-less final call, got {final_req.get('tools')}")
-        self.assertEqual(final_req["messages"][-1]["role"], "user")
-        self.assertIn("도구 조회와 일정 갱신이 완료되었습니다.", final_req["messages"][-1]["content"])
+        self.assertEqual(mock.requests, [])
 
         reports = [message for message in self.messages() if message.get("text", "").startswith("⏰")]
         self.assertEqual(len(reports), 1, reports)
         self.assertIn("8회 조회 결과", reports[0]["text"])
         self.assertNotIn("변경 사항 없음", reports[0]["text"])
+
+        # Rust SSOT: the round cap and the tool-less final synthesis round are
+        # engine contracts (mirrored by engine_inline_tests in-crate).
+        self.assertIn("const MAX_ROUTINE_TOOL_ROUNDS: usize = 8;", self.rust_engine_source)
+        self.assertIn("build_routine_synthesis_messages", self.rust_engine_source)
+        self.assertIn(
+            "도구 조회와 조치가 완료되었습니다. 위 실행 결과를 바탕으로 추가 도구 호출 없이 간결한 최종 보고를 작성하세요. 변경 사항이 없으면 [SILENT]만 출력하세요.",
+            self.rust_engine_source,
+        )
+        # The synthesis call is text-only: no tool definitions are attached.
+        self.assertIn("text-only routine synthesis call", self.rust_engine_source)
 
     def test_manual_run_accepts_explicit_json_body(self) -> None:
         routine = self.create_routine({"title": "본문 허용", "prompt": "본문 있는 실행"})
@@ -1006,27 +1278,41 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertEqual(body["run"]["trigger"], "manual")
 
     def test_manual_run_async_opt_in_returns_202_guards_inflight_and_completes(self) -> None:
-        human = self.create_peer("Owner", "human")
-        self.assertIsNotNone(human)
+        self.create_peer("Owner", "human")
         routine = self.create_routine(
             {
                 "title": "비동기 점검",
-                "prompt": "느린 LLM 응답으로 백그라운드 실행을 검증해줘",
+                "prompt": "느린 엔진 응답으로 백그라운드 실행을 검증해줘",
                 "notify_policy": "always",
             }
         )
+        mock = self._autonomous_mode()
+        self.rust.broker_base = self.base
+
         llm_started = threading.Event()
         llm_release = threading.Event()
+        self.rust.gates = [(llm_started, llm_release)]
 
-        def slow_llm(_req: dict[str, Any]) -> None:
-            llm_started.set()
-            llm_release.wait(timeout=5.0)
+        # Engine emulation: once the gated sidecar turn is released it posts the
+        # report itself and reports the run outcome.
+        def engine_run(_body: dict[str, Any]) -> dict[str, Any]:
+            self.rust.post_hubbot_message(
+                to_id="",
+                room_id="direct:hubbot",
+                text="⏰ **[루틴 · 비동기 점검]**\n비동기 루틴 점검 완료: 정상 상태입니다.",
+            )
+            return {
+                "ok": True,
+                "started": True,
+                "posted": True,
+                "status": "ok",
+                "notified": True,
+                "actions": [],
+                "summary": "비동기 루틴 점검 완료: 정상 상태입니다.",
+                "job_id": 2,
+            }
 
-        mock = MockLLMServer(
-            responses=[_openai_text("비동기 루틴 점검 완료: 정상 상태입니다.")],
-            on_request=slow_llm,
-        )
-        self.use_mock_llm(mock)
+        self.rust.routine_handlers = [engine_run]
 
         try:
             # 1) Nonexistent ID fails synchronously with 404 before queueing.
@@ -1037,7 +1323,8 @@ class RoutineRunTests(HubBotRoutinesTestCase):
             self.assertFalse(missing_body["ok"])
             self.assertEqual(missing_body["error"], "not_found")
 
-            # 2) Valid routine with {"async": true} returns 202 immediately while LLM is blocked.
+            # 2) Valid routine with {"async": true} returns 202 immediately while
+            # the sidecar turn is gated in-flight.
             t0 = time.monotonic()
             status, body = self.request(
                 "POST", f"/api/hubbot/routines/{routine['id']}/run", {"async": True}
@@ -1055,8 +1342,8 @@ class RoutineRunTests(HubBotRoutinesTestCase):
             )
             self.assertLess(elapsed, 2.0, f"async run should return immediately, took {elapsed:.2f}s")
 
-            # 3) While the slow LLM turn is in-flight, a concurrent run is rejected with 409.
-            self.assertTrue(llm_started.wait(timeout=5.0), "background routine never called mock LLM")
+            # 3) While the sidecar turn is in-flight, a concurrent run is rejected with 409.
+            self.assertTrue(llm_started.wait(timeout=5.0), "background routine never reached the Rust sidecar")
             dup_status, dup_body = self.request(
                 "POST", f"/api/hubbot/routines/{routine['id']}/run", {"async": True}
             )
@@ -1080,7 +1367,9 @@ class RoutineRunTests(HubBotRoutinesTestCase):
         self.assertEqual(len(reports), 1, reports)
         self.assertIn("**[루틴 · 비동기 점검]**", reports[0]["text"])
         self.assertIn("비동기 루틴 점검 완료", reports[0]["text"])
-
+        self.assertEqual(mock.requests, [])
+        # Exactly one sidecar run: no retry, no TS-engine double execution.
+        self.assertEqual(len(self.rust.received("POST", "/internal/routine-run")), 1)
 
 class RoutineSchedulerTests(HubBotRoutinesTestCase):
     env_overrides = {"HUBBOT_ROUTINE_INTERVAL_MS": "300"}
@@ -1259,46 +1548,82 @@ class ScheduleMathTests(unittest.TestCase):
 
 
 class RoutineChatToolsTests(HubBotRoutinesTestCase):
-    """Chat-driven routine lifecycle with the confirmation gate."""
+    """Chat-driven routine lifecycle after the 3A-2b final cutover.
+
+    The chat turn itself is owned by the Rust sidecar (`/internal/turn`), so
+    the scripted sidecar below mirrors what the real engine does through its
+    broker client: staging a confirmation card, executing the confirmed
+    `create_routine`, listing routines and triggering `run_routine_now`.
+    """
+
+    use_rust_mock = True
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.rust_engine_source = RUST_ENGINE_PATH.read_text(encoding="utf-8")
+        cls.rust_guidelines_source = RUST_GUIDELINES_PATH.read_text(encoding="utf-8")
 
     def _count_routines(self) -> int:
         row = self.sqlite_one("SELECT COUNT(*) FROM hubbot_routines")
         return int(row[0])
 
-    def _tool_contents(self, mock: MockLLMServer, index: int = -1) -> str:
-        body = mock.requests[index]
-        return " ".join(
-            str(message.get("content") or "")
-            for message in (body.get("messages") or [])
-            if message.get("role") == "tool"
-        )
+    def _turn_bodies(self) -> list[dict[str, Any]]:
+        return [request["body"] for request in self.rust.received("POST", "/internal/turn")]
 
     def test_chat_creates_requires_confirmation_then_lists_and_runs(self) -> None:
         human = self.create_peer("Owner", "human")
         self.create_peer("HackBot")
-        mock = MockLLMServer(
-            responses=[
-                _openai_tool_call(
-                    "call_create",
-                    "create_routine",
-                    {
-                        "title": "해커톤 진행 감시",
-                        "prompt": "매일 오전 9시에 해커톤 진행 상황을 점검하고 새 목표를 확인해줘",
-                        "schedule_kind": "daily",
-                        "time_of_day": "09:00",
-                        "notify_policy": "changes_only",
-                    },
-                ),
-            ]
-        )
-        self.use_mock_llm(mock, confirm_before_action=True)
+        mock = MockLLMServer(responses=[_openai_text("bun engine must not run")])
+        self.use_mock_llm(mock)
+        self.rust.broker_base = self.base
+
+        # Turn 1: the engine stages the create_routine tool behind a
+        # confirmation card instead of executing it immediately.
+        self.rust.turn_responses = [
+            {
+                "ok": True,
+                "text": "🔎 실행 전 확인이 필요합니다.\n루틴 생성: 해커톤 진행 감시 (매일 09:00)\n\n[선택지]\n✅ 확인 · 바로 실행\n❌ 취소",
+                "staged": True,
+                "action_id": "act-create-routine-1",
+            }
+        ]
 
         reply = self.ask_hubbot(human, "루틴으로 해커톤 진행 상황 매일 오전 9시에 감시해줘")
         self.assertIn("실행 전 확인", reply["text"])
         self.assertIn("루틴 생성", reply["text"])
         self.assertEqual(self._count_routines(), 0, "routine was created without confirmation")
 
-        # Confirm the staged action → a real row is created.
+        # The broker proxied the chat turn to the sidecar with the full
+        # /internal/turn contract (sender, mode, config, history).
+        turn_bodies = self._turn_bodies()
+        self.assertEqual(len(turn_bodies), 1, turn_bodies)
+        first_turn = turn_bodies[0]
+        self.assertEqual(first_turn["sender_id"], human)
+        self.assertIn("감시해줘", first_turn["text"])
+        self.assertEqual(first_turn["mode"], "autonomous")
+        self.assertEqual(first_turn["config"]["provider"], "openai")
+        self.assertEqual(first_turn["config"]["base_url"], mock.base_url)
+        self.assertIsInstance(first_turn["history"], list)
+
+        # Turn 2: the engine executes the confirmed action by creating the
+        # routine through the broker's REST surface, exactly like its broker
+        # client does in production.
+        def confirmed_turn(_body: dict[str, Any]) -> dict[str, Any]:
+            created = self.rust.broker_request(
+                "POST",
+                "/api/hubbot/routines",
+                {
+                    "title": "해커톤 진행 감시",
+                    "prompt": "매일 오전 9시에 해커톤 진행 상황을 점검하고 새 목표를 확인해줘",
+                    "schedule_kind": "daily",
+                    "time_of_day": "09:00",
+                    "notify_policy": "changes_only",
+                },
+            )
+            return {"ok": True, "text": f"루틴 #{created['routine']['id']}을(를) 생성했습니다."}
+
+        self.rust.turn_responses = [confirmed_turn]
+
         confirmed = self.ask_hubbot(human, "확인")
         self.assertIn("루틴 #", confirmed["text"])
         self.assertEqual(self._count_routines(), 1)
@@ -1307,26 +1632,43 @@ class RoutineChatToolsTests(HubBotRoutinesTestCase):
         self.assertEqual(row[1], "daily")
         self.assertEqual(row[2], "09:00")
 
-        # list_routines via chat reaches the store.
-        mock.responses.extend(
-            [
-                _openai_tool_call("call_list", "list_routines", {}),
-                _openai_text("현재 루틴: 해커톤 진행 감시 (매일 09:00)"),
-            ]
-        )
+        # Turn 3: list_routines via chat reaches the store through the engine.
+        def list_turn(_body: dict[str, Any]) -> dict[str, Any]:
+            listed = self.rust.broker_request("GET", "/api/hubbot/routines")
+            titles = " ".join(entry["title"] for entry in listed["routines"])
+            return {"ok": True, "text": f"현재 루틴: {titles}"}
+
+        self.rust.turn_responses = [list_turn]
+
         listed = self.ask_hubbot(human, "루틴 목록 보여줘")
         self.assertIn("해커톤 진행 감시", listed["text"])
-        self.assertIn("해커톤 진행 감시", self._tool_contents(mock))
 
-        # run_routine_now via chat executes the routine immediately.
+        # Turn 4: run_routine_now executes the routine immediately — the engine
+        # triggers the manual run (which comes back to this same mock sidecar's
+        # /internal/routine-run), posts the report and reports persistence.
         routine_id = int(self.sqlite_one("SELECT id FROM hubbot_routines")[0])
-        mock.responses.extend(
-            [
-                _openai_tool_call("call_run", "run_routine_now", {"routine_id": routine_id}),
-                _openai_text("루틴 점검 결과: 진행률 62%"),
-                _openai_text("루틴을 지금 실행했습니다."),
-            ]
-        )
+
+        def run_turn(_body: dict[str, Any]) -> dict[str, Any]:
+            run = self.rust.broker_request("POST", f"/api/hubbot/routines/{routine_id}/run", {})
+            self.assertEqual(run["run"]["status"], "ok", run)
+            self.rust.post_hubbot_message(
+                to_id="",
+                room_id="direct:hubbot",
+                text=f"⏰ **[루틴 · 해커톤 진행 감시]**\n루틴 점검 결과: 진행률 62%",
+            )
+            return {"ok": True, "text": "루틴을 지금 실행했습니다."}
+
+        self.rust.routine_payload = {
+            "ok": True,
+            "started": True,
+            "posted": True,
+            "status": "ok",
+            "notified": True,
+            "actions": ["list_bot_schedules"],
+            "summary": "루틴 점검 결과: 진행률 62%",
+        }
+        self.rust.turn_responses = [run_turn]
+
         executed = self.ask_hubbot(human, "루틴 지금 실행해줘")
         self.assertIn("실행했습니다", executed["text"])
         after = self.sqlite_one("SELECT run_count, last_status FROM hubbot_routines WHERE id = ?", (routine_id,))
@@ -1336,6 +1678,20 @@ class RoutineChatToolsTests(HubBotRoutinesTestCase):
         self.assertEqual(len(reports), 1, reports)
         self.assertIn("[루틴 · 해커톤 진행 감시]", reports[0]["text"])
         self.assertIn("62%", reports[0]["text"])
+
+        # Rust-only runtime: the removed TS engine never called the LLM, and
+        # every chat turn went through the sidecar proxy.
+        self.assertEqual(mock.requests, [])
+        self.assertEqual(len(self._turn_bodies()), 4)
+
+        # Rust SSOT: the confirmation gate itself is engine policy —
+        # `decide_approval` emits the confirmation card and the guidelines
+        # forbid hand-writing it.
+        self.assertIn("실행 전 확인이 필요합니다", self.rust_engine_source)
+        self.assertIn(
+            "확인 카드는 반드시 실제 도구를 호출하면 시스템이 자동으로 만든다",
+            self.rust_guidelines_source,
+        )
 
 
 class RoutineSourceContractsTests(unittest.TestCase):
