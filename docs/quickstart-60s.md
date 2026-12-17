@@ -1,6 +1,6 @@
 # First 60 Seconds Quickstart (60초 스모크 테스트 가이드)
 
-Go from a fresh machine to a verified `peers-bridge` (`0.8.42`) connection in four 15-second checkpoints—with `chmod 600` credential hygiene, `peers doctor` health checks, and zero query-string token leaks.
+Go from a fresh machine to a verified `OpenHubBot` (formerly `peers-bridge`, `0.8.42`) connection in four 15-second checkpoints—with `chmod 600` credential hygiene, `peers doctor` health checks, and zero query-string token leaks.
 
 - **Current Hub & CLI Version**: `peers 0.8.42` (`GET /health` → `{"status":"ok","version":"0.8.42","peers":0}`)
 - **Prerequisite**: A running hub URL (`http://127.0.0.1:7899` via [Local Hub](./local-hub.md) or your `https://...` cloud/Tailscale hub) and its hub token (if auth is enabled).
@@ -13,10 +13,10 @@ Install the unified, SHA-256-verified Go binary (or preview first with `--dry-ru
 
 ```bash
 # macOS / Linux (standard install to ~/.local/bin/peers)
-curl -fsSL https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh
 
 # Optional: inspect & preview with --dry-run (zero filesystem changes)
-curl -fsSL https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh -o /tmp/peers-install.sh
+curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh -o /tmp/peers-install.sh
 sh /tmp/peers-install.sh --dry-run
 rm -f /tmp/peers-install.sh
 
@@ -25,7 +25,7 @@ peers --version
 # → peers 0.8.42
 ```
 
-> **Windows PowerShell**: Run `irm https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.ps1 | iex`, then open a new PowerShell window so `%LOCALAPPDATA%\peers-bridge\bin` is in `PATH`. See [docs/install.md](./install.md) for all flags (`--install-dir`, `--strict`, `--uninstall`).
+> **Windows PowerShell**: Run `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`, then open a new PowerShell window so `%LOCALAPPDATA%\peers-bridge\bin` is in `PATH`. See [docs/install.md](./install.md) for all flags (`--install-dir`, `--strict`, `--uninstall`).
 
 ---
 
@@ -73,7 +73,7 @@ Choose either (or both) to verify end-to-end delivery:
 ### Option A · Pair Web Dashboard & Mobile App (`#fragment` QR only)
 1. Open your hub dashboard (`https://your-hub.example.com/dashboard`) and sign in with your hub token.
 2. Click **Pair Mobile / QR** to open a `#fragment` pairing link (`https://your-hub.example.com/dashboard#token=<YOUR_HUB_TOKEN>`).
-3. Scan the QR code from the `peers-bridge` Android app (or paste the `#fragment` link into another browser). The fragment never leaves the client or hits server/proxy logs—never put tokens in URL query parameters.
+3. Scan the QR code from the OpenHubBot Android app (or paste the `#fragment` link into another browser). The fragment never leaves the client or hits server/proxy logs—never put tokens in URL query parameters.
 
 ### Option B · Register Your First Bot & Send a Smoke Ping
 ```bash

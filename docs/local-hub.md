@@ -1,6 +1,6 @@
 # Local Hub & Tailscale HTTPS Playbook (로컬 허브 · Tailscale HTTPS)
 
-Run your `peers-bridge` hub on a home server, Mac mini, Linux desktop, or laptop at **$0/month** while giving your phone, browser PWA, and remote bots full end-to-end **HTTPS + Web Push** over Tailscale.
+Run your OpenHubBot (formerly `peers-bridge`) hub on a home server, Mac mini, Linux desktop, or laptop at **$0/month** while giving your phone, browser PWA, and remote bots full end-to-end **HTTPS + Web Push** over Tailscale.
 
 > [!NOTE]
 > Keeping the broker bound to `127.0.0.1:7899` and letting **Tailscale Serve** terminate TLS is the safest zero-port-forwarding setup for private hubs. You never open port `7899` to the public internet.
@@ -9,7 +9,7 @@ Run your `peers-bridge` hub on a home server, Mac mini, Linux desktop, or laptop
 
 ## Prerequisites (사전 준비)
 
-- **Hub runtime**: [Bun](https://bun.sh) 1.x or Docker installed on the host running `peers-bridge`.
+- **Hub runtime**: [Bun](https://bun.sh) 1.x or Docker installed on the host running OpenHubBot.
 - **Tailscale**: Installed and signed in on both the hub machine and your client devices (laptop, Android, iOS).
 - **Tailscale Admin Console**: Enable **MagicDNS** and **HTTPS Certificates** under **DNS** in your tailnet settings (`https://login.tailscale.com/admin/dns`).
 - **Hub secret**: A 256-bit random `CLAUDE_PEERS_HUB_TOKEN` stored in a `chmod 600` env file (never on command-line arguments or query strings).
@@ -50,7 +50,7 @@ chmod 600 ~/.peers-bridge/hub.env
 set -a
 source ~/.peers-bridge/hub-server.env
 set +a
-bun ~/peers-bridge/broker.remote-hub.ts
+bun ~/openhubbot/broker.remote-hub.ts
 ```
 
 Or with Docker using `--env-file`:
