@@ -336,6 +336,19 @@ class BotInspectorStaticTests(unittest.TestCase):
         self.assertIn("트레이스", self.trace_js)
         self.assertIn("kt-trace-steps", self.trace_css)
 
+    def test_trace_bar_absolute_scoped_to_waterfall_track(self) -> None:
+        # Regression: the waterfall Gantt bar rules must be scoped to
+        # `.kt-trace-track > .kt-trace-bar` so `position:absolute` never leaks
+        # into the inline chat message trace pill (`.kt-trace-bar`).
+        css = self.trace_css
+        self.assertIn(".kt-trace-track > .kt-trace-bar{position:absolute;top:1px;bottom:1px", css)
+        # No unscoped `.kt-trace-bar` rule may set position:absolute.
+        unscoped = re.findall(r"(?m)^\s*\.kt-trace-bar\{[^}]*\}", css)
+        self.assertTrue(unscoped, "expected an inline `.kt-trace-bar` rule")
+        for rule in unscoped:
+            self.assertNotIn("position:absolute", rule, f"unscoped rule leaks absolute positioning: {rule}")
+        self.assertIn(".kt-trace-bar{position:static;display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0;margin:2px 0 4px}", css)
+
     def test_bot_panel_api_fetch_and_fail_soft_fallback(self) -> None:
         self.assertIn("'/api/peers/' + encodeURIComponent(text(peerId)) + '/inspector'", self.trace_js)
         self.assertIn("buildBotInspectorModel(peer.id, null)", self.trace_js)
