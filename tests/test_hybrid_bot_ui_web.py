@@ -275,6 +275,76 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertIn('.ktm-sidebar.is-mobile-rooms-open .ktm-room-info{align-items:flex-start;text-align:left}', css)
 
 
+class RoomListScrollPreservationTests(unittest.TestCase):
+    """Gate 1 (CEO feedback): #ktmRoomList scroll must survive periodic refreshes,
+    and re-renders must defer while the user is actively scrolling/touching."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+
+    def _sidebar_body(self) -> str:
+        start = self.js32.index("function renderMessengerSidebar(")
+        end = self.js32.index("\nfunction ", start + 10)
+        return self.js32[start:end]
+
+    def test_interaction_tracking_state_and_passive_listeners(self) -> None:
+        # Grace-window state, deferred flag and single debounced flush timer.
+        for token in (
+            "let ktmRoomListInteractingUntil = 0;",
+            "let ktmRoomListDeferredRender = false;",
+            "let ktmRoomListDeferredTimer = null;",
+            "function markKtmRoomListInteracting()",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.js32)
+        # All five interaction signals attach once, passively, on #ktmRoomList.
+        for ev in ("scroll", "touchstart", "touchmove", "pointerdown", "wheel"):
+            with self.subTest(event=ev):
+                self.assertIn(f"'{ev}'", self.js32)
+        self.assertIn("addEventListener(type, markKtmRoomListInteracting, { passive: true });", self.js32)
+        self.assertIn("roomListEl.dataset.scrollGuard", self.js32)
+        # The debounced flush re-renders once interaction settles.
+        self.assertIn("renderMessengerSidebar({ force: true });", self.js32)
+
+    def test_active_scroll_defers_non_forced_room_list_render(self) -> None:
+        body = self._sidebar_body()
+        # Non-forced renders during the grace window return early, without
+        # touching #ktmRoomList DOM (chat transcript refresh keeps running).
+        self.assertIn("if (!(opts && opts.force) && Date.now() < ktmRoomListInteractingUntil)", body)
+        self.assertIn("ktmRoomListDeferredRender = true;", body)
+        # The early return happens before any replaceChildren on the list.
+        guard = body.index("Date.now() < ktmRoomListInteractingUntil")
+        replace = body.index("list.replaceChildren();")
+        self.assertLess(guard, replace)
+
+    def test_scroll_position_preserved_across_rebuild(self) -> None:
+        body = self._sidebar_body()
+        # scrollTop/scrollLeft captured BEFORE replaceChildren...
+        capture = body.index("const prevScrollTop = list.scrollTop, prevScrollLeft = list.scrollLeft;")
+        replace = body.index("list.replaceChildren();")
+        self.assertLess(capture, replace)
+        # ...and restored immediately after the rebuild, plus once more next frame
+        # while the user is not scrolling.
+        restore = body.index("list.scrollTop = prevScrollTop;", replace)
+        self.assertLess(replace, restore)
+        self.assertIn("list.scrollLeft = prevScrollLeft;", body)
+        self.assertIn("requestAnimationFrame(() => {", body)
+        self.assertIn("if (Date.now() >= ktmRoomListInteractingUntil) {", body)
+
+    def test_explicit_user_actions_force_render(self) -> None:
+        # Room selection drives a forced sidebar render (and main render stays intact).
+        self.assertIn("renderMessengerRooms({ force: true });", self.js30)
+        self.assertIn("renderMessengerMain(true);", self.js30)
+        # Sidebar filter clicks / search input pass force through the wrapper.
+        self.assertIn("function renderMessengerRooms(opts)", self.js32)
+        # Built dashboard.html carries the guard too (no stale bundle).
+        self.assertIn("markKtmRoomListInteracting", self.html)
+        self.assertIn("let ktmRoomListInteractingUntil = 0;", self.html)
+
+
 class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
     """Gate 1 (CEO Samsung Browser feedback): sleek SVG voice-play button and
     hidden default quick-reaction emoji row."""
