@@ -31,7 +31,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboard.html"
 SKILLS_PATH = ROOT / "hubbot_skills.ts"
-ENGINE_PATH = ROOT / "hubbot_engine.ts"
+ENGINE_PATH = ROOT / "services/hubbot-rust/crates/hubbot-rig/src/guidelines.rs"
 
 CV_START = "// --- Chat visual card: sanitized SVG · chart · Mermaid renderer (start) ---"
 CV_END = "// --- Chat visual card: sanitized SVG · chart · Mermaid renderer (end) ---"
@@ -48,7 +48,7 @@ EXPECTED_EXEC_PROMPT = (
 )
 
 ENGINE_CHAT_VISUAL_LINE = "현황·진행률·비교·일정·아키텍처·흐름을 보고할 때는 텍스트만 길게 나열하지 말고"
-ENGINE_VOICE_VISUAL_BAN = "음성 통화 중에는 ```chart·```mermaid·```svg 시각 블록도 절대 쓰지 마세요"
+ENGINE_VOICE_VISUAL_BAN = "```chart·```mermaid·```svg 시각 블록을 절대 사용하지 마세요."
 
 XSS_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100">'

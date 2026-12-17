@@ -2201,7 +2201,7 @@ class HostVsAgentBotTests(HubBotOpsTestCase):
     def _bun(self) -> dict[str, Any]:
         script = HOST_VS_AGENT_SCRIPT.format(
             ops_path=json.dumps(str(OPS_PATH)),
-            engine_path=json.dumps(str(REPO_ROOT / "hubbot_engine.ts")),
+            engine_path=json.dumps(str(REPO_ROOT / "hubbot_shared.ts")),
         )
         return _run_bun_script(script)
 

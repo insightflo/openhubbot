@@ -58,7 +58,6 @@ import {
 } from "./hubbot_auth";
 import {
   HubBotEngine,
-  buildHubBotBackgroundWatchdogPrompt,
   type HubBotHost,
 } from "./hubbot_engine";
 import {
@@ -67,6 +66,7 @@ import {
   HUBBOT_NAME,
   HUBBOT_ROOM_ID,
   buildDefaultOperatingGuidelinesPrompt,
+  buildHubBotBackgroundWatchdogPrompt,
   buildHubBotSnapshot,
   buildHubBotWelcomeMessage,
   classifyHubBotPeerCategory,
