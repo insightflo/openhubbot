@@ -3565,6 +3565,10 @@ class DemoHubApiClient extends HubApiClient {
         sentAt: sentAt,
         delivered: false,
         roomId: roomId,
+        // Demo flavor: newer hubs attach a run trace (KPI totals + waterfall
+        // spans) to bot replies — mirror that so Demo Mode exercises the
+        // message-bubble trace strip and trace waterfall sheet.
+        trace: _demoTraceFor(latestBot.label),
       );
       _messages.add(reply);
       _emitEvent(_buildMessageEvent(reply));
@@ -4429,6 +4433,306 @@ class DemoHubApiClient extends HubApiClient {
       counts: counts,
       themes: List<String>.unmodifiable(themes),
     );
+  }
+
+  /// Builds a Muse-style demo work item (steps + optional trace) so the
+  /// Bot Inspector sheet exercises the full step/trace UI in Demo Mode.
+  Map<String, dynamic> _demoWorkItem({
+    required String id,
+    required String kind,
+    required String title,
+    required String status,
+    required String summary,
+    required String updatedAt,
+    String createdAt = '',
+    String roomId = '',
+    List<Map<String, dynamic>> steps = const [],
+    Map<String, dynamic>? trace,
+  }) => <String, dynamic>{
+    'id': id,
+    'kind': kind,
+    'title': title,
+    'status': status,
+    'summary': summary,
+    'room_id': roomId,
+    'created_at': createdAt,
+    'updated_at': updatedAt,
+    'steps': steps,
+    'trace': ?trace,
+  };
+
+  /// Derives a compact vertical-step checklist for a demo task from its
+  /// update history: creation is always done, the latest progress entry is
+  /// active while the task is running, and remaining work stays pending.
+  List<Map<String, dynamic>> _demoTaskSteps(TaskItem task) {
+    final steps = <Map<String, dynamic>>[
+      {
+        'name': _t('요청 접수', 'Request received'),
+        'status': 'done',
+        'at': task.createdAt,
+      },
+    ];
+    final progress = task.updates
+        .where((u) => u.kind != 'created')
+        .toList(growable: false);
+    for (var i = 0; i < progress.length; i++) {
+      final u = progress[i];
+      final isLast = i == progress.length - 1;
+      steps.add(<String, dynamic>{
+        'name': u.text,
+        'status': task.status == 'done'
+            ? 'done'
+            : (isLast && task.status == 'in_progress' ? 'active' : 'done'),
+        'at': u.at,
+      });
+    }
+    steps.add(<String, dynamic>{
+      'name': task.status == 'review'
+          ? _t('검토 요청 대기', 'Awaiting review')
+          : _t('결과 정리 및 보고', 'Wrap up & report'),
+      'status': task.status == 'done' ? 'done' : 'pending',
+    });
+    return steps;
+  }
+
+  /// Derives the step checklist for a demo schedule from its status.
+  List<Map<String, dynamic>> _demoScheduleSteps(BotScheduleItem s) {
+    final done = s.status == 'done';
+    return <Map<String, dynamic>>[
+      {
+        'name': _t('예약 등록', 'Scheduled'),
+        'status': 'done',
+        'at': s.createdAt,
+      },
+      {
+        'name': s.status == 'hold'
+            ? _t('보류 중', 'On hold')
+            : s.status == 'deferred'
+            ? _t('연기됨', 'Deferred')
+            : _t('작업 실행', 'Run work'),
+        'status': done
+            ? 'done'
+            : (s.status == 'pending' ? 'pending' : 'active'),
+        'at': s.updatedAt,
+      },
+      {
+        'name': _t('결과 보고', 'Report results'),
+        'status': done ? 'done' : 'pending',
+        'at': done ? s.updatedAt : null,
+      },
+    ];
+  }
+
+  /// Demo trace payload: KPI totals + proportional waterfall spans.
+  Map<String, dynamic> _demoTraceFor(String label) => <String, dynamic>{
+    'duration_ms': 8450,
+    'cost': 0.0427,
+    'tokens': 12840,
+    'cached_tokens': 5120,
+    'llm_calls': 3,
+    'tool_calls': 5,
+    'errors': 0,
+    'steps': <Map<String, dynamic>>[
+      {'name': _t('계획 수립', 'Plan'), 'status': 'done'},
+      {'name': _t('자료 수집', 'Gather context'), 'status': 'done'},
+      {'name': '$label ${_t('실행', 'run')}', 'status': 'done'},
+      {'name': _t('결과 정리', 'Summarize'), 'status': 'done'},
+    ],
+    'spans': <Map<String, dynamic>>[
+      {
+        'id': 'span-plan',
+        'name': _t('계획 수립', 'Plan'),
+        'start_ms': 0,
+        'duration_ms': 620,
+        'detail': _t('작업 범위와 선행 조건을 정리했습니다.', 'Scoped the task and preconditions.'),
+      },
+      {
+        'id': 'span-context',
+        'name': _t('자료 수집', 'Gather context'),
+        'start_ms': 620,
+        'duration_ms': 2150,
+        'detail': _t('대화 맥락과 파일 3건을 읽었습니다.', 'Read conversation context and 3 files.'),
+      },
+      {
+        'id': 'span-llm',
+        'name': _t('LLM 추론', 'LLM reasoning'),
+        'start_ms': 2770,
+        'duration_ms': 4310,
+        'detail': _t('3회 호출 · 입력 7.7k / 출력 1.1k 토큰', '3 calls · 7.7k input / 1.1k output tokens'),
+      },
+      {
+        'id': 'span-tools',
+        'name': _t('도구 실행', 'Tool calls'),
+        'start_ms': 7080,
+        'duration_ms': 980,
+        'detail': _t('5건 실행 · 전부 성공', '5 calls · all succeeded'),
+      },
+      {
+        'id': 'span-report',
+        'name': _t('결과 정리', 'Summarize'),
+        'start_ms': 8060,
+        'duration_ms': 390,
+        'detail': _t('요약 메시지를 작성해 전송했습니다.', 'Composed and sent the summary message.'),
+      },
+    ],
+  };
+
+  @override
+  Future<Map<String, dynamic>> fetchBotInspector(String botId) async {
+    final id = botId.trim();
+    final peer = _peerById(id);
+    if (peer == null) {
+      throw HubApiException('peer not found: $id', statusCode: 404);
+    }
+
+    final now = DateTime.now();
+    final todayStart = DateTime(now.year, now.month, now.day);
+    final yesterdayStart = todayStart.subtract(const Duration(days: 1));
+
+    DateTime? localDate(String iso) => DateTime.tryParse(iso)?.toLocal();
+
+    final schedules =
+        _botSchedules.where((s) => s.botId == id).toList()
+          ..sort((a, b) => a.scheduledAt.compareTo(b.scheduledAt));
+
+    final tasks = _tasks.where((t) => t.assignees.contains(id)).toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+
+    final today = <Map<String, dynamic>>[];
+    final yesterday = <Map<String, dynamic>>[];
+    final earlier = <Map<String, dynamic>>[];
+
+    for (final task in tasks) {
+      final stamp =
+          localDate(task.updatedAt) ??
+          localDate(task.createdAt) ??
+          now;
+      final item = _demoWorkItem(
+        id: 'task-${task.id}',
+        kind: 'task',
+        title: task.title,
+        status: task.status,
+        summary: task.latestUpdate.trim().isNotEmpty
+            ? task.latestUpdate
+            : task.description,
+        createdAt: task.createdAt,
+        updatedAt: task.updatedAt,
+        roomId: task.roomId ?? '',
+        steps: _demoTaskSteps(task),
+        trace: task.status == 'in_progress' ? _demoTraceFor(task.title) : null,
+      );
+      if (!stamp.isBefore(todayStart)) {
+        today.add(item);
+      } else if (!stamp.isBefore(yesterdayStart)) {
+        yesterday.add(item);
+      } else {
+        earlier.add(item);
+      }
+    }
+
+    for (final schedule in schedules) {
+      final stamp =
+          localDate(schedule.updatedAt) ??
+          localDate(schedule.scheduledAt) ??
+          now;
+      final item = _demoWorkItem(
+        id: 'schedule-${schedule.id}',
+        kind: 'schedule',
+        title: schedule.title,
+        status: schedule.status,
+        summary: schedule.why,
+        createdAt: schedule.createdAt,
+        updatedAt: schedule.updatedAt,
+        roomId: schedule.roomId ?? '',
+        steps: _demoScheduleSteps(schedule),
+        trace: schedule.status == 'done' ? _demoTraceFor(schedule.title) : null,
+      );
+      if (!stamp.isBefore(todayStart)) {
+        today.add(item);
+      } else if (!stamp.isBefore(yesterdayStart)) {
+        yesterday.add(item);
+      } else {
+        earlier.add(item);
+      }
+    }
+
+    // Demo flavor: keep the yesterday lane non-empty so the grouped UI
+    // always shows the full 오늘/어제/이전 structure in Demo Mode.
+    if (yesterday.isEmpty && (today.isNotEmpty || earlier.isNotEmpty)) {
+      yesterday.add(
+        _demoWorkItem(
+          id: 'demo-yesterday-1',
+          kind: 'task',
+          title: _t('주간 현황 브리핑 초안 작성', 'Draft weekly status briefing'),
+          status: 'done',
+          summary: _t(
+            '회의 전 공유할 주간 요약을 정리해 두었습니다.',
+            'Prepared the weekly summary to share before the meeting.',
+          ),
+          createdAt: _isoOffset(const Duration(days: 1, hours: -6)),
+          updatedAt: _isoOffset(const Duration(days: 1, hours: -2)),
+          roomId: 'direct:$id',
+          steps: <Map<String, dynamic>>[
+            {'name': _t('요청 접수', 'Request received'), 'status': 'done'},
+            {'name': _t('자료 수집', 'Gather context'), 'status': 'done'},
+            {'name': _t('초안 작성', 'Draft write-up'), 'status': 'done'},
+            {'name': _t('검토 후 전달', 'Review & deliver'), 'status': 'done'},
+          ],
+          trace: _demoTraceFor(_t('주간 브리핑', 'Weekly briefing')),
+        ),
+      );
+    }
+
+    final approvals =
+        _approvals
+            .where((a) => a.requesterId == id)
+            .map((a) => a.toJson())
+            .toList(growable: false);
+
+    return <String, dynamic>{
+      'ok': true,
+      'peer': <String, dynamic>{
+        'id': peer.id,
+        'alias': peer.alias ?? '',
+        'display_name': peer.displayName ?? '',
+        'role': peer.role ?? '',
+        'kind': peer.kind ?? '',
+        'status': peer.status,
+        'activity': peer.activity,
+        'activity_detail': peer.activityDetail,
+        'summary': peer.summary,
+        'last_seen': peer.lastSeen ?? '',
+        'avatar_character': peer.avatarCharacter,
+        'avatar_shape': peer.avatarShape,
+        'avatar_color': peer.avatarColor,
+      },
+      'scheduled_count': schedules.length,
+      'schedules': <Map<String, dynamic>>[
+        for (final s in schedules) s.toJson(),
+      ],
+      'work_groups': <String, dynamic>{
+        'today': today,
+        'yesterday': yesterday,
+        'earlier': earlier,
+      },
+      'approvals': approvals,
+      'shared_states': <Map<String, dynamic>>[
+        {
+          'key': 'release_mode',
+          'value': _t('카나리 (10%)', 'Canary (10%)'),
+          'room_id': 'grp:launch',
+          'updated_by': 'builder',
+          'updated_at': _isoOffset(const Duration(minutes: -30)),
+        },
+        {
+          'key': _t('대기 중 결정', 'Pending decision'),
+          'value': _t('스토어 스크린샷 = 다크 테마', 'Store screenshots = dark theme'),
+          'room_id': 'direct:builder',
+          'updated_by': 'me',
+          'updated_at': _isoOffset(const Duration(minutes: -12)),
+        },
+      ],
+    };
   }
 
   @override

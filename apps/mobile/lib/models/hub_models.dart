@@ -853,6 +853,7 @@ class ChatMessage {
     this.replyToAlias,
     this.replyToText,
     this.attachments = const [],
+    this.trace,
   });
 
   final int id;
@@ -874,6 +875,11 @@ class ChatMessage {
   final String? replyToAlias;
   final String? replyToText;
   final List<MessageAttachment> attachments;
+
+  /// Optional agent run trace attached to a bot reply by newer hubs
+  /// (KPI totals + step/spans waterfall). Backwards compatible: absent or
+  /// non-map payloads parse to `null` so older hubs keep rendering as-is.
+  final Map<String, dynamic>? trace;
 
   String get senderLabel {
     final dn = fromDisplayName?.trim() ?? '';
@@ -908,6 +914,7 @@ class ChatMessage {
     replyToAlias: replyToAlias,
     replyToText: replyToText,
     attachments: attachments,
+    trace: trace,
   );
 
   factory ChatMessage.fromJson(Map<String, dynamic> json) {
@@ -919,6 +926,13 @@ class ChatMessage {
           atts.add(MessageAttachment.fromJson(item));
         }
       }
+    }
+    // Defensive parse: only a real Map survives, cloned into a plain
+    // Map<String, dynamic> so callers can never mutate the decoded literal.
+    final rawTrace = json['trace'];
+    Map<String, dynamic>? trace;
+    if (rawTrace is Map) {
+      trace = Map<String, dynamic>.from(rawTrace);
     }
     final deliveredAt = json['delivered_at']?.toString();
     final rawDelivered = json['delivered'];
@@ -947,6 +961,7 @@ class ChatMessage {
       replyToAlias: json['reply_to_alias']?.toString(),
       replyToText: json['reply_to_text']?.toString(),
       attachments: atts,
+      trace: trace,
     );
   }
 }

@@ -41,6 +41,7 @@ part 'chat_room/chat_room_rich_cards.dart';
 part 'chat_room/chat_room_prefs_and_tools.dart';
 part 'chat_room/chat_room_attachments_and_send.dart';
 part 'chat_room/chat_room_banners_and_chrome.dart';
+part 'chat_room/chat_room_inspector_sheet.dart';
 part 'chat_room/chat_room_timeline.dart';
 
 typedef PendingAttachmentPicker = Future<List<PendingAttachment>> Function();
@@ -458,6 +459,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   bool _roomGoalDismissed = false;
 
   final Set<int> _expandedLongMsgIds = {};
+
+  /// Muse-style trace strip: message ids whose compact trace summary is
+  /// expanded above the bubble (toggled via `msg-trace-toggle-*`).
+  final Set<int> _expandedTraceMsgIds = <int>{};
   Map<int, List<String>> _msgReactions = {};
   String _loadedReactionsStorageKey = '';
   int _reactionsLoadSeq = 0;
@@ -2264,6 +2269,11 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         ? const BoxConstraints(minWidth: 36, minHeight: 36)
         : null;
 
+    // Muse-style Bot Inspector trigger: tapping the bot's title block (NOT
+    // the avatar — `BotAvatarWidget.onTap` stays owned by the avatar picker)
+    // opens the inspector sheet.
+    final canOpenBotInspector = directPeer != null && !directPeer.isHuman;
+
     return PopScope(
       canPop: !_isSelectionMode,
       onPopInvokedWithResult: (didPop, _) {
@@ -2351,10 +2361,34 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               const SizedBox(width: 4),
             ],
             Expanded(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
+              child: Semantics(
+                button: canOpenBotInspector,
+                label: canOpenBotInspector
+                    ? s.t(
+                        '${directPeer.label} 작업·예약 패널 열기',
+                        'Open ${directPeer.label} Bot Inspector',
+                      )
+                    : null,
+                child: InkWell(
+                  // H2: 360px guardrail — the InkWell adds ZERO horizontal
+                  // padding so `chat-appbar-room-title` keeps its full
+                  // Expanded width (>=135dp on 360px phones), while
+                  // ConstrainedBox(minHeight: 48) upgrades the whole title
+                  // block into a >=48dp tall strict tap target.
+                  key: canOpenBotInspector
+                      ? const ValueKey('chat-appbar-bot-inspector-trigger')
+                      : null,
+                  onTap: canOpenBotInspector
+                      ? () => unawaited(
+                          _openBotInspectorSheet(directPeer.id),
+                        )
+                      : null,
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                   Row(
                     children: [
                       // H2: the green status dot is redundant on phones — the
@@ -2526,7 +2560,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                         color: subtitleColor,
                       ),
                     ),
-                ],
+                      ],
+                    ),
+                  ),
+                ),
               ),
             ),
           ],
@@ -2711,6 +2748,22 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
               onPressed: () => _toggleNotifyMute(s, directPeer),
             ),
+          // Muse-style Bot Inspector: wide viewports keep a dedicated 48dp
+          // icon button; phones (<600dp) intentionally route through the
+          // tappable title block + `⋯` menu instead (zero AppBar tap debt).
+          if (!isHubBot && !isNarrow && canOpenBotInspector)
+            IconButton(
+              key: const ValueKey('chat-bot-inspector-btn'),
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              style: IconButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              tooltip: s.t('작업·예약 패널', 'Bot Inspector'),
+              icon: const Icon(Icons.assignment_outlined, size: 20),
+              onPressed: () =>
+                  unawaited(_openBotInspectorSheet(directPeer.id)),
+            ),
           if (!isHubBot && directPeer != null)
             IconButton(
               key: const ValueKey('chat-voice-call-btn'),
@@ -2885,6 +2938,10 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           directPeer,
                         ),
                       );
+                    }
+                  case 'bot_inspector':
+                    if (directPeer != null && !directPeer.isHuman) {
+                      unawaited(_openBotInspectorSheet(directPeer.id));
                     }
                   case 'mute':
                     if (directPeer != null) {
@@ -3275,6 +3332,19 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                           icon: KubaiIconName.palette,
                           color: accentColor,
                           label: s.t('아바타 꾸미기', 'Customize Avatar'),
+                        ),
+                      ),
+                    if (!directPeer.isHuman)
+                      PopupMenuItem(
+                        key: const ValueKey('chat-room-bot-inspector-item'),
+                        value: 'bot_inspector',
+                        child: KubaiPopupMenuRow(
+                          icon: KubaiIconName.board,
+                          color: accentColor,
+                          label: s.t(
+                            '작업·예약 패널 (Bot Inspector)',
+                            'Bot Inspector',
+                          ),
                         ),
                       ),
                     PopupMenuItem(

@@ -79,6 +79,8 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     final isSelected = _isSelectionMode && _selectedMsgIds.contains(m.id);
 
     final senderName = widget.controller.senderLabelFor(m);
+    final senderIsHuman =
+        widget.controller.peerById(m.fromId)?.isHuman ?? false;
     final botToBotSuffix =
         (!isMine &&
             isGroup &&
@@ -797,6 +799,19 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                                   : const Color(0xFF0D5C55),
                             ),
                           ),
+                        ),
+                      // Muse-style collapsible trace strip: bot replies that
+                      // carry `message.trace` render a compact `N단계 · X초`
+                      // toggle + `트레이스` button right above the bubble.
+                      // Gated strictly on non-own, non-human senders with a
+                      // trace map (hubs only attach traces to bot runs).
+                      if (!isMine && !senderIsHuman && m.trace != null)
+                        _buildMessageTraceStrip(
+                          context,
+                          m: m,
+                          s: s,
+                          isDark: isDark,
+                          alignRight: alignRight,
                         ),
                       Row(
                         mainAxisSize: MainAxisSize.min,
@@ -1861,6 +1876,141 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
         ],
       ),
     ),
+    );
+  }
+
+  /// Compact collapsible trace strip rendered above bot-message bubbles
+  /// when the message carries `trace`. Two pill buttons — `N단계 · X초 ⌄`
+  /// (toggle) and `트레이스` (waterfall sheet) — both >=48dp tap targets; the
+  /// `Wrap` layout keeps the strip overflow-free at 360px @1.3x and the
+  /// bubble below keeps its full Flexible width (>=150dp).
+  Widget _buildMessageTraceStrip(
+    BuildContext context, {
+    required ChatMessage m,
+    required AppStrings s,
+    required bool isDark,
+    required bool alignRight,
+  }) {
+    final trace = m.trace!;
+    final steps = _traceStepList(trace);
+    final durationMs = _traceNum(trace, ['duration_ms', 'duration']);
+    final expanded = _expandedTraceMsgIds.contains(m.id);
+    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final traceFg = isDark ? AppColors.docBlue : const Color(0xFF1D4ED8);
+    final pillBg = isDark ? AppColors.darkCard : AppColors.lightCard;
+    final pillBorder = isDark ? AppColors.darkBorder : AppColors.lightBorder;
+    final stepFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+
+    Widget pillButton({
+      required String keyId,
+      required String label,
+      required Color fg,
+      required VoidCallback onTap,
+    }) {
+      return Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: ValueKey(keyId),
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(999),
+          child: Container(
+            constraints: const BoxConstraints(minHeight: 48),
+            alignment: Alignment.center,
+            padding: const EdgeInsets.symmetric(horizontal: 12),
+            decoration: BoxDecoration(
+              color: pillBg,
+              borderRadius: BorderRadius.circular(999),
+              border: Border.all(color: pillBorder, width: 0.9),
+            ),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 11.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.1,
+                fontFeatures: const [FontFeature.tabularFigures()],
+                color: fg,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 4),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: alignRight
+            ? CrossAxisAlignment.end
+            : CrossAxisAlignment.start,
+        children: [
+          Wrap(
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              pillButton(
+                keyId: 'msg-trace-toggle-${m.id}',
+                label:
+                    '${steps.length}${s.t('단계', ' steps')} · ${_traceDurationLabel(durationMs, s)} ${expanded ? '⌃' : '⌄'}',
+                fg: accent,
+                onTap: () => _mutate(() {
+                  if (!_expandedTraceMsgIds.remove(m.id)) {
+                    _expandedTraceMsgIds.add(m.id);
+                  }
+                }),
+              ),
+              pillButton(
+                keyId: 'msg-trace-open-${m.id}',
+                label: s.t('트레이스', 'Trace'),
+                fg: traceFg,
+                onTap: () => unawaited(_openTraceWaterfallSheet(trace)),
+              ),
+            ],
+          ),
+          if (expanded) ...[
+            const SizedBox(height: 3),
+            for (var i = 0; i < steps.length; i++)
+              Padding(
+                key: ValueKey('msg-trace-step-${m.id}-$i'),
+                padding: const EdgeInsets.only(bottom: 2, left: 2, right: 2),
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Icon(
+                      _stepStatusIcon(
+                        (steps[i]['status'] ?? 'done').toString(),
+                      ),
+                      size: 13,
+                      color: _stepStatusColor(
+                        (steps[i]['status'] ?? 'done').toString(),
+                        isDark,
+                      ),
+                    ),
+                    const SizedBox(width: 5),
+                    Flexible(
+                      child: Text(
+                        (steps[i]['name'] ?? steps[i]['title'] ?? '')
+                            .toString(),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 10.5,
+                          fontWeight: FontWeight.w600,
+                          letterSpacing: -0.05,
+                          color: stepFg,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+          ],
+        ],
+      ),
     );
   }
 
