@@ -158,11 +158,50 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     final avatarSize = isCompact ? 28.0 : 36.0;
 
     final senderPeer = widget.controller.peerById(m.fromId);
+    // HubBot is a virtual resident (lives on controller.hubbot, not peers),
+    // so its messages have senderPeer == null and previously fell through to
+    // the generic monogram box. Detect them explicitly so they render the
+    // Concept A character avatar.
+    final hubbot = widget.controller.hubbot;
+    final cleanFromId = m.fromId.trim().toLowerCase();
+    final isHubBotMsg =
+        cleanFromId == 'hubbot' ||
+        m.fromId == 'direct:hubbot' ||
+        (senderPeer == null &&
+            (m.fromAlias == '허브봇' || m.fromAlias == 'HubBot'));
+    // HubBot's server-configured character; the built-in default ('spark')
+    // renders the Concept A character image, so only a non-default pick
+    // overrides it.
+    final hubbotAvatarChar = hubbot?.avatarId.trim().toLowerCase() ?? '';
+    final hubbotCustomCharacter =
+        (hubbotAvatarChar.isNotEmpty &&
+            hubbotAvatarChar != 'hubbot' &&
+            hubbotAvatarChar != 'spark')
+        ? hubbotAvatarChar
+        : null;
     Widget buildPeerAvatar() {
       return SizedBox(
         width: avatarSize,
         child: isFirstInGroup
-            ? (senderPeer != null && !senderPeer.isHuman
+            ? (isHubBotMsg
+                  ? BotAvatarWidget(
+                      key: ValueKey('msg-avatar-${m.id}'),
+                      peerId: 'hubbot',
+                      size: avatarSize,
+                      characterOverride: hubbotCustomCharacter,
+                      colorOverride: hubbot?.avatarColor,
+                      isOffline: hubbot?.online == false,
+                      slimeState: resolveBotSlimeState(
+                        status: hubbot?.online == false
+                            ? 'offline'
+                            : (hubbot?.status ?? 'online'),
+                        activity: hubbot?.activity,
+                        isBusy: hubbot?.isWorking ?? false,
+                      ),
+                      fallbackMonogram: _monogram(senderName),
+                      semanticLabel: s.t('허브봇 아바타', 'HubBot avatar'),
+                    )
+                  : senderPeer != null && !senderPeer.isHuman
                   ? BotAvatarWidget(
                       key: ValueKey('msg-avatar-${m.id}'),
                       peer: senderPeer,
