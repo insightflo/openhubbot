@@ -839,6 +839,18 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
     }
 }
 
+/// Exposure tier for one HubBot tool on LLM chat/background turns.
+///
+/// `Core` tools (27) are advertised by default on foreground chat and
+/// background turns. `Extended` tools (27) remain fully registered for
+/// dispatch and unattended routine allowlists, and are advertised on chat
+/// turns when `HUBBOT_EXTENDED_TOOLS=1`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolSurface {
+    Core,
+    Extended,
+}
+
 /// Policy-coupled static metadata for one HubBot tool.
 ///
 /// `action_kind` is the exact `hubbot-policy-core` class mirrored by
@@ -848,6 +860,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToolSpec {
     pub name: &'static str,
+    pub surface: ToolSurface,
     pub is_read_only_inspection: bool,
     pub action_kind: u8,
     pub routine_base_allowed: bool,
@@ -857,9 +870,14 @@ pub struct ToolSpec {
     pub counts_as_plan_mission: bool,
 }
 
-const fn inspection(name: &'static str, routine_base_allowed: bool) -> ToolSpec {
+const fn inspection(
+    name: &'static str,
+    surface: ToolSurface,
+    routine_base_allowed: bool,
+) -> ToolSpec {
     ToolSpec {
         name,
+        surface,
         is_read_only_inspection: true,
         action_kind: ACTION_READ,
         routine_base_allowed,
@@ -872,12 +890,14 @@ const fn inspection(name: &'static str, routine_base_allowed: bool) -> ToolSpec 
 
 const fn read_control(
     name: &'static str,
+    surface: ToolSurface,
     routine_base_allowed: bool,
     routine_outreach_opt_in: bool,
     counts_as_plan_mission: bool,
 ) -> ToolSpec {
     ToolSpec {
         name,
+        surface,
         is_read_only_inspection: false,
         action_kind: ACTION_READ,
         routine_base_allowed,
@@ -888,9 +908,10 @@ const fn read_control(
     }
 }
 
-const fn local_brain(name: &'static str, budget_weight: u32) -> ToolSpec {
+const fn local_brain(name: &'static str, surface: ToolSurface, budget_weight: u32) -> ToolSpec {
     ToolSpec {
         name,
+        surface,
         is_read_only_inspection: false,
         action_kind: ACTION_READ,
         routine_base_allowed: false,
@@ -901,9 +922,15 @@ const fn local_brain(name: &'static str, budget_weight: u32) -> ToolSpec {
     }
 }
 
-const fn mutation(name: &'static str, action_kind: u8, counts_as_outreach: bool) -> ToolSpec {
+const fn mutation(
+    name: &'static str,
+    surface: ToolSurface,
+    action_kind: u8,
+    counts_as_outreach: bool,
+) -> ToolSpec {
     ToolSpec {
         name,
+        surface,
         is_read_only_inspection: false,
         action_kind,
         routine_base_allowed: false,
@@ -914,9 +941,10 @@ const fn mutation(name: &'static str, action_kind: u8, counts_as_outreach: bool)
     }
 }
 
-const fn outreach_opt_in(name: &'static str) -> ToolSpec {
+const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     ToolSpec {
         name,
+        surface,
         is_read_only_inspection: false,
         action_kind: ACTION_SAFE_OUTREACH,
         routine_base_allowed: false,
@@ -932,60 +960,212 @@ const fn outreach_opt_in(name: &'static str) -> ToolSpec {
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
 pub const TOOL_REGISTRY: &[ToolSpec] = &[
-    inspection("list_peers", true),
-    inspection("list_rooms", true),
-    inspection("read_room_messages", true),
-    inspection("search_messages", true),
-    local_brain("todo_write", 2),
-    local_brain("read_spill", 1),
-    inspection("fleet_health_audit", true),
-    inspection("list_tasks", true),
-    inspection("list_bot_schedules", true),
-    read_control("upsert_bot_schedule", false, true, false),
-    read_control("update_bot_schedule_status", false, true, false),
-    mutation("delete_bot_schedule", ACTION_ROOM_OR_ROUTINE, false),
-    inspection("list_shared_states", true),
-    read_control("record_shared_state", true, false, false),
-    inspection("list_routines", true),
-    inspection("list_memories", true),
-    inspection("list_pending_approvals", true),
-    inspection("list_background_jobs", false),
-    read_control("start_background_job", false, false, false),
-    read_control("message_background_job", false, false, false),
-    read_control("cancel_background_job", false, false, false),
-    read_control("create_decision_card", true, false, false),
-    outreach_opt_in("ask_bot_status"),
-    outreach_opt_in("send_message_to_bot"),
-    mutation("broadcast_message", ACTION_SAFE_OUTREACH, true),
-    mutation("create_and_assign_task", ACTION_TASK_MUTATION, false),
-    mutation("update_task", ACTION_TASK_MUTATION, false),
-    mutation("reassign_task", ACTION_TASK_MUTATION, false),
-    mutation("hide_task_room", ACTION_TASK_MUTATION, false),
-    mutation("hide_done_task_rooms", ACTION_TASK_MUTATION, false),
-    mutation("update_peer", ACTION_PEER_INFRA, false),
-    mutation("interrupt_peer", ACTION_PEER_INFRA, false),
-    mutation("reconnect_bot", ACTION_PEER_INFRA, false),
-    mutation("create_room", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("create_routine", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("update_routine", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("delete_routine", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("run_routine_now", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("cancel_mission", ACTION_ROOM_OR_ROUTINE, false),
-    inspection("list_missions", true),
-    inspection("diagnose_stuck_task", true),
-    read_control("plan_mission", false, true, true),
-    mutation("launch_mission", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("save_shared_memory", ACTION_ROOM_OR_ROUTINE, false),
-    inspection("ops_self_audit", true),
-    read_control("upsert_dossier", false, false, false),
-    read_control("suppress_false_positive", false, false, false),
-    read_control("update_hub_settings", false, false, false),
-    inspection("list_host_capabilities", false),
-    mutation("register_host_agent", ACTION_PEER_INFRA, false),
-    mutation("add_host_cli_bot", ACTION_PEER_INFRA, false),
-    mutation("update_room", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("delete_room", ACTION_ROOM_OR_ROUTINE, false),
-    mutation("decide_approval", ACTION_APPROVAL, false),
+    inspection("list_peers", ToolSurface::Core, true),
+    inspection("list_rooms", ToolSurface::Core, true),
+    inspection("read_room_messages", ToolSurface::Core, true),
+    inspection("search_messages", ToolSurface::Core, true),
+    local_brain("todo_write", ToolSurface::Core, 2),
+    local_brain("read_spill", ToolSurface::Core, 1),
+    inspection("fleet_health_audit", ToolSurface::Core, true),
+    inspection("list_tasks", ToolSurface::Core, true),
+    inspection("list_bot_schedules", ToolSurface::Core, true),
+    read_control("upsert_bot_schedule", ToolSurface::Core, false, true, false),
+    read_control(
+        "update_bot_schedule_status",
+        ToolSurface::Core,
+        false,
+        true,
+        false,
+    ),
+    mutation(
+        "delete_bot_schedule",
+        ToolSurface::Core,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    inspection("list_shared_states", ToolSurface::Core, true),
+    read_control("record_shared_state", ToolSurface::Core, true, false, false),
+    inspection("list_routines", ToolSurface::Core, true),
+    inspection("list_memories", ToolSurface::Core, true),
+    inspection("list_pending_approvals", ToolSurface::Core, true),
+    inspection("list_background_jobs", ToolSurface::Extended, false),
+    read_control(
+        "start_background_job",
+        ToolSurface::Extended,
+        false,
+        false,
+        false,
+    ),
+    read_control(
+        "message_background_job",
+        ToolSurface::Extended,
+        false,
+        false,
+        false,
+    ),
+    read_control(
+        "cancel_background_job",
+        ToolSurface::Extended,
+        false,
+        false,
+        false,
+    ),
+    read_control(
+        "create_decision_card",
+        ToolSurface::Core,
+        true,
+        false,
+        false,
+    ),
+    outreach_opt_in("ask_bot_status", ToolSurface::Core),
+    outreach_opt_in("send_message_to_bot", ToolSurface::Core),
+    mutation(
+        "broadcast_message",
+        ToolSurface::Extended,
+        ACTION_SAFE_OUTREACH,
+        true,
+    ),
+    mutation(
+        "create_and_assign_task",
+        ToolSurface::Core,
+        ACTION_TASK_MUTATION,
+        false,
+    ),
+    mutation(
+        "update_task",
+        ToolSurface::Core,
+        ACTION_TASK_MUTATION,
+        false,
+    ),
+    mutation(
+        "reassign_task",
+        ToolSurface::Extended,
+        ACTION_TASK_MUTATION,
+        false,
+    ),
+    mutation(
+        "hide_task_room",
+        ToolSurface::Extended,
+        ACTION_TASK_MUTATION,
+        false,
+    ),
+    mutation(
+        "hide_done_task_rooms",
+        ToolSurface::Extended,
+        ACTION_TASK_MUTATION,
+        false,
+    ),
+    mutation(
+        "update_peer",
+        ToolSurface::Extended,
+        ACTION_PEER_INFRA,
+        false,
+    ),
+    mutation(
+        "interrupt_peer",
+        ToolSurface::Extended,
+        ACTION_PEER_INFRA,
+        false,
+    ),
+    mutation(
+        "reconnect_bot",
+        ToolSurface::Extended,
+        ACTION_PEER_INFRA,
+        false,
+    ),
+    mutation(
+        "create_room",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "create_routine",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "update_routine",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "delete_routine",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "run_routine_now",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "cancel_mission",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    inspection("list_missions", ToolSurface::Extended, true),
+    inspection("diagnose_stuck_task", ToolSurface::Core, true),
+    read_control("plan_mission", ToolSurface::Extended, false, true, true),
+    mutation(
+        "launch_mission",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "save_shared_memory",
+        ToolSurface::Core,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    inspection("ops_self_audit", ToolSurface::Core, true),
+    read_control("upsert_dossier", ToolSurface::Core, false, false, false),
+    read_control(
+        "suppress_false_positive",
+        ToolSurface::Extended,
+        false,
+        false,
+        false,
+    ),
+    read_control(
+        "update_hub_settings",
+        ToolSurface::Extended,
+        false,
+        false,
+        false,
+    ),
+    inspection("list_host_capabilities", ToolSurface::Extended, false),
+    mutation(
+        "register_host_agent",
+        ToolSurface::Extended,
+        ACTION_PEER_INFRA,
+        false,
+    ),
+    mutation(
+        "add_host_cli_bot",
+        ToolSurface::Extended,
+        ACTION_PEER_INFRA,
+        false,
+    ),
+    mutation(
+        "update_room",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation(
+        "delete_room",
+        ToolSurface::Extended,
+        ACTION_ROOM_OR_ROUTINE,
+        false,
+    ),
+    mutation("decide_approval", ToolSurface::Core, ACTION_APPROVAL, false),
 ];
 
 /// Static metadata for one exact tool name.
@@ -1026,6 +1206,26 @@ pub fn routine_tool_allowed(name: &str, allow_bot_outreach: bool) -> bool {
 /// it locked to `HubBotAction` and the tool definitions.
 pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
+}
+
+/// LLM tool definitions for the default 27-tool Core surface, preserving
+/// [`TOOL_REGISTRY`] order.
+pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
+    hubbot_tool_definitions()
+        .into_iter()
+        .filter(|def| tool_spec(&def.name).is_some_and(|spec| spec.surface == ToolSurface::Core))
+        .collect()
+}
+
+/// LLM tool definitions exposed on HubBot foreground chat and background turns:
+/// the 27-tool Core surface when `extended_tools` is `false`, or all 54 tools
+/// when `extended_tools` is `true`.
+pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
+    if extended_tools {
+        hubbot_tool_definitions()
+    } else {
+        hubbot_core_tool_definitions()
+    }
 }
 
 /// LLM tool definitions for the complete COO tool surface.
@@ -7453,6 +7653,8 @@ pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::hubbot_chat_tool_definitions;
+    use super::hubbot_core_tool_definitions;
     use super::{
         HubBotAction, PeerInfo, action_live_preflight_error, action_preflight_error,
         action_preview_lines, action_preview_lines_with_context, action_summary,
@@ -7461,7 +7663,7 @@ mod tests {
         parse_tool_call,
     };
     use super::{
-        TOOL_REGISTRY, minimal_valid_tool_args, routine_base_tool_names,
+        TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
         routine_outreach_opt_in_tool_names, routine_tool_allowed,
     };
     use crate::broker_client::{BrokerClient, BrokerContext};
@@ -12021,5 +12223,97 @@ mod tests {
         assert_eq!(post_body["topic"], json!("배포"));
         assert_eq!(post_body["summary"], json!("v0.9.42 확정"));
         assert_eq!(post_body["next_action"], json!("모니터링"));
+    }
+
+    #[test]
+    fn core_and_chat_tool_definitions_expose_exact_27_core_and_54_extended_surfaces() {
+        let core_defs = hubbot_core_tool_definitions();
+        assert_eq!(
+            core_defs.len(),
+            27,
+            "hubbot_core_tool_definitions must expose exactly 27 Core tools"
+        );
+        let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
+        let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
+            .iter()
+            .filter(|spec| spec.surface == ToolSurface::Core)
+            .map(|spec| spec.name)
+            .collect();
+        assert_eq!(
+            core_names, expected_registry_core_order,
+            "hubbot_core_tool_definitions must follow TOOL_REGISTRY order"
+        );
+
+        let core_set: StdHashSet<&str> = core_names.iter().copied().collect();
+        let expected_core_set: StdHashSet<&str> = [
+            // Inspection/Read & Local Brain (15)
+            "list_peers",
+            "list_rooms",
+            "read_room_messages",
+            "search_messages",
+            "list_tasks",
+            "list_bot_schedules",
+            "list_shared_states",
+            "list_pending_approvals",
+            "list_routines",
+            "list_memories",
+            "fleet_health_audit",
+            "ops_self_audit",
+            "diagnose_stuck_task",
+            "read_spill",
+            "todo_write",
+            // Outreach/Approval (4)
+            "ask_bot_status",
+            "send_message_to_bot",
+            "create_decision_card",
+            "decide_approval",
+            // Schedule/Ledger/Task/Memory mutations (8)
+            "upsert_bot_schedule",
+            "update_bot_schedule_status",
+            "delete_bot_schedule",
+            "record_shared_state",
+            "create_and_assign_task",
+            "update_task",
+            "upsert_dossier",
+            "save_shared_memory",
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(core_set, expected_core_set, "Core tool set must match spec");
+        assert!(core_set.contains("todo_write"));
+
+        let chat_default = hubbot_chat_tool_definitions(false);
+        assert_eq!(chat_default.len(), 27);
+        let chat_default_set: StdHashSet<&str> =
+            chat_default.iter().map(|def| def.name.as_str()).collect();
+        for excluded in [
+            "plan_mission",
+            "launch_mission",
+            "register_host_agent",
+            "add_host_cli_bot",
+            "suppress_false_positive",
+        ] {
+            assert!(
+                !chat_default_set.contains(excluded),
+                "Extended-only tool `{excluded}` must be excluded when extended_tools=false"
+            );
+        }
+
+        let chat_extended = hubbot_chat_tool_definitions(true);
+        assert_eq!(chat_extended.len(), 54);
+        let chat_extended_set: StdHashSet<&str> =
+            chat_extended.iter().map(|def| def.name.as_str()).collect();
+        for extended in [
+            "plan_mission",
+            "launch_mission",
+            "register_host_agent",
+            "add_host_cli_bot",
+            "suppress_false_positive",
+        ] {
+            assert!(
+                chat_extended_set.contains(extended),
+                "Extended tool `{extended}` must be exposed when extended_tools=true"
+            );
+        }
     }
 }

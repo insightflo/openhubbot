@@ -259,6 +259,26 @@ pub fn chat_work_split_from_env() -> bool {
     chat_work_split_from_lookup(|name| std::env::var(name).ok())
 }
 
+/// Read `HUBBOT_EXTENDED_TOOLS` from a lookup function.
+///
+/// Defaults to `false` (27-tool Core surface); `"1"`, `"true"`, or `"yes"`
+/// (case-insensitive) enables the full 54-tool Extended surface.
+pub fn extended_tools_from_lookup(get: impl Fn(&str) -> Option<String>) -> bool {
+    get("HUBBOT_EXTENDED_TOOLS")
+        .map(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Read `HUBBOT_EXTENDED_TOOLS` from the process env.
+pub fn extended_tools_from_env() -> bool {
+    extended_tools_from_lookup(|name| std::env::var(name).ok())
+}
+
 /// Default bot-report coalescing window before one digestion flush.
 pub const DEFAULT_REPORT_COALESCE_MS: u64 = 4_000;
 
@@ -506,6 +526,7 @@ pub struct HubBotRuntimeEnv {
     pub hub_token: String,
     pub db_path: PathBuf,
     pub max_concurrent_jobs: usize,
+    pub extended_tools: bool,
 }
 
 /// Runtime environment configuration error.
@@ -555,12 +576,15 @@ impl HubBotRuntimeEnv {
             .and_then(|value| value.parse::<u32>().ok())
             .unwrap_or(hubbot_policy_core::HUBBOT_DEFAULT_CONCURRENT_JOBS);
 
+        let extended_tools = extended_tools_from_lookup(&get);
+
         Ok(Self {
             broker_url: broker_url.trim_end_matches('/').to_owned(),
             bind_addr,
             hub_token,
             db_path,
             max_concurrent_jobs: clamp_concurrent_jobs(requested_jobs) as usize,
+            extended_tools,
         })
     }
 
@@ -572,6 +596,7 @@ impl HubBotRuntimeEnv {
             hub_token: "test-token".to_owned(),
             db_path,
             max_concurrent_jobs: hubbot_policy_core::HUBBOT_DEFAULT_CONCURRENT_JOBS as usize,
+            extended_tools: false,
         }
     }
 }
@@ -755,6 +780,25 @@ mod tests {
             env.max_concurrent_jobs,
             hubbot_policy_core::HUBBOT_MAX_CONCURRENT_JOBS as usize
         );
+        assert!(!env.extended_tools, "extended_tools must default to false");
+    }
+
+    #[test]
+    fn runtime_env_extended_tools_parses_truthy_values() {
+        for truthy in ["1", "true", "TRUE", "yes", " Yes "] {
+            let env = HubBotRuntimeEnv::from_lookup(|name| {
+                (name == "HUBBOT_EXTENDED_TOOLS").then(|| truthy.to_owned())
+            })
+            .expect("env");
+            assert!(env.extended_tools, "expected true for `{truthy}`");
+        }
+        for falsy in ["", "0", "false", "no", "off", "maybe"] {
+            let env = HubBotRuntimeEnv::from_lookup(|name| {
+                (name == "HUBBOT_EXTENDED_TOOLS").then(|| falsy.to_owned())
+            })
+            .expect("env");
+            assert!(!env.extended_tools, "expected false for `{falsy}`");
+        }
     }
 
     #[test]
