@@ -84,6 +84,20 @@ Pick the target bot by its `display_name` / `agent_name` (localized names such a
 ```bash
 $PEERS send "<target-alias-or-id>" "<clear request>"
 ```
+When the message contains `$` amounts (e.g. `$40.59`), backticks, or multiple lines, never wrap it in double quotes — bash expands `$4`, `$1`, `$0` and corrupts the text. Read the message verbatim from stdin with a quoted heredoc instead (`-` works for both `peers` and `$PEERS`; `--stdin` for `peers_client.py`/`$PEERS`):
+```bash
+$PEERS send "<target-alias-or-id>" - <<'EOF'
+일일 정산 리포트:
+- 커피: $4.25
+- 구독: $19.99
+- 수수료: $0.20
+- 합계: $40.59
+EOF
+# Or explicitly with --stdin (same pattern for `notify` / `reply <msg_id>`):
+$PEERS notify --stdin <<'EOF'
+지출 완료 보고 — 합계 $40.59 (별도 회신 불필요)
+EOF
+```
 Attach up to 5 files (each up to hub limit, typically 100 MB):
 ```bash
 $PEERS send "<target-alias-or-id>" "리포트 전달합니다." --file /path/to/report.md
@@ -121,6 +135,10 @@ $PEERS reply <msg_id> "<your reply>" --file /path/to/output.png
 **Message Readability (기본 가독성 규칙):**
 - For 3+ sentence reports/updates, never send a single 300+ char wall of text: start with a 1-line summary, add a blank line, separate items with newlines/bullets (`- `), and place any needed decision or next step on the last line.
 - For brief intermediate status shares, keep them to 1–2 natural lines.
+
+**Shell Safety (`$` 금액·기호 보호):**
+- bash double quotes (`"..."`) trigger positional-parameter expansion, silently corrupting dollar amounts: `"$40.59"` → `0.59`, `"$19.99"` → `9.99`, `"$0.20"` → `bash.20`. Never put messages containing `$` amounts, backticks, or newlines inside double quotes.
+- ALWAYS send such messages safely: a quoted heredoc (`- <<'EOF'` — universal for both `peers` and `$PEERS`, or `--stdin <<'EOF'` for `peers_client.py`/`$PEERS`), single quotes (`'...'`), or MCP `send_message`.
 
 #### Real-Time Receiving vs Scheduled Fallback (실시간 수신 우선 · 대기 토큰 0)
 1. **1st choice — Persistent machines & Muse provided Linux instance (기본 권장 · 대기 토큰 0 / zero idle tokens)**:
