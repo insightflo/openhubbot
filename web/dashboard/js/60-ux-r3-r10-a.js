@@ -2008,6 +2008,8 @@ if ($('taskTemplateDelBtn')) {
 }
 
 // #48: Per-Room Goal / Pinned Announcement Bar
+// Goal bar is hidden by default (CEO feedback); toggled via #ktmGoalToolbarBtn in the header acts.
+let ktmGoalBarVisible = false;
 function closeKtmGoalEditor(restoreFocus = false) {
  const form = $('ktmGoalEditForm'), view = $('ktmGoalView');
  if (form) form.hidden = true;
@@ -2019,9 +2021,14 @@ function renderKtmGoalBar(roomId = activeRoomId) {
  const editBtn = $('ktmGoalEditBtn'), clearBtn = $('ktmGoalClearBtn');
  if (!bar || !txtEl) return;
  const rid = String(roomId || '');
- if (!rid || rid === 'history') { bar.hidden = true; return; }
- bar.hidden = false;
  const entry = roomGoalsStore.get(rid);
+ const goalToolbarBtn = $('ktmGoalToolbarBtn');
+ if (!rid || rid === 'history') { bar.hidden = true; if (goalToolbarBtn) goalToolbarBtn.setAttribute('aria-expanded', 'false'); return; }
+ bar.hidden = !ktmGoalBarVisible;
+ if (goalToolbarBtn) {
+  goalToolbarBtn.setAttribute('aria-expanded', String(ktmGoalBarVisible));
+  goalToolbarBtn.setAttribute('data-has-goal', entry && entry.text ? 'true' : 'false');
+ }
  const collapsed = Boolean(entry && entry.collapsed);
  bar.classList.toggle('is-collapsed', collapsed);
  if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(!collapsed));
@@ -2038,6 +2045,16 @@ function renderKtmGoalBar(roomId = activeRoomId) {
   if (editBtn) { setKubSlotIcon(editBtn, 'plus', 'sm'); setKubBtnLabel(editBtn, t('목표 설정', 'Set goal')); }
   if (clearBtn) clearBtn.hidden = true;
  }
+}
+if ($('ktmGoalToolbarBtn')) {
+ $('ktmGoalToolbarBtn').addEventListener('click', () => {
+  ktmGoalBarVisible = !ktmGoalBarVisible;
+  renderKtmGoalBar(activeRoomId);
+  if (ktmGoalBarVisible) {
+   const entry = roomGoalsStore.get(activeRoomId);
+   if ((!entry || !entry.text) && $('ktmGoalEditBtn')) $('ktmGoalEditBtn').focus();
+  }
+ });
 }
 if ($('ktmGoalToggleBtn')) {
  $('ktmGoalToggleBtn').addEventListener('click', () => {

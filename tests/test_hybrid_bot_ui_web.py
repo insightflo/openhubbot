@@ -136,6 +136,39 @@ class HybridBotUiStaticTests(unittest.TestCase):
             with self.subTest(dom_id=dom_id):
                 self.assertIn(f'id="{dom_id}"', self.html)
 
+    def test_room_header_close_in_title_row_and_goal_bar_hidden_by_default(self) -> None:
+        # CEO feedback: #ktmClose always sits at the far right of the title row (row 1),
+        # never inside the scrollable .ktm-head-acts strip.
+        t_start = self.html.index('<div class="ktm-title-row">')
+        t_end = self.html.index('<div id="ktmChips"', t_start)
+        title_block = self.html[t_start:t_end]
+        a_start = self.html.index('<div class="ktm-head-acts">')
+        a_end = self.html.index("</header>", a_start)
+        acts_block = self.html[a_start:a_end]
+
+        self.assertIn('id="ktmClose"', title_block)
+        self.assertIn('aria-label="Close"', title_block)
+        self.assertNotIn('id="ktmClose"', acts_block)
+        self.assertIn(".ktm-title-row #ktmClose{display:inline-flex", self.hybrid_css)
+        self.assertIn("margin-left:auto;flex-shrink:0", self.hybrid_css)
+
+        # Room goal bar hidden by default + toolbar toggle in the action strip.
+        goal_btn = re.search(r'<button[^>]*id="ktmGoalToolbarBtn"[^>]*>', acts_block)
+        self.assertIsNotNone(goal_btn)
+        assert goal_btn is not None
+        self.assertIn('class="ktm-goal-btn ktm-icon-tab"', goal_btn.group(0))
+        self.assertIn('aria-controls="ktmGoalBar"', goal_btn.group(0))
+        self.assertIn('aria-expanded="false"', goal_btn.group(0))
+
+        goal_bar = re.search(r'<div id="ktmGoalBar"[^>]*>', self.html)
+        self.assertIsNotNone(goal_bar)
+        assert goal_bar is not None
+        self.assertIn(" hidden", goal_bar.group(0))
+
+        # Runtime keeps the goal bar hidden until the toolbar toggle opens it.
+        self.assertIn("let ktmGoalBarVisible = false;", self.html)
+        self.assertIn("bar.hidden = !ktmGoalBarVisible;", self.html)
+
 
 if __name__ == "__main__":
     unittest.main()

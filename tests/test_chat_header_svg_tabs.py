@@ -50,7 +50,7 @@ EXPECTED_HEADER_BUTTON_IDS = (
     "ktmDensityBtn",
     "ktmSoundBtn",
     "ktmRoomSearchToggle",
-    "ktmClose",
+    "ktmGoalToolbarBtn",
 )
 
 FILLET_BUTTON_IDS = (

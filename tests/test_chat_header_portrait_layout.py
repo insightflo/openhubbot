@@ -607,9 +607,13 @@ class ChatHeaderPortraitBrowserGeometryTests(unittest.TestCase):
         self.assertLessEqual(r["degChip"]["height"], 28.0, f"{label}: degraded chip wrapped: {r['degChip']}")
         self.assertGreater(r["degChip"]["width"], 40.0, f"{label}: degraded chip crushed: {r['degChip']}")
 
-        # WCAG 2.4.11 scroll-padding-inline-end & sticky #ktmClose inside .ktm-head right bound
+        # WCAG 2.4.11 scroll-padding-inline-end & #ktmClose pinned in the title row (top-right)
         self.assertEqual(r["styles"]["actsScrollPaddingInlineEnd"], "40px")
-        self.assertEqual(r["styles"]["closePosition"], "sticky")
+        # #ktmClose moved into .ktm-title-row (CEO feedback): static position, pinned
+        # to the far right of the first row via margin-left:auto.
+        self.assertEqual(r["styles"]["closePosition"], "static")
+        # Close stays on the title row, never inside/below the action strip.
+        self.assertLess(r["closeBtn"]["bottom"], r["acts"]["top"] + 1.0)
         self.assertGreaterEqual(r["closeBtn"]["width"], 24.0)
         self.assertLessEqual(
             r["closeBtn"]["right"],
@@ -663,7 +667,8 @@ class ChatHeaderPortraitBrowserGeometryTests(unittest.TestCase):
         self.assertLessEqual(r["main"]["width"], 520.0, f"Expected .ktm-main <= 520px, got {r['main']}")
         self._assert_compact_2row_invariants(r, "resized_narrow_dialog_680x900")
         # Proves @container ktm-main (max-width: 520px) fired inside 1440px viewport
-        self.assertEqual(r["styles"]["closeMinWidth"], "28px")
+        # (#ktmClose in .ktm-title-row keeps its base 32px min-width from 36-hybrid-bot-ui.css)
+        self.assertEqual(r["styles"]["closeMinWidth"], "32px")
         self._assert_popovers_unclipped(r, "resized_narrow_dialog_680x900")
 
     def test_4_wide_desktop_1440x900_dialog_1320x820_stays_single_row_with_fillets(self) -> None:
