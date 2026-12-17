@@ -238,10 +238,28 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertIn('.ktm-sidebar.is-mobile-rooms-open #ktmSideTools{display:grid}', css)
         self.assertIn(
             '.ktm-sidebar.is-mobile-rooms-open .ktm-room-list{display:flex;flex-direction:column;'
-            'max-height:58vh;overflow-y:auto;overflow-x:hidden;gap:4px;',
+            'align-items:stretch;max-height:58vh;overflow-y:auto;overflow-x:hidden;gap:4px;',
             css,
         )
         self.assertIn('.ktm-sidebar.is-mobile-rooms-open .ktm-room-list > [data-mobile-pinned="false"]{display:flex}', css)
+
+    def test_mobile_expanded_room_list_left_aligned(self) -> None:
+        css = self.hybrid_css
+        # "더보기" expanded vertical list: every room item is a full-width row,
+        # left-aligned (not the collapsed horizontal centered pill look).
+        for sel in (
+            '.ktm-sidebar.is-mobile-rooms-open .ktm-room-list > .ktm-room-item',
+            '.ktm-sidebar.is-mobile-rooms-open .ktm-room-list > button',
+            '.ktm-sidebar.is-mobile-rooms-open .ktm-room-list .ktm-room',
+        ):
+            with self.subTest(selector=sel):
+                self.assertIn(sel, css)
+        self.assertIn(
+            '{width:100%;flex:1 1 auto;justify-content:flex-start;text-align:left;align-items:center;'
+            'border-radius:12px;padding:6px 9px}',
+            css,
+        )
+        self.assertIn('.ktm-sidebar.is-mobile-rooms-open .ktm-room-info{align-items:flex-start;text-align:left}', css)
 
 
 if __name__ == "__main__":
