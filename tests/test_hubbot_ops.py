@@ -3675,7 +3675,7 @@ class WatchdogBackgroundVerdictTests(unittest.TestCase):
     def test_silent_markers_and_contextual_alert(self) -> None:
         script = WATCHDOG_BACKGROUND_VERDICT_SCRIPT.replace(
             "__ENGINE_PATH__",
-            json.dumps(str(REPO_ROOT / "hubbot_engine.ts")),
+            json.dumps(str(REPO_ROOT / "hubbot_shared.ts")),
         )
         verdicts = _run_bun_script(script)
         silent, blank, no_alert, bracketed_no_alert, explained, alert, alert_with_header = verdicts[2:]
@@ -4582,7 +4582,7 @@ console.log(JSON.stringify({
   voiceCardOnly: sanitizeHubBotVoiceReply('```hubbot-card\\n{"title":"상태","callout":{"tone":"warn","title":"주의","body":"확인 필요"}}\\n```'),
 }));
 """.replace(
-            "__ENGINE_PATH__", json.dumps(str(REPO_ROOT / "hubbot_engine.ts"))
+            "__ENGINE_PATH__", json.dumps(str(REPO_ROOT / "hubbot_shared.ts"))
         )
         out = _run_bun_script(script)
         card = out["card"]
