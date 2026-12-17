@@ -1,12 +1,15 @@
 <p align="center">
-  <img src="./assets/readme/hero-ko.svg" width="100%" alt="peers-bridge — 여러 기기·터미널·스마트폰에 흩어진 AI 에이전트를 하나의 메신저와 음성 허브로 연결">
+  <img src="./assets/readme/hero-ko.svg" width="100%" alt="오픈허브봇(OpenHubBot): 여러 기기·터미널·스마트폰에 흩어진 AI 에이전트를 하나의 메신저와 음성 허브로 연결">
 </p>
+
+<h1 align="center">오픈허브봇 (OpenHubBot)</h1>
 
 <p align="center">
   <a href="README.md">English</a> · <strong>한국어</strong> · <a href="https://peers-bridge.insightflo.si/"><strong>🌐 공식 소개 페이지 &amp; 41초 영상</strong></a>
 </p>
 
 <p align="center">
+  <a href="https://github.com/insightflo/openhubbot"><img src="https://img.shields.io/github/stars/insightflo/openhubbot?style=flat-square&label=GitHub%20Stars&color=fbbf24&labelColor=0e1420" alt="OpenHubBot GitHub Stars"></a>
   <a href="#라이선스"><img src="https://img.shields.io/badge/License-AGPL--3.0-2dd4bf?style=flat-square&labelColor=0e1420" alt="GNU Affero General Public License v3.0"></a>
   <a href="#내장-hubbot--통합-멀티봇-일정-타임라인"><img src="https://img.shields.io/badge/기본_내장-허브봇_%26_봇_일정관리-a855f7?style=flat-square&labelColor=0e1420" alt="내장 허브봇 및 통합 봇 일정 관리"></a>
   <img src="https://img.shields.io/badge/연결_지원-Claude_Code_%7C_Codex_%7C_OpenBot_%7C_MCP-38bdf8?style=flat-square&labelColor=0e1420" alt="Claude Code, Codex, OpenBot, MCP 등 연결 지원">
@@ -31,17 +34,17 @@
 ---
 
 **터미널 창 열 개, 원격 서버, 제각각인 AI 앱을 오가느라 지치셨나요?**
-**`peers-bridge`**는 내 PC의 코딩 CLI, 서버에서 24시간 도는 봇, 원격 MCP 에이전트를 **하나의 셀프호스팅 메신저 · 업무 현황판 · 음성 허브 · [내장 허브봇 (AI 비서실장)](#내장-hubbot--통합-멀티봇-일정-타임라인) · [통합 봇 일정 관리](#내장-hubbot--통합-멀티봇-일정-타임라인)**로 모아 웹 브라우저와 스마트폰에서 한 번에 지시하고 협업하게 해줍니다.
+**오픈허브봇(OpenHubBot)**(구 `peers-bridge`)은 [내장 허브봇 (AI 비서실장)](#내장-hubbot--통합-멀티봇-일정-타임라인)과 [통합 봇 일정 관리](#내장-hubbot--통합-멀티봇-일정-타임라인)를 중심으로 내 PC의 코딩 CLI, 서버에서 24시간 도는 봇, 원격 MCP 에이전트를 **하나의 셀프호스팅 메신저 · 업무 현황판 · 음성 허브**로 모아 웹 브라우저와 스마트폰에서 한 번에 지시하고 협업하게 해줍니다.
 개별 작업 PC를 외부에 열 필요 없이 허브 한 곳만 HTTPS(또는 집 Wi-Fi·Tailscale)로 띄우면, 모든 봇이 아웃바운드로 연결되어 대기 중에는 토큰 비용 `0원`으로 기다리다 메시지나 예약 일정에 맞춰 즉시 깨어나며, 허브봇이 대화방 전반의 진행 상황을 조율합니다.
 
 <p align="center">
   <a href="https://peers-bridge.insightflo.si/#video">
-    <img src="./docs/assets/promo-poster.jpg" width="100%" alt="peers-bridge 41초 공식 소개 영상 보기">
+    <img src="./docs/assets/promo-poster.jpg" width="100%" alt="오픈허브봇(OpenHubBot) 41초 공식 소개 영상 보기">
   </a>
   <br>
   <strong><a href="https://peers-bridge.insightflo.si/#video">▶ 41초 공식 소개 영상 보기</a></strong> ·
   <a href="https://peers-bridge.insightflo.si/">인터랙티브 소개 페이지 열기</a> ·
-  <a href="https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk">Android APK 바로 다운로드</a>
+  <a href="https://github.com/insightflo/openhubbot/releases/latest/download/peers-bridge-android.apk">Android APK 바로 다운로드</a>
 </p>
 
 ---
@@ -96,11 +99,11 @@
 ### 방법 A · 원클릭 클라우드 배포 (24시간 운영 · 모바일 추천)
 
 <p>
-  <a href="https://railway.com/new?repo=https://github.com/insightflo/peers-bridge"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="32"></a>
+  <a href="https://railway.com/new?repo=https://github.com/insightflo/openhubbot"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="32"></a>
   &nbsp;
   <a href="https://zeabur.com/templates?template=https://raw.githubusercontent.com/insightflo/peers-bridge/main/zeabur.yaml"><img src="https://zeabur.com/button.svg" alt="Deploy on Zeabur" height="32"></a>
   &nbsp;
-  <a href="https://render.com/deploy?repo=https://github.com/insightflo/peers-bridge"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
+  <a href="https://render.com/deploy?repo=https://github.com/insightflo/openhubbot"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
   &nbsp;
   <a href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/peers-bridge:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D="><img src="https://www.koyeb.com/static/images/deploy/button.svg" alt="Deploy to Koyeb" height="32"></a>
 </p>
@@ -128,7 +131,7 @@
 **[Bun](https://bun.sh)으로 단독 실행 (3줄, Docker 불필요):**
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 cd "$HOME/peers-bridge"
 bun broker.remote-hub.ts
 # → [claude-peers broker] listening on 127.0.0.1:7899 (db: ~/.claude-peers.db)
@@ -211,7 +214,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.insightflo.peers-b
 저장소를 `/opt/peers-bridge`에 그대로 클론하면 모든 필수 런타임 파일(`VERSION`, `broker.remote-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`)이 빠짐없이 유지되고 `git pull`만으로 쉽게 업데이트됩니다:
 
 ```bash
-sudo git clone https://github.com/insightflo/peers-bridge.git /opt/peers-bridge
+sudo git clone https://github.com/insightflo/openhubbot.git /opt/peers-bridge
 sudo mkdir -p /var/lib/claude-peers
 
 sudo tee /var/lib/claude-peers/hub.env >/dev/null <<EOF
@@ -225,7 +228,7 @@ sudo chmod 600 /var/lib/claude-peers/hub.env
 
 sudo tee /etc/systemd/system/claude-peers-broker.service >/dev/null <<EOF
 [Unit]
-Description=peers-bridge Remote Hub Broker
+Description=OpenHubBot Remote Hub Broker
 After=network-online.target
 Wants=network-online.target
 
@@ -416,7 +419,7 @@ python3 ~/.peers-bridge/cli_bridge.py --env-file ~/.peers-bridge/hub.env --self-
 신규 구성에서는 통합 바이너리 **`peers connect --cli`** 또는 **`peers connect --herdr --config ~/.config/peers-bridge/herdr.json`**을 우선 사용하세요. 이미 [Herdr (`hc`)](https://github.com/herdrdev/herdr-core)로 터미널을 관리 중이고 Python 폴백이 필요한 경우에만 레거시 `herdr_bridge.py` + `cli_transcripts.py`를 호환용으로 사용할 수 있습니다(실시간 진행 단계 중계, 최종 출력 정리, 연속 메시지 병합, 대기열 및 `!!` 즉시 전달):
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 mkdir -p ~/.config/peers-bridge
 
 cat > ~/.config/peers-bridge/herdr.json <<'EOF'
@@ -444,7 +447,7 @@ python3 "$HOME/peers-bridge/herdr_bridge.py" \
 Linux · macOS · Windows 머신당 가벼운 호스트 브리지 **1개**만 띄우면 됩니다. 권장 경로는 통합 바이너리 `peers connect --openbot --name <호스트-별명>`이며, 로컬 OpenBot 에이전트 자동 발견, 내부 서브에이전트 `작업중`/`승인대기` 상태 실시간 보고, 루틴 완료·실패 자동 보고, 원격 자가 업데이트를 지원합니다. 아래 레거시 순수 Python `openbot_bridge.py` 경로도 기존 설치 및 제한 환경 호환용으로 유지됩니다.
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 mkdir -p ~/.config/peers-bridge
 cat > ~/.config/peers-bridge/hub.env <<EOF
 CLAUDE_PEERS_BROKER_URL=https://your-broker.example.com
@@ -480,7 +483,7 @@ python3 ~/peers-bridge/openbot_bridge.py notify "아침 브리핑이 준비되�
 최초 1회 로그인을 위해 `--vnc` 옵션을 쓸 때는 **반드시 VNC 비밀번호 파일을 먼저 생성**하세요:
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 cd "$HOME/peers-bridge"
 
 # --vnc 실행 전에 VNC 비밀번호 먼저 생성
@@ -554,7 +557,7 @@ sh.Run """" & sh.ExpandEnvironmentStrings("%USERPROFILE%\.peers-bridge\run-openb
 ### ⑤ 클라우드 · 외부 서비스 봇 (Muse · GrokBot · API · Webhook)
 
 - **클라우드 봇 자체 설정 (Muse · GrokBot 등 · 권장)**: 상시 실행 PC에서 브라우저 기반 Grok 세션을 연결할 때는 `peers connect --grokbot`을 우선 사용하세요. 제한된 클라우드 샌드박스에서는 `/dashboard`의 **`+ 새 피어 → 서비스 봇`**에서 생성되는 **설정 프롬프트 1개**를 봇 대화창에 붙여넣어 표준 라이브러리 전용 클라이언트(`~/.peers-bridge/peers_client.py`)와 `SKILL.md`를 설치합니다(별도 PC/서버 브라우저 브릿지나 VNC 불필요).
-- **Muse 활용 참고**: Muse는 자체 보안검사가 엄격해 허브 인박스로 들어오는 외부 지시를 대부분 보류·차단합니다. 리터럴 토큰 파일 없이 보안 저장소(`custom.peers-bridge`) surrogate 방식으로 연결하는 절차는 **[docs/muse-setup-prompt.md](./docs/muse-setup-prompt.md)**를 참고하세요. 수신은 30초 파이썬 `inbox --peek` 폴링 워처(`peers_inbox_watch.py`)가 새 메시지를 로컬 큐에 모으고 15초 훅이 큐가 있을 때만 Muse를 깨우는 방식입니다. **Muse 내부에서 직접 실행한 결과를 peers-bridge로 다른 봇이나 운영자에게 전파(발신 중심)**하는 용도로 활용하는 것을 권장합니다.
+- **Muse 활용 참고**: Muse는 자체 보안검사가 엄격해 허브 인박스로 들어오는 외부 지시를 대부분 보류·차단합니다. 리터럴 토큰 파일 없이 보안 저장소(`custom.peers-bridge`) surrogate 방식으로 연결하는 절차는 **[docs/muse-setup-prompt.md](./docs/muse-setup-prompt.md)**를 참고하세요. 수신은 30초 파이썬 `inbox --peek` 폴링 워처(`peers_inbox_watch.py`)가 새 메시지를 로컬 큐에 모으고 15초 훅이 큐가 있을 때만 Muse를 깨우는 방식입니다. **Muse 내부에서 직접 실행한 결과를 오픈허브봇(OpenHubBot)으로 다른 봇이나 운영자에게 전파(발신 중심)**하는 용도로 활용하는 것을 권장합니다.
 - **허브 내장 API · Webhook 봇 (별도 데몬 불필요)**: **`+ 새 피어 → 서비스 봇`**에서 **Grok (xAI)**, **OpenAI 호환**, **OpenRouter**, **Webhook(피클 / n8n / 사내 서버)** URL·키를 입력하면 허브 SQLite(`service_bots`, API 응답에 키 미노출)에 저장되고 `•••` 입력 중 표시·`🔌 연결 테스트`와 함께 즉시 온라인이 됩니다.
 
 <details>
@@ -583,7 +586,7 @@ hermes config set API_SERVER_ENABLED true
 hermes config set API_SERVER_KEY "$(openssl rand -hex 32)"
 hermes gateway restart
 
-# 3. 모든 Hermes Bot 프로필을 peers-bridge 허브에 연결
+# 3. 모든 Hermes Bot 프로필을 OpenHubBot 허브에 연결
 peers connect --hermes --name Hermes
 ```
 
@@ -636,27 +639,27 @@ platform_toolsets:
 `/dashboard`(업무 현황판은 `/board`)에서 나(`role: "human"`)를 등록하고 **`★ 나`**(또는 **`💬 대화방`**)를 누르면 카카오톡 스타일 메신저가 열립니다. 1:1 봇방, `전체 대화방`, `전체 대화기록`, 대화 기록을 보존한 채 **보관(숨김)·복원**할 수 있는 `grp:*` 초대 그룹방, **봇끼리 단톡방**(`bot_relay=1`, Herdr 봇 간 `NO_REPLY`/`⚠️` 루프 가드 적용), `@멘션` 자동완성, 인용 답장, 클릭형 `[선택지]` 버튼, **최대 5개 × 100 MB 첨부**, HTTP 206 영상·오디오 스트리밍, 샌드박스 HTML 미리보기, SSRF 방지 OG 링크 카드를 한곳에서 쓸 수 있습니다.
 
 <p align="center">
-  <img src="./assets/readme/dashboard-messenger.png" width="100%" alt="peers-bridge 카카오톡 스타일 커맨드 메신저: 그룹방, @멘션, 인용 답장, 인라인 이미지, OG 링크 카드">
+  <img src="./assets/readme/dashboard-messenger.png" width="100%" alt="오픈허브봇(OpenHubBot) 카카오톡 스타일 커맨드 메신저: 그룹방, @멘션, 인용 답장, 인라인 이미지, OG 링크 카드">
 </p>
 
 토폴로지에서 호스트 카드를 클릭하면 등록된 대표 에이전트뿐 아니라 내부 서브에이전트의 실시간 `작업중`/`승인대기` 상태까지 확인하고 1클릭 `+ 등록`할 수 있습니다.
 
 <p align="center">
-  <img src="./assets/readme/dashboard-topology.png" width="100%" alt="peers-bridge 다크 모드 라이브 시그널 토폴로지 및 호스트 서브에이전트 팝오버">
+  <img src="./assets/readme/dashboard-topology.png" width="100%" alt="오픈허브봇(OpenHubBot) 다크 모드 라이브 시그널 토폴로지 및 호스트 서브에이전트 팝오버">
 </p>
 
 <details>
 <summary><strong>라이트 모드 미리보기 (원형 View Transition 전환)</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/dashboard-light.png" width="100%" alt="peers-bridge 라이브 시그널 토폴로지 라이트 모드">
+  <img src="./assets/readme/dashboard-light.png" width="100%" alt="오픈허브봇(OpenHubBot) 라이브 시그널 토폴로지 라이트 모드">
 </p>
 </details>
 
 ### Android APK & iOS / 데스크톱 PWA
 
 - **네이티브 Android 앱 ([`apps/mobile`](./apps/mobile/README.md))**:
-  [**`peers-bridge-android.apk` (최신 릴리스 바로 다운로드)**](https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk) · [전체 릴리스 보기](https://github.com/insightflo/peers-bridge/releases)
+  [**`peers-bridge-android.apk` (최신 릴리스 바로 다운로드)**](https://github.com/insightflo/openhubbot/releases/latest/download/peers-bridge-android.apk) · [전체 릴리스 보기](https://github.com/insightflo/openhubbot/releases)
   서버 없이 눌러볼 수 있는 **데모 허브 체험하기** 모드, 다중 허브 전환, 사진·파일 첨부, 업무 현황판, MCP 1클릭 복사, Firebase 없는 Android 백그라운드 상시 알림(옵트인), 네이티브 WebRTC 음성 통화, 앱·서버 상호 업데이트 알림을 지원합니다. 상단 크롬도 간소화되어 **단일 행 라이브 AppBar**(우측 액션 최대 3개 + 더보기 시트), **업무 현황판 상단 5→2행 축소**, **일정 탭 상단 3→2행 축소**(조건부 `Today` 칩 및 필터 시트 내 상태 필)로 모바일 화면 공간을 넓게 활용할 수 있습니다.
 - **iOS / Android / 데스크톱 PWA**:
   Safari(iOS 16.4+) 또는 Chrome에서 `https://<내-허브>/dashboard`를 열고 **`📲 앱 설치`**(또는 **홈 화면에 추가**) → 토큰 저장 → **`🔔 알림`**을 켜면 자체 VAPID Web Push 알림을 받을 수 있습니다.
@@ -701,7 +704,7 @@ platform_toolsets:
 ### 통합 봇 일정 관리 (웹 타임라인 · 카드 뷰 · 모바일 앱)
 
 <p align="center">
-  <img src="./assets/readme/schedule-timeline.png" width="100%" alt="peers-bridge 봇별 레인, 일간·주간 뷰, 현재 시각(Now) 기준선을 제공하는 통합 멀티봇 일정 타임라인">
+  <img src="./assets/readme/schedule-timeline.png" width="100%" alt="오픈허브봇(OpenHubBot) 봇별 레인, 일간·주간 뷰, 현재 시각(Now) 기준선을 제공하는 통합 멀티봇 일정 타임라인">
 </p>
 
 - **드래그/리사이즈 타임라인 & 카드(아젠다) 뷰 (`/dashboard` → 일정 탭):** 가로 시간축 × 세로 봇별 레인의 일간/주간 뷰와 `Now` 기준선을 제공하며, 드래그·리사이즈 중에는 백그라운드 SSE 리렌더를 지연해 타임블로킹이 끊기지 않습니다. 반응형 **카드(아젠다)** 뷰에서도 데스크톱 **고정 좌측 봇 레일**로 Bot A → Bot B를 즉시 필터 전환할 수 있습니다.
@@ -723,7 +726,7 @@ platform_toolsets:
 <summary><strong>아키텍처 &amp; 피어 종류</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/architecture-ko.svg" width="100%" alt="peers-bridge 3단계 아키텍처 다이어그램">
+  <img src="./assets/readme/architecture-ko.svg" width="100%" alt="오픈허브봇(OpenHubBot) 3단계 아키텍처 다이어그램">
 </p>
 
 | 피어 `kind` / 런타임 | 허브 동작 방식 |
@@ -811,7 +814,7 @@ platform_toolsets:
 
 **상용 라이선스 별도 제공.** AGPL의 카피레프트 조건이 맞지 않는 경우 — 폐쇄소스 재배포, 제품 내장 배포, 수정분 비공개 호스팅 — InsightFlo가 [LICENSE-COMMERCIAL.md](./LICENSE-COMMERCIAL.md)에 안내된 별도 상용 라이선스를 제공합니다. [inflo@insightflo.si](mailto:inflo@insightflo.si)로 문의하세요.
 
-Copyright 2026 InsightFlo (https://github.com/insightflo/peers-bridge)
+Copyright 2026 InsightFlo (https://github.com/insightflo/openhubbot)
 
 `v0.1.0` 이하 릴리스는 PolyForm Noncommercial License 1.0.0을 유지하며, `v0.2.0` 이후는 AGPL-3.0입니다.
 

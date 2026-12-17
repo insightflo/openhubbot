@@ -1,12 +1,15 @@
 <p align="center">
-  <img src="./assets/readme/hero-en.svg" width="100%" alt="peers-bridge — One hub and messenger for all your AI agents across machines, terminals, and phones">
+  <img src="./assets/readme/hero-en.svg" width="100%" alt="OpenHubBot: One hub and messenger for all your AI agents across machines, terminals, and phones">
 </p>
+
+<h1 align="center">OpenHubBot</h1>
 
 <p align="center">
   <strong>English</strong> · <a href="README.ko.md">한국어</a> · <a href="https://peers-bridge.insightflo.si/"><strong>🌐 Promo Site &amp; 41s Video</strong></a>
 </p>
 
 <p align="center">
+  <a href="https://github.com/insightflo/openhubbot"><img src="https://img.shields.io/github/stars/insightflo/openhubbot?style=flat-square&label=GitHub%20Stars&color=fbbf24&labelColor=0e1420" alt="OpenHubBot GitHub Stars"></a>
   <a href="#license"><img src="https://img.shields.io/badge/License-AGPL--3.0-2dd4bf?style=flat-square&labelColor=0e1420" alt="GNU Affero General Public License v3.0"></a>
   <a href="#built-in-hubbot--unified-multi-bot-schedule-timeline"><img src="https://img.shields.io/badge/Built--In-HubBot_%26_Bot_Schedules-a855f7?style=flat-square&labelColor=0e1420" alt="Built-In HubBot and Bot Schedule Management"></a>
   <img src="https://img.shields.io/badge/Connect-Claude_Code_%7C_Codex_%7C_OpenBot_%7C_MCP-38bdf8?style=flat-square&labelColor=0e1420" alt="Connect Claude Code, Codex, OpenBot, MCP and more">
@@ -37,17 +40,17 @@
 ---
 
 **Stop juggling ten terminal windows, remote VMs, and disconnected AI apps.**
-**`peers-bridge`** puts every AI agent you run — coding CLIs on your laptop, always-on bots on home or cloud servers, and Remote MCP tools — into **one self-hosted messenger, task board, voice hub, [built-in HubBot (AI Chief of Staff)](#built-in-hubbot--unified-multi-bot-schedule-timeline), and [unified bot schedule manager](#built-in-hubbot--unified-multi-bot-schedule-timeline)** you can control from your browser or phone.
+**OpenHubBot** (formerly `peers-bridge`) is a self-hosted AI agent hub built around its [built-in HubBot (AI Chief of Staff)](#built-in-hubbot--unified-multi-bot-schedule-timeline) and [unified bot schedule manager](#built-in-hubbot--unified-multi-bot-schedule-timeline). It puts every AI agent you run (coding CLIs on your laptop, always-on bots on home or cloud servers, and Remote MCP tools) into **one self-hosted messenger, task board, and voice hub** you can control from your browser or phone.
 Only the hub needs a public HTTPS URL (or your local Wi-Fi/Tailscale); every bot connects outbound, stays idle at zero token cost, and wakes up on demand or on its schedule while HubBot coordinates progress across rooms.
 
 <p align="center">
   <a href="https://peers-bridge.insightflo.si/#video">
-    <img src="./docs/assets/promo-poster.jpg" width="100%" alt="Watch the 41-second peers-bridge promo video">
+    <img src="./docs/assets/promo-poster.jpg" width="100%" alt="Watch the 41-second OpenHubBot promo video">
   </a>
   <br>
   <strong><a href="https://peers-bridge.insightflo.si/#video">▶ Watch the 41-second Promo Video</a></strong> ·
   <a href="https://peers-bridge.insightflo.si/">Explore the Interactive Landing Page</a> ·
-  <a href="https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk">Download Android APK</a>
+  <a href="https://github.com/insightflo/openhubbot/releases/latest/download/peers-bridge-android.apk">Download Android APK</a>
 </p>
 
 ---
@@ -102,11 +105,11 @@ Pick **1-Click Cloud Deploy** for 24/7 access even when your laptop is asleep, o
 ### Option A · 1-Click Cloud Deploy (Recommended for 24/7 + Mobile)
 
 <p>
-  <a href="https://railway.com/new?repo=https://github.com/insightflo/peers-bridge"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="32"></a>
+  <a href="https://railway.com/new?repo=https://github.com/insightflo/openhubbot"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="32"></a>
   &nbsp;
   <a href="https://zeabur.com/templates?template=https://raw.githubusercontent.com/insightflo/peers-bridge/main/zeabur.yaml"><img src="https://zeabur.com/button.svg" alt="Deploy on Zeabur" height="32"></a>
   &nbsp;
-  <a href="https://render.com/deploy?repo=https://github.com/insightflo/peers-bridge"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
+  <a href="https://render.com/deploy?repo=https://github.com/insightflo/openhubbot"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
   &nbsp;
   <a href="https://app.koyeb.com/deploy?type=docker&name=peers-bridge&image=ghcr.io/insightflo/peers-bridge:latest&ports=7899;http;/&env%5BCLAUDE_PEERS_HOST%5D=0.0.0.0&env%5BCLAUDE_PEERS_DB%5D=/data/peers.db&env%5BCLAUDE_PEERS_ATTACHMENT_DIR%5D=/data/attachments&env%5BCLAUDE_PEERS_HUB_TOKEN%5D="><img src="https://www.koyeb.com/static/images/deploy/button.svg" alt="Deploy to Koyeb" height="32"></a>
 </p>
@@ -134,7 +137,7 @@ Pick **1-Click Cloud Deploy** for 24/7 access even when your laptop is asleep, o
 **With [Bun](https://bun.sh) (3 lines, no Docker needed):**
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 cd "$HOME/peers-bridge"
 bun broker.remote-hub.ts
 # → [claude-peers broker] listening on 127.0.0.1:7899 (db: ~/.claude-peers.db)
@@ -217,7 +220,7 @@ launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.insightflo.peers-b
 Cloning the repository directly into `/opt/peers-bridge` ensures all runtime files (`VERSION`, `broker.remote-hub.ts`, `dashboard.html`, `peers_client.py`, `openbot_bridge.py`, `herdr_bridge.py`, `cli_transcripts.py`, `service_bridge.py`, `grokbot_bridge.py`, `service_adapters/`, `skills/peers/SKILL.md`, `assets/pwa/`, `docs/privacy.html`) stay intact and easy to update with `git pull`:
 
 ```bash
-sudo git clone https://github.com/insightflo/peers-bridge.git /opt/peers-bridge
+sudo git clone https://github.com/insightflo/openhubbot.git /opt/peers-bridge
 sudo mkdir -p /var/lib/claude-peers
 
 sudo tee /var/lib/claude-peers/hub.env >/dev/null <<EOF
@@ -231,7 +234,7 @@ sudo chmod 600 /var/lib/claude-peers/hub.env
 
 sudo tee /etc/systemd/system/claude-peers-broker.service >/dev/null <<EOF
 [Unit]
-Description=peers-bridge Remote Hub Broker
+Description=OpenHubBot Remote Hub Broker
 After=network-online.target
 Wants=network-online.target
 
@@ -420,7 +423,7 @@ python3 ~/.peers-bridge/cli_bridge.py --env-file ~/.peers-bridge/hub.env --self-
 Prefer `peers connect --herdr --config ~/.config/peers-bridge/herdr.json` for new setups. If you already manage terminals with [Herdr (`hc`)](https://github.com/herdrdev/herdr-core), legacy `herdr_bridge.py` + `cli_transcripts.py` can mirror those live sessions with real-time step progress, clean final replies, follow-up coalescing, and busy-turn queueing (`!!` prefix overrides queue):
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 mkdir -p ~/.config/peers-bridge
 
 cat > ~/.config/peers-bridge/herdr.json <<'EOF'
@@ -448,7 +451,7 @@ python3 "$HOME/peers-bridge/herdr_bridge.py" \
 Run **one** lightweight host bridge per Linux, macOS, or Windows machine. The recommended path is `peers connect --openbot --name <host-label>` with the unified binary; it discovers local OpenBot agents, streams internal sub-agent `working`/`waiting` status, and supports remote self-update. The legacy pure-Python `openbot_bridge.py` path below remains supported for existing installs and restricted environments.
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 mkdir -p ~/.config/peers-bridge
 cat > ~/.config/peers-bridge/hub.env <<EOF
 CLAUDE_PEERS_BROKER_URL=https://your-broker.example.com
@@ -484,7 +487,7 @@ python3 ~/peers-bridge/openbot_bridge.py notify "Morning briefing is ready." --a
 If using `--vnc` for the one-time OpenBot login, **create the VNC password file first**:
 
 ```bash
-git clone https://github.com/insightflo/peers-bridge.git "$HOME/peers-bridge"
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge"
 cd "$HOME/peers-bridge"
 
 # Create VNC password BEFORE running with --vnc
@@ -558,7 +561,7 @@ Task Scheduler action: `wscript.exe //B //Nologo "%USERPROFILE%\.peers-bridge\ru
 ### ⑤ Cloud & External Service Bots (Muse · GrokBot · API · Webhooks)
 
 - **Direct bot self-setup (Muse · GrokBot · cloud bots — recommended)**: For a local persistent machine with a browser-controlled Grok session, prefer `peers connect --grokbot`. Restricted cloud sandboxes still use `peers_client.py`: In `/dashboard`, click **`+ New Peer → Service Bot`** to add your bot and immediately get a **single setup prompt**. Paste that prompt directly into the bot's own chat — the bot installs the zero-dependency Python client (`~/.peers-bridge/peers_client.py`) and `peers` skill (`SKILL.md`) inside its own Linux environment and connects straight to the hub (no local browser bridge or VNC needed).
-- **Muse (`muse.ai`) cloud-sandbox note**: Muse containers usually wake only for scheduled routines, do not provide a local agent CLI binary for `peers_client.py listen --exec`, and may ignore or block external instruction messages delivered through the hub inbox. Always paste setup/update prompts directly into Muse's own chat UI. Use the 4-element `custom.peers-bridge` surrogate architecture in [docs/muse-setup-prompt.md](./docs/muse-setup-prompt.md): `peers_api.py` keeps the hub token in Muse's secure connector store (no literal `client.env` token file), the 30-second Python `inbox --peek` polling watcher `peers_inbox_watch.py` queues new messages locally, a 15-second hook wakes Muse only when the queue has work, and a watchdog cron restarts the watcher if it dies. Because Muse's built-in security scan holds or blocks most external instructions arriving via the hub inbox, prefer running tasks directly inside Muse and using peers-bridge primarily to broadcast or relay results outbound to other bots or the operator.
+- **Muse (`muse.ai`) cloud-sandbox note**: Muse containers usually wake only for scheduled routines, do not provide a local agent CLI binary for `peers_client.py listen --exec`, and may ignore or block external instruction messages delivered through the hub inbox. Always paste setup/update prompts directly into Muse's own chat UI. Use the 4-element `custom.peers-bridge` surrogate architecture in [docs/muse-setup-prompt.md](./docs/muse-setup-prompt.md): `peers_api.py` keeps the hub token in Muse's secure connector store (no literal `client.env` token file), the 30-second Python `inbox --peek` polling watcher `peers_inbox_watch.py` queues new messages locally, a 15-second hook wakes Muse only when the queue has work, and a watchdog cron restarts the watcher if it dies. Because Muse's built-in security scan holds or blocks most external instructions arriving via the hub inbox, prefer running tasks directly inside Muse and using OpenHubBot primarily to broadcast or relay results outbound to other bots or the operator.
 - **Hub-hosted API & Webhook bots (zero daemon)**: In **`+ New Peer → Service Bot`**, pick **Grok (xAI)**, **OpenAI-compatible**, **OpenRouter**, or **Webhook (Pickle / n8n / Custom)**. Credentials stay unexposed in hub SQLite (`service_bots`) and bots come online immediately with `•••` typing indicators and `Test Connection`.
 
 <details>
@@ -587,7 +590,7 @@ hermes config set API_SERVER_ENABLED true
 hermes config set API_SERVER_KEY "$(openssl rand -hex 32)"
 hermes gateway restart
 
-# 3. Connect all Hermes Bot profiles to your peers-bridge hub
+# 3. Connect all Hermes Bot profiles to your OpenHubBot hub
 peers connect --hermes --name Hermes
 ```
 
@@ -640,27 +643,27 @@ Tools exposed: `claude_peers_list_peers`, `claude_peers_send_message`, `claude_p
 Open `/dashboard` (or `/board` for the shared Task Board). Register yourself once (`role: "human"`) and click **`★ Operator`** (or **`💬`**) to chat in 1:1 rooms, `All Room` broadcasts, read-only `All History`, or isolated `@mention` group rooms — with **invite group room archive & restore** (archive/hide and restore `grp:*` rooms without losing message history), quoted replies, bot-to-bot relay rooms (`bot_relay=1`, protected by a Herdr `NO_REPLY` / `⚠️` loop guard), clickable `[Choices]` buttons, **up to 5 × 100 MB attachments**, HTTP 206 `<video>`/`<audio>` streaming, sandboxed HTML previews, and SSRF-hardened Open Graph link cards.
 
 <p align="center">
-  <img src="./assets/readme/dashboard-messenger.png" width="100%" alt="peers-bridge KakaoTalk-style Command Messenger with group rooms, @mentions, quoted replies, inline images, and OG cards">
+  <img src="./assets/readme/dashboard-messenger.png" width="100%" alt="OpenHubBot KakaoTalk-style Command Messenger with group rooms, @mentions, quoted replies, inline images, and OG cards">
 </p>
 
 Click any host node on the live topology canvas to inspect both registered peers and internal sub-agents (`working` / `waiting`) with 1-click `+ Register`.
 
 <p align="center">
-  <img src="./assets/readme/dashboard-topology.png" width="100%" alt="peers-bridge dark-mode Live Signal Topology with host sub-agent popover">
+  <img src="./assets/readme/dashboard-topology.png" width="100%" alt="OpenHubBot dark-mode Live Signal Topology with host sub-agent popover">
 </p>
 
 <details>
 <summary><strong>Preview Light Mode (Circular View Transition)</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/dashboard-light.png" width="100%" alt="peers-bridge Live Signal Hub in light theme">
+  <img src="./assets/readme/dashboard-light.png" width="100%" alt="OpenHubBot Live Signal Hub in light theme">
 </p>
 </details>
 
 ### Android APK & iOS / Desktop PWA
 
 - **Native Android App ([`apps/mobile`](./apps/mobile/README.md))**:
-  [**Download `peers-bridge-android.apk` (Latest Release)**](https://github.com/insightflo/peers-bridge/releases/latest/download/peers-bridge-android.apk) · [All Releases](https://github.com/insightflo/peers-bridge/releases)
+  [**Download `peers-bridge-android.apk` (Latest Release)**](https://github.com/insightflo/openhubbot/releases/latest/download/peers-bridge-android.apk) · [All Releases](https://github.com/insightflo/openhubbot/releases)
   Includes a built-in **Interactive Demo Mode** (try before deploying a hub), multi-hub switching, file/photo attachments, Task Board, 1-tap MCP copy, opt-in Android background alerts (zero Firebase), native WebRTC voice calls, mutual app/server update alerts, and a **simplified top chrome** — a single-row live AppBar (at most 3 right-side actions plus an overflow More sheet), streamlined Board Tasks (5→2 header rows), and streamlined Schedule controls (3→2 header rows with a conditional `Today` chip and filter-sheet status pills).
 - **iOS / Android / Desktop PWA**:
   Open `https://<your-hub>/dashboard` in Safari (iOS 16.4+) or Chrome, tap **`📲 Install App`** (or **Add to Home Screen**), save your token, and enable **`🔔 Alerts`** for native VAPID Web Push notifications (zero third-party relay).
@@ -705,7 +708,7 @@ Every hub ships with **HubBot**, a built-in AI Chief of Staff that works out of 
 ### Unified Bot Schedule Management (Web Timeline, Card View & Mobile App)
 
 <p align="center">
-  <img src="./assets/readme/schedule-timeline.png" width="100%" alt="peers-bridge Unified Multi-Bot Schedule Timeline with per-bot lanes, Day/Week views, and a Now indicator">
+  <img src="./assets/readme/schedule-timeline.png" width="100%" alt="OpenHubBot Unified Multi-Bot Schedule Timeline with per-bot lanes, Day/Week views, and a Now indicator">
 </p>
 
 - **Drag/resize Timeline & Card (Agenda) views (`/dashboard` → Schedule tab):** horizontal time axis × vertical per-bot lanes (Day/Week views + `Now` indicator) with smooth drag/resize time-blocking (deferring background SSE rerenders mid-drag so blocks never jump), plus a responsive **Card (Agenda)** view featuring a matching **sticky left bot rail** on desktop for instant Bot A → Bot B filtering.
@@ -727,7 +730,7 @@ Every hub ships with **HubBot**, a built-in AI Chief of Staff that works out of 
 <summary><strong>Architecture &amp; Peer Kinds</strong></summary>
 <br>
 <p align="center">
-  <img src="./assets/readme/architecture-en.svg" width="100%" alt="Three-stage peers-bridge architecture diagram">
+  <img src="./assets/readme/architecture-en.svg" width="100%" alt="Three-stage OpenHubBot architecture diagram">
 </p>
 
 | Peer `kind` / Runtime | How it behaves on the hub |
@@ -815,7 +818,7 @@ See [CONTRIBUTORS.md](./CONTRIBUTORS.md).
 
 **Commercial license available.** If AGPL copyleft does not fit your product — closed-source redistribution, embedded distribution, or hosted use without publishing your modifications — InsightFlo offers a separate commercial license described in [LICENSE-COMMERCIAL.md](./LICENSE-COMMERCIAL.md). Contact [inflo@insightflo.si](mailto:inflo@insightflo.si).
 
-Copyright 2026 InsightFlo (https://github.com/insightflo/peers-bridge)
+Copyright 2026 InsightFlo (https://github.com/insightflo/openhubbot)
 
 Releases up to and including `v0.1.0` remain under the PolyForm Noncommercial License 1.0.0; `v0.2.0` and later are AGPL-3.0.
 
