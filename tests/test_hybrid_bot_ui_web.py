@@ -103,15 +103,28 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")
 
-    def test_css_zero_layout_transitions_no_hover_no_blur(self) -> None:
+    def test_css_motion_and_hover_contract(self) -> None:
+        # Baseline: no layout transitions, no will-change, no blur. The TTS icon
+        # polish adds short color/opacity fades (<= 180ms) and hover states only
+        # inside @media (hover: hover).
         css = self.hybrid_css
         transitions = re.findall(r"transition\s*:\s*([^;}]+)", css)
+        self.assertTrue(transitions)
         for declaration in transitions:
-            self.assertTrue(declaration.strip().startswith("none"))
+            declaration = declaration.strip()
+            if declaration.startswith("none"):
+                continue
+            durations = re.findall(r"(\d+(?:\.\d+)?)ms", declaration)
+            self.assertTrue(durations, f"transition without duration: {declaration}")
+            for ms in durations:
+                self.assertLessEqual(float(ms), 180, f"transition over 180ms: {declaration}")
         self.assertNotIn("transition:all", css.replace(" ", ""))
         self.assertNotIn("will-change", css)
         self.assertNotIn("blur(", css)
-        self.assertNotRegex(css, r":hover")
+        css_without_hover_media = re.sub(r"@media \(hover: hover\)\{[\s\S]*?\n\}", "", css)
+        self.assertNotRegex(css_without_hover_media, r":hover")
+        hover_blocks = re.findall(r"@media \(hover: hover\)\{([\s\S]*?)\n\}", css)
+        self.assertTrue(any(":hover" in block for block in hover_blocks), "expected hover rules inside @media (hover: hover)")
 
     def test_menu_polish_keeps_dom_ids_and_adds_soft_accents(self) -> None:
         css = self.hybrid_css
@@ -260,6 +273,86 @@ class HybridBotUiStaticTests(unittest.TestCase):
             css,
         )
         self.assertIn('.ktm-sidebar.is-mobile-rooms-open .ktm-room-info{align-items:flex-start;text-align:left}', css)
+
+
+class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
+    """Gate 1 (CEO Samsung Browser feedback): sleek SVG voice-play button and
+    hidden default quick-reaction emoji row."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        cls.hybrid_css = _extract_hybrid_css(cls.html)
+        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js50 = (ROOT / "web" / "dashboard" / "js" / "50-pwa-voice-livekit.js").read_text(encoding="utf-8")
+
+    def _helper_body(self) -> str:
+        start = self.js32.index("function setSpeakBtnIcon(btn, mode)")
+        end = self.js32.index("\nfunction ", start + 10)
+        return self.js32[start:end]
+
+    def test_set_speak_btn_icon_dom_safe_svg_helper(self) -> None:
+        # One shared helper, defined in 32 and consumed by 50's applyTtsBtnState.
+        self.assertIn("function setSpeakBtnIcon(btn, mode)", self.js32)
+        self.assertIn("setSpeakBtnIcon(btn, isLoading ? 'loading' : (isPlaying ? 'playing' : 'idle'));", self.js50)
+        # Built exclusively through the createElementNS-based svg() builder.
+        body = self._helper_body()
+        self.assertIn("svg('svg', { class: 'kt-tts-ico', viewBox: '0 0 16 16'", body)
+        self.assertIn("btn.replaceChildren(root);", body)
+        # The three line-art modes: idle speaker + wave, loading dots, stop square.
+        self.assertIn("mode === 'loading'", body)
+        self.assertIn("mode === 'playing'", body)
+        self.assertIn("['path', { d: 'M2.2 6.1v3.8h2.1l3.4 2.9V3.2L4.3 6.1H2.2z' }]", body)
+        # Zero HTML-string sinks inside the helper.
+        for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
+            with self.subTest(forbidden=bad):
+                self.assertNotIn(bad, body)
+        # svg() itself is the createElementNS SVG namespace builder.
+        self.assertIn("const NS = 'http://www.w3.org/2000/svg';", self.html)
+        self.assertIn("const node = document.createElementNS(NS, tag);", self.html)
+
+    def test_speak_buttons_drop_emoji_text_keep_aria(self) -> None:
+        # The clunky 🔊/⏳/⏹ emoji text is gone from every TTS button surface.
+        self.assertNotIn("'kt-tts-quick kt-speak-btn','🔊'", self.html)
+        self.assertNotIn("'kt-act-btn kt-speak-btn','🔊'", self.html)
+        self.assertNotIn("btn.textContent = isLoading ? '⏳' : (isPlaying ? '⏹' : '🔊')", self.html)
+        # aria-label / title keep flowing from applyTtsBtnState.
+        self.assertIn("btn.title = isPlaying", self.js50)
+        self.assertIn("btn.setAttribute('aria-label', btn.title);", self.js50)
+
+    def test_tts_button_sleek_translucent_circle_css(self) -> None:
+        css = self.hybrid_css
+        # 28×28 translucent circle, clean 1px border, crisp currentColor icon.
+        self.assertIn(
+            ".kt-tts-quick,.kt-act-btn.kt-speak-btn{display:inline-flex;align-items:center;"
+            "justify-content:center;width:28px;height:28px",
+            css,
+        )
+        self.assertIn("border-radius:999px;border:1px solid var(--border)", css)
+        self.assertIn("color:var(--soft)", css)
+        self.assertIn(".kt-tts-quick .kt-tts-ico,.kt-act-btn.kt-speak-btn .kt-tts-ico{width:15px;height:15px", css)
+        # Teal-mint tint while playing/loading.
+        self.assertIn(".kt-tts-quick.tts-playing,.kt-act-btn.kt-speak-btn.tts-playing", css)
+        self.assertIn("color:var(--teal)", css)
+        # Hover is wrapped in @media (hover: hover).
+        hover_block = re.search(r"@media \(hover: hover\)\{([\s\S]*?)\n\}", css)
+        self.assertIsNotNone(hover_block)
+        assert hover_block is not None
+        self.assertIn(".kt-tts-quick:hover,.kt-act-btn.kt-speak-btn:hover", hover_block.group(1))
+
+    def test_default_reaction_row_hidden_by_default(self) -> None:
+        css = self.hybrid_css
+        # Bubbles stay clean: the un-reacted ✅👀🔥❓ row is hidden via CSS.
+        self.assertIn(
+            ".kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}",
+            css,
+        )
+        # The renderer tags the row only when a reaction is already active...
+        self.assertIn("'kt-react-row' + (activeReacts.length ? ' has-active-reactions' : '')", self.js32)
+        # ...and the chips still render into the DOM so the reaction store,
+        # aria-pressed state and CDP chip counts keep working.
+        self.assertIn("const rBtn = el('button', 'kt-react-chip'", self.js32)
+        self.assertIn("rBtn.setAttribute('aria-pressed', String(isOn));", self.js32)
 
 
 if __name__ == "__main__":

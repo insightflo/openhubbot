@@ -130,7 +130,9 @@ def _extract_trace_module(html: str) -> str:
 
 def _extract_trace_css(html: str) -> str:
     start = html.index("/* --- Track 3: Muse-style Bot Inspector Panel, Work Step Modal, Trace Waterfall & Side-Chat Tree --- */")
-    end = html.index("</style>", start)
+    # The hybrid bot UI module (36) ships after this block with its own motion
+    # budget; stop at its marker so the bot-panel budget below stays scoped.
+    end = html.index("/* --- Hybrid Bot-First UI: Cute/Clean Menu Polish --- */", start)
     return html[start:end]
 
 

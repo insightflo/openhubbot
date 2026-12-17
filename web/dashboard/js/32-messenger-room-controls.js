@@ -1032,6 +1032,45 @@ function renderMessengerRoomBanners(cfg, directPeer, isDirectWebSvc) {
   }
  }
 }
+/* DOM-safe SVG icon renderer for the TTS voice-play buttons (CEO: sleek line-art
+   replacing the clunky 🔊/⏳/⏹ emoji). Builds nodes only through the global
+   svg() createElementNS helper — zero HTML-string sinks.
+   mode: 'idle' (speaker + sound wave) | 'loading' (3-dot) | 'playing' (stop square) */
+function setSpeakBtnIcon(btn, mode) {
+ if (!btn) return;
+ const parts = mode === 'loading'
+  ? [
+   ['circle', { cx: 4, cy: 8, r: 1.4, fill: 'currentColor' }],
+   ['circle', { cx: 8, cy: 8, r: 1.4, fill: 'currentColor' }],
+   ['circle', { cx: 12, cy: 8, r: 1.4, fill: 'currentColor' }],
+  ]
+  : mode === 'playing'
+  ? [['rect', { x: 4.6, y: 4.6, width: 6.8, height: 6.8, rx: 1.2 }]]
+  : [
+   ['path', { d: 'M2.2 6.1v3.8h2.1l3.4 2.9V3.2L4.3 6.1H2.2z' }],
+   ['path', { d: 'M10.1 6.2a2.6 2.6 0 0 1 0 3.6' }],
+   ['path', { d: 'M11.9 4.4a5.1 5.1 0 0 1 0 7.2' }],
+  ];
+ const root = svg('svg', { class: 'kt-tts-ico', viewBox: '0 0 16 16', 'aria-hidden': 'true', focusable: 'false' });
+ root.setAttribute('width', '15');
+ root.setAttribute('height', '15');
+ for (const [tag, attrs] of parts) {
+  const node = svg(tag, attrs);
+  if (attrs.fill != null) {
+   node.setAttribute('fill', 'currentColor');
+   node.setAttribute('stroke', 'none');
+  } else {
+   node.setAttribute('fill', 'none');
+   node.setAttribute('stroke', 'currentColor');
+   node.setAttribute('stroke-width', '1.4');
+   node.setAttribute('stroke-linecap', 'round');
+   node.setAttribute('stroke-linejoin', 'round');
+  }
+  root.append(node);
+ }
+ btn.replaceChildren(root);
+}
+
 function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  const cfg = roomConfig(activeRoomId), log = $('ktmLog'), chips = $('ktmChips');
  const hbRoom = isHubBotRoom(cfg.id) ? hubBotSnapshot() : null;
@@ -1512,7 +1551,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    const hasSpeakableText = Boolean(text(item.text).trim()) && canUseTts();
    const ttsKey = makeTtsMessageKey(item);
    if (!isRight && hasSpeakableText) {
-    const quickSpeakBtn = el('button','kt-tts-quick kt-speak-btn','🔊');
+    const quickSpeakBtn = el('button','kt-tts-quick kt-speak-btn');
     quickSpeakBtn.type = 'button';
     quickSpeakBtn.dataset.ttsKey = ttsKey;
     applyTtsBtnState(quickSpeakBtn, activeTtsKey === ttsKey ? activeTtsState : 'idle');
@@ -1599,7 +1638,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
     acts.append(bmBtn);
    }
    if (isRight && hasSpeakableText) {
-    const speakBtn = el('button','kt-act-btn kt-speak-btn','🔊');
+    const speakBtn = el('button','kt-act-btn kt-speak-btn');
     speakBtn.type = 'button';
     speakBtn.dataset.ttsKey = ttsKey;
     applyTtsBtnState(speakBtn, activeTtsKey === ttsKey ? activeTtsState : 'idle');
@@ -1677,7 +1716,8 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    if (unansRow) col.append(unansRow);
    if (item.id != null && typeof QUICK_REACTIONS !== 'undefined' && typeof msgReactionsStore !== 'undefined' && msgReactionsStore) {
     const activeReacts = msgReactionsStore.get(item.id);
-    const reactRow = el('div', 'kt-react-row');
+    // Default (un-reacted) quick-reaction emoji row is hidden via CSS so bubbles stay clean.
+    const reactRow = el('div', 'kt-react-row' + (activeReacts.length ? ' has-active-reactions' : ''));
     reactRow.setAttribute('role', 'group');
     reactRow.setAttribute('aria-label', t('빠른 반응', 'Quick reactions'));
     for (const emoji of QUICK_REACTIONS) {

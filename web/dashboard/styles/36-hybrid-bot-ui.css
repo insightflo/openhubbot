@@ -69,3 +69,25 @@
  .ktm-sidebar.is-mobile-rooms-open .ktm-room-info{align-items:flex-start;text-align:left}
  .ktm-sidebar.is-mobile-rooms-open .ktm-room-name{max-width:100%}
 }
+
+/* --- TTS voice-play button: sleek SVG line-art icon (CEO: 음성재생 버튼 디자인 더 깔끔하게) --- */
+/* 28×28 translucent circle matching the header toolbar's line-art icons.
+   Icon color follows currentColor; teal-mint tint while loading/playing. */
+.kt-tts-quick,.kt-act-btn.kt-speak-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;font-size:0;line-height:0;gap:0;border-radius:999px;border:1px solid var(--border);background:var(--inspector-bg);color:var(--soft);opacity:.72;flex-shrink:0;-webkit-tap-highlight-color:transparent;transition:opacity 160ms ease-out}
+.kt-tts-quick:not(:last-child){margin-bottom:3px}
+.kt-tts-quick .kt-tts-ico,.kt-act-btn.kt-speak-btn .kt-tts-ico{width:15px;height:15px;display:block;flex-shrink:0;pointer-events:none}
+.kt-tts-quick:focus-visible,.kt-act-btn.kt-speak-btn:focus-visible{opacity:1;outline:2px solid var(--teal);outline-offset:1px}
+@media (hover: hover){
+ .kt-tts-quick:hover,.kt-act-btn.kt-speak-btn:hover{opacity:1;border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+}
+.kt-tts-quick.tts-loading,.kt-act-btn.kt-speak-btn.tts-loading,
+.kt-tts-quick.tts-playing,.kt-act-btn.kt-speak-btn.tts-playing,
+.kt-tts-quick.is-playing,.kt-act-btn.kt-speak-btn.is-playing{opacity:1;border-color:var(--teal);background:var(--success-bg);color:var(--teal)}
+.kt-tts-quick.tts-playing,.kt-act-btn.kt-speak-btn.tts-playing,
+.kt-tts-quick.is-playing,.kt-act-btn.kt-speak-btn.is-playing{box-shadow:0 0 0 2px color-mix(in srgb,var(--teal) 22%,transparent)}
+
+/* --- Hide the default un-reacted quick-reaction emoji row (CEO: 의미 없는 버튼 제거) --- */
+/* Bubbles stay clean by default; the row only appears once a reaction is active
+   (`.has-active-reactions` is toggled in 32-messenger-room-controls.js). The
+   chips stay in the DOM so reaction store / CDP counts keep working. */
+.kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}
