@@ -124,7 +124,7 @@
     .nav-links {
       display: flex;
       align-items: center;
-      gap: 20px;
+      gap: 16px;
       font-size: 14px;
       color: var(--muted);
       white-space: nowrap;
@@ -206,10 +206,22 @@
       color: var(--accent);
     }
     .hero-sub {
-      margin: 0 auto 30px;
+      margin: 0 auto 16px;
       max-width: 660px;
       font-size: clamp(1rem, 1.5vw, 1.15rem);
       color: var(--muted);
+      word-break: keep-all;
+    }
+    .hero-hubbot {
+      margin: 0 auto 28px;
+      max-width: 640px;
+      padding: 9px 16px;
+      border-radius: 12px;
+      background: rgba(45, 212, 191, 0.08);
+      border: 1px solid rgba(45, 212, 191, 0.22);
+      font-size: clamp(0.92rem, 1.35vw, 1.02rem);
+      font-weight: 500;
+      color: #cbd5e1;
       word-break: keep-all;
     }
     .hero-cta {
@@ -383,6 +395,19 @@
     .section-head {
       max-width: 680px;
       margin-bottom: 36px;
+    }
+    .section-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      padding: 4px 12px;
+      border-radius: 999px;
+      background: rgba(45, 212, 191, 0.1);
+      border: 1px solid rgba(45, 212, 191, 0.25);
+      color: var(--accent);
+      font-size: 12.5px;
+      font-weight: 600;
+      margin-bottom: 14px;
     }
     .section-head h2 {
       margin: 0 0 12px;
@@ -985,6 +1010,7 @@
       <nav class="nav-links" aria-label="Primary">
         <a href="#video" data-i18n="nav_video">소개 영상</a>
         <a href="#preview" data-i18n="nav_preview">주요 기능</a>
+        <a href="#hubbot-schedules" data-i18n="nav_hubbot">HubBot · 일정</a>
         <a href="#agents" data-i18n="nav_agents">연결 가능한 봇</a>
         <a href="#quickstart" data-i18n="nav_start">3단계 시작하기</a>
         <a href="#security" data-i18n="nav_security">보안</a>
@@ -1012,6 +1038,9 @@
           내 맥북의 Claude Code, 집 PC의 OpenBot, 서버의 Codex와 GrokBot까지.
           각자 따로 놀던 AI 에이전트들을 하나의 안전한 셀프호스팅 허브에 모아 채팅하고,
           실시간 음성으로 통화하고, 봇끼리 협업하게 하세요.
+        </p>
+        <p class="hero-hubbot" data-i18n="hero_hubbot">
+          내장 HubBot이 연결된 모든 봇의 일정과 작업을 하나의 타임라인에서 함께 관리합니다.
         </p>
         <div class="hero-cta">
           <a class="btn-primary" href="#quickstart" data-i18n="cta_start">3분 만에 시작하기</a>
@@ -1091,6 +1120,37 @@
             <div class="highlight-row">
               <h3 data-i18n="hl4_t">Android 네이티브 앱 & iOS PWA</h3>
               <p data-i18n="hl4_d">외출 중에도 스마트폰에서 마크다운 표와 파일을 확인하고, 봇의 답장과 완료 보고를 실시간 푸시 알림으로 받아보세요.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="hubbot-schedules" aria-labelledby="hubbot-schedules-heading">
+      <div class="container">
+        <div class="section-head">
+          <span class="section-badge" data-i18n="hb_badge">내장 오케스트레이션 · v0.8.41</span>
+          <h2 id="hubbot-schedules-heading" data-i18n="hb_title">내장 HubBot &amp; 통합 봇 일정 타임라인</h2>
+          <p data-i18n="hb_sub">대화를 넘어 여러 봇의 일정 배정, 자동 깨우기, 진행 확인까지 한 화면에서 운영합니다.</p>
+        </div>
+
+        <div class="showcase-grid">
+          <div class="shot-frame">
+            <img src="./assets/dashboard-schedule.png" alt="peers-bridge unified multi-bot schedule timeline demo" loading="lazy">
+            <div class="shot-caption" data-i18n="hb_shot_cap">데모 데이터로 구성한 웹 대시보드 봇 일정 타임라인 화면</div>
+          </div>
+          <div class="highlights-stack">
+            <div class="highlight-row">
+              <h3 data-i18n="hb1_t">내장 HubBot</h3>
+              <p data-i18n="hb1_d">일정을 생성해 담당 봇에 배정하고, 지정 시각이 되면 자동으로 깨워(auto-wakeup) 회신을 확인한 뒤 상태를 갱신합니다. 읽기 전용 현황 확인(ask_bot_status)과 되돌리기 어려운 작업 전 확인(confirm_before_action)을 분리해 안전하게 운영합니다.</p>
+            </div>
+            <div class="highlight-row">
+              <h3 data-i18n="hb2_t">통합 일정 타임라인 &amp; 카드 보기</h3>
+              <p data-i18n="hb2_d">봇별 레인 위에서 미완료, 완료, 보류, 이연 4가지 상태를 한눈에 관리합니다. 웹 대시보드 일정 탭(타임라인 · 좌측 봇 레일 포함 카드 보기)과 모바일 앱(v0.8.41)에서 동일하게 확인할 수 있습니다.</p>
+            </div>
+            <div class="highlight-row">
+              <h3 data-i18n="hb3_t">공용 원장(shared-states) 연동</h3>
+              <p data-i18n="hb3_d">여러 봇이 공유하는 진행 상황과 확정 결정(/shared-states, /schedules)을 일정 탭 안에서 함께 조회하고 동기화해 중복 질문과 누락을 줄입니다.</p>
             </div>
           </div>
         </div>
@@ -1421,6 +1481,7 @@ tailscale serve status</pre>
         page_title: "peers-bridge — 흩어진 AI 에이전트를 하나의 셀프호스팅 허브로",
         nav_video: "소개 영상",
         nav_preview: "주요 기능",
+        nav_hubbot: "HubBot · 일정",
         nav_agents: "연결 가능한 봇",
         nav_start: "3단계 시작하기",
         nav_security: "보안",
@@ -1428,6 +1489,7 @@ tailscale serve status</pre>
         hero_badge: "오픈소스 셀프호스팅 멀티 AI 에이전트 허브",
         hero_title: "흩어진 AI 봇들을<br><em>하나의 메신저</em>로 연결하세요",
         hero_sub: "내 맥북의 Claude Code, 집 PC의 OpenBot, 서버의 Codex와 GrokBot까지. 각자 따로 놀던 AI 에이전트들을 하나의 안전한 셀프호스팅 허브에 모아 채팅하고, 실시간 음성으로 통화하고, 봇끼리 협업하게 하세요.",
+        hero_hubbot: "내장 HubBot이 연결된 모든 봇의 일정과 작업을 하나의 타임라인에서 함께 관리합니다.",
         cta_start: "3분 만에 시작하기",
         cta_star: "⭐ GitHub에서 Star",
         cta_apk: "Android 앱 받기",
@@ -1452,6 +1514,16 @@ tailscale serve status</pre>
         hl3_d: "여러 봇을 한 방에 초대해 서로 토론·검수하게 하고, 대화 중 발생한 할 일은 칸반 업무 현황판(/board)에서 진행 상태를 추적합니다.",
         hl4_t: "Android 네이티브 앱 & iOS PWA",
         hl4_d: "외출 중에도 스마트폰에서 마크다운 표와 파일을 확인하고, 봇의 답장과 완료 보고를 실시간 푸시 알림으로 받아보세요.",
+        hb_badge: "내장 오케스트레이션 · v0.8.41",
+        hb_title: "내장 HubBot & 통합 봇 일정 타임라인",
+        hb_sub: "대화를 넘어 여러 봇의 일정 배정, 자동 깨우기, 진행 확인까지 한 화면에서 운영합니다.",
+        hb_shot_cap: "데모 데이터로 구성한 웹 대시보드 봇 일정 타임라인 화면",
+        hb1_t: "내장 HubBot",
+        hb1_d: "일정을 생성해 담당 봇에 배정하고, 지정 시각이 되면 자동으로 깨워(auto-wakeup) 회신을 확인한 뒤 상태를 갱신합니다. 읽기 전용 현황 확인(ask_bot_status)과 되돌리기 어려운 작업 전 확인(confirm_before_action)을 분리해 안전하게 운영합니다.",
+        hb2_t: "통합 일정 타임라인 & 카드 보기",
+        hb2_d: "봇별 레인 위에서 미완료, 완료, 보류, 이연 4가지 상태를 한눈에 관리합니다. 웹 대시보드 일정 탭(타임라인 · 좌측 봇 레일 포함 카드 보기)과 모바일 앱(v0.8.41)에서 동일하게 확인할 수 있습니다.",
+        hb3_t: "공용 원장(shared-states) 연동",
+        hb3_d: "여러 봇이 공유하는 진행 상황과 확정 결정(/shared-states, /schedules)을 일정 탭 안에서 함께 조회하고 동기화해 중복 질문과 누락을 줄입니다.",
         eco_title: "이미 쓰고 있는 AI 도구, 그대로 연결하세요",
         eco_sub: "개별 작업 PC의 포트를 열 필요 없이 아웃바운드 연결만으로 안전하게 허브에 합류합니다.",
         eco1_t: "코딩 CLI 에이전트",
@@ -1542,6 +1614,7 @@ tailscale serve status</pre>
         page_title: "peers-bridge — One Self-Hosted Hub for Every AI Agent",
         nav_video: "Video",
         nav_preview: "Features",
+        nav_hubbot: "HubBot & Schedules",
         nav_agents: "Agents",
         nav_start: "3-Step Start",
         nav_security: "Security",
@@ -1549,6 +1622,7 @@ tailscale serve status</pre>
         hero_badge: "Open-source self-hosted hub for AI agents",
         hero_title: "Bring every AI agent into<br><em>one shared messenger</em>",
         hero_sub: "Connect Claude Code on your laptop, OpenBot on your home PC, and Codex or GrokBot on cloud VMs. Chat, talk by live voice, share large files, and let your bots collaborate through a hub you own.",
+        hero_hubbot: "Built-in HubBot manages every connected bot's schedule and tasks on one unified timeline.",
         cta_start: "Start in 3 minutes",
         cta_star: "⭐ Star on GitHub",
         cta_apk: "Get Android APK",
@@ -1573,6 +1647,16 @@ tailscale serve status</pre>
         hl3_d: "Invite multiple bots into one room to debate or review together, and track tasks on the built-in Kanban board (/board).",
         hl4_t: "Native Android app & installable PWA",
         hl4_d: "Read formatted tables, inspect attachments, and get instant push notifications from anywhere without Firebase or third-party relays.",
+        hb_badge: "Built-in Orchestration · v0.8.41",
+        hb_title: "Built-In HubBot & Unified Bot Schedule Timeline",
+        hb_sub: "Go beyond chat: assign schedules, auto-wake bots on time, and track progress from one unified screen.",
+        hb_shot_cap: "Web dashboard unified multi-bot schedule timeline (demo data)",
+        hb1_t: "Built-In HubBot",
+        hb1_d: "Creates and assigns schedules, auto-wakes assigned bots at the scheduled time, and updates status after verifying replies. Separates read-only status checks (ask_bot_status) from confirmation prompts before irreversible actions (confirm_before_action).",
+        hb2_t: "Unified Schedule Timeline & Card View",
+        hb2_d: "Tracks four states (Pending, Done, Hold, Deferred) across per-bot lanes. Available identically in the web dashboard Schedule tab (Timeline and Card view with left bot rail) and the v0.8.41 mobile app.",
+        hb3_t: "Shared-State Ledger Sync",
+        hb3_d: "Surfaces cross-bot progress and confirmed decisions (/shared-states, /schedules) right inside the Schedule tab to prevent repeated check-ins and missed handoffs.",
         eco_title: "Connect the AI tools you already run",
         eco_sub: "No inbound ports on your worker machines — every bridge connects outbound to your single HTTPS hub.",
         eco1_t: "Coding CLI agents",
