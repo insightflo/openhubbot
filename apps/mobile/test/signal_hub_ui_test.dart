@@ -1528,7 +1528,7 @@ void main() {
       expect(find.text('서버 디스크 용량 확인해줘'), findsOneWidget);
       expect(find.text('확인 완료, 여유 공간 72%입니다.'), findsOneWidget);
 
-      // Peer B bubble uses distinct slate/indigo surface, NOT human Mint-Teal.
+      // Peer B bubble uses a distinct slate surface, NOT human Mint-Teal.
       final peerBBubble = tester.widget<Container>(
         find.ancestor(
           of: find.text('확인 완료, 여유 공간 72%입니다.'),
@@ -1536,7 +1536,8 @@ void main() {
             (w) =>
                 w is Container &&
                 w.decoration is BoxDecoration &&
-                (w.decoration as BoxDecoration).color == const Color(0xFF2B2D4A),
+                (w.decoration as BoxDecoration).color ==
+                    AppColors.peerBubbleDark,
           ),
         ),
       );

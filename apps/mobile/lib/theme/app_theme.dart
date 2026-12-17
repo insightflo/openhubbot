@@ -1,11 +1,13 @@
 import 'package:flutter/material.dart';
 
 class AppColors {
-  static const darkBg = Color(0xFF0A0E15);
-  static const darkChrome = Color(0xFF0E141F);
-  static const darkPanel = Color(0xFF121926);
-  static const darkCard = Color(0xFF151E2E);
-  static const darkBorder = Color(0xFF243146);
+  // Concept 2 "Deep Slate + Teal-Mint Studio" dark canvas: obsidian-navy
+  // base aligned with the Concept A icon backdrop (#0F172A).
+  static const darkBg = Color(0xFF0B1120);
+  static const darkChrome = Color(0xFF0F172A);
+  static const darkPanel = Color(0xFF111A2E);
+  static const darkCard = Color(0xFF152038);
+  static const darkBorder = Color(0xFF233252);
   static const darkBorderSubtle = Color(0xFF1B2536);
   static const darkText = Color(0xFFEDF2FA);
   static const darkSoft = Color(0xFFA9B8CF);
@@ -23,18 +25,20 @@ class AppColors {
   //
   // Document-card chat redesign (CEO target): a crisp neutral canvas with soft
   // sky-blue outgoing bubbles and full-width document-style bot replies.
-  static const chatBgDark = Color(0xFF0F141B);
-  static const chatHeaderDark = Color(0xFF141A23);
-  static const chatBgLight = Color(0xFFF7F9FC);
-  static const chatHeaderLight = Color(0xFFFFFFFF);
-  static const myBubbleDark = Color(0xFF2B3D57);
-  static const myBubbleDarkBorder = Color(0xFF3B5478);
-  static const myBubbleLight = Color(0xFFDCEBFF);
+  // Concept 1 "Warm Ivory Messenger" light canvas + Concept A Teal-Mint
+  // accents. Outgoing bubbles are soft mint-teal with dark ink (>= 7:1).
+  static const chatBgDark = Color(0xFF0B1120);
+  static const chatHeaderDark = Color(0xFF0F172A);
+  static const chatBgLight = Color(0xFFF6F3EE);
+  static const chatHeaderLight = Color(0xFFFAF8F5);
+  static const myBubbleDark = Color(0xFF134E4A);
+  static const myBubbleDarkBorder = Color(0xFF1F6E68);
+  static const myBubbleLight = Color(0xFFCCFBF1);
   static const myBubbleText = Color(0xFF111827);
   static const myBubbleTextDark = Color(0xFFE9F0FB);
   static const actionTealDark = Color(0xFF138A7E);
-  static const peerBubbleDark = Color(0xFF263042);
-  static const peerBubbleDarkBorder = Color(0xFF334158);
+  static const peerBubbleDark = Color(0xFF162036);
+  static const peerBubbleDarkBorder = Color(0xFF263554);
   static const peerBubbleLight = Color(0xFFFFFFFF);
   static const chatUnreadDark = Color(0xFF5EEAD4);
   static const chatUnreadLight = Color(0xFF0F766E);
@@ -67,9 +71,9 @@ class AppColors {
   static Color amberTextFor(Brightness brightness) =>
       brightness == Brightness.dark ? amber : amberLightText;
 
-  static const lightBg = Color(0xFFF3F6FA);
+  static const lightBg = Color(0xFFFAF8F5);
   static const lightCard = Color(0xFFFFFFFF);
-  static const lightBorder = Color(0xFFDCE4EE);
+  static const lightBorder = Color(0xFFE9E3D9);
   static const lightText = Color(0xFF0F172A);
   static const lightMuted = Color(0xFF64748B);
   static const lightTeal = Color(0xFF0D9488);
@@ -447,7 +451,8 @@ ThemeData buildDarkTheme() {
       height: 64,
       backgroundColor: AppColors.darkChrome,
       surfaceTintColor: Colors.transparent,
-      indicatorColor: AppColors.teal.withValues(alpha: 0.16),
+      // Soft teal-mint active pill (Concept 2) with crisp teal icon tint.
+      indicatorColor: AppColors.myBubbleDark,
       indicatorShape: const StadiumBorder(),
       iconTheme: WidgetStateProperty.resolveWith(
         (states) => IconThemeData(
@@ -688,7 +693,8 @@ ThemeData buildLightTheme() {
       height: 64,
       backgroundColor: AppColors.lightCard,
       surfaceTintColor: Colors.transparent,
-      indicatorColor: AppColors.lightTeal.withValues(alpha: 0.14),
+      // Soft mint active pill (Concept 1) with crisp teal icon tint.
+      indicatorColor: AppColors.myBubbleLight,
       indicatorShape: const StadiumBorder(),
       iconTheme: WidgetStateProperty.resolveWith(
         (states) => IconThemeData(

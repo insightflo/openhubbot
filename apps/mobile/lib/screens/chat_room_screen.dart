@@ -4646,17 +4646,30 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               child: SafeArea(
                 top: false,
                 child: Container(
+                  // Floating pill composer (Concept 1/2): detached rounded
+                  // surface with ambient shadow instead of a flat bottom bar.
+                  key: const ValueKey('chat-composer-pill'),
+                  margin: const EdgeInsets.fromLTRB(12, 6, 12, 10),
                   padding: const EdgeInsets.fromLTRB(8, 7, 8, 7),
-                decoration: BoxDecoration(
-                  color: isDark ? AppColors.docSurfaceDark : Colors.white,
-                  border: Border(
-                    top: BorderSide(
+                  decoration: BoxDecoration(
+                    color: isDark ? AppColors.darkCard : Colors.white,
+                    borderRadius: BorderRadius.circular(AppRadius.sheet),
+                    border: Border.all(
                       color: isDark
-                          ? AppColors.docHairlineDark
-                          : AppColors.docHairlineLight,
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                      width: 1,
                     ),
+                    boxShadow: [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: isDark ? 0.28 : 0.08,
+                        ),
+                        blurRadius: 12,
+                        offset: const Offset(0, 3),
+                      ),
+                    ],
                   ),
-                ),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
@@ -4766,8 +4779,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                               isDense: true,
                               filled: true,
                               fillColor: isDark
-                                  ? const Color(0xFF1B2433)
-                                  : const Color(0xFFF4F6FA),
+                                  ? AppColors.darkPanel
+                                  : AppColors.chatBgLight,
                               prefixIcon: _createTask
                                   ? Semantics(
                                       button: true,
@@ -4878,15 +4891,37 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                                   'Voice input (review before sending)',
                                 ),
                                 visualDensity: VisualDensity.compact,
+                                constraints: const BoxConstraints(
+                                  minWidth: 48,
+                                  minHeight: 48,
+                                ),
                                 onPressed: _sending ? null : _toggleVoiceInput,
-                                icon: Icon(
-                                  _voiceActive
-                                      ? Icons.stop_circle_rounded
-                                      : Icons.mic_none_rounded,
-                                  size: 21,
-                                  color: _voiceActive
-                                      ? AppColors.rose
-                                      : cs.onSurface.withValues(alpha: 0.62),
+                                icon: Container(
+                                  width: 30,
+                                  height: 30,
+                                  decoration: BoxDecoration(
+                                    shape: BoxShape.circle,
+                                    border: Border.all(
+                                      color: _voiceActive
+                                          ? AppColors.rose
+                                          : (isDark
+                                                ? AppColors.darkBorder
+                                                : AppColors.lightBorder),
+                                      width: 1,
+                                    ),
+                                  ),
+                                  alignment: Alignment.center,
+                                  child: Icon(
+                                    _voiceActive
+                                        ? Icons.stop_circle_rounded
+                                        : Icons.mic_none_rounded,
+                                    size: 18,
+                                    color: _voiceActive
+                                        ? AppColors.rose
+                                        : (isDark
+                                              ? AppColors.teal
+                                              : AppColors.lightTeal),
+                                  ),
                                 ),
                               ),
                               border: OutlineInputBorder(
@@ -4932,8 +4967,16 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                         const SizedBox(width: 8),
                         Builder(
                           builder: (context) {
-                            const sendBg = AppColors.docBlue;
-                            const sendFg = Colors.white;
+                            // Prominent teal-mint circular send action.
+                            // Light: dark teal ink on lightTeal keeps WCAG AA
+                            // (white on #0D9488 is only 3.7:1). Dark: near-
+                            // black ink on teal (#2DD4BF) is ~9:1.
+                            final sendBg = isDark
+                                ? AppColors.teal
+                                : AppColors.lightTeal;
+                            final sendFg = isDark
+                                ? const Color(0xFF04221F)
+                                : const Color(0xFF00121C);
                             return Semantics(
                               button: true,
                               enabled: canSend,
@@ -4950,7 +4993,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                                         ? sendBg
                                         : (isDark
                                               ? const Color(0xFF243044)
-                                              : const Color(0xFFE6EDF7)),
+                                              : const Color(0xFFEDE8DF)),
                                     disabledForegroundColor: _sending
                                         ? sendFg
                                         : (isDark

@@ -1517,7 +1517,10 @@ class _ChatsTabState extends State<ChatsTab> {
                                 cur is _BotPairHeaderEntry ||
                                 next is _HubBotEntry ||
                                 next is _SectionHeaderEntry ||
-                                next is _BotPairHeaderEntry) {
+                                next is _BotPairHeaderEntry ||
+                                (cur is _RoomEntry && next is _RoomEntry)) {
+                              // Room rows are elevated cards with their own
+                              // margins — no divider between adjacent cards.
                               return const SizedBox.shrink();
                             }
                             return Divider(
@@ -2411,17 +2414,27 @@ class _ChatsTabState extends State<ChatsTab> {
           );
         },
         child: Container(
+          key: const ValueKey('chats-hubbot-card'),
+          margin: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
           decoration: BoxDecoration(
-            color: accent.withValues(alpha: isDark ? 0.10 : 0.07),
-            border: Border(
-              bottom: BorderSide(
-                color: isDark
-                    ? AppColors.darkBorderSubtle
-                    : const Color(0xFFE2EAE8),
-                width: 0.6,
-              ),
+            // Featured card: crisp white/#152038 surface with a subtle
+            // teal-mint tint border and a soft ambient shadow.
+            color: isDark ? AppColors.darkCard : Colors.white,
+            borderRadius: BorderRadius.circular(AppRadius.card),
+            border: Border.all(
+              color: accent.withValues(alpha: isDark ? 0.55 : 0.45),
+              width: 1,
             ),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(
+                  alpha: isDark ? 0.22 : 0.05,
+                ),
+                blurRadius: 8,
+                offset: const Offset(0, 2),
+              ),
+            ],
           ),
           child: Row(
             children: [
@@ -2981,20 +2994,41 @@ class _ChatsTabState extends State<ChatsTab> {
         onLongPress: (isAll || isHistory)
             ? null
             : () => _showRoomQuickActionsSheet(context, roomId),
-        child: Ink(
-          decoration: unread > 0
-              ? BoxDecoration(
-                  color: unreadAccent.withValues(alpha: isDark ? 0.09 : 0.055),
-                  border: BorderDirectional(
-                    start: BorderSide(
-                      color: unreadAccent.withValues(alpha: 0.72),
-                      width: 3,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+          child: Ink(
+            // Crisp rounded card (Concept 1/2): white on warm ivory in light
+            // mode, #152038 on #0B1120 in dark mode, hairline border + soft
+            // shadow. Unread rows keep the teal-mint tint and start accent.
+            decoration: BoxDecoration(
+              color: unread > 0
+                  ? unreadAccent.withValues(alpha: isDark ? 0.09 : 0.055)
+                  : (isDark ? AppColors.darkCard : Colors.white),
+              border: unread > 0
+                  ? BorderDirectional(
+                      start: BorderSide(
+                        color: unreadAccent.withValues(alpha: 0.72),
+                        width: 3,
+                      ),
+                    )
+                  : Border.all(
+                      color: isDark
+                          ? AppColors.darkBorder
+                          : AppColors.lightBorder,
+                      width: 1,
                     ),
+              borderRadius: BorderRadius.circular(AppRadius.card),
+              boxShadow: [
+                BoxShadow(
+                  color: Colors.black.withValues(
+                    alpha: isDark ? 0.20 : 0.05,
                   ),
-                  borderRadius: BorderRadius.circular(AppRadius.card),
-                )
-              : null,
-          child: Padding(
+                  blurRadius: 8,
+                  offset: const Offset(0, 2),
+                ),
+              ],
+            ),
+            child: Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
             child: Row(
               children: [
@@ -3397,6 +3431,7 @@ class _ChatsTabState extends State<ChatsTab> {
               ],
             ),
           ),
+        ),
         ),
       ),
     );

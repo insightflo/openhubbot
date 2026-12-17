@@ -1468,9 +1468,19 @@ class _HomeShellState extends State<HomeShell> {
               ? null
               : Container(
                   decoration: BoxDecoration(
+                    // Concept 1/2 bottom bar: white/ivory surface in light,
+                    // #0F172A chrome in dark, with a crisp hairline on top.
                     color: isDark ? AppColors.darkChrome : AppColors.lightCard,
                     borderRadius: const BorderRadius.vertical(
                       top: Radius.circular(AppRadius.card),
+                    ),
+                    border: Border(
+                      top: BorderSide(
+                        color: isDark
+                            ? AppColors.darkBorder
+                            : AppColors.lightBorder,
+                        width: 1,
+                      ),
                     ),
                     boxShadow: [
                       BoxShadow(
