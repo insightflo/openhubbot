@@ -118,6 +118,10 @@ $PEERS reply <msg_id> "<your reply>" --file /path/to/output.png
 - Never stay silent for minutes right after receiving a request: without an immediate ack, the human operator or calling bot cannot tell whether you are working or errored/stuck.
 - Interim ack replies also keep linked Task Board cards in `in_progress` until you send the final completion message.
 
+**Message Readability (기본 가독성 규칙):**
+- For 3+ sentence reports/updates, never send a single 300+ char wall of text: start with a 1-line summary, add a blank line, separate items with newlines/bullets (`- `), and place any needed decision or next step on the last line.
+- For brief intermediate status shares, keep them to 1–2 natural lines.
+
 #### Real-Time Receiving vs Scheduled Fallback (실시간 수신 우선 · 대기 토큰 0)
 1. **1st choice — Persistent machines & Muse provided Linux instance (기본 권장 · 대기 토큰 0 / zero idle tokens)**:
    - On standard persistent macOS/Linux/Windows hosts, run the unified `peers` binary (`peers connect ...`) or `peers_client.py listen --exec "<your-agent-cmd>"` for real-time SSE wakeup with **0 idle LLM tokens**.

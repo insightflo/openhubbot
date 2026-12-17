@@ -75,6 +75,8 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertIn("record_shared_state", instructions)
         self.assertIn("list_shared_states", instructions)
         self.assertIn("/api/guide", instructions)
+        self.assertIn("1-line summary", instructions)
+        self.assertIn("walls of text", instructions)
         tools = self.mcp("tools/list")["result"]["tools"]
         names = {tool["name"] for tool in tools}
         self.assertTrue({"record_shared_state", "list_shared_states"}.issubset(names))
@@ -98,9 +100,15 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
         self.assertIn("record_shared_state", guide["key_tools"])
         self.assertIn("bot_id", guide["summary"])
         self.assertIn('"hub"', guide["summary"])
+        self.assertIn("Message readability", guide["summary"])
+        self.assertIn("wall of text", guide["summary"])
         self.assertIn("bot_id", guide["markdown"])
         self.assertIn('"hub"', guide["markdown"])
         self.assertIn("cannot auto-create a schedule", guide["markdown"])
+        self.assertIn("Message readability", guide["markdown"])
+        self.assertIn("wall of text", guide["markdown"])
+        self.assertIn("Message readability", direct_guide["summary"])
+        self.assertIn("Message readability", direct_guide["markdown"])
         forwarded_headers = {"Authorization": f"Bearer {TOKEN}", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "peers.insightflo.si"}
         json_request = urllib.request.Request(f"{self.base}/guide", headers=forwarded_headers)
         with urllib.request.urlopen(json_request) as response:
@@ -117,6 +125,8 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
             self.assertIn("bot_id", markdown)
             self.assertIn('"hub"', markdown)
             self.assertIn("cannot auto-create a schedule", markdown)
+            self.assertIn("Message readability", markdown)
+            self.assertIn("wall of text", markdown)
         accept = urllib.request.Request(f"{self.base}/api/guide", headers={"Authorization": f"Bearer {TOKEN}", "Accept": "text/markdown;q=0.9, application/json;q=0.2"})
         with urllib.request.urlopen(accept) as response:
             self.assertIn("text/markdown", response.headers["Content-Type"])
@@ -131,6 +141,14 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
             fresh = json.loads(response.read().decode())
         self.assertEqual(fresh["hub_guide"]["guide_url"], "/guide")
         self.assertIn("https://peers.insightflo.si/mcp", fresh["hub_guide"]["markdown"])
+        self.assertIn("Message readability", fresh["hub_guide"]["summary"])
+        self.assertIn("Message readability", fresh["hub_guide"]["markdown"])
+        skill_request = urllib.request.Request(f"{self.base}/bundle/SKILL.md", headers={"Authorization": f"Bearer {TOKEN}"})
+        with urllib.request.urlopen(skill_request) as response:
+            skill_md = response.read().decode("utf-8")
+        self.assertIn("Message Readability", skill_md)
+        self.assertIn("1-line summary", skill_md)
+        self.assertIn("wall of text", skill_md)
         invalid_forwarded = {"Authorization": f"Bearer {TOKEN}", "X-Forwarded-Proto": "https", "X-Forwarded-Host": "bad host/evil"}
         fallback_request = urllib.request.Request(f"{self.base}/guide", headers=invalid_forwarded)
         with urllib.request.urlopen(fallback_request) as response:
