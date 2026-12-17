@@ -1,6 +1,6 @@
 <dialog id="messengerDialog" class="kt-messenger" aria-labelledby="ktmRoomTitle">
  <aside class="ktm-sidebar" aria-label="Chat rooms">
-  <header class="ktm-side-head"><strong><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대화방</span></strong><button type="button" id="ktmNewGroup">+ 그룹 초대</button></header>
+  <header class="ktm-side-head"><strong><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대화방</span></strong><button type="button" id="ktmNewGroup">+ 그룹 초대</button><button type="button" id="ktmMobileMoreRoomsBtn" class="ktm-mobile-more-rooms-btn" aria-expanded="false" aria-controls="ktmRoomList" title="전체 대화방 목록 열기">더보기</button></header>
   <div id="ktmSideTools" class="ktm-side-tools">
    <div class="ktm-side-search-wrap">
     <input type="search" id="ktmSidebarSearch" class="ktm-side-search" autocomplete="off" placeholder="대화방 검색…" aria-label="대화방 검색">
@@ -11,6 +11,7 @@
     <button type="button" class="ktm-filter-pill" data-filter="needs_you" aria-pressed="false">확인 필요</button>
     <button type="button" class="ktm-filter-pill" data-filter="unread" aria-pressed="false">안 읽음</button>
     <button type="button" class="ktm-filter-pill" data-filter="online" aria-pressed="false">온라인</button>
+    <button type="button" id="ktmHiddenToggleBtn" class="ktm-filter-pill ktm-hidden-toggle-btn" aria-pressed="false" title="숨긴 대화방 표시 켜기/끄기">숨김 OFF</button>
    </div>
   </div>
   <div id="ktmMeBanner" class="ktm-me-banner" hidden><span>"나" 피어를 등록하면 봇들이 이 대화방으로 직접 답장할 수 있습니다.</span><button type="button" id="ktmCreateMe" class="primary">+ "나" 피어 등록</button></div>

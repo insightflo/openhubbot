@@ -446,7 +446,13 @@ class BotInspectorStaticTests(unittest.TestCase):
             with self.subTest(sig_token=token):
                 self.assertIn(token, rooms_js)
         # Nested rows derive from the hidden-filtered taskItems and standalone rooms stay in the task section.
-        self.assertIn("const taskItems = taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));", rooms_js)
+        # (showHiddenRooms ON reveals hidden rooms inline muted with restore actions; OFF keeps the hide filter.)
+        self.assertIn(
+            "const taskItems = showHiddenRooms\n"
+            "  ? taskItemsAll.map(e => isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task) ? { ...e, sidebarMuted: true } : e)\n"
+            "  : taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));",
+            rooms_js,
+        )
         self.assertIn("const standaloneTaskItems = taskItems.filter(e => !sideChatNestedTaskRoomIds.has(e.cfg.id));", rooms_js)
         self.assertIn("for (const e of standaloneTaskItems) renderRoomRow(e);", rooms_js)
         self.assertIn("buildSideChatBranchForDirect", rooms_js)

@@ -37,3 +37,32 @@
 /* Goal bar is hidden by default; this toggle reveals it. Subtle accent when a goal is saved. */
 .ktm-head .ktm-head-acts .ktm-goal-btn[data-has-goal="true"]{color:var(--ktm-tab-accent-teal)}
 .ktm-head .ktm-head-acts .ktm-goal-btn[data-has-goal="true"] .ktm-ico-duo{fill-opacity:.22}
+
+/* --- Mobile Web Room List: HubBot+pinned top strip + "더보기" vertical list + 숨김 toggle --- */
+/* Desktop keeps the full sidebar; the mobile-only "더보기" button never shows here. */
+@media (min-width:761px){
+ #ktmMobileMoreRoomsBtn{display:none}
+}
+/* Collapsed mobile (default): only HubBot + pinned rooms stay in the horizontal strip. */
+@media (max-width:760px){
+ .ktm-mobile-more-rooms-btn{padding:5px 10px;font-size:11px;white-space:nowrap;border-radius:999px;flex-shrink:0}
+ #ktmHiddenToggleBtn{flex-shrink:0}
+ .ktm-sidebar:not(.is-mobile-rooms-open) #ktmSideTools{display:none}
+ .ktm-sidebar:not(.is-mobile-rooms-open) .ktm-room-list > [data-mobile-pinned="false"]{display:none !important}
+ .ktm-sidebar:not(.is-mobile-rooms-open) .ktm-room-list .ktm-room-sec,
+ .ktm-sidebar:not(.is-mobile-rooms-open) .ktm-room-list .ktm-sidechat-branch,
+ .ktm-sidebar:not(.is-mobile-rooms-open) .ktm-room-list .ktm-hidden-completed-task-rooms,
+ .ktm-sidebar:not(.is-mobile-rooms-open) .ktm-room-list .ktm-archived-group-rooms{display:none !important}
+ /* Expanded ("더보기"): search + filter pills back, full vertical scrollable room list. */
+ .ktm-sidebar.is-mobile-rooms-open{flex-direction:column;align-items:stretch;max-height:62dvh;overflow:hidden}
+ .ktm-sidebar.is-mobile-rooms-open #ktmSideTools{display:grid}
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-list{display:flex;flex-direction:column;max-height:58vh;overflow-y:auto;overflow-x:hidden;gap:4px;padding:6px 8px 12px}
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-list::-webkit-scrollbar{display:block}
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-list > [data-mobile-pinned="false"]{display:flex}
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-list .ktm-room-sec{display:block}
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-list .ktm-sidechat-branch,
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-list .ktm-hidden-completed-task-rooms,
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-list .ktm-archived-group-rooms{display:flex;flex-direction:column;gap:4px}
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-item{width:100%;flex:1 1 auto;justify-content:flex-start;border-radius:12px;padding:6px 9px}
+ .ktm-sidebar.is-mobile-rooms-open .ktm-room-name{max-width:100%}
+}
