@@ -14,8 +14,8 @@ use crate::compaction::{
 };
 use crate::config::{
     DEFAULT_TEXT_SOFT_DETACH_MS, DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS, DEFAULT_VOICE_SOFT_DETACH_MS,
-    chat_work_split_from_env, clamp_soft_detach_ms, text_soft_detach_ms_from_env,
-    voice_soft_detach_ms_from_env,
+    chat_work_split_from_env, clamp_soft_detach_ms, extended_tools_from_env,
+    text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
 };
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
@@ -40,10 +40,11 @@ use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ToolSpec,
     action_live_preflight_error, action_preview_lines_with_context, action_summary_with_context,
     denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
-    hubbot_tool_definitions, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
-    resolve_internal_agent_peer, resolve_peer, resolve_requester_display_label,
-    resolve_room_display_label, routine_base_tool_names, routine_outreach_opt_in_tool_names,
-    routine_tool_allowed as registry_routine_tool_allowed, tool_spec,
+    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_read_only_inspection_tool,
+    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
+    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
+    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
+    tool_spec,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -3779,6 +3780,7 @@ struct BackgroundRuntime {
     broker: Arc<BrokerClient>,
     pool: WorkSessionPool,
     config: HubBotConfig,
+    extended_tools: bool,
 }
 
 /// Synchronous adapter exposed to `tools.rs` for job actions.
@@ -3909,6 +3911,9 @@ pub struct HubBotEngine {
     /// Whether immediate work-session offload (chat/work split) is enabled
     /// (`HUBBOT_CHAT_WORK_SPLIT`, default true).
     chat_work_split_enabled: bool,
+    /// Whether all 54 tools are advertised on chat/background LLM turns
+    /// (`HUBBOT_EXTENDED_TOOLS`, default false -> 27 Core tools).
+    extended_tools: bool,
     turn_counter: Arc<AtomicU64>,
     batch_counter: Arc<AtomicU64>,
     routine_scheduler_stats: Arc<Mutex<RoutineSchedulerStats>>,
@@ -3961,6 +3966,7 @@ impl HubBotEngine {
             voice_soft_detach_env: voice_soft_detach_ms_from_env(),
             text_soft_detach_env: text_soft_detach_ms_from_env(),
             chat_work_split_enabled: chat_work_split_from_env(),
+            extended_tools: extended_tools_from_env(),
             turn_counter: Arc::new(AtomicU64::new(1)),
             batch_counter: Arc::new(AtomicU64::new(1)),
             routine_scheduler_stats: Arc::new(Mutex::new(RoutineSchedulerStats::default())),
@@ -3974,6 +3980,14 @@ impl HubBotEngine {
     /// `HUBBOT_REPORT_COALESCE_MS` (default 4000ms).
     pub fn with_report_coalesce_ms(mut self, coalesce_ms: u64) -> Self {
         self.report_coalesce_ms = coalesce_ms;
+        self
+    }
+
+    /// Override whether foreground chat and background turns expose the full
+    /// 54-tool Extended surface (`true`) or the default 27-tool Core surface
+    /// (`false`).
+    pub fn with_extended_tools(mut self, extended_tools: bool) -> Self {
+        self.extended_tools = extended_tools;
         self
     }
 
@@ -4090,6 +4104,12 @@ impl HubBotEngine {
     /// is enabled for this engine.
     pub fn chat_work_split_enabled(&self) -> bool {
         self.chat_work_split_enabled
+    }
+
+    /// Whether foreground chat and background turns advertise the full 54-tool
+    /// Extended surface (`true`) rather than the default 27-tool Core surface.
+    pub fn extended_tools(&self) -> bool {
+        self.extended_tools
     }
 
     /// Persist one completed chat-session turn into the durable
@@ -5103,6 +5123,7 @@ impl HubBotEngine {
             broker: Arc::clone(&self.broker),
             pool: self.pool.clone(),
             config,
+            extended_tools: self.extended_tools,
         };
         Ok(spawn_background_job_with_runtime(&runtime, input)?)
     }
@@ -5691,7 +5712,7 @@ impl HubBotEngine {
         let llm = self
             .build_llm_client(&context.config, request.voice_call)
             .map_err(|error| TurnExecutionError::Engine(EngineError::Llm(error)))?;
-        let tools = hubbot_tool_definitions();
+        let tools = hubbot_chat_tool_definitions(self.extended_tools);
         let prompt_assembly = self.assemble_checkpoint_prompt(
             context,
             &peers,
@@ -6109,6 +6130,7 @@ impl HubBotEngine {
                     broker: Arc::clone(&self.broker),
                     pool: self.pool.clone(),
                     config: context.config.clone(),
+                    extended_tools: self.extended_tools,
                 },
                 batch_id,
                 source_room_id: Some(HUBBOT_ROOM_ID.to_owned()),
@@ -7226,6 +7248,7 @@ impl HubBotEngine {
                 broker: Arc::clone(&self.broker),
                 pool: self.pool.clone(),
                 config: context.config.clone(),
+                extended_tools: self.extended_tools,
             },
             batch_id: None,
             source_room_id: Some(HUBBOT_ROOM_ID.to_owned()),
@@ -7706,7 +7729,7 @@ async fn run_background_job_inner(
     let mut base_messages = prompt_assembly.messages;
     let mut base_messages_len = base_messages.len();
     let mut messages = base_messages.clone();
-    let tools = hubbot_tool_definitions();
+    let tools = hubbot_chat_tool_definitions(runtime.extended_tools);
     let mut final_text = String::new();
     let mut seen_read_calls: HashSet<String> = HashSet::new();
     let mut seen_read_results: HashMap<String, String> = HashMap::new();
@@ -18942,6 +18965,111 @@ mod tests {
             .await;
         assert!(response.ok, "{response:?}");
         assert_eq!(response.text, FOREGROUND_SILENT_REPLY_FALLBACK);
+    }
+
+    #[tokio::test]
+    async fn foreground_and_background_turns_advertise_27_core_by_default_and_54_when_extended() {
+        fn extract_tool_names(body: &str) -> Vec<String> {
+            let parsed: Value = serde_json::from_str(body).expect("llm request json");
+            parsed["tools"]
+                .as_array()
+                .expect("tools array")
+                .iter()
+                .map(|tool| {
+                    tool["function"]["name"]
+                        .as_str()
+                        .expect("tool function name")
+                        .to_owned()
+                })
+                .collect()
+        }
+
+        for (extended, expected_count) in [(false, 27_usize), (true, 54_usize)] {
+            let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
+            let llm_url = llm.url("/v1");
+            let broker_llm_url = llm_url.clone();
+            let broker = MockHttpServer::start(move |request| {
+                if request.path == "/api/hubbot/internal/context" {
+                    (
+                        200,
+                        json!({
+                            "config": {
+                                "provider": "openai",
+                                "auth_type": "api_key",
+                                "model": "test-model",
+                                "base_url": broker_llm_url,
+                                "api_key": ""
+                            },
+                            "peers": [],
+                            "recent_messages": []
+                        }),
+                    )
+                } else {
+                    (200, json!({"ok": true}))
+                }
+            })
+            .await;
+            let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+            let engine = engine.with_extended_tools(extended);
+            assert_eq!(engine.extended_tools(), extended);
+
+            let cfg = test_config(&llm_url);
+
+            // Foreground turn
+            let fg_resp = engine
+                .handle_turn(turn_request("현재 상태 한 줄로 알려줘", cfg.clone()))
+                .await;
+            assert!(fg_resp.ok, "{fg_resp:?}");
+
+            // Background job
+            let job = engine
+                .spawn_background_job_with_config(
+                    HubBotJobInput::background("툴셋 확인", "상태를 간단히 확인해줘"),
+                    cfg,
+                )
+                .expect("spawn background job");
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+            loop {
+                let current = engine
+                    .pool()
+                    .get_job(job.id)
+                    .expect("get_job")
+                    .expect("job exists");
+                if current.is_terminal() {
+                    assert_eq!(current.status, HubBotJobStatus::Completed, "{current:?}");
+                    break;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "background job timed out"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+
+            let llm_reqs = llm.requests();
+            assert_eq!(
+                llm_reqs.len(),
+                2,
+                "expected 1 foreground + 1 background LLM request (extended={extended})"
+            );
+            for (label, req) in [("foreground", &llm_reqs[0]), ("background", &llm_reqs[1])] {
+                let tool_names = extract_tool_names(&req.body);
+                assert_eq!(
+                    tool_names.len(),
+                    expected_count,
+                    "{label} turn must advertise {expected_count} tools when extended={extended}"
+                );
+                assert!(
+                    tool_names.iter().any(|name| name == "todo_write"),
+                    "{label} turn must include todo_write"
+                );
+                let has_plan_mission = tool_names.iter().any(|name| name == "plan_mission");
+                assert_eq!(
+                    has_plan_mission, extended,
+                    "{label} turn plan_mission presence must match extended={extended}"
+                );
+            }
+        }
     }
 
     include!("engine_handoff_tests.rs");

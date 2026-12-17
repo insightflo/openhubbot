@@ -1031,6 +1031,7 @@ class RsiSandbox:
                 "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
                 "HUBBOT_DB_PATH": str(self.root / "hubbot-rust.db"),
                 "HUBBOT_MAX_CONCURRENT_JOBS": "4",
+                "HUBBOT_EXTENDED_TOOLS": "1",
             }
         )
         self.rust = subprocess.Popen(

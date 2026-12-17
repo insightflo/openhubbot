@@ -248,6 +248,15 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "total_jobs": jobs.len(),
         "chat_session": chat_session,
         "chat_work_split_enabled": state.engine.chat_work_split_enabled(),
+        "tool_surface": if state.engine.extended_tools() {
+            "extended"
+        } else {
+            "core"
+        },
+        "chat_tool_count": hubbot_rig::tools::hubbot_chat_tool_definitions(
+            state.engine.extended_tools(),
+        )
+        .len(),
         "routine_scheduler": state.engine.routine_scheduler_stats(),
     }))
 }
@@ -458,11 +467,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let env = HubBotRuntimeEnv::from_env()?;
     let broker = Arc::new(BrokerClient::new(&env.broker_url, &env.hub_token)?);
-    let engine = Arc::new(HubBotEngine::open(
-        broker,
-        &env.db_path,
-        env.max_concurrent_jobs,
-    )?);
+    let engine = Arc::new(
+        HubBotEngine::open(broker, &env.db_path, env.max_concurrent_jobs)?
+            .with_extended_tools(env.extended_tools),
+    );
     let recovered = engine.pool().recover_interrupted_jobs()?;
     if recovered > 0 {
         tracing::warn!(recovered, "recovered interrupted HubBot jobs");
