@@ -5,7 +5,7 @@
 <h1 align="center">오픈허브봇 (OpenHubBot)</h1>
 
 <p align="center">
-  <a href="README.md">English</a> · <strong>한국어</strong> · <a href="https://openhubbot.com/"><strong>🌐 공식 소개 페이지 &amp; 41초 영상</strong></a>
+  <a href="README.md">English</a> · <strong>한국어</strong> · <a href="https://openhubbot.com/"><strong>🌐 공식 소개 페이지 &amp; 40초 영상</strong></a>
 </p>
 
 <p align="center">
@@ -39,10 +39,10 @@
 
 <p align="center">
   <a href="https://openhubbot.com/#video">
-    <img src="./docs/assets/promo-poster.jpg" width="100%" alt="오픈허브봇(OpenHubBot) 41초 공식 소개 영상 보기">
+    <img src="./docs/assets/promo-poster.jpg" width="100%" alt="오픈허브봇(OpenHubBot) 40초 공식 소개 영상 보기">
   </a>
   <br>
-  <strong><a href="https://openhubbot.com/#video">▶ 41초 공식 소개 영상 보기</a></strong> ·
+  <strong><a href="https://openhubbot.com/#video">▶ 40초 공식 소개 영상 보기</a></strong> ·
   <a href="https://openhubbot.com/">인터랙티브 소개 페이지 열기</a> ·
   <a href="https://github.com/insightflo/openhubbot/releases/latest/download/peers-bridge-android.apk">Android APK 바로 다운로드</a>
 </p>
