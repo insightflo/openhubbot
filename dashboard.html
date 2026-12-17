@@ -3654,6 +3654,52 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    (`.has-active-reactions` is toggled in 32-messenger-room-controls.js). The
    chips stay in the DOM so reaction store / CDP counts keep working. */
 .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}
+
+/* --- Chat toolbar: scrollbar-free .ktm-head-acts + 도구 편집 customizer --- */
+/* Hidden horizontal scrollbar keeps the tab strip visually clean while it stays
+   scrollable on narrow viewports; unchecked tools collapse via [data-tool-hidden]. */
+.ktm-head-acts{scrollbar-width:none;-ms-overflow-style:none}
+.ktm-head-acts::-webkit-scrollbar{display:none}
+.ktm-head-acts [data-tool-hidden="true"]{display:none !important}
+#ktmToolbarEditPopover .ktm-toolbar-edit-head-acts{display:inline-flex;align-items:center;gap:6px}
+#ktmToolbarEditPopover .ktm-toolbar-edit-reset{padding:3px 9px;font-size:11px;font-weight:600;border-radius:999px;border:1px solid var(--border);background:transparent;color:var(--soft)}
+#ktmToolbarEditPopover .ktm-toolbar-edit-reset:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+@media (hover: hover){
+ #ktmToolbarEditPopover .ktm-toolbar-edit-reset:hover{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+}
+#ktmToolbarEditPopover .ktm-toolbar-edit-list{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:8px;display:grid;gap:4px;align-content:start}
+.ktm-toolbar-edit-row{display:flex;align-items:center;gap:8px;min-height:32px;padding:5px 8px;border-radius:9px;border:1px solid transparent;cursor:pointer}
+.ktm-toolbar-edit-row:focus-within{outline:2px solid var(--teal);outline-offset:-2px}
+.ktm-toolbar-edit-row input[type="checkbox"]{width:15px;height:15px;margin:0;flex-shrink:0;accent-color:var(--teal)}
+.ktm-toolbar-edit-row .kub-ico{width:15px;height:15px;flex-shrink:0}
+.ktm-toolbar-edit-name{font-size:12.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-toolbar-edit-name-en{margin-left:auto;font-size:11px;color:var(--soft);flex-shrink:0}
+@media (hover: hover){
+ .ktm-toolbar-edit-row:hover{background:var(--kt-head-btn-bg);border-color:var(--border-subtle)}
+}
+
+/* --- Inline participant chips in .ktm-title-row: 1 representative + members popover --- */
+/* Zero empty second line: the chips strip is a compact inline flex that collapses
+   entirely when empty, and only 1 representative participant is ever rendered. */
+.ktm-title-row .ktm-chips{display:inline-flex;align-items:center;gap:5px;flex-wrap:nowrap;min-width:0;margin:0;padding:0}
+.ktm-chips:empty{display:none}
+@media (max-width:760px){
+ .ktm-title-row .ktm-chips{display:none}
+}
+.ktm-title-row .ktm-chips .ktm-member-rep-btn{display:inline-flex;align-items:center;gap:5px;flex-shrink:0;max-width:200px;min-height:22px;padding:2.5px 9px;border-radius:999px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--kt-head-text);font-size:11px;font-weight:600;line-height:1.2;white-space:nowrap;overflow:hidden}
+.ktm-title-row .ktm-chips .ktm-member-rep-btn i{width:6px;height:6px;border-radius:50%;flex-shrink:0}
+.ktm-title-row .ktm-chips .ktm-member-rep-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+@media (hover: hover){
+ .ktm-title-row .ktm-chips .ktm-member-rep-btn:hover{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+}
+.ktm-members-popover .ktm-member-row{display:flex;align-items:center;gap:8px;width:100%;min-height:34px;padding:7px 9px;border-radius:9px;border:1px solid transparent;background:transparent;text-align:left}
+.ktm-members-popover .ktm-member-row i{width:7px;height:7px;border-radius:50%;flex-shrink:0}
+.ktm-members-popover .ktm-member-name{font-size:12.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-members-popover .ktm-member-status{margin-left:auto;font-size:11px;color:var(--soft);flex-shrink:0}
+.ktm-members-popover .ktm-member-row:focus-visible{outline:2px solid var(--teal);outline-offset:-2px}
+@media (hover: hover){
+ .ktm-members-popover .ktm-member-row:hover{background:var(--kt-head-btn-bg);border-color:var(--border-subtle)}
+}
 </style>
 </head>
 <body>
@@ -5136,9 +5182,9 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
       <button type="submit" id="ktmRenameSave" class="primary">저장</button>
       <button type="button" id="ktmRenameCancel">취소</button>
      </form>
+     <div id="ktmChips" class="ktm-chips"></div>
      <button type="button" id="ktmClose" class="ktm-close-btn ktm-icon-tab" aria-label="Close" title="닫기"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><path d="M18 6 6 18"/><path d="m6 6 12 12"/></svg></button>
     </div>
-    <div id="ktmChips" class="ktm-chips"></div>
    </div>
    <div class="ktm-head-acts">
     <button type="button" id="ktmNextUnreadBtn" class="ktm-next-unread-btn" aria-label="다음 안 읽은 또는 확인 필요 대화방으로 이동 (Alt+Shift+↓)" title="다음 확인 필요 대화방 (Alt+Shift+↓)" hidden><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M13 2 3 14h9l-1 8 10-12h-9l1-8z" fill="currentColor" fill-opacity="0.14"/></svg><span id="ktmNextUnreadLabel" class="ktm-btn-lbl">다음 확인</span><span id="ktmNextUnreadCount" class="ktm-next-unread-cnt ktm-btn-cnt">0</span></button>
@@ -5167,6 +5213,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="4.5" y="7.5" width="15" height="11.5" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="M12 4v3.5M9.5 12.5v1.2M14.5 12.5v1.2M9.5 16h5"/></svg><span class="ktm-btn-lbl kub-lbl">AI 두뇌 설정</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmVoiceReviewBtn" class="ktm-icon-tab" aria-label="음성 근거 제안 검토" aria-haspopup="dialog" aria-controls="voiceReviewDrawer" title="음성 통화 근거와 작업 제안 검토"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M12 3v10m0 0a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v4a3 3 0 0 0 3 3Z" fill="currentColor" fill-opacity="0.14"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/><path d="m8 21 8-3"/></svg><span class="ktm-btn-lbl">음성 제안</span></button>
     <button type="button" id="ktmGoalToolbarBtn" class="ktm-goal-btn ktm-icon-tab" aria-label="대화방 목표 설정" aria-expanded="false" aria-controls="ktmGoalBar" title="대화방 목표 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="0.5" fill="currentColor" stroke="none"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
+    <button type="button" id="ktmToolbarEditBtn" class="ktm-toolbar-edit-btn ktm-icon-tab" aria-label="대화창 도구 편집" aria-expanded="false" aria-controls="ktmToolbarEditPopover" title="도구 편집"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M4 7h9.3M17.7 7H20M4 17h2.3M10.7 17H20" fill="currentColor" fill-opacity="0.14"/><circle cx="15.5" cy="7" r="2.3"/><circle cx="8.5" cy="17" r="2.3"/><path d="M15.5 9.3V12M8.5 14.7V12"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
    </div>
   </header>
   <div id="chatQuickToolsPopover" class="cqt-popover" role="dialog" aria-label="알림 및 빠른 도구" hidden></div>
@@ -5177,6 +5224,14 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   <div id="ktmApprovalsPopover" class="ktm-top-popover" role="dialog" aria-label="대기 중인 승인 목록" hidden>
    <header class="ktm-top-popover-head"><span id="ktmApprovalsPopTitle"><span class="kub-ico-slot" data-kub-ico="bell" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대기 중인 승인</span></span><button type="button" id="ktmApprovalsPopClose" aria-label="승인 목록 닫기">×</button></header>
    <div id="ktmApprovalsPopList" class="ktm-top-popover-body"></div>
+  </div>
+  <div id="ktmToolbarEditPopover" class="ktm-top-popover ktm-toolbar-edit-popover" role="dialog" aria-label="대화창 도구 편집" hidden>
+   <header class="ktm-top-popover-head"><span id="ktmToolbarEditPopTitle"><span class="kub-ico-slot" data-kub-ico="gear" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">도구 편집</span></span><span class="ktm-toolbar-edit-head-acts"><button type="button" id="ktmToolbarEditReset" class="ktm-toolbar-edit-reset" aria-label="기본값으로 되돌리기" title="기본값으로 되돌리기">기본값</button><button type="button" id="ktmToolbarEditClose" aria-label="도구 편집 닫기">×</button></span></header>
+   <div id="ktmToolbarEditList" class="ktm-toolbar-edit-list"></div>
+  </div>
+  <div id="ktmMembersPopover" class="ktm-top-popover ktm-members-popover" role="dialog" aria-label="대화방 참여자 목록" hidden>
+   <header class="ktm-top-popover-head"><span id="ktmMembersPopTitle"><span class="kub-ico-slot" data-kub-ico="users" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">참여자</span></span><button type="button" id="ktmMembersPopClose" aria-label="참여자 목록 닫기">×</button></header>
+   <div id="ktmMembersPopList" class="ktm-top-popover-body"></div>
   </div>
   <div id="ktmRoomSearchBar" class="ktm-room-search" hidden>
    <input type="search" id="ktmRoomSearchInput" class="ktm-room-search-input" autocomplete="off" placeholder="이 대화방에서 검색…" aria-label="이 대화방에서 검색">
@@ -20161,6 +20216,7 @@ function removeTaskStatusChip() {
  if (!chip) return;
  if (typeof chip.remove === 'function') chip.remove();
  else if (chip.parentNode) chip.parentNode.removeChild(chip);
+ syncKtmChipsVisibility();
 }
 function syncTaskHeaderReviewControls(roomId) {
  const rid = text(roomId || activeRoomId);
@@ -20204,6 +20260,7 @@ function syncTaskHeaderReviewControls(roomId) {
  );
  chip.title = chipTitle;
  chip.setAttribute('aria-label', chipTitle);
+ syncKtmChipsVisibility();
 }
 async function confirmTaskDoneFromHeader() {
  const btn = $('ktmConfirmTaskDoneBtn');
@@ -21276,6 +21333,85 @@ function setSpeakBtnIcon(btn, mode) {
  btn.replaceChildren(root);
 }
 
+/* --- Inline participant chips: 1 representative + click-to-list popover (CEO: no 2nd line) ---
+   The old per-member chip list wrapped onto a second header line; now only ONE
+   representative participant button renders inside .ktm-title-row, followed by
+   the task status pill. Clicking it opens #ktmMembersPopover with the full list. */
+function syncKtmChipsVisibility() {
+ const chipsEl = $('ktmChips');
+ if (chipsEl) chipsEl.hidden = chipsEl.childElementCount === 0;
+}
+function ktmMemberInfo(id) {
+ const peer = peers().find(p => p.id === id);
+ const muted = isMuted(peer), act = peer ? peerActivity(peer) : {state:'idle'}, isLive = peer ? online(peer) : false, isDeg = peerDegraded(peer);
+ const dot = (isDeg || muted || act.state === 'waiting') ? 'var(--amber)' : (act.state === 'working' ? 'var(--cyan)' : (isLive ? 'var(--live-dot)' : 'var(--dead-dot)'));
+ const status = isDeg ? t('API 끊김', 'API Degraded') : muted ? t('⏸ 일시정지', '⏸ Paused') : act.state === 'working' ? t('작업중', 'Working') : act.state === 'waiting' ? t('승인대기', 'Waiting') : (isLive ? t('온라인', 'Online') : t('오프라인', 'Offline'));
+ const name = displayName(id);
+ const isBot = !!(peer && !isHuman(peer));
+ return { id, name, dot, status, isBot, title: isDeg ? (peerBackendError(peer) || t('로컬 봇 API 연결이 끊겼습니다', 'Local bot API is unreachable')) : '' };
+}
+function renderKtmMemberChips(chips, cfg) {
+ const parts = (cfg.members || []).map(m => ktmMemberInfo(m));
+ if (!parts.length) return;
+ const rep = parts[0];
+ const btn = el('button', 'ktm-member-rep-btn');
+ btn.type = 'button';
+ btn.setAttribute('aria-expanded', 'false');
+ btn.setAttribute('aria-controls', 'ktmMembersPopover');
+ const dot = el('i');
+ dot.style.background = rep.dot;
+ btn.append(dot, document.createTextNode(rep.name + (parts.length > 1 ? ' +' + (parts.length - 1) : '')));
+ const repLabel = t('참여자 목록 보기 (총 ' + parts.length + '명)', 'View participant list (' + parts.length + ' total)');
+ btn.setAttribute('aria-label', repLabel);
+ btn.title = repLabel;
+ btn.addEventListener('click', ev => { ev.stopPropagation(); toggleKtmMembersPopover(); });
+ chips.append(btn);
+}
+function closeKtmMembersPopover(restoreFocus = false) {
+ const pop = $('ktmMembersPopover'), repBtn = document.querySelector('.ktm-member-rep-btn');
+ if (pop) pop.hidden = true;
+ if (repBtn) {
+  repBtn.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) repBtn.focus();
+ }
+}
+function renderKtmMembersPopover() {
+ const body = $('ktmMembersPopList');
+ if (!body) return;
+ body.replaceChildren();
+ const cfg = roomConfig(activeRoomId);
+ const parts = (cfg.members || []).map(m => ktmMemberInfo(m));
+ if (!parts.length) {
+  body.append(el('p', 'empty', t('참여자가 없습니다.', 'No participants.')));
+  return;
+ }
+ for (const m of parts) {
+  const row = el('button', 'ktm-member-row');
+  row.type = 'button';
+  const dot = el('i');
+  dot.style.background = m.dot;
+  row.append(dot, el('span', 'ktm-member-name', m.name), el('span', 'ktm-member-status', m.status));
+  const rowTitle = m.name + ' · ' + m.status + (m.title ? ' · ' + m.title : '');
+  row.setAttribute('aria-label', rowTitle);
+  row.title = rowTitle;
+  row.addEventListener('click', () => {
+   closeKtmMembersPopover(false);
+   const peer = peers().find(p => p.id === m.id);
+   if (!peer || isHuman(peer)) return;
+   if (isHost(peer)) { const repChild = hostChildren(peer.id)[0]; openMessengerRoom(repChild ? 'direct:' + repChild.id : 'all'); return; }
+   openMessengerRoom('direct:' + m.id);
+  });
+  body.append(row);
+ }
+}
+function toggleKtmMembersPopover() {
+ const pop = $('ktmMembersPopover'), repBtn = document.querySelector('.ktm-member-rep-btn');
+ if (!pop) return;
+ if (!pop.hidden) { closeKtmMembersPopover(false); return; }
+ renderKtmMembersPopover();
+ pop.hidden = false;
+ if (repBtn) repBtn.setAttribute('aria-expanded', 'true');
+}
 function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  const cfg = roomConfig(activeRoomId), log = $('ktmLog'), chips = $('ktmChips');
  const hbRoom = isHubBotRoom(cfg.id) ? hubBotSnapshot() : null;
@@ -21319,26 +21455,8 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  $('ktmRenameForm').hidden = !isRenamingThis;
  chips.replaceChildren();
  if (hbRoom) renderHubBotChips(chips, hbRoom);
- else {
- for (const id of cfg.members) {
-  const peer = peers().find(p => p.id === id), isLive = peer ? online(peer) : false, muted = isMuted(peer), isDeg = peerDegraded(peer), act = peer ? peerActivity(peer) : {state:'idle'};
-  if (isDeg) {
-   const degChip = el('span', 'ktm-chip ktm-degraded-chip');
-   const dot = el('i');
-   dot.style.background = 'var(--amber)';
-   const degErr = peerBackendError(peer);
-   degChip.append(dot, createKubaiIcon('alert', { size: 'sm' }), document.createTextNode(displayName(id) + ' · ' + t('API 끊김', 'API Degraded')));
-   degChip.title = degErr || t('로컬 봇 API 연결이 끊겼습니다', 'Local bot API is unreachable');
-   chips.append(degChip);
-   continue;
-  }
-  const chip = el('span','ktm-chip' + (isLive && !muted ? '' : ' off'));
-  const dot = el('i'); dot.style.background = muted ? 'var(--amber)' : (act.state === 'waiting' ? 'var(--amber)' : (act.state === 'working' ? 'var(--cyan)' : (isLive ? 'var(--live-dot)' : 'var(--dead-dot)')));
-  const chipPresence = act.presence_reason ? text(act.detail).trim() : '';
-  chip.append(dot,document.createTextNode(displayName(id) + (muted ? t(' · ⏸ 일시정지',' · ⏸ Paused') : (act.state === 'working' ? t(' · 작업중',' · Working') : (act.state === 'waiting' ? t(' · 승인대기',' · Waiting') : (chipPresence ? ' · ' + chipPresence : ''))))));
-  chips.append(chip);
- }
- }
+ else renderKtmMemberChips(chips, cfg);
+ syncKtmChipsVisibility();
  $('ktmScopeWrap').hidden = cfg.type !== 'all';
  for (const b of $('ktmScopeWrap').querySelectorAll('button')) b.setAttribute('aria-pressed',String(b.dataset.scope === allRoomScope));
  if (cfg.type !== 'group' && cfg.type !== 'all') hideSummaryPanel();
@@ -22346,6 +22464,16 @@ $('ktmRenameInput').addEventListener('keydown',event => {
 });
 $('messengerDialog').addEventListener('click',event => { if (Date.now() < suppressDialogBackdropUntil) return; if (event.target === $('messengerDialog')) $('messengerDialog').close(); });
 $('messengerDialog').addEventListener('cancel', event => {
+ if ($('ktmToolbarEditPopover') && !$('ktmToolbarEditPopover').hidden) {
+  event.preventDefault();
+  closeKtmToolbarEditPopover(true);
+  return;
+ }
+ if ($('ktmMembersPopover') && !$('ktmMembersPopover').hidden) {
+  event.preventDefault();
+  closeKtmMembersPopover(true);
+  return;
+ }
  if ($('ktmGalleryDrawer') && !$('ktmGalleryDrawer').hidden) {
   event.preventDefault();
   if (typeof closeGalleryDrawer === 'function') closeGalleryDrawer(true);
@@ -22375,6 +22503,8 @@ $('messengerDialog').addEventListener('close',() => {
  if ($('ktmToast')) { $('ktmToast').hidden = true; $('ktmToast').replaceChildren(); }
  if (typeof closeKtmRoomSearch === 'function') closeKtmRoomSearch(false);
  if (typeof closeBookmarksPopover === 'function') closeBookmarksPopover(false);
+ closeKtmToolbarEditPopover(false);
+ closeKtmMembersPopover(false);
  if (typeof closeApprovalsPopover === 'function') closeApprovalsPopover(false);
  if (typeof closeThreadDrawer === 'function') closeThreadDrawer(false);
  if (typeof closeGalleryDrawer === 'function') closeGalleryDrawer(false);
@@ -22433,6 +22563,129 @@ if ($('ktmHiddenToggleBtn')) {
   );
  });
 }
+
+/* --- Chat toolbar customizer (도구 편집): scrollbar-free tailored .ktm-head-acts --- */
+/* Catalog of toggleable toolbar tools. Contextual room actions (ktmNextUnreadBtn,
+   ktmTaskBoardBtn, ktmHideTaskRoomBtn, ktmArchiveGroupRoomBtn, ktmConfirmTaskDoneBtn,
+   ktmScopeWrap, ktmHubBotSettingsBtn, ktmToolbarEditBtn) are intentionally NOT listed
+   so room-specific actions always stay visible. */
+const KTM_TOOLBAR_ITEMS = [
+ { id: 'ktmAutoReadBtn', labelKo: '자동읽기', labelEn: 'Auto-read', icon: 'eye', defaultVisible: true },
+ { id: 'ktmNotifyBtn', labelKo: '알림', labelEn: 'Notifications', icon: 'bell', defaultVisible: true },
+ { id: 'ktmCallBtn', labelKo: '통화', labelEn: 'Call', icon: 'phone', defaultVisible: true },
+ { id: 'ktmBotPanelBtn', labelKo: '봇 작업 패널', labelEn: 'Bot Panel', icon: 'panel', defaultVisible: true },
+ { id: 'ktmRoomSearchToggle', labelKo: '대화방 내 검색', labelEn: 'Room Search', icon: 'search', defaultVisible: true },
+ { id: 'ktmGoalToolbarBtn', labelKo: '목표 설정', labelEn: 'Goal', icon: 'target', defaultVisible: true },
+ { id: 'ktmMuteBtn', labelKo: '일시정지', labelEn: 'Pause', icon: 'pause', defaultVisible: false },
+ { id: 'ktmSummarizeBtn', labelKo: '의견 정리', labelEn: 'Summarize', icon: 'doc', defaultVisible: false },
+ { id: 'ktmInviteBtn', labelKo: '멤버 편집', labelEn: 'Edit Members', icon: 'users', defaultVisible: false },
+ { id: 'ktmSplitTopicBtn', labelKo: '주제 분리', labelEn: 'Split Topic', icon: 'swap', defaultVisible: false },
+ { id: 'ktmDeleteRoomBtn', labelKo: '방 삭제', labelEn: 'Delete Room', icon: 'trash', defaultVisible: false },
+ { id: 'ktmReactionFilterBtn', labelKo: '반응 필터', labelEn: 'Reaction Filter', icon: 'filter', defaultVisible: false },
+ { id: 'ktmBookmarksBtn', labelKo: '저장된 메시지', labelEn: 'Saved Messages', icon: 'star', defaultVisible: false },
+ { id: 'ktmGalleryBtn', labelKo: '미디어·파일', labelEn: 'Media·Files', icon: 'link', defaultVisible: false },
+ { id: 'ktmSplitBtn', labelKo: '분할 화면', labelEn: 'Split View', icon: 'swap', defaultVisible: false },
+ { id: 'ktmDensityBtn', labelKo: '채팅 밀도', labelEn: 'Density', icon: 'list', defaultVisible: false },
+ { id: 'ktmSoundBtn', labelKo: '알림음', labelEn: 'Sound', icon: 'speaker', defaultVisible: false },
+ { id: 'chatQuickToolsBellBtn', labelKo: '빠른 도구', labelEn: 'Quick Tools', icon: 'bolt', defaultVisible: false },
+ { id: 'ktmVoiceReviewBtn', labelKo: '음성 제안', labelEn: 'Voice Review', icon: 'mic', defaultVisible: false },
+];
+const KTM_VISIBLE_TOOLS_KEY = 'peers_bridge.ktmVisibleTools';
+function ktmDefaultVisibleTools() {
+ const out = {};
+ for (const it of KTM_TOOLBAR_ITEMS) out[it.id] = it.defaultVisible;
+ return out;
+}
+function ktmLoadVisibleTools() {
+ const out = ktmDefaultVisibleTools();
+ try {
+  const raw = JSON.parse(localStorage.getItem(KTM_VISIBLE_TOOLS_KEY) || 'null');
+  if (raw && typeof raw === 'object') {
+   for (const it of KTM_TOOLBAR_ITEMS) if (typeof raw[it.id] === 'boolean') out[it.id] = raw[it.id];
+  }
+ } catch {}
+ return out;
+}
+let ktmVisibleTools = ktmLoadVisibleTools();
+function ktmSaveVisibleTools() {
+ try { localStorage.setItem(KTM_VISIBLE_TOOLS_KEY, JSON.stringify(ktmVisibleTools)); } catch {}
+}
+function ktmApplyToolbarVisibility() {
+ for (const it of KTM_TOOLBAR_ITEMS) {
+  const btn = $(it.id);
+  if (!btn) continue;
+  if (ktmVisibleTools[it.id] === false) btn.setAttribute('data-tool-hidden', 'true');
+  else btn.removeAttribute('data-tool-hidden');
+ }
+}
+function renderKtmToolbarEditList() {
+ const list = $('ktmToolbarEditList');
+ if (!list) return;
+ list.replaceChildren();
+ for (const it of KTM_TOOLBAR_ITEMS) {
+  const row = el('label', 'ktm-toolbar-edit-row');
+  const cb = el('input');
+  cb.type = 'checkbox';
+  cb.checked = ktmVisibleTools[it.id] !== false;
+  cb.setAttribute('aria-label', t(it.labelKo + ' 표시', 'Show ' + it.labelEn));
+  cb.addEventListener('change', () => {
+   ktmVisibleTools[it.id] = cb.checked;
+   ktmSaveVisibleTools();
+   ktmApplyToolbarVisibility();
+  });
+  const name = el('span', 'ktm-toolbar-edit-name', t(it.labelKo, it.labelEn));
+  const nameEn = el('span', 'ktm-toolbar-edit-name-en', it.labelEn);
+  row.append(cb, createKubaiIcon(it.icon, { size: 'sm' }), name, nameEn);
+  list.append(row);
+ }
+}
+function closeKtmToolbarEditPopover(restoreFocus = false) {
+ const pop = $('ktmToolbarEditPopover'), btn = $('ktmToolbarEditBtn');
+ if (pop) pop.hidden = true;
+ if (btn) {
+  btn.setAttribute('aria-expanded', 'false');
+  if (restoreFocus) btn.focus();
+ }
+}
+function toggleKtmToolbarEditPopover() {
+ const pop = $('ktmToolbarEditPopover'), btn = $('ktmToolbarEditBtn');
+ if (!pop) return;
+ if (!pop.hidden) { closeKtmToolbarEditPopover(false); return; }
+ renderKtmToolbarEditList();
+ pop.hidden = false;
+ if (btn) btn.setAttribute('aria-expanded', 'true');
+}
+if ($('ktmToolbarEditBtn')) {
+ $('ktmToolbarEditBtn').addEventListener('click', () => toggleKtmToolbarEditPopover());
+}
+if ($('ktmToolbarEditClose')) {
+ $('ktmToolbarEditClose').addEventListener('click', () => closeKtmToolbarEditPopover(true));
+}
+if ($('ktmToolbarEditReset')) {
+ $('ktmToolbarEditReset').addEventListener('click', () => {
+  ktmVisibleTools = ktmDefaultVisibleTools();
+  ktmSaveVisibleTools();
+  ktmApplyToolbarVisibility();
+  renderKtmToolbarEditList();
+ });
+}
+if ($('ktmMembersPopClose')) {
+ $('ktmMembersPopClose').addEventListener('click', () => closeKtmMembersPopover(true));
+}
+// Outside-click dismissal for both header popovers (clicks inside them or on their
+// trigger buttons keep them open).
+$('messengerDialog').addEventListener('click', event => {
+ const target = event.target;
+ const inside = (id, btnId) => {
+  if (target.closest && typeof target.closest === 'function') {
+   if (target.closest('#' + id) || target.closest('#' + btnId)) return true;
+  }
+  return target === $(id) || target === $(btnId);
+ };
+ if ($('ktmToolbarEditPopover') && !$('ktmToolbarEditPopover').hidden && !inside('ktmToolbarEditPopover', 'ktmToolbarEditBtn')) closeKtmToolbarEditPopover(false);
+ if ($('ktmMembersPopover') && !$('ktmMembersPopover').hidden && !inside('ktmMembersPopover', 'ktmMembersPopList') && !inside('ktmMembersPopover', 'ktmMembersPopClose') && !(document.querySelector('.ktm-member-rep-btn') && target.closest && target.closest('.ktm-member-rep-btn'))) closeKtmMembersPopover(false);
+});
+ktmApplyToolbarVisibility();
 // --- Track 3: Muse-style Bot Inspector Panel, Work Step Modal, Trace Waterfall & Bubble Trace Bar (start) ---
 // Right bot inspector panel (#ktmBotPanel) inside #messengerDialog, the sibling
 // #ktmWorkStepDialog / #ktmTraceDialog modals, and the per-message collapsible

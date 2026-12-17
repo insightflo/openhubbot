@@ -312,22 +312,22 @@ const EVAL_SETUP_AND_MEASURE = (scenario) => `(() => {
 
   const chips = document.getElementById('ktmChips');
   chips.replaceChildren();
-  const members = [
-    { name: 'Grok', degraded: false },
-    { name: 'Muse', degraded: false },
-    { name: 'OpenBot', degraded: true },
-    { name: 'Hermes', degraded: false },
-    { name: 'Claude', degraded: false },
-  ];
-  for (const m of members) {
-    const sp = document.createElement('span');
-    sp.className = m.degraded ? 'ktm-chip ktm-degraded-chip' : 'ktm-chip';
-    const dot = document.createElement('i');
-    dot.style.background = m.degraded ? 'var(--amber)' : 'var(--live-dot)';
-    sp.appendChild(dot);
-    sp.appendChild(document.createTextNode(m.degraded ? (m.name + ' · API 끊김') : m.name));
-    chips.appendChild(sp);
-  }
+  // New inline rendering (renderKtmMemberChips + task status pill): ONE
+  // representative participant button + status pill inside .ktm-title-row.
+  const repBtn = document.createElement('button');
+  repBtn.type = 'button';
+  repBtn.className = 'ktm-member-rep-btn';
+  repBtn.setAttribute('aria-expanded', 'false');
+  repBtn.setAttribute('aria-controls', 'ktmMembersPopover');
+  const repDot = document.createElement('i');
+  repDot.style.background = 'var(--live-dot)';
+  repBtn.appendChild(repDot);
+  repBtn.appendChild(document.createTextNode('Grok +4'));
+  chips.appendChild(repBtn);
+  const statusPill = document.createElement('span');
+  statusPill.className = 'ktm-chip ktm-chip-task-status st-in_progress';
+  statusPill.textContent = '진행 중';
+  chips.appendChild(statusPill);
 
   // Unhide all 13 task-room header action buttons
   const taskRoomIds = [
@@ -365,7 +365,7 @@ const EVAL_SETUP_AND_MEASURE = (scenario) => `(() => {
   const left = document.querySelector('.ktm-head-left');
   const acts = document.querySelector('.ktm-head-acts');
   const closeBtn = document.getElementById('ktmClose');
-  const degChip = document.querySelector('.ktm-degraded-chip');
+  const repChip = document.querySelector('.ktm-member-rep-btn');
   const activeFillet = soundBtn.querySelector('.ktm-tab-fillet-l');
 
   acts.scrollLeft = 0;
@@ -383,7 +383,7 @@ const EVAL_SETUP_AND_MEASURE = (scenario) => `(() => {
     title: r(titleEl),
     renameBtn: r(renameBtn),
     chips: r(chips),
-    degChip: r(degChip),
+    repChip: r(repChip),
     acts: r(acts),
     closeBtn: r(closeBtn),
     actsScrollWidth: acts.scrollWidth,
@@ -391,8 +391,8 @@ const EVAL_SETUP_AND_MEASURE = (scenario) => `(() => {
     styles: {
       mainContainerType: getComputedStyle(main).containerType,
       chipsDisplay: getComputedStyle(chips).display,
-      degChipWhiteSpace: getComputedStyle(degChip).whiteSpace,
-      degChipFlexShrink: getComputedStyle(degChip).flexShrink,
+      repChipWhiteSpace: getComputedStyle(repChip).whiteSpace,
+      repChipFlexShrink: getComputedStyle(repChip).flexShrink,
       actsOverflowX: getComputedStyle(acts).overflowX,
       actsScrollPaddingInlineEnd: getComputedStyle(acts).scrollPaddingInlineEnd,
       closePosition: getComputedStyle(closeBtn).position,
@@ -601,11 +601,11 @@ class ChatHeaderPortraitBrowserGeometryTests(unittest.TestCase):
             f"{label}: .ktm-chips overlapped .ktm-head-acts: chips={r['chips']} acts={r['acts']}",
         )
 
-        # Degraded chip never wraps or gets crushed
-        self.assertEqual(r["styles"]["degChipWhiteSpace"], "nowrap")
-        self.assertEqual(r["styles"]["degChipFlexShrink"], "0")
-        self.assertLessEqual(r["degChip"]["height"], 28.0, f"{label}: degraded chip wrapped: {r['degChip']}")
-        self.assertGreater(r["degChip"]["width"], 40.0, f"{label}: degraded chip crushed: {r['degChip']}")
+        # Representative participant chip never wraps or gets crushed
+        self.assertEqual(r["styles"]["repChipWhiteSpace"], "nowrap")
+        self.assertEqual(r["styles"]["repChipFlexShrink"], "0")
+        self.assertLessEqual(r["repChip"]["height"], 28.0, f"{label}: representative chip wrapped: {r['repChip']}")
+        self.assertGreater(r["repChip"]["width"], 40.0, f"{label}: representative chip crushed: {r['repChip']}")
 
         # WCAG 2.4.11 scroll-padding-inline-end & #ktmClose pinned in the title row (top-right)
         self.assertEqual(r["styles"]["actsScrollPaddingInlineEnd"], "40px")

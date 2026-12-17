@@ -153,7 +153,7 @@ class HybridBotUiStaticTests(unittest.TestCase):
         # CEO feedback: #ktmClose always sits at the far right of the title row (row 1),
         # never inside the scrollable .ktm-head-acts strip.
         t_start = self.html.index('<div class="ktm-title-row">')
-        t_end = self.html.index('<div id="ktmChips"', t_start)
+        t_end = self.html.index('<div class="ktm-head-acts">')
         title_block = self.html[t_start:t_end]
         a_start = self.html.index('<div class="ktm-head-acts">')
         a_end = self.html.index("</header>", a_start)
@@ -181,6 +181,116 @@ class HybridBotUiStaticTests(unittest.TestCase):
         # Runtime keeps the goal bar hidden until the toolbar toggle opens it.
         self.assertIn("let ktmGoalBarVisible = false;", self.html)
         self.assertIn("bar.hidden = !ktmGoalBarVisible;", self.html)
+
+    def test_toolbar_edit_button_and_popover(self) -> None:
+        # 도구 편집 button opens the customizer popover from .ktm-head-acts.
+        btn = re.search(r'<button[^>]*id="ktmToolbarEditBtn"[^>]*>', self.html)
+        self.assertIsNotNone(btn)
+        assert btn is not None
+        for attr in (
+            'class="ktm-toolbar-edit-btn ktm-icon-tab"',
+            'aria-label="대화창 도구 편집"',
+            'aria-expanded="false"',
+            'aria-controls="ktmToolbarEditPopover"',
+            'title="도구 편집"',
+        ):
+            self.assertIn(attr, btn.group(0))
+        a_start = self.html.index('<div class="ktm-head-acts">')
+        a_end = self.html.index("</header>", a_start)
+        self.assertLess(a_start, self.html.index('id="ktmToolbarEditBtn"'), a_end)
+        pop = re.search(r'<div id="ktmToolbarEditPopover"[^>]*>', self.html)
+        self.assertIsNotNone(pop)
+        assert pop is not None
+        self.assertIn('class="ktm-top-popover ktm-toolbar-edit-popover"', pop.group(0))
+        self.assertIn('role="dialog"', pop.group(0))
+        self.assertIn('aria-label="대화창 도구 편집"', pop.group(0))
+        self.assertIn(" hidden", pop.group(0))
+        pop_start = self.html.index('<div id="ktmToolbarEditPopover"')
+        pop_end = self.html.index('</div>\n  <div id="ktmMembersPopover"', pop_start)
+        pop_block = self.html[pop_start:pop_end]
+        self.assertIn('id="ktmToolbarEditList"', pop_block)
+        self.assertIn('class="ktm-toolbar-edit-list"', pop_block)
+        self.assertIn('id="ktmToolbarEditReset"', pop_block)
+        self.assertIn('id="ktmToolbarEditClose"', pop_block)
+        self.assertIn('기본값', pop_block)
+
+        # Catalog + localStorage persistence + data-tool-hidden application in JS.
+        self.assertIn('const KTM_TOOLBAR_ITEMS = [', self.html)
+        for tool_id in (
+            'ktmAutoReadBtn', 'ktmNotifyBtn', 'ktmCallBtn', 'ktmBotPanelBtn',
+            'ktmRoomSearchToggle', 'ktmGoalToolbarBtn', 'ktmMuteBtn', 'ktmSummarizeBtn',
+            'ktmInviteBtn', 'ktmSplitTopicBtn', 'ktmDeleteRoomBtn', 'ktmReactionFilterBtn',
+            'ktmBookmarksBtn', 'ktmGalleryBtn', 'ktmSplitBtn', 'ktmDensityBtn',
+            'ktmSoundBtn', 'chatQuickToolsBellBtn', 'ktmVoiceReviewBtn',
+        ):
+            with self.subTest(tool=tool_id):
+                self.assertIn(f"id: '{tool_id}'", self.html)
+        # Contextual room actions are never hidden by the customizer.
+        for ctx_id in (
+            'ktmNextUnreadBtn', 'ktmTaskBoardBtn', 'ktmHideTaskRoomBtn',
+            'ktmArchiveGroupRoomBtn', 'ktmConfirmTaskDoneBtn', 'ktmScopeWrap',
+            'ktmHubBotSettingsBtn', 'ktmToolbarEditBtn',
+        ):
+            with self.subTest(contextual=ctx_id):
+                self.assertNotIn(f"id: '{ctx_id}'", self.html[self.html.index('const KTM_TOOLBAR_ITEMS = ['):self.html.index('const KTM_VISIBLE_TOOLS_KEY')])
+        self.assertIn("peers_bridge.ktmVisibleTools", self.html)
+        self.assertIn("ktmApplyToolbarVisibility()", self.html)
+        self.assertIn("data-tool-hidden", self.html)
+
+    def test_toolbar_scrollbar_hidden_css(self) -> None:
+        css = self.hybrid_css
+        self.assertIn(".ktm-head-acts{scrollbar-width:none;-ms-overflow-style:none}", css)
+        self.assertIn(".ktm-head-acts::-webkit-scrollbar{display:none}", css)
+        self.assertIn('.ktm-head-acts [data-tool-hidden="true"]{display:none !important}', css)
+        self.assertIn('.ktm-toolbar-edit-row input[type="checkbox"]', css)
+
+    def test_inline_chips_inside_title_row_and_members_popover(self) -> None:
+        # #ktmChips lives INSIDE .ktm-title-row, after #ktmRenameForm and before
+        # #ktmClose — no separate second line below the title row.
+        t_start = self.html.index('<div class="ktm-title-row">')
+        t_end = self.html.index('</div>\n   </div>\n   <div class="ktm-head-acts">', t_start)
+        title_block = self.html[t_start:t_end]
+        self.assertIn('id="ktmChips"', title_block)
+        self.assertLess(title_block.index('id="ktmRenameForm"'), title_block.index('id="ktmChips"'))
+        self.assertLess(title_block.index('id="ktmChips"'), title_block.index('id="ktmClose"'))
+        # The separate second line is gone: #ktmChips appears exactly once in the dialog.
+        dlg = re.search(r'<dialog id="messengerDialog"[\s\S]*?</dialog>', self.html)
+        self.assertIsNotNone(dlg)
+        assert dlg is not None
+        self.assertEqual(dlg.group(0).count('id="ktmChips"'), 1)
+
+        # Compact inline flex + zero empty line.
+        self.assertIn(
+            '.ktm-title-row .ktm-chips{display:inline-flex;align-items:center;gap:5px;flex-wrap:nowrap;min-width:0;margin:0;padding:0}',
+            self.hybrid_css,
+        )
+        self.assertIn('.ktm-chips:empty{display:none}', self.hybrid_css)
+
+        # Members popover markup.
+        pop = re.search(r'<div id="ktmMembersPopover"[^>]*>', self.html)
+        self.assertIsNotNone(pop)
+        assert pop is not None
+        self.assertIn('class="ktm-top-popover ktm-members-popover"', pop.group(0))
+        self.assertIn('aria-label="대화방 참여자 목록"', pop.group(0))
+        self.assertIn(" hidden", pop.group(0))
+        pop_start = self.html.index('<div id="ktmMembersPopover"')
+        pop_end = self.html.index('</div>\n  <div id="ktmRoomSearchBar"', pop_start)
+        pop_block = self.html[pop_start:pop_end]
+        self.assertIn('id="ktmMembersPopList"', pop_block)
+        self.assertIn('id="ktmMembersPopClose"', pop_block)
+        self.assertIn('참여자', pop_block)
+
+        # Representative-1 rendering: only one participant button chip, +N overflow,
+        # click-to-list popover wiring, and empty-chips hiding.
+        self.assertIn('ktm-member-rep-btn', self.html)
+        self.assertIn('renderKtmMemberChips(chips, cfg)', self.html)
+        self.assertIn('aria-controls', self.html)
+        self.assertIn("' + (parts.length - 1)", self.html)
+        self.assertIn('toggleKtmMembersPopover()', self.html)
+        self.assertIn('renderKtmMembersPopover()', self.html)
+        self.assertIn("chipsEl.hidden = chipsEl.childElementCount === 0", self.html)
+        # Representative button CSS.
+        self.assertIn('.ktm-title-row .ktm-chips .ktm-member-rep-btn{', self.hybrid_css)
 
     def test_mobile_more_rooms_button_in_side_head(self) -> None:
         # CEO feedback: mobile web top strip shows only HubBot + pinned rooms; the
