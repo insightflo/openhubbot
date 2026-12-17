@@ -969,7 +969,7 @@ const dialogNodes = [
  ['linkSafetyTitle', 'link', '링크 안전 검사', ''],
  ['mlbDownload', 'download', '다운로드', ''],
  ['svcGuidePromptCopy', 'copy', '프롬프트 복사', ''],
- ['obTitle', 'compass', 'peers-bridge 빠른 시작', 'onboarding.dialog.title'],
+ ['obTitle', 'compass', 'OpenHubBot 빠른 시작', 'onboarding.dialog.title'],
  ['peerHistoryChatBtn', 'chat', '대화방 열기', ''],
  ['gsDialogTitle', 'rocket', '시작하기', 'onboarding.gs.title'],
  ['botAvDialogTitle', 'palette', '봇 아바타 설정', ''],
@@ -1018,8 +1018,8 @@ console.log(JSON.stringify({ enLabels, enSvgOk, koLabels, koSvgOk }));
                     for emoji in FORBIDDEN_OS_EMOJIS:
                         self.assertNotIn(emoji, val, f"{lang_name} dialog label #{node_id} restored emoji {emoji!r}")
 
-        self.assertEqual(res["enLabels"]["obTitle"], "peers-bridge Quick Start")
-        self.assertEqual(res["koLabels"]["obTitle"], "peers-bridge 빠른 시작")
+        self.assertEqual(res["enLabels"]["obTitle"], "OpenHubBot Quick Start")
+        self.assertEqual(res["koLabels"]["obTitle"], "OpenHubBot 빠른 시작")
         self.assertEqual(res["enLabels"]["gsDialogTitle"], "Get started")
         self.assertEqual(res["koLabels"]["gsDialogTitle"], "시작하기")
         self.assertEqual(res["enLabels"]["botAvDialogTitle"], "Bot Avatar")

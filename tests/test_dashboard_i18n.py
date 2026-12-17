@@ -52,7 +52,7 @@ class DashboardHistoryFooterI18nTest(unittest.TestCase):
         self.assertIn('id="starBanner"', DASHBOARD)
         self.assertIn('id="installStarBox"', DASHBOARD)
         self.assertIn('id="updateStarBox"', DASHBOARD)
-        self.assertIn("https://github.com/insightflo/peers-bridge", DASHBOARD)
+        self.assertIn("https://github.com/insightflo/openhubbot", DASHBOARD)
         self.assertIn("function markGithubStarred()", DASHBOARD)
         self.assertIn("function snoozeGithubStarBanner()", DASHBOARD)
         self.assertIn("이미 했어요", DASHBOARD)

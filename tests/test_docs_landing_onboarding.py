@@ -306,7 +306,7 @@ class TestDocsLandingOnboarding(unittest.TestCase):
         self.assertEqual(ld.get("softwareVersion"), "0.8.41")
         self.assertTrue(ld.get("applicationCategory"))
         self.assertTrue(ld.get("license"))
-        self.assertEqual(ld.get("codeRepository"), "https://github.com/insightflo/peers-bridge")
+        self.assertEqual(ld.get("codeRepository"), "https://github.com/insightflo/openhubbot")
 
         # Verify og:image & twitter:image match existing asset
         metas = [el["attrs"] for el in self.elements if el["tag"] == "meta"]
