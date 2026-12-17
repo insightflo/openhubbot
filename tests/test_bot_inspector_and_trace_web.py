@@ -287,12 +287,17 @@ class BotInspectorStaticTests(unittest.TestCase):
 
     def test_gallery_drawer_still_first_in_messenger_cancel_listener(self) -> None:
         cancel_start = self.html.index("$('messengerDialog').addEventListener('cancel'")
-        cancel_block = self.html[cancel_start : cancel_start + 500]
-        self.assertIn("ktmGalleryDrawer", cancel_block)
-        self.assertIn("closeGalleryDrawer(true)", cancel_block)
-        # The bot panel also closes on Escape, after the gallery/thread checks.
         full_cancel = self.html[cancel_start : self.html.index("});", cancel_start) + 2]
+        # Lightweight header popovers (도구 편집 / 참여자) dismiss first on Escape,
+        # then the heavy drawers: gallery → thread → goal editor → bot panel.
+        self.assertIn("ktmGalleryDrawer", full_cancel)
+        self.assertIn("closeGalleryDrawer(true)", full_cancel)
+        # The bot panel also closes on Escape, after the gallery/thread checks.
         self.assertIn("closeKtmBotPanel(true)", full_cancel)
+        self.assertLess(
+            full_cancel.index("closeGalleryDrawer(true)"),
+            full_cancel.index("closeKtmBotPanel(true)"),
+        )
 
     def test_open_dialog_calls_showmodal_before_render(self) -> None:
         # Regression: renderKtmTraceDialog() / renderKtmWorkStepDialog() exit
