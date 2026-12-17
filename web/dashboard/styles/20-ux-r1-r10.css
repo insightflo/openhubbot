@@ -55,7 +55,7 @@
 .ktm-room-sec-unread{color:var(--cyan);display:flex;align-items:baseline;justify-content:space-between;gap:6px;flex-wrap:wrap}
 :root[data-theme="light"] .ktm-room-sec-unread{color:#0369a1}
 .ktm-room-sec-sub{font-size:10px;font-weight:600;opacity:.88;white-space:nowrap}
-.ktm-room-item.has-unread{box-shadow:inset 3px 0 0 var(--accent,#38bdf8);background:color-mix(in srgb,var(--accent,#38bdf8) 9%,transparent)}
+.ktm-room-item.has-unread{border-color:color-mix(in srgb,var(--accent,#38bdf8) 45%,var(--border));background:color-mix(in srgb,var(--accent,#38bdf8) 9%,var(--pills-bg))}
 .ktm-room-item.has-unread:hover{background:color-mix(in srgb,var(--accent,#38bdf8) 12%,var(--pills-bg))}
 .ktm-room-item.has-unread.active{background:var(--btn-active-bg);border-color:var(--btn-active-border)}
 .ktm-room-item.has-unread .ktm-room-name{font-weight:700}
@@ -295,7 +295,7 @@
  .board-list-wrap{padding:8px 10px max(76px,env(safe-area-inset-bottom,0px))}
  .ktm-log,.ktm-log.density-compact{padding-top:34px}
  .ktm-room-row-wrap .ktm-room-item{padding-right:9px}
- .ktm-room-item.has-unread{box-shadow:none;border-color:var(--accent,#38bdf8)}
+ .ktm-room-item.has-unread{border-color:var(--accent,#38bdf8)}
  .ktm-room-item.has-unread.active{border-color:var(--accent,#38bdf8)}
  .ktm-room-quick-acts{display:none}
  .ktm-composer-toolbar{gap:3px}
