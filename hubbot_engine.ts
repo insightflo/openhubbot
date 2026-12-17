@@ -52,12 +52,17 @@ import {
   choicesBlock,
   classifyHubBotPeerCategory,
   clip,
+  extractHubBotCard,
+  formatHubBotCardBlock,
   hostAssignmentRejectionMessage,
   hostChildAgentBots,
   isAssignableWorkerBot,
   isHuman,
+  isSilentReplyMarker,
   normalizeHubBotCardSpec,
   normalizeHubBotDueAt,
+  parseHubBotCardBlock,
+  parseWatchdogBackgroundVerdict,
   peerLabel,
   resolvePeerLabel,
   sanitizeHubBotVoiceReply,
@@ -71,6 +76,7 @@ import {
   type HubBotScheduleInfo,
   type HubBotScheduleStatus,
   type HubBotTaskInfo,
+  type HubBotWatchdogBackgroundVerdict,
 } from "./hubbot_shared.ts";
 
 export {
@@ -91,12 +97,17 @@ export {
   buildHubBotWelcomeMessage,
   classifyHubBotPeerCategory,
   cleanPeerSummaryLabel,
+  extractHubBotCard,
+  formatHubBotCardBlock,
   hostAssignmentRejectionMessage,
   hostChildAgentBots,
   isAssignableWorkerBot,
   isRawPeerCode,
+  isSilentReplyMarker,
   normalizeHubBotCardSpec,
   normalizeHubBotDueAt,
+  parseHubBotCardBlock,
+  parseWatchdogBackgroundVerdict,
   peerLabel,
   resolvePeerLabel,
   sanitizeHubBotVoiceReply,
@@ -121,6 +132,7 @@ export {
   type HubBotScheduleStatusFilter,
   type HubBotSnapshotInput,
   type HubBotTaskInfo,
+  type HubBotWatchdogBackgroundVerdict,
 } from "./hubbot_shared.ts";
 
 export const HUBBOT_PENDING_TTL_MS = 10 * 60_000;
@@ -2028,75 +2040,6 @@ export function coalesceHubBotToolActions(actions: HubBotAction[]): HubBotAction
   return out;
 }
 
-/**
- * Render a validated `HubBotCardSpec` as a fenced ```hubbot-card JSON block.
- * Throws when the spec has no usable title so a broken card never ships.
- */
-export function formatHubBotCardBlock(spec: HubBotCardSpec): string {
-  const normalized = normalizeHubBotCardSpec(spec);
-  if (!normalized) {
-    throw new Error("hubbot-card: title is required");
-  }
-  return [`\`\`\`${HUBBOT_CARD_FENCE}`, JSON.stringify(normalized, null, 2), "```"].join("\n");
-}
-
-/**
- * Extract the first ```hubbot-card block from an assistant reply.
- *
- * Never throws: malformed JSON yields `{ card: null }` and the broken block is
- * stripped from `remainingText` so clients can fall back to crisp plain text
- * without ever echoing raw JSON to a human. Handles both a bare card fence and
- * the `LLM wrapped the card in an outer ``` fence` case.
- */
-export function extractHubBotCard(text: string): { card: HubBotCardSpec | null; remainingText: string } {
-  const source = typeof text === "string" ? text : "";
-  if (!source) return { card: null, remainingText: "" };
-  const patterns = [
-    // Nested: outer ``` fence wrapping a ```hubbot-card fence.
-    /```[ \t]*\n[ \t]*```hubbot-card[^\n]*\n([\s\S]*?)```[ \t]*\n?[ \t]*```/,
-    // Standard single fence.
-    /```hubbot-card[^\n]*\n([\s\S]*?)```/,
-  ];
-  for (const fence of patterns) {
-    const match = fence.exec(source);
-    if (!match) continue;
-    const payload = match[1]
-      .replace(/^\s*```hubbot-card[^\n]*\n/i, "")
-      .replace(/\n\s*```\s*$/, "");
-    let card: HubBotCardSpec | null = null;
-    try {
-      card = normalizeHubBotCardSpec(JSON.parse(payload.trim()));
-    } catch {
-      card = null;
-    }
-    const remainingText = (source.slice(0, match.index) + source.slice(match.index + match[0].length))
-      .replace(/\n{3,}/g, "\n\n")
-      .trim();
-    return { card, remainingText };
-  }
-  return { card: null, remainingText: source };
-}
-
-/** Backward-compatible alias for `extractHubBotCard`. */
-export function parseHubBotCardBlock(text: string): { card: HubBotCardSpec | null; remainingText: string } {
-  return extractHubBotCard(text);
-}
-
-export interface HubBotWatchdogBackgroundVerdict {
-  silent: boolean;
-  text: string;
-}
-
-/** Markers a background triage turn may answer with to mean "stay quiet". */
-const HUBBOT_WATCHDOG_SILENT_MARKERS = ["[SILENT]", "SILENT", "[NO_ALERT]", "NO_ALERT"] as const;
-
-/**
- * Interprets a background watchdog triage reply.
- *
- * Empty output and any `[SILENT]` / `SILENT` / `NO_ALERT` / `[NO_ALERT]` marker
- * (case-insensitive, leading/trailing whitespace ignored) mean "say nothing".
- * Everything else is a real contextual note HubBot decided to send.
- */
 export const HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK =
   "현재 추가로 보고할 변동 사항이 없으며, 앞서 보낸 요청의 회신을 대기 중입니다.";
 
@@ -2167,41 +2110,6 @@ export function userExplicitlyDirectsNewMessage(userMessage: string): boolean {
   return ["send ", "tell ", "notify ", "instruct ", "message "].some((term) =>
     containsAsciiTokenStart(lowered, term),
   );
-}
-
-export function isSilentReplyMarker(rawText: string): boolean {
-  const text = typeof rawText === "string" ? rawText.trim() : "";
-  if (!text) return false;
-  const upper = text.toUpperCase();
-  const markers = ["[SILENT]", "SILENT", "[NO_ALERT]", "NO_ALERT", "[NO_REPLY]", "NO_REPLY", "[NO_RESPONSE]"];
-  if (
-    markers.some(
-      (marker) =>
-        upper === marker
-        || (upper.startsWith(marker) && /[\s—:\]!.,-]/u.test(text.slice(marker.length, marker.length + 1))),
-    )
-  ) {
-    return true;
-  }
-  return (
-    [...text].length <= 260
-    && !text.includes("\n\n")
-    && ["[무응답", "[침묵", "[응답 없음", "[응답없음", "(무응답", "(침묵"].some((marker) =>
-      text.startsWith(marker),
-    )
-  );
-}
-
-export function parseWatchdogBackgroundVerdict(rawText: string): HubBotWatchdogBackgroundVerdict {
-  const text = typeof rawText === "string" ? rawText.trim() : "";
-  if (!text || isSilentReplyMarker(text)) return { silent: true, text: "" };
-  const upper = text.toUpperCase();
-  for (const marker of HUBBOT_WATCHDOG_SILENT_MARKERS) {
-    // Equals or merely starts with the marker (e.g. "[SILENT] — 이미 논의됨"):
-    // any trailing explanation is reasoning, never something to send to chat.
-    if (upper === marker || upper.startsWith(marker)) return { silent: true, text: "" };
-  }
-  return { silent: false, text };
 }
 
 export interface HubBotBackgroundWatchdogInput {
