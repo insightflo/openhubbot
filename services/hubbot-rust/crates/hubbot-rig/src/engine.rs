@@ -7600,9 +7600,9 @@ fn format_bot_active_schedules_block(raw: &Value) -> String {
 /// correction such as `#3928` supersedes the earlier `#3926` claim inside one
 /// merged prompt, and the prompt carries the Mighty Ops digestion contract:
 /// refresh the dossier with provenance, close/adjust/consolidate active
-/// schedules in a closed loop, answer concisely with `#msg_id` citations, ask
-/// for a CEO decision only when genuinely needed, and answer exactly
-/// `[SILENT]` for pure noise.
+/// schedules in a closed loop, share 1-2 natural Korean messenger sentences
+/// without internal bookkeeping jargon, ask for a decision only when genuinely
+/// needed, and answer exactly `[SILENT]` for pure noise.
 #[cfg(test)]
 fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> HubBotJobInput {
     bot_report_digestion_job_input_with_schedules(bot_id, reports, None)
@@ -7660,7 +7660,7 @@ fn bot_report_digestion_job_input_with_schedules(
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 일정 목록과 보고 내용을 대조해 일정표를 반드시 폐루프(closed-loop)로 최신화하세요(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 완료·이미 처리됨을 보고하면 즉시 update_bot_schedule_status(id, status=\"done\", details=...)로 완료 처리하세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 일정이라고 알리거나 같은 주제/작업의 pending 일정이 여러 건 겹치면 대표 1건만 남기고(필요 시 숫자 id를 지정해 upsert_bot_schedule로 갱신) 나머지 중복 pending 행은 update_bot_schedule_status(id, status=\"done\", details=\"중복 일정 통합 (기준 #<대표ID>)\")로 즉시 마감해 반복 깨우기를 차단하세요.\n   - 새 예정 작업·마일스톤은 upsert_bot_schedule로 등록하고, 기존 일정을 갱신할 때는 반드시 숫자 id를 전달해 중복 행 생성을 방지하세요.\n3. 보고 전체가 순수 잡음이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 잡음이 아니라면 2~4줄의 간결한 한국어 브리프를 작성하고 근거 메시지를 #메시지ID 형태로 인용하세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 대표님의 명시적 결정이 꼭 필요한 막힘이 있을 때만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 일정 목록과 보고 내용을 대조해 일정표를 반드시 폐루프(closed-loop)로 최신화하세요(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 완료·이미 처리됨을 보고하면 즉시 update_bot_schedule_status(id, status=\"done\", details=...)로 완료 처리하세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 일정이라고 알리거나 같은 주제/작업의 pending 일정이 여러 건 겹치면 대표 1건만 남기고(필요 시 숫자 id를 지정해 upsert_bot_schedule로 갱신) 나머지 중복 pending 행은 update_bot_schedule_status(id, status=\"done\", details=\"중복 일정 통합 (기준 #<대표ID>)\")로 즉시 마감해 반복 깨우기를 차단하세요.\n   - 새 예정 작업·마일스톤은 upsert_bot_schedule로 등록하고, 기존 일정을 갱신할 때는 반드시 숫자 id를 전달해 중복 행 생성을 방지하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~ 발행을 마쳤다고 합니다. 별도 조치할 건은 없습니다.\"). upsert_dossier·일정표 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 대표님의 명시적 결정이 꼭 필요한 막힘이 있을 때만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
@@ -12502,6 +12502,56 @@ mod tests {
                 .prompt
                 .contains("[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]")
         );
+    }
+
+    #[test]
+    fn bot_report_digestion_prompt_enforces_natural_progress_sharing_without_internal_jargon() {
+        let reports = vec![BotReportInput {
+            bot_id: "bot-alpha".to_owned(),
+            bot_name: "알파봇".to_owned(),
+            text: "초안 검토를 마치고 발행 완료했습니다.".to_owned(),
+            room_id: Some("direct:bot-alpha".to_owned()),
+            report_message_id: Some(901),
+            config: None,
+        }];
+        let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
+        let prompt = &job_input.prompt;
+
+        assert!(
+            prompt.contains("자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("upsert_dossier·일정표 갱신은 도구로 조용히 처리하고"),
+            "{prompt}"
+        );
+        for forbidden_jargon_mention in [
+            "\"도시에\"",
+            "\"브리프만 갱신했습니다\"",
+            "\"폐루프\"",
+            "\"#메시지ID\"",
+            "\"TL;DR\"",
+        ] {
+            assert!(
+                prompt.contains(forbidden_jargon_mention),
+                "prompt must explicitly forbid {forbidden_jargon_mention}: {prompt}"
+            );
+        }
+        assert!(
+            prompt.contains("최종 답변을 정확히 [SILENT]라고만 출력하고"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains(
+                "'제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요"
+            ),
+            "{prompt}"
+        );
+        assert!(
+            !prompt.contains("근거 메시지를 #메시지ID 형태로 인용하세요"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("2~4줄의 간결한 한국어 브리프"), "{prompt}");
     }
 
     #[tokio::test]

@@ -2822,8 +2822,11 @@ pub fn format_job_start_ack(job: &HubBotJobRecord) -> String {
 /// Detached foreground turns are invisible plumbing: a completed report is
 /// just the model's final answer (no `✅ 백그라운드 작업 #N` chrome, no
 /// `제목:` header) so a soft-detached reply reads like a normal HubBot
-/// answer. Explicit background jobs use the clean work-session report card
-/// (`📋 [작업 완료 · 제목]` / `⚠️ [작업 중단 · 제목]`).
+/// answer. Completed bot-report digestion jobs (`봇 보고 통합 분석` /
+/// `봇 보고 분석`) also return their trimmed natural-language summary prose
+/// directly without a mechanical `📋 [작업 완료 · ...]` banner. Regular
+/// background jobs and non-completed states keep the clean work-session
+/// report card (`📋 [작업 완료 · 제목]` / `⚠️ [작업 중단 · 제목]`).
 pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
     if job.kind == HubBotJobKind::DetachedTurn {
         let detail = job
@@ -2855,6 +2858,22 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
             HubBotJobStatus::Queued | HubBotJobStatus::Running => {
                 "이전 요청을 이어서 확인하고 있습니다.".to_owned()
             }
+        };
+    }
+    if job.kind == HubBotJobKind::Background
+        && job.status == HubBotJobStatus::Completed
+        && (job.title.starts_with("봇 보고 통합 분석") || job.title.starts_with("봇 보고 분석"))
+    {
+        let detail = job
+            .result_summary
+            .as_deref()
+            .or(job.error.as_deref())
+            .unwrap_or("")
+            .trim();
+        return if detail.is_empty() {
+            "세부 결과 없음".to_owned()
+        } else {
+            clip(detail, 3000)
         };
     }
     let heading = match job.status {
@@ -3363,6 +3382,90 @@ mod tests {
         assert!(failed_card.contains("⚠️ [작업 중단 · 이어서 확인: 질문]"));
         assert!(failed_card.contains("일시적 오류"));
         assert!(!failed_card.contains("⚠️ 백그라운드 작업 #"));
+    }
+
+    #[test]
+    fn completed_bot_report_digestion_omits_mechanical_completion_banner() {
+        let now = Utc::now();
+        let make_job = |title: &str,
+                        status: HubBotJobStatus,
+                        summary: Option<&str>,
+                        error: Option<&str>| HubBotJobRecord {
+            id: 19,
+            batch_id: None,
+            title: title.to_owned(),
+            prompt: "prompt".to_owned(),
+            kind: HubBotJobKind::Background,
+            source_room_id: Some("direct:hubbot".to_owned()),
+            requested_by: Some("bot-hackathon".to_owned()),
+            allow_safe_outreach: true,
+            status,
+            progress_detail: None,
+            steering_notes_json: json!([]).to_string(),
+            result_summary: summary.map(str::to_owned),
+            error: error.map(str::to_owned),
+            reply_message_id: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: Some(now),
+            receipt: None,
+        };
+
+        let digest_completed = make_job(
+            "봇 보고 통합 분석: 해커톤",
+            HubBotJobStatus::Completed,
+            Some("  해커톤이 작업을 마쳤다고 전해왔습니다. 별도 조치할 건은 없습니다.\n"),
+            None,
+        );
+        let digest_text = format_single_job_report(&digest_completed);
+        assert_eq!(
+            digest_text,
+            "해커톤이 작업을 마쳤다고 전해왔습니다. 별도 조치할 건은 없습니다."
+        );
+        assert!(!digest_text.contains("📋 [작업 완료"));
+        assert!(!digest_text.contains("봇 보고 통합 분석"));
+
+        let short_prefix_completed = make_job(
+            "봇 보고 분석: 뮤즈2",
+            HubBotJobStatus::Completed,
+            Some("뮤즈2가 발행을 마쳤다고 합니다. 별도 조치할 건은 없습니다."),
+            None,
+        );
+        let short_prefix_text = format_single_job_report(&short_prefix_completed);
+        assert_eq!(
+            short_prefix_text,
+            "뮤즈2가 발행을 마쳤다고 합니다. 별도 조치할 건은 없습니다."
+        );
+        assert!(!short_prefix_text.contains("📋 [작업 완료"));
+
+        let regular_background = make_job(
+            "이어서 확인: 질문",
+            HubBotJobStatus::Completed,
+            Some("조사 결과"),
+            None,
+        );
+        let regular_text = format_single_job_report(&regular_background);
+        assert!(regular_text.contains("📋 [작업 완료 · 이어서 확인: 질문]"));
+        assert!(regular_text.contains("조사 결과"));
+
+        let failed_digest = make_job(
+            "봇 보고 통합 분석: 해커톤",
+            HubBotJobStatus::Failed,
+            None,
+            Some("일시적 오류"),
+        );
+        let failed_text = format_single_job_report(&failed_digest);
+        assert!(failed_text.contains("⚠️ [작업 중단 · 봇 보고 통합 분석: 해커톤]"));
+        assert!(failed_text.contains("일시적 오류"));
+
+        let cancelled_digest = make_job(
+            "봇 보고 통합 분석: 해커톤",
+            HubBotJobStatus::Cancelled,
+            None,
+            Some("사용자 취소"),
+        );
+        let cancelled_text = format_single_job_report(&cancelled_digest);
+        assert!(cancelled_text.contains("⏹️ [작업 취소 · 봇 보고 통합 분석: 해커톤]"));
     }
 
     #[test]

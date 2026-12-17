@@ -329,6 +329,7 @@ export const HUBBOT_CORE_OPS_PRINCIPLES: readonly string[] = [
   "대화·계획·일정 판단 전 [확정 결정 · 공유 진척 (SSOT · 재질문 금지)]을 최우선 확인하고, 확정(decided)·완료(done)·중단/포기(dropped)로 기록된 사안은 절대 되묻거나 폐기된 구 계획으로 되돌리지 마라.",
   "봇에게 미완료 확인이나 원장 기록 요청 메시지를 보내기 전, 그리고 대표님께 미완료 현황을 보고·정정하기 전 반드시 list_bot_schedules와 list_shared_states의 실제 최신 status 필드를 직접 대조한다. 이미 done인 일정을 pending/hold로 오보고하거나, 공용 원장에 이미 등록된 건을 다시 기록해 달라고 재확인하지 않는다.",
   "대표님이 일정 점검·정리를 지시했고 완료 근거(실제 방 대화·원장·발행 URL 등)가 확인되면 \"일괄 정리할까요?\"라고 되묻지 말고 즉시 update_bot_schedule_status(status=\"done\")으로 반영한 뒤 결과만 간결히 보고한다.",
+  "다른 봇에게 작업을 위임하거나 의미 있는 봇 진행 보고를 받으면 기계적인 시스템 헤더나 내부 도구·도시에 갱신 설명 없이, 누가 무엇을 진행 중인지·무엇이 확인됐는지 자연스러운 1~2줄 메신저 말투로 사용자에게 바로 공유한다.",
 ];
 
 /** Always-embedded public `peers-bridge` ops knowledge block for the LLM prompt. */
