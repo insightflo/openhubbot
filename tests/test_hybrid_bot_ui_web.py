@@ -169,6 +169,80 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertIn("let ktmGoalBarVisible = false;", self.html)
         self.assertIn("bar.hidden = !ktmGoalBarVisible;", self.html)
 
+    def test_mobile_more_rooms_button_in_side_head(self) -> None:
+        # CEO feedback: mobile web top strip shows only HubBot + pinned rooms; the
+        # "\ub354\ubcf4\uae30" button opens the full vertical room list.
+        btn = re.search(r'<button[^>]*id="ktmMobileMoreRoomsBtn"[^>]*>\s*\ub354\ubcf4\uae30\s*</button>', self.html)
+        self.assertIsNotNone(btn)
+        assert btn is not None
+        self.assertIn('class="ktm-mobile-more-rooms-btn"', btn.group(0))
+        self.assertIn('aria-expanded="false"', btn.group(0))
+        self.assertIn('aria-controls="ktmRoomList"', btn.group(0))
+        self.assertIn('title="\uc804\uccb4 \ub300\ud654\ubc29 \ubaa9\ub85d \uc5f4\uae30"', btn.group(0))
+        head_start = self.html.index('<header class="ktm-side-head">')
+        head_end = self.html.index('</header>', head_start)
+        head_block = self.html[head_start:head_end]
+        self.assertIn('id="ktmNewGroup"', head_block)
+        self.assertLess(head_block.index('id="ktmNewGroup"'), head_block.index('id="ktmMobileMoreRoomsBtn"'))
+
+    def test_hidden_toggle_button_in_sidebar_filters(self) -> None:
+        btn = re.search(r'<button[^>]*id="ktmHiddenToggleBtn"[^>]*>\s*\uc228\uae40 OFF\s*</button>', self.html)
+        self.assertIsNotNone(btn)
+        assert btn is not None
+        self.assertIn('class="ktm-filter-pill ktm-hidden-toggle-btn"', btn.group(0))
+        self.assertIn('aria-pressed="false"', btn.group(0))
+        self.assertIn('title="\uc228\uae34 \ub300\ud654\ubc29 \ud45c\uc2dc \ucf1c\uae30/\ub044\uae30"', btn.group(0))
+        filters_start = self.html.index('<div id="ktmSidebarFilters"')
+        filters_end = self.html.index('</div>', filters_start)
+        filters_block = self.html[filters_start:filters_end]
+        self.assertIn('id="ktmHiddenToggleBtn"', filters_block)
+
+    def test_mobile_room_pinned_marker_and_drawer_runtime(self) -> None:
+        # Every rendered room row is tagged so the mobile strip can filter it.
+        self.assertIn("rowWrap.dataset.mobilePinned = String(cfg.id === HUBBOT_ROOM_ID || isUserPinned);", self.html)
+        # Drawer state + wiring.
+        self.assertIn('let ktmMobileRoomsOpen = false;', self.html)
+        self.assertIn("sidebar.classList.toggle('is-mobile-rooms-open', open)", self.html)
+        self.assertIn("btn.setAttribute('aria-expanded', String(ktmMobileRoomsOpen));", self.html)
+        # Selecting a room while the drawer is open collapses it back to the strip.
+        self.assertIn('if (ktmMobileRoomsOpen) setKtmMobileRoomsOpen(false);', self.html)
+        # "\ub354\ubcf4\uae30 (N)" label tracks the non-pinned room count.
+        self.assertIn("t('\ub354\ubcf4\uae30 (' + cnt + ')', 'More (' + cnt + ')')", self.html)
+
+    def test_show_hidden_rooms_toggle_persisted(self) -> None:
+        # localStorage-backed \uc228\uae40 ON/OFF toggle, default off.
+        self.assertIn("localStorage.getItem('peers_bridge.showHiddenRooms') === '1'", self.html)
+        self.assertIn("localStorage.setItem('peers_bridge.showHiddenRooms', showHiddenRooms ? '1' : '0')", self.html)
+        self.assertIn('btn.setAttribute(\'aria-pressed\', String(showHiddenRooms));', self.html)
+        self.assertIn("t('\uc228\uae40 ON', 'Hidden ON')", self.html)
+        # ON reveals hidden rooms inline (muted, with restore actions); OFF filters them.
+        self.assertIn('showHiddenRooms ? 1 : 0,', self.html)
+        self.assertIn(
+            'const taskItems = showHiddenRooms\n'
+            "  ? taskItemsAll.map(e => isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task) ? { ...e, sidebarMuted: true } : e)\n"
+            "  : taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));",
+            self.html,
+        )
+
+    def test_mobile_pinned_strip_and_vertical_list_css(self) -> None:
+        css = self.hybrid_css
+        # Desktop: the mobile-only button never renders.
+        self.assertIn('#ktmMobileMoreRoomsBtn{display:none}', css)
+        # Collapsed mobile: non-pinned rooms + section chrome hidden, tools hidden.
+        self.assertIn('.ktm-sidebar:not(.is-mobile-rooms-open) .ktm-room-list > [data-mobile-pinned="false"]{display:none !important}', css)
+        self.assertIn('.ktm-sidebar:not(.is-mobile-rooms-open) #ktmSideTools{display:none}', css)
+        for hidden_chrome in ('.ktm-room-sec', '.ktm-sidechat-branch', '.ktm-hidden-completed-task-rooms', '.ktm-archived-group-rooms'):
+            with self.subTest(chrome=hidden_chrome):
+                self.assertIn(f'.ktm-sidebar:not(.is-mobile-rooms-open) .ktm-room-list {hidden_chrome}', css)
+        # Expanded mobile: tools back + clean vertical scrollable list, all rooms visible.
+        self.assertIn('.ktm-sidebar.is-mobile-rooms-open #ktmSideTools{display:grid}', css)
+        self.assertIn(
+            '.ktm-sidebar.is-mobile-rooms-open .ktm-room-list{display:flex;flex-direction:column;'
+            'max-height:58vh;overflow-y:auto;overflow-x:hidden;gap:4px;',
+            css,
+        )
+        self.assertIn('.ktm-sidebar.is-mobile-rooms-open .ktm-room-list > [data-mobile-pinned="false"]{display:flex}', css)
+
 
 if __name__ == "__main__":
     unittest.main()

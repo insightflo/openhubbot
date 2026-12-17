@@ -100,6 +100,9 @@ function sideChatOwningBotId(cfg) {
  }
  return '';
 }
+// Mobile web "숨김 ON/OFF" toggle: reveal hidden rooms in the list (persisted in localStorage).
+let showHiddenRooms = false;
+try { showHiddenRooms = localStorage.getItem('peers_bridge.showHiddenRooms') === '1'; } catch {}
 function renderMessengerSidebar() {
  const me = mePeer(), bots = botPeers(), list = $('ktmRoomList');
  $('ktmMeBanner').hidden = !!me;
@@ -157,6 +160,7 @@ function renderMessengerSidebar() {
   hiddenTaskRoomPrefs.hidden_room_ids.join(','),
   hiddenTaskRoomPrefs.auto_hide_completed ? 1 : 0,
   showHiddenCompletedTaskRooms ? 1 : 0,
+  showHiddenRooms ? 1 : 0,
   archivedGroupRoomIds.size,
   archivedGroupRoomIdsList().join(','),
   showArchivedGroupRooms ? 1 : 0,
@@ -186,6 +190,8 @@ function renderMessengerSidebar() {
   const isUserPinned = !isArchivedGroupRow && pinnedRoomSet.has(cfg.id);
   const canPin = cfg.id !== 'all' && cfg.id !== 'history';
   const rowWrap = el('div', 'ktm-room-row-wrap' + (entry.sidebarMuted ? ' ktm-room-hidden-completed' : '') + (isArchivedGroupRow ? ' ktm-room-archived-group' : ''));
+  // Mobile web top strip: only HubBot + pinned rooms stay visible when the drawer is collapsed.
+  rowWrap.dataset.mobilePinned = String(cfg.id === HUBBOT_ROOM_ID || isUserPinned);
   const btn = el('button','ktm-room-item' + (activeRoomId === cfg.id ? ' active' : '') + (isOnline === false ? ' offline' : '') + ((entry.unreadCnt || 0) > 0 ? ' has-unread' : ''));
   btn.type = 'button';
   btn.dataset.roomId = cfg.id;
@@ -274,7 +280,10 @@ function renderMessengerSidebar() {
   if (unreadCnt > 0) sub.append(el('span','unread-dot',unreadCnt > 99 ? '99+' : String(unreadCnt)));
   info.append(top,sub);
   btn.append(av,info);
-  btn.addEventListener('click',() => selectMessengerRoom(cfg.id));
+  btn.addEventListener('click',() => {
+   if (ktmMobileRoomsOpen) setKtmMobileRoomsOpen(false);
+   selectMessengerRoom(cfg.id);
+  });
   rowWrap.append(btn);
   const isCompletedTaskRow = isTaskRoomHiddenCandidate(cfg.id, cfg.task);
   const isHiddenCompletedTaskRow = isCompletedTaskRow && isTaskRoomHiddenInSidebar(cfg.id, cfg.task);
@@ -656,10 +665,12 @@ function renderMessengerSidebar() {
  }
  if (ktmSidebarFilter === 'unread') {
   renderUnreadSection(sortRoomsByTriage(filteredEntries.filter(e => !isGroupRoomArchived(e.id) && !hoistedIds.has(e.id))));
+  syncKtmMobileMoreRoomsBtn();
   return;
  }
  if (ktmSidebarFilter === 'online') {
   for (const e of sortRoomsByTriage(filteredEntries.filter(e => !isGroupRoomArchived(e.id)))) renderRoomRow(e);
+  syncKtmMobileMoreRoomsBtn();
   return;
  }
 
@@ -676,7 +687,9 @@ function renderMessengerSidebar() {
  }
  const bySection = sec => filteredEntries.filter(e => e.section === sec && !hoistedIds.has(e.id));
  const taskItemsAll = bySection('task');
- const taskItems = taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
+ const taskItems = showHiddenRooms
+  ? taskItemsAll.map(e => isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task) ? { ...e, sidebarMuted: true } : e)
+  : taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
  const sideChatNestedTaskRoomIds = new Set();
  const sideChatNestedTaskEntries = [];
  if (!isMobileViewport()) {
@@ -720,7 +733,7 @@ function renderMessengerSidebar() {
    showToast(nextAuto ? t('완료 업무방 자동숨김을 켰습니다.', 'Enabled auto-hide for completed task rooms.') : t('완료 업무방 자동숨김을 껐습니다.', 'Disabled auto-hide for completed task rooms.'), 'success');
   });
   taskSecActs.append(autoHideBtn);
-  if (hiddenCompletedTaskRooms.length > 0) {
+  if (!showHiddenRooms && hiddenCompletedTaskRooms.length > 0) {
    const toggleHiddenBtn = el('button', 'ktm-task-room-chip', t('숨긴 완료방 (' + hiddenCompletedTaskRooms.length + ')', 'Hidden done (' + hiddenCompletedTaskRooms.length + ')'));
    toggleHiddenBtn.type = 'button';
    toggleHiddenBtn.id = 'ktmToggleHiddenCompletedBtn';
@@ -740,7 +753,7 @@ function renderMessengerSidebar() {
   if (taskSecActs.childNodes.length) taskSec.append(taskSecActs);
   list.append(taskSec);
   for (const e of standaloneTaskItems) renderRoomRow(e);
-  if (showHiddenCompletedTaskRooms && hiddenCompletedTaskRooms.length) {
+  if (!showHiddenRooms && showHiddenCompletedTaskRooms && hiddenCompletedTaskRooms.length) {
    const hiddenWrap = el('div', 'ktm-hidden-completed-task-rooms');
    hiddenWrap.id = 'ktmHiddenCompletedTaskRooms';
    const restoreAllBtn = el('button', 'ktm-task-room-chip primary', t('모두 다시 보이기', 'Restore all'));
@@ -832,6 +845,7 @@ function renderMessengerSidebar() {
   list.append(el('div','ktm-room-sec',t('🤖 봇끼리 대화','🤖 Bot-to-Bot')));
   for (const e of peerItems) renderRoomRow(e);
  }
+ syncKtmMobileMoreRoomsBtn();
 }
 function syncDensityBtnUi() {
  const log = $('ktmLog'), btn = $('ktmDensityBtn');
@@ -2123,3 +2137,53 @@ $('messengerDialog').addEventListener('close',() => {
  resetAutoReadBaseline();
  if (voiceCallState.active) void endVoiceCall({ silent: true });
 });
+// --- Mobile Web Room List: HubBot+pinned top strip, "더보기" vertical list, 숨김 ON/OFF ---
+// Collapsed (default <= 760px): #ktmRoomList shows only HubBot + pinned rooms as the
+// horizontal top strip. Expanded (.is-mobile-rooms-open): full vertical scrollable list.
+let ktmMobileRoomsOpen = false;
+function ktmMobileSidebarEl() {
+ return document.querySelector('.ktm-sidebar');
+}
+function ktmMobileExtraRoomsCount() {
+ const list = $('ktmRoomList');
+ return list ? list.querySelectorAll('[data-mobile-pinned="false"]').length : 0;
+}
+function syncKtmMobileMoreRoomsBtn() {
+ const btn = $('ktmMobileMoreRoomsBtn');
+ if (!btn) return;
+ btn.setAttribute('aria-expanded', String(ktmMobileRoomsOpen));
+ const cnt = ktmMobileExtraRoomsCount();
+ btn.textContent = ktmMobileRoomsOpen
+  ? t('접기', 'Collapse')
+  : t('더보기 (' + cnt + ')', 'More (' + cnt + ')');
+}
+function setKtmMobileRoomsOpen(open) {
+ ktmMobileRoomsOpen = open;
+ const sidebar = ktmMobileSidebarEl();
+ if (sidebar) sidebar.classList.toggle('is-mobile-rooms-open', open);
+ syncKtmMobileMoreRoomsBtn();
+}
+if ($('ktmMobileMoreRoomsBtn')) {
+ $('ktmMobileMoreRoomsBtn').addEventListener('click', () => setKtmMobileRoomsOpen(!ktmMobileRoomsOpen));
+}
+function syncKtmHiddenToggleBtn() {
+ const btn = $('ktmHiddenToggleBtn');
+ if (!btn) return;
+ btn.setAttribute('aria-pressed', String(showHiddenRooms));
+ btn.textContent = showHiddenRooms ? t('숨김 ON', 'Hidden ON') : t('숨김 OFF', 'Hidden OFF');
+}
+if ($('ktmHiddenToggleBtn')) {
+ syncKtmHiddenToggleBtn();
+ $('ktmHiddenToggleBtn').addEventListener('click', () => {
+  showHiddenRooms = !showHiddenRooms;
+  try { localStorage.setItem('peers_bridge.showHiddenRooms', showHiddenRooms ? '1' : '0'); } catch {}
+  syncKtmHiddenToggleBtn();
+  renderMessengerSidebar();
+  showToast(
+   showHiddenRooms
+    ? t('숨긴 대화방을 목록에 표시합니다.', 'Hidden rooms are now shown in the list.')
+    : t('숨긴 대화방을 목록에서 숨겼습니다.', 'Hidden rooms are now hidden from the list.'),
+   'success'
+  );
+ });
+}
