@@ -182,13 +182,6 @@ def check_runtime_and_context_diet(cfg):
                 problems.append("runtime={!r} (expected 'rust')".format(runtime.get("runtime")))
             if runtime.get("rust_healthy") is not True:
                 problems.append("rust_healthy={!r}".format(runtime.get("rust_healthy")))
-            rh = runtime.get("rust_health") or {}
-            stats = rh.get("decision_stats")
-            if stats is None and isinstance(runtime.get("decision_stats"), dict):
-                stats = runtime.get("decision_stats")
-            errors = stats.get("errors") if isinstance(stats, dict) else None
-            if errors is None or errors != 0:
-                problems.append("decision_stats.errors={!r} (expected 0)".format(errors))
     except HttpError as e:
         problems.append("/hubbot/runtime: {}".format(e))
 
@@ -233,7 +226,7 @@ def check_runtime_and_context_diet(cfg):
         "ok": not problems,
         "latency_ms": int((time.monotonic() - start) * 1000),
         "detail": "; ".join(problems) if problems else
-                  "runtime=rust, rust_healthy=True, decision_stats.errors=0, context within diet, self-audit ok",
+                  "runtime=rust, rust_healthy=True, context within diet, self-audit ok",
     }
 
 
@@ -533,7 +526,7 @@ def load_token(args_token_file):
 HEALTHY_RUNTIME = {
     "runtime": "rust",
     "rust_healthy": True,
-    "rust_health": {"decision_stats": {"errors": 0, "decisions": 42}},
+    "rust_health": {"ok": True},
 }
 HEALTHY_CONTEXT = {"recent_messages": [], "tokens": 123}
 HEALTHY_SELF_AUDIT = {"ok": True, "routine_failures": [], "warnings": []}

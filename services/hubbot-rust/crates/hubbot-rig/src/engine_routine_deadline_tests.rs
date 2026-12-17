@@ -247,7 +247,6 @@
             model: "claude-sonnet-4-6".to_owned(),
             base_url: llm_base,
             api_key: TEST_SECRET.to_owned(),
-            decision_mode: "off".to_owned(),
             ..HubBotConfig::default()
         };
 

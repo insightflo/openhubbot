@@ -20,14 +20,6 @@ fn default_stall_threshold_minutes() -> u32 {
     15
 }
 
-fn default_decision_mode() -> String {
-    "off".to_owned()
-}
-
-fn default_decision_threshold() -> f64 {
-    0.7
-}
-
 fn default_voice_call_timeout_ms() -> u64 {
     30_000
 }
@@ -298,13 +290,13 @@ pub fn clamp_report_coalesce_ms(value: u64) -> u64 {
     value.min(MAX_REPORT_COALESCE_MS)
 }
 
-/// HubBot's persisted model and decision-model configuration.
+/// HubBot's persisted model configuration.
 ///
-/// The field names intentionally mirror the Bun broker's JSON payload. A few
-/// additive compatibility fields (`watchdog_enabled`, `decision_threshold`)
-/// are retained so older Rust/Bun handoff documents deserialize without loss;
-/// every field has a serde default so missing and future payloads remain
-/// forward/backward compatible.
+/// The field names intentionally mirror the Bun broker's JSON payload. An
+/// additive compatibility field (`watchdog_enabled`) is retained so older
+/// Rust/Bun handoff documents deserialize without loss; every field has a
+/// serde default so missing and future payloads remain forward/backward
+/// compatible.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HubBotConfig {
     #[serde(default = "default_provider")]
@@ -335,20 +327,6 @@ pub struct HubBotConfig {
     pub stall_threshold_minutes: u32,
     #[serde(default)]
     pub system_prompt_extra: String,
-    #[serde(default = "default_decision_mode")]
-    pub decision_mode: String,
-    #[serde(default = "default_none")]
-    pub decision_provider: String,
-    #[serde(default)]
-    pub decision_model: String,
-    #[serde(default)]
-    pub decision_base_url: String,
-    #[serde(default)]
-    pub decision_api_key: String,
-    #[serde(default = "default_decision_threshold")]
-    pub decision_confidence_threshold: f64,
-    #[serde(default = "default_decision_threshold")]
-    pub decision_threshold: f64,
     #[serde(default = "default_context_window_tokens")]
     pub context_window_tokens: u64,
     #[serde(default = "default_compact_reserve_tokens")]
@@ -376,17 +354,6 @@ impl HubBotConfig {
     /// implementation for legacy config files.
     pub fn canonical_provider(&self) -> String {
         canonical_provider_id(&self.provider)
-    }
-
-    /// The effective decision threshold, clamped to the canonical Bun band.
-    pub fn effective_decision_threshold(&self) -> f64 {
-        let selected =
-            if (self.decision_threshold - default_decision_threshold()).abs() > f64::EPSILON {
-                self.decision_threshold
-            } else {
-                self.decision_confidence_threshold
-            };
-        clamp_decision_threshold(selected)
     }
 
     /// Whether the watchdog is enabled after considering both field names.
@@ -481,17 +448,6 @@ impl HubBotConfig {
         {
             merged.system_prompt_extra = self.system_prompt_extra.clone();
         }
-        let merged_decision_provider = canonical_provider_id(&merged.decision_provider);
-        let self_decision_provider = canonical_provider_id(&self.decision_provider);
-        if merged_decision_provider == "none" && self_decision_provider != "none" {
-            merged.decision_provider = self.decision_provider.clone();
-        }
-        if merged.decision_model.trim().is_empty() && !self.decision_model.trim().is_empty() {
-            merged.decision_model = self.decision_model.clone();
-        }
-        if merged.decision_base_url.trim().is_empty() && !self.decision_base_url.trim().is_empty() {
-            merged.decision_base_url = self.decision_base_url.clone();
-        }
         merged
     }
 
@@ -516,21 +472,11 @@ impl HubBotConfig {
         {
             merged.oauth_refresh_token = cached.oauth_refresh_token.clone();
         }
-        let self_decision_provider = canonical_provider_id(&self.decision_provider);
-        let cached_decision_provider = canonical_provider_id(&cached.decision_provider);
-        if merged.decision_api_key.trim().is_empty()
-            && !cached.decision_api_key.trim().is_empty()
-            && self_decision_provider != "none"
-            && self_decision_provider == cached_decision_provider
-        {
-            merged.decision_api_key = cached.decision_api_key.clone();
-        }
         merged
     }
 }
 
-/// Canonical provider-id normalization shared by config, decision routing,
-/// and LLM construction.
+/// Canonical provider-id normalization shared by config and LLM construction.
 pub fn canonical_provider_id(id: &str) -> String {
     let lower = id.trim().to_ascii_lowercase();
     let aliased = match lower.as_str() {
@@ -550,15 +496,6 @@ pub fn canonical_provider_id(id: &str) -> String {
     } else {
         aliased.to_owned()
     }
-}
-
-/// Clamp a decision confidence threshold into Bun's canonical 0.40..0.95 band.
-pub fn clamp_decision_threshold(value: f64) -> f64 {
-    if !value.is_finite() {
-        return default_decision_threshold();
-    }
-    let rounded = (value * 100.0).round() / 100.0;
-    rounded.clamp(0.4, 0.95)
 }
 
 /// Runtime environment for the sidecar process.
@@ -770,8 +707,6 @@ mod tests {
         assert!(config.proactive_watchdog);
         assert!(config.watchdog_enabled);
         assert_eq!(config.stall_threshold_minutes, 15);
-        assert_eq!(config.decision_mode, "off");
-        assert_eq!(config.effective_decision_threshold(), 0.7);
         assert_eq!(config.voice_call_timeout_ms, 30_000);
     }
 
@@ -802,16 +737,6 @@ mod tests {
         assert_eq!(config.canonical_provider(), "zai");
         assert!(!config.confirm_before_action);
         assert!(!config.effective_watchdog_enabled());
-        assert_eq!(config.effective_decision_threshold(), 0.81);
-    }
-
-    #[test]
-    fn decision_threshold_compatibility_field_wins_when_set() {
-        let config: HubBotConfig = serde_json::from_str(
-            r#"{"decision_confidence_threshold":0.5,"decision_threshold":0.9}"#,
-        )
-        .expect("parse");
-        assert_eq!(config.effective_decision_threshold(), 0.9);
     }
 
     #[test]
@@ -877,10 +802,6 @@ mod tests {
             oauth_token: String::new(),
             oauth_refresh_token: String::new(),
             system_prompt_extra: "broker prompt extra".to_owned(),
-            decision_provider: "openai".to_owned(),
-            decision_model: "gpt-4o-mini".to_owned(),
-            decision_base_url: "https://api.openai.com/v1".to_owned(),
-            decision_api_key: String::new(),
             ..HubBotConfig::default()
         };
         let auth = HubBotConfig {
@@ -892,10 +813,6 @@ mod tests {
             oauth_token: "zai-oauth".to_owned(),
             oauth_refresh_token: "zai-refresh".to_owned(),
             system_prompt_extra: String::new(),
-            decision_provider: "none".to_owned(),
-            decision_model: String::new(),
-            decision_base_url: String::new(),
-            decision_api_key: "decision-real-key".to_owned(),
             ..HubBotConfig::default()
         };
 
@@ -904,13 +821,9 @@ mod tests {
         assert_eq!(merged.api_key, "zai-real-key");
         assert_eq!(merged.oauth_token, "zai-oauth");
         assert_eq!(merged.oauth_refresh_token, "zai-refresh");
-        assert_eq!(merged.decision_api_key, "decision-real-key");
         assert_eq!(merged.model, "glm-5.3");
         assert_eq!(merged.base_url, "https://api.z.ai/api/coding/paas/v4");
         assert_eq!(merged.system_prompt_extra, "broker prompt extra");
-        assert_eq!(merged.decision_provider, "openai");
-        assert_eq!(merged.decision_model, "gpt-4o-mini");
-        assert_eq!(merged.decision_base_url, "https://api.openai.com/v1");
 
         // When auth is cleared ("none"), merge_authenticated never backfills from auth.
         let cleared_auth = HubBotConfig {
@@ -940,8 +853,6 @@ mod tests {
             api_key: "cached-zai-secret".to_owned(),
             oauth_token: "cached-oauth".to_owned(),
             oauth_refresh_token: "cached-refresh".to_owned(),
-            decision_provider: "openai".to_owned(),
-            decision_api_key: "cached-decision-secret".to_owned(),
             ..HubBotConfig::default()
         };
 
@@ -950,7 +861,6 @@ mod tests {
         assert!(overlaid.api_key.is_empty());
         assert!(overlaid.oauth_token.is_empty());
         assert!(overlaid.oauth_refresh_token.is_empty());
-        assert!(overlaid.decision_api_key.is_empty());
     }
 
     #[test]
@@ -962,8 +872,6 @@ mod tests {
             api_key: "cached-zai-secret".to_owned(),
             oauth_token: "cached-oauth".to_owned(),
             oauth_refresh_token: "cached-refresh".to_owned(),
-            decision_provider: "openai".to_owned(),
-            decision_api_key: "cached-decision-secret".to_owned(),
             ..HubBotConfig::default()
         };
 
@@ -971,7 +879,6 @@ mod tests {
             provider: "openai".to_owned(),
             auth_type: "api_key".to_owned(),
             model: "gpt-4o-mini".to_owned(),
-            decision_provider: "openai".to_owned(),
             ..HubBotConfig::default()
         };
         let overlaid_switched = switched.overlay_cached_credentials(&cached);
@@ -979,33 +886,16 @@ mod tests {
         assert!(overlaid_switched.api_key.is_empty());
         assert!(overlaid_switched.oauth_token.is_empty());
         assert!(overlaid_switched.oauth_refresh_token.is_empty());
-        assert!(overlaid_switched.decision_api_key.is_empty());
 
-        // Same provider overlays main credentials, and overlays decision_api_key only
-        // when decision_provider matches and is neither blank nor "none".
-        let same_different_decision = HubBotConfig {
-            provider: "zai".to_owned(),
-            model: "glm-5.3".to_owned(),
-            decision_provider: "anthropic".to_owned(),
-            ..HubBotConfig::default()
-        };
-        let overlaid_diff_dec = same_different_decision.overlay_cached_credentials(&cached);
-        assert_eq!(overlaid_diff_dec.api_key, "cached-zai-secret");
-        assert_eq!(overlaid_diff_dec.oauth_token, "cached-oauth");
-        assert_eq!(overlaid_diff_dec.oauth_refresh_token, "cached-refresh");
-        assert!(overlaid_diff_dec.decision_api_key.is_empty());
-
-        let same_matching_decision = HubBotConfig {
+        // Same provider (including alias normalization) overlays main credentials.
+        let same_provider = HubBotConfig {
             provider: "z.ai".to_owned(),
             model: "glm-5.3".to_owned(),
-            decision_provider: "openai".to_owned(),
             ..HubBotConfig::default()
         };
-        let overlaid_match_dec = same_matching_decision.overlay_cached_credentials(&cached);
-        assert_eq!(overlaid_match_dec.api_key, "cached-zai-secret");
-        assert_eq!(
-            overlaid_match_dec.decision_api_key,
-            "cached-decision-secret"
-        );
+        let overlaid_same = same_provider.overlay_cached_credentials(&cached);
+        assert_eq!(overlaid_same.api_key, "cached-zai-secret");
+        assert_eq!(overlaid_same.oauth_token, "cached-oauth");
+        assert_eq!(overlaid_same.oauth_refresh_token, "cached-refresh");
     }
 }

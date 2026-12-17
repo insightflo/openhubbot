@@ -18,7 +18,6 @@ use crate::config::{
     voice_soft_detach_ms_from_env,
 };
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
-use crate::decision::{DecisionEngine, DecisionMode, DecisionTelemetry, Tier0Intent};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
 use crate::handoff::{
     AutoHandoffState, AutoHandoffTriggerInput, HANDOFF_TRIGGER_SOFT_DETACH, build_handoff_packet,
@@ -1703,7 +1702,6 @@ fn secret_redactor_for_config(config: &HubBotConfig) -> SecretRedactor {
             config.api_key.as_str(),
             config.oauth_token.as_str(),
             config.oauth_refresh_token.as_str(),
-            config.decision_api_key.as_str(),
             hub_token.as_str(),
         ]
         .into_iter()
@@ -3913,7 +3911,6 @@ pub struct HubBotEngine {
     chat_work_split_enabled: bool,
     turn_counter: Arc<AtomicU64>,
     batch_counter: Arc<AtomicU64>,
-    decision_stats: Arc<Mutex<DecisionTelemetry>>,
     routine_scheduler_stats: Arc<Mutex<RoutineSchedulerStats>>,
     active_routine_claim_tokens: Arc<Mutex<Vec<String>>>,
     last_auth_config: Arc<Mutex<Option<HubBotConfig>>>,
@@ -3966,7 +3963,6 @@ impl HubBotEngine {
             chat_work_split_enabled: chat_work_split_from_env(),
             turn_counter: Arc::new(AtomicU64::new(1)),
             batch_counter: Arc::new(AtomicU64::new(1)),
-            decision_stats: Arc::new(Mutex::new(DecisionTelemetry::default())),
             routine_scheduler_stats: Arc::new(Mutex::new(RoutineSchedulerStats::default())),
             active_routine_claim_tokens: Arc::new(Mutex::new(Vec::new())),
             last_auth_config: Arc::new(Mutex::new(None)),
@@ -3988,9 +3984,7 @@ impl HubBotEngine {
             *guard = None;
             return;
         }
-        let has_credentials = !cfg.api_key.trim().is_empty()
-            || !cfg.oauth_token.trim().is_empty()
-            || !cfg.decision_api_key.trim().is_empty();
+        let has_credentials = !cfg.api_key.trim().is_empty() || !cfg.oauth_token.trim().is_empty();
         if has_credentials {
             *guard = Some(cfg.clone());
         } else if guard
@@ -4108,11 +4102,6 @@ impl HubBotEngine {
         ) {
             tracing::warn!(error = %error, "failed to record chat session turn");
         }
-    }
-
-    /// Aggregate privacy-safe decision telemetry.
-    pub fn decision_stats(&self) -> DecisionTelemetry {
-        lock_mutex(&self.decision_stats).clone()
     }
 
     /// Snapshot of the Rust routine scheduler telemetry exposed on `/health`.
@@ -4336,9 +4325,8 @@ impl HubBotEngine {
         }
 
         if let Some(cfg) = incoming_config.as_ref() {
-            let has_credentials = !cfg.api_key.trim().is_empty()
-                || !cfg.oauth_token.trim().is_empty()
-                || !cfg.decision_api_key.trim().is_empty();
+            let has_credentials =
+                !cfg.api_key.trim().is_empty() || !cfg.oauth_token.trim().is_empty();
             if cfg.canonical_provider() != "none" && has_credentials {
                 self.record_turn_config(cfg);
             }
@@ -4552,9 +4540,8 @@ impl HubBotEngine {
         if config.canonical_provider() == "none" {
             return None;
         }
-        let has_credentials = !config.api_key.trim().is_empty()
-            || !config.oauth_token.trim().is_empty()
-            || !config.decision_api_key.trim().is_empty();
+        let has_credentials =
+            !config.api_key.trim().is_empty() || !config.oauth_token.trim().is_empty();
         has_credentials.then_some(config)
     }
 
@@ -5476,19 +5463,6 @@ impl HubBotEngine {
         lock_mutex(&self.pending_batches).retain(|_, batch| !batch.expired(now));
     }
 
-    fn merge_decision_stats(&self, snapshot: &DecisionTelemetry) {
-        let mut stats = lock_mutex(&self.decision_stats);
-        stats.total_calls = stats.total_calls.saturating_add(snapshot.total_calls);
-        stats.tier0_skips = stats.tier0_skips.saturating_add(snapshot.tier0_skips);
-        stats.tier1_calls = stats.tier1_calls.saturating_add(snapshot.tier1_calls);
-        stats.shadow_calls = stats.shadow_calls.saturating_add(snapshot.shadow_calls);
-        stats.on_calls = stats.on_calls.saturating_add(snapshot.on_calls);
-        stats.errors = stats.errors.saturating_add(snapshot.errors);
-        if snapshot.last_input_hash.is_some() {
-            stats.last_input_hash = snapshot.last_input_hash.clone();
-        }
-    }
-
     async fn execute_turn_request(
         &self,
         request: HubBotTurnRequest,
@@ -5560,12 +5534,6 @@ impl HubBotEngine {
         };
         let checkpoint =
             self.capture_scope_checkpoint(scope, &context, history_scope_room.as_deref(), None);
-        if let Some(fast_answer) = self.try_decision_fast_path(&request.text, &context).await {
-            return Ok(TurnExecutionOutput {
-                text: fast_answer,
-                ..TurnExecutionOutput::default()
-            });
-        }
 
         self.run_foreground_agent_loop(
             &request,
@@ -5671,138 +5639,6 @@ impl HubBotEngine {
                 }
             }
         }
-    }
-
-    async fn try_decision_fast_path(&self, input: &str, context: &BrokerContext) -> Option<String> {
-        let engine = DecisionEngine::from_config(&context.config);
-        let mode = engine.mode();
-        if mode == DecisionMode::Off {
-            return None;
-        }
-        let timeout = engine.recommended_fast_path_timeout();
-        let engine = engine.with_timeout(timeout);
-        let outcome = engine.evaluate(input).await;
-        self.merge_decision_stats(&engine.telemetry_snapshot());
-        if mode != DecisionMode::On
-            || !outcome.apply
-            || outcome.confidence < context.config.effective_decision_threshold().max(0.85)
-        {
-            return None;
-        }
-        match outcome.intent? {
-            Tier0Intent::BotStatus => Some(self.answer_bot_status(context)),
-            Tier0Intent::ListRoutines => Some(self.answer_list_routines(context).await),
-            Tier0Intent::ListJobs => Some(self.answer_list_jobs()),
-            Tier0Intent::ListTasks => Some(self.answer_list_tasks(context).await),
-            Tier0Intent::Greeting | Tier0Intent::Ack => None,
-        }
-    }
-
-    fn answer_bot_status(&self, context: &BrokerContext) -> String {
-        let peers = parse_peer_infos(&context.peers);
-        let online = peers
-            .iter()
-            .filter(|peer| {
-                peer.status
-                    .as_deref()
-                    .is_some_and(|status| status.eq_ignore_ascii_case("online"))
-            })
-            .count();
-        let working = peers
-            .iter()
-            .filter(|peer| {
-                peer.activity
-                    .as_deref()
-                    .is_some_and(|activity| activity.eq_ignore_ascii_case("working"))
-            })
-            .count();
-        let mut lines = format!(
-            "봇 상태입니다. 전체 {}대 · 온라인 {}대 · 작업 중 {}대",
-            peers.len(),
-            online,
-            working
-        );
-        for peer in peers.iter().take(8) {
-            lines.push_str(&format!(
-                "\n- {}: {}{}",
-                peer.display_label(),
-                peer.status.as_deref().unwrap_or("unknown"),
-                peer.activity_detail
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|detail| !detail.is_empty())
-                    .map(|detail| format!(" · {}", clip_chars(detail, 60)))
-                    .unwrap_or_default()
-            ));
-        }
-        lines
-    }
-
-    async fn answer_list_routines(&self, context: &BrokerContext) -> String {
-        let routines = match self.broker.list_routines().await {
-            Ok(routines) => routines,
-            Err(_) => context.routines.clone(),
-        };
-        if routines.is_empty() {
-            return "등록된 예약 루틴이 없습니다.".to_owned();
-        }
-        let mut out = format!("예약 루틴 {}개가 있습니다.", routines.len());
-        for routine in routines.iter().take(10) {
-            out.push_str(&format!(
-                "\n- #{} {} ({})",
-                routine
-                    .get("id")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default(),
-                routine
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("제목 없음"),
-                routine
-                    .get("schedule_kind")
-                    .and_then(Value::as_str)
-                    .unwrap_or("schedule")
-            ));
-        }
-        out
-    }
-
-    fn answer_list_jobs(&self) -> String {
-        let jobs = self.pool.list_jobs(None, 20).unwrap_or_default();
-        if jobs.is_empty() {
-            return "진행 중이거나 최근에 완료된 백그라운드 작업이 없습니다.".to_owned();
-        }
-        let active = jobs.iter().filter(|job| !job.is_terminal()).count();
-        format!(
-            "백그라운드 작업 {}건 중 활성 {}건입니다.\n{}",
-            jobs.len(),
-            active,
-            format_jobs_context_block(&jobs)
-        )
-    }
-
-    async fn answer_list_tasks(&self, context: &BrokerContext) -> String {
-        let tasks = match self.broker.list_tasks(Some(20), None, None).await {
-            Ok(page) => page.tasks,
-            Err(_) => context.tasks.clone(),
-        };
-        if tasks.is_empty() {
-            return "현재 등록된 업무가 없습니다.".to_owned();
-        }
-        let mut out = format!("업무 {}건을 확인했습니다.", tasks.len());
-        for task in tasks.iter().take(10) {
-            out.push_str(&format!(
-                "\n- #{} {} [{}]",
-                task.get("id").and_then(Value::as_i64).unwrap_or_default(),
-                task.get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("제목 없음"),
-                task.get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("unknown")
-            ));
-        }
-        out
     }
 
     /// Re-fetch live broker state for an in-task handoff. This is fail-open:
@@ -9359,9 +9195,7 @@ fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
 }
 
 fn config_has_credentials(cfg: &HubBotConfig) -> bool {
-    !cfg.api_key.trim().is_empty()
-        || !cfg.oauth_token.trim().is_empty()
-        || !cfg.decision_api_key.trim().is_empty()
+    !cfg.api_key.trim().is_empty() || !cfg.oauth_token.trim().is_empty()
 }
 
 /// Phase 2 unattended routine tool allowlist.
@@ -10167,7 +10001,6 @@ mod tests {
             model: "test-model".to_owned(),
             base_url: llm_url.to_owned(),
             api_key: TEST_SECRET.to_owned(),
-            decision_mode: "off".to_owned(),
             ..HubBotConfig::default()
         }
     }
@@ -10804,7 +10637,6 @@ mod tests {
             model: "glm-5.3".to_owned(),
             base_url: llm_url,
             api_key: "real-secret".to_owned(),
-            decision_mode: "off".to_owned(),
             ..HubBotConfig::default()
         };
 
@@ -10864,7 +10696,6 @@ mod tests {
             model: "glm-5.3".to_owned(),
             base_url: llm_url,
             api_key: "real-secret".to_owned(),
-            decision_mode: "off".to_owned(),
             ..HubBotConfig::default()
         };
 
@@ -10981,7 +10812,6 @@ mod tests {
 
     struct DelayedSystemOneServer {
         base_url: String,
-        requests: Arc<AtomicUsize>,
         task: JoinHandle<()>,
     }
 
@@ -10994,15 +10824,12 @@ mod tests {
                 .await
                 .expect("bind delayed systemone listener");
             let addr = listener.local_addr().expect("delayed systemone addr");
-            let requests = Arc::new(AtomicUsize::new(0));
-            let seen = Arc::clone(&requests);
             let body = serde_json::to_string(&response_json).expect("serialize response");
             let task = tokio::spawn(async move {
                 loop {
                     let Ok((mut socket, _)) = listener.accept().await else {
                         continue;
                     };
-                    let seen = Arc::clone(&seen);
                     let body = body.clone();
                     tokio::spawn(async move {
                         let mut buf = [0_u8; 4096];
@@ -11038,7 +10865,6 @@ mod tests {
                         if header_end.is_none() {
                             return;
                         }
-                        seen.fetch_add(1, Ordering::SeqCst);
                         sleep(delay).await;
                         let response = format!(
                             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -11050,13 +10876,8 @@ mod tests {
             });
             Self {
                 base_url: format!("http://{addr}"),
-                requests,
                 task,
             }
-        }
-
-        fn request_count(&self) -> usize {
-            self.requests.load(Ordering::SeqCst)
         }
     }
 
@@ -11064,140 +10885,6 @@ mod tests {
         fn drop(&mut self) {
             self.task.abort();
         }
-    }
-
-    #[tokio::test]
-    async fn remote_systemone_350ms_latency_succeeds_in_on_mode() {
-        let systemone = DelayedSystemOneServer::start(
-            Duration::from_millis(350),
-            json!({
-                "model": "jev-test",
-                "answers": {
-                    "route": {
-                        "type": "choice",
-                        "choice": "task_ops",
-                        "confidence": 0.92,
-                        "probabilities": {
-                            "fast_status": 0.01,
-                            "task_ops": 0.92,
-                            "room_intel": 0.02,
-                            "fleet_infra": 0.02,
-                            "routine_ops": 0.01,
-                            "full_agent": 0.02
-                        }
-                    }
-                },
-                "usage": {"input_tokens": 10, "output_tokens": 0}
-            }),
-        )
-        .await;
-        let llm =
-            MockHttpServer::start(|_| (200, openai_response_text("메인 에이전트 응답"))).await;
-        let broker = MockHttpServer::start(|request| {
-            if request.path == "/api/hubbot/internal/context" {
-                (200, json!({"config": {}, "peers": []}))
-            } else {
-                (200, json!({"ok": true}))
-            }
-        })
-        .await;
-        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-        let mut config = test_config(&llm.url("/v1"));
-        config.decision_mode = "on".to_owned();
-        config.decision_provider = "jev-typesafe".to_owned();
-        config.decision_model = "jev-test".to_owned();
-        config.decision_base_url = systemone.base_url.clone();
-        config.decision_api_key = "ts-test-key".to_owned();
-
-        let response = engine
-            .handle_turn(turn_request("배포 일정과 담당자를 정리해줘", config))
-            .await;
-        assert!(response.ok, "unexpected response: {response:?}");
-        assert!(response.text.contains("메인 에이전트 응답"));
-        assert_eq!(systemone.request_count(), 1);
-        let stats = engine.decision_stats();
-        assert_eq!(stats.errors, 0, "350ms remote System-1 must not time out");
-        assert!(stats.tier1_calls >= 1);
-        assert_eq!(stats.on_calls, 1);
-    }
-
-    #[tokio::test]
-    async fn shadow_mode_records_telemetry_and_falls_through_to_foreground_loop() {
-        let systemone = MockHttpServer::start(|_| {
-            (
-                200,
-                json!({
-                    "model": "jev-test",
-                    "answers": {
-                        "route": {
-                            "type": "choice",
-                            "choice": "fast_status",
-                            "confidence": 0.99,
-                            "probabilities": {
-                                "fast_status": 0.99,
-                                "task_ops": 0.0,
-                                "room_intel": 0.0,
-                                "fleet_infra": 0.0,
-                                "routine_ops": 0.0,
-                                "full_agent": 0.01
-                            }
-                        }
-                    },
-                    "usage": {"input_tokens": 8, "output_tokens": 0}
-                }),
-            )
-        })
-        .await;
-        let llm =
-            MockHttpServer::start(|_| (200, openai_response_text("포그라운드 LLM 응답"))).await;
-        let broker = MockHttpServer::start(|request| {
-            if request.path == "/api/hubbot/internal/context" {
-                (
-                    200,
-                    json!({
-                        "config": {},
-                        "peers": [{"id": "bot-1", "alias": "헌터", "status": "online"}]
-                    }),
-                )
-            } else {
-                (200, json!({"ok": true}))
-            }
-        })
-        .await;
-        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
-        let mut config = test_config(&llm.url("/v1"));
-        config.decision_mode = "shadow".to_owned();
-        config.decision_provider = "jev-typesafe".to_owned();
-        config.decision_model = "jev-test".to_owned();
-        config.decision_base_url = systemone.base_url.clone();
-        config.decision_api_key = "ts-test-key".to_owned();
-
-        // Tier-1 input in shadow mode records shadow + tier1 telemetry and falls through.
-        let tier1_resp = engine
-            .handle_turn(turn_request(
-                "이번 주 배포 현황을 종합 분석해줘",
-                config.clone(),
-            ))
-            .await;
-        assert!(tier1_resp.ok, "unexpected response: {tier1_resp:?}");
-        assert!(tier1_resp.text.contains("포그라운드 LLM 응답"));
-        assert_eq!(systemone.requests().len(), 1);
-        let stats_after_tier1 = engine.decision_stats();
-        assert!(stats_after_tier1.shadow_calls >= 1);
-        assert_eq!(stats_after_tier1.tier1_calls, 1);
-        assert_eq!(stats_after_tier1.errors, 0);
-
-        // Even a deterministic Tier-0 input must never short-circuit in shadow mode.
-        let tier0_resp = engine
-            .handle_turn(turn_request("봇 상태 알려줘", config))
-            .await;
-        assert!(tier0_resp.ok, "unexpected response: {tier0_resp:?}");
-        assert!(tier0_resp.text.contains("포그라운드 LLM 응답"));
-        let stats_after_tier0 = engine.decision_stats();
-        assert_eq!(stats_after_tier0.shadow_calls, 2);
-        assert_eq!(stats_after_tier0.tier0_skips, 1);
-        assert_eq!(stats_after_tier0.errors, 0);
-        assert_eq!(llm.requests().len(), 2);
     }
 
     #[tokio::test]
@@ -12700,21 +12387,18 @@ mod tests {
             base_url: llm_url.clone(),
             api_key: String::new(),
             oauth_token: String::new(),
-            decision_api_key: String::new(),
             ..HubBotConfig::default()
         };
         let redacted_other_provider = HubBotConfig {
             provider: "anthropic".to_owned(),
             api_key: String::new(),
             oauth_token: String::new(),
-            decision_api_key: String::new(),
             ..HubBotConfig::default()
         };
         let provider_none = HubBotConfig {
             provider: "none".to_owned(),
             api_key: String::new(),
             oauth_token: String::new(),
-            decision_api_key: String::new(),
             ..HubBotConfig::default()
         };
 

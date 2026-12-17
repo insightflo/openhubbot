@@ -108,14 +108,6 @@ class TestCheck1Failures(CanaryTestCase):
         self.assertIn("context payload", r["detail"])
         self.assertIn("limit", r["detail"])
 
-    def test_fails_when_decision_stats_errors_positive(self):
-        self.state.broker["/hubbot/runtime"] = {
-            "runtime": "rust", "rust_healthy": True,
-            "rust_health": {"decision_stats": {"errors": 3, "decisions": 42}}}
-        r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")
-        self.assertFalse(r["ok"])
-        self.assertIn("decision_stats.errors", r["detail"])
-
     def test_empty_recent_messages_passes(self):
         self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": []}
         r = check_by_id(canary.run_all_checks(self.config()), "runtime_and_context_diet")

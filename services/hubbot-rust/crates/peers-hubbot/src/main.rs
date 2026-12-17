@@ -248,7 +248,6 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "total_jobs": jobs.len(),
         "chat_session": chat_session,
         "chat_work_split_enabled": state.engine.chat_work_split_enabled(),
-        "decision_stats": state.engine.decision_stats(),
         "routine_scheduler": state.engine.routine_scheduler_stats(),
     }))
 }
