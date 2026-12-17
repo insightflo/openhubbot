@@ -7,7 +7,10 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use hubbot_rig::engine::{CancellationToken, RoutineRunRequest, RoutineRunResponse};
+use hubbot_rig::engine::{
+    CancellationToken, RoutineRunRequest, RoutineRunResponse, WatchdogTriageRequest,
+    WatchdogTriageResponse,
+};
 use hubbot_rig::{
     BotReportInput, BrokerClient, HubBotEngine, HubBotJobInput, HubBotJobRecord, HubBotRuntimeEnv,
     HubBotTurnRequest, parse_job_status,
@@ -165,6 +168,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/turn", post(handle_turn))
         .route("/bot-report", post(handle_bot_report))
         .route("/routine-run", post(handle_routine_run))
+        .route("/watchdog-triage", post(handle_watchdog_triage))
         .route("/jobs", get(list_jobs).post(create_job))
         .route("/jobs/{id}/message", post(message_job))
         .route("/jobs/{id}/cancel", post(cancel_job))
@@ -283,6 +287,16 @@ async fn handle_routine_run(
     (
         StatusCode::OK,
         Json(state.engine.execute_routine_turn(request).await),
+    )
+}
+
+async fn handle_watchdog_triage(
+    State(state): State<AppState>,
+    Json(request): Json<WatchdogTriageRequest>,
+) -> (StatusCode, Json<WatchdogTriageResponse>) {
+    (
+        StatusCode::OK,
+        Json(state.engine.evaluate_watchdog_triage(request).await),
     )
 }
 

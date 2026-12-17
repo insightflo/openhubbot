@@ -1,0 +1,124 @@
+    // Tool-free background watchdog triage coverage. This file is included
+    // inside `engine::tests`, so it can inspect private engine helpers and the
+    // exact provider wire request without going through interactive turns.
+
+    fn watchdog_triage_request(llm_url: &str) -> WatchdogTriageRequest {
+        WatchdogTriageRequest {
+            prompt: "[백그라운드 허브 모니터링 신호]\n봇 alpha가 20분째 응답하지 않습니다.".to_owned(),
+            history: vec![json!({
+                "role": "user",
+                "content": "이전에 alpha 복구를 이미 요청했습니다.",
+                "room_id": HUBBOT_ROOM_ID,
+            })],
+            config: Some(test_config(llm_url)),
+            ..WatchdogTriageRequest::default()
+        }
+    }
+
+    async fn evaluate_watchdog_with_wire_response(
+        status: u16,
+        wire_response: Value,
+    ) -> (WatchdogTriageResponse, Vec<crate::test_support::RecordedRequest>) {
+        let llm = MockHttpServer::start(move |_| (status, wire_response.clone())).await;
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let response = engine
+            .evaluate_watchdog_triage(watchdog_triage_request(&llm.base_url))
+            .await;
+        (response, llm.requests())
+    }
+
+    #[tokio::test]
+    async fn watchdog_triage_silent_markers_and_empty_replies_stay_quiet() {
+        for reply in ["[SILENT]", "[무응답]", "  \n\t  "] {
+            let (response, requests) =
+                evaluate_watchdog_with_wire_response(200, openai_response_text(reply)).await;
+            assert_eq!(requests.len(), 1, "silent case must use exactly one LLM call");
+            assert!(response.ok, "silent case failed: {response:?}");
+            assert!(response.silent, "silent case was not silent: {response:?}");
+            assert_eq!(response.text, "");
+            assert_eq!(response.error, None);
+            assert_ne!(response.text, FOREGROUND_SILENT_REPLY_FALLBACK);
+        }
+    }
+
+    #[tokio::test]
+    async fn watchdog_triage_real_alert_prose_is_returned_without_fallback_rewrite() {
+        let alert = "alpha 봇이 새로운 배포 승인 직전에 멈췄습니다. 지금 확인이 필요합니다.";
+        let (response, _) =
+            evaluate_watchdog_with_wire_response(200, openai_response_text(alert)).await;
+        assert!(response.ok);
+        assert!(!response.silent);
+        assert_eq!(response.text, alert);
+        assert_eq!(response.error, None);
+        assert_ne!(response.text, FOREGROUND_SILENT_REPLY_FALLBACK);
+    }
+
+    #[tokio::test]
+    async fn watchdog_triage_wire_request_contains_no_tools_and_uses_recent_context() {
+        let (response, requests) = evaluate_watchdog_with_wire_response(
+            200,
+            openai_response_text("alpha 봇을 다시 확인해야 합니다."),
+        )
+        .await;
+        assert!(response.ok);
+        assert_eq!(requests.len(), 1);
+        let wire: Value = serde_json::from_str(&requests[0].body).expect("wire json");
+        assert!(
+            wire.get("tools")
+                .is_none_or(|tools| tools.as_array().is_some_and(Vec::is_empty)),
+            "watchdog triage must not advertise tools: {wire}"
+        );
+        let messages = wire["messages"].as_array().expect("wire messages");
+        assert_eq!(messages.first().and_then(|m| m["role"].as_str()), Some("system"));
+        assert!(
+            wire["messages"]
+                .to_string()
+                .contains("이전에 alpha 복구를 이미 요청했습니다."),
+            "recent watchdog history missing from wire request: {wire}"
+        );
+        assert_eq!(
+            messages.last().and_then(|m| m["role"].as_str()),
+            Some("user")
+        );
+    }
+
+    #[tokio::test]
+    async fn watchdog_triage_llm_failure_is_fail_quiet() {
+        let (response, requests) = evaluate_watchdog_with_wire_response(
+            500,
+            json!({"error": {"message": "upstream exploded"}}),
+        )
+        .await;
+        assert_eq!(requests.len(), 1);
+        assert!(!response.ok);
+        assert!(response.silent);
+        assert_eq!(response.text, "");
+        assert!(
+            response.error.as_deref().is_some_and(|error| !error.is_empty()),
+            "missing fail-quiet error detail: {response:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn watchdog_triage_accepts_trigger_text_and_recent_messages_aliases() {
+        let llm = MockHttpServer::start(move |_| {
+            (200, openai_response_text("alpha 봇을 확인해 주세요."))
+        })
+        .await;
+        let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+        let mut request = watchdog_triage_request(&llm.base_url);
+        request.trigger_text = request.prompt.clone();
+        request.prompt.clear();
+        request.recent_messages = request.history.clone();
+        request.history.clear();
+
+        let response = engine.evaluate_watchdog_triage(request).await;
+        assert!(response.ok);
+        assert!(!response.silent);
+        assert_eq!(response.text, "alpha 봇을 확인해 주세요.");
+        let wire: Value = serde_json::from_str(&llm.requests()[0].body).expect("wire json");
+        assert!(
+            wire["messages"].to_string().contains("이전에 alpha 복구를 이미 요청했습니다."),
+            "recent_messages alias was not included: {wire}"
+        );
+    }

@@ -26,8 +26,8 @@ pub use compaction::{
 pub use config::{HubBotConfig, HubBotRuntimeEnv};
 pub use engine::{
     BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
-    ScopeCompactionStats, is_cancel_text, is_confirm_text, parse_job_status,
-    strip_trailing_choice_blocks,
+    ScopeCompactionStats, WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text,
+    is_confirm_text, parse_job_status, strip_trailing_choice_blocks,
 };
 pub use guidelines::{
     DefaultGuideline, HUBBOT_CORE_OPS_PRINCIPLES, HUBBOT_DEFAULT_GUIDELINES, PeerPromptSections,
