@@ -1651,7 +1651,8 @@ function selectMessengerRoom(nextRoomId, opts = {}) {
  clearKtmReply();
  if (typeof renderKtmOutboxBar === 'function') renderKtmOutboxBar();
  if (typeof syncKtmComposerMeta === 'function') syncKtmComposerMeta();
- renderMessenger(true);
+ renderMessengerRooms({ force: true });
+ renderMessengerMain(true);
  if (typeof renderKtmGoalBar === 'function') renderKtmGoalBar(activeRoomId);
  if (typeof updateKtmNextUnreadPill === 'function') updateKtmNextUnreadPill();
  if ($('voiceReviewDrawer') && $('voiceReviewDrawer').open) void loadVoiceTranscripts();
@@ -1669,13 +1670,13 @@ function resetSidebarFilters() {
    b.setAttribute('aria-pressed', String(b.dataset.filter === 'all'));
   }
  }
- renderMessengerSidebar();
+ renderMessengerRooms({ force: true });
 }
 if ($('ktmSidebarSearch')) {
  $('ktmSidebarSearch').addEventListener('input', () => {
   ktmSidebarQuery = $('ktmSidebarSearch').value;
   if ($('ktmSidebarSearchClear')) $('ktmSidebarSearchClear').hidden = !ktmSidebarQuery;
-  renderMessengerSidebar();
+  renderMessengerRooms({ force: true });
  });
  $('ktmSidebarSearch').addEventListener('keydown', event => {
   if (event.key === 'Escape' && $('ktmSidebarSearch').value) {
@@ -1684,7 +1685,7 @@ if ($('ktmSidebarSearch')) {
    ktmSidebarQuery = '';
    $('ktmSidebarSearch').value = '';
    if ($('ktmSidebarSearchClear')) $('ktmSidebarSearchClear').hidden = true;
-   renderMessengerSidebar();
+   renderMessengerRooms({ force: true });
   }
  });
 }
@@ -1693,7 +1694,7 @@ if ($('ktmSidebarSearchClear')) {
   ktmSidebarQuery = '';
   if ($('ktmSidebarSearch')) { $('ktmSidebarSearch').value = ''; $('ktmSidebarSearch').focus(); }
   $('ktmSidebarSearchClear').hidden = true;
-  renderMessengerSidebar();
+  renderMessengerRooms({ force: true });
  });
 }
 if ($('ktmSidebarFilters')) {
@@ -1703,7 +1704,7 @@ if ($('ktmSidebarFilters')) {
    for (const b of $('ktmSidebarFilters').querySelectorAll('button[data-filter]')) {
     b.setAttribute('aria-pressed', String(b === btn));
    }
-   renderMessengerSidebar();
+   renderMessengerRooms({ force: true });
   });
  }
 }

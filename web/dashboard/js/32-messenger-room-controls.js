@@ -103,7 +103,43 @@ function sideChatOwningBotId(cfg) {
 // Mobile web "숨김 ON/OFF" toggle: reveal hidden rooms in the list (persisted in localStorage).
 let showHiddenRooms = false;
 try { showHiddenRooms = localStorage.getItem('peers_bridge.showHiddenRooms') === '1'; } catch {}
-function renderMessengerSidebar() {
+// Room list scroll preservation: while the user is actively scrolling/touching
+// #ktmRoomList, periodic re-renders are deferred (chat transcript refresh continues
+// uninterrupted) so refreshes never yank the list to the top. A ~1800ms grace window
+// plus a single debounced flush re-renders once interaction settles. Explicit user
+// actions pass { force: true } so their updates stay instant.
+let ktmRoomListInteractingUntil = 0;
+let ktmRoomListDeferredRender = false;
+let ktmRoomListDeferredTimer = null;
+const KTM_ROOM_LIST_GRACE_MS = 1800;
+function markKtmRoomListInteracting() {
+ ktmRoomListInteractingUntil = Date.now() + KTM_ROOM_LIST_GRACE_MS;
+ if (ktmRoomListDeferredTimer !== null) clearTimeout(ktmRoomListDeferredTimer);
+ ktmRoomListDeferredTimer = setTimeout(() => {
+  ktmRoomListDeferredTimer = null;
+  if (!ktmRoomListDeferredRender) return;
+  ktmRoomListDeferredRender = false;
+  ktmRoomListInteractingUntil = 0;
+  renderMessengerSidebar({ force: true });
+ }, KTM_ROOM_LIST_GRACE_MS);
+}
+{
+ const roomListEl = $('ktmRoomList');
+ if (roomListEl && !roomListEl.dataset.scrollGuard) {
+  roomListEl.dataset.scrollGuard = '1';
+  for (const type of ['scroll', 'touchstart', 'touchmove', 'pointerdown', 'wheel']) {
+   roomListEl.addEventListener(type, markKtmRoomListInteracting, { passive: true });
+  }
+ }
+}
+function renderMessengerRooms(opts) {
+ renderMessengerSidebar(opts);
+}
+function renderMessengerSidebar(opts) {
+ if (!(opts && opts.force) && Date.now() < ktmRoomListInteractingUntil) {
+  ktmRoomListDeferredRender = true;
+  return;
+ }
  const me = mePeer(), bots = botPeers(), list = $('ktmRoomList');
  $('ktmMeBanner').hidden = !!me;
  const allMsgs = messengerMessagePool();
@@ -183,6 +219,7 @@ function renderMessengerSidebar() {
  ].join('|');
  if (list.dataset.renderSig === sidebarSig) return;
  list.dataset.renderSig = sidebarSig;
+ const prevScrollTop = list.scrollTop, prevScrollLeft = list.scrollLeft;
  list.replaceChildren();
  const renderRoomRow = (entry, rowParent = list) => {
   const { cfg, avKind, avLabel, avColor, isOnline, unreadCnt, subtitle, lastTime, activityState, typingList, notifyMuted, bot, pendingApprovals: apCnt, hasDraft } = entry;
@@ -299,7 +336,7 @@ function renderMessengerSidebar() {
     qPin.addEventListener('click', ev => {
      ev.stopPropagation();
      const res = pinnedRoomsStore.toggle(cfg.id);
-     renderMessengerSidebar();
+     renderMessengerRooms({ force: true });
      showToast(res.pinned ? t('📌 "' + cfg.name + '" 고정됨', '📌 Pinned "' + cfg.name + '"') : t('"' + cfg.name + '" 고정 해제됨', 'Unpinned "' + cfg.name + '"'), 'success');
     });
     qActs.append(qPin);
@@ -746,7 +783,7 @@ function renderMessengerSidebar() {
    toggleHiddenBtn.title = toggleHiddenLbl;
    toggleHiddenBtn.addEventListener('click', () => {
     showHiddenCompletedTaskRooms = !showHiddenCompletedTaskRooms;
-    renderMessengerSidebar();
+    renderMessengerRooms({ force: true });
    });
    taskSecActs.append(toggleHiddenBtn);
   }
@@ -799,7 +836,7 @@ function renderMessengerSidebar() {
    toggleArchivedBtn.title = toggleArchivedLbl;
    toggleArchivedBtn.addEventListener('click', () => {
     showArchivedGroupRooms = !showArchivedGroupRooms;
-    renderMessengerSidebar();
+    renderMessengerRooms({ force: true });
    });
    groupSecActs.append(toggleArchivedBtn);
    groupSec.append(groupSecActs);
@@ -844,6 +881,25 @@ function renderMessengerSidebar() {
  if (peerItems.length) {
   list.append(el('div','ktm-room-sec',t('🤖 봇끼리 대화','🤖 Bot-to-Bot')));
   for (const e of peerItems) renderRoomRow(e);
+ }
+ // Preserve the user's scroll position across the rebuild: restore immediately,
+ // then once more next frame (layout may settle) unless the user is scrolling now.
+ list.scrollTop = prevScrollTop;
+ list.scrollLeft = prevScrollLeft;
+ ktmRoomListDeferredRender = false;
+ if (Date.now() >= ktmRoomListInteractingUntil) {
+  requestAnimationFrame(() => {
+   if (Date.now() >= ktmRoomListInteractingUntil) {
+    list.scrollTop = prevScrollTop;
+    list.scrollLeft = prevScrollLeft;
+   }
+  });
+ }
+ // Only user-forced renders (room selection, filter clicks) scroll the active item
+ // into view; periodic refreshes must never move the list under the user.
+ if (opts && opts.force) {
+  const activeItem = $('ktmRoomList') && $('ktmRoomList').querySelector('.ktm-room-item.active');
+  if (activeItem && typeof activeItem.scrollIntoView === 'function') activeItem.scrollIntoView({block:'nearest',inline:'nearest'});
  }
  syncKtmMobileMoreRoomsBtn();
 }
@@ -2016,7 +2072,8 @@ function openMessengerRoom(roomId, opts = {}) {
  if (typeof syncSplitPaneLayout === 'function') syncSplitPaneLayout();
  if (messengerGeom) applyMessengerGeom(messengerGeom);
  else if (isMobileViewport()) applyMessengerGeom(null);
- renderMessenger(true);
+ renderMessengerRooms({ force: true });
+ renderMessengerMain(true);
  if (typeof ceoInboxState !== 'undefined' && typeof api === 'function' && activeRoomId) {
   const _respondItems = ceoInboxState && ceoInboxState.data && Array.isArray(ceoInboxState.data.respond) ? ceoInboxState.data.respond : [];
   const _targetRoom = String(activeRoomId).trim();
@@ -2218,7 +2275,7 @@ if ($('ktmHiddenToggleBtn')) {
   showHiddenRooms = !showHiddenRooms;
   try { localStorage.setItem('peers_bridge.showHiddenRooms', showHiddenRooms ? '1' : '0'); } catch {}
   syncKtmHiddenToggleBtn();
-  renderMessengerSidebar();
+  renderMessengerRooms({ force: true });
   showToast(
    showHiddenRooms
     ? t('숨긴 대화방을 목록에 표시합니다.', 'Hidden rooms are now shown in the list.')
