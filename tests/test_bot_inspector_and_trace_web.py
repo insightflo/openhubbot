@@ -69,8 +69,8 @@ TRACE_PURE_FUNCTIONS = (
     "parseMarkdownChecklist",
 )
 
-KPI_LABELS_KO = ("소요 시간", "비용", "토큰", "캐시된 입력", "LLM 호출", "도구 호출", "오류")
-KPI_LABELS_EN = ("Elapsed", "Cost", "Tokens", "Cached input", "LLM calls", "Tool calls", "Errors")
+KPI_LABELS_KO = ("소요", "LLM", "도구", "토큰", "캐시", "비용", "오류")
+KPI_LABELS_EN = ("Elapsed", "LLM", "Tools", "Tokens", "cached", "Cost", "Errors")
 TRACE_LEGEND_KINDS = ("llm", "tool", "wait", "handoff", "error")
 
 
@@ -261,7 +261,7 @@ class BotInspectorStaticTests(unittest.TestCase):
 
         for dialog_id, required_ids in (
             ("ktmWorkStepDialog", ("ktmWorkStepStatus", "ktmWorkStepTitle", "ktmWorkStepTraceBtn", "ktmWorkStepCloseBtn", "ktmWorkStepList", "ktmWorkStepDetail")),
-            ("ktmTraceDialog", ("ktmTraceTitle", "ktmTraceSearch", "ktmTraceCloseBtn", "ktmTraceKpis", "ktmTraceWaterfall", "ktmTraceLegend")),
+            ("ktmTraceDialog", ("ktmTraceTitle", "ktmTraceCloseBtn", "ktmTraceKpis", "ktmTraceWaterfall", "ktmTraceLegend")),
         ):
             with self.subTest(dialog=dialog_id):
                 dlg_start = self.html.index(f'<dialog id="{dialog_id}"')
@@ -274,6 +274,11 @@ class BotInspectorStaticTests(unittest.TestCase):
                 self.assertIn(f"$('{dialog_id}').addEventListener('cancel'", self.trace_js)
                 self.assertIn(f"$('{dialog_id}').addEventListener('close'", self.trace_js)
 
+        # The removed search input must stay gone (compact header: title + close only).
+        trace_dlg_start = self.html.index('<dialog id="ktmTraceDialog"')
+        trace_dlg_end = self.html.index("</dialog>", trace_dlg_start)
+        self.assertNotIn('id="ktmTraceSearch"', self.html[trace_dlg_start:trace_dlg_end])
+        self.assertNotIn("ktmTraceSearch", self.trace_js)
         close_btn_ids = ("ktmWorkStepCloseBtn", "ktmTraceCloseBtn")
         for close_id in close_btn_ids:
             dlg_start = self.html.index(f'id="{close_id}"')
@@ -319,11 +324,15 @@ class BotInspectorStaticTests(unittest.TestCase):
         for label in KPI_LABELS_EN:
             with self.subTest(label_en=label):
                 self.assertIn(f"'{label}')", self.trace_js)
-        # 7 KPI cells built in renderKtmTraceDialogKpis
+        # Compact inline KPI items built in renderKtmTraceDialogKpis
         kpi_fn = _extract_top_level_function(self.html, "renderKtmTraceDialogKpis")
-        for kpi_class in ("'kt-kpi'", "'kt-kpi-label'", "'kt-kpi-value'"):
+        for kpi_class in ("'kt-kpi-item'", "'kt-kpi-label'", "'kt-kpi-value'"):
             with self.subTest(kpi_class=kpi_class):
                 self.assertIn(kpi_class, kpi_fn)
+        # Compact single-line bar: cost only when non-null, errors only when > 0.
+        self.assertIn("if (k.costUsd != null)", kpi_fn)
+        self.assertIn("if (k.errors > 0)", kpi_fn)
+        self.assertNotIn("'kt-kpi',", kpi_fn)
         # Waterfall: rows, bars, slowest pill, click-to-inspect detail, search filter
         self.assertIn("kt-trace-row", self.trace_js)
         self.assertIn("kt-trace-bar", self.trace_js)
@@ -335,6 +344,34 @@ class BotInspectorStaticTests(unittest.TestCase):
         legend_kinds = ", ".join(f"'{kind}'" for kind in TRACE_LEGEND_KINDS)
         self.assertIn(f"for (const kind of [{legend_kinds}])", self.trace_js)
         self.assertIn("'kt-trace-legend-dot k-' + kind", self.trace_js)
+
+    def test_trace_gantt_sticky_left_column_and_fixed_modal_height(self) -> None:
+        # Aligned 2-column Gantt: axis, root and step rows share one grid so
+        # the time axis and every .kt-trace-track align vertically.
+        self.assertIn("'kt-trace-gantt'", self.trace_js)
+        self.assertIn("'kt-trace-gantt-row kt-trace-axis-row'", self.trace_js)
+        self.assertIn("'kt-trace-gantt-row kt-trace-root-row'", self.trace_js)
+        self.assertIn("'kt-trace-gantt-row kt-trace-row'", self.trace_js)
+        self.assertIn("'kt-trace-gantt-row kt-trace-row-detail'", self.trace_js)
+        self.assertIn("'kt-trace-step-label'", self.trace_js)
+        self.assertIn("'kt-trace-bar-dur'", self.trace_js)
+        self.assertIn("Math.max(1.5, Math.min(100 - startPct", self.trace_js)
+        css = self.trace_css
+        self.assertIn(".ktm-trace-dialog{width:min(880px,calc(100vw - 24px));height:min(76dvh,640px);max-height:min(82dvh,680px)", css)
+        self.assertIn(".ktm-trace-waterfall{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain", css)
+        self.assertIn(".ktm-trace-kpis{display:flex;flex-wrap:wrap;gap:6px 12px", css)
+        self.assertIn(".kt-trace-gantt{display:flex;flex-direction:column;min-width:max(100%,500px)}", css)
+        self.assertIn(".kt-trace-gantt-row{display:grid;grid-template-columns:196px minmax(0,1fr)", css)
+        sticky = re.search(r"\.kt-trace-step-label\{([^}]+)\}", css)
+        self.assertIsNotNone(sticky, "missing .kt-trace-step-label rule")
+        assert sticky is not None
+        for token in ("position:sticky", "left:0", "z-index:2", "background:var(--surface,#fff)", "border-right:1px solid var(--border-subtle)"):
+            with self.subTest(sticky_token=token):
+                self.assertIn(token, sticky.group(1))
+        # Mobile narrows the label column to 148px.
+        self.assertIn(".kt-trace-gantt-row{grid-template-columns:148px minmax(0,1fr)", css)
+        self.assertIn(".ktm-trace-head .ktm-dialog-x{margin-left:auto}", css)
+        self.assertNotIn(".ktm-trace-search", css)
 
     def test_step_modal_two_pane_and_trace_button(self) -> None:
         self.assertIn(".ktm-step-body{", self.trace_css)
