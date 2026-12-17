@@ -803,19 +803,6 @@ function createRecentCommandsStore(storage, storageKey = 'peers_bridge.cmdRecent
   },
  };
 }
-function splitHighlightSegments(str, query) {
- const textStr = String(str == null ? '' : str);
- const q = String(query == null ? '' : query).trim();
- if (!q || !textStr) return [{ text: textStr, match: false }];
- const lower = textStr.toLowerCase(), ql = q.toLowerCase();
- const idx = lower.indexOf(ql);
- if (idx < 0) return [{ text: textStr, match: false }];
- const out = [];
- if (idx > 0) out.push({ text: textStr.slice(0, idx), match: false });
- out.push({ text: textStr.slice(idx, idx + ql.length), match: true });
- if (idx + ql.length < textStr.length) out.push({ text: textStr.slice(idx + ql.length), match: false });
- return out;
-}
 // --- End R6-10 UX Pure Helpers ---
 // --- Post-v0.8.0 UX Pure Helpers ---
 const ONBOARDING_BOT_TEMPLATES = Object.freeze([

@@ -390,7 +390,6 @@ async function uploadFiles(fileList, statusId) {
  for (const [index, file] of files.entries()) { status(statusId, 'Uploading ' + (index + 1) + '/' + files.length + ' · ' + text(file.name), 'progress'); const data = new FormData(); data.append('file', file); const result = await api('/api/attachments', {method: 'POST', body: data}); ids.push(result.id); }
  return ids;
 }
-function pickedFiles(form) { const input = form.elements.namedItem('files'); return input && input.files ? [...input.files] : []; }
 let token = ''; try { token = localStorage.getItem('peers_bridge.token') || ''; } catch { status('globalError', 'Browser storage is unavailable. Tokens will be kept only for this page session.'); }
 let pairLinks = 'on', messageBubbles = 'on';
 try {

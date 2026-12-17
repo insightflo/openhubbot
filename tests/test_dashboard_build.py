@@ -8,7 +8,7 @@ scripts/build_dashboard.mjs (pure ESM, runs identically under Bun and Node).
 These tests pin the contract:
   1. `--check` reports the on-disk dashboard.html as up to date.
   2. Every modular source under web/dashboard/ exists, is non-empty, and
-     stays under the 4,000-line phase-1 size cap.
+     stays under the 2,500-line phase-2 size cap.
   3. The builder rejects a tampered/missing dashboard.html cleanly (exit 1
      with a "Run: bun scripts/build_dashboard.mjs" hint) and rejects
      missing/path-traversal include directives, without touching the repo.
@@ -28,7 +28,7 @@ TEMPLATE_PATH = DASHBOARD_DIR / "index.template.html"
 BUILD_SCRIPT = ROOT / "scripts" / "build_dashboard.mjs"
 DASHBOARD_HTML = ROOT / "dashboard.html"
 
-MAX_MODULE_LINES = 4000
+MAX_MODULE_LINES = 2500
 RUNTIME = shutil.which("bun") or shutil.which("node")
 
 MODULE_DIRS = ("styles", "markup", "js")
@@ -59,7 +59,7 @@ class DashboardBuildCheckTest(unittest.TestCase):
 
 
 class DashboardModulesTest(unittest.TestCase):
-    """Test 2: modular sources exist, are non-empty, and stay under 4,000 lines."""
+    """Test 2: modular sources exist, are non-empty, and stay under 2,500 lines."""
 
     def test_module_files_exist_nonempty_and_under_line_cap(self) -> None:
         modules: list[Path] = []
@@ -70,7 +70,7 @@ class DashboardModulesTest(unittest.TestCase):
             self.assertTrue(files, f"no module files found in {directory}")
             modules.extend(files)
 
-        self.assertEqual(len(modules), 21)
+        self.assertEqual(len(modules), 29)
         self.assertTrue(TEMPLATE_PATH.is_file(), "missing index.template.html")
 
         for module in modules:
@@ -127,7 +127,7 @@ class DashboardBuildRejectsTest(unittest.TestCase):
         template = sandbox / "web" / "dashboard" / "index.template.html"
         template.write_text(
             template.read_text().replace(
-                "<!-- @include js/50-pwa-voice.js -->",
+                "<!-- @include js/50-pwa-voice-livekit.js -->",
                 "<!-- @include js/no-such-module.js -->",
             )
         )
@@ -140,7 +140,7 @@ class DashboardBuildRejectsTest(unittest.TestCase):
         template = sandbox / "web" / "dashboard" / "index.template.html"
         template.write_text(
             template.read_text().replace(
-                "<!-- @include js/50-pwa-voice.js -->",
+                "<!-- @include js/50-pwa-voice-livekit.js -->",
                 "<!-- @include ../../../dashboard.html -->",
             )
         )

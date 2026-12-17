@@ -25,6 +25,13 @@ def _extract_r6_10_pure_helpers(html: str) -> str:
     return html[start:end]
 
 
+def _extract_r3_split_highlight_segments(html: str) -> str:
+    r3_start = html.index("// --- R3 UX Pure Helpers ---")
+    start = html.index("function splitHighlightSegments(", r3_start)
+    end = html.index("\nfunction buildHighlightSnippet(", start)
+    return html[start:end]
+
+
 class _ButtonCollector(HTMLParser):
     def __init__(self) -> None:
         super().__init__()
@@ -334,7 +341,7 @@ class DashboardUxR6To10PureHelperTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         html = DASHBOARD_PATH.read_text(encoding="utf-8")
-        cls.helpers_js = _extract_r6_10_pure_helpers(html)
+        cls.helpers_js = _extract_r3_split_highlight_segments(html) + "\n" + _extract_r6_10_pure_helpers(html)
 
     def test_round6_shortcuts_folding_tts_reactions_and_briefing(self) -> None:
         res = _run_node_json(
