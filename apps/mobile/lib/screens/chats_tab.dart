@@ -46,12 +46,14 @@ class _SectionHeaderEntry extends _ChatListEntry {
     required this.title,
     required this.count,
     required this.isAttention,
+    this.isUnread = false,
   });
 
   final Key headerKey;
   final String title;
   final int count;
   final bool isAttention;
+  final bool isUnread;
 }
 
 class _RoomEntry extends _ChatListEntry {
@@ -736,7 +738,7 @@ class _ChatsTabState extends State<ChatsTab> {
     final typing = controller.typingPeersForRoom(roomId);
     if (peer?.isWaiting == true ||
         typing.any((t) => t.phase == 'waiting') ||
-        controller.unansweredCountForRoom(roomId) > 0) {
+        controller.botAwaitingCountForRoom(roomId) > 0) {
       return 2;
     }
     if (controller.unreadCountForRoom(roomId) > 0) return 1;
@@ -1037,16 +1039,22 @@ class _ChatsTabState extends State<ChatsTab> {
     final pinnedRooms = <String>[];
     final userPinnedRooms = <String>[];
     final needsYouRooms = <String>[];
+    final unreadRooms = <String>[];
     final quietRooms = <String>[];
     for (final id in filteredRoomIds) {
       if (id == 'all' || id == 'history') {
         pinnedRooms.add(id);
       } else if (_userPinnedRooms.contains(id)) {
         userPinnedRooms.add(id);
-      } else if (_needsYouPriority(id) > 0) {
-        needsYouRooms.add(id);
       } else {
-        quietRooms.add(id);
+        final priority = _needsYouPriority(id);
+        if (priority >= 2) {
+          needsYouRooms.add(id);
+        } else if (priority == 1) {
+          unreadRooms.add(id);
+        } else {
+          quietRooms.add(id);
+        }
       }
     }
     pinnedRooms.sort((a, b) => a == 'all' ? -1 : (b == 'all' ? 1 : a.compareTo(b)));
@@ -1063,6 +1071,15 @@ class _ChatsTabState extends State<ChatsTab> {
       final pa = _needsYouPriority(a);
       final pb = _needsYouPriority(b);
       if (pa != pb) return pb.compareTo(pa);
+      final ma = controller.latestMessageForRoom(a)?.id ?? 0;
+      final mb = controller.latestMessageForRoom(b)?.id ?? 0;
+      if (ma != mb) return mb.compareTo(ma);
+      return a.compareTo(b);
+    });
+    unreadRooms.sort((a, b) {
+      final ua = controller.unreadCountForRoom(a);
+      final ub = controller.unreadCountForRoom(b);
+      if (ua != ub) return ub.compareTo(ua);
       final ma = controller.latestMessageForRoom(a)?.id ?? 0;
       final mb = controller.latestMessageForRoom(b)?.id ?? 0;
       if (ma != mb) return mb.compareTo(ma);
@@ -1123,6 +1140,16 @@ class _ChatsTabState extends State<ChatsTab> {
           isAttention: true,
         ),
         for (final id in needsYouRooms) _RoomEntry(id),
+      ],
+      if (unreadRooms.isNotEmpty) ...[
+        _SectionHeaderEntry(
+          headerKey: const ValueKey('chats-unread-header'),
+          title: s.t('안 읽음', 'Unread'),
+          count: unreadRooms.length,
+          isAttention: false,
+          isUnread: true,
+        ),
+        for (final id in unreadRooms) _RoomEntry(id),
       ],
       if (quietRooms.isNotEmpty) ...[
         for (final id in quietRooms) _RoomEntry(id),
@@ -1601,13 +1628,24 @@ class _ChatsTabState extends State<ChatsTab> {
                             :final title,
                             :final count,
                             :final isAttention,
+                            :final isUnread,
                           ):
+                            final unreadAccent = isDark
+                                ? AppColors.chatUnreadDark
+                                : AppColors.chatUnreadLight;
                             final headerAccent = isAttention
                                 ? amberFg
+                                : isUnread
+                                ? unreadAccent
                                 : cs.onSurface.withValues(alpha: mutedAlpha);
                             return Padding(
                               key: headerKey,
-                              padding: const EdgeInsets.fromLTRB(16, 6, 16, 2),
+                              padding: EdgeInsets.fromLTRB(
+                                16,
+                                isUnread ? 4 : 6,
+                                16,
+                                isUnread ? 1 : 2,
+                              ),
                               child: Row(
                                 children: [
                                   if (isAttention) ...[
@@ -1615,6 +1653,13 @@ class _ChatsTabState extends State<ChatsTab> {
                                       Icons.priority_high_rounded,
                                       size: 14,
                                       color: amberFg,
+                                    ),
+                                    const SizedBox(width: 5),
+                                  ] else if (isUnread) ...[
+                                    Icon(
+                                      Icons.mark_chat_unread_outlined,
+                                      size: 13,
+                                      color: unreadAccent,
                                     ),
                                     const SizedBox(width: 5),
                                   ],
@@ -1637,6 +1682,8 @@ class _ChatsTabState extends State<ChatsTab> {
                                       color:
                                           (isAttention
                                                   ? AppColors.amber
+                                                  : isUnread
+                                                  ? unreadAccent
                                                   : cs.onSurface)
                                               .withValues(alpha: 0.14),
                                       borderRadius: BorderRadius.circular(AppRadius.pill),
@@ -2605,6 +2652,9 @@ class _ChatsTabState extends State<ChatsTab> {
         !isAll && !isHistory && _userPinnedRooms.contains(roomId);
     final assignedFolder = (!isAll && !isHistory) ? _roomFolders[roomId] : null;
     final pinColor = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final unreadAccent = isDark
+        ? AppColors.chatUnreadDark
+        : AppColors.chatUnreadLight;
     final awaitingBotCount = (isAll || isHistory)
         ? 0
         : controller.botAwaitingCountForRoom(roomId);
@@ -2638,10 +2688,25 @@ class _ChatsTabState extends State<ChatsTab> {
         onLongPress: (isAll || isHistory)
             ? null
             : () => _showRoomQuickActionsSheet(context, roomId),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
-          child: Row(
-            children: [
+        child: Ink(
+          decoration: unread > 0
+              ? BoxDecoration(
+                  color: unreadAccent.withValues(
+                    alpha: isDark ? 0.09 : 0.055,
+                  ),
+                  border: BorderDirectional(
+                    start: BorderSide(
+                      color: unreadAccent.withValues(alpha: 0.72),
+                      width: 3,
+                    ),
+                  ),
+                  borderRadius: BorderRadius.circular(AppRadius.card),
+                )
+              : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+            child: Row(
+              children: [
               Opacity(
                 opacity: isOfflinePeer ? 0.56 : 1.0,
                 child: Stack(
@@ -2779,7 +2844,9 @@ class _ChatsTabState extends State<ChatsTab> {
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: TextStyle(
-                                    fontWeight: FontWeight.w700,
+                                    fontWeight: unread > 0
+                                        ? FontWeight.w800
+                                        : FontWeight.w700,
                                     fontSize: 15,
                                     letterSpacing: -0.2,
                                     color: isOfflinePeer
@@ -3023,6 +3090,7 @@ class _ChatsTabState extends State<ChatsTab> {
             ],
           ),
         ),
+      ),
       ),
     );
 

@@ -16,8 +16,9 @@ import 'package:peers_bridge_mobile/theme/app_theme.dart';
 Future<HubController> _createTriageController({
   bool includeTaskRoom = true,
   bool includeOfflineBot = true,
+  Map<String, Object> initialPrefs = const {},
 }) async {
-  SharedPreferences.setMockInitialValues({});
+  SharedPreferences.setMockInitialValues(initialPrefs);
   final mock = MockClient((req) async {
     final path = req.url.path;
     if (path.endsWith('/api/snapshot')) {
@@ -247,6 +248,123 @@ void main() {
         expect(
           find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')),
           findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'Needs You and Unread headers separate approval, waiting, unread, and quiet rows in order',
+      (tester) async {
+        tester.view.physicalSize = const Size(420, 1200);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        final controller = await _createTriageController();
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: ChatsTab(controller: controller),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+
+        final needsYouHeader = find.byKey(
+          const ValueKey('chats-needs-you-header'),
+        );
+        final unreadHeader = find.byKey(const ValueKey('chats-unread-header'));
+        expect(needsYouHeader, findsOneWidget);
+        expect(unreadHeader, findsOneWidget);
+        expect(tester.getSize(unreadHeader).height, lessThanOrEqualTo(24.0));
+
+        final approvalY = tester
+            .getTopLeft(
+              find.byKey(const ValueKey('chat-room-row-direct:bot_approval')),
+            )
+            .dy;
+        final waitingY = tester
+            .getTopLeft(
+              find.byKey(const ValueKey('chat-room-row-direct:bot_waiting')),
+            )
+            .dy;
+        final unreadHeaderY = tester.getTopLeft(unreadHeader).dy;
+        final unreadY = tester
+            .getTopLeft(
+              find.byKey(const ValueKey('chat-room-row-direct:bot_unread')),
+            )
+            .dy;
+        final quietY = tester
+            .getTopLeft(
+              find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')),
+            )
+            .dy;
+
+        expect(approvalY, lessThan(waitingY));
+        expect(waitingY, lessThan(unreadHeaderY));
+        expect(unreadHeaderY, lessThan(unreadY));
+        expect(unreadY, lessThan(quietY));
+      },
+    );
+
+    testWidgets(
+      'Pinned unread room keeps subtle tint, bold title, and badge without extra controls',
+      (tester) async {
+        final controller = await _createTriageController(
+          initialPrefs: {
+            'peers_bridge.pinnedRooms': ['direct:bot_unread'],
+          },
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: ChatsTab(controller: controller),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 50));
+        await tester.pump();
+
+        final rowFinder = find.byKey(
+          const ValueKey('chat-room-row-direct:bot_unread'),
+        );
+        expect(find.byKey(const ValueKey('chats-pinned-header')), findsOneWidget);
+        expect(rowFinder, findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chat-pinned-badge-direct:bot_unread')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-unread-badge-direct:bot_unread')),
+          findsOneWidget,
+        );
+
+        final inkFinder = find.descendant(
+          of: rowFinder,
+          matching: find.byType(Ink),
+        );
+        expect(inkFinder, findsWidgets);
+        final ink = tester.widget<Ink>(inkFinder.first);
+        final decoration = ink.decoration;
+        expect(decoration, isA<BoxDecoration>());
+        final boxDecoration = decoration! as BoxDecoration;
+        expect(boxDecoration.color, isNotNull);
+        expect(boxDecoration.color!.a, greaterThan(0.0));
+        expect(boxDecoration.border, isA<BorderDirectional>());
+        final border = boxDecoration.border! as BorderDirectional;
+        expect(border.start.width, 3.0);
+
+        final title = tester.widget<Text>(
+          find.descendant(of: rowFinder, matching: find.text('AnalystBot')),
+        );
+        expect(title.style?.fontWeight, FontWeight.w800);
+        expect(
+          find.descendant(of: rowFinder, matching: find.byType(InkWell)),
+          findsNothing,
         );
       },
     );
