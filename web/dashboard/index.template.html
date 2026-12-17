@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="description" content="peers-bridge Live Signal Hub — real-time AI peer topology, multi-agent chat rooms, and task board.">
+<meta name="theme-color" id="themeColorMeta" content="#0b101a">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#0b101a">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#ffffff">
+<meta property="og:title" content="peers-bridge · Live Signal Hub">
+<meta property="og:description" content="Real-time AI peer topology, multi-agent chat rooms, and task board.">
+<meta property="og:type" content="website">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="peers-bridge">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png" type="image/png" sizes="192x192">
+<link rel="icon" href="/icon.svg" type="image/svg+xml">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b101a'/%3E%3Cpath d='M6 9 16 16 26 9M6 23 16 16 26 23M16 4V28' fill='none' stroke='%232dd4bf' stroke-width='2'/%3E%3Ccircle cx='16' cy='16' r='3.5' fill='%230b101a' stroke='%232dd4bf' stroke-width='2'/%3E%3C/svg%3E">
+<link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+<title>OpenHubBot · Live Signal Hub</title>
+<script>try{if(localStorage.getItem('peers_bridge.theme')==='light'){document.documentElement.dataset.theme='light';var _tc=document.getElementById('themeColorMeta');if(_tc)_tc.setAttribute('content','#ffffff');}if(localStorage.getItem('peers_bridge.reducedMotion')==='1'){document.documentElement.classList.add('reduced-motion');}var _l=localStorage.getItem('peers_bridge.lang');if(_l==='ko'||_l==='en')document.documentElement.lang=_l;else document.documentElement.lang=((navigator.language||'').toLowerCase().startsWith('ko')?'ko':'en');var _um=localStorage.getItem('peers_bridge.uiMode');document.documentElement.dataset.uiMode=(_um==='advanced'?'advanced':'simple');}catch{try{document.documentElement.dataset.uiMode='simple';}catch{}}</script>
+<style>
+<!-- @include styles/00-tokens-base.css -->
+<!-- @include styles/10-hubbot-chat.css -->
+<!-- @include styles/20-ux-r1-r10.css -->
+<!-- @include styles/30-post-v080.css -->
+</style>
+</head>
+<body>
+<!-- @include markup/00-shell-board-schedule.html -->
+<!-- @include markup/10-dialogs-core.html -->
+<!-- @include markup/20-dialogs-chat-drawers.html -->
+<script>
+(() => {
+'use strict';
+<!-- @include js/00-i18n-pure-helpers-a.js -->
+<!-- @include js/05-pure-helpers-b.js -->
+<!-- @include js/10-topology-canvas-a.js -->
+<!-- @include js/15-topology-sse-inspector-b.js -->
+<!-- @include js/20-onboarding-shortcuts.js -->
+<!-- @include js/30-messenger-chat-a.js -->
+<!-- @include js/35-messenger-chat-b.js -->
+<!-- @include js/40-board-routing.js -->
+<!-- @include js/50-pwa-voice.js -->
+<!-- @include js/60-ux-r3-r10-a.js -->
+<!-- @include js/65-ux-r3-r10-b.js -->
+<!-- @include js/70-hubbot-ops.js -->
+<!-- @include js/80-schedule-timeline-a.js -->
+<!-- @include js/85-schedule-timeline-b.js -->
+})();
+</script>
+</body>
+</html>
