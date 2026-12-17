@@ -1116,10 +1116,6 @@ class _ChatsTabState extends State<ChatsTab> {
         !hasActiveFilter &&
         controller.error != null &&
         controller.connectionState != HubConnectionState.connecting;
-    final showLiveBotsRail =
-        !showSkeleton &&
-        !showErrorCard &&
-        (controller.hasHubBot || controller.botPeers.isNotEmpty);
     final quickAttentionCount =
         pendingApprovals.length +
         (controller.hubbot?.needsYouCount ?? 0) +
@@ -1197,7 +1193,7 @@ class _ChatsTabState extends State<ChatsTab> {
       backgroundColor: isDark ? AppColors.darkChrome : Colors.white,
       body: LayoutBuilder(
         builder: (context, constraints) {
-          // The hybrid bot-first chrome (rail + quick approval card) is
+          // The compact `확인 필요` quick approval card is
           // pinned above the list on phone-width single-column layouts; on
           // wider surfaces it is hidden so the visible room list stays as
           // tall as the classic layout, and it also collapses when the
@@ -1208,14 +1204,10 @@ class _ChatsTabState extends State<ChatsTab> {
           final compactWidth =
               constraints.maxWidth < kHybridBotChromeMaxWidth;
           final spacious = constraints.maxHeight >= 360;
-          final showPinnedRail =
-              showLiveBotsRail && compactWidth && spacious;
           final showPinnedQuickCard =
               showQuickApprovalCard && compactWidth && spacious;
           return Column(
             children: [
-              if (showPinnedRail)
-                _buildLiveBotsRail(context, s, isDark, amberFg),
               Padding(
                 padding: const EdgeInsets.only(top: 6, bottom: 2),
                 child: Row(
@@ -1932,195 +1924,6 @@ class _ChatsTabState extends State<ChatsTab> {
       if (roomId.isNotEmpty) return roomId;
     }
     return null;
-  }
-
-  /// Top horizontal live bots presence rail (hybrid bot-first Concept 2):
-  /// HubBot plus known agent bots — raw hosts are already excluded by
-  /// [HubController.botPeers] — as compact 3D avatars inside live status
-  /// rings (`작업 중` cyan, `대기` amber, `온라인` emerald, offline subtle).
-  /// Every item keeps a `>= 48dp` tap target and the rail scrolls
-  /// horizontally so it can never overflow at 360px.
-  Widget _buildLiveBotsRail(
-    BuildContext context,
-    AppStrings s,
-    bool isDark,
-    Color amberFg,
-  ) {
-    final cs = Theme.of(context).colorScheme;
-    final hubbot = controller.hubbot;
-    final bots = controller.botPeers.toList()
-      ..sort((a, b) {
-        int rank(PeerInfo p) =>
-            p.isWorking || p.isWaiting ? 0 : (p.isOnline ? 1 : 2);
-        final rankDiff = rank(a).compareTo(rank(b));
-        if (rankDiff != 0) return rankDiff;
-        return a.label.toLowerCase().compareTo(b.label.toLowerCase());
-      });
-
-    Widget railItem({
-      required Key key,
-      required String label,
-      required String statusLabel,
-      required Color ringColor,
-      required bool dimmed,
-      required Widget avatar,
-      required String roomId,
-      bool glow = false,
-    }) {
-      final nameColor = cs.onSurface.withValues(
-        alpha: isDark ? (dimmed ? 0.52 : 0.72) : (dimmed ? 0.55 : 0.68),
-      );
-      return Semantics(
-        button: true,
-        label: '$label, $statusLabel',
-        child: Material(
-          type: MaterialType.transparency,
-          child: InkWell(
-            key: key,
-            borderRadius: BorderRadius.circular(AppRadius.md),
-            onTap: () => _openRoom(context, roomId),
-            child: SizedBox(
-              width: 58,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 2),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 48,
-                      height: 48,
-                      decoration: BoxDecoration(
-                        shape: BoxShape.circle,
-                        border: Border.all(color: ringColor, width: 2.2),
-                        boxShadow: glow
-                            ? [
-                                BoxShadow(
-                                  color: ringColor.withValues(alpha: 0.45),
-                                  blurRadius: 6,
-                                ),
-                              ]
-                            : const [],
-                      ),
-                      alignment: Alignment.center,
-                      child: avatar,
-                    ),
-                    const SizedBox(height: 3),
-                    Padding(
-                      padding: const EdgeInsets.symmetric(horizontal: 3),
-                      child: Text(
-                        label,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 10.5,
-                          fontWeight: FontWeight.w600,
-                          letterSpacing: -0.1,
-                          color: nameColor,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-          ),
-        ),
-      );
-    }
-
-    final items = <Widget>[
-      if (hubbot != null)
-        railItem(
-          key: const ValueKey('chats-live-bot-hubbot'),
-          label: s.t('허브봇', 'HubBot'),
-          statusLabel: hubbot.isWorking
-              ? s.t('작업 중', 'Working')
-              : hubbot.online
-              ? s.t('온라인', 'Online')
-              : s.t('오프라인', 'Offline'),
-          ringColor: hubbot.isWorking
-              ? (isDark ? AppColors.cyan : AppColors.cyanLightText)
-              : hubbot.online
-              ? (isDark ? AppColors.emerald : AppColors.emeraldLightText)
-              : (isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder),
-          dimmed: !hubbot.online,
-          glow: hubbot.online,
-          avatar: Opacity(
-            opacity: hubbot.online ? 1 : 0.62,
-            child: BotAvatarWidget(
-              characterOverride: hubbot.avatarId.trim().isNotEmpty
-                  ? hubbot.avatarId.trim()
-                  : 'spark',
-              colorOverride: hubbot.avatarColor.trim().isNotEmpty
-                  ? hubbot.avatarColor.trim()
-                  : 'teal',
-              size: 40,
-              isOffline: !hubbot.online,
-              slimeState: resolveBotSlimeState(
-                status: hubbot.online ? hubbot.status : 'offline',
-                activity: hubbot.activity,
-                isBusy: hubbot.isWorking,
-              ),
-              animate: false,
-              semanticLabel: s.t('허브봇 아바타', 'HubBot avatar'),
-            ),
-          ),
-          roomId: hubbot.roomId.trim().isNotEmpty
-              ? hubbot.roomId.trim()
-              : 'direct:hubbot',
-        ),
-      for (final peer in bots)
-        railItem(
-          key: ValueKey('chats-live-bot-${peer.id}'),
-          label: peer.label,
-          statusLabel: peer.isWorking
-              ? s.t('작업 중', 'Working')
-              : peer.isWaiting
-              ? s.t('대기', 'Waiting')
-              : peer.isOnline
-              ? s.t('온라인', 'Online')
-              : s.t('오프라인', 'Offline'),
-          ringColor: peer.isWorking
-              ? (isDark ? AppColors.cyan : AppColors.cyanLightText)
-              : peer.isWaiting
-              ? amberFg
-              : peer.isOnline
-              ? (isDark ? AppColors.emerald : AppColors.emeraldLightText)
-              : (isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder),
-          dimmed: !peer.isOnline,
-          glow: peer.isOnline,
-          avatar: Opacity(
-            opacity: peer.isOnline ? 1 : 0.62,
-            child: BotAvatarWidget(
-              peer: peer,
-              size: 40,
-              isOffline: !peer.isOnline,
-              slimeState: resolveBotSlimeState(
-                status: peer.isOnline ? peer.status : 'offline',
-                activity: peer.activity,
-                isBusy: peer.isWorking,
-              ),
-            ),
-          ),
-          roomId: 'direct:${peer.id}',
-        ),
-    ];
-
-    return Container(
-      key: const ValueKey('chats-live-bots-rail'),
-      padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
-      child: SingleChildScrollView(
-        scrollDirection: Axis.horizontal,
-        child: Row(
-          children: [
-            for (var i = 0; i < items.length; i++) ...[
-              if (i > 0) const SizedBox(width: 6),
-              items[i],
-            ],
-          ],
-        ),
-      ),
-    );
   }
 
   /// Compact `확인 필요` 1-tap attention card (hybrid bot-first Concept 2):

@@ -18,9 +18,11 @@ import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
 
-/// Gate 2 — Hybrid Bot-First UI: live bots presence rail, compact `확인 필요`
-/// 1-tap approval card, and cute/clean menu polish on HomeShell + ManageTab.
-/// Every scenario runs at the 360x640 gateway viewport with 1.3x text scale.
+/// Gate 2 — Hybrid Bot-First UI: the face-only live bots presence rail was
+/// removed per CEO feedback (the name-labeled chat list is enough); the
+/// compact `확인 필요` 1-tap approval card and the cute/clean menu polish on
+/// HomeShell + ManageTab remain. Every scenario runs at the 360x640 gateway
+/// viewport with 1.3x text scale.
 
 const double _kViewportWidth = 360;
 const double _kViewportHeight = 640;
@@ -153,9 +155,9 @@ class _EmptyHubFake {
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  group('Hybrid bot-first — live bots presence rail', () {
+  group('Hybrid bot-first — face-only live bots rail removed', () {
     testWidgets(
-      'renders HubBot + agent bots with >=48dp targets and opens the 1:1 room on tap',
+      'ChatsTab no longer renders the face-only live bots rail (CEO feedback)',
       (tester) async {
         final controller = await _demoController(korean: true);
         _setViewport(tester);
@@ -168,33 +170,17 @@ void main() {
 
           expect(
             find.byKey(const ValueKey('chats-live-bots-rail')),
-            findsOneWidget,
+            findsNothing,
+            reason: 'face-only live bots rail should be removed',
           );
-          // HubBot + the three demo agent bots (raw hosts are excluded).
           for (final id in const ['hubbot', 'scout', 'builder', 'reviewer']) {
-            final item = find.byKey(ValueKey('chats-live-bot-$id'));
-            expect(item, findsOneWidget, reason: 'rail item $id missing');
-            final size = tester.getSize(item);
             expect(
-              size.width,
-              greaterThanOrEqualTo(48),
-              reason: 'rail item $id width=${size.width}',
-            );
-            expect(
-              size.height,
-              greaterThanOrEqualTo(48),
-              reason: 'rail item $id height=${size.height}',
+              find.byKey(ValueKey('chats-live-bot-$id')),
+              findsNothing,
+              reason: 'rail item $id should be removed',
             );
           }
-          trap.expectClean('chats live bots rail initial');
-
-          // Tapping a bot avatar opens that bot's 1:1 chat room directly.
-          await tester.tap(find.byKey(const ValueKey('chats-live-bot-scout')));
-          await tester.pumpAndSettle();
-          final room = find.byType(ChatRoomScreen);
-          expect(room, findsOneWidget);
-          expect(tester.widget<ChatRoomScreen>(room).roomId, 'direct:scout');
-          trap.expectClean('chats live bots rail tap-through');
+          trap.expectClean('chats live bots rail removed');
           expect(tester.takeException(), isNull);
         } finally {
           trap.restore();
@@ -303,7 +289,7 @@ void main() {
             await tester.pumpAndSettle();
             expect(
               find.byKey(const ValueKey('chats-live-bots-rail')),
-              findsOneWidget,
+              findsNothing,
             );
             expect(
               find.byKey(const ValueKey('chats-quick-approval-card')),
