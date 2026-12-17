@@ -287,6 +287,29 @@ class BotInspectorStaticTests(unittest.TestCase):
         full_cancel = self.html[cancel_start : self.html.index("});", cancel_start) + 2]
         self.assertIn("closeKtmBotPanel(true)", full_cancel)
 
+    def test_open_dialog_calls_showmodal_before_render(self) -> None:
+        # Regression: renderKtmTraceDialog() / renderKtmWorkStepDialog() exit
+        # early on `!dlg.open`, so open*Dialog() must call showModal() BEFORE
+        # the render call or the dialog opens blank (empty KPIs/waterfall).
+        for dialog_fn, render_fn in (
+            ("openKtmTraceDialog", "renderKtmTraceDialog"),
+            ("openKtmWorkStepDialog", "renderKtmWorkStepDialog"),
+        ):
+            with self.subTest(dialog=dialog_fn):
+                fn_src = _extract_top_level_function(self.html, dialog_fn)
+                show_idx = fn_src.index(".showModal()")
+                render_idx = fn_src.index(f"{render_fn}();")
+                self.assertLess(
+                    show_idx,
+                    render_idx,
+                    f"{dialog_fn} must call showModal() before {render_fn}() (blank-modal bug)",
+                )
+        # renderers must still guard on dlg.open so the ordering contract matters.
+        for render_fn in ("renderKtmTraceDialog", "renderKtmWorkStepDialog"):
+            with self.subTest(renderer=render_fn):
+                guard_src = _extract_top_level_function(self.html, render_fn)
+                self.assertIn("!dlg.open) return", guard_src)
+
     def test_trace_dialog_kpis_waterfall_and_legend(self) -> None:
         for label in KPI_LABELS_KO:
             with self.subTest(label_ko=label):
