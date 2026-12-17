@@ -54,8 +54,43 @@ MOVED_SECTION_BUTTON_IDS = {
         "reducedMotionBtn",
         "prefsExportBtn",
         "prefsImportBtn",
+        "uiModeToggleBtn",
     ],
 }
+
+SIMPLE_MORE_TOOLS_IDS = [
+    "todayOverviewBtn",
+    "getStartedBtn",
+    "openCeoInboxBtn",
+    "pushToggle",
+    "installAppBtn",
+    "themeToggle",
+    "langToggle",
+    "uiModeToggleBtn",
+]
+
+ADV_ONLY_MORE_TOOLS_IDS = [
+    "activityFeedBtn",
+    "exportBriefingBtn",
+    "openOnboardingBtn",
+    "openSharedStatesBtn",
+    "toggleInstruments",
+    "toggleInspector",
+    "zenModeBtn",
+    "pause",
+    "quietHoursBtn",
+    "telephonyAppBtn",
+    "updateAppBtn",
+    "tokenButton",
+    "reducedMotionBtn",
+    "prefsExportBtn",
+    "prefsImportBtn",
+]
+
+ADV_ONLY_TOP_ACTION_IDS = [
+    "newPeer",
+    "cmdPaletteBtn",
+]
 
 ALL_MOVED_IDS = [bid for ids in MOVED_SECTION_BUTTON_IDS.values() for bid in ids]
 
@@ -285,9 +320,9 @@ class DashboardHeaderFocusTests(unittest.TestCase):
             with self.subTest(top_button_id=btn.get("id")):
                 self.assertTrue(btn.get("aria-label", "").strip(), f"Missing aria-label on #{btn.get('id')}")
 
-    def test_more_tools_menu_contains_all_22_grouped_buttons_with_aria_and_no_duplicates(self) -> None:
+    def test_more_tools_menu_contains_all_23_grouped_buttons_with_aria_and_no_duplicates(self) -> None:
         menu_ids = [b.get("id", "") for b in self.parsed.menu_buttons]
-        self.assertEqual(len(menu_ids), 22, f"Expected 22 moved buttons in #moreToolsMenu, got {len(menu_ids)}")
+        self.assertEqual(len(menu_ids), 23, f"Expected 23 moved buttons in #moreToolsMenu, got {len(menu_ids)}")
         self.assertEqual(menu_ids, ALL_MOVED_IDS)
 
         # Zero duplicate IDs inside .top-actions
@@ -404,6 +439,8 @@ class DashboardHeaderFocusTests(unittest.TestCase):
             (':root[data-theme="light"] .more-tools-menu button[aria-pressed="true"]', "color", "background"),
             (".get-started-btn", "color", "background"),
             (':root[data-theme="light"] .get-started-btn', "color", "background"),
+            (".simple-pending-pill", "color", "background"),
+            (':root[data-theme="light"] .simple-pending-pill', "color", "background"),
         ]
         for sel, fg_p, bg_p in contrast_pairs:
             with self.subTest(selector=sel):
@@ -436,6 +473,198 @@ class DashboardHeaderFocusTests(unittest.TestCase):
                 )
                 ratio = _contrast(fg, bg)
                 self.assertGreaterEqual(ratio, 4.5, f"{theme} .kub-pop-card contrast {ratio:.2f}:1 < 4.5:1")
+
+    def test_progressive_disclosure_ui_mode_pill_and_collapsed_ledger(self) -> None:
+        # 1. Early boot script initializes peers_bridge.uiMode defaulting to 'simple' inside try/catch
+        scripts = _extract_scripts(self.html)
+        self.assertIn("peers_bridge.uiMode", scripts[0])
+        self.assertIn("dataset.uiMode", scripts[0])
+        self.assertIn("html[data-ui-mode=\"simple\"] .ui-adv-only{display:none!important}", self.html)
+
+        # 2. Top bar .ui-adv-only tagging: exact 2 operator buttons hidden in simple mode
+        top_adv = [b.get("id", "") for b in self.parsed.top_bar_buttons if "ui-adv-only" in b.get("class", "").split()]
+        self.assertEqual(top_adv, ADV_ONLY_TOP_ACTION_IDS)
+
+        # 3. #moreToolsMenu .ui-adv-only tagging: exact 15 operator + 8 simple = 23 total
+        menu_adv = [b.get("id", "") for b in self.parsed.menu_buttons if "ui-adv-only" in b.get("class", "").split()]
+        menu_simple = [b.get("id", "") for b in self.parsed.menu_buttons if "ui-adv-only" not in b.get("class", "").split()]
+        self.assertEqual(len(menu_adv), 15)
+        self.assertEqual(menu_adv, ADV_ONLY_MORE_TOOLS_IDS)
+        self.assertEqual(len(menu_simple), 8)
+        self.assertEqual(menu_simple, SIMPLE_MORE_TOOLS_IDS)
+        self.assertRegex(
+            self.html,
+            r'<div class="mtm-section ui-adv-only">\s*<div id="mtmTitleView"',
+            "mtmTitleView section wrapper must carry .ui-adv-only so empty section hides in simple mode",
+        )
+
+        # 4. #uiModeToggleBtn contracts: outside MORE_TOOLS_AUTOCLOSE_IDS, aria-pressed="false", valid KUB_ICONS key
+        autoclose_m = re.search(r"const MORE_TOOLS_AUTOCLOSE_IDS = new Set\(\[([\s\S]*?)\]\);", self.html)
+        self.assertIsNotNone(autoclose_m)
+        assert autoclose_m is not None
+        self.assertNotIn("uiModeToggleBtn", autoclose_m.group(1))
+        ui_btn = next(b for b in self.parsed.menu_buttons if b.get("id") == "uiModeToggleBtn")
+        self.assertEqual(ui_btn.get("aria-pressed"), "false")
+        self.assertNotIn('data-kub-ico="sliders"', self.html)
+        self.assertIn('id="uiModeToggleBtn"', self.html)
+        self.assertRegex(
+            self.html,
+            r'id="uiModeToggleBtn"[^>]*><span class="kub-ico-slot" data-kub-ico="swap"[^>]*></span><span id="uiModeToggleLabel" class="btn-lbl kub-lbl">',
+        )
+
+        # 5. Command Palette toggle action wired
+        self.assertIn("id: 'act:toggle-ui-mode'", self.html)
+        self.assertIn("t('심플/고급 모드 전환', 'Toggle Simple / Advanced UI')", self.html)
+
+        # 6. #simplePendingPill strictly OUTSIDE .top-actions, inside .topline, hidden by default
+        self.assertNotIn("simplePendingPill", self.parsed.all_header_ids)
+        topline_start = self.html.index('<div class="topline">')
+        top_actions_start = self.html.index('<div class="group top-actions">', topline_start)
+        before_actions = self.html[topline_start:top_actions_start]
+        self.assertIn('id="simplePendingPill"', before_actions)
+        self.assertRegex(before_actions, r'<button[^>]*id="simplePendingPill"[^>]*\bhidden\b')
+        self.assertIn('data-kub-ico="inbox"', before_actions)
+
+        # 7. Node behavioral check: localStorage throwing fallback, uiMode toggle, pending pill, collapsed ledger default
+        node = shutil.which("node")
+        if node is None:
+            self.skipTest("node is required for uiMode behavioral tests")
+
+        block_start = self.html.index("// --- Web Progressive Disclosure:")
+        block_end = self.html.index("// --- HubBot UI helpers (start) ---", block_start)
+        ui_mode_src = self.html[block_start:block_end]
+
+        ledger_start = self.html.index("function getSchedLedgerState()")
+        ledger_end = self.html.index("function renderSchedLedgerStrip()", ledger_start)
+        ledger_src = self.html[ledger_start:ledger_end]
+
+        js = (
+            r"""
+let lang = 'ko';
+const t = (ko, en) => (lang === 'ko' ? ko : en);
+const byId = {};
+function makeEl(id) {
+ const attrs = {};
+ const children = [];
+ return {
+  id,
+  hidden: false,
+  dataset: {},
+  title: '',
+  textContent: '',
+  attrs,
+  children,
+  setAttribute(k, v) { attrs[k] = String(v); },
+  getAttribute(k) { return k in attrs ? attrs[k] : null; },
+  addEventListener() {},
+  querySelector(sel) {
+   if (sel === '.kub-lbl') return children.find(c => c.cls === 'kub-lbl') || null;
+   return null;
+  },
+ };
+}
+const uiBtn = makeEl('uiModeToggleBtn');
+const uiSlot = { cls: 'kub-ico-slot', svg: true };
+const uiLbl = { cls: 'kub-lbl', textContent: '고급 도구: 끔' };
+uiBtn.children.push(uiSlot, uiLbl);
+byId.uiModeToggleBtn = uiBtn;
+
+const pill = makeEl('simplePendingPill');
+pill.hidden = true;
+const pillLbl = makeEl('simplePendingPillLabel');
+const pillShort = makeEl('simplePendingPillShort');
+byId.simplePendingPill = pill;
+byId.simplePendingPillLabel = pillLbl;
+byId.simplePendingPillShort = pillShort;
+
+const $ = id => byId[id] || null;
+const document = { documentElement: { dataset: {} } };
+let storageThrows = true;
+const store = {};
+const localStorage = {
+ getItem(k) { if (storageThrows) throw new Error('blocked'); return k in store ? store[k] : null; },
+ setItem(k, v) { if (storageThrows) throw new Error('blocked'); store[k] = String(v); },
+};
+let schedLedgerState;
+"""
+            + "\n"
+            + ui_mode_src
+            + "\n"
+            + ledger_src
+            + r"""
+const fallbackMode = getUiMode();
+const fallbackLedger = schedLedgerExpanded();
+
+storageThrows = false;
+setUiMode('simple', true);
+syncSimplePendingPill(0);
+const simpleZeroHidden = pill.hidden;
+syncSimplePendingPill(3);
+const simpleThreeHidden = pill.hidden;
+const simpleKoLbl = uiLbl.textContent;
+const simpleLedger = schedLedgerExpanded();
+
+setUiMode('advanced', true);
+const advThreeHidden = pill.hidden;
+const advPressed = uiBtn.getAttribute('aria-pressed');
+const advKoLbl = uiLbl.textContent;
+const advLedger = schedLedgerExpanded();
+
+lang = 'en';
+syncUiModeUi();
+const advEnLbl = uiLbl.textContent;
+setUiMode('simple', true);
+syncSimplePendingPill(2);
+const simpleEnLbl = uiLbl.textContent;
+const simpleEnPill = pillLbl.textContent;
+
+store.schedLedgerExpanded = '1';
+const explicitExpandedInSimple = schedLedgerExpanded();
+
+console.log(JSON.stringify({
+ fallbackMode,
+ fallbackLedger,
+ simpleZeroHidden,
+ simpleThreeHidden,
+ simpleKoLbl,
+ simpleLedger,
+ advThreeHidden,
+ advPressed,
+ advKoLbl,
+ advLedger,
+ advEnLbl,
+ simpleEnLbl,
+ simpleEnPill,
+ explicitExpandedInSimple,
+ slotIntact: uiBtn.children[0] === uiSlot,
+}));
+"""
+        )
+        with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True) as fh:
+            fh.write(js)
+            fh.flush()
+            proc = subprocess.run([node, fh.name], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"Node uiMode test failed:\n{proc.stderr}")
+        import json as _json
+        res = _json.loads(proc.stdout)
+        self.assertEqual(res["fallbackMode"], "simple")
+        self.assertFalse(res["fallbackLedger"])
+        self.assertTrue(res["simpleZeroHidden"])
+        self.assertFalse(res["simpleThreeHidden"])
+        self.assertEqual(res["simpleKoLbl"], "고급 도구: 끔")
+        self.assertFalse(res["simpleLedger"])
+        self.assertTrue(res["advThreeHidden"])
+        self.assertEqual(res["advPressed"], "true")
+        self.assertEqual(res["advKoLbl"], "고급 도구: 켬")
+        self.assertTrue(res["advLedger"])
+        self.assertEqual(res["advEnLbl"], "Advanced tools: On")
+        self.assertNotRegex(res["advEnLbl"], r"[가-힣]")
+        self.assertEqual(res["simpleEnLbl"], "Advanced tools: Off")
+        self.assertNotRegex(res["simpleEnLbl"], r"[가-힣]")
+        self.assertEqual(res["simpleEnPill"], "2 pending")
+        self.assertNotRegex(res["simpleEnPill"], r"[가-힣]")
+        self.assertTrue(res["explicitExpandedInSimple"])
+        self.assertTrue(res["slotIntact"])
 
     def test_css_var_resolver_handles_recursion_fallbacks_and_fails_loudly(self) -> None:
         sample_css = (
