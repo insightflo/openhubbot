@@ -17150,6 +17150,134 @@ function handleAckMessages(body: Record<string, unknown>): { ok: true; acked: nu
 }
 
 function handleClearUnanswered(body: Record<string, unknown>): Response {
+  let scope = "";
+  if (body.scope !== undefined && body.scope !== null) {
+    if (typeof body.scope !== "string") {
+      throw new RequestValidationError("scope must be a string");
+    }
+    scope = body.scope.trim();
+    if (scope && scope !== "respond" && scope !== "all_respond") {
+      throw new RequestValidationError("scope must be 'respond' or 'all_respond'");
+    }
+  }
+
+  if (scope === "respond" || scope === "all_respond") {
+    let viewerId = "";
+    if (body.viewer_id !== undefined && body.viewer_id !== null) {
+      if (typeof body.viewer_id !== "string") {
+        throw new RequestValidationError("viewer_id must be a string");
+      }
+      viewerId = body.viewer_id.trim();
+    }
+
+    let fromPeerId = "";
+    if (body.from_peer_id !== undefined && body.from_peer_id !== null) {
+      if (typeof body.from_peer_id !== "string") {
+        throw new RequestValidationError("from_peer_id must be a string");
+      }
+      const rawFromPeerId = body.from_peer_id.trim();
+      if (rawFromPeerId) {
+        const resolved = resolvePeer(rawFromPeerId) ?? getPeer(rawFromPeerId);
+        fromPeerId = resolved?.id ?? rawFromPeerId;
+      }
+    }
+
+    const roomId = normalizeRoomId(body.room_id);
+    if (scope === "respond" && !roomId && !fromPeerId) {
+      return Response.json({ ok: false, error: "scope_required" }, { status: 400 });
+    }
+
+    const humanIds = viewerId
+      ? [viewerId]
+      : (db.query("SELECT id FROM peers WHERE LOWER(COALESCE(role, '')) = 'human' ORDER BY id").all() as Array<{ id: string }>).map((row) => row.id);
+    const now = new Date().toISOString();
+    if (humanIds.length === 0) {
+      return Response.json({ ok: true, cleared: 0, cleared_at: now });
+    }
+
+    const pendingMessageIds: number[] = [];
+    const pendingSeen = new Set<number>();
+    const pendingMessageRows = db.query(
+      "SELECT source_message_id, relay_message_id FROM human_approvals WHERE status = 'pending'",
+    ).all() as Array<{ source_message_id: number | null; relay_message_id: number | null }>;
+    for (const row of pendingMessageRows) {
+      if (Number.isInteger(row.source_message_id)) {
+        const mid = Number(row.source_message_id);
+        if (!pendingSeen.has(mid)) {
+          pendingSeen.add(mid);
+          pendingMessageIds.push(mid);
+        }
+      }
+      if (Number.isInteger(row.relay_message_id)) {
+        const mid = Number(row.relay_message_id);
+        if (!pendingSeen.has(mid)) {
+          pendingSeen.add(mid);
+          pendingMessageIds.push(mid);
+        }
+      }
+    }
+
+    const whereParts: string[] = [
+      `to_id IN (${humanIds.map(() => "?").join(", ")})`,
+      "from_id != to_id",
+      "replied_at IS NULL",
+      "unanswered_cleared_at IS NULL",
+    ];
+    const params: (string | number)[] = [...humanIds];
+
+    if (pendingMessageIds.length > 0) {
+      whereParts.push(`id NOT IN (${pendingMessageIds.map(() => "?").join(", ")})`);
+      params.push(...pendingMessageIds);
+    }
+
+    if (scope === "respond") {
+      if (roomId.startsWith("direct:")) {
+        const rawDirectId = roomId.slice("direct:".length).trim();
+        const resolvedDirect = rawDirectId ? (resolvePeer(rawDirectId) ?? getPeer(rawDirectId)) : null;
+        const directBotId = resolvedDirect?.id ?? rawDirectId;
+        if (directBotId) {
+          const canonicalDirectRoom = `direct:${directBotId}`;
+          if (canonicalDirectRoom !== roomId) {
+            whereParts.push(
+              "(COALESCE(room_id, '') = ? OR COALESCE(room_id, '') = ? OR (from_id = ? AND COALESCE(room_id, '') = ''))",
+            );
+            params.push(roomId, canonicalDirectRoom, directBotId);
+          } else {
+            whereParts.push("(COALESCE(room_id, '') = ? OR (from_id = ? AND COALESCE(room_id, '') = ''))");
+            params.push(roomId, directBotId);
+          }
+        } else {
+          whereParts.push("COALESCE(room_id, '') = ?");
+          params.push(roomId);
+        }
+        if (fromPeerId) {
+          whereParts.push("from_id = ?");
+          params.push(fromPeerId);
+        }
+      } else if (roomId) {
+        whereParts.push("COALESCE(room_id, '') = ?");
+        params.push(roomId);
+        if (fromPeerId) {
+          whereParts.push("from_id = ?");
+          params.push(fromPeerId);
+        }
+      } else if (fromPeerId) {
+        whereParts.push("from_id = ? AND COALESCE(room_id, '') = ''");
+        params.push(fromPeerId);
+      }
+    }
+
+    const res = db.run(
+      `UPDATE messages SET unanswered_cleared_at = ? WHERE ${whereParts.join(" AND ")}`,
+      [now, ...params],
+    );
+    const cleared = Number(res.changes) || 0;
+    if (cleared > 0) {
+      broadcastSnapshot();
+    }
+    return Response.json({ ok: true, cleared, cleared_at: now });
+  }
+
   const ids: number[] = [];
   if (body.ids !== undefined && body.ids !== null) {
     if (!Array.isArray(body.ids)) {

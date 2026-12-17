@@ -254,7 +254,7 @@ class LiveCeoInboxTestCase(unittest.TestCase):
             if row.get("text") == text
             and row.get("from_id") == (from_id or self.ids["bot_a"])
             and row.get("to_id") == (to_id or self.ids["human"])
-            and row.get("room_id") == room_id
+            and (row.get("room_id") or "") == room_id
         ]
         self.assertTrue(matches, payload)
         return max(matches)
@@ -512,6 +512,103 @@ class CeoInboxApiTests(LiveCeoInboxTestCase):
                 self.assertEqual(status, 404)
                 self.assertFalse(payload["ok"])
                 self.assertEqual(payload.get("error"), "not_found")
+
+    def _msg_cleared_at(self, msg_id: int) -> str | None:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            row = conn.execute("SELECT unanswered_cleared_at FROM messages WHERE id = ?", (msg_id,)).fetchone()
+            return row[0] if row else None
+        finally:
+            conn.close()
+
+    def test_clear_unanswered_scope_respond_direct_pending_and_outbound_preservation(self) -> None:
+        direct_room = f"direct:{self.ids['bot_a']}"
+        legacy_dm_id = self._send_message("legacy direct msg", room_id="", from_id=self.ids["bot_a"], to_id=self.ids["human"])
+        explicit_dm_id = self._send_message("explicit direct msg", room_id=direct_room, from_id=self.ids["bot_a"], to_id=self.ids["human"])
+        other_room_id = self._send_message("other room msg", room_id="grp:other", from_id=self.ids["bot_b"], to_id=self.ids["human"])
+        outbound_id = self._send_message("human waiting on bot", room_id=direct_room, from_id=self.ids["human"], to_id=self.ids["bot_a"])
+        pending_src_id = self._send_message("pending approval source", room_id=direct_room, from_id=self.ids["bot_a"], to_id=self.ids["human"])
+        approval = self._create_approval(
+            "preserve pending approval",
+            target=self.ids["human"],
+            room=direct_room,
+            source_message_id=pending_src_id,
+        )
+
+        # Missing room_id and from_peer_id returns 400
+        status, err_payload = self._req("POST", "/api/messages/clear-unanswered", {"scope": "respond"})
+        self.assertEqual(status, 400)
+        self.assertEqual(err_payload.get("error"), "scope_required")
+
+        # Clear only direct:<bot_a> respond items for human
+        _, res = self._req(
+            "POST",
+            "/api/messages/clear-unanswered",
+            {"scope": "respond", "room_id": direct_room, "viewer_id": self.ids["human"]},
+            expected=200,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cleared"], 2)
+        self.assertTrue(res.get("cleared_at"))
+
+        # Legacy empty-room DM and explicit direct DM are cleared
+        self.assertIsNotNone(self._msg_cleared_at(legacy_dm_id))
+        self.assertIsNotNone(self._msg_cleared_at(explicit_dm_id))
+        # Other room, outbound human->bot, and pending approval messages are preserved!
+        self.assertIsNone(self._msg_cleared_at(other_room_id))
+        self.assertIsNone(self._msg_cleared_at(outbound_id))
+        self.assertIsNone(self._msg_cleared_at(pending_src_id))
+        if approval.get("relay_message_id"):
+            self.assertIsNone(self._msg_cleared_at(int(approval["relay_message_id"])))
+
+        inbox = self._inbox(f"?viewer_id={self.ids['human']}")
+        respond_peers = [row["peer_id"] for row in inbox["respond"]]
+        self.assertNotIn(self.ids["bot_a"], respond_peers)
+        self.assertIn(self.ids["bot_b"], respond_peers)
+        self.assertEqual(inbox["counts"]["decide"], 1)
+
+    def test_clear_unanswered_scope_all_respond_preserves_outbound_pending_and_other_viewers(self) -> None:
+        m1 = self._send_message("dm for human1", room_id="", from_id=self.ids["bot_a"], to_id=self.ids["human"])
+        m2 = self._send_message("grp for human1", room_id="grp:r1", from_id=self.ids["bot_b"], to_id=self.ids["human"])
+        other_viewer_msg = self._send_message("grp for human2", room_id="grp:r2", from_id=self.ids["bot_a"], to_id=self.ids["human2"])
+        outbound_id = self._send_message("outbound human1 to bot_a", room_id="grp:r1", from_id=self.ids["human"], to_id=self.ids["bot_a"])
+        pending_src_id = self._send_message("pending approval msg", room_id="grp:r1", from_id=self.ids["bot_a"], to_id=self.ids["human"])
+        approval = self._create_approval(
+            "pending in all_respond test",
+            target=self.ids["human"],
+            room="grp:r1",
+            source_message_id=pending_src_id,
+        )
+
+        _, res = self._req(
+            "POST",
+            "/api/messages/clear-unanswered",
+            {"scope": "all_respond", "viewer_id": self.ids["human"]},
+            expected=200,
+        )
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["cleared"], 2)
+
+        self.assertIsNotNone(self._msg_cleared_at(m1))
+        self.assertIsNotNone(self._msg_cleared_at(m2))
+        self.assertIsNone(self._msg_cleared_at(other_viewer_msg))
+        self.assertIsNone(self._msg_cleared_at(outbound_id))
+        self.assertIsNone(self._msg_cleared_at(pending_src_id))
+        if approval.get("relay_message_id"):
+            self.assertIsNone(self._msg_cleared_at(int(approval["relay_message_id"])))
+
+        inbox_h1 = self._inbox(f"?viewer_id={self.ids['human']}")
+        self.assertEqual(inbox_h1["counts"]["respond"], 0)
+        inbox_h2 = self._inbox(f"?viewer_id={self.ids['human2']}")
+        self.assertEqual(inbox_h2["counts"]["respond"], 1)
+
+        _, res_again = self._req(
+            "POST",
+            "/api/messages/clear-unanswered",
+            {"scope": "all_respond", "viewer_id": self.ids["human"]},
+            expected=200,
+        )
+        self.assertEqual(res_again["cleared"], 0)
 
 
 class CeoInboxDashboardStaticTests(unittest.TestCase):
@@ -1315,6 +1412,244 @@ console.log(JSON.stringify(results));
         for match in delete_calls:
             cleanup_window = self.html[match.start() : match.start() + 400]
             self.assertIn("ceoInboxPinnedTask", cleanup_window)
+
+    def test_clear_all_respond_button_and_open_messenger_room_auto_clear(self) -> None:
+        self.assertIn('id="ceoInboxClearAllRespondBtn"', self.html)
+        self.assertIn("ceo-inbox-respond-row", self.html)
+        self.assertIn("ceo-inbox-respond-clear", self.html)
+        self.assertIn("t('모두 확인함', 'Clear all')", self.html)
+        self.assertIn("t('확인함', 'Dismiss')", self.html)
+
+        fns = [
+            _extract_function_source(self.html, name)
+            for name in (
+                "ceoInboxFmtTime",
+                "updateCeoInboxBadge",
+                "syncCeoInboxText",
+                "ceoInboxCounts",
+                "renderCeoInboxTabs",
+                "ceoInboxItemButton",
+                "ceoInboxApprovalDrafts",
+                "captureCeoInboxApprovalDrafts",
+                "restoreCeoInboxApprovalDrafts",
+                "renderCeoInboxItems",
+                "renderCeoInbox",
+                "clearCeoInboxRespondItem",
+                "clearAllCeoInboxRespond",
+                "initCeoInbox",
+                "openMessengerRoom",
+            )
+        ]
+        harness = "\n\n".join(
+            [
+                """
+class MiniNode {
+ constructor(tag, className = '', id = '') {
+  this.tagName = String(tag).toUpperCase();
+  this.className = className;
+  this.id = id;
+  this.textContent = '';
+  this.hidden = false;
+  this.disabled = false;
+  this.open = false;
+  this.attrs = {};
+  this.dataset = {};
+  this.childNodes = [];
+  this.listeners = {};
+  this.classList = {
+   add: (...cls) => {
+    const s = new Set(this.className.split(/\\s+/).filter(Boolean));
+    for (const c of cls) s.add(c);
+    this.className = [...s].join(' ');
+   },
+   remove: (...cls) => {
+    const s = new Set(this.className.split(/\\s+/).filter(Boolean));
+    for (const c of cls) s.delete(c);
+    this.className = [...s].join(' ');
+   },
+   contains: (c) => this.className.split(/\\s+/).includes(c),
+  };
+ }
+ setAttribute(k, v) { this.attrs[k] = String(v); }
+ getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+ append(...nodes) { for (const n of nodes) if (n) this.childNodes.push(n); }
+ replaceChildren(...nodes) { this.childNodes = []; this.append(...nodes); }
+ addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+ click() { for (const fn of this.listeners.click || []) fn({ preventDefault() {}, stopPropagation() {} }); }
+ querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+ querySelectorAll(sel) {
+  const cls = sel.startsWith('.') ? sel.slice(1) : null;
+  const out = [];
+  const walk = (node) => {
+   for (const child of node.childNodes || []) {
+    if (cls && child.className && child.className.split(/\\s+/).includes(cls)) out.push(child);
+    walk(child);
+   }
+  };
+  walk(this);
+  return out;
+ }
+ showModal() { this.open = true; }
+ focus() {}
+}
+const nodes = new Map();
+for (const id of [
+ 'ceoInboxDrawer', 'ceoInboxTitle', 'ceoInboxSub', 'ceoInboxClose',
+ 'ceoInboxRespondBar', 'ceoInboxClearAllRespondBtn', 'ceoInboxList',
+ 'ceoInboxEmpty', 'ceoInboxStatus', 'ceoInboxBadge', 'openCeoInboxBtn',
+ 'openCeoInboxLabel', 'ceoInboxCountDecide', 'ceoInboxCountUnblock',
+ 'ceoInboxCountRespond', 'ceoInboxCountActivity', 'messengerDialog', 'ktmInput'
+]) {
+ nodes.set(id, new MiniNode('div', '', id));
+}
+const $ = (id) => nodes.get(id) || null;
+const document = {
+ activeElement: null,
+ querySelector: () => null,
+ querySelectorAll: () => [],
+ addEventListener: () => {},
+};
+const el = (tag, cls, txt) => {
+ const n = new MiniNode(tag, cls || '');
+ if (txt !== undefined && txt !== null) n.textContent = String(txt);
+ return n;
+};
+let lang = 'ko';
+const t = (ko, en) => (lang === 'en' ? en : ko);
+const text = (v) => (v == null ? '' : String(v));
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const ceoInboxState = { lane: 'decide', data: null, loading: false, open: false, refreshTimer: null, refreshInFlight: null };
+const ceoInboxViewerId = () => 'human1';
+const apiCalls = [];
+const toasts = [];
+let refreshCount = 0;
+async function api(path, opts = {}) {
+ apiCalls.push({ path, method: opts.method || 'GET', body: opts.body ? JSON.parse(opts.body) : null });
+ return { ok: true, cleared: 2 };
+}
+function showToast(msg, kind = 'ok') { toasts.push({ msg, kind }); }
+async function refreshCeoInbox() { refreshCount += 1; }
+function scheduleCeoInboxRefresh() {}
+function openCeoInboxRespond() {}
+function renderApprovalCard() { return new MiniNode('div', 'kt-approval-card'); }
+// Minimal stubs for openMessengerRoom
+let activeRoomId = 'all';
+let ktmRoomOpenNonce = 0;
+let ktmUnansweredJumpState = {};
+let ktmUnansweredAutoJumpedNonce = 0;
+let messengerGeom = null;
+const HUBBOT_ROOM_ID = 'direct:hubbot';
+const closePairPopover = () => {};
+const closeHostPopover = () => {};
+const clearRoomUnreadDivider = () => {};
+const syncRoomDraftOnSwitch = () => {};
+const hideGroupEditor = () => {};
+const closeMentionMenu = () => {};
+const clearKtmReply = () => {};
+const isMobileViewport = () => false;
+const renderMessenger = () => {};
+const maybeSeedHubBotWelcome = async () => {};
+const roomConfig = () => ({ type: 'direct' });
+""",
+                *fns,
+                """
+initCeoInbox();
+ceoInboxState.data = {
+ counts: { decide: 0, unblock: 0, respond: 2, activity: 0, total_action: 2 },
+ decide: [],
+ unblock: [],
+ respond: [
+  { key: 'respond:botA:', peer_id: 'botA', peer_alias: 'Bot A', room_id: '', count: 2, oldest_sent_at: '2026-01-01T00:00:00Z', preview: 'hello from botA' },
+  { key: 'respond:botB:grp:team', peer_id: 'botB', peer_alias: 'Bot B', room_id: 'grp:team', count: 1, oldest_sent_at: '2026-01-01T00:01:00Z', preview: 'hello from botB' },
+ ],
+ activity: [],
+};
+renderCeoInbox();
+const hiddenInDecide = $('ceoInboxClearAllRespondBtn').hidden;
+
+ceoInboxState.lane = 'respond';
+renderCeoInbox();
+const shownInRespond = !$('ceoInboxClearAllRespondBtn').hidden;
+const koClearAllText = $('ceoInboxClearAllRespondBtn').textContent;
+const rows = $('ceoInboxList').querySelectorAll('.ceo-inbox-respond-row');
+const firstRowChildren = rows[0].childNodes.map(n => n.className);
+const firstRowClearTextKo = rows[0].querySelector('.ceo-inbox-respond-clear').textContent;
+
+// Click per-item dismiss on botA (room_id="")
+rows[0].querySelector('.ceo-inbox-respond-clear').click();
+await new Promise(r => setTimeout(r, 10));
+
+// Click Clear All button
+$('ceoInboxClearAllRespondBtn').click();
+await new Promise(r => setTimeout(r, 10));
+
+// Auto-clear on openMessengerRoom for matching direct:botA (normalizes room_id="")
+openMessengerRoom('direct:botA');
+await new Promise(r => setTimeout(r, 10));
+
+// Zero API calls for room with no respond items
+const callsBeforeUnmatched = apiCalls.length;
+openMessengerRoom('grp:no-respond');
+await new Promise(r => setTimeout(r, 10));
+const callsAfterUnmatched = apiCalls.length;
+
+// Switch to EN and verify zero Hangul
+lang = 'en';
+renderCeoInbox();
+const enClearAllText = $('ceoInboxClearAllRespondBtn').textContent;
+const enClearItemText = $('ceoInboxList').querySelector('.ceo-inbox-respond-clear').textContent;
+
+// Empty respond hides Clear All button
+ceoInboxState.data.respond = [];
+renderCeoInbox();
+const hiddenWhenEmpty = $('ceoInboxClearAllRespondBtn').hidden;
+
+console.log(JSON.stringify({
+ hiddenInDecide,
+ shownInRespond,
+ koClearAllText,
+ enClearAllText,
+ firstRowChildren,
+ firstRowClearTextKo,
+ enClearItemText,
+ hiddenWhenEmpty,
+ apiCalls,
+ callsBeforeUnmatched,
+ callsAfterUnmatched,
+ refreshCount,
+ toasts,
+}));
+""",
+            ]
+        )
+        result = _run_bun_json(harness)
+        self.assertTrue(result["hiddenInDecide"])
+        self.assertTrue(result["shownInRespond"])
+        self.assertEqual(result["koClearAllText"], "모두 확인함")
+        self.assertEqual(result["enClearAllText"], "Clear all")
+        self.assertEqual(result["firstRowChildren"], ["ceo-inbox-item", "ceo-inbox-respond-clear"])
+        self.assertEqual(result["firstRowClearTextKo"], "확인함")
+        self.assertEqual(result["enClearItemText"], "Dismiss")
+        self.assertNotRegex(result["enClearAllText"], r"[가-힣]")
+        self.assertNotRegex(result["enClearItemText"], r"[가-힣]")
+        self.assertTrue(result["hiddenWhenEmpty"])
+        self.assertEqual(result["callsBeforeUnmatched"], result["callsAfterUnmatched"])
+        self.assertGreaterEqual(result["refreshCount"], 3)
+        self.assertEqual(len(result["toasts"]), 1)
+
+        bodies = [call["body"] for call in result["apiCalls"]]
+        self.assertEqual(
+            bodies[0],
+            {"scope": "respond", "room_id": "direct:botA", "from_peer_id": "botA", "viewer_id": "human1"},
+        )
+        self.assertEqual(
+            bodies[1],
+            {"scope": "all_respond", "viewer_id": "human1"},
+        )
+        self.assertEqual(
+            bodies[2],
+            {"scope": "respond", "room_id": "direct:botA", "viewer_id": "human1"},
+        )
 
 
 if __name__ == "__main__":
