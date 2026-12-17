@@ -760,6 +760,30 @@ export interface HubBotSnapshotInput {
   } | null;
 }
 
+/**
+ * The triage instruction handed to the LLM on a background tick. Deliberately
+ * blunt about the `[SILENT]` default and about never echoing mechanical text:
+ * silence is the expected answer for anything the operator already knows.
+ */
+export function buildHubBotBackgroundWatchdogPrompt(
+  signals: Array<{ key: string; line: string }>,
+  briefingSummary?: string,
+): string {
+  const summary = (briefingSummary ?? "").trim();
+  return [
+    "[백그라운드 허브 모니터링 신호]",
+    ...signals.map((signal) => signal.line),
+    ...(summary ? ["", `브리핑 요약: ${summary}`] : []),
+    "",
+    "지금은 운영자의 채팅 메시지가 아니라 백그라운드 점검입니다.",
+    "위 신호를 최근 대화 기록과 운영 규칙·기억에 비추어 판단하세요.",
+    "• 운영자가 이미 알고 있거나, 최근에 논의했거나, 우선순위가 낮거나, 맥락에서 벗어난 잡음이면 `[SILENT]` 한 줄만 답하세요.",
+    "• 정말로 새롭고 급하며 지금 바로 행동이 필요할 때만, 자연스러운 한국어 1~2문장으로 짧게 알리세요.",
+    "• 기계적 템플릿(예: \"🐝 확인이 필요한 항목 N건이에요.\"), 항목 나열, [선택지] 목록은 절대 쓰지 마세요.",
+    "• 도구를 호출하지 말고 텍스트로만 답하세요.",
+  ].join("\n");
+}
+
 export function buildHubBotSnapshot(input: HubBotSnapshotInput): Record<string, unknown> {
   const autonomous = input.mode === "autonomous";
   const defaultDetail = autonomous ? "AI 자율 운영 대기 중" : "기본 운영 모드 (API/구독 연결 가능)";
