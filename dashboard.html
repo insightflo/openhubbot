@@ -3319,6 +3319,13 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ceo-inbox-empty{margin:28px 10px;padding:24px 14px;border:1px dashed var(--border);border-radius:14px;color:var(--muted);text-align:center;line-height:1.5}
 .ceo-inbox-status{padding:8px 14px;border-top:1px solid var(--border);min-height:32px;font-size:11.5px;color:var(--muted);background:var(--chrome-bg)}
 .ceo-inbox-drawer .kt-approval-card{margin:0}
+.ceo-inbox-respond-bar{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:8px;padding:8px 12px;border-bottom:1px solid var(--border);background:var(--panel-2);min-width:0}
+.ceo-inbox-clear-all-btn{min-height:32px;min-width:0;padding:5px 11px;border-radius:8px;border:1px solid var(--border);background:var(--btn-bg);color:var(--text);font-size:11.5px;font-weight:700;line-height:1.2;transition:transform .14s ease-out,opacity .14s ease-out}
+.ceo-inbox-clear-all-btn:hover{border-color:var(--accent);background:var(--card-selected-bg);color:var(--text)}
+.ceo-inbox-respond-row{display:flex;align-items:stretch;flex-wrap:wrap;gap:6px;min-width:0}
+.ceo-inbox-respond-row .ceo-inbox-item{flex:1 1 200px;min-width:0}
+.ceo-inbox-respond-clear{flex:0 0 auto;align-self:center;min-height:32px;min-width:0;padding:6px 10px;border-radius:9px;border:1px solid var(--border);background:var(--btn-bg);color:var(--text);font-size:11px;font-weight:700;line-height:1.2;white-space:nowrap;transition:transform .14s ease-out,opacity .14s ease-out}
+.ceo-inbox-respond-clear:hover{border-color:var(--accent);background:var(--card-selected-bg);color:var(--text)}
 .shared-states-drawer{position:fixed;top:0;right:0;bottom:0;z-index:calc(var(--z-drawer) + 3);width:min(480px,100vw);display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--border);box-shadow:-22px 0 58px rgba(0,0,0,.42);color:var(--text);transform:translateX(103%);opacity:0;pointer-events:none;transition:transform .18s ease,opacity .18s ease;padding-bottom:calc(10px + env(safe-area-inset-bottom, 0px));overflow:hidden}
 .shared-states-drawer.is-open{transform:translateX(0);opacity:1;pointer-events:auto}
 .shared-states-filters{display:flex;flex-wrap:wrap;gap:6px;padding:10px 12px;border-bottom:1px solid var(--border);background:var(--panel-2)}
@@ -5626,6 +5633,9 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
   <button type="button" id="ceoInboxTabUnblock" class="ceo-inbox-tab" data-lane="unblock" role="tab" aria-selected="false"><span class="ceo-inbox-tab-label"></span><span id="ceoInboxCountUnblock" class="ceo-inbox-tab-count">0</span></button>
   <button type="button" id="ceoInboxTabRespond" class="ceo-inbox-tab" data-lane="respond" role="tab" aria-selected="false"><span class="ceo-inbox-tab-label"></span><span id="ceoInboxCountRespond" class="ceo-inbox-tab-count">0</span></button>
   <button type="button" id="ceoInboxTabActivity" class="ceo-inbox-tab" data-lane="activity" role="tab" aria-selected="false"><span class="ceo-inbox-tab-label"></span><span id="ceoInboxCountActivity" class="ceo-inbox-tab-count">0</span></button>
+ </div>
+ <div id="ceoInboxRespondBar" class="ceo-inbox-respond-bar" hidden>
+  <button type="button" id="ceoInboxClearAllRespondBtn" class="ceo-inbox-clear-all-btn" hidden></button>
  </div>
  <div id="ceoInboxList" class="ceo-inbox-list"></div>
  <div id="ceoInboxEmpty" class="ceo-inbox-empty" hidden></div>
@@ -15904,6 +15914,7 @@ function applyStaticLang() {
  setTxt('#openCeoInboxLabel', '인박스', 'Inbox');
  setAria('openCeoInboxBtn', '인박스 열기', 'Open Inbox');
  setTitle('openCeoInboxBtn', '인박스 열기', 'Open Inbox');
+ setTxt('#ceoInboxClearAllRespondBtn', '모두 확인함', 'Clear all');
  setTxt('#openSharedStatesLabel', '공유 진척·결정', 'Shared State');
  setAria('openSharedStatesBtn', '공유 진척·결정 열기', 'Open Shared State');
  setTitle('openSharedStatesBtn', '공유 진척·결정 열기', 'Open Shared State');
@@ -18675,6 +18686,13 @@ function syncCeoInboxText() {
   close.setAttribute('aria-label', t('인박스 닫기', 'Close Inbox'));
   close.title = t('인박스 닫기', 'Close Inbox');
  }
+ const clearAllBtn = $('ceoInboxClearAllRespondBtn');
+ if (clearAllBtn) {
+  const clearAllLabel = t('모두 확인함', 'Clear all');
+  clearAllBtn.textContent = clearAllLabel;
+  clearAllBtn.setAttribute('aria-label', t('회신 항목 모두 확인함으로 표시', 'Mark all respond items as reviewed'));
+  clearAllBtn.title = clearAllLabel;
+ }
  const lanes = {
   decide: t('결정', 'Decide'),
   unblock: t('막힘', 'Unblock'),
@@ -18900,6 +18918,11 @@ function renderCeoInboxItems() {
  const data = ceoInboxState.data || {};
  const lane = ceoInboxState.lane;
  const items = Array.isArray(data[lane]) ? data[lane] : [];
+ const showRespondClearAll = lane === 'respond' && items.length > 0;
+ const respondBar = $('ceoInboxRespondBar');
+ if (respondBar) respondBar.hidden = !showRespondClearAll;
+ const clearAllBtn = $('ceoInboxClearAllRespondBtn');
+ if (clearAllBtn) clearAllBtn.hidden = !showRespondClearAll;
  if (empty) {
   empty.hidden = items.length > 0;
   empty.textContent = ceoInboxState.loading
@@ -18928,13 +18951,21 @@ function renderCeoInboxItems() {
    continue;
   }
   if (lane === 'respond') {
+   const row = el('div', 'ceo-inbox-respond-row');
    const btn = ceoInboxItemButton(item, t('회신', 'Respond'), [
     item.peer_alias || item.peer_id,
     num(item.count) > 1 ? t(num(item.count) + '건', num(item.count) + ' messages') : '',
     item.oldest_sent_at ? ceoInboxFmtTime(item.oldest_sent_at) : '',
    ], item.preview || '');
    btn.addEventListener('click', () => openCeoInboxRespond(item));
-   list.append(btn);
+   const clearBtn = el('button', 'ceo-inbox-respond-clear', t('확인함', 'Dismiss'));
+   clearBtn.type = 'button';
+   clearBtn.setAttribute('aria-label', t((item.peer_alias || item.peer_id || '') + ' 회신 항목 확인함으로 표시', 'Dismiss respond item from ' + (item.peer_alias || item.peer_id || '')));
+   clearBtn.addEventListener('click', () => {
+    if (typeof clearCeoInboxRespondItem === 'function') void clearCeoInboxRespondItem(item, clearBtn);
+   });
+   row.append(btn, clearBtn);
+   list.append(row);
    continue;
   }
   const kindLabel = item.kind === 'task' ? t('업무 완료', 'Task done') : t('승인 결과', 'Approval result');
@@ -19192,6 +19223,57 @@ function openCeoInboxDrawer() {
  if (btn) btn.setAttribute('aria-expanded', 'true');
  void refreshCeoInbox();
 }
+async function clearCeoInboxRespondItem(item, btn) {
+ if (!item || typeof api !== 'function') return;
+ const peerId = text(item.peer_id).trim();
+ const roomId = text(item.room_id).trim() || (peerId ? 'direct:' + peerId : '');
+ if (!roomId && !peerId) return;
+ if (btn) btn.disabled = true;
+ try {
+  const viewerId = typeof ceoInboxViewerId === 'function' ? ceoInboxViewerId() : '';
+  await api('/api/messages/clear-unanswered', {
+   method: 'POST',
+   body: JSON.stringify({
+    scope: 'respond',
+    room_id: roomId,
+    from_peer_id: peerId,
+    viewer_id: viewerId,
+   }),
+  });
+  if (typeof refreshCeoInbox === 'function') await refreshCeoInbox({ silent: true });
+ } catch {
+  if (typeof showToast === 'function') showToast(t('회신 항목을 정리하지 못했습니다.', 'Could not dismiss respond item.'), 'warn');
+ } finally {
+  if (btn) btn.disabled = false;
+ }
+}
+async function clearAllCeoInboxRespond(btn) {
+ if (typeof api !== 'function' || ceoInboxState.clearAllInFlight) return;
+ ceoInboxState.clearAllInFlight = true;
+ if (btn) btn.disabled = true;
+ try {
+  const viewerId = typeof ceoInboxViewerId === 'function' ? ceoInboxViewerId() : '';
+  const res = await api('/api/messages/clear-unanswered', {
+   method: 'POST',
+   body: JSON.stringify({
+    scope: 'all_respond',
+    viewer_id: viewerId,
+   }),
+  });
+  if (typeof refreshCeoInbox === 'function') await refreshCeoInbox({ silent: true });
+  if (typeof showToast === 'function') {
+   const cleared = num(res && res.cleared);
+   showToast(cleared > 0
+    ? t('회신 항목 ' + cleared + '건을 확인 처리했습니다.', 'Cleared ' + cleared + ' respond item(s).')
+    : t('확인 처리할 회신 항목이 없습니다.', 'No respond items to clear.'));
+  }
+ } catch {
+  if (typeof showToast === 'function') showToast(t('회신 항목을 정리하지 못했습니다.', 'Could not clear respond items.'), 'warn');
+ } finally {
+  ceoInboxState.clearAllInFlight = false;
+  if (btn) btn.disabled = false;
+ }
+}
 function initCeoInbox() {
  syncCeoInboxText();
  renderCeoInbox();
@@ -19202,6 +19284,10 @@ function initCeoInbox() {
  });
  const close = $('ceoInboxClose');
  if (close) close.addEventListener('click', () => closeCeoInboxDrawer());
+ const clearAllBtn = $('ceoInboxClearAllRespondBtn');
+ if (clearAllBtn) clearAllBtn.addEventListener('click', () => {
+  if (typeof clearAllCeoInboxRespond === 'function') void clearAllCeoInboxRespond(clearAllBtn);
+ });
  for (const tab of document.querySelectorAll('#ceoInboxTabs .ceo-inbox-tab')) {
   tab.addEventListener('click', () => {
    ceoInboxState.lane = tab.getAttribute('data-lane') || 'decide';
@@ -21580,6 +21666,29 @@ function openMessengerRoom(roomId, opts = {}) {
  if (messengerGeom) applyMessengerGeom(messengerGeom);
  else if (isMobileViewport()) applyMessengerGeom(null);
  renderMessenger(true);
+ if (typeof ceoInboxState !== 'undefined' && typeof api === 'function' && activeRoomId) {
+  const _respondItems = ceoInboxState && ceoInboxState.data && Array.isArray(ceoInboxState.data.respond) ? ceoInboxState.data.respond : [];
+  const _targetRoom = String(activeRoomId).trim();
+  const _hasRespond = _respondItems.some(item => item && (
+   String(item.room_id || '').trim() === _targetRoom
+   || (_targetRoom.startsWith('direct:') && !String(item.room_id || '').trim() && String(item.peer_id || '').trim() === _targetRoom.slice(7))
+  ));
+  if (_hasRespond) {
+   if (!(ceoInboxState.clearingRooms instanceof Set)) ceoInboxState.clearingRooms = new Set();
+   if (!ceoInboxState.clearingRooms.has(_targetRoom)) {
+    ceoInboxState.clearingRooms.add(_targetRoom);
+    const _viewerId = typeof ceoInboxViewerId === 'function' ? ceoInboxViewerId() : '';
+    void api('/api/messages/clear-unanswered', {
+     method: 'POST',
+     body: JSON.stringify({ scope: 'respond', room_id: _targetRoom, viewer_id: _viewerId }),
+    }).then(() => {
+     if (typeof refreshCeoInbox === 'function') return refreshCeoInbox({ silent: true });
+    }).catch(() => {}).finally(() => {
+     ceoInboxState.clearingRooms.delete(_targetRoom);
+    });
+   }
+  }
+ }
  if (activeRoomId === HUBBOT_ROOM_ID) void maybeSeedHubBotWelcome();
  if (typeof syncKtmComposerMeta === 'function') syncKtmComposerMeta();
  if (typeof renderKtmGoalBar === 'function') renderKtmGoalBar(activeRoomId);
