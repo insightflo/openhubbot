@@ -2484,6 +2484,226 @@ console.log(JSON.stringify({
             ["schedule:bot-a", "schedule:bot-b", "schedule:", "schedule:bot-c", "schedule:"],
         )
 
+    def test_agenda_upcoming_static_css_and_nested_helper_contracts(self) -> None:
+        css_start = self.html.index(":root{\n --sched-accent:")
+        css_end = self.html.index("</style>", css_start)
+        sched_css = self.html[css_start:css_end]
+        body_idx = sched_css.index(".schedule-body{")
+        agenda_idx = sched_css.index(".sched-agenda-view{")
+        upcoming_idx = sched_css.index(".sched-agenda-upcoming{")
+        self.assertGreater(agenda_idx, body_idx)
+        self.assertGreater(upcoming_idx, agenda_idx)
+        self.assertIn(".sched-agenda-upcoming-head{", sched_css)
+        self.assertIn(".sched-agenda-upcoming-range{", sched_css)
+
+        # appendUpcomingAgendaSection must be nested inside renderScheduleAgendaList (not column-0)
+        agenda_fn = _extract_top_level_function(self.html, "renderScheduleAgendaList")
+        self.assertIn(" function appendUpcomingAgendaSection(", agenda_fn)
+        self.assertNotIn("\nfunction appendUpcomingAgendaSection(", self.html)
+        self.assertIn("\nasync function loadUpcomingSchedules(", self.html)
+
+    def test_agenda_upcoming_section_rendering_dedup_filtering_empty_and_inspector(self) -> None:
+        lines = self.html.split("\n")
+        up_start = next(i for i, line in enumerate(lines) if line.startswith("async function loadUpcomingSchedules("))
+        up_end = up_start + 1
+        while up_end < len(lines) and lines[up_end] != "}":
+            up_end += 1
+        load_upcoming_src = "\n".join(lines[up_start : up_end + 1])
+
+        script = _build_bun_harness(
+            self.html,
+            load_upcoming_src
+            + "\n\n"
+            + r"""
+var scheduleOpen = true;
+var schedulePointerGesture = null;
+var scheduleRenderDeferred = false;
+var _scheduleStateStore = {
+  viewMode: 'agenda',
+  anchorDate: new Date('2026-12-17T01:00:00Z'), // 2026-12-17 KST => -1..+1 covers 12/16, 12/17, 12/18; windowEnd = 2026-12-19 00:00 KST = 2026-12-18T15:00:00Z
+  timezone: 'Asia/Seoul',
+  statusFilter: 'all',
+  botFilter: '',
+  themeFilter: '',
+  searchQuery: '',
+  activeBotsOnly: false,
+  selectedId: null,
+  inspectorOpen: false,
+  isComplete: true,
+  loadRequestGen: 1,
+  schedules: [
+    { id: 'p-1', bot_id: 'bot-a', theme: 'ops', title: 'Today primary', why: 'today check', scheduled_at: '2026-12-17T02:00:00Z', duration_min: 60, status: 'pending' },
+  ],
+  upcomingSchedules: [
+    // Duplicate id with primary -> must be deduplicated
+    { id: 'p-1', bot_id: 'bot-a', theme: 'ops', title: 'Duplicate primary', why: 'dup', scheduled_at: '2026-12-20T01:00:00Z', duration_min: 60, status: 'pending' },
+    // Inside primary -1..+1 window (12/18 23:00 KST = 12/18T14:00:00Z < 12/18T15:00:00Z) -> must be excluded
+    { id: 'u-early', bot_id: 'bot-a', theme: 'ops', title: 'Still inside window', why: 'early', scheduled_at: '2026-12-18T14:00:00Z', duration_min: 30, status: 'pending' },
+    // Done item -> excluded when statusFilter === 'all', included when statusFilter === 'done'
+    { id: 'u-done', bot_id: 'bot-a', theme: 'ops', title: 'Future done item', why: 'already finished', scheduled_at: '2026-12-21T01:00:00Z', duration_min: 30, status: 'done' },
+    // Out-of-order future items to test chronological sort & range badge (12/19 ~ 01/12 KST)
+    { id: 'u-late', bot_id: 'bot-b', theme: 'release', title: 'January milestone', why: 'ship v2', scheduled_at: '2027-01-12T01:30:00Z', duration_min: 60, status: 'hold' },
+    { id: 'u-first', bot_id: 'bot-a', theme: 'ops', title: 'Saturday deploy', why: 'weekend rollout', scheduled_at: '2026-12-19T00:00:00Z', duration_min: 45, status: 'pending' },
+  ],
+  bots: [
+    { id: 'bot-a', alias: '가온봇', status: 'online', online: true },
+    { id: 'bot-b', alias: '나래봇', status: 'busy', online: true },
+  ],
+};
+function getScheduleState() { return _scheduleStateStore; }
+function $(id) { return document.getElementById(id); }
+function cancelSchedulePointerGesture() {}
+function updateScheduleToolbarUi() {}
+function updateScheduleActiveBotsToggle() {}
+function openScheduleEditDialog() {}
+function openHubBotWithSchedulePrompt() {}
+function buildScheduleInspectorCallbacks() { return {}; }
+function writeWorkspaceRouteHash() {}
+const selectedItems = [];
+function openScheduleInspector(item) {
+  selectedItems.push(item.id);
+  _scheduleStateStore.selectedId = String(item.id);
+  _scheduleStateStore.inspectorOpen = true;
+  renderScheduleInspectorContent(item, _scheduleStateStore.bots, _scheduleStateStore.timezone, {});
+}
+
+const agenda = document.getElementById('schedAgendaView');
+const rail = document.getElementById('schedAgendaRail');
+
+// 1. Primary + Upcoming together: childNodes[0]=load-strip, childNodes[1]=day, last=upcoming
+renderScheduleView();
+const sec1 = agenda.querySelector('.sched-agenda-upcoming');
+const upCards1 = sec1 ? Array.from(sec1.querySelectorAll('.sched-agenda-card')) : [];
+const withPrimary = {
+  child0Class: agenda.childNodes[0] ? String(agenda.childNodes[0].className || '') : '',
+  child1Class: agenda.childNodes[1] ? String(agenda.childNodes[1].className || '') : '',
+  lastChildTag: agenda.lastChild ? agenda.lastChild.tagName.toLowerCase() : '',
+  lastChildClass: agenda.lastChild ? String(agenda.lastChild.className || '') : '',
+  headTitle: sec1 ? (sec1.querySelector('.sched-agenda-upcoming-title')?.textContent || '') : '',
+  headRange: sec1 ? (sec1.querySelector('.sched-agenda-upcoming-range')?.textContent || '') : '',
+  upcomingIds: upCards1.map(c => c.getAttribute('data-schedule-id')),
+  firstTimeText: upCards1[0] ? (upCards1[0].querySelector('.sched-agenda-time')?.textContent || '') : '',
+  secondTimeText: upCards1[1] ? (upCards1[1].querySelector('.sched-agenda-time')?.textContent || '') : '',
+  railBotACount: rail.querySelector('.sched-agenda-rail-row[data-bot-id="bot-a"] .sched-agenda-rail-count')?.textContent || '',
+  railBotBCount: rail.querySelector('.sched-agenda-rail-row[data-bot-id="bot-b"] .sched-agenda-rail-count')?.textContent || '',
+};
+
+// 2. Click upcoming card -> opens inspector via onSelect AND survives SSE re-render refresh
+upCards1[1].click();
+const inspectorTitleAfterClick = document.getElementById('schedInspTitle')?.textContent || '';
+_scheduleStateStore.upcomingSchedules = _scheduleStateStore.upcomingSchedules.map(item =>
+  item.id === 'u-late' ? { ...item, title: 'January milestone (SSE updated)' } : item
+);
+renderScheduleView();
+const inspectorTitleAfterSse = document.getElementById('schedInspTitle')?.textContent || '';
+
+// 3. Left rail click Bot B -> primary is empty (.sched-agenda-empty), upcoming renders cleanly right below it for Bot B only!
+rail.querySelector('.sched-agenda-rail-row[data-bot-id="bot-b"]').click();
+const secEmpty = agenda.querySelector('.sched-agenda-upcoming');
+const emptyWithUpcoming = {
+  child0Class: agenda.childNodes[0] ? String(agenda.childNodes[0].className || '') : '',
+  child1Class: agenda.childNodes[1] ? String(agenda.childNodes[1].className || '') : '',
+  upcomingIds: secEmpty ? Array.from(secEmpty.querySelectorAll('.sched-agenda-card')).map(c => c.getAttribute('data-schedule-id')) : [],
+  headRange: secEmpty ? (secEmpty.querySelector('.sched-agenda-upcoming-range')?.textContent || '') : '',
+};
+
+// 4. Filter status === 'done' -> includes done upcoming item
+_scheduleStateStore.botFilter = '';
+_scheduleStateStore.statusFilter = 'done';
+renderScheduleView();
+const doneUpcomingIds = Array.from(agenda.querySelectorAll('.sched-agenda-upcoming .sched-agenda-card')).map(c => c.getAttribute('data-schedule-id'));
+
+// 5. loadUpcomingSchedules: fetches 30-day window after win.to, discards stale gen, fails soft without touching isComplete
+_scheduleStateStore.statusFilter = 'all';
+const apiCalls = [];
+let apiImpl = async url => {
+  apiCalls.push(url);
+  return { ok: true, schedules: [{ id: 'u-fetched', bot_id: 'bot-a', theme: 'ops', title: 'Fetched upcoming', why: 'net', scheduled_at: '2026-12-22T02:00:00Z', duration_min: 60, status: 'pending' }] };
+};
+async function api(url) { return apiImpl(url); }
+await loadUpcomingSchedules({ from: '2026-12-15T15:00:00.000Z', to: '2026-12-18T15:00:00.000Z' }, 1);
+const afterFetchIds = Array.from(agenda.querySelectorAll('.sched-agenda-upcoming .sched-agenda-card')).map(c => c.getAttribute('data-schedule-id'));
+
+// Stale gen must be ignored
+let staleResolve;
+apiImpl = async url => {
+  apiCalls.push(url);
+  return new Promise(resolve => { staleResolve = resolve; });
+};
+const stalePromise = loadUpcomingSchedules({ from: '2026-12-15T15:00:00.000Z', to: '2026-12-18T15:00:00.000Z' }, 1);
+_scheduleStateStore.loadRequestGen = 2;
+staleResolve({ ok: true, schedules: [{ id: 'u-stale', bot_id: 'bot-a', theme: 'ops', title: 'Stale', why: 'stale', scheduled_at: '2026-12-23T02:00:00Z', duration_min: 60, status: 'pending' }] });
+await stalePromise;
+const afterStaleIds = _scheduleStateStore.upcomingSchedules.map(r => r.id);
+
+// Error must fail soft: clears upcomingSchedules, keeps isComplete=true, renders no upcoming section
+apiImpl = async url => {
+  apiCalls.push(url);
+  throw new Error('network boom');
+};
+await loadUpcomingSchedules({ from: '2026-12-15T15:00:00.000Z', to: '2026-12-18T15:00:00.000Z' }, 2);
+const afterError = {
+  isComplete: _scheduleStateStore.isComplete,
+  upcomingLen: _scheduleStateStore.upcomingSchedules.length,
+  hasSection: Boolean(agenda.querySelector('.sched-agenda-upcoming')),
+};
+
+console.log(JSON.stringify({
+  withPrimary,
+  selectedItems,
+  inspectorTitleAfterClick,
+  inspectorTitleAfterSse,
+  emptyWithUpcoming,
+  doneUpcomingIds,
+  apiCalls,
+  afterFetchIds,
+  afterStaleIds,
+  afterError,
+}));
+""",
+            extra_functions=("computeBotScheduleLoad", "renderScheduleView"),
+        )
+        res = _run_bun_json(script)
+
+        wp = res["withPrimary"]
+        self.assertEqual(wp["child0Class"], "sched-agenda-load-strip")
+        self.assertIn("sched-agenda-day", wp["child1Class"])
+        self.assertEqual(wp["lastChildTag"], "section")
+        self.assertEqual(wp["lastChildClass"], "sched-agenda-upcoming")
+        self.assertEqual(wp["headTitle"], "다가오는 예정 (2건)")
+        self.assertEqual(wp["headRange"], "12/19 ~ 01/12")
+        self.assertEqual(wp["upcomingIds"], ["u-first", "u-late"])
+        self.assertEqual(wp["firstTimeText"], "12/19 (토) 09:00")
+        self.assertEqual(wp["secondTimeText"], "01/12 (화) 10:30")
+        # Left rail counts stay scoped to primary -1..+1 window
+        self.assertEqual(wp["railBotACount"], "1")
+        self.assertEqual(wp["railBotBCount"], "0")
+
+        # Clicking upcoming card opens inspector and survives SSE re-render
+        self.assertEqual(res["selectedItems"], ["u-late"])
+        self.assertEqual(res["inspectorTitleAfterClick"], "January milestone")
+        self.assertEqual(res["inspectorTitleAfterSse"], "January milestone (SSE updated)")
+
+        # Empty primary (-1..+1) renders .sched-agenda-empty then .sched-agenda-upcoming
+        emp = res["emptyWithUpcoming"]
+        self.assertEqual(emp["child0Class"], "sched-agenda-empty")
+        self.assertEqual(emp["child1Class"], "sched-agenda-upcoming")
+        self.assertEqual(emp["upcomingIds"], ["u-late"])
+        self.assertEqual(emp["headRange"], "01/12")
+
+        # Done filter includes future done schedule
+        self.assertEqual(res["doneUpcomingIds"], ["u-done"])
+
+        # loadUpcomingSchedules query range, stale gen discard, fail-soft error handling
+        self.assertIn("from=2026-12-18T15%3A00%3A00.000Z", res["apiCalls"][0])
+        self.assertIn("to=2027-01-17T15%3A00%3A00.000Z", res["apiCalls"][0])
+        self.assertIn("limit=100", res["apiCalls"][0])
+        self.assertEqual(res["afterFetchIds"], ["u-fetched"])
+        self.assertEqual(res["afterStaleIds"], ["u-fetched"])
+        self.assertTrue(res["afterError"]["isComplete"])
+        self.assertEqual(res["afterError"]["upcomingLen"], 0)
+        self.assertFalse(res["afterError"]["hasSection"])
+
 
 if __name__ == "__main__":
     unittest.main()
