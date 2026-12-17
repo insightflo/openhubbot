@@ -239,16 +239,20 @@ class BotRoomsApiTests(unittest.TestCase):
         self.assertEqual(self._rooms_via("/api/rooms"), [])
         self.assertEqual(self._rooms_via("/rooms"), [])
 
+        # Bot-to-bot `direct:*` sends are canonicalized to `peer:<a>:<b>` by the
+        # routing guard (d4af95f), so seed the two hub↔bot discovery rooms as the
+        # dashboard: omit `from_id` entirely (POST /api/messages resolves non-empty
+        # from_id via resolvePeer, which would trip the guard). The hubbot row keeps
+        # its bot sender so the `direct:hubbot` exclusion below stays non-vacuous.
         for from_id, to_id, room_id, text in (
-            (bot_b, bot_a, f"direct:{bot_a}", "worker direct progress"),
-            (bot_a, bot_b, f"direct:{bot_b}", "other worker direct progress"),
+            (None, bot_a, f"direct:{bot_a}", "worker direct progress"),
+            (None, bot_b, f"direct:{bot_b}", "other worker direct progress"),
             (bot_a, "hubbot", "direct:hubbot", "hubbot operating dm"),
         ):
-            status, created = self._req(
-                "POST",
-                "/api/messages",
-                {"from_id": from_id, "to_id": to_id, "room_id": room_id, "text": text},
-            )
+            payload = {"to_id": to_id, "room_id": room_id, "text": text}
+            if from_id is not None:
+                payload["from_id"] = from_id
+            status, created = self._req("POST", "/api/messages", payload)
             self.assertEqual(status, 201, created)
 
         direct = self._rooms_via("/api/rooms?kind=direct")
