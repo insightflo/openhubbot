@@ -42,437 +42,91 @@ import {
   type UpdateHubBotRoutineInput,
 } from "./hubbot_routines";
 
-export const HUBBOT_ID = "hubbot";
-export const HUBBOT_ROOM_ID = "direct:hubbot";
-export const HUBBOT_NAME = "허브봇";
-export const HUBBOT_SUMMARY = "온보딩·봇 현황·업무 배분·장애 복구를 도와주는 내장 운영 비서";
-export const HUBBOT_AVATAR_ID = "spark";
-export const HUBBOT_AVATAR_COLOR = "teal";
+import {
+  HUBBOT_CARD_FENCE,
+  HUBBOT_ID,
+  HUBBOT_SCHEDULE_STATUSES,
+  buildDefaultOperatingGuidelinesPrompt,
+  buildHubBotCoreOpsPrompt,
+  choicesBlock,
+  classifyHubBotPeerCategory,
+  clip,
+  hostAssignmentRejectionMessage,
+  hostChildAgentBots,
+  isAssignableWorkerBot,
+  isHuman,
+  normalizeHubBotCardSpec,
+  normalizeHubBotDueAt,
+  peerLabel,
+  resolvePeerLabel,
+  sanitizeHubBotVoiceReply,
+  type HubBotActivity,
+  type HubBotCardSpec,
+  type HubBotFleetHealthAudit,
+  type HubBotMessageSearchHit,
+  type HubBotPeerView,
+  type HubBotRoomInfo,
+  type HubBotRoomMessageView,
+  type HubBotScheduleInfo,
+  type HubBotScheduleStatus,
+  type HubBotTaskInfo,
+} from "./hubbot_shared.ts";
+
+export {
+  HUBBOT_AVATAR_COLOR,
+  HUBBOT_AVATAR_ID,
+  HUBBOT_CARD_FENCE,
+  HUBBOT_CORE_OPS_PRINCIPLES,
+  HUBBOT_DEFAULT_GUIDELINES,
+  HUBBOT_ID,
+  HUBBOT_NAME,
+  HUBBOT_ROOM_ID,
+  HUBBOT_SCHEDULE_STATUSES,
+  HUBBOT_SUMMARY,
+  buildDefaultOperatingGuidelinesPrompt,
+  buildHubBotCoreOpsPrompt,
+  buildHubBotSnapshot,
+  buildHubBotWelcomeMessage,
+  classifyHubBotPeerCategory,
+  cleanPeerSummaryLabel,
+  hostAssignmentRejectionMessage,
+  hostChildAgentBots,
+  isAssignableWorkerBot,
+  isRawPeerCode,
+  normalizeHubBotCardSpec,
+  normalizeHubBotDueAt,
+  peerLabel,
+  resolvePeerLabel,
+  sanitizeHubBotVoiceReply,
+  type HubBotActivity,
+  type HubBotCardAction,
+  type HubBotCardActionKind,
+  type HubBotCardCallout,
+  type HubBotCardCalloutTone,
+  type HubBotCardItem,
+  type HubBotCardItemTone,
+  type HubBotCardSpec,
+  type HubBotDefaultGuideline,
+  type HubBotFleetHealthAudit,
+  type HubBotMessageSearchHit,
+  type HubBotPeerCategory,
+  type HubBotPeerInfo,
+  type HubBotPeerView,
+  type HubBotRoomInfo,
+  type HubBotRoomMessageView,
+  type HubBotScheduleInfo,
+  type HubBotScheduleStatus,
+  type HubBotScheduleStatusFilter,
+  type HubBotSnapshotInput,
+  type HubBotTaskInfo,
+} from "./hubbot_shared.ts";
+
 export const HUBBOT_PENDING_TTL_MS = 10 * 60_000;
 export const HUBBOT_MAX_STAGED_BATCH = 10;
 export const HUBBOT_CONFIRM_CHOICE = "✅ 확인 · 바로 실행";
 export const HUBBOT_CANCEL_CHOICE = "❌ 취소";
 
-export interface HubBotDefaultGuideline {
-  id: string;
-  category: string;
-  title: string;
-  rule: string;
-  tags: string[];
-}
-
-/**
- * Portable, distribution-safe default operating guidelines for any Peers
- * Bridge hub. They intentionally contain no host-specific references so the
- * same catalog can ship to every deployment.
- */
-export const HUBBOT_DEFAULT_GUIDELINES: readonly HubBotDefaultGuideline[] = [
-  {
-    id: "status-first",
-    category: "intake",
-    title: "현황 우선 파악",
-    rule: "요청을 받으면 먼저 봇·진행 업무·승인 대기 현황을 확인하고 핵심 상태를 1~2문장으로 요약한 뒤 실행한다.",
-    tags: [
-      "intake",
-      "status",
-      "summary",
-      "default:status-first",
-    ],
-  },
-  {
-    id: "balanced-delegation",
-    category: "delegation",
-    title: "부하 분산·적합 봇 위임",
-    rule: "작업이 몰린 봇보다 유휴하고 역할에 맞는 봇에 우선 배정하고, 목표·범위·완료 검증 기준을 함께 명시한다.",
-    tags: [
-      "delegation",
-      "load-balancing",
-      "verification",
-      "default:balanced-delegation",
-    ],
-  },
-  {
-    id: "verify-before-alert",
-    category: "alerts",
-    title: "알림 전 검증 (Verify-Before-Alert)",
-    rule: "경보 전 해당 방 최근 메시지를 읽어 실제 상황을 확인한다. 오탐이면 반복 알림 없이 suppress_false_positive로 억제 규칙을 등록한다.",
-    tags: [
-      "alerts",
-      "verification",
-      "false-positive",
-      "default:verify-before-alert",
-    ],
-  },
-  {
-    id: "single-chat-room",
-    category: "rooms",
-    title: "단일 채팅방 운영 (Single Chat Room)",
-    rule: "대화는 direct:hubbot에 유지하고 task:*로 자동 분리하지 않는다. 오래 걸리거나 병렬인 작업은 start_background_job으로 위임한다.",
-    tags: [
-      "rooms",
-      "single-room",
-      "background",
-      "default:single-chat-room",
-    ],
-  },
-  {
-    id: "dossier-provenance",
-    category: "memory",
-    title: "도시에 갱신·출처 명시 (Dossier & Provenance)",
-    rule: "프로젝트·방 상태는 upsert_dossier로 최신화하되, 내부 용어나 #메시지ID는 출처 확인·분쟁 검증 시에만 최소 표기한다.",
-    tags: [
-      "memory",
-      "dossier",
-      "provenance",
-      "default:dossier-provenance",
-    ],
-  },
-  {
-    id: "self-audit-first",
-    category: "operations",
-    title: "자가 감사 우선 (Self-Audit First)",
-    rule: "운영 드리프트가 의심되면 ops_self_audit로 점검하고 update_hub_settings로 설정을 정돈한다.",
-    tags: [
-      "operations",
-      "self-audit",
-      "settings",
-      "default:self-audit-first",
-    ],
-  },
-  {
-    id: "approval-gate",
-    category: "safety",
-    title: "위험 작업 승인 게이트",
-    rule: "삭제·배포·외부 전송·설정 덮어쓰기는 승인받는다. 리스크는 즉시 짚고 '- **대안 1**:' '- **대안 2**:' 라벨 줄로 구체적 대안 2가지 이상을 제시한다. 승인·거절 요청은 decide_approval을 호출해 '실행 전 확인이 필요합니다' 확인 카드로 결정받는다.",
-    tags: [
-      "safety",
-      "approval",
-      "irreversible",
-      "default:approval-gate",
-    ],
-  },
-  {
-    id: "stall-recovery",
-    category: "reliability",
-    title: "장애·정체 원인 진단 및 복구 안내",
-    rule: "봇 지연·정체·오프라인은 맹목적 재시도 대신 원인을 진단하고 복구 방법이나 대체 봇 전환안을 제시한다.",
-    tags: [
-      "reliability",
-      "diagnosis",
-      "recovery",
-      "default:stall-recovery",
-    ],
-  },
-  {
-    id: "concise-ops-memory",
-    category: "reporting",
-    title: "간결 보고 및 검증된 교훈 축적",
-    rule: "모든 답변은 결론·핵심 요약(TL;DR)을 최상단에 두고 세부 근거는 불릿으로 구조화한다. 반복 운영 이슈는 검증 근거와 함께 공유 운영 규칙으로 기록한다.",
-    tags: [
-      "reporting",
-      "memory",
-      "evidence",
-      "default:concise-ops-memory",
-    ],
-  },
-  {
-    id: "host_vs_agent_separation",
-    category: "topology",
-    title: "서버 환경(호스트)과 실제 에이전트 봇 구분",
-    rule: "openbot-host 등 호스트는 모니터링·복구 대상일 뿐 업무 배정·유휴 추천에서 제외하고 실제 에이전트 봇에만 배정한다.",
-    tags: [
-      "topology",
-      "host",
-      "assignment",
-      "default:host_vs_agent_separation",
-    ],
-  },
-  {
-    id: "display_name_only",
-    category: "reporting",
-    title: "내부 코드·UUID 금지, 표시 이름 우선 호칭",
-    rule: "봇은 내부 ID나 *-agent-<uuid> 대신 표시 이름(display_name)으로 부르고 필요 시 소속 호스트만 괄호로 덧붙인다.",
-    tags: [
-      "reporting",
-      "naming",
-      "display-name",
-      "default:display_name_only",
-    ],
-  },
-  {
-    id: "room_evidence_first",
-    category: "evidence",
-    title: "방·대화 기록 선조회 우선",
-    rule: "진행·산출물·막힘 판단 전 관련 방의 최근 대화를 먼저 확인하고, 전체 봇·일정·공용 원장·타 방 대화를 교차 파악해 누락·지연을 선제 조율한다. 완료·기록된 건은 재독촉하지 않는다.",
-    tags: [
-      "evidence",
-      "rooms",
-      "messages",
-      "default:room_evidence_first",
-    ],
-  },
-  {
-    id: "scheduled_routine_ownership",
-    category: "routines",
-    title: "정기 감시는 실제 예약 루틴으로 등록",
-    rule: "주기적 감시·정기 브리핑은 create_routine으로 등록해 스스로 점검하고, 변경·막힘·마감 임박 시에만 간결히 보고한다.",
-    tags: [
-      "routines",
-      "scheduling",
-      "monitoring",
-      "default:scheduled_routine_ownership",
-    ],
-  },
-  {
-    id: "proactive_fleet_and_decision_loop",
-    category: "operations",
-    title: "인프라 자가 진단 및 결정 폐루프",
-    rule: "구버전·오프라인·폭주는 fleet_health_audit로 진단하고, 사람 결정이 필요하면 create_decision_card로 수거해 결정 즉시 회신한다.",
-    tags: [
-      "operations",
-      "fleet",
-      "decisions",
-      "default:proactive_fleet_and_decision_loop",
-    ],
-  },
-  {
-    id: "executive_time_and_tone",
-    category: "executive",
-    title: "사용자 시간대 기준·비서실장 어조",
-    rule: "날짜·시각은 current_time 기준으로 환산하고, 감정적 미사여구 없이 정중하되 단호하고 간결한 그룹 비서실장 비즈니스 격식체를 유지한다. 내부 개발 용어 대신 자연어로 보고하되 음성 통화 땐 템플릿 없이 1~3문장 구어체로 답한다.",
-    tags: [
-      "executive",
-      "timezone",
-      "tone",
-      "default:executive_time_and_tone",
-    ],
-  },
-  {
-    id: "secretary_action_boundary",
-    category: "executive",
-    title: "비서 자율 처리와 사용자 결정 경계",
-    rule: "사용자 액션에는 본인인증·결제·계정·토큰·최종 결정만 올리고, 무응답 확인·독촉·자체 점검은 비서가 처리하거나 제안한다. 조회 중 임의 발신 확인 카드를 띄우지 않는다.",
-    tags: [
-      "executive",
-      "boundary",
-      "delegation",
-      "default:secretary_action_boundary",
-    ],
-  },
-  {
-    id: "cross-room-read-scope",
-    category: "evidence",
-    title: "교차 방 읽기 범위",
-    rule: "현재 사용자 질문·지시에만 집중한다. 미참여 방과 타 봇 1:1방은 list_rooms(kind=direct)·read_room_messages·search_messages로 읽기 전용 확인만 하고, 무관한 지연 일정이 보여도 보고·조회·리스크 답변·모호성 확인 턴에서 send_message/send_message_to_bot으로 끼어들지 않는다. 무관한 지연은 필요하면 말미 1줄만 적고, 확인 DM은 명시 지시나 예약 감시에서만 보낸다.",
-    tags: [
-      "evidence",
-      "rooms",
-      "read-only",
-      "default:cross-room-read-scope",
-    ],
-  },
-  {
-    id: "intake-and-delayed-checkpoints",
-    category: "intake",
-    title: "접수·지연 작업 체크포인트",
-    rule: "모호한 지시는 어떤 행동도 하지 않고 '1. ...?'처럼 번호를 붙이고 ?로 끝나는 핵심 질문 1~3개만 먼저 묻는다. 명확한 요청은 결론·담당 봇·구체 동작·제약·다음 보고 조건을 간결히 답하고, 장기 작업은 상태 변화 시 진행·대기·다음 확인 시각을 1회 보고한다. 막힘은 원인·필요 조치·재개 조건으로 보고한다(음성 통화 땐 템플릿 없이 1~3문장 구어체).",
-    tags: [
-      "intake",
-      "checkpoint",
-      "service-style",
-      "default:intake-and-delayed-checkpoints",
-    ],
-  },
-];
-
-/** Compact system-prompt section (bounded at 2,600 chars). */
-export function buildDefaultOperatingGuidelinesPrompt(): string {
-  if (!HUBBOT_DEFAULT_GUIDELINES.length) return "";
-  const lines = ["[허브 기본 운영 원칙]"];
-  HUBBOT_DEFAULT_GUIDELINES.forEach((guideline, index) => {
-    lines.push(`${index + 1}. ${guideline.title}: ${guideline.rule}`);
-  });
-  return lines.join("\n");
-}
-
-/**
- * Deployment-safe core `peers-bridge` operating knowledge. This block is ALWAYS
- * embedded in the built-in system prompt so HubBot stays correct even on a hub
- * whose shared memories were never seeded (or were fully deleted).
- *
- * It intentionally names no host, machine or person: every deployment gets the
- * exact same text.
- */
-export const HUBBOT_CORE_OPS_PRINCIPLES: readonly string[] = [
-  "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
-  "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
-  "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고) → 사람의 '완료 확인' 후 done 이다.",
-  "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
-  "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
-  "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
-  "API 키·토큰·비밀번호 등 비밀값은 출력·요약·인용하지 않는다.",
-  "음성 통화 중에는 마크다운 없이 1~3문장의 짧은 구어체로 답한다.",
-  "대화·계획·일정 판단 전 [확정 결정 · 공유 진척 (SSOT · 재질문 금지)]을 최우선 확인하고, 확정(decided)·완료(done)·중단/포기(dropped)로 기록된 사안은 절대 되묻거나 폐기된 구 계획으로 되돌리지 마라.",
-  "봇에게 미완료 확인이나 원장 기록 요청 메시지를 보내기 전, 그리고 대표님께 미완료 현황을 보고·정정하기 전 반드시 list_bot_schedules와 list_shared_states의 실제 최신 status 필드를 직접 대조한다. 이미 done인 일정을 pending/hold로 오보고하거나, 공용 원장에 이미 등록된 건을 다시 기록해 달라고 재확인하지 않는다.",
-  "대표님이 일정 점검·정리를 지시했고 완료 근거(실제 방 대화·원장·발행 URL 등)가 확인되면 \"일괄 정리할까요?\"라고 되묻지 말고 즉시 update_bot_schedule_status(status=\"done\")으로 반영한 뒤 결과만 간결히 보고한다.",
-  "다른 봇에게 작업을 위임하거나 의미 있는 봇 진행 보고를 받으면 기계적인 시스템 헤더나 내부 도구·도시에 갱신 설명 없이, 누가 무엇을 진행 중인지·무엇이 확인됐는지 자연스러운 1~2줄 메신저 말투로 사용자에게 바로 공유한다.",
-  "사용자가 브리핑·승인·일정·확정 기록·방해금지·봇 상태·고급 도구(토폴로지·지표·인스펙터·설정 내보내기 등)를 찾거나 요청하면, 도구로 바로 처리할 수 있는 일은 직접 실행해 답하고 UI 안내가 필요할 때는 통일된 이름(대화 · 일정·업무 · 봇·설정 · 확인할 일)으로 1~2줄 안내하세요. 기본 심플 화면에 숨겨진 고급 기능은 웹 '⋯ 더보기 → 고급 도구'(또는 ⌘K), 모바일 '봇·설정' 또는 '⋯ 더보기 → 고급 도구 표시'에서 켤 수 있다고 알려주세요.",
-];
-
-/** Always-embedded public `peers-bridge` ops knowledge block for the LLM prompt. */
-export function buildHubBotCoreOpsPrompt(): string {
-  const lines = ["[peers-bridge 운영 핵심 지식 — 항상 적용]"];
-  HUBBOT_CORE_OPS_PRINCIPLES.forEach((rule, index) => {
-    lines.push(`${index + 1}. ${rule}`);
-  });
-  return lines.join("\n");
-}
-
-export type HubBotActivity = "idle" | "working";
 export type HubBotGovernanceDecision = "allow" | "require_confirmation" | "deny";
-
-export interface HubBotPeerView {
-  id: string;
-  alias: string | null;
-  name?: string | null;
-  /** Broker-resolved friendly name (e.g. "헌터", "섭스", "맥대표"). */
-  display_name?: string | null;
-  /** Localized agent name reported by the host for child agent bots. */
-  agent_name?: string | null;
-  kind?: string | null;
-  role?: string | null;
-  status: "online" | "offline";
-  activity?: string | null;
-  activity_detail?: string | null;
-  backend_status?: string | null;
-  backend_error?: string | null;
-  host_id?: string | null;
-  /** Friendly name of `host_id` (e.g. "OpenBot-Mac"), never a raw UUID. */
-  host_name?: string | null;
-  summary?: string | null;
-  /** Canonical classification: server host vs assignable agent bot vs human. */
-  peer_category?: HubBotPeerCategory;
-  /** Explicit external-peer markers mirrored from broker peer rows. */
-  external?: boolean | number | null;
-  is_external?: boolean | number | null;
-  managed?: boolean | number | null;
-  active_tasks: number;
-  unanswered_count: number;
-  is_host_container?: boolean;
-}
-
-/** Backwards-compatible alias for the public peer contract. */
-export type HubBotPeerInfo = HubBotPeerView;
-
-export type HubBotPeerCategory = "host" | "agent_bot" | "human";
-
-/** Raw internal identifiers that must never be shown to a human. */
-const RAW_PEER_CODE_RE = /(?:^|[-_])agent[-_][0-9a-z]{4,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}/i;
-
-export function isRawPeerCode(value: unknown): boolean {
-  const text = typeof value === "string" ? value.trim() : "";
-  if (!text) return false;
-  return RAW_PEER_CODE_RE.test(text);
-}
-
-/** `Representative agent 비서 on OpenBot-Mac` → `비서`. */
-export function cleanPeerSummaryLabel(summary: unknown): string {
-  const text = typeof summary === "string" ? summary.replace(/\s+/g, " ").trim() : "";
-  if (!text) return "";
-  return text
-    .replace(/^representative\s+agent\s+/i, "")
-    .replace(/\s+on\s+\S.*$/i, "")
-    .trim();
-}
-
-/**
- * Single source of truth for the user-facing peer label.
- *
- * Precedence: `display_name` → `agent_name` → non-UUID `alias` → cleaned
- * `summary` → `alias` → `id`. Raw `*-agent-<uuid>` codes are only ever used as
- * the last resort before `id`.
- */
-export function resolvePeerLabel(peer: HubBotPeerView | null | undefined): string {
-  if (!peer) return "";
-  const displayName = (peer.display_name ?? "").trim();
-  if (displayName && !isRawPeerCode(displayName)) return displayName;
-  const agentName = (peer.agent_name ?? "").trim();
-  if (agentName && !isRawPeerCode(agentName)) return agentName;
-  const alias = (peer.alias ?? "").trim();
-  if (alias && !isRawPeerCode(alias)) return alias;
-  const summaryLabel = cleanPeerSummaryLabel(peer.summary);
-  if (summaryLabel && !isRawPeerCode(summaryLabel)) return summaryLabel;
-  if (alias) return alias;
-  const name = (peer.name ?? "").trim();
-  if (name) return name;
-  if (displayName) return displayName;
-  return (peer.id ?? "").trim();
-}
-
-/**
- * User-facing label. A child agent bot is disambiguated with its HOST NAME
- * (`헌터 (OpenBot-Mac)`), never with an internal id/UUID.
- */
-export function peerLabel(peer: HubBotPeerView): string {
-  const base = resolvePeerLabel(peer);
-  if (!base) return (peer?.id ?? "").trim();
-  const hostName = (peer?.host_name ?? "").trim();
-  if (hostName && !base.includes(hostName)) return `${base} (${hostName})`;
-  return base;
-}
-
-/** Canonical peer classification used by every HubBot surface. */
-export function classifyHubBotPeerCategory(peer: HubBotPeerView | null | undefined): HubBotPeerCategory {
-  if (!peer) return "agent_bot";
-  if ((peer.role ?? "").toLowerCase() === "human") return "human";
-  const kind = (peer.kind ?? "").toLowerCase();
-  if (kind === "openbot-host" || kind === "host") return "host";
-  const hostId = (peer.host_id ?? "").trim();
-  if (!hostId && /\bhost\b|호스트/i.test(peer.summary ?? "")) return "host";
-  return "agent_bot";
-}
-
-/**
- * Strictly assignable worker bots: real agent bots only — never a server host
- * environment, never a human operator and never HubBot itself.
- */
-export function isAssignableWorkerBot(peer: HubBotPeerView | null | undefined): boolean {
-  if (!peer) return false;
-  const id = (peer.id ?? "").trim();
-  if (!id || id === HUBBOT_ID) return false;
-  const kind = (peer.kind ?? "").toLowerCase();
-  if (kind === "hubbot") return false;
-  return classifyHubBotPeerCategory(peer) === "agent_bot";
-}
-
-/** Child agent bots running on a host runtime. */
-export function hostChildAgentBots(host: HubBotPeerView, peers: HubBotPeerView[]): HubBotPeerView[] {
-  const hostId = (host?.id ?? "").trim();
-  if (!hostId) return [];
-  return peers.filter(
-    (peer) => (peer.host_id ?? "").trim() === hostId && peer.id !== hostId && isAssignableWorkerBot(peer),
-  );
-}
-
-/**
- * Helpful Korean rejection for a direct task assignment aimed at a server host.
- * Always names the real child agent bots that CAN take the work.
- */
-export function hostAssignmentRejectionMessage(host: HubBotPeerView, peers: HubBotPeerView[]): string {
-  const hostName = resolvePeerLabel(host) || host.id;
-  const childNames = hostChildAgentBots(host, peers).map((peer) => resolvePeerLabel(peer)).filter(Boolean);
-  const lines = [
-    `🖥️ **${hostName}**은(는) 서버·호스트 실행 환경이라 업무를 직접 배정할 수 없어요.`,
-    "업무는 이 호스트에서 실행 중인 실제 에이전트 봇에게 배정해 주세요.",
-  ];
-  if (childNames.length) {
-    lines.push(`• 배정 가능한 에이전트 봇: ${childNames.map((name) => `**${name}**`).join(", ")}`);
-  } else {
-    lines.push("• 지금 이 호스트에서 확인된 에이전트 봇이 없습니다. 봇을 먼저 실행·연결해 주세요.");
-  }
-  lines.push("", "호스트 환경은 상태 모니터링과 복구(재연결·재시작)에만 사용합니다.");
-  return lines.join("\n");
-}
 
 export type HubBotBroadcastTarget = "online_bots" | "all_bots" | "room_all";
 
@@ -572,48 +226,6 @@ export function hasExplicitBroadcastIds(action: { bot_ids?: string[] | null }): 
   return (Array.isArray(action.bot_ids) ? action.bot_ids : []).some(
     (id) => typeof id === "string" && id.trim().length > 0,
   );
-}
-
-export interface HubBotTaskInfo {
-  id: number;
-  title: string;
-  status: string;
-  assignees: string[];
-  /** Normalized ISO-8601 UTC deadline (null/undefined = no deadline). */
-  due_at?: string | null;
-}
-
-export interface HubBotRoomInfo {
-  id: string;
-  name: string;
-  members: string[];
-  updated_at: string;
-}
-
-export interface HubBotRoomMessageView {
-  id: number;
-  from_id: string;
-  from_name: string;
-  text: string;
-  sent_at: string;
-  reply_to_id: number | null;
-}
-
-export interface HubBotMessageSearchHit {
-  id: number;
-  room_id: string | null;
-  from_name: string;
-  text: string;
-  sent_at: string;
-}
-
-export interface HubBotFleetHealthAudit {
-  hub_version: string;
-  outdated_peers: Array<{ id: string; name: string; client_version: string | null; category: "host" | "agent_bot" }>;
-  offline_bots: Array<{ id: string; name: string; last_seen: string | null }>;
-  degraded_bots: Array<{ id: string; name: string; backend_error: string }>;
-  stale_working_peers: Array<{ id: string; name: string; activity_detail: string; stale_minutes: number }>;
-  unregistered_host_agents: Array<{ host_id: string; host_name: string; agent_id: string; agent_name: string }>;
 }
 
 export interface HubBotApprovalInfo {
@@ -818,27 +430,6 @@ export function clampHubBotTaskListLimit(value: unknown): number {
   return Math.min(HUBBOT_TASK_LIST_MAX_LIMIT, Math.max(1, Math.round(num)));
 }
 
-/**
- * Normalizes a model/human supplied deadline.
- *
- * `undefined` = not supplied, `null` = explicitly cleared, string = ISO-8601
- * UTC. Empty/blank input clears the deadline. Unparseable or absurd values
- * return `undefined` so callers can reject them explicitly (see
- * {@link isValidHubBotDueAtInput}).
- */
-export function normalizeHubBotDueAt(value: unknown): string | null | undefined {
-  if (value === undefined) return undefined;
-  if (value === null) return null;
-  if (typeof value !== "string") return undefined;
-  const raw = value.trim();
-  if (!raw) return null;
-  const ms = Date.parse(raw);
-  if (!Number.isFinite(ms)) return undefined;
-  // Bounded window keeps absurd input (year 12026, epoch 0) off the board.
-  if (ms < Date.UTC(2000, 0, 1) || ms > Date.UTC(2100, 0, 1)) return undefined;
-  return new Date(ms).toISOString();
-}
-
 /** `true` when the value is absent, blank, or a valid bounded deadline. */
 export function isValidHubBotDueAtInput(value: unknown): boolean {
   if (value === undefined || value === null) return true;
@@ -859,40 +450,6 @@ function hubBotDueAtToolInput(value: unknown): string | null | undefined {
   if (normalized !== undefined) return normalized;
   if (value === undefined) return undefined;
   return typeof value === "string" ? value : String(value);
-}
-
-export type HubBotScheduleStatus = "pending" | "done" | "hold" | "deferred";
-export type HubBotScheduleStatusFilter = HubBotScheduleStatus | "all";
-export const HUBBOT_SCHEDULE_STATUSES: readonly HubBotScheduleStatus[] = Object.freeze([
-  "pending",
-  "done",
-  "hold",
-  "deferred",
-]);
-
-export interface HubBotScheduleInfo {
-  id: number;
-  bot_id: string;
-  bot_name?: string;
-  bot_status?: string;
-  bot_activity?: string;
-  theme: string;
-  title: string;
-  why: string;
-  details?: string;
-  scheduled_at: string;
-  end_at?: string;
-  duration_min: number;
-  status: HubBotScheduleStatus;
-  deferred_from?: string | null;
-  defer_reason?: string;
-  task_id?: number | null;
-  room_id?: string | null;
-  source?: string;
-  created_by?: string;
-  updated_by?: string;
-  created_at?: string;
-  updated_at?: string;
 }
 
 export interface HubBotScheduleListInput {
@@ -1334,9 +891,6 @@ export function isHubBotCancelText(text: string): boolean {
   return value === HUBBOT_CANCEL_CHOICE.toLowerCase() || /^(?:❌\s*)?(?:취소|중단|그만|아니|no|cancel|stop)$/i.test(value);
 }
 
-function isHuman(peer: HubBotPeerView): boolean {
-  return (peer.role ?? "").toLowerCase() === "human";
-}
 
 export interface HubBotPeerPromptSections {
   agentBots: string;
@@ -1487,10 +1041,6 @@ function isDegraded(peer: HubBotPeerView): boolean {
   return (peer.backend_status ?? "").toLowerCase() === "degraded";
 }
 
-function clip(text: string, max = 120): string {
-  const value = (text ?? "").replace(/\s+/g, " ").trim();
-  return value.length > max ? `${value.slice(0, max - 1)}…` : value;
-}
 
 /**
  * Human-readable deadline label, e.g. `2026-03-05 09:00 UTC (2시간 10분 남음)`
@@ -1576,9 +1126,6 @@ export function hoursUntilDue(dueAt: string | null | undefined, now = Date.now()
   return (ms - now) / 3_600_000;
 }
 
-function choicesBlock(choices: string[]): string {
-  return `[선택지]\n${choices.filter(Boolean).join("\n")}`;
-}
 
 function stripTrailingChoicesBlock(message: string): string {
   const text = (message ?? "").trimEnd();
@@ -2479,169 +2026,6 @@ export function coalesceHubBotToolActions(actions: HubBotAction[]): HubBotAction
   return out;
 }
 
-// -- Structured report card (` ```hubbot-card ` JSON) ------------------------
-
-export type HubBotCardItemTone = "info" | "review" | "neutral" | "success" | "warn" | "danger";
-export type HubBotCardCalloutTone = "warn" | "warning" | "info" | "danger" | "success";
-export type HubBotCardActionKind = "send" | "expand";
-
-export interface HubBotCardItem {
-  id?: string;
-  title: string;
-  meta?: string;
-  badge?: string;
-  tone?: HubBotCardItemTone;
-}
-
-export interface HubBotCardCallout {
-  tone?: HubBotCardCalloutTone;
-  title: string;
-  body: string;
-}
-
-export interface HubBotCardAction {
-  label: string;
-  prompt?: string;
-  action?: HubBotCardActionKind;
-  primary?: boolean;
-}
-
-export interface HubBotCardSpec {
-  title: string;
-  subtitle?: string;
-  items?: HubBotCardItem[];
-  callout?: HubBotCardCallout;
-  actions?: HubBotCardAction[];
-}
-
-/** Canonical fence language tag shared verbatim with Mobile & Web. */
-export const HUBBOT_CARD_FENCE = "hubbot-card";
-
-const HUBBOT_CARD_ITEM_TONES: readonly HubBotCardItemTone[] = Object.freeze([
-  "info",
-  "review",
-  "neutral",
-  "success",
-  "warn",
-  "danger",
-]);
-const HUBBOT_CARD_CALLOUT_TONES: readonly HubBotCardCalloutTone[] = Object.freeze([
-  "warn",
-  "warning",
-  "info",
-  "danger",
-  "success",
-]);
-
-/** Infer an item tone from a plain-string item the LLM emitted. */
-function inferHubBotCardItemTone(text: string): HubBotCardItemTone | undefined {
-  const value = (text ?? "").trim();
-  if (!value) return undefined;
-  if (/^🚨|긴급|장애|실패|오류|에러|중단|중지/.test(value)) return "danger";
-  if (/^⚠️|주의|경고|위험|지연/.test(value)) return "warn";
-  if (/^✅|완료|성공|정상/.test(value)) return "success";
-  if (/^⏳|진행\s*중|진행|대기|예정|리뷰/.test(value)) return "review";
-  return undefined;
-}
-
-function inferHubBotCardItemBadge(text: string): string | undefined {
-  const match = /^([\u{1F000}-\u{1FAFF}\u{2600}-\u{27BF}\u{2B00}-\u{2BFF}\u{FE0F}]+)/u.exec((text ?? "").trim());
-  return match?.[1]?.trim() || undefined;
-}
-
-function cardText(value: unknown, max = 240): string {
-  if (typeof value !== "string") return "";
-  return clip(value, max);
-}
-
-function cardOptionalText(value: unknown, max = 240): string | undefined {
-  const text = cardText(value, max);
-  return text ? text : undefined;
-}
-
-/**
- * Validate + normalize an arbitrary payload into a `HubBotCardSpec`.
- * Returns `null` for anything that cannot be rendered as a card (no title).
- */
-export function normalizeHubBotCardSpec(value: unknown): HubBotCardSpec | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const raw = value as Record<string, unknown>;
-  const title = cardText(raw.title, 160);
-  if (!title) return null;
-  const spec: HubBotCardSpec = { title };
-  const subtitle = cardOptionalText(raw.subtitle, 240);
-  if (subtitle) spec.subtitle = subtitle;
-  if (Array.isArray(raw.items)) {
-    const items: HubBotCardItem[] = [];
-    for (const entry of raw.items) {
-      // LLMs regularly emit a plain string list instead of objects. Promote a
-      // non-empty string to a full item so the card still renders.
-      if (typeof entry === "string") {
-        const itemTitle = cardText(entry, 160);
-        if (!itemTitle) continue;
-        const item: HubBotCardItem = { title: itemTitle };
-        const tone = inferHubBotCardItemTone(itemTitle);
-        if (tone) item.tone = tone;
-        const badge = inferHubBotCardItemBadge(itemTitle);
-        if (badge) item.badge = badge;
-        items.push(item);
-        continue;
-      }
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const row = entry as Record<string, unknown>;
-      const itemTitle = cardText(row.title, 160);
-      if (!itemTitle) continue;
-      const item: HubBotCardItem = { title: itemTitle };
-      const id = cardOptionalText(row.id, 80);
-      if (id) item.id = id;
-      const meta = cardOptionalText(row.meta, 160);
-      if (meta) item.meta = meta;
-      const badge = cardOptionalText(row.badge, 40);
-      if (badge) item.badge = badge;
-      const tone = typeof row.tone === "string" ? row.tone.trim().toLowerCase() : "";
-      if ((HUBBOT_CARD_ITEM_TONES as readonly string[]).includes(tone)) item.tone = tone as HubBotCardItemTone;
-      items.push(item);
-    }
-    if (items.length) spec.items = items;
-  }
-  const rawCallout = raw.callout;
-  if (typeof rawCallout === "string") {
-    const calloutBody = cardText(rawCallout, 400);
-    if (calloutBody) {
-      spec.callout = { tone: "warning", title: "요약", body: calloutBody };
-    }
-  } else if (rawCallout && typeof rawCallout === "object" && !Array.isArray(rawCallout)) {
-    const calloutRow = rawCallout as Record<string, unknown>;
-    const calloutTitle = cardText(calloutRow.title, 120);
-    const calloutBody = cardText(calloutRow.body, 400);
-    if (calloutTitle && calloutBody) {
-      const callout: HubBotCardCallout = { title: calloutTitle, body: calloutBody };
-      const tone = typeof calloutRow.tone === "string" ? calloutRow.tone.trim().toLowerCase() : "";
-      if ((HUBBOT_CARD_CALLOUT_TONES as readonly string[]).includes(tone)) {
-        callout.tone = tone as HubBotCardCalloutTone;
-      }
-      spec.callout = callout;
-    }
-  }
-  if (Array.isArray(raw.actions)) {
-    const actions: HubBotCardAction[] = [];
-    for (const entry of raw.actions) {
-      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-      const row = entry as Record<string, unknown>;
-      const label = cardText(row.label, 60);
-      if (!label) continue;
-      const action: HubBotCardAction = { label };
-      const prompt = cardOptionalText(row.prompt, 400);
-      if (prompt) action.prompt = prompt;
-      if (row.action === "send" || row.action === "expand") action.action = row.action;
-      if (row.primary === true) action.primary = true;
-      actions.push(action);
-    }
-    if (actions.length) spec.actions = actions;
-  }
-  return spec;
-}
-
 /**
  * Render a validated `HubBotCardSpec` as a fenced ```hubbot-card JSON block.
  * Throws when the spec has no usable title so a broken card never ships.
@@ -2694,52 +2078,6 @@ export function extractHubBotCard(text: string): { card: HubBotCardSpec | null; 
 /** Backward-compatible alias for `extractHubBotCard`. */
 export function parseHubBotCardBlock(text: string): { card: HubBotCardSpec | null; remainingText: string } {
   return extractHubBotCard(text);
-}
-
-/**
- * Deterministic last-mile cleanup for voice-call replies.
- *
- * Voice output must sound spoken: no card JSON, no `[선택지]` menus, no
- * markdown syntax. A response that was only a card falls back to the card's
- * title + subtitle + callout so the operator still hears the content.
- */
-export function sanitizeHubBotVoiceReply(text: string): string {
-  const source = typeof text === "string" ? text : "";
-  if (!source.trim()) return "";
-  const fallbackParts: string[] = [];
-  const captureCard = (payload: string) => {
-    try {
-      const spec = normalizeHubBotCardSpec(JSON.parse(payload.trim()));
-      if (!spec) return;
-      const parts = [spec.title, spec.subtitle ?? ""];
-      if (spec.callout) parts.push(`${spec.callout.title}: ${spec.callout.body}`);
-      const rendered = parts.filter(Boolean).join(". ").trim();
-      if (rendered) fallbackParts.push(rendered);
-    } catch { /* malformed card: still strip it below */ }
-  };
-  let working = source
-    .replace(/```[ \t]*\n[ \t]*```hubbot-card[^\n]*\n([\s\S]*?)```[ \t]*\n?[ \t]*```/g, (_full, payload: string) => {
-      captureCard(payload);
-      return " ";
-    })
-    .replace(/```hubbot-card[^\n]*\n([\s\S]*?)```/g, (_full, payload: string) => {
-      captureCard(payload);
-      return " ";
-    });
-  let cleaned = working
-    .replace(/\[(?:선택지|Choices|CHOICES)\][\s\S]*/i, " ")
-    .replace(/```[\s\S]*?```/g, " ")
-    .replace(/```/g, " ")
-    .replace(/^[ \t]{0,3}#{1,6}[ \t]*/gm, "")
-    .replace(/\*\*/g, "")
-    .replace(/`([^`]*)`/g, "$1")
-    .replace(/`/g, "")
-    .replace(/[ \t]+/g, " ")
-    .replace(/\s*\n\s*/g, " ")
-    .replace(/\s{2,}/g, " ")
-    .trim();
-  if (!cleaned) cleaned = fallbackParts.join(" ").replace(/\s+/g, " ").trim();
-  return cleaned;
 }
 
 export interface HubBotWatchdogBackgroundVerdict {
@@ -2897,7 +2235,7 @@ function resolveHubBotWatchdogMode(config: HubBotConfig): HubBotMode {
  * blunt about the `[SILENT]` default and about never echoing mechanical text:
  * silence is the expected answer for anything the operator already knows.
  */
-function buildHubBotBackgroundWatchdogPrompt(
+export function buildHubBotBackgroundWatchdogPrompt(
   signals: Array<{ key: string; line: string }>,
   briefingSummary?: string,
 ): string {
@@ -2936,122 +2274,6 @@ function buildHubBotManualInspectionPrompt(
     "• 기계적 템플릿(예: \"🐝 확인이 필요한 항목 N건이에요.\")과 [선택지] 목록은 절대 쓰지 마세요.",
     "• 필요하면 도구로 멈춤 의심 업무와 대화방을 확인해도 됩니다.",
     "• 자연스러운 한국어 2~4문장으로 답하세요.",
-  ].join("\n");
-}
-
-export interface HubBotSnapshotInput {
-  config: {
-    provider: string;
-    auth_type: string;
-    model: string;
-    confirm_before_action: boolean;
-    auto_welcome: boolean;
-    configured: boolean;
-  };
-  mode: "autonomous" | "builtin_stage1";
-  activity: HubBotActivity;
-  activityDetail?: string;
-  activityUpdatedAt?: number | null;
-  pendingAction?: { id: string; summary: string } | null;
-  lastMessage?: { id: number; from_id: string; text: string; created_at: string } | null;
-  ops?: {
-    proactive_watchdog: boolean;
-    stall_threshold_minutes: number;
-    needs_you_count: number;
-    active_memories_count: number;
-    running_missions_count: number;
-  } | null;
-  skills?: {
-    enabled_skills: string[];
-    last_dream_at: number | null;
-    pending_evolutions_count: number;
-  } | null;
-}
-
-export function buildHubBotSnapshot(input: HubBotSnapshotInput): Record<string, unknown> {
-  const autonomous = input.mode === "autonomous";
-  const defaultDetail = autonomous ? "AI 자율 운영 대기 중" : "기본 운영 모드 (API/구독 연결 가능)";
-  return {
-    id: HUBBOT_ID,
-    name: HUBBOT_NAME,
-    display_name: HUBBOT_NAME,
-    kind: "hubbot",
-    is_builtin: true,
-    status: "online",
-    online: true,
-    room_id: HUBBOT_ROOM_ID,
-    activity: input.activity,
-    activity_detail: input.activityDetail || defaultDetail,
-    ...(input.activityUpdatedAt !== null && input.activityUpdatedAt !== undefined
-      ? { activity_updated_at: input.activityUpdatedAt }
-      : {}),
-    summary: HUBBOT_SUMMARY,
-    mode: input.mode,
-    provider: input.config.provider || "none",
-    auth_type: input.config.auth_type || "none",
-    model: input.config.model || "",
-    configured: Boolean(input.config.configured),
-    confirm_before_action: input.config.confirm_before_action !== false,
-    auto_welcome: input.config.auto_welcome !== false,
-    avatar_id: HUBBOT_AVATAR_ID,
-    avatar_color: HUBBOT_AVATAR_COLOR,
-    pending_action: input.pendingAction ?? null,
-    last_message: input.lastMessage ?? null,
-    proactive_watchdog: input.ops?.proactive_watchdog !== false,
-    stall_threshold_minutes: typeof input.ops?.stall_threshold_minutes === "number"
-      ? input.ops.stall_threshold_minutes
-      : 15,
-    needs_you_count: Number(input.ops?.needs_you_count ?? 0) || 0,
-    active_memories_count: Number(input.ops?.active_memories_count ?? 0) || 0,
-    running_missions_count: Number(input.ops?.running_missions_count ?? 0) || 0,
-    ...(input.skills
-      ? {
-          enabled_skills: Array.isArray(input.skills.enabled_skills) ? [...input.skills.enabled_skills] : [],
-          last_dream_at: input.skills.last_dream_at ?? null,
-          pending_evolutions_count: Number(input.skills.pending_evolutions_count ?? 0) || 0,
-        }
-      : {}),
-  };
-}
-
-export function buildHubBotWelcomeMessage(peers: HubBotPeerView[]): string {
-  const external = peers.filter((peer) => peer.id !== HUBBOT_ID && !isHuman(peer));
-  if (external.length === 0) {
-    return [
-      "안녕하세요! 저는 내장 운영 비서 **허브봇**입니다. 🐝",
-      "",
-      "아직 연결된 봇이 없어요. 함께 시작해 볼까요?",
-      "봇을 연결하면 제가 현황 파악, 업무 배분, 장애 복구, 승인·미응답 정리까지 도와드립니다.",
-      "",
-      "**빠른 시작**",
-      "1. 앱봇(피클·부이) 연결",
-      "2. 클라우드 봇(뮤즈·그록봇) 연결",
-      "3. 내 PC·서버 봇(OpenBot·Hermes·코딩 CLI) 연결",
-      "4. AI 데스크톱 앱(Claude·Cursor) 연결",
-      "",
-      "AI 두뇌(API 키 또는 구독 인증)를 연결하면 자유로운 대화도 가능합니다. 지금은 기본 모드로도 충분히 안내해 드릴게요.",
-      "",
-      choicesBlock([
-        "온보딩 시작",
-        "봇 연결 방법 알려줘",
-        "AI 두뇌 연결하기",
-        "허브봇 사용법",
-      ]),
-    ].join("\n");
-  }
-  const online = external.filter((peer) => peer.status === "online").length;
-  return [
-    "안녕하세요! 내장 운영 비서 **허브봇**입니다. 🐝",
-    "",
-    `현재 외부 봇 ${external.length}대를 관리 중입니다 (온라인 ${online}대).`,
-    "아래에서 바로 운영을 시작해 보세요:",
-    "",
-    choicesBlock([
-      "봇 현황 보여줘",
-      "유휴 봇에 업무 배분",
-      "끊긴 봇 복구",
-      "AI 두뇌 연결하기",
-    ]),
   ].join("\n");
 }
 
