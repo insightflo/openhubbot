@@ -534,8 +534,9 @@ func TestPollBackgroundFollowupSilentReplySuppressed(t *testing.T) {
 	fx.agent.Transcripts = tracker
 	now := time.Now()
 	fx.agent.bgWatch = &herdrBgWatch{
-		fromID:          "bot-a",
-		roomID:          "peer:botA:loopbot",
+		fromID:          "ceo",
+		fromKind:        "human",
+		roomID:          "direct:loopbot",
 		replyToID:       42,
 		cursor:          cur,
 		cursorPath:      path,
@@ -581,14 +582,14 @@ func TestArmPostTurnBackgroundWatchSkipsExplicitSilentOutcome(t *testing.T) {
 		provider:       "agy",
 		cursorPath:     path,
 	}
-	ag.armPostTurnBackgroundWatch("bot-a", "peer:botA:loopbot", 42, cur, "marker", out, 0, 0)
+	ag.armPostTurnBackgroundWatch("ceo", "human", "direct:loopbot", 42, cur, "marker", out, 0, 0)
 	if ag.HasBackgroundWatch() {
 		t.Fatal("explicit silent outcome must not arm a background watch")
 	}
 
 	control := out
 	control.silent = false
-	ag.armPostTurnBackgroundWatch("bot-a", "peer:botA:loopbot", 42, cur, "marker", control, 0, 0)
+	ag.armPostTurnBackgroundWatch("ceo", "human", "direct:loopbot", 42, cur, "marker", control, 0, 0)
 	if !ag.HasBackgroundWatch() {
 		t.Fatal("test control invalid: equivalent non-silent outcome should remain armable")
 	}
@@ -717,5 +718,343 @@ func TestDispatchLiveHCWaitErrorFallbackRemainsVisibleForBotPeers(t *testing.T) 
 	sent := fx.hub.messages()
 	if len(sent) != 1 || !strings.Contains(sent[0].Text, "응답 대기 실패") {
 		t.Fatalf("real wait error must remain visible for bot peers, got %+v", sent)
+	}
+}
+
+func TestHerdrBgWatch_BotPeerDMNeverArmsOrLeaksFollowups(t *testing.T) {
+	fx := newAgyBgTestFixture(t, "cid-peer-no-arm")
+	fx.runner.onSend = func(_ context.Context, _, prompt string) error {
+		fx.appendEvents(
+			map[string]any{"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+			map[string]any{"step_index": 2, "type": "PLANNER_RESPONSE", "content": "초기 봇 DM 응답입니다."},
+		)
+		return nil
+	}
+
+	msg := hub.Message{
+		ID:       1301,
+		FromID:   "70gey445",
+		FromKind: "grokbot",
+		RoomID:   "peer:70gey445:uoo2sp7p",
+		Text:     "현재 작업 상태 알려줘",
+	}
+	if err := fx.agent.HandleMessages(context.Background(), []hub.Message{msg}); err != nil {
+		t.Fatalf("HandleMessages: %v", err)
+	}
+	if fx.agent.HasBackgroundWatch() {
+		t.Fatal("bot peer: DM must NOT arm bgWatch")
+	}
+	sent := fx.hub.messages()
+	if len(sent) != 1 || sent[0].RoomID != "peer:70gey445:uoo2sp7p" || sent[0].ToID != "70gey445" || sent[0].Text != "초기 봇 DM 응답입니다." {
+		t.Fatalf("primary bot peer reply mismatch: %+v", sent)
+	}
+
+	// Subsequent internal <hc> worker notifications and local turns must never relay into peer:.
+	fx.appendEvents(
+		map[string]any{"step_index": 3, "type": "USER_INPUT", "content": "<hc>worker #6281 completed</hc>"},
+		map[string]any{"step_index": 4, "type": "PLANNER_RESPONSE", "content": "내부 워커 완료 보고 #6281"},
+		map[string]any{"step_index": 5, "type": "SYSTEM_MESSAGE", "content": "<SYSTEM_MESSAGE>worker #6285 completed</SYSTEM_MESSAGE>"},
+		map[string]any{"step_index": 6, "type": "PLANNER_RESPONSE", "content": "내부 워커 완료 보고 #6285"},
+	)
+	for i := 0; i < 2; i++ {
+		if relayed := fx.agent.PollBackgroundFollowup(context.Background()); relayed {
+			t.Fatalf("poll %d must not relay follow-up into peer: room", i+1)
+		}
+	}
+	if got := fx.hub.messages(); len(got) != 1 {
+		t.Fatalf("subsequent internal turns leaked into peer: room: %+v", got)
+	}
+}
+
+func TestPollBackgroundFollowupDefensivelyDisarmsPeerAndBotWatches(t *testing.T) {
+	tests := []struct {
+		name     string
+		fromKind string
+		roomID   string
+	}{
+		{name: "peer room watch", fromKind: "", roomID: "peer:botA:loopbot"},
+		{name: "bot sender in group room", fromKind: "openbot", roomID: "grp:ops"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newLoopGuardFixture(t)
+			path := "/tmp/herdr-peer-disarm.jsonl"
+			cur := loopGuardCursor{path: path, cli: "agy"}
+			fx.agent.Transcripts = &loopGuardTracker{
+				cursor: cur,
+				state: HerdrTranscriptState{
+					Found:        true,
+					FinalReply:   "internal worker leak candidate",
+					NextCursor:   cur,
+					FinalEventID: "evt-leak",
+				},
+			}
+			now := time.Now()
+			fx.agent.bgWatch = &herdrBgWatch{
+				fromID:          "bot-a",
+				fromKind:        tc.fromKind,
+				roomID:          tc.roomID,
+				replyToID:       99,
+				cursor:          cur,
+				cursorPath:      path,
+				turnGen:         0,
+				dispatchSeq:     0,
+				expiresAt:       now.Add(time.Minute),
+				maxExpiresAt:    now.Add(time.Hour),
+				relaysLeft:      5,
+				holdingActivity: true,
+			}
+
+			if relayed := fx.agent.PollBackgroundFollowup(context.Background()); relayed {
+				t.Fatal("blocked peer/bot watch must never relay")
+			}
+			if fx.agent.HasBackgroundWatch() {
+				t.Fatal("blocked peer/bot watch must be defensively cleared")
+			}
+			if got := fx.hub.messages(); len(got) != 0 {
+				t.Fatalf("blocked peer/bot watch sent hub messages: %+v", got)
+			}
+			if joined := strings.Join(fx.logLines(), "\n"); !strings.Contains(joined, "peer_bot_blocked") {
+				t.Fatalf("expected peer_bot_blocked clear log, got %q", joined)
+			}
+		})
+	}
+}
+
+func TestHerdrBgWatch_InterleavedBotDMPreservesHumanWatch(t *testing.T) {
+	tests := []struct {
+		name           string
+		botReply       string
+		wantBotDeliver bool
+	}{
+		{name: "normal bot reply", botReply: "봇 간 확인 완료입니다.", wantBotDeliver: true},
+		{name: "silent NO_REPLY bot turn", botReply: "NO_REPLY", wantBotDeliver: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newAgyBgTestFixture(t, "cid-interleaved-"+strings.ReplaceAll(tc.name, " ", "-"))
+			step := 0
+			fx.runner.onSend = func(_ context.Context, _, prompt string) error {
+				step++
+				uStep := step
+				step++
+				rStep := step
+				reply := "배포 시작했습니다."
+				if uStep > 2 {
+					reply = tc.botReply
+				}
+				fx.appendEvents(
+					map[string]any{"step_index": uStep, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + prompt + "\n</USER_REQUEST>"},
+					map[string]any{"step_index": rStep, "type": "PLANNER_RESPONSE", "content": reply},
+				)
+				return nil
+			}
+
+			// 1. Human request in direct: arms human bgWatch.
+			humanMsg := hub.Message{
+				ID:        1401,
+				FromID:    "ceo",
+				FromAlias: "CEO",
+				FromRole:  "human",
+				FromKind:  "human",
+				RoomID:    "direct:uoo2sp7p",
+				Text:      "배포 시작해줘",
+			}
+			if err := fx.agent.HandleMessages(context.Background(), []hub.Message{humanMsg}); err != nil {
+				t.Fatalf("human HandleMessages: %v", err)
+			}
+			if !fx.agent.HasBackgroundWatch() {
+				t.Fatal("expected human bgWatch to be armed")
+			}
+
+			// 2. Interleaved bot DM in peer: room.
+			botMsg := hub.Message{
+				ID:       1402,
+				FromID:   "70gey445",
+				FromKind: "grokbot",
+				RoomID:   "peer:70gey445:uoo2sp7p",
+				Text:     "작업 공유 확인",
+			}
+			if err := fx.agent.HandleMessages(context.Background(), []hub.Message{botMsg}); err != nil {
+				t.Fatalf("bot HandleMessages: %v", err)
+			}
+			if !fx.agent.HasBackgroundWatch() {
+				t.Fatal("human bgWatch must be restored after interleaved bot DM")
+			}
+			fx.agent.mu.Lock()
+			w := fx.agent.bgWatch
+			curSeq := fx.agent.dispatchSeq
+			fx.agent.mu.Unlock()
+			if w == nil || w.fromID != "ceo" || w.roomID != "direct:uoo2sp7p" || w.replyToID != 1401 || w.dispatchSeq != curSeq {
+				t.Fatalf("restored bgWatch mismatch: got %+v (dispatchSeq=%d)", w, curSeq)
+			}
+
+			wantCountBeforeHC := 1
+			if tc.wantBotDeliver {
+				wantCountBeforeHC = 2
+			}
+			sent := fx.hub.messages()
+			if len(sent) != wantCountBeforeHC {
+				t.Fatalf("hub sends after bot DM = %+v, want %d", sent, wantCountBeforeHC)
+			}
+			if tc.wantBotDeliver && (sent[1].RoomID != "peer:70gey445:uoo2sp7p" || sent[1].Text != tc.botReply) {
+				t.Fatalf("unexpected bot DM reply: %+v", sent[1])
+			}
+
+			// 3. Immediate poll must NOT see bot prompt as local_user_input or echo bot reply to human room.
+			if relayed := fx.agent.PollBackgroundFollowup(context.Background()); relayed {
+				t.Fatal("immediate poll after interleaved bot DM must not echo bot reply")
+			}
+			if !fx.agent.HasBackgroundWatch() {
+				t.Fatal("restored human bgWatch must not be disarmed by the bot DM prompt")
+			}
+			if got := fx.hub.messages(); len(got) != wantCountBeforeHC {
+				t.Fatalf("unexpected hub send on idle poll after bot DM: %+v", got)
+			}
+
+			// 4. Subsequent <hc> completion relays ONLY to human direct: room.
+			fx.appendEvents(
+				map[string]any{"step_index": 10, "type": "USER_INPUT", "content": "<hc>deploy worker finished ok</hc>"},
+				map[string]any{"step_index": 11, "type": "PLANNER_RESPONSE", "content": "배포 최종 완료했습니다."},
+			)
+			if relayed := fx.agent.PollBackgroundFollowup(context.Background()); !relayed {
+				t.Fatal("expected restored human bgWatch to relay <hc> completion")
+			}
+			sent = fx.hub.messages()
+			if len(sent) != wantCountBeforeHC+1 {
+				t.Fatalf("hub sends after <hc> = %+v, want %d", sent, wantCountBeforeHC+1)
+			}
+			last := sent[len(sent)-1]
+			if last.ToID != "ceo" || last.RoomID != "direct:uoo2sp7p" || last.ReplyToID != 1401 || last.Text != "배포 최종 완료했습니다." {
+				t.Fatalf("relayed <hc> message targeted wrong room/sender: %+v", last)
+			}
+			for _, s := range sent {
+				if s.RoomID == "peer:70gey445:uoo2sp7p" && strings.Contains(s.Text, "배포 최종 완료") {
+					t.Fatalf("human <hc> completion leaked into peer: room: %+v", s)
+				}
+				if s.RoomID == "direct:uoo2sp7p" && (s.Text == tc.botReply || strings.Contains(s.Text, "NO_REPLY")) {
+					t.Fatalf("bot reply echoed into human direct: room: %+v", s)
+				}
+			}
+		})
+	}
+}
+
+func TestHerdrBgWatch_QueuedTrailingBotFollowupPreservesHumanTarget(t *testing.T) {
+	tests := []struct {
+		name           string
+		botReply       string
+		wantBotDeliver bool
+	}{
+		{name: "trailing bot normal reply", botReply: "봇 후속 응답입니다.", wantBotDeliver: true},
+		{name: "trailing bot silent NO_REPLY", botReply: "NO_REPLY", wantBotDeliver: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newAgyBgTestFixture(t, "cid-queued-bot-"+strings.ReplaceAll(tc.name, " ", "-"))
+			fx.agent.BusyPolicy = "queue"
+			fx.agent.CoalesceSec = 0
+
+			firstPromptStarted := make(chan struct{})
+			botQueued := make(chan struct{})
+			var sendMu sync.Mutex
+			sendCount := 0
+			fx.runner.onSend = func(_ context.Context, _, prompt string) error {
+				sendMu.Lock()
+				sendCount++
+				n := sendCount
+				sendMu.Unlock()
+				if n == 1 {
+					close(firstPromptStarted)
+					go func(p string) {
+						<-botQueued
+						fx.appendEvents(
+							map[string]any{"step_index": 1, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + p + "\n</USER_REQUEST>"},
+							map[string]any{"step_index": 2, "type": "PLANNER_RESPONSE", "content": "사람 요청 1차 응답"},
+						)
+					}(prompt)
+				} else {
+					go func(p string) {
+						time.Sleep(15 * time.Millisecond)
+						fx.appendEvents(
+							map[string]any{"step_index": 3, "type": "USER_INPUT", "content": "<USER_REQUEST>\n" + p + "\n</USER_REQUEST>"},
+							map[string]any{"step_index": 4, "type": "PLANNER_RESPONSE", "content": tc.botReply},
+						)
+					}(prompt)
+				}
+				return nil
+			}
+
+			humanMsg := hub.Message{
+				ID:        1501,
+				FromID:    "ceo",
+				FromAlias: "CEO",
+				FromRole:  "human",
+				FromKind:  "human",
+				RoomID:    "direct:uoo2sp7p",
+				Text:      "빌드 시작해줘",
+			}
+			botMsg := hub.Message{
+				ID:       1502,
+				FromID:   "70gey445",
+				FromKind: "grokbot",
+				RoomID:   "peer:70gey445:uoo2sp7p",
+				Text:     "봇 후속 핑",
+			}
+
+			d1Done := make(chan error, 1)
+			go func() {
+				d1Done <- fx.agent.HandleMessages(context.Background(), []hub.Message{humanMsg})
+			}()
+
+			<-firstPromptStarted
+			if err := fx.agent.HandleMessages(context.Background(), []hub.Message{botMsg}); err != nil {
+				t.Fatalf("queued bot HandleMessages: %v", err)
+			}
+			close(botQueued)
+
+			if err := <-d1Done; err != nil {
+				t.Fatalf("human batch HandleMessages: %v", err)
+			}
+
+			if !fx.agent.HasBackgroundWatch() {
+				t.Fatal("expected human bgWatch to survive trailing queued bot follow-up")
+			}
+			fx.agent.mu.Lock()
+			w := fx.agent.bgWatch
+			fx.agent.mu.Unlock()
+			if w == nil || w.fromID != "ceo" || w.roomID != "direct:uoo2sp7p" || w.replyToID != 1501 {
+				t.Fatalf("queued trailing bot overwrote human bgWatch target: got %+v", w)
+			}
+
+			// Idle poll immediately after batch must not disarm or echo bot reply.
+			if relayed := fx.agent.PollBackgroundFollowup(context.Background()); relayed {
+				t.Fatal("idle poll after queued trailing bot must not echo bot reply")
+			}
+			if !fx.agent.HasBackgroundWatch() {
+				t.Fatal("human bgWatch disarmed unexpectedly on idle poll")
+			}
+
+			// Subsequent <hc> completion relays ONLY to the human direct: room.
+			fx.appendEvents(
+				map[string]any{"step_index": 5, "type": "USER_INPUT", "content": "<hc>build worker green</hc>"},
+				map[string]any{"step_index": 6, "type": "PLANNER_RESPONSE", "content": "빌드 최종 성공했습니다."},
+			)
+			if relayed := fx.agent.PollBackgroundFollowup(context.Background()); !relayed {
+				t.Fatal("expected human bgWatch to relay subsequent <hc> completion")
+			}
+			sent := fx.hub.messages()
+			last := sent[len(sent)-1]
+			if last.ToID != "ceo" || last.RoomID != "direct:uoo2sp7p" || last.ReplyToID != 1501 || last.Text != "빌드 최종 성공했습니다." {
+				t.Fatalf("relayed message mismatch: got %+v, all=%+v", last, sent)
+			}
+			wantTotal := 2
+			if tc.wantBotDeliver {
+				wantTotal = 3
+			}
+			if len(sent) != wantTotal {
+				t.Fatalf("total hub sends = %d (%+v), want %d", len(sent), sent, wantTotal)
+			}
+		})
 	}
 }

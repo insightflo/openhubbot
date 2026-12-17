@@ -387,6 +387,29 @@ func isHerdrBotPeerMessage(m hub.Message) bool {
 	return kind != "" && kind != "human" && kind != "system"
 }
 
+func isHerdrPeerBotWatchBlocked(fromKind, roomID string) bool {
+	if strings.HasPrefix(strings.TrimSpace(roomID), "peer:") {
+		return true
+	}
+	return isHerdrBotPeerMessage(hub.Message{FromKind: fromKind, RoomID: roomID})
+}
+
+func herdrMessageWatchFromKind(m hub.Message) string {
+	if isHerdrHumanMessage(m) {
+		if strings.EqualFold(strings.TrimSpace(m.FromKind), "system") {
+			return "system"
+		}
+		return "human"
+	}
+	if kind := strings.TrimSpace(m.FromKind); kind != "" {
+		return kind
+	}
+	if role := strings.TrimSpace(m.FromRole); role != "" {
+		return role
+	}
+	return ""
+}
+
 var herdrSilentSentinels = []string{
 	"NO_REPLY",
 	"SILENT",
@@ -767,6 +790,7 @@ type herdrFollowup struct {
 
 type herdrBgWatch struct {
 	fromID             string
+	fromKind           string
 	roomID             string
 	replyToID          int64
 	cursor             any
@@ -1207,6 +1231,8 @@ func (a *HerdrAgent) PollBackgroundFollowup(ctx context.Context) bool {
 	clearReason := ""
 	now := time.Now()
 	switch {
+	case isHerdrPeerBotWatchBlocked(watch.fromKind, watch.roomID):
+		clearReason = "peer_bot_blocked"
 	case watch.turnGen != a.interruptGen:
 		clearReason = "interrupted"
 	case watch.dispatchSeq != a.dispatchSeq:
@@ -2480,7 +2506,10 @@ func (a *HerdrAgent) popPendingFollowup(ctx context.Context, turnGen int64) (her
 	}
 }
 
-func (a *HerdrAgent) armPostTurnBackgroundWatch(fromID, roomID string, replyToID int64, turnCursor any, promptMarker string, outcome herdrWaitOutcome, mySeq, turnGen int64) {
+func (a *HerdrAgent) armPostTurnBackgroundWatch(fromID, fromKind, roomID string, replyToID int64, turnCursor any, promptMarker string, outcome herdrWaitOutcome, mySeq, turnGen int64) {
+	if isHerdrPeerBotWatchBlocked(fromKind, roomID) {
+		return
+	}
 	if outcome.silent {
 		return
 	}
@@ -2579,6 +2608,7 @@ func (a *HerdrAgent) armPostTurnBackgroundWatch(fromID, roomID string, replyToID
 	superseded = a.bgWatch
 	a.bgWatch = &herdrBgWatch{
 		fromID:             strings.TrimSpace(fromID),
+		fromKind:           strings.TrimSpace(fromKind),
 		roomID:             strings.TrimSpace(roomID),
 		replyToID:          replyToID,
 		cursor:             watchCursor,
@@ -2614,6 +2644,96 @@ func (a *HerdrAgent) armPostTurnBackgroundWatch(fromID, roomID string, replyToID
 	if superseded != nil && (superseded.fromID != strings.TrimSpace(fromID) || superseded.roomID != strings.TrimSpace(roomID)) {
 		a.log(fmt.Sprintf("[herdr:%s] superseded background follow-up watch for %s/%s while arming %s/%s", a.effectiveAlias(), superseded.fromID, superseded.roomID, fromID, roomID))
 	}
+}
+
+func (a *HerdrAgent) restoreSupersededBackgroundWatch(superseded *herdrBgWatch, effectiveCWD string, outcome herdrWaitOutcome, mySeq, turnGen int64) {
+	if superseded == nil || a.DisableBgWatch || a.Transcripts == nil {
+		return
+	}
+	if isHerdrPeerBotWatchBlocked(superseded.fromKind, superseded.roomID) {
+		return
+	}
+	if outcome.interrupted || outcome.localUserInput || outcome.timedOutStillWorking {
+		return
+	}
+	if superseded.relaysLeft <= 0 || strings.TrimSpace(superseded.cursorPath) == "" {
+		return
+	}
+	now := time.Now()
+	if !now.Before(superseded.expiresAt) || (!superseded.maxExpiresAt.IsZero() && !now.Before(superseded.maxExpiresAt)) {
+		return
+	}
+
+	pinnedPath := strings.TrimSpace(superseded.cursorPath)
+	outPath := strings.TrimSpace(outcome.cursorPath)
+	if outPath == "" {
+		outPath = HerdrTranscriptCursorPath(outcome.nextCursor)
+	}
+	if outPath != "" && outPath != pinnedPath {
+		return
+	}
+
+	var watchCursor any
+	if outcome.cursorAdvanced && outcome.nextCursor != nil {
+		watchCursor = outcome.nextCursor
+	} else {
+		cliHint := firstNonEmptyString(
+			strings.TrimSpace(outcome.provider),
+			HerdrTranscriptCursorCLI(outcome.nextCursor),
+			HerdrTranscriptCursorCLI(superseded.cursor),
+			a.resolvedCLI(),
+		)
+		if snapper, ok := a.Transcripts.(herdrTranscriptPathSnapper); ok {
+			snap := snapper.SnapshotCursorForPath(cliHint, strings.TrimSpace(effectiveCWD), strings.TrimSpace(a.ConversationID), pinnedPath)
+			if snap != nil {
+				if snapPath := HerdrTranscriptCursorPath(snap); snapPath == "" || snapPath == pinnedPath {
+					watchCursor = snap
+				}
+			}
+		}
+		if watchCursor == nil && outcome.nextCursor != nil {
+			if curPath := HerdrTranscriptCursorPath(outcome.nextCursor); curPath == "" || curPath == pinnedPath {
+				watchCursor = outcome.nextCursor
+			}
+		}
+	}
+	if watchCursor == nil {
+		return
+	}
+	watchCursor = pinHerdrTranscriptCursorPath(a.Transcripts, watchCursor, pinnedPath)
+
+	restored := *superseded
+	restored.cursor = watchCursor
+	restored.cursorPath = pinnedPath
+	restored.marker = ""
+	restored.turnGen = turnGen
+	restored.dispatchSeq = mySeq
+	restored.retryEventID = ""
+	restored.retryCount = 0
+	restored.holdingActivity = false
+	if fid := strings.TrimSpace(outcome.finalEventID); fid != "" {
+		restored.lastRelayedEventID = fid
+	}
+
+	a.mu.Lock()
+	if a.dispatchSeq != mySeq || a.interruptGen != turnGen {
+		a.mu.Unlock()
+		return
+	}
+	if a.dispatchSeq == mySeq {
+		a.dispatching = false
+		a.dispatchingLive = false
+	}
+	if a.dispatching && a.dispatchingLive {
+		a.mu.Unlock()
+		return
+	}
+	a.bgWatch = &restored
+	a.mu.Unlock()
+
+	a.releaseBgWatchActivity(context.Background())
+	a.safeSetActivity(context.Background(), "idle", "", false)
+	a.log(fmt.Sprintf("[herdr:%s] restored human background follow-up watch for %s/%s after bot-peer dispatch", a.effectiveAlias(), restored.fromID, restored.roomID))
 }
 
 func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerminal, prompt, marker string, forced bool) error {
@@ -2673,13 +2793,14 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 		a.safeSetActivity(ctx, "working", fmt.Sprintf("%s 요청 처리 중…", senderLabel), true)
 	}
 
+	effectiveCWD := strings.TrimSpace(t.Cwd)
+	if effectiveCWD == "" {
+		effectiveCWD = strings.TrimSpace(a.Cwd)
+	}
+
 	var txCursor any
 	if a.Transcripts != nil {
 		cliHint := firstNonEmptyString(strings.TrimSpace(a.CLI), strings.TrimSpace(t.Agent))
-		effectiveCWD := strings.TrimSpace(t.Cwd)
-		if effectiveCWD == "" {
-			effectiveCWD = strings.TrimSpace(a.Cwd)
-		}
 		cid := strings.TrimSpace(a.ConversationID)
 		if cid == "" {
 			if pref := a.confirmedTranscriptPathFor(cliHint); pref != "" {
@@ -2734,9 +2855,26 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 		}
 	}
 
-	lastFromID := strings.TrimSpace(m.FromID)
-	lastRoomID := strings.TrimSpace(AsyncReplyRoom(ctx, m.RoomID))
-	lastReplyToID := m.ID
+	initialFromID := strings.TrimSpace(m.FromID)
+	initialFromKind := herdrMessageWatchFromKind(m)
+	initialRoomID := strings.TrimSpace(AsyncReplyRoom(ctx, m.RoomID))
+
+	var humanWatchFromID string
+	var humanWatchFromKind string
+	var humanWatchRoomID string
+	var humanWatchReplyToID int64
+	hasHumanMsg := false
+	humanWatchSilent := false
+	lastTurnWasBot := isHerdrPeerBotWatchBlocked(initialFromKind, initialRoomID)
+	if !lastTurnWasBot {
+		humanWatchFromID = initialFromID
+		humanWatchFromKind = initialFromKind
+		humanWatchRoomID = initialRoomID
+		humanWatchReplyToID = m.ID
+		hasHumanMsg = true
+		humanWatchSilent = outcome.silent
+	}
+
 	lastPromptMarker := a.buildTranscriptNeedle(marker, prompt)
 	lastTurnCursor := txCursor
 	lastOutcome := outcome
@@ -2780,9 +2918,20 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 				a.rememberReply(fuReply)
 			}
 		}
-		lastFromID = strings.TrimSpace(fu.msg.FromID)
-		lastRoomID = strings.TrimSpace(AsyncReplyRoom(ctx, fu.msg.RoomID))
-		lastReplyToID = fu.msg.ID
+		fuFromID := strings.TrimSpace(fu.msg.FromID)
+		fuFromKind := herdrMessageWatchFromKind(fu.msg)
+		fuRoomID := strings.TrimSpace(AsyncReplyRoom(ctx, fu.msg.RoomID))
+		if !isHerdrPeerBotWatchBlocked(fuFromKind, fuRoomID) {
+			humanWatchFromID = fuFromID
+			humanWatchFromKind = fuFromKind
+			humanWatchRoomID = fuRoomID
+			humanWatchReplyToID = fu.msg.ID
+			hasHumanMsg = true
+			humanWatchSilent = fuOut.silent
+			lastTurnWasBot = false
+		} else {
+			lastTurnWasBot = true
+		}
 		lastPromptMarker = a.buildTranscriptNeedle(fu.marker, fu.prompt)
 		lastTurnCursor = turnCursor
 		lastOutcome = fuOut
@@ -2790,7 +2939,50 @@ func (a *HerdrAgent) dispatchLiveHC(ctx context.Context, m hub.Message, t HcTerm
 		currentCursor = fuOut.nextCursor
 	}
 
-	a.armPostTurnBackgroundWatch(lastFromID, lastRoomID, lastReplyToID, lastTurnCursor, lastPromptMarker, lastOutcome, mySeq, turnGen)
+	if hasHumanMsg {
+		armOutcome := lastOutcome
+		armTurnCursor := lastTurnCursor
+		armPromptMarker := lastPromptMarker
+		if lastTurnWasBot {
+			if humanWatchSilent || armOutcome.localUserInput || armOutcome.interrupted || armOutcome.timedOutStillWorking {
+				return nil
+			}
+			armOutcome.silent = false
+			armPromptMarker = ""
+			if !armOutcome.cursorAdvanced {
+				pinnedPath := strings.TrimSpace(armOutcome.cursorPath)
+				if pinnedPath == "" {
+					pinnedPath = HerdrTranscriptCursorPath(armOutcome.nextCursor)
+				}
+				if pinnedPath == "" {
+					pinnedPath = HerdrTranscriptCursorPath(armTurnCursor)
+				}
+				if pinnedPath != "" && a.Transcripts != nil {
+					cliHint := firstNonEmptyString(
+						strings.TrimSpace(armOutcome.provider),
+						HerdrTranscriptCursorCLI(armOutcome.nextCursor),
+						HerdrTranscriptCursorCLI(armTurnCursor),
+						a.resolvedCLI(),
+					)
+					if snapper, ok := a.Transcripts.(herdrTranscriptPathSnapper); ok {
+						if snap := snapper.SnapshotCursorForPath(cliHint, effectiveCWD, strings.TrimSpace(a.ConversationID), pinnedPath); snap != nil {
+							if snapPath := HerdrTranscriptCursorPath(snap); snapPath == "" || snapPath == pinnedPath {
+								armOutcome.nextCursor = snap
+								armOutcome.cursorPath = pinnedPath
+								armOutcome.cursorAdvanced = true
+							}
+						}
+					}
+				}
+				if !armOutcome.cursorAdvanced {
+					return nil
+				}
+			}
+		}
+		a.armPostTurnBackgroundWatch(humanWatchFromID, humanWatchFromKind, humanWatchRoomID, humanWatchReplyToID, armTurnCursor, armPromptMarker, armOutcome, mySeq, turnGen)
+	} else {
+		a.restoreSupersededBackgroundWatch(superseded, effectiveCWD, lastOutcome, mySeq, turnGen)
+	}
 	return nil
 }
 
