@@ -15671,11 +15671,7 @@ function isPeersBinaryPlatform(name: string): name is PeersBinaryPlatform {
 }
 
 const REMOTE_UPDATE_BRIDGE_ADAPTERS = new Set<string>([
-  "openbot_bridge.py",
-  "herdr_bridge.py",
-  "grokbot_bridge.py",
   "service_bridge.py",
-  "cli_bridge.py",
   "peers",
   ...PEERS_BINARY_PLATFORMS,
 ]);
@@ -15956,15 +15952,11 @@ function applyClientMeta(peerId: string, body: Record<string, unknown>): boolean
 
 const BUNDLE_FILES: Record<string, { rel: string; contentType: string }> = {
   "peers_client.py": { rel: "./peers_client.py", contentType: "text/x-python; charset=utf-8" },
-  "openbot_bridge.py": { rel: "./openbot_bridge.py", contentType: "text/x-python; charset=utf-8" },
-  "herdr_bridge.py": { rel: "./herdr_bridge.py", contentType: "text/x-python; charset=utf-8" },
-  "grokbot_bridge.py": { rel: "./grokbot_bridge.py", contentType: "text/x-python; charset=utf-8" },
   "hermes_init.py": { rel: "./__init__.py", contentType: "text/x-python; charset=utf-8" },
   "hermes_bridge.py": { rel: "./bridge.py", contentType: "text/x-python; charset=utf-8" },
   "hermes_schemas.py": { rel: "./schemas.py", contentType: "text/x-python; charset=utf-8" },
   "hermes_plugin.yaml": { rel: "./plugin.yaml", contentType: "text/yaml; charset=utf-8" },
   "service_bridge.py": { rel: "./service_bridge.py", contentType: "text/x-python; charset=utf-8" },
-  "cli_bridge.py": { rel: "./cli_bridge.py", contentType: "text/x-python; charset=utf-8" },
   "install.sh": { rel: "./scripts/install.sh", contentType: "text/x-shellscript; charset=utf-8" },
   "install.ps1": { rel: "./scripts/install.ps1", contentType: "text/plain; charset=utf-8" },
   "SKILL.md": { rel: "./skills/peers/SKILL.md", contentType: "text/markdown; charset=utf-8" },

@@ -554,9 +554,10 @@ class InstallOpenbotHostLinuxUxTests(unittest.TestCase):
             fakebin.mkdir()
             home.mkdir()
             repo.mkdir()
-            (repo / "openbot_bridge.py").write_text("print('ok')\n", encoding="utf-8")
 
             _write_fake_linux_arm64_uname(fakebin)
+            fake_peers = fakebin / "peers"
+            _write_exe(fake_peers, "#!/bin/sh\nexit 0\n")
             _write_exe(fakebin / "systemctl", "#!/bin/sh\nexit 0\n")
             _write_exe(fakebin / "loginctl", "#!/bin/sh\nexit 0\n")
             _write_exe(fakebin / "ldconfig", "#!/bin/sh\nexit 0\n")
@@ -591,6 +592,7 @@ JSON
             env = dict(os.environ)
             env["PATH"] = str(fakebin) + os.pathsep + env.get("PATH", "")
             env["HOME"] = str(home)
+            env["PEERS_BIN"] = str(fake_peers)
             common_args = [
                 "bash",
                 str(INSTALL_OPENBOT),
@@ -610,6 +612,9 @@ JSON
             default_run = subprocess.run(common_args, text=True, capture_output=True, check=False, env=env)
             self.assertEqual(default_run.returncode, 0, default_run.stderr + default_run.stdout)
             self.assertIn("VNC password file is missing", default_run.stderr)
+            bridge_unit = (home / ".config/systemd/user/peers-openbot-bridge.service").read_text(encoding="utf-8")
+            self.assertIn(f"ExecStart={fake_peers} connect --openbot", bridge_unit)
+            self.assertNotIn("openbot_bridge.py", bridge_unit)
 
             # With --strict: warns and exits 1
             strict_run = subprocess.run([*common_args, "--strict"], text=True, capture_output=True, check=False, env=env)

@@ -12,7 +12,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-import openbot_bridge
 import peers_client
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -81,7 +80,7 @@ class HubBundleAndAdapterUpdateTests(unittest.TestCase):
         manifest = self._req("GET", "/api/bundle/manifest")
         self.assertEqual(manifest["version"], "0.3.40")
         files = manifest["files"]
-        for expected in ("peers_client.py", "openbot_bridge.py", "herdr_bridge.py", "service_bridge.py", "SKILL.md"):
+        for expected in ("peers_client.py", "service_bridge.py", "SKILL.md"):
             self.assertIn(expected, files)
             self.assertEqual(len(files[expected]["sha256"]), 64)
 
@@ -117,7 +116,7 @@ class HubBundleAndAdapterUpdateTests(unittest.TestCase):
                 "summary": "Old adapter",
                 "logical_name": "OldAdapter",
                 "client_version": "0.3.35",
-                "client_adapter": "openbot_bridge.py",
+                "client_adapter": "service_bridge.py",
                 "client_sha256": "abc123",
             },
         )
@@ -139,14 +138,14 @@ class HubBundleAndAdapterUpdateTests(unittest.TestCase):
         by_id = {p["id"]: p for p in snap["peers"]}
         self.assertTrue(by_id[old_bot["id"]]["update_available"])
         self.assertEqual(by_id[old_bot["id"]]["client_version"], "0.3.35")
-        self.assertEqual(by_id[old_bot["id"]]["client_adapter"], "openbot_bridge.py")
+        self.assertEqual(by_id[old_bot["id"]]["client_adapter"], "service_bridge.py")
         self.assertFalse(by_id[fresh_bot["id"]]["update_available"])
 
         # Heartbeat returns bundle_version and updates stored client_version
         hb = self._req(
             "POST",
             "/heartbeat",
-            {"id": old_bot["id"], "client_version": "0.3.40", "client_adapter": "openbot_bridge.py"},
+            {"id": old_bot["id"], "client_version": "0.3.40", "client_adapter": "service_bridge.py"},
         )
         self.assertTrue(hb["ok"])
         self.assertEqual(hb["bundle_version"], "0.3.40")
@@ -154,7 +153,7 @@ class HubBundleAndAdapterUpdateTests(unittest.TestCase):
         by_id2 = {p["id"]: p for p in snap2["peers"]}
         self.assertFalse(by_id2[old_bot["id"]]["update_available"])
 
-    def test_peers_client_and_openbot_self_update_and_skill_sync(self) -> None:
+    def test_peers_client_self_update_and_skill_sync(self) -> None:
         with tempfile.TemporaryDirectory() as sandbox:
             root = Path(sandbox)
             fake_client_py = root / "peers_client.py"
@@ -185,21 +184,6 @@ class HubBundleAndAdapterUpdateTests(unittest.TestCase):
             res2 = client.self_update(target_path=fake_client_py, skill_paths=[fake_skill])
             self.assertEqual(res2["updated"], [])
             self.assertEqual(len(res2["skipped"]), 2)
-
-            # OpenBot bridge self_update_from_hub also updates script atomically
-            fake_ob = root / "openbot_bridge.py"
-            fake_ob.write_text("# old openbot_bridge\n", encoding="utf-8")
-            ob_res = openbot_bridge.self_update_from_hub(
-                self.base,
-                f"Bearer {TOKEN}",
-                target_path=fake_ob,
-                skill_paths=[fake_skill],
-            )
-            self.assertTrue(ob_res["script_updated"])
-            self.assertEqual(
-                hashlib.sha256(fake_ob.read_bytes()).hexdigest(),
-                hashlib.sha256((REPO_ROOT / "openbot_bridge.py").read_bytes()).hexdigest(),
-            )
 
 
 if __name__ == "__main__":

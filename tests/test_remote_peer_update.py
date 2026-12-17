@@ -21,8 +21,6 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-import herdr_bridge
-import openbot_bridge
 import service_bridge
 
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
@@ -116,14 +114,14 @@ class BrokerRemotePeerUpdateTests(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, json.loads(exc.read().decode("utf-8"))
 
-    def test_bundle_manifest_includes_grokbot_bridge_with_valid_sha256(self) -> None:
+    def test_bundle_manifest_includes_service_bridge_with_valid_sha256(self) -> None:
         code, manifest = self._req("GET", "/api/bundle/manifest")
         self.assertEqual(code, 200)
         self.assertEqual(manifest["version"], HUB_VERSION)
         files = manifest["files"]
-        self.assertIn("grokbot_bridge.py", files)
-        want_sha = hashlib.sha256((REPO_ROOT / "grokbot_bridge.py").read_bytes()).hexdigest()
-        self.assertEqual(files["grokbot_bridge.py"]["sha256"], want_sha)
+        self.assertIn("service_bridge.py", files)
+        want_sha = hashlib.sha256((REPO_ROOT / "service_bridge.py").read_bytes()).hexdigest()
+        self.assertEqual(files["service_bridge.py"]["sha256"], want_sha)
 
     def test_remote_bridge_child_update_resolves_host_propagates_status_sse_and_clears_via_sha256(self) -> None:
         # 1) Register outdated openbot-host + child agent
@@ -139,7 +137,7 @@ class BrokerRemotePeerUpdateTests(unittest.TestCase):
                 "logical_name": "OpenBot-Mac",
                 "kind": "openbot-host",
                 "client_version": "0.4.1",
-                "client_adapter": "openbot_bridge.py",
+                "client_adapter": "service_bridge.py",
                 "client_sha256": "0" * 64,
                 "agents": [{"id": "rep", "name": "OpenBot-Mac-Rep"}],
             },
@@ -230,14 +228,14 @@ class BrokerRemotePeerUpdateTests(unittest.TestCase):
         self.assertEqual(by_id[child_id]["remote_update_detail"], "downloading bundle")
 
         # 6) Host reports matching bundle SHA-256 (even with older version string) -> clears update_available & transitions to updated!
-        bundle_sha = hashlib.sha256((REPO_ROOT / "openbot_bridge.py").read_bytes()).hexdigest()
+        bundle_sha = hashlib.sha256((REPO_ROOT / "service_bridge.py").read_bytes()).hexdigest()
         code, hb2 = self._req(
             "POST",
             "/heartbeat",
             {
                 "id": host_id,
                 "client_version": "0.4.1",
-                "client_adapter": "openbot_bridge.py",
+                "client_adapter": "service_bridge.py",
                 "client_sha256": bundle_sha,
             },
         )
@@ -262,7 +260,7 @@ class BrokerRemotePeerUpdateTests(unittest.TestCase):
                 "logical_name": "OfflineHost",
                 "kind": "openbot-host",
                 "client_version": "0.4.1",
-                "client_adapter": "openbot_bridge.py",
+                "client_adapter": "service_bridge.py",
                 "agents": [{"id": "a1", "name": "A1"}],
             },
         )
@@ -330,126 +328,6 @@ class BrokerRemotePeerUpdateTests(unittest.TestCase):
 
 
 class BridgeRemoteUpdateSignalTests(unittest.TestCase):
-    def test_openbot_bridge_heartbeat_update_requested_success_and_failures(self) -> None:
-        daemon = openbot_bridge.OpenBotPeersDaemon(
-            broker_url="http://127.0.0.1:7899",
-            broker_auth="Bearer tok",
-            alias="OpenBot-Test",
-            summary="Test host",
-            agent=None,
-            client=SimpleNamespace(),  # type: ignore[arg-type]
-        )
-        daemon.peer_id = "host-1"
-        reported: list[dict] = []
-
-        def fake_post(path: str, body: dict, timeout: float = 15.0) -> dict:
-            if "update_status" in body:
-                reported.append(body)
-                return {"ok": True}
-            return {"ok": True, "bundle_version": HUB_VERSION, "update_requested": True}
-
-        daemon._post_json = fake_post  # type: ignore[method-assign]
-
-        # 1) Successful script update -> reports updating & updated, sets restart + stop
-        with patch.object(
-            openbot_bridge,
-            "self_update_from_hub",
-            return_value={"ok": True, "script_updated": True, "updated": [], "skipped": []},
-        ):
-            daemon._send_heartbeat({"id": "host-1"})
-        self.assertEqual([r["update_status"] for r in reported], ["updating", "updated"])
-        self.assertTrue(daemon._restart_for_update)
-        self.assertTrue(daemon._stop_event.is_set())
-
-        # 2) Git checkout skip -> reports failed with git_checkout, does NOT restart
-        daemon._restart_for_update = False
-        daemon._stop_event.clear()
-        reported.clear()
-        with patch.object(
-            openbot_bridge,
-            "self_update_from_hub",
-            return_value={
-                "ok": True,
-                "script_updated": False,
-                "updated": [],
-                "skipped": [{"path": "/repo/openbot_bridge.py", "file": "openbot_bridge.py", "reason": "git_checkout"}],
-            },
-        ):
-            daemon._send_heartbeat({"id": "host-1"})
-        self.assertEqual([r["update_status"] for r in reported], ["updating", "failed"])
-        self.assertEqual(reported[-1]["update_detail"], "git_checkout")
-        self.assertFalse(daemon._restart_for_update)
-
-        # 3) Exception -> reports failed cleanly without raising
-        reported.clear()
-        with patch.object(openbot_bridge, "self_update_from_hub", side_effect=RuntimeError("sha256_mismatch")):
-            daemon._send_heartbeat({"id": "host-1"})
-        self.assertEqual([r["update_status"] for r in reported], ["updating", "failed"])
-        self.assertIn("sha256_mismatch", reported[-1]["update_detail"])
-
-        # 4) SSE peer_update_requested sets _hb_wake_event
-        daemon._hb_wake_event.clear()
-        daemon._handle_sse_event("peer_update_requested", '{"peer_id":"host-1"}')
-        self.assertTrue(daemon._hb_wake_event.is_set())
-
-    def test_herdr_bridge_remote_update_request_and_sse_wake(self) -> None:
-        session = herdr_bridge.SessionConfig(alias="Lead", terminal="t1", cwd="/tmp")
-        daemon = herdr_bridge.HerdrBridgeDaemon(
-            broker_url="http://127.0.0.1:7899",
-            broker_auth="Bearer tok",
-            sessions=[session],
-            host_name="Herdr-Mac",
-            state_dir=Path(tempfile.mkdtemp()),
-        )
-        daemon.host_id = "herdr-host-1"
-        reported: list[tuple[str, dict | None]] = []
-
-        def fake_hb(peer_id: str, extra: dict | None = None) -> dict:
-            if extra and "update_status" in extra:
-                reported.append((peer_id, extra))
-                return {"ok": True}
-            return {"ok": True, "update_requested": True}
-
-        daemon.hub.heartbeat = fake_hb  # type: ignore[method-assign]
-
-        # Host heartbeat triggers coordinated update -> sets _restart_for_update & _stop_event
-        with patch.object(
-            herdr_bridge,
-            "self_update_from_hub",
-            return_value={"ok": True, "script_updated": True, "updated": [], "skipped": []},
-        ):
-            daemon.heartbeat_host_once()
-        self.assertEqual([r[1]["update_status"] for r in reported], ["updating", "updated"])
-        self.assertTrue(daemon._restart_for_update)
-        self.assertTrue(daemon._stop_event.is_set())
-
-        # Worker SSE peer_update_requested wakes both worker and daemon heartbeat events
-        worker = daemon.workers[0]
-        worker._hb_wake_event.clear()
-        daemon._hb_wake_event.clear()
-        worker._handle_sse_event("peer_update_requested", '{"peer_id":"herdr-host-1"}', "worker-1")
-        self.assertTrue(worker._hb_wake_event.is_set())
-        self.assertTrue(daemon._hb_wake_event.is_set())
-
-        # Git checkout skip reports failed without crashing or restarting
-        daemon._restart_for_update = False
-        daemon._stop_event.clear()
-        reported.clear()
-        with patch.object(
-            herdr_bridge,
-            "self_update_from_hub",
-            return_value={
-                "ok": True,
-                "script_updated": False,
-                "updated": [],
-                "skipped": [{"path": "/repo/herdr_bridge.py", "file": "herdr_bridge.py", "reason": "git_checkout"}],
-            },
-        ):
-            daemon.handle_remote_update_request(peer_id="herdr-host-1")
-        self.assertEqual([r[1]["update_status"] for r in reported], ["updating", "failed"])
-        self.assertEqual(reported[-1][1]["update_detail"], "git_checkout")
-        self.assertFalse(daemon._restart_for_update)
-
     def test_service_bridge_remote_update_request_and_sse_wake(self) -> None:
         fake_hub = SimpleNamespace(
             broker_url="http://127.0.0.1:7899",
