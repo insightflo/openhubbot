@@ -215,7 +215,7 @@ class HubController extends ChangeNotifier {
   static const _kGithubStarSnoozeUntilKey =
       'peers_bridge.github_star_snooze_until.v1';
   static const String kGithubRepoUrl =
-      'https://github.com/insightflo/peers-bridge';
+      'https://github.com/insightflo/openhubbot';
 
   final HubApiClient Function(HubProfile profile)? _customClientFactory;
   HubApiClient _createClient(HubProfile p) {
