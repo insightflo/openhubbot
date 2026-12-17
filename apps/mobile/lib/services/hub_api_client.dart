@@ -2420,6 +2420,20 @@ class HubApiClient {
     );
   }
 
+  /// Fetches a bot peer's inspector snapshot
+  /// (`GET /api/peers/<botId>/inspector`): peer profile, scheduled work,
+  /// grouped today/yesterday/earlier work items, pending approvals and
+  /// shared states.
+  ///
+  /// Older hubs without the endpoint answer 404/405/501 — callers fail soft
+  /// from cached snapshot data instead of blocking the inspector UI.
+  Future<Map<String, dynamic>> fetchBotInspector(String botId) async {
+    return _requestJson(
+      'GET',
+      '/api/peers/${Uri.encodeComponent(botId)}/inspector',
+    );
+  }
+
   /// Requests a working/waiting bot peer to stop its current work
   /// (`POST /api/peers/<peer_id>/interrupt`). Returns `true` on 2xx.
   Future<bool> interruptPeer(String peerId, {String? roomId}) async {

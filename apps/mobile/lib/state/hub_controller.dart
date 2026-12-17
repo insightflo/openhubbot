@@ -5309,6 +5309,200 @@ class HubController extends ChangeNotifier {
     return approvals;
   }
 
+  /// Fetches a bot peer's inspector snapshot
+  /// (`GET /api/peers/<botId>/inspector`): peer profile, scheduled work,
+  /// today/yesterday/earlier grouped work items, pending approvals and
+  /// shared states.
+  ///
+  /// Follows the [_connectionEpoch] pattern: no synchronous
+  /// `notifyListeners()` before the await, and stale results (hub switched or
+  /// controller disposed mid-flight) fall back to the cached snapshot.
+  ///
+  /// Fail-soft contract: older hubs without the endpoint (404/405/501) and
+  /// transient network errors never throw — the inspector payload is built
+  /// locally from cached `botSchedules`, `tasks` and `approvals`. Only auth
+  /// gates (401/403/login redirect) stay loud so the existing re-auth
+  /// banners/sheets can react.
+  Future<Map<String, dynamic>> fetchBotInspector(String botId) async {
+    final c = _client;
+    final epoch = _connectionEpoch;
+    if (c == null || _disposed) return _buildLocalBotInspector(botId);
+    Map<String, dynamic> data;
+    try {
+      data = await c.fetchBotInspector(botId);
+    } on HubApiException catch (e) {
+      if (e.isAuthGate || e.statusCode == 401 || e.statusCode == 403) {
+        rethrow;
+      }
+      return _buildLocalBotInspector(botId);
+    } catch (_) {
+      // Network timeouts, socket failures, malformed payloads: fail soft.
+      return _buildLocalBotInspector(botId);
+    }
+    if (_disposed || epoch != _connectionEpoch || !identical(c, _client)) {
+      return _buildLocalBotInspector(botId);
+    }
+    return data;
+  }
+
+  /// Builds the fail-soft Bot Inspector payload from cached state so the
+  /// sheet stays useful against older hubs (no `/inspector` endpoint).
+  Map<String, dynamic> _buildLocalBotInspector(String botId) {
+    final now = DateTime.now();
+    final todayStart = DateTime(now.year, now.month, now.day);
+    final yesterdayStart = todayStart.subtract(const Duration(days: 1));
+
+    final peer = peerById(botId);
+    final schedules = _botSchedules
+        .where((s) => s.botId == botId)
+        .toList()
+      ..sort((a, b) => a.scheduledAt.compareTo(b.scheduledAt));
+    final tasks = _tasks
+        .where((t) => t.assignees.contains(botId))
+        .toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+
+    DateTime bucketDate(TaskItem t) =>
+        DateTime.tryParse(t.updatedAt)?.toLocal() ??
+        DateTime.tryParse(t.createdAt)?.toLocal() ??
+        now;
+    DateTime scheduleDate(BotScheduleItem s) =>
+        DateTime.tryParse(s.updatedAt)?.toLocal() ??
+        DateTime.tryParse(s.scheduledAt)?.toLocal() ??
+        now;
+
+    final today = <Map<String, dynamic>>[
+      for (final t in tasks.where((t) => !bucketDate(t).isBefore(todayStart)))
+        _localWorkItemForTask(t),
+      for (final s
+          in schedules.where((s) => !scheduleDate(s).isBefore(todayStart)))
+        _localWorkItemForSchedule(s),
+    ];
+    final yesterday = <Map<String, dynamic>>[
+      for (final t in tasks.where((t) {
+        final d = bucketDate(t);
+        return d.isBefore(todayStart) && !d.isBefore(yesterdayStart);
+      }))
+        _localWorkItemForTask(t),
+      for (final s in schedules.where((s) {
+        final d = scheduleDate(s);
+        return d.isBefore(todayStart) && !d.isBefore(yesterdayStart);
+      }))
+        _localWorkItemForSchedule(s),
+    ];
+    final earlier = <Map<String, dynamic>>[
+      for (final t in tasks.where((t) => bucketDate(t).isBefore(yesterdayStart)))
+        _localWorkItemForTask(t),
+      for (final s
+          in schedules.where((s) => scheduleDate(s).isBefore(yesterdayStart)))
+        _localWorkItemForSchedule(s),
+    ];
+
+    return <String, dynamic>{
+      'ok': true,
+      'source': 'cache',
+      'peer': <String, dynamic>{
+        'id': peer?.id ?? botId,
+        'alias': peer?.alias ?? '',
+        'display_name': peer?.displayName ?? '',
+        'role': peer?.role ?? '',
+        'kind': peer?.kind ?? '',
+        'status': peer?.status ?? 'unknown',
+        'activity': peer?.activity ?? 'idle',
+        'activity_detail': peer?.activityDetail ?? '',
+        'summary': peer?.summary ?? '',
+        'last_seen': peer?.lastSeen ?? '',
+        'avatar_character': peer?.avatarCharacter ?? '',
+        'avatar_shape': peer?.avatarShape ?? '',
+        'avatar_color': peer?.avatarColor ?? '',
+      },
+      'scheduled_count': schedules.length,
+      'schedules': <Map<String, dynamic>>[
+        for (final s in schedules) s.toJson(),
+      ],
+      'work_groups': <String, dynamic>{
+        'today': today,
+        'yesterday': yesterday,
+        'earlier': earlier,
+      },
+      'approvals': <Map<String, dynamic>>[
+        for (final a in _approvals.where((a) => a.requesterId == botId))
+          a.toJson(),
+      ],
+      'shared_states': const <Map<String, dynamic>>[],
+    };
+  }
+
+  Map<String, dynamic> _localWorkItemForTask(TaskItem t) {
+    final steps = <Map<String, dynamic>>[
+      {
+        'name': strings.t(
+          t.status == 'done' ? '완료됨' : '요청 접수',
+          t.status == 'done' ? 'Completed' : 'Request received',
+        ),
+        'status': 'done',
+      },
+      for (final u in t.updates.where((u) => u.kind != 'created'))
+        {
+          'name': u.text,
+          'status': t.status == 'done'
+              ? 'done'
+              : (t.status == 'in_progress' ? 'active' : 'pending'),
+        },
+      if (t.status != 'done')
+        {
+          'name': strings.t(
+            t.status == 'review' ? '검토 요청 대기' : '결과 정리 및 보고',
+            t.status == 'review' ? 'Awaiting review' : 'Wrap up & report',
+          ),
+          'status': 'pending',
+        },
+    ];
+    return <String, dynamic>{
+      'id': 'task-${t.id}',
+      'kind': 'task',
+      'title': t.title,
+      'status': t.status,
+      'summary': t.latestUpdate.trim().isNotEmpty ? t.latestUpdate : t.description,
+      'room_id': t.roomId ?? '',
+      'created_at': t.createdAt,
+      'updated_at': t.updatedAt,
+      'steps': steps,
+    };
+  }
+
+  Map<String, dynamic> _localWorkItemForSchedule(BotScheduleItem s) {
+    final done = s.status == 'done';
+    return <String, dynamic>{
+      'id': 'schedule-${s.id}',
+      'kind': 'schedule',
+      'title': s.title,
+      'status': s.status,
+      'summary': s.why,
+      'room_id': s.roomId ?? '',
+      'scheduled_at': s.scheduledAt,
+      'created_at': s.createdAt,
+      'updated_at': s.updatedAt,
+      'steps': <Map<String, dynamic>>[
+        {'name': strings.t('예약 등록', 'Scheduled'), 'status': 'done'},
+        {
+          'name': s.status == 'hold'
+              ? strings.t('보류 중', 'On hold')
+              : s.status == 'deferred'
+              ? strings.t('연기됨', 'Deferred')
+              : strings.t('작업 실행', 'Run work'),
+          'status': done
+              ? 'done'
+              : (s.status == 'pending' ? 'pending' : 'active'),
+        },
+        {
+          'name': strings.t('결과 보고', 'Report results'),
+          'status': done ? 'done' : 'pending',
+        },
+      ],
+    };
+  }
+
   Future<HumanApproval> decideApproval(
     int approvalId, {
     required String decision,
