@@ -70,7 +70,8 @@ function normalizeTraceSteps(rawTrace) {
   const durMs = durA != null ? durA : (endA != null && startMs != null ? Math.max(0, endA - startMs) : null);
   out.push({
    kind,
-   name: text(s.name != null ? s.name : s.title).trim() || text(s.summary).trim().slice(0, 40),
+   name: text(s.label != null ? s.label : (s.name != null ? s.name : s.title)).trim() || text(s.summary).trim().slice(0, 40),
+   status: (text(s.status).trim().toLowerCase() || (kind === 'error' ? 'error' : 'ok')),
    summary: text(s.summary != null ? s.summary : s.detail).trim(),
    startMs,
    durMs,
@@ -124,7 +125,7 @@ function computeTraceKpis(steps, rawTrace) {
   if (st.cachedIn != null) kpis.cachedIn = (kpis.cachedIn || 0) + st.cachedIn;
   if (st.kind === 'llm') kpis.llmCalls += 1;
   if (st.kind === 'tool') kpis.toolCalls += 1;
-  if (st.kind === 'error' || st.error) kpis.errors += 1;
+  if (st.status === 'error' || st.kind === 'error' || st.error) kpis.errors += 1;
  }
  if (rawTrace && typeof rawTrace === 'object') {
   const total = traceFiniteNumber(rawTrace.total_ms != null ? rawTrace.total_ms : rawTrace.duration_ms);
@@ -139,6 +140,12 @@ function computeTraceKpis(steps, rawTrace) {
   if (cached != null) kpis.cachedIn = cached;
   const totalTokens = traceFiniteNumber(rawTrace.total_tokens);
   if (totalTokens != null) kpis.totalTokens = totalTokens;
+  const llmCalls = traceFiniteNumber(rawTrace.llm_calls);
+  if (llmCalls != null) kpis.llmCalls = llmCalls;
+  const toolCalls = traceFiniteNumber(rawTrace.tool_calls);
+  if (toolCalls != null) kpis.toolCalls = toolCalls;
+  const errorCount = traceFiniteNumber(rawTrace.error_count);
+  if (errorCount != null) kpis.errors = errorCount;
  }
  return kpis;
 }
@@ -245,6 +252,30 @@ function buildWorkStepsForTask(task) {
  const steps = [];
  const status = text(task && task.status).trim().toLowerCase();
  const isDone = status === 'done' || status === 'completed';
+ // Broker tasks ship explicit step arrays ({id, label/name/title, status,
+ // summary, detail}) — map them directly instead of synthesizing placeholders.
+ const rawSteps = task && Array.isArray(task.steps) ? task.steps : null;
+ if (rawSteps && rawSteps.length) {
+  for (const s of rawSteps) {
+   if (!s || typeof s !== 'object') continue;
+   const label = text(s.label != null ? s.label : (s.name != null ? s.name : s.title)).trim() || text(s.summary).trim().slice(0, 60);
+   if (!label) continue;
+   const st = text(s.status).trim().toLowerCase();
+   const state = (st === 'done' || st === 'completed') ? 'done'
+    : ((st === 'error' || st === 'failed' || st === 'fail') ? 'error'
+    : ((st === 'running' || st === 'in_progress') ? 'running'
+    : ((st === 'review' || st === 'doing') ? 'doing' : 'todo')));
+   steps.push({
+    id: s.id,
+    label,
+    status: st,
+    summary: text(s.summary).trim(),
+    detail: text(s.detail).trim() || text(s.summary).trim(),
+    state,
+   });
+  }
+  if (steps.length) return steps;
+ }
  const parsed = typeof parseMarkdownChecklist === 'function' ? parseMarkdownChecklist(task && task.description) : null;
  if (parsed && parsed.items && parsed.items.length) {
   for (const it of parsed.items) {
@@ -257,7 +288,7 @@ function buildWorkStepsForTask(task) {
  } else {
   const title = text(task && task.title).trim();
   const upd = text(task && task.latest_update).trim();
-  const desc = text(task && task.description).trim();
+  const desc = text(task && task.summary).trim() || text(task && task.description).trim() || text(task && task.preview).trim();
   steps.push({ label: t('업무 접수', 'Task received'), detail: title, state: 'done' });
   if (status === 'in_progress' || status === 'review') {
    steps.push({ label: t('진행 중', 'Working'), detail: upd || desc, state: status === 'review' ? 'doing' : 'running' });
@@ -284,9 +315,19 @@ function findLatestTraceForRoomId(roomId) {
  }
  return best;
 }
+function botPanelTaskNumericId(task) {
+ const taskTid = num(task && task.task_id);
+ if (taskTid) return taskTid;
+ const rawId = task && task.id;
+ if (typeof rawId === 'string') {
+  const m = rawId.trim().match(/^task:\s*(\d+)\s*$/);
+  if (m) return num(m[1]);
+ }
+ return num(rawId);
+}
 function resolveBotPanelTraceForTask(task) {
  if (task && task.trace && (Array.isArray(task.trace.spans) || Array.isArray(task.trace.steps) || Array.isArray(task.trace))) return task.trace;
- const tid = num(task && task.id);
+ const tid = botPanelTaskNumericId(task);
  if (!tid) return null;
  return findLatestTraceForRoomId('task:' + tid);
 }
@@ -973,7 +1014,7 @@ function renderKtmTraceDialog() {
    }
    row.append(label);
    const track = el('div', 'kt-trace-track');
-   const bar = el('div', 'kt-trace-bar k-' + st.kind);
+   const bar = el('div', 'kt-trace-bar k-' + st.kind + (st.status === 'error' ? ' k-error' : ''));
    const startPct = Math.max(0, Math.min(100, ((st.startMs || 0) / totalMs) * 100));
    const durPct = Math.max(1, Math.min(100 - startPct, ((st.durMs || 0) / totalMs) * 100));
    bar.style.left = startPct + '%';
@@ -994,6 +1035,7 @@ function renderKtmTraceDialog() {
     const head = el('div', 'kt-trace-detail-head');
     head.append(el('span', 'kt-trace-detail-title', clipText(st.name || traceKindLabel(st.kind), 80)));
     const metaBits = [traceKindLabel(st.kind)];
+    if (st.status === 'error') metaBits.push(traceKindLabel('error'));
     if (st.startMs != null) metaBits.push(t('시작 ' + Math.round(st.startMs) + 'ms', 'start ' + Math.round(st.startMs) + 'ms'));
     if (st.durMs != null) metaBits.push(formatTraceDuration(st.durMs));
     head.append(el('span', 'kt-trace-detail-meta', metaBits.join(' · ')));

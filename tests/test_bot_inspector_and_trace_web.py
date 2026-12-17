@@ -61,6 +61,8 @@ TRACE_PURE_FUNCTIONS = (
     "buildKtTraceSummaryBar",
     "snapshotTaskList",
     "buildBotInspectorModel",
+    "botPanelTaskNumericId",
+    "findLatestTraceForRoomId",
     "resolveBotPanelTraceForTask",
     "fetchBotInspectorSnapshot",
     "sideChatOwningBotId",
@@ -563,6 +565,114 @@ console.log(JSON.stringify({ kpis }));
         self.assertEqual(kpis["llmCalls"], 2)
         self.assertEqual(kpis["toolCalls"], 2)
         self.assertEqual(kpis["errors"], 1)
+
+    def test_canonical_broker_payload_task_steps_and_trace(self) -> None:
+        script = _build_trace_harness(
+            self.html,
+            r"""
+const brokerTrace = {
+  llm_calls: 2,
+  tool_calls: 3,
+  error_count: 1,
+  input_tokens: 1000,
+  output_tokens: 240,
+  total_tokens: 1240,
+  cached_tokens: 300,
+  spans: [
+    { id: 'sp1', kind: 'tool', label: 'run_cmd', start_ms: 0, duration_ms: 420, status: 'error', summary: 'boom', detail: 'exit 1' },
+    { id: 'sp2', kind: 'llm', label: 'plan', start_ms: 420, duration_ms: 380, input_tokens: 900, output_tokens: 200, cached_tokens: 100 },
+  ],
+};
+const pool = [
+  { room_id: 'task:41', sent_at: '2026-02-01T00:00:00Z', trace: { steps: [{ kind: 'llm', name: 'stale' }] } },
+  { room_id: 'task:42', sent_at: '2026-02-02T00:00:00Z', trace: brokerTrace },
+];
+const messengerMessagePool = () => pool;
+const brokerTask = {
+  id: 'task:42',
+  task_id: 42,
+  summary: '배포 리포트 초안 작성',
+  status: 'in_progress',
+  steps: [
+    { id: 's1', label: '자료 수집', status: 'done', summary: '문서 3편 확보', detail: '경쟁사 노트 정리 완료' },
+    { id: 's2', label: '명령 실행', status: 'error', summary: 'run_cmd 실패', detail: 'exit 1' },
+    { id: 's3', name: '리포트 초안', status: 'todo' },
+  ],
+};
+const workSteps = buildWorkStepsForTask(brokerTask);
+const resolved = resolveBotPanelTraceForTask(brokerTask);
+const traceSteps = normalizeTraceSteps(resolved);
+const kpis = computeTraceKpis(traceSteps, resolved);
+const derived = computeTraceKpis(traceSteps, null);
+console.log(JSON.stringify({
+  workSteps,
+  resolvedIsBrokerTrace: resolved === brokerTrace,
+  stringIdOnly: resolveBotPanelTraceForTask({ id: 'task:41' }) === pool[0].trace,
+  taskIdOnly: resolveBotPanelTraceForTask({ task_id: 41 }) === pool[0].trace,
+  numericIdOnly: resolveBotPanelTraceForTask({ id: 42 }) === brokerTrace,
+  numericIdValue: botPanelTaskNumericId(brokerTask),
+  traceSteps,
+  kpis,
+  derived,
+  summaryOnly: buildWorkStepsForTask({ id: 'task:43', task_id: 43, summary: '요약만 있는 작업', status: 'in_progress' }),
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        # Broker steps map directly (no placeholder synthesis): ids, labels
+        # (label with name fallback), status, summary and detail survive, and
+        # status drives the step state dot.
+        ws = res["workSteps"]
+        self.assertEqual(len(ws), 3)
+        self.assertEqual(ws[0]["id"], "s1")
+        self.assertEqual(ws[0]["label"], "자료 수집")
+        self.assertEqual(ws[0]["status"], "done")
+        self.assertEqual(ws[0]["state"], "done")
+        self.assertEqual(ws[0]["summary"], "문서 3편 확보")
+        self.assertEqual(ws[0]["detail"], "경쟁사 노트 정리 완료")
+        self.assertEqual(ws[1]["status"], "error")
+        self.assertEqual(ws[1]["state"], "error")
+        self.assertEqual(ws[2]["label"], "리포트 초안")
+        self.assertEqual(ws[2]["state"], "todo")
+        # task.task_id / string task.id ('task:42') resolve the room trace.
+        self.assertTrue(res["resolvedIsBrokerTrace"])
+        self.assertTrue(res["stringIdOnly"])
+        self.assertTrue(res["taskIdOnly"])
+        self.assertTrue(res["numericIdOnly"])
+        self.assertEqual(res["numericIdValue"], 42)
+        # Spans keep label and status through normalization.
+        ts = res["traceSteps"]
+        self.assertEqual(ts[0]["kind"], "tool")
+        self.assertEqual(ts[0]["name"], "run_cmd")
+        self.assertEqual(ts[0]["status"], "error")
+        self.assertEqual(ts[0]["startMs"], 0)
+        self.assertEqual(ts[0]["durMs"], 420)
+        self.assertEqual(ts[0]["summary"], "boom")
+        self.assertEqual(ts[1]["status"], "ok")
+        # KPIs prefer finite top-level llm_calls / tool_calls / error_count.
+        k = res["kpis"]
+        self.assertEqual(k["llmCalls"], 2)
+        self.assertEqual(k["toolCalls"], 3)
+        self.assertEqual(k["errors"], 1)
+        self.assertEqual(k["tokensIn"], 1000)
+        self.assertEqual(k["tokensOut"], 240)
+        self.assertEqual(k["cachedIn"], 300)
+        self.assertEqual(k["totalTokens"], 1240)
+        self.assertEqual(k["totalMs"], 800)
+        # Deriving from steps alone, a failed tool span (status='error') still
+        # counts as an error.
+        d = res["derived"]
+        self.assertEqual(d["llmCalls"], 1)
+        self.assertEqual(d["toolCalls"], 1)
+        self.assertEqual(d["errors"], 1)
+        # task.summary feeds the synthesized fallback when steps are absent.
+        so = res["summaryOnly"]
+        self.assertTrue(any(s["state"] == "running" and s["detail"] == "요약만 있는 작업" for s in so))
+        # Waterfall rows paint status==='error' spans in the error tone and
+        # tag the expanded detail meta as failed.
+        waterfall_fn = _extract_top_level_function(self.html, "renderKtmTraceDialog")
+        self.assertIn("(st.status === 'error' ? ' k-error' : '')", waterfall_fn)
+        self.assertIn("if (st.status === 'error') metaBits.push(traceKindLabel('error'));", waterfall_fn)
 
     def test_main_broker_contract_work_groups_spans_and_tokens(self) -> None:
         script = _build_trace_harness(
