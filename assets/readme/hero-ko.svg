@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg"
      width="1200" height="380" viewBox="0 0 1200 380"
      role="img" aria-labelledby="title desc">
-  <title id="title">peers-bridge — 멀티 에이전트 시그널 허브 &amp; 커맨드 메신저</title>
-  <desc id="desc">OpenBot, Hermes Agent, Claude Code, 사람 운영자를 중앙 HTTPS/SSE 허브로 연결하는 peers-bridge 토폴로지 히어로.</desc>
+  <title id="title">OpenHubBot · 멀티 에이전트 시그널 허브 &amp; 커맨드 메신저</title>
+  <desc id="desc">OpenHubBot은 내장 HubBot·통합 일정 타임라인과 중앙 HTTPS/SSE 허브로 OpenBot, Hermes Agent, Claude Code, 사람 운영자를 연결하는 토폴로지 히어로.</desc>
 
   <defs>
     <radialGradient id="hubGlowKo" cx="76%" cy="50%" r="42%">
@@ -38,10 +38,10 @@
     <circle cx="18" cy="17" r="5" fill="#2dd4bf"/>
     <text x="34" y="23" fill="#34d399" font-family="ui-monospace,SFMono-Regular,Menlo,monospace" font-size="16" font-weight="700" letter-spacing="0.8">LIVE SIGNAL HUB · 멀티 에이전트</text>
 
-    <text x="0" y="106" fill="#e8eef8" font-family="-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Segoe UI',sans-serif" font-size="64" font-weight="800" letter-spacing="-1.8">peers-bridge</text>
+    <text x="0" y="106" fill="#e8eef8" font-family="-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Segoe UI',sans-serif" font-size="64" font-weight="800" letter-spacing="-1.8">OpenHubBot</text>
 
-    <text x="0" y="152" fill="#a9b8cf" font-family="-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Segoe UI',sans-serif" font-size="22" font-weight="500">서로 다른 머신·런타임의 AI 에이전트와 사람을</text>
-    <text x="0" y="184" fill="#a9b8cf" font-family="-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Segoe UI',sans-serif" font-size="22" font-weight="500">하나의 실시간 시그널 허브로 연결합니다.</text>
+    <text x="0" y="152" fill="#a9b8cf" font-family="-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Segoe UI',sans-serif" font-size="22" font-weight="500">내장 HubBot·통합 일정 타임라인으로</text>
+    <text x="0" y="184" fill="#a9b8cf" font-family="-apple-system,BlinkMacSystemFont,'Apple SD Gothic Neo','Segoe UI',sans-serif" font-size="22" font-weight="500">흩어진 AI 에이전트와 운영자를 하나로 연결합니다.</text>
 
     <g transform="translate(0 218)">
       <rect x="0" y="0" width="122" height="38" rx="10" fill="#131c2b" stroke="#4c3f6b" stroke-width="1.5"/>

@@ -107,7 +107,7 @@ Pick **1-Click Cloud Deploy** for 24/7 access even when your laptop is asleep, o
 <p>
   <a href="https://railway.com/new?repo=https://github.com/insightflo/openhubbot"><img src="https://railway.com/button.svg" alt="Deploy on Railway" height="32"></a>
   &nbsp;
-  <a href="https://zeabur.com/templates?template=https://raw.githubusercontent.com/insightflo/peers-bridge/main/zeabur.yaml"><img src="https://zeabur.com/button.svg" alt="Deploy on Zeabur" height="32"></a>
+  <a href="https://zeabur.com/templates?template=https://raw.githubusercontent.com/insightflo/openhubbot/main/zeabur.yaml"><img src="https://zeabur.com/button.svg" alt="Deploy on Zeabur" height="32"></a>
   &nbsp;
   <a href="https://render.com/deploy?repo=https://github.com/insightflo/openhubbot"><img src="https://render.com/images/deploy-to-render-button.svg" alt="Deploy to Render" height="32"></a>
   &nbsp;
@@ -276,10 +276,10 @@ The recommended runtime is the **single unified `peers` Go binary** for macOS, L
 
 ```bash
 # macOS / Linux
-curl -fsSL https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh
 
 # Windows PowerShell
-irm https://raw.githubusercontent.com/insightflo/peers-bridge/main/scripts/install.ps1 | iex
+irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex
 ```
 
 ```bash
@@ -603,7 +603,7 @@ For named multi-bot profiles, use `hermes profile create <name> --clone`; clonin
 mkdir -p ~/.hermes/plugins/claude_peers_bridge
 cd ~/.hermes/plugins/claude_peers_bridge
 HUB="https://<your-hub>"
-RAW="https://raw.githubusercontent.com/insightflo/peers-bridge/main"
+RAW="https://raw.githubusercontent.com/insightflo/openhubbot/main"
 curl -fsSL "$HUB/api/bundle/hermes_bridge.py" -o bridge.py || curl -fsSL "$RAW/bridge.py" -o bridge.py
 curl -fsSL "$HUB/api/bundle/hermes_init.py" -o __init__.py || curl -fsSL "$RAW/__init__.py" -o __init__.py
 curl -fsSL "$HUB/api/bundle/hermes_schemas.py" -o schemas.py || curl -fsSL "$RAW/schemas.py" -o schemas.py
