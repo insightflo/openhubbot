@@ -934,11 +934,10 @@ function openKtmTraceDialog(rawTrace, opts = {}, triggerEl = null) {
  ktmTraceState.contextLabel = text(opts.contextLabel).trim();
  ktmTraceState.returnFocus = triggerEl || document.activeElement;
  ktmTraceState.suppressFocusRestore = false;
- if ($('ktmTraceSearch')) $('ktmTraceSearch').value = '';
  if (!dlg.open) dlg.showModal();
  renderKtmTraceDialog();
- const search = $('ktmTraceSearch');
- if (search) search.focus();
+ const closeBtn = $('ktmTraceCloseBtn');
+ if (closeBtn) closeBtn.focus();
 }
 function renderKtmTraceDialogKpis() {
  const kpisEl = $('ktmTraceKpis');
@@ -946,19 +945,25 @@ function renderKtmTraceDialogKpis() {
  kpisEl.replaceChildren();
  const k = ktmTraceState.kpis;
  const tokenTotal = k.totalTokens != null ? k.totalTokens : ((k.tokensIn != null || k.tokensOut != null) ? ((k.tokensIn || 0) + (k.tokensOut || 0)) : null);
- const cells = [
-  { label: t('소요 시간', 'Elapsed'), value: formatTraceDuration(k.totalMs) },
-  { label: t('비용', 'Cost'), value: formatTraceCost(k.costUsd) },
-  { label: t('토큰', 'Tokens'), value: formatTraceTokens(tokenTotal) },
-  { label: t('캐시된 입력', 'Cached input'), value: formatTraceTokens(k.cachedIn) },
-  { label: t('LLM 호출', 'LLM calls'), value: String(k.llmCalls) },
-  { label: t('도구 호출', 'Tool calls'), value: String(k.toolCalls) },
-  { label: t('오류', 'Errors'), value: String(k.errors) },
+ const parts = [
+  { label: t('소요', 'Elapsed'), value: formatTraceDuration(k.totalMs) },
+  { label: t('LLM', 'LLM'), value: String(k.llmCalls) },
+  { label: t('도구', 'Tools'), value: String(k.toolCalls) },
  ];
- for (const cell of cells) {
-  const node = el('div', 'kt-kpi');
-  node.append(el('span', 'kt-kpi-label', cell.label), el('span', 'kt-kpi-value', cell.value));
-  kpisEl.append(node);
+ if (tokenTotal != null) {
+  const cachedSuffix = k.cachedIn != null ? ' (' + t('캐시', 'cached') + ' ' + formatTraceTokens(k.cachedIn) + ')' : '';
+  parts.push({ label: t('토큰', 'Tokens'), value: formatTraceTokens(tokenTotal) + cachedSuffix });
+ }
+ if (k.costUsd != null) {
+  parts.push({ label: t('비용', 'Cost'), value: formatTraceCost(k.costUsd) });
+ }
+ if (k.errors > 0) {
+  parts.push({ label: t('오류', 'Errors'), value: String(k.errors) });
+ }
+ for (const part of parts) {
+  const item = el('span', 'kt-kpi-item');
+  item.append(el('span', 'kt-kpi-label', part.label), el('span', 'kt-kpi-value', part.value));
+  kpisEl.append(item);
  }
 }
 function renderKtmTraceDialog() {
@@ -973,38 +978,43 @@ function renderKtmTraceDialog() {
  const slowestIdx = findSlowestTraceStepIndex(ktmTraceState.steps);
  const visibleIdx = filterTraceStepsByQuery(ktmTraceState.steps, ktmTraceState.query);
  const context = ktmTraceState.contextLabel ? clipText(ktmTraceState.contextLabel, 40) : t('전체 실행', 'Full run');
- const axis = el('div', 'kt-trace-axis');
- axis.setAttribute('aria-hidden', 'true');
- axis.append(el('span', ''));
- const axisTrack = el('div', 'kt-trace-axis-track');
+ const gantt = el('div', 'kt-trace-gantt');
+ gantt.setAttribute('role', 'presentation');
+ // Time axis row: same 2-column grid as every step row so 0 -> totalMs aligns with each .kt-trace-track.
+ const axisRow = el('div', 'kt-trace-gantt-row kt-trace-axis-row');
+ axisRow.setAttribute('aria-hidden', 'true');
+ axisRow.append(el('span', 'kt-trace-step-label'));
+ const axisTrack = el('div', 'kt-trace-track kt-trace-axis-track');
  for (const tick of computeTraceAxisTicks(totalMs)) {
   const tickEl = el('span', 'kt-trace-axis-tick', tick.label);
   tickEl.style.left = tick.pct + '%';
   axisTrack.append(tickEl);
  }
  axisTrack.append(el('span', 'kt-trace-axis-line'));
- axis.append(axisTrack);
- axis.append(el('span', ''));
- waterfall.append(axis);
- const root = el('div', 'kt-trace-root');
- root.append(el('span', 'kt-trace-root-label', context));
- const rootTrack = el('div', 'kt-trace-root-track');
- const rootBar = el('div', 'kt-trace-root-bar k-step');
+ axisRow.append(axisTrack);
+ gantt.append(axisRow);
+ // Root bar row: full 0 -> totalMs span in the same aligned track column.
+ const rootRow = el('div', 'kt-trace-gantt-row kt-trace-root-row');
+ const rootLabel = el('span', 'kt-trace-step-label');
+ rootLabel.append(el('span', 'kt-trace-root-text', context), el('span', 'kt-trace-root-dur', formatTraceDuration(totalMs)));
+ rootRow.append(rootLabel);
+ const rootTrack = el('div', 'kt-trace-track');
+ const rootBar = el('div', 'kt-trace-bar k-step');
  rootBar.style.left = '0%';
  rootBar.style.width = '100%';
  rootTrack.append(rootBar);
- root.append(rootTrack, el('span', 'kt-trace-root-dur', formatTraceDuration(totalMs)));
- waterfall.append(root);
+ rootRow.append(rootTrack);
+ gantt.append(rootRow);
  if (!visibleIdx.length) {
+  waterfall.append(gantt);
   waterfall.append(el('div', 'kt-trace-no-match', t('검색어와 일치하는 단계가 없습니다.', 'No steps match the search.')));
  } else {
   visibleIdx.forEach((idx, pos) => {
    const st = ktmTraceState.steps[idx];
-   const rowWrap = el('div', 'kt-trace-row-wrap');
-   const row = el('button', 'kt-trace-row');
+   const row = el('button', 'kt-trace-gantt-row kt-trace-row');
    row.type = 'button';
    row.dataset.traceIndex = String(idx);
-   const label = el('span', 'kt-trace-row-label');
+   const label = el('span', 'kt-trace-step-label');
    label.append(el('span', 'kt-trace-kind k-' + st.kind, traceKindLabel(st.kind)));
    label.append(el('span', 'kt-trace-name', clipText(st.name || st.summary || traceKindLabel(st.kind), 44)));
    if (idx === slowestIdx) {
@@ -1016,12 +1026,15 @@ function renderKtmTraceDialog() {
    const track = el('div', 'kt-trace-track');
    const bar = el('div', 'kt-trace-bar k-' + st.kind + (st.status === 'error' ? ' k-error' : ''));
    const startPct = Math.max(0, Math.min(100, ((st.startMs || 0) / totalMs) * 100));
-   const durPct = Math.max(1, Math.min(100 - startPct, ((st.durMs || 0) / totalMs) * 100));
+   const durPct = Math.max(1.5, Math.min(100 - startPct, ((st.durMs || 0) / totalMs) * 100));
    bar.style.left = startPct + '%';
    bar.style.width = durPct + '%';
+   if (st.durMs != null) {
+    const durLbl = el('span', 'kt-trace-bar-dur' + (startPct + durPct > 82 ? ' k-inside' : ''), formatTraceDuration(st.durMs));
+    bar.append(durLbl);
+   }
    track.append(bar);
    row.append(track);
-   row.append(el('span', 'kt-trace-dur', st.durMs != null ? formatTraceDuration(st.durMs) : ''));
    row.setAttribute('aria-expanded', String(ktmTraceState.expandedIdx === idx));
    const rowLbl = clipText(st.name || st.summary || traceKindLabel(st.kind), 60);
    row.setAttribute('aria-label', t('트레이스 단계: ' + rowLbl, 'Trace step: ' + rowLbl));
@@ -1029,9 +1042,9 @@ function renderKtmTraceDialog() {
     ktmTraceState.expandedIdx = ktmTraceState.expandedIdx === idx ? -1 : idx;
     renderKtmTraceDialog();
    });
-   rowWrap.append(row);
+   gantt.append(row);
    if (ktmTraceState.expandedIdx === idx) {
-    const detail = el('div', 'kt-trace-row-detail');
+    const detail = el('div', 'kt-trace-gantt-row kt-trace-row-detail');
     const head = el('div', 'kt-trace-detail-head');
     head.append(el('span', 'kt-trace-detail-title', clipText(st.name || traceKindLabel(st.kind), 80)));
     const metaBits = [traceKindLabel(st.kind)];
@@ -1042,10 +1055,10 @@ function renderKtmTraceDialog() {
     detail.append(head);
     const detailText = [st.summary, st.error].filter(Boolean).join('\n') || t('이 단계에는 상세 내용이 없습니다.', 'No details for this step.');
     detail.append(el('p', '', detailText));
-    rowWrap.append(detail);
+    gantt.append(detail);
    }
-   waterfall.append(rowWrap);
   });
+  waterfall.append(gantt);
  }
  const legend = $('ktmTraceLegend');
  if (legend) {
@@ -1065,20 +1078,6 @@ function closeKtmTraceDialog(restoreFocus = true) {
 }
 if ($('ktmTraceCloseBtn')) {
  $('ktmTraceCloseBtn').addEventListener('click', () => closeKtmTraceDialog(true));
-}
-if ($('ktmTraceSearch')) {
- $('ktmTraceSearch').addEventListener('input', () => {
-  ktmTraceState.query = $('ktmTraceSearch').value || '';
-  ktmTraceState.expandedIdx = -1;
-  renderKtmTraceDialog();
- });
- $('ktmTraceSearch').addEventListener('keydown', ev => {
-  if (ev.key === 'Escape') {
-   ev.preventDefault();
-   ev.stopPropagation();
-   closeKtmTraceDialog(true);
-  }
- });
 }
 if ($('ktmTraceDialog')) {
  $('ktmTraceDialog').addEventListener('click', ev => {
@@ -1117,11 +1116,6 @@ function syncBotPanelTraceStaticLang() {
  const stepList = $('ktmWorkStepList');
  if (stepList) stepList.setAttribute('aria-label', t('업무 단계 목록', 'Work step list'));
  setNodeTxt('ktmTraceTitle', '트레이스', 'Trace');
- const search = $('ktmTraceSearch');
- if (search) {
-  search.placeholder = t('단계 검색…', 'Search steps…');
-  search.setAttribute('aria-label', t('트레이스 단계 검색', 'Search trace steps'));
- }
  setNodeAria('ktmTraceCloseBtn', '트레이스 창 닫기', 'Close trace dialog');
  const stepDialog = $('ktmWorkStepDialog');
  if (stepDialog) stepDialog.setAttribute('aria-label', t('업무 단계 상세', 'Work step details'));

@@ -3447,29 +3447,33 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  .ktm-step-list{border-right:none;border-bottom:1px solid var(--ktm-tab-border);max-height:38dvh}
 }
 
-/* Waterfall trace modal (#ktmTraceDialog) */
-.ktm-trace-dialog{width:min(880px,calc(100vw - 28px));max-height:min(88dvh,800px);padding:0;display:flex;flex-direction:column;overflow:hidden}
+/* Waterfall trace modal (#ktmTraceDialog) — fixed height, internal scroll, sticky-left Gantt */
+.ktm-trace-dialog{width:min(880px,calc(100vw - 24px));height:min(76dvh,640px);max-height:min(82dvh,680px);padding:0;display:flex;flex-direction:column;overflow:hidden}
 .ktm-trace-head{display:flex;align-items:center;gap:9px;padding:12px 14px;border-bottom:1px solid var(--ktm-tab-border);flex-shrink:0;min-width:0}
 .ktm-trace-head h2{margin:0;font-size:15px;color:var(--text);flex-shrink:0}
-.ktm-trace-search{width:min(230px,46%);min-width:110px;padding:5px 9px;font-size:11.5px;border-radius:8px}
-.ktm-trace-kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(102px,1fr));gap:6px;padding:10px 12px;border-bottom:1px solid var(--ktm-tab-border);flex-shrink:0}
-.kt-kpi{display:flex;flex-direction:column;gap:2px;min-width:0;padding:7px 9px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--panel-2)}
-.kt-kpi-label{font-size:9.5px;font-weight:700;letter-spacing:.4px;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kt-kpi-value{font-size:13px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-trace-head .ktm-dialog-x{margin-left:auto}
+.ktm-trace-kpis{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:baseline;padding:8px 14px;font-size:12px;border-bottom:1px solid var(--ktm-tab-border);flex-shrink:0;min-width:0}
+.kt-kpi-item{display:inline-flex;align-items:baseline;gap:5px;min-width:0;white-space:nowrap}
+.kt-kpi-label{font-size:10.5px;font-weight:700;letter-spacing:.2px;color:var(--muted)}
+.kt-kpi-value{font-size:12.5px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}
 .ktm-trace-waterfall{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;padding:10px 12px 14px}
-.kt-trace-axis,.kt-trace-row-wrap{display:grid;grid-template-columns:minmax(128px,190px) minmax(0,1fr) 58px;gap:0 8px;align-items:center}
-.kt-trace-axis{margin-bottom:6px;min-height:18px}
-.kt-trace-axis-track{position:relative;height:14px;grid-column:2}
+/* Aligned 2-column Gantt: identical grid for axis, root and step rows so the
+ time axis and every .kt-trace-track share one coordinate system. */
+.kt-trace-gantt{display:flex;flex-direction:column;min-width:max(100%,500px)}
+.kt-trace-gantt-row{display:grid;grid-template-columns:196px minmax(0,1fr);column-gap:8px;align-items:center;width:100%;min-width:0}
+.kt-trace-step-label{position:sticky;left:0;z-index:2;display:flex;align-items:center;gap:5px;min-width:0;max-width:100%;padding:3px 8px 3px 4px;background:var(--surface,#fff);border-right:1px solid var(--border-subtle);box-shadow:inset -6px 0 6px -6px var(--border-subtle)}
+.kt-trace-root-row .kt-trace-step-label{padding:2px 8px 2px 4px}
+.kt-trace-root-text{font-size:10.5px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.kt-trace-root-dur{flex-shrink:0;font-size:10.5px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}
+.kt-trace-axis-row{min-height:20px;margin-bottom:2px}
+.kt-trace-axis-row .kt-trace-step-label{visibility:hidden}
+.kt-trace-axis-track{height:20px;background:transparent;border:none;overflow:visible}
 .kt-trace-axis-tick{position:absolute;top:0;transform:translateX(-50%);font-size:9px;color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
-.kt-trace-axis-line{position:absolute;left:0;right:0;top:12px;height:1px;background:var(--border-subtle)}
-.kt-trace-root{display:grid;grid-template-columns:minmax(128px,190px) minmax(0,1fr) 58px;gap:0 8px;align-items:center;margin-bottom:4px}
-.kt-trace-root-label{font-size:10.5px;font-weight:700;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.kt-trace-root-track{position:relative;height:10px;grid-column:2;border-radius:4px;background:var(--panel-2);border:1px solid var(--border-subtle)}
-.kt-trace-root-bar{position:absolute;top:1px;bottom:1px;left:0;right:0;border-radius:3px;background:var(--muted)}
-.kt-trace-root-dur{font-size:10.5px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;text-align:right}
-.kt-trace-row-wrap{margin:0 0 2px}
-.kt-trace-row{display:grid;grid-template-columns:minmax(128px,190px) minmax(0,1fr) 58px;gap:0 8px;align-items:center;width:100%;min-height:26px;padding:3px 4px;text-align:left;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--text)}
-.kt-trace-row .kt-trace-row-label{display:flex;align-items:center;gap:5px;min-width:0}
+.kt-trace-axis-tick:first-child{transform:translateX(0)}
+.kt-trace-axis-tick:last-child{transform:translateX(-100%)}
+.kt-trace-axis-line{position:absolute;left:0;right:0;top:15px;height:1px;background:var(--border-subtle)}
+.kt-trace-root-row .kt-trace-track{position:relative;height:12px;border-radius:4px;background:var(--panel-2);border:1px solid var(--border-subtle)}
+.kt-trace-row{min-height:30px;margin:0 0 2px;padding:2px 0 2px 0;text-align:left;background:transparent;border:1px solid transparent;border-radius:8px;color:var(--text)}
 .kt-trace-kind{flex-shrink:0;display:inline-flex;align-items:center;justify-content:center;min-width:30px;height:16px;padding:0 5px;font-size:9px;font-weight:700;border-radius:5px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--muted)}
 .kt-trace-kind.k-llm{border-color:var(--host-border);background:var(--work-bg);color:var(--work-text)}
 .kt-trace-kind.k-tool{border-color:var(--ok-border);background:var(--success-bg);color:var(--success-text)}
@@ -3478,7 +3482,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .kt-trace-kind.k-error{border-color:var(--dead-pill-stroke);background:var(--dead-pill-bg);color:var(--dead-pill-text)}
 .kt-trace-name{min-width:0;flex:1;font-size:10.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kt-trace-slow-badge{flex-shrink:0;display:inline-flex;align-items:center;padding:0 6px;height:15px;font-size:9px;font-weight:700;border-radius:999px;border:1px solid var(--wait-stroke);background:var(--wait-bg);color:var(--wait-text)}
-.kt-trace-track{position:relative;height:10px;grid-column:2;border-radius:4px;background:var(--panel-2);border:1px solid var(--border-subtle);overflow:hidden}
+.kt-trace-track{position:relative;height:16px;min-width:0;border-radius:4px;background:var(--panel-2);border:1px solid var(--border-subtle);overflow:visible}
 .kt-trace-track > .kt-trace-bar{position:absolute;top:1px;bottom:1px;min-width:3px;border-radius:3px}
 .kt-trace-track > .kt-trace-bar.k-llm{background:var(--cyan)}
 .kt-trace-track > .kt-trace-bar.k-tool{background:var(--teal)}
@@ -3486,9 +3490,10 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .kt-trace-track > .kt-trace-bar.k-handoff{background:var(--accent)}
 .kt-trace-track > .kt-trace-bar.k-error{background:var(--rose)}
 .kt-trace-track > .kt-trace-bar.k-step{background:var(--muted)}
-.kt-trace-dur{font-size:10px;font-weight:600;color:var(--muted);font-variant-numeric:tabular-nums;text-align:right;white-space:nowrap}
-.kt-trace-row-detail{grid-column:1 / -1;margin:1px 2px 3px;padding:8px 10px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--panel-2)}
-.kt-trace-row-detail[hidden]{display:none!important}
+/* Crisp duration label beside (or inside) each Gantt bar. */
+.kt-trace-track > .kt-trace-bar > .kt-trace-bar-dur{position:absolute;top:50%;left:calc(100% + 6px);transform:translateY(-50%);font-size:10px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none}
+.kt-trace-track > .kt-trace-bar > .kt-trace-bar-dur.k-inside{left:6px;color:var(--surface,#fff)}
+.kt-trace-row-detail{display:block;margin:1px 0 3px;padding:8px 10px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--panel-2)}
 .kt-trace-row-detail .kt-trace-detail-head{display:flex;flex-wrap:wrap;gap:6px;align-items:baseline;margin-bottom:4px}
 .kt-trace-row-detail .kt-trace-detail-title{font-size:11.5px;font-weight:700;color:var(--text)}
 .kt-trace-row-detail .kt-trace-detail-meta{font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
@@ -3503,9 +3508,8 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .kt-trace-legend-dot.k-handoff{background:var(--accent)}
 .kt-trace-legend-dot.k-error{background:var(--rose)}
 @media (max-width:760px){
- .ktm-trace-dialog{width:calc(100vw - 16px);max-height:calc(100dvh - 24px)}
- .kt-trace-axis,.kt-trace-root,.kt-trace-row{grid-template-columns:minmax(96px,34%) minmax(0,1fr) 46px;gap:0 6px}
- .ktm-trace-kpis{grid-template-columns:repeat(auto-fit,minmax(88px,1fr))}
+ .ktm-trace-dialog{width:calc(100vw - 16px);height:min(76dvh,640px)}
+ .kt-trace-gantt-row{grid-template-columns:148px minmax(0,1fr);column-gap:6px}
 }
 
 /* Message-bubble top collapsible trace summary bar */
@@ -5455,7 +5459,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 <dialog id="ktmTraceDialog" class="ktm-trace-dialog" aria-labelledby="ktmTraceTitle">
  <header class="ktm-trace-head">
   <h2 id="ktmTraceTitle">트레이스</h2>
-  <input type="search" id="ktmTraceSearch" class="ktm-trace-search" autocomplete="off" placeholder="단계 검색…" aria-label="단계 검색">
   <button type="button" id="ktmTraceCloseBtn" class="ktm-dialog-x" aria-label="트레이스 창 닫기" title="트레이스 창 닫기">×</button>
  </header>
  <div id="ktmTraceKpis" class="ktm-trace-kpis"></div>
@@ -23308,11 +23311,10 @@ function openKtmTraceDialog(rawTrace, opts = {}, triggerEl = null) {
  ktmTraceState.contextLabel = text(opts.contextLabel).trim();
  ktmTraceState.returnFocus = triggerEl || document.activeElement;
  ktmTraceState.suppressFocusRestore = false;
- if ($('ktmTraceSearch')) $('ktmTraceSearch').value = '';
  if (!dlg.open) dlg.showModal();
  renderKtmTraceDialog();
- const search = $('ktmTraceSearch');
- if (search) search.focus();
+ const closeBtn = $('ktmTraceCloseBtn');
+ if (closeBtn) closeBtn.focus();
 }
 function renderKtmTraceDialogKpis() {
  const kpisEl = $('ktmTraceKpis');
@@ -23320,19 +23322,25 @@ function renderKtmTraceDialogKpis() {
  kpisEl.replaceChildren();
  const k = ktmTraceState.kpis;
  const tokenTotal = k.totalTokens != null ? k.totalTokens : ((k.tokensIn != null || k.tokensOut != null) ? ((k.tokensIn || 0) + (k.tokensOut || 0)) : null);
- const cells = [
-  { label: t('소요 시간', 'Elapsed'), value: formatTraceDuration(k.totalMs) },
-  { label: t('비용', 'Cost'), value: formatTraceCost(k.costUsd) },
-  { label: t('토큰', 'Tokens'), value: formatTraceTokens(tokenTotal) },
-  { label: t('캐시된 입력', 'Cached input'), value: formatTraceTokens(k.cachedIn) },
-  { label: t('LLM 호출', 'LLM calls'), value: String(k.llmCalls) },
-  { label: t('도구 호출', 'Tool calls'), value: String(k.toolCalls) },
-  { label: t('오류', 'Errors'), value: String(k.errors) },
+ const parts = [
+  { label: t('소요', 'Elapsed'), value: formatTraceDuration(k.totalMs) },
+  { label: t('LLM', 'LLM'), value: String(k.llmCalls) },
+  { label: t('도구', 'Tools'), value: String(k.toolCalls) },
  ];
- for (const cell of cells) {
-  const node = el('div', 'kt-kpi');
-  node.append(el('span', 'kt-kpi-label', cell.label), el('span', 'kt-kpi-value', cell.value));
-  kpisEl.append(node);
+ if (tokenTotal != null) {
+  const cachedSuffix = k.cachedIn != null ? ' (' + t('캐시', 'cached') + ' ' + formatTraceTokens(k.cachedIn) + ')' : '';
+  parts.push({ label: t('토큰', 'Tokens'), value: formatTraceTokens(tokenTotal) + cachedSuffix });
+ }
+ if (k.costUsd != null) {
+  parts.push({ label: t('비용', 'Cost'), value: formatTraceCost(k.costUsd) });
+ }
+ if (k.errors > 0) {
+  parts.push({ label: t('오류', 'Errors'), value: String(k.errors) });
+ }
+ for (const part of parts) {
+  const item = el('span', 'kt-kpi-item');
+  item.append(el('span', 'kt-kpi-label', part.label), el('span', 'kt-kpi-value', part.value));
+  kpisEl.append(item);
  }
 }
 function renderKtmTraceDialog() {
@@ -23347,38 +23355,43 @@ function renderKtmTraceDialog() {
  const slowestIdx = findSlowestTraceStepIndex(ktmTraceState.steps);
  const visibleIdx = filterTraceStepsByQuery(ktmTraceState.steps, ktmTraceState.query);
  const context = ktmTraceState.contextLabel ? clipText(ktmTraceState.contextLabel, 40) : t('전체 실행', 'Full run');
- const axis = el('div', 'kt-trace-axis');
- axis.setAttribute('aria-hidden', 'true');
- axis.append(el('span', ''));
- const axisTrack = el('div', 'kt-trace-axis-track');
+ const gantt = el('div', 'kt-trace-gantt');
+ gantt.setAttribute('role', 'presentation');
+ // Time axis row: same 2-column grid as every step row so 0 -> totalMs aligns with each .kt-trace-track.
+ const axisRow = el('div', 'kt-trace-gantt-row kt-trace-axis-row');
+ axisRow.setAttribute('aria-hidden', 'true');
+ axisRow.append(el('span', 'kt-trace-step-label'));
+ const axisTrack = el('div', 'kt-trace-track kt-trace-axis-track');
  for (const tick of computeTraceAxisTicks(totalMs)) {
   const tickEl = el('span', 'kt-trace-axis-tick', tick.label);
   tickEl.style.left = tick.pct + '%';
   axisTrack.append(tickEl);
  }
  axisTrack.append(el('span', 'kt-trace-axis-line'));
- axis.append(axisTrack);
- axis.append(el('span', ''));
- waterfall.append(axis);
- const root = el('div', 'kt-trace-root');
- root.append(el('span', 'kt-trace-root-label', context));
- const rootTrack = el('div', 'kt-trace-root-track');
- const rootBar = el('div', 'kt-trace-root-bar k-step');
+ axisRow.append(axisTrack);
+ gantt.append(axisRow);
+ // Root bar row: full 0 -> totalMs span in the same aligned track column.
+ const rootRow = el('div', 'kt-trace-gantt-row kt-trace-root-row');
+ const rootLabel = el('span', 'kt-trace-step-label');
+ rootLabel.append(el('span', 'kt-trace-root-text', context), el('span', 'kt-trace-root-dur', formatTraceDuration(totalMs)));
+ rootRow.append(rootLabel);
+ const rootTrack = el('div', 'kt-trace-track');
+ const rootBar = el('div', 'kt-trace-bar k-step');
  rootBar.style.left = '0%';
  rootBar.style.width = '100%';
  rootTrack.append(rootBar);
- root.append(rootTrack, el('span', 'kt-trace-root-dur', formatTraceDuration(totalMs)));
- waterfall.append(root);
+ rootRow.append(rootTrack);
+ gantt.append(rootRow);
  if (!visibleIdx.length) {
+  waterfall.append(gantt);
   waterfall.append(el('div', 'kt-trace-no-match', t('검색어와 일치하는 단계가 없습니다.', 'No steps match the search.')));
  } else {
   visibleIdx.forEach((idx, pos) => {
    const st = ktmTraceState.steps[idx];
-   const rowWrap = el('div', 'kt-trace-row-wrap');
-   const row = el('button', 'kt-trace-row');
+   const row = el('button', 'kt-trace-gantt-row kt-trace-row');
    row.type = 'button';
    row.dataset.traceIndex = String(idx);
-   const label = el('span', 'kt-trace-row-label');
+   const label = el('span', 'kt-trace-step-label');
    label.append(el('span', 'kt-trace-kind k-' + st.kind, traceKindLabel(st.kind)));
    label.append(el('span', 'kt-trace-name', clipText(st.name || st.summary || traceKindLabel(st.kind), 44)));
    if (idx === slowestIdx) {
@@ -23390,12 +23403,15 @@ function renderKtmTraceDialog() {
    const track = el('div', 'kt-trace-track');
    const bar = el('div', 'kt-trace-bar k-' + st.kind + (st.status === 'error' ? ' k-error' : ''));
    const startPct = Math.max(0, Math.min(100, ((st.startMs || 0) / totalMs) * 100));
-   const durPct = Math.max(1, Math.min(100 - startPct, ((st.durMs || 0) / totalMs) * 100));
+   const durPct = Math.max(1.5, Math.min(100 - startPct, ((st.durMs || 0) / totalMs) * 100));
    bar.style.left = startPct + '%';
    bar.style.width = durPct + '%';
+   if (st.durMs != null) {
+    const durLbl = el('span', 'kt-trace-bar-dur' + (startPct + durPct > 82 ? ' k-inside' : ''), formatTraceDuration(st.durMs));
+    bar.append(durLbl);
+   }
    track.append(bar);
    row.append(track);
-   row.append(el('span', 'kt-trace-dur', st.durMs != null ? formatTraceDuration(st.durMs) : ''));
    row.setAttribute('aria-expanded', String(ktmTraceState.expandedIdx === idx));
    const rowLbl = clipText(st.name || st.summary || traceKindLabel(st.kind), 60);
    row.setAttribute('aria-label', t('트레이스 단계: ' + rowLbl, 'Trace step: ' + rowLbl));
@@ -23403,9 +23419,9 @@ function renderKtmTraceDialog() {
     ktmTraceState.expandedIdx = ktmTraceState.expandedIdx === idx ? -1 : idx;
     renderKtmTraceDialog();
    });
-   rowWrap.append(row);
+   gantt.append(row);
    if (ktmTraceState.expandedIdx === idx) {
-    const detail = el('div', 'kt-trace-row-detail');
+    const detail = el('div', 'kt-trace-gantt-row kt-trace-row-detail');
     const head = el('div', 'kt-trace-detail-head');
     head.append(el('span', 'kt-trace-detail-title', clipText(st.name || traceKindLabel(st.kind), 80)));
     const metaBits = [traceKindLabel(st.kind)];
@@ -23416,10 +23432,10 @@ function renderKtmTraceDialog() {
     detail.append(head);
     const detailText = [st.summary, st.error].filter(Boolean).join('\n') || t('이 단계에는 상세 내용이 없습니다.', 'No details for this step.');
     detail.append(el('p', '', detailText));
-    rowWrap.append(detail);
+    gantt.append(detail);
    }
-   waterfall.append(rowWrap);
   });
+  waterfall.append(gantt);
  }
  const legend = $('ktmTraceLegend');
  if (legend) {
@@ -23439,20 +23455,6 @@ function closeKtmTraceDialog(restoreFocus = true) {
 }
 if ($('ktmTraceCloseBtn')) {
  $('ktmTraceCloseBtn').addEventListener('click', () => closeKtmTraceDialog(true));
-}
-if ($('ktmTraceSearch')) {
- $('ktmTraceSearch').addEventListener('input', () => {
-  ktmTraceState.query = $('ktmTraceSearch').value || '';
-  ktmTraceState.expandedIdx = -1;
-  renderKtmTraceDialog();
- });
- $('ktmTraceSearch').addEventListener('keydown', ev => {
-  if (ev.key === 'Escape') {
-   ev.preventDefault();
-   ev.stopPropagation();
-   closeKtmTraceDialog(true);
-  }
- });
 }
 if ($('ktmTraceDialog')) {
  $('ktmTraceDialog').addEventListener('click', ev => {
@@ -23491,11 +23493,6 @@ function syncBotPanelTraceStaticLang() {
  const stepList = $('ktmWorkStepList');
  if (stepList) stepList.setAttribute('aria-label', t('업무 단계 목록', 'Work step list'));
  setNodeTxt('ktmTraceTitle', '트레이스', 'Trace');
- const search = $('ktmTraceSearch');
- if (search) {
-  search.placeholder = t('단계 검색…', 'Search steps…');
-  search.setAttribute('aria-label', t('트레이스 단계 검색', 'Search trace steps'));
- }
  setNodeAria('ktmTraceCloseBtn', '트레이스 창 닫기', 'Close trace dialog');
  const stepDialog = $('ktmWorkStepDialog');
  if (stepDialog) stepDialog.setAttribute('aria-label', t('업무 단계 상세', 'Work step details'));
