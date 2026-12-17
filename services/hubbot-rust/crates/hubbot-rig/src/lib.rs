@@ -44,8 +44,8 @@ pub use jobs::{
     JobsError, WorkSessionPool,
 };
 pub use llm::{
-    HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse, UsageReceipt,
-    is_context_overflow_llm_error,
+    HubBotLlmClient, LlmMessage, LlmToolCall, LlmToolDef, LlmTurnResponse, TraceRecorder,
+    TraceSpan, TurnTrace, UsageReceipt, is_context_overflow_llm_error, new_trace_recorder,
 };
 pub use redact::SecretRedactor;
 pub use skills::{

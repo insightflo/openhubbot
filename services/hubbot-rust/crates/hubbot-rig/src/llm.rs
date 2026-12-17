@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
@@ -183,6 +183,9 @@ pub struct LlmTurnResponse {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    /// The part of `input_tokens` read from a provider-managed prompt cache
+    /// (`cache_read_input_tokens` / `cached_tokens` / `cachedContentTokenCount`).
+    pub cached_tokens: Option<u64>,
     pub truncated: bool,
     pub provider: String,
     pub model: String,
@@ -205,6 +208,11 @@ pub struct UsageReceipt {
     pub model: Option<String>,
     pub cost_usd: Option<f64>,
     pub cost_status: String,
+    /// Summed prompt-cache reads across rounds when every round reported one.
+    /// Deliberately not a dedicated SQLite `hubbot_jobs` column: durable jobs
+    /// persist it inside `trace_json` on [`TurnTrace`] instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_tokens: Option<u64>,
 }
 
 /// One provider round's raw usage facts before cross-round normalization.
@@ -215,6 +223,7 @@ pub struct UsageRound {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub total_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub cost_status: Option<String>,
@@ -227,6 +236,7 @@ impl UsageRound {
             input_tokens: response.input_tokens,
             output_tokens: response.output_tokens,
             total_tokens: response.total_tokens,
+            cached_tokens: response.cached_tokens,
             provider: Some(response.provider.clone()),
             model: Some(response.model.clone()),
             cost_status: None,
@@ -278,6 +288,9 @@ pub struct UsageAccumulator {
     total_sum: u64,
     total_seen: bool,
     total_complete: bool,
+    cached_sum: u64,
+    cached_seen: bool,
+    cached_complete: bool,
     tool_calls: u32,
     provider: Option<String>,
     model: Option<String>,
@@ -298,6 +311,9 @@ impl Default for UsageAccumulator {
             total_sum: 0,
             total_seen: false,
             total_complete: true,
+            cached_sum: 0,
+            cached_seen: false,
+            cached_complete: true,
             tool_calls: 0,
             provider: None,
             model: None,
@@ -351,6 +367,14 @@ impl UsageAccumulator {
             &mut self.total_complete,
             round_total,
         );
+        // Prompt-cache reads are an optional usage fact: rounds that omit the
+        // counter keep the run-level sum unknown rather than undercounting.
+        Self::accumulate_exact(
+            &mut self.cached_sum,
+            &mut self.cached_seen,
+            &mut self.cached_complete,
+            round.cached_tokens,
+        );
         if let Some(provider) = round
             .provider
             .map(|value| value.trim().to_owned())
@@ -403,6 +427,7 @@ impl UsageAccumulator {
             input_tokens: (self.input_seen && self.input_complete).then_some(self.input_sum),
             output_tokens: (self.output_seen && self.output_complete).then_some(self.output_sum),
             total_tokens: (self.total_seen && self.total_complete).then_some(self.total_sum),
+            cached_tokens: (self.cached_seen && self.cached_complete).then_some(self.cached_sum),
             tool_calls: self.tool_calls,
             duration_ms,
             provider: self.provider.clone(),
@@ -440,6 +465,219 @@ pub fn record_shared_llm_response(
 
 pub fn record_shared_tool_calls(accumulator: &SharedUsageAccumulator, count: usize) {
     lock_usage_accumulator(accumulator).record_tool_calls(count);
+}
+
+/// Hard cap on spans retained in one turn's timeline. Spans beyond the cap
+/// are dropped while their kind counters still accumulate, so a very long
+/// turn's `llm_calls`/`tool_calls`/`error_count` totals stay exact.
+pub const TRACE_SPAN_CAP: usize = 64;
+/// Char budget for a span summary (Unicode scalar values, never bytes).
+const TRACE_SUMMARY_MAX_CHARS: usize = 280;
+/// Char budget for optional span detail (Unicode scalar values, never bytes).
+const TRACE_DETAIL_MAX_CHARS: usize = 1500;
+
+/// One timeline entry in a turn's execution trace.
+///
+/// `kind` is `"llm"`, `"tool"`, `"wait"`, `"handoff"`, or `"error"`;
+/// `status` is `"ok"`, `"running"`, or `"error"`. Clipping is char-based
+/// so multi-byte Korean text is never sliced mid-codepoint.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceSpan {
+    pub id: String,
+    pub kind: String,
+    pub label: String,
+    pub start_ms: u64,
+    pub duration_ms: u64,
+    pub status: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Muse-style step/waterfall trace for one HubBot turn (chat reply, routine
+/// run, or background job). Serialized onto foreground turn responses, the
+/// broker's internal post payload, and `hubbot_jobs.trace_json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnTrace {
+    pub version: u8,
+    pub duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    pub cost_status: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    pub cached_tokens: u64,
+    pub llm_calls: u32,
+    pub tool_calls: u32,
+    pub error_count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    pub actor_label: String,
+    pub spans: Vec<TraceSpan>,
+}
+
+impl TurnTrace {
+    /// Current wire shape version.
+    pub const VERSION: u8 = 1;
+}
+
+/// Char-safe clip that never slices a UTF-8 multi-byte sequence.
+fn clip_trace_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    text.chars().take(max_chars).collect()
+}
+
+/// Monotonic-origin span recorder for one turn.
+///
+/// Spans are recorded with caller-measured offsets relative to the
+/// recorder's [`Instant::now()`] origin, so the timeline is immune to wall
+/// clock jumps. Counters (`llm_calls`, `tool_calls`, `error_count`) count
+/// every recorded span by kind/status even after the 64-span cap drops the
+/// timeline entries themselves.
+#[derive(Debug)]
+pub struct TraceRecorder {
+    origin: Instant,
+    spans: Vec<TraceSpan>,
+    llm_calls: u32,
+    tool_calls: u32,
+    error_count: u32,
+}
+
+impl Default for TraceRecorder {
+    fn default() -> Self {
+        Self {
+            origin: Instant::now(),
+            spans: Vec::new(),
+            llm_calls: 0,
+            tool_calls: 0,
+            error_count: 0,
+        }
+    }
+}
+
+impl TraceRecorder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Milliseconds elapsed since the recorder's origin.
+    pub fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    /// Append one span. `summary` is clipped to 280 chars and `detail` to
+    /// 1500 chars using `.chars()`, so multi-byte Korean text is never
+    /// byte-sliced. Spans past [`TRACE_SPAN_CAP`] are dropped while their
+    /// kind counters still accumulate.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_span(
+        &mut self,
+        kind: &str,
+        label: &str,
+        start_ms: u64,
+        duration_ms: u64,
+        status: &str,
+        summary: &str,
+        detail: Option<&str>,
+    ) {
+        match kind {
+            "llm" => self.llm_calls = self.llm_calls.saturating_add(1),
+            "tool" => self.tool_calls = self.tool_calls.saturating_add(1),
+            _ => {}
+        }
+        if status == "error" {
+            self.error_count = self.error_count.saturating_add(1);
+        }
+        if self.spans.len() >= TRACE_SPAN_CAP {
+            return;
+        }
+        let id = format!("s{}", self.spans.len() + 1);
+        self.spans.push(TraceSpan {
+            id,
+            kind: kind.to_owned(),
+            label: clip_trace_chars(label, TRACE_SUMMARY_MAX_CHARS),
+            start_ms,
+            duration_ms,
+            status: status.to_owned(),
+            summary: clip_trace_chars(summary, TRACE_SUMMARY_MAX_CHARS),
+            detail: detail
+                .filter(|value| !value.trim().is_empty())
+                .map(|value| clip_trace_chars(value, TRACE_DETAIL_MAX_CHARS)),
+        });
+    }
+
+    /// Build the wire trace. Token/cost/provider/model facts come from the
+    /// usage receipt (unknown token components serialize as `0` here; the
+    /// authoritative unknown marker stays on the receipt itself), while
+    /// `llm_calls`, `error_count`, and (receipt-less) `tool_calls` come from
+    /// the recorded span counters. Non-destructive: recording may continue
+    /// afterwards.
+    pub fn finish(&self, receipt: Option<&UsageReceipt>, actor_label: &str) -> TurnTrace {
+        let cost_usd = receipt.and_then(|receipt| receipt.cost_usd);
+        let cost_status = receipt
+            .map(|receipt| receipt.cost_status.clone())
+            .unwrap_or_else(|| "unknown".to_owned());
+        TurnTrace {
+            version: TurnTrace::VERSION,
+            duration_ms: self.elapsed_ms(),
+            cost_usd,
+            cost_status,
+            input_tokens: receipt
+                .and_then(|receipt| receipt.input_tokens)
+                .unwrap_or(0),
+            output_tokens: receipt
+                .and_then(|receipt| receipt.output_tokens)
+                .unwrap_or(0),
+            total_tokens: receipt
+                .and_then(|receipt| receipt.total_tokens)
+                .unwrap_or(0),
+            cached_tokens: receipt
+                .and_then(|receipt| receipt.cached_tokens)
+                .unwrap_or(0),
+            llm_calls: self.llm_calls,
+            tool_calls: receipt
+                .map(|receipt| receipt.tool_calls)
+                .unwrap_or(self.tool_calls),
+            error_count: self.error_count,
+            provider: receipt.and_then(|receipt| receipt.provider.clone()),
+            model: receipt.and_then(|receipt| receipt.model.clone()),
+            actor_label: clip_trace_chars(actor_label, TRACE_SUMMARY_MAX_CHARS),
+            spans: self.spans.clone(),
+        }
+    }
+}
+
+/// Shared recorder handle, mirroring [`SharedUsageAccumulator`] so async
+/// turn loops and concurrent tool tasks can append spans safely.
+pub type SharedTraceRecorder = Arc<Mutex<TraceRecorder>>;
+
+pub fn new_trace_recorder() -> SharedTraceRecorder {
+    Arc::new(Mutex::new(TraceRecorder::new()))
+}
+
+pub fn lock_trace_recorder(
+    recorder: &SharedTraceRecorder,
+) -> std::sync::MutexGuard<'_, TraceRecorder> {
+    recorder.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+/// Milliseconds elapsed since the shared recorder's origin.
+pub fn trace_elapsed_ms(recorder: &SharedTraceRecorder) -> u64 {
+    lock_trace_recorder(recorder).elapsed_ms()
+}
+
+/// Finish the shared recorder into a wire trace. Non-destructive.
+pub fn finish_shared_trace(
+    recorder: &SharedTraceRecorder,
+    receipt: Option<&UsageReceipt>,
+    actor_label: &str,
+) -> TurnTrace {
+    lock_trace_recorder(recorder).finish(receipt, actor_label)
 }
 
 /// LLM construction, timeout, cancellation, transport, and decoding errors.
@@ -684,6 +922,11 @@ impl HubBotLlmClient {
     /// received chunk resets it, so an actively thinking/streaming model is
     /// never cut off by a wall clock); non-streaming turns apply the
     /// configured total timeout, or none at all when it is zero.
+    /// The configured model id, used for trace span labels.
+    pub fn model_name(&self) -> &str {
+        &self.model
+    }
+
     pub async fn complete(
         &self,
         messages: &[LlmMessage],
@@ -1118,6 +1361,7 @@ impl HubBotLlmClient {
                 tool_calls: outcome.tool_calls,
                 input_tokens: outcome.input_tokens,
                 output_tokens: outcome.output_tokens,
+                cached_tokens: outcome.cached_tokens,
                 total_tokens: match (outcome.input_tokens, outcome.output_tokens) {
                     (Some(input), Some(output)) => input.checked_add(output),
                     _ => None,
@@ -1366,12 +1610,17 @@ impl HubBotLlmClient {
             }
         }
         let truncated = matches!(response.finish_reason(), Some(FinishReason::Length));
+        let cached_tokens = response
+            .usage
+            .cached_input_tokens
+            .or_else(|| cached_tokens_from_raw(&response.raw));
         LlmTurnResponse {
             text,
             tool_calls,
             input_tokens: response.usage.input_tokens,
             output_tokens: response.usage.output_tokens,
             total_tokens: response.usage.total_tokens,
+            cached_tokens,
             truncated,
             provider: self.provider.clone(),
             model: response.model().unwrap_or(&self.model).to_owned(),
@@ -1423,6 +1672,7 @@ struct AnthropicOutcome {
     tool_calls: Vec<LlmToolCall>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
     truncated: bool,
     model: Option<String>,
     stop_reason: Option<String>,
@@ -1633,6 +1883,34 @@ fn drop_truncated_trailing_tool_use(raw_blocks: &mut Vec<Value>, calls: &mut Vec
     }
 }
 
+/// Extract the prompt-cache read counter from a provider wire response.
+/// Checked in decreasing specificity: Anthropic
+/// `usage.cache_read_input_tokens`, OpenAI
+/// `usage.prompt_tokens_details.cached_tokens`, the generic
+/// `usage.cached_tokens`, and Gemini `usageMetadata.cachedContentTokenCount`.
+fn cached_tokens_from_raw(raw: &Value) -> Option<u64> {
+    let usage = raw.get("usage");
+    usage
+        .and_then(|usage| usage.get("cache_read_input_tokens"))
+        .and_then(Value::as_u64)
+        .or_else(|| {
+            usage
+                .and_then(|usage| usage.get("prompt_tokens_details"))
+                .and_then(|details| details.get("cached_tokens"))
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| {
+            usage
+                .and_then(|usage| usage.get("cached_tokens"))
+                .and_then(Value::as_u64)
+        })
+        .or_else(|| {
+            raw.get("usageMetadata")
+                .and_then(|usage| usage.get("cachedContentTokenCount"))
+                .and_then(Value::as_u64)
+        })
+}
+
 fn fold_anthropic_json(value: Value) -> Result<AnthropicOutcome, String> {
     let content = value
         .get("content")
@@ -1667,6 +1945,7 @@ fn fold_anthropic_json(value: Value) -> Result<AnthropicOutcome, String> {
     let usage = value.get("usage").cloned().unwrap_or_else(|| json!({}));
     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
+    let cached_tokens = usage.get("cache_read_input_tokens").and_then(Value::as_u64);
     let model = value
         .get("model")
         .and_then(Value::as_str)
@@ -1676,6 +1955,7 @@ fn fold_anthropic_json(value: Value) -> Result<AnthropicOutcome, String> {
         tool_calls,
         input_tokens,
         output_tokens,
+        cached_tokens,
         truncated,
         model,
         stop_reason,
@@ -1776,6 +2056,7 @@ struct StreamBlock {
 struct AnthropicStreamFold {
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
+    cached_tokens: Option<u64>,
     model: Option<String>,
     stop_reason: Option<String>,
     message_stop: bool,
@@ -1808,11 +2089,15 @@ impl AnthropicStreamFold {
         match kind {
             "message_start" => {
                 let message = value.get("message").cloned().unwrap_or_else(|| json!({}));
-                self.input_tokens = message
-                    .get("usage")
-                    .and_then(|usage| usage.get("input_tokens"))
+                let usage = message.get("usage").cloned().unwrap_or_else(|| json!({}));
+                self.input_tokens = usage
+                    .get("input_tokens")
                     .and_then(Value::as_u64)
                     .or(self.input_tokens);
+                self.cached_tokens = usage
+                    .get("cache_read_input_tokens")
+                    .and_then(Value::as_u64)
+                    .or(self.cached_tokens);
                 self.model = message
                     .get("model")
                     .and_then(Value::as_str)
@@ -1909,12 +2194,15 @@ impl AnthropicStreamFold {
                     .and_then(Value::as_str)
                     .map(str::to_owned)
                     .or_else(|| self.stop_reason.clone());
-                if let Some(output) = value
-                    .get("usage")
-                    .and_then(|usage| usage.get("output_tokens"))
-                    .and_then(Value::as_u64)
-                {
-                    self.output_tokens = Some(output);
+                if let Some(usage) = value.get("usage") {
+                    if let Some(output) = usage.get("output_tokens").and_then(Value::as_u64) {
+                        self.output_tokens = Some(output);
+                    }
+                    if let Some(cached) =
+                        usage.get("cache_read_input_tokens").and_then(Value::as_u64)
+                    {
+                        self.cached_tokens = Some(cached);
+                    }
                 }
             }
             "message_stop" => self.message_stop = true,
@@ -1955,6 +2243,7 @@ impl AnthropicStreamFold {
             "usage": {
                 "input_tokens": self.input_tokens,
                 "output_tokens": self.output_tokens,
+                "cache_read_input_tokens": self.cached_tokens,
             },
         });
         Ok(AnthropicOutcome {
@@ -1962,6 +2251,7 @@ impl AnthropicStreamFold {
             tool_calls,
             input_tokens: self.input_tokens,
             output_tokens: self.output_tokens,
+            cached_tokens: self.cached_tokens,
             truncated,
             model: self.model,
             stop_reason: self.stop_reason,
@@ -4608,6 +4898,7 @@ mod tests {
             input_tokens: input,
             output_tokens: output,
             total_tokens: total,
+            cached_tokens: None,
             provider: Some("openai".to_owned()),
             model: Some("test-model".to_owned()),
             cost_status: cost_status.map(str::to_owned),
@@ -4709,5 +5000,189 @@ mod tests {
         assert!(wire.get("cost_usd").is_some());
         assert!(wire["cost_usd"].is_null());
         assert_eq!(wire["cost_status"], json!("unknown"));
+    }
+
+    #[test]
+    fn cached_tokens_parse_from_anthropic_openai_and_gemini_wire_usage() {
+        // Anthropic non-streaming fold: `usage.cache_read_input_tokens`.
+        let anthropic = fold_anthropic_json(json!({
+            "content": [{"type": "text", "text": "캐시 답"}],
+            "usage": {
+                "input_tokens": 100,
+                "output_tokens": 20,
+                "cache_read_input_tokens": 64
+            },
+            "model": "claude-sonnet-4-6",
+            "stop_reason": "end_turn"
+        }))
+        .expect("anthropic fold");
+        assert_eq!(anthropic.input_tokens, Some(100));
+        assert_eq!(anthropic.output_tokens, Some(20));
+        assert_eq!(anthropic.cached_tokens, Some(64));
+
+        // OpenAI chat-completions: nested `prompt_tokens_details.cached_tokens`.
+        let openai = json!({"usage": {
+            "prompt_tokens": 50,
+            "prompt_tokens_details": {"cached_tokens": 17},
+            "completion_tokens": 5
+        }});
+        assert_eq!(cached_tokens_from_raw(&openai), Some(17));
+
+        // Generic OpenAI-compatible `usage.cached_tokens` shape.
+        let generic = json!({"usage": {"prompt_tokens": 8, "cached_tokens": 3}});
+        assert_eq!(cached_tokens_from_raw(&generic), Some(3));
+
+        // Gemini: `usageMetadata.cachedContentTokenCount`.
+        let gemini =
+            json!({"usageMetadata": {"promptTokenCount": 40, "cachedContentTokenCount": 9}});
+        assert_eq!(cached_tokens_from_raw(&gemini), Some(9));
+
+        // An absent counter parses to None, never to zero.
+        let absent = json!({"usage": {"prompt_tokens": 11}});
+        assert_eq!(cached_tokens_from_raw(&absent), None);
+    }
+
+    #[tokio::test]
+    async fn deferred_sse_folds_anthropic_cache_read_input_tokens() {
+        let mut body = String::new();
+        body.push_str(&sse_frame(json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_cache", "type": "message", "role": "assistant",
+                "model": "claude-sonnet-4-6", "content": [],
+                "usage": {"input_tokens": 12, "cache_read_input_tokens": 10}
+            }
+        })));
+        body.push_str(&sse_frame(json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}})));
+        body.push_str(&sse_frame(json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "캐시된 답"}})));
+        body.push_str(&sse_frame(
+            json!({"type": "content_block_stop", "index": 0}),
+        ));
+        body.push_str(&sse_frame(json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 7}})));
+        body.push_str(&sse_frame(json!({"type": "message_stop"})));
+
+        let response = run_deferred_sse_body(body, 7, false)
+            .await
+            .expect("sse completion");
+        assert_eq!(response.text, "캐시된 답");
+        assert_eq!(response.input_tokens, Some(12));
+        assert_eq!(response.output_tokens, Some(7));
+        assert_eq!(response.cached_tokens, Some(10));
+        assert_eq!(response.total_tokens, Some(19));
+    }
+
+    #[test]
+    fn usage_accumulator_sums_cached_tokens_only_when_every_round_reports() {
+        let mut round = usage_round(Some(10), Some(4), Some(14), None, None);
+        round.cached_tokens = Some(6);
+        let mut usage = UsageAccumulator::default();
+        usage.record_round(round.clone());
+        let receipt = usage.finish(1);
+        assert_eq!(receipt.cached_tokens, Some(6));
+
+        usage.record_round(round);
+        let receipt = usage.finish(2);
+        assert_eq!(receipt.cached_tokens, Some(12));
+
+        // One round omitting the counter keeps the run-level total unknown
+        // rather than undercounting the prompt-cache reads.
+        let mut mixed = UsageAccumulator::default();
+        mixed.record_round(usage_round(Some(1), Some(1), Some(2), None, None));
+        let mut missing = usage_round(Some(1), Some(1), Some(2), None, None);
+        missing.cached_tokens = None;
+        mixed.record_round(missing);
+        let receipt = mixed.finish(1);
+        assert_eq!(receipt.cached_tokens, None);
+    }
+
+    #[test]
+    fn trace_recorder_clips_utf8_spans_char_safely_and_enforces_cap() {
+        // 600 Hangul syllables: byte-slicing at 280 bytes would split a
+        // multi-byte codepoint, char-based clipping must not.
+        let korean = "한".repeat(600);
+        let long_detail = "detail-한".repeat(500);
+        let recorder = new_trace_recorder();
+        lock_trace_recorder(&recorder).record_span(
+            "llm",
+            &korean,
+            0,
+            5,
+            "ok",
+            &korean,
+            Some(&long_detail),
+        );
+        let trace = finish_shared_trace(&recorder, None, &korean);
+        let span = &trace.spans[0];
+        assert_eq!(span.kind, "llm");
+        assert_eq!(span.label.chars().count(), 280);
+        assert_eq!(span.summary.chars().count(), 280);
+        assert_eq!(
+            span.detail
+                .as_ref()
+                .expect("clipped detail")
+                .chars()
+                .count(),
+            1500
+        );
+        // Every surviving character is a full Hangul syllable, so the clip
+        // landed on a char boundary, never mid-codepoint.
+        assert!(span.summary.chars().all(|ch| ch == '한'));
+        assert_eq!(trace.llm_calls, 1);
+        assert_eq!(trace.version, TurnTrace::VERSION);
+        // The actor label shares the summary char budget.
+        assert_eq!(trace.actor_label.chars().count(), 280);
+
+        // Spans past the cap are dropped while their counters keep counting.
+        let many = new_trace_recorder();
+        for index in 0..70 {
+            lock_trace_recorder(&many).record_span("tool", "t", index, 1, "ok", "s", None);
+        }
+        lock_trace_recorder(&many).record_span("tool", "t", 71, 1, "error", "failed", None);
+        let finished = finish_shared_trace(&many, None, "job:1");
+        assert_eq!(finished.spans.len(), TRACE_SPAN_CAP);
+        assert_eq!(finished.tool_calls, 71);
+        assert_eq!(finished.error_count, 1);
+        assert_eq!(
+            finished.spans.last().expect("capped span").id,
+            format!("s{}", TRACE_SPAN_CAP)
+        );
+    }
+
+    #[test]
+    fn turn_trace_serializes_optional_fields_and_round_trips() {
+        let mut recorder = TraceRecorder::new();
+        recorder.record_span("tool", "send_dm", 3, 42, "ok", "전송 성공", None);
+        let bare = recorder.finish(None, "chat:human");
+        let wire = serde_json::to_value(&bare).expect("serialize bare trace");
+        assert_eq!(wire["version"], json!(1));
+        assert_eq!(wire["cost_status"], json!("unknown"));
+        assert!(wire.get("cost_usd").is_none());
+        assert!(wire.get("provider").is_none());
+        assert!(wire.get("model").is_none());
+        assert!(wire["spans"][0].get("detail").is_none());
+        assert_eq!(wire["spans"][0]["id"], json!("s1"));
+        assert_eq!(wire["actor_label"], json!("chat:human"));
+
+        let receipt = UsageReceipt {
+            input_tokens: Some(5),
+            output_tokens: Some(2),
+            total_tokens: Some(7),
+            cached_tokens: Some(4),
+            tool_calls: 0,
+            duration_ms: 9,
+            provider: Some("z.ai".to_owned()),
+            model: Some("glm-5.3".to_owned()),
+            cost_usd: Some(0.5),
+            cost_status: "known".to_owned(),
+        };
+        let rich = recorder.finish(Some(&receipt), "job:9");
+        let wire = serde_json::to_value(&rich).expect("serialize rich trace");
+        assert_eq!(wire["cost_usd"], json!(0.5));
+        assert_eq!(wire["cached_tokens"], json!(4));
+        assert_eq!(wire["total_tokens"], json!(7));
+        assert_eq!(wire["provider"], json!("z.ai"));
+        assert_eq!(wire["model"], json!("glm-5.3"));
+        let parsed: TurnTrace = serde_json::from_value(wire).expect("round trip");
+        assert_eq!(parsed, rich);
     }
 }

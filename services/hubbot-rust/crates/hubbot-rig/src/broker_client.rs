@@ -1,4 +1,5 @@
 use crate::config::HubBotConfig;
+use crate::llm::TurnTrace;
 use crate::redact::SecretRedactor;
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -361,13 +362,18 @@ impl BrokerClient {
             .await
     }
 
-    /// Post a HubBot-authored user-facing message.
+    /// Post a HubBot-authored user-facing message. When `trace` is supplied
+    /// the serialized [`TurnTrace`] (span timeline, token/cached-token
+    /// totals, call counts) rides along on the internal post payload so
+    /// detached, background, and routine replies carry their execution trace.
+    #[allow(clippy::too_many_arguments)]
     pub async fn post_hubbot_message(
         &self,
         text: &str,
         room_id: Option<&str>,
         to_id: Option<&str>,
         reply_to_id: Option<i64>,
+        trace: Option<&TurnTrace>,
     ) -> Result<BrokerPostMessageResponse, BrokerError> {
         let mut body = serde_json::Map::new();
         body.insert("text".to_owned(), Value::String(text.to_owned()));
@@ -382,6 +388,11 @@ impl BrokerClient {
                 "reply_to_id".to_owned(),
                 Value::Number(serde_json::Number::from(reply_to_id)),
             );
+        }
+        if let Some(trace) = trace {
+            let trace_value = serde_json::to_value(trace)
+                .map_err(|error| BrokerError::Encode(error.to_string()))?;
+            body.insert("trace".to_owned(), trace_value);
         }
         self.send_json::<BrokerPostMessageResponse>(
             self.request(Method::POST, "/api/hubbot/internal/post")
@@ -986,6 +997,7 @@ fn percent_encode_path_segment(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::TraceRecorder;
     use crate::test_support::MockHttpServer;
     use serde_json::json;
 
@@ -1095,6 +1107,7 @@ mod tests {
                 Some("direct:hubbot"),
                 Some("human"),
                 Some(7),
+                None,
             )
             .await
             .expect("post");
@@ -1105,6 +1118,51 @@ mod tests {
         assert_eq!(body["room_id"], "direct:hubbot");
         assert_eq!(body["to_id"], "human");
         assert_eq!(body["reply_to_id"], 7);
+        assert!(body.get("trace").is_none());
+    }
+
+    #[tokio::test]
+    async fn post_hubbot_message_carries_turn_trace_payload() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/internal/post");
+            (200, json!({"ok": true, "message_id": 43}))
+        })
+        .await;
+
+        let mut recorder = TraceRecorder::new();
+        recorder.record_span(
+            "llm",
+            "glm-5.3 · background · round 1",
+            0,
+            12,
+            "ok",
+            "in=5 out=2 cached=1",
+            None,
+        );
+        let trace = recorder.finish(None, "chat:human");
+        let response = client
+            .post_hubbot_message(
+                "백그라운드 작업을 마쳤습니다",
+                Some("direct:hubbot"),
+                Some("human"),
+                None,
+                Some(&trace),
+            )
+            .await
+            .expect("post with trace");
+        assert!(response.ok);
+        assert_eq!(response.message_id, 43);
+        let body: Value = serde_json::from_str(&server.requests()[0].body).expect("json body");
+        assert_eq!(body["text"], "백그라운드 작업을 마쳤습니다");
+        assert_eq!(body["trace"]["version"], 1);
+        assert_eq!(body["trace"]["actor_label"], "chat:human");
+        assert_eq!(body["trace"]["llm_calls"], 1);
+        assert_eq!(body["trace"]["spans"][0]["kind"], "llm");
+        // The serialized trace round-trips through the wire payload intact.
+        let parsed: TurnTrace =
+            serde_json::from_value(body["trace"].clone()).expect("trace round trip");
+        assert_eq!(parsed, trace);
     }
 
     #[tokio::test]
