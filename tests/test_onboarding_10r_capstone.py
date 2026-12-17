@@ -321,7 +321,7 @@ class OnboardingR10CapstoneAuditTests(unittest.TestCase):
         ns = {"sm": "http://www.sitemaps.org/schemas/sitemap/0.9"}
         locs = [el.text.strip() for el in root.findall("sm:url/sm:loc", ns) if el.text]
         self.assertIn(
-            "https://peers-bridge.insightflo.si/quickstart-60s.html",
+            "https://openhubbot.com/quickstart-60s.html",
             locs,
             "docs/sitemap.xml must include canonical quickstart-60s URL",
         )

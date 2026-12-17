@@ -270,17 +270,17 @@ class TestDocsLandingOnboarding(unittest.TestCase):
         locs = [el.text.strip() for el in root.findall("sm:url/sm:loc", ns) if el.text]
         self.assertGreaterEqual(len(locs), 8, "sitemap.xml should include expanded canonical pages")
         for loc in locs:
-            self.assertTrue(loc.startswith("https://peers-bridge.insightflo.si/"), f"Unexpected sitemap loc: {loc}")
+            self.assertTrue(loc.startswith("https://openhubbot.com/"), f"Unexpected sitemap loc: {loc}")
         for required_loc in (
-            "https://peers-bridge.insightflo.si/",
-            "https://peers-bridge.insightflo.si/?lang=en",
-            "https://peers-bridge.insightflo.si/?lang=ko",
-            "https://peers-bridge.insightflo.si/local-hub.html",
-            "https://peers-bridge.insightflo.si/coolify.html",
-            "https://peers-bridge.insightflo.si/hermes-bot.html",
-            "https://peers-bridge.insightflo.si/telephony-mcp-bridge.html",
-            "https://peers-bridge.insightflo.si/troubleshooting.html",
-            "https://peers-bridge.insightflo.si/privacy.html",
+            "https://openhubbot.com/",
+            "https://openhubbot.com/?lang=en",
+            "https://openhubbot.com/?lang=ko",
+            "https://openhubbot.com/local-hub.html",
+            "https://openhubbot.com/coolify.html",
+            "https://openhubbot.com/hermes-bot.html",
+            "https://openhubbot.com/telephony-mcp-bridge.html",
+            "https://openhubbot.com/troubleshooting.html",
+            "https://openhubbot.com/privacy.html",
         ):
             self.assertIn(required_loc, locs)
 
@@ -291,9 +291,9 @@ class TestDocsLandingOnboarding(unittest.TestCase):
             for el in self.elements
             if el["tag"] == "link" and el["attrs"].get("rel") == "alternate"
         }
-        self.assertEqual(alternates.get("ko"), "https://peers-bridge.insightflo.si/?lang=ko")
-        self.assertEqual(alternates.get("en"), "https://peers-bridge.insightflo.si/?lang=en")
-        self.assertEqual(alternates.get("x-default"), "https://peers-bridge.insightflo.si/")
+        self.assertEqual(alternates.get("ko"), "https://openhubbot.com/?lang=ko")
+        self.assertEqual(alternates.get("en"), "https://openhubbot.com/?lang=en")
+        self.assertEqual(alternates.get("x-default"), "https://openhubbot.com/")
 
         # Verify URL ?lang= parsing + replaceState sync
         self.assertIn('new URLSearchParams(location.search).get("lang")', self.main_js)
@@ -312,8 +312,8 @@ class TestDocsLandingOnboarding(unittest.TestCase):
         metas = [el["attrs"] for el in self.elements if el["tag"] == "meta"]
         og_img = next((m.get("content") for m in metas if m.get("property") == "og:image"), None)
         tw_img = next((m.get("content") for m in metas if m.get("name") == "twitter:image"), None)
-        self.assertEqual(og_img, "https://peers-bridge.insightflo.si/assets/promo-poster.jpg")
-        self.assertEqual(tw_img, "https://peers-bridge.insightflo.si/assets/promo-poster.jpg")
+        self.assertEqual(og_img, "https://openhubbot.com/assets/promo-poster.jpg")
+        self.assertEqual(tw_img, "https://openhubbot.com/assets/promo-poster.jpg")
         self.assertTrue(PROMO_POSTER.is_file(), f"Missing asset file: {PROMO_POSTER}")
 
     # ── #144: Complete WAI-ARIA tablists, copy fallback toast, i18n parity ───

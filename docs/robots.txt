@@ -1,4 +1,4 @@
 User-agent: *
 Allow: /
 
-Sitemap: https://peers-bridge.insightflo.si/sitemap.xml
+Sitemap: https://openhubbot.com/sitemap.xml
