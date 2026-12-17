@@ -44,29 +44,40 @@ import {
 
 import {
   HUBBOT_CARD_FENCE,
+  HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK,
   HUBBOT_ID,
   HUBBOT_SCHEDULE_STATUSES,
   buildDefaultOperatingGuidelinesPrompt,
   buildHubBotBackgroundWatchdogPrompt,
   buildHubBotCoreOpsPrompt,
   choicesBlock,
+  clampHubBotTaskListLimit,
   classifyHubBotPeerCategory,
   clip,
   extractHubBotCard,
+  formatAskBotStatusWireText,
   formatHubBotCardBlock,
+  hasExplicitBroadcastIds,
   hostAssignmentRejectionMessage,
   hostChildAgentBots,
+  hubBotBroadcastTargetLabel,
   isAssignableWorkerBot,
   isHuman,
   isSilentReplyMarker,
+  isValidHubBotDueAtInput,
+  normalizeHubBotBroadcastTarget,
   normalizeHubBotCardSpec,
   normalizeHubBotDueAt,
+  normalizeOutreachText,
   parseHubBotCardBlock,
   parseWatchdogBackgroundVerdict,
   peerLabel,
+  resolveHubBotBroadcast,
   resolvePeerLabel,
   sanitizeHubBotVoiceReply,
+  userRequestsOutreachResend,
   type HubBotActivity,
+  type HubBotBroadcastTarget,
   type HubBotCardSpec,
   type HubBotFleetHealthAudit,
   type HubBotMessageSearchHit,
@@ -82,36 +93,52 @@ import {
 export {
   HUBBOT_AVATAR_COLOR,
   HUBBOT_AVATAR_ID,
+  HUBBOT_BROADCAST_TARGETS,
   HUBBOT_CARD_FENCE,
   HUBBOT_CORE_OPS_PRINCIPLES,
   HUBBOT_DEFAULT_GUIDELINES,
+  HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK,
   HUBBOT_ID,
   HUBBOT_NAME,
   HUBBOT_ROOM_ID,
   HUBBOT_SCHEDULE_STATUSES,
   HUBBOT_SUMMARY,
+  HUBBOT_TASK_LIST_DEFAULT_LIMIT,
+  HUBBOT_TASK_LIST_MAX_LIMIT,
   buildDefaultOperatingGuidelinesPrompt,
   buildHubBotBackgroundWatchdogPrompt,
   buildHubBotCoreOpsPrompt,
   buildHubBotSnapshot,
   buildHubBotWelcomeMessage,
+  clampHubBotTaskListLimit,
   classifyHubBotPeerCategory,
   cleanPeerSummaryLabel,
   extractHubBotCard,
+  formatAskBotStatusWireText,
   formatHubBotCardBlock,
+  hasExplicitBroadcastIds,
   hostAssignmentRejectionMessage,
   hostChildAgentBots,
+  hubBotBroadcastTargetLabel,
   isAssignableWorkerBot,
+  isHubBotHostPeer,
   isRawPeerCode,
   isSilentReplyMarker,
+  isValidHubBotDueAtInput,
+  normalizeHubBotBroadcastTarget,
   normalizeHubBotCardSpec,
   normalizeHubBotDueAt,
+  normalizeOutreachText,
   parseHubBotCardBlock,
   parseWatchdogBackgroundVerdict,
   peerLabel,
+  resolveHubBotBroadcast,
   resolvePeerLabel,
   sanitizeHubBotVoiceReply,
+  userRequestsOutreachResend,
   type HubBotActivity,
+  type HubBotBroadcastPlan,
+  type HubBotBroadcastTarget,
   type HubBotCardAction,
   type HubBotCardActionKind,
   type HubBotCardCallout,
@@ -142,14 +169,6 @@ export const HUBBOT_CANCEL_CHOICE = "❌ 취소";
 
 export type HubBotGovernanceDecision = "allow" | "require_confirmation" | "deny";
 
-export type HubBotBroadcastTarget = "online_bots" | "all_bots" | "room_all";
-
-export const HUBBOT_BROADCAST_TARGETS: readonly HubBotBroadcastTarget[] = Object.freeze([
-  "online_bots",
-  "all_bots",
-  "room_all",
-]);
-
 export interface HubBotBroadcastInput {
   text: string;
   target?: HubBotBroadcastTarget;
@@ -161,85 +180,6 @@ export interface HubBotBroadcastResult extends HubBotActionResult {
   sent_count: number;
   /** Recipient peer ids (`["all"]` for a single `room_all` post). */
   targets: string[];
-}
-
-/** True for server·host runtimes (`openbot-host` etc): never a message recipient. */
-export function isHubBotHostPeer(peer: HubBotPeerView | null | undefined): boolean {
-  return classifyHubBotPeerCategory(peer) === "host";
-}
-
-/** Normalizes a model-supplied broadcast target; anything unknown is online-only. */
-export function normalizeHubBotBroadcastTarget(value: unknown): HubBotBroadcastTarget {
-  const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
-  return (HUBBOT_BROADCAST_TARGETS as readonly string[]).includes(raw)
-    ? raw as HubBotBroadcastTarget
-    : "online_bots";
-}
-
-/** Human-facing label for a broadcast target mode. */
-export function hubBotBroadcastTargetLabel(target: HubBotBroadcastTarget): string {
-  if (target === "all_bots") return "전체 에이전트 봇";
-  if (target === "room_all") return "전체 방(all)";
-  return "온라인 에이전트 봇";
-}
-
-export interface HubBotBroadcastPlan {
-  /** True when the message is posted once into the shared `all` room. */
-  room_all: boolean;
-  target: HubBotBroadcastTarget;
-  /** Deduplicated recipients: hosts, humans and HubBot itself are filtered out. */
-  bot_ids: string[];
-}
-
-/**
- * Resolve a `broadcast_message` action into concrete recipients.
- *
- * Safety invariants (never relaxed):
- *  - HubBot itself, human peers and server·host runtimes are never recipients.
- *  - Explicit `bot_ids` are filtered (invalid/host/hubbot/human) and deduped.
- *  - `room_all` posts ONE message into the shared `all` room.
- *  - `all_bots` resolves every non-host agent bot, while the default
- *    `online_bots` only resolves currently online non-host agent bots.
- */
-export function resolveHubBotBroadcast(
-  action: { bot_ids?: string[] | null; target?: string | null },
-  peers: readonly HubBotPeerView[],
-): HubBotBroadcastPlan {
-  const target = normalizeHubBotBroadcastTarget(action.target);
-  const explicit = (Array.isArray(action.bot_ids) ? action.bot_ids : [])
-    .map((id) => (typeof id === "string" ? id.trim() : ""))
-    .filter(Boolean);
-  if (explicit.length) {
-    const seen = new Set<string>();
-    const botIds: string[] = [];
-    for (const id of explicit) {
-      if (seen.has(id)) continue;
-      const peer = peers.find((entry) => entry.id === id);
-      if (!peer || !isAssignableWorkerBot(peer)) continue;
-      seen.add(id);
-      botIds.push(id);
-    }
-    return { room_all: false, target, bot_ids: botIds };
-  }
-  if (target === "room_all") return { room_all: true, target, bot_ids: [] };
-  const candidates = peers.filter(isAssignableWorkerBot);
-  const pool = target === "all_bots" ? candidates : candidates.filter((peer) => peer.status === "online");
-  const seen = new Set<string>();
-  const botIds: string[] = [];
-  for (const peer of pool) {
-    const id = (peer.id ?? "").trim();
-    if (!id || seen.has(id)) continue;
-    seen.add(id);
-    botIds.push(id);
-  }
-  return { room_all: false, target, bot_ids: botIds };
-}
-
-/** True when a `broadcast_message` action carries explicit recipient ids. */
-export function hasExplicitBroadcastIds(action: { bot_ids?: string[] | null }): boolean {
-  return (Array.isArray(action.bot_ids) ? action.bot_ids : []).some(
-    (id) => typeof id === "string" && id.trim().length > 0,
-  );
 }
 
 export interface HubBotApprovalInfo {
@@ -426,30 +366,12 @@ export const HUBBOT_TASK_STATUS_FILTERS: readonly HubBotTaskStatusFilter[] = Obj
   "all",
 ]);
 
-export const HUBBOT_TASK_LIST_DEFAULT_LIMIT = 12;
-export const HUBBOT_TASK_LIST_MAX_LIMIT = 50;
-
 /** Normalizes a model-supplied `status` filter; anything unknown falls back to `active`. */
 export function normalizeHubBotTaskStatusFilter(value: unknown): HubBotTaskStatusFilter {
   const raw = typeof value === "string" ? value.trim().toLowerCase() : "";
   return (HUBBOT_TASK_STATUS_FILTERS as readonly string[]).includes(raw)
     ? raw as HubBotTaskStatusFilter
     : "active";
-}
-
-/** Clamps the display limit to 1..50 (default 12). */
-export function clampHubBotTaskListLimit(value: unknown): number {
-  const num = typeof value === "number" ? value : Number(value);
-  if (!Number.isFinite(num) || num <= 0) return HUBBOT_TASK_LIST_DEFAULT_LIMIT;
-  return Math.min(HUBBOT_TASK_LIST_MAX_LIMIT, Math.max(1, Math.round(num)));
-}
-
-/** `true` when the value is absent, blank, or a valid bounded deadline. */
-export function isValidHubBotDueAtInput(value: unknown): boolean {
-  if (value === undefined || value === null) return true;
-  if (typeof value !== "string") return false;
-  if (!value.trim()) return true;
-  return normalizeHubBotDueAt(value) !== undefined;
 }
 
 /**
@@ -734,11 +656,6 @@ export function isExplicitExternalPeer(peer: HubBotPeerView | null | undefined):
   if (peer.external === true || peer.external === 1 || peer.is_external === true || peer.is_external === 1) return true;
   return [peer.kind, peer.role, peer.peer_category as unknown]
     .some((value) => (typeof value === "string" ? value.trim().toLowerCase() : "") === "external");
-}
-
-/** Exact read-only wire framing used for one `ask_bot_status` broker dispatch. */
-export function formatAskBotStatusWireText(topic: string, question: string): string {
-  return `[상태 확인 요청 · ${topic.trim()}]\n${question.trim()}\n(현황·진행 상태 회신 전용 — 신규 작업 실행 금지)`;
 }
 
 function extractReferencedScheduleIds(text: string): number[] {
@@ -2040,9 +1957,6 @@ export function coalesceHubBotToolActions(actions: HubBotAction[]): HubBotAction
   return out;
 }
 
-export const HUBBOT_FOREGROUND_SILENT_REPLY_FALLBACK =
-  "현재 추가로 보고할 변동 사항이 없으며, 앞서 보낸 요청의 회신을 대기 중입니다.";
-
 const HUBBOT_OUTREACH_DEDUP_TTL_MS = 300_000;
 const HUBBOT_OUTREACH_DEDUP_MAX_PER_SENDER = 64;
 
@@ -2050,10 +1964,6 @@ interface ExecutedOutreachEntry {
   timestamp_ms: number;
   normalized_text: string;
   was_status_inquiry: boolean;
-}
-
-export function normalizeOutreachText(text: string): string {
-  return (text ?? "").trim().replace(/\s+/g, " ").toLowerCase();
 }
 
 function containsAsciiTokenStart(haystackLower: string, needle: string): boolean {
@@ -2065,14 +1975,6 @@ function containsAsciiTokenStart(haystackLower: string, needle: string): boolean
     offset = idx + 1;
   }
   return false;
-}
-
-export function userRequestsOutreachResend(userMessage: string): boolean {
-  const lowered = (userMessage ?? "").toLowerCase();
-  return [
-    "다시 보내", "재전송", "또 보내", "또 물어봐", "다시 물어봐", "다시 물어보", "다시 확인",
-    "한 번 더 물어", "한번 더 물어", "ask again", "resend", "send again",
-  ].some((term) => lowered.includes(term));
 }
 
 export function userExplicitlyDirectsNewMessage(userMessage: string): boolean {
