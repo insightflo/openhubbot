@@ -278,39 +278,6 @@ class DefaultGuidelinesTestCase(HubBotOpsTestCase):
         self.assertEqual(len(snap["hubbot"].keys()), 27)
         self.assertEqual(snap["hubbot"]["active_memories_count"], SEEDED_DEFAULT_GUIDELINE_COUNT)
 
-    def test_system_prompt_teaches_broadcast_and_structured_cards(self) -> None:
-        script = SYSTEM_PROMPT_ENGINE_SCRIPT.replace(
-            "__ENGINE_PATH__",
-            json.dumps(str(hub_broker_ops.REPO_ROOT / "hubbot_engine.ts")),
-        )
-        out = hub_broker_ops._run_bun_script(script)
-        prompt = out["prompt"]
-
-        # Multi-bot sends must go through ONE broadcast_message call.
-        self.assertIn("broadcast_message", prompt)
-        self.assertIn("send_message_to_bot을 반복하지 말고", prompt)
-        # Structured operational summaries use the shared `hubbot-card` block.
-        self.assertIn("hubbot-card", prompt)
-        self.assertIn("```hubbot-card", prompt)
-        self.assertIn("title·subtitle·items·callout·actions", prompt)
-
-        # Tool registry exposes the new bulk-send tool with its target modes.
-        self.assertIn("broadcast_message", out["tools"])
-        tool = out["broadcastTool"]
-        self.assertIsNotNone(tool)
-        self.assertEqual(
-            tool["parameters"]["properties"]["target"]["enum"],
-            ["online_bots", "all_bots", "room_all"],
-        )
-        self.assertIn("호스트", tool["description"])
-
-        # The compact default-guidelines block keeps its bounded public contract.
-        defaults = out["defaults"]
-        self.assertTrue(defaults.strip())
-        self.assertLessEqual(len(defaults), 2600)
-        self.assert_public(prompt)
-        self.assert_public(defaults)
-
     def test_pre_v5_upgrade_adds_missing_rules_and_preserves_legacy_rows(self) -> None:
         """A legacy pre-v5 hub gains missing rules while the manual long-task row survives."""
         v5_tags = {f"default:{gid}" for gid in V5_ONLY_GUIDELINE_IDS}

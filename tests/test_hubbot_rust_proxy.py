@@ -566,21 +566,24 @@ class RustTurnProxyTests(HubBotRustProxyTestCase):
 
 
 class RustFallbackTests(HubBotRustProxyTestCase):
-    def test_sidecar_500_automatically_falls_back_to_bun_engine(self) -> None:
+    def test_sidecar_500_surfaces_error_reply_without_ts_fallback(self) -> None:
+        # 3A-2b final cutover: the TS engine is gone, so a failing sidecar must
+        # surface a graceful error reply to the user without any LLM fallback.
         human = self.create_peer("Owner", "human")
-        mock = MockLLMServer(responses=[_openai_text("bun fallback reply")])
+        mock = MockLLMServer()
         self.use_mock_llm(mock)
         self.rust.turn_status = 500
 
-        message_id = self.send_to_hubbot(human, "사이드카가 실패하면 Bun으로 처리해줘")
+        message_id = self.send_to_hubbot(human, "사이드카가 실패하면 어떻게 되나요?")
         reply = self.wait_hub_reply(message_id)
-        self.assertIn("bun fallback reply", reply["text"])
         self.assertEqual(reply["from_id"], "hubbot")
         self.assertEqual(reply["reply_to_id"], message_id)
+        self.assertIn("오류가 발생했습니다", reply["text"])
+        self.assertIn("rust sidecar turn failed", reply["text"])
 
         turns = self.rust.received("POST", "/internal/turn")
         self.assertEqual(len(turns), 1, turns)
-        self.assertTrue(mock.requests, "Bun fallback never called the configured LLM")
+        self.assertEqual(mock.requests, [], "no TS engine exists: the LLM must never be called")
 
     def test_detached_rust_turn_is_accepted_without_bun_fallback(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -661,24 +664,32 @@ class RustJobsProxyTests(HubBotRustProxyTestCase):
             self.assertEqual(request["headers"].get("authorization"), f"Bearer {TOKEN}")
 
 
-class BunRuntimeJobsTests(HubBotRustProxyTestCase):
+class DeprecatedBunEnvStillRustTests(HubBotRustProxyTestCase):
+    """3A-2b final cutover: HUBBOT_RUNTIME=bun is a deprecated no-op — the
+    runtime must stay "rust" so jobs proxy to the (unreachable) sidecar."""
+
     use_rust_mock = False
     env_overrides = {"HUBBOT_RUNTIME": "bun"}
 
-    def test_bun_runtime_returns_clean_empty_job_list_and_never_proxies(self) -> None:
-        for path in ("/hubbot/jobs", "/api/hubbot/jobs"):
-            status, payload = self.request("GET", path)
-            self.assertEqual(status, 200, payload)
-            self.assertEqual(payload, {"ok": True, "jobs": [], "runtime": "bun"})
+    def test_bun_env_keeps_rust_runtime_active(self) -> None:
+        status, payload = self.request("GET", "/hubbot/runtime")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["runtime"], "rust")
+        self.assertFalse(payload["rust_healthy"])
 
         for path in ("/hubbot/jobs", "/api/hubbot/jobs"):
-            status, payload = self.request("POST", path, {"title": "not in bun"})
-            self.assertEqual(status, 503, payload)
-            self.assertEqual(payload["error"], "rust_runtime_unavailable")
+            status, jobs = self.request("GET", path)
+            self.assertEqual(status, 200, jobs)
+            self.assertEqual(jobs, {"ok": True, "jobs": [], "runtime": "rust"})
 
-        status, payload = self.request("POST", "/hubbot/jobs/job-1/cancel")
-        self.assertEqual(status, 503, payload)
-        self.assertEqual(payload["error"], "rust_runtime_unavailable")
+        for path in ("/hubbot/jobs", "/api/hubbot/jobs"):
+            status, denied = self.request("POST", path, {"title": "no ts engine"})
+            self.assertEqual(status, 503, denied)
+            self.assertEqual(denied["error"], "rust_runtime_unavailable")
+
+        status, denied = self.request("POST", "/hubbot/jobs/job-1/cancel")
+        self.assertEqual(status, 503, denied)
+        self.assertEqual(denied["error"], "rust_runtime_unavailable")
 
 
 class RustInternalEndpointTests(HubBotRustProxyTestCase):
@@ -1221,10 +1232,12 @@ class ManualInspectionRegressionTests(HubBotRustProxyTestCase):
         )
         self.assertIn("현재 경보 신호 없음", str(clean_turn["body"].get("text") or ""))
 
-    def test_manual_inspection_rust_fallback_passes_combined_signals_to_bun(self) -> None:
+    def test_manual_inspection_rust_failure_degrades_quietly_without_ts_fallback(self) -> None:
+        # 3A-2b final cutover: with the TS engine removed, a failing Rust turn
+        # during manual inspection must degrade quietly — no LLM call, no report.
         self.create_peer("Owner", "human")
         bot_id = self.create_peer("Min")
-        mock_llm = MockLLMServer(responses=[_openai_text("백업 점검 완료: #49 확인 필요")])
+        mock_llm = MockLLMServer()
         self.use_mock_llm(mock_llm)
         self._create_stalled_task_49(bot_id)
         self.rust.turn_status = 500
@@ -1236,22 +1249,19 @@ class ManualInspectionRegressionTests(HubBotRustProxyTestCase):
             {"post_to_chat": True, "force": True},
         )
         self.assertEqual(status, 200, scan)
+        self.assertTrue(scan["report_requested"])
 
-        llm_req = _wait_for(
-            lambda: mock_llm.requests[0] if mock_llm.requests else None,
-            timeout=10.0,
-            description="Bun fallback LLM call for manual inspection",
+        # The background inspection turn runs detached: give it a moment, then
+        # confirm no LLM request and no hubbot report were ever produced.
+        time.sleep(1.0)
+        self.assertEqual(mock_llm.requests, [], "no TS engine exists: the LLM must never be called")
+        self.assertFalse(
+            any(
+                message.get("from_id") == "hubbot" and "#49" in str(message.get("text") or "")
+                for message in self.messages()
+            ),
+            "manual inspection failure must not post a report",
         )
-        user_messages = [
-            str(m.get("content") or "")
-            for m in (llm_req["body"].get("messages") or [])
-            if m.get("role") == "user"
-        ]
-        joined = "\n".join(user_messages)
-        self.assertIn("#49", joined)
-        self.assertIn("DevEco Code 배포 점검", joined)
-        self.assertIn("Min", joined)
-        self.assertIn("task:49", joined)
 
 
 class RustWatchdogTriageProxyTests(HubBotRustProxyTestCase):
@@ -1507,16 +1517,12 @@ class RustRoutineProxyTests(HubBotRustProxyTestCase):
         self.assertEqual(sanitized["run"]["actions"], ["list_peers"])
         self.assertEqual(mock.requests, [])
 
-    def test_pre_execution_rust_failures_fall_back_to_bun_once(self) -> None:
+    def test_pre_execution_rust_failures_record_error_without_ts_fallback(self) -> None:
+        # 3A-2b final cutover: the TS engine is gone, so pre-execution Rust
+        # failures (503/404/started=false/unreachable) must record an error run
+        # exactly once — no bun retry, no LLM call, no routine report.
         self.create_peer("Owner", "human")
-        mock = MockLLMServer(
-            responses=[
-                _openai_text("Bun 폴백 보고 1 (503)"),
-                _openai_text("Bun 폴백 보고 2 (404)"),
-                _openai_text("Bun 폴백 보고 3 (started=false)"),
-                _openai_text("Bun 폴백 보고 4 (conn refused)"),
-            ]
-        )
+        mock = MockLLMServer()
         self.use_mock_llm(mock)
         routine_id = self._create_routine(title="폴백 점검")
 
@@ -1537,25 +1543,28 @@ class RustRoutineProxyTests(HubBotRustProxyTestCase):
                 },
             ),
         ]
-        for idx, (label, rust_status, rust_payload) in enumerate(cases, start=1):
+        for label, rust_status, rust_payload in cases:
             with self.subTest(case=label):
                 self.rust.routine_status = rust_status
                 self.rust.routine_payload = rust_payload
                 status, payload = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
                 self.assertEqual(status, 200, payload)
-                self.assertEqual(payload["run"]["status"], "ok")
-                self.assertTrue(payload["run"]["notified"])
-                self.assertEqual(len(mock.requests), idx)
-                self.assertEqual(len(self._routine_reports()), idx)
+                self.assertEqual(payload["run"]["status"], "error")
+                self.assertFalse(payload["run"]["notified"])
+                self.assertEqual(payload["run"]["actions"], ["rust_routine_unavailable_no_ts_fallback"])
+                self.assertIn("TS 폴백 없음", payload["run"]["summary"])
+        self.assertEqual(mock.requests, [], "no TS engine exists: the LLM must never be called")
+        self.assertEqual(self._routine_reports(), [])
 
-        # Case 4: Connection refused (Rust sidecar down).
+        # Case 4: Connection refused (Rust sidecar down) — same no-retry contract.
         self.rust.close()
         status, payload = self.request("POST", f"/api/hubbot/routines/{routine_id}/run")
         self.assertEqual(status, 200, payload)
-        self.assertEqual(payload["run"]["status"], "ok")
-        self.assertTrue(payload["run"]["notified"])
-        self.assertEqual(len(mock.requests), 4)
-        self.assertEqual(len(self._routine_reports()), 4)
+        self.assertEqual(payload["run"]["status"], "error")
+        self.assertFalse(payload["run"]["notified"])
+        self.assertEqual(payload["run"]["actions"], ["rust_routine_unavailable_no_ts_fallback"])
+        self.assertEqual(mock.requests, [])
+        self.assertEqual(self._routine_reports(), [])
         row = self.sqlite_one(
             "SELECT run_count FROM hubbot_routines WHERE id = ?",
             (routine_id,),

@@ -695,7 +695,7 @@ platform_toolsets:
 
 모든 허브에는 별도 API 키 없이 바로 동작하는 무키 `builtin_stage1` 모드의 AI 비서실장 **허브봇(HubBot)**이 기본 탑재되어 봇 현황 파악, 업무·승인 상태 점검, 온보딩 안내를 제공합니다. 대시보드 **HubBot 설정 모달**(또는 환경 변수)에 **OpenAI**, **Anthropic**, **Google Gemini**, **Z.AI (GLM Coding Plan)**, **xAI**, **DeepSeek**, **Moonshot (Kimi)** 또는 OpenAI 호환 엔드포인트를 연결하면 전체 봇 조율과 무인 백그라운드 루틴까지 사용할 수 있습니다.
 
-- **전용 Rust 사이드카(`peers-hubbot`) + 내장 TypeScript 런타임:** 브로커 내장 TypeScript 엔진(`hubbot_engine.ts`, `hubbot_routines.ts`)과 전용 Rust 사이드카(`HUBBOT_RUNTIME=rust`, `services/hubbot-rust/`)를 동등한 기능으로 지원합니다.
+- **전용 Rust 사이드카(`peers-hubbot`) — 유일한 허브봇 런타임:** 허브봇의 모든 LLM 턴·루틴·와치독 트리아지는 전용 Rust 사이드카(`services/hubbot-rust/`, `scripts/docker-entrypoint.sh`가 자동 기동, `HUBBOT_RUNTIME`은 폐기 예정 no-op)에서 실행됩니다. 브로커 내장 TypeScript 엔진은 3A-2b 최종 컷오버에서 제거되었습니다.
 - **읽기 전용 실시간 상태 확인(`ask_bot_status`):** TypeScript·Rust 양쪽에 동등하게 구현된 읽기 전용 `ask_bot_status`(결정적 구조 가드 포함)로 불필요한 승인 팝업 없이 각 봇의 실시간 진행 상황을 확인하며, 현재 질문에 응답을 고정하는 **Turn-Focus Discipline**과 봇 릴레이 대화 폭주를 막는 Herdr `NO_REPLY` / `⚠️` 루프 가드를 함께 적용합니다.
 - **교차방 맥락·무인 루틴·장기 미션 수행:** 여러 대화방의 문맥과 공유 상태를 읽고, Pi 스타일 **토큰 예산 컴팩션**과 **작업 중 자동 핸드오프(in-task auto-handoff)**로 무인 루틴과 멀티봇 미션을 안정적으로 수행하며, 운영자에게 핵심 **TL;DR 결정 요약과 2개 이상의 선택지**를 보고합니다.
 - **공유 상태 및 기능 자동 탐색:** `hub_capabilities` 자동 탐색과 `list_shared_states` / `record_shared_state` 도구로 허브봇과 연결된 피어가 하나의 운영 진실 원천(SSOT)을 일관되게 조회·기록합니다.

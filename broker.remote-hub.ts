@@ -57,10 +57,6 @@ import {
   type HubBotSettingStore,
 } from "./hubbot_auth";
 import {
-  HubBotEngine,
-  type HubBotHost,
-} from "./hubbot_engine";
-import {
   HUBBOT_DEFAULT_GUIDELINES,
   HUBBOT_ID,
   HUBBOT_NAME,
@@ -577,904 +573,6 @@ function createHubBotMissionTask(input: { title: string; description: string; as
   return { task_id: result.task.id, room_id: roomId, ...(result.flushNotifications ? { flushNotifications: result.flushNotifications } : {}) };
 }
 
-const hubBotHostObject: HubBotHost = {
-  listSharedStates(filters?: Record<string, unknown>) {
-    return listSharedStates(filters ?? {}).states;
-  },
-  getHubCapabilities() {
-    return buildHubCapabilities();
-  },
-  recordSharedState(input) {
-    return recordSharedState(input);
-  },
-  listPeers(): HubBotPeerView[] {
-    return listHubBotPeers();
-  },
-  listTasks() {
-    return listTasks(500).map((task) => ({
-      id: task.id,
-      title: task.title,
-      status: task.status,
-      assignees: task.assignees ?? [],
-      due_at: task.due_at ?? null,
-    }));
-  },
-  getHiddenTaskRoomIds() {
-    return [...readHiddenTaskRoomPrefs().hidden_room_ids];
-  },
-  hideTaskRooms(input) {
-    const next = mergeHiddenTaskRoomIds(input.task_ids.map((taskId) => `task:${taskId}`));
-    return { hidden_room_ids: next.hidden_room_ids, added_count: next.added_count };
-  },
-  hideDoneTaskRooms() {
-    const next = mergeHiddenTaskRoomIds(doneTaskRoomIds());
-    return { hidden_room_ids: next.hidden_room_ids, added_count: next.added_count };
-  },
-  listPendingApprovals(limit = 50) {
-    return listHumanApprovals(limit, "pending").map((approval) => ({
-      id: approval.id,
-      title: approval.title,
-      status: approval.status,
-      requester_alias: approval.requester_alias,
-      requester_id: approval.requester_id,
-    }));
-  },
-  async createTask(input) {
-    const hostRejection = hubBotHostPeerRejection(input.assignees ?? []);
-    if (hostRejection) return hostRejection;
-    const memoryTargetPeer = input.assignees.length === 1 ? resolveMemoryTargetPeer(input.assignees[0]) : null;
-    const result = handleCreateTask({
-      title: input.title,
-      description: hubBotOps.injectIntoText(input.description ?? "", memoryTargetPeer),
-      assignees: input.assignees,
-      dispatch: true,
-      created_by: input.created_by ?? HUBBOT_ID,
-      from_id: HUBBOT_ID,
-      source_message_id: input.source_message_id ?? null,
-      ...(input.due_at !== undefined ? { due_at: input.due_at } : {}),
-    }, HUBBOT_ID);
-    const roomId = result.room?.id ?? result.task.room_id ?? `task:${result.task.id}`;
-    const names = input.assignees
-      .map((id) => hubBotPeerLabel(id))
-      .join(", ");
-    return {
-      ok: true,
-      message: `업무 #${result.task.id} "${result.task.title}"을(를) ${names}에게 배정했습니다.\n• 주제방: ${roomId}`,
-      data: { task_id: result.task.id, room_id: roomId, assignees: input.assignees },
-    };
-  },
-  async reassignTask(input) {
-    const task = getTaskById(input.task_id);
-    if (!task) return { ok: false, message: `업무 #${input.task_id}을(를) 찾을 수 없습니다.` };
-    const hostRejection = hubBotHostPeerRejection([input.bot_id]);
-    if (hostRejection) return hostRejection;
-    const updated = handlePatchTask(input.task_id, {
-      assignees: [input.bot_id],
-      description: hubBotOps.injectIntoText(
-        stripSharedMemoriesBlock(task.description ?? ""),
-        resolveMemoryTargetPeer(input.bot_id),
-      ),
-      add_update: `허브봇 재배치: ${input.from_bot_id ? hubBotPeerLabel(input.from_bot_id) : "이전 담당"} → ${hubBotPeerLabel(input.bot_id)}`,
-      by: HUBBOT_ID,
-    });
-    const room = ensureTaskTopicRoom(getTaskById(updated.id)!);
-    return {
-      ok: true,
-      message: `업무 #${updated.id} "${updated.title}"을(를) ${hubBotPeerLabel(input.bot_id)}에게 재배치했습니다.${room ? `\n• 주제방: ${room.id}` : ""}`,
-      data: { task_id: updated.id, room_id: room?.id ?? updated.room_id ?? null, bot_id: input.bot_id },
-    };
-  },
-  async sendMessageToBot(input) {
-    const hostRejection = hubBotHostPeerRejection([input.bot_id]);
-    if (hostRejection) return hostRejection;
-    const result = handleSendMessage({
-      from_id: HUBBOT_ID,
-      to_id: input.bot_id,
-      text: hubBotOps.injectIntoText(input.text, resolveMemoryTargetPeer(input.bot_id)),
-      room_id: `direct:${input.bot_id}`,
-    });
-    return {
-      ok: result.ok,
-      message: result.ok
-        ? `${hubBotPeerLabel(input.bot_id)}에게 메시지를 보냈습니다.`
-        : `메시지 발송 실패: ${result.error ?? "unknown error"}`,
-      data: result.message_id ? { message_id: result.message_id } : undefined,
-    };
-  },
-  /**
-   * Single-confirmation bulk send for `broadcast_message`.
-   *
-   * Server·host runtimes (`openbot-host`), humans and HubBot itself are never
-   * recipients; explicit ids are filtered/deduped, `room_all` posts ONE message
-   * into the shared `all` room and `all_bots`/`online_bots` resolve real agent
-   * bots only. Delivery reuses `handleSendMessage` + shared memory injection.
-   */
-  async broadcastMessageToBots(input) {
-    const rawText = input.text ?? "";
-    if (!rawText.trim()) {
-      return { ok: false, sent_count: 0, targets: [], message: "보낼 메시지 내용이 비어 있어 일괄 발송할 수 없습니다." };
-    }
-    const target = input.target === "all_bots" || input.target === "room_all" ? input.target : "online_bots";
-    const explicit = (Array.isArray(input.bot_ids) ? input.bot_ids : [])
-      .map((id) => String(id ?? "").trim())
-      .filter(Boolean);
-    const peers = buildHubBotPeerViews(dashboardPeers() as unknown as Array<Record<string, unknown>>);
-    let recipientIds: string[] = [];
-    if (explicit.length) {
-      const seen = new Set<string>();
-      for (const id of explicit) {
-        if (seen.has(id)) continue;
-        const peer = peers.find((entry) => entry.id === id);
-        if (!peer || !isAssignableWorkerBot(peer)) continue;
-        seen.add(id);
-        recipientIds.push(id);
-      }
-      if (!recipientIds.length) {
-        return {
-          ok: false,
-          sent_count: 0,
-          targets: [],
-          message: "일괄 발송할 유효한 에이전트 봇이 없습니다. 지정한 봇이 서버·호스트·사람·허브봇이거나 존재하지 않습니다.",
-        };
-      }
-    } else if (target === "room_all") {
-      const result = handleSendMessage({
-        from_id: HUBBOT_ID,
-        to_id: "dashboard",
-        text: hubBotOps.injectIntoText(rawText, null),
-        room_id: "all",
-      });
-      if (!result.ok) {
-        return { ok: false, sent_count: 0, targets: [], message: `전체 방 발송 실패: ${result.error ?? "unknown error"}` };
-      }
-      return {
-        ok: true,
-        sent_count: 1,
-        targets: ["all"],
-        message: "전체 방(all)에 메시지 1건을 게시했습니다.",
-        data: { room_id: "all", message_id: result.message_id ?? null },
-      };
-    } else {
-      const bots = peers.filter((peer) => isAssignableWorkerBot(peer));
-      const pool = target === "all_bots" ? bots : bots.filter((peer) => peer.status === "online");
-      const seen = new Set<string>();
-      for (const peer of pool) {
-        const id = (peer.id ?? "").trim();
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        recipientIds.push(id);
-      }
-      if (!recipientIds.length) {
-        return {
-          ok: false,
-          sent_count: 0,
-          targets: [],
-          message: target === "all_bots"
-            ? "일괄 발송할 에이전트 봇이 없습니다. 봇을 먼저 연결해 주세요."
-            : "지금 온라인 상태인 에이전트 봇이 없습니다. target=all_bots로 다시 시도하거나 봇을 온라인으로 만들어 주세요.",
-        };
-      }
-    }
-    const hostRejection = hubBotHostPeerRejection(recipientIds);
-    if (hostRejection) return { ok: false, sent_count: 0, targets: [], message: hostRejection.message };
-    const sent: string[] = [];
-    const sentNames: string[] = [];
-    const failures: string[] = [];
-    for (const botId of recipientIds) {
-      const result = handleSendMessage({
-        from_id: HUBBOT_ID,
-        to_id: botId,
-        text: hubBotOps.injectIntoText(rawText, resolveMemoryTargetPeer(botId)),
-        room_id: `direct:${botId}`,
-      });
-      if (result.ok) {
-        sent.push(botId);
-        sentNames.push(hubBotPeerLabel(botId));
-      } else {
-        failures.push(`${hubBotPeerLabel(botId)}: ${result.error ?? "unknown error"}`);
-      }
-    }
-    if (!sent.length) {
-      return {
-        ok: false,
-        sent_count: 0,
-        targets: [],
-        message: `일괄 발송에 실패했습니다.${failures.length ? ` (${failures.join(", ")})` : ""}`,
-      };
-    }
-    const modeLabel = explicit.length
-      ? "지정 봇"
-      : target === "all_bots" ? "전체 에이전트 봇" : "온라인 에이전트 봇";
-    const nameList = sentNames.length > 8
-      ? `${sentNames.slice(0, 8).join(", ")} 외 ${sentNames.length - 8}대`
-      : sentNames.join(", ");
-    return {
-      ok: true,
-      sent_count: sent.length,
-      targets: sent,
-      message: [
-        `${modeLabel} ${sent.length}대에게 일괄 발송했습니다.`,
-        `• 수신: ${nameList}`,
-        ...(failures.length ? [`• 실패 ${failures.length}대: ${failures.join(", ")}`] : []),
-      ].join("\n"),
-      data: { sent_count: sent.length, targets: sent, failures },
-    };
-  },
-  async reconnectPeer(input) {
-    const response = handlePeerReconnectRequest(input.bot_id, { mode: input.mode });
-    let payload: Record<string, unknown> = {};
-    try { payload = await response.json() as Record<string, unknown>; } catch { payload = {}; }
-    const label = getPeer(input.bot_id)?.alias || input.bot_id;
-    if (!response.ok || payload.ok === false) {
-      return { ok: false, message: `${label} 재연결 요청 실패: ${String(payload.error ?? response.status)}` };
-    }
-    return {
-      ok: true,
-      message: `${label}에 ${input.mode === "restart" ? "재시작" : "재연결"} 요청을 보냈습니다 (${String(payload.delivered_via ?? "queued")}).`,
-      data: payload,
-    };
-  },
-  async clearUnanswered(input) {
-    const response = handleClearUnanswered(input.all
-      ? { all: true }
-      : { peer_id: input.bot_id ?? undefined });
-    let payload: Record<string, unknown> = {};
-    try { payload = await response.json() as Record<string, unknown>; } catch { payload = {}; }
-    const cleared = Number(payload.cleared ?? 0) || 0;
-    return {
-      ok: response.ok,
-      message: response.ok ? `미응답 메시지 ${cleared}건을 정리했습니다.` : "미응답 정리에 실패했습니다.",
-      data: payload,
-    };
-  },
-  loadHistory(limit: number) {
-    const rows = db.query(
-      "SELECT id, from_id, text, sent_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
-    ).all(HUBBOT_ROOM_ID, limit) as Array<{ id: number; from_id: string; text: string; sent_at: string }>;
-    return rows.map((row) => ({ id: row.id, from_id: row.from_id, text: row.text, created_at: row.sent_at }));
-  },
-  activeMemoriesBlock() {
-    try {
-      return hubBotOps.activeMemoriesBlock();
-    } catch {
-      return "";
-    }
-  },
-  async saveSharedMemory(input) {
-    try {
-      const memory = hubBotOps.createMemory({
-        title: input.title,
-        rule: input.rule,
-        scope: input.scope,
-        tags: input.tags,
-        source_bot: input.source_bot ?? HUBBOT_ID,
-      });
-      broadcastSnapshot();
-      return {
-        ok: true,
-        message: `공유 규칙 #${memory.id} "${memory.title}"을(를) 저장했습니다. 이후 업무·메시지·미션에 자동 주입됩니다.`,
-        data: { memory },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "규칙을 저장하지 못했습니다." };
-    }
-  },
-  async listSharedMemories() {
-    const memories = hubBotOps.listMemories(false);
-    if (!memories.length) {
-      return {
-        ok: true,
-        message: ["🧠 저장된 공유 운영 규칙이 없습니다.", "", "[선택지]", "규칙 저장: 제목 | 내용", "봇 현황 보여줘", "미션 현황"].join("\n"),
-        data: { memories },
-      };
-    }
-    const lines = ["🧠 **공유 운영 규칙**", ""];
-    for (const memory of memories) {
-      lines.push(`• #${memory.id} [${memory.active ? "사용" : "중지"}] **${memory.title}** — ${memory.rule.slice(0, 160)}`);
-    }
-    lines.push("", "[선택지]", "규칙 저장: 제목 | 내용", "봇 현황 보여줘", "미션 현황", "유휴 봇에 업무 배분");
-    return { ok: true, message: lines.join("\n"), data: { memories } };
-  },
-  async deleteSharedMemory(input) {
-    try {
-      const existing = hubBotOps.getMemory(input.memory_id);
-      hubBotOps.deleteMemory(input.memory_id);
-      broadcastSnapshot();
-      return {
-        ok: true,
-        message: `공유 규칙 #${input.memory_id}${existing ? ` "${existing.title}"` : ""}을(를) 삭제했습니다.`,
-        data: { deleted: true, id: input.memory_id },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "규칙을 삭제하지 못했습니다." };
-    }
-  },
-  async planMission(input) {
-    try {
-      const mission = hubBotOps.createMission({
-        title: input.title,
-        goal: input.goal,
-        steps: input.steps,
-        auto_plan: input.auto_plan,
-      });
-      return { ok: true, message: hubBotMissionPlanMessage(mission), data: { mission } };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "미션 계획을 만들지 못했습니다." };
-    }
-  },
-  async launchMission(input) {
-    try {
-      const mission = hubBotOps.launchMission(input.mission_id);
-      return { ok: true, message: hubBotMissionLaunchMessage(mission), data: { mission } };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "미션을 실행하지 못했습니다." };
-    }
-  },
-  async listMissions() {
-    const missions = hubBotOps.listMissions();
-    if (!missions.length) {
-      return {
-        ok: true,
-        message: ["🎯 진행 중인 미션이 없습니다.", "", "[선택지]", "미션 시작: 목표", "봇 현황 보여줘", "유휴 봇에 업무 배분"].join("\n"),
-        data: { missions },
-      };
-    }
-    const lines = ["🎯 **미션 현황**", ""];
-    for (const mission of missions.slice(0, 12)) {
-      const statusLabel = mission.status === "running" ? "진행" : mission.status === "draft" ? "드래프트"
-        : mission.status === "completed" ? "완료" : "취소";
-      lines.push(`• #${mission.id} [${statusLabel}] **${clipTaskSnippet(mission.title, 70)}** — ${mission.progress.done}/${mission.progress.total} 단계 (진행 ${mission.progress.in_progress})`);
-    }
-    lines.push("", "[선택지]", "미션 시작: 목표", "봇 현황 보여줘", "승인·미응답 확인", "공유 규칙 보여줘");
-    return { ok: true, message: lines.join("\n"), data: { missions } };
-  },
-  // -- scheduled routines ------------------------------------------------
-  listRoutines() {
-    return hubBotRoutines.listRoutines({ includeRuns: false });
-  },
-  createRoutine(input: CreateHubBotRoutineInput) {
-    const explicitUserTz = normalizeOptionalIanaTimeZone(loadHubBotConfig(hubBotSettingStore).user_timezone)
-      || normalizeOptionalIanaTimeZone(process.env.HUBBOT_TIMEZONE)
-      || undefined;
-    const routine = hubBotRoutines.createRoutine(input, Date.now(), explicitUserTz);
-    broadcastSnapshot();
-    return routine;
-  },
-  updateRoutine(id: number, patch: UpdateHubBotRoutineInput) {
-    const routine = hubBotRoutines.updateRoutine(id, patch);
-    broadcastSnapshot();
-    return routine;
-  },
-  deleteRoutine(id: number) {
-    const deleted = hubBotRoutines.deleteRoutine(id);
-    if (deleted) broadcastSnapshot();
-    return deleted;
-  },
-  async runRoutineNow(id: number) {
-    return await executeAndRecordHubBotRoutine(id, "manual");
-  },
-  // -- bot time-block schedules ------------------------------------------
-  listBotSchedules(input) {
-    const limitRaw = Number(input?.limit ?? 50);
-    const limit = Number.isInteger(limitRaw) && limitRaw > 0 ? Math.min(500, limitRaw) : 50;
-    let payload: Record<string, unknown>;
-    try {
-      payload = queryBotSchedules({
-        ...(input?.bot_id ? { bot_id: input.bot_id } : {}),
-        status: input?.status ?? "all",
-        ...(input?.theme ? { theme: input.theme } : {}),
-        ...(input?.q ? { q: input.q } : {}),
-        limit,
-      });
-    } catch {
-      return [];
-    }
-    let schedules = (payload.schedules ?? []) as Array<Record<string, unknown>>;
-    if (!input?.status && input?.include_done !== true) {
-      schedules = schedules.filter((schedule) => schedule.status !== "done");
-    }
-    return schedules.slice(0, limit) as HubBotScheduleInfo[];
-  },
-  async upsertBotSchedule(input) {
-    try {
-      const body: Record<string, unknown> = {};
-      for (const key of [
-        "id", "bot_id", "theme", "title", "why", "details", "scheduled_at", "duration_min", "status",
-        "deferred_from", "defer_reason", "task_id", "room_id",
-      ] as const) {
-        if ((input as Record<string, unknown>)[key] !== undefined) body[key] = (input as Record<string, unknown>)[key];
-      }
-      body.created_by = HUBBOT_ID;
-      body.updated_by = HUBBOT_ID;
-      const result = upsertBotSchedule(body);
-      broadcastSnapshot();
-      const schedule = botScheduleToPublic(result.row);
-      const botName = String(schedule.bot_name ?? result.row.bot_id);
-      return {
-        ok: true,
-        message: result.created
-          ? `🗓️ ${botName}의 일정 #${result.row.id} "${clipTaskSnippet(result.row.title, 80)}"을(를) 등록했습니다. (${result.row.scheduled_at.slice(0, 16).replace("T", " ")}, ${result.row.duration_min}분)`
-          : `🗓️ 일정 #${result.row.id} "${clipTaskSnippet(result.row.title, 80)}"을(를) 수정했습니다.`,
-        data: { schedule, created: result.created },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "봇 일정을 저장하지 못했습니다." };
-    }
-  },
-  async updateBotScheduleStatus(input) {
-    try {
-      const id = Number(input.schedule_id);
-      if (!Number.isInteger(id) || id <= 0) return { ok: false, message: "일정 번호가 올바르지 않습니다." };
-      const existing = getBotScheduleRow(id);
-      if (!existing) return { ok: false, message: `일정 #${id}을(를) 찾을 수 없습니다.` };
-      const body: Record<string, unknown> = { status: input.status, updated_by: HUBBOT_ID };
-      for (const key of ["scheduled_at", "deferred_from", "defer_reason"] as const) {
-        if ((input as Record<string, unknown>)[key] !== undefined) body[key] = (input as Record<string, unknown>)[key];
-      }
-      if (typeof input.details === "string") {
-        body.details = input.details;
-      }
-      const row = updateBotScheduleRow(existing, body);
-      broadcastSnapshot();
-      const statusLabel = row.status === "done" ? "완료" : row.status === "hold" ? "보류" : row.status === "deferred" ? "이연" : "미완료";
-      return {
-        ok: true,
-        message: `🗓️ 일정 #${row.id} "${clipTaskSnippet(row.title, 80)}" 상태를 ${statusLabel}(으)로 변경했습니다.${row.deferred_from ? ` (원래 시각 ${row.deferred_from.slice(0, 16).replace("T", " ")})` : ""}`,
-        data: { schedule: botScheduleToPublic(row) },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "봇 일정 상태를 변경하지 못했습니다." };
-    }
-  },
-  async deleteBotSchedule(input) {
-    try {
-      const id = Number(input.schedule_id);
-      if (!Number.isInteger(id) || id <= 0) return { ok: false, message: "일정 번호가 올바르지 않습니다." };
-      const existing = getBotScheduleRow(id);
-      if (!existing) return { ok: false, message: `일정 #${id}을(를) 찾을 수 없습니다.` };
-      const deleted = handleDeleteBotSchedule(id);
-      if (!deleted) return { ok: false, message: `일정 #${id}을(를) 찾을 수 없습니다.` };
-      return {
-        ok: true,
-        message: `🗑️ 일정 #${id} "${clipTaskSnippet(existing.title, 80)}"을(를) 삭제했습니다.`,
-        data: { deleted_id: id },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "봇 일정을 삭제하지 못했습니다." };
-    }
-  },
-  listGroupRooms() {
-    return listChatRooms()
-      .filter((room) => room.id.startsWith("grp:"))
-      .map((room) => ({ id: room.id, name: room.name, members: room.members }));
-  },
-  // -- COO room intel ----------------------------------------------------
-  listRooms(opts) {
-    return listRoomsForApi(opts?.kind, opts?.q).map((room) => ({
-      id: room.id,
-      name: room.name,
-      members: room.members,
-      updated_at: room.updated_at,
-    }));
-  },
-  async createRoom(input) {
-    const members: string[] = [];
-    const seen = new Set<string>();
-    for (const raw of input.members ?? []) {
-      const key = (raw ?? "").trim();
-      if (!key) continue;
-      let peer: PeerWithAlias | null = null;
-      try {
-        peer = resolveRecipient(key) ?? resolvePeer(key);
-      } catch {
-        peer = null;
-      }
-      const id = peer?.id ?? key;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      members.push(id);
-    }
-    if (!members.length) {
-      return { ok: false, message: "방을 만들려면 최소 1명 이상의 멤버가 필요합니다." };
-    }
-    try {
-      const room = createOrUpsertChatRoom({
-        ...(input.id ? { id: input.id } : {}),
-        name: input.name,
-        members,
-        bot_relay: input.bot_relay === true,
-      });
-      const names = room.members.slice(0, 8).map((id) => hubBotPeerLabel(id)).join(", ");
-      return {
-        ok: true,
-        message: [
-          `🏠 그룹방 \`${room.id}\` **${room.name || "(이름 없음)"}**을(를) 준비했습니다.`,
-          `• 멤버 ${room.members.length}명${names ? `: ${names}` : ""}`,
-          `• 봇 간 중계: ${room.bot_relay ? "사용" : "사용 안 함"}`,
-        ].join("\n"),
-        data: { room },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "방을 만들지 못했습니다." };
-    }
-  },
-  async readRoomMessages(roomOrPeer, limit = 15) {
-    const roomId = resolveHubBotRoomTarget(roomOrPeer);
-    const safeLimit = Math.min(40, Math.max(1, Math.round(Number(limit) || 15)));
-    if (!roomId) return { room_id: "", messages: [] };
-    // Reuse the exact room-message reader behind `GET /api/rooms/:id/messages`
-    // and `/list-room-messages`; HubBot only projects the shared rows into its
-    // clipped, label-resolved tool shape.
-    const response = queryRoomMessagesResponse(roomId, safeLimit, null);
-    const payload = await response.json() as { messages?: Array<Record<string, unknown>> };
-    const labelById = hubBotPeerLabelMap();
-    // The shared API page is newest-first for pagination; HubBot reads oldest-to-newest.
-    const messages = (payload.messages ?? []).slice().reverse().map((message) => {
-      const fromId = typeof message.from_id === "string" ? message.from_id : "";
-      const fromAlias = typeof message.from_alias === "string" ? message.from_alias : "";
-      const replyTo = typeof message.reply_to_id === "number" && Number.isInteger(message.reply_to_id)
-        ? message.reply_to_id
-        : null;
-      return {
-        id: Number(message.id) || 0,
-        from_id: fromId,
-        from_name: labelById.get(fromId) ?? (fromAlias || fromId),
-        text: clipTaskSnippet(typeof message.text === "string" ? message.text : "", 500),
-        sent_at: typeof message.sent_at === "string" ? message.sent_at : "",
-        reply_to_id: replyTo,
-      };
-    });
-    return { room_id: roomId, messages };
-  },
-  searchMessages(query, opts) {
-    return searchRoomMessagesFromHub(query, opts ?? {});
-  },
-  // -- COO fleet control -------------------------------------------------
-  fleetHealthAudit(): HubBotFleetHealthAudit {
-    const rawPeers = dashboardPeers() as PeerWithAlias[];
-    // `dashboardPeers()` intentionally hides stale working activity from the
-    // dashboard. The health audit needs the pre-normalization activity rows:
-    // otherwise a bot hung past the dashboard TTL would look merely idle and
-    // the runaway-peer section could never fire at the default 15m threshold.
-    const activityRows = new Map(
-      (db.query("SELECT id, activity, activity_detail, activity_updated_at, last_seen FROM peers").all() as Array<{
-        id: string;
-        activity: string | null;
-        activity_detail: string | null;
-        activity_updated_at: string | null;
-        last_seen: string | null;
-      }>).map((row) => [row.id, row]),
-    );
-    const views = buildHubBotPeerViews(rawPeers as unknown as Array<Record<string, unknown>>);
-    const viewById = new Map(views.map((view) => [view.id, view]));
-    const rawById = new Map(rawPeers.map((peer) => [peer.id, peer]));
-    const labelOf = (id: string): string => {
-      const view = viewById.get(id);
-      return view ? (peerLabel(view) || resolvePeerLabel(view) || id) : id;
-    };
-    const stallMs = Math.max(1, loadHubBotConfig(hubBotSettingStore).stall_threshold_minutes) * 60_000;
-    const now = Date.now();
-    const outdatedPeers: HubBotFleetHealthAudit["outdated_peers"] = [];
-    const offlineBots: HubBotFleetHealthAudit["offline_bots"] = [];
-    const degradedBots: HubBotFleetHealthAudit["degraded_bots"] = [];
-    const staleWorking: HubBotFleetHealthAudit["stale_working_peers"] = [];
-    for (const peer of rawPeers) {
-      const id = (peer.id ?? "").trim();
-      if (!id || id === HUBBOT_ID || id === "dashboard") continue;
-      const view = viewById.get(id);
-      if (!view) continue;
-      const category = classifyHubBotPeerCategory(view);
-      if (category === "human") continue;
-      const parentHost = peer.host_id ? (rawById.get(peer.host_id) ?? null) : null;
-      const version = effectiveClientVersion(peer, parentHost);
-      if (version && compareSemver(HUB_VERSION, version) > 0) {
-        outdatedPeers.push({
-          id,
-          name: labelOf(id),
-          client_version: version,
-          category: category === "host" ? "host" : "agent_bot",
-        });
-      }
-      if (peer.status === "offline") {
-        offlineBots.push({ id, name: labelOf(id), last_seen: peer.last_seen ?? null });
-        continue;
-      }
-      if ((peer.backend_status ?? "").toLowerCase() === "degraded") {
-        degradedBots.push({ id, name: labelOf(id), backend_error: clipTaskSnippet(peer.backend_error ?? "", 200) });
-      }
-      const activityRow = activityRows.get(id);
-      const activity = (activityRow?.activity ?? peer.activity ?? "idle").toLowerCase();
-      if (activity === "working" || activity === "waiting") {
-        const stamp = (activityRow?.activity_updated_at ?? "").trim() || (activityRow?.last_seen ?? peer.last_seen ?? "");
-        const ms = stamp ? Date.parse(stamp) : Number.NaN;
-        if (Number.isFinite(ms) && now - ms > stallMs) {
-          staleWorking.push({
-            id,
-            name: labelOf(id),
-            activity_detail: clipTaskSnippet(activityRow?.activity_detail ?? peer.activity_detail ?? "", 160),
-            stale_minutes: Math.round((now - ms) / 60_000),
-          });
-        }
-      }
-    }
-    const unregistered: HubBotFleetHealthAudit["unregistered_host_agents"] = [];
-    for (const peer of rawPeers) {
-      if ((peer.kind ?? "") !== "openbot-host") continue;
-      const registeredAgentIds = new Set(
-        hostChildren(peer.id).map((child) => (child.agent_id ?? "").trim()).filter(Boolean),
-      );
-      for (const agent of hostAgents(peer.id, peer.status !== "offline")) {
-        const agentId = (agent.id ?? "").trim();
-        if (!agentId || registeredAgentIds.has(agentId)) continue;
-        unregistered.push({
-          host_id: peer.id,
-          host_name: labelOf(peer.id),
-          agent_id: agentId,
-          agent_name: (agent.name ?? "").trim(),
-        });
-      }
-    }
-    return {
-      hub_version: HUB_VERSION,
-      outdated_peers: outdatedPeers.sort((a, b) => a.name.localeCompare(b.name)),
-      offline_bots: offlineBots.sort((a, b) => a.name.localeCompare(b.name)),
-      degraded_bots: degradedBots.sort((a, b) => a.name.localeCompare(b.name)),
-      stale_working_peers: staleWorking.sort((a, b) => b.stale_minutes - a.stale_minutes),
-      unregistered_host_agents: unregistered.sort((a, b) => a.host_name.localeCompare(b.host_name)),
-    };
-  },
-  async updatePeer(peerIdOrAlias) {
-    const raw = (peerIdOrAlias ?? "").trim();
-    if (!raw) return { ok: false, message: "대상 호스트·봇 id를 지정해 주세요." };
-    if (raw === HUBBOT_ID) return { ok: false, message: "⛔ 허브봇 자신은 업데이트 대상이 아닙니다." };
-    let peer: PeerWithAlias | null = resolvePeer(raw);
-    if (!peer) {
-      try {
-        peer = resolveRecipient(raw);
-      } catch {
-        peer = null;
-      }
-    }
-    if (!peer) return { ok: false, message: `지정한 호스트·봇(${raw})을 찾을 수 없습니다.` };
-    if ((peer.role ?? "").toLowerCase() === "human") {
-      return { ok: false, message: "⛔ 사람 계정은 업데이트 대상이 아닙니다." };
-    }
-    try {
-      const result = triggerPeerUpdateById(peer.id, hubFallbackPublicOrigin());
-      const label = hubBotPeerLabel(peer.id);
-      if (!result.ok) {
-        return { ok: false, message: `⚠️ ${label} 업데이트를 시작할 수 없습니다.\n• ${result.detail ?? result.status}`, data: { ...result } };
-      }
-      const message = result.status === "queued"
-        ? `⬆️ **${label}** 원격 업데이트를 대기열에 넣었습니다 (목표 ${result.target_version ?? HUB_VERSION}).\n새 버전이 연결되면 자동으로 교체됩니다.`
-        : `⬆️ **${label}**에게 업데이트 요청을 보냈습니다 (${result.room_id ?? "1:1방"}).`;
-      return { ok: true, message, data: { ...result } };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "업데이트 요청을 보내지 못했습니다." };
-    }
-  },
-  async interruptPeer(peerIdOrAlias, reason) {
-    const raw = (peerIdOrAlias ?? "").trim();
-    if (!raw) return { ok: false, message: "대상 호스트·봇 id를 지정해 주세요." };
-    if (raw === HUBBOT_ID) return { ok: false, message: "⛔ 허브봇 자신은 중단 대상이 아닙니다." };
-    let peer: PeerWithAlias | null = resolvePeer(raw);
-    if (!peer) {
-      try {
-        peer = resolveRecipient(raw);
-      } catch {
-        peer = null;
-      }
-    }
-    if (!peer) return { ok: false, message: `지정한 호스트·봇(${raw})을 찾을 수 없습니다.` };
-    if ((peer.role ?? "").toLowerCase() === "human") {
-      return { ok: false, message: "⛔ 사람 계정은 중단 대상이 아닙니다." };
-    }
-    try {
-      const result = handleInterruptPeer(peer.id, { reason: (reason ?? "").trim() || "hubbot_interrupt" });
-      const label = hubBotPeerLabel(peer.id);
-      return {
-        ok: true,
-        message: [
-          `⏹️ **${label}**에게 중단 신호를 보냈습니다 (seq ${result.seq}).`,
-          reason ? `• 사유: ${clipTaskSnippet(reason, 160)}` : "",
-          "• 봇이 다음 턴에 멈추고 대기 상태로 돌아갑니다.",
-        ].filter(Boolean).join("\n"),
-        data: { ...result },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "중단 신호를 보내지 못했습니다." };
-    }
-  },
-  // -- COO deadlines & decision loop -------------------------------------
-  async updateTask(input) {
-    const body: Record<string, unknown> = { by: HUBBOT_ID };
-    if (input.title !== undefined) body.title = input.title;
-    if (input.status !== undefined) body.status = input.status;
-    if (input.priority !== undefined) body.priority = input.priority;
-    if (input.due_at !== undefined) body.due_at = input.due_at;
-    if (input.latest_update !== undefined) body.latest_update = input.latest_update;
-    if (input.assignees !== undefined) body.assignees = input.assignees;
-    try {
-      const updated = handlePatchTask(input.task_id, body);
-      const parts = [
-        `📌 업무 #${updated.id} **${clipTaskSnippet(updated.title, 80)}**을(를) 수정했습니다.`,
-        `• 상태: ${updated.status} · 우선순위: ${updated.priority}`,
-        ...(updated.due_at ? [`• 마감: ${updated.due_at}`] : []),
-        `• 담당: ${updated.assignees.map((id) => hubBotPeerLabel(id)).join(", ") || "미지정"}`,
-      ];
-      return { ok: true, message: parts.join("\n"), data: { task: updated } };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "업무를 수정하지 못했습니다." };
-    }
-  },
-  async cancelMission(missionId) {
-    try {
-      const mission = hubBotOps.cancelMission(missionId);
-      return {
-        ok: true,
-        message: `🛑 미션 #${mission.id} **${clipTaskSnippet(mission.title, 80)}**을(를) 취소했습니다.\n• 남은 단계는 모두 중단 처리됐습니다.`,
-        data: { mission },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "미션을 취소하지 못했습니다." };
-    }
-  },
-  async createDecisionCard(input) {
-    const title = (input.title ?? "").trim();
-    const summary = (input.summary ?? "").trim();
-    if (!title) return { ok: false, message: "결정 카드 제목이 필요합니다." };
-    let requester = hubBotVirtualRequester();
-    const requestedBy = (input.peer_id ?? "").trim();
-    if (requestedBy && requestedBy !== HUBBOT_ID) {
-      let peer: PeerWithAlias | null = null;
-      try {
-        peer = resolveRecipient(requestedBy) ?? resolvePeer(requestedBy);
-      } catch {
-        peer = null;
-      }
-      if (peer) requester = peer;
-    }
-    try {
-      const { title: safeTitle, summary: safeSummary } = validateApprovalTextFields(title, summary);
-      const result = createHumanApprovalWithRelay({
-        requester,
-        targetHuman: resolvePrimaryHumanRecipient(),
-        title: safeTitle,
-        summary: safeSummary,
-        sourceRoomId: normalizeRoomId(input.room_id),
-      });
-      return {
-        ok: true,
-        message: [
-          `🗳️ 결정 카드 #${result.approval.id} **${safeTitle}**을(를) 올렸습니다.`,
-          safeSummary ? `• 요약: ${clipTaskSnippet(safeSummary, 200)}` : "",
-          `• 요청: ${requester.alias ?? requester.id}`,
-          "• 사장님이 승인/거절/수정 지시를 고르면 요청 봇과 방에 바로 전달됩니다.",
-        ].filter(Boolean).join("\n"),
-        data: { approval: result.approval, message_id: result.message_id },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "결정 카드를 만들지 못했습니다." };
-    }
-  },
-  async decideApproval(input: {
-    approval_id: number;
-    decision: "approve" | "reject" | "revise";
-    note?: string;
-    selected_option?: string;
-  }) {
-    const decision = input.decision === "approve" ? "approved" : input.decision === "reject" ? "rejected" : "revised";
-    const note = (input.note ?? "").trim();
-    const selectedOption = (input.selected_option ?? "").trim();
-    if (decision === "revised" && !note) {
-      return { ok: false, message: "수정 지시(revise)에는 어떤 점을 고칠지 메모(note)가 필요합니다." };
-    }
-    if (note.length > 2000) return { ok: false, message: "결정 메모는 2000자 이내여야 합니다." };
-    if (selectedOption) {
-      const target = getHumanApproval(input.approval_id);
-      if (target && (target.options.length < APPROVAL_OPTION_MIN_COUNT || !target.options.includes(selectedOption))) {
-        return { ok: false, message: `승인 카드 #${input.approval_id}에 없는 선택지입니다: ${clipTaskSnippet(selectedOption, 80)}` };
-      }
-    }
-    const outcome = applyHumanApprovalDecision(input.approval_id, {
-      decision,
-      note,
-      selectedOption,
-      decidedById: "dashboard",
-    });
-    if (!outcome.ok) {
-      if (outcome.error === "already_decided") {
-        return { ok: false, message: `승인 카드 #${input.approval_id}은(는) 이미 결정됐습니다.`, data: { approval: outcome.approval ?? null } };
-      }
-      if (outcome.error === "not_found") {
-        return { ok: false, message: `승인 카드 #${input.approval_id}을(를) 찾을 수 없습니다.` };
-      }
-      return { ok: false, message: outcome.message ?? "결정을 기록하지 못했습니다." };
-    }
-    const label = decision === "approved" ? "승인" : decision === "rejected" ? "거절" : "수정 지시";
-    return {
-      ok: true,
-      message: [
-        `✅ 승인 카드 #${input.approval_id} **${outcome.approval?.title ?? ""}**을(를) ${label} 처리했습니다.`,
-        selectedOption ? `• 선택: ${clipTaskSnippet(selectedOption, 200)}` : "",
-        note ? `• 메모: ${clipTaskSnippet(note, 200)}` : "",
-        "• 요청 봇과 원래 대화방에 결정을 전달했습니다.",
-      ].filter(Boolean).join("\n"),
-      data: { approval: outcome.approval ?? null, message_id: outcome.message_id ?? null },
-    };
-  },
-  getActiveSkillPromptSection() {
-    try {
-      return hubBotSkills.buildActiveSkillPromptSection();
-    } catch {
-      return "";
-    }
-  },
-  // Background watchdog triage shares ONE already-triaged note with the
-  // operator. It reuses `hubBotOpsHost.postToHubChat` so room routing, delivery
-  // and snapshot broadcast stay identical to any other HubBot message.
-  postProactiveToHubChat(text: string) {
-    const trimmed = (text ?? "").trim();
-    if (!trimmed) return null;
-    return hubBotOpsHost.postToHubChat(trimmed);
-  },
-  async listSkills() {
-    return {
-      ok: true,
-      message: hubBotSkillsMessage(),
-      data: { skills: hubBotSkills.listSkills(), enabled_skills: hubBotSkills.getEnabledSkillIds() },
-    };
-  },
-  async runDreamCycle(input) {
-    try {
-      const result = hubBotSkills.runDreamCycle({ dryRun: input.dry_run !== false });
-      broadcastSnapshot();
-      return { ok: true, message: hubBotDreamCycleMessage(result), data: { dream: result } };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "드림 사이클을 실행하지 못했습니다." };
-    }
-  },
-  async diagnoseStuckTask(input) {
-    try {
-      const diagnosis = hubBotSkills.diagnoseStuckTarget({
-        task_id: input.task_id ?? null,
-        bot_id: input.bot_id ?? null,
-        query: input.query ?? "",
-        attempts: input.attempts,
-      });
-      return { ok: true, message: hubBotStuckDiagnosisMessage(diagnosis), data: { diagnosis } };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "진단을 실행하지 못했습니다." };
-    }
-  },
-  async proposeHarnessEvolution(input) {
-    try {
-      const evolution = hubBotSkills.proposeEvolution({
-        component: input.component,
-        hypothesis: input.hypothesis,
-        diff_summary: input.diff_summary,
-        evidence: input.evidence,
-        target_memory_id: input.target_memory_id,
-      });
-      broadcastSnapshot();
-      return {
-        ok: true,
-        message: `🧬 하네스 개선 제안 #${evolution.id} (${evolution.component})을 기록했습니다.\n• 가설: ${clipTaskSnippet(evolution.hypothesis, 160)}\n• 상태: ${evolution.status} (라운드당 최대 2개)`,
-        data: { evolution },
-      };
-    } catch (error) {
-      return { ok: false, message: error instanceof Error ? error.message : "개선 제안을 기록하지 못했습니다." };
-    }
-  },
-  async listEvolutions() {
-    const evolutions = hubBotSkills.listEvolutions(20);
-    return { ok: true, message: hubBotEvolutionsMessage(evolutions), data: { evolutions } };
-  },
-  createMissionTask(input) {
-    return createHubBotMissionTask(input);
-  },
-};
-const hubBotEngine = new HubBotEngine(hubBotHostObject);
 
 // Per-routine in-flight guard: a manual run and a scheduler tick (or two
 // overlapping ticks) can never execute the same routine at the same time.
@@ -1657,7 +755,10 @@ async function executeAndRecordHubBotRoutine(
     const config = loadHubBotConfig(hubBotSettingStore);
     let outcome: HubBotRoutineExecutionOutcome;
 
-    if (hubBotRuntime() === "rust" && deriveHubBotMode(config) === "autonomous") {
+    if (deriveHubBotMode(config) === "autonomous") {
+      // Rust-only runtime: every routine turn is executed by the peers-hubbot
+      // sidecar. There is no TS engine fallback anymore, so any sidecar
+      // failure is recorded as an error (or silent skip) run result.
       const routineTimeoutMs = hubBotRustRoutineTimeoutMs();
       const rustResult = await callRustHubBot<{
         ok?: unknown;
@@ -1711,28 +812,34 @@ async function executeAndRecordHubBotRoutine(
           summary,
           ...unpackHubBotUsageReceiptInput(data),
         };
-      } else if (isSafePreExecFallback) {
-        // Case 2: Safe pre-execution fallback to Bun — Rust confirmed it never
-        // started LLM/tool execution (unreachable, 404/405/501/503, or started:false).
+      } else {
+        // Case 2/3: Rust never confirmed execution (unreachable, 404/405/501/503,
+        // started:false) or the reply timed out mid-flight. With the TS engine
+        // removed there is no bun fallback: record an error outcome without
+        // re-running, so the run history still shows why nothing was posted.
         const reason = !rustResult.ok
           ? rustResult.error
           : `HTTP ${rustResult.status}${typeof rustResult.data?.summary === "string" && rustResult.data.summary ? ` (${rustResult.data.summary})` : ""}`;
-        console.warn(`[hubbot] rust /internal/routine-run pre-exec fallback to bun for routine #${id}: ${reason}`);
-        outcome = await hubBotEngine.executeRoutineTurn({ config, routine, trigger });
-      } else {
-        // Case 3: In-flight timeout or unknown 5xx — Rust may already have sent
-        // outreach or posted the report; record error without duplicating via Bun.
-        const errorDetail = !rustResult.ok ? rustResult.error : `HTTP ${rustResult.status}`;
-        console.warn(`[hubbot] rust /internal/routine-run aborted without bun retry for routine #${id}: ${errorDetail}`);
+        const isPreExecSkip = isSafePreExecFallback;
+        console.warn(`[hubbot] rust /internal/routine-run ${isPreExecSkip ? "unavailable (no ts fallback)" : "aborted without retry"} for routine #${id}: ${reason}`);
         outcome = {
           status: "error",
           notified: false,
-          actions: ["rust_routine_aborted_no_retry"],
-          summary: `Rust 루틴 응답 지연/중단(중복 방지를 위해 재실행 생략): ${errorDetail}`,
+          actions: [isPreExecSkip ? "rust_routine_unavailable_no_ts_fallback" : "rust_routine_aborted_no_retry"],
+          summary: isPreExecSkip
+            ? `Rust 루틴 실행 불가(TS 폴백 없음, 재실행 생략): ${reason}`
+            : `Rust 루틴 응답 지연/중단(중복 방지를 위해 재실행 생략): ${reason}`,
         };
       }
     } else {
-      outcome = await hubBotEngine.executeRoutineTurn({ config, routine, trigger });
+      // Non-autonomous mode: the removed TS engine used to run a Stage-1
+      // (no-LLM) routine turn here. Rust-only runtime skips the run cleanly.
+      outcome = {
+        status: "silent",
+        notified: false,
+        actions: ["rust_only_non_autonomous_skip"],
+        summary: "비자율 모드에서는 Rust 사이드카 루틴 실행이 지원되지 않아 조용히 건너뛰었습니다.",
+      };
     }
 
     const saved = hubBotRoutines.recordRunResult(id, {
@@ -2131,7 +1238,7 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
     activity: hubBotActivity,
     activityDetail,
     activityUpdatedAt: hubBotActivityUpdatedAt,
-    pendingAction: hubBotEngine.getLatestPendingSummary(),
+    pendingAction: null, // TS engine removed: pending-action summaries lived in hubbot_engine.ts
     lastMessage: hubBotLatestMessage(),
     ops: {
       proactive_watchdog: config.proactive_watchdog !== false,
@@ -2497,7 +1604,13 @@ type RustHubBotCallResult<T> = { ok: true; status: number; data: T } | { ok: fal
 const HUBBOT_RUST_DEFAULT_URL = "http://127.0.0.1:7898";
 
 function hubBotRuntime(): HubBotRuntimeKind {
-  return (process.env.HUBBOT_RUNTIME ?? "").trim().toLowerCase() === "rust" ? "rust" : "bun";
+  // Phase 3A-2b final cutover: "rust" is the sole HubBot runtime. The legacy
+  // in-process TS engine (hubbot_engine.ts) has been removed; HUBBOT_RUNTIME=bun
+  // is a deprecated no-op that still resolves to "rust".
+  if ((process.env.HUBBOT_RUNTIME ?? "").trim().toLowerCase() === "bun") {
+    console.warn("[hubbot] HUBBOT_RUNTIME=bun is deprecated: the TS engine was removed and the runtime is now always rust.");
+  }
+  return "rust";
 }
 
 function hubBotRustBaseUrl(): string {
@@ -3279,10 +2392,10 @@ function handleHubBotRoomMessageSearchRoute(url: URL): Response {
  * concise, fact-preserving CEO update in `direct:hubbot` (which also becomes
  * conversation history HubBot immediately sees on the next human turn).
  *
- * Rust-first digestion: when `HUBBOT_RUNTIME=rust`, the report is forwarded to
+ * Rust digestion: the report is forwarded to
  * the Rust sidecar's `POST /internal/bot-report`. ONLY when the sidecar answers
  * 2xx with `digested === true` does HubBot skip the raw `📩 보고 도착` relay —
- * Bun mode, an unreachable sidecar, or `digested !== true` all fall back to the
+ * an unreachable sidecar or `digested !== true` falls back to the
  * exact legacy relay so no bot report is ever lost.
  */
 async function processHubBotBotReport(input: {
@@ -3338,7 +2451,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
     const mode = deriveHubBotMode(config);
-    if (hubBotRuntime() === "rust") {
+    {
       const rustResult = await callRustHubBot<{ ok?: unknown; text?: unknown; staged?: unknown; action_id?: unknown; job_id?: unknown; detached?: unknown; trace?: unknown }>("POST", "/internal/turn", {
         sender_id: input.senderId,
         text: input.text,
@@ -3349,7 +2462,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         history: recentHubBotHistory(24),
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       if (turn.superseded()) return;
-      let fallbackReason = "";
+      let failureReason = "";
       if (rustResult.ok && rustResult.status >= 200 && rustResult.status < 300) {
         const data = rustResult.data;
         const text = data && data.ok === true && typeof data.text === "string" ? data.text.trim() : "";
@@ -3388,39 +2501,16 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
           (typeof data.job_id === "number" && Number.isFinite(data.job_id) && data.job_id > 0)
         ));
         if (acceptedWithoutImmediateText) return;
-        fallbackReason = data && data.ok === true ? "empty_response" : "invalid_response";
+        failureReason = data && data.ok === true ? "empty_response" : "invalid_response";
       } else if (!rustResult.ok) {
-        fallbackReason = rustResult.error;
+        failureReason = rustResult.error;
       } else {
-        fallbackReason = `http_${rustResult.status}`;
+        failureReason = `http_${rustResult.status}`;
       }
-      console.warn("[hubbot-rust] fallback to bun:", redactHubBotRustError(fallbackReason));
+      // Rust-only runtime: no TS engine fallback exists. Surface the failure to
+      // the user via the catch-block reply below (e.g. sidecar not running).
+      throw new Error(`rust sidecar turn failed: ${redactHubBotRustError(failureReason)}`);
     }
-    const result = await hubBotEngine.handleMessage({
-      sender_id: input.senderId,
-      text: input.text,
-      message_id: input.userMessageId,
-      config,
-      mode,
-      voiceCall,
-      signal: turn.signal,
-      onProgress: (detail) => updateHubBotWorkDetail(detail),
-    });
-    // A superseded/aborted turn must exit silently: no stale reply.
-    if (turn.superseded()) return;
-    const replyText = (result.text ?? "").trim() || "요청을 처리했지만 표시할 내용이 없습니다. 다시 말씀해 주세요.";
-    const replyId = insertMessageRow(
-      HUBBOT_ID,
-      input.senderId,
-      replyText,
-      HUBBOT_NAME,
-      "peer",
-      [],
-      HUBBOT_ROOM_ID,
-      input.userMessageId,
-    );
-    markMessageDelivered(replyId);
-    broadcastDashboardMessage(replyId);
   } catch (error) {
     // Never post a stale reply OR a stale timeout fallback for a dead turn.
     if (turn.superseded()) return;
@@ -4061,18 +3151,13 @@ async function runManualHubBotInspection(
       }
     }
     console.warn(
-      "[hubbot-rust] manual inspection fell back to bun:",
+      "[hubbot-rust] manual inspection unavailable (rust-only runtime, no ts fallback):",
       redactHubBotRustError(rustResult.ok ? `http_${rustResult.status}` : rustResult.error),
     );
+    return;
   } catch {
-    /* Rust unreachable: the Bun engine below still owes the user a report. */
+    /* Rust unreachable: no TS engine fallback exists — fail quiet. */
   }
-  await hubBotEngine.evaluateBackgroundWatchdog({
-    config,
-    signals: combinedSignals,
-    briefingSummary: scan.briefing.summary,
-    forceReport: true,
-  });
 }
 
 async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method: string): Promise<Response> {
@@ -4104,30 +3189,22 @@ async function handleHubBotOpsRoute(req: Request, url: URL, sub: string, method:
           const releaseTriage = () => {
             hubBotWatchdogTriageInFlight = false;
           };
-          if (manualInspect && hubBotRuntime() === "rust") {
+          if (manualInspect) {
             // User-tapped inspection with a live Rust brain: drive a real turn
             // (no synthetic user bubble) and post its reply into direct:hubbot.
+            // If the sidecar is down this logs a warning and degrades quietly —
+            // the TS engine fallback was removed in the 3A-2b final cutover.
             void runManualHubBotInspection(scan, config)
               .catch(() => {
                 /* Best-effort: never surface a background failure to the HTTP caller. */
               })
               .finally(releaseTriage);
-          } else if (!manualInspect && hubBotRuntime() === "rust") {
+          } else {
+            // Background tick — the Rust watchdog triage is fail-quiet by design.
             void runRustHubBotWatchdogTriage({
               signals: scan.fresh_alerts,
               briefingSummary: scan.briefing.summary,
               config,
-            }).finally(releaseTriage);
-          } else {
-            // Background tick — or manual inspection on the Bun runtime, where
-            // `forceReport` guarantees a real report instead of [SILENT].
-            void hubBotEngine.evaluateBackgroundWatchdog({
-              config,
-              signals: manualInspect ? collectManualInspectionSignals(scan) : scan.fresh_alerts,
-              briefingSummary: scan.briefing.summary,
-              forceReport: manualInspect,
-            }).catch(() => {
-              /* Fail-quiet: autonomous watchdog never posts a mechanical fallback. */
             }).finally(releaseTriage);
           }
         }
@@ -20457,7 +19534,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             );
           }
           // HubBot 1:1 delivery defaults to the bot's direct room (mirrors
-          // hubBotHostObject.sendMessageToBot); explicit room_id ("all",
+          // hubbot_engine.ts's host.sendMessageToBot); explicit room_id ("all",
           // "grp:*", "task:*") is preserved.
           if (fromId === HUBBOT_ID && roomId === null) {
             roomId = `direct:${target.id}`;
@@ -20757,21 +19834,11 @@ function runHubBotWatchdogTick(): void {
       const releaseTriage = () => {
         hubBotWatchdogTriageInFlight = false;
       };
-      if (hubBotRuntime() === "rust") {
-        void runRustHubBotWatchdogTriage({
-          signals: scan.fresh_alerts,
-          briefingSummary: scan.briefing.summary,
-          config,
-        }).finally(releaseTriage);
-      } else {
-        void hubBotEngine.evaluateBackgroundWatchdog({
-          config,
-          signals: scan.fresh_alerts,
-          briefingSummary: scan.briefing.summary,
-        }).catch(() => {
-          /* Fail-quiet: a background tick never posts a mechanical fallback. */
-        }).finally(releaseTriage);
-      }
+      void runRustHubBotWatchdogTriage({
+        signals: scan.fresh_alerts,
+        briefingSummary: scan.briefing.summary,
+        config,
+      }).finally(releaseTriage);
       return;
     }
 

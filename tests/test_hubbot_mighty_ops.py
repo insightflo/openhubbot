@@ -1502,8 +1502,10 @@ class SelfAuditAndSettingsTests(MightyOpsTestCase):
                 self.assertEqual(status, 200, audit)
                 self.assertTrue(audit["ok"])
                 self.assertEqual(set(audit.keys()), SELF_AUDIT_KEYS)
-                self.assertEqual(audit["runtime"], "bun")
-                self.assertIsNone(audit["rust_health"])
+                self.assertEqual(audit["runtime"], "rust")
+                self.assertIsInstance(audit["rust_health"], dict)
+                self.assertIs(audit["rust_health"]["ok"], False)
+                self.assertTrue(str(audit["rust_health"].get("error", "")).strip())
                 self.assertEqual(set(audit["hub_settings"].keys()), HUB_SETTINGS_KEYS)
                 self.assertEqual(set(audit["memory_hygiene"].keys()), MEMORY_HYGIENE_KEYS)
                 self.assertEqual(audit["pending_approvals_count"], 1)
@@ -1714,34 +1716,37 @@ class BotReportDigestionTests(MightyOpsTestCase):
                 self.assertNotIn(marker, entry["content"])
 
 
-class BunRuntimeWithSidecarTests(MightyOpsTestCase):
-    """HUBBOT_RUNTIME=bun override while a sidecar URL is still configured."""
+class DeprecatedBunEnvWithSidecarTests(MightyOpsTestCase):
+    """3A-2b final cutover: HUBBOT_RUNTIME=bun is a deprecated no-op — the
+    runtime stays "rust", so a reachable sidecar still digests bot reports."""
 
     use_rust_mock = True
     env_overrides = {"HUBBOT_RUNTIME": "bun"}
 
-    def test_bun_runtime_never_calls_rust_sidecar(self) -> None:
-        # The mock sidecar stays reachable, but HUBBOT_RUNTIME=bun means the
-        # broker must never forward a bot report to it.
+    def test_bun_env_still_rust_digests_bot_reports(self) -> None:
+        # The mock sidecar stays reachable and answers digested=true, so the
+        # deprecated env override must NOT disable Rust digestion.
         self.create_peer("ceo", role="human")
         bot = self.create_peer("Hunter")
         outreach_id = self.outreach(bot)
 
         self.bot_reply(bot, outreach_id, "Task #9 요약입니다.")
 
-        relay = _wait_for(
-            self.relay_messages,
+        _wait_for(
+            lambda: self.rust.received("POST", "/internal/bot-report"),
             timeout=5.0,
-            description="bun-mode raw relay",
+            description="rust-mode bot report digestion",
         )
-        self.assertEqual(len(relay), 1)
-        self.assertEqual(self.rust.received("POST", "/internal/bot-report"), [])
+        reports = self.rust.received("POST", "/internal/bot-report")
+        self.assertEqual(len(reports), 1, reports)
+        self.assertEqual(self.relay_messages(), [], "digested report must not produce a raw relay")
 
 
-class BunRuntimeBotReportTests(MightyOpsTestCase):
-    """Bun runtime (no sidecar at all): the legacy relay stays byte-identical."""
+class UnreachableSidecarBotReportTests(MightyOpsTestCase):
+    """No reachable sidecar: the legacy relay stays byte-identical (the rust
+    runtime probes the sidecar and falls back to the raw relay when down)."""
 
-    def test_bun_mode_relays_immediately(self) -> None:
+    def test_sidecar_down_relays_immediately(self) -> None:
         self.create_peer("ceo", role="human")
         bot = self.create_peer("Hunter")
         outreach_id = self.outreach(bot)

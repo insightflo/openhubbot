@@ -3,8 +3,9 @@
  *
  * A routine is a recurring, pre-approved operating instruction ("매일 09:00에
  * 해커톤 진행 상황 점검"). This module owns ONLY persistence, validation and the
- * deterministic schedule math — the LLM turn itself lives in `hubbot_engine.ts`
- * and the REST surface lives in `broker.remote-hub.ts`.
+ * deterministic schedule math — the LLM turn itself lives in the Rust
+ * `peers-hubbot` sidecar (the legacy `hubbot_engine.ts` was removed in the
+ * 3A-2b final cutover) and the REST surface lives in `broker.remote-hub.ts`.
  *
  * Zero external dependencies: Bun's built-in `bun:sqlite` plus
  * `Intl.DateTimeFormat` (no date library, so DST/timezone math stays
