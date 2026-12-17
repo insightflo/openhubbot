@@ -1,0 +1,223 @@
+part of '../chat_room_screen.dart';
+
+/// Splits a chat message into low-latency speech chunks: the first chunk stays
+/// short (<= [firstMax] chars) so cloud TTS begins audible playback quickly,
+/// while remaining sentences are grouped into smooth ~[chunkMax]-char segments.
+List<String> splitChatTextForTts(
+  String rawText, {
+  int firstMax = 110,
+  int chunkMax = 240,
+}) {
+  var s = stripVisualBlocksForTts(rawText).replaceAll(RegExp(r'```[\s\S]*?```'), ' ');
+  s = s
+      .split(RegExp(r'\n\s*\[(?:선택지|Choices)\]\s*\n', caseSensitive: false))
+      .first;
+  s = s.replaceAllMapped(
+    RegExp(r'\[([^\]]+)\]\((?:https?|file)://[^)]+\)'),
+    (m) => m.group(1) ?? '',
+  );
+  s = s.replaceAll(RegExp(r'https?://\S+'), '');
+  s = s.replaceAll(RegExp(r'[`*_~#>|]+'), ' ');
+  s = s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  if (s.isEmpty) return const [];
+  if (s.length > 1500) s = s.substring(0, 1500);
+  if (s.length <= firstMax) return [s];
+
+  final rawParts = s
+      .split(RegExp(r'(?<=[.!?。！？])\s+'))
+      .map((p) => p.trim())
+      .where((p) => p.isNotEmpty)
+      .toList();
+  final units = <String>[];
+  for (final part in rawParts) {
+    final limit = units.isEmpty ? firstMax : chunkMax;
+    if (part.length <= limit) {
+      units.add(part);
+      continue;
+    }
+    final subs = part
+        .split(RegExp(r'(?<=[,;·:])\s+'))
+        .map((p) => p.trim())
+        .where((p) => p.isNotEmpty);
+    var buf = '';
+    for (final sp in subs) {
+      final curLimit = (units.isEmpty && buf.isEmpty) ? firstMax : chunkMax;
+      if (buf.isNotEmpty && buf.length + 1 + sp.length > curLimit) {
+        units.add(buf);
+        buf = sp;
+      } else {
+        buf = buf.isEmpty ? sp : '$buf $sp';
+      }
+    }
+    if (buf.isNotEmpty) units.add(buf);
+  }
+
+  final chunks = <String>[];
+  var cur = '';
+  for (final u in units) {
+    final limit = chunks.isEmpty ? firstMax : chunkMax;
+    if (cur.isEmpty) {
+      cur = u;
+    } else if (cur.length + 1 + u.length <= limit) {
+      cur = '$cur $u';
+    } else {
+      chunks.add(cur);
+      cur = u;
+    }
+  }
+  if (cur.isNotEmpty) chunks.add(cur);
+  return chunks;
+}
+
+/// Parsed GFM Markdown table extracted from a chat message.
+class ExtractedMarkdownTable {
+  const ExtractedMarkdownTable({
+    required this.headers,
+    required this.rows,
+  });
+
+  final List<String> headers;
+  final List<List<String>> rows;
+}
+
+final RegExp _kMdTableSepCellRe = RegExp(r'^:?-{2,}:?$');
+final RegExp _kMdFenceLineRe = RegExp(r'^```([^\s`]*)\s*$');
+
+List<String>? _parseMdTablePipeCells(String rawLine) {
+  final trimmed = rawLine.trim();
+  if (!trimmed.contains('|')) return null;
+  var inner = trimmed;
+  if (inner.startsWith('|')) inner = inner.substring(1);
+  if (inner.endsWith('|') && !inner.endsWith(r'\|')) {
+    inner = inner.substring(0, inner.length - 1);
+  }
+  final cells = <String>[];
+  final buf = StringBuffer();
+  for (var i = 0; i < inner.length; i++) {
+    final ch = inner[i];
+    if (ch == r'\' && i + 1 < inner.length && inner[i + 1] == '|') {
+      buf.write('|');
+      i++;
+      continue;
+    }
+    if (ch == '|') {
+      cells.add(buf.toString().trim());
+      buf.clear();
+      continue;
+    }
+    buf.write(ch);
+  }
+  cells.add(buf.toString().trim());
+  if (cells.length < 2) return null;
+  return cells;
+}
+
+List<String>? _parseMdTableSeparatorCells(String rawLine) {
+  final cells = _parseMdTablePipeCells(rawLine);
+  if (cells == null || cells.length < 2) return null;
+  for (final cell in cells) {
+    final cleaned = cell.replaceAll(' ', '');
+    if (!_kMdTableSepCellRe.hasMatch(cleaned)) return null;
+  }
+  return cells;
+}
+
+/// Extracts all GFM Markdown pipe tables from [text], ignoring fenced code blocks.
+List<ExtractedMarkdownTable> extractMarkdownTables(String text) {
+  final lines = text
+      .replaceAll('\r\n', '\n')
+      .replaceAll('\r', '\n')
+      .split('\n');
+  final tables = <ExtractedMarkdownTable>[];
+  var inFence = false;
+  var i = 0;
+  while (i < lines.length) {
+    final trimmed = lines[i].trim();
+    if (_kMdFenceLineRe.hasMatch(trimmed)) {
+      inFence = !inFence;
+      i++;
+      continue;
+    }
+    if (!inFence && i + 1 < lines.length) {
+      final headerCells = _parseMdTablePipeCells(lines[i]);
+      final sepCells = headerCells != null
+          ? _parseMdTableSeparatorCells(lines[i + 1])
+          : null;
+      if (headerCells != null && sepCells != null) {
+        final colCount = math.max(headerCells.length, sepCells.length);
+        final paddedHeaders = List<String>.generate(
+          colCount,
+          (idx) => idx < headerCells.length ? headerCells[idx] : '',
+        );
+        final rows = <List<String>>[];
+        i += 2;
+        while (i < lines.length) {
+          final rowLine = lines[i];
+          if (rowLine.trim().isEmpty) break;
+          final cells = _parseMdTablePipeCells(rowLine);
+          if (cells == null) break;
+          rows.add(
+            List<String>.generate(
+              colCount,
+              (idx) => idx < cells.length ? cells[idx] : '',
+            ),
+          );
+          i++;
+        }
+        tables.add(ExtractedMarkdownTable(headers: paddedHeaders, rows: rows));
+        continue;
+      }
+    }
+    i++;
+  }
+  return tables;
+}
+
+/// Serializes [headers] and [rows] to RFC 4180 CSV text.
+String tableToCsv(List<String> headers, List<List<String>> rows) {
+  if (headers.isEmpty && rows.isEmpty) return '';
+  String escapeCell(String cell) {
+    if (cell.contains(',') ||
+        cell.contains('"') ||
+        cell.contains('\n') ||
+        cell.contains('\r')) {
+      return '"${cell.replaceAll('"', '""')}"';
+    }
+    return cell;
+  }
+
+  final lines = <String>[];
+  if (headers.isNotEmpty) {
+    lines.add(headers.map(escapeCell).join(','));
+  }
+  for (final row in rows) {
+    lines.add(row.map(escapeCell).join(','));
+  }
+  return lines.join('\n');
+}
+
+/// Pretty-prints valid JSON with 2-space indentation; returns `null` for malformed input.
+String? tryFormatPrettyJson(String raw) {
+  final trimmed = raw.trim();
+  if (trimmed.isEmpty) return null;
+  try {
+    final decoded = jsonDecode(trimmed);
+    return const JsonEncoder.withIndent('  ').convert(decoded);
+  } catch (_) {
+    return null;
+  }
+}
+
+/// Returns the latest [limit] items from [items] in chronological order.
+List<T> sliceChatWindow<T>(List<T> items, [int limit = 120]) {
+  if (limit <= 0) return const [];
+  if (items.length <= limit) return items;
+  return items.sublist(items.length - limit);
+}
+
+/// Estimates reading duration in minutes for long chat messages.
+int estimateReadingMinutes(String text) {
+  final len = text.trim().length;
+  if (len <= 0) return 1;
+  return math.max(1, (len / 500).ceil());
+}
