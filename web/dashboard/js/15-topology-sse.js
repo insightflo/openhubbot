@@ -1123,7 +1123,10 @@ function renderTopology() {
   const nodeAv = resolveBotAvatar(peer);
   if (nodeAv) {
    const topoSlimeState = resolvePeerSlimeState(peer, { state: !isLive ? 'offline' : (isBusy ? 'busy' : 'online') });
-   parts.push(renderTopologySlime(staticDefs, nodeAv.character, nodeAv.color, topoSlimeState, peer.id, { shape: nodeAv.shape }));
+   // HubBot nodes show the Concept A portrait; every other bot keeps the slime engine.
+   parts.push(isHubBot(peer)
+    ? renderHubBotTopologyConceptA(staticDefs)
+    : renderTopologySlime(staticDefs, nodeAv.character, nodeAv.color, topoSlimeState, peer.id, { shape: nodeAv.shape }));
    if (isBusy) parts.push(svg('circle',{cx:-42,cy:13.5,r:4,class:'status-ping ' + act.state}));
    parts.push(svg('circle',{cx:-42,cy:13.5,r:4,class:'status-dot ' + (isLive ? 'online' : 'offline'),style:isWaiting ? 'fill:var(--amber)' : (isWorking ? 'fill:var(--cyan)' : '')}),svg('text',{x:-34,y:-10,class:'title',style:'fill:' + color + (isHost(peer) ? ';fill-opacity:.9' : '')},clipText(label,14)),svg('text',{x:-34,y:7,class:'sub','data-act-sub':'1'},clipText(isBusy ? (act.detail + (act.since ? ' · ' + formatElapsed(act.since) : '')) : (topoPresenceDetail || sub),16)));
    if (isHost(peer)) parts.push(svg('text',{x:-34,y:23,class:'sub'},clipText(isBusy ? t('에이전트 보기','click agents') : t('클릭해 에이전트 보기','click for agents'),isBusy ? 10 : 12)));

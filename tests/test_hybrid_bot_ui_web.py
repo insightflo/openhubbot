@@ -537,3 +537,97 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class HubBotConceptAAvatarTests(unittest.TestCase):
+    """HubBot Concept A enlarged-crop avatar (web + mobile assets + renderer).
+
+    The tight-fill crop (196, 132, 896, 832) on the 1024x1024 master artwork
+    makes the character + crown fill ~94% of the inscribed circle, so the
+    web renderer must ship a DOM-safe <img> (no innerHTML) pointing at the
+    broker-served PNG, and chat timeline bubbles must resolve HubBot via
+    peerOrHubBotById instead of falling back to a monogram initial.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js65 = (ROOT / "web" / "dashboard" / "js" / "65-ux-r3-r10-b.js").read_text(encoding="utf-8")
+        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.js15 = (ROOT / "web" / "dashboard" / "js" / "15-topology-sse.js").read_text(encoding="utf-8")
+        cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+
+    @staticmethod
+    def _character_fill_ratio(path: Path) -> tuple[float, float]:
+        """Bounding-box coverage of non-background pixels in both axes."""
+        from PIL import Image
+
+        img = Image.open(path).convert("RGB")
+        w, h = img.size
+        bg = img.getpixel((2, 2))
+        px = img.load()
+        min_x, max_x, min_y, max_y = w, -1, h, -1
+        for y in range(h):
+            for x in range(w):
+                r, g, b = px[x, y]
+                if abs(r - bg[0]) + abs(g - bg[1]) + abs(b - bg[2]) > 45:
+                    if x < min_x:
+                        min_x = x
+                    if x > max_x:
+                        max_x = x
+                    if y < min_y:
+                        min_y = y
+                    if y > max_y:
+                        max_y = y
+        assert max_x >= min_x, f"{path}: no character pixels found"
+        return ((max_x - min_x + 1) / w, (max_y - min_y + 1) / h)
+
+    def test_hubbot_a_avatar_assets_exist_256_with_tight_fill(self) -> None:
+        from PIL import Image
+
+        for rel in ("assets/bot-avatars/hubbot-a.png", "apps/mobile/assets/images/hubbot_avatar_a.png"):
+            path = ROOT / rel
+            with self.subTest(asset=rel):
+                self.assertTrue(path.is_file(), path)
+                img = Image.open(path)
+                self.assertEqual(img.size, (256, 256))
+                self.assertEqual(img.mode, "RGB")
+                fill_w, fill_h = self._character_fill_ratio(path)
+                self.assertGreaterEqual(fill_w, 0.75, f"{rel}: width fill {fill_w:.3f}")
+                self.assertGreaterEqual(fill_h, 0.75, f"{rel}: height fill {fill_h:.3f}")
+
+    def test_web_renders_concept_a_img_dom_safe(self) -> None:
+        # DOM-safe <img> built with createElement — never an HTML string sink.
+        self.assertIn("createHubBotConceptAImg", self.js65)
+        self.assertIn("document.createElement('img')", self.js65)
+        self.assertIn("'/assets/bot-avatars/hubbot-a.png?v=2'", self.js65)
+        self.assertIn("img.className = 'bot-avatar-img'", self.js65)
+        self.assertIn("img.alt = 'HubBot'", self.js65)
+        # HubBot default/spark character prefers the portrait image...
+        self.assertIn("hubBotPrefersConceptAImage(peer, resolved)", self.js65)
+        self.assertIn("raw === 'spark'", self.js65)
+        # ...and falls back to the vector slime on image load error.
+        self.assertIn("img.addEventListener('error'", self.js65)
+        self.assertIn("img.replaceWith(createBotSlimeSvg(resolved", self.js65)
+        # No forbidden HTML sinks inside the new renderer block.
+        block = self.js65[self.js65.index("const HUBBOT_CONCEPT_A_AVATAR_SRC"):self.js65.index("function createBotAvatarEl")]
+        for bad in FORBIDDEN_TOKENS:
+            self.assertNotIn(bad, block)
+
+    def test_topology_hubbot_node_uses_concept_a(self) -> None:
+        self.assertIn("renderHubBotTopologyConceptA(staticDefs)", self.js15)
+
+    def test_timeline_bubble_resolves_hubbot_peer(self) -> None:
+        # Chat timelines must resolve HubBot senders so the Concept A avatar
+        # replaces the monogram-initial fallback.
+        self.assertIn("const senderPeer = !item.fromMe ? peerOrHubBotById(item.fromId) : null;", self.js32)
+        self.assertIn("createBotAvatarEl(senderPeer, 'sm')", self.js32)
+
+    def test_concept_a_img_css_fills_circle(self) -> None:
+        self.assertIn(".bot-avatar-img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}", self.css)
+        self.assertIn(".bot-av--concept-a{padding:0}", self.css)
+
+    def test_broker_serves_hubbot_a_avatar(self) -> None:
+        broker = (ROOT / "broker.remote-hub.ts").read_text(encoding="utf-8")
+        # The static avatar route allowlist must serve hubbot-a.png unauthenticated.
+        self.assertIn('"hubbot-a"', broker)
+        self.assertIn("/assets/bot-avatars/", broker)

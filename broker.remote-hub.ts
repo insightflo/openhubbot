@@ -11225,6 +11225,7 @@ type HostAgent = {
 type ActivityState = "idle" | "working" | "waiting";
 const ACTIVITY_STATES = new Set<string>(["idle", "working", "waiting"]);
 const BOT_AVATAR_CHARACTERS = new Set<string>([
+  "hubbot-a",
   "openbot",
   "grokbot",
   "muse",

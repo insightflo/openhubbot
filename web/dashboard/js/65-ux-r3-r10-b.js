@@ -1581,6 +1581,53 @@
   return base;
  }
 
+ // HubBot Concept A portrait (tight-fill crop of the master artwork). Rendered as a
+ // DOM-safe <img> everywhere HubBot appears without an explicit custom character
+ // override; falls back to the vector slime when the PNG fails to load.
+ const HUBBOT_CONCEPT_A_AVATAR_SRC = '/assets/bot-avatars/hubbot-a.png?v=2';
+ function hubBotPrefersConceptAImage(peer, resolved) {
+  if (!isHubBot(peer)) return false;
+  const raw = String((peer && peer.avatar_character) || '').trim().toLowerCase();
+  if (!raw || raw === 'hubbot' || raw === 'spark') return true;
+  return !(resolved && resolved.explicitCharacter);
+ }
+ function createHubBotConceptAImg(resolved, slimeState, seed) {
+  const img = document.createElement('img');
+  img.src = HUBBOT_CONCEPT_A_AVATAR_SRC;
+  img.className = 'bot-avatar-img';
+  img.alt = 'HubBot';
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  img.addEventListener('error', () => {
+   if (!img.isConnected) return;
+   img.replaceWith(createBotSlimeSvg(resolved, { state: slimeState, seed }));
+  });
+  return img;
+ }
+ function renderHubBotTopologyConceptA(defsTarget) {
+  const clipId = 'hubbotConceptAClip';
+  let defsBox = defsTarget;
+  if (!defsBox) {
+   defsBox = svg('defs');
+  }
+  if (!defsBox.querySelector('#' + clipId)) {
+   const clip = svg('clipPath', { id: clipId });
+   clip.append(svg('circle', { cx: '-58', cy: '-2', r: '19' }));
+   defsBox.append(clip);
+  }
+  const g = svg('g', { 'clip-path': 'url(#' + clipId + ')' });
+  if (defsBox !== defsTarget) g.append(defsBox);
+  const img = svg('image', {
+   href: HUBBOT_CONCEPT_A_AVATAR_SRC,
+   x: '-77',
+   y: '-21',
+   width: '38',
+   height: '38',
+   preserveAspectRatio: 'xMidYMid slice',
+  });
+  g.append(img);
+  return g;
+ }
  function createBotAvatarEl(peer, size = 'md', opts = {}) {
   const resolved = (opts && opts.resolved) || resolveBotAvatar(peer);
   if (!resolved) return null;
@@ -1592,8 +1639,13 @@
   wrap.dataset.avatarShape = resolved.shape;
   wrap.dataset.botAvatarColor = resolved.color;
   wrap.dataset.slimeState = slimeState;
-  const inner = el('span', 'bot-av-inner');
   const seed = (peer && (peer.id || peer.alias)) || resolved.character;
+  if (hubBotPrefersConceptAImage(peer, resolved)) {
+   wrap.classList.add('bot-av--concept-a');
+   wrap.append(createHubBotConceptAImg(resolved, slimeState, seed));
+   return wrap;
+  }
+  const inner = el('span', 'bot-av-inner');
   const slimeSvg = createBotSlimeSvg(resolved, { state: slimeState, seed });
   inner.append(slimeSvg);
   wrap.append(inner);

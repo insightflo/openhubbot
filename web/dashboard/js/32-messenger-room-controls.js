@@ -1509,7 +1509,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    const row = el('div','kt-row ' + (isRight ? 'right' : 'left') + (isPeerRightBot ? ' peer-b' : '') + (isSameGroup ? ' cont' : ' first'));
    const senderName = item.fromMe ? t('나','Me') : displayName(item.fromId,item.fromAlias);
    const senderColor = item.fromMe ? 'var(--amber)' : colorForEndpoint(item.fromId);
-   const senderPeer = !item.fromMe ? peers().find(p => p.id === item.fromId) : null;
+   const senderPeer = !item.fromMe ? peerOrHubBotById(item.fromId) : null;
    if (!isRight) {
     if (!isSameGroup) {
      const botAvEl = senderPeer && !isHuman(senderPeer) ? createBotAvatarEl(senderPeer, 'sm') : null;

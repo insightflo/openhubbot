@@ -21,6 +21,7 @@ TOKEN = "bot-avatars-backend-test-token"
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 ALL_CHARACTERS = (
+    "hubbot-a",
     "openbot",
     "grokbot",
     "muse",
@@ -150,8 +151,9 @@ class BotAvatarsBackendTests(unittest.TestCase):
             conn.close()
 
     def test_static_bot_avatar_assets_and_path_traversal_guard(self) -> None:
-        # All 14 allowlisted PNGs must be served publicly without auth with PNG magic bytes & cache headers.
-        self.assertEqual(len(ALL_CHARACTERS), 14)
+        # All 15 allowlisted PNGs (14 bot characters + the HubBot Concept A portrait) must be
+        # served publicly without auth with PNG magic bytes & cache headers.
+        self.assertEqual(len(ALL_CHARACTERS), 15)
         for name in ALL_CHARACTERS:
             with self.subTest(character=name):
                 status, headers, body = self._raw_http("GET", f"/assets/bot-avatars/{name}.png")
@@ -326,7 +328,7 @@ class BotAvatarsBackendTests(unittest.TestCase):
         self.assertEqual(cleared_peer["avatar_shape"], "")
         self.assertEqual(cleared_peer["avatar_color"], "")
 
-        # Every allowlisted character (all 14, including hermes & nous) persists via POST /api/peers/:id/avatar.
+        # Every allowlisted character (all 15, including the HubBot portrait, hermes & nous) persists via POST /api/peers/:id/avatar.
         for name in ALL_CHARACTERS:
             with self.subTest(post_character=name):
                 _, res = self._req(
