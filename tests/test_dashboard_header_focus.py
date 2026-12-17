@@ -538,10 +538,15 @@ class DashboardHeaderFocusTests(unittest.TestCase):
         ledger_end = self.html.index("function renderSchedLedgerStrip()", ledger_start)
         ledger_src = self.html[ledger_start:ledger_end]
 
+        inbox_badge_start = self.html.index("function updateCeoInboxBadge(counts)")
+        inbox_badge_end = self.html.index("function syncCeoInboxText()", inbox_badge_start)
+        inbox_badge_src = self.html[inbox_badge_start:inbox_badge_end]
+
         js = (
             r"""
 let lang = 'ko';
 const t = (ko, en) => (lang === 'ko' ? ko : en);
+const num = value => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;
 const byId = {};
 function makeEl(id) {
  const attrs = {};
@@ -577,6 +582,15 @@ byId.simplePendingPill = pill;
 byId.simplePendingPillLabel = pillLbl;
 byId.simplePendingPillShort = pillShort;
 
+const ceoBadge = makeEl('ceoInboxBadge');
+ceoBadge.hidden = true;
+const openInboxBtn = makeEl('openCeoInboxBtn');
+byId.ceoInboxBadge = ceoBadge;
+byId.openCeoInboxBtn = openInboxBtn;
+
+let ceoInboxState = { data: null };
+let displayed = { approvals: [{ status: 'pending' }, { status: 'pending' }] };
+
 const $ = id => byId[id] || null;
 const document = { documentElement: { dataset: {} } };
 let storageThrows = true;
@@ -591,6 +605,8 @@ let schedLedgerState;
             + ui_mode_src
             + "\n"
             + ledger_src
+            + "\n"
+            + inbox_badge_src
             + r"""
 const fallbackMode = getUiMode();
 const fallbackLedger = schedLedgerExpanded();
@@ -621,6 +637,38 @@ const simpleEnPill = pillLbl.textContent;
 store.schedLedgerExpanded = '1';
 const explicitExpandedInSimple = schedLedgerExpanded();
 
+// Behavioral check: #simplePendingPill strictly counts decide + unblock, never respond or #ceoInboxBadge / displayed.approvals
+lang = 'ko';
+setUiMode('simple', true);
+ceoInboxState = { data: { counts: { decide: 0, unblock: 0, respond: 50, total_action: 50 } } };
+updateCeoInboxBadge(ceoInboxState.data.counts);
+const respondOnlyBadge = ceoBadge.textContent;
+const respondOnlyBadgeHidden = ceoBadge.hidden;
+const respondOnlyPillHidden = pill.hidden;
+const respondOnlyPillCount = pill.dataset.count;
+
+// No-arg syncSimplePendingPill() and syncUiModeUi() must NOT leak #ceoInboxBadge ("50") or displayed.approvals
+syncSimplePendingPill();
+const respondOnlyNoArgHidden = pill.hidden;
+const respondOnlyNoArgCount = pill.dataset.count;
+ceoInboxState = { data: null };
+syncUiModeUi();
+const noDataNoArgHidden = pill.hidden;
+const noDataNoArgCount = pill.dataset.count;
+
+// decide=2, unblock=1, respond=50 -> pill shows 3 (KO + EN), badge shows 53
+ceoInboxState = { data: { counts: { decide: 2, unblock: 1, respond: 50, total_action: 53 } } };
+updateCeoInboxBadge(ceoInboxState.data.counts);
+const decideUnblockBadge = ceoBadge.textContent;
+const decideUnblockHidden = pill.hidden;
+const decideUnblockCount = pill.dataset.count;
+const decideUnblockKoLbl = pillLbl.textContent;
+const decideUnblockShort = pillShort.textContent;
+lang = 'en';
+syncSimplePendingPill();
+const decideUnblockEnLbl = pillLbl.textContent;
+const decideUnblockEnAria = pill.getAttribute('aria-label');
+
 console.log(JSON.stringify({
  fallbackMode,
  fallbackLedger,
@@ -637,6 +685,21 @@ console.log(JSON.stringify({
  simpleEnPill,
  explicitExpandedInSimple,
  slotIntact: uiBtn.children[0] === uiSlot,
+ respondOnlyBadge,
+ respondOnlyBadgeHidden,
+ respondOnlyPillHidden,
+ respondOnlyPillCount,
+ respondOnlyNoArgHidden,
+ respondOnlyNoArgCount,
+ noDataNoArgHidden,
+ noDataNoArgCount,
+ decideUnblockBadge,
+ decideUnblockHidden,
+ decideUnblockCount,
+ decideUnblockKoLbl,
+ decideUnblockShort,
+ decideUnblockEnLbl,
+ decideUnblockEnAria,
 }));
 """
         )
@@ -661,10 +724,28 @@ console.log(JSON.stringify({
         self.assertNotRegex(res["advEnLbl"], r"[가-힣]")
         self.assertEqual(res["simpleEnLbl"], "Advanced tools: Off")
         self.assertNotRegex(res["simpleEnLbl"], r"[가-힣]")
-        self.assertEqual(res["simpleEnPill"], "2 pending")
+        self.assertEqual(res["simpleEnPill"], "2 decisions")
         self.assertNotRegex(res["simpleEnPill"], r"[가-힣]")
         self.assertTrue(res["explicitExpandedInSimple"])
         self.assertTrue(res["slotIntact"])
+
+        # Strict decide + unblock scoping assertions
+        self.assertEqual(res["respondOnlyBadge"], "50")
+        self.assertFalse(res["respondOnlyBadgeHidden"])
+        self.assertTrue(res["respondOnlyPillHidden"])
+        self.assertEqual(res["respondOnlyPillCount"], "0")
+        self.assertTrue(res["respondOnlyNoArgHidden"])
+        self.assertEqual(res["respondOnlyNoArgCount"], "0")
+        self.assertTrue(res["noDataNoArgHidden"])
+        self.assertEqual(res["noDataNoArgCount"], "0")
+        self.assertEqual(res["decideUnblockBadge"], "53")
+        self.assertFalse(res["decideUnblockHidden"])
+        self.assertEqual(res["decideUnblockCount"], "3")
+        self.assertEqual(res["decideUnblockKoLbl"], "결정·막힘 3건")
+        self.assertEqual(res["decideUnblockShort"], "3")
+        self.assertEqual(res["decideUnblockEnLbl"], "3 decisions")
+        self.assertNotRegex(res["decideUnblockEnLbl"], r"[가-힣]")
+        self.assertNotRegex(res["decideUnblockEnAria"], r"[가-힣]")
 
     def test_css_var_resolver_handles_recursion_fallbacks_and_fails_loudly(self) -> None:
         sample_css = (
