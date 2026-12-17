@@ -1,0 +1,383 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
+
+import 'package:peers_bridge_mobile/models/hub_models.dart';
+import 'package:peers_bridge_mobile/screens/chat_room_screen.dart';
+import 'package:peers_bridge_mobile/screens/chats_tab.dart';
+import 'package:peers_bridge_mobile/services/hub_api_client.dart';
+import 'package:peers_bridge_mobile/state/hub_controller.dart';
+import 'package:peers_bridge_mobile/theme/app_theme.dart';
+
+/// WCAG 2.x relative luminance.
+double _relativeLuminance(Color c) {
+  double lin(double channel) => channel <= 0.03928
+      ? channel / 12.92
+      : math.pow((channel + 0.055) / 1.055, 2.4).toDouble();
+  return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b);
+}
+
+double _contrastRatio(Color fg, Color bg) {
+  final l1 = _relativeLuminance(fg);
+  final l2 = _relativeLuminance(bg);
+  final lighter = math.max(l1, l2);
+  final darker = math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
+
+Map<String, dynamic> _hubbotPayload() => <String, dynamic>{
+  'id': 'hubbot',
+  'name': 'hubbot',
+  'display_name': '허브봇',
+  'kind': 'hubbot',
+  'is_builtin': true,
+  'status': 'online',
+  'online': true,
+  'room_id': 'direct:hubbot',
+  'activity': 'idle',
+  'summary': '내 봇·업무·설정을 안내하는 기본 내장 AI',
+  'mode': 'autonomous',
+  'configured': true,
+  'avatar_id': 'spark',
+  'avatar_color': 'teal',
+};
+
+class _FakeHub {
+  final List<StreamController<List<int>>> _sse = [];
+
+  http.StreamedResponse _json(Object data, [int status = 200]) {
+    return http.StreamedResponse(
+      Stream.value(utf8.encode(jsonEncode(data))),
+      status,
+      headers: const {'content-type': 'application/json; charset=utf-8'},
+    );
+  }
+
+  HubApiClient buildClient(HubProfile profile) {
+    final mock = MockClient.streaming((req, bodyStream) async {
+      await bodyStream.bytesToString();
+      final p = req.url.path;
+      if (p == '/api/stream') {
+        final ctrl = StreamController<List<int>>();
+        _sse.add(ctrl);
+        return http.StreamedResponse(
+          ctrl.stream,
+          200,
+          headers: const {'content-type': 'text/event-stream'},
+        );
+      }
+      if (p == '/api/snapshot') {
+        return _json({
+          'peers': [
+            {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
+          ],
+          'recent_messages': [
+            {
+              'id': 11,
+              'from_id': 'hubbot',
+              'from_alias': '허브봇',
+              'to_id': 'me1',
+              'room_id': 'direct:hubbot',
+              'text': '무엇을 도와드릴까요?',
+              'sent_at': '2026-12-08T01:00:00Z',
+              'delivered': 1,
+            },
+          ],
+          'rooms': const [],
+          'tasks': const [],
+          'task_counts': const {},
+          'hubbot': _hubbotPayload(),
+        });
+      }
+      if (p == '/api/messages' && req.method == 'GET') {
+        return _json({'messages': const [], 'has_more': false});
+      }
+      if (p == '/api/messages' && req.method == 'POST') {
+        return _json({'ok': true, 'id': 99});
+      }
+      if (p == '/api/version') {
+        return _json({
+          'server_version': '0.0.0-test',
+          'app_version': '0.0.0-test',
+          'update_available': false,
+        });
+      }
+      if (p == '/api/voice/config') return _json({'livekit_enabled': false});
+      if (p == '/api/telephony/config') return _json({'enabled': false});
+      if (p == '/api/peers') return _json({'peers': const []});
+      if (p == '/health') return _json({'status': 'ok'});
+      return _json(const {});
+    });
+    return HubApiClient(
+      baseUrl: profile.url,
+      token: profile.token,
+      httpClient: mock,
+    );
+  }
+
+  Future<void> dispose() async {
+    for (final c in _sse) {
+      if (!c.isClosed) await c.close();
+    }
+  }
+}
+
+Future<HubController> _createController(_FakeHub fake) async {
+  SharedPreferences.setMockInitialValues({});
+  final controller = HubController(
+    enableNotifications: false,
+    reconnectDelays: const [Duration(milliseconds: 20)],
+    maxReconnectAttempts: 1,
+    clientFactory: fake.buildClient,
+  );
+  await controller.init();
+  await controller.addAndActivateHub(
+    name: 'Reskin Hub',
+    url: 'https://hub.example.test',
+    token: 'tok',
+  );
+  return controller;
+}
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  group('Mobile Visual Reskin — palette tokens', () {
+    test('Concept 1 Warm Ivory light tokens', () {
+      expect(AppColors.lightBg, const Color(0xFFFAF8F5));
+      expect(AppColors.chatBgLight, const Color(0xFFF6F3EE));
+      expect(AppColors.chatHeaderLight, const Color(0xFFFAF8F5));
+      expect(AppColors.lightCard, const Color(0xFFFFFFFF));
+      expect(AppColors.lightBorder, const Color(0xFFE9E3D9));
+      expect(AppColors.lightTeal, const Color(0xFF0D9488));
+      expect(AppColors.myBubbleLight, const Color(0xFFCCFBF1));
+      expect(AppColors.peerBubbleLight, const Color(0xFFFFFFFF));
+    });
+
+    test('Concept 2 Deep Slate + Teal-Mint dark tokens', () {
+      expect(AppColors.darkBg, const Color(0xFF0B1120));
+      expect(AppColors.chatBgDark, const Color(0xFF0B1120));
+      expect(AppColors.chatHeaderDark, const Color(0xFF0F172A));
+      expect(AppColors.darkChrome, const Color(0xFF0F172A));
+      expect(AppColors.darkPanel, const Color(0xFF111A2E));
+      expect(AppColors.darkCard, const Color(0xFF152038));
+      expect(AppColors.darkBorder, const Color(0xFF233252));
+      expect(AppColors.teal, const Color(0xFF2DD4BF));
+      expect(AppColors.myBubbleDark, const Color(0xFF134E4A));
+      expect(AppColors.myBubbleDarkBorder, const Color(0xFF1F6E68));
+      expect(AppColors.peerBubbleDark, const Color(0xFF162036));
+      expect(AppColors.peerBubbleDarkBorder, const Color(0xFF263554));
+    });
+
+    test('Peer B bubble surface stays distinct from the human bubble', () {
+      expect(AppColors.peerBubbleDark, isNot(AppColors.myBubbleDark));
+      expect(AppColors.peerBubbleDarkBorder, isNot(AppColors.myBubbleDarkBorder));
+    });
+  });
+
+  group('Mobile Visual Reskin — WCAG AA contrast', () {
+    test('outgoing/incoming bubbles meet >= 4.5:1 in both themes', () {
+      // Concept 1 light: dark ink on soft mint-teal & white peer bubble.
+      expect(
+        _contrastRatio(AppColors.myBubbleText, AppColors.myBubbleLight),
+        greaterThanOrEqualTo(4.5),
+      );
+      expect(
+        _contrastRatio(const Color(0xFF111827), AppColors.peerBubbleLight),
+        greaterThanOrEqualTo(4.5),
+      );
+      // Concept 2 dark: light ink on deep teal & slate peer bubble.
+      expect(
+        _contrastRatio(AppColors.myBubbleTextDark, AppColors.myBubbleDark),
+        greaterThanOrEqualTo(4.5),
+      );
+      expect(
+        _contrastRatio(const Color(0xFFEEF3FB), AppColors.peerBubbleDark),
+        greaterThanOrEqualTo(4.5),
+      );
+    });
+
+    test('bubble text pairs exceed the 7:1 CEO target', () {
+      expect(
+        _contrastRatio(AppColors.myBubbleText, AppColors.myBubbleLight),
+        greaterThanOrEqualTo(7.0),
+      );
+      expect(
+        _contrastRatio(AppColors.myBubbleTextDark, AppColors.myBubbleDark),
+        greaterThanOrEqualTo(7.0),
+      );
+    });
+  });
+
+  group('Mobile Visual Reskin — floating pill composer', () {
+    Future<HubController> setup(WidgetTester tester) async {
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+      return controller;
+    }
+
+    Widget wrap(Widget child, ThemeData theme) =>
+        MaterialApp(theme: theme, home: child);
+
+    testWidgets('light composer renders as a floating 26-radius pill', (
+      tester,
+    ) async {
+      final controller = await setup(tester);
+      await tester.pumpWidget(
+        wrap(
+          ChatRoomScreen(controller: controller, roomId: 'direct:hubbot'),
+          buildLightTheme(),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      final pill = tester.widget<Container>(
+        find.byKey(const ValueKey('chat-composer-pill')),
+      );
+      expect(pill.margin, const EdgeInsets.fromLTRB(12, 6, 12, 10));
+      final deco = pill.decoration! as BoxDecoration;
+      expect(deco.color, Colors.white);
+      expect(
+        (deco.borderRadius as BorderRadius).topLeft,
+        const Radius.circular(26),
+      );
+      expect(deco.boxShadow, isNotEmpty);
+      final border = deco.border as Border;
+      expect(border.top.width, 1);
+      expect(border.top.color, AppColors.lightBorder);
+
+      // Send action carries the Concept A teal accent.
+      final send = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('chat-send-btn')),
+      );
+      expect(
+        send.style?.backgroundColor?.resolve(const {}),
+        AppColors.lightTeal,
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('dark composer renders as a floating 26-radius pill', (
+      tester,
+    ) async {
+      final controller = await setup(tester);
+      await tester.pumpWidget(
+        wrap(
+          ChatRoomScreen(controller: controller, roomId: 'direct:hubbot'),
+          buildDarkTheme(),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      final pill = tester.widget<Container>(
+        find.byKey(const ValueKey('chat-composer-pill')),
+      );
+      expect(pill.margin, const EdgeInsets.fromLTRB(12, 6, 12, 10));
+      final deco = pill.decoration! as BoxDecoration;
+      expect(deco.color, AppColors.darkCard);
+      expect(
+        (deco.borderRadius as BorderRadius).topLeft,
+        const Radius.circular(26),
+      );
+      expect(deco.boxShadow, isNotEmpty);
+      final border = deco.border as Border;
+      expect(border.top.width, 1);
+      expect(border.top.color, AppColors.darkBorder);
+
+      final send = tester.widget<FilledButton>(
+        find.byKey(const ValueKey('chat-send-btn')),
+      );
+      expect(send.style?.backgroundColor?.resolve(const {}), AppColors.teal);
+      expect(tester.takeException(), isNull);
+    });
+  });
+
+  group('Mobile Visual Reskin — HubBot featured card', () {
+    Future<HubController> setup(WidgetTester tester) async {
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+      return controller;
+    }
+
+    testWidgets('light HubBot row is a rounded featured card', (tester) async {
+      final controller = await setup(tester);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(),
+          home: ChatsTab(controller: controller),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      expect(find.byKey(const ValueKey('chats-hubbot-row')), findsOneWidget);
+      final card = tester.widget<Container>(
+        find.byKey(const ValueKey('chats-hubbot-card')),
+      );
+      expect(
+        card.margin,
+        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      );
+      final deco = card.decoration! as BoxDecoration;
+      expect(deco.color, Colors.white);
+      expect(
+        (deco.borderRadius as BorderRadius).topLeft,
+        const Radius.circular(18),
+      );
+      expect(deco.boxShadow, isNotEmpty);
+      // Featured card: subtle teal-mint tint border.
+      final border = deco.border as Border;
+      expect(
+        border.top.color,
+        AppColors.chatUnreadLight.withValues(alpha: 0.45),
+      );
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('dark HubBot row is a rounded featured card', (tester) async {
+      final controller = await setup(tester);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: ChatsTab(controller: controller),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 120));
+
+      final card = tester.widget<Container>(
+        find.byKey(const ValueKey('chats-hubbot-card')),
+      );
+      expect(
+        card.margin,
+        const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+      );
+      final deco = card.decoration! as BoxDecoration;
+      expect(deco.color, AppColors.darkCard);
+      expect(
+        (deco.borderRadius as BorderRadius).topLeft,
+        const Radius.circular(18),
+      );
+      expect(deco.boxShadow, isNotEmpty);
+      final border = deco.border as Border;
+      expect(border.top.color, AppColors.teal.withValues(alpha: 0.55));
+      expect(tester.takeException(), isNull);
+    });
+  });
+}

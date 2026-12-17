@@ -136,18 +136,25 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     final bubbleBg = isMine
         ? (isDark ? AppColors.myBubbleDark : AppColors.myBubbleLight)
         : isPeerB
-        ? (isDark ? const Color(0xFF2B2D4A) : const Color(0xFFEEF2FF))
+        ? (isDark ? AppColors.peerBubbleDark : AppColors.peerBubbleLight)
         : (isDark ? AppColors.peerBubbleDark : AppColors.peerBubbleLight);
     final bubbleFg = isMine
         ? (isDark ? AppColors.myBubbleTextDark : AppColors.myBubbleText)
         : isPeerB
-        ? (isDark ? const Color(0xFFEEF3FB) : const Color(0xFF1E1B4B))
+        ? (isDark ? const Color(0xFFEEF3FB) : const Color(0xFF111827))
         : (isDark ? const Color(0xFFEEF3FB) : const Color(0xFF111827));
-    final peerBBorder = isPeerB
+    // Crisp 1px hairline on dark bubbles (Concept 2), subtle warm border on
+    // light incoming bubbles; Peer B keeps a distinct slate surface that is
+    // never equal to the human Mint-Teal outgoing bubble.
+    final bubbleBorder = isDark && alignRight
         ? Border.all(
-            color: isDark ? const Color(0xFF434873) : const Color(0xFFC7D2FE),
-            width: 0.8,
+            color: isMine
+                ? AppColors.myBubbleDarkBorder
+                : AppColors.peerBubbleDarkBorder,
+            width: 1,
           )
+        : (!isDark && isPeerB)
+        ? Border.all(color: AppColors.lightBorder, width: 0.8)
         : null;
     final peerAccent = AppColors.avatarColorFor(m.fromId);
     final showTime = !nextInSameGroup;
@@ -891,12 +898,12 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                                     ),
                                     padding: isCompact
                                         ? const EdgeInsets.symmetric(
-                                            horizontal: 9,
-                                            vertical: 5.5,
+                                            horizontal: 10,
+                                            vertical: 6,
                                           )
                                         : const EdgeInsets.symmetric(
-                                            horizontal: 11.5,
-                                            vertical: 8,
+                                            horizontal: 14,
+                                            vertical: 10,
                                           ),
                                     decoration: BoxDecoration(
                                       color: isHighlighted
@@ -918,18 +925,24 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                                               color: highlightColor,
                                               width: 1.8,
                                             )
-                                          : peerBBorder,
+                                          : bubbleBorder,
                                       boxShadow: alignRight
                                           ? [
+                                              // Soft ambient shadow under
+                                              // light bubbles; tighter crisp
+                                              // shadow in dark mode.
                                               BoxShadow(
                                                 color: Colors.black
                                                     .withValues(
                                                       alpha: isDark
-                                                          ? 0.24
-                                                          : 0.07,
+                                                          ? 0.22
+                                                          : 0.08,
                                                     ),
-                                                blurRadius: 3,
-                                                offset: const Offset(0, 1),
+                                                blurRadius: isDark ? 3 : 8,
+                                                offset: Offset(
+                                                  0,
+                                                  isDark ? 1 : 2,
+                                                ),
                                               ),
                                             ]
                                           : const [],
