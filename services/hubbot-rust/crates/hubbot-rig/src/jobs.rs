@@ -4805,6 +4805,8 @@ mod tests {
             provider: Some("z.ai".to_owned()),
             model: Some("glm-5.3".to_owned()),
             actor_label: "job:9".to_owned(),
+            goal: None,
+            split_reason: None,
             spans: vec![TraceSpan {
                 id: "s1".to_owned(),
                 kind: "llm".to_owned(),
@@ -4814,6 +4816,10 @@ mod tests {
                 status: "ok".to_owned(),
                 summary: "in=100 out=20 cached=64".to_owned(),
                 detail: Some("한국어 상세 로그".to_owned()),
+                purpose: None,
+                reason: None,
+                target_peer: None,
+                subtask_title: None,
             }],
         }
     }

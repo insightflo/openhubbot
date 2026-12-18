@@ -475,6 +475,10 @@ pub const TRACE_SPAN_CAP: usize = 64;
 const TRACE_SUMMARY_MAX_CHARS: usize = 280;
 /// Char budget for optional span detail (Unicode scalar values, never bytes).
 const TRACE_DETAIL_MAX_CHARS: usize = 1500;
+const TRACE_GOAL_MAX_CHARS: usize = 160;
+const TRACE_REASON_MAX_CHARS: usize = 140;
+const TRACE_TARGET_PEER_MAX_CHARS: usize = 80;
+const TRACE_SUBTASK_TITLE_MAX_CHARS: usize = 140;
 
 /// One timeline entry in a turn's execution trace.
 ///
@@ -492,6 +496,14 @@ pub struct TraceSpan {
     pub summary: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_peer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_title: Option<String>,
 }
 
 /// Muse-style step/waterfall trace for one HubBot turn (chat reply, routine
@@ -516,6 +528,10 @@ pub struct TurnTrace {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub actor_label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub goal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_reason: Option<String>,
     pub spans: Vec<TraceSpan>,
 }
 
@@ -532,6 +548,63 @@ fn clip_trace_chars(text: &str, max_chars: usize) -> String {
     text.chars().take(max_chars).collect()
 }
 
+fn clip_trace_inline_chars(text: &str, max_chars: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    clip_trace_chars(&normalized, max_chars)
+}
+
+fn optional_trace_inline(text: Option<&str>, max_chars: usize) -> Option<String> {
+    let trimmed = text?.trim();
+    (!trimmed.is_empty()).then(|| clip_trace_inline_chars(trimmed, max_chars))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TraceSpanEnrichment {
+    pub purpose: Option<String>,
+    pub reason: Option<String>,
+    pub target_peer: Option<String>,
+    pub subtask_title: Option<String>,
+}
+
+fn split_reason_from_spans(spans: &[TraceSpan]) -> Option<String> {
+    let mut targets: Vec<String> = Vec::new();
+    let mut subtask_count = 0_usize;
+    for span in spans {
+        if span
+            .subtask_title
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            subtask_count = subtask_count.saturating_add(1);
+        }
+        if let Some(target) = span
+            .target_peer
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && !targets.iter().any(|known| known == target)
+        {
+            targets.push(target.to_owned());
+        }
+    }
+    if subtask_count == 0 && targets.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if subtask_count == 1 {
+        parts.push("1개 하위 업무 생성".to_owned());
+    } else if subtask_count > 1 {
+        parts.push(format!("{subtask_count}개 작업으로 분해"));
+    }
+    if !targets.is_empty() {
+        parts.push(format!("{}에 위임", targets.join(", ")));
+    }
+    Some(clip_trace_inline_chars(
+        &parts.join(" · "),
+        TRACE_GOAL_MAX_CHARS,
+    ))
+}
+
 /// Monotonic-origin span recorder for one turn.
 ///
 /// Spans are recorded with caller-measured offsets relative to the
@@ -546,6 +619,7 @@ pub struct TraceRecorder {
     llm_calls: u32,
     tool_calls: u32,
     error_count: u32,
+    goal: Option<String>,
 }
 
 impl Default for TraceRecorder {
@@ -556,6 +630,7 @@ impl Default for TraceRecorder {
             llm_calls: 0,
             tool_calls: 0,
             error_count: 0,
+            goal: None,
         }
     }
 }
@@ -568,6 +643,10 @@ impl TraceRecorder {
     /// Milliseconds elapsed since the recorder's origin.
     pub fn elapsed_ms(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub fn set_goal(&mut self, goal: &str) {
+        self.goal = optional_trace_inline(Some(goal), TRACE_GOAL_MAX_CHARS);
     }
 
     /// Append one span. `summary` is clipped to 280 chars and `detail` to
@@ -585,6 +664,30 @@ impl TraceRecorder {
         summary: &str,
         detail: Option<&str>,
     ) {
+        self.record_span_with_meta(
+            kind,
+            label,
+            start_ms,
+            duration_ms,
+            status,
+            summary,
+            detail,
+            None,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_span_with_meta(
+        &mut self,
+        kind: &str,
+        label: &str,
+        start_ms: u64,
+        duration_ms: u64,
+        status: &str,
+        summary: &str,
+        detail: Option<&str>,
+        enrichment: Option<TraceSpanEnrichment>,
+    ) {
         match kind {
             "llm" => self.llm_calls = self.llm_calls.saturating_add(1),
             "tool" => self.tool_calls = self.tool_calls.saturating_add(1),
@@ -596,6 +699,7 @@ impl TraceRecorder {
         if self.spans.len() >= TRACE_SPAN_CAP {
             return;
         }
+        let enrichment = enrichment.unwrap_or_default();
         let id = format!("s{}", self.spans.len() + 1);
         self.spans.push(TraceSpan {
             id,
@@ -608,6 +712,16 @@ impl TraceRecorder {
             detail: detail
                 .filter(|value| !value.trim().is_empty())
                 .map(|value| clip_trace_chars(value, TRACE_DETAIL_MAX_CHARS)),
+            purpose: optional_trace_inline(enrichment.purpose.as_deref(), TRACE_SUMMARY_MAX_CHARS),
+            reason: optional_trace_inline(enrichment.reason.as_deref(), TRACE_REASON_MAX_CHARS),
+            target_peer: optional_trace_inline(
+                enrichment.target_peer.as_deref(),
+                TRACE_TARGET_PEER_MAX_CHARS,
+            ),
+            subtask_title: optional_trace_inline(
+                enrichment.subtask_title.as_deref(),
+                TRACE_SUBTASK_TITLE_MAX_CHARS,
+            ),
         });
     }
 
@@ -647,6 +761,8 @@ impl TraceRecorder {
             provider: receipt.and_then(|receipt| receipt.provider.clone()),
             model: receipt.and_then(|receipt| receipt.model.clone()),
             actor_label: clip_trace_chars(actor_label, TRACE_SUMMARY_MAX_CHARS),
+            goal: self.goal.clone(),
+            split_reason: split_reason_from_spans(&self.spans),
             spans: self.spans.clone(),
         }
     }

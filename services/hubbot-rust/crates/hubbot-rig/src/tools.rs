@@ -7,7 +7,7 @@
 
 use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
 use crate::jobs::WorkingPlanStep;
-use crate::llm::LlmToolDef;
+use crate::llm::{LlmToolDef, TraceSpanEnrichment};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use hubbot_policy_core::{
@@ -3441,6 +3441,181 @@ pub fn action_summary_with_context(
     }
     let user_tz = ctx.and_then(BrokerContext::effective_user_timezone);
     action_summary_plain(action, peers.as_deref().unwrap_or(&[]), user_tz.as_deref())
+}
+
+fn action_trace_text(value: &str, max_chars: usize) -> Option<String> {
+    let clipped = clip_chars(value, max_chars);
+    (!clipped.trim().is_empty()).then_some(clipped)
+}
+
+fn action_trace_target(target: &str, peers: &[PeerInfo]) -> Option<String> {
+    action_trace_text(&peer_label_for(target, peers), 80)
+}
+
+pub(crate) fn action_trace_enrichment(
+    action: &HubBotAction,
+    peers: &[PeerInfo],
+    ctx: Option<&BrokerContext>,
+) -> TraceSpanEnrichment {
+    let mut reason: Option<String> = None;
+    let mut target_peer: Option<String> = None;
+    let mut subtask_title: Option<String> = None;
+    match action {
+        HubBotAction::SendMessageToBot { bot_id, text } => {
+            target_peer = action_trace_target(bot_id, peers);
+            reason = action_trace_text(text, 140);
+        }
+        HubBotAction::BroadcastMessage {
+            text,
+            target,
+            bot_ids,
+        } => {
+            if bot_ids.len() == 1 {
+                target_peer = action_trace_target(&bot_ids[0], peers);
+            } else if target == "all_bots" || target == "online_bots" {
+                reason = action_trace_text(text, 140);
+            }
+            if reason.is_none() {
+                reason = action_trace_text(text, 140);
+            }
+        }
+        HubBotAction::CreateAndAssignTask {
+            title,
+            description,
+            bot_id,
+            ..
+        } => {
+            target_peer = action_trace_target(bot_id, peers);
+            subtask_title = action_trace_text(title, 140);
+            reason = description
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140))
+                .or_else(|| action_trace_text(title, 140));
+        }
+        HubBotAction::UpdateTask {
+            task_id,
+            title,
+            latest_update,
+            ..
+        } => {
+            subtask_title = title
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140));
+            reason = latest_update
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140))
+                .or_else(|| {
+                    title
+                        .as_deref()
+                        .and_then(|value| action_trace_text(value, 140))
+                })
+                .or_else(|| action_trace_text(&format!("업무 #{task_id} 상태·내용 갱신"), 140));
+        }
+        HubBotAction::ReassignTask {
+            task_id, bot_id, ..
+        } => {
+            target_peer = action_trace_target(bot_id, peers);
+            reason = action_trace_text(&format!("업무 #{task_id} 담당 재배정"), 140);
+        }
+        HubBotAction::StartBackgroundJob { title, prompt, .. } => {
+            subtask_title = action_trace_text(title, 140);
+            reason = action_trace_text(prompt, 140);
+        }
+        HubBotAction::MessageBackgroundJob { message, .. } => {
+            reason = action_trace_text(message, 140);
+        }
+        HubBotAction::CancelBackgroundJob {
+            job_id,
+            reason: cancel_reason,
+        } => {
+            reason = cancel_reason
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140))
+                .or_else(|| action_trace_text(&format!("백그라운드 작업 #{job_id} 중단"), 140));
+        }
+        HubBotAction::CreateDecisionCard { title, summary, .. } => {
+            reason = summary
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140))
+                .or_else(|| action_trace_text(title, 140));
+        }
+        HubBotAction::AskBotStatus {
+            topic, question, ..
+        } => {
+            reason = action_trace_text(&format!("{topic}: {question}"), 140);
+        }
+        HubBotAction::PlanMission { title, goal, .. } => {
+            subtask_title = title
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140));
+            reason = action_trace_text(goal, 140);
+        }
+        HubBotAction::LaunchMission { mission_id } => {
+            reason = action_trace_text(&format!("미션 #{mission_id} 실행 시작"), 140);
+        }
+        HubBotAction::TodoWrite { goal, .. } => {
+            reason = action_trace_text(goal, 140);
+        }
+        HubBotAction::UpsertBotSchedule { why, .. } => {
+            reason = action_trace_text(why, 140);
+        }
+        HubBotAction::UpdateBotScheduleStatus {
+            why,
+            defer_reason,
+            details,
+            ..
+        } => {
+            reason = why
+                .as_deref()
+                .or(defer_reason.as_deref())
+                .or(details.as_deref())
+                .and_then(|value| action_trace_text(value, 140));
+        }
+        HubBotAction::DeleteBotSchedule {
+            reason: delete_reason,
+            ..
+        } => {
+            reason = delete_reason
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140));
+        }
+        HubBotAction::InterruptPeer {
+            reason: interrupt_reason,
+            ..
+        } => {
+            reason = interrupt_reason
+                .as_deref()
+                .and_then(|value| action_trace_text(value, 140));
+        }
+        HubBotAction::CreateRoutine { prompt, .. } => {
+            reason = action_trace_text(prompt, 140);
+        }
+        HubBotAction::UpdateRoutine { prompt, title, .. } => {
+            reason = prompt
+                .as_deref()
+                .or(title.as_deref())
+                .and_then(|value| action_trace_text(value, 140));
+        }
+        HubBotAction::SaveSharedMemory { rule, .. } => {
+            reason = action_trace_text(rule, 140);
+        }
+        HubBotAction::UpsertDossier { summary, .. } => {
+            reason = action_trace_text(summary, 140);
+        }
+        HubBotAction::SuppressFalsePositive {
+            reason: suppress_reason,
+            ..
+        } => {
+            reason = action_trace_text(suppress_reason, 140);
+        }
+        _ => {}
+    }
+    TraceSpanEnrichment {
+        purpose: action_trace_text(&action_summary_with_context(action, peers, ctx), 280),
+        reason,
+        target_peer,
+        subtask_title,
+    }
 }
 
 pub(crate) fn format_iso_in_user_tz(raw: &str, tz_name: &str) -> String {
