@@ -191,10 +191,24 @@
 /* --- Shared board/schedule tab hierarchy; redundant agenda card tab hidden --- */
 .board-head-left{align-items:center;flex-wrap:wrap;row-gap:6px}
 .board-head-left #boardViewSwitcher{flex:0 1 auto;min-width:0}
-#schedBoardViewSwitcher{flex:0 1 auto;min-width:0;margin-right:auto}
+.schedule-head-left{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-right:auto}
+.sched-back-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.schedule-head-left .sched-back-btn{border-color:var(--sched-border);background:var(--sched-surface-soft);color:var(--sched-text)}
+.sched-back-btn:focus-visible{outline:2px solid var(--sched-focus);outline-offset:2px}
+#schedBoardViewSwitcher{flex:0 1 auto;min-width:0}
 #schedBoardViewSwitcher button{min-height:28px;padding:4px 9px}
 #schedViewAgendaBtn{display:none!important}
+.schedule-topline .sched-action-btn.ask{border-color:var(--sched-accent)}
+@media (min-width:761px){
+ .schedule-head{gap:10px;padding:14px 24px 10px}
+ .schedule-topline{gap:10px}
+ .schedule-topline .sched-back-btn,.schedule-topline .sched-nav-btn,.schedule-topline .sched-view-btn,.schedule-topline .sched-action-btn,.schedule-topline .sched-primary-btn,.schedule-topline .sched-range-label{min-height:32px;padding-top:5px;padding-bottom:5px}
+}
+@media (hover: hover){
+ .schedule-topline .sched-back-btn:hover,.schedule-topline .sched-nav-btn:hover,.schedule-topline .sched-view-btn:hover,.schedule-topline .sched-action-btn:hover{border-color:var(--sched-accent)}
+}
 @media(max-width:760px){
+ .schedule-head-left{margin-right:0}
  #schedBoardViewSwitcher{order:1;flex:1 1 auto;margin-right:0}
  #schedBoardViewSwitcher button{min-height:32px;padding:5px 8px}
  .schedule-view-toggle{grid-template-columns:repeat(2,minmax(0,1fr))}

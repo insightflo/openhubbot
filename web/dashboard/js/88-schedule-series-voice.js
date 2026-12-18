@@ -1043,6 +1043,14 @@ function wireScheduleDashboard() {
  if (typeof wireScheduleTimeblockGestures === 'function') wireScheduleTimeblockGestures();
  const toggleBtn = $('toggleSchedule');
  if (toggleBtn) toggleBtn.addEventListener('click', () => setScheduleMode(!scheduleOpen));
+ const backBtn = $('schedBackBtn');
+ if (backBtn) {
+  backBtn.addEventListener('click', () => {
+   cancelSchedulePointerGesture();
+   setScheduleMode(false);
+   if (typeof setBoardMode === 'function') setBoardMode(false);
+  });
+ }
  for (const navBtn of document.querySelectorAll('#schedBoardViewSwitcher [data-sched-nav]')) {
   navBtn.addEventListener('click', () => {
    const navTarget = navBtn.getAttribute('data-sched-nav') || 'schedule';

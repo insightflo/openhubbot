@@ -2911,10 +2911,10 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  }
  
 :root{
- --sched-accent:#91b6ff;
- --sched-accent-strong:#6aa0ff;
- --sched-accent-text:#132c46;
- --sched-focus:#91b6ff;
+ --sched-accent:#2dd4bf;
+ --sched-accent-strong:#14b8a6;
+ --sched-accent-text:#062320;
+ --sched-focus:#2dd4bf;
  --sched-bg:#101722;
  --sched-panel:#172132;
  --sched-surface:#101722;
@@ -2962,10 +2962,10 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  --sched-status-deferred-active-ink:#0b1524;
 }
 :root[data-theme="light"]{
- --sched-accent:#245fc2;
- --sched-accent-strong:#1d4ea8;
+ --sched-accent:#0f766e;
+ --sched-accent-strong:#0d5f59;
  --sched-accent-text:#ffffff;
- --sched-focus:#245fc2;
+ --sched-focus:#0f766e;
  --sched-bg:#fbfcfe;
  --sched-panel:#ffffff;
  --sched-surface:#fbfcfe;
@@ -3786,10 +3786,24 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 /* --- Shared board/schedule tab hierarchy; redundant agenda card tab hidden --- */
 .board-head-left{align-items:center;flex-wrap:wrap;row-gap:6px}
 .board-head-left #boardViewSwitcher{flex:0 1 auto;min-width:0}
-#schedBoardViewSwitcher{flex:0 1 auto;min-width:0;margin-right:auto}
+.schedule-head-left{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-right:auto}
+.sched-back-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px}
+.schedule-head-left .sched-back-btn{border-color:var(--sched-border);background:var(--sched-surface-soft);color:var(--sched-text)}
+.sched-back-btn:focus-visible{outline:2px solid var(--sched-focus);outline-offset:2px}
+#schedBoardViewSwitcher{flex:0 1 auto;min-width:0}
 #schedBoardViewSwitcher button{min-height:28px;padding:4px 9px}
 #schedViewAgendaBtn{display:none!important}
+.schedule-topline .sched-action-btn.ask{border-color:var(--sched-accent)}
+@media (min-width:761px){
+ .schedule-head{gap:10px;padding:14px 24px 10px}
+ .schedule-topline{gap:10px}
+ .schedule-topline .sched-back-btn,.schedule-topline .sched-nav-btn,.schedule-topline .sched-view-btn,.schedule-topline .sched-action-btn,.schedule-topline .sched-primary-btn,.schedule-topline .sched-range-label{min-height:32px;padding-top:5px;padding-bottom:5px}
+}
+@media (hover: hover){
+ .schedule-topline .sched-back-btn:hover,.schedule-topline .sched-nav-btn:hover,.schedule-topline .sched-view-btn:hover,.schedule-topline .sched-action-btn:hover{border-color:var(--sched-accent)}
+}
 @media(max-width:760px){
+ .schedule-head-left{margin-right:0}
  #schedBoardViewSwitcher{order:1;flex:1 1 auto;margin-right:0}
  #schedBoardViewSwitcher button{min-height:32px;padding:5px 8px}
  .schedule-view-toggle{grid-template-columns:repeat(2,minmax(0,1fr))}
@@ -4182,14 +4196,17 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  <section id="scheduleSpace" class="schedule-space hidden" aria-labelledby="scheduleTitle">
   <header class="schedule-head">
    <div class="schedule-topline">
-    <div class="schedule-title-copy">
-     <h1 id="scheduleTitle">봇 일정표</h1>
-     <p id="scheduleTimezoneNote" class="schedule-subtitle">브라우저 시간대 기준</p>
-    </div>
-    <div id="schedBoardViewSwitcher" class="board-view-switch kub-tabset" role="group" aria-label="보드 화면 전환">
-     <button type="button" id="schedNavBoardBtn" data-sched-nav="board" aria-pressed="false" aria-label="보드 보기"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">보드</span></button>
-     <button type="button" id="schedNavListBtn" data-sched-nav="list" aria-pressed="false" aria-label="리스트 보기"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">리스트</span></button>
-     <button type="button" id="schedNavScheduleBtn" data-sched-nav="schedule" aria-pressed="true" aria-label="일정 보기"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">일정</span></button>
+    <div class="schedule-head-left">
+     <button type="button" id="schedBackBtn" class="sched-back-btn"><span class="kub-ico-slot" data-kub-ico="arrow-left" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">토폴로지</span></button>
+     <div class="schedule-title-copy">
+      <h1 id="scheduleTitle">봇 일정표</h1>
+      <p id="scheduleTimezoneNote" class="schedule-subtitle">브라우저 시간대 기준</p>
+     </div>
+     <div id="schedBoardViewSwitcher" class="board-view-switch kub-tabset" role="group" aria-label="보드 화면 전환">
+      <button type="button" id="schedNavBoardBtn" data-sched-nav="board" aria-pressed="false" aria-label="보드 보기"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">보드</span></button>
+      <button type="button" id="schedNavListBtn" data-sched-nav="list" aria-pressed="false" aria-label="리스트 보기"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">리스트</span></button>
+      <button type="button" id="schedNavScheduleBtn" data-sched-nav="schedule" aria-pressed="true" aria-label="일정 보기"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">일정</span></button>
+     </div>
     </div>
     <div class="schedule-date-nav" role="group" aria-label="일정 날짜 이동">
      <button type="button" id="schedPrevBtn" class="sched-nav-btn" aria-label="이전 기간">‹</button>
@@ -45948,6 +45965,14 @@ function wireScheduleDashboard() {
  if (typeof wireScheduleTimeblockGestures === 'function') wireScheduleTimeblockGestures();
  const toggleBtn = $('toggleSchedule');
  if (toggleBtn) toggleBtn.addEventListener('click', () => setScheduleMode(!scheduleOpen));
+ const backBtn = $('schedBackBtn');
+ if (backBtn) {
+  backBtn.addEventListener('click', () => {
+   cancelSchedulePointerGesture();
+   setScheduleMode(false);
+   if (typeof setBoardMode === 'function') setBoardMode(false);
+  });
+ }
  for (const navBtn of document.querySelectorAll('#schedBoardViewSwitcher [data-sched-nav]')) {
   navBtn.addEventListener('click', () => {
    const navTarget = navBtn.getAttribute('data-sched-nav') || 'schedule';

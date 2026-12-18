@@ -382,14 +382,17 @@
  <section id="scheduleSpace" class="schedule-space hidden" aria-labelledby="scheduleTitle">
   <header class="schedule-head">
    <div class="schedule-topline">
-    <div class="schedule-title-copy">
-     <h1 id="scheduleTitle">봇 일정표</h1>
-     <p id="scheduleTimezoneNote" class="schedule-subtitle">브라우저 시간대 기준</p>
-    </div>
-    <div id="schedBoardViewSwitcher" class="board-view-switch kub-tabset" role="group" aria-label="보드 화면 전환">
-     <button type="button" id="schedNavBoardBtn" data-sched-nav="board" aria-pressed="false" aria-label="보드 보기"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">보드</span></button>
-     <button type="button" id="schedNavListBtn" data-sched-nav="list" aria-pressed="false" aria-label="리스트 보기"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">리스트</span></button>
-     <button type="button" id="schedNavScheduleBtn" data-sched-nav="schedule" aria-pressed="true" aria-label="일정 보기"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">일정</span></button>
+    <div class="schedule-head-left">
+     <button type="button" id="schedBackBtn" class="sched-back-btn"><span class="kub-ico-slot" data-kub-ico="arrow-left" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">토폴로지</span></button>
+     <div class="schedule-title-copy">
+      <h1 id="scheduleTitle">봇 일정표</h1>
+      <p id="scheduleTimezoneNote" class="schedule-subtitle">브라우저 시간대 기준</p>
+     </div>
+     <div id="schedBoardViewSwitcher" class="board-view-switch kub-tabset" role="group" aria-label="보드 화면 전환">
+      <button type="button" id="schedNavBoardBtn" data-sched-nav="board" aria-pressed="false" aria-label="보드 보기"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">보드</span></button>
+      <button type="button" id="schedNavListBtn" data-sched-nav="list" aria-pressed="false" aria-label="리스트 보기"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">리스트</span></button>
+      <button type="button" id="schedNavScheduleBtn" data-sched-nav="schedule" aria-pressed="true" aria-label="일정 보기"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">일정</span></button>
+     </div>
     </div>
     <div class="schedule-date-nav" role="group" aria-label="일정 날짜 이동">
      <button type="button" id="schedPrevBtn" class="sched-nav-btn" aria-label="이전 기간">‹</button>

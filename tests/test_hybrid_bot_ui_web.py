@@ -704,7 +704,7 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         self.assertIn(handler, self.html)
 
     def test_schedule_space_has_matching_board_list_schedule_switcher(self) -> None:
-        match = re.search(r'<div id="schedBoardViewSwitcher"[\s\S]*?</div>\s*<div class="schedule-date-nav"', self.markup)
+        match = re.search(r'<div id="schedBoardViewSwitcher"[\s\S]*?</div>\s*</div>\s*<div class="schedule-date-nav"', self.markup)
         self.assertIsNotNone(match, "missing #schedBoardViewSwitcher in the schedule header")
         assert match is not None
         block = match.group(0)
@@ -723,11 +723,64 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
                 positions.append(block.index(f'id="{button_id}"'))
         self.assertEqual(positions, sorted(positions))
 
+    def test_schedule_accent_tokens_use_brand_teal(self) -> None:
+        css_start = self.html.index(":root{\n --sched-accent:")
+        sched_css = self.html[css_start : self.html.index("</style>", css_start)]
+        dark = _parse_root_vars(re.search(r":root\{([^}]+)\}", sched_css).group(1))
+        light = _parse_root_vars(re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css).group(1))
+        for theme, vars_map, accent, strong, text in (
+            ("dark", dark, "#2dd4bf", "#14b8a6", "#062320"),
+            ("light", light, "#0f766e", "#0d5f59", "#ffffff"),
+        ):
+            with self.subTest(theme=theme):
+                self.assertEqual(vars_map["--sched-accent"], accent)
+                self.assertEqual(vars_map["--sched-accent-strong"], strong)
+                self.assertEqual(vars_map["--sched-accent-text"], text)
+                self.assertEqual(vars_map["--sched-focus"], accent)
+        self.assertNotIn("--sched-accent:#91b6ff", sched_css)
+        self.assertNotIn("--sched-accent:#245fc2", sched_css)
+
+    def test_schedule_head_left_groups_back_title_and_switcher_in_order(self) -> None:
+        left_start = self.markup.index('<div class="schedule-head-left">')
+        right_start = self.markup.index('<div class="schedule-date-nav"', left_start)
+        left_block = self.markup[left_start:right_start]
+        positions = []
+        for dom_id in ("schedBackBtn", "scheduleTitle", "schedBoardViewSwitcher"):
+            with self.subTest(dom_id=dom_id):
+                self.assertIn(f'id="{dom_id}"', left_block)
+                positions.append(left_block.index(f'id="{dom_id}"'))
+        self.assertEqual(positions, sorted(positions))
+        self.assertIn('id="schedBackBtn" class="sched-back-btn"', left_block)
+        self.assertIn('data-kub-ico="arrow-left"', left_block)
+        self.assertIn('<span class="kub-lbl">토폴로지</span>', left_block)
+        self.assertIn('id="scheduleTimezoneNote"', left_block)
+
+    def test_schedule_head_left_css_and_back_button_wiring_match_board_strip(self) -> None:
+        for rule in (
+            ".schedule-head{gap:10px;padding:14px 24px 10px}",
+            ".schedule-topline{gap:10px}",
+            ".schedule-head-left{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-right:auto}",
+            ".sched-back-btn{display:inline-flex;align-items:center;justify-content:center;gap:5px}",
+            ".sched-back-btn:focus-visible{outline:2px solid var(--sched-focus);outline-offset:2px}",
+            ".schedule-head-left{margin-right:0}",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, self.css)
+        self.assertIn("border-color:var(--sched-accent)", self.css)
+        wire_fn = _extract_function(self.schedule_js, "wireScheduleDashboard")
+        self.assertIn("const backBtn = $('schedBackBtn');", wire_fn)
+        click_idx = wire_fn.index("backBtn.addEventListener")
+        close_idx = wire_fn.index("setScheduleMode(false);", click_idx)
+        board_idx = wire_fn.index("setBoardMode(false);", close_idx)
+        self.assertLess(click_idx, close_idx)
+        self.assertLess(close_idx, board_idx)
+
     def test_schedule_switcher_click_sequence_reuses_board_mode_owner(self) -> None:
         wire_fn = _extract_function(self.schedule_js, "wireScheduleDashboard")
         self.assertIn("#schedBoardViewSwitcher [data-sched-nav]", wire_fn)
         self.assertIn("navTarget !== 'board' && navTarget !== 'list'", wire_fn)
-        close_idx = wire_fn.index("setScheduleMode(false);")
+        nav_idx = wire_fn.index("#schedBoardViewSwitcher [data-sched-nav]")
+        close_idx = wire_fn.index("setScheduleMode(false);", nav_idx)
         open_idx = wire_fn.index("setBoardMode(true);", close_idx)
         view_idx = wire_fn.index("setBoardViewMode(navTarget);", open_idx)
         self.assertLess(close_idx, open_idx)
