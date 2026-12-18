@@ -180,4 +180,6 @@
 }
 .ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
 #ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
+.top-actions #toggleSchedule{display:none!important}
+.top-actions #toggleViewSettingsBtn{display:none!important}
 .kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}

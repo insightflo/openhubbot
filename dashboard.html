@@ -3744,6 +3744,8 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 }
 .ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
 #ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
+.top-actions #toggleSchedule{display:none!important}
+.top-actions #toggleViewSettingsBtn{display:none!important}
 .kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}
 </style>
 </head>
@@ -3990,7 +3992,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <div id="boardViewSwitcher" class="board-view-switch kub-tabset" role="group" aria-label="보드 보기 전환">
     <button type="button" id="boardViewKanbanBtn" data-view="board" aria-pressed="true" aria-label="보드 보기"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">보드</span></button>
     <button type="button" id="boardViewListBtn" data-view="list" aria-pressed="false" aria-label="리스트 보기"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">리스트</span></button>
-    <button type="button" id="boardViewTimeline" data-view="timeline" aria-pressed="false" aria-label="타임라인 보기"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">타임라인</span></button>
+    <button type="button" id="boardViewTimeline" data-view="timeline" aria-pressed="false" aria-label="일정 보기"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">일정</span></button>
    </div>
    <label class="board-auto-toggle" title="끄면 /일, /task 접두사 또는 업무 등록 버튼으로만 등록됩니다"><input type="checkbox" id="boardAutoToggle"><span id="boardAutoLabel">모든 대화 자동 등록 (끄면 /일·/task만)</span></label>
    <input type="search" id="boardSearch" class="board-search" placeholder="업무 검색…" aria-label="업무 검색" autocomplete="off">
@@ -29627,7 +29629,7 @@ $('boardAutoToggle').addEventListener('change',async () => {
 });
 if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').addEventListener('click', () => setBoardViewMode('board'));
 if ($('boardViewListBtn')) $('boardViewListBtn').addEventListener('click', () => setBoardViewMode('list'));
-if ($('boardViewTimeline')) $('boardViewTimeline').addEventListener('click', () => setBoardViewMode('timeline'));
+if ($('boardViewTimeline')) $('boardViewTimeline').addEventListener('click', () => { if (typeof setScheduleMode === 'function') setScheduleMode(true); else setBoardViewMode('timeline'); });
 if ($('boardDensityBtn')) $('boardDensityBtn').addEventListener('click', () => setBoardDensity(boardDensity === 'compact' ? 'comfortable' : 'compact'));
 syncBoardDensityUi();
 if ($('boardColumns')) {
@@ -35221,8 +35223,8 @@ function syncR5StaticLang() {
  const setNodeTxt = (id, ko, en) => { setKubBtnLabel(id, t(ko, en)); };
  const setNodeAria = (id, ko, en) => { const n = $(id); if (n) n.setAttribute('aria-label', t(ko, en)); };
  const setNodePh = (id, ko, en) => { const n = $(id); if (n) n.placeholder = t(ko, en); };
- setNodeTxt('boardViewTimeline', '타임라인', 'Timeline');
- setNodeAria('boardViewTimeline', '타임라인 보기', 'Timeline view');
+ setNodeTxt('boardViewTimeline', '일정', 'Schedule');
+ setNodeAria('boardViewTimeline', '일정 보기', 'Schedule view');
  setNodeAria('boardTimelineWrap', '업무 타임라인', 'Task timeline');
  setNodeTxt('activityFeedBtnLabel', '활동', 'Activity');
  setNodeAria('activityFeedBtn', '워크스페이스 활동 피드 열기', 'Open workspace activity feed');

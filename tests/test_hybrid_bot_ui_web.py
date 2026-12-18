@@ -24,7 +24,10 @@ DASHBOARD_PATH = ROOT / "dashboard.html"
 TEMPLATE_PATH = ROOT / "web" / "dashboard" / "index.template.html"
 RAIL_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "34-messenger-live-bots-rail.js"
 HYBRID_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css"
+SHELL_BOARD_SCHEDULE_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "00-shell-board-schedule.html"
 CHAT_DRAWERS_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html"
+BOARD_ROUTING_JS_PATH = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
+UX_R3_R10_A_JS_PATH = ROOT / "web" / "dashboard" / "js" / "60-ux-r3-r10-a.js"
 MESSENGER_COMPOSER_JS_PATH = ROOT / "web" / "dashboard" / "js" / "37-messenger-composer.js"
 MESSENGER_CORE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js"
 MESSENGER_ROOM_CONTROLS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
@@ -633,6 +636,50 @@ console.log(JSON.stringify({
             css,
         )
         self.assertIn('.ktm-sidebar.is-mobile-rooms-open .ktm-room-info{align-items:flex-start;text-align:left}', css)
+
+
+class BoardScheduleTabUnificationTests(unittest.TestCase):
+    """Schedule entry unified into the board switcher with legacy routes intact."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+        cls.markup = SHELL_BOARD_SCHEDULE_MARKUP_PATH.read_text(encoding="utf-8")
+        cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+        cls.ux_js = UX_R3_R10_A_JS_PATH.read_text(encoding="utf-8")
+
+    def test_top_bar_duplicate_controls_hidden_without_removing_dom_contracts(self) -> None:
+        for rule in (
+            ".top-actions #toggleSchedule{display:none!important}",
+            ".top-actions #toggleViewSettingsBtn{display:none!important}",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, self.css)
+                self.assertIn(rule, self.html)
+        self.assertIn('id="toggleSchedule" class="schedule-launch mob-primary"', self.markup)
+        self.assertIn('id="toggleViewSettingsBtn" class="mob-secondary"', self.markup)
+        self.assertIn('id="toggleInstruments"', self.markup)
+        self.assertIn(".kt-react-row{display:none!important}", self.css)
+
+    def test_board_switcher_third_tab_is_schedule_label_with_timeline_identity(self) -> None:
+        button_line = next((line for line in self.markup.splitlines() if 'id="boardViewTimeline"' in line), '')
+        self.assertIn('id="boardViewTimeline"', button_line)
+        self.assertIn('data-view="timeline"', button_line)
+        self.assertIn('aria-label="일정 보기"', button_line)
+        self.assertIn('<span class="kub-lbl">일정</span>', button_line)
+        self.assertNotIn('타임라인 보기', button_line)
+        self.assertIn('aria-label="일정 보기"', self.html)
+        self.assertIn("setNodeTxt('boardViewTimeline', '일정', 'Schedule');", self.ux_js)
+        self.assertIn("setNodeAria('boardViewTimeline', '일정 보기', 'Schedule view');", self.ux_js)
+
+    def test_schedule_tab_click_opens_schedule_mode_and_legacy_timeline_route_survives(self) -> None:
+        handler = "if (typeof setScheduleMode === 'function') setScheduleMode(true); else setBoardViewMode('timeline');"
+        self.assertIn("addEventListener('click', () => { " + handler + " });", self.board_js)
+        self.assertIn("renderBoardTimeline(visible, peerById, allTasks.length);", self.board_js)
+        self.assertIn("if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');", self.board_js)
+        self.assertIn("if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);", self.board_js)
+        self.assertIn(handler, self.html)
 
 
 class ComposerTargetBarPopoverTests(unittest.TestCase):
