@@ -160,6 +160,10 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertTrue(data, "36-hybrid-bot-ui.css is empty")
         self.assertTrue(data.endswith(b"\n"), "36-hybrid-bot-ui.css must end with a newline")
 
+    def test_board_saved_views_bar_hidden_in_hybrid_css(self) -> None:
+        css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+        self.assertIn("#boardSavedViewsBar{display:none!important}", css)
+
     def test_css_motion_and_hover_contract(self) -> None:
         # Baseline: no layout transitions, no will-change, no blur. The TTS icon
         # polish adds short color/opacity fades (<= 180ms) and hover states only
