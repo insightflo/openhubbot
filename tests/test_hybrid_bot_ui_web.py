@@ -1019,13 +1019,22 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
         )
         self.assertIn(
             ".ktm-send-btn{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;padding:0;"
-            "background-color:var(--primary-bg);border:1px solid var(--primary-border);color:var(--primary-text)",
+            "background-color:var(--send-btn-bg);border:1px solid var(--send-btn-border);color:var(--send-btn-text)",
             style,
         )
         self.assertIn(
-            ".ktm-send-btn:hover:not(:disabled){background-color:var(--primary-hover);border-color:var(--primary-border);color:var(--primary-text)}",
+            ".ktm-send-btn:hover:not(:disabled){background-color:var(--send-btn-hover);border-color:var(--send-btn-border);color:var(--send-btn-text)}",
             style,
         )
+        for token_pair in (
+            "--send-btn-bg:#14b8a6",
+            "--send-btn-text:#042f2e",
+            "--send-btn-hover:#2dd4bf",
+            "--send-btn-bg:#0f766e",
+            "--send-btn-text:#ffffff",
+            "--send-btn-hover:#115e59",
+        ):
+            self.assertIn(token_pair, style)
         self.assertIn(".ktm-util-btn,.ktm-attach-btn,.ktm-send-btn{border-radius:var(--r-pill)}", style)
 
 
