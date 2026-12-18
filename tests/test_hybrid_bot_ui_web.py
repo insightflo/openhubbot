@@ -180,6 +180,19 @@ class HybridBotUiStaticTests(unittest.TestCase):
         hover_blocks = re.findall(r"@media \(hover: hover\)\{([\s\S]*?)\n\}", css)
         self.assertTrue(any(":hover" in block for block in hover_blocks), "expected hover rules inside @media (hover: hover)")
 
+    def test_light_theme_hover_rows_use_popover_hover_token(self) -> None:
+        css = self.hybrid_css
+        self.assertIn(
+            ".ktm-toolbar-edit-row:hover{background:var(--kub-pop-item-hover);border-color:var(--border-subtle)}",
+            css,
+        )
+        self.assertIn(
+            ".ktm-members-popover .ktm-member-row:hover{background:var(--kub-pop-item-hover);border-color:var(--border-subtle)}",
+            css,
+        )
+        self.assertNotIn(".ktm-toolbar-edit-row:hover{background:var(--kt-head-btn-bg)", css)
+        self.assertNotIn(".ktm-members-popover .ktm-member-row:hover{background:var(--kt-head-btn-bg)", css)
+
     def test_menu_polish_keeps_dom_ids_and_adds_soft_accents(self) -> None:
         css = self.hybrid_css
         # Gentle rounded menu popover + items, subtle teal focus/active accents.
@@ -696,7 +709,20 @@ class ComposerTargetBarPopoverTests(unittest.TestCase):
         )
         self.assertIn('max-height:min(260px,52vh);overflow-y:auto;', self.css)
         self.assertIn('.ktm-target-popover[hidden]{display:none!important}', self.css)
-        self.assertIn('@media (max-width:760px){\n .ktm-target-bar{display:none}\n}', self.css)
+        self.assertIn(
+            '@media (max-width:760px){\n'
+            ' .ktm-target-bar{display:flex;gap:6px}\n'
+            ' .ktm-target-bar #ktmSenderTag{display:none}\n'
+            ' .ktm-target-bar #ktmTargetSummary{max-width:46%}\n'
+            '}',
+            self.css,
+        )
+        self.assertNotIn('@media (max-width:760px){\n .ktm-target-bar{display:none}\n}', self.css)
+        template = TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertLess(
+            template.index('<!-- @include styles/00-tokens-base.css -->'),
+            template.index('<!-- @include styles/36-hybrid-bot-ui.css -->'),
+        )
 
     def test_composer_renders_representative_recipient_and_more_button_dom_safe(self) -> None:
         self.assertIn("else if (targetNames.length === 1) targetBar.append(el('strong','',targetNames[0]));", self.js37)
@@ -1074,7 +1100,7 @@ const pinCfg = { id: 'direct:bot-a', type: 'direct' };
         self.assertIn("pinBtn.textContent = '📌';", self.js30)
 
     def test_pin_done_css_is_appended_at_end(self) -> None:
-        rule = ".kt-act-btn.kt-pin-done{color:var(--teal);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}"
+        rule = ".kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}"
         self.assertIn(rule, self.css)
         self.assertTrue(self.css.rstrip().endswith(rule), "kt-pin-done rule must be appended at the very end")
         self.assertIn(rule, self.html)
