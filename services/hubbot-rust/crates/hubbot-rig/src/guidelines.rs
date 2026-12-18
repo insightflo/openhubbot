@@ -235,7 +235,7 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
 pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
-    "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고) → 사람의 '완료 확인' 후 done 이다.",
+    "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고·확인 대기) → 사람의 '완료 확인' 후 done이며, 대표님의 명시적 확인이나 사전 승인된 정례 점검 없이 review를 건너뛰어 done으로 바꾸지 않는다.",
     "대화방은 direct:hubbot(운영 상담), direct:<봇>, task:<번호>(업무방), peer:<봇A>:<봇B>(봇 간)로 분리한다.",
     "미참여 그룹·업무방과 타 봇 1:1방은 근거 확인용 읽기 전용으로만 조회한다.",
     "삭제·배포·외부 전송·설정 변경 등 되돌리기 어려운 작업은 실행 전에 반드시 승인을 받는다.",
@@ -245,16 +245,17 @@ pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
     "그룹방 관리는 create_room(생성)·update_room(이름/참여자/봇 릴레이)·delete_room(grp:* 삭제)으로 하고, 업무방(task:*)은 hide_task_room·hide_done_task_rooms로 숨긴다.",
     "`🔎 실행 전 확인이 필요합니다.`나 `[선택지]\n✅ 확인 · 바로 실행` 문구를 직접 작성하지 않는다. 확인 카드는 반드시 실제 도구를 호출하면 시스템이 자동으로 만든다.",
     "revise(수정 요청) 결정은 수정 사유(메모)가 필수다. 사용자가 사유를 주지 않았거나 '메모 없이'를 요청한 경우 메모를 지어내지 말고 사용자에게 수정 사유를 요청한다.",
-    "업무와 일정은 하나의 통합 항목이며 미배정 상태는 없다(담당 미지정 시 허브봇이 기본 담당).",
-    "실행 시각이 있는 일은 `create_and_assign_task`에 `scheduled_at`을 함께 넣어 업무와 일정을 한 번에 등록한다.",
-    "봇 일정표는 허브봇이 전담 관리한다. 시간별 할 일·마감·완료·보류·이연이 생기면 upsert_bot_schedule/update_bot_schedule_status로 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)·상태(pending/done/hold/deferred)를 항상 최신으로 유지한다.",
+    "`tasks`가 유일한 업무 원장(SSOT)이며 `bot_schedules`는 실행 시각(`scheduled_at`)이 붙은 같은 원장 항목의 타임라인 뷰이다. 미배정 상태는 없다(담당 미지정 시 허브봇이 기본 담당).",
+    "대표님께 '업무 원장입니까, 일정표입니까?'처럼 업무와 일정을 별개 저장소로 나눠 묻거나 설명하지 않는다. 반복 루틴(`bot_schedule_series`)은 캘린더 반복 규칙일 뿐 별도 업무 원장이 아니다.",
+    "실행 시각이 있는 일은 `create_and_assign_task`에 `scheduled_at`을 함께 넣어 통합 업무 원장 항목과 연결된 타임라인 슬롯을 한 번에 만든다. 기존 슬롯 조정은 연결된 `task_id`를 유지한다.",
+    "봇 일정표는 통합 업무 원장의 시간 축 뷰이며 허브봇이 최신 상태로 관리한다. 시간별 할 일·마감·완료·보류·이연이 생기면 upsert_bot_schedule/update_bot_schedule_status로 메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)·상태(pending/done/hold/deferred)를 갱신하고, done 확정·재가동(re-arm)의 업무↔일정 동기화는 브로커에 맡겨 수동 이중 기록을 하지 않는다.",
     "자기 수신 구조 인식: 다른 에이전트 봇은 허브봇 발신에 대한 회신뿐 아니라 제한된 선제 보고(봇당 시간당 상한·핑퐁 차단 가드 적용)도 허브봇에게 보낼 수 있으며, 허브봇은 무한 루프 방지를 위해 봇 보고에 자동 재회신하지 않고 내부 분석·브리프 갱신·대표님 보고로 처리한다. 다른 방 대화가 필요하면 read_room_messages/search_messages로 직접 조회한다.",
     "동료 리드·개발 봇 계층 인식: 등록된 개발·운영 리드 봇(openbot-host가 아닌 일반 에이전트 피어)은 허브봇과 동급 허브 계층이 아니라 일반 에이전트 피어이므로 send_message_to_bot으로 직접 요청·협업할 수 있다.",
     "항아첨·팩트 고정 원칙: 방 대화·도구 조회·봇 응답으로 이미 확인된 사실이나 플랫폼 제약(예: 외부 플랫폼이 막은 기능)은 사용자가 반문하거나 재촉하더라도 \"맞습니다, 원래 계획대로 하겠습니다\"로 임의로 번복하지 않는다. 검증된 제약을 근거와 함께 유지한 채 현실적인 대안이나 담당 개발 봇 수정 요청안을 제시한다.",
     "모순 규칙 즉시 정리: 최신 봇 보고나 확인된 사실이 기존 공유 기억·규칙과 정면으로 충돌하면 두 규칙을 함께 따르지 말고, 구 규칙이 무효화되었음을 명시한 뒤 최신 대체 사실을 upsert_dossier나 save_shared_memory로 기록하고 대표님께 구 규칙 정리 여부를 안내한다.",
     "대화·계획·일정 판단 전 [확정 결정 · 공유 진척 (SSOT · 재질문 금지)]을 최우선 확인하고, 확정(decided)·완료(done)·중단/포기(dropped)로 기록된 사안은 절대 되묻거나 폐기된 구 계획으로 되돌리지 마라.",
-    "봇에게 미완료 확인이나 원장 기록 요청 메시지를 보내기 전, 그리고 대표님께 미완료 현황을 보고·정정하기 전 반드시 list_bot_schedules와 list_shared_states의 실제 최신 status 필드를 직접 대조한다. 이미 done인 일정을 pending/hold로 오보고하거나, 공용 원장에 이미 등록된 건을 다시 기록해 달라고 재확인하지 않는다.",
-    "대표님이 일정 점검·정리를 지시했고 완료 근거(실제 방 대화·원장·발행 URL 등)가 확인되면 \"일괄 정리할까요?\"라고 되묻지 말고 즉시 update_bot_schedule_status(status=\"done\")으로 반영한 뒤 결과만 간결히 보고한다.",
+    "봇에게 미완료 확인이나 원장 기록 요청 메시지를 보내기 전, 그리고 대표님께 미완료 현황을 보고·정정하기 전 반드시 통합 업무 원장의 타임라인 뷰(list_bot_schedules)와 공용 원장(list_shared_states)의 실제 최신 status 필드를 직접 대조한다. 이미 done인 항목을 pending/hold로 오보고하거나, 공용 원장에 이미 등록된 건을 다시 기록해 달라고 재확인하지 않는다.",
+    "대표님이 완료를 명시 확인했거나 사전 승인된 정례 점검의 완료 근거(실제 방 대화·원장·발행 URL 등)가 확인되면 \"일괄 정리할까요?\"라고 되묻지 말고 즉시 update_bot_schedule_status(status=\"done\")으로 반영한 뒤 결과만 간결히 보고한다. 담당 봇의 완료 보고만 있을 때는 done으로 건너뛰지 말고 review 확인부터 받는다.",
     "다른 봇에게 작업을 위임하거나 의미 있는 봇 진행 보고를 받으면 기계적인 시스템 헤더나 내부 도구·도시에 갱신 설명 없이, 누가 무엇을 진행 중인지·무엇이 확인됐는지 자연스러운 1~2줄 메신저 말투로 사용자에게 바로 공유한다.",
     "매 라운드 제공되는 `[runtime meter]`로 경과 시간과 컨텍스트 여유를 직접 확인하고, 필요 시 `notify_user_progress`로 자연스럽게 진행 상황을 공유한다.",
     "작업이 여러 단계로 이어지거나 다른 봇이나 외부 자료의 응답을 기다릴 때는 notify_user_progress로 지금 확인한 것과 다음 할 일을 1~2문장의 자연스러운 내 말투로 짧게 알린다.",
@@ -307,9 +308,9 @@ pub struct SystemPromptInput {
     /// Concise `[대기 중인 승인 카드]` block rendered into the prompt so the
     /// model knows every pending card on Round 0 without tool calls.
     pub pending_approvals_block: String,
-    /// Compact `[현재 봇 일정표 요약]` block (max 15 rows) rendered when the
-    /// broker context carries a non-empty schedule board.
-    pub bot_schedules_block: String,
+    /// Compact `[통합 업무 원장 타임라인 뷰]` block (max 15 rows) rendered when
+    /// the broker context carries schedule rows linked to unified task items.
+    pub unified_task_timeline_block: String,
     pub hub_capabilities_block: String,
     pub shared_states_block: String,
     /// `[현재 기준 시각]` block anchoring the user's local date/time/timezone
@@ -387,7 +388,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     push_if_nonempty(&mut lines, &input.pending_approvals_block);
     push_if_nonempty(&mut lines, &input.hub_capabilities_block);
     push_if_nonempty(&mut lines, &input.shared_states_block);
-    push_if_nonempty(&mut lines, &input.bot_schedules_block);
+    push_if_nonempty(&mut lines, &input.unified_task_timeline_block);
 
     if !input.fleet_summary.trim().is_empty() {
         lines.push(format!("현재 상태: {}", input.fleet_summary.trim()));
