@@ -12,6 +12,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -107,6 +108,15 @@ class TopicRoomGoalHierarchyLiveTests(unittest.TestCase):
         try:
             conn.execute("PRAGMA busy_timeout=3000")
             return conn.execute(sql, params).fetchall()
+        finally:
+            conn.close()
+
+    def _sqlite_executemany(self, sql: str, rows: list[tuple[Any, ...]]) -> None:
+        conn = sqlite3.connect(self.db_path, timeout=5)
+        try:
+            conn.execute("PRAGMA busy_timeout=3000")
+            conn.executemany(sql, rows)
+            conn.commit()
         finally:
             conn.close()
 
@@ -239,6 +249,65 @@ class TopicRoomGoalHierarchyLiveTests(unittest.TestCase):
         snap_rooms = {room["id"]: room for room in snapshot["rooms"]}
         self.assertEqual(snap_rooms[alpha].get("child_task_ids"), sorted(child_ids))
         self.assertEqual(snap_rooms[other].get("child_task_ids"), [other_child_id])
+
+    def test_rooms_and_snapshot_expose_batch_goal_summary_beyond_task_slice(self) -> None:
+        alpha = "grp:goal-summary-alpha"
+        fallback_room = "grp:goal-summary-fallback"
+        self._create_goal_room(alpha)
+        self._create_goal_room(fallback_room)
+
+        base = datetime(2027, 1, 1, tzinfo=timezone.utc)
+
+        def iso_at(minutes: int) -> str:
+            return (base + timedelta(minutes=minutes)).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        rows: list[tuple[str, str, str, str, str]] = []
+        for idx in range(70):
+            rows.append((f"done child {idx + 1}", "done", alpha, iso_at(idx), iso_at(500 + idx)))
+        for idx in range(52):
+            status = "queued" if idx % 2 == 0 else "in_progress"
+            rows.append((f"active child {idx + 1}", status, alpha, iso_at(100 + idx), iso_at(300 + idx)))
+        for idx in range(3):
+            rows.append((f"review child {idx + 1}", "review", alpha, iso_at(160 + idx), iso_at(400 + idx)))
+        rows.extend(
+            [
+                ("done fallback older", "done", fallback_room, iso_at(10), iso_at(100)),
+                ("done fallback newest", "done", fallback_room, iso_at(11), iso_at(101)),
+            ]
+        )
+        self._sqlite_executemany(
+            "INSERT INTO tasks (title, status, assignees_json, parent_room_id, created_at, updated_at) "
+            "VALUES (?, ?, '[\"hubbot\"]', ?, ?, ?)",
+            rows,
+        )
+
+        expected_alpha = {
+            "total": 125,
+            "done": 70,
+            "active": 55,
+            "review": 3,
+            "latest_summary": "review child 3",
+        }
+        expected_fallback = {
+            "total": 2,
+            "done": 2,
+            "active": 0,
+            "review": 0,
+            "latest_summary": "done fallback newest",
+        }
+
+        status, rooms_payload = self._req("GET", "/api/rooms")
+        self.assertEqual(status, 200, rooms_payload)
+        rooms = {room["id"]: room for room in rooms_payload["rooms"]}
+        self.assertEqual(len(rooms[alpha].get("child_task_ids", [])), 125)
+        self.assertEqual(rooms[alpha].get("goal_summary"), expected_alpha)
+        self.assertEqual(rooms[fallback_room].get("goal_summary"), expected_fallback)
+
+        snapshot = self._snapshot()
+        self.assertEqual(len(snapshot["tasks"]), 120)
+        snap_rooms = {room["id"]: room for room in snapshot["rooms"]}
+        self.assertEqual(snap_rooms[alpha].get("goal_summary"), expected_alpha)
+        self.assertEqual(snap_rooms[fallback_room].get("goal_summary"), expected_fallback)
 
     def test_parent_room_index_exists(self) -> None:
         index_names = {row[1] for row in self._sqlite_all("PRAGMA index_list('tasks')")}

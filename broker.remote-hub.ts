@@ -3862,6 +3862,14 @@ interface ChatRoomRow {
   task_status?: string | null;
 }
 
+interface GoalSummary {
+  total: number;
+  done: number;
+  active: number;
+  review: number;
+  latest_summary: string | null;
+}
+
 interface ChatRoomPublic {
   id: string;
   name: string;
@@ -3871,7 +3879,16 @@ interface ChatRoomPublic {
   updated_at: string;
   task_status?: string;
   child_task_ids?: number[];
+  goal_summary?: GoalSummary;
 }
+
+type GoalChildTaskRow = {
+  id: number;
+  parent_room_id: string | null;
+  title: string;
+  status: string;
+  updated_at: string;
+};
 
 function parseRoomMembersJson(raw: string): string[] {
   try {
@@ -3907,6 +3924,27 @@ function toChatRoomPublic(row: ChatRoomRow): ChatRoomPublic {
   return room;
 }
 
+function summarizeGoalChildren(rows: GoalChildTaskRow[]): GoalSummary {
+  let done = 0;
+  let review = 0;
+  let latestAny: GoalChildTaskRow | null = null;
+  let latestNonDone: GoalChildTaskRow | null = null;
+  for (const row of rows) {
+    if (row.status === "done") done += 1;
+    if (row.status === "review") review += 1;
+    if (!latestAny || row.updated_at > latestAny.updated_at) latestAny = row;
+    if (row.status !== "done" && (!latestNonDone || row.updated_at > latestNonDone.updated_at)) latestNonDone = row;
+  }
+  const latest = latestNonDone ?? latestAny;
+  return {
+    total: rows.length,
+    done,
+    active: rows.length - done,
+    review,
+    latest_summary: latest?.title ?? null,
+  };
+}
+
 function listChatRooms(): ChatRoomPublic[] {
   const rows = db.query(
     `SELECT r.id, r.name, r.members_json, r.bot_relay, r.deleted, r.created_at, r.updated_at,
@@ -3918,19 +3956,22 @@ function listChatRooms(): ChatRoomPublic[] {
   ).all() as ChatRoomRow[];
   const rooms = rows.map(toChatRoomPublic);
   const childRows = db.query(
-    "SELECT id, parent_room_id FROM tasks WHERE parent_room_id IS NOT NULL ORDER BY id ASC",
-  ).all() as Array<{ id: number; parent_room_id: string | null }>;
-  const childIdsByParentRoom = new Map<string, number[]>();
+    "SELECT id, parent_room_id, title, status, updated_at FROM tasks WHERE parent_room_id IS NOT NULL ORDER BY id ASC",
+  ).all() as GoalChildTaskRow[];
+  const childRowsByParentRoom = new Map<string, GoalChildTaskRow[]>();
   for (const row of childRows) {
     const parentRoomId = typeof row.parent_room_id === "string" ? row.parent_room_id.trim() : "";
     if (!parentRoomId) continue;
-    const childIds = childIdsByParentRoom.get(parentRoomId) ?? [];
-    childIds.push(row.id);
-    childIdsByParentRoom.set(parentRoomId, childIds);
+    const children = childRowsByParentRoom.get(parentRoomId) ?? [];
+    children.push(row);
+    childRowsByParentRoom.set(parentRoomId, children);
   }
   for (const room of rooms) {
-    const childIds = childIdsByParentRoom.get(room.id);
-    if (childIds?.length) room.child_task_ids = childIds;
+    const children = childRowsByParentRoom.get(room.id);
+    if (children?.length) {
+      room.child_task_ids = children.map((row) => row.id);
+      room.goal_summary = summarizeGoalChildren(children);
+    }
   }
   return rooms;
 }
