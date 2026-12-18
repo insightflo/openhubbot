@@ -36,6 +36,7 @@ class IncomingTurn:
 class AdapterReply:
     text: str
     files: list[str] = field(default_factory=list)
+    suppress_reply: bool = False
 
 
 def slugify(name: str) -> str:

@@ -16,6 +16,8 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -57,6 +59,175 @@ def detect_ego_browser_bin() -> str | None:
         return found
     fallback = Path.home() / ".local" / "bin" / "ego-browser"
     return str(fallback) if fallback.is_file() else None
+
+
+def _atomic_write_json_0600(payload: dict[str, Any], output_path: Path) -> Path:
+    """Write JSON atomically and enforce owner-only permissions on the final file."""
+    target = Path(output_path).expanduser()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target)
+        os.chmod(target, 0o600)
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    return target
+
+
+class SharedPlaywrightBrowserPool:
+    """Process-shared headless Chromium browser with per-account isolated contexts."""
+
+    LAUNCH_ARGS = ["--disable-gpu", "--disable-dev-shm-usage", "--no-first-run"]
+
+    _shared: "SharedPlaywrightBrowserPool | None" = None
+    _shared_lock = threading.Lock()
+
+    def __init__(self, playwright_factory: Any | None = None) -> None:
+        self._playwright_factory = playwright_factory or self._start_playwright
+        self._pw: Any = playwright_factory() if playwright_factory is not None else None
+        self._browser: Any = None
+        self._contexts: dict[str, Any] = {}
+        self._storage_state_paths: dict[str, Path] = {}
+        self._lock = threading.RLock()
+        self._closed = False
+
+    @staticmethod
+    def _start_playwright() -> Any:
+        from playwright.sync_api import sync_playwright
+
+        return sync_playwright().start()
+
+    @classmethod
+    def shared(cls, playwright_factory: Any | None = None) -> "SharedPlaywrightBrowserPool":
+        with cls._shared_lock:
+            if cls._shared is None or cls._shared._closed:
+                cls._shared = cls(playwright_factory=playwright_factory)
+            return cls._shared
+
+    @staticmethod
+    def _is_closed(obj: Any) -> bool:
+        if obj is None:
+            return True
+        is_closed = getattr(obj, "is_closed", None)
+        if callable(is_closed):
+            try:
+                return bool(is_closed())
+            except Exception:
+                return True
+        return bool(getattr(obj, "closed", False))
+
+    def _ensure_browser_locked(self) -> Any:
+        if self._closed:
+            raise RuntimeError("SharedPlaywrightBrowserPool is closed")
+        if self._browser is None or self._is_closed(self._browser):
+            if self._pw is None:
+                self._pw = self._playwright_factory()
+            self._browser = self._pw.chromium.launch(
+                headless=True,
+                args=list(self.LAUNCH_ARGS),
+            )
+        return self._browser
+
+    def acquire_context(self, account_id: str, storage_state_path: str | Path | None = None) -> Any:
+        """Return the isolated BrowserContext for an account, creating it on first use."""
+        key = str(account_id or "default").strip() or "default"
+        state_path = Path(storage_state_path).expanduser() if storage_state_path else None
+        with self._lock:
+            existing = self._contexts.get(key)
+            existing_state_path = self._storage_state_paths.get(key)
+            if existing is not None and not self._is_closed(existing) and existing_state_path == state_path:
+                return existing
+            if existing is not None:
+                try:
+                    self._save_context_state_locked(key)
+                except Exception:
+                    pass
+                try:
+                    existing.close()
+                except Exception:
+                    pass
+                self._contexts.pop(key, None)
+                self._storage_state_paths.pop(key, None)
+
+            kwargs: dict[str, Any] = {}
+            if state_path is not None and state_path.is_file():
+                kwargs["storage_state"] = str(state_path)
+            context = self._ensure_browser_locked().new_context(**kwargs)
+            self._contexts[key] = context
+            if state_path is not None:
+                self._storage_state_paths[key] = state_path
+            return context
+
+    def _save_context_state_locked(self, account_id: str) -> Path | None:
+        key = str(account_id or "default").strip() or "default"
+        context = self._contexts.get(key)
+        state_path = self._storage_state_paths.get(key)
+        if context is None or state_path is None or self._is_closed(context):
+            return None
+        storage_state = getattr(context, "storage_state", None)
+        if not callable(storage_state):
+            return None
+        return _atomic_write_json_0600(storage_state(), state_path)
+
+    def save_context_state(self, account_id: str) -> Path | None:
+        with self._lock:
+            return self._save_context_state_locked(account_id)
+
+    def release_context(self, account_id: str, *, save: bool = True) -> bool:
+        key = str(account_id or "default").strip() or "default"
+        with self._lock:
+            context = self._contexts.get(key)
+            if context is None:
+                return False
+            if save:
+                self._save_context_state_locked(key)
+            self._contexts.pop(key, None)
+            self._storage_state_paths.pop(key, None)
+            try:
+                context.close()
+            except Exception:
+                pass
+            return True
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for key in list(self._contexts):
+                try:
+                    self._save_context_state_locked(key)
+                except Exception:
+                    pass
+                try:
+                    self._contexts[key].close()
+                except Exception:
+                    pass
+            self._contexts.clear()
+            self._storage_state_paths.clear()
+            try:
+                if self._browser is not None:
+                    self._browser.close()
+            except Exception:
+                pass
+            try:
+                if self._pw is not None:
+                    self._pw.stop()
+            except Exception:
+                pass
+            self._browser = None
+            self._pw = None
 
 
 class WebSessionAdapter(ServiceAdapter):
@@ -104,14 +275,34 @@ class WebSessionAdapter(ServiceAdapter):
         self.submit_key = str(self.config.get("submit_key") or "Enter").strip()
         self.response_timeout_sec = float(self.config.get("response_timeout_seconds") or 120)
         self.stable_ms = int(self.config.get("stable_ms") or 2200)
+        storage_state_value = str(
+            self.config.get("storage_state_path") or os.environ.get("SERVICE_WEB_STORAGE_STATE", "")
+        ).strip()
+        self.storage_state_path = Path(storage_state_value).expanduser() if storage_state_value else None
+        self.account_id = str(self.config.get("account_id") or os.environ.get("SERVICE_WEB_ACCOUNT", "")).strip()
+        inbound_raw = self.config.get("inbound_only", os.environ.get("SERVICE_WEB_INBOUND_ONLY", ""))
+        if isinstance(inbound_raw, str):
+            self.inbound_only = inbound_raw.strip().lower() in ("1", "true", "yes", "on")
+        else:
+            self.inbound_only = bool(inbound_raw)
 
         self._pw: Any = None
         self._context: Any = None
         self._page: Any = None
+        self._pool: SharedPlaywrightBrowserPool | None = None
+        self._pool_context_key: str | None = None
+
+    def _login_reason(self, reason: str) -> str:
+        if self.account_id and self.account_id not in reason:
+            return f"{reason} [account_id: {self.account_id}]"
+        return reason
+
+    def _login_error(self, reason: str, login_hint: str = "") -> NeedsLoginError:
+        return NeedsLoginError(self._login_reason(reason), login_hint)
 
     def _require_url(self) -> None:
         if not self.url:
-            raise NeedsLoginError("Missing web service URL (SERVICE_WEB_URL or preset url)")
+            raise self._login_error("Missing web service URL (SERVICE_WEB_URL or preset url)")
 
     def _save_session_meta(self, status: str, detail: str = "") -> None:
         self.state_dir.mkdir(parents=True, exist_ok=True)
@@ -465,7 +656,7 @@ if (gate) {{
         if res.get("needsLogin"):
             reason = str(res.get("reason") or "Sign in required in Ego Lite")
             self._save_session_meta("needs_login", reason)
-            raise NeedsLoginError(reason, f"Ego Lite 창에서 {self.url} 로그인을 완료해 주세요.")
+            raise self._login_error(reason, f"Ego Lite 창에서 {self.url} 로그인을 완료해 주세요.")
         reply = str(res.get("reply") or "").strip()
         if not reply:
             raise TimeoutError(f"{self.name} (Ego Lite) did not produce a reply within {int(self.response_timeout_sec)}s")
@@ -473,6 +664,9 @@ if (gate) {{
         return AdapterReply(text=reply)
 
     # --- Playwright persistent profile driver ---
+
+    def _pool_account_key(self) -> str:
+        return self.account_id or "default"
 
     def _ensure_browser(self, *, headless: bool | None = None) -> Any:
         self._require_url()
@@ -484,6 +678,17 @@ if (gate) {{
                 pass
             self.close()
 
+        use_headless = self.headless if headless is None else headless
+        if self.storage_state_path is not None:
+            pool = SharedPlaywrightBrowserPool.shared()
+            key = self._pool_account_key()
+            self._pool = pool
+            self._pool_context_key = key
+            self._context = pool.acquire_context(key, storage_state_path=self.storage_state_path)
+            pages = list(getattr(self._context, "pages", []) or [])
+            self._page = pages[0] if pages else self._context.new_page()
+            return self._page
+
         try:
             from playwright.sync_api import sync_playwright
         except ImportError as exc:
@@ -492,7 +697,6 @@ if (gate) {{
             ) from exc
 
         self.profile_dir.mkdir(parents=True, exist_ok=True)
-        use_headless = self.headless if headless is None else headless
         self._pw = sync_playwright().start()
         launch_kwargs: dict[str, Any] = {
             "user_data_dir": str(self.profile_dir),
@@ -671,7 +875,10 @@ if (gate) {{
         if self.driver == "ego":
             return self._ego_check_auth()
         self._require_url()
-        if not self.profile_dir.exists() or not any(self.profile_dir.iterdir()):
+        if self.storage_state_path is not None:
+            if not self.storage_state_path.is_file():
+                return False, f"No saved storage state — run `python3 service_bridge.py --adapter web --preset {self.preset_name} --name {self.name} --login`"
+        elif not self.profile_dir.exists() or not any(self.profile_dir.iterdir()):
             return False, f"No saved browser profile — run `python3 service_bridge.py --adapter web --preset {self.preset_name} --name {self.name} --login`"
         page = self._ensure_browser(headless=self.headless)
         if not str(page.url or "").startswith(self.url.rstrip("/")):
@@ -696,11 +903,12 @@ if (gate) {{
         deadline = time.monotonic() + 300.0
         while time.monotonic() < deadline:
             if page.is_closed():
-                raise NeedsLoginError("Browser window closed before login completed")
+                raise self._login_error("Browser window closed before login completed")
             if (
                 self._detect_auth_or_gate_block(page) is None
                 and self._first_visible(page, self.login_selectors) is None
             ):
+                self._persist_storage_state()
                 self._save_session_meta("ok", "human login completed")
                 print(f"[login] Session saved cleanly to {self.profile_dir}")
                 time.sleep(1.5)
@@ -708,7 +916,7 @@ if (gate) {{
                 return
             time.sleep(1.5)
         self.close()
-        raise NeedsLoginError("Login timed out after 5 minutes")
+        raise self._login_error("Login timed out after 5 minutes")
 
     def _format_prompt(self, turn: IncomingTurn) -> str:
         lines: list[str] = []
@@ -737,7 +945,7 @@ if (gate) {{
             block = self._detect_auth_or_gate_block(page)
             if block and ("Login redirect" in block or "Human verification" in block or "Login screen" in block):
                 self._save_session_meta("needs_login", block)
-                raise NeedsLoginError(block, f"Run --login for {self.name}")
+                raise self._login_error(block, f"Run --login for {self.name}")
 
             current = self._extract_responses(page)
             candidate = ""
@@ -782,9 +990,9 @@ if (gate) {{
                 pass
         if block:
             self._save_session_meta("needs_login", block)
-            raise NeedsLoginError(block, f"Run --login for {self.name}")
+            raise self._login_error(block, f"Run --login for {self.name}")
 
-        before = self._extract_responses(page)
+        before = [] if self.inbound_only else self._extract_responses(page)
         prompt_text = self._format_prompt(turn)
 
         local_files = [
@@ -803,7 +1011,7 @@ if (gate) {{
 
         composer = self._first_visible(page, self.composer_selectors)
         if composer is None:
-            raise NeedsLoginError("Chat composer disappeared — re-login or check selectors")
+            raise self._login_error("Chat composer disappeared — re-login or check selectors")
 
         if on_progress:
             on_progress(f"{self.name}에 메시지 입력 중…")
@@ -823,16 +1031,49 @@ if (gate) {{
         else:
             composer.press(self.submit_key)
 
+        if self.inbound_only:
+            self._persist_storage_state()
+            self._save_session_meta("ok", "submitted inbound-only")
+            return AdapterReply(text="", suppress_reply=True)
+
         if on_progress:
             on_progress(f"{self.name} 응답 대기 중…")
 
         reply_text = self._wait_for_reply(page, before, prompt_text, on_progress=on_progress)
+        self._persist_storage_state()
         self._save_session_meta("ok", "replied")
         return AdapterReply(text=reply_text)
 
+    def _persist_storage_state(self) -> Path | None:
+        if self.storage_state_path is None or self._context is None:
+            return None
+        if self._pool is not None and self._pool_context_key:
+            return self._pool.save_context_state(self._pool_context_key)
+        storage_state = getattr(self._context, "storage_state", None)
+        if not callable(storage_state):
+            return None
+        return _atomic_write_json_0600(storage_state(), self.storage_state_path)
+
+    def export_storage_state(self, output_path: str | Path) -> Path:
+        if self.driver != "playwright":
+            raise RuntimeError("storage_state export is only supported for the playwright driver")
+        self._ensure_browser(headless=self.headless)
+        if self._context is None:
+            raise RuntimeError("Playwright browser context is not available")
+        storage_state = getattr(self._context, "storage_state", None)
+        if not callable(storage_state):
+            raise RuntimeError("Playwright browser context cannot export storage_state")
+        return _atomic_write_json_0600(storage_state(), Path(output_path))
+
     def close(self) -> None:
         try:
-            if self._context is not None:
+            if self._pool is not None and self._pool_context_key:
+                self._pool.release_context(self._pool_context_key, save=True)
+            elif self._context is not None:
+                try:
+                    self._persist_storage_state()
+                except Exception:
+                    pass
                 self._context.close()
         except Exception:
             pass
@@ -844,3 +1085,5 @@ if (gate) {{
         self._page = None
         self._context = None
         self._pw = None
+        self._pool = None
+        self._pool_context_key = None
