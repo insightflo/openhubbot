@@ -1724,45 +1724,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    if (item.id != null && text(item.text).trim()) {
     const pinBtn = el('button','kt-act-btn','📌');
     pinBtn.type = 'button';
-    const pinLabel = t('업무로 등록', 'Create task from message');
-    pinBtn.title = pinLabel;
-    pinBtn.setAttribute('aria-label', pinLabel);
-    pinBtn.addEventListener('click',async event => {
-     event.stopPropagation();
-     pinBtn.disabled = true;
-     try {
-      const assignees = item.fromMe
-       ? item.recipients.map(r => r.id).filter(Boolean)
-       : (item.fromId ? [item.fromId] : []);
-      const cleanTitle = extractTaskTitleFromMessage(item.text, 80);
-      const created = await api('/api/tasks',{method:'POST',body:JSON.stringify({
-       ...(cleanTitle ? { title: cleanTitle } : {}),
-       description: item.text,
-       assignees,
-       room_id: cfg.type === 'history' ? (item.room || null) : cfg.id,
-       source_message_id: item.id,
-       status: item.fromMe ? 'in_progress' : 'review',
-      })});
-      const createdId = created && created.task ? created.task.id : null;
-      pinBtn.textContent = '✓';
-      showToast(
-       createdId ? t('📌 업무 #' + createdId + ' 등록됨', '📌 Task #' + createdId + ' created') : t('📌 업무가 등록되었습니다', '📌 Task created'),
-       'success',
-       {
-        label: t('현황판 보기', 'View on Board'),
-        onClick: () => {
-         closeMessengerIfOpenForNav();
-         if (createdId) focusBoardTask(createdId);
-         else setBoardMode(true);
-        },
-       }
-      );
-      setTimeout(() => { pinBtn.textContent = '📌'; pinBtn.disabled = false; }, 1400);
-     } catch (error) {
-      status('ktmStatus', error.message);
-      pinBtn.disabled = false;
-     }
-    });
+    wireKtmPinTaskButton(pinBtn, item, cfg);
     acts.append(pinBtn);
    }
    if (!cfg.isTaskRoom && cfg.type !== 'history' && item.id != null && text(item.text).trim()) {
