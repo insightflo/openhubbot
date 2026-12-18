@@ -33,7 +33,7 @@ const TRACE_NUMBER_KEYS = [
   "tool_calls",
   "error_count",
 ] as const;
-const TRACE_TEXT_KEYS = ["cost_status", "provider", "model", "actor_label"] as const;
+const TRACE_TEXT_KEYS = ["cost_status", "provider", "model", "actor_label", "goal", "split_reason"] as const;
 const TRACE_TEXT_KEY_MAX_CHARS = 200;
 
 // C0 controls minus \t \n \r, plus DEL. Newlines stay: span details are prose.
@@ -86,6 +86,14 @@ function sanitizeTraceSpan(raw: unknown): Record<string, unknown> | null {
   if (summary) out.summary = summary;
   const detail = traceClipText(raw.detail, 1500);
   if (detail) out.detail = detail;
+  const purpose = traceClipText(raw.purpose, 280);
+  if (purpose) out.purpose = purpose;
+  const reason = traceClipText(raw.reason, 140);
+  if (reason) out.reason = reason;
+  const targetPeer = traceClipText(raw.target_peer, 80);
+  if (targetPeer) out.target_peer = targetPeer;
+  const subtaskTitle = traceClipText(raw.subtask_title, 140);
+  if (subtaskTitle) out.subtask_title = subtaskTitle;
   // A span carrying nothing but the defaulted kind is noise: drop it.
   return Object.keys(out).length >= 2 ? out : null;
 }
@@ -95,7 +103,8 @@ function sanitizeTraceSpan(raw: unknown): Record<string, unknown> | null {
  *
  * - Rejects anything that is not a plain object (arrays, strings, null, …).
  * - Keeps a `spans` array capped at 64 sanitized spans (`id`, `kind`,
- *   `label`, `start_ms`, `duration_ms`, `status`, `summary`, `detail`).
+ *   `label`, `start_ms`, `duration_ms`, `status`, `summary`, `detail`,
+ *   plus optional purpose/delegation metadata).
  * - Preserves the numeric KPI allow-list plus short text KPIs.
  * - Enforces a 32 KiB serialized budget by progressively trimming span
  *   `detail` fields and then shedding spans from the tail — never throwing.
