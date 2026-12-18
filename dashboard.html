@@ -28394,6 +28394,10 @@ let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
 const expandedTaskLogs = new Set();
 let openFollowupTaskId = null;
+let boardRenderDeferred = false;
+let boardRenderDeferTarget = null;
+let boardRenderDeferHandler = null;
+let boardRenderFlushInProgress = false;
 const BOARD_STATUSES = [
  {id:'queued', icon:'⏳', kubIcon:'clock', ko:'대기', en:'Queued', bodyId:'colBodyQueued', cntId:'colCntQueued'},
  {id:'in_progress', icon:'⚡', kubIcon:'bolt', ko:'진행 중', en:'In Progress', bodyId:'colBodyProgress', cntId:'colCntProgress'},
@@ -28402,6 +28406,74 @@ const BOARD_STATUSES = [
 ];
 function boardTasks() {
  return displayed && Array.isArray(displayed.tasks) ? displayed.tasks : [];
+}
+function boardActiveControl() {
+ const active = typeof document !== 'undefined' ? document.activeElement : null;
+ const space = typeof $ === 'function' ? $('boardSpace') : null;
+ const tag = active && active.tagName ? String(active.tagName).toUpperCase() : '';
+ if (!active || !space || typeof space.contains !== 'function' || !space.contains(active)) return null;
+ if (!['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)) return null;
+ if (tag === 'INPUT' && typeof active.closest === 'function' && active.closest('.task-followup-form')) return null;
+ return active;
+}
+function clearBoardRenderDeferBinding() {
+ const target = boardRenderDeferTarget, handler = boardRenderDeferHandler;
+ if (target && handler && typeof target.removeEventListener === 'function') {
+  target.removeEventListener('change', handler);
+  target.removeEventListener('focusout', handler);
+ }
+ boardRenderDeferTarget = null;
+ boardRenderDeferHandler = null;
+}
+function bindBoardRenderDeferFlush() {
+ const target = $('boardSpace') || boardActiveControl();
+ if (!target || typeof target.addEventListener !== 'function' || boardRenderDeferTarget === target) return;
+ clearBoardRenderDeferBinding();
+ const flush = ev => {
+  clearBoardRenderDeferBinding();
+  if (!boardRenderDeferred) return;
+  const run = () => {
+   if (!boardRenderDeferred) return;
+   boardRenderDeferred = false;
+   boardRenderFlushInProgress = !ev || ev.type !== 'focusout';
+   try { renderBoard(); } finally { boardRenderFlushInProgress = false; }
+  };
+  if (ev && ev.type === 'focusout' && typeof setTimeout === 'function') setTimeout(run, 0);
+  else run();
+ };
+ boardRenderDeferTarget = target;
+ boardRenderDeferHandler = flush;
+ target.addEventListener('change', flush, { once: true });
+ target.addEventListener('focusout', flush, { once: true });
+}
+function boardSigText(value) { return value == null ? '' : String(value); }
+function boardTaskContentSig(tk) {
+ const src = tk && typeof tk === 'object' ? tk : {};
+ return [
+  boardSigText(src.id), boardSigText(src.status), boardSigText(src.priority), boardSigText(src.updated_at), boardSigText(src.title),
+  (Array.isArray(src.assignees) ? src.assignees : []).map(boardSigText).join(','), boardSigText(src.room_id),
+  boardSigText(src.latest_update), boardSigText(src.description),
+  (Array.isArray(src.responded) ? src.responded : []).map(boardSigText).join(','),
+  (Array.isArray(src.updates) ? src.updates : []).map(u => [u && u.kind, u && u.at, u && u.text].map(boardSigText).join(':')).join(',')
+ ].join(':');
+}
+function computeBoardContentSig(allTasks) {
+ const boardSortBy = boardListSort.key + '.' + boardListSort.dir;
+ const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? Object.keys(boardMultiFilterCriteria).sort().map(k => k + '=' + boardMultiFilterCriteria[k]).join(',') : '';
+ const lanes = typeof collapsedSwimlanes !== 'undefined' && collapsedSwimlanes ? [...collapsedSwimlanes].sort().join(',') : '';
+ const bots = (typeof botPeers === 'function' ? botPeers() : []).map(bot => [
+  boardSigText(bot && bot.id), typeof online === 'function' && online(bot) ? '1' : '0',
+  typeof peerLabel === 'function' ? peerLabel(bot) : boardSigText(bot && (bot.alias || bot.name || bot.id)),
+  boardSigText(bot && bot.activity), boardSigText(bot && bot.activity_detail), boardSigText(bot && bot.activity_updated_at)
+ ].join(':')).join(',');
+ return [
+  (Array.isArray(allTasks) ? allTasks : []).map(boardTaskContentSig).join('|'),
+  boardViewMode, typeof boardGroupBy !== 'undefined' ? boardGroupBy : 'status', boardSortBy, boardDensity,
+  boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
+  boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
+  String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots
+ ].join('|');
 }
 function setBoardViewMode(mode) {
  boardViewMode = normalizeBoardViewMode(mode);
@@ -29031,6 +29103,15 @@ function renderBoard() {
   : null;
  const allTasks = boardTasks();
  selectedTaskIds.prune(allTasks.map(x => x.id));
+ const boardContentSig = computeBoardContentSig(allTasks);
+ const boardSpace = $('boardSpace');
+ const skipBoardContentRebuild = Boolean(boardSpace && boardSpace.dataset.boardContentSig === boardContentSig);
+ if (boardActiveControl() && !boardRenderFlushInProgress && !skipBoardContentRebuild) {
+  boardRenderDeferred = true;
+  bindBoardRenderDeferFlush();
+  return;
+ }
+ if (boardSpace) boardSpace.dataset.boardContentSig = boardContentSig;
  const autoCb = $('boardAutoToggle');
  if (autoCb && displayed) autoCb.checked = displayed.auto_task_enabled === true;
 
@@ -29155,14 +29236,14 @@ function renderBoard() {
 
  const peerById = new Map(peers().map(p => [p.id, p]));
  if (isListMode) {
-  renderBoardListTable(visible, peerById, allTasks.length);
+  if (!skipBoardContentRebuild) renderBoardListTable(visible, peerById, allTasks.length);
   renderBoardBulkBar();
   renderTaskInspectorIfOpen();
   if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
   return;
  }
  if (isTimelineMode && typeof renderBoardTimeline === 'function') {
-  renderBoardTimeline(visible, peerById, allTasks.length);
+  if (!skipBoardContentRebuild) renderBoardTimeline(visible, peerById, allTasks.length);
   renderBoardBulkBar();
   renderTaskInspectorIfOpen();
   if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
@@ -29478,7 +29559,7 @@ function renderBoard() {
  };
 
  if (isSwimlaneMode && typeof renderBoardSwimlanes === 'function') {
-  renderBoardSwimlanes(visible, allTasks.length, createBoardCard);
+  if (!skipBoardContentRebuild) renderBoardSwimlanes(visible, allTasks.length, createBoardCard);
   if (focusedFollowup && focusedFollowup.taskId && $('boardSwimlanes')) {
    const restoreInp = $('boardSwimlanes').querySelector('.task-card[data-task-id="' + focusedFollowup.taskId + '"] .task-followup-form input');
    if (restoreInp) { restoreInp.focus(); restoreInp.setSelectionRange(restoreInp.value.length, restoreInp.value.length); }
@@ -29496,6 +29577,7 @@ function renderBoard() {
   const list = grouped[st.id];
   if (cntEl) cntEl.textContent = String(list.length);
   if (!bodyEl) continue;
+  if (skipBoardContentRebuild) continue;
   bodyEl.replaceChildren();
   if (!list.length) {
    const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter);
@@ -43981,6 +44063,45 @@ function wireScheduleMobileFilterToggle(spaceEl, btnEl, st) {
  };
 }
 
+let scheduleToolbarOptFlushInProgress = false;
+function scheduleToolbarOptionSig(rows) {
+ return rows.map(row => String(row[0]) + '=' + String(row[1])).join('|');
+}
+function bindScheduleToolbarOptionFlush(sel) {
+ if (!sel || typeof sel.addEventListener !== 'function' || (sel.dataset && sel.dataset.optFlushBound === '1')) return;
+ if (sel.dataset) sel.dataset.optFlushBound = '1';
+ const flush = () => {
+  if (sel.dataset) delete sel.dataset.optFlushBound;
+  if (typeof sel.removeEventListener === 'function') {
+   sel.removeEventListener('change', flush);
+   sel.removeEventListener('blur', flush);
+  }
+  scheduleToolbarOptFlushInProgress = true;
+  try { updateScheduleToolbarUi(); } finally { scheduleToolbarOptFlushInProgress = false; }
+ };
+ sel.addEventListener('change', flush, { once: true });
+ sel.addEventListener('blur', flush, { once: true });
+}
+function syncScheduleToolbarSelectOptions(sel, rows, selectedValue) {
+ if (!sel) return;
+ const optSig = scheduleToolbarOptionSig(rows);
+ const centralFlush = typeof globalThis !== 'undefined' && globalThis.__scheduleSelectRenderDefer && globalThis.__scheduleSelectRenderDefer.flushing;
+ if (document.activeElement === sel && sel.dataset.optSig !== optSig && !scheduleToolbarOptFlushInProgress && !centralFlush) {
+  bindScheduleToolbarOptionFlush(sel);
+  return;
+ }
+ if (sel.dataset.optSig !== optSig) {
+  sel.replaceChildren();
+  for (const row of rows) {
+   const opt = document.createElement('option');
+   opt.value = String(row[0]);
+   opt.textContent = String(row[1]);
+   sel.appendChild(opt);
+  }
+  sel.dataset.optSig = optSig;
+ }
+ sel.value = selectedValue;
+}
 function updateScheduleToolbarUi() {
  const st = getScheduleState();
  const tzNote = $('scheduleTimezoneNote');
@@ -44001,36 +44122,18 @@ function updateScheduleToolbarUi() {
  }
  const botSel = $('schedBotFilter');
  if (botSel) {
-  const prevBot = st.botFilter || '';
-  botSel.replaceChildren();
-  const allBotOpt = document.createElement('option');
-  allBotOpt.value = '';
-  allBotOpt.textContent = t('전체 봇', 'All bots');
-  botSel.appendChild(allBotOpt);
+  const botRows = [['', t('전체 봇', 'All bots')]];
   for (const bot of (st.bots || [])) {
    if (!bot || !bot.id) continue;
-   const opt = document.createElement('option');
-   opt.value = String(bot.id);
-   opt.textContent = typeof peerLabel === 'function' ? peerLabel(bot) : String(bot.alias || bot.id);
-   botSel.appendChild(opt);
+   botRows.push([String(bot.id), typeof peerLabel === 'function' ? peerLabel(bot) : String(bot.alias || bot.id)]);
   }
-  botSel.value = prevBot;
+  syncScheduleToolbarSelectOptions(botSel, botRows, st.botFilter || '');
  }
  const themeSel = $('schedThemeFilter');
  if (themeSel) {
-  const prev = st.themeFilter;
-  themeSel.replaceChildren();
-  const allOpt = document.createElement('option');
-  allOpt.value = '';
-  allOpt.textContent = t('전체 주제', 'All themes');
-  themeSel.appendChild(allOpt);
-  for (const th of (st.themes || [])) {
-   const opt = document.createElement('option');
-   opt.value = String(th);
-   opt.textContent = String(th);
-   themeSel.appendChild(opt);
-  }
-  themeSel.value = prev;
+  const themeRows = [['', t('전체 주제', 'All themes')]];
+  for (const th of (st.themes || [])) themeRows.push([String(th), String(th)]);
+  syncScheduleToolbarSelectOptions(themeSel, themeRows, st.themeFilter);
  }
  updateScheduleActiveBotsToggle(st.lastGridMeta);
  syncScheduleMobileFiltersUi($('scheduleSpace'), $('schedMobileFilterBtn'), st);
@@ -45188,6 +45291,36 @@ function wireScheduleTimeblockGestures() {
 function renderScheduleView() {
  if (typeof schedulePointerGesture !== 'undefined' && schedulePointerGesture) {
   scheduleRenderDeferred = true;
+  return;
+ }
+ const scheduleSpaceEl = $('scheduleSpace');
+ const activeScheduleEl = typeof document !== 'undefined' ? document.activeElement : null;
+ const scheduleActiveSelect = activeScheduleEl && String(activeScheduleEl.tagName || '').toUpperCase() === 'SELECT' && scheduleSpaceEl && typeof scheduleSpaceEl.contains === 'function' && scheduleSpaceEl.contains(activeScheduleEl) ? activeScheduleEl : null;
+ const scheduleSelectDeferState = globalThis.__scheduleSelectRenderDefer || (globalThis.__scheduleSelectRenderDefer = {});
+ if (scheduleActiveSelect && !scheduleSelectDeferState.flushing) {
+  scheduleRenderDeferred = true;
+  const deferTarget = scheduleSpaceEl || scheduleActiveSelect;
+  if (!scheduleSelectDeferState.bound && deferTarget && typeof deferTarget.addEventListener === 'function') {
+   const flushScheduleSelectDefer = ev => {
+    scheduleSelectDeferState.bound = false;
+    if (typeof deferTarget.removeEventListener === 'function') {
+     deferTarget.removeEventListener('change', flushScheduleSelectDefer);
+     deferTarget.removeEventListener('focusout', flushScheduleSelectDefer);
+    }
+    if (!scheduleRenderDeferred) return;
+    const run = () => {
+     if (!scheduleRenderDeferred) return;
+     scheduleRenderDeferred = false;
+     scheduleSelectDeferState.flushing = !ev || ev.type !== 'focusout';
+     try { if (scheduleOpen) renderScheduleView(); } finally { scheduleSelectDeferState.flushing = false; }
+    };
+    if (ev && ev.type === 'focusout' && typeof setTimeout === 'function') setTimeout(run, 0);
+    else run();
+   };
+   scheduleSelectDeferState.bound = true;
+   deferTarget.addEventListener('change', flushScheduleSelectDefer, { once: true });
+   deferTarget.addEventListener('focusout', flushScheduleSelectDefer, { once: true });
+  }
   return;
  }
  const st = getScheduleState();

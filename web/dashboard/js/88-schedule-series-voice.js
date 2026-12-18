@@ -503,6 +503,36 @@ function renderScheduleView() {
   scheduleRenderDeferred = true;
   return;
  }
+ const scheduleSpaceEl = $('scheduleSpace');
+ const activeScheduleEl = typeof document !== 'undefined' ? document.activeElement : null;
+ const scheduleActiveSelect = activeScheduleEl && String(activeScheduleEl.tagName || '').toUpperCase() === 'SELECT' && scheduleSpaceEl && typeof scheduleSpaceEl.contains === 'function' && scheduleSpaceEl.contains(activeScheduleEl) ? activeScheduleEl : null;
+ const scheduleSelectDeferState = globalThis.__scheduleSelectRenderDefer || (globalThis.__scheduleSelectRenderDefer = {});
+ if (scheduleActiveSelect && !scheduleSelectDeferState.flushing) {
+  scheduleRenderDeferred = true;
+  const deferTarget = scheduleSpaceEl || scheduleActiveSelect;
+  if (!scheduleSelectDeferState.bound && deferTarget && typeof deferTarget.addEventListener === 'function') {
+   const flushScheduleSelectDefer = ev => {
+    scheduleSelectDeferState.bound = false;
+    if (typeof deferTarget.removeEventListener === 'function') {
+     deferTarget.removeEventListener('change', flushScheduleSelectDefer);
+     deferTarget.removeEventListener('focusout', flushScheduleSelectDefer);
+    }
+    if (!scheduleRenderDeferred) return;
+    const run = () => {
+     if (!scheduleRenderDeferred) return;
+     scheduleRenderDeferred = false;
+     scheduleSelectDeferState.flushing = !ev || ev.type !== 'focusout';
+     try { if (scheduleOpen) renderScheduleView(); } finally { scheduleSelectDeferState.flushing = false; }
+    };
+    if (ev && ev.type === 'focusout' && typeof setTimeout === 'function') setTimeout(run, 0);
+    else run();
+   };
+   scheduleSelectDeferState.bound = true;
+   deferTarget.addEventListener('change', flushScheduleSelectDefer, { once: true });
+   deferTarget.addEventListener('focusout', flushScheduleSelectDefer, { once: true });
+  }
+  return;
+ }
  const st = getScheduleState();
  updateScheduleToolbarUi();
  if (typeof renderUnscheduledTimeblockTray === 'function') renderUnscheduledTimeblockTray();

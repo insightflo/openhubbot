@@ -27,6 +27,8 @@ HYBRID_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css"
 SHELL_BOARD_SCHEDULE_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "00-shell-board-schedule.html"
 CHAT_DRAWERS_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html"
 BOARD_ROUTING_JS_PATH = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
+SCHEDULE_AGENDA_INSPECTOR_JS_PATH = ROOT / "web" / "dashboard" / "js" / "85-schedule-agenda-inspector.js"
+SCHEDULE_SERIES_VOICE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "88-schedule-series-voice.js"
 UX_R3_R10_A_JS_PATH = ROOT / "web" / "dashboard" / "js" / "60-ux-r3-r10-a.js"
 MESSENGER_COMPOSER_JS_PATH = ROOT / "web" / "dashboard" / "js" / "37-messenger-composer.js"
 MESSENGER_CORE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js"
@@ -684,6 +686,354 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         self.assertIn("if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');", self.board_js)
         self.assertIn("if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);", self.board_js)
         self.assertIn(handler, self.html)
+
+
+class SseActiveControlRenderDeferTests(unittest.TestCase):
+    """SSE rerenders must neither close open selects nor clobber active controls."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+        cls.schedule_toolbar_js = SCHEDULE_AGENDA_INSPECTOR_JS_PATH.read_text(encoding="utf-8")
+        cls.schedule_view_js = SCHEDULE_SERIES_VOICE_JS_PATH.read_text(encoding="utf-8")
+
+    def test_board_render_defers_for_active_select_and_signatures_content(self) -> None:
+        for token in (
+            "let boardRenderDeferred = false;",
+            "function boardActiveControl()",
+            "if (!['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)) return null;",
+            "active.closest('.task-followup-form')",
+            "boardRenderDeferred = true;",
+            "bindBoardRenderDeferFlush();",
+            "target.addEventListener('change', flush, { once: true });",
+            "target.addEventListener('focusout', flush, { once: true });",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.board_js)
+        self.assertIn("let boardRenderDeferred = false;", self.html)
+        self.assertIn("function computeBoardContentSig(allTasks)", self.html)
+
+        render_fn = _extract_function(self.board_js, "renderBoard")
+        sig_pos = render_fn.index("const boardContentSig = computeBoardContentSig(allTasks);")
+        guard_pos = render_fn.index("if (boardActiveControl() && !boardRenderFlushInProgress && !skipBoardContentRebuild) {")
+        stamp_pos = render_fn.index("if (boardSpace) boardSpace.dataset.boardContentSig = boardContentSig;")
+        self.assertLess(sig_pos, guard_pos)
+        self.assertLess(guard_pos, stamp_pos)
+        for token in (
+            "if (!skipBoardContentRebuild) renderBoardListTable(visible, peerById, allTasks.length);",
+            "if (!skipBoardContentRebuild) renderBoardTimeline(visible, peerById, allTasks.length);",
+            "if (!skipBoardContentRebuild) renderBoardSwimlanes(visible, allTasks.length, createBoardCard);",
+            "if (skipBoardContentRebuild) continue;",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, render_fn)
+
+        list_table_fn = _extract_function(self.board_js, "renderBoardListTable")
+        self.assertNotIn("boardActiveControl", list_table_fn)
+        self.assertNotIn("computeBoardContentSig", list_table_fn)
+
+        task_sig_fn = _extract_function(self.board_js, "boardTaskContentSig")
+        for token in (
+            "boardSigText(src.id)",
+            "boardSigText(src.status)",
+            "boardSigText(src.priority)",
+            "boardSigText(src.updated_at)",
+            "boardSigText(src.title)",
+            "boardSigText(src.room_id)",
+            "Array.isArray(src.assignees)",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, task_sig_fn)
+        compute_sig_fn = _extract_function(self.board_js, "computeBoardContentSig")
+        for token in (
+            "boardViewMode",
+            "boardGroupBy",
+            "boardSortBy",
+            "boardDensity",
+            "boardSearchQuery",
+            "boardHighOnly",
+            "boardUnassignedOnly",
+            "boardHideDone",
+            "boardStatusFilter",
+            "boardAssigneeFilter",
+            "selectedTaskIds.size",
+            "selectedTaskIds.ids()",
+            "expandedTaskLogs",
+            "openFollowupTaskId",
+            "typeof lang !== 'undefined' ? lang : ''",
+            "botPeers",
+            "boardSigText(bot && bot.id)",
+            "online(bot)",
+            "peerLabel(bot)",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, compute_sig_fn)
+
+        helpers = "\n".join(
+            _extract_function(self.board_js, name)
+            for name in (
+                "boardTasks",
+                "boardActiveControl",
+                "clearBoardRenderDeferBinding",
+                "bindBoardRenderDeferFlush",
+                "boardSigText",
+                "boardTaskContentSig",
+                "computeBoardContentSig",
+                "renderBoard",
+            )
+        )
+        js_body = r'''
+var displayed = {tasks:[{id:1,status:'queued',priority:'high',updated_at:'2026-12-18T00:00:00Z',title:'Task',assignees:['bot-a'],room_id:'room'}]};
+var boardViewMode = 'list';
+var boardGroupBy = 'status';
+var boardListSort = {key:'updated',dir:'desc'};
+var boardDensity = 'comfortable';
+var boardSearchQuery = '';
+var boardHighOnly = false;
+var boardUnassignedOnly = false;
+var boardHideDone = false;
+var boardStatusFilter = '';
+var boardAssigneeFilter = '';
+var boardMobileStatus = 'review';
+var boardMobilePicked = false;
+var boardMultiFilterCriteria = {status:'all'};
+var collapsedSwimlanes = new Set();
+var selectedTaskIds = {_ids:[], size:0, prune() {}, ids() { return this._ids; }};
+var expandedTaskLogs = new Set();
+var openFollowupTaskId = null;
+var lang = 'ko';
+var boardRenderDeferred = false;
+var boardRenderDeferTarget = null;
+var boardRenderDeferHandler = null;
+var boardRenderFlushInProgress = false;
+function botPeers() { return [{id:'bot-a', alias:'Bot A', online:true}]; }
+function online() { return true; }
+function peerLabel(bot) { return bot.alias || bot.id; }
+class FakeBoardSpace {
+ constructor() { this.tagName = 'DIV'; this.dataset = {}; this.listeners = {}; }
+ contains(node) { return node === activeSelect || node === followupInput; }
+ addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+ removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(x => x !== fn); }
+ dispatch(type) { for (const fn of [...(this.listeners[type] || [])]) fn({type}); }
+}
+const activeSelect = {tagName:'SELECT', closest() { return null; }, matches() { return false; }, value:''};
+const followupInput = {tagName:'INPUT', closest(sel) { return sel === '.task-followup-form' ? {} : null; }, matches(sel) { return sel === '.task-followup-form input'; }, value:''};
+const boardSpace = new FakeBoardSpace();
+function $(id) { return id === 'boardSpace' ? boardSpace : null; }
+var document = {activeElement: activeSelect};
+''' + helpers + r'''
+renderBoard();
+const deferredAfterActiveSelect = boardRenderDeferred;
+const changeListeners = (boardSpace.listeners.change || []).length;
+const focusoutListeners = (boardSpace.listeners.focusout || []).length;
+const originalSig = computeBoardContentSig(displayed.tasks);
+const unchangedSig = computeBoardContentSig(displayed.tasks);
+displayed.tasks[0].status = 'in_progress';
+const changedTaskSig = computeBoardContentSig(displayed.tasks);
+displayed.tasks[0].status = 'queued';
+boardSearchQuery = 'alpha';
+const changedFilterSig = computeBoardContentSig(displayed.tasks);
+boardSearchQuery = '';
+let flushCalls = 0;
+renderBoard = function() { flushCalls += 1; };
+boardSpace.dispatch('change');
+const boardControlIsSelect = boardActiveControl() === activeSelect;
+document.activeElement = followupInput;
+const followupIgnored = boardActiveControl() === null;
+document.activeElement = null;
+const nullActiveSafe = boardActiveControl() === null;
+console.log(JSON.stringify({
+ deferredAfterActiveSelect,
+ changeListeners,
+ focusoutListeners,
+ originalSig,
+ unchangedSig,
+ changedTaskSig,
+ changedFilterSig,
+ flushCalls,
+ boardControlIsSelect,
+ followupIgnored,
+ nullActiveSafe,
+ deferredAfterFlush: boardRenderDeferred,
+ changeListenersAfterFlush: (boardSpace.listeners.change || []).length,
+}));
+'''
+        result = _run_node_json(js_body)
+        self.assertTrue(result["deferredAfterActiveSelect"])
+        self.assertEqual(result["changeListeners"], 1)
+        self.assertEqual(result["focusoutListeners"], 1)
+        self.assertEqual(result["unchangedSig"], result["originalSig"])
+        self.assertNotEqual(result["changedTaskSig"], result["originalSig"])
+        self.assertNotEqual(result["changedFilterSig"], result["originalSig"])
+        self.assertEqual(result["flushCalls"], 1)
+        self.assertTrue(result["boardControlIsSelect"])
+        self.assertTrue(result["followupIgnored"])
+        self.assertTrue(result["nullActiveSafe"])
+        self.assertFalse(result["deferredAfterFlush"])
+        self.assertEqual(result["changeListenersAfterFlush"], 0)
+
+    def test_schedule_toolbar_selects_use_opt_sig_and_active_select_guard(self) -> None:
+        for token in (
+            "function scheduleToolbarOptionSig(rows)",
+            "function bindScheduleToolbarOptionFlush(sel)",
+            "function syncScheduleToolbarSelectOptions(sel, rows, selectedValue)",
+            "document.activeElement === sel",
+            "sel.dataset.optSig !== optSig",
+            "sel.addEventListener('change', flush, { once: true });",
+            "sel.addEventListener('blur', flush, { once: true });",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, self.schedule_toolbar_js)
+        self.assertIn("function syncScheduleToolbarSelectOptions(sel, rows, selectedValue)", self.html)
+
+        sync_fn = _extract_function(self.schedule_toolbar_js, "syncScheduleToolbarSelectOptions")
+        sig_pos = sync_fn.index("const optSig = scheduleToolbarOptionSig(rows);")
+        active_pos = sync_fn.index("if (document.activeElement === sel")
+        replace_pos = sync_fn.index("sel.replaceChildren();")
+        self.assertLess(sig_pos, active_pos)
+        self.assertLess(active_pos, replace_pos)
+        self.assertIn("if (sel.dataset.optSig !== optSig) {", sync_fn)
+        self.assertIn("sel.value = selectedValue;", sync_fn)
+
+        update_fn = _extract_function(self.schedule_toolbar_js, "updateScheduleToolbarUi")
+        self.assertIn("syncScheduleToolbarSelectOptions(botSel, botRows, st.botFilter || '');", update_fn)
+        self.assertIn("syncScheduleToolbarSelectOptions(themeSel, themeRows, st.themeFilter);", update_fn)
+        self.assertNotIn("botSel.replaceChildren();", update_fn)
+        self.assertNotIn("themeSel.replaceChildren();", update_fn)
+
+        helpers = "\n".join(
+            _extract_function(self.schedule_toolbar_js, name)
+            for name in (
+                "scheduleToolbarOptionSig",
+                "bindScheduleToolbarOptionFlush",
+                "syncScheduleToolbarSelectOptions",
+            )
+        )
+        js_body = r'''
+var scheduleToolbarOptFlushInProgress = false;
+class FakeSelect {
+ constructor() { this.tagName = 'SELECT'; this.dataset = {}; this.children = []; this.listeners = {}; this.replaceCount = 0; this.value = ''; }
+ replaceChildren() { this.replaceCount += 1; this.children = []; }
+ appendChild(node) { this.children.push(node); }
+ addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+ removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(x => x !== fn); }
+ dispatch(type) { for (const fn of [...(this.listeners[type] || [])]) fn({type}); }
+}
+const sel = new FakeSelect();
+const rowsA = [['','All bots'],['bot-a','Bot A']];
+const rowsB = [['','All bots'],['bot-b','Bot B']];
+var document = {
+ activeElement: null,
+ createElement() { return {value:'', textContent:''}; },
+};
+function updateScheduleToolbarUi() {
+ syncScheduleToolbarSelectOptions(sel, rowsB, '');
+}
+''' + helpers + r'''
+syncScheduleToolbarSelectOptions(sel, rowsA, '');
+const initialReplaceCount = sel.replaceCount;
+const initialLabels = sel.children.map(x => x.textContent);
+syncScheduleToolbarSelectOptions(sel, rowsA, '');
+const unchangedReplaceCount = sel.replaceCount;
+document.activeElement = sel;
+syncScheduleToolbarSelectOptions(sel, rowsB, '');
+const activeReplaceCount = sel.replaceCount;
+const activeLabels = sel.children.map(x => x.textContent);
+const changeListeners = (sel.listeners.change || []).length;
+const blurListeners = (sel.listeners.blur || []).length;
+sel.dataset.optFlushBound = '1';
+sel.dispatch('change');
+console.log(JSON.stringify({
+ initialReplaceCount,
+ initialLabels,
+ unchangedReplaceCount,
+ activeReplaceCount,
+ activeLabels,
+ changeListeners,
+ blurListeners,
+ flushedReplaceCount: sel.replaceCount,
+ flushedLabels: sel.children.map(x => x.textContent),
+ flushedValue: sel.value,
+ changeListenersAfterFlush: (sel.listeners.change || []).length,
+}));
+'''
+        result = _run_node_json(js_body)
+        self.assertEqual(result["initialReplaceCount"], 1)
+        self.assertEqual(result["initialLabels"], ["All bots", "Bot A"])
+        self.assertEqual(result["unchangedReplaceCount"], 1)
+        self.assertEqual(result["activeReplaceCount"], 1)
+        self.assertEqual(result["activeLabels"], ["All bots", "Bot A"])
+        self.assertEqual(result["changeListeners"], 1)
+        self.assertEqual(result["blurListeners"], 1)
+        self.assertEqual(result["flushedReplaceCount"], 2)
+        self.assertEqual(result["flushedLabels"], ["All bots", "Bot B"])
+        self.assertEqual(result["flushedValue"], "")
+        self.assertEqual(result["changeListenersAfterFlush"], 0)
+
+    def test_schedule_view_defers_while_select_inside_schedule_space_is_active(self) -> None:
+        render_fn = _extract_function(self.schedule_view_js, "renderScheduleView")
+        gesture_pos = render_fn.index("if (typeof schedulePointerGesture !== 'undefined' && schedulePointerGesture) {")
+        select_pos = render_fn.index("if (scheduleActiveSelect && !scheduleSelectDeferState.flushing) {")
+        update_pos = render_fn.index("updateScheduleToolbarUi();")
+        self.assertLess(gesture_pos, select_pos)
+        self.assertLess(select_pos, update_pos)
+        for token in (
+            "String(activeScheduleEl.tagName || '').toUpperCase() === 'SELECT'",
+            "scheduleSpaceEl.contains(activeScheduleEl)",
+            "globalThis.__scheduleSelectRenderDefer",
+            "scheduleRenderDeferred = true;",
+            "deferTarget.addEventListener('change', flushScheduleSelectDefer, { once: true });",
+            "deferTarget.addEventListener('focusout', flushScheduleSelectDefer, { once: true });",
+            "if (scheduleOpen) renderScheduleView();",
+        ):
+            with self.subTest(token=token):
+                self.assertIn(token, render_fn)
+        self.assertIn("globalThis.__scheduleSelectRenderDefer", self.html)
+
+        js_body = r'''
+var schedulePointerGesture = null;
+var scheduleRenderDeferred = false;
+var scheduleOpen = true;
+class FakeScheduleSpace {
+ constructor() { this.listeners = {}; }
+ contains(node) { return node === activeSelect; }
+ addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
+ removeEventListener(type, fn) { this.listeners[type] = (this.listeners[type] || []).filter(x => x !== fn); }
+ dispatch(type) { for (const fn of [...(this.listeners[type] || [])]) fn({type}); }
+}
+const activeSelect = {tagName:'SELECT'};
+const scheduleSpace = new FakeScheduleSpace();
+function $(id) { return id === 'scheduleSpace' ? scheduleSpace : null; }
+var document = {activeElement: activeSelect};
+''' + _extract_function(self.schedule_view_js, "renderScheduleView") + r'''
+renderScheduleView();
+const deferredAfterActiveSelect = scheduleRenderDeferred;
+const changeListeners = (scheduleSpace.listeners.change || []).length;
+const focusoutListeners = (scheduleSpace.listeners.focusout || []).length;
+let flushCalls = 0;
+renderScheduleView = function() { flushCalls += 1; };
+scheduleSpace.dispatch('change');
+console.log(JSON.stringify({
+ deferredAfterActiveSelect,
+ changeListeners,
+ focusoutListeners,
+ flushCalls,
+ deferredAfterFlush: scheduleRenderDeferred,
+ changeListenersAfterFlush: (scheduleSpace.listeners.change || []).length,
+ focusoutListenersAfterFlush: (scheduleSpace.listeners.focusout || []).length,
+ centralFlushCleared: !(globalThis.__scheduleSelectRenderDefer && globalThis.__scheduleSelectRenderDefer.flushing),
+}));
+'''
+        result = _run_node_json(js_body)
+        self.assertTrue(result["deferredAfterActiveSelect"])
+        self.assertEqual(result["changeListeners"], 1)
+        self.assertEqual(result["focusoutListeners"], 1)
+        self.assertEqual(result["flushCalls"], 1)
+        self.assertFalse(result["deferredAfterFlush"])
+        self.assertEqual(result["changeListenersAfterFlush"], 0)
+        self.assertEqual(result["focusoutListenersAfterFlush"], 0)
+        self.assertTrue(result["centralFlushCleared"])
 
 
 class ComposerTargetBarPopoverTests(unittest.TestCase):

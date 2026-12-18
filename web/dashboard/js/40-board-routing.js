@@ -473,6 +473,10 @@ let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
 const expandedTaskLogs = new Set();
 let openFollowupTaskId = null;
+let boardRenderDeferred = false;
+let boardRenderDeferTarget = null;
+let boardRenderDeferHandler = null;
+let boardRenderFlushInProgress = false;
 const BOARD_STATUSES = [
  {id:'queued', icon:'⏳', kubIcon:'clock', ko:'대기', en:'Queued', bodyId:'colBodyQueued', cntId:'colCntQueued'},
  {id:'in_progress', icon:'⚡', kubIcon:'bolt', ko:'진행 중', en:'In Progress', bodyId:'colBodyProgress', cntId:'colCntProgress'},
@@ -481,6 +485,74 @@ const BOARD_STATUSES = [
 ];
 function boardTasks() {
  return displayed && Array.isArray(displayed.tasks) ? displayed.tasks : [];
+}
+function boardActiveControl() {
+ const active = typeof document !== 'undefined' ? document.activeElement : null;
+ const space = typeof $ === 'function' ? $('boardSpace') : null;
+ const tag = active && active.tagName ? String(active.tagName).toUpperCase() : '';
+ if (!active || !space || typeof space.contains !== 'function' || !space.contains(active)) return null;
+ if (!['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)) return null;
+ if (tag === 'INPUT' && typeof active.closest === 'function' && active.closest('.task-followup-form')) return null;
+ return active;
+}
+function clearBoardRenderDeferBinding() {
+ const target = boardRenderDeferTarget, handler = boardRenderDeferHandler;
+ if (target && handler && typeof target.removeEventListener === 'function') {
+  target.removeEventListener('change', handler);
+  target.removeEventListener('focusout', handler);
+ }
+ boardRenderDeferTarget = null;
+ boardRenderDeferHandler = null;
+}
+function bindBoardRenderDeferFlush() {
+ const target = $('boardSpace') || boardActiveControl();
+ if (!target || typeof target.addEventListener !== 'function' || boardRenderDeferTarget === target) return;
+ clearBoardRenderDeferBinding();
+ const flush = ev => {
+  clearBoardRenderDeferBinding();
+  if (!boardRenderDeferred) return;
+  const run = () => {
+   if (!boardRenderDeferred) return;
+   boardRenderDeferred = false;
+   boardRenderFlushInProgress = !ev || ev.type !== 'focusout';
+   try { renderBoard(); } finally { boardRenderFlushInProgress = false; }
+  };
+  if (ev && ev.type === 'focusout' && typeof setTimeout === 'function') setTimeout(run, 0);
+  else run();
+ };
+ boardRenderDeferTarget = target;
+ boardRenderDeferHandler = flush;
+ target.addEventListener('change', flush, { once: true });
+ target.addEventListener('focusout', flush, { once: true });
+}
+function boardSigText(value) { return value == null ? '' : String(value); }
+function boardTaskContentSig(tk) {
+ const src = tk && typeof tk === 'object' ? tk : {};
+ return [
+  boardSigText(src.id), boardSigText(src.status), boardSigText(src.priority), boardSigText(src.updated_at), boardSigText(src.title),
+  (Array.isArray(src.assignees) ? src.assignees : []).map(boardSigText).join(','), boardSigText(src.room_id),
+  boardSigText(src.latest_update), boardSigText(src.description),
+  (Array.isArray(src.responded) ? src.responded : []).map(boardSigText).join(','),
+  (Array.isArray(src.updates) ? src.updates : []).map(u => [u && u.kind, u && u.at, u && u.text].map(boardSigText).join(':')).join(',')
+ ].join(':');
+}
+function computeBoardContentSig(allTasks) {
+ const boardSortBy = boardListSort.key + '.' + boardListSort.dir;
+ const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? Object.keys(boardMultiFilterCriteria).sort().map(k => k + '=' + boardMultiFilterCriteria[k]).join(',') : '';
+ const lanes = typeof collapsedSwimlanes !== 'undefined' && collapsedSwimlanes ? [...collapsedSwimlanes].sort().join(',') : '';
+ const bots = (typeof botPeers === 'function' ? botPeers() : []).map(bot => [
+  boardSigText(bot && bot.id), typeof online === 'function' && online(bot) ? '1' : '0',
+  typeof peerLabel === 'function' ? peerLabel(bot) : boardSigText(bot && (bot.alias || bot.name || bot.id)),
+  boardSigText(bot && bot.activity), boardSigText(bot && bot.activity_detail), boardSigText(bot && bot.activity_updated_at)
+ ].join(':')).join(',');
+ return [
+  (Array.isArray(allTasks) ? allTasks : []).map(boardTaskContentSig).join('|'),
+  boardViewMode, typeof boardGroupBy !== 'undefined' ? boardGroupBy : 'status', boardSortBy, boardDensity,
+  boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
+  boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
+  String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots
+ ].join('|');
 }
 function setBoardViewMode(mode) {
  boardViewMode = normalizeBoardViewMode(mode);
@@ -1110,6 +1182,15 @@ function renderBoard() {
   : null;
  const allTasks = boardTasks();
  selectedTaskIds.prune(allTasks.map(x => x.id));
+ const boardContentSig = computeBoardContentSig(allTasks);
+ const boardSpace = $('boardSpace');
+ const skipBoardContentRebuild = Boolean(boardSpace && boardSpace.dataset.boardContentSig === boardContentSig);
+ if (boardActiveControl() && !boardRenderFlushInProgress && !skipBoardContentRebuild) {
+  boardRenderDeferred = true;
+  bindBoardRenderDeferFlush();
+  return;
+ }
+ if (boardSpace) boardSpace.dataset.boardContentSig = boardContentSig;
  const autoCb = $('boardAutoToggle');
  if (autoCb && displayed) autoCb.checked = displayed.auto_task_enabled === true;
 
@@ -1234,14 +1315,14 @@ function renderBoard() {
 
  const peerById = new Map(peers().map(p => [p.id, p]));
  if (isListMode) {
-  renderBoardListTable(visible, peerById, allTasks.length);
+  if (!skipBoardContentRebuild) renderBoardListTable(visible, peerById, allTasks.length);
   renderBoardBulkBar();
   renderTaskInspectorIfOpen();
   if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
   return;
  }
  if (isTimelineMode && typeof renderBoardTimeline === 'function') {
-  renderBoardTimeline(visible, peerById, allTasks.length);
+  if (!skipBoardContentRebuild) renderBoardTimeline(visible, peerById, allTasks.length);
   renderBoardBulkBar();
   renderTaskInspectorIfOpen();
   if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
@@ -1557,7 +1638,7 @@ function renderBoard() {
  };
 
  if (isSwimlaneMode && typeof renderBoardSwimlanes === 'function') {
-  renderBoardSwimlanes(visible, allTasks.length, createBoardCard);
+  if (!skipBoardContentRebuild) renderBoardSwimlanes(visible, allTasks.length, createBoardCard);
   if (focusedFollowup && focusedFollowup.taskId && $('boardSwimlanes')) {
    const restoreInp = $('boardSwimlanes').querySelector('.task-card[data-task-id="' + focusedFollowup.taskId + '"] .task-followup-form input');
    if (restoreInp) { restoreInp.focus(); restoreInp.setSelectionRange(restoreInp.value.length, restoreInp.value.length); }
@@ -1575,6 +1656,7 @@ function renderBoard() {
   const list = grouped[st.id];
   if (cntEl) cntEl.textContent = String(list.length);
   if (!bodyEl) continue;
+  if (skipBoardContentRebuild) continue;
   bodyEl.replaceChildren();
   if (!list.length) {
    const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter);
