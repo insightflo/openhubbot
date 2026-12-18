@@ -30,6 +30,19 @@ BotSlimeState resolveBotSlimeState({
   return BotSlimeState.online;
 }
 
+String? hubbotCharacterOverride(String? avatarId) {
+  final clean = (avatarId ?? '').trim();
+  if (clean.isEmpty) return null;
+  final lower = clean.toLowerCase();
+  if (lower == 'hubbot' || lower == 'spark') return null;
+  return clean;
+}
+
+String? hubbotColorOverride(String? avatarColor) {
+  final clean = (avatarColor ?? '').trim();
+  return clean.isEmpty ? null : clean;
+}
+
 /// Canonical minimalist charcoal eye expression styles for the 14 slimes.
 enum SlimeEyeStyle {
   scribble,

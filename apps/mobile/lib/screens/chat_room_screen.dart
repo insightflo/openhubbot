@@ -2313,12 +2313,9 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
             if (isHubBot) ...[
               BotAvatarWidget(
                 key: const ValueKey('chat-appbar-hubbot-avatar'),
-                characterOverride: (hubbot?.avatarId.trim().isNotEmpty ?? false)
-                    ? hubbot!.avatarId.trim()
-                    : 'spark',
-                colorOverride: (hubbot?.avatarColor.trim().isNotEmpty ?? false)
-                    ? hubbot!.avatarColor.trim()
-                    : 'teal',
+                peerId: 'hubbot',
+                characterOverride: hubbotCharacterOverride(hubbot?.avatarId),
+                colorOverride: hubbotColorOverride(hubbot?.avatarColor),
                 // H2: 28dp avatar on phones so the title keeps more room.
                 size: isNarrow ? 28 : 32,
                 isOffline: hubbot?.online == false,

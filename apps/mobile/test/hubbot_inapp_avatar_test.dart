@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import 'package:peers_bridge_mobile/models/hub_models.dart';
 import 'package:peers_bridge_mobile/screens/chat_room_screen.dart';
+import 'package:peers_bridge_mobile/screens/chats_tab.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
@@ -29,6 +30,26 @@ Image? _findImageWithin(Finder avatarFinder, WidgetTester tester) {
       .evaluate();
   if (images.isEmpty) return null;
   return images.first.widget as Image;
+}
+
+Future<HubController> _createFakeHubController(
+  _FakeHub fake, {
+  required String name,
+}) async {
+  SharedPreferences.setMockInitialValues({});
+  final controller = HubController(
+    enableNotifications: false,
+    reconnectDelays: const [Duration(milliseconds: 20)],
+    maxReconnectAttempts: 1,
+    clientFactory: fake.buildClient,
+  );
+  await controller.init();
+  await controller.addAndActivateHub(
+    name: name,
+    url: 'https://hub.example.test',
+    token: 'tok',
+  );
+  return controller;
 }
 
 void main() {
@@ -114,6 +135,48 @@ void main() {
     );
   });
 
+  group('ChatsTab HubBot avatar', () {
+    for (final avatarId in ['spark', 'SpArK']) {
+      testWidgets(
+        'chats-hubbot-avatar renders Concept A for default avatar_id $avatarId',
+        (tester) async {
+          final fake = _FakeHub(hubbotAvatarId: avatarId);
+          final controller = await _createFakeHubController(
+            fake,
+            name: 'Chats avatar hub $avatarId',
+          );
+          addTearDown(() async {
+            controller.dispose();
+            await fake.dispose();
+          });
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              home: Scaffold(body: ChatsTab(controller: controller)),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 80));
+
+          final avatarFinder = find.byKey(
+            const ValueKey('chats-hubbot-avatar'),
+          );
+          expect(avatarFinder, findsOneWidget);
+          final avatar = tester.widget<BotAvatarWidget>(avatarFinder);
+          expect(avatar.peerId, 'hubbot');
+          expect(avatar.characterOverride, isNull);
+
+          final image = _findImageWithin(avatarFinder, tester);
+          expect(image, isNotNull);
+          expect(image!.image, isA<AssetImage>());
+          expect((image.image as AssetImage).assetName, _kHubBotConceptAAsset);
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
+  });
+
   group('ChatRoomScreen HubBot timeline avatar', () {
     testWidgets(
       'HubBot message renders the Concept A BotAvatarWidget, not the 허브 monogram',
@@ -179,6 +242,9 @@ void main() {
 // ---------------------------------------------------------------------------
 
 class _FakeHub {
+  _FakeHub({this.hubbotAvatarId = 'spark'});
+
+  final String hubbotAvatarId;
   final List<StreamController<List<int>>> _sse = [];
 
   http.StreamedResponse _json(Object data, [int status = 200]) {
@@ -228,7 +294,7 @@ class _FakeHub {
             'auth_type': 'subscription',
             'model': 'gpt-5.2',
             'configured': true,
-            'avatar_id': 'spark',
+            'avatar_id': hubbotAvatarId,
             'avatar_color': 'teal',
           },
         });

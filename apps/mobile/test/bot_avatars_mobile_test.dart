@@ -355,6 +355,42 @@ void main() {
       expect(kBotAvatarColorIds.contains(r1.color), isTrue);
     });
 
+    test('hubbotCharacterOverride collapses default ids case-insensitively and preserves custom ids', () {
+      for (final avatarId in <String?>[
+        null,
+        '',
+        '   ',
+        'hubbot',
+        'HubBot',
+        ' HUBBOT ',
+        'spark',
+        'Spark',
+        ' SPARK ',
+      ]) {
+        expect(
+          hubbotCharacterOverride(avatarId),
+          isNull,
+          reason: 'avatarId=$avatarId',
+        );
+      }
+
+      expect(hubbotCharacterOverride('muse'), 'muse');
+      expect(hubbotCharacterOverride(' CustomBot '), 'CustomBot');
+    });
+
+    test('hubbotColorOverride drops blank values and preserves explicit colors', () {
+      for (final avatarColor in <String?>[null, '', '   ']) {
+        expect(
+          hubbotColorOverride(avatarColor),
+          isNull,
+          reason: 'avatarColor=$avatarColor',
+        );
+      }
+
+      expect(hubbotColorOverride('coral'), 'coral');
+      expect(hubbotColorOverride(' Ocean '), 'Ocean');
+    });
+
     test('DemoHubApiClient supports updatePeerAvatar cleanly', () async {
       final demo = DemoHubApiClient(korean: true);
       addTearDown(demo.close);

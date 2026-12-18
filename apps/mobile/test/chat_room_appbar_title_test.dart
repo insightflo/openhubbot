@@ -12,11 +12,14 @@ import 'package:peers_bridge_mobile/screens/chat_room_screen.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
+import 'package:peers_bridge_mobile/widgets/bot_avatar.dart';
 
 /// H2 fake hub: one group room, one direct bot room and one task topic room
 /// whose names mirror the real phone-viewport repro cases.
 class _AppBarTitleFakeHub {
-  _AppBarTitleFakeHub();
+  _AppBarTitleFakeHub({this.hubbotAvatarId = 'spark'});
+
+  final String hubbotAvatarId;
 
   final List<StreamController<List<int>>> _sse = [];
 
@@ -173,7 +176,7 @@ class _AppBarTitleFakeHub {
             'configured': true,
             'confirm_before_action': true,
             'auto_welcome': true,
-            'avatar_id': 'spark',
+            'avatar_id': hubbotAvatarId,
             'avatar_color': 'teal',
             'proactive_watchdog': true,
             'stall_threshold_minutes': 25,
@@ -297,6 +300,14 @@ Future<void> _pushChatRoom(
 Future<void> _unmountRoom(WidgetTester tester) async {
   await tester.pumpWidget(const SizedBox.shrink());
   await tester.pump();
+}
+
+Image? _findImageWithin(Finder avatarFinder, WidgetTester tester) {
+  final images = find
+      .descendant(of: avatarFinder, matching: find.byType(Image))
+      .evaluate();
+  if (images.isEmpty) return null;
+  return images.first.widget as Image;
 }
 
 void main() {
@@ -494,6 +505,49 @@ void main() {
         );
       },
     );
+
+    for (final avatarId in ['spark', 'SpArK']) {
+      testWidgets(
+        'chat-appbar-hubbot-avatar renders Concept A for default avatar_id $avatarId',
+        (tester) async {
+          tester.view.physicalSize = const Size(360, 640);
+          tester.view.devicePixelRatio = 1.0;
+          addTearDown(tester.view.reset);
+
+          final fake = _AppBarTitleFakeHub(hubbotAvatarId: avatarId);
+          final controller = await _createController(fake);
+          addTearDown(() async {
+            controller.dispose();
+            await fake.dispose();
+          });
+
+          await _pushChatRoom(
+            tester,
+            controller: controller,
+            roomId: 'direct:hubbot',
+            theme: buildLightTheme(),
+            textScale: 1.0,
+          );
+
+          final avatarFinder = find.byKey(
+            const ValueKey('chat-appbar-hubbot-avatar'),
+          );
+          expect(avatarFinder, findsOneWidget);
+          final avatar = tester.widget<BotAvatarWidget>(avatarFinder);
+          expect(avatar.peerId, 'hubbot');
+          expect(avatar.characterOverride, isNull);
+
+          final image = _findImageWithin(avatarFinder, tester);
+          expect(image, isNotNull);
+          expect(image!.image, isA<AssetImage>());
+          expect(
+            (image.image as AssetImage).assetName,
+            'assets/images/hubbot_avatar_a.png',
+          );
+          expect(tester.takeException(), isNull);
+        },
+      );
+    }
 
     testWidgets(
       'HubBot room overflow menu renders exactly one Zen menu item at 360x640 @1.3x (no narrow-branch duplicate)',
