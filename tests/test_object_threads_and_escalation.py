@@ -368,6 +368,7 @@ class ObjectThreadApiTests(ObjectThreadLiveTestCase):
             expected=201,
         )
         unassigned_task = unassigned_task_payload["task"]
+        self.assertEqual(unassigned_task["assignees"], ["hubbot"])
         self.req("POST", "/api/rooms/object-thread", {"kind": "task", "id": unassigned_task["id"]}, expected=400)
 
         _, rooms = self.req("GET", "/api/rooms", expected=200)

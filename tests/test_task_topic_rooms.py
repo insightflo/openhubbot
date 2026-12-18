@@ -227,7 +227,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
     def test_post_task_room_endpoint_creates_room_and_validates_assignees(self) -> None:
         bot_id = self._register_bot("RoomEndpointBot", pid=3103)
 
-        # 1. Task with 0 assignees -> 400 with clear message
+        # 1. Task owned by the default hubbot coordinator -> /room stays a 400
         status, empty_created = self._req(
             "POST",
             "/api/tasks",
@@ -235,6 +235,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         empty_tid = empty_created["task"]["id"]
+        self.assertEqual(empty_created["task"]["assignees"], ["hubbot"])
         self.assertIsNone(empty_created["task"]["room_id"])
 
         status, err = self._req("POST", f"/api/tasks/{empty_tid}/room")
@@ -491,6 +492,7 @@ class TaskTopicRoomsTests(unittest.TestCase):
         )
         self.assertEqual(status, 201)
         tid2 = unassigned["task"]["id"]
+        self.assertEqual(unassigned["task"]["assignees"], ["hubbot"])
         self.assertIsNone(unassigned["task"]["room_id"])
         self.assertIsNone(next((r for r in self._list_rooms() if r["id"] == f"task:{tid2}"), None))
 
