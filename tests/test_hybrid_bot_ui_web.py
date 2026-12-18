@@ -19,16 +19,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from tests.test_bot_schedules_web import _contrast, _parse_hex, _parse_root_vars
+from tests.test_saved_views_and_palette import _FAKE_DOM_JS
+
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboard.html"
 TEMPLATE_PATH = ROOT / "web" / "dashboard" / "index.template.html"
 RAIL_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "34-messenger-live-bots-rail.js"
 HYBRID_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css"
+UX_R1_R10_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "20-ux-r1-r10.css"
 SHELL_BOARD_SCHEDULE_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "00-shell-board-schedule.html"
 CHAT_DRAWERS_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html"
 BOARD_ROUTING_JS_PATH = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
 SCHEDULE_AGENDA_INSPECTOR_JS_PATH = ROOT / "web" / "dashboard" / "js" / "85-schedule-agenda-inspector.js"
 SCHEDULE_SERIES_VOICE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "88-schedule-series-voice.js"
+SCHEDULE_SERIES_JS_PATH = ROOT / "web" / "dashboard" / "js" / "88-schedule-series-voice.js"
 UX_R3_R10_A_JS_PATH = ROOT / "web" / "dashboard" / "js" / "60-ux-r3-r10-a.js"
 MESSENGER_COMPOSER_JS_PATH = ROOT / "web" / "dashboard" / "js" / "37-messenger-composer.js"
 MESSENGER_CORE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js"
@@ -653,6 +658,8 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
         cls.markup = SHELL_BOARD_SCHEDULE_MARKUP_PATH.read_text(encoding="utf-8")
         cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+        cls.schedule_js = SCHEDULE_SERIES_JS_PATH.read_text(encoding="utf-8")
+        cls.table_css = UX_R1_R10_CSS_PATH.read_text(encoding="utf-8")
         cls.ux_js = UX_R3_R10_A_JS_PATH.read_text(encoding="utf-8")
 
     def test_top_bar_duplicate_controls_hidden_without_removing_dom_contracts(self) -> None:
@@ -686,6 +693,408 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         self.assertIn("if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');", self.board_js)
         self.assertIn("if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);", self.board_js)
         self.assertIn(handler, self.html)
+
+    def test_schedule_space_has_matching_board_list_schedule_switcher(self) -> None:
+        match = re.search(r'<div id="schedBoardViewSwitcher"[\s\S]*?</div>\s*<div class="schedule-date-nav"', self.markup)
+        self.assertIsNotNone(match, "missing #schedBoardViewSwitcher in the schedule header")
+        assert match is not None
+        block = match.group(0)
+        self.assertIn('class="board-view-switch kub-tabset"', block)
+        positions = []
+        for button_id, target, label, pressed in (
+            ("schedNavBoardBtn", "board", "보드", "false"),
+            ("schedNavListBtn", "list", "리스트", "false"),
+            ("schedNavScheduleBtn", "schedule", "일정", "true"),
+        ):
+            with self.subTest(button_id=button_id):
+                self.assertIn(f'id="{button_id}"', block)
+                self.assertIn(f'data-sched-nav="{target}"', block)
+                self.assertIn(f'aria-pressed="{pressed}"', block)
+                self.assertIn(f'<span class="kub-lbl">{label}</span>', block)
+                positions.append(block.index(f'id="{button_id}"'))
+        self.assertEqual(positions, sorted(positions))
+
+    def test_schedule_switcher_click_sequence_reuses_board_mode_owner(self) -> None:
+        wire_fn = _extract_function(self.schedule_js, "wireScheduleDashboard")
+        self.assertIn("#schedBoardViewSwitcher [data-sched-nav]", wire_fn)
+        self.assertIn("navTarget !== 'board' && navTarget !== 'list'", wire_fn)
+        close_idx = wire_fn.index("setScheduleMode(false);")
+        open_idx = wire_fn.index("setBoardMode(true);", close_idx)
+        view_idx = wire_fn.index("setBoardViewMode(navTarget);", open_idx)
+        self.assertLess(close_idx, open_idx)
+        self.assertLess(open_idx, view_idx)
+        self.assertIn("if (!scheduleOpen) setScheduleMode(true);", wire_fn)
+
+    def test_agenda_card_button_hidden_by_css_without_breaking_route_or_dom_contract(self) -> None:
+        self.assertIn("#schedViewAgendaBtn{display:none!important}", self.css)
+        self.assertIn(".schedule-view-toggle{grid-template-columns:repeat(2,minmax(0,1fr))}", self.css)
+        self.assertIn('id="schedViewAgendaBtn" class="sched-view-btn" data-sched-view="agenda" aria-pressed="false"', self.markup)
+        self.assertIn("st.viewMode = 'agenda';", self.schedule_js)
+        self.assertIn("schedViewAgendaBtn", self.schedule_js)
+
+    def test_board_list_renderer_uses_one_click_status_pills_not_select_dropdown(self) -> None:
+        render_fn = _extract_function(self.board_js, "renderBoardListTable")
+        self.assertNotIn("document.createElement('select')", render_fn)
+        self.assertNotIn("document.createElement('option')", render_fn)
+        self.assertNotIn("board-list-status-sel", render_fn)
+        self.assertIn("board-list-status-pills", render_fn)
+        self.assertIn("bl-st-pill", render_fn)
+        self.assertIn("pill.type = 'button';", render_fn)
+        self.assertIn("pill.setAttribute('aria-pressed', String(isCurrent));", render_fn)
+        self.assertIn("void moveTaskStatus(tk.id, st.id);", render_fn)
+        self.assertIn("typeof moveTaskStatus === 'function'", render_fn)
+        for short_label in ("대기", "진행", "검토", "완료"):
+            with self.subTest(short_label=short_label):
+                self.assertIn(short_label, render_fn)
+        self.assertIn("board-list-title-text", render_fn)
+        self.assertIn("board-list-meta", render_fn)
+        self.assertIn("typeof getTaskScheduleIndexState === 'function'", render_fn)
+        self.assertIn("typeof relative === 'function'", render_fn)
+
+    def test_board_list_hairline_css_and_semantic_pill_contract(self) -> None:
+        table_rule = re.search(r"\.board-list-table\{([^}]+)\}", self.table_css)
+        self.assertIsNotNone(table_rule)
+        assert table_rule is not None
+        table_body = table_rule.group(1)
+        self.assertIn("border-collapse:collapse", table_body)
+        self.assertIn("border-top:1px solid var(--border-subtle)", table_body)
+        self.assertIn("border-bottom:1px solid var(--border-subtle)", table_body)
+        self.assertNotIn("border:1px solid var(--border)", table_body)
+        self.assertIn(".board-list-table tbody tr:hover{background:var(--kub-pop-item-hover)}", self.table_css)
+        self.assertIn(".board-list-title-text{", self.table_css)
+        self.assertIn(".board-list-meta{", self.table_css)
+        self.assertIn("font-variant-numeric:tabular-nums", self.table_css)
+        self.assertIn(".board-list-status-pills{", self.table_css)
+        self.assertIn(".bl-st-pill{", self.table_css)
+        self.assertNotIn(".board-list-status-sel", self.table_css)
+
+        sched_start = self.html.index(":root{\n --sched-accent:")
+        sched_css = self.html[sched_start:self.html.index("</style>", sched_start)]
+        dark_match = re.search(r":root\{([^}]+)\}", sched_css)
+        light_match = re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css)
+        self.assertIsNotNone(dark_match)
+        self.assertIsNotNone(light_match)
+        assert dark_match is not None and light_match is not None
+        theme_vars = {
+            "dark": _parse_root_vars(dark_match.group(1)),
+            "light": _parse_root_vars(light_match.group(1)),
+        }
+        for status, token in (
+            ("queued", "hold"),
+            ("in_progress", "pending"),
+            ("review", "deferred"),
+            ("done", "done"),
+        ):
+            selector = f'.bl-st-pill.is-active[data-status="{status}"]'
+            rule = re.search(re.escape(selector) + r"\{([^}]+)\}", self.table_css)
+            self.assertIsNotNone(rule, f"missing semantic active rule for {status}")
+            assert rule is not None
+            body = rule.group(1)
+            self.assertIn(f"background:var(--sched-status-{token}-bg)", body)
+            self.assertIn(f"border-color:var(--sched-status-{token}-border)", body)
+            self.assertIn(f"color:var(--sched-status-{token}-ink)", body)
+            for theme, vars_map in theme_vars.items():
+                ratio = _contrast(
+                    _parse_hex(vars_map[f"--sched-status-{token}-ink"]),
+                    _parse_hex(vars_map[f"--sched-status-{token}-bg"]),
+                )
+                self.assertGreaterEqual(ratio, 4.5, f"{theme} {status} pill contrast {ratio:.2f}:1 < 4.5:1")
+
+    def test_board_list_status_pills_render_and_click_in_standalone_node_harness(self) -> None:
+        render_fn = _extract_function(self.board_js, "renderBoardListTable")
+        prelude = _FAKE_DOM_JS + r'''
+const document = new FakeDocument();
+function t(ko, en) { return String(ko); }
+function text(v) { return String(v == null ? '' : v); }
+function el(tag, className, content) { const node = document.createElement(tag); if (className) node.className = className; if (content != null) node.textContent = text(content); return node; }
+const $ = id => document.getElementById(id);
+function sortBoardTasks(tasks) { return Array.isArray(tasks) ? tasks.slice() : []; }
+function persistBoardListSort() {}
+function writeWorkspaceRouteHash() {}
+function renderBoard() {}
+function renderBoardBulkBar() {}
+function resetBoardFilters() {}
+function peerActivity() { return { state: 'idle' }; }
+function colorForEndpoint() { return '#000000'; }
+function displayName(id) { return String(id || ''); }
+function createKubaiIcon() { return document.createElement('span'); }
+function roomConfig(id) { return { id, name: '알파 봇' }; }
+const selectedTaskIds = { has() { return false; }, selectAll() {}, setSelected() {} };
+const boardListSort = { key: 'updated', dir: 'desc' };
+const BOARD_STATUSES = [
+ { id: 'queued', ko: '대기', en: 'Queued' },
+ { id: 'in_progress', ko: '진행 중', en: 'In Progress' },
+ { id: 'review', ko: '확인 필요', en: 'Review' },
+ { id: 'done', ko: '완료', en: 'Done' },
+];
+const boardAssigneeFilter = '';
+const boardSearchQuery = '';
+const boardHighOnly = false;
+const boardUnassignedOnly = false;
+const boardHideDone = false;
+const boardStatusFilter = '';
+const moveCalls = [];
+function moveTaskStatus(taskId, status) { moveCalls.push({ id: taskId, status }); }
+const table = document.addElement('boardListTable', 'table');
+'''
+        scenario = r'''
+const tasks = [{
+ id: 7,
+ title: '테스트 업무',
+ status: 'queued',
+ priority: 'normal',
+ assignees: [],
+ room_id: 'direct:alpha-bot',
+ created_at: '2026-01-01T00:00:00Z',
+ updated_at: '2026-01-02T00:00:00Z',
+}];
+renderBoardListTable(tasks, new Map(), 1);
+const strips = $('boardListTable').querySelectorAll('.board-list-status-pills');
+const pills = $('boardListTable').querySelectorAll('.bl-st-pill');
+const out = {
+ selectCount: $('boardListTable').querySelectorAll('select').length,
+ optionCount: $('boardListTable').querySelectorAll('option').length,
+ stripCount: strips.length,
+ groupRole: strips[0] ? strips[0].getAttribute('role') : null,
+ pillCount: pills.length,
+ labels: pills.map(x => x.textContent),
+ types: pills.map(x => x.type),
+ statuses: pills.map(x => x.dataset.status),
+ pressed: pills.map(x => x.getAttribute('aria-pressed')),
+ activeStatuses: pills.filter(x => x.classList.contains('is-active')).map(x => x.dataset.status),
+ titleText: ($('boardListTable').querySelector('.board-list-title-text') || {}).textContent || '',
+ metaText: ($('boardListTable').querySelector('.board-list-meta') || {}).textContent || '',
+ moveCalls: [],
+};
+pills[1].click();
+out.moveCalls = moveCalls;
+console.log(JSON.stringify(out));
+'''
+        result = _run_node_json(prelude + "\n" + render_fn + "\n" + scenario)
+        self.assertEqual(result["selectCount"], 0)
+        self.assertEqual(result["optionCount"], 0)
+        self.assertEqual(result["stripCount"], 1)
+        self.assertEqual(result["groupRole"], "group")
+        self.assertEqual(result["pillCount"], 4)
+        self.assertEqual(result["labels"], ["대기", "진행", "검토", "완료"])
+        self.assertEqual(result["types"], ["button", "button", "button", "button"])
+        self.assertEqual(result["statuses"], ["queued", "in_progress", "review", "done"])
+        self.assertEqual(result["pressed"], ["true", "false", "false", "false"])
+        self.assertEqual(result["activeStatuses"], ["queued"])
+        self.assertEqual(result["titleText"], "테스트 업무")
+        self.assertEqual(result["metaText"], "알파 봇")
+        self.assertEqual(result["moveCalls"], [{"id": 7, "status": "in_progress"}])
+
+
+class BoardFilterChipStabilityTests(unittest.TestCase):
+    """SSE ticks must not recreate stable filter chips or drop delegated clicks."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+
+    def test_render_sig_skip_guard_and_delegated_click_behavior(self) -> None:
+        render_fn = _extract_function(self.board_js, "renderBoard")
+        self.assertIn("syncBoardFilterChips(filtersEl, allTasks);", render_fn)
+        click_fn = _extract_function(self.board_js, "handleBoardFilterChipClick")
+        sync_fn = _extract_function(self.board_js, "syncBoardFilterChips")
+
+        harness = r'''
+class FakeTextNode {
+ constructor(text) {
+  this.nodeType = 3;
+  this.textContent = String(text == null ? '' : text);
+  this.parentNode = null;
+ }
+}
+class FakeElement {
+ constructor(tag) {
+  this.nodeType = 1;
+  this.tagName = String(tag || 'div').toUpperCase();
+  this.children = [];
+  this.parentNode = null;
+  this.dataset = {};
+  this.attributes = {};
+  this.listeners = {};
+  this.style = {};
+  this.className = '';
+  this.type = '';
+  this.textContent = '';
+  this.replaceChildrenCalls = 0;
+ }
+ append(...nodes) {
+  for (let node of nodes) {
+   if (typeof node === 'string') node = new FakeTextNode(node);
+   if (!node) continue;
+   node.parentNode = this;
+   this.children.push(node);
+  }
+ }
+ replaceChildren(...nodes) {
+  this.replaceChildrenCalls += 1;
+  for (const child of this.children) child.parentNode = null;
+  this.children = [];
+  this.append(...nodes);
+ }
+ setAttribute(name, value) { this.attributes[name] = String(value); }
+ getAttribute(name) {
+  return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+ }
+ addEventListener(type, fn) {
+  if (!this.listeners[type]) this.listeners[type] = [];
+  this.listeners[type].push(fn);
+ }
+ dispatchEvent(event) {
+  if (!event.target) event.target = this;
+  let node = this;
+  while (node) {
+   event.currentTarget = node;
+   const listeners = (node.listeners && node.listeners[event.type]) || [];
+   for (const fn of listeners.slice()) fn.call(node, event);
+   node = node.parentNode;
+  }
+  return true;
+ }
+ click() { this.dispatchEvent({ type: 'click', target: this }); }
+ closest(selector) {
+  let node = this;
+  while (node) {
+   if (node.nodeType === 1 && selector === '.board-chip' && String(node.className || '').split(/\s+/).includes('board-chip')) return node;
+   node = node.parentNode;
+  }
+  return null;
+ }
+ querySelectorAll(selector) {
+  const out = [];
+  const walk = node => {
+   for (const child of node.children) {
+    if (child.nodeType !== 1) continue;
+    if (selector === '.board-chip' && String(child.className || '').split(/\s+/).includes('board-chip')) out.push(child);
+    walk(child);
+   }
+  };
+  walk(this);
+  return out;
+ }
+}
+const document = {
+ createElement(tag) { return new FakeElement(tag); },
+ createTextNode(value) { return new FakeTextNode(value); },
+};
+function el(tag, className, content) {
+ const node = document.createElement(tag);
+ if (className) node.className = className;
+ if (content != null) node.textContent = String(content);
+ return node;
+}
+function t(ko, en) { return lang === 'en' ? en : ko; }
+function botPeers() { return bots; }
+function peerLabel(bot) { return String((bot && (bot.alias || bot.id)) || ''); }
+function colorForEndpoint() { return '#58a6ff'; }
+function writeWorkspaceRouteHash(surface) { routeCalls.push(surface); }
+let lang = 'ko';
+let boardHighOnly = false;
+let boardUnassignedOnly = false;
+let boardHideDone = false;
+let boardAssigneeFilter = '';
+const routeCalls = [];
+let renderCalls = 0;
+const tasks = [
+ { id: 1, status: 'in_progress', priority: 'high', assignees: ['bot-a'] },
+ { id: 2, status: 'queued', priority: 'normal', assignees: [] },
+ { id: 3, status: 'done', priority: 'high', assignees: [] },
+];
+const bots = [
+ { id: 'bot-a', alias: 'Alpha' },
+ { id: 'bot-b', alias: 'Beta' },
+];
+const filtersEl = document.createElement('div');
+function renderBoard() {
+ renderCalls += 1;
+ syncBoardFilterChips(filtersEl, tasks);
+}
+'''
+        harness += click_fn + "\n" + sync_fn + r'''
+function chips() { return filtersEl.querySelectorAll('.board-chip'); }
+function quickChip(key) { return chips().find(btn => btn.dataset.quickFilter === key) || null; }
+function assigneeChip(id) { return chips().find(btn => btn.dataset.assigneeId === id) || null; }
+function delegatedListenerCount() { return (filtersEl.listeners.click || []).length; }
+syncBoardFilterChips(filtersEl, tasks);
+const firstHigh = quickChip('high');
+const firstSig = filtersEl.dataset.renderSig;
+const firstChildCount = filtersEl.children.length;
+syncBoardFilterChips(filtersEl, tasks);
+const stable = {
+ sameNode: quickChip('high') === firstHigh,
+ replaceCalls: filtersEl.replaceChildrenCalls,
+ sigUnchanged: filtersEl.dataset.renderSig === firstSig,
+ delegatedListeners: delegatedListenerCount(),
+ childCount: firstChildCount,
+ quickButtonListeners: Object.keys(firstHigh.listeners).length,
+};
+firstHigh.click();
+const afterHigh = {
+ active: boardHighOnly,
+ renderCalls,
+ routeCalls: routeCalls.length,
+ replaceCalls: filtersEl.replaceChildrenCalls,
+ delegatedListeners: delegatedListenerCount(),
+};
+quickChip('unassigned').click();
+const afterUnassigned = {
+ active: boardUnassignedOnly,
+ assignee: boardAssigneeFilter,
+ renderCalls,
+ replaceCalls: filtersEl.replaceChildrenCalls,
+};
+const botChip = assigneeChip('bot-a');
+const colorDot = botChip.children.find(child => child.tagName === 'I') || botChip;
+colorDot.click();
+const afterBot = {
+ assignee: boardAssigneeFilter,
+ unassigned: boardUnassignedOnly,
+ renderCalls,
+ delegatedListeners: delegatedListenerCount(),
+};
+assigneeChip('').click();
+const afterAll = {
+ assignee: boardAssigneeFilter,
+ renderCalls,
+};
+tasks.push({ id: 4, status: 'queued', priority: 'high', assignees: ['bot-b'] });
+const beforeCountUpdate = filtersEl.replaceChildrenCalls;
+syncBoardFilterChips(filtersEl, tasks);
+const countUpdate = {
+ rebuilt: filtersEl.replaceChildrenCalls === beforeCountUpdate + 1,
+ delegatedListeners: delegatedListenerCount(),
+ renderSigChanged: filtersEl.dataset.renderSig !== firstSig,
+};
+quickChip('hide_done').click();
+const afterHideDone = {
+ active: boardHideDone,
+ renderCalls,
+ delegatedListeners: delegatedListenerCount(),
+};
+console.log(JSON.stringify({ stable, afterHigh, afterUnassigned, afterBot, afterAll, countUpdate, afterHideDone }));
+'''
+        result = _run_node_json(harness)
+
+        self.assertEqual(result["stable"]["replaceCalls"], 1)
+        self.assertTrue(result["stable"]["sameNode"])
+        self.assertTrue(result["stable"]["sigUnchanged"])
+        self.assertEqual(result["stable"]["delegatedListeners"], 1)
+        self.assertEqual(result["stable"]["childCount"], 7)
+        self.assertEqual(result["stable"]["quickButtonListeners"], 0)
+
+        self.assertEqual(
+            result["afterHigh"],
+            {"active": True, "renderCalls": 1, "routeCalls": 1, "replaceCalls": 2, "delegatedListeners": 1},
+        )
+        self.assertEqual(result["afterUnassigned"], {"active": True, "assignee": "", "renderCalls": 2, "replaceCalls": 3})
+        self.assertEqual(result["afterBot"], {"assignee": "bot-a", "unassigned": False, "renderCalls": 3, "delegatedListeners": 1})
+        self.assertEqual(result["afterAll"], {"assignee": "", "renderCalls": 4})
+        self.assertEqual(result["countUpdate"], {"rebuilt": True, "delegatedListeners": 1, "renderSigChanged": True})
+        self.assertEqual(result["afterHideDone"], {"active": True, "renderCalls": 5, "delegatedListeners": 1})
 
 
 class SseActiveControlRenderDeferTests(unittest.TestCase):

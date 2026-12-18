@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -283,6 +284,110 @@ func runMockACPServer() int {
 								})
 							}(msg.ID, p.SessionID, promptText)
 
+						case "permission_relay":
+							wg.Add(1)
+							go func(reqID json.RawMessage, sid string) {
+								defer wg.Done()
+								stateMu.Lock()
+								serverReqSeq++
+								permID := serverReqSeq
+								serverReqSeq++
+								unknownID := serverReqSeq
+								stateMu.Unlock()
+								permCh := registerServerResp(fmt.Sprintf("%d", permID))
+								unknownCh := registerServerResp(fmt.Sprintf("%d", unknownID))
+								options := []map[string]any{
+									{"optionId": "opt_allow_once", "kind": "allow_once", "name": "Allow once"},
+									{"optionId": "opt_allow_always", "kind": "allow_always", "name": "Allow always"},
+									{"optionId": "opt_reject", "kind": "reject_once", "name": "Reject once"},
+								}
+								writeJSON(map[string]any{
+									"jsonrpc": "2.0",
+									"id":      permID,
+									"method":  "session/request_permission",
+									"params": map[string]any{
+										"sessionId": sid,
+										"title":     "Relayed permission test",
+										"toolCall": map[string]any{
+											"title": "mock_write_file",
+											"kind":  "write",
+											"rawInput": map[string]any{
+												"path":    "tmp/out.txt",
+												"content": "hello",
+											},
+										},
+										"options": options,
+									},
+								})
+								// Interleave an unknown server request. A correct client answers it while
+								// the human approval relay is still pending, proving the stdio reader loop
+								// is not blocked behind the approval wait.
+								writeJSON(map[string]any{
+									"jsonrpc": "2.0",
+									"id":      unknownID,
+									"method":  "mock/unknown_during_permission",
+									"params":  map[string]any{"probe": true},
+								})
+
+								unknownCode := 0
+								select {
+								case unknownResp := <-unknownCh:
+									if unknownResp.Error != nil {
+										unknownCode = unknownResp.Error.Code
+									}
+								case <-time.After(3 * time.Second):
+								}
+
+								var resp acpIncomingMessage
+								select {
+								case resp = <-permCh:
+								case <-time.After(8 * time.Second):
+									writeJSON(map[string]any{
+										"jsonrpc": "2.0",
+										"method":  "session/update",
+										"params": map[string]any{
+											"sessionId": sid,
+											"update": map[string]any{
+												"sessionUpdate": "agent_message_chunk",
+												"content":       map[string]any{"type": "text", "text": "perm-relay:helper-timeout:"},
+											},
+										},
+									})
+									writeJSON(map[string]any{
+										"jsonrpc": "2.0",
+										"id":      reqID,
+										"result":  map[string]any{"stopReason": "end_turn"},
+									})
+									return
+								}
+								var parsed struct {
+									Outcome struct {
+										Outcome  string `json:"outcome"`
+										OptionID string `json:"optionId"`
+									} `json:"outcome"`
+								}
+								_ = json.Unmarshal(resp.Result, &parsed)
+								writeJSON(map[string]any{
+									"jsonrpc": "2.0",
+									"method":  "session/update",
+									"params": map[string]any{
+										"sessionId": sid,
+										"update": map[string]any{
+											"sessionUpdate": "agent_message_chunk",
+											"content": map[string]any{
+												"type": "text",
+												"text": fmt.Sprintf("perm-relay:%s:%s:unk=%d", parsed.Outcome.Outcome, parsed.Outcome.OptionID, unknownCode),
+											},
+										},
+									},
+								})
+								writeJSON(map[string]any{
+									"jsonrpc": "2.0",
+									"id":      reqID,
+									"result":  map[string]any{"stopReason": "end_turn"},
+								})
+							}(msg.ID, p.SessionID)
+
 						case "permission", "permission_cancel_only":
 							wg.Add(1)
 							go func(reqID json.RawMessage, sid string, cancelOnly bool) {
@@ -493,6 +598,262 @@ func waitForMockLogMethod(t *testing.T, logPath, method string, timeout time.Dur
 	}
 	t.Fatalf("timed out waiting for mock ACP log method %q", method)
 	return mockACPLogEntry{}
+}
+
+type acpApprovalTestHub struct {
+	mu                sync.Mutex
+	nextID            int64
+	approvals         map[int64]map[string]any
+	requests          []map[string]any
+	createdCh         chan int64
+	cancelCh          chan int64
+	cancelPeerHeaders []string
+}
+
+func copyACPApprovalTestMap(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	out := make(map[string]any, len(src))
+	for k, v := range src {
+		out[k] = v
+	}
+	return out
+}
+
+func newACPApprovalTestHub(t *testing.T) (*httptest.Server, *acpApprovalTestHub) {
+	t.Helper()
+	store := &acpApprovalTestHub{
+		approvals: make(map[int64]map[string]any),
+		createdCh: make(chan int64, 10),
+		cancelCh:  make(chan int64, 10),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		path := r.URL.Path
+		switch {
+		case path == "/register" && r.Method == http.MethodPost:
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "acp-relay-peer"})
+		case path == "/approvals" && r.Method == http.MethodPost:
+			// Force RequestApproval onto its canonical /api fallback in this
+			// fixture, matching modern hub deployments.
+			http.NotFound(w, r)
+		case path == "/api/approvals" && r.Method == http.MethodPost:
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			store.mu.Lock()
+			store.nextID++
+			id := store.nextID
+			approval := map[string]any{"id": id, "status": "pending", "selected_option": ""}
+			store.approvals[id] = approval
+			store.requests = append(store.requests, copyACPApprovalTestMap(body))
+			snapshot := copyACPApprovalTestMap(approval)
+			store.mu.Unlock()
+			store.createdCh <- id
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "approval": snapshot})
+		case strings.HasPrefix(path, "/api/approvals/"):
+			rest := strings.TrimPrefix(path, "/api/approvals/")
+			if strings.HasSuffix(rest, "/cancel") {
+				if r.Method != http.MethodPost {
+					w.WriteHeader(http.StatusMethodNotAllowed)
+					return
+				}
+				id, err := strconv.ParseInt(strings.TrimSuffix(rest, "/cancel"), 10, 64)
+				if err != nil {
+					http.NotFound(w, r)
+					return
+				}
+				store.mu.Lock()
+				approval, ok := store.approvals[id]
+				if ok && approval["status"] == "pending" {
+					approval["status"] = "cancelled"
+					approval["decision_note"] = "requester_cancelled"
+				}
+				if ok {
+					store.cancelPeerHeaders = append(store.cancelPeerHeaders, r.Header.Get("X-Peers-Id"))
+				}
+				snapshot := copyACPApprovalTestMap(approval)
+				store.mu.Unlock()
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				store.cancelCh <- id
+				_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "approval": snapshot})
+				return
+			}
+			if r.Method != http.MethodGet {
+				w.WriteHeader(http.StatusMethodNotAllowed)
+				return
+			}
+			id, err := strconv.ParseInt(rest, 10, 64)
+			if err != nil {
+				http.NotFound(w, r)
+				return
+			}
+			store.mu.Lock()
+			approval, ok := store.approvals[id]
+			snapshot := copyACPApprovalTestMap(approval)
+			store.mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "approval": snapshot})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	return srv, store
+}
+
+func (s *acpApprovalTestHub) decide(id int64, status, selectedOption string) {
+	s.mu.Lock()
+	if approval := s.approvals[id]; approval != nil {
+		approval["status"] = status
+		approval["selected_option"] = selectedOption
+	}
+	s.mu.Unlock()
+}
+
+func (s *acpApprovalTestHub) firstRequest() map[string]any {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.requests) == 0 {
+		return nil
+	}
+	return copyACPApprovalTestMap(s.requests[0])
+}
+
+func (s *acpApprovalTestHub) cancelCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.cancelPeerHeaders)
+}
+
+func (s *acpApprovalTestHub) firstCancelPeerHeader() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.cancelPeerHeaders) == 0 {
+		return ""
+	}
+	return s.cancelPeerHeaders[0]
+}
+
+func (s *acpApprovalTestHub) status(id int64) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if approval := s.approvals[id]; approval != nil {
+		if status, ok := approval["status"].(string); ok {
+			return status
+		}
+	}
+	return ""
+}
+
+func newACPPermissionRelayFixture(t *testing.T, approvalTimeout time.Duration) (*ACPAgent, *acpApprovalTestHub) {
+	t.Helper()
+	srv, store := newACPApprovalTestHub(t)
+	t.Cleanup(srv.Close)
+
+	hc := hub.New(config.Config{
+		BrokerURL:  srv.URL,
+		BrokerAuth: "Bearer test",
+		Name:       "acp-relay",
+		StateDir:   t.TempDir(),
+	})
+	if _, err := hc.Register(context.Background()); err != nil {
+		t.Fatalf("hub register: %v", err)
+	}
+
+	ag := &ACPAgent{
+		Hub:                  hc,
+		Command:              os.Args[0],
+		Args:                 []string{"-test.run=^TestACPHelperProcess$"},
+		Cwd:                  t.TempDir(),
+		Env:                  []string{envACPWantHelper + "=1", envACPHelperMode + "=permission_relay"},
+		Alias:                "acp-relay",
+		AutoApprove:          false,
+		ApprovalRelay:        true,
+		ApprovalTimeout:      approvalTimeout,
+		Timeout:              5 * time.Second,
+		State:                NewStateStore(t.TempDir()),
+		approvalPollInterval: 5 * time.Millisecond,
+	}
+	t.Cleanup(func() { _ = ag.Close() })
+	return ag, store
+}
+
+type acpPermissionRelayPromptResult struct {
+	reply string
+	err   error
+}
+
+func startACPPermissionRelayPrompt(ctx context.Context, ag *ACPAgent) <-chan acpPermissionRelayPromptResult {
+	resultCh := make(chan acpPermissionRelayPromptResult, 1)
+	go func() {
+		reply, err := ag.Client().RunRoomPrompt(ctx, "room-relay", "run relayed tool", nil, nil)
+		resultCh <- acpPermissionRelayPromptResult{reply: reply, err: err}
+	}()
+	return resultCh
+}
+
+func waitForCreatedACPApproval(t *testing.T, store *acpApprovalTestHub) int64 {
+	t.Helper()
+	select {
+	case id := <-store.createdCh:
+		return id
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for hub approval creation")
+		return 0
+	}
+}
+
+func waitForACPPermissionRelayPrompt(t *testing.T, resultCh <-chan acpPermissionRelayPromptResult) acpPermissionRelayPromptResult {
+	t.Helper()
+	select {
+	case result := <-resultCh:
+		if result.err != nil {
+			t.Fatalf("RunRoomPrompt: %v", result.err)
+		}
+		return result
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for ACP permission relay prompt")
+		return acpPermissionRelayPromptResult{}
+	}
+}
+
+func assertACPPermissionRelayRequest(t *testing.T, store *acpApprovalTestHub) {
+	t.Helper()
+	req := store.firstRequest()
+	if req == nil {
+		t.Fatal("missing recorded hub approval request")
+	}
+	if req["title"] != "Relayed permission test" {
+		t.Fatalf("approval title = %v", req["title"])
+	}
+	if req["source_room_id"] != "room-relay" {
+		t.Fatalf("approval source_room_id = %v, want room-relay", req["source_room_id"])
+	}
+	if req["requester_id"] != "acp-relay-peer" {
+		t.Fatalf("approval requester_id = %v, want acp-relay-peer", req["requester_id"])
+	}
+	options, ok := req["options"].([]any)
+	if !ok || len(options) != 3 {
+		t.Fatalf("approval options = %#v, want 3 options", req["options"])
+	}
+	wantOptions := []string{"Allow once", "Allow always", "Reject once"}
+	for i, want := range wantOptions {
+		if options[i] != want {
+			t.Fatalf("approval option %d = %v, want %q (all options %#v)", i, options[i], want, options)
+		}
+	}
+	if summary, _ := req["summary"].(string); !strings.Contains(summary, "mock_write_file") {
+		t.Fatalf("approval summary missing tool title: %q", summary)
+	}
 }
 
 // Case 1: initialize + session/new per-room isolation.
@@ -706,6 +1067,64 @@ func TestACPPermissionRequestAutoApproveAndReject(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Case 3b: opt-in hub approval relay for session/request_permission. The mock
+// server interleaves an unknown request to prove the ACP stdio reader remains
+// responsive while the human decision is pending.
+func TestACPPermissionRelayApprovedRejectedAndTimeout(t *testing.T) {
+	runDecidedScenario := func(t *testing.T, status, selectedOption, wantReply string) {
+		t.Helper()
+		ag, store := newACPPermissionRelayFixture(t, 2*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		resultCh := startACPPermissionRelayPrompt(ctx, ag)
+		approvalID := waitForCreatedACPApproval(t, store)
+		assertACPPermissionRelayRequest(t, store)
+		store.decide(approvalID, status, selectedOption)
+
+		result := waitForACPPermissionRelayPrompt(t, resultCh)
+		if result.reply != wantReply {
+			t.Fatalf("permission relay reply = %q, want %q", result.reply, wantReply)
+		}
+		if got := store.cancelCount(); got != 0 {
+			t.Fatalf("cancel call count after decided approval = %d, want 0", got)
+		}
+	}
+
+	t.Run("approved_selected_option_maps_to_matching_acp_option", func(t *testing.T) {
+		runDecidedScenario(t, "approved", "Allow always", "perm-relay:selected:opt_allow_always:unk=-32601")
+	})
+
+	t.Run("rejected_maps_to_reject_option", func(t *testing.T) {
+		runDecidedScenario(t, "rejected", "", "perm-relay:selected:opt_reject:unk=-32601")
+	})
+
+	t.Run("timeout_fails_closed_and_cancels_hub_approval", func(t *testing.T) {
+		ag, store := newACPPermissionRelayFixture(t, 150*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+
+		resultCh := startACPPermissionRelayPrompt(ctx, ag)
+		approvalID := waitForCreatedACPApproval(t, store)
+		assertACPPermissionRelayRequest(t, store)
+
+		result := waitForACPPermissionRelayPrompt(t, resultCh)
+		want := "perm-relay:cancelled::unk=-32601"
+		if result.reply != want {
+			t.Fatalf("timeout permission relay reply = %q, want %q", result.reply, want)
+		}
+		if got := store.cancelCount(); got != 1 {
+			t.Fatalf("cancel call count after timeout = %d, want 1", got)
+		}
+		if got := store.firstCancelPeerHeader(); got != "acp-relay-peer" {
+			t.Fatalf("cancel X-Peers-Id = %q, want acp-relay-peer", got)
+		}
+		if got := store.status(approvalID); got != "cancelled" {
+			t.Fatalf("hub approval status after timeout = %q, want cancelled", got)
+		}
+	})
 }
 
 // Case 4: Interrupt / context cancellation sends session/cancel cleanly.

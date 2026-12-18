@@ -36,7 +36,7 @@ var remoteSelfUpdateInFlight atomic.Bool
 var boolFlags = map[string]bool{
 	"version": true, "help": true, "h": true, "json": true, "peek": true, "no-download": true, "no-coalesce": true,
 	"self-update": true, "setup-mcp": true, "auto-approve": true, "serve": true, "openclaw": true, "once": true,
-	"force": true, "sync-skill": true, "openbot": true, "herdr": true, "grokbot": true, "hermes": true, "acp": true, "no-auto-register": true, "service": true, "setup-mcp-only": true, "check": true, "dangerously-skip-permissions": true, "yolo": true, "queue-ack": true, "dry-run": true, "async-reception": true, "auto-split-task": true, "async-silent-ack": true,
+	"force": true, "sync-skill": true, "openbot": true, "herdr": true, "grokbot": true, "hermes": true, "acp": true, "acp-approval-relay": true, "no-auto-register": true, "service": true, "setup-mcp-only": true, "check": true, "dangerously-skip-permissions": true, "yolo": true, "queue-ack": true, "dry-run": true, "async-reception": true, "auto-split-task": true, "async-silent-ack": true,
 }
 
 type stringSliceFlag []string
@@ -1672,15 +1672,19 @@ func newSingleHermesHubClient(hc *hub.Client) *hub.Client {
 }
 
 type acpConnectFlags struct {
-	cmd     string
-	args    string
-	timeout time.Duration
+	cmd             string
+	args            string
+	timeout         time.Duration
+	approvalRelay   bool
+	approvalTimeout time.Duration
 }
 
 func registerACPConnectFlags(f *flag.FlagSet, dst *acpConnectFlags) {
 	f.StringVar(&dst.cmd, "acp-cmd", "", "ACP server executable path/name (env: PEERS_ACP_CMD)")
 	f.StringVar(&dst.args, "acp-args", "", "Optional space-separated arguments passed to the ACP executable (env: PEERS_ACP_ARGS)")
 	f.DurationVar(&dst.timeout, "acp-timeout", connect.DefaultACPTimeout, "ACP turn timeout duration (env: PEERS_ACP_TIMEOUT)")
+	f.BoolVar(&dst.approvalRelay, "acp-approval-relay", false, "Relay ACP permission requests to hub approval cards with fail-closed timeout (env: PEERS_ACP_APPROVAL_RELAY)")
+	f.DurationVar(&dst.approvalTimeout, "acp-approval-timeout", connect.DefaultACPApprovalTimeout, "ACP hub approval wait timeout duration (env: PEERS_ACP_APPROVAL_TIMEOUT)")
 }
 
 func applyACPFlagEnvFallbacks(explicit map[string]bool, af *acpConnectFlags) error {
@@ -1703,8 +1707,27 @@ func applyACPFlagEnvFallbacks(explicit map[string]bool, af *acpConnectFlags) err
 			af.timeout = d
 		}
 	}
+	if !explicit["acp-approval-relay"] {
+		af.approvalRelay = config.ParseBoolEnv("PEERS_ACP_APPROVAL_RELAY", af.approvalRelay)
+	}
+	if !explicit["acp-approval-timeout"] {
+		if raw := strings.TrimSpace(os.Getenv("PEERS_ACP_APPROVAL_TIMEOUT")); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil {
+				if secs, intErr := strconv.Atoi(raw); intErr == nil {
+					d = time.Duration(secs) * time.Second
+				} else {
+					return fmt.Errorf("invalid PEERS_ACP_APPROVAL_TIMEOUT %q: %w", raw, err)
+				}
+			}
+			af.approvalTimeout = d
+		}
+	}
 	if af.timeout <= 0 {
 		return fmt.Errorf("invalid --acp-timeout %v: must be positive", af.timeout)
+	}
+	if af.approvalTimeout <= 0 {
+		return fmt.Errorf("invalid --acp-approval-timeout %v: must be positive", af.approvalTimeout)
 	}
 	return nil
 }
@@ -2168,16 +2191,18 @@ func cmdConnectWithIO(ctx context.Context, hc *hub.Client, cfg config.Config, ar
 			*cwd, _ = os.Getwd()
 		}
 		ag := &connect.ACPAgent{
-			Hub:         hc,
-			Command:     strings.TrimSpace(acpFlags.cmd),
-			Args:        strings.Fields(acpFlags.args),
-			Cwd:         *cwd,
-			Alias:       cfg.Name,
-			AutoApprove: *autoApprove,
-			Timeout:     acpFlags.timeout,
-			State:       connect.NewStateStore(cfg.StateDir),
-			Activity:    activity,
-			Logger:      func(msg string) { fmt.Fprintln(stderr, msg) },
+			Hub:             hc,
+			Command:         strings.TrimSpace(acpFlags.cmd),
+			Args:            strings.Fields(acpFlags.args),
+			Cwd:             *cwd,
+			Alias:           cfg.Name,
+			AutoApprove:     *autoApprove,
+			ApprovalRelay:   acpFlags.approvalRelay,
+			ApprovalTimeout: acpFlags.approvalTimeout,
+			Timeout:         acpFlags.timeout,
+			State:           connect.NewStateStore(cfg.StateDir),
+			Activity:        activity,
+			Logger:          func(msg string) { fmt.Fprintln(stderr, msg) },
 		}
 		defer ag.Close()
 		wrapped := wrapConnectHandler(hc, ag, activity, asyncCfg, true)

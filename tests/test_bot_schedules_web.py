@@ -877,6 +877,67 @@ console.log(JSON.stringify({
         self.assertFalse(res["emptyHiddenWhenEmpty"])
         self.assertTrue(res["hasEmptyFillCta"])
 
+    def test_now_line_height_uses_full_timeline_content_height(self) -> None:
+        script = _build_bun_harness(
+            self.html,
+            r"""
+const bots = [{ id: 'bot-busy', alias: '헌터', status: 'online', role: 'dev' }];
+const schedules = [
+  { id: 'sc-now', bot_id: 'bot-busy', theme: '점검', title: '현재 선 높이 확인', why: '전체 행 높이 검증', scheduled_at: '2026-12-14T01:00:00Z', duration_min: 60, status: 'pending' },
+];
+const space = document.getElementById('scheduleSpace');
+const frame = space.querySelector('.sched-timeline-frame');
+const grid = space.querySelector('#schedGrid');
+const scroller = space.querySelector('#schedTimelineScroll');
+const nowLine = space.querySelector('#schedNowLine');
+Object.defineProperty(frame, 'scrollHeight', { value: 1440, configurable: true });
+Object.defineProperty(frame, 'offsetHeight', { value: 1440, configurable: true });
+Object.defineProperty(grid, 'offsetTop', { value: 52, configurable: true });
+Object.defineProperty(grid, 'scrollHeight', { value: 1388, configurable: true });
+Object.defineProperty(grid, 'offsetHeight', { value: 1388, configurable: true });
+Object.defineProperty(scroller, 'scrollHeight', { value: 900, configurable: true });
+Object.defineProperty(nowLine, 'offsetTop', { value: 52, configurable: true });
+renderScheduleTimelineGrid(
+  space,
+  { timezone: 'Asia/Seoul', bots, schedules },
+  { viewMode: 'day', anchorDate: '2026-12-14T02:00:00Z', nowMs: Date.parse('2026-12-14T02:30:00Z') },
+  {}
+);
+const fullContentHeightResult = {
+  height: nowLine.style.height || '',
+  bottom: nowLine.style.bottom || '',
+  hidden: nowLine.hidden,
+};
+
+Object.defineProperty(frame, 'scrollHeight', { value: 0, configurable: true });
+Object.defineProperty(frame, 'offsetHeight', { value: 0, configurable: true });
+Object.defineProperty(grid, 'offsetTop', { value: 0, configurable: true });
+Object.defineProperty(grid, 'scrollHeight', { value: 0, configurable: true });
+Object.defineProperty(grid, 'offsetHeight', { value: 0, configurable: true });
+Object.defineProperty(scroller, 'scrollHeight', { value: 0, configurable: true });
+renderScheduleTimelineGrid(
+  space,
+  { timezone: 'Asia/Seoul', bots, schedules },
+  { viewMode: 'day', anchorDate: '2026-12-14T02:00:00Z', nowMs: Date.parse('2026-12-14T02:30:00Z') },
+  {}
+);
+const zeroLayoutFallbackResult = {
+  height: nowLine.style.height || '',
+  bottom: nowLine.style.bottom || '',
+  hidden: nowLine.hidden,
+};
+
+console.log(JSON.stringify({ fullContentHeightResult, zeroLayoutFallbackResult }));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["fullContentHeightResult"]["height"], "1388px")
+        self.assertEqual(res["fullContentHeightResult"]["bottom"], "auto")
+        self.assertFalse(res["fullContentHeightResult"]["hidden"])
+        self.assertEqual(res["zeroLayoutFallbackResult"]["height"], "")
+        self.assertEqual(res["zeroLayoutFallbackResult"]["bottom"], "")
+        self.assertFalse(res["zeroLayoutFallbackResult"]["hidden"])
+
     def test_pack_schedule_lanes_min_visual_min_stacks_adjacent_30min_cards(self) -> None:
         script = _build_bun_harness(
             self.html,

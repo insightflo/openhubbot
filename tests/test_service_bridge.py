@@ -8,6 +8,7 @@ import os
 import shutil
 import socketserver
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import threading
@@ -25,11 +26,12 @@ import sys
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+import service_adapters.web_session as web_session_module
 from service_adapters.api_chat import ApiChatAdapter
 from service_adapters.base import IncomingTurn, NeedsLoginError
 from service_adapters.web_session import WebSessionAdapter, load_web_preset
 from service_adapters.webhook import WebhookAdapter
-from service_bridge import HubClient, ServiceBridgeDaemon
+from service_bridge import HubClient, ServiceBridgeDaemon, build_adapter
 
 
 def _free_port() -> int:
@@ -210,6 +212,215 @@ class TestWebSessionAndPresets(unittest.TestCase):
         adapter._run_ego_script = lambda _s, timeout=0: {"ok": False, "needsLogin": True, "reason": "Redirected to Google OAuth"}
         with self.assertRaises(NeedsLoginError):
             adapter.handle_turn(IncomingTurn(message_id=3, from_id="ceo", from_alias="CEO", text="second msg"))
+
+
+class TestSharedPlaywrightPoolAndInboundOnly(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = Path(tempfile.mkdtemp(prefix="peers-web-inbound-test-"))
+
+    def tearDown(self) -> None:
+        pool_cls = getattr(web_session_module, "SharedPlaywrightBrowserPool", None)
+        if pool_cls is not None:
+            try:
+                shared = pool_cls.shared()
+                shared.close()
+            except Exception:
+                pass
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_shared_pool_creates_isolated_contexts_per_account_on_one_browser(self) -> None:
+        pool_cls = getattr(web_session_module, "SharedPlaywrightBrowserPool", None)
+        self.assertIsNotNone(pool_cls, "SharedPlaywrightBrowserPool is missing")
+
+        class _FakeContext:
+            def __init__(self, kwargs: dict[str, Any]) -> None:
+                self.kwargs = kwargs
+                self.closed = False
+                self.pages: list[Any] = []
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeBrowser:
+            def __init__(self, launch_kwargs: dict[str, Any]) -> None:
+                self.launch_kwargs = launch_kwargs
+                self.contexts: list[_FakeContext] = []
+                self.closed = False
+
+            def new_context(self, **kwargs: Any) -> _FakeContext:
+                ctx = _FakeContext(kwargs)
+                self.contexts.append(ctx)
+                return ctx
+
+            def close(self) -> None:
+                self.closed = True
+
+        class _FakeChromium:
+            def __init__(self) -> None:
+                self.launch_calls: list[dict[str, Any]] = []
+                self.browsers: list[_FakeBrowser] = []
+
+            def launch(self, **kwargs: Any) -> _FakeBrowser:
+                browser = _FakeBrowser(kwargs)
+                self.launch_calls.append(kwargs)
+                self.browsers.append(browser)
+                return browser
+
+        class _FakePlaywright:
+            def __init__(self) -> None:
+                self.chromium = _FakeChromium()
+                self.stopped = False
+
+            def stop(self) -> None:
+                self.stopped = True
+
+        fake_pw = _FakePlaywright()
+        pool = pool_cls(playwright_factory=lambda: fake_pw)
+        state_path = self.tmp / "state-a.json"
+        state_path.write_text('{"cookies": [], "origins": []}', encoding="utf-8")
+
+        ctx_a = pool.acquire_context("account-a", storage_state_path=state_path)
+        ctx_a_again = pool.acquire_context("account-a", storage_state_path=state_path)
+        ctx_b = pool.acquire_context("account-b")
+
+        self.assertIs(ctx_a, ctx_a_again)
+        self.assertIsNot(ctx_a, ctx_b)
+        self.assertEqual(len(fake_pw.chromium.launch_calls), 1)
+        launch_kwargs = fake_pw.chromium.launch_calls[0]
+        self.assertTrue(launch_kwargs["headless"])
+        self.assertEqual(launch_kwargs["args"], ["--disable-gpu", "--disable-dev-shm-usage", "--no-first-run"])
+        self.assertEqual(ctx_a.kwargs["storage_state"], str(state_path))
+        self.assertNotIn("storage_state", ctx_b.kwargs)
+        self.assertEqual(len(fake_pw.chromium.browsers[0].contexts), 2)
+
+        pool.close()
+        self.assertTrue(fake_pw.chromium.browsers[0].closed)
+        self.assertTrue(fake_pw.stopped)
+
+        shared_pw = _FakePlaywright()
+        shared = pool_cls.shared(playwright_factory=lambda: shared_pw)
+        self.assertIs(shared, pool_cls.shared())
+        shared.close()
+        self.assertTrue(shared_pw.stopped)
+
+    def test_inbound_only_submits_without_reply_scraping_and_suppresses_reply(self) -> None:
+        adapter = WebSessionAdapter(
+            "Muse",
+            self.tmp / "muse-inbound",
+            {"preset": "muse", "driver": "playwright", "inbound_only": True, "response_timeout_seconds": 1},
+        )
+        fake = _FakePage(url="https://muse.ai/")
+        adapter._page = fake
+
+        def _forbidden_scrape(*_args: Any, **_kwargs: Any) -> None:
+            raise AssertionError("inbound_only must not scrape or wait for a DOM reply")
+
+        adapter._extract_responses = _forbidden_scrape  # type: ignore[method-assign]
+        adapter._wait_for_reply = _forbidden_scrape  # type: ignore[method-assign]
+        reply = adapter.handle_turn(IncomingTurn(message_id=11, from_id="ceo", from_alias="CEO", text="inbound text"))
+
+        self.assertEqual(reply.text, "")
+        self.assertTrue(getattr(reply, "suppress_reply", False))
+        self.assertEqual(fake.filled, ["inbound text"])
+        self.assertTrue(fake.submitted)
+
+    def test_inbound_only_bridge_completes_turn_without_posting_empty_hub_reply(self) -> None:
+        adapter = WebSessionAdapter(
+            "Muse",
+            self.tmp / "muse-inbound-daemon",
+            {"preset": "muse", "driver": "playwright", "inbound_only": True, "response_timeout_seconds": 1},
+        )
+        fake = _FakePage(url="https://muse.ai/")
+        adapter._page = fake
+        posted: list[tuple[str, dict[str, Any]]] = []
+        poll_queue: list[dict[str, Any]] = [
+            {
+                "messages": [
+                    {
+                        "id": 111,
+                        "from_id": "human-1",
+                        "from_alias": "CEO",
+                        "room_id": "grp:muse-inbound",
+                        "text": "hub inbound text",
+                    }
+                ]
+            }
+        ]
+
+        class _FakeHub:
+            def post_json(self, path: str, payload: dict[str, Any], timeout: float = 15.0) -> dict[str, Any]:
+                posted.append((path, payload))
+                if path == "/poll-messages":
+                    return poll_queue.pop(0) if poll_queue else {"messages": []}
+                return {"ok": True}
+
+        daemon = ServiceBridgeDaemon(
+            hub=_FakeHub(),  # type: ignore[arg-type]
+            adapter=adapter,
+            alias="Muse",
+            state_dir=self.tmp / "muse-inbound-state",
+        )
+        daemon.peer_id = "peer-muse-inbound"
+
+        self.assertEqual(daemon.poll_once(), 1)
+        self.assertEqual(fake.filled, ["hub inbound text"])
+        self.assertTrue(fake.submitted)
+        self.assertEqual([body for path, body in posted if path == "/send-message"], [])
+        activities = [body for path, body in posted if path == "/activity"]
+        self.assertEqual(activities[-1]["activity"], "idle")
+
+    def test_needs_login_error_includes_configured_account_id(self) -> None:
+        adapter = WebSessionAdapter(
+            "Muse",
+            self.tmp / "muse-account",
+            {"preset": "muse", "driver": "playwright", "account_id": "muse-account-a"},
+        )
+        fake = _FakePage(url="https://muse.ai/")
+        fake.composer_visible = False
+        fake.login_visible = True
+        adapter._page = fake
+
+        with self.assertRaises(NeedsLoginError) as raised:
+            adapter.handle_turn(IncomingTurn(message_id=12, from_id="ceo", from_alias="CEO", text="hello"))
+        self.assertIn("muse-account-a", raised.exception.reason)
+        self.assertIn("muse-account-a", str(raised.exception))
+
+    def test_export_storage_state_writes_json_atomically_with_0600_permissions(self) -> None:
+        adapter = WebSessionAdapter("Muse", self.tmp / "muse-export", {"preset": "muse", "driver": "playwright"})
+        export_helper = getattr(adapter, "export_storage_state", None)
+        self.assertTrue(callable(export_helper), "export_storage_state helper is missing")
+
+        class _StateContext:
+            def storage_state(self) -> dict[str, Any]:
+                return {"cookies": [{"name": "test-cookie", "value": "test-value"}], "origins": []}
+
+        adapter._context = _StateContext()
+        adapter._ensure_browser = lambda headless=None: None  # type: ignore[method-assign]
+        out_path = self.tmp / "exports" / "muse-state.json"
+        adapter.export_storage_state(out_path)
+
+        self.assertTrue(out_path.is_file())
+        self.assertEqual(stat.S_IMODE(out_path.stat().st_mode), 0o600)
+        payload = json.loads(out_path.read_text(encoding="utf-8"))
+        self.assertEqual(payload["cookies"][0]["name"], "test-cookie")
+        self.assertEqual([p.name for p in out_path.parent.iterdir()], [out_path.name])
+
+    def test_build_adapter_accepts_storage_account_and_inbound_overrides(self) -> None:
+        storage_path = self.tmp / "adapter-state.json"
+        adapter = build_adapter(
+            "web",
+            "Muse",
+            self.tmp / "adapter-home",
+            preset="muse",
+            config={"driver": "playwright"},
+            storage_state_path=str(storage_path),
+            account_id="muse-account-a",
+            inbound_only=True,
+        )
+        self.assertIsInstance(adapter, WebSessionAdapter)
+        self.assertEqual(adapter.storage_state_path, storage_path)
+        self.assertEqual(adapter.account_id, "muse-account-a")
+        self.assertTrue(adapter.inbound_only)
 
 
 class TestServiceBridgeLiveBroker(unittest.TestCase):

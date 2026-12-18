@@ -152,7 +152,9 @@ def ensure_adapter_interrupt(adapter: Any) -> Any:
                 block = adapter._detect_auth_or_gate_block(page)
                 if block and ("Login redirect" in block or "Human verification" in block or "Login screen" in block):
                     adapter._save_session_meta("needs_login", block)
-                    raise NeedsLoginError(block, f"Run --login for {adapter.name}")
+                    login_reason_fn = getattr(adapter, "_login_reason", None)
+                    reason = login_reason_fn(block) if callable(login_reason_fn) else block
+                    raise NeedsLoginError(reason, f"Run --login for {adapter.name}")
 
                 current = adapter._extract_responses(page)
                 candidate = ""
@@ -741,6 +743,8 @@ class ServiceBridgeDaemon:
     def _send_reply(self, turn: IncomingTurn, reply: AdapterReply) -> None:
         if not self.peer_id:
             return
+        if getattr(reply, "suppress_reply", False) and not reply.text:
+            return
         att_ids: list[str] = []
         for path_str in reply.files:
             p = Path(path_str).expanduser()
@@ -1167,11 +1171,20 @@ def build_adapter(
     state_dir: Path,
     preset: str = "",
     config: dict[str, Any] | None = None,
+    storage_state_path: str | None = None,
+    account_id: str | None = None,
+    inbound_only: bool | None = None,
 ) -> ServiceAdapter:
     cfg = dict(config or {})
     if preset:
         cfg.setdefault("preset", preset)
         cfg.setdefault("provider", preset)
+    if storage_state_path is not None and str(storage_state_path).strip():
+        cfg["storage_state_path"] = str(storage_state_path).strip()
+    if account_id is not None and str(account_id).strip():
+        cfg["account_id"] = str(account_id).strip()
+    if inbound_only is not None:
+        cfg["inbound_only"] = bool(inbound_only)
     kind = adapter_kind.strip().lower()
     if kind == "api":
         return ensure_adapter_interrupt(ApiChatAdapter(name, state_dir, cfg))
@@ -1190,6 +1203,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--preset", default=os.environ.get("SERVICE_PRESET", ""), help="Preset name (e.g. grok, openai, muse, generic-web)")
     parser.add_argument("--url", default=os.environ.get("SERVICE_WEB_URL", ""), help="Optional target URL override for --adapter web")
     parser.add_argument("--driver", choices=["auto", "default", "ego", "playwright"], default=os.environ.get("SERVICE_WEB_DRIVER", "auto"), help="Browser driver for --adapter web (auto/default uses user default browser e.g. Ego Lite, else playwright)")
+    parser.add_argument("--storage-state", dest="storage_state", default=os.environ.get("SERVICE_WEB_STORAGE_STATE", ""), help="Playwright storage_state JSON path for --adapter web (or SERVICE_WEB_STORAGE_STATE)")
+    parser.add_argument("--account", dest="account", default=os.environ.get("SERVICE_WEB_ACCOUNT", ""), help="Logical web account id for isolated BrowserContext pooling (or SERVICE_WEB_ACCOUNT)")
+    parser.add_argument("--inbound-only", action="store_true", default=os.environ.get("SERVICE_WEB_INBOUND_ONLY", "").strip().lower() in ("1", "true", "yes", "on"), help="Submit web chat input without scraping/posting the service reply (or SERVICE_WEB_INBOUND_ONLY=1)")
+    parser.add_argument("--export-session", metavar="PATH", default=os.environ.get("SERVICE_WEB_EXPORT_SESSION", ""), help="Export the Playwright session storage_state JSON to PATH with 0600 permissions and exit")
     parser.add_argument("--name", default=os.environ.get("CLAUDE_PEERS_NAME", ""), help="Peer alias shown on peers-bridge")
     parser.add_argument("--summary", default=os.environ.get("CLAUDE_PEERS_SUMMARY", ""), help="Peer summary")
     parser.add_argument("--config", default=os.environ.get("SERVICE_CONFIG_JSON", ""), help="Optional JSON config file")
@@ -1225,12 +1242,49 @@ def main(argv: list[str] | None = None) -> int:
 
     state_dir = Path(args.state_dir).expanduser() if args.state_dir else default_state_dir(name)
     state_dir.mkdir(parents=True, exist_ok=True)
-    adapter = build_adapter(args.adapter, name, state_dir, preset=args.preset, config=cfg)
+    storage_state_value = args.storage_state or os.environ.get("SERVICE_WEB_STORAGE_STATE", "")
+    account_value = args.account or os.environ.get("SERVICE_WEB_ACCOUNT", "")
+    inbound_override: bool | None = None
+    if args.inbound_only:
+        inbound_override = True
+    elif "SERVICE_WEB_INBOUND_ONLY" in os.environ:
+        inbound_override = os.environ.get("SERVICE_WEB_INBOUND_ONLY", "").strip().lower() in ("1", "true", "yes", "on")
+    adapter = build_adapter(
+        args.adapter,
+        name,
+        state_dir,
+        preset=args.preset,
+        config=cfg,
+        storage_state_path=storage_state_value or None,
+        account_id=account_value or None,
+        inbound_only=inbound_override,
+    )
 
     if args.login:
         try:
             adapter.login_interactive()
+            if args.export_session:
+                exporter = getattr(adapter, "export_storage_state", None)
+                if not callable(exporter):
+                    raise RuntimeError(f"{args.adapter} adapter does not support session export")
+                exported = exporter(args.export_session)
+                print(f"[export] Session state saved to {exported} (mode 0600)")
             return 0
+        finally:
+            adapter.close()
+
+    if args.export_session:
+        try:
+            exporter = getattr(adapter, "export_storage_state", None)
+            if not callable(exporter):
+                print(f"Error: {args.adapter} adapter does not support session export", file=sys.stderr)
+                return 2
+            exported = exporter(args.export_session)
+            print(f"[export] Session state saved to {exported} (mode 0600)")
+            return 0
+        except Exception as exc:
+            print(f"Error: session export failed: {exc}", file=sys.stderr)
+            return 1
         finally:
             adapter.close()
 

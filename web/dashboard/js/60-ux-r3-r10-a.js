@@ -2197,3 +2197,75 @@ function syncR5StaticLang() {
  renderActivityFeedIfOpen();
 }
 
+// --- Board Badge & Bulk Actions ---
+function updateBoardBadge() {
+ const badge = $('boardReviewBadge'); if (!badge) return;
+ const counts = displayed && displayed.task_counts ? displayed.task_counts : null;
+ const reviewCnt = counts ? num(counts.review) : boardTasks().filter(x => x.status === 'review').length;
+ const pendingApprovalsCnt = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
+ const total = reviewCnt + pendingApprovalsCnt;
+ badge.hidden = total === 0;
+ badge.textContent = total > 99 ? '99+' : String(total);
+ badge.title = pendingApprovalsCnt > 0
+  ? t('확인 필요 업무 ' + reviewCnt + '건 · 승인 대기 ' + pendingApprovalsCnt + '건', reviewCnt + ' review tasks · ' + pendingApprovalsCnt + ' pending approvals')
+  : (reviewCnt > 0 ? t('확인 필요 업무 ' + reviewCnt + '건', reviewCnt + ' tasks need review') : '');
+ const toggleBtn = $('toggleBoard');
+ if (toggleBtn) {
+  const base = boardOpen ? t('토폴로지로 돌아가기', 'Back to topology') : t('업무 현황판 열기', 'Open task board');
+  toggleBtn.setAttribute('aria-label', total > 0 ? (base + ' (' + total + ')') : base);
+ }
+}
+function renderBoardBulkBar() {
+ const bar = $('boardBulkBar'), cntEl = $('boardBulkCount');
+ if (!bar) return;
+ const cnt = selectedTaskIds.size;
+ bar.hidden = !boardOpen || cnt === 0;
+ if (cntEl) cntEl.textContent = t(cnt + '개 선택됨', cnt + ' selected');
+}
+async function runBoardBulkOp(opKind, payload) {
+ const ids = selectedTaskIds.ids();
+ if (!ids.length) return;
+ if (opKind === 'delete') {
+  const confirmed = window.confirm(t(
+   '선택한 업무 ' + ids.length + '건을 모두 삭제할까요?',
+   'Delete all ' + ids.length + ' selected tasks?'
+  ));
+  if (!confirmed) return;
+ }
+ const barBtns = $('boardBulkBar') ? [...$('boardBulkBar').querySelectorAll('button')] : [];
+ for (const b of barBtns) b.disabled = true;
+ try {
+  const settled = await Promise.allSettled(ids.map(id => {
+   if (opKind === 'delete') return api('/api/tasks/' + id, { method: 'DELETE' });
+   return api('/api/tasks/' + id, { method: 'PATCH', body: JSON.stringify(payload) });
+  }));
+  const summary = summarizeBatchResults(settled);
+  ids.forEach((id, idx) => {
+   if (settled[idx] && settled[idx].status === 'fulfilled') {
+    selectedTaskIds.setSelected(id, false);
+    if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
+    if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
+    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'all';
+   }
+  });
+  await refresh();
+  renderBoard();
+  const msg = summary.failed > 0
+   ? t('일괄 작업 완료: 성공 ' + summary.ok + '건 · 실패 ' + summary.failed + '건', 'Batch done: ' + summary.ok + ' succeeded, ' + summary.failed + ' failed')
+   : t('선택한 ' + summary.ok + '건 처리 완료', 'Updated ' + summary.ok + ' task(s)');
+  showToast(msg, summary.failed > 0 ? 'warn' : 'success');
+ } finally {
+  for (const b of barBtns) b.disabled = false;
+ }
+}
+if ($('boardBulkBar')) {
+ for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-status]')) {
+  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { status: btn.dataset.bulkStatus }); });
+ }
+ for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-prio]')) {
+  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { priority: btn.dataset.bulkPrio }); });
+ }
+}
+if ($('bulkDeleteBtn')) $('bulkDeleteBtn').addEventListener('click', () => { void runBoardBulkOp('delete', null); });
+if ($('bulkClearBtn')) $('bulkClearBtn').addEventListener('click', () => { selectedTaskIds.clear(); renderBoard(); });
+// --- End Board Badge & Bulk Actions ---
