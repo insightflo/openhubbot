@@ -1893,7 +1893,6 @@ function normalizeHiddenTaskRoomPrefs(raw) {
 }
 let hiddenTaskRoomPrefs = { hidden_room_ids: [], auto_hide_completed: false };
 try { hiddenTaskRoomPrefs = normalizeHiddenTaskRoomPrefs(JSON.parse(localStorage.getItem(HIDDEN_TASK_ROOMS_STORAGE_KEY) || 'null')); } catch {}
-let showHiddenCompletedTaskRooms = false;
 let hiddenTaskRoomPrefsLoadedFor = '';
 let hiddenTaskRoomPrefsRevision = 0;
 function saveHiddenTaskRoomPrefsToStorage() {
@@ -1938,7 +1937,7 @@ function saveHiddenTaskRoomPrefs(next, options = {}) {
  hiddenTaskRoomPrefsRevision += 1;
  hiddenTaskRoomPrefs = normalizeHiddenTaskRoomPrefs({ ...hiddenTaskRoomPrefs, ...(next || {}) });
  saveHiddenTaskRoomPrefsToStorage();
- renderMessengerSidebar();
+ renderMessengerRooms({ force: true });
  syncTaskRoomHideHeaderBtn();
  const syncMode = options.sync === false ? 'none' : (options.sync || 'put');
  if (syncMode === 'none') return;
@@ -1994,16 +1993,6 @@ function restoreCompletedTaskRoom(roomId) {
  ids.delete(roomId);
  saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: [...ids] });
  showToast(t('완료 업무방을 목록에 다시 보이게 했습니다.', 'Restored the completed task room to the list.'), 'success');
-}
-function bulkHideCompletedTaskRooms(entries) {
- const ids = (Array.isArray(entries) ? entries : [])
-  .filter(e => e && e.cfg && isCompletedTaskRoom(e.cfg.id))
-  .map(e => e.cfg.id);
- if (!ids.length) return;
- const nextIds = hiddenTaskRoomPrefs.hidden_room_ids.slice();
- for (const id of ids) if (!nextIds.includes(id)) nextIds.push(id);
- saveHiddenTaskRoomPrefs({ hidden_room_ids: nextIds }, { sync: 'hide-completed' });
- showToast(t('완료 업무방 ' + ids.length + '개를 목록에서 숨겼습니다.', 'Hid ' + ids.length + ' completed task room(s).'), 'success');
 }
 function syncTaskRoomHideHeaderBtn(cfg) {
  const btn = $('ktmHideTaskRoomBtn');
