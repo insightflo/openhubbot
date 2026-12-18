@@ -421,26 +421,66 @@ function renderBoardAnalyticsStrip(allTasks) {
    }
   }
  }
+ const legendEl = $('boardAnalyticsLegend');
+ if (legendEl) {
+  legendEl.replaceChildren();
+  legendEl.hidden = stats.total === 0;
+  if (stats.total > 0) {
+   const statusLabels = {
+    queued: t('대기', 'Queued'),
+    in_progress: t('진행 중', 'Active'),
+    review: t('확인 필요', 'Review'),
+    done: t('완료', 'Done'),
+   };
+   for (const seg of stats.segments) {
+    if (seg.count <= 0) continue;
+    const legendItem = document.createElement('span');
+    legendItem.className = 'ba-legend-item';
+    legendItem.dataset.status = seg.status;
+    const legendDot = document.createElement('span');
+    legendDot.className = 'ba-legend-dot s-' + seg.status;
+    legendDot.setAttribute('aria-hidden', 'true');
+    const legendLabel = document.createElement('span');
+    legendLabel.className = 'ba-legend-label';
+    legendLabel.textContent = statusLabels[seg.status] || seg.status;
+    const legendCount = document.createElement('span');
+    legendCount.className = 'ba-legend-count';
+    legendCount.textContent = t(seg.count + '건 · ' + seg.pct + '%', seg.count + ' · ' + seg.pct + '%');
+    legendItem.append(legendDot, legendLabel, legendCount);
+    legendEl.append(legendItem);
+   }
+  }
+ }
  const wlEl = $('boardAnalyticsWorkload');
  if (wlEl) {
   wlEl.replaceChildren();
   wlEl.hidden = stats.workload.length === 0;
   for (const w of stats.workload) {
    const isSelected = boardAssigneeFilter === w.peerId && !boardUnassignedOnly;
+   const loadPct = Math.round(w.ratio * 100) + '%';
    const btn = el('button', 'ba-wl-btn');
    btn.type = 'button';
    btn.dataset.workloadPeer = w.peerId;
    btn.setAttribute('aria-pressed', String(isSelected));
    btn.setAttribute('aria-label', t(
-    w.label + ' 활성 업무 ' + w.activeCount + '건 필터 토글',
-    'Toggle filter for ' + w.label + ' (' + w.activeCount + ' active tasks)'
+    w.label + ' 활성 업무 ' + w.activeCount + '건, 부하 ' + loadPct + ' 필터 토글',
+    'Toggle filter for ' + w.label + ' (' + w.activeCount + ' active tasks, ' + loadPct + ' load)'
    ));
    const top = el('span', 'ba-wl-top');
-   top.append(el('span', 'ba-wl-name', w.label), el('span', 'ba-wl-cnt', t(w.activeCount + '건', String(w.activeCount))));
-   const track = el('span', 'ba-wl-track');
-   const fill = el('span', 'ba-wl-fill');
-   fill.style.transform = 'scaleX(' + Math.max(0.06, Math.min(1, w.ratio)) + ')';
-   track.append(fill);
+   const ident = el('span', 'ba-wl-ident');
+   ident.append(el('span', 'ba-wl-name', w.label), el('span', 'ba-wl-cnt', t(w.activeCount + '건', String(w.activeCount))));
+   top.append(ident, el('span', 'ba-wl-pct', loadPct));
+   const track = el('span');
+   track.className = 'ba-wl-track ba-wl-segs';
+   track.setAttribute('aria-hidden', 'true');
+   const clampedRatio = Math.max(0, Math.min(1, w.ratio));
+   const filledTicks = Math.max(1, Math.min(16, Math.round(clampedRatio * 16)));
+   for (let tickIdx = 0; tickIdx < 16; tickIdx += 1) {
+    const tick = document.createElement('span');
+    tick.className = 'ba-wl-seg';
+    if (tickIdx < filledTicks) tick.classList.add('is-on');
+    track.append(tick);
+   }
    btn.append(top, track);
    btn.addEventListener('click', () => {
     boardAssigneeFilter = isSelected ? '' : w.peerId;
