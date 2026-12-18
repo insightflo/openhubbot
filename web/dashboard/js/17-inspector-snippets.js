@@ -1442,7 +1442,11 @@ function reconnectIfNeeded() {
 }
 window.addEventListener('online', () => { reconnectIfNeeded(); });
 window.addEventListener('offline', () => { syncOnlineState(); setConnection(false, 'OFFLINE'); });
-window.addEventListener('pagehide', () => { if (source) { try { source.close(); } catch {} source = null; } });
+window.addEventListener('pagehide', () => {
+ const ktmDialog = $('messengerDialog');
+ if (ktmDialog && ktmDialog.open && activeRoomId) markActiveRoomReadOnLeave(activeRoomId, { keepalive: true });
+ if (source) { try { source.close(); } catch {} source = null; }
+});
 window.addEventListener('pageshow', ev => { if (ev.persisted || !source || source.readyState === 2) reconnectIfNeeded(); });
 document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') reconnectIfNeeded(); });
 syncOnlineState();

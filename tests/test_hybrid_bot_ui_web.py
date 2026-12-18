@@ -26,6 +26,9 @@ RAIL_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "34-messenger-live-bots-r
 HYBRID_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css"
 CHAT_DRAWERS_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html"
 MESSENGER_COMPOSER_JS_PATH = ROOT / "web" / "dashboard" / "js" / "37-messenger-composer.js"
+MESSENGER_CORE_JS_PATH = ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js"
+MESSENGER_ROOM_CONTROLS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+INSPECTOR_SNIPPETS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "17-inspector-snippets.js"
 I18N_HELPERS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "00-i18n-pure-helpers-a.js"
 
 HYBRID_CSS_MARKER = "/* --- Hybrid Bot-First UI: Cute/Clean Menu Polish --- */"
@@ -75,7 +78,20 @@ def _extract_function(source: str, name: str) -> str:
     if not match:
         raise AssertionError(f"function {name} not found")
     start = match.start(1)
-    brace = source.index("{", match.end(1) - 1)
+    cursor = match.end(1) - 1
+    paren_depth = 0
+    while cursor < len(source):
+        char = source[cursor]
+        if char == "(":
+            paren_depth += 1
+        elif char == ")":
+            paren_depth -= 1
+            if paren_depth == 0:
+                break
+        cursor += 1
+    if paren_depth != 0:
+        raise AssertionError(f"unbalanced parameters for {name}")
+    brace = source.index("{", cursor + 1)
     depth = 0
     for index in range(brace, len(source)):
         char = source[index]
@@ -716,6 +732,91 @@ class RoomListScrollPreservationTests(unittest.TestCase):
         # Built dashboard.html carries the guard too (no stale bundle).
         self.assertIn("markKtmRoomListInteracting", self.html)
         self.assertIn("let ktmRoomListInteractingUntil = 0;", self.html)
+
+
+class MarkReadOnLeaveTests(unittest.TestCase):
+    """Unread state survives room open/render and is acknowledged only when leaving."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js30 = MESSENGER_CORE_JS_PATH.read_text(encoding="utf-8")
+        cls.js32 = MESSENGER_ROOM_CONTROLS_JS_PATH.read_text(encoding="utf-8")
+        cls.js37 = MESSENGER_COMPOSER_JS_PATH.read_text(encoding="utf-8")
+        cls.js17 = INSPECTOR_SNIPPETS_JS_PATH.read_text(encoding="utf-8")
+
+    def test_render_open_does_not_mark_incoming_read(self) -> None:
+        render_fn = _extract_function(self.js32, "renderMessengerMain")
+        self.assertIn("computeFirstUnreadMessageId(", render_fn)
+        self.assertNotIn("markIncomingRead(raw)", render_fn)
+        self.assertNotIn("markActiveRoomReadOnLeave(", render_fn)
+
+    def test_shared_core_helper_marks_room_read_and_supports_keepalive(self) -> None:
+        helper = _extract_function(self.js30, "markActiveRoomReadOnLeave")
+        self.assertIn("if (!roomId) return;", helper)
+        self.assertIn("const cfg = roomConfig(roomId);", helper)
+        self.assertIn("roomRawMessages(cfg, buildRoomIndex(messengerMessagePool()))", helper)
+        self.assertIn("markIncomingRead(raw, opts)", helper)
+        self.assertIn("clearRoomUnreadDivider(roomId);", helper)
+        self.assertIn("updateUnreadBadge();", helper)
+        self.assertIn("renderMessengerRooms({ force: true });", helper)
+        self.assertIn("renderMessengerSidebar({ force: true });", helper)
+
+        mark_fn = _extract_function(self.js30, "markIncomingRead")
+        self.assertIn("async function markIncomingRead(messages, opts = {})", mark_fn)
+        self.assertIn("const req = {method:'POST',body:JSON.stringify({ids})};", mark_fn)
+        self.assertIn("if (opts && opts.keepalive === true) req.keepalive = true;", mark_fn)
+        self.assertIn("api('/api/messages/read',req)", mark_fn)
+
+    def test_room_switch_paths_mark_previous_room_before_switching(self) -> None:
+        open_fn = _extract_function(self.js32, "openMessengerRoom")
+        self.assertIn("if (activeRoomId && nextRoom && activeRoomId !== nextRoom)", open_fn)
+        self.assertLess(
+            open_fn.index("markActiveRoomReadOnLeave(activeRoomId)"),
+            open_fn.index("if (nextRoom) activeRoomId = nextRoom;"),
+        )
+
+        select_fn = _extract_function(self.js30, "selectMessengerRoom")
+        self.assertIn("if (activeRoomId && activeRoomId !== nextRoomId)", select_fn)
+        self.assertLess(
+            select_fn.index("markActiveRoomReadOnLeave(activeRoomId)"),
+            select_fn.index("activeRoomId = nextRoomId;"),
+        )
+
+    def test_modal_close_marks_active_room_read(self) -> None:
+        close_start = self.js32.index("$('messengerDialog').addEventListener('close'")
+        close_end = self.js32.index("\n// --- Mobile Web Room List", close_start)
+        close_block = self.js32[close_start:close_end]
+        self.assertIn("markActiveRoomReadOnLeave(activeRoomId);", close_block)
+
+    def test_composer_send_marks_active_room_read(self) -> None:
+        submit_start = self.js37.index("$('ktmForm').addEventListener('submit'")
+        submit_end = self.js37.index("\nfunction refreshTopologyActivityInPlace", submit_start)
+        submit_block = self.js37[submit_start:submit_end]
+        self.assertIn("markActiveRoomReadOnLeave(cfg.id);", submit_block)
+        self.assertLess(
+            submit_block.index("markActiveRoomReadOnLeave(cfg.id);"),
+            submit_block.index("void dispatchOptimisticMessage(entry);"),
+        )
+
+    def test_pagehide_marks_open_room_read_with_keepalive(self) -> None:
+        pagehide_start = self.js17.index("window.addEventListener('pagehide'")
+        pagehide_end = self.js17.index("window.addEventListener('pageshow'", pagehide_start)
+        pagehide_block = self.js17[pagehide_start:pagehide_end]
+        self.assertIn("const ktmDialog = $('messengerDialog');", pagehide_block)
+        self.assertIn("if (ktmDialog && ktmDialog.open && activeRoomId)", pagehide_block)
+        self.assertIn("markActiveRoomReadOnLeave(activeRoomId, { keepalive: true });", pagehide_block)
+
+    def test_edited_web_modules_stay_below_line_cap_and_newline_terminated(self) -> None:
+        for path in (
+            MESSENGER_CORE_JS_PATH,
+            MESSENGER_ROOM_CONTROLS_JS_PATH,
+            MESSENGER_COMPOSER_JS_PATH,
+            INSPECTOR_SNIPPETS_JS_PATH,
+        ):
+            with self.subTest(module=path.name):
+                data = path.read_bytes()
+                self.assertTrue(data.endswith(b"\n"))
+                self.assertLess(len(data.decode("utf-8").splitlines()), 2500)
 
 
 class TtsSpeakIconAndReactionRowTests(unittest.TestCase):

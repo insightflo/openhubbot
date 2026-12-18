@@ -1339,7 +1339,6 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   if (firstUnreadId != null) roomUnreadDividerId[cfg.id] = firstUnreadId;
   else delete roomUnreadDividerId[cfg.id];
  }
- if (!isHistory) markIncomingRead(raw);
  renderHubBotNeedsYouBar();
  if (hbRoom) void loadHubBotBriefing();
  const timeline = groupRoomTimeline(raw,cfg,roomIdx.map);
@@ -2113,7 +2112,7 @@ function openMessengerRoom(roomId, opts = {}) {
  closeHostPopover(false);
  const nextRoom = roomId || activeRoomId;
  if (activeRoomId && nextRoom && activeRoomId !== nextRoom) {
-  clearRoomUnreadDivider(activeRoomId);
+  markActiveRoomReadOnLeave(activeRoomId);
  }
  if (nextRoom) activeRoomId = nextRoom;
  ktmRoomOpenNonce += 1;
@@ -2297,7 +2296,7 @@ $('messengerDialog').addEventListener('close',() => {
  if (ktmDraftRoomId && ktmDraftRoomId !== 'history' && $('ktmInput')) {
   draftStore.set(ktmDraftRoomId, $('ktmInput').value);
  }
- clearRoomUnreadDivider(activeRoomId);
+ markActiveRoomReadOnLeave(activeRoomId);
  ktmDraftRoomId = '';
  if ($('ktmToast')) { $('ktmToast').hidden = true; $('ktmToast').replaceChildren(); }
  if (typeof closeKtmRoomSearch === 'function') closeKtmRoomSearch(false);
