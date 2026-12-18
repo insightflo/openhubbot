@@ -1039,7 +1039,7 @@ function renderMessengerRoomBanners(cfg, directPeer, isDirectWebSvc) {
   }
  }
  if (offBanner) {
-  const showOffSvc = !!(isDirectWebSvc && !online(directPeer));
+  const showOffSvc = !!(isDirectWebSvc && !online(directPeer) && !(directPeer.service_config && directPeer.service_config.cloud_connected));
   offBanner.hidden = !showOffSvc;
   if (showOffSvc) {
    $('ktmOfflineSvcText').textContent = t('이 봇은 아직 연결 설정이 완료되지 않았습니다', 'This bot is not connected yet');

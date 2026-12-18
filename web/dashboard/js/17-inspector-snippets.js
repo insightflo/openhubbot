@@ -251,8 +251,8 @@ function renderServiceGuide() {
  const dlg = $('svcGuideDialog'); if (!dlg) return;
  const peer = peers().find(p => p.id === svcGuidePeerId);
  if (!peer || !peer.service_config) return;
- const svc = peer.service_config, isLive = online(peer), isCloudOk = !!svc.cloud_connected, isWeb = svc.adapter === 'web', label = peerLabel(peer);
- const connected = isLive || isCloudOk;
+ const svc = peer.service_config, isLive = online(peer), isWeb = svc.adapter === 'web', label = peerLabel(peer);
+ const connected = isLive;
  $('svcGuideTitle').textContent = connected
   ? t(label + ' 연결 완료!', label + ' connected!')
   : t(label + ' 연결하기', 'Connect ' + label);
@@ -264,10 +264,16 @@ function renderServiceGuide() {
   : t('연결 대기 중 — 아래 프롬프트를 봇 대화창에 붙여넣으세요', 'Waiting — paste the prompt below into the bot chat');
  const _setLbl = (elOrId, s) => { const n = typeof elOrId === 'string' ? $(elOrId) : elOrId; if (!n) return; const l = typeof n.querySelector === 'function' ? n.querySelector('.kub-lbl') : null; setTextIfChanged(l || n, s); };
  const banner = $('svcGuideOnlineBanner');
+ const bannerChatBtn = $('svcGuideBannerChatBtn');
  if (banner) {
   banner.hidden = !connected;
   if ($('svcGuideOnlineBannerText')) _setLbl('svcGuideOnlineBannerText', t('봇이 연결되었습니다! 바로 대화를 시작할 수 있습니다.', 'Bot is ONLINE! You can start chatting right away.'));
-  if ($('svcGuideBannerChatBtn')) _setLbl('svcGuideBannerChatBtn', t('바로 대화', 'Open Chat'));
+  if (bannerChatBtn) _setLbl(bannerChatBtn, t('바로 대화', 'Open Chat'));
+ }
+ const chatBtn = $('svcGuideChatBtn');
+ if (chatBtn) {
+  if (connected && document.activeElement === chatBtn && bannerChatBtn) bannerChatBtn.focus();
+  chatBtn.hidden = connected;
  }
  const promptBox = $('svcGuidePromptBox');
  if (promptBox) promptBox.hidden = !isWeb;

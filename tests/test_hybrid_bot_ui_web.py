@@ -2456,3 +2456,125 @@ console.log(JSON.stringify({visible}));
         self.assertIn("max-width:340px", label_body)
         self.assertNotIn("white-space:nowrap", label_body)
         self.assertNotIn("text-overflow:ellipsis", label_body)
+
+
+class ConnectedBotBannerRegressionTests(unittest.TestCase):
+    """Connected web-service bots must not show contradictory offline/setup UI."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js32 = MESSENGER_ROOM_CONTROLS_JS_PATH.read_text(encoding="utf-8")
+        cls.js17 = INSPECTOR_SNIPPETS_JS_PATH.read_text(encoding="utf-8")
+
+    def test_room_offline_banner_excludes_cloud_connected_peers(self) -> None:
+        render_fn = _extract_function(self.js32, "renderMessengerRoomBanners")
+        js_body = _FAKE_DOM_JS + r'''
+const document = new FakeDocument();
+const $ = id => document.getElementById(id);
+function t(ko, en) { return String(ko); }
+function isMuted() { return false; }
+function peerLabel(peer) { return String((peer && (peer.alias || peer.id)) || ''); }
+function online(peer) { return peer.status === 'online'; }
+function setKubBtnLabel() {}
+for (const id of ['ktmMutedBanner', 'ktmOfflineSvcBanner', 'ktmMutedText', 'ktmOfflineSvcText']) document.addElement(id);
+''' + render_fn + r'''
+const cfg = { id: 'direct:cloud-bot', type: 'direct', members: ['cloud-bot'] };
+renderMessengerRoomBanners(cfg, { id: 'cloud-bot', status: 'offline', service_config: { adapter: 'web', cloud_connected: true } }, true);
+const cloudHidden = document.getElementById('ktmOfflineSvcBanner').hidden;
+renderMessengerRoomBanners(cfg, { id: 'cloud-bot', status: 'offline', service_config: { adapter: 'web', cloud_connected: false } }, true);
+const setupPendingHidden = document.getElementById('ktmOfflineSvcBanner').hidden;
+renderMessengerRoomBanners(cfg, { id: 'cloud-bot', status: 'online', service_config: { adapter: 'web', cloud_connected: false } }, true);
+const onlineHidden = document.getElementById('ktmOfflineSvcBanner').hidden;
+console.log(JSON.stringify({ cloudHidden, setupPendingHidden, onlineHidden }));
+'''
+        result = _run_node_json(js_body)
+        self.assertTrue(result["cloudHidden"], "cloud-connected peers must not get the offline setup banner")
+        self.assertFalse(result["setupPendingHidden"], "web peers without cloud setup still need the setup banner")
+        self.assertTrue(result["onlineHidden"], "online peers never get the offline setup banner")
+
+    def test_service_guide_live_gate_and_chat_button_focus_handoff(self) -> None:
+        guide_fn = _extract_function(self.js17, "renderServiceGuide")
+        js_body = _FAKE_DOM_JS + r'''
+const document = new FakeDocument();
+const $ = id => document.getElementById(id);
+function t(ko, en) { return String(ko); }
+function text(value) { return String(value == null ? '' : value); }
+function online(peer) { return peer.status === 'online'; }
+function peerLabel(peer) { return String((peer && (peer.alias || peer.id)) || ''); }
+function setTextIfChanged(node, next) { if (node) node.textContent = text(next); }
+function stripBearerPrefix(value) { return text(value).replace(/^Bearer\s+/i, ''); }
+function effectiveMcpToken() { return ''; }
+function buildCloudAgentPrompt() { return 'prompt'; }
+let svcGuidePeerId = 'bot-cloud';
+for (const id of [
+ 'svcGuideDialog', 'svcGuideTitle', 'svcGuideStatus', 'svcGuideDot', 'svcGuideStatusText',
+ 'svcGuideOnlineBanner', 'svcGuideOnlineBannerText', 'svcGuideBannerChatBtn', 'svcGuideChatBtn'
+]) document.addElement(id, id === 'svcGuideDialog' ? 'dialog' : 'div');
+''' + guide_fn + r'''
+let peerFixture = {
+ id: 'bot-cloud', alias: 'Cloud Bot', status: 'offline',
+ service_config: { adapter: 'web', cloud_connected: true, endpoint: 'https://example.com' }
+};
+function peers() { return [peerFixture]; }
+const banner = document.getElementById('svcGuideOnlineBanner');
+const bannerChatBtn = document.getElementById('svcGuideBannerChatBtn');
+const chatBtn = document.getElementById('svcGuideChatBtn');
+banner.hidden = true;
+renderServiceGuide();
+const offlineCloud = {
+ bannerHidden: banner.hidden,
+ chatHidden: chatBtn.hidden,
+ title: document.getElementById('svcGuideTitle').textContent,
+ activeId: document.activeElement ? document.activeElement.id : ''
+};
+peerFixture = {
+ id: 'bot-cloud', alias: 'Cloud Bot', status: 'online',
+ service_config: { adapter: 'web', cloud_connected: false, endpoint: 'https://example.com' }
+};
+banner.hidden = true;
+chatBtn.hidden = false;
+document.activeElement = null;
+chatBtn.focus();
+const focusStates = [];
+bannerChatBtn.focus = function focus() {
+ focusStates.push({ bannerHidden: banner.hidden, chatHidden: chatBtn.hidden });
+ this.ownerDocument.activeElement = this;
+ this.focusCount += 1;
+};
+renderServiceGuide();
+const onlineLive = {
+ bannerHidden: banner.hidden,
+ chatHidden: chatBtn.hidden,
+ activeId: document.activeElement ? document.activeElement.id : '',
+ focusCount: bannerChatBtn.focusCount,
+ focusStates
+};
+console.log(JSON.stringify({ offlineCloud, onlineLive }));
+'''
+        result = _run_node_json(js_body)
+        offline_cloud = result["offlineCloud"]
+        self.assertTrue(offline_cloud["bannerHidden"], "cloud_connected without live status must not celebrate")
+        self.assertFalse(offline_cloud["chatHidden"], "footer chat stays visible while the bot is not live")
+        self.assertEqual(offline_cloud["title"], "Cloud Bot 연결하기")
+        self.assertEqual(offline_cloud["activeId"], "")
+
+        online_live = result["onlineLive"]
+        self.assertFalse(online_live["bannerHidden"], "live bots get the celebration banner")
+        self.assertTrue(online_live["chatHidden"], "live bots use only the banner chat button")
+        self.assertEqual(online_live["activeId"], "svcGuideBannerChatBtn")
+        self.assertEqual(online_live["focusCount"], 1)
+        self.assertEqual(
+            online_live["focusStates"],
+            [{"bannerHidden": False, "chatHidden": False}],
+            "focus must move to the visible banner button before the footer button hides",
+        )
+
+    def test_service_guide_connected_state_source_contract(self) -> None:
+        guide_fn = _extract_function(self.js17, "renderServiceGuide")
+        self.assertIn("const connected = isLive;", guide_fn)
+        self.assertNotIn("isLive || isCloudOk", guide_fn)
+        self.assertIn("const bannerChatBtn = $('svcGuideBannerChatBtn');", guide_fn)
+        self.assertIn("const chatBtn = $('svcGuideChatBtn');", guide_fn)
+        focus_pos = guide_fn.index("bannerChatBtn.focus()")
+        hide_pos = guide_fn.index("chatBtn.hidden = connected")
+        self.assertLess(focus_pos, hide_pos)
