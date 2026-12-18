@@ -3868,6 +3868,7 @@ interface ChatRoomPublic {
   created_at: string;
   updated_at: string;
   task_status?: string;
+  child_task_ids?: number[];
 }
 
 function parseRoomMembersJson(raw: string): string[] {
@@ -3913,7 +3914,23 @@ function listChatRooms(): ChatRoomPublic[] {
       WHERE r.deleted = 0
       ORDER BY r.updated_at DESC, r.created_at DESC`,
   ).all() as ChatRoomRow[];
-  return rows.map(toChatRoomPublic);
+  const rooms = rows.map(toChatRoomPublic);
+  const childRows = db.query(
+    "SELECT id, parent_room_id FROM tasks WHERE parent_room_id IS NOT NULL ORDER BY id ASC",
+  ).all() as Array<{ id: number; parent_room_id: string | null }>;
+  const childIdsByParentRoom = new Map<string, number[]>();
+  for (const row of childRows) {
+    const parentRoomId = typeof row.parent_room_id === "string" ? row.parent_room_id.trim() : "";
+    if (!parentRoomId) continue;
+    const childIds = childIdsByParentRoom.get(parentRoomId) ?? [];
+    childIds.push(row.id);
+    childIdsByParentRoom.set(parentRoomId, childIds);
+  }
+  for (const room of rooms) {
+    const childIds = childIdsByParentRoom.get(room.id);
+    if (childIds?.length) room.child_task_ids = childIds;
+  }
+  return rooms;
 }
 
 type ChatRoomKindFilter = "grp" | "task" | "all";
@@ -4808,6 +4825,10 @@ db.run(`
     version INTEGER NOT NULL DEFAULT 1
   )
 `);
+if (!hasColumn("tasks", "parent_room_id")) {
+  db.run("ALTER TABLE tasks ADD COLUMN parent_room_id TEXT");
+}
+db.run("CREATE INDEX IF NOT EXISTS idx_tasks_parent_room_id ON tasks(parent_room_id)");
 db.run("UPDATE tasks SET assignees_json = '[\"hubbot\"]' WHERE assignees_json IS NULL OR trim(assignees_json) IN ('', '[]')");
 if (!hasColumn("tasks", "updates_json")) {
   db.run("ALTER TABLE tasks ADD COLUMN updates_json TEXT NOT NULL DEFAULT '[]'");
@@ -5464,6 +5485,7 @@ interface TaskRow {
   responded_json: string;
   updates_json?: string;
   room_id: string | null;
+  parent_room_id: string | null;
   source_message_id: number | null;
   source_room_id?: string | null;
   latest_message_id: number | null;
@@ -5497,6 +5519,7 @@ interface TaskPublic {
   responded: string[];
   updates: TaskUpdateEntry[];
   room_id: string | null;
+  parent_room_id: string | null;
   source_message_id: number | null;
   latest_message_id: number | null;
   latest_update: string;
@@ -5695,6 +5718,7 @@ function toTaskPublic(row: TaskRow): TaskPublic {
     responded: parseRoomMembersJson(row.responded_json),
     updates: parseTaskUpdatesJson(row.updates_json),
     room_id: row.room_id,
+    parent_room_id: typeof row.parent_room_id === "string" && row.parent_room_id.trim() ? row.parent_room_id.trim() : null,
     source_message_id: row.source_message_id,
     latest_message_id: row.latest_message_id,
     latest_update: row.latest_update,
@@ -7048,12 +7072,22 @@ function clipTaskSnippet(raw: string, max = 180): string {
   return clean.length > max ? clean.slice(0, max - 1).trimEnd() + "…" : clean;
 }
 
+function normalizeTaskParentRoomId(value: unknown): string | null {
+  if (value === undefined || value === null || value === "") return null;
+  if (typeof value !== "string") {
+    throw new RequestValidationError("parent_room_id must be a string");
+  }
+  const trimmed = value.trim();
+  return trimmed || null;
+}
+
 type CreateTaskRecordInput = {
   title: string;
   description?: string;
   status?: TaskStatus;
   assignees?: string[];
   room_id?: string | null;
+  parent_room_id?: string | null;
   source_room_id?: string | null;
   source_message_id?: number | null;
   latest_message_id?: number | null;
@@ -7077,9 +7111,10 @@ function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
   const updatesJson = initUpdate
     ? appendTaskUpdate("[]", { at: now, by: creator, kind: "note", text: initUpdate })
     : "[]";
+  const parentRoomId = normalizeTaskParentRoomId(input.parent_room_id ?? null);
   const inserted = db.run(
-    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
-     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, parent_room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
+     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       title,
       (input.description ?? "").trim().slice(0, 4000),
@@ -7087,6 +7122,7 @@ function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
       JSON.stringify(assignees),
       updatesJson,
       input.room_id ?? null,
+      parentRoomId,
       input.source_room_id ?? null,
       input.source_message_id ?? null,
       input.latest_message_id ?? input.source_message_id ?? null,
@@ -7180,6 +7216,7 @@ function handleCreateTask(
   const assignees = assigneesWithDefaultTaskOwner(normalizeTaskAssignees(body.assignees ?? body.assignee ?? body.to_ids ?? body.to_id));
   const workerAssignees = workerAssigneesOf(assignees);
   const explicitRoomId = normalizeRoomId(body.room_id);
+  const parentRoomId = normalizeTaskParentRoomId(body.parent_room_id);
   const sourceRoomId = normalizeRoomId(body.source_room_id);
   const sourceMessageId = normalizeReplyToId(body.source_message_id);
   const latestUpdate = typeof body.latest_update === "string" ? body.latest_update : "";
@@ -7200,6 +7237,7 @@ function handleCreateTask(
     status,
     assignees,
     room_id: explicitRoomId,
+    parent_room_id: parentRoomId,
     source_room_id: sourceRoomId,
     source_message_id: sourceMessageId,
     latest_message_id: sourceMessageId,
@@ -7320,6 +7358,7 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
   const workerAssignees = workerAssigneesOf(assignees);
   const latestUpdate = typeof body.latest_update === "string" ? body.latest_update.trim().slice(0, 500) : existing.latest_update;
   const roomId = "room_id" in body ? normalizeRoomId(body.room_id) : existing.room_id;
+  const parentRoomId = "parent_room_id" in body ? normalizeTaskParentRoomId(body.parent_room_id) : (existing.parent_room_id ?? null);
   const dueAtPatch = normalizeTaskDueAt(body.due_at);
   const dueAt = dueAtPatch === undefined ? (existing.due_at ?? null) : dueAtPatch;
   const now = new Date().toISOString();
@@ -7352,19 +7391,20 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
     || updatesJson !== (existing.updates_json ?? "[]")
     || finalLatest !== existing.latest_update
     || roomId !== existing.room_id
+    || parentRoomId !== (existing.parent_room_id ?? null)
     || dueAt !== (existing.due_at ?? null)
     || completedAt !== existing.completed_at;
   const nextRevision = (Number.isInteger(Number(existing.revision)) && Number(existing.revision) >= 1 ? Number(existing.revision) : 1) + (meaningfulChange ? 1 : 0);
   const expectedVersion = normalizeExpectedVersion(body);
   const updatedRow = db.transaction(() => {
     const updateSql = expectedVersion === null
-      ? `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+      ? `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
        WHERE id = ?`
-      : `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
+      : `UPDATE tasks SET title = ?, description = ?, status = ?, priority = ?, assignees_json = ?, responded_json = ?, updates_json = ?, latest_update = ?, room_id = ?, parent_room_id = ?, due_at = ?, updated_at = ?, completed_at = ?, revision = ?, version = version + 1
        WHERE id = ? AND version = ?`;
     const updateParams = expectedVersion === null
-      ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, dueAt, now, completedAt, nextRevision, id]
-      : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, dueAt, now, completedAt, nextRevision, id, expectedVersion];
+      ? [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id]
+      : [title, description, status, priority, JSON.stringify(assignees), respondedJson, updatesJson, finalLatest, roomId, parentRoomId, dueAt, now, completedAt, nextRevision, id, expectedVersion];
     const writeResult = db.run(updateSql, updateParams);
     if (Number(writeResult.changes) !== 1) {
       const currentRow = getTaskById(id);
