@@ -872,6 +872,7 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
  const axisEl = q('#schedTimeAxis');
  const botRowsEl = q('#schedBotRows');
  const gridEl = q('#schedGrid');
+ const scrollEl = q('#schedTimelineScroll');
  const frameEl = q('.sched-timeline-frame');
  const nowLineEl = q('#schedNowLine');
  const nowPillEl = q('#schedNowPill');
@@ -1363,6 +1364,23 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
   pair.grid.style.height = syncedHeight + 'px';
  }
  if (nowLineEl) {
+  const updateNowLineHeight = () => {
+   nowLineEl.style.bottom = '';
+   nowLineEl.style.height = '';
+   const nowTop = nowLineEl.offsetTop || 52;
+   const frameContentH = frameEl
+    ? Math.max(Number(frameEl.scrollHeight) || 0, Number(frameEl.offsetHeight) || 0)
+    : 0;
+   const gridContentH = gridEl
+    ? (Number(gridEl.offsetTop) || 0) + Math.max(Number(gridEl.scrollHeight) || 0, Number(gridEl.offsetHeight) || 0)
+    : 0;
+   const scrollContentH = scrollEl ? Number(scrollEl.scrollHeight) || 0 : 0;
+   const fullH = Math.max(frameContentH, gridContentH, scrollContentH);
+   if (fullH > 0) {
+    nowLineEl.style.bottom = 'auto';
+    nowLineEl.style.height = Math.max(0, fullH - nowTop) + 'px';
+   }
+  };
   if (nowMs >= rangeStartMs && nowMs < rangeEndMs) {
    const frac = (nowMs - rangeStartMs) / totalSpan;
    nowLineEl.hidden = false;
@@ -1370,6 +1388,10 @@ function renderScheduleTimelineGrid(container, data, state, callbacks) {
     ? (gridEl.offsetLeft + gridEl.offsetWidth * frac)
     : (BOT_COL_PX + stripWidthPx * frac);
    nowLineEl.style.left = Math.round(gridOffset) + 'px';
+   updateNowLineHeight();
+   if (typeof requestAnimationFrame === 'function') {
+    requestAnimationFrame(updateNowLineHeight);
+   }
    if (nowPillEl) {
     nowPillEl.textContent = formatHm(nowMs);
    }
