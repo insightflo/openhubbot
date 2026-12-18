@@ -177,8 +177,11 @@ fn assign_action(target: &str) -> HubBotAction {
     HubBotAction::CreateAndAssignTask {
         title: "배정 업무".to_owned(),
         description: None,
-        bot_id: target.to_owned(),
+        bot_id: Some(target.to_owned()),
         due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
     }
 }
 
@@ -588,8 +591,11 @@ fn parse_tool_call_round_trips_key_coo_tools() {
             HubBotAction::CreateAndAssignTask {
                 title: "검증".to_owned(),
                 description: Some("테스트까지".to_owned()),
-                bot_id: "Hunter".to_owned(),
+                bot_id: Some("Hunter".to_owned()),
                 due_at: Some("2026-01-01T00:00:00Z".to_owned()),
+                scheduled_at: None,
+                duration_min: None,
+                theme: None,
             },
         ),
         (
@@ -1205,8 +1211,11 @@ async fn executes_create_and_assign_task_with_dispatch_parity() {
     let action = HubBotAction::CreateAndAssignTask {
         title: "배포 준비".to_owned(),
         description: Some("릴리스 노트 작성".to_owned()),
-        bot_id: "Hunter".to_owned(),
+        bot_id: Some("Hunter".to_owned()),
         due_at: None,
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
     };
     let result = execute_broker_action(&action, &client, &context(), "human").await;
 
@@ -1224,6 +1233,97 @@ async fn executes_create_and_assign_task_with_dispatch_parity() {
     // Legacy Bun parity: dispatching on creation wakes the assigned bot.
     assert_eq!(body["dispatch"], true);
     assert_eq!(body["from_id"], "hubbot");
+}
+
+#[tokio::test]
+async fn create_and_assign_task_without_bot_id_posts_hubbot_owner() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 78}}))).await;
+    let action = parse_tool_call(
+        "create_and_assign_task",
+        &json!({"title": "허브봇 기본 담당 업무"}),
+    )
+    .expect("parse create_and_assign_task without bot_id");
+    let HubBotAction::CreateAndAssignTask { bot_id, .. } = &action else {
+        panic!("expected create_and_assign_task");
+    };
+    assert!(bot_id.is_none());
+    assert_interactive_confirmation_ladder(&action, &peers());
+
+    let blank_action = parse_tool_call(
+        "create_and_assign_task",
+        &json!({"title": "빈 담당 업무", "bot_id": "   "}),
+    )
+    .expect("blank bot_id must parse as omitted");
+    let HubBotAction::CreateAndAssignTask {
+        bot_id: blank_bot_id,
+        ..
+    } = &blank_action
+    else {
+        panic!("expected create_and_assign_task");
+    };
+    assert!(blank_bot_id.is_none());
+
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/tasks");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
+    assert_eq!(body["assignees"], json!(["hubbot"]));
+    assert_eq!(body["created_by"], "hubbot");
+}
+
+#[tokio::test]
+async fn create_and_assign_task_posts_unified_schedule_fields() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "task": {"id": 79}}))).await;
+    let action = parse_tool_call(
+        "create_and_assign_task",
+        &json!({
+            "title": "통합 일정 업무",
+            "description": "일정 블록까지 함께 등록",
+            "bot_id": "Hunter",
+            "scheduled_at": "2026-12-19T09:00:00+09:00",
+            "duration_min": 45,
+            "theme": "Shipmas 해커톤"
+        }),
+    )
+    .expect("parse scheduled create_and_assign_task");
+
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(requests[0].path, "/api/tasks");
+    let body: Value = serde_json::from_str(&requests[0].body).expect("task body");
+    assert_eq!(body["assignees"], json!(["bot-1"]));
+    assert_eq!(body["scheduled_at"], "2026-12-19T09:00:00+09:00");
+    assert_eq!(body["duration_min"], json!(45));
+    assert_eq!(body["theme"], "Shipmas 해커톤");
+}
+
+#[test]
+fn create_and_assign_task_schema_makes_bot_id_optional_and_documents_schedule_link() {
+    let definition = hubbot_tool_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "create_and_assign_task")
+        .expect("create_and_assign_task definition");
+    assert_eq!(definition.parameters["required"], json!(["title"]));
+    let properties = &definition.parameters["properties"];
+    for field in ["bot_id", "scheduled_at", "duration_min", "theme"] {
+        assert!(
+            properties.get(field).is_some(),
+            "create_and_assign_task schema missing {field}"
+        );
+    }
+    assert!(
+        definition.description.contains("허브봇이 기본 담당")
+            && definition.description.contains("원자적으로 연결"),
+        "schema description must document hubbot default and atomic schedule link"
+    );
 }
 
 #[test]
@@ -3913,7 +4013,7 @@ async fn executes_diagnose_stuck_task_classifies_causes_and_caps_at_five() {
                         {"id": 1, "title": "오프라인 담당 업무", "status": "in_progress", "assignees": ["bot-off"]},
                         {"id": 2, "title": "승인 대기 업무", "status": "in_progress", "assignees": ["bot-idle"]},
                         {"id": 3, "title": "응답 없는 업무", "status": "in_progress", "assignees": ["bot-idle"]},
-                        {"id": 4, "title": "미배정 업무", "status": "queued", "assignees": []},
+                        {"id": 4, "title": "허브봇 기본 담당 업무", "status": "queued", "assignees": []},
                         {"id": 5, "title": "정상 작업 업무", "status": "in_progress", "assignees": ["bot-work"]},
                         {"id": 6, "title": "초과 6번째 업무", "status": "queued", "assignees": []},
                         {"id": 7, "title": "완료 업무", "status": "done", "assignees": ["bot-off"]}
@@ -3979,8 +4079,83 @@ async fn executes_diagnose_stuck_task_classifies_causes_and_caps_at_five() {
     assert_eq!(diagnoses[0]["primary_cause"], json!("assignee_offline"));
     assert_eq!(diagnoses[1]["primary_cause"], json!("pending_approval"));
     assert_eq!(diagnoses[2]["primary_cause"], json!("no_recent_reply"));
-    assert_eq!(diagnoses[3]["primary_cause"], json!("unassigned"));
+    assert_eq!(diagnoses[3]["primary_cause"], json!("no_recent_reply"));
+    assert_eq!(
+        diagnoses[3]["assignees"][0]["id"],
+        json!("hubbot"),
+        "empty legacy assignees must resolve to the default hubbot owner"
+    );
     assert_eq!(diagnoses[4]["primary_cause"], json!("active_working"));
+}
+
+#[tokio::test]
+async fn diagnose_stuck_task_recognizes_hubbot_owner_without_worker_peer() {
+    let fresh_reply_at = (Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let (client, server) = client_and_server(move |request| {
+        if request.method == "GET" && request.path.starts_with("/api/tasks") {
+            (
+                200,
+                json!({
+                    "tasks": [
+                        {"id": 9, "title": "허브봇 점검 업무", "status": "in_progress", "assignees": ["hubbot"]}
+                    ],
+                    "counts": {},
+                    "auto_task_enabled": true
+                }),
+            )
+        } else if request.method == "GET" && request.path.starts_with("/api/rooms/direct%3Ahubbot") {
+            (
+                200,
+                json!({
+                    "messages": [
+                        {
+                            "id": 901,
+                            "room_id": "direct:hubbot",
+                            "from_id": "hubbot",
+                            "text": "허브봇 점검 업무를 확인했습니다.",
+                            "sent_at": fresh_reply_at,
+                        }
+                    ],
+                    "has_more": false
+                }),
+            )
+        } else {
+            (404, json!({"ok": false}))
+        }
+    })
+    .await;
+
+    let ctx = BrokerContext {
+        peers: vec![],
+        pending_approvals: vec![],
+        ..BrokerContext::default()
+    };
+    let result = execute_broker_action(
+        &HubBotAction::DiagnoseStuckTask {
+            task_id: Some(9),
+            bot_id: Some("hubbot".to_owned()),
+            query: None,
+        },
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+
+    assert!(result.ok, "{}", result.message);
+    let diagnosis = &result.data["diagnoses"][0];
+    assert_eq!(diagnosis["room_id"], json!("direct:hubbot"));
+    assert_eq!(diagnosis["assignees"][0]["id"], json!("hubbot"));
+    assert_eq!(diagnosis["assignees"][0]["status"], json!("online"));
+    assert_eq!(diagnosis["primary_cause"], json!("on_track"));
+    assert_ne!(diagnosis["primary_cause"], json!("unassigned"));
+    assert!(
+        server
+            .requests()
+            .iter()
+            .any(|request| request.path.starts_with("/api/rooms/direct%3Ahubbot")),
+        "hubbot-owned tasks must read direct:hubbot instead of a worker task room"
+    );
 }
 
 #[tokio::test]
@@ -4398,9 +4573,12 @@ fn action_summary_and_preview_localize_timestamps_only_with_context() {
     let iso = "2026-12-16T00:22:20Z".to_owned();
     let create_task = HubBotAction::CreateAndAssignTask {
         title: "오전 점검".to_owned(),
-        bot_id: "openbot-mac-1".to_owned(),
+        bot_id: Some("openbot-mac-1".to_owned()),
         description: None,
         due_at: Some(iso.clone()),
+        scheduled_at: None,
+        duration_min: None,
+        theme: None,
     };
     assert!(
         action_summary_with_context(&create_task, &peers, None).contains(&iso),
