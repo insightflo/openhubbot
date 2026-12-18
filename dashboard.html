@@ -3784,11 +3784,13 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 #boardSavedViewsBar{display:none!important}
 
 /* --- Shared board/schedule tab hierarchy; redundant agenda card tab hidden --- */
-#schedBoardViewSwitcher{flex:0 1 auto;min-width:0}
+.board-head-left{align-items:center;flex-wrap:wrap;row-gap:6px}
+.board-head-left #boardViewSwitcher{flex:0 1 auto;min-width:0}
+#schedBoardViewSwitcher{flex:0 1 auto;min-width:0;margin-right:auto}
 #schedBoardViewSwitcher button{min-height:28px;padding:4px 9px}
 #schedViewAgendaBtn{display:none!important}
 @media(max-width:760px){
- #schedBoardViewSwitcher{order:1;flex:1 1 auto}
+ #schedBoardViewSwitcher{order:1;flex:1 1 auto;margin-right:0}
  #schedBoardViewSwitcher button{min-height:32px;padding:5px 8px}
  .schedule-view-toggle{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
@@ -4033,13 +4035,13 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <button type="button" id="boardBackBtn"><span class="kub-ico-slot" data-kub-ico="arrow-left" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">토폴로지</span></button>
    <h1><span id="boardTitleText"><span class="kub-ico-slot" data-kub-ico="board" aria-hidden="true"></span><span class="kub-lbl">업무 현황판</span></span></h1>
    <span id="boardSummary" class="board-summary"></span>
-  </div>
-  <div class="board-head-right">
    <div id="boardViewSwitcher" class="board-view-switch kub-tabset" role="group" aria-label="보드 보기 전환">
     <button type="button" id="boardViewKanbanBtn" data-view="board" aria-pressed="true" aria-label="보드 보기"><span class="kub-ico-slot" data-kub-ico="board" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">보드</span></button>
     <button type="button" id="boardViewListBtn" data-view="list" aria-pressed="false" aria-label="리스트 보기"><span class="kub-ico-slot" data-kub-ico="list" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">리스트</span></button>
     <button type="button" id="boardViewTimeline" data-view="timeline" aria-pressed="false" aria-label="일정 보기"><span class="kub-ico-slot" data-kub-ico="calendar" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">일정</span></button>
    </div>
+  </div>
+  <div class="board-head-right">
    <label class="board-auto-toggle" title="끄면 /일, /task 접두사 또는 업무 등록 버튼으로만 등록됩니다"><input type="checkbox" id="boardAutoToggle"><span id="boardAutoLabel">모든 대화 자동 등록 (끄면 /일·/task만)</span></label>
    <input type="search" id="boardSearch" class="board-search" placeholder="업무 검색…" aria-label="업무 검색" autocomplete="off">
    <div id="boardMultiFilterWrap" class="bmf-wrap">
