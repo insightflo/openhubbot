@@ -475,11 +475,11 @@ function renderMessengerSidebar(opts) {
      : (text(hbSidebar.summary).trim() || t('AI 비서 · 업무 배분과 진행 안내','AI assistant · task routing & guidance'))));
   pushEntry({
    id: HUBBOT_ROOM_ID, section: 'hub', cfg: {id:HUBBOT_ROOM_ID,type:'direct',name:hbSidebar.display_name,members:['hubbot'],sendTargets:['hubbot']},
-   avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: 0, subtitle: hbSub,
+   avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: unreadForMe(roomRawMessages(hbCfg, roomIdx)).length, subtitle: hbSub,
    lastTime: last ? (localHourMinute(last.created_at) || relative(last.created_at)) : '',
    lastTs: last ? (Date.parse(last.created_at) || 0) : 0,
    activityState: working ? 'working' : '', typingList: hbTypingList, notifyMuted: false, bot: hbPeer,
-   pendingApprovals: 0, unansweredCount: 0, hasDraft: draftStore.has(HUBBOT_ROOM_ID),
+   pendingApprovals: (pendingApprovalsByRoom.get(hbCfg.id) || 0) + (pendingApprovalsByRoom.get('hubbot') || 0), unansweredCount: 0, hasDraft: draftStore.has(HUBBOT_ROOM_ID),
    modeBadge: hubBotModeLabel(hbSidebar), liveWorkingDot: working,
    needsYouCount: hubBotNeedsCount(hbSidebar),
    haystack: (hbSidebar.display_name + ' hubbot 허브봇 ' + hbSub).toLowerCase(),

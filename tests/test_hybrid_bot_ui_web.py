@@ -816,6 +816,87 @@ THICK_LEFT_SLOP_PATTERNS = (
 )
 
 
+class UnreadBadgeSidebarSyncTests(unittest.TestCase):
+    """Regression: the top messenger badge must count only rooms the sidebar can show."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
+        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+
+    def test_hubbot_sidebar_entry_computes_real_unread_and_pending_counts(self) -> None:
+        hub_start = self.js32.index("// 0) Pinned built-in HubBot room")
+        hub_end = self.js32.index("// 1) All-bot broadcast room", hub_start)
+        hub_block = self.js32[hub_start:hub_end]
+        self.assertIn("unreadCnt: unreadForMe(roomRawMessages(hbCfg, roomIdx)).length", hub_block)
+        self.assertIn(
+            "pendingApprovals: (pendingApprovalsByRoom.get(hbCfg.id) || 0) + (pendingApprovalsByRoom.get('hubbot') || 0)",
+            hub_block,
+        )
+        self.assertNotIn("unreadCnt: 0", hub_block)
+        self.assertNotIn("pendingApprovals: 0", hub_block)
+
+    def test_update_unread_badge_uses_visible_sidebar_helper(self) -> None:
+        badge_fn = _extract_function(self.js30, "updateUnreadBadge")
+        self.assertIn("computeVisibleSidebarUnreadCount", badge_fn)
+        self.assertNotIn("unreadForMe(displayed ? displayed.recent_messages : [])", badge_fn)
+
+    def test_visible_sidebar_unread_count_excludes_archived_deleted_and_orphan_rooms(self) -> None:
+        helper = _extract_function(self.js30, "computeVisibleSidebarUnreadCount")
+        js_body = r'''
+const me = { id: 'me-human', role: 'human' };
+const bots = [{ id: 'bot-active', role: 'bot' }];
+const archived = new Set(['grp:archived']);
+let customRooms = [
+ { id: 'task:1', name: 'Task 1', members: ['bot-active'] },
+ { id: 'grp:visible', name: 'Visible', members: ['bot-active'] },
+ { id: 'grp:archived', name: 'Archived', members: ['bot-active'] },
+];
+let displayed = {
+ approvals: [
+  { id: 1, status: 'pending', source_room_id: 'task:1' },
+  { id: 2, status: 'pending', source_room_id: 'grp:archived' },
+  { id: 3, status: 'pending', requester_id: 'bot-removed' },
+  { id: 4, status: 'pending', requester_id: 'bot-active' },
+  { id: 5, status: 'pending', source_room_id: 'hubbot' },
+  { id: 6, status: 'pending' },
+  { id: 7, status: 'approved', source_room_id: 'task:1' },
+ ],
+};
+const pool = [
+ { id: 1, from_id: 'hubbot', to_id: 'me-human', room_id: 'direct:hubbot', delivered: false },
+ { id: 2, from_id: 'bot-active', to_id: 'me-human', room_id: 'task:1', delivered: false },
+ { id: 3, from_id: 'bot-active', to_id: 'me-human', room_id: 'grp:visible', delivered: false },
+ { id: 4, from_id: 'bot-active', to_id: 'me-human', room_id: 'grp:archived', delivered: false },
+ { id: 5, from_id: 'bot-active', to_id: 'me-human', room_id: 'direct:bot-active', delivered: false },
+ { id: 6, from_id: 'bot-removed', to_id: 'me-human', room_id: 'direct:bot-removed', delivered: false },
+ { id: 7, from_id: 'bot-active', to_id: 'me-human', room_id: 'task:999', delivered: false },
+ { id: 8, from_id: 'bot-active', to_id: 'me-human', room_id: 'grp:deleted', delivered: false },
+ { id: 9, from_id: 'bot-active', to_id: 'me-human', room_id: 'peer:bot-active:bot-removed', delivered: false },
+ { id: 10, from_id: 'bot-active', to_id: 'me-human', room_id: 'all', delivered: false },
+];
+function text(value) { return String(value == null ? '' : value); }
+function messengerMessagePool() { return pool; }
+function buildRoomIndex(raw) {
+ const sorted = (Array.isArray(raw) ? raw : []).filter(Boolean).slice();
+ const map = new Map();
+ for (const m of sorted) map.set(m, text(m.room_id).trim() || ('direct:' + text(m.from_id)));
+ return { sorted, map };
+}
+function unreadForMe(messages, filterFn) {
+ return (Array.isArray(messages) ? messages : []).filter(m => m && !m.delivered && m.to_id === me.id && (!filterFn || filterFn(m)));
+}
+function isTaskRoomId(roomId) { return typeof roomId === 'string' && roomId.startsWith('task:'); }
+function isGroupRoomArchived(roomId) { return archived.has(roomId); }
+function botPeers() { return bots; }
+function hubBotSnapshot() { return { id: 'hubbot' }; }
+''' + helper + r'''
+console.log(JSON.stringify({ count: computeVisibleSidebarUnreadCount() }));
+'''
+        result = _run_node_json(js_body)
+        self.assertEqual(result["count"], 9)
+
+
 class RoundedCardBorderSlopTests(unittest.TestCase):
     """Regression: rounded cards must not use thick left-edge crescent borders.
 
