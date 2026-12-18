@@ -1282,6 +1282,44 @@ console.log(JSON.stringify({
         self.assertFalse(result["deferredAfterFlush"])
         self.assertEqual(result["changeListenersAfterFlush"], 0)
 
+    def test_board_search_and_quick_add_inputs_skip_deferral(self) -> None:
+        active_control_fn = _extract_function(self.board_js, "boardActiveControl")
+        js_body = r'''
+const activeSelect = {tagName:'SELECT', id:'taskStatusSelect', closest() { return null; }};
+const genericInput = {tagName:'INPUT', id:'taskTitleInput', closest() { return null; }};
+const genericTextarea = {tagName:'TEXTAREA', id:'taskDescriptionInput', closest() { return null; }};
+const followupInput = {tagName:'INPUT', id:'followupInput', closest(sel) { return sel === '.task-followup-form' ? {} : null; }};
+const searchInput = {tagName:'INPUT', id:'boardSearch', closest() { return null; }};
+const quickAddInput = {tagName:'INPUT', id:'boardQuickAddInput', closest() { return null; }};
+const outsideInput = {tagName:'INPUT', id:'outsideInput', closest() { return null; }};
+const contained = [activeSelect, genericInput, genericTextarea, followupInput, searchInput, quickAddInput];
+const boardSpace = {contains(node) { return contained.includes(node); }};
+function $(id) { return id === 'boardSpace' ? boardSpace : null; }
+var document = {activeElement: null};
+''' + active_control_fn + r'''
+function controlFor(el) {
+ document.activeElement = el;
+ return boardActiveControl();
+}
+console.log(JSON.stringify({
+ selectDeferred: controlFor(activeSelect) === activeSelect,
+ inputDeferred: controlFor(genericInput) === genericInput,
+ textareaDeferred: controlFor(genericTextarea) === genericTextarea,
+ followupIgnored: controlFor(followupInput) === null,
+ searchIgnored: controlFor(searchInput) === null,
+ quickAddIgnored: controlFor(quickAddInput) === null,
+ outsideIgnored: controlFor(outsideInput) === null,
+}));
+'''
+        result = _run_node_json(js_body)
+        self.assertTrue(result["selectDeferred"])
+        self.assertTrue(result["inputDeferred"])
+        self.assertTrue(result["textareaDeferred"])
+        self.assertTrue(result["followupIgnored"])
+        self.assertTrue(result["searchIgnored"])
+        self.assertTrue(result["quickAddIgnored"])
+        self.assertTrue(result["outsideIgnored"])
+
     def test_schedule_toolbar_selects_use_opt_sig_and_active_select_guard(self) -> None:
         for token in (
             "function scheduleToolbarOptionSig(rows)",

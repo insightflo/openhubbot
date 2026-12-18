@@ -492,6 +492,7 @@ function boardActiveControl() {
  const tag = active && active.tagName ? String(active.tagName).toUpperCase() : '';
  if (!active || !space || typeof space.contains !== 'function' || !space.contains(active)) return null;
  if (!['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)) return null;
+ if (active.id === 'boardSearch' || active.id === 'boardQuickAddInput') return null;
  if (tag === 'INPUT' && typeof active.closest === 'function' && active.closest('.task-followup-form')) return null;
  return active;
 }
