@@ -21,7 +21,7 @@ pub struct HubBotBuiltinSkill {
     pub prompt: &'static str,
 }
 
-/// The eleven built-in skills (eight COO skills plus three executive
+/// The twelve built-in skills (eight COO skills plus four executive
 /// secretary skills) in stable registry order.
 pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
     HubBotBuiltinSkill {
@@ -123,6 +123,15 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
         summary: "당일·D-1 마감을 최상단으로 끌어올리고, 과거 경보·메모는 현재 실시간 상태와 대조해 이미 해결된 항목을 자동 제외하며 사용자 선호를 일관되게 지킵니다.",
         prompt: "proactive_followthrough: 오늘·24시간 내 마감(due_at·메모 마감)은 보고 최상단에 강조하고, 과거 메모의 '오늘/내일'은 작성 시각 대비 현재 사용자 날짜로 재계산한다. 이미 해결·반영된 과거 경보나 승인 건은 최신 방 대화·ops_self_audit와 대조해 제외하고 사용자 선호·금지사항을 반복 질문하지 않는다. 시간별 봇 할 일은 upsert_bot_schedule/update_bot_schedule_status로 주제·제목·이유(why)와 상태(완료/미완료/보류/이연)를 일정표에 유지한다.",
     },
+    HubBotBuiltinSkill {
+        id: "proactive_synthesis",
+        name: "Proactive Synthesis (의도 추론·묶음 실행 제안)",
+        category: "executive",
+        license: "Apache-2.0",
+        source_url: "https://github.com/insightflo/peers-bridge",
+        summary: "최근 대화의 인물·조건·예외를 자동 상속하고, 관련 읽기 확인을 한 턴에 묶은 뒤 추론 의도와 묶음 실행안을 한 번의 확인으로 제시합니다.",
+        prompt: "proactive_synthesis: 최근 대화의 인물·조건·예외는 자동 상속하고 재질문하지 않는다.\n관련 읽기 확인·교차검증은 한 턴에 묶어 실행한다.\n열린 질문 대신 추론 의도 1줄+묶음 실행안을 제시해 '응'으로 확인받고, 승인 전 외부 변경은 금지한다.",
+    },
 ];
 
 fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
@@ -141,7 +150,7 @@ fn skill_ids_default_or_requested(enabled_ids: &[String]) -> HashSet<String> {
 
 /// Render the compact active-skills prompt section within its hard character
 /// budget. An empty `enabled_ids` slice means the deployment never stored an
-/// explicit selection, so all eleven built-ins are enabled by default.
+/// explicit selection, so all twelve built-ins are enabled by default.
 pub fn render_active_skills_section(enabled_ids: &[String]) -> String {
     let enabled = skill_ids_default_or_requested(enabled_ids);
     if enabled.is_empty() {
@@ -174,8 +183,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_contains_exactly_the_eleven_builtin_skills() {
-        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 11);
+    fn registry_contains_exactly_the_twelve_builtin_skills() {
+        assert_eq!(HUBBOT_BUILTIN_SKILLS.len(), 12);
         let ids = HUBBOT_BUILTIN_SKILLS
             .iter()
             .map(|skill| skill.id)
@@ -193,7 +202,8 @@ mod tests {
                 "deadline_loop",
                 "executive_briefing",
                 "delegation_boundary",
-                "proactive_followthrough"
+                "proactive_followthrough",
+                "proactive_synthesis"
             ]
         );
         let executive = HUBBOT_BUILTIN_SKILLS
@@ -206,7 +216,8 @@ mod tests {
             vec![
                 "executive_briefing",
                 "delegation_boundary",
-                "proactive_followthrough"
+                "proactive_followthrough",
+                "proactive_synthesis"
             ]
         );
     }
@@ -254,10 +265,19 @@ mod tests {
                 .any(|skill| skill.id == "proactive_followthrough"
                     && skill.prompt.contains("재계산한다"))
         );
+        let proactive = HUBBOT_BUILTIN_SKILLS
+            .iter()
+            .find(|skill| skill.id == "proactive_synthesis")
+            .expect("proactive_synthesis skill");
+        assert!(proactive.prompt.contains("자동 상속"));
+        assert!(proactive.prompt.contains("읽기 확인·교차검증은 한 턴"));
+        assert!(proactive.prompt.contains("'응'"));
+        assert!(proactive.prompt.contains("승인 전 외부 변경은 금지"));
+        assert_eq!(proactive.prompt.lines().count(), 3);
     }
 
     #[test]
-    fn empty_enabled_list_defaults_to_all_eleven_within_budget() {
+    fn empty_enabled_list_defaults_to_all_twelve_within_budget() {
         let rendered = render_active_skills_section(&[]);
         assert!(rendered.starts_with("[활성 운영 스킬]"));
         assert!(rendered.chars().count() <= PROMPT_SECTION_MAX_CHARS);

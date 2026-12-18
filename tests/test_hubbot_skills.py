@@ -1,10 +1,10 @@
-"""End-to-end tests for the built-in HubBot 8-skill operating pack.
+"""End-to-end tests for the built-in HubBot skill operating pack.
 
-Covers the skill registry/toggles (5 engineering/memory + 3 COO skills),
-NeverStuck diagnosis, MISTOLOGY supersede + compact preflight, Dreaming
-consolidation, RRSI evolution guards, non-/api route parity and Stage-1
-deterministic chat commands. Everything runs against a real local broker
-subprocess with no external network access.
+Covers the skill registry/toggles (engineering/memory, COO, and executive
+skills), NeverStuck diagnosis, MISTOLOGY supersede + compact preflight,
+Dreaming consolidation, RRSI evolution guards, non-/api route parity and
+Stage-1 deterministic chat commands. Everything runs against a real local
+broker subprocess with no external network access.
 """
 
 from __future__ import annotations
@@ -36,10 +36,16 @@ DEFAULT_SKILLS = {
     "executive_briefing",
     "delegation_boundary",
     "proactive_followthrough",
+    "proactive_synthesis",
 }
 
 COO_SKILLS = {"room_intel", "fleet_guard", "deadline_loop"}
-EXECUTIVE_SKILLS = {"executive_briefing", "delegation_boundary", "proactive_followthrough"}
+EXECUTIVE_SKILLS = {
+    "executive_briefing",
+    "delegation_boundary",
+    "proactive_followthrough",
+    "proactive_synthesis",
+}
 
 # One distinctive marker per built-in skill: the marker must appear inside the
 # generated prompt section, otherwise the skill was silently truncated away.
@@ -55,6 +61,7 @@ SKILL_PROMPT_MARKERS = {
     "executive_briefing": "executive_briefing: 보고는 항상 사용자 현재 시간대",
     "delegation_boundary": "delegation_boundary: 사용자 액션에는 본인인증",
     "proactive_followthrough": "proactive_followthrough: 오늘·24시간 내 마감",
+    "proactive_synthesis": "proactive_synthesis: 최근 대화의 인물·조건·예외",
 }
 
 SKILL_SECTION_HEADER = "[활성 운영 스킬]"
@@ -78,6 +85,7 @@ console.log(JSON.stringify({{
   ids: HUBBOT_BUILTIN_SKILLS.map((skill) => skill.id),
   prompts: HUBBOT_BUILTIN_SKILLS.map((skill) => skill.prompt),
   categories: HUBBOT_BUILTIN_SKILLS.map((skill) => skill.category),
+  defaultEnabled: HUBBOT_BUILTIN_SKILLS.map((skill) => skill.defaultEnabled),
   max: PROMPT_SECTION_MAX_CHARS,
   enabled: manager.getEnabledSkillIds(),
   length: section.length,
@@ -87,7 +95,7 @@ console.log(JSON.stringify({{
 
 
 class SkillsRegistryTests(HubBotOpsTestCase):
-    def test_default_eight_skills_enabled_and_toggle_persists(self) -> None:
+    def test_default_skills_enabled_and_toggle_persists(self) -> None:
         status, payload = self.request("GET", "/api/hubbot/skills")
         self.assertEqual(status, 200, payload)
         self.assertEqual({skill["id"] for skill in payload["skills"]}, DEFAULT_SKILLS)
@@ -143,6 +151,45 @@ class SkillsRegistryTests(HubBotOpsTestCase):
 
         status, payload = self.request("PUT", "/api/hubbot/skills", {"enabled_skills": "pstack"})
         self.assertEqual(status, 400, payload)
+
+    def test_legacy_explicit_selection_inherits_proactive_synthesis_until_disabled(self) -> None:
+        # Pre-upgrade hubs stored the complete enabled-id array. That format
+        # cannot express "proactive_synthesis was explicitly disabled" because
+        # the skill did not exist yet, so migration must merge the new
+        # default-enabled skill into that legacy selection. Restart the broker
+        # so its settings cache cannot hide the direct sqlite fixture.
+        self._stop_broker()
+        self.sqlite_exec(
+            "INSERT INTO hub_settings (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            ("hubbot_enabled_skills", json.dumps(["pstack", "mistology"])),
+        )
+        self._start_broker()
+
+        status, payload = self.request("GET", "/api/hubbot/skills")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(
+            set(payload["enabled_skills"]),
+            {"pstack", "mistology", "proactive_synthesis"},
+        )
+        enabled = {skill["id"]: skill["enabled"] for skill in payload["skills"]}
+        self.assertTrue(enabled["proactive_synthesis"])
+        self.assertFalse(enabled["dreaming"])
+
+        # The user can still turn the inherited skill off explicitly through
+        # the same Skills API; subsequent reads must preserve that disable.
+        status, payload = self.request(
+            "PUT",
+            "/api/hubbot/skills",
+            {"enabled_skills": ["pstack", "mistology"]},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(set(payload["enabled_skills"]), {"pstack", "mistology"})
+        status, payload = self.request("GET", "/api/hubbot/skills")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(set(payload["enabled_skills"]), {"pstack", "mistology"})
+        enabled = {skill["id"]: skill["enabled"] for skill in payload["skills"]}
+        self.assertFalse(enabled["proactive_synthesis"])
 
     def test_coo_skills_toggle_independently(self) -> None:
         # The COO pack alone must be a valid, fully toggleable skill set.
@@ -527,7 +574,7 @@ class Stage1SkillCommandTests(HubBotOpsTestCase):
 
 
 class PromptSectionBudgetTests(unittest.TestCase):
-    """All 11 built-in skills must render inside `PROMPT_SECTION_MAX_CHARS`.
+    """All 12 built-in skills must render inside `PROMPT_SECTION_MAX_CHARS`.
 
     `buildActiveSkillPromptSection()` used to `break` silently once the budget ran
     out, so adding skills dropped the tail of the pack with no error. This is the
@@ -545,10 +592,8 @@ class PromptSectionBudgetTests(unittest.TestCase):
         self.assertEqual(set(out["ids"]), DEFAULT_SKILLS)
         self.assertEqual(set(out["enabled"]), DEFAULT_SKILLS)
         self.assertGreaterEqual(out["max"], 2400)
-        self.assertEqual(
-            sorted(out["categories"][-3:]),
-            ["executive", "executive", "executive"],
-        )
+        self.assertEqual(out["categories"][-4:], ["executive"] * 4)
+        self.assertTrue(all(out["defaultEnabled"]))
 
         section = out["section"]
         self.assertTrue(section.startswith(SKILL_SECTION_HEADER), section)
@@ -564,15 +609,16 @@ class PromptSectionBudgetTests(unittest.TestCase):
 
     def test_default_budget_has_headroom_for_future_skills(self) -> None:
         out = self._section()
-        # 0.70 (was 0.65): proactive_followthrough gained the schedule-management
-        # sentence (1496 + 103 = 1599 <= 1680), still below the 2400 hard cap.
-        self.assertLess(len(out["section"]), out["max"] * 0.70, out["length"])
+        # proactive_synthesis adds a compact three-line Chief-of-Staff playbook;
+        # keep substantial headroom below the 2400 hard cap without silently
+        # freezing the pack at its pre-executive size.
+        self.assertLess(len(out["section"]), out["max"] * 0.85, out["length"])
 
 
 class SkillPromptInjectionTests(HubBotOpsTestCase):
-    """The engine must ship the full 11-skill section to the model prompt."""
+    """The engine must ship the full 12-skill section to the model prompt."""
 
-    def test_engine_system_prompt_carries_all_eight_skills(self) -> None:
+    def test_engine_system_prompt_carries_all_default_skills(self) -> None:
         status, listed = self.request("GET", "/api/hubbot/skills")
         self.assertEqual(status, 200, listed)
         prompts = {skill["id"]: skill["prompt"] for skill in listed["skills"]}

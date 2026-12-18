@@ -1610,12 +1610,12 @@ async fn history_messages_filters_other_rooms_sorts_desc_and_prefers_request_his
         }));
     }
     let parsed = history_messages(&desc_rows);
-    assert_eq!(parsed.len(), 24);
-    assert_eq!(parsed[0].content, "hubbot-msg-5");
+    assert_eq!(parsed.len(), 28);
+    assert_eq!(parsed[0].content, "hubbot-msg-1");
     assert_eq!(parsed[0].role, crate::llm::LlmRole::User);
-    assert_eq!(parsed[1].content, "hubbot-msg-6");
+    assert_eq!(parsed[1].content, "hubbot-msg-2");
     assert_eq!(parsed[1].role, crate::llm::LlmRole::Assistant);
-    assert_eq!(parsed[23].content, "hubbot-msg-28");
+    assert_eq!(parsed[27].content, "hubbot-msg-28");
     assert!(parsed.iter().all(|msg| !msg.content.contains("누수")));
 
     // Verify role-tagged recentHubBotHistory rows preserve assistant/user roles.
@@ -1919,19 +1919,31 @@ async fn concurrent_read_only_round_runs_in_parallel_and_preserves_call_order() 
     );
 }
 
+fn progressive_read_only_tool_call(call: usize) -> (&'static str, Value) {
+    match call {
+        0 => ("list_tasks", json!({})),
+        1 => ("list_memories", json!({})),
+        2 => ("list_routines", json!({})),
+        3 => ("list_rooms", json!({})),
+        4 => ("list_peers", json!({})),
+        _ => ("list_pending_approvals", json!({})),
+    }
+}
+
 #[tokio::test]
-async fn pure_read_only_turn_stops_after_two_rounds_and_synthesizes_without_tools() {
+async fn pure_read_only_turn_stops_after_six_rounds_and_synthesizes_without_tools() {
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let llm = {
         let llm_calls = Arc::clone(&llm_calls);
         MockHttpServer::start(move |request| {
             let call = llm_calls.fetch_add(1, Ordering::SeqCst);
-            if call == 0 {
-                (200, openai_response_tool(&[("list_tasks", json!({}))]))
-            } else if call == 1 {
-                // A *different* read-only call so the duplicate-read guard
-                // does not fire; only the 2-round budget may stop the loop.
-                (200, openai_response_tool(&[("list_memories", json!({}))]))
+            if call < 6 {
+                // Six *different* read-only calls so the duplicate-read guard
+                // does not fire; only the 6-round budget may stop the loop.
+                (
+                    200,
+                    openai_response_tool(&[progressive_read_only_tool_call(call)]),
+                )
             } else {
                 let body: Value = serde_json::from_str(&request.body).expect("llm request json");
                 let tools = body["tools"].as_array().cloned().unwrap_or_default();
@@ -2009,10 +2021,17 @@ async fn pure_read_only_turn_stops_after_two_rounds_and_synthesizes_without_tool
         .await;
     assert!(response.ok, "unexpected response: {response:?}");
     assert!(response.text.contains("최종 답변"));
-    // Round 0 + Round 1 (read budget) + final action-or-answer round
-    // (tool call absent, plain answer) = 3 LLM calls, never the full
-    // 5-round loop.
-    assert_eq!(llm.requests().len(), 3);
+    // Rounds 0-5 (six distinct reads) + final action-or-answer round
+    // (tool call absent, plain answer) = 7 LLM calls, still short of the
+    // full 12-round foreground loop.
+    assert_eq!(llm.requests().len(), 7);
+    assert_eq!(
+        llm.requests()
+            .iter()
+            .position(|req| req.body.contains("충분한 조회 결과를 확보했습니다")),
+        Some(6),
+        "write-only nudge must first appear on round 7 (after six read-only rounds)"
+    );
     assert_eq!(
         broker
             .requests()
@@ -2032,18 +2051,16 @@ async fn pure_read_only_turn_stops_after_two_rounds_and_synthesizes_without_tool
 }
 
 #[tokio::test]
-async fn read_then_act_turn_can_stage_write_tools_after_two_read_rounds() {
+async fn read_then_act_turn_can_stage_write_tools_after_six_read_rounds() {
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let llm = {
         let llm_calls = Arc::clone(&llm_calls);
         MockHttpServer::start(move |request| {
             let call = llm_calls.fetch_add(1, Ordering::SeqCst);
-            if call == 0 {
-                (200, openai_response_tool(&[("list_tasks", json!({}))]))
-            } else if call == 1 {
+            if call < 6 {
                 (
                     200,
-                    openai_response_tool(&[("read_room_messages", json!({}))]),
+                    openai_response_tool(&[progressive_read_only_tool_call(call)]),
                 )
             } else {
                 assert!(
@@ -2097,58 +2114,62 @@ async fn read_then_act_turn_can_stage_write_tools_after_two_read_rounds() {
         ))
         .await;
     assert!(response.staged, "write tools must stage: {response:?}");
-    assert_eq!(llm.requests().len(), 3);
+    assert_eq!(llm.requests().len(), 7);
+    assert_eq!(
+        llm.requests()
+            .iter()
+            .position(|req| req.body.contains("충분한 조회 결과를 확보했습니다")),
+        Some(6),
+        "write-only nudge must first appear on round 7 (after six read-only rounds)"
+    );
 }
 
 #[tokio::test]
 async fn read_then_act_fake_execution_claim_triggers_retry_and_stages_write_tools() {
-    // S14 replay: two read-only rounds, then in write-only phase the
+    // S14 replay: six read-only rounds, then in write-only phase the
     // model emits a fake "✅ 확인된 2건을 모두 실행했습니다..." claim with
     // zero tool calls. The engine catches it, fires the one-shot
     // corrective retry with the write-only toolset, and the model then
-    // calls the real write tools — 4 LLM calls total.
+    // calls the real write tools — 8 LLM calls total.
     let fake_claim = "✅ 확인된 2건을 모두 실행했습니다. (성공 2건)\n1. 맥대표에게 메시지를 보냅니다...\n맥대표에게 메시지를 보냈습니다.";
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let llm = {
         let llm_calls = Arc::clone(&llm_calls);
         MockHttpServer::start(move |request| {
             let call = llm_calls.fetch_add(1, Ordering::SeqCst);
-            match call {
-                0 => (200, openai_response_tool(&[("list_tasks", json!({}))])),
-                1 => (
+            if call < 6 {
+                (
                     200,
-                    openai_response_tool(&[("read_room_messages", json!({}))]),
-                ),
-                2 => {
-                    assert!(
-                        request.body.contains("충분한 조회 결과를 확보했습니다"),
-                        "round 3 must carry the write-only nudge: {}",
-                        request.body
-                    );
-                    (200, openai_response_text(fake_claim))
-                }
-                _ => {
-                    assert!(
-                        request
-                            .body
-                            .contains("완료 문구나 확인 문구를 직접 쓰지 말고"),
-                        "corrective retry nudge must reach the model: {}",
-                        request.body
-                    );
-                    (
-                        200,
-                        openai_response_tool(&[
-                            (
-                                "send_message_to_bot",
-                                json!({"bot_id": "bot-11", "text": "블로커 확인 요청"}),
-                            ),
-                            (
-                                "update_task",
-                                json!({"task_id": 7, "status": "in_progress"}),
-                            ),
-                        ]),
-                    )
-                }
+                    openai_response_tool(&[progressive_read_only_tool_call(call)]),
+                )
+            } else if call == 6 {
+                assert!(
+                    request.body.contains("충분한 조회 결과를 확보했습니다"),
+                    "round 7 must carry the write-only nudge: {}",
+                    request.body
+                );
+                (200, openai_response_text(fake_claim))
+            } else {
+                assert!(
+                    request
+                        .body
+                        .contains("완료 문구나 확인 문구를 직접 쓰지 말고"),
+                    "corrective retry nudge must reach the model: {}",
+                    request.body
+                );
+                (
+                    200,
+                    openai_response_tool(&[
+                        (
+                            "send_message_to_bot",
+                            json!({"bot_id": "bot-11", "text": "블로커 확인 요청"}),
+                        ),
+                        (
+                            "update_task",
+                            json!({"task_id": 7, "status": "in_progress"}),
+                        ),
+                    ]),
+                )
             }
         })
         .await
@@ -2198,7 +2219,14 @@ async fn read_then_act_fake_execution_claim_triggers_retry_and_stages_write_tool
         "the fake execution claim must never ship: {}",
         response.text
     );
-    assert_eq!(llm.requests().len(), 4, "expected 4 LLM calls");
+    assert_eq!(llm.requests().len(), 8, "expected 8 LLM calls");
+    assert_eq!(
+        llm.requests()
+            .iter()
+            .position(|req| req.body.contains("충분한 조회 결과를 확보했습니다")),
+        Some(6),
+        "write-only nudge must first appear on round 7 (after six read-only rounds)"
+    );
 }
 
 #[tokio::test]
@@ -2602,10 +2630,9 @@ fn history_messages_pair_drops_cancellation_ack_pair() {
 
 #[test]
 fn history_messages_drops_window_edge_orphan_ack() {
-    // MAX_HISTORY_MESSAGES (24) fillers, then a confirmation prompt whose
-    // card falls outside the 24-row window, then a bare ack. Pair-drop
-    // runs BEFORE the window slice, so the orphan trailing ack must
-    // disappear too.
+    // MAX_HISTORY_MESSAGES fillers, then a confirmation prompt whose card
+    // falls outside the window, then a bare ack. Pair-drop runs BEFORE the
+    // window slice, so the orphan trailing ack must disappear too.
     let mut rows: Vec<Value> = (1..=MAX_HISTORY_MESSAGES)
         .map(|id| hubbot_row("user", &format!("filler-{id}")))
         .collect();
@@ -2628,10 +2655,10 @@ fn history_messages_drops_window_edge_orphan_ack() {
 
 #[test]
 fn history_messages_coalesces_rapid_user_stt_fragments_before_window_slice() {
-    // 23 earlier turns + 3 rapid STT user fragments within 8s = 26 raw rows.
-    // Because coalescing runs BEFORE the 24-message window slice, the 3
+    // 47 earlier turns + 3 rapid STT user fragments within 8s = 50 raw rows.
+    // Because coalescing runs BEFORE the 48-message window slice, the 3
     // fragments collapse into 1 User message and turn #1 is NOT evicted.
-    let mut rows: Vec<Value> = (1..=23)
+    let mut rows: Vec<Value> = (1..=47)
         .map(|id| {
             json!({
                 "id": id,
@@ -2641,34 +2668,34 @@ fn history_messages_coalesces_rapid_user_stt_fragments_before_window_slice() {
             })
         })
         .collect();
-    // Force turn-23 to be assistant-preceded or distinct by spacing >20s
-    // before the STT burst so turn-23 stays separate from the burst.
+    // Force turn-47 to be assistant-preceded or distinct by spacing >20s
+    // before the STT burst so turn-47 stays separate from the burst.
     rows.push(json!({
-        "id": 24,
+        "id": 48,
         "role": "user",
         "content": "첫 번째 음성 조각",
         "sent_at": "2026-12-15T08:05:00Z"
     }));
     rows.push(json!({
-        "id": 25,
+        "id": 49,
         "role": "user",
         "content": "두 번째 음성 조각",
         "sent_at": "2026-12-15T08:05:04Z"
     }));
     rows.push(json!({
-        "id": 26,
+        "id": 50,
         "role": "user",
         "content": "세 번째 음성 조각",
         "sent_at": "2026-12-15T08:05:08Z"
     }));
 
     let parsed = history_messages(&rows);
-    assert_eq!(parsed.len(), 24, "{parsed:?}");
+    assert_eq!(parsed.len(), 48, "{parsed:?}");
     assert_eq!(parsed[0].content, "turn-1");
-    assert_eq!(parsed[22].content, "turn-23");
-    assert_eq!(parsed[23].role, crate::llm::LlmRole::User);
+    assert_eq!(parsed[46].content, "turn-47");
+    assert_eq!(parsed[47].role, crate::llm::LlmRole::User);
     assert_eq!(
-        parsed[23].content,
+        parsed[47].content,
         "첫 번째 음성 조각\n두 번째 음성 조각\n세 번째 음성 조각"
     );
 
@@ -7544,6 +7571,59 @@ async fn checkpoint_budget_trims_oldest_history_first_preserving_mandatory() {
         !assembly.messages[0].content.trim().is_empty(),
         "mandatory system core is never dropped"
     );
+}
+
+#[tokio::test]
+async fn checkpoint_prompt_retains_48_recent_messages_within_budget() {
+    let (engine, _dir) = test_engine("http://127.0.0.1:9".to_owned()).await;
+    let rows: Vec<Value> = (0..48)
+        .map(|index| {
+            json!({
+                "id": index + 1,
+                "room_id": HUBBOT_ROOM_ID,
+                "text": format!("recent-context-{index:02}"),
+                "from_id": if index % 2 == 0 { "human" } else { crate::tools::HUBBOT_ID },
+                "sent_at": 1_000 + (index as u64) * 120_000,
+            })
+        })
+        .collect();
+    let checkpoint = ScopeContextCheckpoint::new(
+        TurnScope::foreground(HUBBOT_ROOM_ID),
+        &rows,
+        Some(HUBBOT_ROOM_ID),
+        vec![],
+        vec![],
+        String::new(),
+    );
+    assert_eq!(checkpoint.history.len(), 48);
+
+    let assembly = engine.assemble_checkpoint_prompt(
+        &BrokerContext::default(),
+        &[],
+        false,
+        "최근 조건을 이어서 정리해줘",
+        "최근 조건을 이어서 정리해줘",
+        &checkpoint,
+    );
+    assert!(
+        !assembly.mandatory_overflow,
+        "48 short history rows must fit the foreground budget"
+    );
+    assert_eq!(
+        assembly.messages.len(),
+        50,
+        "system + 48 history rows + current user request"
+    );
+    let assembled_history = &assembly.messages[1..assembly.messages.len() - 1];
+    assert_eq!(assembled_history.len(), 48);
+    for index in 0..48 {
+        assert!(
+            assembled_history
+                .iter()
+                .any(|message| message.content == format!("recent-context-{index:02}")),
+            "recent-context-{index:02} must survive prompt assembly"
+        );
+    }
 }
 
 #[tokio::test]
