@@ -1396,6 +1396,39 @@ func (c *Client) RequestApproval(ctx context.Context, title, summary, sourceRoom
 	return out, err
 }
 
+// GetApproval fetches one human approval card by ID. The exact API route is
+// preferred because it is the canonical read surface; legacy direct-route hubs
+// are supported through the non-/api fallback.
+func (c *Client) GetApproval(ctx context.Context, id int64) (map[string]any, error) {
+	if id <= 0 {
+		return nil, fmt.Errorf("approval id must be positive, got %d", id)
+	}
+	escaped := strconv.FormatInt(id, 10)
+	var out map[string]any
+	err := c.jsonWithAPIFallback(ctx, "GET", "/api/approvals/"+escaped, "/approvals/"+escaped, nil, &out)
+	return out, err
+}
+
+// CancelApproval best-effort cancels one pending human approval card. The
+// requester identity is sent in X-Peers-Id when available because the hub
+// explicitly authorizes requesters through that header for cancellation.
+func (c *Client) CancelApproval(ctx context.Context, id int64) error {
+	if id <= 0 {
+		return fmt.Errorf("approval id must be positive, got %d", id)
+	}
+	escaped := strconv.FormatInt(id, 10)
+	headers := c.headers(true)
+	if peerID := strings.TrimSpace(c.PeerID()); peerID != "" {
+		headers.Set("X-Peers-Id", peerID)
+	}
+	body := map[string]any{}
+	_, err := c.do(ctx, "POST", "/api/approvals/"+escaped+"/cancel", body, headers)
+	if err != nil && IsHTTPStatus(err, 404) {
+		_, err = c.do(ctx, "POST", "/approvals/"+escaped+"/cancel", body, headers)
+	}
+	return err
+}
+
 func (c *Client) InterruptPeer(ctx context.Context, target, roomID, reason string) (map[string]any, error) {
 	resolved := c.ResolvePeerID(ctx, target)
 	if resolved == "" {
