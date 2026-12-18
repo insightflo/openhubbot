@@ -1586,7 +1586,8 @@
  // override; falls back to the vector slime when the PNG fails to load.
  const HUBBOT_CONCEPT_A_AVATAR_SRC = '/assets/bot-avatars/hubbot-a.png?v=2';
  function hubBotPrefersConceptAImage(peer, resolved) {
-  if (!isHubBot(peer)) return false;
+  const isHub = typeof isHubBot === 'function' ? isHubBot(peer) : !!(peer && (peer.id === 'hubbot' || peer.isHubBot || peer.kind === 'hubbot'));
+  if (!isHub) return false;
   const raw = String((peer && peer.avatar_character) || '').trim().toLowerCase();
   if (!raw || raw === 'hubbot' || raw === 'spark') return true;
   return !(resolved && resolved.explicitCharacter);
