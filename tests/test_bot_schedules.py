@@ -1844,11 +1844,23 @@ class BotScheduleAutoWakeupTests(BotScheduleTestCase):
             "UPDATE peers SET activity = 'working', activity_detail = 'busy', activity_updated_at = ? WHERE id = ?",
             (sweep_at, busy_bot),
         )
-        done_task = self._insert_task("finished parent", "done")
+        done_task = self._insert_task("finished parent", "queued")
         cancelled_task = self._insert_task("legacy cancelled parent", "cancelled")
         sched_online = self.create_schedule(online_bot, title="online done parent", scheduled_at=due, task_id=done_task)
         sched_offline = self.create_schedule(offline_bot, title="offline done parent", scheduled_at=due, task_id=done_task)
         sched_busy = self.create_schedule(busy_bot, title="busy cancelled parent", scheduled_at=due, task_id=cancelled_task)
+
+        status, patched = self.request("PATCH", f"/api/tasks/{done_task}", {"status": "done"})
+        self.assertEqual(status, 200, patched)
+        for sched in (sched_online, sched_offline):
+            self.assertEqual(self._schedule_row(sched["id"])["status"], "done")
+
+        # Re-open the cascaded rows directly as legacy inconsistent rows so the
+        # defensive parent_done guard ordering remains testable under the SSOT cascade.
+        self.sqlite_exec(
+            "UPDATE bot_schedules SET status = 'pending' WHERE id IN (?, ?)",
+            (sched_online["id"], sched_offline["id"]),
+        )
 
         sweep = self._sweep(sweep_at)
         self.assertEqual(sweep["woken"], [])

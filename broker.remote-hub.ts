@@ -293,6 +293,8 @@ const ATTACHMENT_ORPHAN_HOURS = 24;
 const MAX_ATTACHMENTS_PER_MESSAGE = 5;
 const MAX_ATTACHMENT_NAME_LENGTH = 128;
 
+const DEFAULT_TASK_OWNER_ID = "hubbot";
+
 // --- Database setup ---
 
 if (DB_PATH !== ":memory:") {
@@ -4031,6 +4033,7 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
   if (nextAction.length > 240) throw new RequestValidationError("next_action must be at most 240 characters");
   if (!SHARED_STATE_STATUSES.has(status)) throw new RequestValidationError("invalid shared state status");
   const botId = sharedStateBotId(input.bot_id);
+  const inputTaskId = hasExplicitLinkedTaskId(input) ? normalizeExistingLinkedTaskId(input.task_id) : null;
   const botAlias = resolveDirectPeerLabels([botId]).get(botId) ?? "";
   const topicKey = normalizeSharedStateTopicKey(topic);
   const now = new Date().toISOString();
@@ -4038,6 +4041,7 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
     let scheduleRow: BotScheduleRow | null = null;
     let scheduleCreated = false;
     let scheduleChanged = false;
+    let linkedTaskId: number | null = inputTaskId;
     const explicitId = normalizeBotScheduleId(input.schedule_id, "schedule_id");
     const scheduledAt = input.scheduled_at === undefined || input.scheduled_at === null || input.scheduled_at === ""
       ? null : normalizeBotScheduleTimestamp(input.scheduled_at);
@@ -4057,11 +4061,14 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
         const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "00";
         const kst = `${part("month")}/${part("day")} ${part("hour")}:${part("minute")}`;
         const details = `[공용원장 ${kst} KST · ${status}] ${initialBody}`;
-        const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, source, created_by, updated_by, created_at, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
-          [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, bot.id, bot.id, now, now]);
+        const insertedTaskId = inputTaskId ?? createLinkedTaskForSchedule({ botId: bot.id, title: topic, why, status: initialStatus, actor: bot.id }).id;
+        linkedTaskId = insertedTaskId;
+        const inserted = db.run(`INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, task_id, source, created_by, updated_by, created_at, updated_at)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'shared_state', ?, ?, ?, ?)`,
+          [bot.id, theme, topic, why, details, scheduledAt, duration, initialStatus, insertedTaskId, bot.id, bot.id, now, now]);
         scheduleRow = getBotScheduleRow(Number(inserted.lastInsertRowid));
         if (!scheduleRow) throw new Error("failed to create shared-state schedule");
+        syncTaskFromLinkedItems(insertedTaskId, now);
         scheduleCreated = true;
         scheduleChanged = true;
         insertActivityEvent({ kind: "schedule", objectKey: objectThreadKey("schedule", scheduleRow.id), roomId: objectThreadKey("schedule", scheduleRow.id), actorId: bot.id, revision: Number(scheduleRow.revision) || 1, summary: `일정 생성: ${topic}`, payload: { action: "create", schedule_id: scheduleRow.id, status: scheduleRow.status, scheduled_at: scheduledAt } });
@@ -4071,6 +4078,19 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
       const matches = candidates.filter((row) => normalizeSharedStateTopicKey(row.title) === topicKey || normalizeSharedStateTopicKey(row.theme) === topicKey);
       if (matches.length === 1) scheduleRow = matches[0];
     }
+    if (scheduleRow && (scheduleRow.task_id === null || !linkedTaskExists(scheduleRow.task_id))) {
+      const attachedTaskId = inputTaskId ?? createLinkedTaskForSchedule({
+        botId: scheduleRow.bot_id,
+        title: scheduleRow.title,
+        why: scheduleRow.why,
+        status: scheduleRow.status,
+        actor: botId,
+      }).id;
+      db.run("UPDATE bot_schedules SET task_id = ?, updated_at = ? WHERE id = ?", [attachedTaskId, now, scheduleRow.id]);
+      scheduleRow.task_id = attachedTaskId;
+      scheduleChanged = true;
+    }
+    if (scheduleRow) linkedTaskId = scheduleRow.task_id;
     if (scheduleRow && !scheduleCreated) {
       const mapped = status === "blocked" ? "hold" : (status === "done" || status === "dropped" ? "done" : status === "in_progress" || status === "decided" ? (scheduleRow.status === "hold" && input.needs_ceo_decision !== true && input.needs_ceo_decision !== 1 ? "pending" : scheduleRow.status) : scheduleRow.status);
       const nextStatus = mapped;
@@ -4093,12 +4113,14 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
         scheduleChanged = true;
         scheduleRow = getBotScheduleRow(scheduleRow.id);
       }
+      if (scheduleRow) syncTaskFromLinkedItems(scheduleRow.task_id, now);
     }
     const scheduleId = scheduleRow?.id ?? null;
+    const sharedStateTaskId = scheduleRow?.task_id ?? linkedTaskId;
     const result = db.query(`INSERT INTO shared_states
       (topic_key, topic, bot_id, bot_alias, status, summary, next_action, needs_ceo_decision, schedule_id, task_id, source_message_id, superseded_by, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`).run(topicKey, topic, botId, botAlias, status, summary, nextAction, input.needs_ceo_decision === true || input.needs_ceo_decision === 1 ? 1 : 0, scheduleId,
-      Number.isInteger(input.task_id) ? input.task_id : null, Number.isInteger(input.source_message_id) ? input.source_message_id : null, now, now);
+      sharedStateTaskId, Number.isInteger(input.source_message_id) ? input.source_message_id : null, now, now);
     const id = Number(result.lastInsertRowid);
     const supersedesId = Number(input.supersedes_id);
     const superseded = db.run(`UPDATE shared_states SET superseded_by = ?, updated_at = ?
@@ -4969,6 +4991,81 @@ db.run(`
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_exceptions_effective ON bot_schedule_exceptions(series_id, override_scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedule_series_active ON bot_schedule_series(active, id)");
 
+function mapScheduleStatusToTaskStatus(status: string): TaskStatus {
+  return status === "done" ? "done" : "queued";
+}
+
+function insertBackfilledLinkedTask(input: {
+  title: string;
+  why: string;
+  botId: string;
+  status: TaskStatus;
+  createdAt: string;
+  updatedAt: string;
+  completedAt: string | null;
+}): number {
+  const inserted = db.run(
+    `INSERT INTO tasks (title, description, status, assignees_json, created_at, updated_at, completed_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    [
+      input.title,
+      input.why || "",
+      input.status,
+      JSON.stringify([input.botId || DEFAULT_TASK_OWNER_ID]),
+      input.createdAt,
+      input.updatedAt,
+      input.completedAt,
+    ],
+  );
+  return Number(inserted.lastInsertRowid);
+}
+
+function backfillLinkedTasksForScheduleLedger(): void {
+  db.transaction(() => {
+    const scheduleRows = db.query(
+      `SELECT id, bot_id, title, why, status, created_at, updated_at
+       FROM bot_schedules
+       WHERE task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks)
+       ORDER BY id ASC`,
+    ).all() as Array<{ id: number; bot_id: string; title: string; why: string | null; status: string; created_at: string; updated_at: string }>;
+    for (const row of scheduleRows) {
+      const status = mapScheduleStatusToTaskStatus(row.status);
+      const taskId = insertBackfilledLinkedTask({
+        title: row.title,
+        why: row.why || "",
+        botId: row.bot_id,
+        status,
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        completedAt: status === "done" ? row.updated_at : null,
+      });
+      db.run("UPDATE bot_schedules SET task_id = ? WHERE id = ?", [taskId, row.id]);
+    }
+
+    const seriesRows = db.query(
+      `SELECT id, bot_id, title, why, active, created_at, updated_at
+       FROM bot_schedule_series
+       WHERE task_id IS NULL OR task_id NOT IN (SELECT id FROM tasks)
+       ORDER BY id ASC`,
+    ).all() as Array<{ id: number; bot_id: string; title: string; why: string | null; active: number; created_at: string; updated_at: string }>;
+    for (const row of seriesRows) {
+      const active = row.active === 1;
+      const taskId = insertBackfilledLinkedTask({
+        title: row.title,
+        why: row.why || "",
+        botId: row.bot_id,
+        status: active ? "queued" : "done",
+        createdAt: row.created_at,
+        updatedAt: row.updated_at,
+        completedAt: active ? null : row.updated_at,
+      });
+      db.run("UPDATE bot_schedule_series SET task_id = ? WHERE id = ?", [taskId, row.id]);
+    }
+  })();
+}
+
+backfillLinkedTasksForScheduleLedger();
+
 // --- Opt-in bounded voice transcripts and evidence-backed proposals (A10) ---
 db.run(`
   CREATE TABLE IF NOT EXISTS call_transcripts (
@@ -5458,8 +5555,6 @@ function insertObjectThreadActivityForMessage(messageId: number): void {
 
 type TaskStatus = "queued" | "in_progress" | "review" | "done";
 type TaskPriority = "low" | "normal" | "high";
-const DEFAULT_TASK_OWNER_ID = "hubbot";
-
 function workerAssigneesOf(assignees: string[]): string[] {
   return assignees.filter((id) => id !== DEFAULT_TASK_OWNER_ID);
 }
@@ -7256,12 +7351,13 @@ function handleCreateTask(
       const task = toTaskPublic(row);
       const ownerBotId = task.assignees[0] ?? DEFAULT_TASK_OWNER_ID;
       const now = new Date().toISOString();
+      const linkedScheduleStatus: BotScheduleStatus = task.status === "done" ? "done" : "pending";
       const insertedSchedule = db.run(
         `INSERT INTO bot_schedules (
           bot_id, theme, title, why, details, scheduled_at, duration_min, status,
           deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        [ownerBotId, scheduleTheme, task.title, scheduleWhy, "", scheduledAt, durationMin, "pending", null, "", task.id, null, "unified-task", createdBy, createdBy, now, now],
+        [ownerBotId, scheduleTheme, task.title, scheduleWhy, "", scheduledAt, durationMin, linkedScheduleStatus, null, "", task.id, null, "unified-task", createdBy, createdBy, now, now],
       );
       const scheduleId = Number(insertedSchedule.lastInsertRowid);
       insertActivityEvent({
@@ -7271,7 +7367,7 @@ function handleCreateTask(
         actorId: createdBy,
         revision: 1,
         summary: `일정 생성: ${task.title}`,
-        payload: { action: "create", schedule_id: scheduleId, status: "pending", scheduled_at: scheduledAt },
+        payload: { action: "create", schedule_id: scheduleId, status: linkedScheduleStatus, scheduled_at: scheduledAt },
       });
       return task;
     })();
@@ -7411,6 +7507,16 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
       if (!currentRow) throw new PeerNotFoundError(`Task ${id} not found`);
       throw new VersionConflictError(committedRowVersion(currentRow), toTaskPublic(currentRow));
     }
+    if (existing.status !== "done" && status === "done") {
+      db.run(
+        "UPDATE bot_schedules SET status = 'done', updated_at = ? WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')",
+        [now, id],
+      );
+      db.run(
+        "UPDATE bot_schedule_series SET active = 0, updated_at = ? WHERE task_id = ? AND active = 1",
+        [now, id],
+      );
+    }
     if (meaningfulChange) {
       insertActivityEvent({
         kind: "task",
@@ -7534,10 +7640,15 @@ function handleTaskFollowup(rawId: string | number, body: Record<string, unknown
 function handleDeleteTask(rawId: string | number): { ok: true; id: number } {
   const id = typeof rawId === "number" ? rawId : Number(rawId);
   if (!Number.isInteger(id) || id <= 0) throw new RequestValidationError("Invalid task id");
-  const res = db.run("DELETE FROM tasks WHERE id = ?", [id]);
-  if (res.changes === 0) throw new PeerNotFoundError(`Task ${id} not found`);
+  if (!getTaskById(id)) throw new PeerNotFoundError(`Task ${id} not found`);
   const now = new Date().toISOString();
-  db.run("UPDATE chat_rooms SET deleted = 1, updated_at = ? WHERE id = ?", [now, `task:${id}`]);
+  db.transaction(() => {
+    db.run("DELETE FROM bot_schedules WHERE task_id = ?", [id]);
+    db.run("DELETE FROM bot_schedule_exceptions WHERE series_id IN (SELECT id FROM bot_schedule_series WHERE task_id = ?)", [id]);
+    db.run("DELETE FROM bot_schedule_series WHERE task_id = ?", [id]);
+    db.run("DELETE FROM tasks WHERE id = ?", [id]);
+    db.run("UPDATE chat_rooms SET deleted = 1, updated_at = ? WHERE id = ?", [now, `task:${id}`]);
+  })();
   broadcastSnapshot();
   return { ok: true, id };
 }
@@ -7652,6 +7763,84 @@ function normalizeOptionalPositiveInteger(value: unknown, field: string): number
     throw new RequestValidationError(`${field} must be a positive integer`);
   }
   return numeric;
+}
+
+function linkedTaskExists(taskId: number): boolean {
+  return db.query("SELECT 1 AS found FROM tasks WHERE id = ?").get(taskId) !== null;
+}
+
+function normalizeExistingLinkedTaskId(value: unknown): number {
+  const normalized = normalizeOptionalPositiveInteger(value, "task_id");
+  if (normalized === null || !linkedTaskExists(normalized)) {
+    throw new RequestValidationError("task_id must reference an existing task");
+  }
+  return normalized;
+}
+
+function hasExplicitLinkedTaskId(body: Record<string, unknown>): boolean {
+  return hasOwnKey(body, "task_id") && body.task_id !== undefined;
+}
+
+function createLinkedTaskForSchedule(input: {
+  botId: string;
+  title: string;
+  why: string;
+  status: BotScheduleStatus;
+  actor: string;
+}): TaskRow {
+  return insertTaskRecord({
+    title: input.title,
+    description: input.why || "",
+    status: mapScheduleStatusToTaskStatus(input.status),
+    assignees: [input.botId || DEFAULT_TASK_OWNER_ID],
+    created_by: input.actor || "hubbot",
+  });
+}
+
+function createLinkedTaskForSeries(input: {
+  botId: string;
+  title: string;
+  why: string;
+  active: boolean;
+  actor: string;
+}): TaskRow {
+  return insertTaskRecord({
+    title: input.title,
+    description: input.why || "",
+    status: input.active ? "queued" : "done",
+    assignees: [input.botId || DEFAULT_TASK_OWNER_ID],
+    created_by: input.actor || "hubbot",
+  });
+}
+
+function syncTaskFromLinkedItems(taskId: number | null | undefined, nowIso: string): void {
+  if (!Number.isInteger(taskId) || Number(taskId) <= 0) return;
+  const id = Number(taskId);
+  const activeSchedules = Number((db.query(
+    "SELECT COUNT(*) AS cnt FROM bot_schedules WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')",
+  ).get(id) as { cnt: number }).cnt);
+  const activeSeries = Number((db.query(
+    "SELECT COUNT(*) AS cnt FROM bot_schedule_series WHERE task_id = ? AND active = 1",
+  ).get(id) as { cnt: number }).cnt);
+  if (activeSchedules + activeSeries > 0) {
+    db.run(
+      "UPDATE tasks SET status = 'queued', completed_at = NULL, updated_at = ?, version = version + 1 WHERE id = ? AND status = 'done'",
+      [nowIso, id],
+    );
+    return;
+  }
+  const totalSchedules = Number((db.query(
+    "SELECT COUNT(*) AS cnt FROM bot_schedules WHERE task_id = ?",
+  ).get(id) as { cnt: number }).cnt);
+  const totalSeries = Number((db.query(
+    "SELECT COUNT(*) AS cnt FROM bot_schedule_series WHERE task_id = ?",
+  ).get(id) as { cnt: number }).cnt);
+  if (totalSchedules + totalSeries > 0) {
+    db.run(
+      "UPDATE tasks SET status = 'done', completed_at = COALESCE(completed_at, ?), updated_at = ?, version = version + 1 WHERE id = ? AND status != 'done'",
+      [nowIso, nowIso, id],
+    );
+  }
 }
 
 function normalizeBotScheduleRoomId(value: unknown): string | null {
@@ -7830,7 +8019,7 @@ function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
   assertBotScheduleReArmAllowed(reArm, status);
   const deferredFrom = normalizeNullableBotScheduleTimestamp(body.deferred_from, "deferred_from");
   const deferReason = optionalBotScheduleText(body.defer_reason, "defer_reason");
-  const taskId = normalizeOptionalPositiveInteger(body.task_id, "task_id");
+  let taskId = hasExplicitLinkedTaskId(body) ? normalizeExistingLinkedTaskId(body.task_id) : null;
   const roomId = normalizeBotScheduleRoomId(body.room_id);
   const source = optionalBotScheduleText(body.source, "source") || "hubbot";
   const createdBy = optionalBotScheduleText(body.created_by, "created_by") || "hubbot";
@@ -7838,6 +8027,9 @@ function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
   const now = new Date().toISOString();
   let row: BotScheduleRow | null = null;
   db.transaction(() => {
+    if (taskId === null) {
+      taskId = createLinkedTaskForSchedule({ botId: bot.id, title, why, status, actor: createdBy }).id;
+    }
     const result = db.run(
       `INSERT INTO bot_schedules (
         bot_id, theme, title, why, details, scheduled_at, duration_min, status,
@@ -7846,6 +8038,7 @@ function insertBotSchedule(body: Record<string, unknown>): BotScheduleRow {
       [bot.id, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, source, createdBy, updatedBy, now, now],
     );
     const scheduleId = Number(result.lastInsertRowid);
+    syncTaskFromLinkedItems(taskId, now);
     insertActivityEvent({
       kind: "schedule",
       objectKey: objectThreadKey("schedule", scheduleId),
@@ -7886,8 +8079,9 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   if (deferredFromTouched) deferredFrom = normalizeNullableBotScheduleTimestamp(body.deferred_from, "deferred_from");
   let deferReason = existing.defer_reason;
   if (hasOwnKey(body, "defer_reason")) deferReason = optionalBotScheduleText(body.defer_reason, "defer_reason");
+  const previousTaskId = existing.task_id;
   let taskId = existing.task_id;
-  if (hasOwnKey(body, "task_id")) taskId = normalizeOptionalPositiveInteger(body.task_id, "task_id");
+  if (hasOwnKey(body, "task_id")) taskId = normalizeExistingLinkedTaskId(body.task_id);
   let roomId = existing.room_id;
   if (hasOwnKey(body, "room_id")) roomId = normalizeBotScheduleRoomId(body.room_id);
   let updatedBy = existing.updated_by;
@@ -7897,7 +8091,9 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
     deferredFrom = existing.scheduled_at;
   }
 
+  const autoAttachTask = taskId === null;
   const meaningfulChange = reArm
+    || autoAttachTask
     || botId !== existing.bot_id
     || theme !== existing.theme
     || title !== existing.title
@@ -7915,6 +8111,10 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
   const now = new Date().toISOString();
   const expectedVersion = normalizeExpectedVersion(body);
   db.transaction(() => {
+    let effectiveTaskId = taskId;
+    if (effectiveTaskId === null) {
+      effectiveTaskId = createLinkedTaskForSchedule({ botId, title, why, status, actor: updatedBy }).id;
+    }
     const updateSql = expectedVersion === null
       ? `UPDATE bot_schedules SET
         bot_id = ?, theme = ?, title = ?, why = ?, details = ?, scheduled_at = ?, duration_min = ?, status = ?,
@@ -7937,9 +8137,9 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
         last_wakeup_skip_at = CASE WHEN ? THEN NULL ELSE last_wakeup_skip_at END
       WHERE id = ? AND version = ?`;
     const updateParams = expectedVersion === null
-      ? [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, now, nextRevision,
+      ? [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, roomId, updatedBy, now, nextRevision,
         reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id]
-      : [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, taskId, roomId, updatedBy, now, nextRevision,
+      : [botId, theme, title, why, details, scheduledAt, durationMin, status, deferredFrom, deferReason, effectiveTaskId, roomId, updatedBy, now, nextRevision,
         reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, reArm ? 1 : 0, existing.id, expectedVersion];
     const writeResult = db.run(updateSql, updateParams);
     if (Number(writeResult.changes) !== 1) {
@@ -7957,6 +8157,10 @@ function updateBotScheduleRow(existing: BotScheduleRow, body: Record<string, unk
         summary: `일정 변경: ${title}`,
         payload: { action: reArm ? "re_arm" : "update", schedule_id: existing.id, status, scheduled_at: scheduledAt },
       });
+    }
+    syncTaskFromLinkedItems(effectiveTaskId, now);
+    if (previousTaskId !== null && previousTaskId !== effectiveTaskId) {
+      syncTaskFromLinkedItems(previousTaskId, now);
     }
   })();
   const row = getBotScheduleRow(existing.id);
@@ -8361,14 +8565,25 @@ function normalizeSeriesInput(body: Record<string, unknown>, existing?: BotSched
 
 function insertBotScheduleSeries(body: Record<string, unknown>): BotScheduleSeriesRow {
   const input = normalizeSeriesInput(body);
+  const explicitTaskId = hasExplicitLinkedTaskId(body) ? normalizeExistingLinkedTaskId(body.task_id) : null;
   const now = new Date().toISOString();
-  const result = db.run(
-    `INSERT INTO bot_schedule_series
-     (bot_id, theme, title, why, details, recurrence_kind, time_of_day, days_of_week_json, timezone, duration_min, start_date, until_date, task_id, room_id, active, created_by, updated_by, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, input.task_id, input.room_id, input.active ? 1 : 0, input.actor, input.actor, now, now],
-  );
-  return getBotScheduleSeriesRow(Number(result.lastInsertRowid))!;
+  return db.transaction(() => {
+    const taskId = explicitTaskId ?? createLinkedTaskForSeries({
+      botId: input.bot_id,
+      title: input.title,
+      why: input.why,
+      active: input.active,
+      actor: input.actor,
+    }).id;
+    const result = db.run(
+      `INSERT INTO bot_schedule_series
+       (bot_id, theme, title, why, details, recurrence_kind, time_of_day, days_of_week_json, timezone, duration_min, start_date, until_date, task_id, room_id, active, created_by, updated_by, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, taskId, input.room_id, input.active ? 1 : 0, input.actor, input.actor, now, now],
+    );
+    syncTaskFromLinkedItems(taskId, now);
+    return getBotScheduleSeriesRow(Number(result.lastInsertRowid))!;
+  })();
 }
 
 function mergedSeriesRow(existing: BotScheduleSeriesRow, input: ReturnType<typeof normalizeSeriesInput>): BotScheduleSeriesRow {
@@ -8395,14 +8610,31 @@ function mergedSeriesRow(existing: BotScheduleSeriesRow, input: ReturnType<typeo
 
 function updateBotScheduleSeries(existing: BotScheduleSeriesRow, body: Record<string, unknown>): BotScheduleSeriesRow {
   const input = normalizeSeriesInput(body, existing);
+  const explicitTaskId = hasExplicitLinkedTaskId(body) ? normalizeExistingLinkedTaskId(body.task_id) : null;
   const merged = mergedSeriesRow(existing, input);
   validateSeriesExceptionKeys(merged);
   const now = new Date().toISOString();
-  db.run(
-    `UPDATE bot_schedule_series SET bot_id=?, theme=?, title=?, why=?, details=?, recurrence_kind=?, time_of_day=?, days_of_week_json=?, timezone=?, duration_min=?, start_date=?, until_date=?, task_id=?, room_id=?, active=?, updated_by=?, updated_at=? WHERE id=?`,
-    [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, input.task_id, input.room_id, input.active ? 1 : 0, input.actor, now, existing.id],
-  );
-  return getBotScheduleSeriesRow(existing.id)!;
+  return db.transaction(() => {
+    let taskId = explicitTaskId ?? input.task_id;
+    if (taskId === null || !linkedTaskExists(taskId)) {
+      taskId = createLinkedTaskForSeries({
+        botId: input.bot_id,
+        title: input.title,
+        why: input.why,
+        active: input.active,
+        actor: input.actor,
+      }).id;
+    }
+    db.run(
+      `UPDATE bot_schedule_series SET bot_id=?, theme=?, title=?, why=?, details=?, recurrence_kind=?, time_of_day=?, days_of_week_json=?, timezone=?, duration_min=?, start_date=?, until_date=?, task_id=?, room_id=?, active=?, updated_by=?, updated_at=? WHERE id=?`,
+      [input.bot_id, input.theme, input.title, input.why, input.details, input.recurrence_kind, input.time_of_day, JSON.stringify(input.days_of_week), input.timezone, input.duration_min, input.start_date, input.until_date, taskId, input.room_id, input.active ? 1 : 0, input.actor, now, existing.id],
+    );
+    syncTaskFromLinkedItems(taskId, now);
+    if (existing.task_id !== null && existing.task_id !== taskId) {
+      syncTaskFromLinkedItems(existing.task_id, now);
+    }
+    return getBotScheduleSeriesRow(existing.id)!;
+  })();
 }
 
 function notifyScheduleSeriesRevision(): void {
@@ -8503,7 +8735,13 @@ function seriesRowFromBodyForSplit(oldRow: BotScheduleSeriesRow, body: Record<st
     ...patch,
     start_date: splitDate,
   };
+  if (hasExplicitLinkedTaskId(patch)) {
+    normalizeExistingLinkedTaskId(patch.task_id);
+  }
   const input = normalizeSeriesInput(seed);
+  if (input.task_id === null || !linkedTaskExists(input.task_id)) {
+    throw new RequestValidationError("task_id must reference an existing task");
+  }
   const now = new Date().toISOString();
   return {
     id: 0,
@@ -8569,6 +8807,7 @@ function handleSplitScheduleSeries(id: number, body: Record<string, unknown>): R
   const now = new Date().toISOString();
   const created = db.transaction(() => {
     const deactivateOld = predecessorUntil < existing.start_date;
+    const predecessorActiveChanged = deactivateOld && existing.active === 1;
     db.run(
       "UPDATE bot_schedule_series SET until_date = ?, active = ?, updated_at = ? WHERE id = ?",
       [predecessorUntil, deactivateOld ? 0 : existing.active, now, existing.id],
@@ -8582,6 +8821,10 @@ function handleSplitScheduleSeries(id: number, body: Record<string, unknown>): R
     const successorId = Number(result.lastInsertRowid);
     for (const exception of future) {
       db.run("UPDATE bot_schedule_exceptions SET series_id = ?, updated_at = ? WHERE id = ?", [successorId, now, exception.id]);
+    }
+    syncTaskFromLinkedItems(successor.task_id, now);
+    if (existing.task_id !== null && (existing.task_id !== successor.task_id || predecessorActiveChanged)) {
+      syncTaskFromLinkedItems(existing.task_id, now);
     }
     return getBotScheduleSeriesRow(successorId)!;
   })();

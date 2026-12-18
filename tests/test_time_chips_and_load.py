@@ -294,9 +294,15 @@ class BrokerPaginationAndCrossTaskDedupTests(schedule_base.BotScheduleTestCase):
             title="API Key 수령",
             scheduled_at="2027-01-15T06:00:00Z",
         )
-        body_a = {**base, "task_id": 101}
-        body_b = {**base, "task_id": 102, "scheduled_at": "2027-01-15T07:00:00Z"}
-        body_b_retry = {**base, "task_id": 102, "scheduled_at": "2027-01-15T08:00:00Z", "details": "retry update"}
+        st_ta, ta_payload = self.request("POST", "/api/tasks", {"title": "cross task A", "assignees": [bot_id]})
+        self.assertEqual(st_ta, 201, ta_payload)
+        task_a = ta_payload["task"]["id"]
+        st_tb, tb_payload = self.request("POST", "/api/tasks", {"title": "cross task B", "assignees": [bot_id]})
+        self.assertEqual(st_tb, 201, tb_payload)
+        task_b = tb_payload["task"]["id"]
+        body_a = {**base, "task_id": task_a}
+        body_b = {**base, "task_id": task_b, "scheduled_at": "2027-01-15T07:00:00Z"}
+        body_b_retry = {**base, "task_id": task_b, "scheduled_at": "2027-01-15T08:00:00Z", "details": "retry update"}
 
         status_a, payload_a = self.request("POST", "/api/schedules", body_a)
         self.assertEqual(status_a, 201, payload_a)
@@ -309,11 +315,11 @@ class BrokerPaginationAndCrossTaskDedupTests(schedule_base.BotScheduleTestCase):
         status_retry, payload_retry = self.request("POST", "/api/schedules", body_b_retry)
         self.assertEqual(status_retry, 200, payload_retry)
         self.assertEqual(payload_retry["schedule"]["id"], row_b["id"])
-        self.assertEqual(payload_retry["schedule"]["task_id"], 102)
+        self.assertEqual(payload_retry["schedule"]["task_id"], task_b)
         self.assertEqual(payload_retry["schedule"]["details"], "retry update")
         rows = self.sqlite_all("SELECT id, task_id FROM bot_schedules ORDER BY id")
         self.assertEqual(len(rows), 2)
-        self.assertEqual({tuple(row) for row in rows}, {(row_a["id"], 101), (row_b["id"], 102)})
+        self.assertEqual({tuple(row) for row in rows}, {(row_a["id"], task_a), (row_b["id"], task_b)})
 
         unlinked = self.schedule_body(
             bot_id,
@@ -327,7 +333,8 @@ class BrokerPaginationAndCrossTaskDedupTests(schedule_base.BotScheduleTestCase):
         status_u2, payload_u2 = self.request("POST", "/api/schedules", unlinked_retry)
         self.assertEqual(status_u2, 200, payload_u2)
         self.assertEqual(payload_u2["schedule"]["id"], payload_u1["schedule"]["id"])
-        self.assertIsNone(payload_u2["schedule"]["task_id"])
+        self.assertIsInstance(payload_u2["schedule"]["task_id"], int)
+        self.assertEqual(payload_u2["schedule"]["task_id"], payload_u1["schedule"]["task_id"])
         count = self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE theme = 'Unlinked Theme'")[0][0]
         self.assertEqual(count, 1)
 
