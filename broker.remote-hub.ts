@@ -4808,6 +4808,7 @@ db.run(`
     version INTEGER NOT NULL DEFAULT 1
   )
 `);
+db.run("UPDATE tasks SET assignees_json = '[\"hubbot\"]' WHERE assignees_json IS NULL OR trim(assignees_json) IN ('', '[]')");
 if (!hasColumn("tasks", "updates_json")) {
   db.run("ALTER TABLE tasks ADD COLUMN updates_json TEXT NOT NULL DEFAULT '[]'");
 }
@@ -4861,6 +4862,7 @@ if (!hasColumn("bot_schedules", "version")) {
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_time ON bot_schedules(scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_bot_time ON bot_schedules(bot_id, scheduled_at)");
 db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_status ON bot_schedules(status)");
+db.run("CREATE INDEX IF NOT EXISTS idx_bot_schedules_task_id ON bot_schedules(task_id, status, scheduled_at)");
 // Internal schedule auto-wakeup bookkeeping (never emitted in public exact-key projections).
 if (!hasColumn("bot_schedules", "last_wakeup_at")) {
   db.run("ALTER TABLE bot_schedules ADD COLUMN last_wakeup_at TEXT");
@@ -5286,7 +5288,7 @@ function ensureObjectThreadRoom(kind: "task" | "schedule" | "approval", id: numb
     const ensured = handleEnsureTaskRoom(id);
     const assignees = Array.isArray(ensured.task.assignees) ? ensured.task.assignees : [];
     const humanId = objectThreadHumanTargetId();
-    const targetPeerIds = [...assignees];
+    const targetPeerIds = workerAssigneesOf(assignees);
     if (humanId && !targetPeerIds.includes(humanId)) targetPeerIds.push(humanId);
     return {
       ok: true,
@@ -5435,6 +5437,15 @@ function insertObjectThreadActivityForMessage(messageId: number): void {
 
 type TaskStatus = "queued" | "in_progress" | "review" | "done";
 type TaskPriority = "low" | "normal" | "high";
+const DEFAULT_TASK_OWNER_ID = "hubbot";
+
+function workerAssigneesOf(assignees: string[]): string[] {
+  return assignees.filter((id) => id !== DEFAULT_TASK_OWNER_ID);
+}
+
+function assigneesWithDefaultTaskOwner(assignees: string[]): string[] {
+  return assignees.length > 0 ? assignees : [DEFAULT_TASK_OWNER_ID];
+}
 type TaskUpdateKind = "reply" | "followup" | "note" | "status";
 
 interface TaskUpdateEntry {
@@ -5468,6 +5479,15 @@ interface TaskRow {
   version?: number;
 }
 
+interface TaskNextSchedule {
+  id: number;
+  bot_id: string;
+  scheduled_at: string;
+  duration_min: number;
+  status: string;
+  title: string;
+}
+
 interface TaskPublic {
   id: number;
   title: string;
@@ -5485,6 +5505,7 @@ interface TaskPublic {
   priority: TaskPriority;
   /** Normalized ISO-8601 UTC deadline, or null when unset. */
   due_at: string | null;
+  next_schedule?: TaskNextSchedule | null;
   created_at: string;
   updated_at: string;
   completed_at: string | null;
@@ -5670,7 +5691,7 @@ function toTaskPublic(row: TaskRow): TaskPublic {
     title: row.title,
     description: row.description,
     status: (VALID_TASK_STATUSES.has(row.status as TaskStatus) ? row.status : "queued") as TaskStatus,
-    assignees: parseRoomMembersJson(row.assignees_json),
+    assignees: assigneesWithDefaultTaskOwner(parseRoomMembersJson(row.assignees_json)),
     responded: parseRoomMembersJson(row.responded_json),
     updates: parseTaskUpdatesJson(row.updates_json),
     room_id: row.room_id,
@@ -5686,6 +5707,48 @@ function toTaskPublic(row: TaskRow): TaskPublic {
     completed_at: row.completed_at,
     ...versionedPublicFields(row),
   };
+}
+
+type TaskNextScheduleRow = TaskNextSchedule & { task_id: number | null };
+
+function taskNextScheduleFromRow(row: TaskNextScheduleRow): TaskNextSchedule {
+  return {
+    id: row.id,
+    bot_id: row.bot_id,
+    scheduled_at: row.scheduled_at,
+    duration_min: row.duration_min,
+    status: row.status,
+    title: row.title,
+  };
+}
+
+function attachNextScheduleToTask(task: TaskPublic): TaskPublic {
+  const row = db.query(
+    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title
+     FROM bot_schedules
+     WHERE task_id = ? AND status IN ('pending', 'hold', 'deferred')
+     ORDER BY scheduled_at ASC, id ASC
+     LIMIT 1`,
+  ).get(task.id) as TaskNextScheduleRow | null;
+  return { ...task, next_schedule: row ? taskNextScheduleFromRow(row) : null };
+}
+
+function attachNextSchedulesToTasks(tasks: TaskPublic[]): TaskPublic[] {
+  if (tasks.length === 0) return tasks;
+  const ids = [...new Set(tasks.map((task) => task.id))];
+  const placeholders = ids.map(() => "?").join(", ");
+  const rows = db.query(
+    `SELECT id, task_id, bot_id, scheduled_at, duration_min, status, title
+     FROM bot_schedules
+     WHERE task_id IN (${placeholders}) AND status IN ('pending', 'hold', 'deferred')
+     ORDER BY scheduled_at ASC, id ASC`,
+  ).all(...ids) as TaskNextScheduleRow[];
+  const nextByTaskId = new Map<number, TaskNextSchedule>();
+  for (const row of rows) {
+    if (typeof row.task_id !== "number" || nextByTaskId.has(row.task_id)) continue;
+    nextByTaskId.set(row.task_id, taskNextScheduleFromRow(row));
+  }
+  return tasks.map((task) => ({ ...task, next_schedule: nextByTaskId.get(task.id) ?? null }));
 }
 
 function getTaskById(id: number): TaskRow | null {
@@ -5713,7 +5776,7 @@ function listTasks(limit = 150, statusFilter = "", assigneeFilter = ""): TaskPub
     const wantId = resolved ? resolved.id : assigneeFilter;
     out = out.filter((t) => t.assignees.includes(wantId));
   }
-  return out;
+  return attachNextSchedulesToTasks(out);
 }
 
 function taskCounts(): Record<TaskStatus, number> {
@@ -6985,7 +7048,7 @@ function clipTaskSnippet(raw: string, max = 180): string {
   return clean.length > max ? clean.slice(0, max - 1).trimEnd() + "…" : clean;
 }
 
-function createTaskRecord(input: {
+type CreateTaskRecordInput = {
   title: string;
   description?: string;
   status?: TaskStatus;
@@ -7000,7 +7063,9 @@ function createTaskRecord(input: {
   priority?: TaskPriority;
   /** Normalized ISO-8601 UTC deadline (see `normalizeTaskDueAt`). */
   due_at?: string | null;
-}): TaskPublic {
+};
+
+function insertTaskRecord(input: CreateTaskRecordInput): TaskRow {
   const title = input.title.trim().slice(0, 140);
   if (!title) throw new RequestValidationError("title must not be empty");
   const status = input.status ?? "queued";
@@ -7008,51 +7073,55 @@ function createTaskRecord(input: {
   const completedAt = status === "done" ? now : null;
   const initUpdate = (input.latest_update ?? "").trim().slice(0, 500);
   const creator = (input.created_by ?? "dashboard").trim() || "dashboard";
+  const assignees = assigneesWithDefaultTaskOwner(input.assignees ?? []);
   const updatesJson = initUpdate
     ? appendTaskUpdate("[]", { at: now, by: creator, kind: "note", text: initUpdate })
     : "[]";
-  const row = db.transaction(() => {
-    const inserted = db.run(
-      `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
-       VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      [
-        title,
-        (input.description ?? "").trim().slice(0, 4000),
-        status,
-        JSON.stringify(input.assignees ?? []),
-        updatesJson,
-        input.room_id ?? null,
-        input.source_room_id ?? null,
-        input.source_message_id ?? null,
-        input.latest_message_id ?? input.source_message_id ?? null,
-        initUpdate,
-        creator,
-        input.auto_created ? 1 : 0,
-        input.priority ?? "normal",
-        input.due_at ?? null,
-        now,
-        now,
-        completedAt,
-      ],
-    );
-    const insertedRow = getTaskById(Number(inserted.lastInsertRowid))!;
-    insertActivityEvent({
-      kind: "task",
-      objectKey: objectThreadKey("task", insertedRow.id),
-      roomId: insertedRow.room_id,
-      actorId: creator,
-      revision: insertedRow.revision ?? 1,
-      summary: `업무 생성: ${title}`,
-      payload: { action: "created", task_id: insertedRow.id, status, title },
-    });
-    return insertedRow;
-  })();
+  const inserted = db.run(
+    `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
+     VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      title,
+      (input.description ?? "").trim().slice(0, 4000),
+      status,
+      JSON.stringify(assignees),
+      updatesJson,
+      input.room_id ?? null,
+      input.source_room_id ?? null,
+      input.source_message_id ?? null,
+      input.latest_message_id ?? input.source_message_id ?? null,
+      initUpdate,
+      creator,
+      input.auto_created ? 1 : 0,
+      input.priority ?? "normal",
+      input.due_at ?? null,
+      now,
+      now,
+      completedAt,
+    ],
+  );
+  const insertedRow = getTaskById(Number(inserted.lastInsertRowid))!;
+  insertActivityEvent({
+    kind: "task",
+    objectKey: objectThreadKey("task", insertedRow.id),
+    roomId: insertedRow.room_id,
+    actorId: creator,
+    revision: insertedRow.revision ?? 1,
+    summary: `업무 생성: ${title}`,
+    payload: { action: "created", task_id: insertedRow.id, status, title },
+  });
+  return insertedRow;
+}
+
+function createTaskRecord(input: CreateTaskRecordInput): TaskPublic {
+  const row = db.transaction(() => insertTaskRecord(input))();
   return toTaskPublic(row);
 }
 
 function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
   const assignees = parseRoomMembersJson(task.assignees_json);
-  if (assignees.length === 0) return null;
+  const workerAssignees = workerAssigneesOf(assignees);
+  if (workerAssignees.length === 0) return null;
   const roomId = `task:${task.id}`;
   const linkedRoomId = typeof task.room_id === "string" ? task.room_id.trim() : "";
   if (linkedRoomId && linkedRoomId !== roomId && (linkedRoomId.startsWith("grp:") || linkedRoomId.startsWith("task:"))) {
@@ -7067,12 +7136,12 @@ function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
   if (existing) {
     db.run(
       "UPDATE chat_rooms SET name = ?, members_json = ?, bot_relay = 0, deleted = 0, updated_at = ? WHERE id = ?",
-      [name, JSON.stringify(assignees), now, roomId],
+      [name, JSON.stringify(workerAssignees), now, roomId],
     );
   } else {
     db.run(
       "INSERT INTO chat_rooms (id, name, members_json, bot_relay, deleted, created_at, updated_at) VALUES (?, ?, ?, 0, 0, ?, ?)",
-      [roomId, name, JSON.stringify(assignees), now, now],
+      [roomId, name, JSON.stringify(workerAssignees), now, now],
     );
   }
   if (task.room_id !== roomId) {
@@ -7094,7 +7163,7 @@ function handleEnsureTaskRoom(rawId: string | number): { ok: true; room: ChatRoo
     throw new RequestValidationError("Assign at least one bot before opening a topic room");
   }
   broadcastSnapshot();
-  return { ok: true, room, task: toTaskPublic(getTaskById(id)!) };
+  return { ok: true, room, task: attachNextScheduleToTask(toTaskPublic(getTaskById(id)!)) };
 }
 
 function handleCreateTask(
@@ -7108,16 +7177,24 @@ function handleCreateTask(
   if (!title) throw new RequestValidationError("title or description is required");
   const status = normalizeTaskStatus(body.status, "queued");
   const priority = normalizeTaskPriority(body.priority, "normal");
-  const assignees = normalizeTaskAssignees(body.assignees ?? body.assignee ?? body.to_ids ?? body.to_id);
+  const assignees = assigneesWithDefaultTaskOwner(normalizeTaskAssignees(body.assignees ?? body.assignee ?? body.to_ids ?? body.to_id));
+  const workerAssignees = workerAssigneesOf(assignees);
   const explicitRoomId = normalizeRoomId(body.room_id);
   const sourceRoomId = normalizeRoomId(body.source_room_id);
   const sourceMessageId = normalizeReplyToId(body.source_message_id);
   const latestUpdate = typeof body.latest_update === "string" ? body.latest_update : "";
   const createdBy = typeof body.created_by === "string" && body.created_by.trim() ? body.created_by.trim() : defaultCreator;
   const dueAt = normalizeTaskDueAt(body.due_at);
+  const hasScheduledAt = hasOwnKey(body, "scheduled_at")
+    && body.scheduled_at !== undefined
+    && body.scheduled_at !== null
+    && !(typeof body.scheduled_at === "string" && !body.scheduled_at.trim());
+  const scheduledAt = hasScheduledAt ? normalizeBotScheduleTimestamp(body.scheduled_at) : null;
+  const durationMin = scheduledAt ? normalizeBotScheduleDuration(body.duration_min, 60) : 60;
+  const scheduleTheme = scheduledAt ? (optionalBotScheduleText(body.theme, "theme") || "업무") : "";
+  const scheduleWhy = scheduledAt ? (optionalBotScheduleText(body.why, "why") || rawDesc || title) : "";
 
-  // Insert the task record first so we have the numeric task.id for its dedicated topic room.
-  const created = createTaskRecord({
+  const taskInput: CreateTaskRecordInput = {
     title,
     description: rawDesc,
     status,
@@ -7131,11 +7208,42 @@ function handleCreateTask(
     auto_created: false,
     priority,
     due_at: dueAt ?? null,
-  });
+  };
+
+  // Insert the task record first so we have the numeric task.id for its dedicated topic room.
+  let created: TaskPublic;
+  if (scheduledAt) {
+    created = db.transaction(() => {
+      const row = insertTaskRecord(taskInput);
+      const task = toTaskPublic(row);
+      const ownerBotId = task.assignees[0] ?? DEFAULT_TASK_OWNER_ID;
+      const now = new Date().toISOString();
+      const insertedSchedule = db.run(
+        `INSERT INTO bot_schedules (
+          bot_id, theme, title, why, details, scheduled_at, duration_min, status,
+          deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        [ownerBotId, scheduleTheme, task.title, scheduleWhy, "", scheduledAt, durationMin, "pending", null, "", task.id, null, "unified-task", createdBy, createdBy, now, now],
+      );
+      const scheduleId = Number(insertedSchedule.lastInsertRowid);
+      insertActivityEvent({
+        kind: "schedule",
+        objectKey: objectThreadKey("schedule", scheduleId),
+        roomId: objectThreadKey("schedule", scheduleId),
+        actorId: createdBy,
+        revision: 1,
+        summary: `일정 생성: ${task.title}`,
+        payload: { action: "create", schedule_id: scheduleId, status: "pending", scheduled_at: scheduledAt },
+      });
+      return task;
+    })();
+  } else {
+    created = createTaskRecord(taskInput);
+  }
 
   let effectiveRoomId = explicitRoomId;
   let topicRoom: ChatRoomPublic | null = null;
-  if (!effectiveRoomId && assignees.length > 0) {
+  if (!effectiveRoomId && workerAssignees.length > 0) {
     const row = getTaskById(created.id);
     if (row) {
       topicRoom = ensureTaskTopicRoom(row);
@@ -7145,15 +7253,17 @@ function handleCreateTask(
 
   const dispatched: number[] = [];
   const pendingNotify: { targetId: string; mid: number }[] = [];
-  if (body.dispatch === true && assignees.length > 0) {
+  if (body.dispatch === true && workerAssignees.length > 0) {
     const human = db.query("SELECT id, alias FROM peers WHERE LOWER(role) = 'human' ORDER BY last_seen DESC LIMIT 1").get() as { id: string; alias: string | null } | null;
     const fromId = typeof body.from_id === "string" && body.from_id.trim() ? body.from_id.trim() : (human?.id ?? "dashboard");
     const fromAlias = human && human.id === fromId ? (human.alias ?? human.id) : "Dashboard";
     const fromKind = human && human.id === fromId ? "peer" : "system";
-    const dispatchText = rawDesc && rawDesc !== rawTitle ? `${title}\n\n${rawDesc}` : (rawDesc || title);
+    const dispatchText = rawDesc && rawDesc !== rawTitle ? `${title}
+
+${rawDesc}` : (rawDesc || title);
     const dispatchRoom = effectiveRoomId ?? `task:${created.id}`;
     effectiveRoomId = dispatchRoom;
-    for (const targetId of assignees) {
+    for (const targetId of workerAssignees) {
       if (isPeerMuted(targetId)) continue;
       const mid = insertMessageRow(fromId, targetId, dispatchText, fromAlias, fromKind, [], dispatchRoom, null);
       dispatched.push(mid);
@@ -7169,7 +7279,7 @@ function handleCreateTask(
     }
   }
 
-  const task = toTaskPublic(getTaskById(created.id)!);
+  const task = attachNextScheduleToTask(toTaskPublic(getTaskById(created.id)!));
   const flushNotifications = () => {
     for (const item of pendingNotify) {
       notifyMessage(item.targetId, item.mid);
@@ -7205,8 +7315,9 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
   const priority = "priority" in body ? normalizeTaskPriority(body.priority) : (existing.priority as TaskPriority);
   const prevAssignees = parseRoomMembersJson(existing.assignees_json);
   const assignees = ("assignees" in body || "assignee" in body)
-    ? normalizeTaskAssignees(body.assignees ?? body.assignee)
-    : prevAssignees;
+    ? assigneesWithDefaultTaskOwner(normalizeTaskAssignees(body.assignees ?? body.assignee))
+    : assigneesWithDefaultTaskOwner(prevAssignees);
+  const workerAssignees = workerAssigneesOf(assignees);
   const latestUpdate = typeof body.latest_update === "string" ? body.latest_update.trim().slice(0, 500) : existing.latest_update;
   const roomId = "room_id" in body ? normalizeRoomId(body.room_id) : existing.room_id;
   const dueAtPatch = normalizeTaskDueAt(body.due_at);
@@ -7279,15 +7390,15 @@ function handlePatchTask(rawId: string | number, body: Record<string, unknown>):
     if (existingTopicRoom) {
       db.run(
         "UPDATE chat_rooms SET name = ?, members_json = ?, updated_at = ? WHERE id = ?",
-        [formatTaskTopicRoomName(id, title), JSON.stringify(assignees), now, topicRoomId],
+        [formatTaskTopicRoomName(id, title), JSON.stringify(workerAssignees), now, topicRoomId],
       );
-    } else if (assignees.length > 0 && (!roomId || parseTaskRoomId(roomId) !== null)) {
+    } else if (workerAssignees.length > 0 && (!roomId || parseTaskRoomId(roomId) !== null)) {
       const refreshedRow = getTaskById(id);
       if (refreshedRow) ensureTaskTopicRoom(refreshedRow);
     }
   }
   const finalRow = getTaskById(id) ?? updatedRow;
-  const updated = toTaskPublic(finalRow);
+  const updated = attachNextScheduleToTask(toTaskPublic(finalRow));
   emitDelta("task", { task: updated, ...mutationEchoFields(body) });
   broadcastSnapshot();
   syncHubBotMissionsForTask(id, status, finalLatest);
@@ -7377,7 +7488,7 @@ function handleTaskFollowup(rawId: string | number, body: Record<string, unknown
     });
   })();
   broadcastSnapshot();
-  return { ok: true, task: toTaskPublic(getTaskById(id)!), sent };
+  return { ok: true, task: attachNextScheduleToTask(toTaskPublic(getTaskById(id)!)), sent };
 }
 
 function handleDeleteTask(rawId: string | number): { ok: true; id: number } {
@@ -7546,6 +7657,26 @@ function resolveBotScheduleBot(raw: unknown): PeerWithAlias {
     throw new RequestValidationError("bot_id must not be empty");
   }
   const needle = raw.trim();
+  if (needle === DEFAULT_TASK_OWNER_ID) {
+    const now = new Date().toISOString();
+    return {
+      id: DEFAULT_TASK_OWNER_ID,
+      pid: 0,
+      cwd: "",
+      git_root: null,
+      tty: null,
+      summary: "Built-in HubBot coordinator",
+      registered_at: now,
+      last_seen: now,
+      alias: HUBBOT_NAME,
+      managed: 0,
+      role: "bot",
+      status: "online",
+      kind: "peer",
+      host_id: null,
+      agent_id: null,
+    } as PeerWithAlias;
+  }
   const direct = resolvePeer(needle);
   if (direct) return assertAssignableScheduleBot(direct);
 
@@ -9446,7 +9577,7 @@ function isNonBotAssigneeId(peerId: string): boolean {
 }
 
 function resolveSplitAssignees(rawAssignees: unknown, sourceRoomId: string): string[] {
-  const explicit = normalizeTaskAssignees(rawAssignees).filter((id) => !isNonBotAssigneeId(id));
+  const explicit = workerAssigneesOf(normalizeTaskAssignees(rawAssignees)).filter((id) => !isNonBotAssigneeId(id));
   if (explicit.length > 0) return explicit;
 
   if (sourceRoomId.startsWith("direct:")) {
@@ -9468,7 +9599,7 @@ function resolveSplitAssignees(rawAssignees: unknown, sourceRoomId: string): str
     if (sourceTaskId !== null) {
       const sourceTask = getTaskById(sourceTaskId);
       if (sourceTask) {
-        return parseRoomMembersJson(sourceTask.assignees_json).filter((id) => !isNonBotAssigneeId(id));
+        return workerAssigneesOf(parseRoomMembersJson(sourceTask.assignees_json)).filter((id) => !isNonBotAssigneeId(id));
       }
     }
     return [];
@@ -9875,7 +10006,8 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     return splitErrorResponse("assignees must be an array of peer IDs", 400);
   }
   const assignees = resolveSplitAssignees(body.assignees, sourceRoomId);
-  if (assignees.length === 0) {
+  const workerAssignees = workerAssigneesOf(assignees);
+  if (workerAssignees.length === 0) {
     return splitErrorResponse("Assign at least one bot before splitting to a topic room", 400);
   }
 
@@ -10067,7 +10199,7 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     const briefingText = truncateWithEllipsis(rawBriefing, 4000);
 
     if (notifyBots) {
-      for (const targetId of assignees) {
+      for (const targetId of workerAssignees) {
         if (isPeerMuted(targetId)) continue;
         if (skipRequesterTrigger && isRequesterMatchForSplitTarget(sender.fromId, targetId)) continue;
         const mid = insertMessageRow(
@@ -10090,7 +10222,7 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
         // keep a settled reference briefing so topic history isn't empty without triggering a self-loop.
         briefingMessageId = insertSettledMessageRow(
           sender.fromId,
-          assignees[0],
+          workerAssignees[0],
           briefingText,
           sender.fromAlias,
           sender.fromKind,
@@ -10102,7 +10234,7 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
     } else {
       briefingMessageId = insertSettledMessageRow(
         sender.fromId,
-        assignees[0],
+        workerAssignees[0],
         briefingText,
         sender.fromAlias,
         sender.fromKind,
@@ -10123,9 +10255,9 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
       let noticeFromId = sender.fromId;
       let noticeFromAlias = sender.fromAlias;
       let noticeFromKind = "system";
-      let noticeToId = assignees[0];
+      let noticeToId = workerAssignees[0];
       if (sourceRoomId.startsWith("direct:")) {
-        noticeToId = sourceRoomId.slice(7).trim() || assignees[0];
+        noticeToId = sourceRoomId.slice(7).trim() || workerAssignees[0];
       } else if (sourceRoomId.startsWith("peer:")) {
         const parts = sourceRoomId.slice(5).split(":").map((s) => s.trim()).filter(Boolean);
         if (parts.length === 2) {
@@ -10158,7 +10290,7 @@ function handleSplitTaskFromRoom(body: Record<string, unknown>): Response {
   }
   broadcastSnapshot();
 
-  const finalTask = toTaskPublic(getTaskById(createdTaskId)!);
+  const finalTask = attachNextScheduleToTask(toTaskPublic(getTaskById(createdTaskId)!));
   return Response.json(
     {
       ok: true,
@@ -19025,7 +19157,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     if (method === "GET" && taskRoute) {
       const row = getTaskById(Number(taskRoute[1]));
       if (!row) return Response.json({ ok: false, error: "not_found" }, { status: 404 });
-      return Response.json({ ok: true, task: toTaskPublic(row) }, { headers: { "Cache-Control": "no-store" } });
+      return Response.json({ ok: true, task: attachNextScheduleToTask(toTaskPublic(row)) }, { headers: { "Cache-Control": "no-store" } });
     }
     if (method === "GET" && scheduleRoute) {
       const row = getBotScheduleRow(Number(scheduleRoute[1]));
