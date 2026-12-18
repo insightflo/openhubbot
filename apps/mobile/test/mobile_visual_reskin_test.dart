@@ -149,26 +149,34 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Mobile Visual Reskin — palette tokens', () {
-    test('Concept 1 Warm Ivory light tokens', () {
+    test('Warm & Soft light tokens', () {
       expect(AppColors.lightBg, const Color(0xFFFAF8F5));
-      expect(AppColors.chatBgLight, const Color(0xFFF6F3EE));
+      expect(AppColors.chatBgLight, const Color(0xFFF5F2EC));
       expect(AppColors.chatHeaderLight, const Color(0xFFFAF8F5));
       expect(AppColors.lightCard, const Color(0xFFFFFFFF));
-      expect(AppColors.lightBorder, const Color(0xFFE9E3D9));
-      expect(AppColors.lightTeal, const Color(0xFF0D9488));
+      expect(AppColors.lightBorder, const Color(0xFFECE8E1));
+      expect(AppColors.lightText, const Color(0xFF1F1D1A));
+      expect(AppColors.lightMuted, const Color(0xFF635E57));
+      expect(AppColors.lightTeal, const Color(0xFF0F766E));
+      expect(buildLightTheme().colorScheme.onPrimary, Colors.white);
       expect(AppColors.myBubbleLight, const Color(0xFFCCFBF1));
       expect(AppColors.peerBubbleLight, const Color(0xFFFFFFFF));
     });
 
-    test('Concept 2 Deep Slate + Teal-Mint dark tokens', () {
-      expect(AppColors.darkBg, const Color(0xFF0B1120));
-      expect(AppColors.chatBgDark, const Color(0xFF0B1120));
-      expect(AppColors.chatHeaderDark, const Color(0xFF0F172A));
-      expect(AppColors.darkChrome, const Color(0xFF0F172A));
-      expect(AppColors.darkPanel, const Color(0xFF111A2E));
-      expect(AppColors.darkCard, const Color(0xFF152038));
-      expect(AppColors.darkBorder, const Color(0xFF233252));
+    test('Warm & Soft dark tokens', () {
+      expect(AppColors.darkBg, const Color(0xFF141416));
+      expect(AppColors.chatBgDark, const Color(0xFF121214));
+      expect(AppColors.chatHeaderDark, const Color(0xFF17171A));
+      expect(AppColors.darkChrome, const Color(0xFF17171A));
+      expect(AppColors.darkPanel, const Color(0xFF1B1B1F));
+      expect(AppColors.darkCard, const Color(0xFF1B1B1F));
+      expect(AppColors.darkBorder, const Color(0xFF2A292E));
+      expect(AppColors.darkBorderSubtle, const Color(0xFF242327));
+      expect(AppColors.darkText, const Color(0xFFF4F2EE));
+      expect(AppColors.darkMuted, const Color(0xFFA6A29B));
       expect(AppColors.teal, const Color(0xFF2DD4BF));
+      expect(AppColors.darkOnTeal, const Color(0xFF062320));
+      expect(buildDarkTheme().colorScheme.onPrimary, AppColors.darkOnTeal);
       expect(AppColors.myBubbleDark, const Color(0xFF134E4A));
       expect(AppColors.myBubbleDarkBorder, const Color(0xFF1F6E68));
       expect(AppColors.peerBubbleDark, const Color(0xFF162036));
@@ -177,11 +185,52 @@ void main() {
 
     test('Peer B bubble surface stays distinct from the human bubble', () {
       expect(AppColors.peerBubbleDark, isNot(AppColors.myBubbleDark));
-      expect(AppColors.peerBubbleDarkBorder, isNot(AppColors.myBubbleDarkBorder));
+      expect(
+        AppColors.peerBubbleDarkBorder,
+        isNot(AppColors.myBubbleDarkBorder),
+      );
     });
   });
 
   group('Mobile Visual Reskin — WCAG AA contrast', () {
+    test(
+      'primary, ink, and muted token pairs meet >= 4.5:1 in both themes',
+      () {
+        expect(
+          _contrastRatio(Colors.white, AppColors.lightTeal),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.darkOnTeal, AppColors.teal),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.lightText, AppColors.lightBg),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.lightMuted, AppColors.lightBg),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.lightMuted, AppColors.lightCard),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.darkText, AppColors.darkBg),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.darkMuted, AppColors.darkBg),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.darkMuted, AppColors.darkCard),
+          greaterThanOrEqualTo(4.5),
+        );
+      },
+    );
+
     test('outgoing/incoming bubbles meet >= 4.5:1 in both themes', () {
       // Concept 1 light: dark ink on soft mint-teal & white peer bubble.
       expect(

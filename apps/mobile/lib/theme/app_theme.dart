@@ -3,15 +3,15 @@ import 'package:flutter/material.dart';
 class AppColors {
   // Concept 2 "Deep Slate + Teal-Mint Studio" dark canvas: obsidian-navy
   // base aligned with the Concept A icon backdrop (#0F172A).
-  static const darkBg = Color(0xFF0B1120);
-  static const darkChrome = Color(0xFF0F172A);
-  static const darkPanel = Color(0xFF111A2E);
-  static const darkCard = Color(0xFF152038);
-  static const darkBorder = Color(0xFF233252);
-  static const darkBorderSubtle = Color(0xFF1B2536);
-  static const darkText = Color(0xFFEDF2FA);
-  static const darkSoft = Color(0xFFA9B8CF);
-  static const darkMuted = Color(0xFF7B8CA6);
+  static const darkBg = Color(0xFF141416);
+  static const darkChrome = Color(0xFF17171A);
+  static const darkPanel = Color(0xFF1B1B1F);
+  static const darkCard = Color(0xFF1B1B1F);
+  static const darkBorder = Color(0xFF2A292E);
+  static const darkBorderSubtle = Color(0xFF242327);
+  static const darkText = Color(0xFFF4F2EE);
+  static const darkSoft = Color(0xFFC9C5BE);
+  static const darkMuted = Color(0xFFA6A29B);
 
   // Web dashboard primary button & status pill tokens
   static const primaryBg = Color(0xFF10332F);
@@ -27,9 +27,9 @@ class AppColors {
   // sky-blue outgoing bubbles and full-width document-style bot replies.
   // Concept 1 "Warm Ivory Messenger" light canvas + Concept A Teal-Mint
   // accents. Outgoing bubbles are soft mint-teal with dark ink (>= 7:1).
-  static const chatBgDark = Color(0xFF0B1120);
-  static const chatHeaderDark = Color(0xFF0F172A);
-  static const chatBgLight = Color(0xFFF6F3EE);
+  static const chatBgDark = Color(0xFF121214);
+  static const chatHeaderDark = Color(0xFF17171A);
+  static const chatBgLight = Color(0xFFF5F2EC);
   static const chatHeaderLight = Color(0xFFFAF8F5);
   static const myBubbleDark = Color(0xFF134E4A);
   static const myBubbleDarkBorder = Color(0xFF1F6E68);
@@ -56,6 +56,7 @@ class AppColors {
   static const alertStripDark = Color(0xFF2A2113);
 
   static const teal = Color(0xFF2DD4BF);
+  static const darkOnTeal = Color(0xFF062320);
   static const cyan = Color(0xFF38BDF8);
   static const amber = Color(0xFFF59E0B);
   static const amberLightText = Color(0xFFB45309);
@@ -66,20 +67,20 @@ class AppColors {
   static const cyanLightText = Color(0xFF0369A1);
   static const violet = Color(0xFFA78BFA);
   static const violetLightText = Color(0xFF6D28D9);
-  static const slateLightText = Color(0xFF475569);
+  static const slateLightText = Color(0xFF57534C);
 
   static Color amberTextFor(Brightness brightness) =>
       brightness == Brightness.dark ? amber : amberLightText;
 
   static const lightBg = Color(0xFFFAF8F5);
   static const lightCard = Color(0xFFFFFFFF);
-  static const lightBorder = Color(0xFFE9E3D9);
-  static const lightText = Color(0xFF0F172A);
-  static const lightMuted = Color(0xFF64748B);
-  static const lightTeal = Color(0xFF0D9488);
+  static const lightBorder = Color(0xFFECE8E1);
+  static const lightText = Color(0xFF1F1D1A);
+  static const lightMuted = Color(0xFF635E57);
+  static const lightTeal = Color(0xFF0F766E);
 
   static const _avatarPalette = [
-    Color(0xFF0D9488), // teal
+    Color(0xFF0F766E), // teal
     Color(0xFF0284C7), // ocean blue
     Color(0xFF4F46E5), // indigo
     Color(0xFF7C3AED), // violet
@@ -239,11 +240,11 @@ TextTheme _buildTextTheme(Color primary, Color secondary) {
 ThemeData buildDarkTheme() {
   const scheme = ColorScheme.dark(
     primary: AppColors.teal,
-    onPrimary: Color(0xFF04221F),
+    onPrimary: AppColors.darkOnTeal,
     primaryContainer: AppColors.primaryBg,
     onPrimaryContainer: AppColors.primaryText,
     secondary: AppColors.teal,
-    onSecondary: Color(0xFF04221F),
+    onSecondary: AppColors.darkOnTeal,
     secondaryContainer: AppColors.primaryBg,
     onSecondaryContainer: AppColors.primaryText,
     surface: AppColors.darkPanel,
@@ -277,6 +278,7 @@ ThemeData buildDarkTheme() {
     cardTheme: CardThemeData(
       color: AppColors.darkCard,
       elevation: 0,
+      shadowColor: Colors.black.withValues(alpha: 0.42),
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppRadius.card),
@@ -368,7 +370,7 @@ ThemeData buildDarkTheme() {
     ),
     floatingActionButtonTheme: FloatingActionButtonThemeData(
       backgroundColor: AppColors.teal,
-      foregroundColor: AppColors.darkBg,
+      foregroundColor: AppColors.darkOnTeal,
       elevation: 2,
       highlightElevation: 3,
       shape: RoundedRectangleBorder(
@@ -403,7 +405,7 @@ ThemeData buildDarkTheme() {
       dismissDirection: DismissDirection.horizontal,
       showCloseIcon: true,
       backgroundColor: AppColors.darkCard,
-      actionTextColor: const Color(0xFF5EEAD4),
+      actionTextColor: AppColors.teal,
       disabledActionTextColor: AppColors.darkMuted,
       closeIconColor: AppColors.darkSoft,
       contentTextStyle: const TextStyle(
@@ -492,7 +494,7 @@ ThemeData buildLightTheme() {
     onSurface: AppColors.lightText,
     error: Color(0xFFE11D48),
     outline: AppColors.lightBorder,
-    outlineVariant: Color(0xFFE8EEF5),
+    outlineVariant: Color(0xFFF0ECE5),
   );
   return ThemeData(
     useMaterial3: true,
@@ -502,7 +504,7 @@ ThemeData buildLightTheme() {
     textTheme: _buildTextTheme(AppColors.lightText, AppColors.lightMuted),
     scaffoldBackgroundColor: AppColors.lightBg,
     dividerTheme: const DividerThemeData(
-      color: Color(0xFFE7EDF4),
+      color: AppColors.lightBorder,
       thickness: 0.7,
       space: 1,
     ),
@@ -510,7 +512,7 @@ ThemeData buildLightTheme() {
       backgroundColor: AppColors.lightCard,
       foregroundColor: AppColors.lightText,
       iconTheme: IconThemeData(color: AppColors.lightText),
-      actionsIconTheme: IconThemeData(color: Color(0xFF334155)),
+      actionsIconTheme: IconThemeData(color: AppColors.slateLightText),
       elevation: 0,
       scrolledUnderElevation: 0,
       surfaceTintColor: Colors.transparent,
@@ -518,7 +520,7 @@ ThemeData buildLightTheme() {
     cardTheme: CardThemeData(
       color: AppColors.lightCard,
       elevation: 0,
-      shadowColor: const Color(0x140F172A),
+      shadowColor: const Color(0x142A2118),
       surfaceTintColor: Colors.transparent,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppRadius.card),
@@ -575,7 +577,7 @@ ThemeData buildLightTheme() {
     ),
     outlinedButtonTheme: OutlinedButtonThemeData(
       style: OutlinedButton.styleFrom(
-        foregroundColor: const Color(0xFF334155),
+        foregroundColor: AppColors.slateLightText,
         side: const BorderSide(color: AppColors.lightBorder, width: 0.9),
         shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(AppRadius.md),
@@ -596,7 +598,7 @@ ThemeData buildLightTheme() {
         fontFamily: 'Pretendard',
         fontSize: 12,
         fontWeight: FontWeight.w600,
-        color: Color(0xFF475569),
+        color: AppColors.lightMuted,
       ),
       secondaryLabelStyle: const TextStyle(
         fontFamily: 'Pretendard',
@@ -644,10 +646,10 @@ ThemeData buildLightTheme() {
       behavior: SnackBarBehavior.floating,
       dismissDirection: DismissDirection.horizontal,
       showCloseIcon: true,
-      backgroundColor: const Color(0xFF1E293B),
-      actionTextColor: const Color(0xFF5EEAD4),
+      backgroundColor: AppColors.lightText,
+      actionTextColor: AppColors.teal,
       disabledActionTextColor: AppColors.darkMuted,
-      closeIconColor: const Color(0xFFCBD5E1),
+      closeIconColor: const Color(0xFFE8E3DC),
       contentTextStyle: const TextStyle(
         fontFamily: 'Pretendard',
         fontSize: 13,
@@ -656,7 +658,7 @@ ThemeData buildLightTheme() {
       ),
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(AppRadius.card),
-        side: const BorderSide(color: Color(0xFF334155), width: 0.9),
+        side: const BorderSide(color: Color(0xFF4A453E), width: 0.9),
       ),
       elevation: 4,
     ),

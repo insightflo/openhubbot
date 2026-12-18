@@ -601,12 +601,12 @@ void main() {
       final darkTheme = buildDarkTheme();
       final lightTheme = buildLightTheme();
 
-      // Dark FAB: AppColors.darkBg on AppColors.teal
+      // Dark FAB: AppColors.darkOnTeal (#062320) on AppColors.teal (#2DD4BF) = 8.89:1 (WCAG AAA)
       final darkFabBg = darkTheme.floatingActionButtonTheme.backgroundColor!;
       final darkFabFg = darkTheme.floatingActionButtonTheme.foregroundColor!;
       expect(darkFabBg, AppColors.teal);
-      expect(darkFabFg, AppColors.darkBg);
-      expect(_contrastRatio(darkFabFg, darkFabBg), greaterThanOrEqualTo(10.0));
+      expect(darkFabFg, AppColors.darkOnTeal);
+      expect(_contrastRatio(darkFabFg, darkFabBg), greaterThanOrEqualTo(8.5));
 
       // Light FAB: Colors.white on AppColors.chatUnreadLight
       final lightFabBg = lightTheme.floatingActionButtonTheme.backgroundColor!;
