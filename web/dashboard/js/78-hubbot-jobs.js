@@ -1007,6 +1007,33 @@ function wireChatQuickToolsBell() {
 wireChatQuickToolsBell();
 wireChatVisualLightbox();
 
+function workspaceSurfaceHashPresent() {
+ const hash = location.hash || '';
+ return /^#room=.+/.test(hash) || /^#board(?:\?|$)/.test(hash) || /^#schedule(?:\?|$)/.test(hash) || /^#object=/.test(hash);
+}
+function readWorkspaceLastView() {
+ try { return localStorage.getItem('peers_bridge.lastView') || ''; } catch { return ''; }
+}
+function initialMessengerLandingRoom() {
+ const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+ const hubRoom = hb && typeof HUBBOT_ROOM_ID === 'string' ? HUBBOT_ROOM_ID : '';
+ return firstUnreadRoomId() || hubRoom || activeRoomId || 'all';
+}
+function scheduleInitialMessengerLanding(attempt = 0) {
+ workspaceAutoOpenLater(() => {
+  if (workspaceSurfaceHashPresent() || boardOpen || scheduleOpen) return;
+  if (!displayed) {
+   if (bootstrapInFlight && attempt < 40) scheduleInitialMessengerLanding(attempt + 1);
+   return;
+  }
+  if (botPeers().length < 1) return;
+  if (readWorkspaceLastView() === 'topology') return;
+  const dlg = $('messengerDialog');
+  if (!dlg || dlg.open) return;
+  openMessengerRoom(initialMessengerLandingRoom());
+ }, attempt > 0 ? 250 : 550);
+}
+
 hydrateKubaiIconSlots(document);
 getScheduleState();
 setBoardMode(boardOpen, false);
@@ -1019,9 +1046,7 @@ if (/^#room=.+/.test(location.hash || '')) {
  workspaceAutoOpenLater(() => openUrlTargetFromPush(location.href), 600);
 } else if (isStandalonePwa() && !boardOpen && !scheduleOpen && window.innerWidth <= 760) {
  // When launched as an installed mobile PWA on /dashboard, land directly in Messenger.
- workspaceAutoOpenLater(() => {
-  if (!boardOpen && !scheduleOpen && $('messengerDialog') && !$('messengerDialog').open) {
-   openMessengerRoom(firstUnreadRoomId() || activeRoomId);
-  }
- }, 550);
+ scheduleInitialMessengerLanding();
+} else if (!workspaceSurfaceHashPresent()) {
+ scheduleInitialMessengerLanding();
 }

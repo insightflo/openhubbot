@@ -618,7 +618,7 @@
    :root[data-theme="light"] .ktm-util-btn:hover{background-color:#eef2f7;color:#0f172a}
    .ktm-attach-btn:hover{background-color:var(--kt-head-btn-hover);color:var(--text)}
    :root[data-theme="light"] .ktm-attach-btn:hover{background-color:#f1f5f9;color:#0f172a}
-   .ktm-send-btn:hover:not(:disabled){background-color:#f5dc00;border-color:#c9b200;color:#191919}
+   .ktm-send-btn:hover:not(:disabled){background-color:var(--send-btn-hover);border-color:var(--send-btn-border);color:var(--send-btn-text)}
    #ktmNotifyBtn:hover .ktm-ico-bell,#ktmSoundBtn:hover .ktm-ico-bell,button:hover .ktm-ico-bell{animation:ktmIcoBellSwing 420ms ease-out 1}
    #ktmAutoReadBtn:hover .ktm-ico-wave{animation:ktmIcoWavePulse 420ms ease-out 1}
    #ktmCallBtn:hover .ktm-ico-phone,button:hover .ktm-ico-phone{animation:ktmIcoPhoneRing 420ms ease-out 1}

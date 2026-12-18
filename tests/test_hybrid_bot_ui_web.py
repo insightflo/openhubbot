@@ -1003,6 +1003,47 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
         self.assertIn("const rBtn = el('button', 'kt-react-chip'", self.js32)
         self.assertIn("rBtn.setAttribute('aria-pressed', String(isOn));", self.js32)
 
+    def test_reaction_row_hover_focus_reveal_and_teal_primary_tokens(self) -> None:
+        hidden_rule = ".kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}"
+        reveal_rule = (
+            "@media (hover: hover){\n"
+            " .kt-row:hover .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)), "
+            ".kt-row:focus-within .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:flex}\n"
+            "}"
+        )
+        self.assertIn(hidden_rule, self.hybrid_css)
+        self.assertTrue(self.hybrid_css.rstrip().endswith(reveal_rule))
+
+        style = _extract_style_css(self.html)
+        self.assertIn(
+            ".chat-launch{display:inline-flex;align-items:center;gap:6px;background:var(--primary-bg);"
+            "border-color:var(--primary-border);color:var(--primary-text);font-weight:700}",
+            style,
+        )
+        self.assertIn(
+            ".chat-launch:hover{background:var(--primary-hover);border-color:var(--primary-border);color:var(--primary-text)}",
+            style,
+        )
+        self.assertIn(
+            ".ktm-send-btn{display:inline-flex;align-items:center;justify-content:center;width:36px;height:36px;padding:0;"
+            "background-color:var(--send-btn-bg);border:1px solid var(--send-btn-border);color:var(--send-btn-text)",
+            style,
+        )
+        self.assertIn(
+            ".ktm-send-btn:hover:not(:disabled){background-color:var(--send-btn-hover);border-color:var(--send-btn-border);color:var(--send-btn-text)}",
+            style,
+        )
+        for token_pair in (
+            "--send-btn-bg:#14b8a6",
+            "--send-btn-text:#042f2e",
+            "--send-btn-hover:#2dd4bf",
+            "--send-btn-bg:#0f766e",
+            "--send-btn-text:#ffffff",
+            "--send-btn-hover:#115e59",
+        ):
+            self.assertIn(token_pair, style)
+        self.assertIn(".ktm-util-btn,.ktm-attach-btn,.ktm-send-btn{border-radius:var(--r-pill)}", style)
+
 
 class PinTaskDedupFeedbackTests(unittest.TestCase):
     """Pin-to-task dedup: in-flight lock, persistent ✓ #N state, safe re-click."""
@@ -1106,10 +1147,23 @@ const pinCfg = { id: 'direct:bot-a', type: 'direct' };
         self.assertIn("pinBtn.textContent = '…';", self.js30)
         self.assertIn("pinBtn.textContent = '📌';", self.js30)
 
-    def test_pin_done_css_is_appended_at_end(self) -> None:
-        rule = ".kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}"
+    def test_pin_done_css_stays_before_terminal_reaction_reveal(self) -> None:
+        rule = (
+            ".kt-act-btn.kt-pin-done{color:var(--success-text);"
+            "border-color:color-mix(in srgb, var(--teal) 45%, var(--border));"
+            "background:var(--success-bg);font-weight:600}"
+        )
+        reveal = (
+            "@media (hover: hover){\n"
+            " .kt-row:hover .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)), "
+            ".kt-row:focus-within .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:flex}\n"
+            "}"
+        )
         self.assertIn(rule, self.css)
-        self.assertTrue(self.css.rstrip().endswith(rule), "kt-pin-done rule must be appended at the very end")
+        self.assertTrue(
+            self.css.rstrip().endswith(rule + "\n" + reveal),
+            "kt-pin-done rule must stay immediately before the terminal reaction reveal",
+        )
         self.assertIn(rule, self.html)
 
     def test_pin_click_locks_in_flight_then_done_state_and_reclick_opens_task(self) -> None:

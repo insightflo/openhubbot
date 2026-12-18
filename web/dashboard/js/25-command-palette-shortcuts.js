@@ -973,19 +973,28 @@ $('collapseInspector').addEventListener('click',() => setInspectorCollapsed(true
 if ($('inspectorBackdrop')) $('inspectorBackdrop').addEventListener('click',() => setInspectorCollapsed(true));
 if (window.innerWidth <= 760) inspectorCollapsed = true;
 setInspectorCollapsed(inspectorCollapsed,{persist:false,refit:false});
-let instrumentsCollapsed = window.innerWidth <= 760;
+let instrumentsCollapsed = true;
 try {
- const savedInst = localStorage.getItem('peers_bridge.instrumentsCollapsed');
- if (savedInst === '1' || savedInst === '0') instrumentsCollapsed = savedInst === '1';
+ const savedInst = localStorage.getItem('peers_bridge.instrumentsCollapsed') || '1';
+ instrumentsCollapsed = savedInst !== '0';
 } catch {}
 function syncInstrumentsToggle() {
  const btn = $('toggleInstruments');
- if (!btn) return;
- setKubBtnLabel(btn, instrumentsCollapsed ? t('지표 ▾','Metrics ▾') : t('지표 ▴','Metrics ▴'));
- btn.setAttribute('aria-pressed', String(!instrumentsCollapsed));
- btn.setAttribute('aria-expanded', String(!instrumentsCollapsed));
- btn.title = instrumentsCollapsed ? t('상단 지표 바 펼치기','Show metrics bar') : t('상단 지표 바 접기','Hide metrics bar');
- btn.setAttribute('aria-label', btn.title);
+ if (btn) {
+  setKubBtnLabel(btn, instrumentsCollapsed ? t('지표 ▾','Metrics ▾') : t('지표 ▴','Metrics ▴'));
+  btn.setAttribute('aria-pressed', String(!instrumentsCollapsed));
+  btn.setAttribute('aria-expanded', String(!instrumentsCollapsed));
+  btn.title = instrumentsCollapsed ? t('상단 지표 바 펼치기','Show metrics bar') : t('상단 지표 바 접기','Hide metrics bar');
+  btn.setAttribute('aria-label', btn.title);
+ }
+ const viewBtn = $('toggleViewSettingsBtn');
+ if (viewBtn) {
+  setKubBtnLabel(viewBtn, t('보기 설정','View Settings'));
+  viewBtn.setAttribute('aria-pressed', String(!instrumentsCollapsed));
+  viewBtn.setAttribute('aria-expanded', String(!instrumentsCollapsed));
+  viewBtn.title = instrumentsCollapsed ? t('보기 설정 열기','Show view settings') : t('보기 설정 닫기','Hide view settings');
+  viewBtn.setAttribute('aria-label', viewBtn.title);
+ }
 }
 function setInstrumentsCollapsed(collapsed, options = {}) {
  instrumentsCollapsed = !!collapsed;
@@ -1001,6 +1010,7 @@ function setInstrumentsCollapsed(collapsed, options = {}) {
  }
 }
 $('toggleInstruments').addEventListener('click',() => setInstrumentsCollapsed(!instrumentsCollapsed));
+if ($('toggleViewSettingsBtn')) $('toggleViewSettingsBtn').addEventListener('click',() => setInstrumentsCollapsed(!instrumentsCollapsed));
 if ($('mobileInstrumentsClose')) $('mobileInstrumentsClose').addEventListener('click',() => setInstrumentsCollapsed(true));
 setInstrumentsCollapsed(instrumentsCollapsed,{persist:false,refit:false});
 function updateSplitterAria(width) {

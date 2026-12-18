@@ -407,6 +407,12 @@ class ComposerPopoverAndKubaiStaticTests(unittest.TestCase):
                 ratio = _contrast(_parse_hex(vmap["--ktm-tools-muted"]), _parse_hex(card_hex))
                 self.assertGreaterEqual(ratio, 4.5, f"{theme} popover muted text on {card_hex} = {ratio:.2f}:1 < 4.5:1")
 
+            # Send button icon must stay WCAG AA on both resting and hover fills.
+            for fill_tok in ("--send-btn-bg", "--send-btn-hover"):
+                with self.subTest(theme=theme, check=f"send_icon_on_{fill_tok}"):
+                    ratio = _contrast(_parse_hex(vmap["--send-btn-text"]), _parse_hex(vmap[fill_tok]))
+                    self.assertGreaterEqual(ratio, 4.5, f"{theme} send icon on {fill_tok} = {ratio:.2f}:1 < 4.5:1")
+
 
 class ComposerPopoverBehavioralNodeTests(unittest.TestCase):
     @classmethod

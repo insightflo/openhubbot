@@ -2027,6 +2027,7 @@ function openMessengerRoom(roomId, opts = {}) {
  closePairPopover(false);
  closeHostPopover(false);
  const nextRoom = roomId || activeRoomId;
+ if (typeof savePreference === 'function') savePreference('peers_bridge.lastView','messenger');
  if (dlg.open && activeRoomId && nextRoom && activeRoomId !== nextRoom && activeRoomId !== 'all') {
   markActiveRoomReadOnLeave(activeRoomId);
  }
@@ -2209,6 +2210,7 @@ $('messengerDialog').addEventListener('cancel', event => {
  }
 });
 $('messengerDialog').addEventListener('close',() => {
+ if (typeof savePreference === 'function') savePreference('peers_bridge.lastView','topology');
  if (ktmDraftRoomId && ktmDraftRoomId !== 'history' && $('ktmInput')) {
   draftStore.set(ktmDraftRoomId, $('ktmInput').value);
  }

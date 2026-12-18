@@ -333,10 +333,16 @@
   if (!card || !list) return;
   const st = onboardingStore.getState();
   const dismissed = st.dismissed || readUnifiedOnboardingDismissed(_r6Storage);
-  card.hidden = dismissed;
-  if (dismissed) return;
   const wsSnap = typeof buildWorkspaceOnboardingSnapshot === 'function' ? buildWorkspaceOnboardingSnapshot() : {};
   const computed = computeWorkspaceOnboardingSteps(wsSnap);
+  const completed = computed.completedCount;
+  const total = computed.total;
+  const checklistComplete = total > 0 && completed >= total;
+  card.hidden = dismissed || checklistComplete;
+  if (dismissed || checklistComplete) {
+   list.replaceChildren();
+   return;
+  }
   setKubBtnLabel('onboardingCardTitle', t('빠른 시작 체크리스트', 'Quick Start Checklist'));
   if ($('onboardingHubBotBtn')) {
    $('onboardingHubBotBtn').hidden = !hubBotSnapshot();
@@ -360,28 +366,6 @@
    $('onboardingDismissBtn').setAttribute('aria-label', t('시작 체크리스트 닫기', 'Dismiss onboarding checklist'));
   }
   list.replaceChildren();
-  if (computed.total > 0 && computed.completedCount >= computed.total) {
-   const doneBox = el('div', 'empty-state ob-complete-state');
-   doneBox.setAttribute('role', 'status');
-   doneBox.setAttribute('aria-live', 'polite');
-   doneBox.append(
-    el('p', 'empty', '🎉 ' + t(I18N['onboarding.checklist.all_done'].ko, I18N['onboarding.checklist.all_done'].en))
-   );
-   const acts = el('div', 'empty-state-acts');
-   const dismissCta = el('button', 'empty-state-cta primary', t('완료 · 체크리스트 닫기', 'Done · Dismiss checklist'));
-   dismissCta.id = 'onboardingCompleteDismissBtn';
-   dismissCta.type = 'button';
-   dismissCta.setAttribute('aria-label', t('모든 단계 완료 체크리스트 닫기', 'Dismiss completed onboarding checklist'));
-   dismissCta.addEventListener('click', () => {
-    writeUnifiedOnboardingDismissed(_r6Storage, true);
-    onboardingStore.dismiss();
-    renderOnboardingChecklistCard();
-   });
-   acts.append(dismissCta);
-   doneBox.append(acts);
-   list.append(doneBox);
-   return;
-  }
   for (const step of computed.steps) {
    const isDone = Boolean(step.done);
    const btn = el('button', 'ob-card-item ob-card-item-btn' + (isDone ? ' is-done' : (step.active ? ' is-active' : '')));

@@ -1086,7 +1086,8 @@ class HubBotReportCardWebTests(unittest.TestCase):
             ".hrc-callout",
             ".hrc-cta-row",
             "--msg-doc-bg:#F7F9FC",
-            "--kt-right-bg:#DCEBFF",
+            "--kt-right-bg:#134e4a",
+            "--kt-right-bg:#CCFBF1",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, css)

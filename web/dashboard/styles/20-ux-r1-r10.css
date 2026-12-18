@@ -714,17 +714,17 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .ktm-goal-form .ktm-goal-act{min-height:28px;padding:4px 12px}
  .ktm-goal-input{flex:1 1 0%;width:auto;min-width:0;min-height:28px;padding:4px 9px;border-radius:7px;border:1px solid var(--border);background:#0e1420;color:#e8eef8;font-size:12px}
  :root[data-theme="light"] .ktm-goal-input{background:#ffffff;color:#0f172a;border-color:#cbd5e1}
- .ktm-next-unread-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;border:1px solid #f43f5e;background:#3b1224;color:#fecdd3;font-size:11.5px;font-weight:700;cursor:pointer;transition:background-color 130ms ease-out,transform 130ms ease-out}
- .ktm-next-unread-btn:hover{background:#4c152e}
- :root[data-theme="light"] .ktm-next-unread-btn{background:#9f1239;color:#ffffff;border-color:#881337}
- :root[data-theme="light"] .ktm-next-unread-btn:hover{background:#881337}
- .ktm-next-unread-cnt{font-variant-numeric:tabular-nums;padding:0 5px;border-radius:999px;background:#1f0913;color:#fecdd3;font-size:10.5px}
- :root[data-theme="light"] .ktm-next-unread-cnt{background:#4c0519;color:#ffffff}
- .ktm-head .ktm-head-acts .ktm-next-unread-btn{align-self:center;margin-bottom:4px;min-height:26px;padding:3px 9px;border-radius:999px;border:1px solid #f43f5e;background:#3b1224;color:#fecdd3;font-size:11px;font-weight:700}
- :root[data-theme="light"] .ktm-head .ktm-head-acts .ktm-next-unread-btn{background:#9f1239;color:#ffffff;border-color:#881337}
+ .ktm-next-unread-btn{display:inline-flex;align-items:center;gap:5px;padding:4px 10px;border-radius:999px;border:1px solid #2dd4bf;background:#10332f;color:#ccfbf1;font-size:11.5px;font-weight:700;cursor:pointer;transition:background-color 130ms ease-out,transform 130ms ease-out}
+ .ktm-next-unread-btn:hover{background:#15423d}
+ :root[data-theme="light"] .ktm-next-unread-btn{background:#0f766e;color:#ffffff;border-color:#0d9488}
+ :root[data-theme="light"] .ktm-next-unread-btn:hover{background:#115e59}
+ .ktm-next-unread-cnt{font-variant-numeric:tabular-nums;padding:0 5px;border-radius:999px;background:#042f2e;color:#99f6e4;font-size:10.5px}
+ :root[data-theme="light"] .ktm-next-unread-cnt{background:#042f2e;color:#ffffff}
+ .ktm-head .ktm-head-acts .ktm-next-unread-btn{align-self:center;margin-bottom:4px;min-height:26px;padding:3px 9px;border-radius:999px;border:1px solid #2dd4bf;background:#10332f;color:#ccfbf1;font-size:11px;font-weight:700}
+ :root[data-theme="light"] .ktm-head .ktm-head-acts .ktm-next-unread-btn{background:#0f766e;color:#ffffff;border-color:#0d9488}
  @media (hover: hover){
-  .ktm-head .ktm-head-acts .ktm-next-unread-btn:hover{background:#4c152e;border-color:#f43f5e;color:#fecdd3}
-  :root[data-theme="light"] .ktm-head .ktm-head-acts .ktm-next-unread-btn:hover{background:#881337;border-color:#881337;color:#ffffff}
+  .ktm-head .ktm-head-acts .ktm-next-unread-btn:hover{background:#15423d;border-color:#2dd4bf;color:#ccfbf1}
+  :root[data-theme="light"] .ktm-head .ktm-head-acts .ktm-next-unread-btn:hover{background:#115e59;border-color:#0d9488;color:#ffffff}
  }
  @media(max-width:760px){
   .board-timeline-wrap{padding:10px 12px max(24px,env(safe-area-inset-bottom,0px))}
@@ -740,7 +740,7 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  .kt-fold-wrap.is-folded{max-height:240px;overflow:hidden;position:relative}
  .kt-fold-wrap.is-folded::after{content:"";position:absolute;left:0;right:0;bottom:0;height:44px;background:linear-gradient(transparent,#2b3342);pointer-events:none}
  :root[data-theme="light"] .kt-fold-wrap.is-folded::after{background:linear-gradient(transparent,#ffffff)}
- .kt-row.right .kt-fold-wrap.is-folded::after{background:linear-gradient(transparent,#fee500)}
+ .kt-row.right .kt-fold-wrap.is-folded::after{background:linear-gradient(transparent,var(--kt-right-bg))}
  .kt-fold-bar{display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap}
  .kt-fold-toggle{padding:3px 9px;font-size:11px;font-weight:700;border-radius:999px;border:1px solid #33526e;background:#0f2238;color:#93c5fd;transition:opacity 140ms ease,transform 140ms ease}
  :root[data-theme="light"] .kt-fold-toggle{border-color:#7dd3fc;background:#e0f2fe;color:#075985}
