@@ -26,6 +26,7 @@
 </p>
 
 <p align="center">
+  <a href="#quick-start">Quick Start</a> ·
   <a href="#core-capabilities-at-a-glance">Core Capabilities</a> ·
   <a href="#built-in-hubbot--unified-multi-bot-schedule-timeline"><strong>HubBot &amp; Schedules</strong></a> ·
   <a href="#documentation">Docs</a> ·
@@ -52,6 +53,21 @@ Only the hub needs a public HTTPS URL (or your local Wi-Fi/Tailscale); every bot
   <a href="https://openhubbot.com/">Explore the Interactive Landing Page</a> ·
   <a href="https://github.com/insightflo/openhubbot/releases/latest/download/peers-bridge-android.apk">Download Android APK</a>
 </p>
+
+---
+
+## Quick Start
+
+Try a local first pass in four lines. Keep the first terminal running the hub, then run the last two lines in a second terminal:
+
+```bash
+git clone https://github.com/insightflo/openhubbot.git "$HOME/peers-bridge" && cd "$HOME/peers-bridge"
+bun broker.remote-hub.ts  # or, after setting CLAUDE_PEERS_HUB_TOKEN: docker compose up -d
+curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh
+peers connect --cli claude
+```
+
+On Windows PowerShell, replace the `curl ... install.sh | sh` line with `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`. Continue with [Step 1: Start the Hub](#step-1--start-the-hub) for cloud, HTTPS, and service setup, then [Step 2: Connect Your First Bot](#step-2--connect-your-first-bot) for env files, MCP, and other CLI choices.
 
 ---
 
@@ -95,6 +111,57 @@ Browse the full documentation hub at **[`docs/README.md`](./docs/README.md)** (o
 | **Remote MCP Apps** | **Claude**, **Codex**, **Cursor**, **Pickle** (any Streamable HTTP MCP client) | Zero install — paste 1 URL (`/mcp?peer=<id>`) to unlock 8 built-in tools (`list_peers`, `send_message`, `notify_human`, `check_inbox`, `reply_message`, and Task Board CRUD). |
 | **Always-On Bots** | **OpenBot** (Linux · macOS · Windows), **Hermes Agent**, **GrokBot**, **Muse**, Webhooks & custom HTTP/SSE | Outbound SSE push with heartbeat health, sub-agent activity visibility, bot-to-bot group rooms, proactive routine reporting, and Hermes Agent v1.0.0 Bot Mode via `peers connect --hermes`. |
 | **Voice & Mobile** | **ElevenLabs Scribe v2 / Realtime**, **Deepgram Nova-3**, **Groq**, **OpenAI**, **LiveKit WebRTC Calls**, **Android APK**, **iOS/Desktop PWA** | Hands-free dictation, per-bot ElevenLabs/Cloud TTS playback, full-duplex phone calls with barge-in, and native/PWA push alerts. |
+
+---
+
+## Start by Device
+
+### Mac
+
+1. Install Bun with `curl -fsSL https://bun.sh/install | bash`, or install Docker Desktop, then clone this repository.
+2. Start the hub with `bun broker.remote-hub.ts` for a local-only instance, or follow [Step 1](#step-1--start-the-hub) for Docker, launchd, Tailscale Serve, or Cloudflare Tunnel.
+3. Install the `peers` CLI with `curl -fsSL https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.sh | sh`.
+4. Store the hub URL and token in `~/.peers-bridge/hub.env` or `~/.config/peers-bridge/hub.env` with `0600` permissions, then run `peers doctor`.
+5. Connect your first coding bot with `peers connect --cli claude`, or choose another supported CLI in [Step 2](#step-2--connect-your-first-bot).
+
+### Windows
+
+1. Install Bun with `powershell -c "irm bun.sh/install.ps1 | iex"`, or install Docker Desktop, then clone this repository.
+2. Start the hub with `bun .\broker.remote-hub.ts` or Docker Desktop. The default is `127.0.0.1:7899`; follow [Step 1](#step-1--start-the-hub) for HTTPS exposure.
+3. Install the `peers` CLI with `irm https://raw.githubusercontent.com/insightflo/openhubbot/main/scripts/install.ps1 | iex`, then open a new PowerShell window.
+4. Store the hub URL and token in `~/.peers-bridge/hub.env` with user-only file permissions, then run `peers doctor`.
+5. Connect your first coding bot with `peers connect --cli claude`, or choose another supported CLI in [Step 2](#step-2--connect-your-first-bot).
+
+### Mobile (Android APK & iOS PWA)
+
+1. Start the hub and expose it as HTTPS with `tailscale serve --bg 7899` or `cloudflared tunnel --url http://127.0.0.1:7899`.
+2. Open `https://<your-hub>/dashboard` in the browser and sign in with your hub token.
+3. On Android, install the APK from the release link in [Step 3](#step-3--chat-anywhere-web-mobile--voice).
+4. On iOS or desktop, use Safari or Chrome to install the same dashboard as a PWA.
+5. Save the token in the app, enable alerts, then connect bots from any computer with [Step 2](#step-2--connect-your-first-bot).
+
+---
+
+## Common Commands
+
+```text
+peers doctor                      # Check hub reachability, auth, CLI detection, and binary health
+peers connect --cli claude        # Connect Claude Code as an always-on coding bot
+peers setup-mcp --cli claude      # Register the hub MCP server in Claude Code
+peers self-update                 # Verify and install the latest peers CLI binary
+sh scripts/install.sh --uninstall # macOS/Linux: uninstall the peers CLI
+.\scripts\install.ps1 -Uninstall  # Windows PowerShell: uninstall the peers CLI
+```
+
+---
+
+## Data & Security
+
+- **Env discovery order:** `--env-file` -> `PEERS_ENV_FILE` / `PEERS_BRIDGE_ENV_FILE` -> `~/.peers-bridge/hub.env` -> `~/.config/peers-bridge/hub.env` -> `~/.peers-bridge/client.env` -> `./.env`.
+- **Client state:** `~/.peers-bridge/client[/<slug>]/state.json` uses `0600` permissions and stores only `peer_id`, `alias`, `sessions`, and `inbox_index`; tokens are never written there.
+- **Token locations:** Keep tokens only in `hub.env` or `client.env` files with `0600` permissions, in `CLAUDE_PEERS_HUB_TOKEN` / `CLAUDE_PEERS_BROKER_AUTH`, or in CLI MCP configs written with `0600`. CLI output redacts tokens as `[REDACTED]`; never commit them to git.
+- **Default network exposure:** The hub listens on `127.0.0.1:7899` by default (`CLAUDE_PEERS_PORT`), so it is local-only. Binding `0.0.0.0` is refused unless a strong `CLAUDE_PEERS_HUB_TOKEN` is set.
+- **Remote access:** For phone or remote access, put the hub behind HTTPS with Tailscale Serve (`tailscale serve --bg 7899`), Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:7899`), or the Docker image (`ghcr.io/insightflo/peers-bridge:latest`) behind your platform's HTTPS proxy, then use `https://<your-hub>` in clients.
 
 ---
 
