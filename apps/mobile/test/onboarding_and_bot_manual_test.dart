@@ -583,13 +583,37 @@ void main() {
         );
         await tester.pumpAndSettle();
 
+        Future<void> openQuickSheet(String peerId) async {
+          final card = find.byKey(ValueKey('peer-card-$peerId'));
+          await tester.ensureVisible(card);
+          await tester.pumpAndSettle();
+          await tester.tap(card);
+          await tester.pumpAndSettle();
+        }
+
+        Future<void> tapConnectAction(String peerId) async {
+          final action = find.byKey(ValueKey('peer-mcp-$peerId'));
+          await tester.ensureVisible(action);
+          await tester.pumpAndSettle();
+          await tester.tap(action);
+          await tester.pumpAndSettle();
+        }
+
+        await openQuickSheet('muse');
+        expect(find.byKey(const ValueKey('peer-mcp-muse')), findsNothing);
+        Navigator.of(
+          tester.element(
+            find.byKey(const ValueKey('peer-quick-action-sheet-muse')),
+          ),
+        ).pop();
+        await tester.pumpAndSettle();
+
+        await openQuickSheet('scout');
         final mcpBtn = find.byKey(const ValueKey('peer-mcp-scout'));
         expect(mcpBtn, findsOneWidget);
-        expect(find.byKey(const ValueKey('peer-mcp-muse')), findsNothing);
         expect(find.byTooltip('앱 연결 방법'), findsWidgets);
 
-        await tester.tap(mcpBtn);
-        await tester.pumpAndSettle();
+        await tapConnectAction('scout');
 
         expect(find.textContaining('Scout 연결하기'), findsOneWidget);
         expect(
@@ -633,9 +657,10 @@ void main() {
         await controller.setAppLanguage(AppLanguage.en);
         await tester.pumpAndSettle();
 
+        await openQuickSheet('scout');
+        expect(mcpBtn, findsOneWidget);
         expect(find.byTooltip('Connect App'), findsWidgets);
-        await tester.tap(mcpBtn);
-        await tester.pumpAndSettle();
+        await tapConnectAction('scout');
 
         expect(find.textContaining('Connect Scout'), findsOneWidget);
         expect(

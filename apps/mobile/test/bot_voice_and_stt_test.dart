@@ -165,7 +165,12 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('peer-voice-scout')), findsOneWidget);
+      await tester.tap(find.byKey(const ValueKey('peer-card-scout')));
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('peer-quick-voice-scout')),
+        findsOneWidget,
+      );
     },
   );
 

@@ -72,6 +72,11 @@ Future<HubController> _createHeadlessController({
 }
 
 Future<void> _openConnectSheet(WidgetTester tester) async {
+  final card = find.byKey(const ValueKey('peer-card-pc-bot-1'));
+  await tester.ensureVisible(card);
+  await tester.pumpAndSettle();
+  await tester.tap(card);
+  await tester.pumpAndSettle();
   final btn = find.byKey(const ValueKey('peer-mcp-pc-bot-1'));
   await tester.ensureVisible(btn);
   await tester.pumpAndSettle();

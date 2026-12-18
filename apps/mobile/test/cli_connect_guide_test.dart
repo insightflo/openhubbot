@@ -1392,7 +1392,15 @@ Future<({HubController controller, _FakeCliGuideHub fake})> _pumpPeersTab(
 }
 
 Future<void> _openConnectSheet(WidgetTester tester, String peerId) async {
-  await tester.tap(find.byKey(ValueKey('peer-mcp-$peerId')));
+  final card = find.byKey(ValueKey('peer-card-$peerId'));
+  await tester.ensureVisible(card);
+  await tester.pumpAndSettle();
+  await tester.tap(card);
+  await tester.pumpAndSettle();
+  final action = find.byKey(ValueKey('peer-mcp-$peerId'));
+  await tester.ensureVisible(action);
+  await tester.pumpAndSettle();
+  await tester.tap(action);
   await tester.pumpAndSettle();
 }
 

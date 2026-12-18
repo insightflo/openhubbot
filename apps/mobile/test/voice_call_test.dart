@@ -483,7 +483,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      await tester.tap(find.byKey(const ValueKey('peer-edit-b1')));
+      await tester.tap(find.byKey(const ValueKey('peer-card-b1')));
+      await tester.pumpAndSettle();
+      final editAction = find.byKey(const ValueKey('peer-quick-edit-b1'));
+      await tester.ensureVisible(editAction);
+      await tester.pumpAndSettle();
+      await tester.tap(editAction);
       await tester.pumpAndSettle();
 
       expect(

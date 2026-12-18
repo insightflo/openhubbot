@@ -67,6 +67,22 @@ http.Response _jsonSnapshotResponse(List<Map<String, dynamic>> peers) {
   );
 }
 
+Future<void> _openConnectSheetForPeer(
+  WidgetTester tester,
+  String peerId,
+) async {
+  final card = find.byKey(ValueKey('peer-card-$peerId'));
+  await tester.ensureVisible(card);
+  await tester.pumpAndSettle();
+  await tester.tap(card);
+  await tester.pumpAndSettle();
+  final action = find.byKey(ValueKey('peer-mcp-$peerId'));
+  await tester.ensureVisible(action);
+  await tester.pumpAndSettle();
+  await tester.tap(action);
+  await tester.pumpAndSettle();
+}
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
@@ -303,10 +319,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final connectBtn = find.byKey(const ValueKey('peer-mcp-pc-r9-1'));
-        await tester.ensureVisible(connectBtn);
-        await tester.tap(connectBtn);
-        await tester.pumpAndSettle();
+        await _openConnectSheetForPeer(tester, 'pc-r9-1');
 
         // Modal sheet uses AppSheetSafeArea.
         expect(find.byType(AppSheetSafeArea), findsOneWidget);
@@ -612,10 +625,7 @@ void main() {
           Navigator.of(tester.element(cliChip)).pop();
           await tester.pumpAndSettle();
 
-          final connectBtn = find.byKey(const ValueKey('peer-mcp-pc-360'));
-          await tester.ensureVisible(connectBtn);
-          await tester.tap(connectBtn);
-          await tester.pumpAndSettle();
+          await _openConnectSheetForPeer(tester, 'pc-360');
 
           final tokenSwitch = find.byKey(
             const ValueKey('connect-pc-include-token-switch'),

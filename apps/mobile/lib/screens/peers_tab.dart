@@ -254,100 +254,108 @@ class _PeersTabState extends State<PeersTab> {
       isScrollControlled: true,
       useSafeArea: true,
       builder: (sheetCtx) => _PeerQuickActionSheet(
-          controller: controller,
-          peer: peer,
-          s: s,
-          onOpenChat: () {
-            Navigator.of(sheetCtx).pop();
-            if (!parentContext.mounted) return;
-            Navigator.of(parentContext).push(
-              MaterialPageRoute(
-                builder: (_) => ChatRoomScreen(
-                  controller: controller,
-                  roomId: 'direct:${peer.id}',
+        controller: controller,
+        peer: peer,
+        s: s,
+        onOpenChat: () {
+          Navigator.of(sheetCtx).pop();
+          if (!parentContext.mounted) return;
+          Navigator.of(parentContext).push(
+            MaterialPageRoute(
+              builder: (_) => ChatRoomScreen(
+                controller: controller,
+                roomId: 'direct:${peer.id}',
+              ),
+            ),
+          );
+        },
+        onToggleNotifyMute: () async {
+          Navigator.of(sheetCtx).pop();
+          final next = !peer.notifyMuted;
+          final ok = await controller.setPeerNotifyMuted(peer.id, next);
+          if (!parentContext.mounted) return;
+          ScaffoldMessenger.of(parentContext)
+            ..hideCurrentSnackBar()
+            ..showSnackBar(
+              SnackBar(
+                duration: const Duration(seconds: 2),
+                content: Text(
+                  ok
+                      ? (next
+                            ? s.t(
+                                '${peer.label} 알림을 껐습니다',
+                                'Muted alerts for ${peer.label}',
+                              )
+                            : s.t(
+                                '${peer.label} 알림을 켰습니다',
+                                'Unmuted alerts for ${peer.label}',
+                              ))
+                      : s.t(
+                          '알림 설정을 변경하지 못했습니다.',
+                          'Failed to update alert setting.',
+                        ),
                 ),
               ),
             );
-          },
-          onToggleNotifyMute: () async {
-            Navigator.of(sheetCtx).pop();
-            final next = !peer.notifyMuted;
-            final ok = await controller.setPeerNotifyMuted(peer.id, next);
+        },
+        onOpenVoice: () {
+          Navigator.of(sheetCtx).pop();
+          if (!parentContext.mounted) return;
+          showBotVoicePickerSheet(parentContext, controller, peer);
+        },
+        onOpenAvatar: () {
+          Navigator.of(sheetCtx).pop();
+          if (!parentContext.mounted) return;
+          showBotAvatarPickerSheet(parentContext, controller, peer);
+        },
+        onOpenMcp: () {
+          Navigator.of(sheetCtx).pop();
+          if (!parentContext.mounted) return;
+          _showMcpConfigSheet(parentContext, peer);
+        },
+        onDelete: () {
+          Navigator.of(sheetCtx).pop();
+          if (!parentContext.mounted) return;
+          _confirmDeletePeer(parentContext, peer);
+        },
+        onTogglePause: () async {
+          Navigator.of(sheetCtx).pop();
+          await controller.togglePeerMute(peer);
+        },
+        onWake: () async {
+          Navigator.of(sheetCtx).pop();
+          try {
+            final msg = await controller.wakePeer(peer.id);
             if (!parentContext.mounted) return;
             ScaffoldMessenger.of(parentContext)
               ..hideCurrentSnackBar()
-              ..showSnackBar(
-                SnackBar(
-                  duration: const Duration(seconds: 2),
-                  content: Text(
-                    ok
-                        ? (next
-                              ? s.t(
-                                  '${peer.label} 알림을 껐습니다',
-                                  'Muted alerts for ${peer.label}',
-                                )
-                              : s.t(
-                                  '${peer.label} 알림을 켰습니다',
-                                  'Unmuted alerts for ${peer.label}',
-                                ))
-                        : s.t(
-                            '알림 설정을 변경하지 못했습니다.',
-                            'Failed to update alert setting.',
-                          ),
-                  ),
-                ),
-              );
-          },
-          onOpenVoice: () {
-            Navigator.of(sheetCtx).pop();
+              ..showSnackBar(SnackBar(content: Text(msg)));
+          } catch (e) {
             if (!parentContext.mounted) return;
-            showBotVoicePickerSheet(parentContext, controller, peer);
-          },
-          onOpenAvatar: () {
-            Navigator.of(sheetCtx).pop();
-            if (!parentContext.mounted) return;
-            showBotAvatarPickerSheet(parentContext, controller, peer);
-          },
-          onTogglePause: () async {
-            Navigator.of(sheetCtx).pop();
-            await controller.togglePeerMute(peer);
-          },
-          onWake: () async {
-            Navigator.of(sheetCtx).pop();
-            try {
-              final msg = await controller.wakePeer(peer.id);
-              if (!parentContext.mounted) return;
-              ScaffoldMessenger.of(parentContext)
-                ..hideCurrentSnackBar()
-                ..showSnackBar(SnackBar(content: Text(msg)));
-            } catch (e) {
-              if (!parentContext.mounted) return;
-              ScaffoldMessenger.of(parentContext).showSnackBar(
-                SnackBar(
-                  content: Text(s.t('깨우기 실패: $e', 'Wake failed: $e')),
-                ),
-              );
-            }
-          },
-          onEdit: () {
-            Navigator.of(sheetCtx).pop();
-            if (!parentContext.mounted) return;
-            _showEditPeerSheet(parentContext, peer);
-          },
-          onDiagnostics: () {
-            Navigator.of(sheetCtx).pop();
-            if (!parentContext.mounted) return;
-            _showPeerDiagnosticsSheet(parentContext, peer);
-          },
-          onManageCliDaemons: peer.isHost
-              ? () {
-                  Navigator.of(sheetCtx).pop();
-                  if (!parentContext.mounted) return;
-                  _showHostCliDaemonSheet(parentContext, peer);
-                }
-              : null,
-        ),
-      );
+            ScaffoldMessenger.of(parentContext).showSnackBar(
+              SnackBar(content: Text(s.t('깨우기 실패: $e', 'Wake failed: $e'))),
+            );
+          }
+        },
+        onEdit: () {
+          Navigator.of(sheetCtx).pop();
+          if (!parentContext.mounted) return;
+          _showEditPeerSheet(parentContext, peer);
+        },
+        onDiagnostics: () {
+          Navigator.of(sheetCtx).pop();
+          if (!parentContext.mounted) return;
+          _showPeerDiagnosticsSheet(parentContext, peer);
+        },
+        onManageCliDaemons: peer.isHost
+            ? () {
+                Navigator.of(sheetCtx).pop();
+                if (!parentContext.mounted) return;
+                _showHostCliDaemonSheet(parentContext, peer);
+              }
+            : null,
+      ),
+    );
   }
 
   Future<void> _showHostCliDaemonSheet(
@@ -359,11 +367,8 @@ class _PeersTabState extends State<PeersTab> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => _HostCliDaemonSheet(
-        controller: controller,
-        host: host,
-        s: s,
-      ),
+      builder: (_) =>
+          _HostCliDaemonSheet(controller: controller, host: host, s: s),
     );
   }
 
@@ -376,11 +381,8 @@ class _PeersTabState extends State<PeersTab> {
       context: context,
       isScrollControlled: true,
       useSafeArea: true,
-      builder: (_) => _PeerDiagnosticsSheet(
-        controller: controller,
-        peer: peer,
-        s: s,
-      ),
+      builder: (_) =>
+          _PeerDiagnosticsSheet(controller: controller, peer: peer, s: s),
     );
   }
 
@@ -592,7 +594,9 @@ class _PeersTabState extends State<PeersTab> {
             isEnglish: s.isEnglish,
           );
           final isDark = Theme.of(ctx).brightness == Brightness.dark;
-          final monoAccent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+          final monoAccent = isDark
+              ? AppColors.teal
+              : AppColors.chatUnreadLight;
           final mutedText = Theme.of(
             ctx,
           ).colorScheme.onSurface.withValues(alpha: 0.72);
@@ -652,8 +656,7 @@ class _PeersTabState extends State<PeersTab> {
                   children: [
                     OutlinedButton.icon(
                       key: const ValueKey('connect-appbot-peer-id-copy-btn'),
-                      onPressed: () =>
-                          copy(s.t('Peer ID', 'Peer ID'), peer.id),
+                      onPressed: () => copy(s.t('Peer ID', 'Peer ID'), peer.id),
                       icon: const Icon(Icons.badge_outlined, size: 16),
                       label: Text(s.t('ID 복사 (Peer ID)', 'Copy ID (Peer ID)')),
                     ),
@@ -877,9 +880,7 @@ class _PeersTabState extends State<PeersTab> {
                               hermesPrereqCommands,
                             ),
                             icon: const Icon(Icons.copy, size: 14),
-                            label: Text(
-                              s.t('사전 설정 복사', 'Copy Setup'),
-                            ),
+                            label: Text(s.t('사전 설정 복사', 'Copy Setup')),
                           ),
                         ],
                       ),
@@ -1718,7 +1719,8 @@ class _PeersTabState extends State<PeersTab> {
     final onlineCount = controller.onlineBots.length;
     final workingCount = controller.workingBots.length;
     final offlineCount = bots.length - onlineCount;
-    final queued = controller.queuedMessageCount;
+    final totalQueuedMessages = controller.queuedMessageCount;
+    final queuedBotCount = bots.where((bot) => bot.undeliveredCount > 0).length;
     final hasActiveFilter = _metricFilter != 'total';
 
     final filteredBots = bots.where(_matchesMetric).toList()
@@ -1790,12 +1792,11 @@ class _PeersTabState extends State<PeersTab> {
       );
     }
     final virtualKeys =
-        groupedBots.keys.where((k) => !addedKeys.contains(k)).toList()
-          ..sort(
-            (a, b) => (groupDisplayLabels[a] ?? a).toLowerCase().compareTo(
-              (groupDisplayLabels[b] ?? b).toLowerCase(),
-            ),
-          );
+        groupedBots.keys.where((k) => !addedKeys.contains(k)).toList()..sort(
+          (a, b) => (groupDisplayLabels[a] ?? a).toLowerCase().compareTo(
+            (groupDisplayLabels[b] ?? b).toLowerCase(),
+          ),
+        );
     for (final vk in virtualKeys) {
       final children = groupedBots[vk]!;
       final virtualHost = hostById[vk];
@@ -1844,15 +1845,12 @@ class _PeersTabState extends State<PeersTab> {
       body: RefreshIndicator(
         onRefresh: controller.refresh,
         child: ListView(
-          padding: const EdgeInsets.fromLTRB(14, 8, 14, 90),
+          padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
           children: [
             Card(
               margin: EdgeInsets.zero,
               child: Padding(
-                padding: const EdgeInsets.symmetric(
-                  vertical: 6,
-                  horizontal: 4,
-                ),
+                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
                 child: IntrinsicHeight(
                   child: Row(
                     children: [
@@ -1898,7 +1896,7 @@ class _PeersTabState extends State<PeersTab> {
                         context: context,
                         filterKey: 'queued',
                         label: s.t('대기', 'QUEUED'),
-                        value: '$queued',
+                        value: '$queuedBotCount',
                         color: AppColors.amberTextFor(
                           Theme.of(context).brightness,
                         ),
@@ -1908,204 +1906,278 @@ class _PeersTabState extends State<PeersTab> {
                 ),
               ),
             ),
+            if (_metricFilter == 'queued' || totalQueuedMessages > 0) ...[
+              const SizedBox(height: 4),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                child: Text(
+                  s.t(
+                    '지금 답변 기다리는 봇 $queuedBotCount곳 · $totalQueuedMessages건',
+                    '$queuedBotCount bots waiting · $totalQueuedMessages msgs',
+                  ),
+                  key: const ValueKey('peers-queued-caption'),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 11.5,
+                    fontWeight: FontWeight.w600,
+                    color: AppColors.amberTextFor(Theme.of(context).brightness),
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 6),
             if (controller.hubbot != null) ...[
               _buildHubBotCard(context, s),
               const SizedBox(height: 8),
             ],
-            Row(
+            Wrap(
+              alignment: WrapAlignment.spaceBetween,
+              crossAxisAlignment: WrapCrossAlignment.center,
+              spacing: 8,
+              runSpacing: 8,
               children: [
-                Container(
-                  width: 26,
-                  height: 26,
-                  decoration: BoxDecoration(
-                    color: (isDark ? AppColors.teal : AppColors.chatUnreadLight)
-                        .withValues(alpha: isDark ? 0.15 : 0.11),
-                    borderRadius: BorderRadius.circular(9),
-                    border: Border.all(
-                      color: (isDark
-                              ? AppColors.teal
-                              : AppColors.chatUnreadLight)
-                          .withValues(alpha: isDark ? 0.30 : 0.22),
-                      width: 0.8,
-                    ),
-                  ),
-                  child: Center(
-                    child: KubaiDuoIcon(
-                      KubaiIconName.bot,
-                      size: 15,
-                      color: isDark ? AppColors.teal : AppColors.chatUnreadLight,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    hasActiveFilter
-                        ? s.t(
-                            '표시된 봇 (${filteredBots.length}/${bots.length})',
-                            'Matching Bots (${filteredBots.length}/${bots.length})',
-                          )
-                        : s.t(
-                            '등록된 봇 (${bots.length})',
-                            'Registered Bots (${bots.length})',
-                          ),
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 13.5,
-                      fontWeight: FontWeight.w700,
-                      fontFeatures: [FontFeature.tabularFigures()],
-                    ),
-                  ),
-                ),
-                Semantics(
-                  button: true,
-                  toggled: effectiveGroupByHost,
-                  label: effectiveGroupByHost
-                      ? s.t('호스트 트리 보기 켜짐', 'Host tree view enabled')
-                      : s.t('호스트 트리 보기 꺼짐', 'Host tree view disabled'),
-                  child: IconButton(
-                    key: const Key('peers-group-host-btn'),
-                    tooltip: effectiveGroupByHost
-                        ? s.t('호스트 트리 보기 (켜짐)', 'Host Tree View (On)')
-                        : s.t('호스트 트리 보기 (꺼짐)', 'Host Tree View (Off)'),
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      padding: EdgeInsets.zero,
-                      visualDensity: VisualDensity.standard,
-                      tapTargetSize: MaterialTapTargetSize.padded,
-                      backgroundColor: effectiveGroupByHost
-                          ? accentFg.withValues(alpha: isDark ? 0.16 : 0.12)
-                          : null,
-                    ),
-                    icon: Icon(
-                      effectiveGroupByHost
-                          ? Icons.account_tree_rounded
-                          : Icons.view_list_rounded,
-                      size: 20,
-                      color: effectiveGroupByHost ? accentFg : null,
-                    ),
-                    onPressed: () => _setGroupByHost(!effectiveGroupByHost),
-                  ),
-                ),
-                if (offlineCount > 0)
-                  Semantics(
-                    button: true,
-                    label: s.t(
-                      '전체 새로고침 · 오프라인 확인 ($offlineCount)',
-                      'Refresh All · Offline Check ($offlineCount)',
-                    ),
-                    child: IconButton(
-                      key: const Key('peers-refresh-offline-btn'),
-                      tooltip: s.t(
-                        '전체 새로고침 · 오프라인 확인 ($offlineCount)',
-                        'Refresh All · Offline Check ($offlineCount)',
-                      ),
-                      style: IconButton.styleFrom(
-                        minimumSize: const Size(48, 48),
-                        padding: EdgeInsets.zero,
-                        visualDensity: VisualDensity.standard,
-                        tapTargetSize: MaterialTapTargetSize.padded,
-                      ),
-                      onPressed: _refreshingPeers
-                          ? null
-                          : () => _refreshPeers(s),
-                      icon: _refreshingPeers
-                          ? const SizedBox(
-                              width: 16,
-                              height: 16,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : Badge(
-                              backgroundColor: isDark
-                                  ? AppColors.unreadBadgeDarkBg
-                                  : AppColors.roseLightText,
-                              textColor: Colors.white,
-                              label: Text(
-                                '$offlineCount',
-                                style: const TextStyle(
-                                  fontSize: 10,
-                                  fontWeight: FontWeight.w700,
-                                  fontFeatures: [FontFeature.tabularFigures()],
-                                ),
-                              ),
-                              child: Icon(
-                                Icons.refresh_rounded,
-                                size: 20,
-                                color: accentFg,
-                              ),
-                            ),
-                    ),
-                  ),
-                Semantics(
-                  button: true,
-                  label: s.t(
-                    '봇 정렬: ${_peerSortLabel(s, _sortBy)}',
-                    'Sort bots: ${_peerSortLabel(s, _sortBy)}',
-                  ),
-                  child: PopupMenuButton<_PeerSort>(
-                    key: const Key('peers-sort-btn'),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.md),
-                      side: BorderSide(
-                        color: isDark
-                            ? AppColors.darkBorder
-                            : AppColors.lightBorder,
-                        width: 0.9,
-                      ),
-                    ),
-                    elevation: 6,
-                    tooltip: s.t(
-                      '정렬 (${_peerSortLabel(s, _sortBy)})',
-                      'Sort (${_peerSortLabel(s, _sortBy)})',
-                    ),
-                    onSelected: (value) => setState(() => _sortBy = value),
-                    itemBuilder: (_) => [
-                      for (final opt in _PeerSort.values)
-                        PopupMenuItem<_PeerSort>(
-                          key: ValueKey('peers-sort-option-${opt.name}'),
-                          value: opt,
-                          child: KubaiPopupMenuRow(
-                            icon: _sortBy == opt
-                                ? KubaiIconName.check
-                                : KubaiIconName.tune,
-                            active: _sortBy == opt,
-                            color: _sortBy == opt ? accentFg : null,
-                            label: _peerSortLabel(s, opt),
-                          ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      width: 26,
+                      height: 26,
+                      decoration: BoxDecoration(
+                        color:
+                            (isDark
+                                    ? AppColors.teal
+                                    : AppColors.chatUnreadLight)
+                                .withValues(alpha: isDark ? 0.15 : 0.11),
+                        borderRadius: BorderRadius.circular(9),
+                        border: Border.all(
+                          color:
+                              (isDark
+                                      ? AppColors.teal
+                                      : AppColors.chatUnreadLight)
+                                  .withValues(alpha: isDark ? 0.30 : 0.22),
+                          width: 0.8,
                         ),
-                    ],
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        minWidth: 48,
-                        minHeight: 48,
                       ),
                       child: Center(
                         child: KubaiDuoIcon(
-                          KubaiIconName.tune,
-                          size: 20,
-                          color: accentFg,
-                          active: _sortBy != _PeerSort.status,
+                          KubaiIconName.bot,
+                          size: 15,
+                          color: isDark
+                              ? AppColors.teal
+                              : AppColors.chatUnreadLight,
                         ),
                       ),
                     ),
-                  ),
-                ),
-                Semantics(
-                  button: true,
-                  label: s.t('삭제된 봇 복구', 'Restore deleted bots'),
-                  child: IconButton(
-                    tooltip: s.t('복구', 'Restore'),
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      padding: EdgeInsets.zero,
-                      visualDensity: VisualDensity.standard,
-                      tapTargetSize: MaterialTapTargetSize.padded,
+                    const SizedBox(width: 8),
+                    ConstrainedBox(
+                      constraints: const BoxConstraints(maxWidth: 190),
+                      child: Text(
+                        hasActiveFilter
+                            ? s.t(
+                                '표시된 봇 (${filteredBots.length}/${bots.length})',
+                                'Matching Bots (${filteredBots.length}/${bots.length})',
+                              )
+                            : s.t(
+                                '등록된 봇 (${bots.length})',
+                                'Registered Bots (${bots.length})',
+                              ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 13.5,
+                          fontWeight: FontWeight.w700,
+                          fontFeatures: [FontFeature.tabularFigures()],
+                        ),
+                      ),
                     ),
-                    onPressed: () => _showDeletedPeersSheet(context),
-                    icon: const KubaiDuoIcon(KubaiIconName.trash, size: 19),
+                  ],
+                ),
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Semantics(
+                      button: true,
+                      toggled: effectiveGroupByHost,
+                      label: effectiveGroupByHost
+                          ? s.t('호스트 트리 보기 켜짐', 'Host tree view enabled')
+                          : s.t('호스트 트리 보기 꺼짐', 'Host tree view disabled'),
+                      child: IconButton(
+                        key: const Key('peers-group-host-btn'),
+                        tooltip: effectiveGroupByHost
+                            ? s.t('호스트 트리 보기 (켜짐)', 'Host Tree View (On)')
+                            : s.t('호스트 트리 보기 (꺼짐)', 'Host Tree View (Off)'),
+                        style: IconButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: EdgeInsets.zero,
+                          visualDensity: VisualDensity.standard,
+                          tapTargetSize: MaterialTapTargetSize.padded,
+                          backgroundColor: effectiveGroupByHost
+                              ? accentFg.withValues(alpha: isDark ? 0.16 : 0.12)
+                              : null,
+                        ),
+                        icon: Icon(
+                          effectiveGroupByHost
+                              ? Icons.account_tree_rounded
+                              : Icons.view_list_rounded,
+                          size: 20,
+                          color: effectiveGroupByHost ? accentFg : null,
+                        ),
+                        onPressed: () => _setGroupByHost(!effectiveGroupByHost),
+                      ),
+                    ),
+                    if (offlineCount > 0)
+                      Semantics(
+                        button: true,
+                        label: s.t(
+                          '전체 새로고침 · 오프라인 확인 ($offlineCount)',
+                          'Refresh All · Offline Check ($offlineCount)',
+                        ),
+                        child: IconButton(
+                          key: const Key('peers-refresh-offline-btn'),
+                          tooltip: s.t(
+                            '전체 새로고침 · 오프라인 확인 ($offlineCount)',
+                            'Refresh All · Offline Check ($offlineCount)',
+                          ),
+                          style: IconButton.styleFrom(
+                            minimumSize: const Size(48, 48),
+                            padding: EdgeInsets.zero,
+                            visualDensity: VisualDensity.standard,
+                            tapTargetSize: MaterialTapTargetSize.padded,
+                          ),
+                          onPressed: _refreshingPeers
+                              ? null
+                              : () => _refreshPeers(s),
+                          icon: _refreshingPeers
+                              ? const SizedBox(
+                                  width: 16,
+                                  height: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : Badge(
+                                  backgroundColor: isDark
+                                      ? AppColors.unreadBadgeDarkBg
+                                      : AppColors.roseLightText,
+                                  textColor: Colors.white,
+                                  label: Text(
+                                    '$offlineCount',
+                                    style: const TextStyle(
+                                      fontSize: 10,
+                                      fontWeight: FontWeight.w700,
+                                      fontFeatures: [
+                                        FontFeature.tabularFigures(),
+                                      ],
+                                    ),
+                                  ),
+                                  child: Icon(
+                                    Icons.refresh_rounded,
+                                    size: 20,
+                                    color: accentFg,
+                                  ),
+                                ),
+                        ),
+                      ),
+                    Semantics(
+                      button: true,
+                      label: s.t(
+                        '봇 정렬: ${_peerSortLabel(s, _sortBy)}',
+                        'Sort bots: ${_peerSortLabel(s, _sortBy)}',
+                      ),
+                      child: PopupMenuButton<_PeerSort>(
+                        key: const Key('peers-sort-btn'),
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(AppRadius.md),
+                          side: BorderSide(
+                            color: isDark
+                                ? AppColors.darkBorder
+                                : AppColors.lightBorder,
+                            width: 0.9,
+                          ),
+                        ),
+                        elevation: 6,
+                        tooltip: s.t(
+                          '정렬 (${_peerSortLabel(s, _sortBy)})',
+                          'Sort (${_peerSortLabel(s, _sortBy)})',
+                        ),
+                        onSelected: (value) => setState(() => _sortBy = value),
+                        itemBuilder: (_) => [
+                          for (final opt in _PeerSort.values)
+                            PopupMenuItem<_PeerSort>(
+                              key: ValueKey('peers-sort-option-${opt.name}'),
+                              value: opt,
+                              child: KubaiPopupMenuRow(
+                                icon: _sortBy == opt
+                                    ? KubaiIconName.check
+                                    : KubaiIconName.tune,
+                                active: _sortBy == opt,
+                                color: _sortBy == opt ? accentFg : null,
+                                label: _peerSortLabel(s, opt),
+                              ),
+                            ),
+                        ],
+                        child: ConstrainedBox(
+                          constraints: const BoxConstraints(
+                            minWidth: 48,
+                            minHeight: 48,
+                          ),
+                          child: Center(
+                            child: KubaiDuoIcon(
+                              KubaiIconName.tune,
+                              size: 20,
+                              color: accentFg,
+                              active: _sortBy != _PeerSort.status,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                    Semantics(
+                      button: true,
+                      label: s.t('삭제된 봇 복구', 'Restore deleted bots'),
+                      child: IconButton(
+                        tooltip: s.t('복구', 'Restore'),
+                        style: IconButton.styleFrom(
+                          minimumSize: const Size(48, 48),
+                          padding: EdgeInsets.zero,
+                          visualDensity: VisualDensity.standard,
+                          tapTargetSize: MaterialTapTargetSize.padded,
+                        ),
+                        onPressed: () => _showDeletedPeersSheet(context),
+                        icon: const KubaiDuoIcon(KubaiIconName.trash, size: 19),
+                      ),
+                    ),
+                  ],
+                ),
+                FilledButton.icon(
+                  key: const ValueKey('peers-new-bot-btn'),
+                  style: FilledButton.styleFrom(
+                    backgroundColor: isDark
+                        ? AppColors.primaryBg
+                        : AppColors.chatUnreadLight,
+                    foregroundColor: isDark
+                        ? AppColors.primaryText
+                        : Colors.white,
+                    minimumSize: const Size(48, 48),
+                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    textStyle: const TextStyle(
+                      fontSize: 12.5,
+                      fontWeight: FontWeight.w700,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(AppRadius.pill),
+                      side: BorderSide(
+                        color: isDark
+                            ? AppColors.primaryBorder
+                            : AppColors.chatUnreadLight,
+                        width: 0.8,
+                      ),
+                    ),
                   ),
+                  onPressed: () => _showAddBotSheet(context),
+                  icon: const Icon(Icons.add_rounded, size: 17),
+                  label: Text(s.t('새 봇 등록', 'Register Bot')),
                 ),
               ],
             ),
@@ -2118,10 +2190,7 @@ class _PeersTabState extends State<PeersTab> {
               switchOutCurve: Curves.easeIn,
               layoutBuilder: (currentChild, previousChildren) => Stack(
                 alignment: Alignment.topCenter,
-                children: [
-                  ...previousChildren,
-                  ?currentChild,
-                ],
+                children: [...previousChildren, ?currentChild],
               ),
               child: showSkeleton
                   ? KeyedSubtree(
@@ -2190,9 +2259,7 @@ class _PeersTabState extends State<PeersTab> {
                                       Icons.filter_alt_off,
                                       size: 17,
                                     ),
-                                    label: Text(
-                                      s.t('필터 초기화', 'Reset filters'),
-                                    ),
+                                    label: Text(s.t('필터 초기화', 'Reset filters')),
                                   ),
                                 ],
                               ),
@@ -2243,12 +2310,6 @@ class _PeersTabState extends State<PeersTab> {
             ),
           ],
         ),
-      ),
-      floatingActionButton: FloatingActionButton.extended(
-        heroTag: 'peers-new-bot-fab',
-        onPressed: () => _showAddBotSheet(context),
-        icon: const Icon(Icons.add),
-        label: Text(s.t('새 봇 등록', 'Register Bot')),
       ),
     );
   }
@@ -2346,45 +2407,46 @@ class _PeersTabState extends State<PeersTab> {
     final errBorder = isDark
         ? const Color(0xFFFB7185)
         : const Color(0xFFBE123C);
-    final pillBg = isDark
-        ? const Color(0xFF4C0519)
-        : const Color(0xFFFFE4E6);
+    final pillBg = isDark ? const Color(0xFF4C0519) : const Color(0xFFFFE4E6);
     final category = _classifyPeersError(errorMessage, controller.lastAuthGate);
-    final (IconData catIcon, String catBadge, String catCause) =
-        switch (category) {
-          _PeersErrorCategory.auth401 => (
-            Icons.key_off_rounded,
-            s.t('401 · 허브 토큰 확인 필요', '401 · Hub Token Check Needed'),
-            s.t(
-              '허브 토큰(HUB_TOKEN)이 일치하지 않거나 만료되었습니다. 인증 시트에서 토큰을 확인해 주세요.',
-              'Your hub token (HUB_TOKEN) is missing, invalid, or expired. Verify it in the Auth Sheet.',
-            ),
-          ),
-          _PeersErrorCategory.cloudflare403 => (
-            Icons.shield_outlined,
-            s.t('403 · Cloudflare Access 인증 필요', '403 · Cloudflare Access Sign-In'),
-            s.t(
-              'Cloudflare Access 또는 프록시 세션이 차단되었거나 만료되었습니다. 인증 시트에서 다시 로그인해 주세요.',
-              'Cloudflare Access or proxy session was blocked or expired. Sign in again via the Auth Sheet.',
-            ),
-          ),
-          _PeersErrorCategory.networkTimeout => (
-            Icons.wifi_off_rounded,
-            s.t('네트워크 · 연결 시간 초과', 'Network · Connection Timeout'),
-            s.t(
-              '허브 주소·Tailscale·방화벽 또는 허브 서버 실행 상태를 확인한 뒤 다시 시도해 주세요.',
-              'Check the hub URL, Tailscale/VPN, firewall, or hub process status, then retry.',
-            ),
-          ),
-          _PeersErrorCategory.generic => (
-            Icons.error_outline_rounded,
-            s.t('허브 연결 오류', 'Hub Connection Error'),
-            s.t(
-              '허브 응답을 받지 못했습니다. 다시 시도하거나 인증 시트에서 연결 설정을 점검해 주세요.',
-              'Could not reach the hub. Retry or review credentials in the Auth Sheet.',
-            ),
-          ),
-        };
+    final (
+      IconData catIcon,
+      String catBadge,
+      String catCause,
+    ) = switch (category) {
+      _PeersErrorCategory.auth401 => (
+        Icons.key_off_rounded,
+        s.t('401 · 허브 토큰 확인 필요', '401 · Hub Token Check Needed'),
+        s.t(
+          '허브 토큰(HUB_TOKEN)이 일치하지 않거나 만료되었습니다. 인증 시트에서 토큰을 확인해 주세요.',
+          'Your hub token (HUB_TOKEN) is missing, invalid, or expired. Verify it in the Auth Sheet.',
+        ),
+      ),
+      _PeersErrorCategory.cloudflare403 => (
+        Icons.shield_outlined,
+        s.t('403 · Cloudflare Access 인증 필요', '403 · Cloudflare Access Sign-In'),
+        s.t(
+          'Cloudflare Access 또는 프록시 세션이 차단되었거나 만료되었습니다. 인증 시트에서 다시 로그인해 주세요.',
+          'Cloudflare Access or proxy session was blocked or expired. Sign in again via the Auth Sheet.',
+        ),
+      ),
+      _PeersErrorCategory.networkTimeout => (
+        Icons.wifi_off_rounded,
+        s.t('네트워크 · 연결 시간 초과', 'Network · Connection Timeout'),
+        s.t(
+          '허브 주소·Tailscale·방화벽 또는 허브 서버 실행 상태를 확인한 뒤 다시 시도해 주세요.',
+          'Check the hub URL, Tailscale/VPN, firewall, or hub process status, then retry.',
+        ),
+      ),
+      _PeersErrorCategory.generic => (
+        Icons.error_outline_rounded,
+        s.t('허브 연결 오류', 'Hub Connection Error'),
+        s.t(
+          '허브 응답을 받지 못했습니다. 다시 시도하거나 인증 시트에서 연결 설정을 점검해 주세요.',
+          'Could not reach the hub. Retry or review credentials in the Auth Sheet.',
+        ),
+      ),
+    };
     final activeHub = controller.activeHub;
 
     return Padding(
@@ -2413,10 +2475,7 @@ class _PeersTabState extends State<PeersTab> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           Text(
-                            s.t(
-                              '봇 목록을 불러오지 못했습니다',
-                              'Could not load peers',
-                            ),
+                            s.t('봇 목록을 불러오지 못했습니다', 'Could not load peers'),
                             style: TextStyle(
                               fontSize: 14.5,
                               fontWeight: FontWeight.w700,
@@ -2432,7 +2491,9 @@ class _PeersTabState extends State<PeersTab> {
                             ),
                             decoration: BoxDecoration(
                               color: pillBg,
-                              borderRadius: BorderRadius.circular(AppRadius.pill),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
                               border: Border.all(
                                 color: errBorder.withValues(alpha: 0.55),
                               ),
@@ -2449,7 +2510,9 @@ class _PeersTabState extends State<PeersTab> {
                           const SizedBox(height: 6),
                           Text(
                             catCause,
-                            key: const ValueKey('peers-error-category-guidance'),
+                            key: const ValueKey(
+                              'peers-error-category-guidance',
+                            ),
                             style: TextStyle(
                               fontSize: 12.5,
                               height: 1.4,
@@ -2536,16 +2599,15 @@ class _PeersTabState extends State<PeersTab> {
       for (final c in controller.childPeersOf(host.id))
         if ((c.agentId ?? '').trim().isNotEmpty) c.agentId!.trim(),
     };
-    final available = agents
-        .where((a) => !registered.contains(a.id.trim()))
-        .toList()
-      ..sort((a, b) {
-        final an = (a.name.trim().isNotEmpty ? a.name.trim() : a.id)
-            .toLowerCase();
-        final bn = (b.name.trim().isNotEmpty ? b.name.trim() : b.id)
-            .toLowerCase();
-        return an.compareTo(bn);
-      });
+    final available =
+        agents.where((a) => !registered.contains(a.id.trim())).toList()
+          ..sort((a, b) {
+            final an = (a.name.trim().isNotEmpty ? a.name.trim() : a.id)
+                .toLowerCase();
+            final bn = (b.name.trim().isNotEmpty ? b.name.trim() : b.id)
+                .toLowerCase();
+            return an.compareTo(bn);
+          });
     return available;
   }
 
@@ -2577,9 +2639,7 @@ class _PeersTabState extends State<PeersTab> {
       );
     } catch (e) {
       messenger?.showSnackBar(
-        SnackBar(
-          content: Text(s.t('등록 실패: $e', 'Registration failed: $e')),
-        ),
+        SnackBar(content: Text(s.t('등록 실패: $e', 'Registration failed: $e'))),
       );
     } finally {
       if (mounted) {
@@ -2654,9 +2714,7 @@ class _PeersTabState extends State<PeersTab> {
       );
     } catch (e) {
       messenger?.showSnackBar(
-        SnackBar(
-          content: Text(s.t('CLI 추가 실패: $e', 'CLI add failed: $e')),
-        ),
+        SnackBar(content: Text(s.t('CLI 추가 실패: $e', 'CLI add failed: $e'))),
       );
     } finally {
       if (mounted) {
@@ -2760,8 +2818,7 @@ class _PeersTabState extends State<PeersTab> {
                 cs: cs,
               ),
           ],
-          if (agents.isNotEmpty && clis.isNotEmpty)
-            const SizedBox(height: 4),
+          if (agents.isNotEmpty && clis.isNotEmpty) const SizedBox(height: 4),
           if (clis.isNotEmpty) ...[
             _buildHostSectionLabel(
               context,
@@ -3132,10 +3189,7 @@ class _PeersTabState extends State<PeersTab> {
                               shape: BoxShape.circle,
                               border: isDotOnline
                                   ? null
-                                  : Border.all(
-                                      color: offlineMuted,
-                                      width: 1.6,
-                                    ),
+                                  : Border.all(color: offlineMuted, width: 1.6),
                             ),
                           ),
                           const SizedBox(width: 6),
@@ -3176,7 +3230,9 @@ class _PeersTabState extends State<PeersTab> {
                                   ),
                                   decoration: BoxDecoration(
                                     color: healthBg,
-                                    borderRadius: BorderRadius.circular(AppRadius.pill),
+                                    borderRadius: BorderRadius.circular(
+                                      AppRadius.pill,
+                                    ),
                                     border: Border.all(
                                       color: healthFg.withValues(alpha: 0.4),
                                       width: 0.8,
@@ -3204,7 +3260,9 @@ class _PeersTabState extends State<PeersTab> {
                                       color: isDark
                                           ? const Color(0xFF1E293B)
                                           : const Color(0xFFF1F5F9),
-                                      borderRadius: BorderRadius.circular(AppRadius.pill),
+                                      borderRadius: BorderRadius.circular(
+                                        AppRadius.pill,
+                                      ),
                                     ),
                                     child: Text(
                                       s.t('오프라인', 'OFFLINE'),
@@ -3222,8 +3280,7 @@ class _PeersTabState extends State<PeersTab> {
                                 // discovered host agents + installed CLI count.
                                 if (group.totalAgentCount > 0)
                                   _buildHostCountPill(
-                                    key:
-                                        'peers-host-agents-pill-${group.key}',
+                                    key: 'peers-host-agents-pill-${group.key}',
                                     text: s.t(
                                       '등록 ${group.registeredAgentCount.clamp(0, group.totalAgentCount)}/${group.totalAgentCount}',
                                       'Reg ${group.registeredAgentCount.clamp(0, group.totalAgentCount)}/${group.totalAgentCount}',
@@ -3236,13 +3293,14 @@ class _PeersTabState extends State<PeersTab> {
                                     bg: isDark
                                         ? AppColors.primaryBg
                                         : const Color(0xFFF0FDFA),
-                                    border: (isHostOffline
-                                            ? offlineMuted
-                                            : (isDark
-                                                  ? AppColors.teal
-                                                  : AppColors
-                                                        .chatUnreadLight))
-                                        .withValues(alpha: 0.35),
+                                    border:
+                                        (isHostOffline
+                                                ? offlineMuted
+                                                : (isDark
+                                                      ? AppColors.teal
+                                                      : AppColors
+                                                            .chatUnreadLight))
+                                            .withValues(alpha: 0.35),
                                   ),
                                 if (group.installedClis.isNotEmpty)
                                   _buildHostCountPill(
@@ -3516,10 +3574,7 @@ class _PeersTabState extends State<PeersTab> {
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
-        SnackBar(
-          duration: const Duration(seconds: 3),
-          content: Text(msg),
-        ),
+        SnackBar(duration: const Duration(seconds: 3), content: Text(msg)),
       );
   }
 
@@ -3689,9 +3744,7 @@ class _PeersTabState extends State<PeersTab> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final isOffline = !peer.isOnline;
     final isDegraded = peer.isBackendDegraded;
-    final degradedColor = isDark
-        ? AppColors.amber
-        : const Color(0xFF92400E);
+    final degradedColor = isDark ? AppColors.amber : const Color(0xFF92400E);
     final offlineTextColor = isDark
         ? const Color(0xFF94A3B8)
         : AppColors.slateLightText;
@@ -3723,9 +3776,63 @@ class _PeersTabState extends State<PeersTab> {
         : peer.isWaiting
         ? s.t('확인대기', 'WAITING')
         : s.t('온라인', 'ONLINE');
+    final detailText = peer.activityDetail.trim().isNotEmpty
+        ? peer.activityDetail.trim()
+        : peer.summary.trim();
+    final detailColor = isOffline
+        ? offlineTextColor
+        : cs.onSurface.withValues(alpha: isDark ? 0.76 : 0.70);
+    final queuedCount = peer.undeliveredCount;
+    final Widget avatar = peer.isHuman
+        ? Container(
+            key: ValueKey('peer-card-avatar-${peer.id}'),
+            width: 42,
+            height: 42,
+            decoration: BoxDecoration(
+              gradient: LinearGradient(
+                begin: Alignment.topLeft,
+                end: Alignment.bottomRight,
+                colors: avatarGrad,
+              ),
+              borderRadius: BorderRadius.circular(AppRadius.avatar(42)),
+              boxShadow: isOffline
+                  ? const []
+                  : [
+                      BoxShadow(
+                        color: Colors.black.withValues(
+                          alpha: isDark ? 0.28 : 0.10,
+                        ),
+                        blurRadius: 3,
+                        offset: const Offset(0, 1),
+                      ),
+                    ],
+            ),
+            alignment: Alignment.center,
+            child: Text(
+              _peerMonogram(peer.label),
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 13.5,
+                fontWeight: FontWeight.w700,
+                letterSpacing: -0.2,
+              ),
+            ),
+          )
+        : BotAvatarWidget(
+            key: ValueKey('peer-card-avatar-${peer.id}'),
+            peer: peer,
+            size: 42,
+            isOffline: isOffline,
+            slimeState: resolveBotSlimeState(
+              status: isOffline ? 'offline' : peer.status,
+              activity: peer.activity,
+              isBusy: peer.isWorking,
+            ),
+            fallbackMonogram: _peerMonogram(peer.label),
+          );
 
     return Card(
-      margin: const EdgeInsets.only(bottom: 8),
+      margin: const EdgeInsets.only(bottom: 6),
       color: isOffline
           ? (isDark ? AppColors.darkCard : AppColors.lightCard).withValues(
               alpha: 0.52,
@@ -3736,570 +3843,373 @@ class _PeersTabState extends State<PeersTab> {
         borderRadius: BorderRadius.circular(AppRadius.card),
         onTap: () => _showPeerQuickActionSheet(context, peer),
         child: Padding(
-          padding: const EdgeInsets.all(14),
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              children: [
-                Expanded(
-                  child: Row(
-                    children: [
-                      Stack(
-                        clipBehavior: Clip.none,
-                        children: [
-                          if (!peer.isHuman)
-                            BotAvatarWidget(
-                              key: ValueKey('peer-card-avatar-${peer.id}'),
-                              peer: peer,
-                              size: 42,
-                              isOffline: isOffline,
-                              slimeState: resolveBotSlimeState(
-                                status: isOffline ? 'offline' : peer.status,
-                                activity: peer.activity,
-                                isBusy: peer.isWorking,
-                              ),
-                              fallbackMonogram: _peerMonogram(peer.label),
-                            )
-                          else
-                            Container(
-                              width: 42,
-                              height: 42,
-                              decoration: BoxDecoration(
-                                gradient: LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                  colors: avatarGrad,
-                                ),
-                                borderRadius: BorderRadius.circular(
-                                  AppRadius.avatar(42),
-                                ),
-                                boxShadow: isOffline
-                                    ? const []
-                                    : [
-                                        BoxShadow(
-                                          color: Colors.black.withValues(
-                                            alpha: isDark ? 0.28 : 0.10,
-                                          ),
-                                          blurRadius: 3,
-                                          offset: const Offset(0, 1),
-                                        ),
-                                      ],
-                              ),
-                              alignment: Alignment.center,
-                              child: Text(
-                                _peerMonogram(peer.label),
-                                style: const TextStyle(
-                                  color: Colors.white,
-                                  fontSize: 13.5,
-                                  fontWeight: FontWeight.w700,
-                                  letterSpacing: -0.2,
-                                ),
-                              ),
-                            ),
-                          Positioned(
-                            right: -2,
-                            bottom: -2,
-                            child: Container(
-                              width: 12,
-                              height: 12,
-                              decoration: BoxDecoration(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 56),
+                child: Row(
+                  children: [
+                    Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        avatar,
+                        Positioned(
+                          right: -2,
+                          bottom: -2,
+                          child: Container(
+                            width: 12,
+                            height: 12,
+                            decoration: BoxDecoration(
+                              color: isOffline && !peer.muted
+                                  ? (isDark
+                                        ? AppColors.darkCard
+                                        : AppColors.lightCard)
+                                  : stateColor,
+                              shape: BoxShape.circle,
+                              border: Border.all(
                                 color: isOffline && !peer.muted
-                                    ? (isDark
+                                    ? offlineTextColor
+                                    : (isDark
                                           ? AppColors.darkCard
-                                          : AppColors.lightCard)
-                                    : stateColor,
-                                shape: BoxShape.circle,
-                                border: Border.all(
-                                  color: isOffline && !peer.muted
-                                      ? offlineTextColor
-                                      : (isDark
-                                            ? AppColors.darkCard
-                                            : AppColors.lightCard),
-                                  width: 2,
-                                ),
-                                boxShadow: !isOffline && !peer.muted
-                                    ? [
-                                        BoxShadow(
-                                          color: stateColor.withValues(
-                                            alpha: 0.55,
-                                          ),
-                                          blurRadius: 5,
-                                        ),
-                                      ]
-                                    : const [],
+                                          : AppColors.lightCard),
+                                width: 2,
                               ),
+                              boxShadow: !isOffline && !peer.muted
+                                  ? [
+                                      BoxShadow(
+                                        color: stateColor.withValues(
+                                          alpha: 0.55,
+                                        ),
+                                        blurRadius: 5,
+                                      ),
+                                    ]
+                                  : const [],
                             ),
                           ),
-                        ],
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            Row(
-                              children: [
+                        ),
+                      ],
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Row(
+                            children: [
+                              Flexible(
+                                child: Text(
+                                  peer.label,
+                                  key: ValueKey('peer-label-${peer.id}'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 14.5,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.2,
+                                    height: 1.15,
+                                    color: isOffline ? offlineTextColor : null,
+                                  ),
+                                ),
+                              ),
+                              if (peer.notifyMuted) ...[
+                                const SizedBox(width: 5),
+                                Tooltip(
+                                  message: s.t('알림 꺼짐', 'Alerts muted'),
+                                  child: Icon(
+                                    Icons.notifications_off_outlined,
+                                    key: ValueKey(
+                                      'peer-notify-muted-badge-${peer.id}',
+                                    ),
+                                    size: 14,
+                                    color: isDark
+                                        ? AppColors.amber
+                                        : AppColors.amberLightText,
+                                  ),
+                                ),
+                              ],
+                            ],
+                          ),
+                          const SizedBox(height: 3),
+                          Row(
+                            children: [
+                              if (isDegraded) ...[
+                                Container(
+                                  key: ValueKey(
+                                    'peer-degraded-badge-${peer.id}',
+                                  ),
+                                  child: KubaiDuoIcon(
+                                    KubaiIconName.warning,
+                                    size: 12,
+                                    color: degradedColor,
+                                  ),
+                                ),
+                                const SizedBox(width: 4),
+                              ],
+                              Flexible(
+                                fit: FlexFit.loose,
+                                child: Text(
+                                  stateText,
+                                  key: ValueKey('peer-state-text-${peer.id}'),
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    height: 1.2,
+                                    fontWeight: FontWeight.w700,
+                                    color: stateColor,
+                                  ),
+                                ),
+                              ),
+                              if (detailText.isNotEmpty) ...[
+                                Text(
+                                  ' · ',
+                                  maxLines: 1,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    height: 1.2,
+                                    color: detailColor,
+                                  ),
+                                ),
                                 Flexible(
                                   child: Text(
-                                    peer.label,
-                                    key: ValueKey('peer-label-${peer.id}'),
+                                    detailText,
+                                    key: ValueKey('peer-activity-${peer.id}'),
                                     maxLines: 1,
                                     overflow: TextOverflow.ellipsis,
                                     style: TextStyle(
-                                      fontSize: 15,
-                                      fontWeight: FontWeight.w700,
-                                      letterSpacing: -0.2,
-                                      color: isOffline
-                                          ? offlineTextColor
-                                          : null,
+                                      fontSize: 11.5,
+                                      height: 1.2,
+                                      fontWeight: FontWeight.w500,
+                                      color: detailColor,
                                     ),
                                   ),
                                 ),
-                                if (peer.notifyMuted) ...[
-                                  const SizedBox(width: 5),
-                                  Tooltip(
-                                    message: s.t('알림 꺼짐', 'Alerts muted'),
-                                    child: Icon(
-                                      Icons.notifications_off_outlined,
-                                      key: ValueKey(
-                                        'peer-notify-muted-badge-${peer.id}',
-                                      ),
-                                      size: 14,
-                                      color: isDark
-                                          ? AppColors.amber
-                                          : AppColors.amberLightText,
-                                    ),
-                                  ),
-                                ],
                               ],
-                            ),
-                            const SizedBox(height: 2),
-                            Text(
-                              'ID: ${peer.id}${peer.hostAlias != null ? ' · ${peer.hostAlias}' : ''}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 11,
-                                fontFamily: 'monospace',
-                                color: isOffline
-                                    ? offlineTextColor
-                                    : cs.onSurface.withValues(
-                                        alpha: isDark ? 0.72 : 0.68,
-                                      ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
-                ),
-                const SizedBox(width: 8),
-                Column(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      key: isDegraded && !peer.muted
-                          ? ValueKey('peer-degraded-badge-${peer.id}')
-                          : null,
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 3,
-                      ),
-                      decoration: BoxDecoration(
-                        color: stateColor.withValues(
-                          alpha: isDark ? 0.15 : 0.08,
-                        ),
-                        borderRadius: BorderRadius.circular(AppRadius.pill),
-                        border: Border.all(
-                          color: stateColor.withValues(alpha: 0.35),
-                          width: 0.8,
-                        ),
-                      ),
-                      child: Row(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          if (isDegraded && !peer.muted)
-                            KubaiDuoIcon(
-                              KubaiIconName.warning,
-                              size: 12,
-                              color: stateColor,
-                            )
-                          else
-                            Container(
-                              width: 6,
-                              height: 6,
-                              decoration: BoxDecoration(
-                                color: isOffline && !peer.muted
-                                    ? Colors.transparent
-                                    : stateColor,
-                                shape: BoxShape.circle,
-                                border: isOffline && !peer.muted
-                                    ? Border.all(color: stateColor, width: 1.3)
-                                    : null,
-                              ),
-                            ),
-                          const SizedBox(width: 4),
-                          Text(
-                            stateText,
-                            key: ValueKey('peer-state-text-${peer.id}'),
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: stateColor,
-                            ),
+                            ],
                           ),
                         ],
                       ),
                     ),
+                    if (queuedCount > 0) ...[
+                      const SizedBox(width: 5),
+                      Container(
+                        key: ValueKey('peer-queued-pill-${peer.id}'),
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 6,
+                          vertical: 2,
+                        ),
+                        decoration: BoxDecoration(
+                          color: AppColors.amberTextFor(
+                            Theme.of(context).brightness,
+                          ).withValues(alpha: isDark ? 0.15 : 0.10),
+                          borderRadius: BorderRadius.circular(AppRadius.pill),
+                          border: Border.all(
+                            color: AppColors.amberTextFor(
+                              Theme.of(context).brightness,
+                            ).withValues(alpha: 0.34),
+                            width: 0.7,
+                          ),
+                        ),
+                        child: Text(
+                          s.t('대기 $queuedCount', 'Queued $queuedCount'),
+                          maxLines: 1,
+                          style: TextStyle(
+                            fontSize: 10.5,
+                            height: 1.1,
+                            fontWeight: FontWeight.w700,
+                            color: AppColors.amberTextFor(
+                              Theme.of(context).brightness,
+                            ),
+                            fontFeatures: const [FontFeature.tabularFigures()],
+                          ),
+                        ),
+                      ),
+                    ],
                     if (_shouldShowAdapterUpdateBadge(peer)) ...[
-                      const SizedBox(height: 5),
+                      const SizedBox(width: 2),
                       _buildAdapterUpdateBadge(context, s, peer),
                     ],
+                    _peerIconAction(
+                      key: ValueKey('peer-more-btn-${peer.id}'),
+                      context: context,
+                      tooltip: s.t('빠른 작업', 'Quick actions'),
+                      icon: Icons.more_vert_rounded,
+                      onTap: () => _showPeerQuickActionSheet(context, peer),
+                    ),
                   ],
                 ),
-              ],
-            ),
-            if (peer.activityDetail.isNotEmpty || peer.summary.isNotEmpty) ...[
-              const SizedBox(height: 8),
-              Text(
-                peer.activityDetail.isNotEmpty
-                    ? peer.activityDetail
-                    : peer.summary,
-                key: ValueKey('peer-activity-${peer.id}'),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 12.5,
-                  height: 1.35,
-                  color: isOffline
-                      ? offlineTextColor
-                      : cs.onSurface.withValues(alpha: 0.78),
-                ),
               ),
-            ],
-            if (isDegraded) ...[
-              const SizedBox(height: 10),
-              Container(
-                width: double.infinity,
-                padding: const EdgeInsets.all(10),
-                decoration: BoxDecoration(
-                  color: isDark
-                      ? const Color(0xFF2B2111)
-                      : const Color(0xFFFFFBEB),
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                  border: Border.all(
-                    color: degradedColor.withValues(alpha: 0.38),
-                    width: 0.9,
+              if (isDegraded) ...[
+                const SizedBox(height: 8),
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color: isDark
+                        ? const Color(0xFF2B2111)
+                        : const Color(0xFFFFFBEB),
+                    borderRadius: BorderRadius.circular(AppRadius.sm),
+                    border: Border.all(
+                      color: degradedColor.withValues(alpha: 0.38),
+                      width: 0.9,
+                    ),
                   ),
-                ),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (peer.muted) ...[
-                      Row(
-                        key: ValueKey('peer-degraded-badge-${peer.id}'),
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          KubaiDuoIcon(
-                            KubaiIconName.warning,
-                            size: 13,
-                            color: degradedColor,
-                          ),
-                          const SizedBox(width: 5),
-                          Text(
-                            s.t('API 끊김', 'API Degraded'),
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w700,
-                              color: degradedColor,
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 6),
-                    ],
-                    if ((peer.backendError ?? '').trim().isNotEmpty) ...[
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Padding(
-                            padding: const EdgeInsets.only(top: 1),
-                            child: KubaiDuoIcon(
-                              KubaiIconName.warning,
-                              size: 14,
-                              color: degradedColor,
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Text(
-                              peer.backendError!.trim(),
-                              key: ValueKey('peer-degraded-error-${peer.id}'),
-                              maxLines: 2,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                height: 1.35,
-                                fontWeight: FontWeight.w500,
-                                color: isDark
-                                    ? AppColors.darkText
-                                    : const Color(0xFF78350F),
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                    ],
-                    ListenableBuilder(
-                      listenable: controller,
-                      builder: (ctx, _) {
-                        final reconnecting = controller.isReconnectingPeer(
-                          peer.id,
-                        );
-                        return Wrap(
-                          spacing: 8,
-                          runSpacing: 6,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      if ((peer.backendError ?? '').trim().isNotEmpty) ...[
+                        Row(
+                          crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
-                            OutlinedButton.icon(
-                              key: ValueKey('peer-probe-btn-${peer.id}'),
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: degradedColor,
-                                side: BorderSide(
-                                  color: degradedColor.withValues(alpha: 0.55),
-                                ),
-                                minimumSize: const Size(48, 48),
-                                tapTargetSize: MaterialTapTargetSize.padded,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                                ),
-                              ),
-                              onPressed: reconnecting
-                                  ? null
-                                  : () => unawaited(
-                                      _handlePeerReconnect(
-                                        context,
-                                        s,
-                                        peer,
-                                        mode: 'probe',
-                                      ),
-                                    ),
-                              icon: reconnecting
-                                  ? SizedBox(
-                                      width: 14,
-                                      height: 14,
-                                      child: CircularProgressIndicator(
-                                        strokeWidth: 2,
-                                        color: degradedColor,
-                                      ),
-                                    )
-                                  : KubaiDuoIcon(
-                                      KubaiIconName.refresh,
-                                      size: 15,
-                                      color: degradedColor,
-                                    ),
-                              label: Text(
-                                s.t('연결 재점검', 'Probe'),
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
-                                ),
-                              ),
-                            ),
-                            OutlinedButton.icon(
-                              key: ValueKey('peer-restart-btn-${peer.id}'),
-                              style: OutlinedButton.styleFrom(
-                                foregroundColor: degradedColor,
-                                side: BorderSide(
-                                  color: degradedColor.withValues(alpha: 0.55),
-                                ),
-                                minimumSize: const Size(48, 48),
-                                tapTargetSize: MaterialTapTargetSize.padded,
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 12,
-                                  vertical: 8,
-                                ),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(AppRadius.sm),
-                                ),
-                              ),
-                              onPressed: reconnecting
-                                  ? null
-                                  : () => unawaited(
-                                      _handlePeerReconnect(
-                                        context,
-                                        s,
-                                        peer,
-                                        mode: 'restart',
-                                      ),
-                                    ),
-                              icon: KubaiDuoIcon(
-                                KubaiIconName.bolt,
-                                size: 15,
+                            Padding(
+                              padding: const EdgeInsets.only(top: 1),
+                              child: KubaiDuoIcon(
+                                KubaiIconName.warning,
+                                size: 14,
                                 color: degradedColor,
                               ),
-                              label: Text(
-                                s.t('브리지 재시작', 'Restart'),
-                                style: const TextStyle(
-                                  fontSize: 12.5,
-                                  fontWeight: FontWeight.w600,
+                            ),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Text(
+                                peer.backendError!.trim(),
+                                key: ValueKey('peer-degraded-error-${peer.id}'),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  height: 1.35,
+                                  fontWeight: FontWeight.w500,
+                                  color: isDark
+                                      ? AppColors.darkText
+                                      : const Color(0xFF78350F),
                                 ),
                               ),
                             ),
                           ],
-                        );
-                      },
-                    ),
-                  ],
-                ),
-              ),
-            ],
-            const SizedBox(height: 10),
-            Wrap(
-              spacing: 4,
-              runSpacing: 4,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: [
-                FilledButton.tonalIcon(
-                  key: ValueKey('peer-chat-${peer.id}'),
-                  style: FilledButton.styleFrom(
-                    minimumSize: const Size(48, 48),
-                    tapTargetSize: MaterialTapTargetSize.padded,
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 8,
-                    ),
-                    shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(AppRadius.sm),
-                    ),
-                  ),
-                    onPressed: () {
-                      Navigator.of(context).push(
-                        MaterialPageRoute(
-                          builder: (_) => ChatRoomScreen(
-                            controller: controller,
-                            roomId: 'direct:${peer.id}',
-                          ),
                         ),
-                      );
-                    },
-                    icon: const Icon(
-                      Icons.chat_bubble_outline_rounded,
-                      size: 15,
-                    ),
-                    label: Text(
-                      s.t('대화', 'Chat'),
-                      style: const TextStyle(fontSize: 12.5),
-                    ),
-                  ),
-                  _peerIconAction(
-                    key: ValueKey('peer-notify-mute-${peer.id}'),
-                    context: context,
-                    tooltip: peer.notifyMuted
-                        ? s.t('알림 켜기', 'Unmute alerts')
-                        : s.t('알림 끄기', 'Mute alerts'),
-                    icon: peer.notifyMuted
-                        ? Icons.notifications_off_outlined
-                        : Icons.notifications_outlined,
-                    color: peer.notifyMuted
-                        ? AppColors.amberTextFor(Theme.of(context).brightness)
-                        : null,
-                    onTap: () async {
-                      final next = !peer.notifyMuted;
-                      final ok = await controller.setPeerNotifyMuted(
-                        peer.id,
-                        next,
-                      );
-                      if (!context.mounted) return;
-                      ScaffoldMessenger.of(context)
-                        ..hideCurrentSnackBar()
-                        ..showSnackBar(
-                          SnackBar(
-                            duration: const Duration(seconds: 2),
-                            content: Text(
-                              ok
-                                  ? (next
-                                        ? s.t(
-                                            '${peer.label} 알림을 껐습니다',
-                                            'Muted alerts for ${peer.label}',
-                                          )
-                                        : s.t(
-                                            '${peer.label} 알림을 켰습니다',
-                                            'Unmuted alerts for ${peer.label}',
-                                          ))
-                                  : s.t(
-                                      '알림 설정을 변경하지 못했습니다.',
-                                      'Failed to update alert setting.',
+                        const SizedBox(height: 8),
+                      ],
+                      ListenableBuilder(
+                        listenable: controller,
+                        builder: (ctx, _) {
+                          final reconnecting = controller.isReconnectingPeer(
+                            peer.id,
+                          );
+                          return Wrap(
+                            spacing: 8,
+                            runSpacing: 6,
+                            children: [
+                              OutlinedButton.icon(
+                                key: ValueKey('peer-probe-btn-${peer.id}'),
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: degradedColor,
+                                  side: BorderSide(
+                                    color: degradedColor.withValues(
+                                      alpha: 0.55,
                                     ),
-                            ),
-                          ),
-                        );
-                    },
+                                  ),
+                                  minimumSize: const Size(48, 48),
+                                  tapTargetSize: MaterialTapTargetSize.padded,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 8,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(
+                                      AppRadius.sm,
+                                    ),
+                                  ),
+                                ),
+                                onPressed: reconnecting
+                                    ? null
+                                    : () => unawaited(
+                                        _handlePeerReconnect(
+                                          context,
+                                          s,
+                                          peer,
+                                          mode: 'probe',
+                                        ),
+                                      ),
+                                icon: reconnecting
+                                    ? SizedBox(
+                                        width: 14,
+                                        height: 14,
+                                        child: CircularProgressIndicator(
+                                          strokeWidth: 2,
+                                          color: degradedColor,
+                                        ),
+                                      )
+                                    : KubaiDuoIcon(
+                                        KubaiIconName.refresh,
+                                        size: 15,
+                                        color: degradedColor,
+                                      ),
+                                label: Text(
+                                  s.t('연결 재점검', 'Probe'),
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                              OutlinedButton.icon(
+                                key: ValueKey('peer-restart-btn-${peer.id}'),
+                                style: OutlinedButton.styleFrom(
+                                  foregroundColor: degradedColor,
+                                  side: BorderSide(
+                                    color: degradedColor.withValues(
+                                      alpha: 0.55,
+                                    ),
+                                  ),
+                                  minimumSize: const Size(48, 48),
+                                  tapTargetSize: MaterialTapTargetSize.padded,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 12,
+                                    vertical: 8,
+                                  ),
+                                  shape: RoundedRectangleBorder(
+                                    borderRadius: BorderRadius.circular(
+                                      AppRadius.sm,
+                                    ),
+                                  ),
+                                ),
+                                onPressed: reconnecting
+                                    ? null
+                                    : () => unawaited(
+                                        _handlePeerReconnect(
+                                          context,
+                                          s,
+                                          peer,
+                                          mode: 'restart',
+                                        ),
+                                      ),
+                                icon: KubaiDuoIcon(
+                                  KubaiIconName.bolt,
+                                  size: 15,
+                                  color: degradedColor,
+                                ),
+                                label: Text(
+                                  s.t('브리지 재시작', 'Restart'),
+                                  style: const TextStyle(
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          );
+                        },
+                      ),
+                    ],
                   ),
-                  _peerIconAction(
-                    key: ValueKey('peer-voice-${peer.id}'),
-                    context: context,
-                    tooltip: s.t('목소리 설정', 'Bot Voice'),
-                    icon: Icons.record_voice_over_outlined,
-                    color: isDark ? AppColors.teal : AppColors.lightTeal,
-                    onTap: () => showBotVoicePickerSheet(
-                      context,
-                      controller,
-                      peer,
-                    ),
-                  ),
-                  if (peer.needsMcpSetup)
-                    _peerIconAction(
-                      key: ValueKey('peer-mcp-${peer.id}'),
-                      context: context,
-                      tooltip: s.t('앱 연결 방법', 'Connect App'),
-                      icon: Icons.extension_outlined,
-                      onTap: () => _showMcpConfigSheet(context, peer),
-                    ),
-                  _peerIconAction(
-                    context: context,
-                    tooltip: peer.muted
-                        ? s.t('재개', 'Resume')
-                        : s.t('정지', 'Pause'),
-                    icon: peer.muted
-                        ? Icons.play_arrow_rounded
-                        : Icons.pause_rounded,
-                    onTap: () => controller.togglePeerMute(peer),
-                  ),
-                  _peerIconAction(
-                    key: ValueKey('peer-diagnostics-btn-${peer.id}'),
-                    context: context,
-                    tooltip: s.t('진단 정보', 'Diagnostics'),
-                    icon: Icons.monitor_heart_outlined,
-                    color: isDark ? AppColors.cyan : AppColors.cyanLightText,
-                    onTap: () => _showPeerDiagnosticsSheet(context, peer),
-                  ),
-                  _peerIconAction(
-                    key: ValueKey('peer-edit-${peer.id}'),
-                    context: context,
-                    tooltip: s.t('수정', 'Edit'),
-                    icon: Icons.edit_outlined,
-                    onTap: () => _showEditPeerSheet(context, peer),
-                  ),
-                  _peerIconAction(
-                    key: ValueKey('peer-delete-${peer.id}'),
-                    context: context,
-                    tooltip: s.t('삭제', 'Delete'),
-                    icon: Icons.delete_outline_rounded,
-                    color: isDark ? AppColors.rose : AppColors.roseLightText,
-                    onTap: () => _confirmDeletePeer(context, peer),
-                  ),
-                ],
-              ),
-          ],
-        ),
+                ),
+              ],
+            ],
+          ),
         ),
       ),
     );
@@ -4315,7 +4225,8 @@ class _PeersTabState extends State<PeersTab> {
   }) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final iconColor = color ?? cs.onSurface.withValues(alpha: isDark ? 0.78 : 0.72);
+    final iconColor =
+        color ?? cs.onSurface.withValues(alpha: isDark ? 0.78 : 0.72);
     return Semantics(
       button: true,
       label: tooltip,
@@ -4359,6 +4270,8 @@ class _PeerQuickActionSheet extends StatelessWidget {
     required this.onToggleNotifyMute,
     required this.onOpenVoice,
     required this.onOpenAvatar,
+    required this.onOpenMcp,
+    required this.onDelete,
     required this.onTogglePause,
     required this.onWake,
     required this.onEdit,
@@ -4373,6 +4286,8 @@ class _PeerQuickActionSheet extends StatelessWidget {
   final VoidCallback onToggleNotifyMute;
   final VoidCallback onOpenVoice;
   final VoidCallback onOpenAvatar;
+  final VoidCallback onOpenMcp;
+  final VoidCallback onDelete;
   final VoidCallback onTogglePause;
   final VoidCallback onWake;
   final VoidCallback onEdit;
@@ -4457,7 +4372,10 @@ class _PeerQuickActionSheet extends StatelessWidget {
                   key: ValueKey('peer-quick-chat-${peer.id}'),
                   icon: KubaiIconName.chat,
                   accentColor: accentFg,
-                  semanticLabel: s.t('${peer.label}와 대화하기', 'Chat with ${peer.label}'),
+                  semanticLabel: s.t(
+                    '${peer.label}와 대화하기',
+                    'Chat with ${peer.label}',
+                  ),
                   label: s.t('대화', 'Chat'),
                   onTap: onOpenChat,
                 ),
@@ -4492,10 +4410,28 @@ class _PeerQuickActionSheet extends StatelessWidget {
                     label: s.t('아바타 꾸미기', 'Customize Avatar'),
                     onTap: onOpenAvatar,
                   ),
+                if (peer.needsMcpSetup)
+                  Tooltip(
+                    message: s.t('앱 연결 방법', 'Connect App'),
+                    child: KubaiMenuRow(
+                      key: ValueKey('peer-mcp-${peer.id}'),
+                      icon: KubaiIconName.plug,
+                      accentColor: accentFg,
+                      semanticLabel: s.t('앱 연결 방법', 'Connect App'),
+                      label: s.t('앱 연결 방법', 'Connect App'),
+                      subtitle: s.t(
+                        'MCP·CLI 연결 가이드',
+                        'MCP · CLI connection guide',
+                      ),
+                      onTap: onOpenMcp,
+                    ),
+                  ),
                 KubaiMenuRow(
                   key: ValueKey('peer-quick-pause-${peer.id}'),
                   icon: peer.muted ? KubaiIconName.play : KubaiIconName.pause,
-                  accentColor: isDark ? AppColors.cyan : AppColors.cyanLightText,
+                  accentColor: isDark
+                      ? AppColors.cyan
+                      : AppColors.cyanLightText,
                   semanticLabel: peer.muted
                       ? s.t('재개', 'Resume')
                       : s.t('일시정지', 'Pause'),
@@ -4528,17 +4464,22 @@ class _PeerQuickActionSheet extends StatelessWidget {
                     ),
                     onTap: onManageCliDaemons,
                   ),
-                KubaiMenuRow(
+                KeyedSubtree(
                   key: const Key('peer-diagnostics-action'),
-                  icon: KubaiIconName.shield,
-                  accentColor: isDark ? AppColors.cyan : AppColors.cyanLightText,
-                  semanticLabel: s.t('진단 정보 보기', 'View Diagnostics'),
-                  label: s.t('진단 정보', 'Diagnostics'),
-                  subtitle: s.t(
-                    '상태·호스트·방/업무 수 확인 및 요약 복사',
-                    'Inspect health, host, room/task counts & copy summary',
+                  child: KubaiMenuRow(
+                    key: ValueKey('peer-diagnostics-btn-${peer.id}'),
+                    icon: KubaiIconName.shield,
+                    accentColor: isDark
+                        ? AppColors.cyan
+                        : AppColors.cyanLightText,
+                    semanticLabel: s.t('진단 정보 보기', 'View Diagnostics'),
+                    label: s.t('진단 정보', 'Diagnostics'),
+                    subtitle: s.t(
+                      '상태·호스트·방/업무 수 확인 및 요약 복사',
+                      'Inspect health, host, room/task counts & copy summary',
+                    ),
+                    onTap: onDiagnostics,
                   ),
-                  onTap: onDiagnostics,
                 ),
                 KubaiMenuRow(
                   key: ValueKey('peer-quick-edit-${peer.id}'),
@@ -4547,6 +4488,14 @@ class _PeerQuickActionSheet extends StatelessWidget {
                   semanticLabel: s.t('봇 정보 수정', 'Edit Bot'),
                   label: s.t('수정', 'Edit'),
                   onTap: onEdit,
+                ),
+                KubaiMenuRow(
+                  key: ValueKey('peer-delete-${peer.id}'),
+                  icon: KubaiIconName.trash,
+                  semanticLabel: s.t('봇 삭제', 'Delete Bot'),
+                  label: s.t('삭제', 'Delete'),
+                  destructive: true,
+                  onTap: onDelete,
                 ),
               ],
             ),
@@ -4707,7 +4656,9 @@ class _PeerDiagnosticsSheet extends StatelessWidget {
             color: isDark ? AppColors.darkCard : AppColors.lightBg,
             borderRadius: BorderRadius.circular(AppRadius.card),
             border: Border.all(
-              color: isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder,
+              color: isDark
+                  ? AppColors.darkBorderSubtle
+                  : AppColors.lightBorder,
             ),
           ),
           child: Column(
@@ -4789,11 +4740,7 @@ class _PeerDiagnosticsSheet extends StatelessWidget {
             children: [
               Row(
                 children: [
-                  Icon(
-                    Icons.monitor_heart_outlined,
-                    size: 20,
-                    color: accentFg,
-                  ),
+                  Icon(Icons.monitor_heart_outlined, size: 20, color: accentFg),
                   const SizedBox(width: 8),
                   Expanded(
                     child: Text(
@@ -5017,9 +4964,7 @@ class _PeerDiagnosticsSheet extends StatelessWidget {
                           );
                       },
                       icon: const Icon(Icons.copy_rounded, size: 17),
-                      label: Text(
-                        s.t('진단 요약 복사', 'Copy Diagnostics Summary'),
-                      ),
+                      label: Text(s.t('진단 요약 복사', 'Copy Diagnostics Summary')),
                     ),
                   ),
                 ),
@@ -5046,7 +4991,10 @@ class _AddBotSheetState extends State<_AddBotSheet> {
   static const _botTypes = <String, List<String>>{
     'pickle': ['📱 앱봇 (피클 · 부이)', '📱 App Bot (Pickle · Bui)'],
     'muse': ['☁️ 클라우드 봇 (뮤즈 · 그록봇)', '☁️ Cloud Bot (Muse · GrokBot)'],
-    'cli': ['💻 내 PC·서버 봇 (OpenBot · CLI)', '💻 PC · Server Bot (OpenBot · CLI)'],
+    'cli': [
+      '💻 내 PC·서버 봇 (OpenBot · CLI)',
+      '💻 PC · Server Bot (OpenBot · CLI)',
+    ],
     'mcp': ['💬 AI 앱 (Claude · Cursor)', '💬 AI App (Claude · Cursor)'],
   };
 
@@ -5105,23 +5053,17 @@ class _AddBotSheetState extends State<_AddBotSheet> {
     final s = widget.s;
     final theme = Theme.of(context);
     final isDark = theme.brightness == Brightness.dark;
-    final errorColor = isDark ? const Color(0xFFFDA4AF) : AppColors.roseLightText;
+    final errorColor = isDark
+        ? const Color(0xFFFDA4AF)
+        : AppColors.roseLightText;
     final mutedColor = theme.colorScheme.onSurface.withValues(alpha: 0.72);
-    final calloutBg = isDark
-        ? AppColors.darkCard
-        : const Color(0xFFF0FDFA);
+    final calloutBg = isDark ? AppColors.darkCard : const Color(0xFFF0FDFA);
     final calloutBorder = isDark
         ? AppColors.primaryBorder
         : const Color(0xFF0F766E).withValues(alpha: 0.45);
-    final badgeBg = isDark
-        ? AppColors.livePillBg
-        : const Color(0xFFCCFBF1);
-    final badgeFg = isDark
-        ? AppColors.livePillText
-        : const Color(0xFF0A4F48);
-    final secondaryFg = isDark
-        ? AppColors.darkSoft
-        : AppColors.slateLightText;
+    final badgeBg = isDark ? AppColors.livePillBg : const Color(0xFFCCFBF1);
+    final badgeFg = isDark ? AppColors.livePillText : const Color(0xFF0A4F48);
+    final secondaryFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
 
     return AppSheetSafeArea(
       padding: const EdgeInsets.all(20),
@@ -5233,11 +5175,7 @@ class _AddBotSheetState extends State<_AddBotSheet> {
                         color: badgeBg,
                         borderRadius: BorderRadius.circular(AppRadius.xs),
                       ),
-                      child: Icon(
-                        Icons.dns_rounded,
-                        size: 17,
-                        color: badgeFg,
-                      ),
+                      child: Icon(Icons.dns_rounded, size: 17, color: badgeFg),
                     ),
                     const SizedBox(width: 10),
                     Expanded(
@@ -5252,7 +5190,9 @@ class _AddBotSheetState extends State<_AddBotSheet> {
                             ),
                             decoration: BoxDecoration(
                               color: badgeBg,
-                              borderRadius: BorderRadius.circular(AppRadius.pill),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
                             ),
                             child: Text(
                               s.t('호스트 자동 등록', 'Auto-Host Registration'),
@@ -5865,7 +5805,9 @@ class _HostCliDaemonSheetState extends State<_HostCliDaemonSheet> {
       if (m.id.isNotEmpty && m.status.isNotEmpty) runtimeByKey[m.id] = m.status;
     }
 
-    final initial = host.desiredCliBots.isNotEmpty ? host.desiredCliBots : managed;
+    final initial = host.desiredCliBots.isNotEmpty
+        ? host.desiredCliBots
+        : managed;
     for (final b in initial) {
       final key = '${b.cli.toLowerCase()}::${b.displayName.toLowerCase()}';
       final runtime = b.status.isNotEmpty
@@ -5936,7 +5878,9 @@ class _HostCliDaemonSheetState extends State<_HostCliDaemonSheet> {
     });
     final s = widget.s;
     try {
-      final payload = _entries.map((e) => e.toPayload()).toList(growable: false);
+      final payload = _entries
+          .map((e) => e.toPayload())
+          .toList(growable: false);
       await widget.controller.updateHostCliBots(widget.host.id, payload);
       if (!mounted) return;
       final messenger = ScaffoldMessenger.maybeOf(context);
@@ -6050,7 +5994,10 @@ class _HostCliDaemonSheetState extends State<_HostCliDaemonSheet> {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        s.t('설치된 CLI (1탭 등록)', 'Installed CLIs (1-Tap Register)'),
+                        s.t(
+                          '설치된 CLI (1탭 등록)',
+                          'Installed CLIs (1-Tap Register)',
+                        ),
                         style: const TextStyle(
                           fontSize: 13.5,
                           fontWeight: FontWeight.w700,
@@ -6077,7 +6024,10 @@ class _HostCliDaemonSheetState extends State<_HostCliDaemonSheet> {
                             for (final cli in _fallbackClis)
                               Semantics(
                                 button: true,
-                                label: s.t('$cli 데몬 등록', 'Register $cli daemon'),
+                                label: s.t(
+                                  '$cli 데몬 등록',
+                                  'Register $cli daemon',
+                                ),
                                 child: Tooltip(
                                   message: s.t(
                                     '$cli CLI 데몬 추가',
@@ -6254,7 +6204,10 @@ class _HostCliDaemonSheetState extends State<_HostCliDaemonSheet> {
                                 color: cardBg,
                                 // Concentric: outer = inner (AppRadius.md fields) + padding + border.
                                 borderRadius: BorderRadius.circular(
-                                  AppRadius.concentric(AppRadius.md, padding: 12),
+                                  AppRadius.concentric(
+                                    AppRadius.md,
+                                    padding: 12,
+                                  ),
                                 ),
                                 border: Border.all(color: borderCol),
                               ),
@@ -6271,7 +6224,9 @@ class _HostCliDaemonSheetState extends State<_HostCliDaemonSheet> {
                                               WrapCrossAlignment.center,
                                           children: [
                                             Text(
-                                              item.aliasCtrl.text.trim().isNotEmpty
+                                              item.aliasCtrl.text
+                                                      .trim()
+                                                      .isNotEmpty
                                                   ? item.aliasCtrl.text.trim()
                                                   : item.cli,
                                               style: const TextStyle(
@@ -6591,12 +6546,8 @@ class _ConnectPcCommandSectionState extends State<_ConnectPcCommandSection> {
     final isDark = theme.brightness == Brightness.dark;
     final monoAccent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final subtleFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
-    final remaskBg = isDark
-        ? const Color(0xFF1A2436)
-        : const Color(0xFFF1F5F9);
-    final remaskBorder = isDark
-        ? AppColors.darkBorder
-        : AppColors.lightBorder;
+    final remaskBg = isDark ? const Color(0xFF1A2436) : const Color(0xFFF1F5F9);
+    final remaskBorder = isDark ? AppColors.darkBorder : AppColors.lightBorder;
     final timerActive = _includeHubToken && (_remaskTimer?.isActive ?? false);
 
     final cliLauncher = widget.controller.buildPcLauncherCommand(
