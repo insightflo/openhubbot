@@ -686,6 +686,217 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         self.assertIn(handler, self.html)
 
 
+class BoardFilterChipStabilityTests(unittest.TestCase):
+    """SSE ticks must not recreate stable filter chips or drop delegated clicks."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+
+    def test_render_sig_skip_guard_and_delegated_click_behavior(self) -> None:
+        render_fn = _extract_function(self.board_js, "renderBoard")
+        self.assertIn("syncBoardFilterChips(filtersEl, allTasks);", render_fn)
+        click_fn = _extract_function(self.board_js, "handleBoardFilterChipClick")
+        sync_fn = _extract_function(self.board_js, "syncBoardFilterChips")
+
+        harness = r'''
+class FakeTextNode {
+ constructor(text) {
+  this.nodeType = 3;
+  this.textContent = String(text == null ? '' : text);
+  this.parentNode = null;
+ }
+}
+class FakeElement {
+ constructor(tag) {
+  this.nodeType = 1;
+  this.tagName = String(tag || 'div').toUpperCase();
+  this.children = [];
+  this.parentNode = null;
+  this.dataset = {};
+  this.attributes = {};
+  this.listeners = {};
+  this.style = {};
+  this.className = '';
+  this.type = '';
+  this.textContent = '';
+  this.replaceChildrenCalls = 0;
+ }
+ append(...nodes) {
+  for (let node of nodes) {
+   if (typeof node === 'string') node = new FakeTextNode(node);
+   if (!node) continue;
+   node.parentNode = this;
+   this.children.push(node);
+  }
+ }
+ replaceChildren(...nodes) {
+  this.replaceChildrenCalls += 1;
+  for (const child of this.children) child.parentNode = null;
+  this.children = [];
+  this.append(...nodes);
+ }
+ setAttribute(name, value) { this.attributes[name] = String(value); }
+ getAttribute(name) {
+  return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null;
+ }
+ addEventListener(type, fn) {
+  if (!this.listeners[type]) this.listeners[type] = [];
+  this.listeners[type].push(fn);
+ }
+ dispatchEvent(event) {
+  if (!event.target) event.target = this;
+  let node = this;
+  while (node) {
+   event.currentTarget = node;
+   const listeners = (node.listeners && node.listeners[event.type]) || [];
+   for (const fn of listeners.slice()) fn.call(node, event);
+   node = node.parentNode;
+  }
+  return true;
+ }
+ click() { this.dispatchEvent({ type: 'click', target: this }); }
+ closest(selector) {
+  let node = this;
+  while (node) {
+   if (node.nodeType === 1 && selector === '.board-chip' && String(node.className || '').split(/\s+/).includes('board-chip')) return node;
+   node = node.parentNode;
+  }
+  return null;
+ }
+ querySelectorAll(selector) {
+  const out = [];
+  const walk = node => {
+   for (const child of node.children) {
+    if (child.nodeType !== 1) continue;
+    if (selector === '.board-chip' && String(child.className || '').split(/\s+/).includes('board-chip')) out.push(child);
+    walk(child);
+   }
+  };
+  walk(this);
+  return out;
+ }
+}
+const document = {
+ createElement(tag) { return new FakeElement(tag); },
+ createTextNode(value) { return new FakeTextNode(value); },
+};
+function el(tag, className, content) {
+ const node = document.createElement(tag);
+ if (className) node.className = className;
+ if (content != null) node.textContent = String(content);
+ return node;
+}
+function t(ko, en) { return lang === 'en' ? en : ko; }
+function botPeers() { return bots; }
+function peerLabel(bot) { return String((bot && (bot.alias || bot.id)) || ''); }
+function colorForEndpoint() { return '#58a6ff'; }
+function writeWorkspaceRouteHash(surface) { routeCalls.push(surface); }
+let lang = 'ko';
+let boardHighOnly = false;
+let boardUnassignedOnly = false;
+let boardHideDone = false;
+let boardAssigneeFilter = '';
+const routeCalls = [];
+let renderCalls = 0;
+const tasks = [
+ { id: 1, status: 'in_progress', priority: 'high', assignees: ['bot-a'] },
+ { id: 2, status: 'queued', priority: 'normal', assignees: [] },
+ { id: 3, status: 'done', priority: 'high', assignees: [] },
+];
+const bots = [
+ { id: 'bot-a', alias: 'Alpha' },
+ { id: 'bot-b', alias: 'Beta' },
+];
+const filtersEl = document.createElement('div');
+function renderBoard() {
+ renderCalls += 1;
+ syncBoardFilterChips(filtersEl, tasks);
+}
+'''
+        harness += click_fn + "\n" + sync_fn + r'''
+function chips() { return filtersEl.querySelectorAll('.board-chip'); }
+function quickChip(key) { return chips().find(btn => btn.dataset.quickFilter === key) || null; }
+function assigneeChip(id) { return chips().find(btn => btn.dataset.assigneeId === id) || null; }
+function delegatedListenerCount() { return (filtersEl.listeners.click || []).length; }
+syncBoardFilterChips(filtersEl, tasks);
+const firstHigh = quickChip('high');
+const firstSig = filtersEl.dataset.renderSig;
+const firstChildCount = filtersEl.children.length;
+syncBoardFilterChips(filtersEl, tasks);
+const stable = {
+ sameNode: quickChip('high') === firstHigh,
+ replaceCalls: filtersEl.replaceChildrenCalls,
+ sigUnchanged: filtersEl.dataset.renderSig === firstSig,
+ delegatedListeners: delegatedListenerCount(),
+ childCount: firstChildCount,
+ quickButtonListeners: Object.keys(firstHigh.listeners).length,
+};
+firstHigh.click();
+const afterHigh = {
+ active: boardHighOnly,
+ renderCalls,
+ routeCalls: routeCalls.length,
+ replaceCalls: filtersEl.replaceChildrenCalls,
+ delegatedListeners: delegatedListenerCount(),
+};
+quickChip('unassigned').click();
+const afterUnassigned = {
+ active: boardUnassignedOnly,
+ assignee: boardAssigneeFilter,
+ renderCalls,
+ replaceCalls: filtersEl.replaceChildrenCalls,
+};
+const botChip = assigneeChip('bot-a');
+const colorDot = botChip.children.find(child => child.tagName === 'I') || botChip;
+colorDot.click();
+const afterBot = {
+ assignee: boardAssigneeFilter,
+ unassigned: boardUnassignedOnly,
+ renderCalls,
+ delegatedListeners: delegatedListenerCount(),
+};
+assigneeChip('').click();
+const afterAll = {
+ assignee: boardAssigneeFilter,
+ renderCalls,
+};
+tasks.push({ id: 4, status: 'queued', priority: 'high', assignees: ['bot-b'] });
+const beforeCountUpdate = filtersEl.replaceChildrenCalls;
+syncBoardFilterChips(filtersEl, tasks);
+const countUpdate = {
+ rebuilt: filtersEl.replaceChildrenCalls === beforeCountUpdate + 1,
+ delegatedListeners: delegatedListenerCount(),
+ renderSigChanged: filtersEl.dataset.renderSig !== firstSig,
+};
+quickChip('hide_done').click();
+const afterHideDone = {
+ active: boardHideDone,
+ renderCalls,
+ delegatedListeners: delegatedListenerCount(),
+};
+console.log(JSON.stringify({ stable, afterHigh, afterUnassigned, afterBot, afterAll, countUpdate, afterHideDone }));
+'''
+        result = _run_node_json(harness)
+
+        self.assertEqual(result["stable"]["replaceCalls"], 1)
+        self.assertTrue(result["stable"]["sameNode"])
+        self.assertTrue(result["stable"]["sigUnchanged"])
+        self.assertEqual(result["stable"]["delegatedListeners"], 1)
+        self.assertEqual(result["stable"]["childCount"], 7)
+        self.assertEqual(result["stable"]["quickButtonListeners"], 0)
+
+        self.assertEqual(
+            result["afterHigh"],
+            {"active": True, "renderCalls": 1, "routeCalls": 1, "replaceCalls": 2, "delegatedListeners": 1},
+        )
+        self.assertEqual(result["afterUnassigned"], {"active": True, "assignee": "", "renderCalls": 2, "replaceCalls": 3})
+        self.assertEqual(result["afterBot"], {"assignee": "bot-a", "unassigned": False, "renderCalls": 3, "delegatedListeners": 1})
+        self.assertEqual(result["afterAll"], {"assignee": "", "renderCalls": 4})
+        self.assertEqual(result["countUpdate"], {"rebuilt": True, "delegatedListeners": 1, "renderSigChanged": True})
+        self.assertEqual(result["afterHideDone"], {"active": True, "renderCalls": 5, "delegatedListeners": 1})
+
+
 class ComposerTargetBarPopoverTests(unittest.TestCase):
     """Inline quick-input tools in the composer target bar and the DOM-safe
     representative-1 recipient + overflow popover contract."""

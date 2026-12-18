@@ -29025,6 +29025,88 @@ function setBoardMode(open, pushUrl = true) {
 function renderBoardIfOpen() {
  if (boardOpen) renderBoard();
 }
+function handleBoardFilterChipClick(event) {
+ const rawTarget = event && event.target;
+ const start = rawTarget && rawTarget.nodeType === 1 ? rawTarget : rawTarget && rawTarget.parentNode;
+ const btn = start && typeof start.closest === 'function' ? start.closest('.board-chip') : null;
+ if (!btn || !btn.dataset) return;
+ const quick = btn.dataset.quickFilter || '';
+ let handled = true;
+ if (quick === 'high') {
+  boardHighOnly = !boardHighOnly;
+ } else if (quick === 'unassigned') {
+  boardUnassignedOnly = !boardUnassignedOnly;
+  if (boardUnassignedOnly) boardAssigneeFilter = '';
+ } else if (quick === 'hide_done') {
+  boardHideDone = !boardHideDone;
+ } else if (Object.prototype.hasOwnProperty.call(btn.dataset, 'assigneeId')) {
+  boardAssigneeFilter = btn.dataset.assigneeId || '';
+  boardUnassignedOnly = false;
+ } else {
+  handled = false;
+ }
+ if (!handled) return;
+ if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board');
+ renderBoard();
+}
+function syncBoardFilterChips(filtersEl, allTasks) {
+ if (!filtersEl) return;
+ if (!filtersEl.dataset.delegatedBound) {
+  filtersEl.dataset.delegatedBound = '1';
+  filtersEl.addEventListener('click', handleBoardFilterChipClick);
+ }
+ const bots = botPeers();
+ const activeCountByBot = new Map();
+ let highCnt = 0, unassignedCnt = 0;
+ for (const tk of allTasks) {
+  const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
+  if (tk.status !== 'done') {
+   for (const aid of assignees) activeCountByBot.set(aid, (activeCountByBot.get(aid) || 0) + 1);
+   if (tk.priority === 'high') highCnt += 1;
+   if (!assignees.length) unassignedCnt += 1;
+  }
+ }
+ const openTotal = allTasks.filter(x => x.status !== 'done').length;
+ const filtersSig = JSON.stringify([
+  typeof lang !== 'undefined' ? lang : '',
+  boardHighOnly,
+  boardUnassignedOnly,
+  boardHideDone,
+  boardAssigneeFilter,
+  highCnt,
+  unassignedCnt,
+  openTotal,
+  bots.map(b => b.id + ':' + peerLabel(b) + ':' + (activeCountByBot.get(b.id) || 0)),
+ ]);
+ if (filtersEl.dataset.renderSig === filtersSig) return;
+ filtersEl.dataset.renderSig = filtersSig;
+ filtersEl.replaceChildren();
+ const addQuickChip = (key, label, active, cnt) => {
+  const b = el('button', 'board-chip');
+  b.type = 'button';
+  b.dataset.quickFilter = key;
+  b.setAttribute('aria-pressed', String(Boolean(active)));
+  b.append(document.createTextNode(label + (cnt != null && cnt > 0 ? ' · ' + cnt : '')));
+  filtersEl.append(b);
+ };
+ addQuickChip('high', t('🔥 긴급', '🔥 High'), boardHighOnly, highCnt);
+ addQuickChip('unassigned', t('👤 미배정', '👤 Unassigned'), boardUnassignedOnly, unassignedCnt);
+ addQuickChip('hide_done', t('🙈 완료 숨김', '🙈 Hide Done'), boardHideDone, null);
+ filtersEl.append(el('span', 'board-filter-sep'));
+ const addChip = (id, label, color, cnt) => {
+  const b = el('button','board-chip');
+  b.type = 'button';
+  b.dataset.assigneeId = id;
+  b.setAttribute('aria-pressed', String(boardAssigneeFilter === id && !boardUnassignedOnly));
+  if (color) { const d = el('i'); d.style.background = color; b.append(d); }
+  b.append(document.createTextNode(label + (cnt > 0 ? ' · ' + cnt : '')));
+  filtersEl.append(b);
+ };
+ addChip('', t('전체','All'), '', openTotal);
+ for (const bot of bots) {
+  addChip(bot.id, peerLabel(bot), colorForEndpoint(bot.id), activeCountByBot.get(bot.id) || 0);
+ }
+}
 function renderBoard() {
  const focusedFollowup = document.activeElement && document.activeElement.matches && document.activeElement.matches('.task-followup-form input')
   ? { taskId: openFollowupTaskId, val: document.activeElement.value }
@@ -29042,51 +29124,7 @@ function renderBoard() {
 
  // Quick filters + Assignee filter chips
  const filtersEl = $('boardFilters');
- if (filtersEl) {
-  filtersEl.replaceChildren();
-  const bots = botPeers();
-  const activeCountByBot = new Map();
-  let highCnt = 0, unassignedCnt = 0;
-  for (const tk of allTasks) {
-   const assignees = Array.isArray(tk.assignees) ? tk.assignees.filter(Boolean) : [];
-   if (tk.status !== 'done') {
-    for (const aid of assignees) activeCountByBot.set(aid, (activeCountByBot.get(aid) || 0) + 1);
-    if (tk.priority === 'high') highCnt += 1;
-    if (!assignees.length) unassignedCnt += 1;
-   }
-  }
-  const addQuickChip = (key, label, active, cnt, onClick) => {
-   const b = el('button', 'board-chip');
-   b.type = 'button';
-   b.dataset.quickFilter = key;
-   b.setAttribute('aria-pressed', String(Boolean(active)));
-   b.append(document.createTextNode(label + (cnt != null && cnt > 0 ? ' · ' + cnt : '')));
-   b.addEventListener('click', onClick);
-   filtersEl.append(b);
-  };
-  addQuickChip('high', t('🔥 긴급', '🔥 High'), boardHighOnly, highCnt, () => { boardHighOnly = !boardHighOnly; writeWorkspaceRouteHash('board'); renderBoard(); });
-  addQuickChip('unassigned', t('👤 미배정', '👤 Unassigned'), boardUnassignedOnly, unassignedCnt, () => {
-   boardUnassignedOnly = !boardUnassignedOnly;
-   if (boardUnassignedOnly) boardAssigneeFilter = '';
-   if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board');   renderBoard();
-  });
-  addQuickChip('hide_done', t('🙈 완료 숨김', '🙈 Hide Done'), boardHideDone, null, () => { boardHideDone = !boardHideDone; writeWorkspaceRouteHash('board'); renderBoard(); });
-  filtersEl.append(el('span', 'board-filter-sep'));
-  const addChip = (id, label, color, cnt) => {
-   const b = el('button','board-chip');
-   b.type = 'button';
-   b.setAttribute('aria-pressed', String(boardAssigneeFilter === id && !boardUnassignedOnly));
-   if (color) { const d = el('i'); d.style.background = color; b.append(d); }
-   b.append(document.createTextNode(label + (cnt > 0 ? ' · ' + cnt : '')));
-   b.addEventListener('click',() => { boardAssigneeFilter = id; boardUnassignedOnly = false; writeWorkspaceRouteHash('board'); renderBoard(); });
-   filtersEl.append(b);
-  };
-  const openTotal = allTasks.filter(x => x.status !== 'done').length;
-  addChip('', t('전체','All'), '', openTotal);
-  for (const bot of bots) {
-   addChip(bot.id, peerLabel(bot), colorForEndpoint(bot.id), activeCountByBot.get(bot.id) || 0);
-  }
- }
+ syncBoardFilterChips(filtersEl, allTasks);
 
  const baseVisible = filterBoardTasksWithStatus(allTasks, {
   assigneeFilter: boardAssigneeFilter,
