@@ -673,6 +673,15 @@ class BoardScheduleTabUnificationTests(unittest.TestCase):
         self.assertIn('id="toggleInstruments"', self.markup)
         self.assertIn(".kt-react-row{display:none!important}", self.css)
 
+    def test_board_view_switcher_is_inside_left_header_group(self) -> None:
+        left_start = self.markup.index('<div class="board-head-left">')
+        right_start = self.markup.index('<div class="board-head-right">', left_start)
+        left_block = self.markup[left_start:right_start]
+        self.assertIn('id="boardViewSwitcher"', left_block)
+        self.assertLess(left_block.index('id="boardSummary"'), left_block.index('id="boardViewSwitcher"'))
+        right_end = self.markup.index('</header>', right_start)
+        self.assertNotIn('id="boardViewSwitcher"', self.markup[right_start:right_end])
+
     def test_board_switcher_third_tab_is_schedule_label_with_timeline_identity(self) -> None:
         button_line = next((line for line in self.markup.splitlines() if 'id="boardViewTimeline"' in line), '')
         self.assertIn('id="boardViewTimeline"', button_line)
