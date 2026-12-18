@@ -171,6 +171,41 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         close_classes = set(self.dialog_attrs["ktmClose"].get("class", "").split())
         self.assertIn("ktm-close-btn", close_classes)
 
+    def test_hubbot_settings_button_is_compact_title_row_gear(self) -> None:
+        attrs = self.dialog_attrs["ktmHubBotSettingsBtn"]
+        self.assertIn("ktm-hubbot-settings-btn", attrs.get("class", "").split())
+        self.assertIn("hidden", attrs)
+        self.assertEqual(attrs.get("aria-label"), "허브봇 AI 두뇌 설정")
+        self.assertEqual(attrs.get("aria-haspopup"), "dialog")
+        self.assertEqual(attrs.get("aria-controls"), "hubbotSettingsDialog")
+        self.assertEqual(attrs.get("title"), "AI 두뇌 · 구독 인증 · API 키 설정")
+
+        title_start = self.html.index('<div class="ktm-title-row">')
+        acts_start = self.html.index('<div class="ktm-head-acts">', title_start)
+        title_block = self.html[title_start:acts_start]
+        acts_end = self.html.index('</header>', acts_start)
+        acts_block = self.html[acts_start:acts_end]
+        self.assertNotIn('id="ktmHubBotSettingsBtn"', acts_block)
+        self.assertRegex(
+            title_block,
+            r'<h3 id="ktmRoomTitle" class="ktm-head-title">전체 대화방</h3>\s*<button type="button" id="ktmHubBotSettingsBtn"',
+        )
+
+        btn_start = title_block.index('<button type="button" id="ktmHubBotSettingsBtn"')
+        btn_end = title_block.index('</button>', btn_start)
+        btn_html = title_block[btn_start:btn_end]
+        inner = btn_html[btn_html.index('>') + 1 :]
+        self.assertIn('<svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24"', inner)
+        self.assertIn('ktm-ico-gear', inner)
+        self.assertNotIn('kub-lbl', inner)
+        self.assertNotIn('ktm-btn-lbl', inner)
+        self.assertNotIn('AI 두뇌 설정', re.sub(r'<[^>]+>', '', inner))
+
+        self.assertIn('.ktm-title-row .ktm-hubbot-settings-btn{', self.css)
+        self.assertIn('min-width:24px;min-height:24px', self.css)
+        hover_media = re.search(r'@media \(hover: hover\)\{[\s\S]*?\.ktm-title-row \.ktm-hubbot-settings-btn:hover', self.css)
+        self.assertIsNotNone(hover_media)
+
     def test_existing_literal_css_preserved_hover_guard_and_script_security(self) -> None:
         # Original desktop CSS lines remain untouched
         self.assertIn(".ktm-head{display:flex;align-items:flex-end;justify-content:space-between;gap:10px;padding:10px 16px 0;", self.css)

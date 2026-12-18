@@ -3716,6 +3716,13 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .bot-avatar-img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 .bot-av--concept-a{padding:0}
 .bot-av--concept-a .bot-av-inner{padding:0}
+
+.ktm-title-row .ktm-hubbot-settings-btn{display:inline-flex;align-items:center;justify-content:center;min-width:24px;min-height:24px;padding:2px;line-height:1;border:1px solid transparent;border-radius:7px;background:var(--kt-head-btn-bg);color:var(--kt-head-text);flex-shrink:0}
+.ktm-title-row .ktm-hubbot-settings-btn .ktm-ico{width:15px;height:15px;flex-shrink:0;display:block;pointer-events:none}
+.ktm-title-row .ktm-hubbot-settings-btn:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+@media (hover: hover){
+ .ktm-title-row .ktm-hubbot-settings-btn:hover{background:var(--kt-head-btn-hover);border-color:transparent;color:var(--kt-head-text)}
+}
 </style>
 </head>
 <body>
@@ -5189,6 +5196,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <div class="ktm-title-row">
      <button type="button" id="ktmRoomAvatarBtn" class="ktm-head-av-btn" hidden aria-label="봇 아바타 변경" aria-haspopup="dialog" aria-controls="botAvatarDialog" title="클릭해 봇 아바타 변경"></button>
      <h3 id="ktmRoomTitle" class="ktm-head-title">전체 대화방</h3>
+     <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><circle class="ktm-ico-duo" cx="12" cy="12" r="3.5" fill="currentColor" fill-opacity="0.14"/><path d="M12 3v2.4M12 18.6V21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M3 12h2.4M18.6 12H21M5.6 18.4l1.7-1.7M16.7 7.3l1.7-1.7"/></g></svg></button>
      <span id="ktmBotRelayBadge" class="ktm-bot-relay-badge" hidden>봇 단톡</span>
      <button type="button" id="ktmObjectJumpBtn" class="ktm-object-pill-btn" hidden aria-label="객체로 돌아가기" title="객체로 돌아가기"><span class="ktm-btn-lbl">객체</span></button>
      <span id="ktmHeadOnlineBadge" class="ktm-head-online" aria-label="온라인"><span class="ktm-head-online-dot" aria-hidden="true"></span><span class="ktm-head-online-lbl">Online</span></span>
@@ -5226,7 +5234,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <button type="button" id="ktmSoundBtn" class="ktm-sound-btn ktm-icon-tab" aria-pressed="false" aria-label="알림음 켜기" title="새 메시지·승인 알림음 켜기/끄기"><svg class="ktm-ico ktm-ico-on" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" hidden><g class="ktm-ico-bell"><path class="ktm-ico-duo" d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" fill="currentColor" fill-opacity="0.14"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></g></svg><svg class="ktm-ico ktm-ico-off" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-bell"><path class="ktm-ico-duo" d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5" fill="currentColor" fill-opacity="0.14"/><path d="M17 17H3s3-2 3-9a4.67 4.67 0 0 1 .3-1.7"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></g><path d="m2 2 20 20"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmRoomSearchToggle" class="ktm-search-btn ktm-icon-tab" aria-label="대화방 내 검색" aria-expanded="false" aria-controls="ktmRoomSearchBar" title="대화방 내 검색 (Ctrl+F / ⌘F)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-search"><circle class="ktm-ico-duo" cx="11" cy="11" r="7" fill="currentColor" fill-opacity="0.14"/><path d="m21 21-4.3-4.3"/></g></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="chatQuickToolsBellBtn" class="cqt-bell-btn ktm-icon-tab" aria-label="알림 및 빠른 도구" aria-haspopup="dialog" aria-expanded="false" aria-controls="chatQuickToolsPopover" title="알림 및 빠른 도구"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-bell"><path class="ktm-ico-duo" d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9" fill="currentColor" fill-opacity="0.14"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></g></svg><span class="cqt-bell-dot" aria-hidden="true"></span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
-    <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="4.5" y="7.5" width="15" height="11.5" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="M12 4v3.5M9.5 12.5v1.2M14.5 12.5v1.2M9.5 16h5"/></svg><span class="ktm-btn-lbl kub-lbl">AI 두뇌 설정</span><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmVoiceReviewBtn" class="ktm-icon-tab" aria-label="음성 근거 제안 검토" aria-haspopup="dialog" aria-controls="voiceReviewDrawer" title="음성 통화 근거와 작업 제안 검토"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M12 3v10m0 0a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v4a3 3 0 0 0 3 3Z" fill="currentColor" fill-opacity="0.14"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/><path d="m8 21 8-3"/></svg><span class="ktm-btn-lbl">음성 제안</span></button>
     <button type="button" id="ktmGoalToolbarBtn" class="ktm-goal-btn ktm-icon-tab" aria-label="대화방 목표 설정" aria-expanded="false" aria-controls="ktmGoalBar" title="대화방 목표 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="9" fill="currentColor" fill-opacity="0.14" stroke="none"/><circle cx="12" cy="12" r="4.5"/><circle cx="12" cy="12" r="0.5" fill="currentColor" stroke="none"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
     <button type="button" id="ktmToolbarEditBtn" class="ktm-toolbar-edit-btn ktm-icon-tab" aria-label="대화창 도구 편집" aria-expanded="false" aria-controls="ktmToolbarEditPopover" title="도구 편집"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M4 7h9.3M17.7 7H20M4 17h2.3M10.7 17H20" fill="currentColor" fill-opacity="0.14"/><circle cx="15.5" cy="7" r="2.3"/><circle cx="8.5" cy="17" r="2.3"/><path d="M15.5 9.3V12M8.5 14.7V12"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-l" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M10 0V10H0V9.5H.5A9 9 0 0 0 9.5.5V0Z"/><path class="ktm-fillet-stroke" d="M0 9.5H.5A9 9 0 0 0 9.5.5V0"/></svg><svg class="ktm-tab-fillet ktm-tab-fillet-r" aria-hidden="true" viewBox="0 0 10 10"><path class="ktm-fillet-fill" d="M0 0V10H10V9.5H9.5A9 9 0 0 1 .5.5V0Z"/><path class="ktm-fillet-stroke" d="M10 9.5H9.5A9 9 0 0 1 .5.5V0"/></svg></button>
@@ -21292,6 +21299,9 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
   }
  }
  if (typeof applyHubBotHeaderVisibility === 'function') applyHubBotHeaderVisibility(readHubBotRoom ? readHubBotSnapshot() : null);
+ ktmApplyToolbarVisibility();
+ const toolbarEditPop = $('ktmToolbarEditPopover');
+ if (toolbarEditPop && !toolbarEditPop.hidden) renderKtmToolbarEditList();
 }
 function renderMessengerRoomBanners(cfg, directPeer, isDirectWebSvc) {
  const mutedBanner = $('ktmMutedBanner');
@@ -22642,6 +22652,8 @@ function renderKtmToolbarEditList() {
  if (!list) return;
  list.replaceChildren();
  for (const it of KTM_TOOLBAR_ITEMS) {
+  const btn = $(it.id);
+  if (!btn || btn.hidden) continue;
   const row = el('label', 'ktm-toolbar-edit-row');
   const cb = el('input');
   cb.type = 'checkbox';
@@ -22651,6 +22663,7 @@ function renderKtmToolbarEditList() {
    ktmVisibleTools[it.id] = cb.checked;
    ktmSaveVisibleTools();
    ktmApplyToolbarVisibility();
+   if (cb.checked && typeof btn.scrollIntoView === 'function') btn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
   });
   const name = el('span', 'ktm-toolbar-edit-name', t(it.labelKo, it.labelEn));
   const nameEn = el('span', 'ktm-toolbar-edit-name-en', it.labelEn);
@@ -37671,10 +37684,9 @@ function applyHubBotHeaderVisibility(hb) {
  const btn = $('ktmHubBotSettingsBtn');
  if (!btn) return;
  btn.hidden = !hb;
- const title = hb ? t('허브봇 AI 두뇌 · 구독 인증 · API 키 설정','HubBot AI brain · subscription & API key settings') : t('허브봇 AI 두뇌 설정','HubBot AI brain settings');
- btn.setAttribute('aria-label', title);
- btn.title = title;
- setKubBtnLabel(btn, t('AI 두뇌 설정','AI Brain Settings'));
+ const label = t('AI 두뇌 설정', 'AI Brain Settings');
+ btn.setAttribute('aria-label', label);
+ btn.title = label;
 }
 function hubBotPeer(hb) {
  if (!hb) return null;

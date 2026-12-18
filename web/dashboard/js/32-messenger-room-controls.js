@@ -1069,6 +1069,9 @@ function syncMessengerHeaderActions(cfg, directPeer, isHistory, isPeerPair) {
   }
  }
  if (typeof applyHubBotHeaderVisibility === 'function') applyHubBotHeaderVisibility(readHubBotRoom ? readHubBotSnapshot() : null);
+ ktmApplyToolbarVisibility();
+ const toolbarEditPop = $('ktmToolbarEditPopover');
+ if (toolbarEditPop && !toolbarEditPop.hidden) renderKtmToolbarEditList();
 }
 function renderMessengerRoomBanners(cfg, directPeer, isDirectWebSvc) {
  const mutedBanner = $('ktmMutedBanner');
@@ -2419,6 +2422,8 @@ function renderKtmToolbarEditList() {
  if (!list) return;
  list.replaceChildren();
  for (const it of KTM_TOOLBAR_ITEMS) {
+  const btn = $(it.id);
+  if (!btn || btn.hidden) continue;
   const row = el('label', 'ktm-toolbar-edit-row');
   const cb = el('input');
   cb.type = 'checkbox';
@@ -2428,6 +2433,7 @@ function renderKtmToolbarEditList() {
    ktmVisibleTools[it.id] = cb.checked;
    ktmSaveVisibleTools();
    ktmApplyToolbarVisibility();
+   if (cb.checked && typeof btn.scrollIntoView === 'function') btn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });
   });
   const name = el('span', 'ktm-toolbar-edit-name', t(it.labelKo, it.labelEn));
   const nameEn = el('span', 'ktm-toolbar-edit-name-en', it.labelEn);
