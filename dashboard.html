@@ -298,7 +298,7 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .kt-typing-host{display:grid;gap:6px}
 .kt-typing-host:empty{display:none}
 .kt-typing-row{animation:ktTypingIn .18s ease-out}
-.kt-typing-bubble{cursor:default!important;display:inline-flex;align-items:center;gap:9px;padding:9px 13px;min-height:36px;max-width:340px}
+.kt-typing-bubble{cursor:default!important;display:inline-flex;align-items:center;gap:9px;padding:9px 13px;min-height:36px;max-width:min(420px,82vw)}
 .kt-typing-bubble:hover{filter:none!important}
 .kt-typing-bubble:active{transform:none!important}
 .kt-typing-dots{display:inline-flex;align-items:center;gap:4px;height:14px;flex-shrink:0}
@@ -309,7 +309,7 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .kt-typing-row.queued .kt-typing-dots i,.ktm-room-prev.typing.queued .kt-typing-dots i{background:var(--teal)}
 .ktm-room-prev.typing .kt-typing-dots{gap:2.5px;height:10px}
 .ktm-room-prev.typing .kt-typing-dots i{width:4px;height:4px}
-.kt-typing-label{font-size:11.5px;line-height:1.35;color:var(--kt-sender-text);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:240px}
+.kt-typing-label{font-size:11.5px;line-height:1.35;color:var(--kt-sender-text);font-weight:500;white-space:normal;overflow-wrap:anywhere;max-width:340px;min-width:0}
 .kt-typing-elapsed{font:9.5px ui-monospace,SFMono-Regular,monospace;color:var(--kt-time-text);white-space:nowrap;flex-shrink:0}
 @keyframes ktTypingBounce{0%,65%,100%{transform:translateY(0);opacity:.45}32%{transform:translateY(-2.5px);opacity:.95}}
 @keyframes ktTypingIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}}
@@ -3744,6 +3744,10 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 }
 .ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
 #ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
+.kt-row.kt-opt-row .kt-col{flex:1 1 auto}
+.kt-row.kt-opt-row .kt-bubble-wrap{width:100%}
+.kt-typing-row .kt-col{flex:1 1 auto}
+.kt-typing-row .kt-bubble-wrap{width:100%}
 .kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}
 </style>
 </head>
@@ -21578,6 +21582,28 @@ function toggleKtmMembersPopover() {
  pop.hidden = false;
  if (repBtn) repBtn.setAttribute('aria-expanded', 'true');
 }
+function filterVisibleOptimisticEntries(optimisticList, timeline, nowMs = Date.now()) {
+ const rows = Array.isArray(optimisticList) ? optimisticList : [];
+ const items = Array.isArray(timeline) ? timeline : [];
+ if (!rows.length) return [];
+ const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+ return rows.filter(opt => {
+  if (!opt || opt.status === 'failed') return true;
+  const optText = text(opt.text).trim();
+  if (!optText) return true;
+  const parsedOptStamp = Date.parse(opt.createdAt || '');
+  const optStamp = Number.isFinite(parsedOptStamp) ? parsedOptStamp : now;
+  return !items.some(item => {
+   if (!item) return false;
+   const outgoing = item.fromMe === true || (typeof isMeSender === 'function' && isMeSender(item.fromId));
+   if (!outgoing || text(item.text).trim() !== optText) return false;
+   let stamp = Number(item.stamp);
+   if (!Number.isFinite(stamp) || stamp <= 0) stamp = Date.parse(item.sent_at || '');
+   if (!Number.isFinite(stamp) || stamp <= 0) return false;
+   return Math.abs(stamp - optStamp) <= 60000;
+  });
+ });
+}
 function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  const cfg = roomConfig(activeRoomId), log = $('ktmLog'), chips = $('ktmChips');
  const hbRoom = isHubBotRoom(cfg.id) ? hubBotSnapshot() : null;
@@ -21715,7 +21741,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  lastRenderedRoomCfg = cfg;
  const isAutoReadBaselineInit = ensureAutoReadBaseline(cfg, timeline);
  const typingPeers = isHistory ? [] : roomTypingPeers(cfg, raw);
- const pendingOptimistic = isHistory ? [] : optimisticListForRoom(optimisticMessages, cfg.id);
+ const pendingOptimistic = isHistory ? [] : filterVisibleOptimisticEntries(optimisticListForRoom(optimisticMessages, cfg.id), timeline);
  renderMessengerTypingBar(cfg, raw);
  renderMessengerQueueBar(cfg, raw);
  renderKtmApprovalBanner();
@@ -21733,10 +21759,10 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   typeof threadIndex !== 'undefined' && threadIndex && threadIndex.sig ? threadIndex.sig : '',
   canUseTts() ? 'tts' : 'notts',
   histTopState,
-  !timeline.length && !typingPeers.length && !(typeof optimisticListForRoom === 'function' && typeof optimisticMessages !== 'undefined' && optimisticListForRoom(optimisticMessages, cfg.id).length) ? 'empty' : 'has',
+  !timeline.length && !typingPeers.length && !pendingOptimistic.length ? 'empty' : 'has',
   typeof roomUnreadDividerId !== 'undefined' ? text(roomUnreadDividerId[cfg.id]) : '',
   typeof ktmRoomSearchState !== 'undefined' && ktmRoomSearchState.open ? (text(ktmRoomSearchState.query) + ':' + text(ktmRoomSearchState.index)) : '',
-  typeof optimisticSigForRoom === 'function' && typeof optimisticMessages !== 'undefined' ? optimisticSigForRoom(optimisticMessages, cfg.id) : '',
+  typeof optimisticSigForRoom === 'function' ? optimisticSigForRoom({[cfg.id]: pendingOptimistic}, cfg.id) : '',
   (displayed?.approvals || []).map(a => a.id + ':' + a.status + ':' + a.relay_message_id + ':' + text(a.decision_note)).join(','),
   typeof peers === 'function' ? peers().map(p => p.id + ':' + text(p.avatar_character) + ':' + text(p.avatar_shape) + ':' + text(p.avatar_color)).join(',') : '',
   ...timeline.map(it => text(it.id) + ':' + (it.ids ? it.ids.join(',') : '') + ':' + it.undelivered + ':' + text(it.unanswered_cleared_at || '') + ':' + (it.recipients || []).map(r => text(r.replied_at || '') + '/' + text(r.unanswered_cleared_at || '')).join(',') + ':' + unansweredMinutesForMsg(it) + ':' + (typeof threadIndex !== 'undefined' && threadIndex ? (threadIndex.getCount(it) + ':' + threadIndex.getLatestReplyId(it)) : '')),
@@ -22204,7 +22230,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   }
   for (const opt of pendingOptimistic) {
    const isFailed = opt.status === 'failed';
-   const optRow = el('div', 'kt-row right first ' + (isFailed ? 'failed' : 'pending'));
+   const optRow = el('div', 'kt-row right first kt-opt-row ' + (isFailed ? 'failed' : 'pending'));
    optRow.dataset.clientId = opt.clientId;
    const col = el('div', 'kt-col');
    const wrap = el('div', 'kt-bubble-wrap');

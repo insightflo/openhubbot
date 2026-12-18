@@ -1477,3 +1477,72 @@ class HubBotConceptAAvatarTests(unittest.TestCase):
         # The static avatar route allowlist must serve hubbot-a.png unauthenticated.
         self.assertIn('"hubbot-a"', broker)
         self.assertIn("/assets/bot-avatars/", broker)
+
+
+class ChatSendSmoothRegressionTests(unittest.TestCase):
+    """Optimistic SSE dedupe and chat bubble width regression contracts."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js32 = MESSENGER_ROOM_CONTROLS_JS_PATH.read_text(encoding="utf-8")
+        cls.base_css = (ROOT / "web" / "dashboard" / "styles" / "00-tokens-base.css").read_text(encoding="utf-8")
+        cls.hybrid_css_source = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+
+    def test_filter_visible_optimistic_entries_dedupes_sse_echo(self) -> None:
+        helper = _extract_function(self.js32, "filterVisibleOptimisticEntries")
+        js_body = r'''
+function text(v) { return String(v == null ? '' : v); }
+function isMeSender(id) { return id === 'me-human' || id === 'dashboard'; }
+''' + helper + r'''
+const now = Date.parse('2026-12-18T14:31:00.000Z');
+const entries = [
+ {clientId:'dup', status:'sending', text:'  상태 정리해줘  ', createdAt:'2026-12-18T14:30:59.000Z'},
+ {clientId:'dup-no-date', status:'sending', text:'바로 점검해줘'},
+ {clientId:'failed-same', status:'failed', text:'상태 정리해줘', createdAt:'2026-12-18T14:30:59.000Z'},
+ {clientId:'other-text', status:'sending', text:'다른 요청', createdAt:'2026-12-18T14:30:59.000Z'},
+ {clientId:'stale', status:'sending', text:'상태 정리해줘', createdAt:'2026-12-18T14:20:00.000Z'},
+ {clientId:'empty-text', status:'sending', text:'   ', createdAt:'2026-12-18T14:30:59.000Z'}
+];
+const timeline = [
+ {fromId:'me-human', fromMe:true, text:'상태 정리해줘', sent_at:'2026-12-18T14:31:00.000Z', stamp:Date.parse('2026-12-18T14:31:00.000Z')},
+ {fromId:'me-human', fromMe:true, text:'바로 점검해줘', sent_at:'2026-12-18T14:31:00.000Z', stamp:now},
+ {fromId:'bot-a', fromMe:false, text:'다른 요청', sent_at:'2026-12-18T14:31:00.000Z', stamp:now},
+ {fromId:'bot-b', fromMe:false, text:'', sent_at:'2026-12-18T14:31:00.000Z', stamp:now}
+];
+const visible = filterVisibleOptimisticEntries(entries, timeline, now).map(x => x.clientId);
+console.log(JSON.stringify({visible}));
+'''
+        result = _run_node_json(js_body)
+        self.assertEqual(result["visible"], ["failed-same", "other-text", "stale", "empty-text"])
+
+    def test_render_signature_and_rows_use_filtered_optimistic_entries(self) -> None:
+        render = _extract_function(self.js32, "renderMessengerMain")
+        self.assertIn("filterVisibleOptimisticEntries(optimisticListForRoom(optimisticMessages, cfg.id), timeline)", render)
+        sig_start = render.index("const msgSig = [")
+        sig_end = render.index("].join('|');", sig_start)
+        sig_block = render[sig_start:sig_end]
+        self.assertIn("optimisticSigForRoom({[cfg.id]: pendingOptimistic}, cfg.id)", sig_block)
+        self.assertIn("!timeline.length && !typingPeers.length && !pendingOptimistic.length ? 'empty' : 'has'", sig_block)
+        self.assertNotIn("optimisticListForRoom", sig_block)
+        self.assertNotIn("optimisticSigForRoom(optimisticMessages", sig_block)
+        self.assertIn("'kt-row right first kt-opt-row ' + (isFailed ? 'failed' : 'pending')", render)
+
+    def test_optimistic_width_css_establishes_definite_width_chain(self) -> None:
+        self.assertIn(".kt-row.kt-opt-row .kt-col{flex:1 1 auto}", self.hybrid_css_source)
+        self.assertIn(".kt-row.kt-opt-row .kt-bubble-wrap{width:100%}", self.hybrid_css_source)
+
+    def test_typing_label_css_wraps_instead_of_clipping(self) -> None:
+        row_rules = ".kt-typing-row .kt-col{flex:1 1 auto}\n.kt-typing-row .kt-bubble-wrap{width:100%}"
+        self.assertIn(row_rules, self.hybrid_css_source)
+        bubble_match = re.search(r"\.kt-typing-bubble\{([^}]*)\}", self.base_css)
+        self.assertIsNotNone(bubble_match)
+        bubble_body = bubble_match.group(1)
+        self.assertIn("max-width:min(420px,82vw)", bubble_body)
+        label_match = re.search(r"\.kt-typing-label\{([^}]*)\}", self.base_css)
+        self.assertIsNotNone(label_match)
+        label_body = label_match.group(1)
+        self.assertIn("white-space:normal", label_body)
+        self.assertIn("overflow-wrap:anywhere", label_body)
+        self.assertIn("max-width:340px", label_body)
+        self.assertNotIn("white-space:nowrap", label_body)
+        self.assertNotIn("text-overflow:ellipsis", label_body)
