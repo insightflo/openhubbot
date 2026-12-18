@@ -2465,6 +2465,52 @@ fn compacted_tool_result_content(content: &str) -> String {
     compacted
 }
 
+pub fn format_turn_meter(
+    round: usize,
+    max_rounds: usize,
+    elapsed_secs: u64,
+    approx_ctx_chars: usize,
+    budget_chars: usize,
+) -> String {
+    let approx_ctx_k = approx_ctx_chars as f64 / 1000.0;
+    let budget_k = budget_chars as f64 / 1000.0;
+    format!(
+        "[runtime meter: round {round}/{max_rounds} | elapsed {elapsed_secs}s | context {approx_ctx_k:.1}k/{budget_k:.1}k chars]"
+    )
+}
+
+fn strip_runtime_meter_mentions(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find("[runtime meter:") {
+        cleaned.push_str(&rest[..start]);
+        let tail = &rest[start..];
+        let end = tail.find(']').map(|index| index + 1).unwrap_or(tail.len());
+        rest = &tail[end..];
+    }
+    cleaned.push_str(rest);
+    cleaned
+}
+
+fn approx_context_chars(messages: &[LlmMessage]) -> usize {
+    messages.iter().fold(0_usize, |sum, message| {
+        let mut total = message.content.chars().count();
+        for call in &message.tool_calls {
+            total = total
+                .saturating_add(call.id.chars().count())
+                .saturating_add(call.name.chars().count())
+                .saturating_add(call.arguments.to_string().chars().count());
+        }
+        for result in &message.tool_results {
+            total = total
+                .saturating_add(result.call_id.chars().count())
+                .saturating_add(result.tool_name.chars().count())
+                .saturating_add(result.content.chars().count());
+        }
+        sum.saturating_add(total).saturating_add(2)
+    })
+}
+
 /// Selectively compact already-delivered oversized foreground/background tool
 /// outputs (`fast-jev-compaction`).
 ///
@@ -6118,6 +6164,7 @@ impl HubBotEngine {
         )
         .await
         .map(|mut output| {
+            output.text = strip_runtime_meter_mentions(&output.text);
             if !output.staged && is_silent_reply_marker(&output.text) {
                 output.text = FOREGROUND_SILENT_REPLY_FALLBACK.to_owned();
             }
@@ -6393,6 +6440,7 @@ impl HubBotEngine {
             .saturating_mul(usize::try_from(max_auto_handoff_depth).unwrap_or(0) + 1)
             .saturating_add(usize::try_from(max_auto_handoff_depth).unwrap_or(0));
         let mut segment_round = 0_usize;
+        let mut runtime_meter_line: Option<String> = None;
 
         for _total_round in 0..max_total_rounds {
             if segment_round >= FOREGROUND_MAX_TOOL_ROUNDS {
@@ -6401,6 +6449,13 @@ impl HubBotEngine {
             let round = segment_round;
             if cancellation.is_cancelled() {
                 return Err(TurnExecutionError::Cancelled);
+            }
+            if let Some(previous_meter) = runtime_meter_line.take() {
+                if let Some(index) = messages.iter().rposition(|message| {
+                    message.role == LlmRole::User && message.content == previous_meter
+                }) {
+                    messages.remove(index);
+                }
             }
             if round >= 1 {
                 compact_prior_tool_results(
@@ -6582,6 +6637,15 @@ impl HubBotEngine {
                 );
                 continue;
             }
+            let meter = format_turn_meter(
+                round.saturating_add(1),
+                FOREGROUND_MAX_TOOL_ROUNDS,
+                trace_elapsed_ms(&trace) / 1000,
+                approx_context_chars(&messages),
+                active_checkpoint.scope.prompt_budget_chars(),
+            );
+            messages.push(LlmMessage::user(meter.clone()));
+            runtime_meter_line = Some(meter);
             segment_round = segment_round.saturating_add(1);
 
             let round_completion = complete_tool_round_with_overflow_retry(

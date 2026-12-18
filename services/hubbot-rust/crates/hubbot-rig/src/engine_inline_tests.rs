@@ -9,6 +9,19 @@ use tokio::time::{Duration, sleep, timeout};
 const TEST_SECRET: &str = "engine-test-secret";
 
 #[test]
+fn turn_meter_formats_single_compact_line() {
+    assert_eq!(
+        format_turn_meter(2, 12, 14, 18_400, 48_000),
+        "[runtime meter: round 2/12 | elapsed 14s | context 18.4k/48.0k chars]"
+    );
+    assert_eq!(
+        format_turn_meter(1, 12, 0, 0, 48_000),
+        "[runtime meter: round 1/12 | elapsed 0s | context 0.0k/48.0k chars]"
+    );
+    assert!(!format_turn_meter(3, 12, 61, 47_950, 48_000).contains('\n'));
+}
+
+#[test]
 fn shared_states_context_sorts_redacts_localizes_and_caps() {
     let redactor = SecretRedactor::new([TEST_SECRET]);
     let states = json!([
@@ -512,6 +525,80 @@ fn turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
         history: Vec::new(),
         scope_room_id: None,
     }
+}
+
+#[tokio::test]
+async fn runtime_meter_is_injected_per_round_and_never_persisted() {
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let llm_calls = Arc::clone(&llm_calls);
+        MockHttpServer::start(move |_| {
+            let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+            if call == 0 {
+                (200, openai_response_tool(&[("list_tasks", json!({}))]))
+            } else {
+                (
+                    200,
+                    openai_response_text(
+                        "업무 목록을 확인했습니다. 현재 등록된 업무가 없습니다.\n[runtime meter: round 2/12 | elapsed 0s | context 1.0k/48.0k chars]",
+                    ),
+                )
+            }
+        })
+        .await
+    };
+    let llm_url = llm.url("/v1");
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {},
+                    "peers": [],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.method == "GET" && request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [], "counts": {}}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = timeout(
+        Duration::from_secs(5),
+        engine.handle_turn(turn_request("업무 현황 확인해줘", test_config(&llm_url))),
+    )
+    .await
+    .expect("foreground turn completes");
+    assert!(response.ok, "turn failed: {}", response.text);
+    assert!(response.text.contains("업무 목록을 확인했습니다"));
+    assert!(!response.text.contains("[runtime meter:"));
+
+    let requests = llm.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "expected exactly one tool round and one final answer round: {}",
+        requests.len()
+    );
+    let first_body = &requests[0].body;
+    assert_eq!(first_body.matches("[runtime meter:").count(), 1);
+    assert!(first_body.contains("round 1/12"));
+    let second_body = &requests[1].body;
+    assert_eq!(second_body.matches("[runtime meter:").count(), 1);
+    assert!(second_body.contains("round 2/12"));
+    assert!(!second_body.contains("round 1/12"));
+
+    let session = engine
+        .pool()
+        .get_chat_session(HUBBOT_ROOM_ID)
+        .expect("chat session lookup")
+        .expect("chat session recorded");
+    assert!(!session.last_user_preview.contains("[runtime meter:"));
+    assert!(!session.last_reply_preview.contains("[runtime meter:"));
 }
 
 #[test]
