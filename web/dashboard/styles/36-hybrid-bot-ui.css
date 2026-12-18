@@ -188,6 +188,16 @@
 .top-actions #toggleViewSettingsBtn{display:none!important}
 #boardSavedViewsBar{display:none!important}
 
+/* --- Unified task+schedule SSOT (Phase 2): obsolete unassigned UI hidden --- */
+/* Every task now has an owner (default hubbot), so the legacy 미배정 quick-filter
+   chip, the "미배정 업무 타임블록" tray, and the 미배정 filter option would only
+   confuse users. The DOM anchors stay in place for existing contract tests;
+   they are simply never visible. Both quick-chip attribute spellings are covered. */
+#boardFilters button[data-quick="unassigned"]{display:none!important}
+#boardFilters button[data-quick-filter="unassigned"]{display:none!important}
+#schedUnscheduledTray{display:none!important}
+#bmfAssigneeSelect option[value="__unassigned__"]{display:none}
+
 /* --- Shared board/schedule tab hierarchy; redundant agenda card tab hidden --- */
 .board-head-left{align-items:center;flex-wrap:wrap;row-gap:6px}
 .board-head-left #boardViewSwitcher{flex:0 1 auto;min-width:0}

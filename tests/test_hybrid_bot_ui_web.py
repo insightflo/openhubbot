@@ -2578,3 +2578,169 @@ console.log(JSON.stringify({ offlineCloud, onlineLive }));
         focus_pos = guide_fn.index("bannerChatBtn.focus()")
         hide_pos = guide_fn.index("chatBtn.hidden = connected")
         self.assertLess(focus_pos, hide_pos)
+
+
+class UnassignedUiHiddenPhase2Tests(unittest.TestCase):
+    """Unified task+schedule SSOT (Phase 2): obsolete unassigned UI hidden.
+
+    Every task now has an owner (default ``hubbot``), so the legacy 미배정
+    quick-filter chip, the "미배정 업무 타임블록" tray, and the 미배정 filter
+    option are hidden via CSS while their DOM anchors stay in place for the
+    existing contract tests. Tasks owned by ``hubbot`` must render the
+    ``허브봇`` label in assignee badges, never the raw ``hubbot`` id.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+        cls.markup = SHELL_BOARD_SCHEDULE_MARKUP_PATH.read_text(encoding="utf-8")
+        cls.board_js = BOARD_ROUTING_JS_PATH.read_text(encoding="utf-8")
+
+    def test_unassigned_hide_rules_in_hybrid_css_and_dashboard(self) -> None:
+        for rule in (
+            '#boardFilters button[data-quick="unassigned"]{display:none!important}',
+            '#boardFilters button[data-quick-filter="unassigned"]{display:none!important}',
+            '#schedUnscheduledTray{display:none!important}',
+            '#bmfAssigneeSelect option[value="__unassigned__"]{display:none}',
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, self.css)
+                self.assertIn(rule, self.html)
+
+    def test_legacy_dom_anchors_and_chip_renderer_preserved(self) -> None:
+        tray_line = next((line for line in self.markup.splitlines() if 'id="schedUnscheduledTray"' in line), '')
+        self.assertIn('id="schedUnscheduledTray"', tray_line)
+        select_line = next((line for line in self.markup.splitlines() if 'id="bmfAssigneeSelect"' in line), '')
+        self.assertIn('<option value="__unassigned__">미배정</option>', select_line)
+        self.assertIn('id="boardFilters"', self.markup)
+        self.assertIn("addQuickChip('unassigned'", self.board_js)
+        self.assertIn("b.dataset.quickFilter = key;", self.board_js)
+        self.assertIn("if (!assignees.length) unassignedCnt += 1;", self.board_js)
+
+    def test_existing_hide_rules_and_first_hover_media_block_preserved(self) -> None:
+        for rule in (
+            ".kt-react-row{display:none!important}",
+            "#boardSavedViewsBar{display:none!important}",
+            "#schedViewAgendaBtn{display:none!important}",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, self.css)
+                self.assertIn(rule, self.html)
+        first_hover = self.css.index("@media (hover: hover){")
+        tts_rule = self.css.index(".kt-tts-quick:hover")
+        self.assertLess(first_hover, tts_rule)
+        self.assertLess(tts_rule, self.css.index("@media (hover: hover){", first_hover + 1))
+
+    def test_assignee_pills_render_through_board_assignee_label(self) -> None:
+        list_fn = _extract_function(self.board_js, "renderBoardListTable")
+        self.assertIn("boardAssigneeLabel(aid)", list_fn)
+        self.assertNotIn("displayName(aid)", list_fn)
+        card_pill_line = "pill.append(dot, document.createTextNode(boardAssigneeLabel(aid) + (isResp && assignees.length > 1 ? ' ✓' : '')));"
+        self.assertIn(card_pill_line, self.board_js)
+        self.assertNotIn("displayName(aid) + (isResp", self.board_js)
+        helper_fn = _extract_function(self.board_js, "boardAssigneeLabel")
+        self.assertIn("=== 'hubbot'", helper_fn)
+        self.assertIn("hubBotSnapshot", helper_fn)
+        self.assertIn("t('허브봇', 'HubBot')", helper_fn)
+        self.assertIn("return displayName(aid);", helper_fn)
+
+    def test_hubbot_assignee_label_resolution_in_node_harness(self) -> None:
+        helper_fn = _extract_function(self.board_js, "boardAssigneeLabel")
+        js_body = r'''
+function boardSigText(value) { return value == null ? '' : String(value); }
+function t(ko, en) { return String(ko); }
+function displayName(id) { return 'peer:' + String(id || ''); }
+let hbSnap = null;
+function hubBotSnapshot() { return hbSnap; }
+''' + helper_fn + r'''
+const out = {};
+hbSnap = null;
+out.noSnapshot = boardAssigneeLabel('hubbot');
+hbSnap = { display_name: '허브봇' };
+out.defaultSnapshot = boardAssigneeLabel('hubbot');
+hbSnap = { display_name: '든든이' };
+out.customSnapshot = boardAssigneeLabel('hubbot');
+hbSnap = { display_name: '   ' };
+out.blankSnapshot = boardAssigneeLabel('hubbot');
+hbSnap = null;
+out.otherBot = boardAssigneeLabel('bot-a');
+out.emptyId = boardAssigneeLabel('');
+out.rawLeak = [out.noSnapshot, out.defaultSnapshot, out.customSnapshot, out.blankSnapshot]
+ .some(label => label === 'hubbot' || label === '미배정');
+console.log(JSON.stringify(out));
+'''
+        result = _run_node_json(js_body)
+        self.assertEqual(result["noSnapshot"], "허브봇")
+        self.assertEqual(result["defaultSnapshot"], "허브봇")
+        self.assertEqual(result["customSnapshot"], "든든이")
+        self.assertEqual(result["blankSnapshot"], "허브봇")
+        self.assertEqual(result["otherBot"], "peer:bot-a")
+        self.assertEqual(result["emptyId"], "peer:")
+        self.assertFalse(result["rawLeak"], "hubbot assignee must never render the raw id or 미배정")
+
+    def test_hubbot_label_in_list_view_node_harness(self) -> None:
+        render_fn = _extract_function(self.board_js, "renderBoardListTable")
+        helper_fn = _extract_function(self.board_js, "boardAssigneeLabel")
+        prelude = _FAKE_DOM_JS + r'''
+const document = new FakeDocument();
+function t(ko, en) { return String(ko); }
+function text(v) { return String(v == null ? '' : v); }
+function el(tag, className, content) { const node = document.createElement(tag); if (className) node.className = className; if (content != null) node.textContent = text(content); return node; }
+const $ = id => document.getElementById(id);
+function sortBoardTasks(tasks) { return Array.isArray(tasks) ? tasks.slice() : []; }
+function persistBoardListSort() {}
+function writeWorkspaceRouteHash() {}
+function renderBoard() {}
+function renderBoardBulkBar() {}
+function resetBoardFilters() {}
+function peerActivity() { return { state: 'idle' }; }
+function colorForEndpoint() { return '#000000'; }
+function displayName(id) { return String(id || ''); }
+function boardSigText(value) { return value == null ? '' : String(value); }
+function hubBotSnapshot() { return null; }
+function createKubaiIcon() { return document.createElement('span'); }
+function roomConfig(id) { return { id, name: '알파 봇' }; }
+const selectedTaskIds = { has() { return false; }, selectAll() {}, setSelected() {} };
+const boardListSort = { key: 'updated', dir: 'desc' };
+const BOARD_STATUSES = [
+ { id: 'queued', ko: '대기', en: 'Queued' },
+ { id: 'in_progress', ko: '진행 중', en: 'In Progress' },
+ { id: 'review', ko: '확인 필요', en: 'Review' },
+ { id: 'done', ko: '완료', en: 'Done' },
+];
+const boardAssigneeFilter = '';
+const boardSearchQuery = '';
+const boardHighOnly = false;
+const boardUnassignedOnly = false;
+const boardHideDone = false;
+const boardStatusFilter = '';
+function moveTaskStatus() {}
+const table = document.addElement('boardListTable', 'table');
+'''
+        scenario = r'''
+const tasks = [{
+ id: 9,
+ title: '허브봇 업무',
+ status: 'queued',
+ priority: 'normal',
+ assignees: ['hubbot'],
+ room_id: '',
+ created_at: '2026-01-01T00:00:00Z',
+ updated_at: '2026-01-02T00:00:00Z',
+}];
+renderBoardListTable(tasks, new Map(), 1);
+const pills = $('boardListTable').querySelectorAll('.task-bot-pill');
+console.log(JSON.stringify({
+ pillCount: pills.length,
+ labels: pills.map(x => x.children.filter(c => c.nodeType === 3).map(c => c.textContent).join('')),
+}));
+'''
+        result = _run_node_json(prelude + "\n" + helper_fn + "\n" + render_fn + "\n" + scenario)
+        self.assertEqual(result["pillCount"], 1)
+        self.assertEqual(result["labels"], ["허브봇"])
+
+    def test_board_routing_line_cap_and_newline_terminated(self) -> None:
+        data = BOARD_ROUTING_JS_PATH.read_bytes()
+        self.assertTrue(data.endswith(b"\n"))
+        self.assertLess(len(data.decode("utf-8").splitlines()), 2495)
