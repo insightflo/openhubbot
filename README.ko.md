@@ -657,6 +657,8 @@ hermes gateway restart
 peers connect --hermes --name Hermes
 ```
 
+팁: `peers connect --hermes`는 로컬 CLI 세션을 사용합니다. smart-approval guardian이 제공자 지연 때문에 잘못 타임아웃되는 것을 줄이려면 `~/.hermes/config.yaml`에 `auxiliary.approval.timeout: 90`을 설정하고 Hermes gateway를 재시작하세요. 자세한 내용은 [docs/hermes-bot.md](./docs/hermes-bot.md#smart-approval-guardian-timeout-recommended)를 참조하세요.
+
 이름 있는 멀티봇 프로필은 `hermes profile create <name> --clone`을 사용하세요. clone 시 프로필별 필수 `API_SERVER_KEY`가 자동 복사됩니다. 단일 프로필 모드, 원격 `--hermes-url` / `--profiles` 모드, `/stop` 및 루틴 알림 설정, CLI 플래그·환경 변수, `systemd --user` 유닛, 문제 해결은 **[docs/hermes-bot.md](./docs/hermes-bot.md)**를 참조하세요.
 
 <details>
