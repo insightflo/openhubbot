@@ -275,11 +275,18 @@ class DashboardUxR2StaticA11yContrastTests(unittest.TestCase):
         self.assertIn('id="ktmCharCounter"', form_block)
         self.assertGreater(self.html.index('id="ktmCharCounter"'), tb_close)
 
-        # 2. #ktmFmtToggleBtn inside .ktm-input-row with accessible toggle attrs
+        # 2. Quick-input tools live in .ktm-target-bar (not .ktm-input-row), with accessible toggle attrs
+        target_bar_start = self.html.index('<div class="ktm-target-bar">', form_start)
+        target_bar_end = self.html.index('   <div id="ktmFileBar"', target_bar_start)
+        target_bar_block = self.html[target_bar_start:target_bar_end]
+        self.assertIn('class="ktm-compose-util-strip"', target_bar_block)
+        self.assertIn('id="ktmFmtToggleBtn"', target_bar_block)
+        self.assertNotIn('id="ktmTaskToggle"', target_bar_block)
         input_row_start = self.html.index('<div class="ktm-input-row">', tb_close)
         input_row_end = self.html.index("</div>", input_row_start)
         input_row_block = self.html[input_row_start:input_row_end]
-        self.assertIn('id="ktmFmtToggleBtn"', input_row_block)
+        self.assertNotIn('class="ktm-compose-util-strip"', input_row_block)
+        self.assertNotIn('id="ktmFmtToggleBtn"', input_row_block)
         self.assertNotIn('id="ktmTaskToggle"', input_row_block)
         fmt_btn = self.buttons_by_id["ktmFmtToggleBtn"]
         self.assertEqual(fmt_btn.get("aria-expanded"), "false")
