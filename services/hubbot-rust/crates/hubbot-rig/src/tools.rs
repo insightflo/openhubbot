@@ -6,7 +6,7 @@
 //! broker transport needed to execute an already approved action.
 
 use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
-use crate::jobs::WorkingPlanStep;
+use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
 use crate::llm::{LlmToolDef, TraceSpanEnrichment};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
@@ -18,6 +18,9 @@ use hubbot_policy_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 /// Built-in HubBot peer id. HubBot is never a valid action target.
 pub const HUBBOT_ID: &str = "hubbot";
@@ -655,6 +658,9 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    NotifyUserProgress {
+        message: String,
+    },
     DecideApproval {
         approval_id: i64,
         decision: String,
@@ -722,6 +728,7 @@ impl HubBotAction {
             Self::DeleteRoom { .. } => "delete_room",
             Self::TodoWrite { .. } => "todo_write",
             Self::ReadSpill { .. } => "read_spill",
+            Self::NotifyUserProgress { .. } => "notify_user_progress",
             Self::DecideApproval { .. } => "decide_approval",
         }
     }
@@ -757,6 +764,7 @@ impl HubBotAction {
             | Self::DiagnoseStuckTask { .. }
             | Self::TodoWrite { .. }
             | Self::ReadSpill { .. }
+            | Self::NotifyUserProgress { .. }
             | Self::PlanMission { .. } => ACTION_READ,
             Self::AskBotStatus { .. }
             | Self::SendMessageToBot { .. }
@@ -841,7 +849,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (27) are advertised by default on foreground chat and
+/// `Core` tools (28) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (27) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -922,6 +930,25 @@ const fn local_brain(name: &'static str, surface: ToolSurface, budget_weight: u3
     }
 }
 
+/// Dedicated user-progress metadata. The verified policy core has no separate
+/// progress kind, so this deliberately uses the non-targeted `ACTION_READ`
+/// lane that remains allowed without outreach opt-in or confirmation while
+/// keeping the tool out of the read-only-inspection, local-brain, routine, and
+/// bot-outreach sets.
+const fn user_progress(name: &'static str, surface: ToolSurface) -> ToolSpec {
+    ToolSpec {
+        name,
+        surface,
+        is_read_only_inspection: false,
+        action_kind: ACTION_READ,
+        routine_base_allowed: false,
+        routine_outreach_opt_in: false,
+        budget_weight: 2,
+        counts_as_outreach: false,
+        counts_as_plan_mission: false,
+    }
+}
+
 const fn mutation(
     name: &'static str,
     surface: ToolSurface,
@@ -955,7 +982,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 54-tool HubBot surface, in the same order as
+/// The complete 55-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -966,6 +993,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     inspection("search_messages", ToolSurface::Core, true),
     local_brain("todo_write", ToolSurface::Core, 2),
     local_brain("read_spill", ToolSurface::Core, 1),
+    user_progress("notify_user_progress", ToolSurface::Core),
     inspection("fleet_health_audit", ToolSurface::Core, true),
     inspection("list_tasks", ToolSurface::Core, true),
     inspection("list_bot_schedules", ToolSurface::Core, true),
@@ -1208,7 +1236,7 @@ pub fn is_read_only_inspection_tool(name: &str) -> bool {
     tool_spec(name).is_some_and(|spec| spec.is_read_only_inspection)
 }
 
-/// LLM tool definitions for the default 27-tool Core surface, preserving
+/// LLM tool definitions for the default 28-tool Core surface, preserving
 /// [`TOOL_REGISTRY`] order.
 pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
     hubbot_tool_definitions()
@@ -1218,7 +1246,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 27-tool Core surface when `extended_tools` is `false`, or all 54 tools
+/// the 28-tool Core surface when `extended_tools` is `false`, or all 55 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -1316,6 +1344,16 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "limit": int_schema("읽을 문자 수(1-4000, 기본 4000)"),
                 }),
                 &["spill_id"],
+            ),
+        ),
+        tool_def(
+            "notify_user_progress",
+            "여러 단계가 걸리거나 답변을 기다리는 동안 사용자에게 현재 진행 상황을 자연스러운 1~2문장으로 직접 알립니다. 사소한 조회에는 사용하지 마세요.",
+            schema_object(
+                json!({
+                    "message": str_schema("사용자에게 그대로 게시할 자연스러운 진행 상황 메시지(최대 500자)"),
+                }),
+                &["message"],
             ),
         ),
         tool_def(
@@ -2068,6 +2106,9 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             offset: opt_u32(args, "offset"),
             limit: opt_u32(args, "limit"),
         }),
+        "notify_user_progress" => Ok(HubBotAction::NotifyUserProgress {
+            message: req_string(args, "message", name)?,
+        }),
         "fleet_health_audit" => Ok(HubBotAction::FleetHealthAudit),
         "list_tasks" => Ok(HubBotAction::ListTasks {
             bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
@@ -2730,6 +2771,7 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
                 && members.as_ref().is_none_or(|members| !members.is_empty())
         }
         HubBotAction::DeleteRoom { room_id } => nonblank(room_id),
+        HubBotAction::NotifyUserProgress { message } => nonblank(message),
         _ => true,
     }
 }
@@ -3916,6 +3958,9 @@ fn action_summary_plain(
                 "큰 도구 출력 '{}'의 일부를 읽습니다",
                 clip_chars(spill_id, 40)
             )
+        }
+        HubBotAction::NotifyUserProgress { .. } => {
+            "사용자에게 현재 진행 상황을 알립니다".to_owned()
         }
         HubBotAction::DecideApproval {
             approval_id,
@@ -5894,6 +5939,145 @@ pub async fn action_live_preflight_error(
     }
 }
 
+const NOTIFY_USER_PROGRESS_MAX_CHARS: usize = 500;
+const NOTIFY_USER_PROGRESS_COOLDOWN: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Default)]
+struct ProgressNotificationDedup {
+    last_message: Option<String>,
+    last_posted_at: Option<Instant>,
+}
+
+/// Shared per-turn/per-job execution state for `notify_user_progress`.
+///
+/// The room and mutable job id belong to the originating foreground turn or
+/// background job. Dedup state is deliberately scoped to this object so two
+/// independent runs can each post the same sentence without suppressing one
+/// another.
+#[derive(Clone)]
+pub struct ProgressNotificationContext {
+    room_id: String,
+    job_id: Arc<Mutex<Option<i64>>>,
+    pool: Option<WorkSessionPool>,
+    turn_progress_notified: Arc<AtomicBool>,
+    dedup: Arc<tokio::sync::Mutex<ProgressNotificationDedup>>,
+}
+
+impl ProgressNotificationContext {
+    pub fn new(
+        room_id: impl Into<String>,
+        job_id: Option<i64>,
+        pool: Option<WorkSessionPool>,
+        turn_progress_notified: Arc<AtomicBool>,
+    ) -> Self {
+        let room_id = room_id.into();
+        let room_id = if room_id.trim().is_empty() {
+            HUBBOT_ROOM_ID.to_owned()
+        } else {
+            room_id
+        };
+        Self {
+            room_id,
+            job_id: Arc::new(Mutex::new(job_id)),
+            pool,
+            turn_progress_notified,
+            dedup: Arc::new(tokio::sync::Mutex::new(ProgressNotificationDedup::default())),
+        }
+    }
+
+    pub fn room_id(&self) -> &str {
+        &self.room_id
+    }
+
+    pub fn job_id(&self) -> Option<i64> {
+        *self
+            .job_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Adopt the durable detached-job id once `handle_turn` has registered it.
+    pub fn set_job_id(&self, job_id: i64) {
+        *self
+            .job_id
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(job_id);
+    }
+
+    pub fn turn_progress_notified(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.turn_progress_notified)
+    }
+}
+
+async fn execute_notify_user_progress(
+    message: &str,
+    broker: &BrokerClient,
+    progress: &ProgressNotificationContext,
+) -> ActionExecutionResult {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return ActionExecutionResult::failure_with_data(
+            "진행 상황 메시지가 비어 있습니다.",
+            json!({"ok": false, "posted": false, "error": "empty_message"}),
+        );
+    }
+    let message = truncate_chars_exact(trimmed, NOTIFY_USER_PROGRESS_MAX_CHARS);
+    let job_id = progress.job_id();
+    let mut dedup = progress.dedup.lock().await;
+    if dedup.last_message.as_deref() == Some(message.as_str()) {
+        return ActionExecutionResult::success(
+            "같은 진행 메시지는 다시 게시하지 않았습니다.",
+            json!({"ok": true, "posted": false, "reason": "dedup"}),
+        );
+    }
+    if dedup
+        .last_posted_at
+        .is_some_and(|posted_at| posted_at.elapsed() < NOTIFY_USER_PROGRESS_COOLDOWN)
+    {
+        return ActionExecutionResult::success(
+            "직전 진행 메시지와 너무 가까워 게시를 건너뛰었습니다.",
+            json!({"ok": true, "posted": false, "reason": "cooldown"}),
+        );
+    }
+
+    if let (Some(pool), Some(job_id)) = (progress.pool.as_ref(), job_id)
+        && let Err(error) = pool.set_progress_detail(job_id, Some(&message))
+    {
+        return ActionExecutionResult::failure_with_data(
+            format!("진행 상황 저장 실패: {error}"),
+            json!({"ok": false, "posted": false, "error": "progress_detail_update_failed"}),
+        );
+    }
+
+    match broker
+        .post_hubbot_message(&message, Some(progress.room_id()), None, None, None)
+        .await
+    {
+        Ok(response) if response.ok => {
+            dedup.last_message = Some(message);
+            dedup.last_posted_at = Some(Instant::now());
+            progress
+                .turn_progress_notified
+                .store(true, Ordering::Relaxed);
+            ActionExecutionResult::success(
+                "사용자에게 진행 상황을 알렸습니다.",
+                json!({
+                    "ok": true,
+                    "posted": true,
+                    "room_id": progress.room_id(),
+                    "job_id": job_id,
+                    "message_id": response.message_id,
+                }),
+            )
+        }
+        Ok(_) => ActionExecutionResult::failure_with_data(
+            "진행 상황 알림 게시가 거부되었습니다.",
+            json!({"ok": false, "posted": false, "error": "post_rejected"}),
+        ),
+        Err(error) => broker_error("진행 상황 알림", error),
+    }
+}
+
 /// Execute an already approved broker-backed action without a job handler.
 /// `actor_id` is the verified human operator id threaded from the turn
 /// sender; it is only used for human-approval decisions.
@@ -5903,7 +6087,7 @@ pub async fn execute_broker_action(
     ctx: &BrokerContext,
     actor_id: &str,
 ) -> ActionExecutionResult {
-    execute_broker_action_with_jobs(action, broker, ctx, actor_id, None).await
+    execute_broker_action_with_jobs(action, broker, ctx, actor_id, None, None).await
 }
 
 /// Execute an already approved broker-backed action.
@@ -5918,6 +6102,7 @@ pub async fn execute_broker_action_with_jobs(
     ctx: &BrokerContext,
     actor_id: &str,
     job_handler: Option<&dyn JobActionHandler>,
+    progress_context: Option<ProgressNotificationContext>,
 ) -> ActionExecutionResult {
     let peers = parse_peer_infos(&ctx.peers);
     match action {
@@ -7400,6 +7585,15 @@ pub async fn execute_broker_action_with_jobs(
                 Err(error) => broker_error("허브 설정 변경", error),
             }
         }
+        HubBotAction::NotifyUserProgress { message } => {
+            let Some(progress) = progress_context.as_ref() else {
+                return ActionExecutionResult::failure_with_data(
+                    "진행 상황 알림 컨텍스트가 없습니다.",
+                    json!({"ok": false, "posted": false, "error": "progress_context_unavailable"}),
+                );
+            };
+            execute_notify_user_progress(message, broker, progress).await
+        }
         HubBotAction::TodoWrite { .. } | HubBotAction::ReadSpill { .. } => {
             ActionExecutionResult::failure("로컬 두뇌 도구는 브로커로 실행할 수 없습니다.")
         }
@@ -7775,13 +7969,14 @@ async fn execute_diagnose_stuck_task(
 }
 
 /// Minimal shape-valid arguments for every registry tool, used by parity
-/// tests in both `tools.rs` and `engine.rs` to round-trip parse all 49 tools.
+/// tests in both `tools.rs` and `engine.rs` to round-trip parse every registry tool.
 #[cfg(test)]
 pub(crate) fn minimal_valid_tool_args(name: &str) -> Value {
     match name {
         "search_messages" => json!({"query": "q"}),
         "todo_write" => json!({"goal": "g", "phase": "active", "steps": [], "facts": []}),
         "read_spill" => json!({"spill_id": "spill-1"}),
+        "notify_user_progress" => json!({"message": "m"}),
         "start_background_job" => json!({"title": "t", "prompt": "p"}),
         "message_background_job" => json!({"job_id": 1, "message": "m"}),
         "cancel_background_job" => json!({"job_id": 1}),

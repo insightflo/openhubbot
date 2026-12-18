@@ -625,6 +625,84 @@ async fn cancel_clears_pending_batch() {
 }
 
 #[tokio::test]
+async fn confirm_without_pending_batch_falls_through_to_llm_loop() {
+    let llm = MockHttpServer::start(move |_| {
+        (
+            200,
+            openai_response_text("진행 의사를 일반 대화로 이해했습니다."),
+        )
+    })
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config":{},"peers":[]}))
+        } else {
+            (200, json!({"ok":true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = engine
+        .handle_turn(turn_request("진행해", test_config(&llm.url("/v1"))))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert_eq!(response.text, "진행 의사를 일반 대화로 이해했습니다.");
+    assert!(
+        !response
+            .text
+            .contains("현재 확인 대기 중인 작업이 없습니다."),
+        "empty confirm must not hijack the normal LLM reply: {}",
+        response.text
+    );
+    assert!(
+        llm.requests()
+            .iter()
+            .any(|request| request.body.contains("진행해")),
+        "confirm text must reach the LLM loop when no batch is pending"
+    );
+}
+
+#[tokio::test]
+async fn cancel_without_pending_batch_falls_through_to_llm_loop() {
+    let llm = MockHttpServer::start(move |_| {
+        (
+            200,
+            openai_response_text("어떤 작업을 취소할지 함께 확인하겠습니다."),
+        )
+    })
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config":{},"peers":[]}))
+        } else {
+            (200, json!({"ok":true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = engine
+        .handle_turn(turn_request("취소", test_config(&llm.url("/v1"))))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert_eq!(response.text, "어떤 작업을 취소할지 함께 확인하겠습니다.");
+    assert!(
+        !response.text.contains("취소할 확인 대기 작업이 없습니다."),
+        "empty cancel must not hijack the normal LLM reply: {}",
+        response.text
+    );
+    assert!(
+        llm.requests()
+            .iter()
+            .any(|request| request.body.contains("취소")),
+        "cancel text must reach the LLM loop when no batch is pending"
+    );
+}
+
+#[tokio::test]
 async fn background_job_reports_are_posted_to_broker() {
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let llm = {
@@ -816,6 +894,123 @@ async fn slow_voice_turn_soft_detaches_without_aborting_and_posts_sanitized_answ
         !posted.body.contains("[선택지]"),
         "detached voice report must be voice-sanitized: {}",
         posted.body
+    );
+}
+
+#[tokio::test]
+async fn soft_detach_suppresses_text_guidance_after_natural_progress_post() {
+    let progress_text = "헌터의 회신을 기다리는 동안 다른 근거를 확인하고 있어요.";
+    let llm = SequencedSystemOneServer::start(
+        Duration::from_millis(600),
+        vec![
+            openai_response_tool(&[("notify_user_progress", json!({"message": progress_text}))]),
+            openai_response_text("자연 진행 후 최종 결과입니다."),
+        ],
+    )
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 910}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let mut engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+        .expect("engine with reporting pool");
+    engine.text_soft_detach_env = Some(250);
+
+    let response = engine
+        .handle_turn(turn_request("메모를 살펴봐줘", test_config(&llm.base_url)))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(response.detached);
+    assert!(response.job_id.is_some());
+    assert!(
+        response.text.is_empty(),
+        "natural progress must suppress the duplicate canned detach banner: {:?}",
+        response.text
+    );
+    let job_id = response.job_id.expect("detached job id");
+    wait_for_terminal_job(&engine, job_id).await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let posts = broker
+                .requests()
+                .iter()
+                .filter(|request| request.path == "/api/hubbot/internal/post")
+                .count();
+            if posts >= 2 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("progress and completion posts");
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert!(
+        posts
+            .iter()
+            .any(|request| request.body.contains(progress_text)),
+        "the LLM-authored progress update must reach the originating room: {posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|request| request.body.contains("자연 진행 후 최종 결과입니다.")),
+        "the detached turn must still post its final answer: {posts:?}"
+    );
+}
+
+#[tokio::test]
+async fn soft_detach_preserves_text_guidance_without_natural_progress_post() {
+    let llm = DelayedSystemOneServer::start(
+        Duration::from_millis(450),
+        openai_response_text("늦게 도착한 최종 결과입니다."),
+    )
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 911}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let mut engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+        .expect("engine with reporting pool");
+    engine.text_soft_detach_env = Some(100);
+
+    let response = engine
+        .handle_turn(turn_request("메모를 살펴봐줘", test_config(&llm.base_url)))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(response.detached);
+    let job_id = response.job_id.expect("detached job id");
+    assert!(
+        response
+            .text
+            .contains("확인·처리할 항목이 많아 별도 작업 세션"),
+        "timeout-only detach must keep the canned safety-net guidance: {:?}",
+        response.text
+    );
+    assert!(
+        response.text.contains(&format!("#{job_id}")),
+        "guidance must keep the detached job id: {:?}",
+        response.text
     );
 }
 
@@ -1267,6 +1462,98 @@ impl DelayedSystemOneServer {
 }
 
 impl Drop for DelayedSystemOneServer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// Mock LLM whose first response returns immediately and whose later responses
+/// arrive after a delay. This lets a fast progress tool call complete before a
+/// text soft-detach deadline while the overall turn still detaches.
+struct SequencedSystemOneServer {
+    base_url: String,
+    task: JoinHandle<()>,
+}
+
+impl SequencedSystemOneServer {
+    async fn start(delay_after_first: Duration, responses: Vec<Value>) -> Self {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        assert!(!responses.is_empty());
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sequenced systemone listener");
+        let addr = listener.local_addr().expect("sequenced systemone addr");
+        let bodies = Arc::new(
+            responses
+                .into_iter()
+                .map(|response| serde_json::to_string(&response).expect("serialize response"))
+                .collect::<Vec<_>>(),
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    continue;
+                };
+                let bodies = Arc::clone(&bodies);
+                let calls = Arc::clone(&calls);
+                tokio::spawn(async move {
+                    let mut buf = [0_u8; 4096];
+                    let mut raw = Vec::new();
+                    let mut header_end = None;
+                    for _ in 0..64 {
+                        let Ok(read) = socket.read(&mut buf).await else {
+                            return;
+                        };
+                        if read == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&buf[..read]);
+                        if header_end.is_none() {
+                            header_end = raw.windows(4).position(|w| w == b"\r\n\r\n");
+                        }
+                        if let Some(end) = header_end {
+                            let head = String::from_utf8_lossy(&raw[..end]);
+                            let content_len = head
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            if raw.len() >= end + 4 + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    if header_end.is_none() {
+                        return;
+                    }
+                    let index = calls.fetch_add(1, Ordering::SeqCst);
+                    let body = bodies[index.min(bodies.len() - 1)].clone();
+                    if index > 0 {
+                        sleep(delay_after_first).await;
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        Self {
+            base_url: format!("http://{addr}"),
+            task,
+        }
+    }
+}
+
+impl Drop for SequencedSystemOneServer {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -6833,7 +7120,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 54);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 55);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -6866,7 +7153,7 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "54-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "55-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
     assert_eq!(base.len(), 16, "routine base is exactly 16 tools");
@@ -9273,7 +9560,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_27_core_by_default_and_54_when_extended() {
+async fn foreground_and_background_turns_advertise_28_core_by_default_and_55_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -9289,7 +9576,7 @@ async fn foreground_and_background_turns_advertise_27_core_by_default_and_54_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 27_usize), (true, 54_usize)] {
+    for (extended, expected_count) in [(false, 28_usize), (true, 55_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();

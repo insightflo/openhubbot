@@ -418,7 +418,7 @@ fn mint_brain_id(prefix: &str) -> String {
     format!("{prefix}-{}-{nanos:x}-{serial:x}", std::process::id())
 }
 
-fn truncate_chars_exact(value: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars_exact(value: &str, max_chars: usize) -> String {
     value.chars().take(max_chars).collect()
 }
 
@@ -1410,6 +1410,22 @@ impl WorkSessionPool {
     pub fn get_job(&self, id: i64) -> Result<Option<HubBotJobRecord>, JobsError> {
         let conn = self.inner.lock_db();
         query_optional_record(&conn, id)
+    }
+
+    /// Update the user-visible progress detail for one durable job row.
+    /// Blank details clear the column; no schema migration is required because
+    /// `progress_detail` already exists on `hubbot_jobs`.
+    pub fn set_progress_detail(&self, job_id: i64, detail: Option<&str>) -> Result<(), JobsError> {
+        let detail = detail.map(str::trim).filter(|value| !value.is_empty());
+        let conn = self.inner.lock_db();
+        let updated = conn.execute(
+            "UPDATE hubbot_jobs SET progress_detail = ? WHERE id = ?",
+            params![detail, job_id],
+        )?;
+        if updated == 0 {
+            return Err(JobsError::NotFound(job_id));
+        }
+        Ok(())
     }
 
     /// List durable jobs, newest first, optionally filtered by status.
