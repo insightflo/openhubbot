@@ -527,6 +527,14 @@ function bindBoardRenderDeferFlush() {
  target.addEventListener('focusout', flush, { once: true });
 }
 function boardSigText(value) { return value == null ? '' : String(value); }
+function boardAssigneeLabel(aid) {
+ if (boardSigText(aid).trim() === 'hubbot') {
+  const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+  const hbName = hb ? boardSigText(hb.display_name).trim() : '';
+  return hbName || t('허브봇', 'HubBot');
+ }
+ return displayName(aid);
+}
 function boardTaskContentSig(tk) {
  const src = tk && typeof tk === 'object' ? tk : {};
  return [
@@ -1077,7 +1085,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
     const act = pObj ? peerActivity(pObj) : { state: 'idle' };
     const pill = el('span', 'task-bot-pill' + (act.state === 'working' ? ' working' : ''));
     const dot = el('i'); dot.style.background = act.state === 'working' ? 'var(--cyan)' : colorForEndpoint(aid);
-    pill.append(dot, document.createTextNode(displayName(aid)));
+    pill.append(dot, document.createTextNode(boardAssigneeLabel(aid)));
     aWrap.append(pill);
    }
    tdAssignees.append(aWrap);
@@ -1462,7 +1470,7 @@ function renderBoard() {
     const isResp = responded.includes(aid);
     const pill = el('span','task-bot-pill' + (act.state === 'working' ? ' working' : (isResp ? ' responded' : '')));
     const dot = el('i'); dot.style.background = act.state === 'working' ? 'var(--cyan)' : colorForEndpoint(aid);
-    pill.append(dot, document.createTextNode(displayName(aid) + (isResp && assignees.length > 1 ? ' ✓' : '')));
+    pill.append(dot, document.createTextNode(boardAssigneeLabel(aid) + (isResp && assignees.length > 1 ? ' ✓' : '')));
     aWrap.append(pill);
    }
    card.append(aWrap);

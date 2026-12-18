@@ -3783,6 +3783,16 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .top-actions #toggleViewSettingsBtn{display:none!important}
 #boardSavedViewsBar{display:none!important}
 
+/* --- Unified task+schedule SSOT (Phase 2): obsolete unassigned UI hidden --- */
+/* Every task now has an owner (default hubbot), so the legacy 미배정 quick-filter
+   chip, the "미배정 업무 타임블록" tray, and the 미배정 filter option would only
+   confuse users. The DOM anchors stay in place for existing contract tests;
+   they are simply never visible. Both quick-chip attribute spellings are covered. */
+#boardFilters button[data-quick="unassigned"]{display:none!important}
+#boardFilters button[data-quick-filter="unassigned"]{display:none!important}
+#schedUnscheduledTray{display:none!important}
+#bmfAssigneeSelect option[value="__unassigned__"]{display:none}
+
 /* --- Shared board/schedule tab hierarchy; redundant agenda card tab hidden --- */
 .board-head-left{align-items:center;flex-wrap:wrap;row-gap:6px}
 .board-head-left #boardViewSwitcher{flex:0 1 auto;min-width:0}
@@ -28505,6 +28515,14 @@ function bindBoardRenderDeferFlush() {
  target.addEventListener('focusout', flush, { once: true });
 }
 function boardSigText(value) { return value == null ? '' : String(value); }
+function boardAssigneeLabel(aid) {
+ if (boardSigText(aid).trim() === 'hubbot') {
+  const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+  const hbName = hb ? boardSigText(hb.display_name).trim() : '';
+  return hbName || t('허브봇', 'HubBot');
+ }
+ return displayName(aid);
+}
 function boardTaskContentSig(tk) {
  const src = tk && typeof tk === 'object' ? tk : {};
  return [
@@ -29055,7 +29073,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
     const act = pObj ? peerActivity(pObj) : { state: 'idle' };
     const pill = el('span', 'task-bot-pill' + (act.state === 'working' ? ' working' : ''));
     const dot = el('i'); dot.style.background = act.state === 'working' ? 'var(--cyan)' : colorForEndpoint(aid);
-    pill.append(dot, document.createTextNode(displayName(aid)));
+    pill.append(dot, document.createTextNode(boardAssigneeLabel(aid)));
     aWrap.append(pill);
    }
    tdAssignees.append(aWrap);
@@ -29440,7 +29458,7 @@ function renderBoard() {
     const isResp = responded.includes(aid);
     const pill = el('span','task-bot-pill' + (act.state === 'working' ? ' working' : (isResp ? ' responded' : '')));
     const dot = el('i'); dot.style.background = act.state === 'working' ? 'var(--cyan)' : colorForEndpoint(aid);
-    pill.append(dot, document.createTextNode(displayName(aid) + (isResp && assignees.length > 1 ? ' ✓' : '')));
+    pill.append(dot, document.createTextNode(boardAssigneeLabel(aid) + (isResp && assignees.length > 1 ? ' ✓' : '')));
     aWrap.append(pill);
    }
    card.append(aWrap);
