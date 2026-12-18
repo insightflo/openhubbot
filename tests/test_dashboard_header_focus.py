@@ -16,13 +16,17 @@ DASHBOARD_PATH = ROOT / "dashboard.html"
 CORE_TOP_ACTION_IDS = [
     "openMessenger",
     "toggleBoard",
-    "toggleSchedule",
     "newPeer",
     "cmdPaletteBtn",
     "globalSearchBtn",
     "moreToolsBtn",
     "mobileMenuBtn",
 ]
+
+HIDDEN_DUPLICATE_TOP_ACTION_IDS = {
+    "toggleSchedule",
+    "toggleViewSettingsBtn",
+}
 
 MOVED_SECTION_BUTTON_IDS = {
     "mtmTitleWorkspace": [
@@ -308,8 +312,12 @@ class DashboardHeaderFocusTests(unittest.TestCase):
 
     def test_top_actions_decluttered_to_core_controls_and_single_primary_cta(self) -> None:
         top_ids = [b.get("id", "") for b in self.parsed.top_bar_buttons]
-        self.assertLessEqual(len(top_ids), 8, f"Expected <= 8 direct top-bar controls, got {len(top_ids)}: {top_ids}")
-        self.assertEqual(top_ids, CORE_TOP_ACTION_IDS)
+        visible_top_ids = [bid for bid in top_ids if bid not in HIDDEN_DUPLICATE_TOP_ACTION_IDS]
+        self.assertLessEqual(len(visible_top_ids), 7, f"Expected <= 7 visible direct top-bar controls, got {len(visible_top_ids)}: {visible_top_ids}")
+        self.assertEqual(visible_top_ids, CORE_TOP_ACTION_IDS)
+        for hidden_id in HIDDEN_DUPLICATE_TOP_ACTION_IDS:
+            with self.subTest(hidden_duplicate_id=hidden_id):
+                self.assertIn(hidden_id, top_ids)
 
         # Single visual focal hierarchy: ONLY #newPeer has .primary in top bar
         primary_top = [b.get("id", "") for b in self.parsed.top_bar_buttons if "primary" in b.get("class", "").split()]

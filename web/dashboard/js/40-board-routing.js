@@ -1750,7 +1750,7 @@ $('boardAutoToggle').addEventListener('change',async () => {
 });
 if ($('boardViewKanbanBtn')) $('boardViewKanbanBtn').addEventListener('click', () => setBoardViewMode('board'));
 if ($('boardViewListBtn')) $('boardViewListBtn').addEventListener('click', () => setBoardViewMode('list'));
-if ($('boardViewTimeline')) $('boardViewTimeline').addEventListener('click', () => setBoardViewMode('timeline'));
+if ($('boardViewTimeline')) $('boardViewTimeline').addEventListener('click', () => { if (typeof setScheduleMode === 'function') setScheduleMode(true); else setBoardViewMode('timeline'); });
 if ($('boardDensityBtn')) $('boardDensityBtn').addEventListener('click', () => setBoardDensity(boardDensity === 'compact' ? 'comfortable' : 'compact'));
 syncBoardDensityUi();
 if ($('boardColumns')) {

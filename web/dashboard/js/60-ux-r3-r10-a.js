@@ -2132,8 +2132,8 @@ function syncR5StaticLang() {
  const setNodeTxt = (id, ko, en) => { setKubBtnLabel(id, t(ko, en)); };
  const setNodeAria = (id, ko, en) => { const n = $(id); if (n) n.setAttribute('aria-label', t(ko, en)); };
  const setNodePh = (id, ko, en) => { const n = $(id); if (n) n.placeholder = t(ko, en); };
- setNodeTxt('boardViewTimeline', '타임라인', 'Timeline');
- setNodeAria('boardViewTimeline', '타임라인 보기', 'Timeline view');
+ setNodeTxt('boardViewTimeline', '일정', 'Schedule');
+ setNodeAria('boardViewTimeline', '일정 보기', 'Schedule view');
  setNodeAria('boardTimelineWrap', '업무 타임라인', 'Task timeline');
  setNodeTxt('activityFeedBtnLabel', '활동', 'Activity');
  setNodeAria('activityFeedBtn', '워크스페이스 활동 피드 열기', 'Open workspace activity feed');
