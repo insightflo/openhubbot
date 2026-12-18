@@ -1990,6 +1990,74 @@ function buildSplitTopicPayload(opts) {
  if (o.fromId && String(o.fromId).trim()) payload.from_id = String(o.fromId).trim();
  return payload;
 }
+function splitTopicTargetRoomCandidates(rooms, tasks, archivedIds) {
+ const archivedList = Array.isArray(archivedIds) ? archivedIds : (archivedIds && typeof archivedIds[Symbol.iterator] === 'function' ? [...archivedIds] : []);
+ const archived = new Set(archivedList.map(x => String(x || '').trim()).filter(Boolean));
+ const taskById = new Map();
+ for (const task of Array.isArray(tasks) ? tasks : []) {
+  if (task && task.id != null) taskById.set(String(task.id), task);
+ }
+ const rows = [];
+ const seen = new Set();
+ for (const room of Array.isArray(rooms) ? rooms : []) {
+  const id = text(room && room.id).trim();
+  if (!id || seen.has(id)) continue;
+  seen.add(id);
+  if (id.startsWith('task:')) {
+   const task = taskById.get(id.slice(5).trim());
+   if (task && text(task.status).trim() === 'done') continue;
+   rows.push({ id, kind: 'task', name: text(room.name || (task && task.title) || id).trim() || id });
+  } else if (id.startsWith('grp:') && !archived.has(id)) {
+   rows.push({ id, kind: 'group', name: text(room.name || id).trim() || id });
+  }
+ }
+ return rows;
+}
+function truncateSplitTopicDescription(value, maxLen = 2000) {
+ const clean = text(value).trim();
+ const limit = num(maxLen) || 2000;
+ if (clean.length <= limit) return clean;
+ let clipped = clean.slice(0, limit - 1);
+ const lastCode = clipped.charCodeAt(clipped.length - 1);
+ if (lastCode >= 0xd800 && lastCode <= 0xdbff) clipped = clipped.slice(0, -1);
+ return clipped.trimEnd() + '…';
+}
+function buildSplitTopicContextDescription(opts) {
+ const o = opts || {};
+ const sourceRoomId = text(o.sourceRoomId).trim();
+ const sourceLabel = text(o.sourceLabel).trim() || sourceRoomId || 'unknown';
+ const carried = selectSplitTopicContextMessages(o.messages, o.scope, o.anchorMessageId);
+ const meta = '원본 방: ' + sourceLabel + ' · ' + (carried.length ? '맥락 ' + carried.length + '건' : '맥락 없음');
+ if (!carried.length) return truncateSplitTopicDescription(meta, 2000);
+ const lines = carried.map(item => {
+  const sender = item && item.fromMe
+   ? '나'
+   : (typeof displayName === 'function' ? displayName(item && item.fromId, item && item.fromAlias) : text((item && (item.fromAlias || item.fromId)) || 'Unknown'));
+  let body = text(item && item.text).replace(/\s+/g, ' ').trim();
+  if (!body && item && Array.isArray(item.attachments) && item.attachments.length) body = '(첨부파일)';
+  if (body.length > 240) body = body.slice(0, 239).trimEnd() + '…';
+  return sender + ': ' + body;
+ });
+ return truncateSplitTopicDescription(meta + '\n' + lines.join('\n'), 2000);
+}
+function buildSplitTopicAttachPayload(opts) {
+ const o = opts || {};
+ const cleanTitle = String(o.title == null ? '' : o.title).trim().slice(0, 120);
+ const cleanAssignees = [...new Set((Array.isArray(o.assignees) ? o.assignees : []).map(x => String(x || '').trim()).filter(Boolean))];
+ const payload = {
+  title: cleanTitle,
+  description: truncateSplitTopicDescription(o.description, 2000),
+  status: 'queued',
+  priority: 'normal',
+  assignee: cleanAssignees[0] || '',
+  assignees: cleanAssignees,
+  room_id: text(o.targetRoomId).trim(),
+  source_room_id: text(o.sourceRoomId).trim(),
+  dispatch: Boolean(o.notifyBots),
+ };
+ if (o.fromId && String(o.fromId).trim()) payload.from_id = String(o.fromId).trim();
+ return payload;
+}
 // --- End Topic Split Pure Helpers ---
 const splitTopicState = {
  sourceRoomId: '',
@@ -2087,10 +2155,61 @@ function renderSplitTopicAssignees() {
  }
  syncSplitTopicSubmitState();
 }
+function splitTopicTargetRoomRows() {
+ const rooms = typeof customRooms !== 'undefined' && Array.isArray(customRooms) ? customRooms : [];
+ const archived = [];
+ if (typeof isGroupRoomArchived === 'function') {
+  for (const room of rooms) {
+   if (room && text(room.id).startsWith('grp:') && isGroupRoomArchived(room.id)) archived.push(room.id);
+  }
+ }
+ return splitTopicTargetRoomCandidates(rooms, typeof boardTasks === 'function' ? boardTasks() : [], archived);
+}
+function syncSplitTopicTargetUi() {
+ const select = $('splitTopicTargetRoom');
+ const targetRoomId = select ? text(select.value).trim() : '';
+ const notifyLbl = $('splitTopicNotifyBotsLbl');
+ if (notifyLbl) {
+  notifyLbl.textContent = targetRoomId
+   ? t('연결한 방에서 담당 봇에게 바로 전달', 'Notify assigned bots in the target room')
+   : t('새 주제방에서 담당 봇에게 바로 전달', 'Notify assigned bots in new topic room');
+ }
+ const postNotice = $('splitTopicPostNotice');
+ if (postNotice) {
+  postNotice.disabled = Boolean(targetRoomId);
+  if (targetRoomId) postNotice.checked = false;
+ }
+ const submitBtn = $('splitTopicSubmitBtn');
+ if (submitBtn) {
+  submitBtn.textContent = targetRoomId
+   ? t('기존 방에 업무 연결', 'Attach task to room')
+   : t('주제방으로 분리', 'Split to Topic Room');
+ }
+}
+function renderSplitTopicTargetRooms() {
+ const select = $('splitTopicTargetRoom');
+ if (!select) return;
+ const previous = text(select.value).trim();
+ select.replaceChildren();
+ const emptyOpt = document.createElement('option');
+ emptyOpt.value = '';
+ emptyOpt.textContent = t('새 업무 주제방 만들기', 'Create new topic room');
+ select.append(emptyOpt);
+ const rows = splitTopicTargetRoomRows();
+ for (const row of rows) {
+  const opt = document.createElement('option');
+  opt.value = row.id;
+  opt.textContent = (row.kind === 'task' ? t('주제방', 'Topic room') : t('그룹', 'Group')) + ' · ' + row.name;
+  select.append(opt);
+ }
+ select.value = rows.some(row => row.id === previous) ? previous : '';
+ syncSplitTopicTargetUi();
+}
 function renderSplitTopicDialogIfOpen() {
  const dlg = $('splitTopicDialog');
  if (!dlg || !dlg.open) return;
  renderSplitTopicPreview();
+ renderSplitTopicTargetRooms();
  renderSplitTopicAssignees();
 }
 function openSplitTopicDialog(opts = {}) {
@@ -2125,8 +2244,13 @@ function openSplitTopicDialog(opts = {}) {
  const prechecked = resolveDefaultSplitAssignees(cfg, bots.map(b => b.id));
  splitTopicState.selectedAssignees = new Set(prechecked);
  if ($('splitTopicNotifyBots')) $('splitTopicNotifyBots').checked = true;
- if ($('splitTopicPostNotice')) $('splitTopicPostNotice').checked = true;
+ if ($('splitTopicPostNotice')) {
+  $('splitTopicPostNotice').checked = true;
+  $('splitTopicPostNotice').disabled = false;
+ }
+ if ($('splitTopicTargetRoom')) $('splitTopicTargetRoom').value = '';
  status('splitTopicError', '');
+ renderSplitTopicTargetRooms();
  renderSplitTopicAssignees();
  setSplitTopicScope(anchorId ? 'from_message' : 'recent_10');
  if (!dlg.open) dlg.showModal();
@@ -2150,6 +2274,9 @@ if ($('splitTopicDialog')) {
    try { ret.focus(); } catch {}
   }
  });
+}
+if ($('splitTopicTargetRoom')) {
+ $('splitTopicTargetRoom').addEventListener('change', syncSplitTopicTargetUi);
 }
 if ($('splitTopicScopeBar')) {
  const scopeBar = $('splitTopicScopeBar');
@@ -2183,31 +2310,59 @@ if ($('splitTopicForm')) {
   syncSplitTopicSubmitState();
   try {
    const me = mePeer();
-   const payload = buildSplitTopicPayload({
-    sourceRoomId: splitTopicState.sourceRoomId,
-    title: $('splitTopicTitleInput') ? $('splitTopicTitleInput').value : '',
-    assignees,
-    scope: splitTopicState.scope,
-    anchorMessageId: splitTopicState.anchorMessageId,
-    notifyBots: Boolean($('splitTopicNotifyBots') && $('splitTopicNotifyBots').checked),
-    postSourceNotice: Boolean($('splitTopicPostNotice') && $('splitTopicPostNotice').checked),
-    fromId: me ? me.id : '',
-   });
-   const res = await api('/api/tasks/split-from-room', { method: 'POST', body: JSON.stringify(payload) });
+   const targetRoomId = $('splitTopicTargetRoom') ? text($('splitTopicTargetRoom').value).trim() : '';
+   const title = $('splitTopicTitleInput') ? $('splitTopicTitleInput').value : '';
+   const notifyBots = Boolean($('splitTopicNotifyBots') && $('splitTopicNotifyBots').checked);
+   let res = null;
+   if (targetRoomId) {
+    const cfg = roomConfig(splitTopicState.sourceRoomId);
+    const description = buildSplitTopicContextDescription({
+     messages: getSplitTopicSourceMessages(splitTopicState.sourceRoomId),
+     scope: splitTopicState.scope,
+     anchorMessageId: splitTopicState.anchorMessageId,
+     sourceRoomId: splitTopicState.sourceRoomId,
+     sourceLabel: cfg && cfg.name ? cfg.name : splitTopicState.sourceRoomId,
+    });
+    const payload = buildSplitTopicAttachPayload({
+     sourceRoomId: splitTopicState.sourceRoomId,
+     targetRoomId,
+     title,
+     description,
+     assignees,
+     notifyBots,
+     fromId: me ? me.id : '',
+    });
+    res = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+   } else {
+    const payload = buildSplitTopicPayload({
+     sourceRoomId: splitTopicState.sourceRoomId,
+     title,
+     assignees,
+     scope: splitTopicState.scope,
+     anchorMessageId: splitTopicState.anchorMessageId,
+     notifyBots,
+     postSourceNotice: Boolean($('splitTopicPostNotice') && $('splitTopicPostNotice').checked),
+     fromId: me ? me.id : '',
+    });
+    res = await api('/api/tasks/split-from-room', { method: 'POST', body: JSON.stringify(payload) });
+   }
    splitTopicState.suppressFocusRestore = true;
    if ($('splitTopicDialog') && $('splitTopicDialog').open) $('splitTopicDialog').close();
    await refresh();
-   const newRoomId = (res && res.room && res.room.id)
+   const newRoomId = targetRoomId || ((res && res.room && res.room.id)
     ? String(res.room.id)
-    : (res && res.task && res.task.id ? ('task:' + res.task.id) : '');
+    : (res && res.task && res.task.id ? ('task:' + res.task.id) : ''));
    const createdTaskId = (res && res.task && res.task.id)
     ? res.task.id
     : (newRoomId ? taskIdFromRoomId(newRoomId) : null);
    if (newRoomId) openMessengerRoom(newRoomId, { explicitJump: true });
+   if (targetRoomId && typeof openKtmBotPanel === 'function') openKtmBotPanel(null);
    showToast(
     createdTaskId
-     ? t('업무 #' + createdTaskId + ' 전용 주제방으로 분리했습니다', 'Split into Task #' + createdTaskId + ' topic room')
-     : t('전용 주제방으로 분리했습니다', 'Split into dedicated topic room'),
+     ? (targetRoomId
+      ? t('업무 #' + createdTaskId + '를 기존 방에 연결했습니다', 'Attached task #' + createdTaskId + ' to the room')
+      : t('업무 #' + createdTaskId + ' 전용 주제방으로 분리했습니다', 'Split into Task #' + createdTaskId + ' topic room'))
+     : (targetRoomId ? t('기존 방에 업무를 연결했습니다', 'Attached task to the room') : t('전용 주제방으로 분리했습니다', 'Split into dedicated topic room')),
     'success'
    );
   } catch (error) {

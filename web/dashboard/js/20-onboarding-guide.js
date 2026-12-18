@@ -1816,6 +1816,7 @@ function applyStaticLang() {
  setAria('splitTopicCloseX', '닫기', 'Close');
  setTxt('#splitTopicTitleLbl', '주제방 업무 제목', 'Topic room task title');
  setPh('splitTopicTitleInput', '예: 로그인 오류 원인 정리', 'e.g. Investigate login error');
+ setTxt('#splitTopicTargetRoomLbl', '연결 대상', 'Target room');
  setTxt('#splitTopicScopeLbl', '가져갈 대화 맥락', 'Context to carry over');
  setTxt('#splitTopicScopeFromMsg', '이 메시지부터', 'From this message');
  setTxt('#splitTopicScopeRecent5', '최근 5건', 'Last 5');

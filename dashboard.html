@@ -4505,6 +4505,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  </div>
  <form id="splitTopicForm" class="form">
   <label for="splitTopicTitleInput"><span id="splitTopicTitleLbl">주제방 업무 제목</span><input type="text" id="splitTopicTitleInput" maxlength="120" required autocomplete="off" placeholder="예: 로그인 오류 원인 정리"></label>
+  <label for="splitTopicTargetRoom"><span id="splitTopicTargetRoomLbl">연결 대상</span><select id="splitTopicTargetRoom"><option value="">새 업무 주제방 만들기</option></select></label>
   <div class="field-label"><span id="splitTopicScopeLbl">가져갈 대화 맥락</span></div>
   <div id="splitTopicScopeBar" class="split-topic-scope-bar" role="radiogroup" aria-labelledby="splitTopicScopeLbl">
    <button type="button" id="splitTopicScopeFromMsg" class="split-topic-scope-btn" role="radio" data-scope="from_message" aria-checked="false" hidden>이 메시지부터</button>
@@ -17051,6 +17052,7 @@ function applyStaticLang() {
  setAria('splitTopicCloseX', '닫기', 'Close');
  setTxt('#splitTopicTitleLbl', '주제방 업무 제목', 'Topic room task title');
  setPh('splitTopicTitleInput', '예: 로그인 오류 원인 정리', 'e.g. Investigate login error');
+ setTxt('#splitTopicTargetRoomLbl', '연결 대상', 'Target room');
  setTxt('#splitTopicScopeLbl', '가져갈 대화 맥락', 'Context to carry over');
  setTxt('#splitTopicScopeFromMsg', '이 메시지부터', 'From this message');
  setTxt('#splitTopicScopeRecent5', '최근 5건', 'Last 5');
@@ -18864,7 +18866,10 @@ async function createKtmTaskFromPinnedMessage(item, cfg) {
   source_message_id: item.id,
   status: item.fromMe ? 'in_progress' : 'review',
  })});
- return created && created.task ? created.task.id : null;
+ const task = created && created.task ? created.task : null;
+ const linkedRoomId = task && task.room_id ? String(task.room_id).trim() : '';
+ if (task && task.id && linkedRoomId) ktmPinnedMsgTaskMap.set('task-room:' + task.id, linkedRoomId);
+ return task ? task.id : null;
 }
 function syncKtmPinnedTaskButton(pinBtn, createdId) {
  pinBtn.textContent = createdId ? '✓ #' + createdId : '✓';
@@ -18879,6 +18884,17 @@ function syncKtmPinnedTaskButton(pinBtn, createdId) {
 function openKtmPinnedTask(createdId) {
  const tid = Number(createdId);
  if (Number.isInteger(tid) && tid > 0) {
+  const boardTask = typeof boardTasks === 'function'
+   ? boardTasks().find(tk => tk && Number(tk.id) === tid)
+   : null;
+  const linkedRoomId = String(
+   ktmPinnedMsgTaskMap.get('task-room:' + tid) || (boardTask && boardTask.room_id) || ''
+  ).trim();
+  if (linkedRoomId.startsWith('grp:') || linkedRoomId.startsWith('task:')) {
+   openMessengerRoom(linkedRoomId, { explicitJump: true });
+   if (typeof openKtmBotPanel === 'function') openKtmBotPanel(null);
+   return;
+  }
   openMessengerRoom('task:' + tid, { explicitJump: true });
   return;
  }
@@ -22811,6 +22827,7 @@ const botPanelState = {
  activeTab: 'work',
  roomId: '',
  peerId: '',
+ mode: '',
  loading: false,
  gen: 0,
  model: null,
@@ -22818,6 +22835,7 @@ const botPanelState = {
  schedOpen: true,
  returnFocus: null,
 };
+const botPanelScheduleCache = { rows: [], loaded: false, promise: null };
 const ktmWorkStepState = {
  taskId: 0,
  title: '',
@@ -23239,7 +23257,33 @@ function botPanelBotPeerForRoom(roomId) {
  const rid = text(roomId || activeRoomId).trim();
  if (!rid.startsWith('direct:')) return null;
  const pid = rid.slice(7);
- return botPeers().find(p => p.id === pid) || null;
+ const peer = botPeers().find(p => p.id === pid);
+ if (peer) return peer;
+ if (pid === 'hubbot') {
+  const hubPeer = typeof peerOrHubBotById === 'function' ? peerOrHubBotById('hubbot') : { id: 'hubbot', name: '허브봇', isHubBot: true };
+  return hubPeer || { id: 'hubbot', name: '허브봇', isHubBot: true };
+ }
+ return null;
+}
+function botPanelTargetForRoom(roomId) {
+ const rid = text(roomId || activeRoomId).trim();
+ const peer = botPanelBotPeerForRoom(rid);
+ if (peer) return { kind: 'bot', roomId: rid, peer };
+ if (rid.startsWith('task:') || rid.startsWith('grp:')) return { kind: 'room', roomId: rid, peer: null };
+ return null;
+}
+function botPanelTargetKey(target) {
+ if (!target) return '';
+ return target.kind === 'room' ? 'room:' + target.roomId : 'bot:' + text(target.peer && target.peer.id);
+}
+function botPanelRoomConfig(roomId) {
+ const rid = text(roomId).trim();
+ let cfg = null;
+ try { cfg = typeof roomConfig === 'function' ? roomConfig(rid) : null; } catch { cfg = null; }
+ if (!cfg || text(cfg.id).trim() !== rid) {
+  cfg = { id: rid, type: 'group', name: rid, members: [], sendTargets: [] };
+ }
+ return cfg;
 }
 function collectBotPanelApprovals(peerId) {
  const pid = text(peerId);
@@ -23283,6 +23327,78 @@ function collectBotPanelLedger(peerId) {
  try { rows = Array.isArray(sharedStatesState.rows) ? sharedStatesState.rows : []; } catch { rows = []; }
  return rows.filter(row => row && text(row.bot_id).trim() === pid);
 }
+function collectRoomPanelTasks(roomId) {
+ const rid = text(roomId).trim();
+ const isTaskRoom = rid.startsWith('task:');
+ const parsedTaskId = typeof taskIdFromRoomId === 'function' ? taskIdFromRoomId(rid) : num(rid.slice(5));
+ const taskId = isTaskRoom && parsedTaskId ? String(parsedTaskId) : '';
+ const rows = (typeof boardTasks === 'function' ? boardTasks() : []).filter(tk => tk && (tk.room_id === roomId || (isTaskRoom && String(tk.id) === taskId)));
+ return sortBotPanelWorkTasks(rows);
+}
+function botPanelScheduleRowKey(row) {
+ const direct = text(row && (row.occurrence_key || row.id)).trim();
+ if (direct) return direct;
+ return [text(row && row.series_id), text(row && row.task_id), text(row && row.scheduled_at), text(row && row.bot_id), text(row && row.title)].join('|');
+}
+function collectRoomPanelSchedules(roomId, linkedTaskIds = new Set()) {
+ const rows = [];
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && Array.isArray(st.schedules)) rows.push(...st.schedules);
+ } catch {}
+ rows.push(...botPanelScheduleCache.rows);
+ const matched = rows.filter(s => s && (s.room_id === roomId || linkedTaskIds.has(String(s.task_id || ''))));
+ const seen = new Set();
+ const out = [];
+ for (const row of matched) {
+  const key = botPanelScheduleRowKey(row);
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  out.push(row);
+ }
+ out.sort((a, b) => (Date.parse(a.scheduled_at) || 0) - (Date.parse(b.scheduled_at) || 0));
+ return out;
+}
+function collectRoomPanelApprovals(roomId, linkedTaskIds = new Set()) {
+ const rows = typeof displayed !== 'undefined' && displayed && Array.isArray(displayed.approvals) ? displayed.approvals : [];
+ return rows.filter(a => {
+  if (!a || a.status !== 'pending') return false;
+  const src = text(a.source_room_id).trim();
+  if (src === roomId) return true;
+  if (src.startsWith('task:')) {
+   const srcTaskId = typeof taskIdFromRoomId === 'function' ? taskIdFromRoomId(src) : num(src.slice(5));
+   if (srcTaskId && linkedTaskIds.has(String(srcTaskId))) return true;
+  }
+  const taskId = num(a.task_id);
+  return Boolean(taskId && linkedTaskIds.has(String(taskId)));
+ });
+}
+function collectRoomPanelLedger(roomId, linkedTasks = []) {
+ const list = Array.isArray(linkedTasks) ? linkedTasks.filter(Boolean) : [];
+ const taskIds = new Set(list.map(tk => String(tk.id)));
+ const messageIds = new Set();
+ for (const tk of list) {
+  for (const mid of [tk.source_message_id, tk.latest_message_id]) {
+   const clean = num(mid);
+   if (clean) messageIds.add(clean);
+  }
+ }
+ let rows = [];
+ try { rows = Array.isArray(sharedStatesState.rows) ? sharedStatesState.rows : []; } catch { rows = []; }
+ return rows.filter(row => {
+  if (!row) return false;
+  if (text(row.room_id).trim() === roomId) return true;
+  if (linkedTaskIdsHas(row.task_id, taskIds)) return true;
+  const sourceMid = num(row.source_message_id);
+  return Boolean(sourceMid && messageIds.has(sourceMid));
+ });
+}
+function linkedTaskIdsHas(rawTaskId, taskIds) {
+ const clean = text(rawTaskId).trim();
+ if (clean && taskIds.has(clean)) return true;
+ const numeric = num(rawTaskId);
+ return Boolean(numeric && taskIds.has(String(numeric)));
+}
 function snapshotTaskList(snapshot, keys) {
  for (const key of (Array.isArray(keys) ? keys : [])) {
   const v = snapshot && snapshot[key];
@@ -23290,16 +23406,45 @@ function snapshotTaskList(snapshot, keys) {
  }
  return [];
 }
-function buildBotInspectorModel(peerId, snapshot) {
- const peer = botPeers().find(p => p.id === peerId) || null;
+function buildRoomPanelModel(roomId) {
+ const rid = text(roomId).trim();
+ const cfg = botPanelRoomConfig(rid);
+ const roomTasks = collectRoomPanelTasks(rid);
+ const linkedTaskIds = new Set(roomTasks.map(tk => String(tk.id)));
+ const schedules = collectRoomPanelSchedules(rid, linkedTaskIds);
+ return {
+  peerId: rid,
+  peer: null,
+  name: text(cfg.name || cfg.rawName || rid).trim() || rid,
+  role: 'room',
+  online: true,
+  degraded: false,
+  activity: null,
+  tasks: groupTasksByWorkDay(roomTasks, Date.now()),
+  schedules,
+  scheduledCount: schedules.length,
+  approvals: collectRoomPanelApprovals(rid, linkedTaskIds),
+  ledger: collectRoomPanelLedger(rid, roomTasks),
+  source: 'room',
+  mode: 'room',
+  roomId: rid,
+  roomKind: rid.startsWith('task:') ? 'task' : 'group',
+ };
+}
+function buildBotInspectorModel(peerId, snapshot, opts = {}) {
+ const targetId = text(peerId).trim();
+ if ((opts && opts.mode === 'room') || targetId.startsWith('task:') || targetId.startsWith('grp:')) return buildRoomPanelModel(targetId);
+ const peer = botPeers().find(p => p.id === peerId)
+  || (typeof peerOrHubBotById === 'function' ? peerOrHubBotById(peerId) : null)
+  || (targetId === 'hubbot' ? { id: 'hubbot', name: '허브봇', isHubBot: true } : null);
  const model = {
   peerId: text(peerId),
   peer,
-  name: peer ? peerLabel(peer) : text(peerId),
+  name: peer ? (targetId === 'hubbot' && text(peer.name).trim() ? text(peer.name).trim() : peerLabel(peer)) : text(peerId),
   role: peer ? text(peer.role) : '',
-  online: peer ? online(peer) : false,
-  degraded: peer ? Boolean(peerDegraded(peer)) : false,
-  activity: peer ? peerActivity(peer) : null,
+  online: peer ? (targetId === 'hubbot' ? true : online(peer)) : false,
+  degraded: peer && targetId !== 'hubbot' ? Boolean(peerDegraded(peer)) : false,
+  activity: peer && typeof peerActivity === 'function' ? peerActivity(peer) : null,
   tasks: { today: [], yesterday: [], older: [] },
   schedules: [],
   scheduledCount: 0,
@@ -23348,23 +23493,94 @@ async function fetchBotInspectorSnapshot(peerId) {
  } catch {}
  return null;
 }
+function mergeBotPanelScheduleRows(rows) {
+ const seen = new Set(botPanelScheduleCache.rows.map(botPanelScheduleRowKey).filter(Boolean));
+ let added = 0;
+ for (const row of (Array.isArray(rows) ? rows : [])) {
+  if (!row || typeof row !== 'object') continue;
+  const key = botPanelScheduleRowKey(row);
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  botPanelScheduleCache.rows.push(row);
+  added += 1;
+ }
+ return added;
+}
+function botPanelSeriesAsScheduleRows(rows) {
+ return (Array.isArray(rows) ? rows : []).filter(row => row && typeof row === 'object').map(row => {
+  const date = text(row.start_date).trim();
+  const time = text(row.time_of_day).trim() || '09:00';
+  const clock = time.length === 5 ? time + ':00' : time;
+  return Object.assign({}, row, {
+   id: 'series-def:' + text(row.id),
+   series_id: row.id,
+   scheduled_at: date ? date + 'T' + clock : text(row.created_at),
+   status: row.active === false ? 'done' : 'pending',
+   source: text(row.source) || 'series',
+  });
+ });
+}
+async function ensureRoomPanelSchedulesLoaded() {
+ if (botPanelScheduleCache.loaded) return true;
+ if (botPanelScheduleCache.promise) return botPanelScheduleCache.promise;
+ botPanelScheduleCache.promise = (async () => {
+  if (typeof api !== 'function') return false;
+  let complete = false;
+  let cursor = null;
+  for (let page = 0; page < 200; page++) {
+   const qs = new URLSearchParams({ paginate: '1', limit: '500' });
+   if (cursor) {
+    qs.set('after_scheduled_at', cursor.after_scheduled_at);
+    qs.set('after_id', String(cursor.after_id));
+   }
+   const resp = await api('/api/schedules?' + qs.toString());
+   if (!resp || resp.ok === false || !Array.isArray(resp.schedules)) break;
+   complete = true;
+   mergeBotPanelScheduleRows(resp.schedules);
+   if (resp.has_more !== true || !resp.next_cursor) break;
+   cursor = resp.next_cursor;
+  }
+  if (complete) {
+   try {
+    const seriesResp = await api('/api/schedule-series');
+    if (seriesResp && Array.isArray(seriesResp.series)) mergeBotPanelScheduleRows(botPanelSeriesAsScheduleRows(seriesResp.series));
+   } catch {}
+   botPanelScheduleCache.loaded = true;
+  }
+  return complete;
+ })().catch(() => false).finally(() => { botPanelScheduleCache.promise = null; });
+ return botPanelScheduleCache.promise;
+}
 async function refreshKtmBotPanelData(force = false) {
  const roomId = text(activeRoomId).trim();
- const peer = botPanelBotPeerForRoom(roomId);
- if (!peer) return;
- if (!force && botPanelState.roomId === roomId && botPanelState.peerId === peer.id && botPanelState.model) {
+ const target = botPanelTargetForRoom(roomId);
+ if (!target) return;
+ const targetKey = botPanelTargetKey(target);
+ if (!force && botPanelState.roomId === roomId && botPanelState.peerId === targetKey && botPanelState.model) {
   renderKtmBotPanel();
   return;
  }
  botPanelState.roomId = roomId;
- botPanelState.peerId = peer.id;
- botPanelState.loading = true;
+ botPanelState.peerId = targetKey;
+ botPanelState.mode = target.kind;
  botPanelState.serverSnapshot = null;
+ const gen = ++botPanelState.gen;
+ if (target.kind === 'room') {
+  botPanelState.loading = false;
+  botPanelState.model = buildBotInspectorModel(roomId, null, { mode: 'room' });
+  renderKtmBotPanel();
+  await ensureRoomPanelSchedulesLoaded();
+  if (gen !== botPanelState.gen || !botPanelState.open || botPanelState.peerId !== targetKey) return;
+  botPanelState.model = buildBotInspectorModel(roomId, null, { mode: 'room' });
+  renderKtmBotPanel();
+  return;
+ }
+ const peer = target.peer;
+ botPanelState.loading = true;
  botPanelState.model = buildBotInspectorModel(peer.id, null);
  renderKtmBotPanel();
- const gen = ++botPanelState.gen;
  const snapshot = await fetchBotInspectorSnapshot(peer.id);
- if (gen !== botPanelState.gen || !botPanelState.open || botPanelState.peerId !== peer.id) return;
+ if (gen !== botPanelState.gen || !botPanelState.open || botPanelState.peerId !== targetKey) return;
  botPanelState.loading = false;
  botPanelState.serverSnapshot = snapshot;
  botPanelState.model = buildBotInspectorModel(peer.id, snapshot);
@@ -23376,7 +23592,7 @@ function syncKtmBotPanelLayout() {
  const dlg = $('messengerDialog');
  const pane = $('ktmBotPanel');
  const btn = $('ktmBotPanelBtn');
- const isActive = botPanelState.open && Boolean(dlg && dlg.open) && Boolean(botPanelBotPeerForRoom(activeRoomId));
+ const isActive = botPanelState.open && Boolean(dlg && dlg.open) && Boolean(botPanelTargetForRoom(activeRoomId));
  if (dlg) dlg.classList.toggle('bot-panel-open', isActive);
  if (pane) pane.hidden = !isActive;
  if (btn) {
@@ -23388,6 +23604,13 @@ function renderKtmBotPanelIfOpen() {
  if (!botPanelState.open) return;
  syncKtmBotPanelLayout();
  if (!botPanelState.open) return;
+ const target = botPanelTargetForRoom(activeRoomId);
+ if (!target) return;
+ const targetKey = botPanelTargetKey(target);
+ if (botPanelState.roomId !== text(activeRoomId).trim() || botPanelState.peerId !== targetKey || !botPanelState.model) {
+  void refreshKtmBotPanelData(true);
+  return;
+ }
  renderKtmBotPanel();
 }
 function botPanelTabDefs(model) {
@@ -23403,11 +23626,12 @@ function renderKtmBotPanel() {
  const model = botPanelState.model;
  pane.replaceChildren();
  const peer = model ? model.peer : null;
+ const isRoomModel = Boolean(model && model.mode === 'room');
  const head = el('header', 'ktm-bot-panel-head');
- const av = el('div', 'ktm-bp-av', peer ? peerInitials(model.name) : '🤖');
+ const av = el('div', 'ktm-bp-av', peer ? peerInitials(model.name) : (isRoomModel ? (model.roomKind === 'task' ? '📋' : '👥') : '🤖'));
  if (peer && !isHuman(peer)) {
   const botAv = createBotAvatarEl(peer, 'md', (model.online && model.activity && model.activity.state === 'working') ? { state: 'busy' } : {});
-  av.replaceChildren(botAv);
+  if (botAv) av.replaceChildren(botAv);
  } else {
   const color = colorForEndpoint(botPanelState.peerId);
   if (color) { av.style.background = color; av.style.color = contrastTextForHex(color); }
@@ -23415,13 +23639,15 @@ function renderKtmBotPanel() {
  const title = el('div', 'ktm-bp-title');
  title.append(el('span', 'ktm-bp-name', model ? model.name : '—'));
  const statusTxt = model
-  ? (model.degraded
-   ? t('API 연결 끊김', 'API degraded')
-   : (model.online
-    ? (model.activity && (model.activity.state === 'working' || model.activity.state === 'waiting')
-     ? (model.activity.state === 'working' ? t('작업 중', 'Working') : t('승인 대기', 'Waiting'))
-     : t('온라인', 'Online'))
-    : t('오프라인', 'Offline')))
+  ? (isRoomModel
+   ? t('방 작업 보드', 'Room work board')
+   : (model.degraded
+    ? t('API 연결 끊김', 'API degraded')
+    : (model.online
+     ? (model.activity && (model.activity.state === 'working' || model.activity.state === 'waiting')
+      ? (model.activity.state === 'working' ? t('작업 중', 'Working') : t('승인 대기', 'Waiting'))
+      : t('온라인', 'Online'))
+     : t('오프라인', 'Offline'))))
   : '';
  const statusEl = el('span', 'ktm-bp-status', statusTxt);
  title.append(statusEl);
@@ -23613,9 +23839,9 @@ function renderBotPanelLedgerTab(body, model) {
  }
 }
 function openKtmBotPanel(triggerEl = null) {
- const peer = botPanelBotPeerForRoom(activeRoomId);
- if (!peer) {
-  showToast(t('봇 1:1 대화방에서만 인스펙터 패널을 열 수 있습니다.', 'The inspector panel is available in 1:1 bot rooms.'), 'warn');
+ const target = botPanelTargetForRoom(activeRoomId);
+ if (!target) {
+  showToast(t('봇 1:1·업무 주제·그룹 대화방에서만 인스펙터 패널을 열 수 있습니다.', 'The inspector panel is available in bot, task topic, and group rooms.'), 'warn');
   return;
  }
  botPanelState.open = true;
@@ -29636,6 +29862,74 @@ function buildSplitTopicPayload(opts) {
  if (o.fromId && String(o.fromId).trim()) payload.from_id = String(o.fromId).trim();
  return payload;
 }
+function splitTopicTargetRoomCandidates(rooms, tasks, archivedIds) {
+ const archivedList = Array.isArray(archivedIds) ? archivedIds : (archivedIds && typeof archivedIds[Symbol.iterator] === 'function' ? [...archivedIds] : []);
+ const archived = new Set(archivedList.map(x => String(x || '').trim()).filter(Boolean));
+ const taskById = new Map();
+ for (const task of Array.isArray(tasks) ? tasks : []) {
+  if (task && task.id != null) taskById.set(String(task.id), task);
+ }
+ const rows = [];
+ const seen = new Set();
+ for (const room of Array.isArray(rooms) ? rooms : []) {
+  const id = text(room && room.id).trim();
+  if (!id || seen.has(id)) continue;
+  seen.add(id);
+  if (id.startsWith('task:')) {
+   const task = taskById.get(id.slice(5).trim());
+   if (task && text(task.status).trim() === 'done') continue;
+   rows.push({ id, kind: 'task', name: text(room.name || (task && task.title) || id).trim() || id });
+  } else if (id.startsWith('grp:') && !archived.has(id)) {
+   rows.push({ id, kind: 'group', name: text(room.name || id).trim() || id });
+  }
+ }
+ return rows;
+}
+function truncateSplitTopicDescription(value, maxLen = 2000) {
+ const clean = text(value).trim();
+ const limit = num(maxLen) || 2000;
+ if (clean.length <= limit) return clean;
+ let clipped = clean.slice(0, limit - 1);
+ const lastCode = clipped.charCodeAt(clipped.length - 1);
+ if (lastCode >= 0xd800 && lastCode <= 0xdbff) clipped = clipped.slice(0, -1);
+ return clipped.trimEnd() + '…';
+}
+function buildSplitTopicContextDescription(opts) {
+ const o = opts || {};
+ const sourceRoomId = text(o.sourceRoomId).trim();
+ const sourceLabel = text(o.sourceLabel).trim() || sourceRoomId || 'unknown';
+ const carried = selectSplitTopicContextMessages(o.messages, o.scope, o.anchorMessageId);
+ const meta = '원본 방: ' + sourceLabel + ' · ' + (carried.length ? '맥락 ' + carried.length + '건' : '맥락 없음');
+ if (!carried.length) return truncateSplitTopicDescription(meta, 2000);
+ const lines = carried.map(item => {
+  const sender = item && item.fromMe
+   ? '나'
+   : (typeof displayName === 'function' ? displayName(item && item.fromId, item && item.fromAlias) : text((item && (item.fromAlias || item.fromId)) || 'Unknown'));
+  let body = text(item && item.text).replace(/\s+/g, ' ').trim();
+  if (!body && item && Array.isArray(item.attachments) && item.attachments.length) body = '(첨부파일)';
+  if (body.length > 240) body = body.slice(0, 239).trimEnd() + '…';
+  return sender + ': ' + body;
+ });
+ return truncateSplitTopicDescription(meta + '\n' + lines.join('\n'), 2000);
+}
+function buildSplitTopicAttachPayload(opts) {
+ const o = opts || {};
+ const cleanTitle = String(o.title == null ? '' : o.title).trim().slice(0, 120);
+ const cleanAssignees = [...new Set((Array.isArray(o.assignees) ? o.assignees : []).map(x => String(x || '').trim()).filter(Boolean))];
+ const payload = {
+  title: cleanTitle,
+  description: truncateSplitTopicDescription(o.description, 2000),
+  status: 'queued',
+  priority: 'normal',
+  assignee: cleanAssignees[0] || '',
+  assignees: cleanAssignees,
+  room_id: text(o.targetRoomId).trim(),
+  source_room_id: text(o.sourceRoomId).trim(),
+  dispatch: Boolean(o.notifyBots),
+ };
+ if (o.fromId && String(o.fromId).trim()) payload.from_id = String(o.fromId).trim();
+ return payload;
+}
 // --- End Topic Split Pure Helpers ---
 const splitTopicState = {
  sourceRoomId: '',
@@ -29733,10 +30027,61 @@ function renderSplitTopicAssignees() {
  }
  syncSplitTopicSubmitState();
 }
+function splitTopicTargetRoomRows() {
+ const rooms = typeof customRooms !== 'undefined' && Array.isArray(customRooms) ? customRooms : [];
+ const archived = [];
+ if (typeof isGroupRoomArchived === 'function') {
+  for (const room of rooms) {
+   if (room && text(room.id).startsWith('grp:') && isGroupRoomArchived(room.id)) archived.push(room.id);
+  }
+ }
+ return splitTopicTargetRoomCandidates(rooms, typeof boardTasks === 'function' ? boardTasks() : [], archived);
+}
+function syncSplitTopicTargetUi() {
+ const select = $('splitTopicTargetRoom');
+ const targetRoomId = select ? text(select.value).trim() : '';
+ const notifyLbl = $('splitTopicNotifyBotsLbl');
+ if (notifyLbl) {
+  notifyLbl.textContent = targetRoomId
+   ? t('연결한 방에서 담당 봇에게 바로 전달', 'Notify assigned bots in the target room')
+   : t('새 주제방에서 담당 봇에게 바로 전달', 'Notify assigned bots in new topic room');
+ }
+ const postNotice = $('splitTopicPostNotice');
+ if (postNotice) {
+  postNotice.disabled = Boolean(targetRoomId);
+  if (targetRoomId) postNotice.checked = false;
+ }
+ const submitBtn = $('splitTopicSubmitBtn');
+ if (submitBtn) {
+  submitBtn.textContent = targetRoomId
+   ? t('기존 방에 업무 연결', 'Attach task to room')
+   : t('주제방으로 분리', 'Split to Topic Room');
+ }
+}
+function renderSplitTopicTargetRooms() {
+ const select = $('splitTopicTargetRoom');
+ if (!select) return;
+ const previous = text(select.value).trim();
+ select.replaceChildren();
+ const emptyOpt = document.createElement('option');
+ emptyOpt.value = '';
+ emptyOpt.textContent = t('새 업무 주제방 만들기', 'Create new topic room');
+ select.append(emptyOpt);
+ const rows = splitTopicTargetRoomRows();
+ for (const row of rows) {
+  const opt = document.createElement('option');
+  opt.value = row.id;
+  opt.textContent = (row.kind === 'task' ? t('주제방', 'Topic room') : t('그룹', 'Group')) + ' · ' + row.name;
+  select.append(opt);
+ }
+ select.value = rows.some(row => row.id === previous) ? previous : '';
+ syncSplitTopicTargetUi();
+}
 function renderSplitTopicDialogIfOpen() {
  const dlg = $('splitTopicDialog');
  if (!dlg || !dlg.open) return;
  renderSplitTopicPreview();
+ renderSplitTopicTargetRooms();
  renderSplitTopicAssignees();
 }
 function openSplitTopicDialog(opts = {}) {
@@ -29771,8 +30116,13 @@ function openSplitTopicDialog(opts = {}) {
  const prechecked = resolveDefaultSplitAssignees(cfg, bots.map(b => b.id));
  splitTopicState.selectedAssignees = new Set(prechecked);
  if ($('splitTopicNotifyBots')) $('splitTopicNotifyBots').checked = true;
- if ($('splitTopicPostNotice')) $('splitTopicPostNotice').checked = true;
+ if ($('splitTopicPostNotice')) {
+  $('splitTopicPostNotice').checked = true;
+  $('splitTopicPostNotice').disabled = false;
+ }
+ if ($('splitTopicTargetRoom')) $('splitTopicTargetRoom').value = '';
  status('splitTopicError', '');
+ renderSplitTopicTargetRooms();
  renderSplitTopicAssignees();
  setSplitTopicScope(anchorId ? 'from_message' : 'recent_10');
  if (!dlg.open) dlg.showModal();
@@ -29796,6 +30146,9 @@ if ($('splitTopicDialog')) {
    try { ret.focus(); } catch {}
   }
  });
+}
+if ($('splitTopicTargetRoom')) {
+ $('splitTopicTargetRoom').addEventListener('change', syncSplitTopicTargetUi);
 }
 if ($('splitTopicScopeBar')) {
  const scopeBar = $('splitTopicScopeBar');
@@ -29829,31 +30182,59 @@ if ($('splitTopicForm')) {
   syncSplitTopicSubmitState();
   try {
    const me = mePeer();
-   const payload = buildSplitTopicPayload({
-    sourceRoomId: splitTopicState.sourceRoomId,
-    title: $('splitTopicTitleInput') ? $('splitTopicTitleInput').value : '',
-    assignees,
-    scope: splitTopicState.scope,
-    anchorMessageId: splitTopicState.anchorMessageId,
-    notifyBots: Boolean($('splitTopicNotifyBots') && $('splitTopicNotifyBots').checked),
-    postSourceNotice: Boolean($('splitTopicPostNotice') && $('splitTopicPostNotice').checked),
-    fromId: me ? me.id : '',
-   });
-   const res = await api('/api/tasks/split-from-room', { method: 'POST', body: JSON.stringify(payload) });
+   const targetRoomId = $('splitTopicTargetRoom') ? text($('splitTopicTargetRoom').value).trim() : '';
+   const title = $('splitTopicTitleInput') ? $('splitTopicTitleInput').value : '';
+   const notifyBots = Boolean($('splitTopicNotifyBots') && $('splitTopicNotifyBots').checked);
+   let res = null;
+   if (targetRoomId) {
+    const cfg = roomConfig(splitTopicState.sourceRoomId);
+    const description = buildSplitTopicContextDescription({
+     messages: getSplitTopicSourceMessages(splitTopicState.sourceRoomId),
+     scope: splitTopicState.scope,
+     anchorMessageId: splitTopicState.anchorMessageId,
+     sourceRoomId: splitTopicState.sourceRoomId,
+     sourceLabel: cfg && cfg.name ? cfg.name : splitTopicState.sourceRoomId,
+    });
+    const payload = buildSplitTopicAttachPayload({
+     sourceRoomId: splitTopicState.sourceRoomId,
+     targetRoomId,
+     title,
+     description,
+     assignees,
+     notifyBots,
+     fromId: me ? me.id : '',
+    });
+    res = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });
+   } else {
+    const payload = buildSplitTopicPayload({
+     sourceRoomId: splitTopicState.sourceRoomId,
+     title,
+     assignees,
+     scope: splitTopicState.scope,
+     anchorMessageId: splitTopicState.anchorMessageId,
+     notifyBots,
+     postSourceNotice: Boolean($('splitTopicPostNotice') && $('splitTopicPostNotice').checked),
+     fromId: me ? me.id : '',
+    });
+    res = await api('/api/tasks/split-from-room', { method: 'POST', body: JSON.stringify(payload) });
+   }
    splitTopicState.suppressFocusRestore = true;
    if ($('splitTopicDialog') && $('splitTopicDialog').open) $('splitTopicDialog').close();
    await refresh();
-   const newRoomId = (res && res.room && res.room.id)
+   const newRoomId = targetRoomId || ((res && res.room && res.room.id)
     ? String(res.room.id)
-    : (res && res.task && res.task.id ? ('task:' + res.task.id) : '');
+    : (res && res.task && res.task.id ? ('task:' + res.task.id) : ''));
    const createdTaskId = (res && res.task && res.task.id)
     ? res.task.id
     : (newRoomId ? taskIdFromRoomId(newRoomId) : null);
    if (newRoomId) openMessengerRoom(newRoomId, { explicitJump: true });
+   if (targetRoomId && typeof openKtmBotPanel === 'function') openKtmBotPanel(null);
    showToast(
     createdTaskId
-     ? t('업무 #' + createdTaskId + ' 전용 주제방으로 분리했습니다', 'Split into Task #' + createdTaskId + ' topic room')
-     : t('전용 주제방으로 분리했습니다', 'Split into dedicated topic room'),
+     ? (targetRoomId
+      ? t('업무 #' + createdTaskId + '를 기존 방에 연결했습니다', 'Attached task #' + createdTaskId + ' to the room')
+      : t('업무 #' + createdTaskId + ' 전용 주제방으로 분리했습니다', 'Split into Task #' + createdTaskId + ' topic room'))
+     : (targetRoomId ? t('기존 방에 업무를 연결했습니다', 'Attached task to the room') : t('전용 주제방으로 분리했습니다', 'Split into dedicated topic room')),
     'success'
    );
   } catch (error) {
