@@ -490,7 +490,8 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .chat-visual-card .kt-code-block{border:0;border-radius:0}
 .chat-visual-card text{fill:var(--text)}
 .cv-num{font-variant-numeric:tabular-nums}
-dialog#chatVisualLightbox{width:min(1100px,calc(100vw - 40px));max-width:100%;max-height:calc(100dvh - 48px);display:flex;flex-direction:column;padding:0;overflow:hidden}
+dialog#chatVisualLightbox:not([open]){display:none}
+dialog#chatVisualLightbox[open]{width:min(1100px,calc(100vw - 40px));max-width:100%;max-height:calc(100dvh - 48px);display:flex;flex-direction:column;padding:0;overflow:hidden}
 dialog#chatVisualLightbox[hidden]{display:none}
 .cv-lb-head{display:flex;align-items:center;gap:10px;padding:10px 14px;border-bottom:1px solid var(--dialog-border)}
 .cv-lb-title{font-size:12.5px;font-weight:700;color:var(--text);min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -874,7 +875,8 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .edit-voice-row select{flex:1;min-width:0}
 .edit-voice-preview-btn{flex-shrink:0;white-space:nowrap;padding:7px 11px;font-size:11.5px;font-weight:600;border-radius:7px;display:inline-flex;align-items:center;gap:4px}
 .edit-voice-preview-btn.playing{border-color:var(--teal);background:var(--success-bg);color:var(--teal)}
-.voice-call-dialog{width:min(440px,calc(100% - 24px));max-height:min(700px,calc(100dvh - 28px));padding:0;border-radius:22px;border:1px solid var(--dialog-border);background:radial-gradient(ellipse at 50% 0%,color-mix(in srgb,var(--teal) 12%,transparent),transparent 58%),var(--dialog-bg);color:var(--text);box-shadow:0 28px 90px rgba(0,0,0,.62),0 2px 12px rgba(0,0,0,.3);overflow:hidden;display:flex;flex-direction:column}
+.voice-call-dialog:not([open]){display:none}
+.voice-call-dialog[open]{width:min(440px,calc(100% - 24px));max-height:min(700px,calc(100dvh - 28px));padding:0;border-radius:22px;border:1px solid var(--dialog-border);background:radial-gradient(ellipse at 50% 0%,color-mix(in srgb,var(--teal) 12%,transparent),transparent 58%),var(--dialog-bg);color:var(--text);box-shadow:0 28px 90px rgba(0,0,0,.62),0 2px 12px rgba(0,0,0,.3);overflow:hidden;display:flex;flex-direction:column}
 .voice-call-dialog:not([open]){display:none}
 :root[data-theme="light"] .voice-call-dialog{background:radial-gradient(ellipse at 50% 0%,rgba(13,148,136,.09),transparent 56%),#ffffff;box-shadow:0 24px 64px rgba(15,23,42,.24),0 2px 10px rgba(15,23,42,.08)}
 .voice-call-dialog::backdrop{background:rgba(5,9,16,.76);backdrop-filter:blur(10px)}

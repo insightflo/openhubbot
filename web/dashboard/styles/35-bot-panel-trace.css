@@ -40,7 +40,8 @@
 .ktm-bp-status-line{display:flex;align-items:center;gap:6px;padding:6px 8px;margin-bottom:10px;border:1px solid var(--border-subtle);border-radius:9px;background:var(--panel-2);font-size:10.5px;color:var(--muted)}
 
 /* Work step modal (#ktmWorkStepDialog) — 2-pane step checklist + detail */
-.ktm-step-dialog{width:min(880px,calc(100vw - 28px));height:min(76dvh,640px);max-height:min(86dvh,780px);padding:0;display:flex;flex-direction:column;overflow:hidden}
+.ktm-step-dialog:not([open]){display:none}
+.ktm-step-dialog[open]{width:min(880px,calc(100vw - 28px));height:min(76dvh,640px);max-height:min(86dvh,780px);padding:0;display:flex;flex-direction:column;overflow:hidden}
 .ktm-step-head{display:flex;align-items:center;gap:9px;padding:12px 14px;border-bottom:1px solid var(--ktm-tab-border);flex-shrink:0;min-width:0}
 .ktm-step-head h2{margin:0;font-size:15px;min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
 .ktm-step-status{flex-shrink:0;display:inline-flex;align-items:center;padding:2px 9px;font-size:10.5px;font-weight:700;border-radius:999px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--muted)}
@@ -79,7 +80,8 @@
 }
 
 /* Waterfall trace modal (#ktmTraceDialog) — fixed height, internal scroll, sticky-left Gantt */
-.ktm-trace-dialog{width:min(880px,calc(100vw - 24px));height:min(76dvh,640px);max-height:min(82dvh,680px);padding:0;display:flex;flex-direction:column;overflow:hidden}
+.ktm-trace-dialog:not([open]){display:none}
+.ktm-trace-dialog[open]{width:min(880px,calc(100vw - 24px));height:min(76dvh,640px);max-height:min(82dvh,680px);padding:0;display:flex;flex-direction:column;overflow:hidden}
 .ktm-trace-head{display:flex;align-items:center;gap:9px;padding:12px 14px;border-bottom:1px solid var(--ktm-tab-border);flex-shrink:0;min-width:0}
 .ktm-trace-head h2{margin:0;font-size:15px;color:var(--text);flex-shrink:0}
 .ktm-trace-head .ktm-dialog-x{margin-left:auto}
