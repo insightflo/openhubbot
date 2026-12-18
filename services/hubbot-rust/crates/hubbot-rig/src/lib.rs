@@ -4,6 +4,7 @@
 //! This crate is additive infrastructure: it talks to the existing local Bun
 //! broker, but does not replace or alter that broker by itself.
 
+pub mod approval_policy;
 pub mod broker_client;
 pub mod compaction;
 pub mod config;
@@ -12,6 +13,7 @@ pub mod guidelines;
 pub mod handoff;
 pub mod jobs;
 pub mod llm;
+pub mod mention_boundary;
 pub mod redact;
 pub mod skills;
 pub mod tools;
