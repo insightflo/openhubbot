@@ -466,7 +466,8 @@ impl BrokerClient {
         self.post_serialized("/api/messages", &body).await
     }
 
-    /// Create a broker task from the broker's task JSON contract.
+    /// Create a broker task from the broker's unified task/schedule JSON contract
+    /// (`scheduled_at`, `duration_min`, and `theme` are optional schedule-link fields).
     pub async fn create_task(&self, input: impl Serialize) -> Result<Value, BrokerError> {
         self.post_serialized("/api/tasks", &input).await
     }
@@ -1239,7 +1240,13 @@ mod tests {
             .await
             .expect("room");
         client
-            .create_task(json!({"title":"task","assignees":["bot-1"]}))
+            .create_task(json!({
+                "title":"task",
+                "assignees":["bot-1"],
+                "scheduled_at":"2026-12-19T09:00:00+09:00",
+                "duration_min":45,
+                "theme":"Shipmas 해커톤"
+            }))
             .await
             .expect("task");
         client
@@ -1275,6 +1282,14 @@ mod tests {
                 .iter()
                 .all(|request| !request.body.is_empty() || request.method == "DELETE")
         );
+        let create_task_body: Value =
+            serde_json::from_str(&requests[1].body).expect("create task body");
+        assert_eq!(
+            create_task_body["scheduled_at"],
+            "2026-12-19T09:00:00+09:00"
+        );
+        assert_eq!(create_task_body["duration_min"], json!(45));
+        assert_eq!(create_task_body["theme"], "Shipmas 해커톤");
         assert_eq!(requests[2].method, "PATCH");
         assert_eq!(requests[2].path, "/api/tasks/3");
         assert_eq!(requests[7].method, "DELETE");

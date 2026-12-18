@@ -426,9 +426,16 @@ pub enum HubBotAction {
         title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
-        bot_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         due_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scheduled_at: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_min: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
     },
     UpdateTask {
         task_id: i64,
@@ -798,9 +805,12 @@ impl HubBotAction {
         match self {
             Self::AskBotStatus { bot_id, .. }
             | Self::SendMessageToBot { bot_id, .. }
-            | Self::CreateAndAssignTask { bot_id, .. }
             | Self::ReassignTask { bot_id, .. }
             | Self::ReconnectBot { bot_id, .. } => Some(bot_id),
+            Self::CreateAndAssignTask { bot_id, .. } => {
+                let target = task_owner_target(bot_id.as_deref());
+                (target != HUBBOT_ID).then_some(target)
+            }
             Self::UpdatePeer { peer_id } | Self::InterruptPeer { peer_id, .. } => Some(peer_id),
             Self::RegisterHostAgent { host_id, .. } | Self::AddHostCliBot { host_id, .. } => {
                 Some(host_id)
@@ -1582,15 +1592,18 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_and_assign_task",
-            "업무를 만들고 실제 에이전트 봇 한 명에게 배정합니다.",
+            "업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 업무와 일정 블록이 타임라인에서 하나로 원자적으로 연결됩니다.",
             schema_object(
                 json!({
                     "title": str_schema("업무 제목"),
                     "description": opt_str_schema("업무 설명과 완료 기준"),
-                    "bot_id": str_schema("배정할 실제 에이전트 봇 id/표시 이름"),
+                    "bot_id": opt_str_schema("배정할 실제 에이전트 봇 id/표시 이름(생략·빈 값 시 기본 담당 hubbot; 미배정 상태 없음)"),
                     "due_at": opt_str_schema("ISO/RFC3339 마감 시각"),
+                    "scheduled_at": opt_str_schema("ISO/RFC3339 실행 예정 시각. 지정하면 업무와 일정 블록을 한 번에 연결"),
+                    "duration_min": int_schema("연결 일정의 예상 소요 시간(분, 15~1440)"),
+                    "theme": opt_str_schema("연결 일정 블록의 메인 주제"),
                 }),
-                &["title", "bot_id"],
+                &["title"],
             ),
         ),
         tool_def(
@@ -2189,8 +2202,11 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         "create_and_assign_task" => Ok(HubBotAction::CreateAndAssignTask {
             title: req_string(args, "title", name)?,
             description: opt_string_any(args, &["description", "details"]),
-            bot_id: req_string(args, "bot_id", name)?,
+            bot_id: opt_string(args, "bot_id"),
             due_at: opt_string(args, "due_at"),
+            scheduled_at: opt_string(args, "scheduled_at"),
+            duration_min: opt_u32(args, "duration_min"),
+            theme: opt_string(args, "theme"),
         }),
         "update_task" => Ok(HubBotAction::UpdateTask {
             task_id: req_i64(args, "task_id", name)?,
@@ -2518,10 +2534,16 @@ fn action_shape_valid(action: &HubBotAction) -> bool {
         HubBotAction::BroadcastMessage { text, .. } => nonblank(text),
         HubBotAction::CreateAndAssignTask {
             title,
-            bot_id,
             due_at,
+            scheduled_at,
+            duration_min,
             ..
-        } => nonblank(title) && nonblank(bot_id) && valid_due_at(due_at.as_ref()),
+        } => {
+            nonblank(title)
+                && valid_due_at(due_at.as_ref())
+                && scheduled_at.as_deref().is_none_or(valid_schedule_timestamp)
+                && duration_min.is_none_or(|minutes| (15..=1440).contains(&minutes))
+        }
         HubBotAction::UpdateTask {
             task_id,
             status,
@@ -3527,7 +3549,7 @@ pub(crate) fn action_trace_enrichment(
             bot_id,
             ..
         } => {
-            target_peer = action_trace_target(bot_id, peers);
+            target_peer = action_trace_target(task_owner_target(bot_id.as_deref()), peers);
             subtask_title = action_trace_text(title, 140);
             reason = description
                 .as_deref()
@@ -3782,18 +3804,28 @@ fn action_summary_plain(
             title,
             bot_id,
             due_at,
+            scheduled_at,
             ..
         } => {
             let mut summary = format!(
                 "업무 '{}'을(를) {}에게 배정합니다",
                 clip_chars(title, 60),
-                peer_label_for(bot_id, peers)
+                peer_label_for(task_owner_target(bot_id.as_deref()), peers)
             );
             if let Some(due_at) = due_at.as_deref().filter(|value| !value.trim().is_empty()) {
                 let display_due = user_tz
                     .map(|tz| format_iso_in_user_tz(due_at, tz))
                     .unwrap_or_else(|| due_at.to_owned());
                 summary.push_str(&format!(" (마감 {display_due})"));
+            }
+            if let Some(scheduled_at) = scheduled_at
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                let display_schedule = user_tz
+                    .map(|tz| format_iso_in_user_tz(scheduled_at, tz))
+                    .unwrap_or_else(|| scheduled_at.to_owned());
+                summary.push_str(&format!(" (예정 {display_schedule})"));
             }
             summary
         }
@@ -4213,14 +4245,32 @@ fn action_preview_lines_plain(
         HubBotAction::CreateAndAssignTask {
             bot_id,
             description,
+            scheduled_at,
+            duration_min,
+            theme,
             ..
         } => {
-            lines.push(format!("담당: {}", peer_label_for(bot_id, peers)));
+            lines.push(format!(
+                "담당: {}",
+                peer_label_for(task_owner_target(bot_id.as_deref()), peers)
+            ));
             if let Some(description) = description
                 .as_deref()
                 .filter(|value| !value.trim().is_empty())
             {
                 lines.push(format!("완료 기준: {}", clip_chars(description, 120)));
+            }
+            if let Some(scheduled_at) = scheduled_at {
+                let display_schedule = user_tz
+                    .map(|tz| format_iso_in_user_tz(scheduled_at, tz))
+                    .unwrap_or_else(|| scheduled_at.clone());
+                lines.push(format!("실행 시각: {display_schedule}"));
+            }
+            if let Some(duration_min) = duration_min {
+                lines.push(format!("예상 소요: {duration_min}분"));
+            }
+            if let Some(theme) = theme {
+                lines.push(format!("메인 주제: {}", clip_chars(theme, 80)));
             }
         }
         HubBotAction::UpdateTask {
@@ -4829,6 +4879,33 @@ fn resolve_peer_id(target: &str, peers: &[PeerInfo]) -> String {
     resolve_peer(target, peers)
         .map(|peer| peer.id.clone())
         .unwrap_or_else(|| target.trim().to_owned())
+}
+
+fn is_hubbot_owner_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    trimmed.eq_ignore_ascii_case(HUBBOT_ID)
+        || trimmed.eq_ignore_ascii_case(HUBBOT_ROOM_ID)
+        || trimmed == "허브봇"
+}
+
+fn task_owner_target(target: Option<&str>) -> &str {
+    let Some(target) = target.map(str::trim).filter(|value| !value.is_empty()) else {
+        return HUBBOT_ID;
+    };
+    if is_hubbot_owner_target(target) {
+        HUBBOT_ID
+    } else {
+        target
+    }
+}
+
+fn resolve_task_owner_id(target: Option<&str>, peers: &[PeerInfo]) -> String {
+    let target = task_owner_target(target);
+    if target == HUBBOT_ID {
+        HUBBOT_ID.to_owned()
+    } else {
+        resolve_peer_id(target, peers)
+    }
 }
 
 fn char_pattern_end(chars: &[char], start: usize, pattern: &str) -> Option<usize> {
@@ -6745,14 +6822,20 @@ pub async fn execute_broker_action_with_jobs(
             description,
             bot_id,
             due_at,
+            scheduled_at,
+            duration_min,
+            theme,
         } => {
-            let assignee = resolve_peer_id(bot_id, &peers);
+            let assignee = resolve_task_owner_id(bot_id.as_deref(), &peers);
             let mut payload = Map::new();
             payload.insert("title".to_owned(), json!(title));
             put_opt_string(&mut payload, "description", description.as_ref());
             payload.insert("assignees".to_owned(), json!([assignee]));
             payload.insert("created_by".to_owned(), json!(HUBBOT_ID));
             put_opt_string(&mut payload, "due_at", due_at.as_ref());
+            put_opt_string(&mut payload, "scheduled_at", scheduled_at.as_ref());
+            put_opt_u32(&mut payload, "duration_min", *duration_min);
+            put_opt_string(&mut payload, "theme", theme.as_ref());
             // Legacy Bun host object parity (broker.remote-hub.ts ~L2327):
             // dispatching on task creation inserts the kickoff message into
             // `task:<id>` and wakes the assigned bot via notifyMessage.
@@ -7667,6 +7750,9 @@ fn task_assignee_ids(task: &Value) -> Vec<String> {
             ids.push(id.to_owned());
         }
     }
+    if ids.is_empty() {
+        ids.push(HUBBOT_ID.to_owned());
+    }
     ids
 }
 
@@ -7696,8 +7782,13 @@ async fn execute_diagnose_stuck_task(
     };
 
     let bot_needle = bot_id.map(str::trim).filter(|value| !value.is_empty());
-    let resolved_bot_id =
-        bot_needle.and_then(|needle| resolve_peer(needle, peers).map(|p| p.id.as_str()));
+    let resolved_bot_id = bot_needle.and_then(|needle| {
+        if is_hubbot_owner_target(needle) {
+            Some(HUBBOT_ID.to_owned())
+        } else {
+            resolve_peer(needle, peers).map(|peer| peer.id.clone())
+        }
+    });
     let query_needle = query
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -7728,7 +7819,9 @@ async fn execute_diagnose_stuck_task(
                 let assignees = task_assignee_ids(task);
                 assignees.iter().any(|assignee| {
                     assignee.eq_ignore_ascii_case(raw_bot)
-                        || resolved_bot_id.is_some_and(|id| assignee.eq_ignore_ascii_case(id))
+                        || resolved_bot_id
+                            .as_deref()
+                            .is_some_and(|id| assignee.eq_ignore_ascii_case(id))
                         || resolve_peer(assignee, peers)
                             .is_some_and(|peer| peer.matches_target(raw_bot))
                 })
@@ -7786,14 +7879,23 @@ async fn execute_diagnose_stuck_task(
             .and_then(Value::as_str)
             .unwrap_or("queued")
             .to_owned();
+        let assignees = task_assignee_ids(task);
+        let hubbot_owned = assignees
+            .iter()
+            .all(|assignee| is_hubbot_owner_target(assignee));
         let room_id = task
             .get("room_id")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("task:{id}"));
-        let assignees = task_assignee_ids(task);
+            .unwrap_or_else(|| {
+                if hubbot_owned {
+                    HUBBOT_ROOM_ID.to_owned()
+                } else {
+                    format!("task:{id}")
+                }
+            });
 
         let mut any_offline = false;
         let mut any_active_working = false;
@@ -7816,6 +7918,13 @@ async fn execute_diagnose_stuck_task(
                     "activity_detail": peer.activity_detail,
                     "backend_status": peer.backend_status,
                     "last_seen": peer.last_seen,
+                }));
+            } else if is_hubbot_owner_target(assignee_id) {
+                assignee_views.push(json!({
+                    "id": HUBBOT_ID,
+                    "name": "허브봇",
+                    "status": "online",
+                    "activity": "idle",
                 }));
             } else {
                 assignee_views.push(json!({
