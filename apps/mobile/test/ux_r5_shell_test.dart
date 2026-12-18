@@ -928,14 +928,23 @@ void main() {
           // 4) PeersTab Diagnostics sheet at 360x640 @ 1.3x.
           await tester.tap(find.byIcon(Icons.smart_toy_outlined));
           await tester.pumpAndSettle();
-          final diagBtn = find.byKey(const ValueKey('peer-diagnostics-btn-bot1'));
+          final botCard = find.byKey(const ValueKey('peer-card-bot1'));
           await tester.scrollUntilVisible(
-            diagBtn,
+            botCard,
             160,
             scrollable: find.descendant(
               of: find.byType(PeersTab),
               matching: find.byType(Scrollable),
             ).first,
+          );
+          await tester.pumpAndSettle();
+          await tester.tap(botCard);
+          await tester.pumpAndSettle();
+          final diagBtn = find.byKey(const ValueKey('peer-diagnostics-btn-bot1'));
+          await tester.scrollUntilVisible(
+            diagBtn,
+            160,
+            scrollable: find.byType(Scrollable).last,
           );
           await tester.pumpAndSettle();
           await tester.tap(diagBtn);
