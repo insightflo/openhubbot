@@ -972,7 +972,7 @@ async fn soft_detach_suppresses_text_guidance_after_natural_progress_post() {
 }
 
 #[tokio::test]
-async fn soft_detach_preserves_text_guidance_without_natural_progress_post() {
+async fn soft_detach_is_silent_without_natural_progress_post() {
     let llm = DelayedSystemOneServer::start(
         Duration::from_millis(450),
         openai_response_text("늦게 도착한 최종 결과입니다."),
@@ -999,18 +999,53 @@ async fn soft_detach_preserves_text_guidance_without_natural_progress_post() {
 
     assert!(response.ok, "unexpected response: {response:?}");
     assert!(response.detached);
-    let job_id = response.job_id.expect("detached job id");
+    assert!(response.job_id.is_some());
     assert!(
-        response
-            .text
-            .contains("확인·처리할 항목이 많아 별도 작업 세션"),
-        "timeout-only detach must keep the canned safety-net guidance: {:?}",
+        response.text.is_empty(),
+        "text soft-detach must stay silent because the UI already shows live progress: {:?}",
         response.text
     );
+
+    let job_id = response.job_id.expect("detached job id");
+    wait_for_terminal_job(&engine, job_id).await;
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let posted = broker.requests().iter().any(|request| {
+                request.path == "/api/hubbot/internal/post"
+                    && request.body.contains("늦게 도착한 최종 결과입니다.")
+            });
+            if posted {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("detached completion post");
+
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        posts.len(),
+        1,
+        "only the real completion answer may be posted for a silent text soft-detach: {posts:?}"
+    );
     assert!(
-        response.text.contains(&format!("#{job_id}")),
-        "guidance must keep the detached job id: {:?}",
-        response.text
+        posts
+            .iter()
+            .any(|request| request.body.contains("늦게 도착한 최종 결과입니다.")),
+        "the detached turn must still post its final answer: {posts:?}"
+    );
+    assert!(
+        posts.iter().all(|request| {
+            !request
+                .body
+                .contains("확인·처리할 항목이 많아 별도 작업 세션")
+        }),
+        "robotic text detach guidance must not be posted: {posts:?}"
     );
 }
 
