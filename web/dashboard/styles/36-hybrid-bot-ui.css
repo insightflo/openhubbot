@@ -180,4 +180,8 @@
 }
 .ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
 #ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
+.kt-row.kt-opt-row .kt-col{flex:1 1 auto}
+.kt-row.kt-opt-row .kt-bubble-wrap{width:100%}
+.kt-typing-row .kt-col{flex:1 1 auto}
+.kt-typing-row .kt-bubble-wrap{width:100%}
 .kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}

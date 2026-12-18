@@ -1165,6 +1165,28 @@ function toggleKtmMembersPopover() {
  pop.hidden = false;
  if (repBtn) repBtn.setAttribute('aria-expanded', 'true');
 }
+function filterVisibleOptimisticEntries(optimisticList, timeline, nowMs = Date.now()) {
+ const rows = Array.isArray(optimisticList) ? optimisticList : [];
+ const items = Array.isArray(timeline) ? timeline : [];
+ if (!rows.length) return [];
+ const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+ return rows.filter(opt => {
+  if (!opt || opt.status === 'failed') return true;
+  const optText = text(opt.text).trim();
+  if (!optText) return true;
+  const parsedOptStamp = Date.parse(opt.createdAt || '');
+  const optStamp = Number.isFinite(parsedOptStamp) ? parsedOptStamp : now;
+  return !items.some(item => {
+   if (!item) return false;
+   const outgoing = item.fromMe === true || (typeof isMeSender === 'function' && isMeSender(item.fromId));
+   if (!outgoing || text(item.text).trim() !== optText) return false;
+   let stamp = Number(item.stamp);
+   if (!Number.isFinite(stamp) || stamp <= 0) stamp = Date.parse(item.sent_at || '');
+   if (!Number.isFinite(stamp) || stamp <= 0) return false;
+   return Math.abs(stamp - optStamp) <= 60000;
+  });
+ });
+}
 function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  const cfg = roomConfig(activeRoomId), log = $('ktmLog'), chips = $('ktmChips');
  const hbRoom = isHubBotRoom(cfg.id) ? hubBotSnapshot() : null;
@@ -1302,7 +1324,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
  lastRenderedRoomCfg = cfg;
  const isAutoReadBaselineInit = ensureAutoReadBaseline(cfg, timeline);
  const typingPeers = isHistory ? [] : roomTypingPeers(cfg, raw);
- const pendingOptimistic = isHistory ? [] : optimisticListForRoom(optimisticMessages, cfg.id);
+ const pendingOptimistic = isHistory ? [] : filterVisibleOptimisticEntries(optimisticListForRoom(optimisticMessages, cfg.id), timeline);
  renderMessengerTypingBar(cfg, raw);
  renderMessengerQueueBar(cfg, raw);
  renderKtmApprovalBanner();
@@ -1320,10 +1342,10 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   typeof threadIndex !== 'undefined' && threadIndex && threadIndex.sig ? threadIndex.sig : '',
   canUseTts() ? 'tts' : 'notts',
   histTopState,
-  !timeline.length && !typingPeers.length && !(typeof optimisticListForRoom === 'function' && typeof optimisticMessages !== 'undefined' && optimisticListForRoom(optimisticMessages, cfg.id).length) ? 'empty' : 'has',
+  !timeline.length && !typingPeers.length && !pendingOptimistic.length ? 'empty' : 'has',
   typeof roomUnreadDividerId !== 'undefined' ? text(roomUnreadDividerId[cfg.id]) : '',
   typeof ktmRoomSearchState !== 'undefined' && ktmRoomSearchState.open ? (text(ktmRoomSearchState.query) + ':' + text(ktmRoomSearchState.index)) : '',
-  typeof optimisticSigForRoom === 'function' && typeof optimisticMessages !== 'undefined' ? optimisticSigForRoom(optimisticMessages, cfg.id) : '',
+  typeof optimisticSigForRoom === 'function' ? optimisticSigForRoom({[cfg.id]: pendingOptimistic}, cfg.id) : '',
   (displayed?.approvals || []).map(a => a.id + ':' + a.status + ':' + a.relay_message_id + ':' + text(a.decision_note)).join(','),
   typeof peers === 'function' ? peers().map(p => p.id + ':' + text(p.avatar_character) + ':' + text(p.avatar_shape) + ':' + text(p.avatar_color)).join(',') : '',
   ...timeline.map(it => text(it.id) + ':' + (it.ids ? it.ids.join(',') : '') + ':' + it.undelivered + ':' + text(it.unanswered_cleared_at || '') + ':' + (it.recipients || []).map(r => text(r.replied_at || '') + '/' + text(r.unanswered_cleared_at || '')).join(',') + ':' + unansweredMinutesForMsg(it) + ':' + (typeof threadIndex !== 'undefined' && threadIndex ? (threadIndex.getCount(it) + ':' + threadIndex.getLatestReplyId(it)) : '')),
@@ -1791,7 +1813,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   }
   for (const opt of pendingOptimistic) {
    const isFailed = opt.status === 'failed';
-   const optRow = el('div', 'kt-row right first ' + (isFailed ? 'failed' : 'pending'));
+   const optRow = el('div', 'kt-row right first kt-opt-row ' + (isFailed ? 'failed' : 'pending'));
    optRow.dataset.clientId = opt.clientId;
    const col = el('div', 'kt-col');
    const wrap = el('div', 'kt-bubble-wrap');
