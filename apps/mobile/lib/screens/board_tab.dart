@@ -394,7 +394,6 @@ class _BoardTabState extends State<BoardTab> {
   int _scheduleRouteVersion = 0;
   _BoardGroupBy _groupBy = _BoardGroupBy.status;
   final Set<String> _collapsedLanes = <String>{};
-  final Set<String> _expandedGoalRoomIds = <String>{};
   _BoardSort _sortBy = _BoardSort.newest;
   List<_SavedBoardPreset> _savedPresets = const [];
   String? _activePresetId;
@@ -1690,16 +1689,9 @@ class _BoardTabState extends State<BoardTab> {
             modeButton(
               key: const ValueKey('board-mode-tasks-btn'),
               mode: 'tasks',
-              label: inline ? taskSummaryText : s.t('업무', 'Tasks'),
-              semanticLabel: s.t('업무 현황판', 'Task Board'),
+              label: inline ? taskSummaryText : s.t('리스트', 'List'),
+              semanticLabel: s.t('업무 리스트', 'Task list'),
               textKey: inline ? const Key('board-task-summary-label') : null,
-            ),
-            const SizedBox(width: 2),
-            modeButton(
-              key: const ValueKey('board-mode-goals-btn'),
-              mode: 'goals',
-              label: s.t('목표', 'Goals'),
-              semanticLabel: s.t('목표 주제방', 'Goal topic rooms'),
             ),
             const SizedBox(width: 2),
             modeButton(
@@ -1710,20 +1702,6 @@ class _BoardTabState extends State<BoardTab> {
               badgeCount: pendingSchedules,
               badgeKey: const ValueKey('board-mode-schedule-badge'),
             ),
-          ],
-        ),
-      );
-    }
-
-    if (_boardMode == 'goals') {
-      return Scaffold(
-        body: Column(
-          children: [
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 2, 10, 0),
-              child: buildModeSwitch(inline: false),
-            ),
-            Expanded(child: _buildGoalsView(context, s)),
           ],
         ),
       );
@@ -2349,19 +2327,7 @@ class _BoardTabState extends State<BoardTab> {
                   : _viewMode == 'timeline'
                   ? _buildTimelineBoardView(context, s, sortedTasks)
                   : (_viewMode == 'list' && _groupBy == _BoardGroupBy.status)
-                  ? ListView.separated(
-                      key: const ValueKey('board-compact-list'),
-                      padding: const EdgeInsets.fromLTRB(14, 6, 14, 90),
-                      itemCount: sortedTasks.length + (_analyticsOpen ? 1 : 0),
-                      separatorBuilder: (_, _) => const SizedBox(height: 6),
-                      itemBuilder: (context, idx) => _analyticsOpen && idx == 0
-                          ? _buildAnalyticsCard(context, s)
-                          : _buildCompactTaskRow(
-                              context,
-                              s,
-                              sortedTasks[idx - (_analyticsOpen ? 1 : 0)],
-                            ),
-                    )
+                  ? _buildCompactListView(context, s, sortedTasks)
                   : _buildGroupedBoardView(context, s, sortedTasks),
             ),
           ),
@@ -2401,374 +2367,198 @@ class _BoardTabState extends State<BoardTab> {
         .toList();
   }
 
-  ({int total, int done, int active, int review}) _goalCountsFor(
-    ChatRoomInfo room,
-    List<TaskItem> children,
+  List<({ChatRoomInfo room, List<TaskItem> tasks})> _topicGroupsFor(
+    List<TaskItem> sortedTasks,
   ) {
-    final serverSummary = room.goalSummary;
-    if (serverSummary != null) {
-      return (
-        total: serverSummary.total,
-        done: serverSummary.done,
-        active: serverSummary.active,
-        review: serverSummary.review,
-      );
+    final groups = <({ChatRoomInfo room, List<TaskItem> tasks})>[];
+    final claimedTaskIds = <int>{};
+    for (final room in _goalRooms()) {
+      final strictChildIds = _goalChildrenFor(room)
+          .map((task) => task.id)
+          .toSet();
+      if (strictChildIds.isEmpty) continue;
+      final children = sortedTasks
+          .where(
+            (task) =>
+                strictChildIds.contains(task.id) &&
+                !claimedTaskIds.contains(task.id),
+          )
+          .toList();
+      if (children.isEmpty) continue;
+      claimedTaskIds.addAll(children.map((task) => task.id));
+      groups.add((room: room, tasks: children));
     }
-    var done = 0;
-    var active = 0;
-    var review = 0;
-    for (final task in children) {
-      switch (normalizeTaskStatus(task.status)) {
-        case 'done':
-          done++;
-        case 'review':
-          review++;
-        case 'in_progress':
-          active++;
-      }
-    }
-    return (total: children.length, done: done, active: active, review: review);
+    return groups;
   }
 
-  String _goalLatestSummaryFor(ChatRoomInfo room, List<TaskItem> children) {
-    final serverSummary = room.goalSummary;
-    if (serverSummary != null) return serverSummary.latestSummary.trim();
-    if (children.isEmpty) return '';
-
-    int timeValue(TaskItem task) =>
-        _parseTaskTime(task)?.millisecondsSinceEpoch ?? 0;
-    final sorted = [...children]
-      ..sort((a, b) => timeValue(b).compareTo(timeValue(a)));
-    TaskItem? latestOpen;
-    for (final task in sorted) {
-      if (normalizeTaskStatus(task.status) != 'done') {
-        latestOpen = task;
-        break;
-      }
-    }
-    final latest = latestOpen ?? sorted.first;
-    return latest.title;
-  }
-
-  Widget _buildGoalChildRow(BuildContext context, AppStrings s, TaskItem task) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final cs = Theme.of(context).colorScheme;
-    final normalizedStatus = normalizeTaskStatus(task.status);
-    final statusColor = _statusColor(normalizedStatus, isDark);
-    return Padding(
-      padding: const EdgeInsets.symmetric(vertical: 3),
-      child: Row(
-        children: [
-          Container(
-            width: 7,
-            height: 7,
-            decoration: BoxDecoration(
-              color: statusColor,
-              shape: BoxShape.circle,
-            ),
-          ),
-          const SizedBox(width: 7),
-          Expanded(
-            child: Text(
-              task.title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-                color: cs.onSurface.withValues(alpha: isDark ? 0.9 : 0.86),
-              ),
-            ),
-          ),
-          const SizedBox(width: 8),
-          Text(
-            _statusLabel(s, normalizedStatus),
-            maxLines: 1,
-            overflow: TextOverflow.ellipsis,
-            style: TextStyle(
-              fontSize: 10.5,
-              fontWeight: FontWeight.w700,
-              color: statusColor,
-            ),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _buildGoalRoomExpansion(
+  Widget _buildCompactListView(
     BuildContext context,
     AppStrings s,
-    ChatRoomInfo room,
-    List<TaskItem> children,
+    List<TaskItem> sortedTasks,
   ) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
-    final cs = Theme.of(context).colorScheme;
-    final unloadedCount = room.childTaskIds.length > children.length
-        ? room.childTaskIds.length - children.length
-        : 0;
-    final mutedColor = cs.onSurface.withValues(alpha: isDark ? 0.76 : 0.72);
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(34, 0, 12, 10),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (children.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 5),
-              child: Text(
-                s.t('아직 불러온 하위 업무가 없습니다.', 'No child tasks are loaded yet.'),
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(fontSize: 12, color: mutedColor),
+    final topicGroups = _topicGroupsFor(sortedTasks);
+    if (topicGroups.isEmpty) {
+      return ListView.separated(
+        key: const ValueKey('board-compact-list'),
+        padding: const EdgeInsets.fromLTRB(14, 6, 14, 90),
+        itemCount: sortedTasks.length + (_analyticsOpen ? 1 : 0),
+        separatorBuilder: (_, _) => const SizedBox(height: 6),
+        itemBuilder: (context, idx) => _analyticsOpen && idx == 0
+            ? _buildAnalyticsCard(context, s)
+            : _buildCompactTaskRow(
+                context,
+                s,
+                sortedTasks[idx - (_analyticsOpen ? 1 : 0)],
               ),
-            )
-          else
-            ...children.map(
-              (task) => KeyedSubtree(
-                key: ValueKey('goal-room-child-${room.id}-${task.id}'),
-                child: _buildGoalChildRow(context, s, task),
-              ),
+      );
+    }
+
+    final groupedTaskIds = <int>{
+      for (final group in topicGroups)
+        ...group.tasks.map((task) => task.id),
+    };
+    final ungroupedTasks = sortedTasks
+        .where((task) => !groupedTaskIds.contains(task.id))
+        .toList();
+    final itemCount =
+        topicGroups.length +
+        (ungroupedTasks.isNotEmpty ? 1 : 0) +
+        (_analyticsOpen ? 1 : 0);
+
+    return ListView.separated(
+      key: const ValueKey('board-compact-list'),
+      padding: const EdgeInsets.fromLTRB(14, 6, 14, 90),
+      itemCount: itemCount,
+      separatorBuilder: (_, _) => const SizedBox(height: 10),
+      itemBuilder: (context, idx) {
+        var itemIndex = idx;
+        if (_analyticsOpen) {
+          if (itemIndex == 0) return _buildAnalyticsCard(context, s);
+          itemIndex--;
+        }
+        if (itemIndex < topicGroups.length) {
+          final group = topicGroups[itemIndex];
+          final room = group.room;
+          final tasks = group.tasks;
+          return _buildTopicGroupCard(
+            context,
+            s,
+            groupKey: ValueKey('board-topic-group-${room.id}'),
+            title: s.t(
+              '📋 ${room.name} · ${tasks.length}건',
+              '📋 ${room.name} · ${tasks.length} tasks',
             ),
-          if (unloadedCount > 0)
-            Padding(
-              padding: const EdgeInsets.only(top: 4),
-              child: Text(
-                s.t('+$unloadedCount개 더', '+$unloadedCount more'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-                style: TextStyle(
-                  fontSize: 11,
-                  fontWeight: FontWeight.w700,
-                  color: mutedColor,
-                  fontFeatures: const [FontFeature.tabularFigures()],
-                ),
-              ),
-            ),
-          const SizedBox(height: 8),
-          SizedBox(
-            width: double.infinity,
-            child: OutlinedButton.icon(
-              key: ValueKey('goal-room-open-chat-${room.id}'),
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(48, 48),
-                visualDensity: VisualDensity.standard,
-                tapTargetSize: MaterialTapTargetSize.padded,
-              ),
-              onPressed: () {
-                Navigator.of(context).push(
-                  MaterialPageRoute(
-                    builder: (_) => ChatRoomScreen(
-                      controller: widget.controller,
-                      roomId: room.id,
-                    ),
-                  ),
-                );
-              },
-              icon: const Icon(Icons.chat_bubble_outline_rounded, size: 18),
-              label: Text(
-                s.t('대화방 열기', 'Open chat'),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-            ),
-          ),
-        ],
-      ),
+            tasks: tasks,
+            room: room,
+          );
+        }
+        return _buildTopicGroupCard(
+          context,
+          s,
+          groupKey: const ValueKey('board-topic-group-general'),
+          title: s.t('일반 업무', 'General tasks'),
+          tasks: ungroupedTasks,
+        );
+      },
     );
   }
 
-  Widget _buildGoalsView(BuildContext context, AppStrings s) {
-    final isDark = Theme.of(context).brightness == Brightness.dark;
+  Widget _buildTopicGroupCard(
+    BuildContext context,
+    AppStrings s, {
+    required Key groupKey,
+    required String title,
+    required List<TaskItem> tasks,
+    ChatRoomInfo? room,
+  }) {
     final cs = Theme.of(context).colorScheme;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
-    final mutedColor = cs.onSurface.withValues(alpha: isDark ? 0.76 : 0.72);
-    final rooms = _goalRooms();
+    final topicRoom = room;
+    final outerRadius = AppRadius.concentric(AppRadius.card, padding: 8);
 
-    if (rooms.isEmpty) {
-      return ListView(
-        padding: const EdgeInsets.fromLTRB(14, 6, 14, 24),
+    return Container(
+      key: groupKey,
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.alertStripDark : AppColors.alertStripLight,
+        borderRadius: BorderRadius.circular(outerRadius),
+        border: Border.all(
+          color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+        ),
+      ),
+      padding: const EdgeInsets.all(8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const SizedBox(height: 72),
-          Container(
-            key: const ValueKey('goals-empty-state'),
-            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 22),
-            child: Column(
+          ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
-                Icon(Icons.flag_outlined, size: 34, color: accentFg),
-                const SizedBox(height: 10),
-                Text(
-                  s.t('아직 목표방이 없습니다', 'No goal rooms yet'),
-                  textAlign: TextAlign.center,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w800,
-                    color: cs.onSurface,
+                Expanded(
+                  child: Padding(
+                    padding: const EdgeInsets.only(left: 4),
+                    child: Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        color: cs.onSurface,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                      ),
+                    ),
                   ),
                 ),
-                const SizedBox(height: 6),
-                Text(
-                  s.t(
-                    '주제방에 하위 업무가 생기면 여기에 목표 진행 상황이 표시됩니다.',
-                    'When a topic room has child tasks, its goal progress appears here.',
+                if (topicRoom != null) ...[
+                  const SizedBox(width: 6),
+                  Semantics(
+                    button: true,
+                    label: s.t(
+                      '${topicRoom.name} 주제방 열기',
+                      'Open ${topicRoom.name} topic room',
+                    ),
+                    child: TextButton(
+                      key: ValueKey('board-topic-open-chat-${topicRoom.id}'),
+                      style: TextButton.styleFrom(
+                        minimumSize: const Size(48, 48),
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        tapTargetSize: MaterialTapTargetSize.padded,
+                      ),
+                      onPressed: () {
+                        Navigator.of(context).push(
+                          MaterialPageRoute(
+                            builder: (_) => ChatRoomScreen(
+                              controller: widget.controller,
+                              roomId: topicRoom.id,
+                            ),
+                          ),
+                        );
+                      },
+                      child: Text(
+                        s.t('주제방 ›', 'Topic room ›'),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12,
+                          fontWeight: FontWeight.w800,
+                          color: accentFg,
+                        ),
+                      ),
+                    ),
                   ),
-                  textAlign: TextAlign.center,
-                  maxLines: 3,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(fontSize: 12.5, color: mutedColor),
-                ),
+                ],
               ],
             ),
           ),
-        ],
-      );
-    }
-
-    return ListView.builder(
-      padding: const EdgeInsets.fromLTRB(14, 6, 14, 24),
-      itemCount: rooms.length,
-      itemBuilder: (context, index) {
-        final room = rooms[index];
-        final children = _goalChildrenFor(room);
-        final counts = _goalCountsFor(room, children);
-        final latestSummary = _goalLatestSummaryFor(room, children);
-        final expanded = _expandedGoalRoomIds.contains(room.id);
-        final summaryText = latestSummary.isEmpty
-            ? s.t('하위 업무 진행 상황이 아직 없습니다.', 'No child progress yet.')
-            : latestSummary;
-
-        Widget countText(String text, Color color) => Text(
-          text,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          textAlign: TextAlign.right,
-          style: TextStyle(
-            fontSize: 10.5,
-            height: 1.25,
-            fontWeight: FontWeight.w800,
-            fontFeatures: const [FontFeature.tabularFigures()],
-            color: color,
-          ),
-        );
-
-        return Column(
-          children: [
-            Semantics(
-              button: true,
-              expanded: expanded,
-              label: s.t(
-                '${room.name} 목표방, 완료 ${counts.done}/${counts.total}, ${expanded ? '펼쳐짐' : '접힘'}',
-                '${room.name} goal room, done ${counts.done}/${counts.total}, ${expanded ? 'expanded' : 'collapsed'}',
-              ),
-              child: Material(
-                type: MaterialType.transparency,
-                child: InkWell(
-                  key: ValueKey('goal-room-row-${room.id}'),
-                  onTap: () {
-                    setState(() {
-                      if (expanded) {
-                        _expandedGoalRoomIds.remove(room.id);
-                      } else {
-                        _expandedGoalRoomIds.add(room.id);
-                      }
-                    });
-                  },
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(minHeight: 48),
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 8,
-                      ),
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Icon(
-                            expanded
-                                ? Icons.expand_more_rounded
-                                : Icons.chevron_right_rounded,
-                            size: 20,
-                            color: accentFg,
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                Text(
-                                  room.name,
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 13.5,
-                                    fontWeight: FontWeight.w800,
-                                    color: cs.onSurface,
-                                  ),
-                                ),
-                                const SizedBox(height: 2),
-                                Text(
-                                  summaryText,
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 11.5,
-                                    height: 1.25,
-                                    color: mutedColor,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 8),
-                          SizedBox(
-                            width: 94,
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.end,
-                              children: [
-                                countText(
-                                  s.t(
-                                    '완료 ${counts.done}/${counts.total}',
-                                    'Done ${counts.done}/${counts.total}',
-                                  ),
-                                  _statusColor('done', isDark),
-                                ),
-                                countText(
-                                  s.t(
-                                    '진행 ${counts.active}',
-                                    'Active ${counts.active}',
-                                  ),
-                                  _statusColor('in_progress', isDark),
-                                ),
-                                countText(
-                                  s.t(
-                                    '검토 ${counts.review}',
-                                    'Review ${counts.review}',
-                                  ),
-                                  _statusColor('review', isDark),
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            if (expanded) _buildGoalRoomExpansion(context, s, room, children),
-            Container(
-              margin: const EdgeInsets.only(left: 36),
-              height: 1,
-              color: isDark
-                  ? AppColors.darkBorderSubtle
-                  : AppColors.lightBorder,
-            ),
+          const SizedBox(height: 6),
+          for (var i = 0; i < tasks.length; i++) ...[
+            if (i > 0) const SizedBox(height: 6),
+            _buildCompactTaskRow(context, s, tasks[i]),
           ],
-        );
-      },
+        ],
+      ),
     );
   }
 
