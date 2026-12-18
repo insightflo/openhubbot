@@ -473,6 +473,10 @@ let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
 const expandedTaskLogs = new Set();
 let openFollowupTaskId = null;
+let boardRenderDeferred = false;
+let boardRenderDeferTarget = null;
+let boardRenderDeferHandler = null;
+let boardRenderFlushInProgress = false;
 const BOARD_STATUSES = [
  {id:'queued', icon:'⏳', kubIcon:'clock', ko:'대기', en:'Queued', bodyId:'colBodyQueued', cntId:'colCntQueued'},
  {id:'in_progress', icon:'⚡', kubIcon:'bolt', ko:'진행 중', en:'In Progress', bodyId:'colBodyProgress', cntId:'colCntProgress'},
@@ -481,6 +485,75 @@ const BOARD_STATUSES = [
 ];
 function boardTasks() {
  return displayed && Array.isArray(displayed.tasks) ? displayed.tasks : [];
+}
+function boardActiveControl() {
+ const active = typeof document !== 'undefined' ? document.activeElement : null;
+ const space = typeof $ === 'function' ? $('boardSpace') : null;
+ const tag = active && active.tagName ? String(active.tagName).toUpperCase() : '';
+ if (!active || !space || typeof space.contains !== 'function' || !space.contains(active)) return null;
+ if (!['SELECT', 'INPUT', 'TEXTAREA'].includes(tag)) return null;
+ if (active.id === 'boardSearch' || active.id === 'boardQuickAddInput') return null;
+ if (tag === 'INPUT' && typeof active.closest === 'function' && active.closest('.task-followup-form')) return null;
+ return active;
+}
+function clearBoardRenderDeferBinding() {
+ const target = boardRenderDeferTarget, handler = boardRenderDeferHandler;
+ if (target && handler && typeof target.removeEventListener === 'function') {
+  target.removeEventListener('change', handler);
+  target.removeEventListener('focusout', handler);
+ }
+ boardRenderDeferTarget = null;
+ boardRenderDeferHandler = null;
+}
+function bindBoardRenderDeferFlush() {
+ const target = $('boardSpace') || boardActiveControl();
+ if (!target || typeof target.addEventListener !== 'function' || boardRenderDeferTarget === target) return;
+ clearBoardRenderDeferBinding();
+ const flush = ev => {
+  clearBoardRenderDeferBinding();
+  if (!boardRenderDeferred) return;
+  const run = () => {
+   if (!boardRenderDeferred) return;
+   boardRenderDeferred = false;
+   boardRenderFlushInProgress = !ev || ev.type !== 'focusout';
+   try { renderBoard(); } finally { boardRenderFlushInProgress = false; }
+  };
+  if (ev && ev.type === 'focusout' && typeof setTimeout === 'function') setTimeout(run, 0);
+  else run();
+ };
+ boardRenderDeferTarget = target;
+ boardRenderDeferHandler = flush;
+ target.addEventListener('change', flush, { once: true });
+ target.addEventListener('focusout', flush, { once: true });
+}
+function boardSigText(value) { return value == null ? '' : String(value); }
+function boardTaskContentSig(tk) {
+ const src = tk && typeof tk === 'object' ? tk : {};
+ return [
+  boardSigText(src.id), boardSigText(src.status), boardSigText(src.priority), boardSigText(src.updated_at), boardSigText(src.title),
+  (Array.isArray(src.assignees) ? src.assignees : []).map(boardSigText).join(','), boardSigText(src.room_id),
+  boardSigText(src.latest_update), boardSigText(src.description),
+  (Array.isArray(src.responded) ? src.responded : []).map(boardSigText).join(','),
+  (Array.isArray(src.updates) ? src.updates : []).map(u => [u && u.kind, u && u.at, u && u.text].map(boardSigText).join(':')).join(',')
+ ].join(':');
+}
+function computeBoardContentSig(allTasks) {
+ const boardSortBy = boardListSort.key + '.' + boardListSort.dir;
+ const multi = typeof boardMultiFilterCriteria !== 'undefined' && boardMultiFilterCriteria ? Object.keys(boardMultiFilterCriteria).sort().map(k => k + '=' + boardMultiFilterCriteria[k]).join(',') : '';
+ const lanes = typeof collapsedSwimlanes !== 'undefined' && collapsedSwimlanes ? [...collapsedSwimlanes].sort().join(',') : '';
+ const bots = (typeof botPeers === 'function' ? botPeers() : []).map(bot => [
+  boardSigText(bot && bot.id), typeof online === 'function' && online(bot) ? '1' : '0',
+  typeof peerLabel === 'function' ? peerLabel(bot) : boardSigText(bot && (bot.alias || bot.name || bot.id)),
+  boardSigText(bot && bot.activity), boardSigText(bot && bot.activity_detail), boardSigText(bot && bot.activity_updated_at)
+ ].join(':')).join(',');
+ return [
+  (Array.isArray(allTasks) ? allTasks : []).map(boardTaskContentSig).join('|'),
+  boardViewMode, typeof boardGroupBy !== 'undefined' ? boardGroupBy : 'status', boardSortBy, boardDensity,
+  boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
+  boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
+  String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots
+ ].join('|');
 }
 function setBoardViewMode(mode) {
  boardViewMode = normalizeBoardViewMode(mode);
@@ -636,13 +709,6 @@ async function moveTaskStatus(taskId, nextStatus, opts = {}) {
   if (inspectorTaskId === tid) renderTaskInspectorIfOpen();
   showToast((error && error.message) ? error.message : t('상태 변경 실패', 'Failed to update task status'), 'warn');
  }
-}
-function renderBoardBulkBar() {
- const bar = $('boardBulkBar'), cntEl = $('boardBulkCount');
- if (!bar) return;
- const cnt = selectedTaskIds.size;
- bar.hidden = !boardOpen || cnt === 0;
- if (cntEl) cntEl.textContent = t(cnt + '개 선택됨', cnt + ' selected');
 }
 function renderBoardSavedViewsBar() {
  const bar = $('boardSavedViewsBar');
@@ -1063,23 +1129,6 @@ function focusBoardTask(taskId, pushUrl = true) {
   });
  }
 }
-function updateBoardBadge() {
- const badge = $('boardReviewBadge'); if (!badge) return;
- const counts = displayed && displayed.task_counts ? displayed.task_counts : null;
- const reviewCnt = counts ? num(counts.review) : boardTasks().filter(x => x.status === 'review').length;
- const pendingApprovalsCnt = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
- const total = reviewCnt + pendingApprovalsCnt;
- badge.hidden = total === 0;
- badge.textContent = total > 99 ? '99+' : String(total);
- badge.title = pendingApprovalsCnt > 0
-  ? t('확인 필요 업무 ' + reviewCnt + '건 · 승인 대기 ' + pendingApprovalsCnt + '건', reviewCnt + ' review tasks · ' + pendingApprovalsCnt + ' pending approvals')
-  : (reviewCnt > 0 ? t('확인 필요 업무 ' + reviewCnt + '건', reviewCnt + ' tasks need review') : '');
- const toggleBtn = $('toggleBoard');
- if (toggleBtn) {
-  const base = boardOpen ? t('토폴로지로 돌아가기', 'Back to topology') : t('업무 현황판 열기', 'Open task board');
-  toggleBtn.setAttribute('aria-label', total > 0 ? (base + ' (' + total + ')') : base);
- }
-}
 function setBoardMode(open, pushUrl = true) {
  boardOpen = !!open;
  document.body.classList.toggle('board-mode', boardOpen);
@@ -1210,6 +1259,15 @@ function renderBoard() {
   : null;
  const allTasks = boardTasks();
  selectedTaskIds.prune(allTasks.map(x => x.id));
+ const boardContentSig = computeBoardContentSig(allTasks);
+ const boardSpace = $('boardSpace');
+ const skipBoardContentRebuild = Boolean(boardSpace && boardSpace.dataset.boardContentSig === boardContentSig);
+ if (boardActiveControl() && !boardRenderFlushInProgress && !skipBoardContentRebuild) {
+  boardRenderDeferred = true;
+  bindBoardRenderDeferFlush();
+  return;
+ }
+ if (boardSpace) boardSpace.dataset.boardContentSig = boardContentSig;
  const autoCb = $('boardAutoToggle');
  if (autoCb && displayed) autoCb.checked = displayed.auto_task_enabled === true;
 
@@ -1290,14 +1348,14 @@ function renderBoard() {
 
  const peerById = new Map(peers().map(p => [p.id, p]));
  if (isListMode) {
-  renderBoardListTable(visible, peerById, allTasks.length);
+  if (!skipBoardContentRebuild) renderBoardListTable(visible, peerById, allTasks.length);
   renderBoardBulkBar();
   renderTaskInspectorIfOpen();
   if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
   return;
  }
  if (isTimelineMode && typeof renderBoardTimeline === 'function') {
-  renderBoardTimeline(visible, peerById, allTasks.length);
+  if (!skipBoardContentRebuild) renderBoardTimeline(visible, peerById, allTasks.length);
   renderBoardBulkBar();
   renderTaskInspectorIfOpen();
   if (typeof renderSplitPaneIfOpen === 'function') renderSplitPaneIfOpen();
@@ -1613,7 +1671,7 @@ function renderBoard() {
  };
 
  if (isSwimlaneMode && typeof renderBoardSwimlanes === 'function') {
-  renderBoardSwimlanes(visible, allTasks.length, createBoardCard);
+  if (!skipBoardContentRebuild) renderBoardSwimlanes(visible, allTasks.length, createBoardCard);
   if (focusedFollowup && focusedFollowup.taskId && $('boardSwimlanes')) {
    const restoreInp = $('boardSwimlanes').querySelector('.task-card[data-task-id="' + focusedFollowup.taskId + '"] .task-followup-form input');
    if (restoreInp) { restoreInp.focus(); restoreInp.setSelectionRange(restoreInp.value.length, restoreInp.value.length); }
@@ -1631,6 +1689,7 @@ function renderBoard() {
   const list = grouped[st.id];
   if (cntEl) cntEl.textContent = String(list.length);
   if (!bodyEl) continue;
+  if (skipBoardContentRebuild) continue;
   bodyEl.replaceChildren();
   if (!list.length) {
    const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter);
@@ -1925,52 +1984,6 @@ if ($('taskInspectorFollowupForm')) {
   }
  });
 }
-async function runBoardBulkOp(opKind, payload) {
- const ids = selectedTaskIds.ids();
- if (!ids.length) return;
- if (opKind === 'delete') {
-  const confirmed = window.confirm(t(
-   '선택한 업무 ' + ids.length + '건을 모두 삭제할까요?',
-   'Delete all ' + ids.length + ' selected tasks?'
-  ));
-  if (!confirmed) return;
- }
- const barBtns = $('boardBulkBar') ? [...$('boardBulkBar').querySelectorAll('button')] : [];
- for (const b of barBtns) b.disabled = true;
- try {
-  const settled = await Promise.allSettled(ids.map(id => {
-   if (opKind === 'delete') return api('/api/tasks/' + id, { method: 'DELETE' });
-   return api('/api/tasks/' + id, { method: 'PATCH', body: JSON.stringify(payload) });
-  }));
-  const summary = summarizeBatchResults(settled);
-  ids.forEach((id, idx) => {
-   if (settled[idx] && settled[idx].status === 'fulfilled') {
-    selectedTaskIds.setSelected(id, false);
-    if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
-    if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
-    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'all';
-   }
-  });
-  await refresh();
-  renderBoard();
-  const msg = summary.failed > 0
-   ? t('일괄 작업 완료: 성공 ' + summary.ok + '건 · 실패 ' + summary.failed + '건', 'Batch done: ' + summary.ok + ' succeeded, ' + summary.failed + ' failed')
-   : t('선택한 ' + summary.ok + '건 처리 완료', 'Updated ' + summary.ok + ' task(s)');
-  showToast(msg, summary.failed > 0 ? 'warn' : 'success');
- } finally {
-  for (const b of barBtns) b.disabled = false;
- }
-}
-if ($('boardBulkBar')) {
- for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-status]')) {
-  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { status: btn.dataset.bulkStatus }); });
- }
- for (const btn of $('boardBulkBar').querySelectorAll('button[data-bulk-prio]')) {
-  btn.addEventListener('click', () => { void runBoardBulkOp('patch', { priority: btn.dataset.bulkPrio }); });
- }
-}
-if ($('bulkDeleteBtn')) $('bulkDeleteBtn').addEventListener('click', () => { void runBoardBulkOp('delete', null); });
-if ($('bulkClearBtn')) $('bulkClearBtn').addEventListener('click', () => { selectedTaskIds.clear(); renderBoard(); });
 $('taskDialogCloseX').addEventListener('click',() => $('taskDialog').close());
 $('taskDialogCancel').addEventListener('click',() => $('taskDialog').close());
 // --- Topic Split Pure Helpers ---

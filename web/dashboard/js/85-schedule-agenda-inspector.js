@@ -544,6 +544,45 @@ function wireScheduleMobileFilterToggle(spaceEl, btnEl, st) {
  };
 }
 
+let scheduleToolbarOptFlushInProgress = false;
+function scheduleToolbarOptionSig(rows) {
+ return rows.map(row => String(row[0]) + '=' + String(row[1])).join('|');
+}
+function bindScheduleToolbarOptionFlush(sel) {
+ if (!sel || typeof sel.addEventListener !== 'function' || (sel.dataset && sel.dataset.optFlushBound === '1')) return;
+ if (sel.dataset) sel.dataset.optFlushBound = '1';
+ const flush = () => {
+  if (sel.dataset) delete sel.dataset.optFlushBound;
+  if (typeof sel.removeEventListener === 'function') {
+   sel.removeEventListener('change', flush);
+   sel.removeEventListener('blur', flush);
+  }
+  scheduleToolbarOptFlushInProgress = true;
+  try { updateScheduleToolbarUi(); } finally { scheduleToolbarOptFlushInProgress = false; }
+ };
+ sel.addEventListener('change', flush, { once: true });
+ sel.addEventListener('blur', flush, { once: true });
+}
+function syncScheduleToolbarSelectOptions(sel, rows, selectedValue) {
+ if (!sel) return;
+ const optSig = scheduleToolbarOptionSig(rows);
+ const centralFlush = typeof globalThis !== 'undefined' && globalThis.__scheduleSelectRenderDefer && globalThis.__scheduleSelectRenderDefer.flushing;
+ if (document.activeElement === sel && sel.dataset.optSig !== optSig && !scheduleToolbarOptFlushInProgress && !centralFlush) {
+  bindScheduleToolbarOptionFlush(sel);
+  return;
+ }
+ if (sel.dataset.optSig !== optSig) {
+  sel.replaceChildren();
+  for (const row of rows) {
+   const opt = document.createElement('option');
+   opt.value = String(row[0]);
+   opt.textContent = String(row[1]);
+   sel.appendChild(opt);
+  }
+  sel.dataset.optSig = optSig;
+ }
+ sel.value = selectedValue;
+}
 function updateScheduleToolbarUi() {
  const st = getScheduleState();
  const tzNote = $('scheduleTimezoneNote');
@@ -564,36 +603,18 @@ function updateScheduleToolbarUi() {
  }
  const botSel = $('schedBotFilter');
  if (botSel) {
-  const prevBot = st.botFilter || '';
-  botSel.replaceChildren();
-  const allBotOpt = document.createElement('option');
-  allBotOpt.value = '';
-  allBotOpt.textContent = t('전체 봇', 'All bots');
-  botSel.appendChild(allBotOpt);
+  const botRows = [['', t('전체 봇', 'All bots')]];
   for (const bot of (st.bots || [])) {
    if (!bot || !bot.id) continue;
-   const opt = document.createElement('option');
-   opt.value = String(bot.id);
-   opt.textContent = typeof peerLabel === 'function' ? peerLabel(bot) : String(bot.alias || bot.id);
-   botSel.appendChild(opt);
+   botRows.push([String(bot.id), typeof peerLabel === 'function' ? peerLabel(bot) : String(bot.alias || bot.id)]);
   }
-  botSel.value = prevBot;
+  syncScheduleToolbarSelectOptions(botSel, botRows, st.botFilter || '');
  }
  const themeSel = $('schedThemeFilter');
  if (themeSel) {
-  const prev = st.themeFilter;
-  themeSel.replaceChildren();
-  const allOpt = document.createElement('option');
-  allOpt.value = '';
-  allOpt.textContent = t('전체 주제', 'All themes');
-  themeSel.appendChild(allOpt);
-  for (const th of (st.themes || [])) {
-   const opt = document.createElement('option');
-   opt.value = String(th);
-   opt.textContent = String(th);
-   themeSel.appendChild(opt);
-  }
-  themeSel.value = prev;
+  const themeRows = [['', t('전체 주제', 'All themes')]];
+  for (const th of (st.themes || [])) themeRows.push([String(th), String(th)]);
+  syncScheduleToolbarSelectOptions(themeSel, themeRows, st.themeFilter);
  }
  updateScheduleActiveBotsToggle(st.lastGridMeta);
  syncScheduleMobileFiltersUi($('scheduleSpace'), $('schedMobileFilterBtn'), st);
