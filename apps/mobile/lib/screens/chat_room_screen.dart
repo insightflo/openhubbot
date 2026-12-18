@@ -4972,8 +4972,8 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                                 ? AppColors.teal
                                 : AppColors.lightTeal;
                             final sendFg = isDark
-                                ? const Color(0xFF04221F)
-                                : const Color(0xFF00121C);
+                                ? const Color(0xFF062320)
+                                : Colors.white;
                             return Semantics(
                               button: true,
                               enabled: canSend,

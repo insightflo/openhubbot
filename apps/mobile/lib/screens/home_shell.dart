@@ -4717,101 +4717,87 @@ class _HomeMoreSheet extends StatelessWidget {
 
   final HubController controller;
 
-  /// One cute/clean soft-rounded menu tile with a pastel-tinted icon badge
-  /// and optional live count badge. Tiles keep the exact keys, semantics, and
-  /// pop-with-action behavior of the former menu rows while giving the More
-  /// sheet its playful 2×2 grid (every tile is a `>= 48dp` tap target).
-  Widget _buildMoreTile({
+  /// One compact borderless action row with a thin outline icon, concise
+  /// label, optional live count badge, and trailing chevron. Every row keeps
+  /// the exact keys, semantics, and pop-with-action behavior of the former
+  /// 2×2 tile grid while remaining a `>= 48dp` tap target.
+  Widget _buildMoreActionRow({
     required BuildContext context,
-    required AppStrings s,
-    required bool isDark,
     required Key tileKey,
-    required Color accent,
-    required Widget icon,
+    required IconData icon,
     int? badgeCount,
     required String label,
-    required String subtitle,
     required String semanticLabel,
     required _HomeSheetAction action,
   }) {
-    final tileBg = isDark ? AppColors.darkCard : AppColors.lightCard;
-    final tileBorder = isDark
-        ? AppColors.darkBorderSubtle
-        : AppColors.lightBorder;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final ink = isDark ? AppColors.darkText : AppColors.lightText;
     final muted = isDark ? AppColors.darkMuted : AppColors.lightMuted;
-    Widget badgeChild = icon;
+    final iconColor = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+
+    Widget leadingIcon = Icon(icon, size: 21, color: iconColor);
     if (badgeCount != null) {
-      badgeChild = Badge(
+      leadingIcon = Badge(
         isLabelVisible: badgeCount > 0,
         backgroundColor: isDark
             ? AppColors.unreadBadgeDarkBg
             : AppColors.roseLightText,
         textColor: AppColors.unreadBadgeDarkFg,
         label: Text('$badgeCount'),
-        child: icon,
+        child: leadingIcon,
       );
     }
+
     return Semantics(
       button: true,
       label: semanticLabel,
       child: Material(
-        color: tileBg,
-        borderRadius: BorderRadius.circular(AppRadius.card),
+        type: MaterialType.transparency,
         child: InkWell(
           key: tileKey,
-          borderRadius: BorderRadius.circular(AppRadius.card),
+          borderRadius: BorderRadius.circular(AppRadius.md),
           onTap: () => Navigator.of(context).pop(action),
-          child: Container(
-            padding: const EdgeInsets.all(12),
-            decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(AppRadius.card),
-              border: Border.all(color: tileBorder, width: 0.9),
-            ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Container(
-                  width: 38,
-                  height: 38,
-                  decoration: BoxDecoration(
-                    color: accent.withValues(alpha: isDark ? 0.16 : 0.12),
-                    borderRadius: BorderRadius.circular(AppRadius.sm),
-                    border: Border.all(
-                      color: accent.withValues(alpha: isDark ? 0.30 : 0.22),
-                      width: 0.8,
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 7),
+              child: Row(
+                children: [
+                  SizedBox(width: 28, child: Center(child: leadingIcon)),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        fontSize: 14.5,
+                        fontWeight: FontWeight.w600,
+                        letterSpacing: -0.2,
+                        color: ink,
+                      ),
                     ),
                   ),
-                  child: Center(child: badgeChild),
-                ),
-                const SizedBox(height: 10),
-                Text(
-                  label,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(
-                    fontSize: 12.5,
-                    fontWeight: FontWeight.w700,
-                    letterSpacing: -0.2,
-                    height: 1.3,
-                  ),
-                ),
-                const SizedBox(height: 2),
-                Text(
-                  subtitle,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: TextStyle(
-                    fontSize: 10.5,
-                    height: 1.35,
-                    color: muted,
-                  ),
-                ),
-              ],
+                  const SizedBox(width: 10),
+                  Icon(Icons.chevron_right_rounded, size: 20, color: muted),
+                ],
+              ),
             ),
           ),
         ),
       ),
+    );
+  }
+
+  Widget _buildHairlineDivider(bool isDark, {double indent = 40}) {
+    return Divider(
+      height: 1,
+      thickness: 0.7,
+      indent: indent,
+      endIndent: indent == 0 ? 0 : 4,
+      color: isDark
+          ? AppColors.darkBorderSubtle
+          : AppColors.lightBorder.withValues(alpha: 0.82),
     );
   }
 
@@ -4846,180 +4832,91 @@ class _HomeMoreSheet extends StatelessWidget {
                   onClose: () => Navigator.of(context).pop(),
                 ),
                 const SizedBox(height: 8),
-                IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(
-                        child: _buildMoreTile(
-                          context: context,
-                          s: s,
-                          isDark: isDark,
-                          tileKey: const Key('home-more-ceo-inbox-btn'),
-                          accent: accent,
-                          icon: Icon(
-                            Icons.inbox_rounded,
-                            size: 19,
-                            color: accent,
-                          ),
-                          badgeCount: inboxCount,
-                          label: s.t('확인할 일 (CEO 인박스)', 'Decision Inbox'),
-                          subtitle: s.t(
-                            '승인 요청·막힘 해제·답변 필요 항목 확인',
-                            'Review approvals, blockers & pending replies',
-                          ),
-                          semanticLabel: s.t(
-                            '확인할 일 (CEO 인박스)',
-                            'Decision Inbox',
-                          ),
-                          action: const _OpenNestedSheetAction('ceo_inbox'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _buildMoreTile(
-                          context: context,
-                          s: s,
-                          isDark: isDark,
-                          tileKey: const ValueKey('home-today-brief-btn'),
-                          accent: isDark
-                              ? AppColors.amber
-                              : AppColors.amberLightText,
-                          icon: KubaiDuoIcon(
-                            KubaiIconName.today,
-                            size: 19,
-                            color: isDark
-                                ? AppColors.amber
-                                : AppColors.amberLightText,
-                          ),
-                          label: s.t('오늘의 브리핑', 'Today Brief'),
-                          subtitle: s.t(
-                            '핵심 지표·승인 대기·주요 업무 요약',
-                            'Daily KPIs, pending approvals & key tasks',
-                          ),
-                          semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
-                          action: const _OpenNestedSheetAction('brief'),
-                        ),
-                      ),
-                    ],
-                  ),
+                _buildMoreActionRow(
+                  context: context,
+                  tileKey: const Key('home-more-ceo-inbox-btn'),
+                  icon: Icons.inbox_outlined,
+                  badgeCount: inboxCount,
+                  label: s.t('확인할 일', 'Decision Inbox'),
+                  semanticLabel: s.t('확인할 일 (CEO 인박스)', 'Decision Inbox'),
+                  action: const _OpenNestedSheetAction('ceo_inbox'),
                 ),
-                const SizedBox(height: 10),
-                IntrinsicHeight(
-                  child: Row(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Expanded(
-                        child: _buildMoreTile(
-                          context: context,
-                          s: s,
-                          isDark: isDark,
-                          tileKey: const ValueKey('home-command-sheet-btn'),
-                          accent: isDark
-                              ? AppColors.violet
-                              : AppColors.violetLightText,
-                          icon: KubaiDuoIcon(
-                            KubaiIconName.bolt,
-                            size: 19,
-                            color: isDark
-                                ? AppColors.violet
-                                : AppColors.violetLightText,
-                          ),
-                          label: s.t('빠른 명령', 'Quick Commands'),
-                          subtitle: s.t(
-                            '검색·탭 이동·테마 전환 빠르게 실행',
-                            'Jump tabs, search, or toggle theme',
-                          ),
-                          semanticLabel: s.t(
-                            '빠른 명령 팔레트',
-                            'Quick command palette',
-                          ),
-                          action: const _OpenNestedSheetAction('command'),
-                        ),
-                      ),
-                      const SizedBox(width: 10),
-                      Expanded(
-                        child: _buildMoreTile(
-                          context: context,
-                          s: s,
-                          isDark: isDark,
-                          tileKey: const Key('home-activity-btn'),
-                          accent: isDark
-                              ? AppColors.cyan
-                              : AppColors.cyanLightText,
-                          icon: KubaiDuoIcon(
-                            KubaiIconName.bell,
-                            size: 19,
-                            color: isDark
-                                ? AppColors.cyan
-                                : AppColors.cyanLightText,
-                          ),
-                          badgeCount: activityCount,
-                          label: s.t('활동 센터', 'Activity Center'),
-                          subtitle: s.t(
-                            '승인·미확인 대화·검토 업무 한눈에 확인',
-                            'Approvals, unread chats & tasks in review',
-                          ),
-                          semanticLabel: s.t(
-                            '활동 및 알림 센터',
-                            'Activity and notifications center',
-                          ),
-                          action: const _OpenNestedSheetAction('activity'),
-                        ),
-                      ),
-                    ],
-                  ),
+                _buildHairlineDivider(isDark),
+                _buildMoreActionRow(
+                  context: context,
+                  tileKey: const ValueKey('home-today-brief-btn'),
+                  icon: Icons.today_outlined,
+                  label: s.t('오늘의 브리핑', 'Today Brief'),
+                  semanticLabel: s.t('오늘의 브리핑', 'Today brief'),
+                  action: const _OpenNestedSheetAction('brief'),
                 ),
-                const SizedBox(height: 10),
-                KubaiMenuCard(
-                  children: [
-                    SwitchListTile(
-                      key: const Key('home-ui-mode-toggle'),
-                      secondary: Container(
-                        width: 30,
-                        height: 30,
-                        decoration: BoxDecoration(
-                          color: accent.withValues(alpha: isDark ? 0.15 : 0.11),
-                          borderRadius: BorderRadius.circular(AppRadius.sm),
-                          border: Border.all(
-                            color: accent.withValues(
-                              alpha: isDark ? 0.30 : 0.22,
-                            ),
-                            width: 0.8,
-                          ),
-                        ),
-                        child: Center(
-                          child: KubaiDuoIcon(
-                            KubaiIconName.tune,
-                            size: 17,
-                            color: accent,
-                          ),
-                        ),
-                      ),
-                      title: Text(
-                        s.t('고급 도구 표시', 'Show Advanced Tools'),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w600,
-                        ),
-                      ),
-                      subtitle: Text(
-                        s.t(
-                          '항상 상단바에 CEO 인박스 및 고급 제어 표시',
-                          'Always show CEO Inbox & power controls in top bar',
-                        ),
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(fontSize: 12),
-                      ),
-                      value: controller.isAdvancedMode,
-                      onChanged: (v) => controller.setUiMode(
-                        v ? HubUiMode.advanced : HubUiMode.simple,
+                _buildHairlineDivider(isDark),
+                _buildMoreActionRow(
+                  context: context,
+                  tileKey: const ValueKey('home-command-sheet-btn'),
+                  icon: Icons.bolt_outlined,
+                  label: s.t('빠른 명령', 'Quick Commands'),
+                  semanticLabel: s.t('빠른 명령 팔레트', 'Quick command palette'),
+                  action: const _OpenNestedSheetAction('command'),
+                ),
+                _buildHairlineDivider(isDark),
+                _buildMoreActionRow(
+                  context: context,
+                  tileKey: const Key('home-activity-btn'),
+                  icon: Icons.notifications_outlined,
+                  badgeCount: activityCount,
+                  label: s.t('활동 센터', 'Activity Center'),
+                  semanticLabel: s.t(
+                    '활동 및 알림 센터',
+                    'Activity and notifications center',
+                  ),
+                  action: const _OpenNestedSheetAction('activity'),
+                ),
+                _buildHairlineDivider(isDark, indent: 0),
+                SwitchListTile(
+                  key: const Key('home-ui-mode-toggle'),
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                  secondary: Container(
+                    width: 30,
+                    height: 30,
+                    decoration: BoxDecoration(
+                      color: accent.withValues(alpha: isDark ? 0.15 : 0.11),
+                      borderRadius: BorderRadius.circular(AppRadius.sm),
+                      border: Border.all(
+                        color: accent.withValues(alpha: isDark ? 0.30 : 0.22),
+                        width: 0.8,
                       ),
                     ),
-                  ],
+                    child: Center(
+                      child: KubaiDuoIcon(
+                        KubaiIconName.tune,
+                        size: 17,
+                        color: accent,
+                      ),
+                    ),
+                  ),
+                  title: Text(
+                    s.t('고급 도구 표시', 'Show Advanced Tools'),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  subtitle: Text(
+                    s.t(
+                      '항상 상단바에 CEO 인박스 및 고급 제어 표시',
+                      'Always show CEO Inbox & power controls in top bar',
+                    ),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                  value: controller.isAdvancedMode,
+                  onChanged: (v) => controller.setUiMode(
+                    v ? HubUiMode.advanced : HubUiMode.simple,
+                  ),
                 ),
               ],
             ),
