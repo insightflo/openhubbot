@@ -1705,7 +1705,7 @@ $('ktmForm').addEventListener('submit',async event => {
   status: 'sending',
   error: '',
  });
- clearRoomUnreadDivider(cfg.id);
+ markActiveRoomReadOnLeave(cfg.id);
  input.value = '';
  syncKtmComposerMeta();
  draftStore.remove(cfg.id);

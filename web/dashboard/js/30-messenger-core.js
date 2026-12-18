@@ -1581,13 +1581,29 @@ function updateUnreadBadge() {
  syncOsAppBadge(count);
  if (typeof syncSimplePendingPill === 'function') syncSimplePendingPill();
 }
-async function markIncomingRead(messages) {
+async function markIncomingRead(messages, opts = {}) {
  const me = mePeer(); if (!me) return;
  const ids = messages.filter(m => m && !delivered(m) && linkEndpointId(m.to_id) === me.id && Number.isInteger(m.id) && !readAckInFlight.has(m.id)).map(m => m.id);
  if (!ids.length) return;
  for (const id of ids) readAckInFlight.add(id);
- try { await api('/api/messages/read',{method:'POST',body:JSON.stringify({ids})}); } catch {}
+ const req = {method:'POST',body:JSON.stringify({ids})};
+ if (opts && opts.keepalive === true) req.keepalive = true;
+ try { await api('/api/messages/read',req); } catch {}
  finally { for (const id of ids) readAckInFlight.delete(id); }
+}
+function markActiveRoomReadOnLeave(roomId, opts = {}) {
+ if (!roomId) return;
+ const cfg = roomConfig(roomId);
+ if (!cfg || cfg.id !== roomId || cfg.type === 'history') return;
+ const raw = roomRawMessages(cfg, buildRoomIndex(messengerMessagePool()));
+ void markIncomingRead(raw, opts);
+ clearRoomUnreadDivider(roomId);
+ updateUnreadBadge();
+ const unloading = Boolean(opts && (opts.unloading || opts.keepalive));
+ if (!unloading) {
+  if (typeof renderMessengerRooms === 'function') renderMessengerRooms({ force: true });
+  else if (typeof renderMessengerSidebar === 'function') renderMessengerSidebar({ force: true });
+ }
 }
 const EXPLICIT_ROOM_TYPING_WINDOW_MS = 5 * 60 * 1000;
 const INFERRED_ROOM_TYPING_WINDOW_MS = 45 * 1000;
@@ -1742,7 +1758,7 @@ function syncRoomDraftOnSwitch(nextRoomId) {
 function selectMessengerRoom(nextRoomId, opts = {}) {
  if (!nextRoomId) return;
  if (activeRoomId && activeRoomId !== nextRoomId) {
-  clearRoomUnreadDivider(activeRoomId);
+  markActiveRoomReadOnLeave(activeRoomId);
  }
  activeRoomId = nextRoomId;
  ktmRoomOpenNonce += 1;

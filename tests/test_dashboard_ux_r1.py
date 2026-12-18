@@ -151,15 +151,15 @@ class DashboardUxR1StaticAndA11yTests(unittest.TestCase):
         self.assertIn("kt-code-card", self.html)
         self.assertIn("kt-code-copy", self.html)
 
-        # Unread divider snapshot MUST happen BEFORE markIncomingRead(raw)
+        # Unread divider snapshot stays inside renderMessengerMain, but opening or
+        # re-rendering a room must not mark it read; read acks are deferred until leave.
         rm_start = self.html.index("function renderMessengerMain(")
         rm_end = self.html.find("\nfunction ", rm_start + 1)
         if rm_end == -1:
             rm_end = len(self.html)
         rm_block = self.html[rm_start:rm_end]
-        snap_idx = rm_block.index("computeFirstUnreadMessageId(")
-        mark_idx = rm_block.index("markIncomingRead(raw)")
-        self.assertLess(snap_idx, mark_idx)
+        self.assertIn("computeFirstUnreadMessageId(", rm_block)
+        self.assertNotIn("markIncomingRead(raw)", rm_block)
 
         # msgSig must include unread divider, search state, and optimistic sig, and NOT draft text
         sig_start = self.html.index("const msgSig = [")
