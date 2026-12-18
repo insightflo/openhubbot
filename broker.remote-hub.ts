@@ -6991,6 +6991,7 @@ function createTaskRecord(input: {
   status?: TaskStatus;
   assignees?: string[];
   room_id?: string | null;
+  source_room_id?: string | null;
   source_message_id?: number | null;
   latest_message_id?: number | null;
   latest_update?: string;
@@ -7012,8 +7013,8 @@ function createTaskRecord(input: {
     : "[]";
   const row = db.transaction(() => {
     const inserted = db.run(
-      `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
-       VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO tasks (title, description, status, assignees_json, responded_json, updates_json, room_id, source_room_id, source_message_id, latest_message_id, latest_update, created_by, auto_created, priority, due_at, created_at, updated_at, completed_at)
+       VALUES (?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       [
         title,
         (input.description ?? "").trim().slice(0, 4000),
@@ -7021,6 +7022,7 @@ function createTaskRecord(input: {
         JSON.stringify(input.assignees ?? []),
         updatesJson,
         input.room_id ?? null,
+        input.source_room_id ?? null,
         input.source_message_id ?? null,
         input.latest_message_id ?? input.source_message_id ?? null,
         initUpdate,
@@ -7052,6 +7054,13 @@ function ensureTaskTopicRoom(task: TaskRow): ChatRoomPublic | null {
   const assignees = parseRoomMembersJson(task.assignees_json);
   if (assignees.length === 0) return null;
   const roomId = `task:${task.id}`;
+  const linkedRoomId = typeof task.room_id === "string" ? task.room_id.trim() : "";
+  if (linkedRoomId && linkedRoomId !== roomId && (linkedRoomId.startsWith("grp:") || linkedRoomId.startsWith("task:"))) {
+    const linkedRow = db.query(
+      "SELECT id, name, members_json, bot_relay, deleted, created_at, updated_at FROM chat_rooms WHERE id = ? AND deleted = 0",
+    ).get(linkedRoomId) as ChatRoomRow | null;
+    if (linkedRow) return toChatRoomPublic(linkedRow);
+  }
   const name = formatTaskTopicRoomName(task.id, task.title);
   const now = new Date().toISOString();
   const existing = db.query("SELECT id FROM chat_rooms WHERE id = ?").get(roomId) as { id: string } | null;
@@ -7101,6 +7110,7 @@ function handleCreateTask(
   const priority = normalizeTaskPriority(body.priority, "normal");
   const assignees = normalizeTaskAssignees(body.assignees ?? body.assignee ?? body.to_ids ?? body.to_id);
   const explicitRoomId = normalizeRoomId(body.room_id);
+  const sourceRoomId = normalizeRoomId(body.source_room_id);
   const sourceMessageId = normalizeReplyToId(body.source_message_id);
   const latestUpdate = typeof body.latest_update === "string" ? body.latest_update : "";
   const createdBy = typeof body.created_by === "string" && body.created_by.trim() ? body.created_by.trim() : defaultCreator;
@@ -7113,6 +7123,7 @@ function handleCreateTask(
     status,
     assignees,
     room_id: explicitRoomId,
+    source_room_id: sourceRoomId,
     source_message_id: sourceMessageId,
     latest_message_id: sourceMessageId,
     latest_update: latestUpdate,

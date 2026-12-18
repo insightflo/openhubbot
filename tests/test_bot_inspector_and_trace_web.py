@@ -26,6 +26,9 @@ ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboard.html"
 TRACE_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "33-messenger-bot-panel-trace.js"
 ROOMS_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+BOARD_ROUTING_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "40-board-routing.js"
+DIALOGS_CORE_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "10-dialogs-core.html"
+BROKER_REMOTE_HUB_PATH = ROOT / "broker.remote-hub.ts"
 TEMPLATE_PATH = ROOT / "web" / "dashboard" / "index.template.html"
 
 TRACE_JS_START = "// --- Track 3: Muse-style Bot Inspector Panel, Work Step Modal, Trace Waterfall & Bubble Trace Bar (start) ---"
@@ -201,6 +204,120 @@ def _build_trace_harness(html: str, body: str) -> str:
         parts.append(_extract_top_level_function(html, fn_name))
     parts.append(body)
     return "\n\n".join(parts)
+
+
+class TopicRoomAttachmentRegressionTests(unittest.TestCase):
+    """Regression contract for attaching split-out tasks to existing topic/group rooms."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.dialogs_markup = DIALOGS_CORE_MARKUP_PATH.read_text(encoding="utf-8")
+        cls.board_js = BOARD_ROUTING_MODULE_PATH.read_text(encoding="utf-8")
+        cls.trace_module_js = TRACE_MODULE_PATH.read_text(encoding="utf-8")
+        cls.broker_ts = BROKER_REMOTE_HUB_PATH.read_text(encoding="utf-8")
+
+    def test_split_topic_target_room_select_exists_in_core_dialogs(self) -> None:
+        self.assertIn('<label for="splitTopicTargetRoom">', self.dialogs_markup)
+        self.assertIn('<select id="splitTopicTargetRoom">', self.dialogs_markup)
+        self.assertIn('id="splitTopicTargetRoomLbl"', self.dialogs_markup)
+        self.assertIn('<option value="">새 업무 주제방 만들기</option>', self.dialogs_markup)
+        self.assertLess(
+            self.dialogs_markup.index('<label for="splitTopicTargetRoom">'),
+            self.dialogs_markup.index('id="splitTopicScopeBar"'),
+            "target-room picker must be part of the split-topic form before the context scope picker",
+        )
+
+    def test_attach_branch_posts_task_payload_with_room_id(self) -> None:
+        candidates_fn = _extract_top_level_function(self.board_js, "splitTopicTargetRoomCandidates")
+        self.assertIn("id.startsWith('task:')", candidates_fn)
+        self.assertIn("id.startsWith('grp:')", candidates_fn)
+        self.assertIn("!archived.has(id)", candidates_fn)
+
+        truncate_fn = _extract_top_level_function(self.board_js, "truncateSplitTopicDescription")
+        attach_fn = _extract_top_level_function(self.board_js, "buildSplitTopicAttachPayload")
+        script = "\n\n".join(
+            [
+                "const text = value => value == null ? '' : String(value);",
+                "const num = value => Number.isFinite(Number(value)) ? Math.max(0, Number(value)) : 0;",
+                truncate_fn,
+                attach_fn,
+                "const payload = buildSplitTopicAttachPayload({"
+                " title: '  회의 후속 정리  ',"
+                " description: '원본 맥락을 이어서 확인해 주세요.',"
+                " assignees: ['bot-b', 'bot-a', 'bot-b'],"
+                " targetRoomId: 'grp:ops',"
+                " sourceRoomId: 'direct:bot-a',"
+                " notifyBots: true,"
+                " fromId: 'human-1'"
+                "});",
+                "console.log(JSON.stringify(payload));",
+            ]
+        )
+        payload = _run_bun_json(script)
+        self.assertEqual(payload["room_id"], "grp:ops")
+        self.assertEqual(payload["source_room_id"], "direct:bot-a")
+        self.assertEqual(payload["assignees"], ["bot-b", "bot-a"])
+        self.assertIs(payload["dispatch"], True)
+
+        submit_start = self.board_js.index("if ($('splitTopicForm'))")
+        submit_end = self.board_js.index("$('taskForm').addEventListener", submit_start)
+        submit_js = self.board_js[submit_start:submit_end]
+        self.assertIn("const targetRoomId = $('splitTopicTargetRoom')", submit_js)
+        attach_idx = submit_js.index("if (targetRoomId) {")
+        post_idx = submit_js.index("res = await api('/api/tasks', { method: 'POST', body: JSON.stringify(payload) });")
+        split_idx = submit_js.index("res = await api('/api/tasks/split-from-room', { method: 'POST', body: JSON.stringify(payload) });")
+        self.assertLess(attach_idx, post_idx)
+        self.assertLess(post_idx, split_idx, "existing-room attach must use POST /api/tasks instead of the split endpoint")
+
+    def test_bot_panel_targets_hubbot_topic_and_group_rooms_with_linked_work(self) -> None:
+        peer_fn = _extract_top_level_function(self.trace_module_js, "botPanelBotPeerForRoom")
+        target_fn = _extract_top_level_function(self.trace_module_js, "botPanelTargetForRoom")
+        script = "\n\n".join(
+            [
+                "const text = value => value == null ? '' : String(value);",
+                "const activeRoomId = 'all';",
+                "const botPeers = () => [];",
+                "const peerOrHubBotById = id => ({ id, name: 'HubBot', isHubBot: true });",
+                peer_fn,
+                target_fn,
+                "const rows = Object.fromEntries(['direct:hubbot', 'task:12', 'grp:crew', 'all'].map(roomId => [roomId, botPanelTargetForRoom(roomId) || null]));",
+                "console.log(JSON.stringify(rows));",
+            ]
+        )
+        targets = _run_bun_json(script)
+        self.assertEqual(targets["direct:hubbot"]["kind"], "bot")
+        self.assertEqual(targets["direct:hubbot"]["peer"]["id"], "hubbot")
+        self.assertEqual(targets["task:12"], {"kind": "room", "roomId": "task:12", "peer": None})
+        self.assertEqual(targets["grp:crew"], {"kind": "room", "roomId": "grp:crew", "peer": None})
+        self.assertIsNone(targets["all"])
+
+        open_fn = _extract_top_level_function(self.trace_module_js, "openKtmBotPanel")
+        self.assertIn("botPanelTargetForRoom(activeRoomId)", open_fn)
+        sync_fn = _extract_top_level_function(self.trace_module_js, "syncKtmBotPanelLayout")
+        self.assertIn("Boolean(botPanelTargetForRoom(activeRoomId))", sync_fn)
+
+        tasks_fn = _extract_top_level_function(self.trace_module_js, "collectRoomPanelTasks")
+        self.assertIn("tk.room_id === roomId", tasks_fn)
+        self.assertIn("String(tk.id) === taskId", tasks_fn)
+        schedules_fn = _extract_top_level_function(self.trace_module_js, "collectRoomPanelSchedules")
+        self.assertIn("s.room_id === roomId", schedules_fn)
+        self.assertIn("linkedTaskIds.has(String(s.task_id || ''))", schedules_fn)
+        refresh_fn = _extract_top_level_function(self.trace_module_js, "refreshKtmBotPanelData")
+        self.assertIn("await ensureRoomPanelSchedulesLoaded()", refresh_fn)
+
+    def test_ensure_task_topic_room_preserves_existing_group_or_parent_task_room(self) -> None:
+        ensure_fn = _extract_top_level_function(self.broker_ts, "ensureTaskTopicRoom")
+        self.assertIn('const linkedRoomId = typeof task.room_id === "string" ? task.room_id.trim() : "";', ensure_fn)
+        self.assertIn('linkedRoomId.startsWith("grp:")', ensure_fn)
+        self.assertIn('linkedRoomId.startsWith("task:")', ensure_fn)
+        self.assertIn("if (linkedRow) return toChatRoomPublic(linkedRow);", ensure_fn)
+        linked_return_idx = ensure_fn.index("if (linkedRow) return toChatRoomPublic(linkedRow);")
+        rewrite_idx = ensure_fn.index('db.run("UPDATE tasks SET room_id = ?')
+        self.assertLess(
+            linked_return_idx,
+            rewrite_idx,
+            "an existing grp:* or parent task:* room link must return before task:<id> rewrite logic",
+        )
 
 
 class BotInspectorStaticTests(unittest.TestCase):

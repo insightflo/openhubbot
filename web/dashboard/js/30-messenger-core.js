@@ -560,7 +560,10 @@ async function createKtmTaskFromPinnedMessage(item, cfg) {
   source_message_id: item.id,
   status: item.fromMe ? 'in_progress' : 'review',
  })});
- return created && created.task ? created.task.id : null;
+ const task = created && created.task ? created.task : null;
+ const linkedRoomId = task && task.room_id ? String(task.room_id).trim() : '';
+ if (task && task.id && linkedRoomId) ktmPinnedMsgTaskMap.set('task-room:' + task.id, linkedRoomId);
+ return task ? task.id : null;
 }
 function syncKtmPinnedTaskButton(pinBtn, createdId) {
  pinBtn.textContent = createdId ? '✓ #' + createdId : '✓';
@@ -575,6 +578,17 @@ function syncKtmPinnedTaskButton(pinBtn, createdId) {
 function openKtmPinnedTask(createdId) {
  const tid = Number(createdId);
  if (Number.isInteger(tid) && tid > 0) {
+  const boardTask = typeof boardTasks === 'function'
+   ? boardTasks().find(tk => tk && Number(tk.id) === tid)
+   : null;
+  const linkedRoomId = String(
+   ktmPinnedMsgTaskMap.get('task-room:' + tid) || (boardTask && boardTask.room_id) || ''
+  ).trim();
+  if (linkedRoomId.startsWith('grp:') || linkedRoomId.startsWith('task:')) {
+   openMessengerRoom(linkedRoomId, { explicitJump: true });
+   if (typeof openKtmBotPanel === 'function') openKtmBotPanel(null);
+   return;
+  }
   openMessengerRoom('task:' + tid, { explicitJump: true });
   return;
  }

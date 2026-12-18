@@ -10,6 +10,7 @@ const botPanelState = {
  activeTab: 'work',
  roomId: '',
  peerId: '',
+ mode: '',
  loading: false,
  gen: 0,
  model: null,
@@ -17,6 +18,7 @@ const botPanelState = {
  schedOpen: true,
  returnFocus: null,
 };
+const botPanelScheduleCache = { rows: [], loaded: false, promise: null };
 const ktmWorkStepState = {
  taskId: 0,
  title: '',
@@ -438,7 +440,33 @@ function botPanelBotPeerForRoom(roomId) {
  const rid = text(roomId || activeRoomId).trim();
  if (!rid.startsWith('direct:')) return null;
  const pid = rid.slice(7);
- return botPeers().find(p => p.id === pid) || null;
+ const peer = botPeers().find(p => p.id === pid);
+ if (peer) return peer;
+ if (pid === 'hubbot') {
+  const hubPeer = typeof peerOrHubBotById === 'function' ? peerOrHubBotById('hubbot') : { id: 'hubbot', name: '허브봇', isHubBot: true };
+  return hubPeer || { id: 'hubbot', name: '허브봇', isHubBot: true };
+ }
+ return null;
+}
+function botPanelTargetForRoom(roomId) {
+ const rid = text(roomId || activeRoomId).trim();
+ const peer = botPanelBotPeerForRoom(rid);
+ if (peer) return { kind: 'bot', roomId: rid, peer };
+ if (rid.startsWith('task:') || rid.startsWith('grp:')) return { kind: 'room', roomId: rid, peer: null };
+ return null;
+}
+function botPanelTargetKey(target) {
+ if (!target) return '';
+ return target.kind === 'room' ? 'room:' + target.roomId : 'bot:' + text(target.peer && target.peer.id);
+}
+function botPanelRoomConfig(roomId) {
+ const rid = text(roomId).trim();
+ let cfg = null;
+ try { cfg = typeof roomConfig === 'function' ? roomConfig(rid) : null; } catch { cfg = null; }
+ if (!cfg || text(cfg.id).trim() !== rid) {
+  cfg = { id: rid, type: 'group', name: rid, members: [], sendTargets: [] };
+ }
+ return cfg;
 }
 function collectBotPanelApprovals(peerId) {
  const pid = text(peerId);
@@ -482,6 +510,78 @@ function collectBotPanelLedger(peerId) {
  try { rows = Array.isArray(sharedStatesState.rows) ? sharedStatesState.rows : []; } catch { rows = []; }
  return rows.filter(row => row && text(row.bot_id).trim() === pid);
 }
+function collectRoomPanelTasks(roomId) {
+ const rid = text(roomId).trim();
+ const isTaskRoom = rid.startsWith('task:');
+ const parsedTaskId = typeof taskIdFromRoomId === 'function' ? taskIdFromRoomId(rid) : num(rid.slice(5));
+ const taskId = isTaskRoom && parsedTaskId ? String(parsedTaskId) : '';
+ const rows = (typeof boardTasks === 'function' ? boardTasks() : []).filter(tk => tk && (tk.room_id === roomId || (isTaskRoom && String(tk.id) === taskId)));
+ return sortBotPanelWorkTasks(rows);
+}
+function botPanelScheduleRowKey(row) {
+ const direct = text(row && (row.occurrence_key || row.id)).trim();
+ if (direct) return direct;
+ return [text(row && row.series_id), text(row && row.task_id), text(row && row.scheduled_at), text(row && row.bot_id), text(row && row.title)].join('|');
+}
+function collectRoomPanelSchedules(roomId, linkedTaskIds = new Set()) {
+ const rows = [];
+ try {
+  const st = typeof getScheduleState === 'function' ? getScheduleState() : null;
+  if (st && Array.isArray(st.schedules)) rows.push(...st.schedules);
+ } catch {}
+ rows.push(...botPanelScheduleCache.rows);
+ const matched = rows.filter(s => s && (s.room_id === roomId || linkedTaskIds.has(String(s.task_id || ''))));
+ const seen = new Set();
+ const out = [];
+ for (const row of matched) {
+  const key = botPanelScheduleRowKey(row);
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  out.push(row);
+ }
+ out.sort((a, b) => (Date.parse(a.scheduled_at) || 0) - (Date.parse(b.scheduled_at) || 0));
+ return out;
+}
+function collectRoomPanelApprovals(roomId, linkedTaskIds = new Set()) {
+ const rows = typeof displayed !== 'undefined' && displayed && Array.isArray(displayed.approvals) ? displayed.approvals : [];
+ return rows.filter(a => {
+  if (!a || a.status !== 'pending') return false;
+  const src = text(a.source_room_id).trim();
+  if (src === roomId) return true;
+  if (src.startsWith('task:')) {
+   const srcTaskId = typeof taskIdFromRoomId === 'function' ? taskIdFromRoomId(src) : num(src.slice(5));
+   if (srcTaskId && linkedTaskIds.has(String(srcTaskId))) return true;
+  }
+  const taskId = num(a.task_id);
+  return Boolean(taskId && linkedTaskIds.has(String(taskId)));
+ });
+}
+function collectRoomPanelLedger(roomId, linkedTasks = []) {
+ const list = Array.isArray(linkedTasks) ? linkedTasks.filter(Boolean) : [];
+ const taskIds = new Set(list.map(tk => String(tk.id)));
+ const messageIds = new Set();
+ for (const tk of list) {
+  for (const mid of [tk.source_message_id, tk.latest_message_id]) {
+   const clean = num(mid);
+   if (clean) messageIds.add(clean);
+  }
+ }
+ let rows = [];
+ try { rows = Array.isArray(sharedStatesState.rows) ? sharedStatesState.rows : []; } catch { rows = []; }
+ return rows.filter(row => {
+  if (!row) return false;
+  if (text(row.room_id).trim() === roomId) return true;
+  if (linkedTaskIdsHas(row.task_id, taskIds)) return true;
+  const sourceMid = num(row.source_message_id);
+  return Boolean(sourceMid && messageIds.has(sourceMid));
+ });
+}
+function linkedTaskIdsHas(rawTaskId, taskIds) {
+ const clean = text(rawTaskId).trim();
+ if (clean && taskIds.has(clean)) return true;
+ const numeric = num(rawTaskId);
+ return Boolean(numeric && taskIds.has(String(numeric)));
+}
 function snapshotTaskList(snapshot, keys) {
  for (const key of (Array.isArray(keys) ? keys : [])) {
   const v = snapshot && snapshot[key];
@@ -489,16 +589,45 @@ function snapshotTaskList(snapshot, keys) {
  }
  return [];
 }
-function buildBotInspectorModel(peerId, snapshot) {
- const peer = botPeers().find(p => p.id === peerId) || null;
+function buildRoomPanelModel(roomId) {
+ const rid = text(roomId).trim();
+ const cfg = botPanelRoomConfig(rid);
+ const roomTasks = collectRoomPanelTasks(rid);
+ const linkedTaskIds = new Set(roomTasks.map(tk => String(tk.id)));
+ const schedules = collectRoomPanelSchedules(rid, linkedTaskIds);
+ return {
+  peerId: rid,
+  peer: null,
+  name: text(cfg.name || cfg.rawName || rid).trim() || rid,
+  role: 'room',
+  online: true,
+  degraded: false,
+  activity: null,
+  tasks: groupTasksByWorkDay(roomTasks, Date.now()),
+  schedules,
+  scheduledCount: schedules.length,
+  approvals: collectRoomPanelApprovals(rid, linkedTaskIds),
+  ledger: collectRoomPanelLedger(rid, roomTasks),
+  source: 'room',
+  mode: 'room',
+  roomId: rid,
+  roomKind: rid.startsWith('task:') ? 'task' : 'group',
+ };
+}
+function buildBotInspectorModel(peerId, snapshot, opts = {}) {
+ const targetId = text(peerId).trim();
+ if ((opts && opts.mode === 'room') || targetId.startsWith('task:') || targetId.startsWith('grp:')) return buildRoomPanelModel(targetId);
+ const peer = botPeers().find(p => p.id === peerId)
+  || (typeof peerOrHubBotById === 'function' ? peerOrHubBotById(peerId) : null)
+  || (targetId === 'hubbot' ? { id: 'hubbot', name: '허브봇', isHubBot: true } : null);
  const model = {
   peerId: text(peerId),
   peer,
-  name: peer ? peerLabel(peer) : text(peerId),
+  name: peer ? (targetId === 'hubbot' && text(peer.name).trim() ? text(peer.name).trim() : peerLabel(peer)) : text(peerId),
   role: peer ? text(peer.role) : '',
-  online: peer ? online(peer) : false,
-  degraded: peer ? Boolean(peerDegraded(peer)) : false,
-  activity: peer ? peerActivity(peer) : null,
+  online: peer ? (targetId === 'hubbot' ? true : online(peer)) : false,
+  degraded: peer && targetId !== 'hubbot' ? Boolean(peerDegraded(peer)) : false,
+  activity: peer && typeof peerActivity === 'function' ? peerActivity(peer) : null,
   tasks: { today: [], yesterday: [], older: [] },
   schedules: [],
   scheduledCount: 0,
@@ -547,23 +676,94 @@ async function fetchBotInspectorSnapshot(peerId) {
  } catch {}
  return null;
 }
+function mergeBotPanelScheduleRows(rows) {
+ const seen = new Set(botPanelScheduleCache.rows.map(botPanelScheduleRowKey).filter(Boolean));
+ let added = 0;
+ for (const row of (Array.isArray(rows) ? rows : [])) {
+  if (!row || typeof row !== 'object') continue;
+  const key = botPanelScheduleRowKey(row);
+  if (key && seen.has(key)) continue;
+  if (key) seen.add(key);
+  botPanelScheduleCache.rows.push(row);
+  added += 1;
+ }
+ return added;
+}
+function botPanelSeriesAsScheduleRows(rows) {
+ return (Array.isArray(rows) ? rows : []).filter(row => row && typeof row === 'object').map(row => {
+  const date = text(row.start_date).trim();
+  const time = text(row.time_of_day).trim() || '09:00';
+  const clock = time.length === 5 ? time + ':00' : time;
+  return Object.assign({}, row, {
+   id: 'series-def:' + text(row.id),
+   series_id: row.id,
+   scheduled_at: date ? date + 'T' + clock : text(row.created_at),
+   status: row.active === false ? 'done' : 'pending',
+   source: text(row.source) || 'series',
+  });
+ });
+}
+async function ensureRoomPanelSchedulesLoaded() {
+ if (botPanelScheduleCache.loaded) return true;
+ if (botPanelScheduleCache.promise) return botPanelScheduleCache.promise;
+ botPanelScheduleCache.promise = (async () => {
+  if (typeof api !== 'function') return false;
+  let complete = false;
+  let cursor = null;
+  for (let page = 0; page < 200; page++) {
+   const qs = new URLSearchParams({ paginate: '1', limit: '500' });
+   if (cursor) {
+    qs.set('after_scheduled_at', cursor.after_scheduled_at);
+    qs.set('after_id', String(cursor.after_id));
+   }
+   const resp = await api('/api/schedules?' + qs.toString());
+   if (!resp || resp.ok === false || !Array.isArray(resp.schedules)) break;
+   complete = true;
+   mergeBotPanelScheduleRows(resp.schedules);
+   if (resp.has_more !== true || !resp.next_cursor) break;
+   cursor = resp.next_cursor;
+  }
+  if (complete) {
+   try {
+    const seriesResp = await api('/api/schedule-series');
+    if (seriesResp && Array.isArray(seriesResp.series)) mergeBotPanelScheduleRows(botPanelSeriesAsScheduleRows(seriesResp.series));
+   } catch {}
+   botPanelScheduleCache.loaded = true;
+  }
+  return complete;
+ })().catch(() => false).finally(() => { botPanelScheduleCache.promise = null; });
+ return botPanelScheduleCache.promise;
+}
 async function refreshKtmBotPanelData(force = false) {
  const roomId = text(activeRoomId).trim();
- const peer = botPanelBotPeerForRoom(roomId);
- if (!peer) return;
- if (!force && botPanelState.roomId === roomId && botPanelState.peerId === peer.id && botPanelState.model) {
+ const target = botPanelTargetForRoom(roomId);
+ if (!target) return;
+ const targetKey = botPanelTargetKey(target);
+ if (!force && botPanelState.roomId === roomId && botPanelState.peerId === targetKey && botPanelState.model) {
   renderKtmBotPanel();
   return;
  }
  botPanelState.roomId = roomId;
- botPanelState.peerId = peer.id;
- botPanelState.loading = true;
+ botPanelState.peerId = targetKey;
+ botPanelState.mode = target.kind;
  botPanelState.serverSnapshot = null;
+ const gen = ++botPanelState.gen;
+ if (target.kind === 'room') {
+  botPanelState.loading = false;
+  botPanelState.model = buildBotInspectorModel(roomId, null, { mode: 'room' });
+  renderKtmBotPanel();
+  await ensureRoomPanelSchedulesLoaded();
+  if (gen !== botPanelState.gen || !botPanelState.open || botPanelState.peerId !== targetKey) return;
+  botPanelState.model = buildBotInspectorModel(roomId, null, { mode: 'room' });
+  renderKtmBotPanel();
+  return;
+ }
+ const peer = target.peer;
+ botPanelState.loading = true;
  botPanelState.model = buildBotInspectorModel(peer.id, null);
  renderKtmBotPanel();
- const gen = ++botPanelState.gen;
  const snapshot = await fetchBotInspectorSnapshot(peer.id);
- if (gen !== botPanelState.gen || !botPanelState.open || botPanelState.peerId !== peer.id) return;
+ if (gen !== botPanelState.gen || !botPanelState.open || botPanelState.peerId !== targetKey) return;
  botPanelState.loading = false;
  botPanelState.serverSnapshot = snapshot;
  botPanelState.model = buildBotInspectorModel(peer.id, snapshot);
@@ -575,7 +775,7 @@ function syncKtmBotPanelLayout() {
  const dlg = $('messengerDialog');
  const pane = $('ktmBotPanel');
  const btn = $('ktmBotPanelBtn');
- const isActive = botPanelState.open && Boolean(dlg && dlg.open) && Boolean(botPanelBotPeerForRoom(activeRoomId));
+ const isActive = botPanelState.open && Boolean(dlg && dlg.open) && Boolean(botPanelTargetForRoom(activeRoomId));
  if (dlg) dlg.classList.toggle('bot-panel-open', isActive);
  if (pane) pane.hidden = !isActive;
  if (btn) {
@@ -587,6 +787,13 @@ function renderKtmBotPanelIfOpen() {
  if (!botPanelState.open) return;
  syncKtmBotPanelLayout();
  if (!botPanelState.open) return;
+ const target = botPanelTargetForRoom(activeRoomId);
+ if (!target) return;
+ const targetKey = botPanelTargetKey(target);
+ if (botPanelState.roomId !== text(activeRoomId).trim() || botPanelState.peerId !== targetKey || !botPanelState.model) {
+  void refreshKtmBotPanelData(true);
+  return;
+ }
  renderKtmBotPanel();
 }
 function botPanelTabDefs(model) {
@@ -602,11 +809,12 @@ function renderKtmBotPanel() {
  const model = botPanelState.model;
  pane.replaceChildren();
  const peer = model ? model.peer : null;
+ const isRoomModel = Boolean(model && model.mode === 'room');
  const head = el('header', 'ktm-bot-panel-head');
- const av = el('div', 'ktm-bp-av', peer ? peerInitials(model.name) : '🤖');
+ const av = el('div', 'ktm-bp-av', peer ? peerInitials(model.name) : (isRoomModel ? (model.roomKind === 'task' ? '📋' : '👥') : '🤖'));
  if (peer && !isHuman(peer)) {
   const botAv = createBotAvatarEl(peer, 'md', (model.online && model.activity && model.activity.state === 'working') ? { state: 'busy' } : {});
-  av.replaceChildren(botAv);
+  if (botAv) av.replaceChildren(botAv);
  } else {
   const color = colorForEndpoint(botPanelState.peerId);
   if (color) { av.style.background = color; av.style.color = contrastTextForHex(color); }
@@ -614,13 +822,15 @@ function renderKtmBotPanel() {
  const title = el('div', 'ktm-bp-title');
  title.append(el('span', 'ktm-bp-name', model ? model.name : '—'));
  const statusTxt = model
-  ? (model.degraded
-   ? t('API 연결 끊김', 'API degraded')
-   : (model.online
-    ? (model.activity && (model.activity.state === 'working' || model.activity.state === 'waiting')
-     ? (model.activity.state === 'working' ? t('작업 중', 'Working') : t('승인 대기', 'Waiting'))
-     : t('온라인', 'Online'))
-    : t('오프라인', 'Offline')))
+  ? (isRoomModel
+   ? t('방 작업 보드', 'Room work board')
+   : (model.degraded
+    ? t('API 연결 끊김', 'API degraded')
+    : (model.online
+     ? (model.activity && (model.activity.state === 'working' || model.activity.state === 'waiting')
+      ? (model.activity.state === 'working' ? t('작업 중', 'Working') : t('승인 대기', 'Waiting'))
+      : t('온라인', 'Online'))
+     : t('오프라인', 'Offline'))))
   : '';
  const statusEl = el('span', 'ktm-bp-status', statusTxt);
  title.append(statusEl);
@@ -812,9 +1022,9 @@ function renderBotPanelLedgerTab(body, model) {
  }
 }
 function openKtmBotPanel(triggerEl = null) {
- const peer = botPanelBotPeerForRoom(activeRoomId);
- if (!peer) {
-  showToast(t('봇 1:1 대화방에서만 인스펙터 패널을 열 수 있습니다.', 'The inspector panel is available in 1:1 bot rooms.'), 'warn');
+ const target = botPanelTargetForRoom(activeRoomId);
+ if (!target) {
+  showToast(t('봇 1:1·업무 주제·그룹 대화방에서만 인스펙터 패널을 열 수 있습니다.', 'The inspector panel is available in bot, task topic, and group rooms.'), 'warn');
   return;
  }
  botPanelState.open = true;
