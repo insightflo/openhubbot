@@ -197,7 +197,6 @@ function renderMessengerSidebar(opts) {
   hiddenTaskRoomPrefs.hidden_room_ids.length,
   hiddenTaskRoomPrefs.hidden_room_ids.join(','),
   hiddenTaskRoomPrefs.auto_hide_completed ? 1 : 0,
-  showHiddenCompletedTaskRooms ? 1 : 0,
   showHiddenRooms ? 1 : 0,
   archivedGroupRoomIds.size,
   archivedGroupRoomIdsList().join(','),
@@ -475,11 +474,11 @@ function renderMessengerSidebar(opts) {
      : (text(hbSidebar.summary).trim() || t('AI 비서 · 업무 배분과 진행 안내','AI assistant · task routing & guidance'))));
   pushEntry({
    id: HUBBOT_ROOM_ID, section: 'hub', cfg: {id:HUBBOT_ROOM_ID,type:'direct',name:hbSidebar.display_name,members:['hubbot'],sendTargets:['hubbot']},
-   avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: 0, subtitle: hbSub,
+   avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: unreadForMe(roomRawMessages(hbCfg, roomIdx)).length, subtitle: hbSub,
    lastTime: last ? (localHourMinute(last.created_at) || relative(last.created_at)) : '',
    lastTs: last ? (Date.parse(last.created_at) || 0) : 0,
    activityState: working ? 'working' : '', typingList: hbTypingList, notifyMuted: false, bot: hbPeer,
-   pendingApprovals: 0, unansweredCount: 0, hasDraft: draftStore.has(HUBBOT_ROOM_ID),
+   pendingApprovals: (pendingApprovalsByRoom.get(hbCfg.id) || 0) + (pendingApprovalsByRoom.get('hubbot') || 0), unansweredCount: 0, hasDraft: draftStore.has(HUBBOT_ROOM_ID),
    modeBadge: hubBotModeLabel(hbSidebar), liveWorkingDot: working,
    needsYouCount: hubBotNeedsCount(hbSidebar),
    haystack: (hbSidebar.display_name + ' hubbot 허브봇 ' + hbSub).toLowerCase(),
@@ -731,33 +730,15 @@ function renderMessengerSidebar(opts) {
   : taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
  const sideChatNestedTaskRoomIds = new Set();
  const sideChatNestedTaskEntries = [];
- if (!isMobileViewport()) {
-  for (const e of taskItems) {
-   const ownerBotId = sideChatOwningBotId(e.cfg);
-   if (ownerBotId) {
-    sideChatNestedTaskRoomIds.add(e.cfg.id);
-    sideChatNestedTaskEntries.push(e);
-   }
-  }
- }
- const standaloneTaskItems = taskItems.filter(e => !sideChatNestedTaskRoomIds.has(e.cfg.id));
+ const standaloneTaskItems = taskItems;
  const visibleCompletedTaskRooms = taskItems.filter(e => isTaskRoomHiddenCandidate(e.cfg.id, e.cfg.task));
  const hiddenCompletedTaskRooms = taskItemsAll.filter(e => isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
+ const totalCompletedTaskRooms = visibleCompletedTaskRooms.length + hiddenCompletedTaskRooms.length;
  if (taskItems.length || hiddenCompletedTaskRooms.length) {
   const taskSec = el('div','ktm-room-sec ktm-room-sec-task');
   taskSec.append(el('span','ktm-room-sec-title',t('📋 업무 주제방','📋 Task Topic Rooms')));
   const taskSecActs = el('div','ktm-task-room-sec-acts');
-  if (visibleCompletedTaskRooms.length > 0) {
-   const bulkHideBtn = el('button', 'ktm-task-room-chip', t('완료 숨기기 (' + visibleCompletedTaskRooms.length + ')', 'Hide done (' + visibleCompletedTaskRooms.length + ')'));
-   bulkHideBtn.type = 'button';
-   bulkHideBtn.id = 'ktmBulkHideCompletedBtn';
-   const bulkHideLbl = t('보이는 완료 업무방 ' + visibleCompletedTaskRooms.length + '개를 목록에서 숨기기', 'Hide all ' + visibleCompletedTaskRooms.length + ' visible completed task rooms');
-   bulkHideBtn.setAttribute('aria-label', bulkHideLbl);
-   bulkHideBtn.title = bulkHideLbl;
-   bulkHideBtn.addEventListener('click', () => bulkHideCompletedTaskRooms(visibleCompletedTaskRooms));
-   taskSecActs.append(bulkHideBtn);
-  }
-  const autoHideBtn = el('button', 'ktm-task-room-chip', t('완료 자동숨김','Auto-hide done'));
+  const autoHideBtn = el('button', 'ktm-task-room-chip', totalCompletedTaskRooms > 0 ? t('완료 자동숨김 (' + totalCompletedTaskRooms + ')', 'Auto-hide done (' + totalCompletedTaskRooms + ')') : t('완료 자동숨김', 'Auto-hide done'));
   autoHideBtn.type = 'button';
   autoHideBtn.id = 'ktmAutoHideCompletedBtn';
   autoHideBtn.setAttribute('aria-pressed', String(hiddenTaskRoomPrefs.auto_hide_completed));
@@ -768,47 +749,20 @@ function renderMessengerSidebar(opts) {
   autoHideBtn.title = autoHideLbl;
   autoHideBtn.addEventListener('click', () => {
    const nextAuto = !hiddenTaskRoomPrefs.auto_hide_completed;
-   saveHiddenTaskRoomPrefs({ auto_hide_completed: nextAuto });
+   if (nextAuto) {
+    saveHiddenTaskRoomPrefs({ auto_hide_completed: true });
+   } else {
+    const completedIds = new Set(taskItemsAll.filter(e => isTaskRoomHiddenCandidate(e.cfg.id, e.cfg.task)).map(e => e.cfg.id));
+    const remainingHiddenIds = hiddenTaskRoomPrefs.hidden_room_ids.filter(id => !completedIds.has(id));
+    saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: remainingHiddenIds });
+   }
+   renderMessengerRooms({ force: true });
    showToast(nextAuto ? t('완료 업무방 자동숨김을 켰습니다.', 'Enabled auto-hide for completed task rooms.') : t('완료 업무방 자동숨김을 껐습니다.', 'Disabled auto-hide for completed task rooms.'), 'success');
   });
   taskSecActs.append(autoHideBtn);
-  if (!showHiddenRooms && hiddenCompletedTaskRooms.length > 0) {
-   const toggleHiddenBtn = el('button', 'ktm-task-room-chip', t('숨긴 완료방 (' + hiddenCompletedTaskRooms.length + ')', 'Hidden done (' + hiddenCompletedTaskRooms.length + ')'));
-   toggleHiddenBtn.type = 'button';
-   toggleHiddenBtn.id = 'ktmToggleHiddenCompletedBtn';
-   toggleHiddenBtn.setAttribute('aria-expanded', String(showHiddenCompletedTaskRooms));
-   toggleHiddenBtn.setAttribute('aria-controls', 'ktmHiddenCompletedTaskRooms');
-   const toggleHiddenLbl = showHiddenCompletedTaskRooms
-    ? t('숨긴 완료 업무방 목록 접기', 'Collapse hidden completed task rooms')
-    : t('숨긴 완료 업무방 목록 펼치기', 'Expand hidden completed task rooms');
-   toggleHiddenBtn.setAttribute('aria-label', toggleHiddenLbl);
-   toggleHiddenBtn.title = toggleHiddenLbl;
-   toggleHiddenBtn.addEventListener('click', () => {
-    showHiddenCompletedTaskRooms = !showHiddenCompletedTaskRooms;
-    renderMessengerRooms({ force: true });
-   });
-   taskSecActs.append(toggleHiddenBtn);
-  }
   if (taskSecActs.childNodes.length) taskSec.append(taskSecActs);
   list.append(taskSec);
   for (const e of standaloneTaskItems) renderRoomRow(e);
-  if (!showHiddenRooms && showHiddenCompletedTaskRooms && hiddenCompletedTaskRooms.length) {
-   const hiddenWrap = el('div', 'ktm-hidden-completed-task-rooms');
-   hiddenWrap.id = 'ktmHiddenCompletedTaskRooms';
-   const restoreAllBtn = el('button', 'ktm-task-room-chip primary', t('모두 다시 보이기', 'Restore all'));
-   restoreAllBtn.type = 'button';
-   restoreAllBtn.id = 'ktmRestoreAllCompletedBtn';
-   const restoreAllLbl = t('숨긴 완료 업무방을 모두 목록에 다시 보이기', 'Restore all hidden completed task rooms to the list');
-   restoreAllBtn.setAttribute('aria-label', restoreAllLbl);
-   restoreAllBtn.title = restoreAllLbl;
-   restoreAllBtn.addEventListener('click', () => {
-    saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: [] });
-    showToast(t('숨긴 완료 업무방을 모두 다시 보이게 했습니다.', 'Restored all hidden completed task rooms.'), 'success');
-   });
-   hiddenWrap.append(restoreAllBtn);
-   for (const e of hiddenCompletedTaskRooms) renderRoomRow({ ...e, sidebarMuted: true });
-   list.append(hiddenWrap);
-  }
  }
  const groupItemsAll = bySection('group');
  const visibleGroupItems = groupItemsAll.filter(e => !isGroupRoomArchived(e.cfg.id));
@@ -1769,45 +1723,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    if (item.id != null && text(item.text).trim()) {
     const pinBtn = el('button','kt-act-btn','📌');
     pinBtn.type = 'button';
-    const pinLabel = t('업무로 등록', 'Create task from message');
-    pinBtn.title = pinLabel;
-    pinBtn.setAttribute('aria-label', pinLabel);
-    pinBtn.addEventListener('click',async event => {
-     event.stopPropagation();
-     pinBtn.disabled = true;
-     try {
-      const assignees = item.fromMe
-       ? item.recipients.map(r => r.id).filter(Boolean)
-       : (item.fromId ? [item.fromId] : []);
-      const cleanTitle = extractTaskTitleFromMessage(item.text, 80);
-      const created = await api('/api/tasks',{method:'POST',body:JSON.stringify({
-       ...(cleanTitle ? { title: cleanTitle } : {}),
-       description: item.text,
-       assignees,
-       room_id: cfg.type === 'history' ? (item.room || null) : cfg.id,
-       source_message_id: item.id,
-       status: item.fromMe ? 'in_progress' : 'review',
-      })});
-      const createdId = created && created.task ? created.task.id : null;
-      pinBtn.textContent = '✓';
-      showToast(
-       createdId ? t('📌 업무 #' + createdId + ' 등록됨', '📌 Task #' + createdId + ' created') : t('📌 업무가 등록되었습니다', '📌 Task created'),
-       'success',
-       {
-        label: t('현황판 보기', 'View on Board'),
-        onClick: () => {
-         closeMessengerIfOpenForNav();
-         if (createdId) focusBoardTask(createdId);
-         else setBoardMode(true);
-        },
-       }
-      );
-      setTimeout(() => { pinBtn.textContent = '📌'; pinBtn.disabled = false; }, 1400);
-     } catch (error) {
-      status('ktmStatus', error.message);
-      pinBtn.disabled = false;
-     }
-    });
+    wireKtmPinTaskButton(pinBtn, item, cfg);
     acts.append(pinBtn);
    }
    if (!cfg.isTaskRoom && cfg.type !== 'history' && item.id != null && text(item.text).trim()) {
@@ -2436,7 +2352,9 @@ function renderKtmToolbarEditList() {
   });
   const name = el('span', 'ktm-toolbar-edit-name', t(it.labelKo, it.labelEn));
   const nameEn = el('span', 'ktm-toolbar-edit-name-en', it.labelEn);
-  row.append(cb, createKubaiIcon(it.icon, { size: 'sm' }), name, nameEn);
+  const srcSvg = btn.querySelector('svg.ktm-ico:not([hidden])') || btn.querySelector('svg.ktm-ico');
+  const ico = srcSvg ? srcSvg.cloneNode(true) : createKubaiIcon(it.icon, { size: 'sm' });
+  row.append(cb, ico, name, nameEn);
   list.append(row);
  }
 }

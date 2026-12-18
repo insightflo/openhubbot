@@ -202,8 +202,6 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .ktm-room-hidden-completed{opacity:.66}
 .ktm-room-row-wrap.ktm-room-hidden-completed:hover,.ktm-room-row-wrap.ktm-room-hidden-completed:focus-within{opacity:1}
 .ktm-room-row-wrap.ktm-room-hidden-completed .ktm-room-quick-acts{opacity:1;pointer-events:auto}
-.ktm-hidden-completed-task-rooms{display:flex;flex-direction:column;gap:3px;padding:2px 0 6px}
-.ktm-hidden-completed-task-rooms #ktmRestoreAllCompletedBtn{align-self:flex-start;margin:2px 6px 4px}
 .ktm-room-sec-group{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
 .ktm-room-sec-group .ktm-room-sec-title{min-width:0}
 .ktm-archived-unread-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;margin-left:5px;padding:0 4px;border-radius:999px;background:#ef4444;color:#ffffff;font:700 9px/1 ui-monospace,SFMono-Regular,monospace}

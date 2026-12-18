@@ -311,6 +311,40 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertLess(apply_pos, pop_pos)
         self.assertLess(pop_pos, render_pos)
 
+    def test_gear_icons_use_notched_lucide_cogwheel(self) -> None:
+        start = self.html.index('id="ktmHubBotSettingsBtn"')
+        end = self.html.index("</button>", start)
+        button = self.html[start:end]
+        self.assertIn('d="M12.22 2h-.44', button)
+        self.assertIn('<circle cx="12" cy="12" r="3"/>', button)
+        self.assertNotIn('M12 3v2.4M12 18.6V21', button)
+        self.assertNotIn('M5.6 5.6l1.7 1.7', button)
+
+        gear_line = next(line for line in self.html.splitlines() if line.strip().startswith('gear: {'))
+        self.assertIn('M12.22 2h-.44', gear_line)
+        self.assertIn("['circle', { cx: 12, cy: 12, r: 3 }]", gear_line)
+        self.assertNotIn('M12 3v2.4', gear_line)
+
+    def test_toolbar_edit_list_clones_toolbar_button_svg(self) -> None:
+        render_fn = _extract_function(self.html, "renderKtmToolbarEditList")
+        self.assertIn("const srcSvg = btn.querySelector('svg.ktm-ico:not([hidden])') || btn.querySelector('svg.ktm-ico');", render_fn)
+        self.assertIn("const ico = srcSvg ? srcSvg.cloneNode(true) : createKubaiIcon(it.icon, { size: 'sm' });", render_fn)
+        self.assertIn("row.append(cb, ico, name, nameEn);", render_fn)
+
+    def test_toolbar_edit_popover_title_matches_button_icon(self) -> None:
+        btn_start = self.html.index('id="ktmToolbarEditBtn"')
+        svg_start = self.html.index('<svg class="ktm-ico"', btn_start)
+        svg_end = self.html.index('</svg>', svg_start) + len('</svg>')
+        btn_svg = self.html[svg_start:svg_end]
+
+        title_start = self.html.index('id="ktmToolbarEditPopTitle"')
+        title_end = self.html.index('<span class="ktm-toolbar-edit-head-acts">', title_start)
+        title_block = self.html[title_start:title_end]
+        self.assertIn(btn_svg, title_block)
+        self.assertNotIn('data-kub-ico="gear"', title_block)
+        self.assertIn('.ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }', self.hybrid_css)
+        self.assertIn('#ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }', self.hybrid_css)
+
     def test_toolbar_editor_behavior_filters_room_hidden_and_reenables_user_hidden(self) -> None:
         start = self.html.index("const KTM_TOOLBAR_ITEMS = [")
         end = self.html.index("function closeKtmToolbarEditPopover", start)
@@ -333,6 +367,23 @@ class FakeNode {
  }
  append(...nodes) { this.children.push(...nodes); }
  replaceChildren(...nodes) { this.children = [...nodes]; }
+ cloneNode(deep) {
+  const copy = new FakeNode(this.tagName);
+  copy.attributes = { ...this.attributes };
+  copy.hidden = this.hidden;
+  copy.checked = this.checked;
+  copy.textContent = this.textContent;
+  copy.className = this.className;
+  copy.type = this.type;
+  copy.children = deep ? this.children.map(child => typeof child.cloneNode === 'function' ? child.cloneNode(true) : child) : [];
+  return copy;
+ }
+ querySelector(selector) {
+  const isKtmIcon = node => node && node.tagName === 'SVG' && String(node.className || '').split(/\s+/).includes('ktm-ico');
+  if (selector === 'svg.ktm-ico:not([hidden])') return this.children.find(node => isKtmIcon(node) && !node.hidden) || null;
+  if (selector === 'svg.ktm-ico') return this.children.find(node => isKtmIcon(node)) || null;
+  return null;
+ }
  setAttribute(name, value) { this.attributes[name] = String(value); }
  removeAttribute(name) { delete this.attributes[name]; }
  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
@@ -356,7 +407,21 @@ const context = {
 };
 vm.runInNewContext(source + `
 for (const it of KTM_TOOLBAR_ITEMS) {
- if (it.id !== 'ktmCallBtn') nodes.set(it.id, new FakeNode('button'));
+ if (it.id !== 'ktmCallBtn') {
+  const btn = new FakeNode('button');
+  if (it.id === 'ktmMuteBtn') {
+   const hiddenStateIcon = new FakeNode('svg');
+   hiddenStateIcon.className = 'ktm-ico ktm-ico-on';
+   hiddenStateIcon.hidden = true;
+   hiddenStateIcon.setAttribute('data-toolbar-icon', it.id + ':hidden');
+   btn.append(hiddenStateIcon);
+  }
+  const icon = new FakeNode('svg');
+  icon.className = 'ktm-ico';
+  icon.setAttribute('data-toolbar-icon', it.id);
+  btn.append(icon);
+  nodes.set(it.id, btn);
+ }
 }
 nodes.get('ktmNotifyBtn').hidden = true;
 const availabilityBefore = {};
@@ -372,6 +437,7 @@ const idByEnglishLabel = Object.fromEntries(KTM_TOOLBAR_ITEMS.map(it => [it.labe
 const rowIds = list.children.map(row => idByEnglishLabel[row.children[3].textContent]);
 const muteRow = list.children[rowIds.indexOf('ktmMuteBtn')];
 const muteCheckbox = muteRow.children[0];
+const muteIcon = muteRow.children[1];
 muteCheckbox.checked = true;
 muteCheckbox.listeners.change();
 console.log(JSON.stringify({
@@ -379,6 +445,9 @@ console.log(JSON.stringify({
  muteDataHiddenBefore,
  muteDataHiddenAfter: nodes.get('ktmMuteBtn').getAttribute('data-tool-hidden'),
  muteHiddenAfter: nodes.get('ktmMuteBtn').hidden,
+ muteIconIsClone: muteIcon !== nodes.get('ktmMuteBtn').children[1],
+ muteIconSource: muteIcon.getAttribute('data-toolbar-icon'),
+ muteIconTag: muteIcon.tagName,
  notifyHiddenAfter: nodes.get('ktmNotifyBtn').hidden,
  rowIds,
  scrolls: nodes.get('ktmMuteBtn').scrolls,
@@ -395,6 +464,9 @@ console.log(JSON.stringify({
         self.assertEqual(result["muteDataHiddenBefore"], "true")
         self.assertIsNone(result["muteDataHiddenAfter"])
         self.assertFalse(result["muteHiddenAfter"])
+        self.assertTrue(result["muteIconIsClone"])
+        self.assertEqual(result["muteIconSource"], "ktmMuteBtn")
+        self.assertEqual(result["muteIconTag"], "SVG")
         self.assertTrue(result["notifyHiddenAfter"])
         self.assertTrue(result["visibleMute"])
         self.assertEqual(
@@ -899,6 +971,188 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
         self.assertIn("rBtn.setAttribute('aria-pressed', String(isOn));", self.js32)
 
 
+class PinTaskDedupFeedbackTests(unittest.TestCase):
+    """Pin-to-task dedup: in-flight lock, persistent ✓ #N state, safe re-click."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
+        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+
+    def _pin_helper_source(self) -> str:
+        parts = [
+            _extract_function(self.js30, "ktmPinnedMsgKey"),
+            _extract_function(self.js30, "createKtmTaskFromPinnedMessage"),
+            _extract_function(self.js30, "syncKtmPinnedTaskButton"),
+            _extract_function(self.js30, "openKtmPinnedTask"),
+            _extract_function(self.js30, "wireKtmPinTaskButton"),
+        ]
+        return "const ktmPinnedMsgTaskMap = new Map();\n" + "\n".join(parts)
+
+    @staticmethod
+    def _node_prelude() -> str:
+        return r'''
+var apiCalls = [];
+var openedRooms = [];
+var toasts = [];
+var statuses = [];
+var boardModes = [];
+var apiImpl = function(path, opts) {
+ apiCalls.push({ path: path, body: JSON.parse(opts.body) });
+ return new Promise(resolve => { globalThis.__resolveApi = resolve; });
+};
+var api = function(path, opts) { return apiImpl(path, opts); };
+var t = function(ko, en) { return ko; };
+var extractTaskTitleFromMessage = function() { return 'Pinned title'; };
+var status = function(target, message) { statuses.push([target, message]); };
+var showToast = function(message, kind, action) { toasts.push({ message: message, kind: kind, action: action }); };
+var closeMessengerIfOpenForNav = function() {};
+var focusBoardTask = function() {};
+var setBoardMode = function(value) { boardModes.push(value); };
+var openMessengerRoom = function(roomId, opts) { openedRooms.push({ roomId: roomId, opts: opts || {} }); };
+class FakeClassList {
+ constructor() { this.values = new Set(); }
+ add(name) { this.values.add(name); }
+ remove(name) { this.values.delete(name); }
+ contains(name) { return this.values.has(name); }
+}
+class FakeButton {
+ constructor() {
+  this.disabled = false;
+  this.textContent = '';
+  this.title = '';
+  this.attributes = {};
+  this.listeners = {};
+  this.classList = new FakeClassList();
+  this.stopCount = 0;
+ }
+ setAttribute(name, value) { this.attributes[name] = String(value); }
+ getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
+ addEventListener(name, fn) { this.listeners[name] = fn; }
+ fireClick() {
+  const event = { stopPropagation: () => { this.stopCount += 1; } };
+  return this.listeners.click(event);
+ }
+ snapshot() {
+  return {
+   disabled: this.disabled,
+   text: this.textContent,
+   title: this.title,
+   aria: this.getAttribute('aria-label'),
+   done: this.classList.contains('kt-pin-done'),
+  };
+ }
+}
+const pinItem = {
+ id: 77,
+ ts: '1730000000',
+ text: 'please pin this message',
+ fromMe: false,
+ fromId: 'bot-a',
+ recipients: [],
+ room: 'direct:bot-a',
+};
+const pinCfg = { id: 'direct:bot-a', type: 'direct' };
+'''
+
+    def test_line_budget_module_placement_and_static_contract(self) -> None:
+        js32_path = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+        js32_data = js32_path.read_bytes()
+        self.assertLess(js32_data.count(b"\n"), 2500)
+        self.assertTrue(js32_data.endswith(b"\n"))
+        self.assertIn("const ktmPinnedMsgTaskMap = new Map();", self.js30)
+        self.assertIn("return item.id || (roomId + ':' + item.ts);", self.js30)
+        self.assertIn("wireKtmPinTaskButton(pinBtn, item, cfg);", self.js32)
+        self.assertNotIn("setTimeout(() => { pinBtn.textContent = '📌'", self.js32)
+        self.assertIn("pinBtn.textContent = createdId ? '✓ #' + createdId : '✓';", self.js30)
+        self.assertIn("pinBtn.classList.add('kt-pin-done');", self.js30)
+        self.assertIn("t('업무 #' + createdId + ' 열기', 'Open task #' + createdId)", self.js30)
+        self.assertIn("openMessengerRoom('task:' + tid, { explicitJump: true });", self.js30)
+        self.assertIn("pinBtn.textContent = '…';", self.js30)
+        self.assertIn("pinBtn.textContent = '📌';", self.js30)
+
+    def test_pin_done_css_is_appended_at_end(self) -> None:
+        rule = ".kt-act-btn.kt-pin-done{color:var(--teal);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}"
+        self.assertIn(rule, self.css)
+        self.assertTrue(self.css.rstrip().endswith(rule), "kt-pin-done rule must be appended at the very end")
+        self.assertIn(rule, self.html)
+
+    def test_pin_click_locks_in_flight_then_done_state_and_reclick_opens_task(self) -> None:
+        scenario = r'''
+const firstBtn = new FakeButton();
+wireKtmPinTaskButton(firstBtn, pinItem, pinCfg);
+const initial = firstBtn.snapshot();
+const firstClick = firstBtn.fireClick();
+const inFlight = firstBtn.snapshot();
+const secondClick = firstBtn.fireClick();
+globalThis.__resolveApi({ task: { id: 42 } });
+Promise.all([firstClick, secondClick]).then(() => {
+ const afterCreate = firstBtn.snapshot();
+ const mapHasMessage = ktmPinnedMsgTaskMap.has(77);
+ const mapTaskId = ktmPinnedMsgTaskMap.get(77);
+ const reclickResult = firstBtn.fireClick();
+ return Promise.resolve(reclickResult).then(() => {
+  const rerenderedBtn = new FakeButton();
+  wireKtmPinTaskButton(rerenderedBtn, pinItem, pinCfg);
+  console.log(JSON.stringify({
+   initial,
+   inFlight,
+   afterCreate,
+   rerendered: rerenderedBtn.snapshot(),
+   apiCalls,
+   openedRooms,
+   mapHasMessage,
+   mapTaskId,
+   stopCount: firstBtn.stopCount,
+   fallbackKey: ktmPinnedMsgKey({ ts: 'abc' }, 'room-x'),
+  }));
+ });
+});
+'''
+        result = _run_node_json(self._node_prelude() + self._pin_helper_source() + scenario)
+        self.assertEqual(result["initial"]["text"], "📌")
+        self.assertFalse(result["initial"]["disabled"])
+        self.assertTrue(result["inFlight"]["disabled"])
+        self.assertEqual(result["inFlight"]["text"], "…")
+        self.assertEqual(result["afterCreate"]["text"], "✓ #42")
+        self.assertTrue(result["afterCreate"]["done"])
+        self.assertFalse(result["afterCreate"]["disabled"])
+        self.assertEqual(result["afterCreate"]["title"], "업무 #42 열기")
+        self.assertEqual(result["afterCreate"]["aria"], "업무 #42 열기")
+        self.assertEqual(result["rerendered"], result["afterCreate"])
+        self.assertEqual(len(result["apiCalls"]), 1, "in-flight re-click and done re-click must not create duplicates")
+        self.assertEqual(result["apiCalls"][0]["path"], "/api/tasks")
+        self.assertEqual(result["apiCalls"][0]["body"]["title"], "Pinned title")
+        self.assertEqual(result["apiCalls"][0]["body"]["source_message_id"], 77)
+        self.assertEqual(result["apiCalls"][0]["body"]["assignees"], ["bot-a"])
+        self.assertEqual(result["openedRooms"], [{"roomId": "task:42", "opts": {"explicitJump": True}}])
+        self.assertTrue(result["mapHasMessage"])
+        self.assertEqual(result["mapTaskId"], 42)
+        self.assertEqual(result["fallbackKey"], "room-x:abc")
+        self.assertEqual(result["stopCount"], 3)
+
+    def test_pin_api_error_restores_pin_button(self) -> None:
+        scenario = r'''
+apiImpl = function(path, opts) {
+ apiCalls.push({ path: path, body: JSON.parse(opts.body) });
+ return Promise.reject(new Error('boom'));
+};
+const errBtn = new FakeButton();
+wireKtmPinTaskButton(errBtn, pinItem, pinCfg);
+Promise.resolve(errBtn.fireClick()).then(() => {
+ console.log(JSON.stringify({ snapshot: errBtn.snapshot(), apiCalls, statuses }));
+});
+'''
+        result = _run_node_json(self._node_prelude() + self._pin_helper_source() + scenario)
+        self.assertEqual(result["snapshot"]["text"], "📌")
+        self.assertFalse(result["snapshot"]["disabled"])
+        self.assertFalse(result["snapshot"]["done"])
+        self.assertEqual(len(result["apiCalls"]), 1)
+        self.assertIn(["ktmStatus", "boom"], result["statuses"])
+
+
 ROUNDED_CARD_NO_SLOP_SELECTORS = (
     ".ktm-room-item.has-unread",
     ".ktm-reply-bar",
@@ -915,6 +1169,87 @@ THICK_LEFT_SLOP_PATTERNS = (
     re.compile(r"border-left:\s*3px"),
     re.compile(r"border-left:\s*4px"),
 )
+
+
+class UnreadBadgeSidebarSyncTests(unittest.TestCase):
+    """Regression: the top messenger badge must count only rooms the sidebar can show."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
+        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+
+    def test_hubbot_sidebar_entry_computes_real_unread_and_pending_counts(self) -> None:
+        hub_start = self.js32.index("// 0) Pinned built-in HubBot room")
+        hub_end = self.js32.index("// 1) All-bot broadcast room", hub_start)
+        hub_block = self.js32[hub_start:hub_end]
+        self.assertIn("unreadCnt: unreadForMe(roomRawMessages(hbCfg, roomIdx)).length", hub_block)
+        self.assertIn(
+            "pendingApprovals: (pendingApprovalsByRoom.get(hbCfg.id) || 0) + (pendingApprovalsByRoom.get('hubbot') || 0)",
+            hub_block,
+        )
+        self.assertNotIn("unreadCnt: 0", hub_block)
+        self.assertNotIn("pendingApprovals: 0", hub_block)
+
+    def test_update_unread_badge_uses_visible_sidebar_helper(self) -> None:
+        badge_fn = _extract_function(self.js30, "updateUnreadBadge")
+        self.assertIn("computeVisibleSidebarUnreadCount", badge_fn)
+        self.assertNotIn("unreadForMe(displayed ? displayed.recent_messages : [])", badge_fn)
+
+    def test_visible_sidebar_unread_count_excludes_archived_deleted_and_orphan_rooms(self) -> None:
+        helper = _extract_function(self.js30, "computeVisibleSidebarUnreadCount")
+        js_body = r'''
+const me = { id: 'me-human', role: 'human' };
+const bots = [{ id: 'bot-active', role: 'bot' }];
+const archived = new Set(['grp:archived']);
+let customRooms = [
+ { id: 'task:1', name: 'Task 1', members: ['bot-active'] },
+ { id: 'grp:visible', name: 'Visible', members: ['bot-active'] },
+ { id: 'grp:archived', name: 'Archived', members: ['bot-active'] },
+];
+let displayed = {
+ approvals: [
+  { id: 1, status: 'pending', source_room_id: 'task:1' },
+  { id: 2, status: 'pending', source_room_id: 'grp:archived' },
+  { id: 3, status: 'pending', requester_id: 'bot-removed' },
+  { id: 4, status: 'pending', requester_id: 'bot-active' },
+  { id: 5, status: 'pending', source_room_id: 'hubbot' },
+  { id: 6, status: 'pending' },
+  { id: 7, status: 'approved', source_room_id: 'task:1' },
+ ],
+};
+const pool = [
+ { id: 1, from_id: 'hubbot', to_id: 'me-human', room_id: 'direct:hubbot', delivered: false },
+ { id: 2, from_id: 'bot-active', to_id: 'me-human', room_id: 'task:1', delivered: false },
+ { id: 3, from_id: 'bot-active', to_id: 'me-human', room_id: 'grp:visible', delivered: false },
+ { id: 4, from_id: 'bot-active', to_id: 'me-human', room_id: 'grp:archived', delivered: false },
+ { id: 5, from_id: 'bot-active', to_id: 'me-human', room_id: 'direct:bot-active', delivered: false },
+ { id: 6, from_id: 'bot-removed', to_id: 'me-human', room_id: 'direct:bot-removed', delivered: false },
+ { id: 7, from_id: 'bot-active', to_id: 'me-human', room_id: 'task:999', delivered: false },
+ { id: 8, from_id: 'bot-active', to_id: 'me-human', room_id: 'grp:deleted', delivered: false },
+ { id: 9, from_id: 'bot-active', to_id: 'me-human', room_id: 'peer:bot-active:bot-removed', delivered: false },
+ { id: 10, from_id: 'bot-active', to_id: 'me-human', room_id: 'all', delivered: false },
+];
+function text(value) { return String(value == null ? '' : value); }
+function messengerMessagePool() { return pool; }
+function buildRoomIndex(raw) {
+ const sorted = (Array.isArray(raw) ? raw : []).filter(Boolean).slice();
+ const map = new Map();
+ for (const m of sorted) map.set(m, text(m.room_id).trim() || ('direct:' + text(m.from_id)));
+ return { sorted, map };
+}
+function unreadForMe(messages, filterFn) {
+ return (Array.isArray(messages) ? messages : []).filter(m => m && !m.delivered && m.to_id === me.id && (!filterFn || filterFn(m)));
+}
+function isTaskRoomId(roomId) { return typeof roomId === 'string' && roomId.startsWith('task:'); }
+function isGroupRoomArchived(roomId) { return archived.has(roomId); }
+function botPeers() { return bots; }
+function hubBotSnapshot() { return { id: 'hubbot' }; }
+''' + helper + r'''
+console.log(JSON.stringify({ count: computeVisibleSidebarUnreadCount() }));
+'''
+        result = _run_node_json(js_body)
+        self.assertEqual(result["count"], 9)
 
 
 class RoundedCardBorderSlopTests(unittest.TestCase):

@@ -227,8 +227,6 @@ dialog.kt-messenger.dragging .ktm-side-head,dialog.kt-messenger.dragging .ktm-he
 .ktm-room-hidden-completed{opacity:.66}
 .ktm-room-row-wrap.ktm-room-hidden-completed:hover,.ktm-room-row-wrap.ktm-room-hidden-completed:focus-within{opacity:1}
 .ktm-room-row-wrap.ktm-room-hidden-completed .ktm-room-quick-acts{opacity:1;pointer-events:auto}
-.ktm-hidden-completed-task-rooms{display:flex;flex-direction:column;gap:3px;padding:2px 0 6px}
-.ktm-hidden-completed-task-rooms #ktmRestoreAllCompletedBtn{align-self:flex-start;margin:2px 6px 4px}
 .ktm-room-sec-group{display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap}
 .ktm-room-sec-group .ktm-room-sec-title{min-width:0}
 .ktm-archived-unread-badge{display:inline-flex;align-items:center;justify-content:center;min-width:16px;height:16px;margin-left:5px;padding:0 4px;border-radius:999px;background:#ef4444;color:#ffffff;font:700 9px/1 ui-monospace,SFMono-Regular,monospace}
@@ -3723,7 +3721,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 @media (hover: hover){
  .ktm-title-row .ktm-hubbot-settings-btn:hover{background:var(--kt-head-btn-hover);border-color:transparent;color:var(--kt-head-text)}
 }
-
 /* --- Composer target bar: inline quick-input tools + representative recipient popover --- */
 /* The quick-input strip rides the same single row as 받는 대상; the overflow pill
    opens a compact elevated recipient list upward without adding a second row. */
@@ -3752,6 +3749,9 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 @media (max-width:760px){
  .ktm-target-bar{display:none}
 }
+.ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
+#ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
+.kt-act-btn.kt-pin-done{color:var(--teal);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}
 </style>
 </head>
 <body>
@@ -5225,7 +5225,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <div class="ktm-title-row">
      <button type="button" id="ktmRoomAvatarBtn" class="ktm-head-av-btn" hidden aria-label="봇 아바타 변경" aria-haspopup="dialog" aria-controls="botAvatarDialog" title="클릭해 봇 아바타 변경"></button>
      <h3 id="ktmRoomTitle" class="ktm-head-title">전체 대화방</h3>
-     <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><circle class="ktm-ico-duo" cx="12" cy="12" r="3.5" fill="currentColor" fill-opacity="0.14"/><path d="M12 3v2.4M12 18.6V21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M3 12h2.4M18.6 12H21M5.6 18.4l1.7-1.7M16.7 7.3l1.7-1.7"/></g></svg></button>
+     <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><path class="ktm-ico-duo" d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" fill-opacity="0.14"/><circle cx="12" cy="12" r="3"/></g></svg></button>
      <span id="ktmBotRelayBadge" class="ktm-bot-relay-badge" hidden>봇 단톡</span>
      <button type="button" id="ktmObjectJumpBtn" class="ktm-object-pill-btn" hidden aria-label="객체로 돌아가기" title="객체로 돌아가기"><span class="ktm-btn-lbl">객체</span></button>
      <span id="ktmHeadOnlineBadge" class="ktm-head-online" aria-label="온라인"><span class="ktm-head-online-dot" aria-hidden="true"></span><span class="ktm-head-online-lbl">Online</span></span>
@@ -5278,7 +5278,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <div id="ktmApprovalsPopList" class="ktm-top-popover-body"></div>
   </div>
   <div id="ktmToolbarEditPopover" class="ktm-top-popover ktm-toolbar-edit-popover" role="dialog" aria-label="대화창 도구 편집" hidden>
-   <header class="ktm-top-popover-head"><span id="ktmToolbarEditPopTitle"><span class="kub-ico-slot" data-kub-ico="gear" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">도구 편집</span></span><span class="ktm-toolbar-edit-head-acts"><button type="button" id="ktmToolbarEditReset" class="ktm-toolbar-edit-reset" aria-label="기본값으로 되돌리기" title="기본값으로 되돌리기">기본값</button><button type="button" id="ktmToolbarEditClose" aria-label="도구 편집 닫기">×</button></span></header>
+   <header class="ktm-top-popover-head"><span id="ktmToolbarEditPopTitle"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M4 7h9.3M17.7 7H20M4 17h2.3M10.7 17H20" fill="currentColor" fill-opacity="0.14"/><circle cx="15.5" cy="7" r="2.3"/><circle cx="8.5" cy="17" r="2.3"/><path d="M15.5 9.3V12M8.5 14.7V12"/></svg><span class="kub-lbl">도구 편집</span></span><span class="ktm-toolbar-edit-head-acts"><button type="button" id="ktmToolbarEditReset" class="ktm-toolbar-edit-reset" aria-label="기본값으로 되돌리기" title="기본값으로 되돌리기">기본값</button><button type="button" id="ktmToolbarEditClose" aria-label="도구 편집 닫기">×</button></span></header>
    <div id="ktmToolbarEditList" class="ktm-toolbar-edit-list"></div>
   </div>
   <div id="ktmMembersPopover" class="ktm-top-popover ktm-members-popover" role="dialog" aria-label="대화방 참여자 목록" hidden>
@@ -5393,7 +5393,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <div id="ktmSlashMenu" class="ktm-slash-menu" role="listbox" aria-label="슬래시 프롬프트 템플릿" hidden></div>
    <div id="ktmComposerToolsPopover" class="ktm-tools-popover" role="dialog" aria-label="채팅 도구" hidden>
     <div class="ktm-tools-head">
-     <svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle class="ktm-ico-duo" cx="12" cy="12" r="3.5" fill="currentColor" fill-opacity="0.14"/><path d="M12 2.5v2.5M12 19v2.5M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2.5 12H5M19 12h2.5M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></svg>
+     <svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path class="ktm-ico-duo" d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" fill-opacity="0.14"/><circle cx="12" cy="12" r="3"/></svg>
      <strong id="ktmToolsTitle" class="ktm-tools-title">채팅 도구</strong>
      <span id="ktmToolsActiveCount" class="ktm-tools-count" aria-live="polite">0개 활성</span>
     </div>
@@ -5433,7 +5433,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <span id="ktmTargetSummary">받는 대상: —</span>
     <span class="ktm-compose-util-strip" role="toolbar" aria-label="빠른 입력 도구">
      <button type="button" id="ktmFmtToggleBtn" class="ktm-util-btn ktm-fmt-toggle-btn" aria-expanded="false" aria-controls="ktmComposerToolbar" aria-label="서식·템플릿 도구" title="서식·템플릿 도구 (B · 코드 · / · 📌 · 미리보기)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.14"/><g class="ktm-ico-prompt"><path d="m7 9 3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/></g></svg></button>
-     <button type="button" id="ktmComposerToolsBtn" class="ktm-util-btn ktm-tools-btn" aria-expanded="false" aria-controls="ktmComposerToolsPopover" aria-label="채팅 도구" title="채팅 도구"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><circle class="ktm-ico-duo" cx="12" cy="12" r="3.5" fill="currentColor" fill-opacity="0.14"/><path d="M12 2.5v2.5M12 19v2.5M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2.5 12H5M19 12h2.5M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></g></svg><span id="ktmComposerToolsBadge" class="ktm-tools-badge" hidden></span></button>
+     <button type="button" id="ktmComposerToolsBtn" class="ktm-util-btn ktm-tools-btn" aria-expanded="false" aria-controls="ktmComposerToolsPopover" aria-label="채팅 도구" title="채팅 도구"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><path class="ktm-ico-duo" d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" fill-opacity="0.14"/><circle cx="12" cy="12" r="3"/></g></svg><span id="ktmComposerToolsBadge" class="ktm-tools-badge" hidden></span></button>
      <button type="button" id="ktmComposerSlashQuickBtn" class="ktm-util-btn ktm-slash-quick-btn" aria-label="슬래시 프롬프트 템플릿" title="슬래시 프롬프트 템플릿 (/)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.14" stroke="none"/><g class="ktm-ico-braces"><path d="M8 6c-1.5 0-2 .8-2 2v2c0 1-.6 1.7-1.5 2 .9.3 1.5 1 1.5 2v2c0 1.2.5 2 2 2"/><path d="M16 6c1.5 0 2 .8 2 2v2c0 1 .6 1.7 1.5 2-.9.3-1.5 1-1.5 2v2c0 1.2-.5 2-2 2"/><path d="m14 7-4 10"/></g></svg></button>
      <button type="button" id="ktmVoiceBtn" class="ktm-util-btn ktm-voice-btn" aria-pressed="false" title="음성 입력 (클라우드 STT · 디바이스 기본 · 입력창 확인 후 전송)" aria-label="음성 입력 시작"><svg class="ktm-ico ktm-ico-off" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo ktm-ico-mic" x="9" y="3" width="6" height="11" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg><svg class="ktm-ico ktm-ico-on" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" hidden><rect class="ktm-ico-duo" x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" fill-opacity="0.14"/></svg></button>
     </span>
@@ -6283,7 +6283,7 @@ const KUB_ICONS = {
  target: { anim: 'kub-ico-compass', els: [['circle', { cx: 12, cy: 12, r: 8.5, duo: 1 }], ['circle', { cx: 12, cy: 12, r: 4.5 }], ['circle', { cx: 12, cy: 12, r: 1.3, fill: 'currentColor', stroke: 'none' }]] },
  spark: { anim: 'kub-ico-spark', els: [['path', { d: 'M12 3.5 14 9.5 20 11.5 14 13.5 12 19.5 10 13.5 4 11.5 10 9.5 12 3.5z', duo: 1 }], ['path', { d: 'M18.5 4.5v2.5M17.25 5.75h2.5' }]] },
  paperclip: { anim: 'ktm-ico-clip', els: [['path', { d: 'M20 11.2 11.5 19.7a5.2 5.2 0 0 1-7.4-7.4l8.5-8.5a3.5 3.5 0 1 1 5 5l-8.5 8.5a1.8 1.8 0 0 1-2.5-2.5l7.8-7.8', duo: 1 }]] },
- gear: { anim: 'ktm-ico-gear', els: [['circle', { cx: 12, cy: 12, r: 3.5, duo: 1 }], ['path', { d: 'M12 3v2.4M12 18.6V21M5.6 5.6l1.7 1.7M16.7 16.7l1.7 1.7M3 12h2.4M18.6 12H21M5.6 18.4l1.7-1.7M16.7 7.3l1.7-1.7' }]] },
+ gear: { anim: 'ktm-ico-gear', els: [['path', { d: 'M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z', duo: 1 }], ['circle', { cx: 12, cy: 12, r: 3 }]] },
  dice: { anim: 'kub-ico-compass', els: [['rect', { x: 4, y: 4, width: 16, height: 16, rx: 3, duo: 1 }], ['circle', { cx: 8.5, cy: 8.5, r: 1, fill: 'currentColor', stroke: 'none' }], ['circle', { cx: 15.5, cy: 8.5, r: 1, fill: 'currentColor', stroke: 'none' }], ['circle', { cx: 12, cy: 12, r: 1, fill: 'currentColor', stroke: 'none' }], ['circle', { cx: 8.5, cy: 15.5, r: 1, fill: 'currentColor', stroke: 'none' }], ['circle', { cx: 15.5, cy: 15.5, r: 1, fill: 'currentColor', stroke: 'none' }]] },
  book: { anim: 'kub-ico-sliders', els: [['path', { d: 'M4 5.5A2.5 2.5 0 0 1 6.5 3H12v16.5H6.5A2.5 2.5 0 0 0 4 21V5.5zM20 5.5A2.5 2.5 0 0 0 17.5 3H12v16.5h5.5A2.5 2.5 0 0 1 20 21V5.5z', duo: 1 }]] },
  mail: { anim: 'ktm-ico-plane', els: [['rect', { x: 3.5, y: 5.5, width: 17, height: 13, rx: 2.2, duo: 1 }], ['path', { d: 'm4.5 7 7.5 5.5L19.5 7' }]] },
@@ -18844,6 +18844,85 @@ function jumpBackToObjectThreadSource(cfg) {
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
 }
+const ktmPinnedMsgTaskMap = new Map();
+function ktmPinnedMsgKey(item, roomId) {
+ if (!item) return roomId + ':';
+ return item.id || (roomId + ':' + item.ts);
+}
+async function createKtmTaskFromPinnedMessage(item, cfg) {
+ const assignees = item.fromMe
+  ? item.recipients.map(r => r.id).filter(Boolean)
+  : (item.fromId ? [item.fromId] : []);
+ const cleanTitle = extractTaskTitleFromMessage(item.text, 80);
+ const created = await api('/api/tasks',{method:'POST',body:JSON.stringify({
+  ...(cleanTitle ? { title: cleanTitle } : {}),
+  description: item.text,
+  assignees,
+  room_id: cfg.type === 'history' ? (item.room || null) : cfg.id,
+  source_message_id: item.id,
+  status: item.fromMe ? 'in_progress' : 'review',
+ })});
+ return created && created.task ? created.task.id : null;
+}
+function syncKtmPinnedTaskButton(pinBtn, createdId) {
+ pinBtn.textContent = createdId ? '✓ #' + createdId : '✓';
+ pinBtn.classList.add('kt-pin-done');
+ const openLabel = createdId
+  ? t('업무 #' + createdId + ' 열기', 'Open task #' + createdId)
+  : t('업무 열기', 'Open task');
+ pinBtn.title = openLabel;
+ pinBtn.setAttribute('aria-label', openLabel);
+ pinBtn.disabled = false;
+}
+function openKtmPinnedTask(createdId) {
+ const tid = Number(createdId);
+ if (Number.isInteger(tid) && tid > 0) {
+  openMessengerRoom('task:' + tid, { explicitJump: true });
+  return;
+ }
+ closeMessengerIfOpenForNav();
+ setBoardMode(true);
+}
+function wireKtmPinTaskButton(pinBtn, item, cfg) {
+ const pinLabel = t('업무로 등록', 'Create task from message');
+ pinBtn.textContent = '📌';
+ pinBtn.title = pinLabel;
+ pinBtn.setAttribute('aria-label', pinLabel);
+ const pinRoomId = cfg.type === 'history' ? (item.room || '') : cfg.id;
+ const msgKey = ktmPinnedMsgKey(item, pinRoomId);
+ if (ktmPinnedMsgTaskMap.has(msgKey)) syncKtmPinnedTaskButton(pinBtn, ktmPinnedMsgTaskMap.get(msgKey));
+ pinBtn.addEventListener('click',async event => {
+  event.stopPropagation();
+  if (ktmPinnedMsgTaskMap.has(msgKey)) {
+   openKtmPinnedTask(ktmPinnedMsgTaskMap.get(msgKey));
+   return;
+  }
+  if (pinBtn.disabled) return;
+  pinBtn.disabled = true;
+  pinBtn.textContent = '…';
+  try {
+   const createdId = await createKtmTaskFromPinnedMessage(item, cfg);
+   ktmPinnedMsgTaskMap.set(msgKey, createdId);
+   syncKtmPinnedTaskButton(pinBtn, createdId);
+   showToast(
+    createdId ? t('📌 업무 #' + createdId + ' 등록됨', '📌 Task #' + createdId + ' created') : t('📌 업무가 등록되었습니다', '📌 Task created'),
+    'success',
+    {
+     label: t('현황판 보기', 'View on Board'),
+     onClick: () => {
+      closeMessengerIfOpenForNav();
+      if (createdId) focusBoardTask(createdId);
+      else setBoardMode(true);
+     },
+    }
+   );
+  } catch (error) {
+   status('ktmStatus', error.message);
+   pinBtn.disabled = false;
+   pinBtn.textContent = '📌';
+  }
+ });
+}
 function isTaskRoomId(roomId) {
  return typeof roomId === 'string' && roomId.startsWith('task:');
 }
@@ -19742,11 +19821,52 @@ function initCeoInbox() {
  scheduleCeoInboxRefresh(0);
 }
 initCeoInbox();
+function computeVisibleSidebarUnreadCount(details = null) {
+ const roomIdx = buildRoomIndex(messengerMessagePool());
+ const visibleRoomIds = new Set(['all']);
+ if (typeof hubBotSnapshot === 'function' && hubBotSnapshot()) visibleRoomIds.add('direct:hubbot');
+ for (const room of customRooms) {
+  const rid = text(room && room.id).trim();
+  if (!rid) continue;
+  if (isTaskRoomId(rid) || !isGroupRoomArchived(rid)) visibleRoomIds.add(rid);
+ }
+ for (const bot of botPeers()) {
+  const botId = text(bot && bot.id).trim();
+  if (botId) visibleRoomIds.add('direct:' + botId);
+ }
+ for (const rid of roomIdx.map.values()) {
+  if (text(rid).startsWith('peer:')) visibleRoomIds.add(rid);
+ }
+ const unreadCount = unreadForMe(roomIdx.sorted, m => visibleRoomIds.has(roomIdx.map.get(m))).length;
+ const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
+ const pendingApprovalsByRoom = new Map();
+ for (const ap of pendingApprovals) {
+  const srcRoom = text(ap.source_room_id).trim();
+  const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
+  if (srcRoom) pendingApprovalsByRoom.set(srcRoom, (pendingApprovalsByRoom.get(srcRoom) || 0) + 1);
+  if (reqId) {
+   const directId = 'direct:' + reqId;
+   if (directId !== srcRoom) pendingApprovalsByRoom.set(directId, (pendingApprovalsByRoom.get(directId) || 0) + 1);
+  }
+ }
+ const visibleApprovalRoomIds = new Set(visibleRoomIds);
+ if (visibleRoomIds.has('direct:hubbot')) visibleApprovalRoomIds.add('hubbot');
+ let pendingApprovalCount = 0;
+ for (const [rid, cnt] of pendingApprovalsByRoom) {
+  if (visibleApprovalRoomIds.has(rid)) pendingApprovalCount += cnt;
+ }
+ if (details && typeof details === 'object') {
+  details.unreadCount = unreadCount;
+  details.pendingApprovals = pendingApprovalCount;
+ }
+ return unreadCount + pendingApprovalCount;
+}
 function updateUnreadBadge() {
  const badge = $('messengerUnread');
- const unreadCount = unreadForMe(displayed ? displayed.recent_messages : []).length;
- const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
- const count = unreadCount + pendingApprovals;
+ const visibleBadgeDetails = {};
+ const count = computeVisibleSidebarUnreadCount(visibleBadgeDetails);
+ const unreadCount = visibleBadgeDetails.unreadCount || 0;
+ const pendingApprovals = visibleBadgeDetails.pendingApprovals || 0;
  if (badge) {
   badge.hidden = count === 0;
   badge.textContent = count > 99 ? '99+' : String(count);
@@ -20132,7 +20252,6 @@ function normalizeHiddenTaskRoomPrefs(raw) {
 }
 let hiddenTaskRoomPrefs = { hidden_room_ids: [], auto_hide_completed: false };
 try { hiddenTaskRoomPrefs = normalizeHiddenTaskRoomPrefs(JSON.parse(localStorage.getItem(HIDDEN_TASK_ROOMS_STORAGE_KEY) || 'null')); } catch {}
-let showHiddenCompletedTaskRooms = false;
 let hiddenTaskRoomPrefsLoadedFor = '';
 let hiddenTaskRoomPrefsRevision = 0;
 function saveHiddenTaskRoomPrefsToStorage() {
@@ -20177,7 +20296,7 @@ function saveHiddenTaskRoomPrefs(next, options = {}) {
  hiddenTaskRoomPrefsRevision += 1;
  hiddenTaskRoomPrefs = normalizeHiddenTaskRoomPrefs({ ...hiddenTaskRoomPrefs, ...(next || {}) });
  saveHiddenTaskRoomPrefsToStorage();
- renderMessengerSidebar();
+ renderMessengerRooms({ force: true });
  syncTaskRoomHideHeaderBtn();
  const syncMode = options.sync === false ? 'none' : (options.sync || 'put');
  if (syncMode === 'none') return;
@@ -20233,16 +20352,6 @@ function restoreCompletedTaskRoom(roomId) {
  ids.delete(roomId);
  saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: [...ids] });
  showToast(t('완료 업무방을 목록에 다시 보이게 했습니다.', 'Restored the completed task room to the list.'), 'success');
-}
-function bulkHideCompletedTaskRooms(entries) {
- const ids = (Array.isArray(entries) ? entries : [])
-  .filter(e => e && e.cfg && isCompletedTaskRoom(e.cfg.id))
-  .map(e => e.cfg.id);
- if (!ids.length) return;
- const nextIds = hiddenTaskRoomPrefs.hidden_room_ids.slice();
- for (const id of ids) if (!nextIds.includes(id)) nextIds.push(id);
- saveHiddenTaskRoomPrefs({ hidden_room_ids: nextIds }, { sync: 'hide-completed' });
- showToast(t('완료 업무방 ' + ids.length + '개를 목록에서 숨겼습니다.', 'Hid ' + ids.length + ' completed task room(s).'), 'success');
 }
 function syncTaskRoomHideHeaderBtn(cfg) {
  const btn = $('ktmHideTaskRoomBtn');
@@ -20480,7 +20589,6 @@ function renderMessengerSidebar(opts) {
   hiddenTaskRoomPrefs.hidden_room_ids.length,
   hiddenTaskRoomPrefs.hidden_room_ids.join(','),
   hiddenTaskRoomPrefs.auto_hide_completed ? 1 : 0,
-  showHiddenCompletedTaskRooms ? 1 : 0,
   showHiddenRooms ? 1 : 0,
   archivedGroupRoomIds.size,
   archivedGroupRoomIdsList().join(','),
@@ -20758,11 +20866,11 @@ function renderMessengerSidebar(opts) {
      : (text(hbSidebar.summary).trim() || t('AI 비서 · 업무 배분과 진행 안내','AI assistant · task routing & guidance'))));
   pushEntry({
    id: HUBBOT_ROOM_ID, section: 'hub', cfg: {id:HUBBOT_ROOM_ID,type:'direct',name:hbSidebar.display_name,members:['hubbot'],sendTargets:['hubbot']},
-   avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: 0, subtitle: hbSub,
+   avKind: '', avLabel: '', avColor: '', isOnline: true, filterOnline: true, unreadCnt: unreadForMe(roomRawMessages(hbCfg, roomIdx)).length, subtitle: hbSub,
    lastTime: last ? (localHourMinute(last.created_at) || relative(last.created_at)) : '',
    lastTs: last ? (Date.parse(last.created_at) || 0) : 0,
    activityState: working ? 'working' : '', typingList: hbTypingList, notifyMuted: false, bot: hbPeer,
-   pendingApprovals: 0, unansweredCount: 0, hasDraft: draftStore.has(HUBBOT_ROOM_ID),
+   pendingApprovals: (pendingApprovalsByRoom.get(hbCfg.id) || 0) + (pendingApprovalsByRoom.get('hubbot') || 0), unansweredCount: 0, hasDraft: draftStore.has(HUBBOT_ROOM_ID),
    modeBadge: hubBotModeLabel(hbSidebar), liveWorkingDot: working,
    needsYouCount: hubBotNeedsCount(hbSidebar),
    haystack: (hbSidebar.display_name + ' hubbot 허브봇 ' + hbSub).toLowerCase(),
@@ -21014,33 +21122,15 @@ function renderMessengerSidebar(opts) {
   : taskItemsAll.filter(e => !isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
  const sideChatNestedTaskRoomIds = new Set();
  const sideChatNestedTaskEntries = [];
- if (!isMobileViewport()) {
-  for (const e of taskItems) {
-   const ownerBotId = sideChatOwningBotId(e.cfg);
-   if (ownerBotId) {
-    sideChatNestedTaskRoomIds.add(e.cfg.id);
-    sideChatNestedTaskEntries.push(e);
-   }
-  }
- }
- const standaloneTaskItems = taskItems.filter(e => !sideChatNestedTaskRoomIds.has(e.cfg.id));
+ const standaloneTaskItems = taskItems;
  const visibleCompletedTaskRooms = taskItems.filter(e => isTaskRoomHiddenCandidate(e.cfg.id, e.cfg.task));
  const hiddenCompletedTaskRooms = taskItemsAll.filter(e => isTaskRoomHiddenInSidebar(e.cfg.id, e.cfg.task));
+ const totalCompletedTaskRooms = visibleCompletedTaskRooms.length + hiddenCompletedTaskRooms.length;
  if (taskItems.length || hiddenCompletedTaskRooms.length) {
   const taskSec = el('div','ktm-room-sec ktm-room-sec-task');
   taskSec.append(el('span','ktm-room-sec-title',t('📋 업무 주제방','📋 Task Topic Rooms')));
   const taskSecActs = el('div','ktm-task-room-sec-acts');
-  if (visibleCompletedTaskRooms.length > 0) {
-   const bulkHideBtn = el('button', 'ktm-task-room-chip', t('완료 숨기기 (' + visibleCompletedTaskRooms.length + ')', 'Hide done (' + visibleCompletedTaskRooms.length + ')'));
-   bulkHideBtn.type = 'button';
-   bulkHideBtn.id = 'ktmBulkHideCompletedBtn';
-   const bulkHideLbl = t('보이는 완료 업무방 ' + visibleCompletedTaskRooms.length + '개를 목록에서 숨기기', 'Hide all ' + visibleCompletedTaskRooms.length + ' visible completed task rooms');
-   bulkHideBtn.setAttribute('aria-label', bulkHideLbl);
-   bulkHideBtn.title = bulkHideLbl;
-   bulkHideBtn.addEventListener('click', () => bulkHideCompletedTaskRooms(visibleCompletedTaskRooms));
-   taskSecActs.append(bulkHideBtn);
-  }
-  const autoHideBtn = el('button', 'ktm-task-room-chip', t('완료 자동숨김','Auto-hide done'));
+  const autoHideBtn = el('button', 'ktm-task-room-chip', totalCompletedTaskRooms > 0 ? t('완료 자동숨김 (' + totalCompletedTaskRooms + ')', 'Auto-hide done (' + totalCompletedTaskRooms + ')') : t('완료 자동숨김', 'Auto-hide done'));
   autoHideBtn.type = 'button';
   autoHideBtn.id = 'ktmAutoHideCompletedBtn';
   autoHideBtn.setAttribute('aria-pressed', String(hiddenTaskRoomPrefs.auto_hide_completed));
@@ -21051,47 +21141,20 @@ function renderMessengerSidebar(opts) {
   autoHideBtn.title = autoHideLbl;
   autoHideBtn.addEventListener('click', () => {
    const nextAuto = !hiddenTaskRoomPrefs.auto_hide_completed;
-   saveHiddenTaskRoomPrefs({ auto_hide_completed: nextAuto });
+   if (nextAuto) {
+    saveHiddenTaskRoomPrefs({ auto_hide_completed: true });
+   } else {
+    const completedIds = new Set(taskItemsAll.filter(e => isTaskRoomHiddenCandidate(e.cfg.id, e.cfg.task)).map(e => e.cfg.id));
+    const remainingHiddenIds = hiddenTaskRoomPrefs.hidden_room_ids.filter(id => !completedIds.has(id));
+    saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: remainingHiddenIds });
+   }
+   renderMessengerRooms({ force: true });
    showToast(nextAuto ? t('완료 업무방 자동숨김을 켰습니다.', 'Enabled auto-hide for completed task rooms.') : t('완료 업무방 자동숨김을 껐습니다.', 'Disabled auto-hide for completed task rooms.'), 'success');
   });
   taskSecActs.append(autoHideBtn);
-  if (!showHiddenRooms && hiddenCompletedTaskRooms.length > 0) {
-   const toggleHiddenBtn = el('button', 'ktm-task-room-chip', t('숨긴 완료방 (' + hiddenCompletedTaskRooms.length + ')', 'Hidden done (' + hiddenCompletedTaskRooms.length + ')'));
-   toggleHiddenBtn.type = 'button';
-   toggleHiddenBtn.id = 'ktmToggleHiddenCompletedBtn';
-   toggleHiddenBtn.setAttribute('aria-expanded', String(showHiddenCompletedTaskRooms));
-   toggleHiddenBtn.setAttribute('aria-controls', 'ktmHiddenCompletedTaskRooms');
-   const toggleHiddenLbl = showHiddenCompletedTaskRooms
-    ? t('숨긴 완료 업무방 목록 접기', 'Collapse hidden completed task rooms')
-    : t('숨긴 완료 업무방 목록 펼치기', 'Expand hidden completed task rooms');
-   toggleHiddenBtn.setAttribute('aria-label', toggleHiddenLbl);
-   toggleHiddenBtn.title = toggleHiddenLbl;
-   toggleHiddenBtn.addEventListener('click', () => {
-    showHiddenCompletedTaskRooms = !showHiddenCompletedTaskRooms;
-    renderMessengerRooms({ force: true });
-   });
-   taskSecActs.append(toggleHiddenBtn);
-  }
   if (taskSecActs.childNodes.length) taskSec.append(taskSecActs);
   list.append(taskSec);
   for (const e of standaloneTaskItems) renderRoomRow(e);
-  if (!showHiddenRooms && showHiddenCompletedTaskRooms && hiddenCompletedTaskRooms.length) {
-   const hiddenWrap = el('div', 'ktm-hidden-completed-task-rooms');
-   hiddenWrap.id = 'ktmHiddenCompletedTaskRooms';
-   const restoreAllBtn = el('button', 'ktm-task-room-chip primary', t('모두 다시 보이기', 'Restore all'));
-   restoreAllBtn.type = 'button';
-   restoreAllBtn.id = 'ktmRestoreAllCompletedBtn';
-   const restoreAllLbl = t('숨긴 완료 업무방을 모두 목록에 다시 보이기', 'Restore all hidden completed task rooms to the list');
-   restoreAllBtn.setAttribute('aria-label', restoreAllLbl);
-   restoreAllBtn.title = restoreAllLbl;
-   restoreAllBtn.addEventListener('click', () => {
-    saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: [] });
-    showToast(t('숨긴 완료 업무방을 모두 다시 보이게 했습니다.', 'Restored all hidden completed task rooms.'), 'success');
-   });
-   hiddenWrap.append(restoreAllBtn);
-   for (const e of hiddenCompletedTaskRooms) renderRoomRow({ ...e, sidebarMuted: true });
-   list.append(hiddenWrap);
-  }
  }
  const groupItemsAll = bySection('group');
  const visibleGroupItems = groupItemsAll.filter(e => !isGroupRoomArchived(e.cfg.id));
@@ -22052,45 +22115,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    if (item.id != null && text(item.text).trim()) {
     const pinBtn = el('button','kt-act-btn','📌');
     pinBtn.type = 'button';
-    const pinLabel = t('업무로 등록', 'Create task from message');
-    pinBtn.title = pinLabel;
-    pinBtn.setAttribute('aria-label', pinLabel);
-    pinBtn.addEventListener('click',async event => {
-     event.stopPropagation();
-     pinBtn.disabled = true;
-     try {
-      const assignees = item.fromMe
-       ? item.recipients.map(r => r.id).filter(Boolean)
-       : (item.fromId ? [item.fromId] : []);
-      const cleanTitle = extractTaskTitleFromMessage(item.text, 80);
-      const created = await api('/api/tasks',{method:'POST',body:JSON.stringify({
-       ...(cleanTitle ? { title: cleanTitle } : {}),
-       description: item.text,
-       assignees,
-       room_id: cfg.type === 'history' ? (item.room || null) : cfg.id,
-       source_message_id: item.id,
-       status: item.fromMe ? 'in_progress' : 'review',
-      })});
-      const createdId = created && created.task ? created.task.id : null;
-      pinBtn.textContent = '✓';
-      showToast(
-       createdId ? t('📌 업무 #' + createdId + ' 등록됨', '📌 Task #' + createdId + ' created') : t('📌 업무가 등록되었습니다', '📌 Task created'),
-       'success',
-       {
-        label: t('현황판 보기', 'View on Board'),
-        onClick: () => {
-         closeMessengerIfOpenForNav();
-         if (createdId) focusBoardTask(createdId);
-         else setBoardMode(true);
-        },
-       }
-      );
-      setTimeout(() => { pinBtn.textContent = '📌'; pinBtn.disabled = false; }, 1400);
-     } catch (error) {
-      status('ktmStatus', error.message);
-      pinBtn.disabled = false;
-     }
-    });
+    wireKtmPinTaskButton(pinBtn, item, cfg);
     acts.append(pinBtn);
    }
    if (!cfg.isTaskRoom && cfg.type !== 'history' && item.id != null && text(item.text).trim()) {
@@ -22719,7 +22744,9 @@ function renderKtmToolbarEditList() {
   });
   const name = el('span', 'ktm-toolbar-edit-name', t(it.labelKo, it.labelEn));
   const nameEn = el('span', 'ktm-toolbar-edit-name-en', it.labelEn);
-  row.append(cb, createKubaiIcon(it.icon, { size: 'sm' }), name, nameEn);
+  const srcSvg = btn.querySelector('svg.ktm-ico:not([hidden])') || btn.querySelector('svg.ktm-ico');
+  const ico = srcSvg ? srcSvg.cloneNode(true) : createKubaiIcon(it.icon, { size: 'sm' });
+  row.append(cb, ico, name, nameEn);
   list.append(row);
  }
 }

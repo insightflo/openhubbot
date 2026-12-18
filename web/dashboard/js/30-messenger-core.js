@@ -542,6 +542,85 @@ function jumpBackToObjectThreadSource(cfg) {
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
 }
+const ktmPinnedMsgTaskMap = new Map();
+function ktmPinnedMsgKey(item, roomId) {
+ if (!item) return roomId + ':';
+ return item.id || (roomId + ':' + item.ts);
+}
+async function createKtmTaskFromPinnedMessage(item, cfg) {
+ const assignees = item.fromMe
+  ? item.recipients.map(r => r.id).filter(Boolean)
+  : (item.fromId ? [item.fromId] : []);
+ const cleanTitle = extractTaskTitleFromMessage(item.text, 80);
+ const created = await api('/api/tasks',{method:'POST',body:JSON.stringify({
+  ...(cleanTitle ? { title: cleanTitle } : {}),
+  description: item.text,
+  assignees,
+  room_id: cfg.type === 'history' ? (item.room || null) : cfg.id,
+  source_message_id: item.id,
+  status: item.fromMe ? 'in_progress' : 'review',
+ })});
+ return created && created.task ? created.task.id : null;
+}
+function syncKtmPinnedTaskButton(pinBtn, createdId) {
+ pinBtn.textContent = createdId ? '✓ #' + createdId : '✓';
+ pinBtn.classList.add('kt-pin-done');
+ const openLabel = createdId
+  ? t('업무 #' + createdId + ' 열기', 'Open task #' + createdId)
+  : t('업무 열기', 'Open task');
+ pinBtn.title = openLabel;
+ pinBtn.setAttribute('aria-label', openLabel);
+ pinBtn.disabled = false;
+}
+function openKtmPinnedTask(createdId) {
+ const tid = Number(createdId);
+ if (Number.isInteger(tid) && tid > 0) {
+  openMessengerRoom('task:' + tid, { explicitJump: true });
+  return;
+ }
+ closeMessengerIfOpenForNav();
+ setBoardMode(true);
+}
+function wireKtmPinTaskButton(pinBtn, item, cfg) {
+ const pinLabel = t('업무로 등록', 'Create task from message');
+ pinBtn.textContent = '📌';
+ pinBtn.title = pinLabel;
+ pinBtn.setAttribute('aria-label', pinLabel);
+ const pinRoomId = cfg.type === 'history' ? (item.room || '') : cfg.id;
+ const msgKey = ktmPinnedMsgKey(item, pinRoomId);
+ if (ktmPinnedMsgTaskMap.has(msgKey)) syncKtmPinnedTaskButton(pinBtn, ktmPinnedMsgTaskMap.get(msgKey));
+ pinBtn.addEventListener('click',async event => {
+  event.stopPropagation();
+  if (ktmPinnedMsgTaskMap.has(msgKey)) {
+   openKtmPinnedTask(ktmPinnedMsgTaskMap.get(msgKey));
+   return;
+  }
+  if (pinBtn.disabled) return;
+  pinBtn.disabled = true;
+  pinBtn.textContent = '…';
+  try {
+   const createdId = await createKtmTaskFromPinnedMessage(item, cfg);
+   ktmPinnedMsgTaskMap.set(msgKey, createdId);
+   syncKtmPinnedTaskButton(pinBtn, createdId);
+   showToast(
+    createdId ? t('📌 업무 #' + createdId + ' 등록됨', '📌 Task #' + createdId + ' created') : t('📌 업무가 등록되었습니다', '📌 Task created'),
+    'success',
+    {
+     label: t('현황판 보기', 'View on Board'),
+     onClick: () => {
+      closeMessengerIfOpenForNav();
+      if (createdId) focusBoardTask(createdId);
+      else setBoardMode(true);
+     },
+    }
+   );
+  } catch (error) {
+   status('ktmStatus', error.message);
+   pinBtn.disabled = false;
+   pinBtn.textContent = '📌';
+  }
+ });
+}
 function isTaskRoomId(roomId) {
  return typeof roomId === 'string' && roomId.startsWith('task:');
 }
@@ -1440,11 +1519,52 @@ function initCeoInbox() {
  scheduleCeoInboxRefresh(0);
 }
 initCeoInbox();
+function computeVisibleSidebarUnreadCount(details = null) {
+ const roomIdx = buildRoomIndex(messengerMessagePool());
+ const visibleRoomIds = new Set(['all']);
+ if (typeof hubBotSnapshot === 'function' && hubBotSnapshot()) visibleRoomIds.add('direct:hubbot');
+ for (const room of customRooms) {
+  const rid = text(room && room.id).trim();
+  if (!rid) continue;
+  if (isTaskRoomId(rid) || !isGroupRoomArchived(rid)) visibleRoomIds.add(rid);
+ }
+ for (const bot of botPeers()) {
+  const botId = text(bot && bot.id).trim();
+  if (botId) visibleRoomIds.add('direct:' + botId);
+ }
+ for (const rid of roomIdx.map.values()) {
+  if (text(rid).startsWith('peer:')) visibleRoomIds.add(rid);
+ }
+ const unreadCount = unreadForMe(roomIdx.sorted, m => visibleRoomIds.has(roomIdx.map.get(m))).length;
+ const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
+ const pendingApprovalsByRoom = new Map();
+ for (const ap of pendingApprovals) {
+  const srcRoom = text(ap.source_room_id).trim();
+  const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
+  if (srcRoom) pendingApprovalsByRoom.set(srcRoom, (pendingApprovalsByRoom.get(srcRoom) || 0) + 1);
+  if (reqId) {
+   const directId = 'direct:' + reqId;
+   if (directId !== srcRoom) pendingApprovalsByRoom.set(directId, (pendingApprovalsByRoom.get(directId) || 0) + 1);
+  }
+ }
+ const visibleApprovalRoomIds = new Set(visibleRoomIds);
+ if (visibleRoomIds.has('direct:hubbot')) visibleApprovalRoomIds.add('hubbot');
+ let pendingApprovalCount = 0;
+ for (const [rid, cnt] of pendingApprovalsByRoom) {
+  if (visibleApprovalRoomIds.has(rid)) pendingApprovalCount += cnt;
+ }
+ if (details && typeof details === 'object') {
+  details.unreadCount = unreadCount;
+  details.pendingApprovals = pendingApprovalCount;
+ }
+ return unreadCount + pendingApprovalCount;
+}
 function updateUnreadBadge() {
  const badge = $('messengerUnread');
- const unreadCount = unreadForMe(displayed ? displayed.recent_messages : []).length;
- const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
- const count = unreadCount + pendingApprovals;
+ const visibleBadgeDetails = {};
+ const count = computeVisibleSidebarUnreadCount(visibleBadgeDetails);
+ const unreadCount = visibleBadgeDetails.unreadCount || 0;
+ const pendingApprovals = visibleBadgeDetails.pendingApprovals || 0;
  if (badge) {
   badge.hidden = count === 0;
   badge.textContent = count > 99 ? '99+' : String(count);
@@ -1830,7 +1950,6 @@ function normalizeHiddenTaskRoomPrefs(raw) {
 }
 let hiddenTaskRoomPrefs = { hidden_room_ids: [], auto_hide_completed: false };
 try { hiddenTaskRoomPrefs = normalizeHiddenTaskRoomPrefs(JSON.parse(localStorage.getItem(HIDDEN_TASK_ROOMS_STORAGE_KEY) || 'null')); } catch {}
-let showHiddenCompletedTaskRooms = false;
 let hiddenTaskRoomPrefsLoadedFor = '';
 let hiddenTaskRoomPrefsRevision = 0;
 function saveHiddenTaskRoomPrefsToStorage() {
@@ -1875,7 +1994,7 @@ function saveHiddenTaskRoomPrefs(next, options = {}) {
  hiddenTaskRoomPrefsRevision += 1;
  hiddenTaskRoomPrefs = normalizeHiddenTaskRoomPrefs({ ...hiddenTaskRoomPrefs, ...(next || {}) });
  saveHiddenTaskRoomPrefsToStorage();
- renderMessengerSidebar();
+ renderMessengerRooms({ force: true });
  syncTaskRoomHideHeaderBtn();
  const syncMode = options.sync === false ? 'none' : (options.sync || 'put');
  if (syncMode === 'none') return;
@@ -1931,16 +2050,6 @@ function restoreCompletedTaskRoom(roomId) {
  ids.delete(roomId);
  saveHiddenTaskRoomPrefs({ auto_hide_completed: false, hidden_room_ids: [...ids] });
  showToast(t('완료 업무방을 목록에 다시 보이게 했습니다.', 'Restored the completed task room to the list.'), 'success');
-}
-function bulkHideCompletedTaskRooms(entries) {
- const ids = (Array.isArray(entries) ? entries : [])
-  .filter(e => e && e.cfg && isCompletedTaskRoom(e.cfg.id))
-  .map(e => e.cfg.id);
- if (!ids.length) return;
- const nextIds = hiddenTaskRoomPrefs.hidden_room_ids.slice();
- for (const id of ids) if (!nextIds.includes(id)) nextIds.push(id);
- saveHiddenTaskRoomPrefs({ hidden_room_ids: nextIds }, { sync: 'hide-completed' });
- showToast(t('완료 업무방 ' + ids.length + '개를 목록에서 숨겼습니다.', 'Hid ' + ids.length + ' completed task room(s).'), 'success');
 }
 function syncTaskRoomHideHeaderBtn(cfg) {
  const btn = $('ktmHideTaskRoomBtn');
