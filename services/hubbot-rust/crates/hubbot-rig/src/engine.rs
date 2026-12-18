@@ -1123,10 +1123,28 @@ fn format_direct_rooms_context_line(direct_rooms: &[Value]) -> String {
     )
 }
 
-/// Compact `[현재 봇 일정표 요약]` prompt block (up to 15 rows) so HubBot
-/// sees the live bot schedule board on Round 0 without extra tool calls.
-/// Bot ids resolve against known peers so the model reads display names,
-/// never raw identifiers.
+/// Human-readable unified task link shown next to every timeline slot.
+fn schedule_task_link_label(entry: &Value) -> String {
+    let raw = entry.get("task_id").and_then(|value| {
+        value.as_i64().map(|id| id.to_string()).or_else(|| {
+            value
+                .as_str()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        })
+    });
+    raw.and_then(|text| {
+        let task_id = text.trim_start_matches('#');
+        (!task_id.is_empty() && task_id != "0").then(|| format!("업무#{task_id}"))
+    })
+    .unwrap_or_else(|| "업무 연결 없음".to_owned())
+}
+
+/// Compact `[통합 업무 원장 타임라인 뷰]` prompt block (up to 15 rows) so
+/// HubBot sees time-axis projections of unified task ledger items on Round 0
+/// without extra tool calls. Bot ids resolve against known peers so the model
+/// reads display names, never raw identifiers.
 fn format_bot_schedules_context_block(
     schedules: &[Value],
     peers: &[PeerInfo],
@@ -1147,7 +1165,7 @@ fn format_bot_schedules_context_block(
             })
             .unwrap_or_default()
     }
-    let mut out = String::from("[현재 봇 일정표 요약]");
+    let mut out = String::from("[통합 업무 원장 타임라인 뷰 — tasks SSOT · 일정은 시간 축 투영]");
     for entry in schedules.iter().take(15) {
         let id = entry
             .get("id")
@@ -1190,6 +1208,7 @@ fn format_bot_schedules_context_block(
         };
         let theme = clip_chars(&field(entry, &["theme"]), 30);
         let title = clip_chars(&field(entry, &["title"]), 50);
+        let task_link = schedule_task_link_label(entry);
         let why = {
             let raw = field(entry, &["why"]);
             if raw.is_empty() {
@@ -1199,7 +1218,7 @@ fn format_bot_schedules_context_block(
             }
         };
         out.push_str(&format!(
-            "\n- [{id}][{status}][{scheduled_at}] {bot} | {theme} :: {title} — {why}"
+            "\n- [{id}][{status}][{scheduled_at}][{task_link}] {bot} | {theme} :: {title} — {why}"
         ));
     }
     out
@@ -7804,7 +7823,7 @@ impl HubBotEngine {
                 peers,
                 &context.rooms,
             ),
-            bot_schedules_block: if include_long_context_details {
+            unified_task_timeline_block: if include_long_context_details {
                 let user_tz = context.effective_user_timezone();
                 format_bot_schedules_context_block(&context.schedules, peers, user_tz.as_deref())
             } else {
@@ -8127,8 +8146,9 @@ fn is_silent_digest_result(job: &HubBotJobRecord) -> bool {
             .is_some_and(is_silent_reply_marker)
 }
 
-/// Format a bot's active schedules (`pending` / `hold` / `deferred`) into a
-/// compact prompt block for closed-loop bot-report digestion.
+/// Format a bot's active task-linked timeline slots (`pending` / `hold` /
+/// `deferred`) into a compact prompt block for closed-loop bot-report
+/// digestion.
 fn format_bot_active_schedules_block(raw: &Value) -> String {
     let Some(rows) = raw
         .get("schedules")
@@ -8190,8 +8210,9 @@ fn format_bot_active_schedules_block(raw: &Value) -> String {
             .filter(|value| !value.is_empty())
             .map(|value| clip_chars(value, 60))
             .unwrap_or_else(|| "제목 없음".to_owned());
+        let task_link = schedule_task_link_label(entry);
         lines.push(format!(
-            "- #{id} [{status}] {scheduled_at} (깨우기 {wakeup_count}회) {theme} — {title}"
+            "- #{id} [{status}] {scheduled_at} (깨우기 {wakeup_count}회) [{task_link}] {theme} — {title}"
         ));
         if lines.len() >= 12 {
             break;
@@ -8201,7 +8222,7 @@ fn format_bot_active_schedules_block(raw: &Value) -> String {
         return String::new();
     }
     format!(
-        "[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]\n{}",
+        "[이 봇의 활성 타임라인 슬롯 — 통합 업무 원장 대조·조정 대상]\n{}",
         lines.join("\n")
     )
 }
@@ -8211,10 +8232,11 @@ fn format_bot_active_schedules_block(raw: &Value) -> String {
 /// Reports are ordered chronologically (by `report_message_id`) so a later
 /// correction such as `#3928` supersedes the earlier `#3926` claim inside one
 /// merged prompt, and the prompt carries the Mighty Ops digestion contract:
-/// refresh the dossier with provenance, close/adjust/consolidate active
-/// schedules in a closed loop, share 1-2 natural Korean messenger sentences
-/// without internal bookkeeping jargon, ask for a decision only when genuinely
-/// needed, and answer exactly `[SILENT]` for pure noise.
+/// refresh the dossier with provenance, reconcile task-linked timeline slots
+/// against the unified task ledger while preserving the review→done
+/// confirmation gate, share 1-2 natural Korean messenger sentences without
+/// internal bookkeeping jargon, ask for a decision only when genuinely needed,
+/// and answer exactly `[SILENT]` for pure noise.
 #[cfg(test)]
 fn bot_report_digestion_job_input(bot_id: &str, reports: &[BotReportInput]) -> HubBotJobInput {
     bot_report_digestion_job_input_with_schedules(bot_id, reports, None)
@@ -8272,7 +8294,7 @@ fn bot_report_digestion_job_input_with_schedules(
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 일정 목록과 보고 내용을 대조해 일정표를 반드시 폐루프(closed-loop)로 최신화하세요(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 완료·이미 처리됨을 보고하면 즉시 update_bot_schedule_status(id, status=\"done\", details=...)로 완료 처리하세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 일정이라고 알리거나 같은 주제/작업의 pending 일정이 여러 건 겹치면 대표 1건만 남기고(필요 시 숫자 id를 지정해 upsert_bot_schedule로 갱신) 나머지 중복 pending 행은 update_bot_schedule_status(id, status=\"done\", details=\"중복 일정 통합 (기준 #<대표ID>)\")로 즉시 마감해 반복 깨우기를 차단하세요.\n   - 새 예정 작업·마일스톤은 upsert_bot_schedule로 등록하고, 기존 일정을 갱신할 때는 반드시 숫자 id를 전달해 중복 행 생성을 방지하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~ 발행을 마쳤다고 합니다. 별도 조치할 건은 없습니다.\"). upsert_dossier·일정표 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. CEO의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 대표님의 명시적 결정이 꼭 필요한 막힘이 있을 때만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고해도 곧바로 done으로 확정하지 마세요. 연결된 task_id가 있으면 update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 대표님께 완료 확인이 필요함을 알리세요. 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 새 예정 작업·마일스톤은 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료 보고·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~를 마쳤다고 해서 완료 확인이 필요합니다.\"). upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 완료 확인처럼 대표님의 명시적 결정이 꼭 필요한 경우에만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)

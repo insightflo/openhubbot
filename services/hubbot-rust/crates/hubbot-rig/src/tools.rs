@@ -1385,7 +1385,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "list_bot_schedules",
-            "봇 일정표를 조회합니다. 봇·상태·메인 주제·기간으로 필터링할 수 있습니다.",
+            "통합 업무 원장(tasks SSOT)의 시간 축 타임라인 뷰를 조회합니다. 모든 슬롯은 연결된 task_id를 가진 같은 업무 항목이며 봇·상태·메인 주제·기간으로 필터링할 수 있습니다.",
             schema_object(
                 json!({
                     "bot_id": opt_str_schema("특정 봇 id/표시 이름"),
@@ -1399,10 +1399,10 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "upsert_bot_schedule",
-            "봇의 시간별 할 일을 일정표에 등록하거나 갱신합니다. 메인 주제(theme), 짧은 할 일(title), 왜 하는지(why), 실행 시각(scheduled_at)이 필수입니다.",
+            "통합 업무 원장 항목의 타임라인 슬롯을 등록하거나 조정합니다. 모든 슬롯은 task_id에 연결된 업무의 시간 배치이며 별도 일정 원장이 아닙니다. 신규 업무+일정 생성은 create_and_assign_task(scheduled_at 포함)를 우선 사용하고, 메인 주제(theme), 짧은 할 일(title), 왜 하는지(why), 실행 시각(scheduled_at)이 필수입니다.",
             schema_object(
                 json!({
-                    "id": int_schema("기존 일정 ID(갱신 시)"),
+                    "id": int_schema("기존 타임라인 슬롯 ID(갱신 시)"),
                     "bot_id": str_schema("일정을 수행할 실제 에이전트 봇 id/표시 이름"),
                     "theme": str_schema("메인 주제"),
                     "title": str_schema("짧은 할 일 제목"),
@@ -1411,7 +1411,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "duration_min": int_schema("예상 소요 시간(분)"),
                     "status": opt_str_schema("pending, done, hold, deferred 중 하나(기본 pending)"),
                     "details": opt_str_schema("추가 세부 사항"),
-                    "task_id": int_schema("연결된 업무 ID"),
+                    "task_id": int_schema("연결된 통합 업무 원장 task_id(타임라인 슬롯의 업무 연결)"),
                     "room_id": opt_str_schema("연결된 방 ID"),
                     "deferred_from": opt_str_schema("이연된 원래 시각"),
                     "defer_reason": opt_str_schema("이연 사유"),
@@ -1421,11 +1421,11 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "update_bot_schedule_status",
-            "봇 일정의 상태(완료·미완료·보류·이연)와 필요한 메모를 갱신합니다.",
+            "통합 업무 원장에 연결된 타임라인 슬롯의 상태·시각·메모를 조정합니다. done 확정 또는 pending 재가동(re-arm)은 브로커가 연결 업무와 양방향 동기화하며, 봇 완료 보고만으로는 review 확인 게이트를 우회하지 않습니다.",
             schema_object(
                 json!({
-                    "id": int_schema("일정 ID"),
-                    "status": str_schema("pending, done, hold, deferred 중 하나"),
+                    "id": int_schema("타임라인 슬롯 ID"),
+                    "status": str_schema("pending(재가동), done(확정 완료), hold, deferred 중 하나"),
                     "scheduled_at": opt_str_schema("변경할 실행 예정 ISO-8601 시각"),
                     "defer_reason": opt_str_schema("이연·보류 사유"),
                     "details": opt_str_schema("추가 세부 사항"),
@@ -1436,10 +1436,10 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "delete_bot_schedule",
-            "봇 일정표에서 일정을 삭제합니다. 삭제는 확인이 필요합니다.",
+            "통합 업무 원장에 연결된 타임라인 슬롯만 제거합니다. 업무 원장 항목 자체는 삭제하지 않으며, 삭제는 확인이 필요합니다.",
             schema_object(
                 json!({
-                    "id": int_schema("삭제할 일정 ID"),
+                    "id": int_schema("삭제할 타임라인 슬롯 ID"),
                     "reason": opt_str_schema("삭제 사유"),
                 }),
                 &["id"],
@@ -1592,14 +1592,14 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "create_and_assign_task",
-            "업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 업무와 일정 블록이 타임라인에서 하나로 원자적으로 연결됩니다.",
+            "통합 업무 원장(tasks SSOT)에 업무를 만들고 담당 봇에게 배정합니다. bot_id를 생략하면 허브봇이 기본 담당이며, scheduled_at을 넣으면 task_id가 연결된 타임라인 슬롯이 같은 원장 항목으로 원자적으로 연결·생성됩니다.",
             schema_object(
                 json!({
                     "title": str_schema("업무 제목"),
                     "description": opt_str_schema("업무 설명과 완료 기준"),
                     "bot_id": opt_str_schema("배정할 실제 에이전트 봇 id/표시 이름(생략·빈 값 시 기본 담당 hubbot; 미배정 상태 없음)"),
                     "due_at": opt_str_schema("ISO/RFC3339 마감 시각"),
-                    "scheduled_at": opt_str_schema("ISO/RFC3339 실행 예정 시각. 지정하면 업무와 일정 블록을 한 번에 연결"),
+                    "scheduled_at": opt_str_schema("ISO/RFC3339 실행 예정 시각. 지정하면 업무와 연결된 타임라인 슬롯을 한 번에 생성"),
                     "duration_min": int_schema("연결 일정의 예상 소요 시간(분, 15~1440)"),
                     "theme": opt_str_schema("연결 일정 블록의 메인 주제"),
                 }),
@@ -1608,12 +1608,12 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "update_task",
-            "업무 제목·상태·우선순위·마감·최신 진행 내용·담당자를 수정합니다.",
+            "통합 업무 원장의 업무 제목·상태·우선순위·마감·최신 진행 내용·담당자를 수정합니다. 봇 완료 보고는 review로 두고 대표님 확인 후 done으로 확정합니다.",
             schema_object(
                 json!({
                     "task_id": int_schema("업무 ID"),
                     "title": opt_str_schema("새 업무 제목"),
-                    "status": opt_str_schema("queued, in_progress, review, done, cancelled 중 하나"),
+                    "status": opt_str_schema("queued, in_progress, review(완료 보고·확인 대기), done(대표님 확인 후 최종 완료), cancelled 중 하나"),
                     "priority": opt_str_schema("low, normal, high, urgent 중 하나"),
                     "due_at": opt_str_schema("새 마감 시각. 빈 문자열은 마감 해제"),
                     "latest_update": opt_str_schema("최신 진행 메모"),
@@ -3718,23 +3718,25 @@ fn action_summary_plain(
         }
         HubBotAction::FleetHealthAudit => "호스트·봇 인프라 건강을 감사합니다".to_owned(),
         HubBotAction::ListTasks { .. } => "업무 목록을 조회합니다".to_owned(),
-        HubBotAction::ListBotSchedules { .. } => "봇 일정표를 조회합니다".to_owned(),
+        HubBotAction::ListBotSchedules { .. } => {
+            "통합 업무 원장의 타임라인 뷰를 조회합니다".to_owned()
+        }
         HubBotAction::UpsertBotSchedule {
             bot_id,
             theme,
             title,
             ..
         } => format!(
-            "{}의 일정 '{}'({})을(를) 일정표에 저장합니다",
+            "{}의 타임라인 슬롯 '{}'({})을(를) 업무 원장과 연결해 저장합니다",
             peer_label_for(bot_id, peers),
             clip_chars(title, 60),
             clip_chars(theme, 40)
         ),
         HubBotAction::UpdateBotScheduleStatus { id, status, .. } => {
-            format!("봇 일정 #{id} 상태를 '{status}'(으)로 변경합니다")
+            format!("업무 연결 타임라인 슬롯 #{id} 상태를 '{status}'(으)로 변경합니다")
         }
         HubBotAction::DeleteBotSchedule { id, .. } => {
-            format!("봇 일정 #{id}을(를) 일정표에서 삭제합니다")
+            format!("업무 연결 타임라인 슬롯 #{id}을(를) 타임라인에서 제거합니다(업무는 유지)")
         }
         HubBotAction::ListSharedStates { .. } => {
             "공용 원장(확정 결정·진척)을 조회합니다".to_owned()

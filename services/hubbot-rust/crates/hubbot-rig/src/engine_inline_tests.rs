@@ -2906,6 +2906,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
             "status": "pending",
             "scheduled_at": "2026-12-15T10:00:00+09:00",
             "wakeup_count": 3,
+            "task_id": 501,
             "theme": long_theme,
             "title": long_title
         }),
@@ -2913,6 +2914,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
             "id": 202,
             "status": "hold",
             "scheduled_at": "2026-12-15T11:00:00+09:00",
+            "task_id": 502,
             "theme": "배포 승인",
             "title": "대표님 확인 대기"
         }),
@@ -2921,6 +2923,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
             "status": "deferred",
             "scheduled_at": "2026-12-16T09:00:00+09:00",
             "wakeup_count": 1,
+            "task_id": 503,
             "theme": "정기 점검",
             "title": "내일 오전으로 연기"
         }),
@@ -2932,6 +2935,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
             "status": "pending",
             "scheduled_at": "2026-12-17T09:00:00+09:00",
             "wakeup_count": 0,
+            "task_id": 500 + idx,
             "theme": "후속 작업",
             "title": format!("추가 항목 {idx}")
         }));
@@ -2943,7 +2947,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     assert!(
         job_input
             .prompt
-            .contains("[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]"),
+            .contains("[이 봇의 활성 타임라인 슬롯 — 통합 업무 원장 대조·조정 대상]"),
         "{}",
         job_input.prompt
     );
@@ -2951,14 +2955,14 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     let expected_title = format!("{}…", "나".repeat(60));
     assert!(
         job_input.prompt.contains(&format!(
-            "- #201 [pending] 2026-12-15T10:00:00+09:00 (깨우기 3회) {expected_theme} — {expected_title}"
+            "- #201 [pending] 2026-12-15T10:00:00+09:00 (깨우기 3회) [업무#501] {expected_theme} — {expected_title}"
         )),
         "{}",
         job_input.prompt
     );
     assert!(
         job_input.prompt.contains(
-            "- #202 [hold] 2026-12-15T11:00:00+09:00 (깨우기 0회) 배포 승인 — 대표님 확인 대기"
+            "- #202 [hold] 2026-12-15T11:00:00+09:00 (깨우기 0회) [업무#502] 배포 승인 — 대표님 확인 대기"
         ),
         "{}",
         job_input.prompt
@@ -2966,7 +2970,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     assert!(
         job_input
             .prompt
-            .contains("- #203 [deferred] 2026-12-16T09:00:00+09:00 (깨우기 1회) 정기 점검 — 내일 오전으로 연기"),
+            .contains("- #203 [deferred] 2026-12-16T09:00:00+09:00 (깨우기 1회) [업무#503] 정기 점검 — 내일 오전으로 연기"),
         "{}",
         job_input.prompt
     );
@@ -2976,7 +2980,26 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     assert!(job_input.prompt.contains("#212"));
     assert!(!job_input.prompt.contains("#213"));
 
-    // Closed-loop schedule instructions & preserved Instruction #7.
+    // Closed-loop unified-ledger instructions & preserved Instruction #7.
+    assert!(
+        job_input.prompt.contains(
+            "통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요"
+        ),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        job_input.prompt.contains("곧바로 done으로 확정하지 마세요"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        job_input
+            .prompt
+            .contains("update_task(task_id, status=\"review\", latest_update=...)"),
+        "{}",
+        job_input.prompt
+    );
     assert!(
         job_input
             .prompt
@@ -2992,7 +3015,21 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
         job_input.prompt
     );
     assert!(
-        job_input.prompt.contains("중복 일정 통합 (기준 #<대표ID>)"),
+        job_input.prompt.contains("완료 처리로 지우지 마세요"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        job_input
+            .prompt
+            .contains("브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        !job_input
+            .prompt
+            .contains("완료·이미 처리됨을 보고하면 즉시 update_bot_schedule_status"),
         "{}",
         job_input.prompt
     );
@@ -3018,7 +3055,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
     assert!(
         !empty_job
             .prompt
-            .contains("[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]")
+            .contains("[이 봇의 활성 타임라인 슬롯 — 통합 업무 원장 대조·조정 대상]")
     );
 }
 
@@ -3040,7 +3077,7 @@ fn bot_report_digestion_prompt_enforces_natural_progress_sharing_without_interna
         "{prompt}"
     );
     assert!(
-        prompt.contains("upsert_dossier·일정표 갱신은 도구로 조용히 처리하고"),
+        prompt.contains("upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고"),
         "{prompt}"
     );
     for forbidden_jargon_mention in [
@@ -3105,6 +3142,7 @@ async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_diges
                             "status": "pending",
                             "scheduled_at": "2026-12-15T12:00:00+09:00",
                             "wakeup_count": 2,
+                            "task_id": 77,
                             "theme": "폐루프 점검",
                             "title": "알파봇 완료 보고 반영"
                         }
@@ -3172,14 +3210,14 @@ async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_diges
     assert!(
         llm_req
             .body
-            .contains("[이 봇의 현재 활성 일정 — 자동 마감·조정·중복 통합 대상]"),
+            .contains("[이 봇의 활성 타임라인 슬롯 — 통합 업무 원장 대조·조정 대상]"),
         "digestion prompt must include injected active schedules: {}",
         llm_req.body
     );
     assert!(
         llm_req
             .body
-            .contains("- #42 [pending] 2026-12-15T12:00:00+09:00 (깨우기 2회) 폐루프 점검 — 알파봇 완료 보고 반영"),
+            .contains("- #42 [pending] 2026-12-15T12:00:00+09:00 (깨우기 2회) [업무#77] 폐루프 점검 — 알파봇 완료 보고 반영"),
         "digestion prompt must render active schedule row: {}",
         llm_req.body
     );
@@ -9350,6 +9388,7 @@ fn kst_localization_in_scoped_tool_results_and_schedules_context_block() {
         "status": "pending",
         "scheduled_at": "2026-12-16T00:22:20Z",
         "bot_id": "openbot-mac-1",
+        "task_id": 77,
         "theme": "배포",
         "title": "오전 점검",
         "why": "일정 확인"
@@ -9360,6 +9399,14 @@ fn kst_localization_in_scoped_tool_results_and_schedules_context_block() {
         "schedules context block must render KST: {block}"
     );
     assert!(!block.contains("00:22:20Z"), "{block}");
+    assert!(
+        block.contains("[통합 업무 원장 타임라인 뷰 — tasks SSOT · 일정은 시간 축 투영]"),
+        "schedules context block must present the unified ledger timeline: {block}"
+    );
+    assert!(
+        block.contains("[업무#77]"),
+        "timeline row must expose its backing task link: {block}"
+    );
 }
 
 #[tokio::test]

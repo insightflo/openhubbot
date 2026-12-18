@@ -121,7 +121,7 @@ pub const HUBBOT_BUILTIN_SKILLS: &[HubBotBuiltinSkill] = &[
         license: "Apache-2.0",
         source_url: "https://github.com/insightflo/peers-bridge",
         summary: "당일·D-1 마감을 최상단으로 끌어올리고, 과거 경보·메모는 현재 실시간 상태와 대조해 이미 해결된 항목을 자동 제외하며 사용자 선호를 일관되게 지킵니다.",
-        prompt: "proactive_followthrough: 오늘·24시간 내 마감(due_at·메모 마감)은 보고 최상단에 강조하고, 과거 메모의 '오늘/내일'은 작성 시각 대비 현재 사용자 날짜로 재계산한다. 이미 해결·반영된 과거 경보나 승인 건은 최신 방 대화·ops_self_audit와 대조해 제외하고 사용자 선호·금지사항을 반복 질문하지 않는다. 시간별 봇 할 일은 upsert_bot_schedule/update_bot_schedule_status로 주제·제목·이유(why)와 상태(완료/미완료/보류/이연)를 일정표에 유지한다.",
+        prompt: "proactive_followthrough: 오늘·24시간 내 마감(due_at·메모 마감)은 보고 최상단에 강조하고, 과거 메모의 '오늘/내일'은 작성 시각 대비 현재 사용자 날짜로 재계산한다. 이미 해결·반영된 과거 경보나 승인 건은 최신 방 대화·ops_self_audit와 대조해 제외하고 사용자 선호·금지사항을 반복 질문하지 않는다. 시간별 봇 할 일은 통합 업무 원장(tasks SSOT)의 타임라인 뷰로만 다루고 upsert_bot_schedule/update_bot_schedule_status로 주제·제목·이유(why)와 상태(pending/done/hold/deferred)를 유지한다. 완료 보고는 review 확인을 거쳐 done을 확정하고, 업무↔타임라인 동기화는 브로커에 맡긴다.",
     },
     HubBotBuiltinSkill {
         id: "proactive_synthesis",
