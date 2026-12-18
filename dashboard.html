@@ -3453,6 +3453,10 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ktm-trace-head h2{margin:0;font-size:15px;color:var(--text);flex-shrink:0}
 .ktm-trace-head .ktm-dialog-x{margin-left:auto}
 .ktm-trace-kpis{display:flex;flex-wrap:wrap;gap:6px 12px;align-items:baseline;padding:8px 14px;font-size:12px;border-bottom:1px solid var(--ktm-tab-border);flex-shrink:0;min-width:0}
+.kt-trace-intent-card{display:flex;flex-direction:column;gap:4px;margin:0 0 10px;padding:8px 10px;border:1px solid var(--border-subtle);border-radius:10px;background:var(--panel-2)}
+.kt-trace-intent-row{display:flex;align-items:baseline;gap:8px;min-width:0}
+.kt-trace-intent-label{flex-shrink:0;font-size:10px;font-weight:700;color:var(--muted);letter-spacing:.1px}
+.kt-trace-intent-text{min-width:0;font-size:11.5px;font-weight:600;color:var(--text);overflow-wrap:anywhere}
 .kt-kpi-item{display:inline-flex;align-items:baseline;gap:5px;min-width:0;white-space:nowrap}
 .kt-kpi-label{font-size:10.5px;font-weight:700;letter-spacing:.2px;color:var(--muted)}
 .kt-kpi-value{font-size:12.5px;font-weight:700;color:var(--text);font-variant-numeric:tabular-nums;white-space:nowrap}
@@ -3481,6 +3485,11 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .kt-trace-kind.k-handoff{border-color:var(--pills-active-border);background:var(--pills-active-bg);color:var(--pills-active-text)}
 .kt-trace-kind.k-error{border-color:var(--dead-pill-stroke);background:var(--dead-pill-bg);color:var(--dead-pill-text)}
 .kt-trace-name{min-width:0;flex:1;font-size:10.5px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kt-trace-label-main{min-width:0;flex:1;display:flex;flex-direction:column;gap:1px}
+.kt-trace-headline{display:flex;align-items:center;gap:4px;min-width:0}
+.kt-trace-purpose{color:var(--text);font-weight:700}
+.kt-trace-target-pill{flex-shrink:0;display:inline-flex;align-items:center;max-width:76px;height:15px;padding:0 5px;font-size:9px;font-weight:700;border-radius:999px;border:1px solid var(--pills-active-border);background:var(--pills-active-bg);color:var(--pills-active-text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kt-trace-reason{min-width:0;font-size:9.5px;line-height:1.25;color:var(--muted);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .kt-trace-slow-badge{flex-shrink:0;display:inline-flex;align-items:center;padding:0 6px;height:15px;font-size:9px;font-weight:700;border-radius:999px;border:1px solid var(--wait-stroke);background:var(--wait-bg);color:var(--wait-text)}
 .kt-trace-track{position:relative;height:16px;min-width:0;border-radius:4px;background:var(--panel-2);border:1px solid var(--border-subtle);overflow:visible}
 .kt-trace-track > .kt-trace-bar{position:absolute;top:1px;bottom:1px;min-width:3px;border-radius:3px}
@@ -3498,6 +3507,8 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .kt-trace-row-detail .kt-trace-detail-title{font-size:11.5px;font-weight:700;color:var(--text)}
 .kt-trace-row-detail .kt-trace-detail-meta{font-size:10px;color:var(--muted);font-variant-numeric:tabular-nums}
 .kt-trace-row-detail p{margin:0;font-size:11px;color:var(--soft);white-space:pre-wrap;overflow-wrap:anywhere}
+.kt-trace-detail-footer{display:flex;flex-wrap:wrap;gap:4px 8px;margin-top:6px;padding-top:5px;border-top:1px solid var(--border-subtle)}
+.kt-trace-detail-tech{font-size:9.5px;color:var(--muted);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
 .kt-trace-no-match{padding:16px 8px;text-align:center;color:var(--muted);font-size:11.5px}
 .ktm-trace-legend{display:flex;flex-wrap:wrap;gap:5px 14px;padding:9px 14px;border-top:1px solid var(--ktm-tab-border);flex-shrink:0}
 .kt-trace-legend-item{display:inline-flex;align-items:center;gap:5px;font-size:10px;font-weight:600;color:var(--muted)}
@@ -22722,6 +22733,8 @@ const ktmTraceState = {
  query: '',
  expandedIdx: -1,
  contextLabel: '',
+ goal: '',
+ splitReason: '',
  returnFocus: null,
  suppressFocusRestore: false,
 };
@@ -22747,6 +22760,8 @@ function normalizeTraceSteps(rawTrace) {
   : (rawTrace && typeof rawTrace === 'object'
    ? (Array.isArray(rawTrace.spans) ? rawTrace.spans : (Array.isArray(rawTrace.steps) ? rawTrace.steps : []))
    : []);
+ const traceGoal = !Array.isArray(rawTrace) && rawTrace && typeof rawTrace === 'object' ? text(rawTrace.goal).trim() : '';
+ const traceSplitReason = !Array.isArray(rawTrace) && rawTrace && typeof rawTrace === 'object' ? text(rawTrace.split_reason).trim() : '';
  const out = [];
  for (const s of src) {
   if (!s || typeof s !== 'object') continue;
@@ -22768,6 +22783,12 @@ function normalizeTraceSteps(rawTrace) {
    cachedIn: traceFiniteNumber(s.cached_tokens != null ? s.cached_tokens : (s.cached_in != null ? s.cached_in : s.cached_input_tokens)),
    costUsd: traceFiniteNumber(s.cost_usd),
    error: text(s.error != null ? s.error : s.error_message).trim(),
+   purpose: text(s.purpose).trim(),
+   reason: text(s.reason).trim(),
+   targetPeer: text(s.target_peer != null ? s.target_peer : s.targetPeer).trim(),
+   subtaskTitle: text(s.subtask_title != null ? s.subtask_title : s.subtaskTitle).trim(),
+   traceGoal,
+   traceSplitReason,
   });
  }
  // Without explicit offsets, lay steps out sequentially (100ms each) so the
@@ -22868,6 +22889,97 @@ function traceKindLabel(kind) {
  if (kind === 'error') return t('실패', 'Failed');
  return t('단계', 'Step');
 }
+function humanizeTraceToolPurpose(name, summary) {
+ const rawName = text(name).trim();
+ const key = rawName.toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+ const labels = {
+  list_peers: ['봇·사용자 목록 확인', 'Check peers'],
+  list_rooms: ['대화방 목록 확인', 'List rooms'],
+  read_room_messages: ['대화 기록 읽기', 'Read room messages'],
+  search_messages: ['메시지 검색', 'Search messages'],
+  todo_write: ['작업 계획 정리', 'Organize work plan'],
+  read_spill: ['이전 맥락 복원', 'Restore saved context'],
+  fleet_health_audit: ['플릿 상태 점검', 'Check fleet health'],
+  list_tasks: ['업무 목록 확인', 'List tasks'],
+  list_bot_schedules: ['봇 예약 확인', 'List bot schedules'],
+  upsert_bot_schedule: ['봇 예약 저장', 'Save bot schedule'],
+  update_bot_schedule_status: ['예약 상태 갱신', 'Update schedule status'],
+  delete_bot_schedule: ['봇 예약 삭제', 'Delete bot schedule'],
+  list_shared_states: ['공유 진척 확인', 'List shared states'],
+  record_shared_state: ['공유 진척 기록', 'Record shared state'],
+  list_routines: ['루틴 목록 확인', 'List routines'],
+  list_memories: ['기억·규칙 확인', 'List memories'],
+  list_pending_approvals: ['승인 요청 확인', 'List pending approvals'],
+  list_background_jobs: ['백그라운드 작업 확인', 'List background jobs'],
+  start_background_job: ['백그라운드 작업 시작', 'Start background job'],
+  message_background_job: ['백그라운드 작업에 지시', 'Message background job'],
+  cancel_background_job: ['백그라운드 작업 중단', 'Cancel background job'],
+  create_decision_card: ['결정 카드 작성', 'Create decision card'],
+  ask_bot_status: ['봇 상태 질문', 'Ask bot status'],
+  send_message_to_bot: ['봇에게 메시지 전달', 'Send message to bot'],
+  broadcast_message: ['여러 봇에게 메시지 전달', 'Broadcast message'],
+  create_and_assign_task: ['하위 업무 생성·배정', 'Create and assign task'],
+  update_task: ['업무 내용 갱신', 'Update task'],
+  reassign_task: ['업무 담당 재배정', 'Reassign task'],
+  hide_task_room: ['업무방 숨기기', 'Hide task room'],
+  hide_done_task_rooms: ['완료 업무방 정리', 'Hide completed task rooms'],
+  update_peer: ['피어 정보 갱신', 'Update peer'],
+  interrupt_peer: ['피어 작업 중단', 'Interrupt peer'],
+  reconnect_bot: ['봇 재연결', 'Reconnect bot'],
+  create_room: ['대화방 생성', 'Create room'],
+  create_routine: ['루틴 생성', 'Create routine'],
+  update_routine: ['루틴 수정', 'Update routine'],
+  delete_routine: ['루틴 삭제', 'Delete routine'],
+  run_routine_now: ['루틴 즉시 실행', 'Run routine now'],
+  cancel_mission: ['미션 취소', 'Cancel mission'],
+  list_missions: ['미션 목록 확인', 'List missions'],
+  diagnose_stuck_task: ['막힌 업무 진단', 'Diagnose stuck task'],
+  plan_mission: ['미션 계획 수립', 'Plan mission'],
+  launch_mission: ['미션 실행 시작', 'Launch mission'],
+  save_shared_memory: ['공유 기억 저장', 'Save shared memory'],
+  ops_self_audit: ['운영 상태 자가 점검', 'Run operations self-audit'],
+  upsert_dossier: ['봇 dossier 저장', 'Save dossier'],
+  suppress_false_positive: ['오탐 억제', 'Suppress false positive'],
+  update_hub_settings: ['허브 설정 변경', 'Update hub settings'],
+  list_host_capabilities: ['호스트 기능 확인', 'List host capabilities'],
+  register_host_agent: ['호스트 에이전트 등록', 'Register host agent'],
+  add_host_cli_bot: ['CLI 봇 연결', 'Add CLI bot'],
+  update_room: ['대화방 설정 수정', 'Update room'],
+  delete_room: ['대화방 삭제', 'Delete room'],
+  decide_approval: ['승인 요청 처리', 'Decide approval'],
+ };
+ const known = labels[key];
+ if (known) return t(known[0], known[1]);
+ const words = key.split('_').filter(Boolean).join(' ');
+ if (words) return t('도구 실행: ', 'Run tool: ') + words;
+ const hint = clipText(summary, 44);
+ return hint || traceKindLabel('tool');
+}
+function traceStepHeadline(st) {
+ const purpose = text(st && st.purpose).trim();
+ const subtask = text(st && st.subtaskTitle).trim();
+ if (purpose && subtask && purpose !== subtask) return purpose.includes(subtask) ? purpose : purpose + ' · ' + subtask;
+ if (purpose) return purpose;
+ if (subtask) return subtask;
+ if (st && st.kind === 'tool') return humanizeTraceToolPurpose(st.name, st.summary);
+ return text(st && (st.name || st.summary)).trim() || traceKindLabel(st && st.kind);
+}
+function deriveTraceSplitReason(steps) {
+ const list = Array.isArray(steps) ? steps : [];
+ const targets = [];
+ const subtasks = new Set();
+ for (const st of list) {
+  const target = text(st && st.targetPeer).trim();
+  if (target && !targets.includes(target)) targets.push(target);
+  const subtask = text(st && st.subtaskTitle).trim();
+  if (subtask) subtasks.add(subtask);
+ }
+ const parts = [];
+ if (subtasks.size === 1) parts.push(t('1개 하위 업무 생성', '1 subtask created'));
+ else if (subtasks.size > 1) parts.push(t(subtasks.size + '개 작업으로 분해', subtasks.size + '-way split'));
+ if (targets.length) parts.push(t(targets.join(', ') + '에 위임', 'Delegated to ' + targets.join(', ')));
+ return parts.join(' · ');
+}
 function findSlowestTraceStepIndex(steps) {
  const list = Array.isArray(steps) ? steps : [];
  let best = -1;
@@ -22883,7 +22995,7 @@ function filterTraceStepsByQuery(steps, query) {
  if (!q) return list.map((_, i) => i);
  const hits = [];
  for (let i = 0; i < list.length; i++) {
-  const hay = (list[i].name + ' ' + list[i].summary + ' ' + traceKindLabel(list[i].kind)).toLowerCase();
+  const hay = (list[i].name + ' ' + list[i].summary + ' ' + list[i].purpose + ' ' + list[i].reason + ' ' + list[i].targetPeer + ' ' + list[i].subtaskTitle + ' ' + traceKindLabel(list[i].kind)).toLowerCase();
   if (hay.includes(q)) hits.push(i);
  }
  return hits;
@@ -23620,6 +23732,9 @@ function openKtmTraceDialog(rawTrace, opts = {}, triggerEl = null) {
  ktmTraceState.query = '';
  ktmTraceState.expandedIdx = -1;
  ktmTraceState.contextLabel = text(opts.contextLabel).trim();
+ const traceObj = rawTrace && typeof rawTrace === 'object' && !Array.isArray(rawTrace) ? rawTrace : null;
+ ktmTraceState.goal = text((traceObj && traceObj.goal) || (steps[0] && steps[0].traceGoal)).trim();
+ ktmTraceState.splitReason = text((traceObj && traceObj.split_reason) || (steps[0] && steps[0].traceSplitReason)).trim() || deriveTraceSplitReason(steps);
  ktmTraceState.returnFocus = triggerEl || document.activeElement;
  ktmTraceState.suppressFocusRestore = false;
  if (!dlg.open) dlg.showModal();
@@ -23661,6 +23776,22 @@ function renderKtmTraceDialog() {
  const waterfall = $('ktmTraceWaterfall');
  if (!waterfall) return;
  waterfall.replaceChildren();
+ const goalText = text(ktmTraceState.goal).trim();
+ const splitText = text(ktmTraceState.splitReason).trim() || deriveTraceSplitReason(ktmTraceState.steps);
+ if (goalText || splitText) {
+  const intent = el('div', 'kt-trace-intent-card');
+  if (goalText) {
+   const row = el('div', 'kt-trace-intent-row');
+   row.append(el('span', 'kt-trace-intent-label', t('요청 목적', 'Request goal')), el('span', 'kt-trace-intent-text', goalText));
+   intent.append(row);
+  }
+  if (splitText) {
+   const row = el('div', 'kt-trace-intent-row');
+   row.append(el('span', 'kt-trace-intent-label', t('분해 이유', 'Split reason')), el('span', 'kt-trace-intent-text', splitText));
+   intent.append(row);
+  }
+  waterfall.append(intent);
+ }
  const k = ktmTraceState.kpis;
  const totalMs = k.totalMs > 0 ? k.totalMs : 1;
  const slowestIdx = findSlowestTraceStepIndex(ktmTraceState.steps);
@@ -23704,7 +23835,18 @@ function renderKtmTraceDialog() {
    row.dataset.traceIndex = String(idx);
    const label = el('span', 'kt-trace-step-label');
    label.append(el('span', 'kt-trace-kind k-' + st.kind, traceKindLabel(st.kind)));
-   label.append(el('span', 'kt-trace-name', clipText(st.name || st.summary || traceKindLabel(st.kind), 44)));
+   const headlineText = traceStepHeadline(st);
+   const labelMain = el('span', 'kt-trace-label-main');
+   const headline = el('span', 'kt-trace-headline');
+   headline.append(el('span', 'kt-trace-purpose kt-trace-name', clipText(headlineText, 52)));
+   if (st.targetPeer) {
+    const target = el('span', 'kt-trace-target-pill', '→ ' + clipText(st.targetPeer, 18));
+    target.title = t('위임 대상: ' + st.targetPeer, 'Delegated to: ' + st.targetPeer);
+    headline.append(target);
+   }
+   labelMain.append(headline);
+   if (st.reason) labelMain.append(el('span', 'kt-trace-reason', t('왜: ', 'Why: ') + clipText(st.reason, 56)));
+   label.append(labelMain);
    if (idx === slowestIdx) {
     const slow = el('span', 'kt-trace-slow-badge', t('가장 느림', 'Slowest'));
     slow.title = t('가장 오래 걸린 단계', 'The slowest step');
@@ -23724,7 +23866,7 @@ function renderKtmTraceDialog() {
    track.append(bar);
    row.append(track);
    row.setAttribute('aria-expanded', String(ktmTraceState.expandedIdx === idx));
-   const rowLbl = clipText(st.name || st.summary || traceKindLabel(st.kind), 60);
+   const rowLbl = clipText(headlineText + (st.targetPeer ? ' → ' + st.targetPeer : ''), 80);
    row.setAttribute('aria-label', t('트레이스 단계: ' + rowLbl, 'Trace step: ' + rowLbl));
    row.addEventListener('click', () => {
     ktmTraceState.expandedIdx = ktmTraceState.expandedIdx === idx ? -1 : idx;
@@ -23734,15 +23876,26 @@ function renderKtmTraceDialog() {
    if (ktmTraceState.expandedIdx === idx) {
     const detail = el('div', 'kt-trace-gantt-row kt-trace-row-detail');
     const head = el('div', 'kt-trace-detail-head');
-    head.append(el('span', 'kt-trace-detail-title', clipText(st.name || traceKindLabel(st.kind), 80)));
+    head.append(el('span', 'kt-trace-detail-title', clipText(headlineText, 80)));
     const metaBits = [traceKindLabel(st.kind)];
     if (st.status === 'error') metaBits.push(traceKindLabel('error'));
-    if (st.startMs != null) metaBits.push(t('시작 ' + Math.round(st.startMs) + 'ms', 'start ' + Math.round(st.startMs) + 'ms'));
-    if (st.durMs != null) metaBits.push(formatTraceDuration(st.durMs));
     head.append(el('span', 'kt-trace-detail-meta', metaBits.join(' · ')));
     detail.append(head);
     const detailText = [st.summary, st.error].filter(Boolean).join('\n') || t('이 단계에는 상세 내용이 없습니다.', 'No details for this step.');
     detail.append(el('p', '', detailText));
+    const footer = el('div', 'kt-trace-detail-footer');
+    const rawName = text(st.name).trim() || traceKindLabel(st.kind);
+    const techBits = [st.kind === 'tool'
+     ? t('도구 호출: ', 'Tool call: ') + clipText(rawName, 90)
+     : t('원본 단계: ', 'Raw step: ') + clipText(rawName, 90)];
+    if (st.startMs != null) techBits.push(t('시작 ' + Math.round(st.startMs) + 'ms', 'start ' + Math.round(st.startMs) + 'ms'));
+    if (st.durMs != null) techBits.push(formatTraceDuration(st.durMs));
+    if (st.tokensIn != null) techBits.push(t('입력 ', 'in ') + formatTraceTokens(st.tokensIn));
+    if (st.tokensOut != null) techBits.push(t('출력 ', 'out ') + formatTraceTokens(st.tokensOut));
+    if (st.cachedIn != null) techBits.push(t('캐시 ', 'cached ') + formatTraceTokens(st.cachedIn));
+    if (st.costUsd != null) techBits.push(formatTraceCost(st.costUsd));
+    footer.append(el('span', 'kt-trace-detail-tech', techBits.join(' · ')));
+    detail.append(footer);
     gantt.append(detail);
    }
   });

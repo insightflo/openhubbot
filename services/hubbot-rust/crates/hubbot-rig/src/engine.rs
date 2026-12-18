@@ -31,22 +31,22 @@ use crate::jobs::{
 };
 use crate::llm::{
     HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
-    LlmTurnResponse, SharedTraceRecorder, SharedUsageAccumulator, TurnTrace, UsageReceipt,
-    finish_shared_trace, finish_shared_usage, is_context_overflow_llm_error, lock_trace_recorder,
-    new_shared_usage_accumulator, new_trace_recorder, record_shared_llm_response,
-    record_shared_tool_calls, trace_elapsed_ms,
+    LlmTurnResponse, SharedTraceRecorder, SharedUsageAccumulator, TraceSpanEnrichment, TurnTrace,
+    UsageReceipt, finish_shared_trace, finish_shared_usage, is_context_overflow_llm_error,
+    lock_trace_recorder, new_shared_usage_accumulator, new_trace_recorder,
+    record_shared_llm_response, record_shared_tool_calls, trace_elapsed_ms,
 };
 use crate::redact::SecretRedactor;
 use crate::skills::render_active_skills_section;
 use crate::tools::{
     HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ToolSpec,
     action_live_preflight_error, action_preview_lines_with_context, action_summary_with_context,
-    denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
-    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
-    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
-    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
-    tool_spec,
+    action_trace_enrichment, denial_message, evaluate_action, execute_broker_action_with_jobs,
+    format_iso_in_user_tz, hubbot_chat_tool_definitions, hubbot_tool_definitions,
+    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_internal_agent_peer,
+    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
+    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    routine_tool_allowed as registry_routine_tool_allowed, tool_spec,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -3536,6 +3536,37 @@ fn llm_span_summary(response: &LlmTurnResponse) -> String {
     parts.join(" ")
 }
 
+fn llm_trace_enrichment(context_label: &str) -> TraceSpanEnrichment {
+    let lowered = context_label.to_ascii_lowercase();
+    let (purpose, reason) = if lowered.contains("compaction") {
+        (
+            "맥락 압축 및 요약",
+            "긴 대화 맥락을 모델 입력 예산 안으로 줄이기 위해",
+        )
+    } else if lowered.contains("truncat") {
+        (
+            "맥락 정리 및 계속 판단",
+            "잘린 도구 결과를 정리하고 다음 행동을 이어서 결정하기 위해",
+        )
+    } else if lowered.contains("synthesis") || lowered.contains("final") {
+        (
+            "수집 근거 종합",
+            "지금까지 모은 결과를 바탕으로 최종 답변을 작성하기 위해",
+        )
+    } else {
+        (
+            "계획 수립 및 판단",
+            "다음 도구 호출과 위임 여부를 결정하기 위해",
+        )
+    };
+    TraceSpanEnrichment {
+        purpose: Some(purpose.to_owned()),
+        reason: Some(reason.to_owned()),
+        target_peer: None,
+        subtask_title: None,
+    }
+}
+
 /// Record one `kind="llm"` span around a completed LLM call. The summary
 /// carries the provider usage counters (including prompt-cache reads) so the
 /// waterfall shows token flow even without expanding detail.
@@ -3558,7 +3589,7 @@ fn record_llm_span(
         (None, Some(error)) => (TRACE_STATUS_ERROR, clip_chars(&error.to_string(), 280)),
         (None, None) => (TRACE_STATUS_ERROR, "llm call failed".to_owned()),
     };
-    lock_trace_recorder(trace).record_span(
+    lock_trace_recorder(trace).record_span_with_meta(
         TRACE_KIND_LLM,
         &llm_span_label(model, context_label, round),
         start_ms,
@@ -3566,11 +3597,13 @@ fn record_llm_span(
         status,
         &summary,
         None,
+        Some(llm_trace_enrichment(context_label)),
     );
 }
 
 /// Record one `kind="tool"` span around a tool execution with the tool name
 /// as the label, an ok/error status, and a compact detail payload.
+#[allow(clippy::too_many_arguments)]
 fn record_tool_span(
     trace: Option<&SharedTraceRecorder>,
     tool_name: &str,
@@ -3579,11 +3612,12 @@ fn record_tool_span(
     ok: bool,
     summary: &str,
     detail: Option<&str>,
+    enrichment: Option<TraceSpanEnrichment>,
 ) {
     let Some(trace) = trace else {
         return;
     };
-    lock_trace_recorder(trace).record_span(
+    lock_trace_recorder(trace).record_span_with_meta(
         TRACE_KIND_TOOL,
         tool_name,
         start_ms,
@@ -3595,6 +3629,7 @@ fn record_tool_span(
         },
         summary,
         detail,
+        enrichment,
     );
 }
 
@@ -5117,6 +5152,12 @@ impl HubBotEngine {
             .map(|job| job.id);
         let usage = new_shared_usage_accumulator();
         let trace = new_trace_recorder();
+        let routine_goal_source = if meta.prompt.trim().is_empty() {
+            meta.title.as_str()
+        } else {
+            meta.prompt.as_str()
+        };
+        lock_trace_recorder(&trace).set_goal(routine_goal_source);
         let run_started = Instant::now();
         let mut job_guard = SyncRoutineJobGuard::new(
             self.pool.clone(),
@@ -5391,6 +5432,7 @@ impl HubBotEngine {
                         result.ok,
                         &clip_chars(&result.message, 280),
                         Some(&rendered),
+                        Some(action_trace_enrichment(&action, &peers, Some(&context))),
                     );
                     if !spec.is_read_only_inspection {
                         readonly_tool_cache.clear();
@@ -5778,6 +5820,7 @@ impl HubBotEngine {
         let usage = new_shared_usage_accumulator();
         let worker_usage = usage.clone();
         let trace = new_trace_recorder();
+        lock_trace_recorder(&trace).set_goal(&request.text);
         let worker_trace = trace.clone();
         let actor_label = format!("chat:{}", request.sender_id);
         let handle = tokio::spawn(async move {
@@ -6909,6 +6952,7 @@ impl HubBotEngine {
                         result.ok,
                         &clip_chars(&result.message, 280),
                         Some(&rendered_for_llm),
+                        Some(action_trace_enrichment(&action, &peers, Some(&context))),
                     );
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
@@ -7111,6 +7155,7 @@ impl HubBotEngine {
                             result.ok,
                             &clip_chars(&result.message, 280),
                             Some(&rendered_for_llm),
+                            Some(action_trace_enrichment(&action, &peers, Some(&context))),
                         );
                         executed_tool_summaries.push(summary_line);
                         executed_tool_details.push(rendered_for_llm.clone());
@@ -7245,6 +7290,7 @@ impl HubBotEngine {
                         result.ok,
                         &clip_chars(&result.message, 280),
                         Some(&rendered_for_llm),
+                        Some(action_trace_enrichment(&action, &peers, Some(&context))),
                     );
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
@@ -7935,6 +7981,7 @@ impl HubBotEngine {
                         result.ok,
                         &clip_chars(&result.message, 280),
                         None,
+                        Some(action_trace_enrichment(action, &peers, Some(&context))),
                     );
                     (result.ok, result.message)
                 }
@@ -8172,6 +8219,12 @@ async fn run_background_job(
 ) -> crate::jobs::JobExecutionOutcome {
     let usage = new_shared_usage_accumulator();
     let trace = new_trace_recorder();
+    let goal_source = if job.prompt.trim().is_empty() {
+        job.title.as_str()
+    } else {
+        job.prompt.as_str()
+    };
+    lock_trace_recorder(&trace).set_goal(goal_source);
     let started = Instant::now();
     let actor_label = format!("job:{}", job.id);
     let result = run_background_job_inner(
@@ -8784,6 +8837,7 @@ async fn run_background_job_inner(
                     result.ok,
                     &clip_chars(&result.message, 280),
                     Some(&rendered_for_llm),
+                    Some(action_trace_enrichment(&action, &peers, Some(&context))),
                 );
                 executed_tool_summaries.push(summary_line);
                 executed_tool_details.push(rendered_for_llm.clone());
@@ -8887,6 +8941,7 @@ async fn run_background_job_inner(
                     result.ok,
                     &clip_chars(&result.message, 280),
                     Some(&rendered_for_llm),
+                    Some(action_trace_enrichment(&action, &peers, Some(&context))),
                 );
                 executed_tool_summaries.push(summary_line);
                 executed_tool_details.push(rendered_for_llm.clone());

@@ -50,6 +50,9 @@ TRACE_PURE_FUNCTIONS = (
     "formatTraceTokens",
     "formatTraceCost",
     "traceKindLabel",
+    "humanizeTraceToolPurpose",
+    "traceStepHeadline",
+    "deriveTraceSplitReason",
     "findSlowestTraceStepIndex",
     "filterTraceStepsByQuery",
     "computeTraceAxisTicks",
@@ -67,6 +70,9 @@ TRACE_PURE_FUNCTIONS = (
     "fetchBotInspectorSnapshot",
     "sideChatOwningBotId",
     "parseMarkdownChecklist",
+    "renderKtmTraceDialogKpis",
+    "renderKtmTraceDialog",
+    "openKtmTraceDialog",
 )
 
 KPI_LABELS_KO = ("소요", "LLM", "도구", "토큰", "캐시", "비용", "오류")
@@ -184,6 +190,9 @@ def _build_trace_harness(html: str, body: str) -> str:
         "const el = (tag, className, content) => { const node = document.createElement(tag); if (className) node.className = className; if (content != null) node.textContent = text(content); return node; };",
         "const clipText = (value, max) => { const s = text(value).replace(/\\s+/g, ' ').trim(); return s.length > max ? s.slice(0, Math.max(1, max - 1)) + '…' : s; };",
         "let botPanelTraceUidSeq = 0;",
+        "const $ = id => document.getElementById(id);",
+        "const showToast = () => {};",
+        "const ktmTraceState = { trace: null, steps: [], kpis: null, query: '', expandedIdx: -1, contextLabel: '', goal: '', splitReason: '', returnFocus: null, suppressFocusRestore: false };",
         "const peers = () => [{ id: 'bot-a', role: 'bot', alias: 'AlphaBot' }, { id: 'bot-b', role: 'bot', alias: 'BetaBot' }, { id: 'me', role: 'human', alias: 'Me' }];",
         "const isHuman = p => Boolean(p && (p.role === 'human' || p.role === 'human_user'));",
         "const displayName = id => { const p = peers().find(x => x.id === id); return p ? (p.alias || p.id) : String(id); };",
@@ -349,6 +358,33 @@ class BotInspectorStaticTests(unittest.TestCase):
         legend_kinds = ", ".join(f"'{kind}'" for kind in TRACE_LEGEND_KINDS)
         self.assertIn(f"for (const kind of [{legend_kinds}])", self.trace_js)
         self.assertIn("'kt-trace-legend-dot k-' + kind", self.trace_js)
+
+
+    def test_trace_intent_card_purpose_target_reason_and_detail_footer_contract(self) -> None:
+        render_fn = _extract_top_level_function(self.html, "renderKtmTraceDialog")
+        for token in (
+            "'kt-trace-intent-card'",
+            "요청 목적",
+            "분해 이유",
+            "traceStepHeadline(st)",
+            "'kt-trace-purpose kt-trace-name'",
+            "'kt-trace-target-pill'",
+            "왜: ",
+            "'kt-trace-detail-footer'",
+            "도구 호출: ",
+            "formatTraceTokens(st.tokensIn)",
+        ):
+            with self.subTest(render_token=token):
+                self.assertIn(token, render_fn)
+        for css_token in (
+            ".kt-trace-intent-card{",
+            ".kt-trace-intent-label{",
+            ".kt-trace-target-pill{",
+            ".kt-trace-reason{",
+            ".kt-trace-detail-footer{",
+        ):
+            with self.subTest(css_token=css_token):
+                self.assertIn(css_token, self.trace_css)
 
     def test_trace_gantt_sticky_left_column_and_fixed_modal_height(self) -> None:
         # Aligned 2-column Gantt: axis, root and step rows share one grid so
@@ -840,6 +876,147 @@ console.log(JSON.stringify({
         self.assertEqual(res["resolvedSteps"], 1)
         self.assertTrue(res["fetchAcceptsWorkGroups"])
         self.assertTrue(res["fetchAcceptsSharedStates"])
+
+
+    def test_trace_intent_card_and_purpose_rows_dom(self) -> None:
+        script = _build_trace_harness(
+            self.html,
+            r"""
+const host = document.getElementById('host');
+const dlg = document.createElement('dialog');
+dlg.id = 'ktmTraceDialog';
+dlg.showModal = function() { this.open = true; };
+dlg.close = function() { this.open = false; };
+const closeBtn = document.createElement('button');
+closeBtn.id = 'ktmTraceCloseBtn';
+closeBtn.focus = () => {};
+const kpis = document.createElement('div');
+kpis.id = 'ktmTraceKpis';
+const waterfall = document.createElement('div');
+waterfall.id = 'ktmTraceWaterfall';
+const legend = document.createElement('div');
+legend.id = 'ktmTraceLegend';
+dlg.append(closeBtn, kpis, waterfall, legend);
+host.append(dlg);
+const trace = {
+  goal: '주간 운영 보고서를 대신 작성해줘',
+  duration_ms: 1200,
+  spans: [
+    {
+      kind: 'tool', label: 'create_and_assign_task', start_ms: 10, duration_ms: 420, status: 'ok',
+      summary: 'task created', input_tokens: 120, output_tokens: 30, cached_tokens: 12,
+      purpose: '하위 업무 생성·배정', reason: '긴 보고서를 나눠야 해서',
+      target_peer: 'BetaBot', subtask_title: '운영 보고서 초안',
+    },
+  ],
+};
+openKtmTraceDialog(trace, { contextLabel: 'HubBot' }, closeBtn);
+ktmTraceState.expandedIdx = 0;
+renderKtmTraceDialog();
+const card = waterfall.querySelector('.kt-trace-intent-card');
+const row = waterfall.querySelector('.kt-trace-row');
+const main = row ? row.querySelector('.kt-trace-label-main') : null;
+const purpose = row ? row.querySelector('.kt-trace-purpose') : null;
+const target = row ? row.querySelector('.kt-trace-target-pill') : null;
+const reason = row ? row.querySelector('.kt-trace-reason') : null;
+const footer = waterfall.querySelector('.kt-trace-detail-footer');
+console.log(JSON.stringify({
+  dialogOpen: Boolean(dlg.open),
+  cardText: card ? card.textContent : '',
+  mainText: main ? main.textContent : '',
+  purposeText: purpose ? purpose.textContent : '',
+  targetText: target ? target.textContent : '',
+  reasonText: reason ? reason.textContent : '',
+  footerText: footer ? footer.textContent : '',
+  ariaLabel: row ? row.getAttribute('aria-label') : '',
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertTrue(res["dialogOpen"])
+        self.assertIn("주간 운영 보고서를 대신 작성해줘", res["cardText"])
+        self.assertIn("요청 목적", res["cardText"])
+        self.assertIn("분해 이유", res["cardText"])
+        self.assertIn("1개 하위 업무 생성", res["cardText"])
+        self.assertIn("BetaBot에 위임", res["cardText"])
+        self.assertIn("하위 업무 생성·배정", res["purposeText"])
+        self.assertIn("운영 보고서 초안", res["purposeText"])
+        self.assertEqual(res["targetText"], "→ BetaBot")
+        self.assertTrue(res["reasonText"].startswith("왜:"))
+        self.assertIn("긴 보고서를 나눠야 해서", res["reasonText"])
+        self.assertNotIn("create_and_assign_task", res["mainText"])
+        self.assertIn("BetaBot", res["ariaLabel"])
+        self.assertIn("도구 호출: create_and_assign_task", res["footerText"])
+        self.assertIn("시작 10ms", res["footerText"])
+        self.assertIn("입력 120", res["footerText"])
+        self.assertIn("출력 30", res["footerText"])
+        self.assertIn("캐시 12", res["footerText"])
+
+    def test_trace_step_enrichment_and_legacy_tool_humanization(self) -> None:
+        script = _build_trace_harness(
+            self.html,
+            r"""
+const enriched = normalizeTraceSteps({
+  goal: '목표',
+  split_reason: '명시된 분해 이유',
+  spans: [{ kind: 'tool', label: 'send_message_to_bot', purpose: '봇에게 메시지 전달', reason: '진행 상황 확인', target_peer: 'BetaBot', subtask_title: '상태 보고', summary: 'sent' }],
+})[0];
+const legacySteps = normalizeTraceSteps({ spans: [
+  { kind: 'tool', label: 'create_and_assign_task', summary: 'legacy result' },
+  { kind: 'tool', label: 'custom_runner_tool', summary: 'legacy result' },
+] });
+console.log(JSON.stringify({
+  purpose: enriched.purpose,
+  reason: enriched.reason,
+  targetPeer: enriched.targetPeer,
+  subtaskTitle: enriched.subtaskTitle,
+  traceGoal: enriched.traceGoal,
+  traceSplitReason: enriched.traceSplitReason,
+  enrichedHeadline: traceStepHeadline(enriched),
+  knownLegacy: traceStepHeadline(legacySteps[0]),
+  unknownLegacy: traceStepHeadline(legacySteps[1]),
+  directUnknown: humanizeTraceToolPurpose('custom_runner_tool', 'fallback summary'),
+}));
+""",
+        )
+        res = _run_bun_json(script)
+        self.assertEqual(res["purpose"], "봇에게 메시지 전달")
+        self.assertEqual(res["reason"], "진행 상황 확인")
+        self.assertEqual(res["targetPeer"], "BetaBot")
+        self.assertEqual(res["subtaskTitle"], "상태 보고")
+        self.assertEqual(res["traceGoal"], "목표")
+        self.assertEqual(res["traceSplitReason"], "명시된 분해 이유")
+        self.assertIn("봇에게 메시지 전달", res["enrichedHeadline"])
+        self.assertIn("상태 보고", res["enrichedHeadline"])
+        self.assertEqual(res["knownLegacy"], "하위 업무 생성·배정")
+        self.assertTrue(res["unknownLegacy"].startswith("도구 실행: "))
+        self.assertIn("custom runner tool", res["unknownLegacy"])
+        self.assertNotIn("custom_runner_tool", res["unknownLegacy"])
+        self.assertNotIn("custom_runner_tool", res["directUnknown"])
+
+    def test_broker_inspector_trace_purpose_passthrough(self) -> None:
+        inspector_path = json.dumps(str(ROOT / "broker" / "inspector.ts"))
+        script = f"""
+import {{ sanitizeTracePayload }} from {inspector_path};
+const payload = sanitizeTracePayload({{
+  goal: '사용자 요청 목적',
+  split_reason: '2개 작업으로 분해',
+  spans: [{{
+    id: 's1', kind: 'tool', label: 'create_and_assign_task', start_ms: 1, duration_ms: 2,
+    status: 'ok', summary: 'done', purpose: '하위 업무 생성·배정', reason: '보고서 작성 필요',
+    target_peer: 'BetaBot', subtask_title: '운영 보고서 초안',
+  }}],
+}});
+console.log(JSON.stringify(payload));
+"""
+        res = _run_bun_json(script)
+        self.assertEqual(res["goal"], "사용자 요청 목적")
+        self.assertEqual(res["split_reason"], "2개 작업으로 분해")
+        span = res["spans"][0]
+        self.assertEqual(span["purpose"], "하위 업무 생성·배정")
+        self.assertEqual(span["reason"], "보고서 작성 필요")
+        self.assertEqual(span["target_peer"], "BetaBot")
+        self.assertEqual(span["subtask_title"], "운영 보고서 초안")
 
     def test_find_slowest_query_filter_and_axis_ticks(self) -> None:
         script = _build_trace_harness(
