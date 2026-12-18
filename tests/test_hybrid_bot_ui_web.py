@@ -20,6 +20,9 @@ DASHBOARD_PATH = ROOT / "dashboard.html"
 TEMPLATE_PATH = ROOT / "web" / "dashboard" / "index.template.html"
 RAIL_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "34-messenger-live-bots-rail.js"
 HYBRID_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "36-hybrid-bot-ui.css"
+CHAT_DRAWERS_MARKUP_PATH = ROOT / "web" / "dashboard" / "markup" / "20-dialogs-chat-drawers.html"
+MESSENGER_COMPOSER_JS_PATH = ROOT / "web" / "dashboard" / "js" / "37-messenger-composer.js"
+I18N_HELPERS_JS_PATH = ROOT / "web" / "dashboard" / "js" / "00-i18n-pure-helpers-a.js"
 
 HYBRID_CSS_MARKER = "/* --- Hybrid Bot-First UI: Cute/Clean Menu Polish --- */"
 
@@ -383,6 +386,120 @@ class HybridBotUiStaticTests(unittest.TestCase):
             css,
         )
         self.assertIn('.ktm-sidebar.is-mobile-rooms-open .ktm-room-info{align-items:flex-start;text-align:left}', css)
+
+
+class ComposerTargetBarPopoverTests(unittest.TestCase):
+    """Inline quick-input tools in the composer target bar and the DOM-safe
+    representative-1 recipient + overflow popover contract."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        cls.markup = CHAT_DRAWERS_MARKUP_PATH.read_text(encoding="utf-8")
+        cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+        cls.js37 = MESSENGER_COMPOSER_JS_PATH.read_text(encoding="utf-8")
+        cls.helpers_js = I18N_HELPERS_JS_PATH.read_text(encoding="utf-8")
+
+    def test_compose_util_strip_inside_target_bar_not_input_row(self) -> None:
+        target_start = self.markup.index('<div class="ktm-target-bar">')
+        target_end = self.markup.index('   </div>\n   <div id="ktmFileBar"', target_start)
+        target_block = self.markup[target_start:target_end]
+        self.assertIn('id="ktmTargetSummary"', target_block)
+        self.assertIn('class="ktm-compose-util-strip"', target_block)
+        self.assertLess(target_block.index('id="ktmTargetSummary"'), target_block.index('class="ktm-compose-util-strip"'))
+        self.assertLess(target_block.index('class="ktm-compose-util-strip"'), target_block.index('id="ktmSenderTag"'))
+        for button_id in ("ktmFmtToggleBtn", "ktmComposerToolsBtn", "ktmComposerSlashQuickBtn", "ktmVoiceBtn"):
+            with self.subTest(button_id=button_id):
+                self.assertIn(f'id="{button_id}"', target_block)
+
+        input_start = self.markup.index('<div class="ktm-input-row">')
+        input_end = self.markup.index('\n  </form>', input_start)
+        input_block = self.markup[input_start:input_end]
+        self.assertNotIn('class="ktm-compose-util-strip"', input_block)
+        self.assertIn('class="ktm-compose-box"', input_block)
+
+        # The built page carries the same single-row structure (no stale bundle).
+        built_target_start = self.html.index('<div class="ktm-target-bar">')
+        built_target_end = self.html.index('   </div>\n   <div id="ktmFileBar"', built_target_start)
+        built_target_block = self.html[built_target_start:built_target_end]
+        self.assertIn('class="ktm-compose-util-strip"', built_target_block)
+
+    def test_target_popover_exists_once_and_markup_ids_unique(self) -> None:
+        self.assertEqual(self.markup.count('id="ktmTargetPopover"'), 1)
+        self.assertEqual(self.html.count('id="ktmTargetPopover"'), 1)
+        pop = re.search(r'<div id="ktmTargetPopover"[^>]*>', self.markup)
+        self.assertIsNotNone(pop)
+        assert pop is not None
+        for attr in (
+            'class="ktm-target-popover"',
+            'role="dialog"',
+            'aria-label="받는 대상 전체 목록"',
+        ):
+            self.assertIn(attr, pop.group(0))
+        self.assertRegex(pop.group(0), r"\shidden(?:\s|>)")
+
+        ids = re.findall(r'\bid="([^"]+)"', self.markup)
+        duplicates = sorted({dom_id for dom_id in ids if ids.count(dom_id) > 1})
+        self.assertEqual([], duplicates, "20-dialogs-chat-drawers.html must not contain duplicate ids")
+
+    def test_target_bar_inline_tools_and_popover_css_appended_after_concept_a(self) -> None:
+        concept_a_end = self.css.index('.bot-av--concept-a .bot-av-inner{padding:0}')
+        target_css = self.css.index('/* --- Composer target bar: inline quick-input tools + representative recipient popover --- */')
+        self.assertLess(concept_a_end, target_css)
+        self.assertIn(
+            '.ktm-target-bar{position:relative;display:flex;align-items:center;gap:8px;flex-wrap:nowrap}',
+            self.css,
+        )
+        self.assertIn(
+            '.ktm-target-bar .ktm-compose-util-strip{display:inline-flex;align-items:center;gap:3px;min-height:0;margin:0;padding:0;flex:0 0 auto}',
+            self.css,
+        )
+        self.assertIn('.ktm-target-bar #ktmSenderTag{margin-left:auto;', self.css)
+        self.assertIn('.ktm-target-more-btn{', self.css)
+        self.assertIn(
+            '.ktm-target-popover{position:absolute;bottom:calc(100% + 6px);left:0;z-index:40;',
+            self.css,
+        )
+        self.assertIn('max-height:min(260px,52vh);overflow-y:auto;', self.css)
+        self.assertIn('.ktm-target-popover[hidden]{display:none!important}', self.css)
+        self.assertIn('@media (max-width:760px){\n .ktm-target-bar{display:none}\n}', self.css)
+
+    def test_composer_renders_representative_recipient_and_more_button_dom_safe(self) -> None:
+        self.assertIn("else if (targetNames.length === 1) targetBar.append(el('strong','',targetNames[0]));", self.js37)
+        self.assertIn("const moreBtn = el('button','ktm-target-more-btn','+' + overflowCount);", self.js37)
+        self.assertIn("moreBtn.setAttribute('aria-expanded','false');", self.js37)
+        self.assertIn("moreBtn.setAttribute('aria-controls','ktmTargetPopover');", self.js37)
+        self.assertIn("targetBar.append(moreBtn);", self.js37)
+        self.assertNotIn("targetNames.length + '명 동시 지시'", self.js37)
+
+        start = self.js37.index('let ktmTargetPopoverTargetIds')
+        end = self.js37.index('// --- Group Opinion Summary', start)
+        block = self.js37[start:end]
+        for bad in FORBIDDEN_TOKENS:
+            with self.subTest(forbidden=bad):
+                self.assertNotIn(bad, block)
+        self.assertIn('pop.replaceChildren();', block)
+        self.assertIn("el('span','ktm-target-name',displayName(targetId))", block)
+        self.assertIn("el('span','ktm-target-status',info.label)", block)
+        # el() itself is the shared document.createElement + textContent writer.
+        self.assertIn('function el(tag, className, content) { const node = document.createElement(tag);', self.helpers_js)
+        self.assertIn('node.textContent = text(content);', self.helpers_js)
+
+    def test_composer_target_popover_toggle_status_and_dismissal(self) -> None:
+        self.assertIn('function renderKtmTargetPopover(targetIds)', self.js37)
+        self.assertIn('function toggleKtmTargetPopover()', self.js37)
+        self.assertIn('renderKtmTargetPopover(ktmTargetPopoverTargetIds);', self.js37)
+        self.assertIn('pop.hidden = false;', self.js37)
+        self.assertIn("btn.setAttribute('aria-expanded', 'true');", self.js37)
+        self.assertIn('if (ktmTargetPopoverTargetIds.length <= 1)', self.js37)
+        self.assertIn("row.setAttribute('role','listitem');", self.js37)
+        self.assertIn("dot.setAttribute('aria-hidden','true');", self.js37)
+        self.assertIn("document.addEventListener('click'", self.js37)
+        self.assertIn('pop.contains(target)', self.js37)
+        self.assertIn("document.addEventListener('keydown'", self.js37)
+        self.assertIn("event.key !== 'Escape'", self.js37)
+        self.assertIn('closeKtmTargetPopover(true);', self.js37)
+        self.assertIn('closeKtmTargetPopover(false);', self.js37)
 
 
 class RoomListScrollPreservationTests(unittest.TestCase):

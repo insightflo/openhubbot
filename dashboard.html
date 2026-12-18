@@ -3647,7 +3647,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 /* --- TTS voice-play button: sleek SVG line-art icon (CEO: 음성재생 버튼 디자인 더 깔끔하게) --- */
 /* 28×28 translucent circle matching the header toolbar's line-art icons.
    Icon color follows currentColor; teal-mint tint while loading/playing. */
-.kt-tts-quick,.kt-act-btn.kt-speak-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;font-size:0;line-height:0;gap:0;border-radius:999px;border:1px solid var(--border);background:var(--inspector-bg);color:var(--soft);opacity:.72;flex-shrink:0;-webkit-tap-highlight-color:transparent;transition:opacity 160ms ease-out}
+.kt-tts-quick,.kt-act-btn.kt-speak-btn{display:inline-flex;align-items:center;justify-content:center;width:28px;height:28px;padding:0;font-size:0;line-height:0;gap:0;border-radius:999px;border:1px solid var(--border);background:var(--inspector-bg);color:var(--soft);opacity:.72;flex-shrink:0;-webkit-tap-highlight-color:transparent;transition:opacity 140ms ease-out}
 .kt-tts-quick:not(:last-child){margin-bottom:3px}
 .kt-tts-quick .kt-tts-ico,.kt-act-btn.kt-speak-btn .kt-tts-ico{width:15px;height:15px;display:block;flex-shrink:0;pointer-events:none}
 .kt-tts-quick:focus-visible,.kt-act-btn.kt-speak-btn:focus-visible{opacity:1;outline:2px solid var(--teal);outline-offset:1px}
@@ -3716,6 +3716,36 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .bot-avatar-img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
 .bot-av--concept-a{padding:0}
 .bot-av--concept-a .bot-av-inner{padding:0}
+
+
+/* --- Composer target bar: inline quick-input tools + representative recipient popover --- */
+/* The quick-input strip rides the same single row as 받는 대상; the overflow pill
+   opens a compact elevated recipient list upward without adding a second row. */
+.ktm-target-bar{position:relative;display:flex;align-items:center;gap:8px;flex-wrap:nowrap}
+.ktm-target-bar #ktmTargetSummary{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:52%;flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.ktm-target-bar #ktmTargetSummary strong{min-width:0;max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ktm-target-bar .ktm-compose-util-strip{display:inline-flex;align-items:center;gap:3px;min-height:0;margin:0;padding:0;flex:0 0 auto}
+.ktm-target-bar .ktm-compose-util-strip .ktm-util-btn{min-width:28px;height:26px;padding:0 6px;border-radius:7px}
+.ktm-target-bar .ktm-compose-util-strip .ktm-util-btn .ktm-ico{width:15px;height:15px}
+.ktm-target-bar #ktmSenderTag{margin-left:auto;min-width:0;max-width:38%;flex:0 1 auto;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:right}
+.ktm-target-more-btn{display:inline-flex;align-items:center;justify-content:center;min-width:24px;height:20px;margin-left:2px;padding:0 7px;border-radius:999px;border:1px solid var(--border-subtle);background:var(--panel-2);color:var(--soft);font-size:10.5px;font-weight:700;line-height:1;cursor:pointer;flex-shrink:0}
+.ktm-target-more-btn[aria-expanded="true"]{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+.ktm-target-more-btn:focus-visible{outline:2px solid var(--teal);outline-offset:1px}
+@media (hover: hover){
+ .ktm-target-more-btn:hover{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+}
+.ktm-target-popover{position:absolute;bottom:calc(100% + 6px);left:0;z-index:40;display:grid;gap:2px;width:min(300px,100%);max-height:min(260px,52vh);overflow-y:auto;overscroll-behavior:contain;padding:6px;border-radius:12px;border:1px solid var(--ktm-tools-border);background:var(--ktm-tools-bg);color:var(--text);box-shadow:var(--ktm-tools-shadow)}
+.ktm-target-popover[hidden]{display:none!important}
+.ktm-target-popover .ktm-target-list{display:grid;gap:2px}
+.ktm-target-popover .ktm-target-row{display:flex;align-items:center;gap:7px;min-height:28px;padding:5px 7px;border-radius:8px}
+.ktm-target-popover .ktm-target-dot{width:7px;height:7px;border-radius:50%;background:var(--dead-dot);flex-shrink:0}
+.ktm-target-popover .ktm-target-row.is-online .ktm-target-dot{background:var(--live-dot);box-shadow:0 0 6px color-mix(in srgb,var(--live-dot) 55%,transparent)}
+.ktm-target-popover .ktm-target-row.is-muted .ktm-target-dot{background:var(--amber)}
+.ktm-target-popover .ktm-target-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:600;color:var(--text)}
+.ktm-target-popover .ktm-target-status{margin-left:auto;flex-shrink:0;font-size:10.5px;color:var(--soft)}
+@media (max-width:760px){
+ .ktm-target-bar{display:none}
+}
 </style>
 </head>
 <body>
@@ -5393,7 +5423,17 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     </div>
    </div>
    <div id="ktmReplyBar" class="ktm-reply-bar" hidden><div class="ktm-reply-info"><strong id="ktmReplyWho"></strong><span id="ktmReplyPrev"></span></div><button type="button" id="ktmReplyCancel" class="ktm-reply-cancel" aria-label="Cancel reply" title="답장 취소">×</button></div>
-   <div class="ktm-target-bar"><span id="ktmTargetSummary">받는 대상: —</span><span id="ktmSenderTag">보내는 사람: 나</span></div>
+   <div class="ktm-target-bar">
+    <span id="ktmTargetSummary">받는 대상: —</span>
+    <span class="ktm-compose-util-strip" role="toolbar" aria-label="빠른 입력 도구">
+     <button type="button" id="ktmFmtToggleBtn" class="ktm-util-btn ktm-fmt-toggle-btn" aria-expanded="false" aria-controls="ktmComposerToolbar" aria-label="서식·템플릿 도구" title="서식·템플릿 도구 (B · 코드 · / · 📌 · 미리보기)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.14"/><g class="ktm-ico-prompt"><path d="m7 9 3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/></g></svg></button>
+     <button type="button" id="ktmComposerToolsBtn" class="ktm-util-btn ktm-tools-btn" aria-expanded="false" aria-controls="ktmComposerToolsPopover" aria-label="채팅 도구" title="채팅 도구"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><circle class="ktm-ico-duo" cx="12" cy="12" r="3.5" fill="currentColor" fill-opacity="0.14"/><path d="M12 2.5v2.5M12 19v2.5M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2.5 12H5M19 12h2.5M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></g></svg><span id="ktmComposerToolsBadge" class="ktm-tools-badge" hidden></span></button>
+     <button type="button" id="ktmComposerSlashQuickBtn" class="ktm-util-btn ktm-slash-quick-btn" aria-label="슬래시 프롬프트 템플릿" title="슬래시 프롬프트 템플릿 (/)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.14" stroke="none"/><g class="ktm-ico-braces"><path d="M8 6c-1.5 0-2 .8-2 2v2c0 1-.6 1.7-1.5 2 .9.3 1.5 1 1.5 2v2c0 1.2.5 2 2 2"/><path d="M16 6c1.5 0 2 .8 2 2v2c0 1 .6 1.7 1.5 2-.9.3-1.5 1-1.5 2v2c0 1.2-.5 2-2 2"/><path d="m14 7-4 10"/></g></svg></button>
+     <button type="button" id="ktmVoiceBtn" class="ktm-util-btn ktm-voice-btn" aria-pressed="false" title="음성 입력 (클라우드 STT · 디바이스 기본 · 입력창 확인 후 전송)" aria-label="음성 입력 시작"><svg class="ktm-ico ktm-ico-off" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo ktm-ico-mic" x="9" y="3" width="6" height="11" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg><svg class="ktm-ico ktm-ico-on" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" hidden><rect class="ktm-ico-duo" x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" fill-opacity="0.14"/></svg></button>
+    </span>
+    <span id="ktmSenderTag">보내는 사람: 나</span>
+    <div id="ktmTargetPopover" class="ktm-target-popover" role="dialog" aria-label="받는 대상 전체 목록" hidden></div>
+   </div>
    <div id="ktmFileBar" class="ktm-file-bar" hidden></div>
    <div id="ktmStatusRow" class="ktm-status-row" hidden>
     <div class="inline-status" id="ktmStatus" role="status" aria-live="polite" hidden></div>
@@ -5423,12 +5463,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <span id="ktmCharCounter" class="ktm-char-counter" aria-live="polite" hidden></span>
    <div class="ktm-input-row">
     <input type="file" id="ktmFileInput" multiple hidden>
-    <span class="ktm-compose-util-strip" role="toolbar" aria-label="빠른 입력 도구">
-     <button type="button" id="ktmFmtToggleBtn" class="ktm-util-btn ktm-fmt-toggle-btn" aria-expanded="false" aria-controls="ktmComposerToolbar" aria-label="서식·템플릿 도구" title="서식·템플릿 도구 (B · 코드 · / · 📌 · 미리보기)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.14"/><g class="ktm-ico-prompt"><path d="m7 9 3 3-3 3"/><line x1="13" y1="15" x2="17" y2="15"/></g></svg></button>
-     <button type="button" id="ktmComposerToolsBtn" class="ktm-util-btn ktm-tools-btn" aria-expanded="false" aria-controls="ktmComposerToolsPopover" aria-label="채팅 도구" title="채팅 도구"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><circle class="ktm-ico-duo" cx="12" cy="12" r="3.5" fill="currentColor" fill-opacity="0.14"/><path d="M12 2.5v2.5M12 19v2.5M4.93 4.93l1.77 1.77M17.3 17.3l1.77 1.77M2.5 12H5M19 12h2.5M4.93 19.07l1.77-1.77M17.3 6.7l1.77-1.77"/></g></svg><span id="ktmComposerToolsBadge" class="ktm-tools-badge" hidden></span></button>
-     <button type="button" id="ktmComposerSlashQuickBtn" class="ktm-util-btn ktm-slash-quick-btn" aria-label="슬래시 프롬프트 템플릿" title="슬래시 프롬프트 템플릿 (/)"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo" x="3" y="4" width="18" height="16" rx="3" fill="currentColor" fill-opacity="0.14" stroke="none"/><g class="ktm-ico-braces"><path d="M8 6c-1.5 0-2 .8-2 2v2c0 1-.6 1.7-1.5 2 .9.3 1.5 1 1.5 2v2c0 1.2.5 2 2 2"/><path d="M16 6c1.5 0 2 .8 2 2v2c0 1 .6 1.7 1.5 2-.9.3-1.5 1-1.5 2v2c0 1.2-.5 2-2 2"/><path d="m14 7-4 10"/></g></svg></button>
-     <button type="button" id="ktmVoiceBtn" class="ktm-util-btn ktm-voice-btn" aria-pressed="false" title="음성 입력 (클라우드 STT · 디바이스 기본 · 입력창 확인 후 전송)" aria-label="음성 입력 시작"><svg class="ktm-ico ktm-ico-off" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect class="ktm-ico-duo ktm-ico-mic" x="9" y="3" width="6" height="11" rx="3" fill="currentColor" fill-opacity="0.14"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="22"/></svg><svg class="ktm-ico ktm-ico-on" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" hidden><rect class="ktm-ico-duo" x="6" y="6" width="12" height="12" rx="2.5" fill="currentColor" fill-opacity="0.14"/></svg></button>
-    </span>
     <span class="ktm-compose-box">
      <button type="button" id="ktmAttachBtn" class="ktm-attach-btn" title="파일·이미지·영상 첨부 (최대 5개 · 각 100MB · 드래그앤드롭 / ⌘V 지원)" aria-label="Attach files"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-clip"><path class="ktm-ico-duo" d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48" fill="currentColor" fill-opacity="0.14"/></g></svg></button>
      <textarea id="ktmInput" rows="1" aria-label="메시지 입력" placeholder="메시지 입력… (Enter 전송 · Shift+Enter 줄바꿈)"></textarea>
@@ -26626,13 +26660,92 @@ function resolveEffectiveTargets(textVal, cfg, replyObj = ktmReplyTo) {
  if (replyPeerId) return {targets:[replyPeerId],mentioned:false,replyScoped:true};
  return {targets:cfg.sendTargets,mentioned:false,replyScoped:false};
 }
+let ktmTargetPopoverTargetIds = [];
+function ktmTargetPeerById(id) {
+ if (typeof peerOrHubBotById === 'function') return peerOrHubBotById(id);
+ return peers().find(p => p.id === id) || null;
+}
+function ktmTargetStatusInfo(id) {
+ const peer = ktmTargetPeerById(id);
+ if (!peer) return {label:t('오프라인','Offline'),tone:'offline'};
+ if (isMuted(peer)) return {label:t('일시정지','Paused'),tone:'muted'};
+ if (online(peer)) return {label:t('온라인','Online'),tone:'online'};
+ return {label:t('오프라인','Offline'),tone:'offline'};
+}
+function currentKtmTargetMoreBtn() {
+ const summary = $('ktmTargetSummary');
+ return summary && typeof summary.querySelector === 'function' ? summary.querySelector('.ktm-target-more-btn') : null;
+}
+function closeKtmTargetPopover(restoreFocus = false) {
+ const pop = $('ktmTargetPopover');
+ const btn = currentKtmTargetMoreBtn();
+ if (pop) pop.hidden = true;
+ if (btn) {
+  btn.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && typeof btn.focus === 'function') btn.focus();
+ }
+}
+function renderKtmTargetPopover(targetIds) {
+ const pop = $('ktmTargetPopover');
+ if (!pop) return;
+ pop.replaceChildren();
+ const list = el('div','ktm-target-list');
+ list.setAttribute('role','list');
+ for (const targetId of targetIds) {
+  const info = ktmTargetStatusInfo(targetId);
+  const row = el('div','ktm-target-row is-' + info.tone);
+  row.setAttribute('role','listitem');
+  const dot = el('span','ktm-target-dot');
+  dot.setAttribute('aria-hidden','true');
+  row.append(
+   dot,
+   el('span','ktm-target-name',displayName(targetId)),
+   el('span','ktm-target-status',info.label),
+  );
+  list.append(row);
+ }
+ pop.append(list);
+}
+function openKtmTargetPopover() {
+ const pop = $('ktmTargetPopover');
+ const btn = currentKtmTargetMoreBtn();
+ if (!pop || !btn || ktmTargetPopoverTargetIds.length <= 1) {
+  closeKtmTargetPopover(false);
+  return false;
+ }
+ renderKtmTargetPopover(ktmTargetPopoverTargetIds);
+ pop.hidden = false;
+ btn.setAttribute('aria-expanded', 'true');
+ return true;
+}
+function toggleKtmTargetPopover() {
+ const pop = $('ktmTargetPopover');
+ if (pop && !pop.hidden) {
+  closeKtmTargetPopover(false);
+  return false;
+ }
+ return openKtmTargetPopover();
+}
+function syncKtmTargetPopoverTargets(targetIds) {
+ ktmTargetPopoverTargetIds = Array.isArray(targetIds) ? targetIds.slice() : [];
+ if (ktmTargetPopoverTargetIds.length <= 1) {
+  closeKtmTargetPopover(false);
+  return;
+ }
+ const pop = $('ktmTargetPopover');
+ if (pop && !pop.hidden) renderKtmTargetPopover(ktmTargetPopoverTargetIds);
+ const btn = currentKtmTargetMoreBtn();
+ if (btn) btn.setAttribute('aria-expanded', pop && !pop.hidden ? 'true' : 'false');
+}
 function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
- if (!cfg || cfg.type === 'history') return;
+ if (!cfg) return;
+ if (cfg.type === 'history') { closeKtmTargetPopover(false); return; }
  const input = $('ktmInput'), res = resolveEffectiveTargets(input ? input.value : '', cfg);
- const targetNames = res.targets.map(id => displayName(id));
+ const targetIds = Array.isArray(res.targets) ? res.targets.slice() : [];
+ const targetNames = targetIds.map(id => displayName(id));
  const targetBar = $('ktmTargetSummary');
  targetBar.replaceChildren(document.createTextNode(t('받는 대상: ','To: ')));
- const objectNoteOnly = cfg.type === 'object_thread' && !res.targets.length;
+ const objectNoteOnly = cfg.type === 'object_thread' && !targetIds.length;
  if (res.mentioned) targetBar.append(el('span','ktm-mention-pill',t('@멘션 지정','@mention')));
  else if (res.replyScoped) targetBar.append(el('span','ktm-reply-pill',t('↩ 답글 대상만','↩ Reply target only')));
  if (objectNoteOnly) {
@@ -26643,8 +26756,48 @@ function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
   targetBar.append(el('strong','',isDirectMuted ? t('일시정지됨 (재개 후 전송 가능)','Paused (resume to send)') : t('없음 (온라인 봇이 없습니다)','None (no online bots)')));
  }
  else if (targetNames.length === 1) targetBar.append(el('strong','',targetNames[0]));
- else targetBar.append(el('strong','',t(targetNames.length + '명 동시 지시', targetNames.length + ' bots')),document.createTextNode(' (' + clipText(targetNames.join(', '),42) + ')'));
- $('ktmSend').disabled = !res.targets.length && !objectNoteOnly;
+ else {
+  targetBar.append(el('strong','',targetNames[0]));
+  const overflowCount = targetNames.length - 1;
+  const moreBtn = el('button','ktm-target-more-btn','+' + overflowCount);
+  moreBtn.type = 'button';
+  moreBtn.setAttribute('aria-expanded','false');
+  moreBtn.setAttribute('aria-controls','ktmTargetPopover');
+  const moreLabel = t('받는 대상 ' + targetNames.length + '명 전체 보기','Show all ' + targetNames.length + ' recipients');
+  moreBtn.setAttribute('aria-label',moreLabel);
+  moreBtn.title = moreLabel;
+  targetBar.append(moreBtn);
+ }
+ $('ktmSend').disabled = !targetIds.length && !objectNoteOnly;
+ syncKtmTargetPopoverTargets(targetIds);
+}
+if ($('ktmTargetSummary')) {
+ $('ktmTargetSummary').addEventListener('click', event => {
+  const target = event && event.target;
+  const btn = target && typeof target.closest === 'function' ? target.closest('.ktm-target-more-btn') : null;
+  if (!btn || !$('ktmTargetSummary').contains(btn)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  toggleKtmTargetPopover();
+ });
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+ document.addEventListener('click', event => {
+  const pop = $('ktmTargetPopover');
+  if (!pop || pop.hidden) return;
+  const target = event && event.target;
+  const btn = currentKtmTargetMoreBtn();
+  if (target && ((typeof pop.contains === 'function' && pop.contains(target)) || (btn && typeof btn.contains === 'function' && btn.contains(target)))) return;
+  closeKtmTargetPopover(false);
+ });
+ document.addEventListener('keydown', event => {
+  if (!event || event.key !== 'Escape') return;
+  const pop = $('ktmTargetPopover');
+  if (!pop || pop.hidden) return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeKtmTargetPopover(true);
+ }, true);
 }
 // --- Group Opinion Summary (1-click bundle & send to one chosen agent) ---
 function hideSummaryPanel() {
