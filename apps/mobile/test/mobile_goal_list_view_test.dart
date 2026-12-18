@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
@@ -14,6 +15,28 @@ import 'package:peers_bridge_mobile/screens/chat_room_screen.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
 import 'package:peers_bridge_mobile/theme/app_theme.dart';
+
+double _linearChannel(double channel) {
+  return channel <= 0.03928
+      ? channel / 12.92
+      : math.pow((channel + 0.055) / 1.055, 2.4).toDouble();
+}
+
+double _relativeLuminance(Color c) {
+  final r = _linearChannel(c.r);
+  final g = _linearChannel(c.g);
+  final b = _linearChannel(c.b);
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+double _contrastRatio(Color fg, Color bg) {
+  final blendedFg = fg.a < 1.0 ? Color.alphaBlend(fg, bg) : fg;
+  final l1 = _relativeLuminance(blendedFg);
+  final l2 = _relativeLuminance(bg);
+  final lighter = math.max(l1, l2);
+  final darker = math.min(l1, l2);
+  return (lighter + 0.05) / (darker + 0.05);
+}
 
 class _GoalHarness {
   _GoalHarness({
@@ -41,9 +64,12 @@ class _GoalHarness {
     return counts;
   }
 
-  Future<HubController> createController() async {
+  Future<HubController> createController({
+    Map<String, Object> initialPrefs = const <String, Object>{},
+  }) async {
     SharedPreferences.setMockInitialValues(<String, Object>{
       'peers_bridge.language.v1': language == AppLanguage.ko ? 'ko' : 'en',
+      ...initialPrefs,
     });
     final mock = MockClient((req) async {
       final path = req.url.path;
@@ -157,12 +183,12 @@ List<Map<String, dynamic>> _serverBackedRooms() {
     _room(
       id: 'grp:goal-shipmas',
       name: 'Merry Shipmas 2026',
-      childTaskIds: const <int>[101, 102, 103, 104, 105],
+      childTaskIds: const <int>[101, 102],
       goalSummary: <String, dynamic>{
-        'total': 5,
-        'done': 2,
-        'active': 2,
-        'review': 1,
+        'total': 2,
+        'done': 1,
+        'active': 1,
+        'review': 0,
         'latest_summary': 'Stabilize the mobile goal view',
       },
     ),
@@ -185,8 +211,14 @@ List<Map<String, dynamic>> _serverBackedTasks() {
       updatedAt: '2026-12-18T08:20:00Z',
     ),
     _task(
+      id: 106,
+      title: 'Unassigned general cleanup',
+      status: 'queued',
+      updatedAt: '2026-12-18T08:00:00Z',
+    ),
+    _task(
       id: 199,
-      title: 'Stray room-id task must not appear',
+      title: 'Stray room-id task stays general',
       status: 'in_progress',
       roomId: 'grp:goal-shipmas',
       updatedAt: '2026-12-18T08:30:00Z',
@@ -294,15 +326,19 @@ void main() {
     });
   });
 
-  group('BoardTab goal list view', () {
+  group('BoardTab unified list topic-room grouping', () {
     testWidgets(
-      'goals mode renders server goal_summary counts and two-line latest summary',
+      'strictly two mode segments and compact list groups strict SSOT children',
       (tester) async {
         final harness = _GoalHarness(
           rooms: _serverBackedRooms(),
           tasks: _serverBackedTasks(),
         );
-        final controller = await harness.createController();
+        final controller = await harness.createController(
+          initialPrefs: const <String, Object>{
+            'peers_bridge.boardView': 'list',
+          },
+        );
         addTearDown(controller.dispose);
 
         await _pumpBoard(tester, controller, theme: buildLightTheme());
@@ -310,63 +346,81 @@ void main() {
 
         expect(
           find.byKey(const ValueKey('board-mode-goals-btn')),
-          findsOneWidget,
+          findsNothing,
         );
-        await tester.tap(find.byKey(const ValueKey('board-mode-goals-btn')));
-        await tester.pumpAndSettle();
+        final tasksMode = find.byKey(const ValueKey('board-mode-tasks-btn'));
+        final scheduleMode = find.byKey(
+          const ValueKey('board-mode-schedule-btn'),
+        );
+        expect(tasksMode, findsOneWidget);
+        expect(scheduleMode, findsOneWidget);
+        expect(tester.getSize(tasksMode).height, 40);
+        expect(tester.getSize(scheduleMode).height, 40);
 
         expect(
-          find.byKey(const ValueKey('goal-room-row-grp:goal-shipmas')),
+          find.byKey(const ValueKey('board-compact-list')),
           findsOneWidget,
         );
-        expect(find.text('Merry Shipmas 2026'), findsOneWidget);
-        expect(find.text('Done 2/5'), findsOneWidget);
-        expect(find.text('Active 2'), findsOneWidget);
-        expect(find.text('Review 1'), findsOneWidget);
-        expect(find.text('Stabilize the mobile goal view'), findsOneWidget);
-
-        final summary = tester.widget<Text>(
-          find.text('Stabilize the mobile goal view'),
+        final topicGroup = find.byKey(
+          const ValueKey('board-topic-group-grp:goal-shipmas'),
         );
-        expect(summary.maxLines, 2);
-      },
-    );
-
-    testWidgets(
-      'row tap strictly expands SSOT children, never room_id inference, and opens chat in one tap',
-      (tester) async {
-        final harness = _GoalHarness(
-          rooms: _serverBackedRooms(),
-          tasks: _serverBackedTasks(),
+        final generalGroup = find.byKey(
+          const ValueKey('board-topic-group-general'),
         );
-        final controller = await harness.createController();
-        addTearDown(controller.dispose);
+        expect(topicGroup, findsOneWidget);
+        expect(generalGroup, findsOneWidget);
+        expect(find.text('📋 Merry Shipmas 2026 · 2 tasks'), findsOneWidget);
+        expect(find.text('General tasks'), findsOneWidget);
 
-        await _pumpBoard(tester, controller, theme: buildLightTheme());
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('board-mode-goals-btn')));
-        await tester.pumpAndSettle();
-
-        final row = find.byKey(
-          const ValueKey('goal-room-row-grp:goal-shipmas'),
+        expect(
+          find.descendant(
+            of: topicGroup,
+            matching: find.byKey(const ValueKey('task-compact-row-101')),
+          ),
+          findsOneWidget,
         );
-        expect(row, findsOneWidget);
-        final rowSize = tester.getSize(row);
-        expect(rowSize.height, greaterThanOrEqualTo(48));
-        expect(find.text('Paint the goal mural'), findsNothing);
-
-        await tester.tap(row);
-        await tester.pumpAndSettle();
-
-        expect(find.text('Paint the goal mural'), findsOneWidget);
-        expect(find.text('Prepare the launch checklist'), findsOneWidget);
-        expect(find.text('Stray room-id task must not appear'), findsNothing);
-        expect(find.text('+3 more'), findsOneWidget);
+        expect(
+          find.descendant(
+            of: topicGroup,
+            matching: find.byKey(const ValueKey('task-compact-row-102')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: topicGroup,
+            matching: find.byKey(const ValueKey('task-compact-row-199')),
+          ),
+          findsNothing,
+        );
+        expect(
+          find.descendant(
+            of: generalGroup,
+            matching: find.byKey(const ValueKey('task-compact-row-199')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: generalGroup,
+            matching: find.byKey(const ValueKey('task-compact-row-106')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          tester.getTopLeft(topicGroup).dy,
+          lessThan(tester.getTopLeft(generalGroup).dy),
+        );
 
         final openChat = find.byKey(
-          const ValueKey('goal-room-open-chat-grp:goal-shipmas'),
+          const ValueKey('board-topic-open-chat-grp:goal-shipmas'),
         );
         expect(openChat, findsOneWidget);
+        expect(find.text('Topic room ›'), findsOneWidget);
+        final openChatSize = tester.getSize(openChat);
+        expect(openChatSize.width, greaterThanOrEqualTo(48));
+        expect(openChatSize.height, greaterThanOrEqualTo(48));
+
         await tester.tap(openChat);
         await tester.pumpAndSettle();
 
@@ -379,87 +433,67 @@ void main() {
     );
 
     testWidgets(
-      'legacy rooms without goal_summary fall back to loaded strict children only',
+      'compact list stays flat when no sorted task belongs to a topic room',
       (tester) async {
         final harness = _GoalHarness(
           rooms: <Map<String, dynamic>>[
-            _room(
-              id: 'grp:legacy-goal',
-              name: 'Legacy Goal',
-              childTaskIds: const <int>[201, 202, 203],
-            ),
+            _room(id: 'grp:empty-topic', name: 'Empty Topic'),
+            _room(id: 'direct:bot1', name: 'AlphaBot'),
           ],
           tasks: <Map<String, dynamic>>[
             _task(
-              id: 201,
-              title: 'Finished legacy child',
-              status: 'done',
-              parentRoomId: 'grp:legacy-goal',
-              updatedAt: '2026-12-18T08:00:00Z',
+              id: 301,
+              title: 'Room id alone must not group',
+              roomId: 'grp:empty-topic',
             ),
-            _task(
-              id: 202,
-              title: 'Active legacy child',
-              status: 'in_progress',
-              latestUpdate: 'Legacy progress note',
-              updatedAt: '2026-12-18T08:30:00Z',
-            ),
-            _task(
-              id: 299,
-              title: 'Legacy stray room-id child',
-              status: 'in_progress',
-              roomId: 'grp:legacy-goal',
-              updatedAt: '2026-12-18T08:40:00Z',
-            ),
+            _task(id: 302, title: 'Unparented task'),
           ],
         );
-        final controller = await harness.createController();
+        final controller = await harness.createController(
+          initialPrefs: const <String, Object>{
+            'peers_bridge.boardView': 'list',
+          },
+        );
         addTearDown(controller.dispose);
 
         await _pumpBoard(tester, controller, theme: buildLightTheme());
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('board-mode-goals-btn')));
-        await tester.pumpAndSettle();
 
-        expect(find.text('Done 1/2'), findsOneWidget);
-        expect(find.text('Active 1'), findsOneWidget);
-        expect(find.text('Active legacy child'), findsOneWidget);
-        expect(find.text('Finished legacy child'), findsNothing);
-
-        await tester.tap(
-          find.byKey(const ValueKey('goal-room-row-grp:legacy-goal')),
+        expect(
+          find.byKey(const ValueKey('board-compact-list')),
+          findsOneWidget,
         );
-        await tester.pumpAndSettle();
-
-        expect(find.text('Finished legacy child'), findsOneWidget);
-        expect(find.text('Active legacy child'), findsNWidgets(2));
-        expect(find.text('Legacy stray room-id child'), findsNothing);
-        expect(find.text('+1 more'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('board-topic-group-grp:empty-topic')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('board-topic-group-general')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('task-compact-row-301')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('task-compact-row-302')),
+          findsOneWidget,
+        );
       },
     );
 
-    testWidgets('empty state renders when no goal rooms exist', (tester) async {
-      final harness = _GoalHarness(
-        rooms: <Map<String, dynamic>>[
-          _room(id: 'direct:bot1', name: 'AlphaBot'),
-        ],
-        tasks: <Map<String, dynamic>>[_task(id: 301, title: 'Unparented task')],
-      );
-      final controller = await harness.createController();
-      addTearDown(controller.dispose);
-
-      await _pumpBoard(tester, controller, theme: buildLightTheme());
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-mode-goals-btn')));
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const ValueKey('goals-empty-state')), findsOneWidget);
-      expect(find.text('No goal rooms yet'), findsOneWidget);
-    });
-
     testWidgets(
-      '360x640 @ 1.3x KO/EN light/dark render goal view with zero overflow',
+      '360x640 @ 1.3x KO/EN light/dark render grouped list with zero overflow',
       (tester) async {
+        expect(
+          _contrastRatio(AppColors.chatUnreadLight, AppColors.alertStripLight),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.teal, AppColors.alertStripDark),
+          greaterThanOrEqualTo(4.5),
+        );
+
         tester.view.physicalSize = const Size(360, 640);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.resetPhysicalSize);
@@ -472,6 +506,8 @@ void main() {
             'Merry Shipmas 2026 목표방 very-long-goal-room-name-without-spaces-0123456789';
         const longChildTitle =
             '목표 하위 업무 very-long-child-task-title-without-spaces-abcdefghijklm';
+        const longGeneralTitle =
+            '일반 업무 very-long-general-task-title-without-spaces-abcdefghijklm';
 
         for (final language in AppLanguage.values) {
           for (final themeMode in ThemeMode.values.where(
@@ -483,15 +519,7 @@ void main() {
                 _room(
                   id: 'grp:goal-layout',
                   name: longGoalName,
-                  childTaskIds: const <int>[401, 402, 403],
-                  goalSummary: <String, dynamic>{
-                    'total': 3,
-                    'done': 1,
-                    'active': 1,
-                    'review': 1,
-                    'latest_summary':
-                        '최신 목표 진행 상황 very-long-latest-summary-without-spaces-0123456789\nsecond line remains inside the row',
-                  },
+                  childTaskIds: const <int>[401, 402],
                 ),
               ],
               tasks: <Map<String, dynamic>>[
@@ -500,10 +528,27 @@ void main() {
                   title: longChildTitle,
                   status: 'in_progress',
                   parentRoomId: 'grp:goal-layout',
+                  updatedAt: '2026-12-18T08:30:00Z',
+                ),
+                _task(
+                  id: 402,
+                  title: 'Child id only task $longChildTitle',
+                  status: 'review',
+                  updatedAt: '2026-12-18T08:20:00Z',
+                ),
+                _task(
+                  id: 409,
+                  title: longGeneralTitle,
+                  status: 'queued',
+                  updatedAt: '2026-12-18T08:10:00Z',
                 ),
               ],
             );
-            final controller = await harness.createController();
+            final controller = await harness.createController(
+              initialPrefs: const <String, Object>{
+                'peers_bridge.boardView': 'list',
+              },
+            );
             addTearDown(controller.dispose);
 
             await tester.pumpWidget(
@@ -527,17 +572,50 @@ void main() {
               ),
             );
             await tester.pumpAndSettle();
-            await tester.tap(
+
+            final state =
+                '${language.name}/${themeMode.name} 360x640@1.3x grouped list';
+            expect(
               find.byKey(const ValueKey('board-mode-goals-btn')),
+              findsNothing,
+              reason: 'goals mode must stay absent in $state',
             );
-            await tester.pumpAndSettle();
-            await tester.tap(
-              find.byKey(const ValueKey('goal-room-row-grp:goal-layout')),
+            final topicGroup = find.byKey(
+              const ValueKey('board-topic-group-grp:goal-layout'),
+            );
+            expect(topicGroup, findsOneWidget, reason: state);
+            final openChat = find.byKey(
+              const ValueKey('board-topic-open-chat-grp:goal-layout'),
+            );
+            expect(openChat, findsOneWidget, reason: state);
+            final openChatSize = tester.getSize(openChat);
+            expect(openChatSize.width, greaterThanOrEqualTo(48), reason: state);
+            expect(
+              openChatSize.height,
+              greaterThanOrEqualTo(48),
+              reason: state,
+            );
+            expect(
+              find.text(language == AppLanguage.ko ? '주제방 ›' : 'Topic room ›'),
+              findsOneWidget,
+              reason: state,
+            );
+
+            final compactList = find.byKey(
+              const ValueKey('board-compact-list'),
+            );
+            await tester.scrollUntilVisible(
+              find.byKey(const ValueKey('board-topic-group-general')),
+              240,
+              scrollable: find
+                  .descendant(
+                    of: compactList,
+                    matching: find.byType(Scrollable),
+                  )
+                  .first,
             );
             await tester.pumpAndSettle();
 
-            final state =
-                '${language.name}/${themeMode.name} 360x640@1.3x goal view';
             expect(
               trap.errors,
               isEmpty,
