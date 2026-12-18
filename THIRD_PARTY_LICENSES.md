@@ -202,3 +202,11 @@ The above copyright notice and this permission notice shall be included in all c
 
 THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ```
+
+---
+
+## microsoft/FreeHand — MIT License (design reference)
+
+- Upstream: https://github.com/microsoft/FreeHand
+- Used for: FreeHand-inspired transient runtime-turn meter design in `services/hubbot-rust/crates/hubbot-rig/src/engine.rs` and its one-line prompt explanation in `guidelines.rs`. No upstream source files are vendored.
+- License: MIT License, Copyright (c) Microsoft Corporation. Full text: https://github.com/microsoft/FreeHand/blob/main/LICENSE
