@@ -1519,11 +1519,52 @@ function initCeoInbox() {
  scheduleCeoInboxRefresh(0);
 }
 initCeoInbox();
+function computeVisibleSidebarUnreadCount(details = null) {
+ const roomIdx = buildRoomIndex(messengerMessagePool());
+ const visibleRoomIds = new Set(['all']);
+ if (typeof hubBotSnapshot === 'function' && hubBotSnapshot()) visibleRoomIds.add('direct:hubbot');
+ for (const room of customRooms) {
+  const rid = text(room && room.id).trim();
+  if (!rid) continue;
+  if (isTaskRoomId(rid) || !isGroupRoomArchived(rid)) visibleRoomIds.add(rid);
+ }
+ for (const bot of botPeers()) {
+  const botId = text(bot && bot.id).trim();
+  if (botId) visibleRoomIds.add('direct:' + botId);
+ }
+ for (const rid of roomIdx.map.values()) {
+  if (text(rid).startsWith('peer:')) visibleRoomIds.add(rid);
+ }
+ const unreadCount = unreadForMe(roomIdx.sorted, m => visibleRoomIds.has(roomIdx.map.get(m))).length;
+ const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending');
+ const pendingApprovalsByRoom = new Map();
+ for (const ap of pendingApprovals) {
+  const srcRoom = text(ap.source_room_id).trim();
+  const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '').trim();
+  if (srcRoom) pendingApprovalsByRoom.set(srcRoom, (pendingApprovalsByRoom.get(srcRoom) || 0) + 1);
+  if (reqId) {
+   const directId = 'direct:' + reqId;
+   if (directId !== srcRoom) pendingApprovalsByRoom.set(directId, (pendingApprovalsByRoom.get(directId) || 0) + 1);
+  }
+ }
+ const visibleApprovalRoomIds = new Set(visibleRoomIds);
+ if (visibleRoomIds.has('direct:hubbot')) visibleApprovalRoomIds.add('hubbot');
+ let pendingApprovalCount = 0;
+ for (const [rid, cnt] of pendingApprovalsByRoom) {
+  if (visibleApprovalRoomIds.has(rid)) pendingApprovalCount += cnt;
+ }
+ if (details && typeof details === 'object') {
+  details.unreadCount = unreadCount;
+  details.pendingApprovals = pendingApprovalCount;
+ }
+ return unreadCount + pendingApprovalCount;
+}
 function updateUnreadBadge() {
  const badge = $('messengerUnread');
- const unreadCount = unreadForMe(displayed ? displayed.recent_messages : []).length;
- const pendingApprovals = (displayed && Array.isArray(displayed.approvals) ? displayed.approvals : []).filter(a => a && a.status === 'pending').length;
- const count = unreadCount + pendingApprovals;
+ const visibleBadgeDetails = {};
+ const count = computeVisibleSidebarUnreadCount(visibleBadgeDetails);
+ const unreadCount = visibleBadgeDetails.unreadCount || 0;
+ const pendingApprovals = visibleBadgeDetails.pendingApprovals || 0;
  if (badge) {
   badge.hidden = count === 0;
   badge.textContent = count > 99 ? '99+' : String(count);
