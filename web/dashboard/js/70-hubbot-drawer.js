@@ -852,10 +852,9 @@ function applyHubBotHeaderVisibility(hb) {
  const btn = $('ktmHubBotSettingsBtn');
  if (!btn) return;
  btn.hidden = !hb;
- const title = hb ? t('허브봇 AI 두뇌 · 구독 인증 · API 키 설정','HubBot AI brain · subscription & API key settings') : t('허브봇 AI 두뇌 설정','HubBot AI brain settings');
- btn.setAttribute('aria-label', title);
- btn.title = title;
- setKubBtnLabel(btn, t('AI 두뇌 설정','AI Brain Settings'));
+ const label = t('AI 두뇌 설정', 'AI Brain Settings');
+ btn.setAttribute('aria-label', label);
+ btn.title = label;
 }
 function hubBotPeer(hb) {
  if (!hb) return null;

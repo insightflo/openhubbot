@@ -11,7 +11,11 @@ recognizable; the named room list is the canonical navigation):
 
 from __future__ import annotations
 
+import json
 import re
+import shutil
+import subprocess
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -64,6 +68,37 @@ def _extract_hybrid_css(html: str) -> str:
     start = html.index(HYBRID_CSS_MARKER)
     end = html.index("</style>", start)
     return html[start:end]
+
+
+def _extract_function(source: str, name: str) -> str:
+    match = re.search(r"(?:^|\n)((?:async\s+)?function\s+" + re.escape(name) + r"\s*\()", source)
+    if not match:
+        raise AssertionError(f"function {name} not found")
+    start = match.start(1)
+    brace = source.index("{", match.end(1) - 1)
+    depth = 0
+    for index in range(brace, len(source)):
+        char = source[index]
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start : index + 1]
+    raise AssertionError(f"unbalanced braces for {name}")
+
+
+def _run_node_json(js_body: str) -> dict:
+    node = shutil.which("node")
+    if node is None:
+        raise unittest.SkipTest("node is required for toolbar customizer behavior tests")
+    with tempfile.NamedTemporaryFile("w", suffix=".js", encoding="utf-8", delete=True) as fh:
+        fh.write(js_body)
+        fh.flush()
+        proc = subprocess.run([node, fh.name], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"Node execution failed (rc={proc.returncode}):\n{proc.stderr}")
+    return json.loads(proc.stdout)
 
 
 class HybridBotUiStaticTests(unittest.TestCase):
@@ -239,6 +274,117 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertIn("peers_bridge.ktmVisibleTools", self.html)
         self.assertIn("ktmApplyToolbarVisibility()", self.html)
         self.assertIn("data-tool-hidden", self.html)
+
+    def test_toolbar_visibility_room_availability_contract(self) -> None:
+        apply_fn = _extract_function(self.html, "ktmApplyToolbarVisibility")
+        # User preference is orthogonal to room availability: the customizer may
+        # only flip data-tool-hidden and must never write the native hidden flag.
+        self.assertNotRegex(apply_fn, r"\.hidden\s*=")
+        self.assertIn("setAttribute('data-tool-hidden', 'true')", apply_fn)
+        self.assertIn("removeAttribute('data-tool-hidden')", apply_fn)
+
+        render_fn = _extract_function(self.html, "renderKtmToolbarEditList")
+        self.assertIn("const btn = $(it.id);", render_fn)
+        self.assertIn("if (!btn || btn.hidden) continue;", render_fn)
+        self.assertIn("btn.scrollIntoView({ behavior: 'smooth', inline: 'nearest', block: 'nearest' });", render_fn)
+
+        sync_fn = _extract_function(self.html, "syncMessengerHeaderActions")
+        apply_pos = sync_fn.index("ktmApplyToolbarVisibility();")
+        pop_pos = sync_fn.index("$('ktmToolbarEditPopover')")
+        render_pos = sync_fn.index("renderKtmToolbarEditList();")
+        self.assertLess(apply_pos, pop_pos)
+        self.assertLess(pop_pos, render_pos)
+
+    def test_toolbar_editor_behavior_filters_room_hidden_and_reenables_user_hidden(self) -> None:
+        start = self.html.index("const KTM_TOOLBAR_ITEMS = [")
+        end = self.html.index("function closeKtmToolbarEditPopover", start)
+        feature = self.html[start:end]
+        harness = r'''
+const vm = require('node:vm');
+const source = __SOURCE__;
+class FakeNode {
+ constructor(tag) {
+  this.tagName = String(tag || '').toUpperCase();
+  this.children = [];
+  this.attributes = {};
+  this.listeners = {};
+  this.hidden = false;
+  this.checked = false;
+  this.scrolls = [];
+  this.textContent = '';
+  this.className = '';
+  this.type = '';
+ }
+ append(...nodes) { this.children.push(...nodes); }
+ replaceChildren(...nodes) { this.children = [...nodes]; }
+ setAttribute(name, value) { this.attributes[name] = String(value); }
+ removeAttribute(name) { delete this.attributes[name]; }
+ getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
+ addEventListener(name, fn) { this.listeners[name] = fn; }
+ scrollIntoView(opts) { this.scrolls.push(opts || {}); }
+}
+const nodes = new Map();
+nodes.set('ktmToolbarEditList', new FakeNode('div'));
+const context = {
+ console, FakeNode, nodes, JSON,
+ localStorage: { getItem: () => null, setItem: () => {} },
+ $: id => nodes.get(id) || null,
+ t: (ko, en) => ko,
+ el: (tag, cls, content) => {
+  const node = new FakeNode(tag);
+  node.className = cls || '';
+  if (content != null) node.textContent = String(content);
+  return node;
+ },
+ createKubaiIcon: () => new FakeNode('svg'),
+};
+vm.runInNewContext(source + `
+for (const it of KTM_TOOLBAR_ITEMS) {
+ if (it.id !== 'ktmCallBtn') nodes.set(it.id, new FakeNode('button'));
+}
+nodes.get('ktmNotifyBtn').hidden = true;
+const availabilityBefore = {};
+for (const [id, btn] of nodes) availabilityBefore[id] = btn.hidden;
+ktmApplyToolbarVisibility();
+const availabilityAfter = {};
+for (const [id, btn] of nodes) availabilityAfter[id] = btn.hidden;
+const availabilityUnchanged = Object.keys(availabilityBefore).every(id => availabilityBefore[id] === availabilityAfter[id]);
+const muteDataHiddenBefore = nodes.get('ktmMuteBtn').getAttribute('data-tool-hidden');
+renderKtmToolbarEditList();
+const list = nodes.get('ktmToolbarEditList');
+const idByEnglishLabel = Object.fromEntries(KTM_TOOLBAR_ITEMS.map(it => [it.labelEn, it.id]));
+const rowIds = list.children.map(row => idByEnglishLabel[row.children[3].textContent]);
+const muteRow = list.children[rowIds.indexOf('ktmMuteBtn')];
+const muteCheckbox = muteRow.children[0];
+muteCheckbox.checked = true;
+muteCheckbox.listeners.change();
+console.log(JSON.stringify({
+ availabilityUnchanged,
+ muteDataHiddenBefore,
+ muteDataHiddenAfter: nodes.get('ktmMuteBtn').getAttribute('data-tool-hidden'),
+ muteHiddenAfter: nodes.get('ktmMuteBtn').hidden,
+ notifyHiddenAfter: nodes.get('ktmNotifyBtn').hidden,
+ rowIds,
+ scrolls: nodes.get('ktmMuteBtn').scrolls,
+ visibleMute: ktmVisibleTools.ktmMuteBtn,
+}));
+`, context);
+'''
+        harness = harness.replace('__SOURCE__', json.dumps(feature))
+        result = _run_node_json(harness)
+        self.assertTrue(result["availabilityUnchanged"], "ktmApplyToolbarVisibility must not mutate btn.hidden")
+        self.assertNotIn("ktmNotifyBtn", result["rowIds"], "room-hidden tools must be omitted")
+        self.assertNotIn("ktmCallBtn", result["rowIds"], "missing toolbar buttons must be omitted")
+        self.assertIn("ktmMuteBtn", result["rowIds"], "available but user-hidden tools stay listed")
+        self.assertEqual(result["muteDataHiddenBefore"], "true")
+        self.assertIsNone(result["muteDataHiddenAfter"])
+        self.assertFalse(result["muteHiddenAfter"])
+        self.assertTrue(result["notifyHiddenAfter"])
+        self.assertTrue(result["visibleMute"])
+        self.assertEqual(
+            result["scrolls"],
+            [{"behavior": "smooth", "inline": "nearest", "block": "nearest"}],
+        )
 
     def test_toolbar_scrollbar_hidden_css(self) -> None:
         css = self.hybrid_css
