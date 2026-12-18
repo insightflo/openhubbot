@@ -39,13 +39,13 @@ use crate::llm::{
 use crate::redact::SecretRedactor;
 use crate::skills::render_active_skills_section;
 use crate::tools::{
-    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ToolSpec,
-    action_live_preflight_error, action_preview_lines_with_context, action_summary_with_context,
-    action_trace_enrichment, denial_message, evaluate_action, execute_broker_action_with_jobs,
-    format_iso_in_user_tz, hubbot_chat_tool_definitions, hubbot_tool_definitions,
-    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_internal_agent_peer,
-    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
-    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ProgressNotificationContext,
+    ToolSpec, action_live_preflight_error, action_preview_lines_with_context,
+    action_summary_with_context, action_trace_enrichment, denial_message, evaluate_action,
+    execute_broker_action_with_jobs, format_iso_in_user_tz, hubbot_chat_tool_definitions,
+    hubbot_tool_definitions, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
+    resolve_internal_agent_peer, resolve_peer, resolve_requester_display_label,
+    resolve_room_display_label, routine_base_tool_names, routine_outreach_opt_in_tool_names,
     routine_tool_allowed as registry_routine_tool_allowed, tool_spec,
 };
 use chrono::{DateTime, Utc};
@@ -5417,6 +5417,7 @@ impl HubBotEngine {
                         &context,
                         "hubbot",
                         None,
+                        None,
                     )
                     .await;
                     let routine_user_tz = context
@@ -5737,10 +5738,21 @@ impl HubBotEngine {
                 .requested_by(request.sender_id.clone());
             let token = CancellationToken::new();
             let entered_work_phase = Arc::new(AtomicBool::new(false));
+            let turn_progress_notified = Arc::new(AtomicBool::new(false));
+            let progress_context = ProgressNotificationContext::new(
+                request
+                    .scope_room_id
+                    .clone()
+                    .unwrap_or_else(|| HUBBOT_ROOM_ID.to_owned()),
+                None,
+                Some(self.pool.clone()),
+                Arc::clone(&turn_progress_notified),
+            );
             let engine = self.clone();
             let worker_request = request.clone();
             let worker_token = token.clone();
             let worker_entered = Arc::clone(&entered_work_phase);
+            let worker_progress_context = progress_context.clone();
             let usage = new_shared_usage_accumulator();
             let worker_usage = usage.clone();
             let trace = new_trace_recorder();
@@ -5755,6 +5767,7 @@ impl HubBotEngine {
                         worker_entered,
                         worker_usage.clone(),
                         worker_trace.clone(),
+                        worker_progress_context,
                     )
                     .await;
                 let receipt =
@@ -5765,6 +5778,7 @@ impl HubBotEngine {
             });
             match self.pool.register_detached(input, token.clone(), handle) {
                 Ok(job) => {
+                    progress_context.set_job_id(job.id);
                     let ack = format!(
                         "확인했어요 — 별도 작업 세션(#{job_id}: {title})에서 바로 처리할게요. \
                          진행되는 동안 여기서 다른 대화 편하게 이어가셔도 됩니다.",
@@ -5810,6 +5824,16 @@ impl HubBotEngine {
         let token = CancellationToken::new();
         let entered_work_phase = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
+        let turn_progress_notified = Arc::new(AtomicBool::new(false));
+        let progress_context = ProgressNotificationContext::new(
+            request
+                .scope_room_id
+                .clone()
+                .unwrap_or_else(|| HUBBOT_ROOM_ID.to_owned()),
+            None,
+            Some(self.pool.clone()),
+            Arc::clone(&turn_progress_notified),
+        );
         let (result_tx, mut result_rx) = oneshot::channel::<TurnExecutionResult>();
 
         let engine = self.clone();
@@ -5817,6 +5841,7 @@ impl HubBotEngine {
         let worker_token = token.clone();
         let worker_entered = Arc::clone(&entered_work_phase);
         let worker_completed = Arc::clone(&completed);
+        let worker_progress_context = progress_context.clone();
         let usage = new_shared_usage_accumulator();
         let worker_usage = usage.clone();
         let trace = new_trace_recorder();
@@ -5832,6 +5857,7 @@ impl HubBotEngine {
                     worker_entered,
                     worker_usage.clone(),
                     worker_trace.clone(),
+                    worker_progress_context,
                 )
                 .await;
             worker_completed.store(true, Ordering::SeqCst);
@@ -5869,6 +5895,7 @@ impl HubBotEngine {
                     // turn. Adopt it into the durable pool so it runs to
                     // completion and its final (voice-sanitized) answer is
                     // posted automatically when it finishes.
+                    let progress_notified = turn_progress_notified.load(Ordering::Relaxed);
                     let handle = lock_mutex(&handle_slot).take();
                     let job_id = handle.and_then(|handle| {
                         let title =
@@ -5878,6 +5905,7 @@ impl HubBotEngine {
                             .requested_by(request.sender_id.clone());
                         match self.pool.register_detached(input, detach_token, handle) {
                             Ok(job) => {
+                                progress_context.set_job_id(job.id);
                                 tracing::info!(
                                     job_id = job.id,
                                     turn_id,
@@ -5913,6 +5941,8 @@ impl HubBotEngine {
                     }
                     let text = if request.voice_call {
                         sanitize_voice_reply(VOICE_DETACHED_GUIDANCE)
+                    } else if progress_notified {
+                        String::new()
                     } else {
                         TEXT_DETACHED_GUIDANCE.replace(
                             "{job_id}",
@@ -6082,6 +6112,7 @@ impl HubBotEngine {
         entered_work_phase: Arc<AtomicBool>,
         usage: SharedUsageAccumulator,
         trace: SharedTraceRecorder,
+        progress_context: ProgressNotificationContext,
     ) -> TurnExecutionResult {
         // The soft progress-detach threshold is raced in handle_turn; the
         // turn itself is never aborted on a timer. Voice sanitization stays
@@ -6093,6 +6124,7 @@ impl HubBotEngine {
             entered_work_phase,
             usage,
             trace,
+            progress_context,
         )
         .await
         .map(|mut output| {
@@ -6121,29 +6153,31 @@ impl HubBotEngine {
         entered_work_phase: Arc<AtomicBool>,
         usage: SharedUsageAccumulator,
         trace: SharedTraceRecorder,
+        progress_context: ProgressNotificationContext,
     ) -> TurnExecutionResult {
         if cancellation.is_cancelled() {
             return Err(TurnExecutionError::Cancelled);
         }
 
-        if is_cancel_text(&request.text) {
-            let cancelled = self.cancel_pending_batch(&request.sender_id);
+        if is_cancel_text(&request.text)
+            && let Some(cancelled) = self.cancel_pending_batch(&request.sender_id)
+        {
             return Ok(TurnExecutionOutput {
                 text: cancelled,
                 ..TurnExecutionOutput::default()
             });
         }
-        if is_confirm_text(&request.text) {
-            if let Some(output) = self
-                .confirm_pending_batch(&request, cancellation.clone(), entered_work_phase, &trace)
+        if is_confirm_text(&request.text)
+            && let Some(output) = self
+                .confirm_pending_batch(
+                    &request,
+                    cancellation.clone(),
+                    Arc::clone(&entered_work_phase),
+                    &trace,
+                )
                 .await?
-            {
-                return Ok(output);
-            }
-            return Ok(TurnExecutionOutput {
-                text: "현재 확인 대기 중인 작업이 없습니다.".to_owned(),
-                ..TurnExecutionOutput::default()
-            });
+        {
+            return Ok(output);
         }
 
         let mut context = self.load_context(&request).await;
@@ -6164,6 +6198,7 @@ impl HubBotEngine {
             false,
             usage,
             trace,
+            progress_context,
         )
         .await
     }
@@ -6308,6 +6343,7 @@ impl HubBotEngine {
         is_unattended_routine: bool,
         usage: SharedUsageAccumulator,
         trace: SharedTraceRecorder,
+        progress_context: ProgressNotificationContext,
     ) -> TurnExecutionResult {
         let mut peers = parse_peer_infos(&context.peers);
         let llm = self
@@ -7103,6 +7139,7 @@ impl HubBotEngine {
                             context,
                             &request.sender_id,
                             Some(&handler),
+                            Some(progress_context.clone()),
                         )
                         .await;
                         if let HubBotAction::StartBackgroundJob { .. } = action {
@@ -7243,6 +7280,7 @@ impl HubBotEngine {
                             &ctx_snapshot,
                             &actor_id,
                             Some(&handler),
+                            None,
                         )
                         .await;
                         (order, group_calls, action, read_key, result)
@@ -7868,15 +7906,10 @@ impl HubBotEngine {
         }
     }
 
-    fn cancel_pending_batch(&self, sender_id: &str) -> String {
-        if lock_mutex(&self.pending_batches)
+    fn cancel_pending_batch(&self, sender_id: &str) -> Option<String> {
+        lock_mutex(&self.pending_batches)
             .remove(sender_id)
-            .is_some()
-        {
-            "❌ 취소했습니다. 준비된 작업은 실행되지 않았습니다.".to_owned()
-        } else {
-            "취소할 확인 대기 작업이 없습니다.".to_owned()
-        }
+            .map(|_| "❌ 취소했습니다. 준비된 작업은 실행되지 않았습니다.".to_owned())
     }
 
     async fn confirm_pending_batch(
@@ -7951,6 +7984,7 @@ impl HubBotEngine {
                         &context,
                         &batch.sender_id,
                         Some(&handler),
+                        None,
                     )
                     .await;
                     if let HubBotAction::StartBackgroundJob { .. } = action {
@@ -8404,6 +8438,12 @@ async fn run_background_job_inner(
             "mandatory background checkpoint text exceeds scope budget; optional context dropped"
         );
     }
+    let progress_context = ProgressNotificationContext::new(
+        job.source_room_id.as_deref().unwrap_or(HUBBOT_ROOM_ID),
+        Some(job.id),
+        Some(runtime.pool.clone()),
+        Arc::new(AtomicBool::new(false)),
+    );
     let mut base_messages = prompt_assembly.messages;
     let mut base_messages_len = base_messages.len();
     let mut messages = base_messages.clone();
@@ -8906,6 +8946,7 @@ async fn run_background_job_inner(
                     &context,
                     job.requested_by.as_deref().unwrap_or("hubbot"),
                     Some(&handler),
+                    Some(progress_context.clone()),
                 )
                 .await;
                 if result.ok {

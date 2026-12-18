@@ -1,17 +1,20 @@
 use super::hubbot_chat_tool_definitions;
 use super::hubbot_core_tool_definitions;
 use super::{
-    HubBotAction, PeerInfo, action_live_preflight_error, action_preflight_error,
-    action_preview_lines, action_preview_lines_with_context, action_summary,
-    action_summary_with_context, approval_preflight_error, classify_target_peer, coalesce_actions,
-    denial_message, evaluate_action, execute_broker_action, parse_peer_infos, parse_tool_call,
+    HubBotAction, PeerInfo, ProgressNotificationContext, action_live_preflight_error,
+    action_preflight_error, action_preview_lines, action_preview_lines_with_context,
+    action_summary, action_summary_with_context, approval_preflight_error, classify_target_peer,
+    coalesce_actions, denial_message, evaluate_action, execute_broker_action,
+    execute_broker_action_with_jobs, parse_peer_infos, parse_tool_call, routine_tool_allowed,
+    tool_spec,
 };
 use super::{
     TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
-    routine_outreach_opt_in_tool_names, routine_tool_allowed,
+    routine_outreach_opt_in_tool_names,
 };
 use crate::broker_client::{BrokerClient, BrokerContext};
 use crate::hubbot_tool_definitions;
+use crate::jobs::{HubBotJobInput, WorkSessionPool};
 use crate::test_support::{MockHttpServer, RecordedRequest};
 use chrono::Utc;
 use hubbot_policy_core::{
@@ -24,8 +27,37 @@ use hubbot_policy_core::{
 };
 use serde_json::{Value, json};
 use std::collections::HashSet as StdHashSet;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const TOKEN: &str = "tools-test-secret-token";
+
+struct TestProgressDb {
+    path: std::path::PathBuf,
+}
+
+impl TestProgressDb {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(1);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let unique = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "hubbot-tools-progress-test-{}-{nanos}-{unique}.db",
+            std::process::id()
+        ));
+        Self { path }
+    }
+}
+
+impl Drop for TestProgressDb {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
 
 fn peer_rows() -> Vec<Value> {
     vec![
@@ -4025,11 +4057,200 @@ async fn diagnose_stuck_task_marks_online_idle_assignee_with_fresh_reply_on_trac
 }
 
 #[test]
-fn tool_registry_covers_exactly_54_unique_tools_matching_definitions() {
+fn notify_user_progress_is_core_non_inspection_and_allowed_without_outreach_opt_in() {
+    let spec = tool_spec("notify_user_progress").expect("notify_user_progress spec");
+    assert_eq!(spec.surface, ToolSurface::Core);
+    assert_eq!(spec.action_kind, ACTION_READ);
+    assert!(
+        !spec.is_read_only_inspection,
+        "user progress posts are external user-visible effects, not read-only inspection"
+    );
+    assert!(!spec.routine_base_allowed);
+    assert!(!spec.routine_outreach_opt_in);
+    assert!(!spec.counts_as_outreach);
+    assert!(!routine_tool_allowed("notify_user_progress", true));
+
+    let action = HubBotAction::NotifyUserProgress {
+        message: "다른 근거를 확인한 뒤 이어서 정리하고 있어요.".to_owned(),
+    };
+    assert_eq!(action.tool_name(), "notify_user_progress");
+    assert_eq!(action.action_kind(), ACTION_READ);
+    assert_eq!(
+        DECISION_ALLOW,
+        evaluate_action(&action, &peers(), false, false, true, false),
+        "user progress must remain allowed in unattended/background execution without safe-outreach opt-in"
+    );
+}
+
+#[tokio::test]
+async fn notify_user_progress_posts_to_room_updates_job_and_sets_flag() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hubbot/internal/post");
+        (200, json!({"ok": true, "message_id": 901}))
+    })
+    .await;
+    let db = TestProgressDb::new();
+    let pool = WorkSessionPool::new(&db.path, 1, |_| {}).expect("pool");
+    let job = pool
+        .begin_sync_routine_job(HubBotJobInput::background(
+            "진행 업데이트 테스트",
+            "진행 상황을 남겨라",
+        ))
+        .expect("job");
+    let flag = Arc::new(AtomicBool::new(false));
+    let progress = ProgressNotificationContext::new(
+        "grp:ops",
+        Some(job.id),
+        Some(pool.clone()),
+        Arc::clone(&flag),
+    );
+    let action = HubBotAction::NotifyUserProgress {
+        message: "  헌터의 회신을 기다리는 동안 다른 근거를 확인하고 있어요.  ".to_owned(),
+    };
+
+    let result = execute_broker_action_with_jobs(
+        &action,
+        &client,
+        &context(),
+        "human",
+        None,
+        Some(progress),
+    )
+    .await;
+
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["posted"], json!(true));
+    assert!(flag.load(Ordering::Relaxed));
+    let updated = pool.get_job(job.id).expect("job lookup").expect("job");
+    assert_eq!(
+        updated.progress_detail.as_deref(),
+        Some("헌터의 회신을 기다리는 동안 다른 근거를 확인하고 있어요.")
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("post body");
+    assert_eq!(body["room_id"], json!("grp:ops"));
+    assert_eq!(
+        body["text"],
+        json!("헌터의 회신을 기다리는 동안 다른 근거를 확인하고 있어요.")
+    );
+}
+
+#[tokio::test]
+async fn notify_user_progress_caps_length_dedupes_repeats_and_cools_down() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "message_id": 902}))).await;
+    let flag = Arc::new(AtomicBool::new(false));
+    let progress = ProgressNotificationContext::new("direct:hubbot", None, None, Arc::clone(&flag));
+    let long_message = format!("{}끝", "가".repeat(520));
+    let long_action = HubBotAction::NotifyUserProgress {
+        message: long_message.clone(),
+    };
+
+    let first = execute_broker_action_with_jobs(
+        &long_action,
+        &client,
+        &context(),
+        "human",
+        None,
+        Some(progress.clone()),
+    )
+    .await;
+    assert!(first.ok, "{}", first.message);
+    assert_eq!(first.data["posted"], json!(true));
+    assert_eq!(
+        request_count(&server, "POST", "/api/hubbot/internal/post"),
+        1
+    );
+    let first_body: Value = serde_json::from_str(&server.requests()[0].body).expect("post body");
+    assert_eq!(
+        first_body["text"].as_str().expect("text").chars().count(),
+        500
+    );
+    assert_eq!(
+        first_body["text"].as_str().expect("text"),
+        "가".repeat(500),
+        "the cap must preserve the LLM text exactly without template ellipsis or whitespace rewriting"
+    );
+
+    let duplicate = execute_broker_action_with_jobs(
+        &HubBotAction::NotifyUserProgress {
+            message: first_body["text"].as_str().expect("text").to_owned(),
+        },
+        &client,
+        &context(),
+        "human",
+        None,
+        Some(progress.clone()),
+    )
+    .await;
+    assert!(duplicate.ok, "{}", duplicate.message);
+    assert_eq!(duplicate.data["posted"], json!(false));
+    assert_eq!(duplicate.data["reason"], json!("dedup"));
+    assert_eq!(
+        request_count(&server, "POST", "/api/hubbot/internal/post"),
+        1
+    );
+
+    let cooled_down = execute_broker_action_with_jobs(
+        &HubBotAction::NotifyUserProgress {
+            message: "다른 진행 상황입니다.".to_owned(),
+        },
+        &client,
+        &context(),
+        "human",
+        None,
+        Some(progress),
+    )
+    .await;
+    assert!(cooled_down.ok, "{}", cooled_down.message);
+    assert_eq!(cooled_down.data["posted"], json!(false));
+    assert_eq!(cooled_down.data["reason"], json!("cooldown"));
+    assert_eq!(
+        request_count(&server, "POST", "/api/hubbot/internal/post"),
+        1
+    );
+    assert!(
+        flag.load(Ordering::Relaxed),
+        "the first successful post is what marks natural progress as notified"
+    );
+}
+
+#[tokio::test]
+async fn notify_user_progress_rejects_empty_messages_without_posting() {
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "message_id": 903}))).await;
+    let progress = ProgressNotificationContext::new(
+        "direct:hubbot",
+        None,
+        None,
+        Arc::new(AtomicBool::new(false)),
+    );
+    let result = execute_broker_action_with_jobs(
+        &HubBotAction::NotifyUserProgress {
+            message: "   ".to_owned(),
+        },
+        &client,
+        &context(),
+        "human",
+        None,
+        Some(progress),
+    )
+    .await;
+    assert!(!result.ok);
+    assert_eq!(
+        request_count(&server, "POST", "/api/hubbot/internal/post"),
+        0
+    );
+}
+
+#[test]
+fn tool_registry_covers_exactly_55_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        54,
-        "TOOL_REGISTRY must cover exactly 54 tools"
+        55,
+        "TOOL_REGISTRY must cover exactly 55 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -4043,8 +4264,8 @@ fn tool_registry_covers_exactly_54_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        54,
-        "tool definitions must expose 54 tools"
+        55,
+        "tool definitions must expose 55 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -4083,7 +4304,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 29, "ACTION_READ must cover exactly 29");
+    assert_eq!(count(ACTION_READ), 30, "ACTION_READ must cover exactly 30");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
@@ -4538,12 +4759,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_27_core_and_54_extended_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_28_core_and_55_extended_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        27,
-        "hubbot_core_tool_definitions must expose exactly 27 Core tools"
+        28,
+        "hubbot_core_tool_definitions must expose exactly 28 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -4574,6 +4795,7 @@ fn core_and_chat_tool_definitions_expose_exact_27_core_and_54_extended_surfaces(
         "diagnose_stuck_task",
         "read_spill",
         "todo_write",
+        "notify_user_progress",
         // Outreach/Approval (4)
         "ask_bot_status",
         "send_message_to_bot",
@@ -4595,7 +4817,7 @@ fn core_and_chat_tool_definitions_expose_exact_27_core_and_54_extended_surfaces(
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 27);
+    assert_eq!(chat_default.len(), 28);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -4612,7 +4834,7 @@ fn core_and_chat_tool_definitions_expose_exact_27_core_and_54_extended_surfaces(
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 54);
+    assert_eq!(chat_extended.len(), 55);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
