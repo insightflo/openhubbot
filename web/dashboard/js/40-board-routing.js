@@ -927,6 +927,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   return;
  }
 
+ const statusPillLabels = { queued: ['대기', 'Queued'], in_progress: ['진행', 'Active'], review: ['검토', 'Review'], done: ['완료', 'Done'] };
  for (const tk of sorted) {
   const isSel = selectedTaskIds.has(tk.id);
   const tr = document.createElement('tr');
@@ -934,7 +935,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   if (isSel) tr.classList.add('is-selected');
   tr.addEventListener('click', ev => {
    if (ev.target.closest('input, select, button, label, a')) return;
-   openTaskInspector(tk.id, tr);
+   if (typeof openTaskInspector === 'function') openTaskInspector(tk.id, tr);
   });
 
   const tdCb = document.createElement('td');
@@ -953,7 +954,21 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
 
   const tdTitle = document.createElement('td');
   const titleWrap = el('div', 'board-list-title');
-  titleWrap.append(el('span', 'board-list-id', '#' + tk.id), el('span', '', text(tk.title)));
+  titleWrap.append(el('span', 'board-list-id', '#' + tk.id), el('span', 'board-list-title-text', text(tk.title)));
+  let metaText = text(tk.theme || '').trim();
+  if (!metaText && typeof getTaskScheduleIndexState === 'function') {
+   const schedIdx = getTaskScheduleIndexState();
+   const linked = schedIdx && schedIdx.byTaskId instanceof Map ? schedIdx.byTaskId.get(Number(tk.id)) : null;
+   metaText = text((Array.isArray(linked) && linked[0] && linked[0].theme) || '').trim();
+  }
+  if (!metaText && tk.room_id) {
+   let roomMeta = null;
+   if (typeof roomConfig === 'function') {
+    try { roomMeta = roomConfig(tk.room_id); } catch {}
+   }
+   metaText = text((roomMeta && roomMeta.name) || tk.room_id).trim();
+  }
+  titleWrap.append(el('span', 'board-list-meta', metaText || t('개별 업무', 'Standalone task')));
   tdTitle.append(titleWrap);
   if (typeof createTaskScheduleChipButton === 'function') {
    const schedChip = createTaskScheduleChipButton(tk);
@@ -961,22 +976,24 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   }
 
   const tdStatus = document.createElement('td');
-  const sel = document.createElement('select');
-  sel.className = 'board-list-status-sel';
-  sel.setAttribute('aria-label', t('업무 #' + tk.id + ' 상태 변경', 'Change status for task #' + tk.id));
+  const statusPills = el('div', 'board-list-status-pills');
+  statusPills.setAttribute('role', 'group');
+  statusPills.setAttribute('aria-label', t('업무 #' + tk.id + ' 상태 변경', 'Change status for task #' + tk.id));
   for (const st of BOARD_STATUSES) {
-   const opt = document.createElement('option');
-   opt.value = st.id;
-   opt.textContent = st.icon + ' ' + t(st.ko, st.en);
-   if (tk.status === st.id) opt.selected = true;
-   sel.append(opt);
+   const isCurrent = tk.status === st.id;
+   const pair = statusPillLabels[st.id] || [st.ko, st.en];
+   const pill = el('button', 'bl-st-pill bl-st-' + st.id + (isCurrent ? ' is-active' : ''), t(pair[0], pair[1]));
+   pill.type = 'button';
+   pill.dataset.status = st.id;
+   pill.setAttribute('aria-pressed', String(isCurrent));
+   pill.setAttribute('aria-label', t('업무 #' + tk.id + ' 상태를 ' + pair[0] + '(으)로 변경', 'Set task #' + tk.id + ' status to ' + pair[1]));
+   pill.addEventListener('click', ev => {
+    ev.stopPropagation();
+    if (typeof moveTaskStatus === 'function') void moveTaskStatus(tk.id, st.id);
+   });
+   statusPills.append(pill);
   }
-  sel.addEventListener('click', ev => ev.stopPropagation());
-  sel.addEventListener('change', ev => {
-   ev.stopPropagation();
-   void moveTaskStatus(tk.id, sel.value);
-  });
-  tdStatus.append(sel);
+  tdStatus.append(statusPills);
 
   const tdPrio = document.createElement('td');
   const prio = String(tk.priority || 'normal').toLowerCase();
@@ -1003,7 +1020,8 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   }
 
   const tdUpdated = document.createElement('td');
-  tdUpdated.append(el('span', 'board-list-time', relative(tk.updated_at || tk.created_at)));
+  const updatedStamp = tk.updated_at || tk.created_at;
+  tdUpdated.append(el('span', 'board-list-time', typeof relative === 'function' ? relative(updatedStamp) : text(updatedStamp)));
 
   tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdUpdated);
   tbody.append(tr);

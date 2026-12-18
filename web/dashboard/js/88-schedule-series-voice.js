@@ -1013,6 +1013,20 @@ function wireScheduleDashboard() {
  if (typeof wireScheduleTimeblockGestures === 'function') wireScheduleTimeblockGestures();
  const toggleBtn = $('toggleSchedule');
  if (toggleBtn) toggleBtn.addEventListener('click', () => setScheduleMode(!scheduleOpen));
+ for (const navBtn of document.querySelectorAll('#schedBoardViewSwitcher [data-sched-nav]')) {
+  navBtn.addEventListener('click', () => {
+   const navTarget = navBtn.getAttribute('data-sched-nav') || 'schedule';
+   cancelSchedulePointerGesture();
+   if (navTarget === 'schedule') {
+    if (!scheduleOpen) setScheduleMode(true);
+    return;
+   }
+   if (navTarget !== 'board' && navTarget !== 'list') return;
+   setScheduleMode(false);
+   if (typeof setBoardMode === 'function') setBoardMode(true);
+   if (typeof setBoardViewMode === 'function') setBoardViewMode(navTarget);
+  });
+ }
  if ($('schedPrevBtn')) {
   $('schedPrevBtn').addEventListener('click', () => {
    cancelSchedulePointerGesture();
