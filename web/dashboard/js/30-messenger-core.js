@@ -542,6 +542,85 @@ function jumpBackToObjectThreadSource(cfg) {
  ceoInboxState.lane = 'decide';
  openCeoInboxDrawer();
 }
+const ktmPinnedMsgTaskMap = new Map();
+function ktmPinnedMsgKey(item, roomId) {
+ if (!item) return roomId + ':';
+ return item.id || (roomId + ':' + item.ts);
+}
+async function createKtmTaskFromPinnedMessage(item, cfg) {
+ const assignees = item.fromMe
+  ? item.recipients.map(r => r.id).filter(Boolean)
+  : (item.fromId ? [item.fromId] : []);
+ const cleanTitle = extractTaskTitleFromMessage(item.text, 80);
+ const created = await api('/api/tasks',{method:'POST',body:JSON.stringify({
+  ...(cleanTitle ? { title: cleanTitle } : {}),
+  description: item.text,
+  assignees,
+  room_id: cfg.type === 'history' ? (item.room || null) : cfg.id,
+  source_message_id: item.id,
+  status: item.fromMe ? 'in_progress' : 'review',
+ })});
+ return created && created.task ? created.task.id : null;
+}
+function syncKtmPinnedTaskButton(pinBtn, createdId) {
+ pinBtn.textContent = createdId ? '✓ #' + createdId : '✓';
+ pinBtn.classList.add('kt-pin-done');
+ const openLabel = createdId
+  ? t('업무 #' + createdId + ' 열기', 'Open task #' + createdId)
+  : t('업무 열기', 'Open task');
+ pinBtn.title = openLabel;
+ pinBtn.setAttribute('aria-label', openLabel);
+ pinBtn.disabled = false;
+}
+function openKtmPinnedTask(createdId) {
+ const tid = Number(createdId);
+ if (Number.isInteger(tid) && tid > 0) {
+  openMessengerRoom('task:' + tid, { explicitJump: true });
+  return;
+ }
+ closeMessengerIfOpenForNav();
+ setBoardMode(true);
+}
+function wireKtmPinTaskButton(pinBtn, item, cfg) {
+ const pinLabel = t('업무로 등록', 'Create task from message');
+ pinBtn.textContent = '📌';
+ pinBtn.title = pinLabel;
+ pinBtn.setAttribute('aria-label', pinLabel);
+ const pinRoomId = cfg.type === 'history' ? (item.room || '') : cfg.id;
+ const msgKey = ktmPinnedMsgKey(item, pinRoomId);
+ if (ktmPinnedMsgTaskMap.has(msgKey)) syncKtmPinnedTaskButton(pinBtn, ktmPinnedMsgTaskMap.get(msgKey));
+ pinBtn.addEventListener('click',async event => {
+  event.stopPropagation();
+  if (ktmPinnedMsgTaskMap.has(msgKey)) {
+   openKtmPinnedTask(ktmPinnedMsgTaskMap.get(msgKey));
+   return;
+  }
+  if (pinBtn.disabled) return;
+  pinBtn.disabled = true;
+  pinBtn.textContent = '…';
+  try {
+   const createdId = await createKtmTaskFromPinnedMessage(item, cfg);
+   ktmPinnedMsgTaskMap.set(msgKey, createdId);
+   syncKtmPinnedTaskButton(pinBtn, createdId);
+   showToast(
+    createdId ? t('📌 업무 #' + createdId + ' 등록됨', '📌 Task #' + createdId + ' created') : t('📌 업무가 등록되었습니다', '📌 Task created'),
+    'success',
+    {
+     label: t('현황판 보기', 'View on Board'),
+     onClick: () => {
+      closeMessengerIfOpenForNav();
+      if (createdId) focusBoardTask(createdId);
+      else setBoardMode(true);
+     },
+    }
+   );
+  } catch (error) {
+   status('ktmStatus', error.message);
+   pinBtn.disabled = false;
+   pinBtn.textContent = '📌';
+  }
+ });
+}
 function isTaskRoomId(roomId) {
  return typeof roomId === 'string' && roomId.startsWith('task:');
 }

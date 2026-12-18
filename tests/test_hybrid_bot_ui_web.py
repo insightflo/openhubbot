@@ -681,6 +681,188 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
         self.assertIn("rBtn.setAttribute('aria-pressed', String(isOn));", self.js32)
 
 
+class PinTaskDedupFeedbackTests(unittest.TestCase):
+    """Pin-to-task dedup: in-flight lock, persistent ✓ #N state, safe re-click."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.js30 = (ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js").read_text(encoding="utf-8")
+        cls.js32 = (ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js").read_text(encoding="utf-8")
+        cls.css = HYBRID_CSS_PATH.read_text(encoding="utf-8")
+        cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+
+    def _pin_helper_source(self) -> str:
+        parts = [
+            _extract_function(self.js30, "ktmPinnedMsgKey"),
+            _extract_function(self.js30, "createKtmTaskFromPinnedMessage"),
+            _extract_function(self.js30, "syncKtmPinnedTaskButton"),
+            _extract_function(self.js30, "openKtmPinnedTask"),
+            _extract_function(self.js30, "wireKtmPinTaskButton"),
+        ]
+        return "const ktmPinnedMsgTaskMap = new Map();\n" + "\n".join(parts)
+
+    @staticmethod
+    def _node_prelude() -> str:
+        return r'''
+var apiCalls = [];
+var openedRooms = [];
+var toasts = [];
+var statuses = [];
+var boardModes = [];
+var apiImpl = function(path, opts) {
+ apiCalls.push({ path: path, body: JSON.parse(opts.body) });
+ return new Promise(resolve => { globalThis.__resolveApi = resolve; });
+};
+var api = function(path, opts) { return apiImpl(path, opts); };
+var t = function(ko, en) { return ko; };
+var extractTaskTitleFromMessage = function() { return 'Pinned title'; };
+var status = function(target, message) { statuses.push([target, message]); };
+var showToast = function(message, kind, action) { toasts.push({ message: message, kind: kind, action: action }); };
+var closeMessengerIfOpenForNav = function() {};
+var focusBoardTask = function() {};
+var setBoardMode = function(value) { boardModes.push(value); };
+var openMessengerRoom = function(roomId, opts) { openedRooms.push({ roomId: roomId, opts: opts || {} }); };
+class FakeClassList {
+ constructor() { this.values = new Set(); }
+ add(name) { this.values.add(name); }
+ remove(name) { this.values.delete(name); }
+ contains(name) { return this.values.has(name); }
+}
+class FakeButton {
+ constructor() {
+  this.disabled = false;
+  this.textContent = '';
+  this.title = '';
+  this.attributes = {};
+  this.listeners = {};
+  this.classList = new FakeClassList();
+  this.stopCount = 0;
+ }
+ setAttribute(name, value) { this.attributes[name] = String(value); }
+ getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
+ addEventListener(name, fn) { this.listeners[name] = fn; }
+ fireClick() {
+  const event = { stopPropagation: () => { this.stopCount += 1; } };
+  return this.listeners.click(event);
+ }
+ snapshot() {
+  return {
+   disabled: this.disabled,
+   text: this.textContent,
+   title: this.title,
+   aria: this.getAttribute('aria-label'),
+   done: this.classList.contains('kt-pin-done'),
+  };
+ }
+}
+const pinItem = {
+ id: 77,
+ ts: '1730000000',
+ text: 'please pin this message',
+ fromMe: false,
+ fromId: 'bot-a',
+ recipients: [],
+ room: 'direct:bot-a',
+};
+const pinCfg = { id: 'direct:bot-a', type: 'direct' };
+'''
+
+    def test_line_budget_module_placement_and_static_contract(self) -> None:
+        js32_path = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+        js32_data = js32_path.read_bytes()
+        self.assertLess(js32_data.count(b"\n"), 2500)
+        self.assertTrue(js32_data.endswith(b"\n"))
+        self.assertIn("const ktmPinnedMsgTaskMap = new Map();", self.js30)
+        self.assertIn("return item.id || (roomId + ':' + item.ts);", self.js30)
+        self.assertIn("wireKtmPinTaskButton(pinBtn, item, cfg);", self.js32)
+        self.assertNotIn("setTimeout(() => { pinBtn.textContent = '📌'", self.js32)
+        self.assertIn("pinBtn.textContent = createdId ? '✓ #' + createdId : '✓';", self.js30)
+        self.assertIn("pinBtn.classList.add('kt-pin-done');", self.js30)
+        self.assertIn("t('업무 #' + createdId + ' 열기', 'Open task #' + createdId)", self.js30)
+        self.assertIn("openMessengerRoom('task:' + tid, { explicitJump: true });", self.js30)
+        self.assertIn("pinBtn.textContent = '…';", self.js30)
+        self.assertIn("pinBtn.textContent = '📌';", self.js30)
+
+    def test_pin_done_css_is_appended_at_end(self) -> None:
+        rule = ".kt-act-btn.kt-pin-done{color:var(--teal);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}"
+        self.assertIn(rule, self.css)
+        self.assertTrue(self.css.rstrip().endswith(rule), "kt-pin-done rule must be appended at the very end")
+        self.assertIn(rule, self.html)
+
+    def test_pin_click_locks_in_flight_then_done_state_and_reclick_opens_task(self) -> None:
+        scenario = r'''
+const firstBtn = new FakeButton();
+wireKtmPinTaskButton(firstBtn, pinItem, pinCfg);
+const initial = firstBtn.snapshot();
+const firstClick = firstBtn.fireClick();
+const inFlight = firstBtn.snapshot();
+const secondClick = firstBtn.fireClick();
+globalThis.__resolveApi({ task: { id: 42 } });
+Promise.all([firstClick, secondClick]).then(() => {
+ const afterCreate = firstBtn.snapshot();
+ const mapHasMessage = ktmPinnedMsgTaskMap.has(77);
+ const mapTaskId = ktmPinnedMsgTaskMap.get(77);
+ const reclickResult = firstBtn.fireClick();
+ return Promise.resolve(reclickResult).then(() => {
+  const rerenderedBtn = new FakeButton();
+  wireKtmPinTaskButton(rerenderedBtn, pinItem, pinCfg);
+  console.log(JSON.stringify({
+   initial,
+   inFlight,
+   afterCreate,
+   rerendered: rerenderedBtn.snapshot(),
+   apiCalls,
+   openedRooms,
+   mapHasMessage,
+   mapTaskId,
+   stopCount: firstBtn.stopCount,
+   fallbackKey: ktmPinnedMsgKey({ ts: 'abc' }, 'room-x'),
+  }));
+ });
+});
+'''
+        result = _run_node_json(self._node_prelude() + self._pin_helper_source() + scenario)
+        self.assertEqual(result["initial"]["text"], "📌")
+        self.assertFalse(result["initial"]["disabled"])
+        self.assertTrue(result["inFlight"]["disabled"])
+        self.assertEqual(result["inFlight"]["text"], "…")
+        self.assertEqual(result["afterCreate"]["text"], "✓ #42")
+        self.assertTrue(result["afterCreate"]["done"])
+        self.assertFalse(result["afterCreate"]["disabled"])
+        self.assertEqual(result["afterCreate"]["title"], "업무 #42 열기")
+        self.assertEqual(result["afterCreate"]["aria"], "업무 #42 열기")
+        self.assertEqual(result["rerendered"], result["afterCreate"])
+        self.assertEqual(len(result["apiCalls"]), 1, "in-flight re-click and done re-click must not create duplicates")
+        self.assertEqual(result["apiCalls"][0]["path"], "/api/tasks")
+        self.assertEqual(result["apiCalls"][0]["body"]["title"], "Pinned title")
+        self.assertEqual(result["apiCalls"][0]["body"]["source_message_id"], 77)
+        self.assertEqual(result["apiCalls"][0]["body"]["assignees"], ["bot-a"])
+        self.assertEqual(result["openedRooms"], [{"roomId": "task:42", "opts": {"explicitJump": True}}])
+        self.assertTrue(result["mapHasMessage"])
+        self.assertEqual(result["mapTaskId"], 42)
+        self.assertEqual(result["fallbackKey"], "room-x:abc")
+        self.assertEqual(result["stopCount"], 3)
+
+    def test_pin_api_error_restores_pin_button(self) -> None:
+        scenario = r'''
+apiImpl = function(path, opts) {
+ apiCalls.push({ path: path, body: JSON.parse(opts.body) });
+ return Promise.reject(new Error('boom'));
+};
+const errBtn = new FakeButton();
+wireKtmPinTaskButton(errBtn, pinItem, pinCfg);
+Promise.resolve(errBtn.fireClick()).then(() => {
+ console.log(JSON.stringify({ snapshot: errBtn.snapshot(), apiCalls, statuses }));
+});
+'''
+        result = _run_node_json(self._node_prelude() + self._pin_helper_source() + scenario)
+        self.assertEqual(result["snapshot"]["text"], "📌")
+        self.assertFalse(result["snapshot"]["disabled"])
+        self.assertFalse(result["snapshot"]["done"])
+        self.assertEqual(len(result["apiCalls"]), 1)
+        self.assertIn(["ktmStatus", "boom"], result["statuses"])
+
+
 ROUNDED_CARD_NO_SLOP_SELECTORS = (
     ".ktm-room-item.has-unread",
     ".ktm-reply-bar",
