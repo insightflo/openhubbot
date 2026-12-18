@@ -3700,6 +3700,11 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 @media (hover: hover){
  .ktm-members-popover .ktm-member-row:hover{background:var(--kt-head-btn-bg);border-color:var(--border-subtle)}
 }
+/* HubBot Concept A portrait: the character artwork fills the avatar circle
+   completely — zero inner padding, circular crop via object-fit. */
+.bot-avatar-img{width:100%;height:100%;object-fit:cover;border-radius:50%;display:block}
+.bot-av--concept-a{padding:0}
+.bot-av--concept-a .bot-av-inner{padding:0}
 </style>
 </head>
 <body>
@@ -13421,7 +13426,10 @@ function renderTopology() {
   const nodeAv = resolveBotAvatar(peer);
   if (nodeAv) {
    const topoSlimeState = resolvePeerSlimeState(peer, { state: !isLive ? 'offline' : (isBusy ? 'busy' : 'online') });
-   parts.push(renderTopologySlime(staticDefs, nodeAv.character, nodeAv.color, topoSlimeState, peer.id, { shape: nodeAv.shape }));
+   // HubBot nodes show the Concept A portrait; every other bot keeps the slime engine.
+   parts.push(isHubBot(peer)
+    ? renderHubBotTopologyConceptA(staticDefs)
+    : renderTopologySlime(staticDefs, nodeAv.character, nodeAv.color, topoSlimeState, peer.id, { shape: nodeAv.shape }));
    if (isBusy) parts.push(svg('circle',{cx:-42,cy:13.5,r:4,class:'status-ping ' + act.state}));
    parts.push(svg('circle',{cx:-42,cy:13.5,r:4,class:'status-dot ' + (isLive ? 'online' : 'offline'),style:isWaiting ? 'fill:var(--amber)' : (isWorking ? 'fill:var(--cyan)' : '')}),svg('text',{x:-34,y:-10,class:'title',style:'fill:' + color + (isHost(peer) ? ';fill-opacity:.9' : '')},clipText(label,14)),svg('text',{x:-34,y:7,class:'sub','data-act-sub':'1'},clipText(isBusy ? (act.detail + (act.since ? ' · ' + formatElapsed(act.since) : '')) : (topoPresenceDetail || sub),16)));
    if (isHost(peer)) parts.push(svg('text',{x:-34,y:23,class:'sub'},clipText(isBusy ? t('에이전트 보기','click agents') : t('클릭해 에이전트 보기','click for agents'),isBusy ? 10 : 12)));
@@ -21713,7 +21721,7 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
    const row = el('div','kt-row ' + (isRight ? 'right' : 'left') + (isPeerRightBot ? ' peer-b' : '') + (isSameGroup ? ' cont' : ' first'));
    const senderName = item.fromMe ? t('나','Me') : displayName(item.fromId,item.fromAlias);
    const senderColor = item.fromMe ? 'var(--amber)' : colorForEndpoint(item.fromId);
-   const senderPeer = !item.fromMe ? peers().find(p => p.id === item.fromId) : null;
+   const senderPeer = !item.fromMe ? peerOrHubBotById(item.fromId) : null;
    if (!isRight) {
     if (!isSameGroup) {
      const botAvEl = senderPeer && !isHuman(senderPeer) ? createBotAvatarEl(senderPeer, 'sm') : null;
@@ -36069,6 +36077,54 @@ function syncR5StaticLang() {
   return base;
  }
 
+ // HubBot Concept A portrait (tight-fill crop of the master artwork). Rendered as a
+ // DOM-safe <img> everywhere HubBot appears without an explicit custom character
+ // override; falls back to the vector slime when the PNG fails to load.
+ const HUBBOT_CONCEPT_A_AVATAR_SRC = '/assets/bot-avatars/hubbot-a.png?v=2';
+ function hubBotPrefersConceptAImage(peer, resolved) {
+  const isHub = typeof isHubBot === 'function' ? isHubBot(peer) : !!(peer && (peer.id === 'hubbot' || peer.isHubBot || peer.kind === 'hubbot'));
+  if (!isHub) return false;
+  const raw = String((peer && peer.avatar_character) || '').trim().toLowerCase();
+  if (!raw || raw === 'hubbot' || raw === 'spark') return true;
+  return !(resolved && resolved.explicitCharacter);
+ }
+ function createHubBotConceptAImg(resolved, slimeState, seed) {
+  const img = document.createElement('img');
+  img.src = HUBBOT_CONCEPT_A_AVATAR_SRC;
+  img.className = 'bot-avatar-img';
+  img.alt = 'HubBot';
+  img.decoding = 'async';
+  img.referrerPolicy = 'no-referrer';
+  img.addEventListener('error', () => {
+   if (!img.isConnected) return;
+   img.replaceWith(createBotSlimeSvg(resolved, { state: slimeState, seed }));
+  });
+  return img;
+ }
+ function renderHubBotTopologyConceptA(defsTarget) {
+  const clipId = 'hubbotConceptAClip';
+  let defsBox = defsTarget;
+  if (!defsBox) {
+   defsBox = svg('defs');
+  }
+  if (!defsBox.querySelector('#' + clipId)) {
+   const clip = svg('clipPath', { id: clipId });
+   clip.append(svg('circle', { cx: '-58', cy: '-2', r: '19' }));
+   defsBox.append(clip);
+  }
+  const g = svg('g', { 'clip-path': 'url(#' + clipId + ')' });
+  if (defsBox !== defsTarget) g.append(defsBox);
+  const img = svg('image', {
+   href: HUBBOT_CONCEPT_A_AVATAR_SRC,
+   x: '-77',
+   y: '-21',
+   width: '38',
+   height: '38',
+   preserveAspectRatio: 'xMidYMid slice',
+  });
+  g.append(img);
+  return g;
+ }
  function createBotAvatarEl(peer, size = 'md', opts = {}) {
   const resolved = (opts && opts.resolved) || resolveBotAvatar(peer);
   if (!resolved) return null;
@@ -36080,8 +36136,13 @@ function syncR5StaticLang() {
   wrap.dataset.avatarShape = resolved.shape;
   wrap.dataset.botAvatarColor = resolved.color;
   wrap.dataset.slimeState = slimeState;
-  const inner = el('span', 'bot-av-inner');
   const seed = (peer && (peer.id || peer.alias)) || resolved.character;
+  if (hubBotPrefersConceptAImage(peer, resolved)) {
+   wrap.classList.add('bot-av--concept-a');
+   wrap.append(createHubBotConceptAImg(resolved, slimeState, seed));
+   return wrap;
+  }
+  const inner = el('span', 'bot-av-inner');
   const slimeSvg = createBotSlimeSvg(resolved, { state: slimeState, seed });
   inner.append(slimeSvg);
   wrap.append(inner);
