@@ -589,6 +589,56 @@ void main() {
     );
 
     testWidgets(
+      'PeersTab queued metric counts waiting bots instead of queued messages',
+      (tester) async {
+        final controller = await _createTriageController();
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: PeersTab(controller: controller),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        final queuedMetric = find.byKey(const ValueKey('peers-metric-queued'));
+        expect(
+          find.descendant(of: queuedMetric, matching: find.text('1')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: queuedMetric, matching: find.text('2')),
+          findsNothing,
+        );
+
+        await tester.tap(queuedMetric);
+        await tester.pumpAndSettle();
+
+        final visiblePeerRowCount = tester
+            .widgetList(
+              find.byWidgetPredicate((widget) {
+                final key = widget.key;
+                return key is ValueKey<String> &&
+                    key.value.startsWith('peer-card-') &&
+                    !key.value.startsWith('peer-card-avatar-');
+              }),
+            )
+            .length;
+        expect(visiblePeerRowCount, 1);
+        expect(
+          find.descendant(
+            of: queuedMetric,
+            matching: find.text('$visiblePeerRowCount'),
+          ),
+          findsOneWidget,
+        );
+        expect(find.text('ReviewBot'), findsOneWidget);
+        expect(find.text('DeployBot'), findsNothing);
+      },
+    );
+
+    testWidgets(
       'HomeShell Global Search matches bots by host label and hostId',
       (tester) async {
         final controller = await _createTriageController();

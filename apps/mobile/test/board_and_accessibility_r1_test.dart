@@ -326,7 +326,7 @@ void main() {
       );
     });
 
-    testWidgets('_peerIconAction has >= 48x48 dp interactive touch target', (tester) async {
+    testWidgets('_PeerQuickActionSheet rows have >= 48x48 dp interactive touch targets', (tester) async {
       SharedPreferences.setMockInitialValues({});
       final controller = HubController(enableNotifications: false);
       addTearDown(controller.dispose);
@@ -342,13 +342,20 @@ void main() {
       await tester.pumpAndSettle();
 
       final firstBot = controller.botPeers.first;
-      final editTarget = find.byKey(ValueKey('peer-edit-${firstBot.id}'));
+      await tester.tap(find.byKey(ValueKey('peer-card-${firstBot.id}')));
+      await tester.pumpAndSettle();
+
+      final editTarget = find.byKey(
+        ValueKey('peer-quick-edit-${firstBot.id}'),
+      );
       expect(editTarget, findsOneWidget);
       final size = tester.getSize(editTarget);
       expect(size.width, greaterThanOrEqualTo(48.0));
       expect(size.height, greaterThanOrEqualTo(48.0));
 
-      final chatTarget = find.byKey(ValueKey('peer-chat-${firstBot.id}'));
+      final chatTarget = find.byKey(
+        ValueKey('peer-quick-chat-${firstBot.id}'),
+      );
       expect(chatTarget, findsOneWidget);
       final chatSize = tester.getSize(chatTarget);
       expect(chatSize.width, greaterThanOrEqualTo(48.0));

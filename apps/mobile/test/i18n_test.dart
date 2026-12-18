@@ -463,9 +463,18 @@ void main() {
       expect(find.text('운영봇'), findsOneWidget);
       expect(find.text('My Custom Bot'), findsOneWidget);
 
+      Future<void> openEditSheet(String peerId) async {
+        await tester.tap(find.byKey(ValueKey('peer-card-$peerId')));
+        await tester.pumpAndSettle();
+        final editAction = find.byKey(ValueKey('peer-quick-edit-$peerId'));
+        await tester.ensureVisible(editAction);
+        await tester.pumpAndSettle();
+        await tester.tap(editAction);
+        await tester.pumpAndSettle();
+      }
+
       // Open Edit sheet for bot-default -> pre-filled with resolved displayed name '운영봇' (not 'OpenBot-Mac-Rep')
-      await tester.tap(find.byKey(const ValueKey('peer-edit-bot-default')));
-      await tester.pumpAndSettle();
+      await openEditSheet('bot-default');
 
       expect(find.text('Name (Alias)'), findsOneWidget);
       final defaultField = tester.widget<TextField>(
@@ -477,8 +486,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // Open Edit sheet for bot-custom -> pre-filled with custom alias 'My Custom Bot'
-      await tester.tap(find.byKey(const ValueKey('peer-edit-bot-custom')));
-      await tester.pumpAndSettle();
+      await openEditSheet('bot-custom');
 
       final customField = tester.widget<TextField>(
         find.byKey(const ValueKey('edit-peer-alias-field')),

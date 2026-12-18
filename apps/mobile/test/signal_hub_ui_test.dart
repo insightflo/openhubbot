@@ -961,9 +961,20 @@ void main() {
       expect(find.text('Herdr-Mac (1)'), findsOneWidget);
       expect(find.text('cli-host 런타임 리드'), findsOneWidget);
 
+      Future<void> openQuickAction(String actionKey) async {
+        await tester.tap(
+          find.byKey(const ValueKey('peer-card-bot-cli-host')),
+        );
+        await tester.pumpAndSettle();
+        final action = find.byKey(ValueKey('$actionKey-bot-cli-host'));
+        await tester.ensureVisible(action);
+        await tester.pumpAndSettle();
+        await tester.tap(action);
+        await tester.pumpAndSettle();
+      }
+
       // Tap Edit on the bot card, update alias & summary, and save.
-      await tester.tap(find.byKey(const ValueKey('peer-edit-bot-cli-host')));
-      await tester.pumpAndSettle();
+      await openQuickAction('peer-quick-edit');
       await tester.enterText(
         find.byKey(const ValueKey('edit-peer-alias-field')),
         'cli-host 핵심 리드',
@@ -981,16 +992,14 @@ void main() {
       expect(find.text('cli-host 핵심 리드'), findsOneWidget);
 
       // Tap Delete -> confirm -> sends DELETE /api/peers/bot-cli-host?force=1 and removes card.
-      await tester.tap(find.byKey(const ValueKey('peer-delete-bot-cli-host')));
-      await tester.pumpAndSettle();
+      await openQuickAction('peer-delete');
       await tester.tap(find.byKey(const ValueKey('peer-delete-confirm-btn')));
       await tester.pumpAndSettle();
 
       expect(deletedPaths.length, 1);
       expect(deletedPaths.first, contains('force=1'));
-      expect(find.byKey(const ValueKey('peer-edit-bot-cli-host')), findsNothing);
       expect(
-        find.byKey(const ValueKey('peer-delete-bot-cli-host')),
+        find.byKey(const ValueKey('peer-card-bot-cli-host')),
         findsNothing,
       );
       expect(

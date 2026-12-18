@@ -112,6 +112,11 @@ Future<void> _openConnectSheetForPeer(
   WidgetTester tester,
   String peerId,
 ) async {
+  final card = find.byKey(ValueKey('peer-card-$peerId'));
+  await tester.ensureVisible(card);
+  await tester.pumpAndSettle();
+  await tester.tap(card);
+  await tester.pumpAndSettle();
   final btn = find.byKey(ValueKey('peer-mcp-$peerId'));
   await tester.ensureVisible(btn);
   await tester.pumpAndSettle();

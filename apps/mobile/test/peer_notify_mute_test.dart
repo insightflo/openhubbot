@@ -354,8 +354,14 @@ void main() {
           findsOneWidget,
         );
 
-        final peerBell = find.byKey(const ValueKey('peer-notify-mute-scout'));
+        await tester.tap(find.byKey(const ValueKey('peer-card-scout')));
+        await tester.pumpAndSettle();
+        final peerBell = find.byKey(
+          const ValueKey('peer-quick-notify-scout'),
+        );
         expect(peerBell, findsOneWidget);
+        await tester.ensureVisible(peerBell);
+        await tester.pumpAndSettle();
         await tester.tap(peerBell);
         await tester.pumpAndSettle();
 
