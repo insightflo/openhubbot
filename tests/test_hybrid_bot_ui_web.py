@@ -867,14 +867,21 @@ class MarkReadOnLeaveTests(unittest.TestCase):
 
     def test_room_switch_paths_mark_previous_room_before_switching(self) -> None:
         open_fn = _extract_function(self.js32, "openMessengerRoom")
-        self.assertIn("if (activeRoomId && nextRoom && activeRoomId !== nextRoom)", open_fn)
+        self.assertIn(
+            "if (dlg.open && activeRoomId && nextRoom && activeRoomId !== nextRoom && activeRoomId !== 'all')",
+            open_fn,
+        )
         self.assertLess(
             open_fn.index("markActiveRoomReadOnLeave(activeRoomId)"),
             open_fn.index("if (nextRoom) activeRoomId = nextRoom;"),
         )
 
         select_fn = _extract_function(self.js30, "selectMessengerRoom")
-        self.assertIn("if (activeRoomId && activeRoomId !== nextRoomId)", select_fn)
+        self.assertIn("const dlg = $('messengerDialog');", select_fn)
+        self.assertIn(
+            "if (dlg && dlg.open && activeRoomId && activeRoomId !== nextRoomId && activeRoomId !== 'all')",
+            select_fn,
+        )
         self.assertLess(
             select_fn.index("markActiveRoomReadOnLeave(activeRoomId)"),
             select_fn.index("activeRoomId = nextRoomId;"),

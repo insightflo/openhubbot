@@ -2027,7 +2027,7 @@ function openMessengerRoom(roomId, opts = {}) {
  closePairPopover(false);
  closeHostPopover(false);
  const nextRoom = roomId || activeRoomId;
- if (activeRoomId && nextRoom && activeRoomId !== nextRoom) {
+ if (dlg.open && activeRoomId && nextRoom && activeRoomId !== nextRoom && activeRoomId !== 'all') {
   markActiveRoomReadOnLeave(activeRoomId);
  }
  if (nextRoom) activeRoomId = nextRoom;
