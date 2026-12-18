@@ -1,0 +1,22 @@
+# Architecture Gate (peers_bridge / OpenHubBot)
+
+Every API, DB, HubBot, or cross-layer change MUST satisfy all items below at **Gate 1 (Plan)** before implementation begins.
+
+## 1. Domain SSOT Hierarchy (2-Level Model)
+- **Level 1 — Topic Room (`주제방`) = Goal / Task Group Container**:
+  - A project/topic room (e.g. `Merry Shipmas 2026`) is a **group/goal**, NEVER a standalone unassigned task card.
+- **Level 2 — Task = Schedule (`업무 = 일정`)**:
+  - Tasks and Schedules are ONE unified entity: items with `scheduled_at` (or recurrence) appear on the timeline; items without appear on Board/List.
+  - **No Unassigned (`미배정`) state**: every task/schedule MUST have a responsible owner bot, defaulting to `hubbot` when none is specified.
+  - `task:N` topic rooms are created ONLY when real worker bots (non-`hubbot`) are assigned; `hubbot` operates in `direct:hubbot`.
+
+## 2. Multi-Tenant Hub Core & Client-Agnostic Boundary
+- **Central Hub Core stays lean**: auth, tenant-isolated DB (`hub_id`, defaulting to `'default'` via `tenant_context.ts`), HTTP+SSE fan-out, and push notifications.
+- **Client-agnostic API**: ALL business rules and state live in the server HTTP+SSE API so Web (reference client), Mobile (Flutter), and future Desktop App share one contract.
+- **Heavy local work stays out of Hub Core**: CLI bridges, local files, and Playwright/web-session browser automation run on client/bridge machines, NOT inside the central server.
+- **Media/Attachments**: keep large binary assets decoupled from core DB/process memory (object-storage ready).
+
+## 3. Agent & Code Integrity
+- **HubBot is LLM-native**: zero regex-based intent routing or hard-coded robotic reply templates in Rust (`engine.rs`); guide behavior via tools, structured context, and concise proactive guidelines (`aim` / Chief-of-Staff).
+- **Privacy boundary**: keep any user-private web-session orchestration strictly outside the public `openhubbot` repository; only generic engine primitives belong in public code.
+- **Schema & atomicity**: multi-table writes (e.g. unified Task + Schedule creation) MUST run inside a single DB transaction, with indexed batch joins (zero N+1 queries).
