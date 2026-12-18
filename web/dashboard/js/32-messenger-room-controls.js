@@ -2437,7 +2437,9 @@ function renderKtmToolbarEditList() {
   });
   const name = el('span', 'ktm-toolbar-edit-name', t(it.labelKo, it.labelEn));
   const nameEn = el('span', 'ktm-toolbar-edit-name-en', it.labelEn);
-  row.append(cb, createKubaiIcon(it.icon, { size: 'sm' }), name, nameEn);
+  const srcSvg = btn.querySelector('svg.ktm-ico:not([hidden])') || btn.querySelector('svg.ktm-ico');
+  const ico = srcSvg ? srcSvg.cloneNode(true) : createKubaiIcon(it.icon, { size: 'sm' });
+  row.append(cb, ico, name, nameEn);
   list.append(row);
  }
 }

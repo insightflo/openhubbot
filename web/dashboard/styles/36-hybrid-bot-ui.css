@@ -149,3 +149,5 @@
 @media (hover: hover){
  .ktm-title-row .ktm-hubbot-settings-btn:hover{background:var(--kt-head-btn-hover);border-color:transparent;color:var(--kt-head-text)}
 }
+.ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
+#ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
