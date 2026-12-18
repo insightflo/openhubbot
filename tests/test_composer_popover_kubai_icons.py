@@ -165,7 +165,7 @@ class ComposerPopoverAndKubaiStaticTests(unittest.TestCase):
         head_parser.feed(cls.head_acts_html)
         cls.head_buttons = head_parser.buttons
 
-    def test_popover_structure_z_index_and_r2_input_row_contract(self) -> None:
+    def test_popover_structure_z_index_and_composer_layout_contract(self) -> None:
         # 1. #ktmComposerToolsPopover sits directly inside #ktmForm, OUTSIDE .ktm-input-row
         pop_start = self.form_html.index('<div id="ktmComposerToolsPopover"')
         pop_open_end = self.form_html.index(">", pop_start)
@@ -182,14 +182,21 @@ class ComposerPopoverAndKubaiStaticTests(unittest.TestCase):
         self.assertLess(pop_start, input_row_start)
         self.assertNotIn('id="ktmComposerToolsPopover"', input_row_slice)
 
-        # Non-div .ktm-compose-util-strip and .ktm-compose-box inside <div class="ktm-input-row">
-        # with ZERO </div> before #ktmInput (strict R2 contract)
-        self.assertIn('<span class="ktm-compose-util-strip" role="toolbar"', input_row_slice)
+        # Quick-input utility buttons now live inside .ktm-target-bar, while
+        # .ktm-input-row keeps only the compose box controls and retains ZERO
+        # </div> before #ktmInput (strict R2 input-row contract).
+        target_bar_start = self.form_html.index('<div class="ktm-target-bar">')
+        target_bar_end = self.form_html.index('   <div id="ktmFileBar"', target_bar_start)
+        target_bar_slice = self.form_html[target_bar_start:target_bar_end]
+        self.assertLess(target_bar_start, input_row_start)
+        self.assertIn('<span class="ktm-compose-util-strip" role="toolbar"', target_bar_slice)
+        self.assertIn('id="ktmFmtToggleBtn"', target_bar_slice)
+        self.assertIn('id="ktmComposerToolsBtn"', target_bar_slice)
+        self.assertIn('id="ktmComposerSlashQuickBtn"', target_bar_slice)
+        self.assertIn('id="ktmVoiceBtn"', target_bar_slice)
+        self.assertNotIn('class="ktm-compose-util-strip"', input_row_slice)
+        self.assertNotIn('id="ktmFmtToggleBtn"', input_row_slice)
         self.assertIn('<span class="ktm-compose-box">', input_row_slice)
-        self.assertIn('id="ktmFmtToggleBtn"', input_row_slice)
-        self.assertIn('id="ktmComposerToolsBtn"', input_row_slice)
-        self.assertIn('id="ktmComposerSlashQuickBtn"', input_row_slice)
-        self.assertIn('id="ktmVoiceBtn"', input_row_slice)
         self.assertIn('id="ktmAttachBtn"', input_row_slice)
         self.assertRegex(input_row_slice, r'<textarea\b[^>]*id="ktmInput"[^>]*rows="1"')
         self.assertIn('id="ktmSend"', input_row_slice)

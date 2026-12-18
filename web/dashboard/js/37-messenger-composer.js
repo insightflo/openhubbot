@@ -820,13 +820,92 @@ function resolveEffectiveTargets(textVal, cfg, replyObj = ktmReplyTo) {
  if (replyPeerId) return {targets:[replyPeerId],mentioned:false,replyScoped:true};
  return {targets:cfg.sendTargets,mentioned:false,replyScoped:false};
 }
+let ktmTargetPopoverTargetIds = [];
+function ktmTargetPeerById(id) {
+ if (typeof peerOrHubBotById === 'function') return peerOrHubBotById(id);
+ return peers().find(p => p.id === id) || null;
+}
+function ktmTargetStatusInfo(id) {
+ const peer = ktmTargetPeerById(id);
+ if (!peer) return {label:t('오프라인','Offline'),tone:'offline'};
+ if (isMuted(peer)) return {label:t('일시정지','Paused'),tone:'muted'};
+ if (online(peer)) return {label:t('온라인','Online'),tone:'online'};
+ return {label:t('오프라인','Offline'),tone:'offline'};
+}
+function currentKtmTargetMoreBtn() {
+ const summary = $('ktmTargetSummary');
+ return summary && typeof summary.querySelector === 'function' ? summary.querySelector('.ktm-target-more-btn') : null;
+}
+function closeKtmTargetPopover(restoreFocus = false) {
+ const pop = $('ktmTargetPopover');
+ const btn = currentKtmTargetMoreBtn();
+ if (pop) pop.hidden = true;
+ if (btn) {
+  btn.setAttribute('aria-expanded', 'false');
+  if (restoreFocus && typeof btn.focus === 'function') btn.focus();
+ }
+}
+function renderKtmTargetPopover(targetIds) {
+ const pop = $('ktmTargetPopover');
+ if (!pop) return;
+ pop.replaceChildren();
+ const list = el('div','ktm-target-list');
+ list.setAttribute('role','list');
+ for (const targetId of targetIds) {
+  const info = ktmTargetStatusInfo(targetId);
+  const row = el('div','ktm-target-row is-' + info.tone);
+  row.setAttribute('role','listitem');
+  const dot = el('span','ktm-target-dot');
+  dot.setAttribute('aria-hidden','true');
+  row.append(
+   dot,
+   el('span','ktm-target-name',displayName(targetId)),
+   el('span','ktm-target-status',info.label),
+  );
+  list.append(row);
+ }
+ pop.append(list);
+}
+function openKtmTargetPopover() {
+ const pop = $('ktmTargetPopover');
+ const btn = currentKtmTargetMoreBtn();
+ if (!pop || !btn || ktmTargetPopoverTargetIds.length <= 1) {
+  closeKtmTargetPopover(false);
+  return false;
+ }
+ renderKtmTargetPopover(ktmTargetPopoverTargetIds);
+ pop.hidden = false;
+ btn.setAttribute('aria-expanded', 'true');
+ return true;
+}
+function toggleKtmTargetPopover() {
+ const pop = $('ktmTargetPopover');
+ if (pop && !pop.hidden) {
+  closeKtmTargetPopover(false);
+  return false;
+ }
+ return openKtmTargetPopover();
+}
+function syncKtmTargetPopoverTargets(targetIds) {
+ ktmTargetPopoverTargetIds = Array.isArray(targetIds) ? targetIds.slice() : [];
+ if (ktmTargetPopoverTargetIds.length <= 1) {
+  closeKtmTargetPopover(false);
+  return;
+ }
+ const pop = $('ktmTargetPopover');
+ if (pop && !pop.hidden) renderKtmTargetPopover(ktmTargetPopoverTargetIds);
+ const btn = currentKtmTargetMoreBtn();
+ if (btn) btn.setAttribute('aria-expanded', pop && !pop.hidden ? 'true' : 'false');
+}
 function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
- if (!cfg || cfg.type === 'history') return;
+ if (!cfg) return;
+ if (cfg.type === 'history') { closeKtmTargetPopover(false); return; }
  const input = $('ktmInput'), res = resolveEffectiveTargets(input ? input.value : '', cfg);
- const targetNames = res.targets.map(id => displayName(id));
+ const targetIds = Array.isArray(res.targets) ? res.targets.slice() : [];
+ const targetNames = targetIds.map(id => displayName(id));
  const targetBar = $('ktmTargetSummary');
  targetBar.replaceChildren(document.createTextNode(t('받는 대상: ','To: ')));
- const objectNoteOnly = cfg.type === 'object_thread' && !res.targets.length;
+ const objectNoteOnly = cfg.type === 'object_thread' && !targetIds.length;
  if (res.mentioned) targetBar.append(el('span','ktm-mention-pill',t('@멘션 지정','@mention')));
  else if (res.replyScoped) targetBar.append(el('span','ktm-reply-pill',t('↩ 답글 대상만','↩ Reply target only')));
  if (objectNoteOnly) {
@@ -837,8 +916,48 @@ function updateKtmTargetSummary(cfg = roomConfig(activeRoomId)) {
   targetBar.append(el('strong','',isDirectMuted ? t('일시정지됨 (재개 후 전송 가능)','Paused (resume to send)') : t('없음 (온라인 봇이 없습니다)','None (no online bots)')));
  }
  else if (targetNames.length === 1) targetBar.append(el('strong','',targetNames[0]));
- else targetBar.append(el('strong','',t(targetNames.length + '명 동시 지시', targetNames.length + ' bots')),document.createTextNode(' (' + clipText(targetNames.join(', '),42) + ')'));
- $('ktmSend').disabled = !res.targets.length && !objectNoteOnly;
+ else {
+  targetBar.append(el('strong','',targetNames[0]));
+  const overflowCount = targetNames.length - 1;
+  const moreBtn = el('button','ktm-target-more-btn','+' + overflowCount);
+  moreBtn.type = 'button';
+  moreBtn.setAttribute('aria-expanded','false');
+  moreBtn.setAttribute('aria-controls','ktmTargetPopover');
+  const moreLabel = t('받는 대상 ' + targetNames.length + '명 전체 보기','Show all ' + targetNames.length + ' recipients');
+  moreBtn.setAttribute('aria-label',moreLabel);
+  moreBtn.title = moreLabel;
+  targetBar.append(moreBtn);
+ }
+ $('ktmSend').disabled = !targetIds.length && !objectNoteOnly;
+ syncKtmTargetPopoverTargets(targetIds);
+}
+if ($('ktmTargetSummary')) {
+ $('ktmTargetSummary').addEventListener('click', event => {
+  const target = event && event.target;
+  const btn = target && typeof target.closest === 'function' ? target.closest('.ktm-target-more-btn') : null;
+  if (!btn || !$('ktmTargetSummary').contains(btn)) return;
+  event.preventDefault();
+  event.stopPropagation();
+  toggleKtmTargetPopover();
+ });
+}
+if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+ document.addEventListener('click', event => {
+  const pop = $('ktmTargetPopover');
+  if (!pop || pop.hidden) return;
+  const target = event && event.target;
+  const btn = currentKtmTargetMoreBtn();
+  if (target && ((typeof pop.contains === 'function' && pop.contains(target)) || (btn && typeof btn.contains === 'function' && btn.contains(target)))) return;
+  closeKtmTargetPopover(false);
+ });
+ document.addEventListener('keydown', event => {
+  if (!event || event.key !== 'Escape') return;
+  const pop = $('ktmTargetPopover');
+  if (!pop || pop.hidden) return;
+  event.preventDefault();
+  event.stopPropagation();
+  closeKtmTargetPopover(true);
+ }, true);
 }
 // --- Group Opinion Summary (1-click bundle & send to one chosen agent) ---
 function hideSummaryPanel() {
