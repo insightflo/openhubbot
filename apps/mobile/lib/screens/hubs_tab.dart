@@ -574,6 +574,28 @@ class _HubsTabState extends State<HubsTab> {
     );
   }
 
+  Widget _buildSettingsSectionHeader(
+    String title, {
+    Key? headerKey,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: Text(
+        title,
+        key: headerKey,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: 12.5,
+          fontWeight: FontWeight.w700,
+          letterSpacing: -0.1,
+          color: isDark ? AppColors.darkSoft : AppColors.slateLightText,
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -1000,36 +1022,16 @@ class _HubsTabState extends State<HubsTab> {
             _buildOnboardingChecklistCard(context, s),
           ],
         ],
-        const SizedBox(height: 12),
-        Row(
-          children: [
-            _PastelIconBadge(
-              accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
-              size: 30,
-              child: KubaiDuoIcon(
-                KubaiIconName.bell,
-                size: 17,
-                color: isDark
-                    ? AppColors.teal
-                    : AppColors.chatUnreadLight,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                s.t('알림 · 푸시', 'Notifications & Push'),
-                key: _notificationsSectionKey,
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.2,
-                ),
-              ),
-            ),
-          ],
+        const SizedBox(height: 14),
+        _buildSettingsSectionHeader(
+          s.t('알림 · 기기', 'Notifications & Devices'),
+          headerKey: _notificationsSectionKey,
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 7),
         Card(
+          key: const ValueKey('hubs-notifications-section-card'),
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
           child: Column(
             children: [
               SwitchListTile(
@@ -1251,35 +1253,14 @@ class _HubsTabState extends State<HubsTab> {
           _buildPairingCard(context, s, active),
         ],
         const SizedBox(height: 18),
-        Row(
-          children: [
-            _PastelIconBadge(
-              accent: isDark ? AppColors.teal : AppColors.chatUnreadLight,
-              size: 30,
-              child: KubaiDuoIcon(
-                KubaiIconName.tune,
-                size: 17,
-                color: isDark
-                    ? AppColors.teal
-                    : AppColors.chatUnreadLight,
-              ),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                s.t('워크스페이스 환경설정', 'Workspace Preferences'),
-                style: const TextStyle(
-                  fontSize: 14,
-                  fontWeight: FontWeight.w700,
-                  letterSpacing: -0.2,
-                ),
-              ),
-            ),
-          ],
+        _buildSettingsSectionHeader(
+          s.t('워크스페이스 · 일반', 'Workspace & General'),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 7),
         Card(
           key: const ValueKey('hubs-workspace-prefs-card'),
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
@@ -1733,9 +1714,15 @@ class _HubsTabState extends State<HubsTab> {
             ],
           ),
         ),
-        const SizedBox(height: 12),
+        const SizedBox(height: 18),
+        _buildSettingsSectionHeader(
+          s.t('백업 · 개인정보', 'Backup & Privacy'),
+        ),
+        const SizedBox(height: 7),
         Card(
           key: const ValueKey('hubs-prefs-backup-card'),
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
           child: Padding(
             padding: const EdgeInsets.all(14),
             child: Column(
@@ -1820,21 +1807,35 @@ class _HubsTabState extends State<HubsTab> {
                     ),
                   ],
                 ),
+                const SizedBox(height: 6),
+                const Divider(height: 1, indent: 32),
+                ListTile(
+                  key: const ValueKey('hubs-privacy-policy-tile'),
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.privacy_tip_outlined, size: 20),
+                  title: Text(
+                    s.t('개인정보처리방침', 'Privacy Policy'),
+                    style: const TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w500,
+                    ),
+                  ),
+                  trailing: const Icon(Icons.open_in_new, size: 18),
+                  onTap: () => _launch(Uri.parse(kPrivacyPolicyUrl)),
+                ),
               ],
             ),
           ),
         ),
         const SizedBox(height: 18),
-        Text(
-          s.t('앱 설정', 'App Settings'),
-          style: const TextStyle(
-            fontSize: 14,
-            fontWeight: FontWeight.w700,
-            letterSpacing: -0.2,
-          ),
+        _buildSettingsSectionHeader(
+          s.t('화면 · 언어', 'Appearance & Language'),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 7),
         Card(
+          key: const ValueKey('hubs-appearance-language-card'),
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
           child: Column(
             children: [
               Padding(
@@ -2006,7 +2007,20 @@ class _HubsTabState extends State<HubsTab> {
                   ],
                 ),
               ),
-              const Divider(height: 1),
+            ],
+          ),
+        ),
+        const SizedBox(height: 18),
+        _buildSettingsSectionHeader(
+          s.t('음성 · 허브봇', 'Voice & HubBot'),
+        ),
+        const SizedBox(height: 7),
+        Card(
+          key: const ValueKey('hubs-voice-hubbot-card'),
+          margin: EdgeInsets.zero,
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            children: [
               ListTile(
                 leading: Icon(
                   Icons.record_voice_over_rounded,
@@ -2035,6 +2049,11 @@ class _HubsTabState extends State<HubsTab> {
                 ),
                 trailing: OutlinedButton(
                   key: const ValueKey('hubs-voice-settings-btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    visualDensity: VisualDensity.standard,
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
                   onPressed: () => showVoiceSettingsSheet(context, controller),
                   child: Text(
                     s.t('설정', 'Configure'),
@@ -2107,6 +2126,11 @@ class _HubsTabState extends State<HubsTab> {
                 ),
                 trailing: OutlinedButton(
                   key: const ValueKey('hubs-hubbot-settings-btn'),
+                  style: OutlinedButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    visualDensity: VisualDensity.standard,
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
                   onPressed: () =>
                       showHubBotSettingsSheet(context, controller),
                   child: Text(
@@ -2114,20 +2138,6 @@ class _HubsTabState extends State<HubsTab> {
                     style: const TextStyle(fontSize: 12),
                   ),
                 ),
-              ),
-              const Divider(height: 0.6),
-              ListTile(
-                key: const ValueKey('hubs-privacy-policy-tile'),
-                leading: const Icon(Icons.privacy_tip_outlined, size: 20),
-                title: Text(
-                  s.t('개인정보처리방침', 'Privacy Policy'),
-                  style: const TextStyle(
-                    fontSize: 13.5,
-                    fontWeight: FontWeight.w500,
-                  ),
-                ),
-                trailing: const Icon(Icons.open_in_new, size: 18),
-                onTap: () => _launch(Uri.parse(kPrivacyPolicyUrl)),
               ),
             ],
           ),

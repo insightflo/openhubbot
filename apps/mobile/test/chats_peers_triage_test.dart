@@ -370,6 +370,90 @@ void main() {
     );
 
     testWidgets(
+      'borderless high-density room rows use indented hairlines without overflow at 360x640 @ 1.3x',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        for (final theme in [buildLightTheme(), buildDarkTheme()]) {
+          final controller = await _createTriageController();
+          addTearDown(controller.dispose);
+
+          await tester.pumpWidget(
+            MaterialApp(
+              key: ValueKey(theme.brightness),
+              theme: theme,
+              builder: (context, child) => MediaQuery(
+                data: MediaQuery.of(context).copyWith(
+                  textScaler: const TextScaler.linear(1.3),
+                ),
+                child: child!,
+              ),
+              home: ChatsTab(controller: controller),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 50));
+          expect(tester.takeException(), isNull);
+
+          final approvalRow = find.byKey(
+            const ValueKey('chat-room-row-direct:bot_approval'),
+          );
+          final waitingRow = find.byKey(
+            const ValueKey('chat-room-row-direct:bot_waiting'),
+          );
+          final chatList = find.byType(ListView).last;
+          await tester.scrollUntilVisible(
+            approvalRow,
+            120,
+            scrollable: find.descendant(
+              of: chatList,
+              matching: find.byType(Scrollable),
+            ),
+          );
+          await tester.pump();
+          expect(approvalRow, findsOneWidget);
+          expect(waitingRow, findsOneWidget);
+          expect(tester.getSize(approvalRow).height, greaterThanOrEqualTo(48));
+          expect(tester.getSize(waitingRow).height, greaterThanOrEqualTo(48));
+
+          final approvalInk = tester.widget<Ink>(
+            find
+                .descendant(of: approvalRow, matching: find.byType(Ink))
+                .first,
+          );
+          expect(approvalInk.decoration, isNull);
+
+          final approvalRect = tester.getRect(approvalRow);
+          final waitingRect = tester.getRect(waitingRow);
+          var hasIndentedHairlineBetweenRows = false;
+          for (final element in find.byType(Divider).evaluate()) {
+            final divider = element.widget as Divider;
+            if (divider.height != 0.6 ||
+                divider.thickness != 0.6 ||
+                divider.indent != 79 ||
+                divider.endIndent != 16) {
+              continue;
+            }
+            final render = element.renderObject;
+            if (render is! RenderBox || !render.hasSize) {
+              continue;
+            }
+            final rect = render.localToGlobal(Offset.zero) & render.size;
+            if ((rect.top - approvalRect.bottom).abs() <= 1.0 &&
+                (waitingRect.top - rect.bottom).abs() <= 1.0) {
+              hasIndentedHairlineBetweenRows = true;
+              break;
+            }
+          }
+          expect(hasIndentedHairlineBetweenRows, isTrue);
+          expect(tester.takeException(), isNull);
+        }
+      },
+    );
+
+    testWidgets(
       'ChatsTab hides duplicate fixed search field, supports quick filter chips, and 1-tap Reset filters empty state',
       (tester) async {
         final controller = await _createTriageController();
