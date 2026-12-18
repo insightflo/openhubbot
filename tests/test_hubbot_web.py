@@ -89,14 +89,15 @@ class HubBotWebStaticTests(unittest.TestCase):
 
         self.assertEqual(self.html.count('class="hubbot-tab"'), 3)
 
-    def test_hubbot_header_button_keeps_kub_lbl_and_never_uses_settxt(self) -> None:
+    def test_hubbot_header_button_is_icon_only_and_never_uses_settxt(self) -> None:
         start = self.html.index('id="ktmHubBotSettingsBtn"')
         end = self.html.index("</button>", start)
         button = self.html[start:end]
-        self.assertIn("kub-lbl", button)
+        self.assertNotIn("kub-lbl", button)
         self.assertIn("<svg", button)
+        self.assertIn("ktm-ico-gear", button)
         self.assertNotIn("setTxt('#ktmHubBotSettingsBtn", self.html)
-        self.assertIn("setKubBtnLabel(btn, t('AI 두뇌 설정'", self.html)
+        self.assertNotIn("setKubBtnLabel(btn, t('AI 두뇌 설정'", self.html)
         self.assertIn("#hubbotSettingsMenuBtn .kub-lbl", self.html)
 
     def test_top_level_hubbot_settings_entry_buttons(self) -> None:
