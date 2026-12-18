@@ -179,13 +179,6 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     // HubBot's server-configured character; the built-in default ('spark')
     // renders the Concept A character image, so only a non-default pick
     // overrides it.
-    final hubbotAvatarChar = hubbot?.avatarId.trim().toLowerCase() ?? '';
-    final hubbotCustomCharacter =
-        (hubbotAvatarChar.isNotEmpty &&
-            hubbotAvatarChar != 'hubbot' &&
-            hubbotAvatarChar != 'spark')
-        ? hubbotAvatarChar
-        : null;
     Widget buildPeerAvatar() {
       return SizedBox(
         width: avatarSize,
@@ -195,8 +188,10 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                       key: ValueKey('msg-avatar-${m.id}'),
                       peerId: 'hubbot',
                       size: avatarSize,
-                      characterOverride: hubbotCustomCharacter,
-                      colorOverride: hubbot?.avatarColor,
+                      characterOverride: hubbotCharacterOverride(
+                        hubbot?.avatarId,
+                      ),
+                      colorOverride: hubbotColorOverride(hubbot?.avatarColor),
                       isOffline: hubbot?.online == false,
                       slimeState: resolveBotSlimeState(
                         status: hubbot?.online == false

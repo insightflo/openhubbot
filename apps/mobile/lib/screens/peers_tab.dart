@@ -3570,12 +3570,9 @@ class _PeersTabState extends State<PeersTab> {
             children: [
               BotAvatarWidget(
                 key: const ValueKey('peers-hubbot-avatar'),
-                characterOverride: hubbot.avatarId.trim().isNotEmpty
-                    ? hubbot.avatarId.trim()
-                    : 'spark',
-                colorOverride: hubbot.avatarColor.trim().isNotEmpty
-                    ? hubbot.avatarColor.trim()
-                    : 'teal',
+                peerId: 'hubbot',
+                characterOverride: hubbotCharacterOverride(hubbot.avatarId),
+                colorOverride: hubbotColorOverride(hubbot.avatarColor),
                 size: 42,
                 isOffline: !hubbot.online,
                 slimeState: resolveBotSlimeState(

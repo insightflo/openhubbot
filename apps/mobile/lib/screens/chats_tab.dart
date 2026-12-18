@@ -2003,12 +2003,9 @@ class _ChatsTabState extends State<ChatsTab> {
       final hubbot = controller.hubbot!;
       leading = BotAvatarWidget(
         key: const ValueKey('chats-quick-approval-avatar'),
-        characterOverride: hubbot.avatarId.trim().isNotEmpty
-            ? hubbot.avatarId.trim()
-            : 'spark',
-        colorOverride: hubbot.avatarColor.trim().isNotEmpty
-            ? hubbot.avatarColor.trim()
-            : 'teal',
+        peerId: 'hubbot',
+        characterOverride: hubbotCharacterOverride(hubbot.avatarId),
+        colorOverride: hubbotColorOverride(hubbot.avatarColor),
         size: 36,
         isOffline: !hubbot.online,
         slimeState: resolveBotSlimeState(
@@ -2443,12 +2440,9 @@ class _ChatsTabState extends State<ChatsTab> {
                 children: [
                   BotAvatarWidget(
                     key: const ValueKey('chats-hubbot-avatar'),
-                    characterOverride: hubbot.avatarId.trim().isNotEmpty
-                        ? hubbot.avatarId.trim()
-                        : 'spark',
-                    colorOverride: hubbot.avatarColor.trim().isNotEmpty
-                        ? hubbot.avatarColor.trim()
-                        : 'teal',
+                    peerId: 'hubbot',
+                    characterOverride: hubbotCharacterOverride(hubbot.avatarId),
+                    colorOverride: hubbotColorOverride(hubbot.avatarColor),
                     size: 50,
                     isOffline: !hubbot.online,
                     slimeState: resolveBotSlimeState(
