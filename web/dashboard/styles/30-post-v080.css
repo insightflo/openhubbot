@@ -907,7 +907,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-grid-row.is-today{background:var(--sched-today-tint)}
 .sched-slot.is-day-boundary{border-left:2px solid var(--sched-border-strong)}
 .sched-slot.is-peek-day{background:var(--sched-weekend-tint)}
-.sched-now-line{position:absolute;top:52px;bottom:0;width:2px;background:var(--sched-danger);z-index:7;pointer-events:none}
+.sched-now-line{position:absolute;top:52px;bottom:0;min-height:calc(100% - 52px);width:2px;background:var(--sched-danger);z-index:7;pointer-events:none}
 .sched-now-pill{position:sticky;top:58px;display:inline-block;margin-left:4px;padding:3px 7px;border-radius:999px;background:var(--sched-danger);color:#fff;font-size:10.5px;font-weight:800;box-shadow:0 4px 14px rgba(0,0,0,.25)}
 .sched-card{position:absolute;display:flex;flex-direction:column;align-items:stretch;justify-content:flex-start;gap:2px;height:56px;min-height:56px;padding:5px 14px 4px 11px;border:0;border-radius:0;background:transparent;color:var(--sched-text);text-align:left;font:inherit;cursor:pointer;overflow:hidden;filter:drop-shadow(0 1px 2px var(--sched-card-shadow));transition:transform 140ms cubic-bezier(0.22,1,0.36,1)}
 .sched-card:hover{transform:translateY(-2px);filter:drop-shadow(0 8px 16px var(--sched-card-hover-shadow))}
