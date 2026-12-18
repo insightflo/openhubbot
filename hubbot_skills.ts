@@ -44,7 +44,11 @@ export interface HubBotBuiltinSkill {
     | "rrsi"
     | "room_intel"
     | "fleet_guard"
-    | "deadline_loop";
+    | "deadline_loop"
+    | "executive_briefing"
+    | "delegation_boundary"
+    | "proactive_followthrough"
+    | "proactive_synthesis";
   name: string;
   category:
     | "execution"
@@ -52,7 +56,10 @@ export interface HubBotBuiltinSkill {
     | "memory"
     | "governance"
     | "coordination"
-    | "operations";
+    | "operations"
+    | "executive";
+  /** Whether a fresh hub (or a future skill unknown to stored overrides) starts enabled. */
+  defaultEnabled: boolean;
   license: string;
   source_url: string;
   summary: string;
@@ -65,6 +72,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "pstack",
     name: "pstack (품질·병렬 실행 규율)",
     category: "execution",
+    defaultEnabled: true,
     license: "MIT",
     source_url: "https://github.com/cursor/plugins/tree/main/pstack",
     summary: "근본 원인 우선, 파급 범위 확인, 위임 작업의 명시적 검증 기준, 반복 교훈의 구조화.",
@@ -74,6 +82,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "neverstuck",
     name: "NeverStuck (반복 막힘·루프 탈출)",
     category: "reliability",
+    defaultEnabled: true,
     license: "MIT",
     source_url: "https://github.com/chldbwnstm/NeverStuck",
     summary: "2회 이상 실패/정체 시 원인 메커니즘 진단, 경쟁 가설, 반증 가능한 실험 1개 후 재시도.",
@@ -83,6 +92,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "mistology",
     name: "MISTOLOGY (오답 온톨로지·검증 기억)",
     category: "memory",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/chldbwnstm/mistology",
     summary: "검증된 교훈만 저장(evidence+verified), supersede 버전관리, 1~2홉 태그 프리플라이트, O(1) 토큰 캡.",
@@ -92,6 +102,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "dreaming",
     name: "Dreaming (유휴 기억 통합·패턴 정제)",
     category: "memory",
+    defaultEnabled: true,
     license: "Clean-room (AGPL-3.0)",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "유휴/요청 시 최근 메시지·업무·승인·기억을 스캔해 중복·모순·정체 패턴을 정리하고 감사 기록.",
@@ -101,6 +112,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "rrsi",
     name: "RRSI (정규화 자기진화 하네스)",
     category: "governance",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/google-research/rrsi",
     summary: "하네스 자기개선 로그: 라운드당 제안 2개 상한, SHA-256 시도집합 중복 차단, 비평가 안전/누출 심사, prune 추적.",
@@ -110,6 +122,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "room_intel",
     name: "Room Intel (방·대화 선조회·근거 파악)",
     category: "coordination",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "업무 목록만 보지 않고 관련 그룹방·업무방·봇 1:1방의 최근 대화를 먼저 조회·검색해 실제 진행 상황과 산출물을 근거 기반으로 파악합니다.",
@@ -119,6 +132,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "fleet_guard",
     name: "Fleet Guard (인프라·버전·폭주 자가 관리)",
     category: "operations",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "허브 대비 구버전 호스트·오프라인·API 끊김·작업 정체 봇을 진단하고 원격 업데이트·중단·재연결로 선제 관리합니다.",
@@ -128,6 +142,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "deadline_loop",
     name: "Deadline & Decision Loop (루틴·마감·결정 폐루프)",
     category: "governance",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "정기 감시 요청은 예약 루틴으로 등록하고, 마감 임박 업무와 봇의 결정 요청을 승인 카드로 수거해 결정 즉시 해당 봇에 회신합니다.",
@@ -137,6 +152,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "executive_briefing",
     name: "Executive Briefing (임원 브리핑·의사결정 정리)",
     category: "executive",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "현재 사용자 시간대 기준으로 긴급·오늘 마감 → 사용자만 결정할 3건 이내(각 건 추천안 1줄) → 비서가 처리할 일 순으로 압축 보고하고 내부 개발 용어를 숨깁니다.",
@@ -146,6 +162,7 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "delegation_boundary",
     name: "Delegation Boundary (비서 자율 vs 사용자 결정 경계)",
     category: "executive",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "외부 인증·결제·계정/토큰·최종 방향 결정만 사용자에게 올리고, 봇 무응답 확인·보고 독촉·자체 상태 점검은 비서가 맡아 처리하거나 실행을 제안합니다.",
@@ -155,14 +172,30 @@ export const HUBBOT_BUILTIN_SKILLS: readonly HubBotBuiltinSkill[] = [
     id: "proactive_followthrough",
     name: "Proactive Follow-through (마감 선제 챙김·선호 기억)",
     category: "executive",
+    defaultEnabled: true,
     license: "Apache-2.0",
     source_url: "https://github.com/insightflo/peers-bridge",
     summary: "당일·D-1 마감을 최상단으로 끌어올리고, 과거 경보·메모는 현재 실시간 상태와 대조해 이미 해결된 항목을 자동 제외하며 사용자 선호를 일관되게 지킵니다.",
     prompt: "proactive_followthrough: 오늘·24시간 내 마감(due_at·메모 마감)은 보고 최상단에 강조하고, 과거 메모의 '오늘/내일'은 작성 시각 대비 현재 사용자 날짜로 재계산한다. 이미 해결·반영된 과거 경보나 승인 건은 최신 방 대화·ops_self_audit와 대조해 제외하고 사용자 선호·금지사항을 반복 질문하지 않는다. 시간별 봇 할 일은 upsert_bot_schedule/update_bot_schedule_status로 주제·제목·이유(why)와 상태(완료/미완료/보류/이연)를 일정표에 유지한다.",
   },
+  {
+    id: "proactive_synthesis",
+    name: "Proactive Synthesis (의도 추론·묶음 실행 제안)",
+    category: "executive",
+    defaultEnabled: true,
+    license: "Apache-2.0",
+    source_url: "https://github.com/insightflo/peers-bridge",
+    summary: "최근 대화의 인물·조건·예외를 자동 상속하고, 관련 읽기 확인을 한 턴에 묶은 뒤 추론 의도와 묶음 실행안을 한 번의 확인으로 제시합니다.",
+    prompt: "proactive_synthesis: 최근 대화의 인물·조건·예외는 자동 상속하고 재질문하지 않는다.\n관련 읽기 확인·교차검증은 한 턴에 묶어 실행한다.\n열린 질문 대신 추론 의도 1줄+묶음 실행안을 제시해 '응'으로 확인받고, 승인 전 외부 변경은 금지한다.",
+  },
 ] as const;
 
 const BUILTIN_SKILL_IDS = HUBBOT_BUILTIN_SKILLS.map((skill) => skill.id) as string[];
+const SKILL_SETTINGS_SCHEMA_VERSION = 2;
+// Skills that already existed when settings were stored as a bare enabled-id
+// array. Absence in that legacy format means "disabled" for these skills, but
+// it cannot mean "explicitly disabled" for skills added later.
+const LEGACY_ARRAY_SKILL_IDS = new Set(BUILTIN_SKILL_IDS.filter((id) => id !== "proactive_synthesis"));
 
 // ---------------------------------------------------------------------------
 // Errors
@@ -504,8 +537,9 @@ export class HubBotSkillsManager {
     } catch {
       raw = null;
     }
+    const defaultIds = () => HUBBOT_BUILTIN_SKILLS.filter((skill) => skill.defaultEnabled).map((skill) => skill.id);
     if (raw === null || raw === undefined) {
-      this.enabledCache = [...BUILTIN_SKILL_IDS];
+      this.enabledCache = defaultIds();
       this.explicitSettingsCache = false;
       return [...this.enabledCache];
     }
@@ -515,20 +549,42 @@ export class HubBotSkillsManager {
     } catch {
       parsed = null;
     }
-    if (!Array.isArray(parsed)) {
-      this.enabledCache = [...BUILTIN_SKILL_IDS];
+    if (Array.isArray(parsed)) {
+      // Legacy format: a complete enabled-id array written before
+      // proactive_synthesis existed. Preserve every legacy disable exactly,
+      // but inherit newer default-enabled skills because their absence cannot
+      // represent an explicit operator choice.
+      const ids: string[] = [];
+      for (const value of parsed) {
+        if (typeof value !== "string") continue;
+        const id = value.trim();
+        if (BUILTIN_SKILL_IDS.includes(id) && !ids.includes(id)) ids.push(id);
+      }
+      for (const skill of HUBBOT_BUILTIN_SKILLS) {
+        if (!skill.defaultEnabled || LEGACY_ARRAY_SKILL_IDS.has(skill.id) || ids.includes(skill.id)) continue;
+        ids.push(skill.id);
+      }
+      this.enabledCache = ids;
       this.explicitSettingsCache = true;
-      return [...this.enabledCache];
+      return [...ids];
     }
-    const ids: string[] = [];
-    for (const value of parsed) {
-      if (typeof value !== "string") continue;
-      const id = value.trim();
-      if (BUILTIN_SKILL_IDS.includes(id) && !ids.includes(id)) ids.push(id);
+    if (parsed && typeof parsed === "object") {
+      const overrides = (parsed as { overrides?: unknown }).overrides;
+      if (overrides && typeof overrides === "object" && !Array.isArray(overrides)) {
+        const byId = overrides as Record<string, unknown>;
+        this.enabledCache = HUBBOT_BUILTIN_SKILLS
+          .filter((skill) => {
+            const override = byId[skill.id];
+            return typeof override === "boolean" ? override : skill.defaultEnabled;
+          })
+          .map((skill) => skill.id);
+        this.explicitSettingsCache = true;
+        return [...this.enabledCache];
+      }
     }
-    this.enabledCache = ids;
+    this.enabledCache = defaultIds();
     this.explicitSettingsCache = true;
-    return [...ids];
+    return [...this.enabledCache];
   }
 
   setEnabledSkillIds(ids: string[]): string[] {
@@ -546,7 +602,14 @@ export class HubBotSkillsManager {
       }
       if (!next.includes(id)) next.push(id);
     }
-    this.store.setSetting(HUBBOT_ENABLED_SKILLS_KEY, JSON.stringify(next));
+    const overrides: Record<string, boolean> = {};
+    for (const skill of HUBBOT_BUILTIN_SKILLS) {
+      overrides[skill.id] = next.includes(skill.id);
+    }
+    this.store.setSetting(
+      HUBBOT_ENABLED_SKILLS_KEY,
+      JSON.stringify({ version: SKILL_SETTINGS_SCHEMA_VERSION, overrides }),
+    );
     this.invalidate();
     return this.getEnabledSkillIds();
   }

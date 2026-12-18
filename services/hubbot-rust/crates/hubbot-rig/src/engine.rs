@@ -85,7 +85,7 @@ const ROUTINE_ROUNDS_EXHAUSTED_WRAP_UP_INSTRUCTION: &str = "도구 조회와 조
 /// `create_decision_card`; outreach opt-in adds exactly the four registry
 /// entries flagged for routines. Destructive mutations and mission execution
 /// remain strictly excluded per the `hubbot-policy-core` Lean 4 theorem.
-const MAX_HISTORY_MESSAGES: usize = 24;
+const MAX_HISTORY_MESSAGES: usize = 48;
 const HISTORY_USER_COALESCE_WINDOW_MS: u64 = 20_000;
 const HISTORY_USER_COALESCE_MAX_FRAGMENTS: usize = 6;
 const HISTORY_MESSAGE_MAX_CHARS: usize = 1_500;
@@ -550,11 +550,12 @@ fn budget_denial_tool_content(denial: &BudgetDenial) -> String {
 fn registry_spec_for(action: &HubBotAction) -> &'static ToolSpec {
     tool_spec(action.tool_name()).expect("every HubBotAction is present in TOOL_REGISTRY")
 }
-/// Pure inspection turns must not burn 3-5 slow LLM rounds: after this many
-/// consecutive read-only rounds the loop breaks into the tool-free synthesis
-/// pass. Turns containing any write/confirm/spawn/denied action keep the full
-/// MAX_TOOL_ROUNDS budget.
-const MAX_READ_ONLY_FOREGROUND_ROUNDS: usize = 2;
+/// Proactive Chief-of-Staff inspection often needs several correlated lookups
+/// (for example every bot routine plus schedule cross-checks) in one turn.
+/// After this many consecutive read-only rounds the loop drops read-inspection
+/// tools for a final action-or-answer round. Turns containing any
+/// write/confirm/spawn/denied action keep the full MAX_TOOL_ROUNDS budget.
+const MAX_READ_ONLY_FOREGROUND_ROUNDS: usize = 6;
 const TRUNCATED_FRAGMENT_MIN_CHARS: usize = 24;
 const CONCISE_TRUNCATION_RETRY_PROMPT: &str = "앞선 응답이 너무 짧게 잘렸습니다. 긴 추론 없이 핵심 답변만 한국어로 완전한 문장으로 바로 작성해 주세요.";
 const ENGLISH_NARRATION_RETRY_PROMPT: &str = "영문 실행 예고 혼잣말(예: Let me check...)을 최종 답변으로 출력하지 말고, 필요한 도구를 지금 바로 호출하거나 이미 확인한 사실만으로 한국어 최종 보고를 작성하세요.";
@@ -7354,12 +7355,13 @@ impl HubBotEngine {
                 );
                 break;
             }
-            // Soft read-only round budget: once two consecutive rounds ran
+            // Soft read-only round budget: once enough consecutive rounds ran
             // only uncached read-only lookups (no writes, staged batches,
-            // spawns, denials, or parse errors), the turn already holds every
-            // needed live datum, so break straight into the tool-free final
-            // synthesis pass instead of letting the model spiral through
-            // 3-5 slow inspection rounds. Mutating turns keep MAX_TOOL_ROUNDS.
+            // spawns, denials, or parse errors), the turn should already hold
+            // the correlated live data needed for synthesis or action. Drop
+            // the read-inspection tools for the next round instead of letting
+            // the model spiral through slow inspection rounds. Mutating turns
+            // keep MAX_TOOL_ROUNDS.
             let round_is_pure_read_only = round_read_executed > 0
                 && !round_starts_work
                 && pending_confirmation.len() == pending_confirmation_before_round
@@ -7370,11 +7372,10 @@ impl HubBotEngine {
                 if read_only_rounds_completed >= MAX_READ_ONLY_FOREGROUND_ROUNDS
                     && !write_only_phase
                 {
-                    // Two pure-read rounds hold every needed live datum, so
-                    // the next (and last) round drops the 12 read-inspection
-                    // tools but keeps every write/coordination tool: pure-read
-                    // turns answer immediately (still 3 LLM calls total),
-                    // read-then-act turns can still execute in Round 3.
+                    // The read-only budget is exhausted, so the next (and
+                    // last) round drops the 12 read-inspection tools but keeps
+                    // every write/coordination tool: pure-read turns answer
+                    // immediately, and read-then-act turns can still execute.
                     write_only_phase = true;
                     entering_write_only_phase = true;
                     active_tools = tools
@@ -9951,7 +9952,7 @@ fn history_messages_for_scope(
 }
 
 /// Legacy one-argument foreground history wrapper kept intentionally stable:
-/// it uses the HubBot room and the original 24-message / 1,500-char limits.
+/// it uses the HubBot room and the shared 48-message / 1,500-char limits.
 fn history_messages(rows: &[Value]) -> Vec<LlmMessage> {
     history_messages_for_scope(
         rows,

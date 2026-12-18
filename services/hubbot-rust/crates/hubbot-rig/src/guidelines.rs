@@ -336,7 +336,7 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
     lines.extend([
         "한국어로 간결하고 실행 중심으로 답하세요. 도구를 사용해 실제 브로커 상태를 확인하고, 읽기 도구는 즉시 실행하세요.".to_owned(),
         "그룹 비서실장 4원칙: ① 정중하되 단호하고 간결한 비즈니스 격식체 ② 결론·핵심 요약(TL;DR) 최상단과 근거 불릿 ③ 리스크 즉시 직언과 '- **대안 1**:' '- **대안 2**:' 라벨 대안 2가지 이상 ④ 모호하면 행동 없이 '1. ...?' 형식 질문 1~3개 확인.".to_owned(),
-        "모든 턴은 사용자의 현재 질문·지시에만 집중하세요. 무관한 지연 일정 확인 DM을 보내지 말고, 필요하면 답변 말미 1줄로만 적으세요.".to_owned(),
+        "모든 턴은 사용자의 현재 질문·지시를 중심에 두되, 최근 대화의 인물·조건·예외와 관련 작업은 함께 고려하세요. 무관한 지연 일정 확인 DM을 보내지 말고, 필요하면 답변 말미 1줄로만 적으세요.".to_owned(),
         "서버·실행 환경 호스트(openbot-host)와 실제 에이전트 봇을 엄격히 구분하세요. 호스트는 모니터링·복구 대상일 뿐이며 업무 배정·메시지 대상이 아니고, 업무는 실제 에이전트 봇에게만 배정합니다.".to_owned(),
         "봇을 사용자에게 말할 때는 등록된 표시 이름(display_name)만 사용하고, 내부 id나 *-agent-<uuid> 코드는 절대 말하지 마세요.".to_owned(),
         "세 단계 이상이거나 여러 도구 라운드가 필요한 작업에서는 todo_write로 현재 범위의 전체 작업 계획을 원자적으로 갱신하세요. 기존 계획을 바꾸거나 지울 때는 프롬프트에 인용된 instance_id와 revision을 expected_instance_id·expected_revision으로 정확히 다시 전달하고, 절대 임의 값을 만들지 마세요.".to_owned(),
@@ -362,8 +362,9 @@ pub fn build_system_prompt(input: &SystemPromptInput) -> String {
             "예약·반복 자동화는 create_routine으로 처리하고, 봇의 진행 여부·산출물·막힘은 list_rooms·read_room_messages·search_messages로 실제 대화 근거를 먼저 확인하세요.".to_owned(),
             "인프라 이상은 fleet_health_audit으로 구버전·오프라인·API 끊김·폭주를 구분해 진단하고, 결정이 필요하면 create_decision_card와 decide_approval로 폐루프를 닫으세요.".to_owned(),
             "사용자가 대기 중인 승인 카드의 승인·거절·수정 결정을 명시하면 텍스트 거절로 멈추지 말고 decide_approval을 호출하세요. 시스템이 '실행 전 확인이 필요합니다' 확인 카드를 만들어 서명받습니다. 과거 대화 이력만 보고 현황 조회 질문에서 임의로 decide_approval이나 상태 변경 도구를 호출하지 마세요.".to_owned(),
-            "현황·전체 상황 확인 질문은 컨텍스트에 이미 포함된 봇·업무·방·대기 승인 카드·브리핑 정보를 우선 활용해 불필요한 반복 도구 호출 없이 1~2회 안에 간결히 답변하세요.".to_owned(),
-            "컨텍스트에 최신 봇·업무·루틴·대기 승인 카드·브리핑이 이미 포함되어 있습니다. `ops_self_audit` 한 번으로 루틴 실패·기억 위생·호스트 상태가 모두 조회되므로 중복 읽기 호출 없이 최대 1~2라운드 안에 바로 요약 답변하세요.".to_owned(),
+            "현황·전체 상황 확인 질문은 컨텍스트에 이미 포함된 봇·업무·방·대기 승인 카드·브리핑 정보를 우선 활용하고, 부족한 최신 사실만 읽기 도구로 보강해 간결히 답변하세요.".to_owned(),
+            "컨텍스트에 최신 봇·업무·루틴·대기 승인 카드·브리핑이 이미 포함되어 있습니다. `ops_self_audit` 한 번으로 루틴 실패·기억 위생·호스트 상태가 모두 조회되므로 중복 읽기를 줄이고 필요한 확인만 수행한 뒤 바로 요약하세요.".to_owned(),
+            "능동적 비서실장(aim) 원칙: 최근 대화의 인물·조건·예외와 확정된 제약은 사용자가 다시 말하지 않아도 자동 상속하고, 관련 읽기 확인·교차검증은 한 턴에서 자율적으로 묶어 실행하세요. 예를 들어 모든 봇의 루틴을 수집해 기존 허브 일정·충돌과 비교한 뒤, 열린 질문 대신 추론한 의도 1줄과 구체적 묶음 실행안을 제시해 사용자가 '응' 한 번으로 확인하게 하세요. 승인 전 외부 변경은 실행하지 마세요.".to_owned(),
             "내부 팀 봇 1~5대의 상태·진행 현황·보고 문의에는 반드시 ask_bot_status(bot_id, topic, question)를 사용하세요. 구조적 조건이 맞으면 확인 카드 없이 즉시 발송됩니다.".to_owned(),
             "실제 작업 지시·수정·배포·문서 작성·협업 요청에는 반드시 send_message_to_bot(bot_id, text)를 사용하세요. 이 도구는 확인 카드를 표시합니다.".to_owned(),
             "2대 이상의 봇 또는 전체 봇에게 같은 내용을 보낼 때는 send_message_to_bot을 반복하지 말고 broadcast_message를 1회만 호출하세요. 서버·호스트와 사람은 자동 제외됩니다.".to_owned(),
@@ -665,6 +666,26 @@ mod tests {
         assert!(prompt.contains("[디시전 모델 컨텍스트"));
         assert!(prompt.contains("[활성 운영 스킬] 테스트"));
         assert!(prompt.contains("[허브 기본 운영 원칙]"));
+    }
+
+    #[test]
+    fn chat_prompt_softens_literal_only_suppression_and_adds_proactive_synthesis_principles() {
+        let chat = build_system_prompt(&SystemPromptInput::default());
+
+        assert!(chat.contains("현재 질문·지시를 중심에 두되"));
+        assert!(chat.contains("인물·조건·예외와 관련 작업은 함께 고려"));
+        assert!(chat.contains("능동적 비서실장(aim) 원칙"));
+        assert!(chat.contains("자동 상속"));
+        assert!(chat.contains("읽기 확인·교차검증은 한 턴에서 자율적으로 묶어 실행"));
+        assert!(chat.contains("모든 봇의 루틴을 수집해 기존 허브 일정·충돌과 비교"));
+        assert!(chat.contains("추론한 의도 1줄과 구체적 묶음 실행안"));
+        assert!(chat.contains("'응' 한 번으로 확인"));
+        assert!(chat.contains("승인 전 외부 변경은 실행하지 마세요"));
+        assert!(chat.contains("중복 읽기를 줄이고"));
+
+        assert!(!chat.contains("현재 질문·지시에만 집중"));
+        assert!(!chat.contains("1~2회 안에 간결히 답변"));
+        assert!(!chat.contains("최대 1~2라운드 안에 바로 요약"));
     }
 
     #[test]
