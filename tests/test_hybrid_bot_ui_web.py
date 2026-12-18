@@ -1064,12 +1064,12 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
 
         style = _extract_style_css(self.html)
         self.assertIn(
-            ".chat-launch{display:inline-flex;align-items:center;gap:6px;background:var(--primary-bg);"
-            "border-color:var(--primary-border);color:var(--primary-text);font-weight:700}",
+            ".chat-launch{display:inline-flex;align-items:center;gap:6px;background:#fee500;"
+            "border-color:#e5ce00;color:#191919;font-weight:700}",
             style,
         )
         self.assertIn(
-            ".chat-launch:hover{background:var(--primary-hover);border-color:var(--primary-border);color:var(--primary-text)}",
+            ".chat-launch:hover{background:#f5dc00;border-color:#d4be00}",
             style,
         )
         self.assertIn(
