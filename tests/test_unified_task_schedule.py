@@ -151,6 +151,99 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         self.assertEqual(status, 200, payload)
         return payload["tasks"]
 
+    def create_task(self, title: str, **overrides: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {"title": title}
+        body.update(overrides)
+        status, payload = self._req("POST", "/api/tasks", body)
+        self.assertEqual(status, 201, payload)
+        return payload["task"]
+
+    def schedule_body(self, bot_id: str, **overrides: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "bot_id": bot_id,
+            "theme": "통합 일정",
+            "title": "통합 일정 항목",
+            "why": "일정이 필요한 이유",
+            "scheduled_at": T1,
+            "duration_min": 60,
+        }
+        body.update(overrides)
+        return body
+
+    def create_schedule(self, bot_id: str, **overrides: Any) -> dict[str, Any]:
+        status, payload = self._req("POST", "/api/schedules", self.schedule_body(bot_id, **overrides))
+        self.assertEqual(status, 201, payload)
+        return payload["schedule"]
+
+    def series_body(self, bot_id: str, **overrides: Any) -> dict[str, Any]:
+        body: dict[str, Any] = {
+            "bot_id": bot_id,
+            "theme": "반복 운영",
+            "title": "반복 운영 점검",
+            "why": "반복 운영이 필요한 이유",
+            "details": "",
+            "recurrence_kind": "daily",
+            "time_of_day": "09:00",
+            "days_of_week": [],
+            "timezone": "UTC",
+            "duration_min": 30,
+            "start_date": "2027-02-01",
+            "until_date": "2027-02-10",
+        }
+        body.update(overrides)
+        return body
+
+    def create_series(self, bot_id: str, **overrides: Any) -> dict[str, Any]:
+        status, payload = self._req("POST", "/api/schedule-series", self.series_body(bot_id, **overrides))
+        self.assertEqual(status, 201, payload)
+        return payload["series"]
+
+    def task_db_row(self, task_id: int) -> tuple[Any, ...]:
+        rows = self.sqlite_all(
+            "SELECT id, status, completed_at, assignees_json, title, description, created_at, updated_at FROM tasks WHERE id = ?",
+            (task_id,),
+        )
+        self.assertEqual(len(rows), 1)
+        return rows[0]
+
+    def insert_direct_schedule(
+        self,
+        bot_id: str,
+        *,
+        title: str,
+        status: str = "pending",
+        task_id: int | None = None,
+        created_at: str = "2027-01-01T00:00:00.000Z",
+        updated_at: str = "2027-01-01T00:00:00.000Z",
+    ) -> int:
+        self.sqlite_exec(
+            "INSERT INTO bot_schedules (bot_id, theme, title, why, details, scheduled_at, duration_min, status, "
+            "deferred_from, defer_reason, task_id, room_id, source, created_by, updated_by, created_at, updated_at) "
+            "VALUES (?, 'legacy', ?, 'legacy why', '', ?, 60, ?, NULL, '', ?, NULL, 'hubbot', 'hubbot', 'hubbot', ?, ?)",
+            (bot_id, title, T1_NORMALIZED, status, task_id, created_at, updated_at),
+        )
+        return int(self.sqlite_all("SELECT MAX(id) FROM bot_schedules")[0][0])
+
+    def insert_direct_series(
+        self,
+        bot_id: str,
+        *,
+        title: str,
+        active: int,
+        task_id: int | None = None,
+        created_at: str = "2027-01-01T00:00:00.000Z",
+        updated_at: str = "2027-01-01T00:00:00.000Z",
+    ) -> int:
+        self.sqlite_exec(
+            "INSERT INTO bot_schedule_series (bot_id, theme, title, why, details, recurrence_kind, time_of_day, "
+            "days_of_week_json, timezone, duration_min, start_date, until_date, task_id, room_id, active, "
+            "created_by, updated_by, created_at, updated_at) "
+            "VALUES (?, 'legacy', ?, 'legacy series why', '', 'daily', '09:00', '[]', 'UTC', 30, '2027-02-01', "
+            "'2027-02-10', ?, NULL, ?, 'hubbot', 'hubbot', ?, ?)",
+            (bot_id, title, task_id, active, created_at, updated_at),
+        )
+        return int(self.sqlite_all("SELECT MAX(id) FROM bot_schedule_series")[0][0])
+
     def test_startup_migration_backfills_legacy_empty_assignees_idempotently(self) -> None:
         status, created = self._req("POST", "/api/tasks", {"title": "legacy empty owner"})
         self.assertEqual(status, 201, created)
@@ -356,6 +449,359 @@ class UnifiedTaskScheduleLiveTestCase(unittest.TestCase):
         self.assertEqual(payload["context"]["hubId"], "default")
         self.assertIsNone(payload["context"]["ownerUserId"])
         self.assertEqual(payload["context"]["planTier"], "self_host")
+
+    def test_startup_backfill_links_schedules_and_series_idempotently(self) -> None:
+        self._stop_broker()
+        schedule_specs = [
+            ("backfill pending", "pending", None, "legacybot", "2027-01-01T01:00:00.000Z", "2027-01-01T01:00:01.000Z"),
+            ("backfill hold", "hold", None, "legacybot", "2027-01-01T02:00:00.000Z", "2027-01-01T02:00:01.000Z"),
+            ("backfill deferred", "deferred", None, "legacybot", "2027-01-01T03:00:00.000Z", "2027-01-01T03:00:01.000Z"),
+            ("backfill done", "done", None, "legacybot", "2027-01-01T04:00:00.000Z", "2027-01-01T04:00:01.000Z"),
+            ("backfill dangling", "hold", 999999, "legacybot", "2027-01-01T05:00:00.000Z", "2027-01-01T05:00:01.000Z"),
+            ("backfill empty owner", "pending", None, "", "2027-01-01T06:00:00.000Z", "2027-01-01T06:00:01.000Z"),
+        ]
+        for title, status_value, task_id, bot_id, created_at, updated_at in schedule_specs:
+            self.insert_direct_schedule(
+                bot_id,
+                title=title,
+                status=status_value,
+                task_id=task_id,
+                created_at=created_at,
+                updated_at=updated_at,
+            )
+        series_specs = [
+            ("backfill active series", 1, None, "legacybot", "2027-01-02T01:00:00.000Z", "2027-01-02T01:00:01.000Z"),
+            ("backfill inactive series", 0, None, "legacybot", "2027-01-02T02:00:00.000Z", "2027-01-02T02:00:01.000Z"),
+            ("backfill dangling series", 1, 999999, "", "2027-01-02T03:00:00.000Z", "2027-01-02T03:00:01.000Z"),
+        ]
+        for title, active, task_id, bot_id, created_at, updated_at in series_specs:
+            self.insert_direct_series(
+                bot_id,
+                title=title,
+                active=active,
+                task_id=task_id,
+                created_at=created_at,
+                updated_at=updated_at,
+            )
+
+        self._start_broker()
+
+        schedule_rows = self.sqlite_all(
+            "SELECT s.title, s.status, s.created_at, s.updated_at, t.title, t.description, t.status, "
+            "t.completed_at, t.assignees_json, t.created_at, t.updated_at "
+            "FROM bot_schedules s JOIN tasks t ON t.id = s.task_id ORDER BY s.id",
+        )
+        self.assertEqual(len(schedule_rows), len(schedule_specs))
+        for row, spec in zip(schedule_rows, schedule_specs):
+            title, schedule_status, created_at, updated_at = row[0], row[1], row[2], row[3]
+            self.assertEqual(title, spec[0])
+            self.assertEqual(schedule_status, spec[1])
+            self.assertEqual(row[4], title)
+            self.assertEqual(row[5], "legacy why")
+            expected_owner = spec[3] or "hubbot"
+            self.assertEqual(json.loads(row[8]), [expected_owner])
+            self.assertEqual(row[9], created_at)
+            self.assertEqual(row[10], updated_at)
+            if spec[1] == "done":
+                self.assertEqual(row[6], "done")
+                self.assertEqual(row[7], updated_at)
+            else:
+                self.assertEqual(row[6], "queued")
+                self.assertIsNone(row[7])
+
+        series_rows = self.sqlite_all(
+            "SELECT s.title, s.active, s.created_at, s.updated_at, t.title, t.description, t.status, "
+            "t.completed_at, t.assignees_json, t.created_at, t.updated_at "
+            "FROM bot_schedule_series s JOIN tasks t ON t.id = s.task_id ORDER BY s.id",
+        )
+        self.assertEqual(len(series_rows), len(series_specs))
+        for row, spec in zip(series_rows, series_specs):
+            title, active, created_at, updated_at = row[0], int(row[1]), row[2], row[3]
+            self.assertEqual(title, spec[0])
+            self.assertEqual(active, spec[1])
+            self.assertEqual(row[4], title)
+            self.assertEqual(row[5], "legacy series why")
+            expected_owner = spec[3] or "hubbot"
+            self.assertEqual(json.loads(row[8]), [expected_owner])
+            self.assertEqual(row[9], created_at)
+            self.assertEqual(row[10], updated_at)
+            if active:
+                self.assertEqual(row[6], "queued")
+                self.assertIsNone(row[7])
+            else:
+                self.assertEqual(row[6], "done")
+                self.assertEqual(row[7], updated_at)
+
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE task_id IS NULL")[0][0], 0)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_series WHERE task_id IS NULL")[0][0], 0)
+        task_count = int(self.sqlite_all("SELECT COUNT(*) FROM tasks")[0][0])
+        task_ids = self.sqlite_all("SELECT id FROM tasks ORDER BY id")
+
+        self._stop_broker()
+        self._start_broker()
+        self.assertEqual(int(self.sqlite_all("SELECT COUNT(*) FROM tasks")[0][0]), task_count)
+        self.assertEqual(self.sqlite_all("SELECT id FROM tasks ORDER BY id"), task_ids)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE task_id IS NULL")[0][0], 0)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_series WHERE task_id IS NULL")[0][0], 0)
+
+    def test_post_schedule_auto_creates_task_and_reopens_done_task(self) -> None:
+        worker = self.create_worker("ScheduleAutoCreateWorker")
+        schedule = self.create_schedule(worker, title="auto backed schedule", why="auto backing reason")
+        task_id = schedule["task_id"]
+        self.assertIsInstance(task_id, int)
+        row = self.task_db_row(int(task_id))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+        self.assertEqual(json.loads(row[3]), [worker])
+        self.assertEqual(row[4], "auto backed schedule")
+        self.assertEqual(row[5], "auto backing reason")
+
+        status, invalid = self._req(
+            "POST",
+            "/api/schedules",
+            self.schedule_body(worker, title="invalid explicit task", task_id=999999),
+        )
+        self.assertEqual(status, 400, invalid)
+
+        done_task = self.create_task("done parent for schedule attach", status="done")
+        active = self.create_schedule(
+            worker,
+            title="active schedule attached to done task",
+            task_id=int(done_task["id"]),
+        )
+        self.assertEqual(int(active["task_id"]), int(done_task["id"]))
+        row = self.task_db_row(int(done_task["id"]))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+    def test_done_task_with_scheduled_at_creates_done_schedule(self) -> None:
+        task = self.create_task("already done scheduled task", status="done", scheduled_at=T1, duration_min=45)
+        rows = self.sqlite_all(
+            "SELECT status, task_id, duration_min FROM bot_schedules WHERE task_id = ?",
+            (int(task["id"]),),
+        )
+        self.assertEqual(rows, [("done", int(task["id"]), 45)])
+        row = self.task_db_row(int(task["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+    def test_schedule_patch_rejects_null_or_invalid_task_and_defensively_attaches_legacy_row(self) -> None:
+        worker = self.create_worker("SchedulePatchValidationWorker")
+        schedule = self.create_schedule(worker, title="patch validation schedule")
+        original_task_id = int(schedule["task_id"])
+        for bad_task_id in (None, 999999):
+            status, payload = self._req("PATCH", f"/api/schedules/{schedule['id']}", {"task_id": bad_task_id})
+            self.assertEqual(status, 400, payload)
+        rows = self.sqlite_all("SELECT task_id FROM bot_schedules WHERE id = ?", (int(schedule["id"]),))
+        self.assertEqual(rows, [(original_task_id,)])
+
+        legacy_id = self.insert_direct_schedule(worker, title="legacy null patch schedule")
+        status, patched = self._req("PATCH", f"/api/schedules/{legacy_id}", {"details": "patched legacy row"})
+        self.assertEqual(status, 200, patched)
+        self.assertIsInstance(patched["schedule"]["task_id"], int)
+        rows = self.sqlite_all(
+            "SELECT t.title, t.description, t.status FROM bot_schedules s JOIN tasks t ON t.id = s.task_id WHERE s.id = ?",
+            (legacy_id,),
+        )
+        self.assertEqual(rows, [("legacy null patch schedule", "legacy why", "queued")])
+
+    def test_series_write_paths_reject_null_or_invalid_task_id(self) -> None:
+        worker = self.create_worker("SeriesValidationWorker")
+        status, invalid_create = self._req(
+            "POST",
+            "/api/schedule-series",
+            self.series_body(worker, title="invalid series task", task_id=999999),
+        )
+        self.assertEqual(status, 400, invalid_create)
+
+        series = self.create_series(worker, title="validated series")
+        for bad_task_id in (None, 999999):
+            status, payload = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"task_id": bad_task_id})
+            self.assertEqual(status, 400, payload)
+            status, payload = self._req(
+                "POST",
+                f"/api/schedule-series/{series['id']}/split",
+                {"split_date": "2027-02-03", "new_series": {"task_id": bad_task_id}},
+            )
+            self.assertEqual(status, 400, payload)
+        rows = self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_series WHERE id = ?", (int(series["id"]),))
+        self.assertEqual(rows, [(1,)])
+        count = int(self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_series")[0][0])
+        self.assertEqual(count, 1)
+
+    def test_series_create_update_and_split_reopen_then_close_tasks(self) -> None:
+        worker = self.create_worker("SeriesSyncWorker")
+        done_a = self.create_task("series predecessor done parent", status="done")
+        series = self.create_series(worker, title="synced split series", task_id=int(done_a["id"]))
+        row = self.task_db_row(int(done_a["id"]))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+        done_b = self.create_task("series successor done parent", status="done")
+        status, split = self._req(
+            "POST",
+            f"/api/schedule-series/{series['id']}/split",
+            {"split_date": "2027-02-05", "new_series": {"task_id": int(done_b["id"])}},
+        )
+        self.assertEqual(status, 201, split)
+        successor = split["successor"]
+        self.assertEqual(int(successor["task_id"]), int(done_b["id"]))
+        row = self.task_db_row(int(done_b["id"]))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+        status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": False})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(done_a["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+        status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": True})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(done_a["id"]))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+        status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": False})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(done_a["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+        status, patched = self._req("PATCH", f"/api/schedule-series/{successor['id']}", {"active": False})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(done_b["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+    def test_shared_state_insert_and_update_sync_linked_task_lifecycle(self) -> None:
+        worker = self.create_worker("SharedStateSyncWorker")
+        body = {
+            "bot_id": worker,
+            "topic": "공용 상태 동기화",
+            "summary": "처음에는 진행 중",
+            "next_action": "계속 진행",
+            "status": "in_progress",
+            "scheduled_at": T1,
+            "duration_min": 60,
+        }
+        status, first = self._req("POST", "/api/shared-states", body)
+        self.assertEqual(status, 201, first)
+        self.assertIsInstance(first["state"].get("task_id"), int)
+        self.assertIsInstance(first["synced_schedule"].get("task_id"), int)
+        task_id = int(first["synced_schedule"]["task_id"])
+        self.assertEqual(int(first["state"]["task_id"]), task_id)
+        row = self.task_db_row(task_id)
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+        status, second = self._req(
+            "POST",
+            "/api/shared-states",
+            {**body, "summary": "작업 완료", "next_action": "", "status": "done"},
+        )
+        self.assertEqual(status, 201, second)
+        self.assertEqual(int(second["state"]["task_id"]), task_id)
+        self.assertEqual(int(second["synced_schedule"]["task_id"]), task_id)
+        self.assertEqual(second["synced_schedule"]["status"], "done")
+        row = self.task_db_row(task_id)
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+    def test_done_schedule_waits_for_remaining_hold_schedule_or_active_series(self) -> None:
+        worker = self.create_worker("SchedulePrecedenceWorker")
+        parent = self.create_task("schedule precedence parent")
+        hold = self.create_schedule(worker, title="hold precedence schedule", status="hold", task_id=int(parent["id"]))
+        pending = self.create_schedule(worker, title="pending precedence schedule", task_id=int(parent["id"]))
+
+        status, patched = self._req("PATCH", f"/api/schedules/{pending['id']}", {"status": "done"})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(parent["id"]))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+        status, patched = self._req("PATCH", f"/api/schedules/{hold['id']}", {"status": "done"})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(parent["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+        series_parent = self.create_task("series precedence parent")
+        series = self.create_series(worker, title="precedence series", task_id=int(series_parent["id"]))
+        schedule = self.create_schedule(worker, title="series precedence schedule", task_id=int(series_parent["id"]))
+        status, patched = self._req("PATCH", f"/api/schedules/{schedule['id']}", {"status": "done"})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(series_parent["id"]))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+        status, patched = self._req("PATCH", f"/api/schedule-series/{series['id']}", {"active": False})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(series_parent["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+    def test_rearm_done_schedule_reopens_parent_task(self) -> None:
+        worker = self.create_worker("ScheduleRearmWorker")
+        parent = self.create_task("rearm parent")
+        schedule = self.create_schedule(worker, title="rearm schedule", task_id=int(parent["id"]))
+        status, patched = self._req("PATCH", f"/api/schedules/{schedule['id']}", {"status": "done"})
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(parent["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+        status, patched = self._req(
+            "PATCH",
+            f"/api/schedules/{schedule['id']}",
+            {"status": "pending", "re_arm": True},
+        )
+        self.assertEqual(status, 200, patched)
+        row = self.task_db_row(int(parent["id"]))
+        self.assertEqual(row[1], "queued")
+        self.assertIsNone(row[2])
+
+    def test_task_done_cascades_to_schedule_and_series_but_review_does_not(self) -> None:
+        worker = self.create_worker("TaskCascadeWorker")
+        parent = self.create_task("cascade parent")
+        schedule = self.create_schedule(worker, title="cascade schedule", task_id=int(parent["id"]))
+        series = self.create_series(worker, title="cascade series", task_id=int(parent["id"]))
+
+        status, patched_task = self._req("PATCH", f"/api/tasks/{parent['id']}", {"status": "review"})
+        self.assertEqual(status, 200, patched_task)
+        rows = self.sqlite_all("SELECT status FROM bot_schedules WHERE id = ?", (int(schedule["id"]),))
+        self.assertEqual(rows, [("pending",)])
+        rows = self.sqlite_all("SELECT active FROM bot_schedule_series WHERE id = ?", (int(series["id"]),))
+        self.assertEqual(rows, [(1,)])
+
+        status, patched_task = self._req("PATCH", f"/api/tasks/{parent['id']}", {"status": "done"})
+        self.assertEqual(status, 200, patched_task)
+        rows = self.sqlite_all("SELECT status FROM bot_schedules WHERE id = ?", (int(schedule["id"]),))
+        self.assertEqual(rows, [("done",)])
+        rows = self.sqlite_all("SELECT active FROM bot_schedule_series WHERE id = ?", (int(series["id"]),))
+        self.assertEqual(rows, [(0,)])
+        row = self.task_db_row(int(parent["id"]))
+        self.assertEqual(row[1], "done")
+        self.assertIsNotNone(row[2])
+
+    def test_delete_task_cascades_schedule_series_and_exceptions(self) -> None:
+        worker = self.create_worker("TaskDeleteCascadeWorker")
+        parent = self.create_task("delete cascade parent")
+        schedule = self.create_schedule(worker, title="delete cascade schedule", task_id=int(parent["id"]))
+        series = self.create_series(worker, title="delete cascade series", task_id=int(parent["id"]))
+        status, exception = self._req(
+            "POST",
+            f"/api/schedule-series/{series['id']}/exceptions",
+            {"original_occurrence_utc": "2027-02-02T09:00:00.000Z", "action": "cancelled"},
+        )
+        self.assertEqual(status, 201, exception)
+
+        status, deleted = self._req("DELETE", f"/api/tasks/{parent['id']}")
+        self.assertEqual(status, 200, deleted)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM tasks WHERE id = ?", (int(parent["id"]),))[0][0], 0)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedules WHERE id = ?", (int(schedule["id"]),))[0][0], 0)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_series WHERE id = ?", (int(series["id"]),))[0][0], 0)
+        self.assertEqual(self.sqlite_all("SELECT COUNT(*) FROM bot_schedule_exceptions WHERE series_id = ?", (int(series["id"]),))[0][0], 0)
 
 
 if __name__ == "__main__":
