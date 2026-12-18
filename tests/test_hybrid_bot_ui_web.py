@@ -989,10 +989,11 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
         assert hover_block is not None
         self.assertIn(".kt-tts-quick:hover,.kt-act-btn.kt-speak-btn:hover", hover_block.group(1))
 
-    def test_default_reaction_row_hidden_by_default(self) -> None:
+    def test_reaction_row_hidden_permanently(self) -> None:
         css = self.hybrid_css
-        # Bubbles stay clean: the un-reacted ✅👀🔥❓ row is hidden via CSS.
-        self.assertIn(
+        # Bubbles stay clean: the ✅👀🔥❓ row is always hidden via CSS.
+        self.assertIn(".kt-react-row{display:none!important}", css)
+        self.assertNotIn(
             ".kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}",
             css,
         )
@@ -1003,16 +1004,16 @@ class TtsSpeakIconAndReactionRowTests(unittest.TestCase):
         self.assertIn("const rBtn = el('button', 'kt-react-chip'", self.js32)
         self.assertIn("rBtn.setAttribute('aria-pressed', String(isOn));", self.js32)
 
-    def test_reaction_row_hover_focus_reveal_and_teal_primary_tokens(self) -> None:
-        hidden_rule = ".kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}"
+    def test_reaction_row_hover_focus_reveal_absent_and_teal_primary_tokens(self) -> None:
         reveal_rule = (
             "@media (hover: hover){\n"
             " .kt-row:hover .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)), "
             ".kt-row:focus-within .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:flex}\n"
             "}"
         )
-        self.assertIn(hidden_rule, self.hybrid_css)
-        self.assertTrue(self.hybrid_css.rstrip().endswith(reveal_rule))
+        self.assertNotIn(reveal_rule, self.hybrid_css)
+        self.assertNotIn(".kt-row:hover .kt-react-row", self.hybrid_css)
+        self.assertNotIn(".kt-row:focus-within .kt-react-row", self.hybrid_css)
 
         style = _extract_style_css(self.html)
         self.assertIn(
@@ -1147,7 +1148,7 @@ const pinCfg = { id: 'direct:bot-a', type: 'direct' };
         self.assertIn("pinBtn.textContent = '…';", self.js30)
         self.assertIn("pinBtn.textContent = '📌';", self.js30)
 
-    def test_pin_done_css_stays_before_terminal_reaction_reveal(self) -> None:
+    def test_pin_done_css_is_terminal_after_reaction_reveal_removed(self) -> None:
         rule = (
             ".kt-act-btn.kt-pin-done{color:var(--success-text);"
             "border-color:color-mix(in srgb, var(--teal) 45%, var(--border));"
@@ -1160,9 +1161,10 @@ const pinCfg = { id: 'direct:bot-a', type: 'direct' };
             "}"
         )
         self.assertIn(rule, self.css)
+        self.assertNotIn(reveal, self.css)
         self.assertTrue(
-            self.css.rstrip().endswith(rule + "\n" + reveal),
-            "kt-pin-done rule must stay immediately before the terminal reaction reveal",
+            self.css.rstrip().endswith(rule),
+            "kt-pin-done rule must stay terminal once the reaction reveal is removed",
         )
         self.assertIn(rule, self.html)
 
