@@ -394,6 +394,7 @@ class _BoardTabState extends State<BoardTab> {
   int _scheduleRouteVersion = 0;
   _BoardGroupBy _groupBy = _BoardGroupBy.status;
   final Set<String> _collapsedLanes = <String>{};
+  final Set<String> _expandedGoalRoomIds = <String>{};
   _BoardSort _sortBy = _BoardSort.newest;
   List<_SavedBoardPreset> _savedPresets = const [];
   String? _activePresetId;
@@ -1575,7 +1576,106 @@ class _BoardTabState extends State<BoardTab> {
         : s.t('업무 ${sortedTasks.length}건', '${sortedTasks.length} tasks');
 
     Widget buildModeSwitch({required bool inline}) {
-      final hPad = inline ? 6.0 : 8.0;
+      final hPad = inline ? 4.0 : 6.0;
+      final fontSize = inline ? 12.0 : 12.5;
+
+      Widget modeButton({
+        required Key key,
+        required String mode,
+        required String label,
+        required String semanticLabel,
+        Key? textKey,
+        int badgeCount = 0,
+        Key? badgeKey,
+      }) {
+        final selected = _boardMode == mode;
+        final fg = selected ? accentFg : cs.onSurface.withValues(alpha: 0.72);
+        return Expanded(
+          child: Semantics(
+            button: true,
+            selected: selected,
+            label: semanticLabel,
+            child: Material(
+              color: selected
+                  ? (isDark ? AppColors.darkCard : AppColors.lightCard)
+                  : Colors.transparent,
+              borderRadius: BorderRadius.circular(AppRadius.xs),
+              child: InkWell(
+                key: key,
+                borderRadius: BorderRadius.circular(AppRadius.xs),
+                onTap: () {
+                  if (_boardMode != mode) {
+                    setState(() => _boardMode = mode);
+                  }
+                },
+                child: ConstrainedBox(
+                  constraints: const BoxConstraints(minHeight: 40),
+                  child: Center(
+                    child: Padding(
+                      padding: EdgeInsets.symmetric(
+                        horizontal: hPad,
+                        vertical: 4,
+                      ),
+                      child: Row(
+                        mainAxisSize: MainAxisSize.min,
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Flexible(
+                            child: Text(
+                              label,
+                              key: textKey,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: fontSize,
+                                fontWeight: selected
+                                    ? FontWeight.w800
+                                    : FontWeight.w600,
+                                fontFeatures: const [
+                                  FontFeature.tabularFigures(),
+                                ],
+                                color: fg,
+                              ),
+                            ),
+                          ),
+                          if (badgeCount > 0) ...[
+                            SizedBox(width: inline ? 2 : 4),
+                            Container(
+                              key: badgeKey,
+                              padding: EdgeInsets.symmetric(
+                                horizontal: inline ? 4 : 5,
+                                vertical: 1,
+                              ),
+                              decoration: BoxDecoration(
+                                color: accentFg.withValues(alpha: 0.16),
+                                borderRadius: BorderRadius.circular(999),
+                              ),
+                              child: Text(
+                                '$badgeCount',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  fontSize: 10.5,
+                                  fontWeight: FontWeight.w800,
+                                  color: accentFg,
+                                  fontFeatures: const [
+                                    FontFeature.tabularFigures(),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        );
+      }
+
       return Container(
         decoration: BoxDecoration(
           color: isDark ? AppColors.darkPanel : AppColors.lightBg,
@@ -1587,144 +1687,43 @@ class _BoardTabState extends State<BoardTab> {
         padding: const EdgeInsets.all(2),
         child: Row(
           children: [
-            Expanded(
-              child: Semantics(
-                button: true,
-                selected: _boardMode == 'tasks',
-                label: s.t('업무 현황판', 'Task Board'),
-                child: Material(
-                  color: _boardMode == 'tasks'
-                      ? (isDark ? AppColors.darkCard : AppColors.lightCard)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(AppRadius.xs),
-                  child: InkWell(
-                    key: const ValueKey('board-mode-tasks-btn'),
-                    borderRadius: BorderRadius.circular(AppRadius.xs),
-                    onTap: () {
-                      if (_boardMode != 'tasks') {
-                        setState(() => _boardMode = 'tasks');
-                      }
-                    },
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 40),
-                      child: Center(
-                        child: Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: hPad,
-                            vertical: 4,
-                          ),
-                          child: Text(
-                            inline ? taskSummaryText : s.t('업무', 'Tasks'),
-                            key: inline
-                                ? const Key('board-task-summary-label')
-                                : null,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 12.5,
-                              fontWeight: _boardMode == 'tasks'
-                                  ? FontWeight.w800
-                                  : FontWeight.w600,
-                              fontFeatures: const [
-                                FontFeature.tabularFigures(),
-                              ],
-                              color: _boardMode == 'tasks'
-                                  ? accentFg
-                                  : cs.onSurface.withValues(alpha: 0.72),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+            modeButton(
+              key: const ValueKey('board-mode-tasks-btn'),
+              mode: 'tasks',
+              label: inline ? taskSummaryText : s.t('업무', 'Tasks'),
+              semanticLabel: s.t('업무 현황판', 'Task Board'),
+              textKey: inline ? const Key('board-task-summary-label') : null,
             ),
             const SizedBox(width: 2),
-            Expanded(
-              child: Semantics(
-                button: true,
-                selected: _boardMode == 'schedule',
-                label: s.t('봇 일정표', 'Bot Schedule'),
-                child: Material(
-                  color: _boardMode == 'schedule'
-                      ? (isDark ? AppColors.darkCard : AppColors.lightCard)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(AppRadius.xs),
-                  child: InkWell(
-                    key: const ValueKey('board-mode-schedule-btn'),
-                    borderRadius: BorderRadius.circular(AppRadius.xs),
-                    onTap: () {
-                      if (_boardMode != 'schedule') {
-                        setState(() => _boardMode = 'schedule');
-                      }
-                    },
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(minHeight: 40),
-                      child: Center(
-                        child: Padding(
-                          padding: EdgeInsets.symmetric(
-                            horizontal: hPad,
-                            vertical: 4,
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Flexible(
-                                child: Text(
-                                  s.t('일정', 'Schedule'),
-                                  maxLines: 1,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: TextStyle(
-                                    fontSize: 12.5,
-                                    fontWeight: _boardMode == 'schedule'
-                                        ? FontWeight.w800
-                                        : FontWeight.w600,
-                                    color: _boardMode == 'schedule'
-                                        ? accentFg
-                                        : cs.onSurface.withValues(alpha: 0.72),
-                                  ),
-                                ),
-                              ),
-                              if (pendingSchedules > 0) ...[
-                                SizedBox(width: inline ? 3 : 5),
-                                Container(
-                                  key: const ValueKey(
-                                    'board-mode-schedule-badge',
-                                  ),
-                                  padding: EdgeInsets.symmetric(
-                                    horizontal: inline ? 5 : 6,
-                                    vertical: 1,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: accentFg.withValues(alpha: 0.16),
-                                    borderRadius: BorderRadius.circular(999),
-                                  ),
-                                  child: Text(
-                                    '$pendingSchedules',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 10.5,
-                                      fontWeight: FontWeight.w800,
-                                      color: accentFg,
-                                      fontFeatures: const [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                              ],
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
+            modeButton(
+              key: const ValueKey('board-mode-goals-btn'),
+              mode: 'goals',
+              label: s.t('목표', 'Goals'),
+              semanticLabel: s.t('목표 주제방', 'Goal topic rooms'),
             ),
+            const SizedBox(width: 2),
+            modeButton(
+              key: const ValueKey('board-mode-schedule-btn'),
+              mode: 'schedule',
+              label: s.t('일정', 'Schedule'),
+              semanticLabel: s.t('봇 일정표', 'Bot Schedule'),
+              badgeCount: pendingSchedules,
+              badgeKey: const ValueKey('board-mode-schedule-badge'),
+            ),
+          ],
+        ),
+      );
+    }
+
+    if (_boardMode == 'goals') {
+      return Scaffold(
+        body: Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 2, 10, 0),
+              child: buildModeSwitch(inline: false),
+            ),
+            Expanded(child: _buildGoalsView(context, s)),
           ],
         ),
       );
@@ -2374,6 +2373,402 @@ class _BoardTabState extends State<BoardTab> {
         icon: const Icon(Icons.add_task),
         label: Text(s.t('새 업무', 'New Task')),
       ),
+    );
+  }
+
+  List<ChatRoomInfo> _goalRooms() {
+    int timeValue(ChatRoomInfo room) =>
+        DateTime.tryParse(room.updatedAt ?? '')?.millisecondsSinceEpoch ?? 0;
+    final rooms = widget.controller.rooms
+        .where(
+          (room) => room.id.startsWith('grp:') || room.childTaskIds.isNotEmpty,
+        )
+        .toList();
+    rooms.sort((a, b) {
+      final byTime = timeValue(b).compareTo(timeValue(a));
+      if (byTime != 0) return byTime;
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+    return rooms;
+  }
+
+  List<TaskItem> _goalChildrenFor(ChatRoomInfo room) {
+    final childIds = room.childTaskIds.toSet();
+    return widget.controller.tasks
+        .where(
+          (task) => task.parentRoomId == room.id || childIds.contains(task.id),
+        )
+        .toList();
+  }
+
+  ({int total, int done, int active, int review}) _goalCountsFor(
+    ChatRoomInfo room,
+    List<TaskItem> children,
+  ) {
+    final serverSummary = room.goalSummary;
+    if (serverSummary != null) {
+      return (
+        total: serverSummary.total,
+        done: serverSummary.done,
+        active: serverSummary.active,
+        review: serverSummary.review,
+      );
+    }
+    var done = 0;
+    var active = 0;
+    var review = 0;
+    for (final task in children) {
+      switch (normalizeTaskStatus(task.status)) {
+        case 'done':
+          done++;
+        case 'review':
+          review++;
+        case 'in_progress':
+          active++;
+      }
+    }
+    return (total: children.length, done: done, active: active, review: review);
+  }
+
+  String _goalLatestSummaryFor(ChatRoomInfo room, List<TaskItem> children) {
+    final serverSummary = room.goalSummary;
+    if (serverSummary != null) return serverSummary.latestSummary.trim();
+    if (children.isEmpty) return '';
+
+    int timeValue(TaskItem task) =>
+        _parseTaskTime(task)?.millisecondsSinceEpoch ?? 0;
+    final sorted = [...children]
+      ..sort((a, b) => timeValue(b).compareTo(timeValue(a)));
+    TaskItem? latestOpen;
+    for (final task in sorted) {
+      if (normalizeTaskStatus(task.status) != 'done') {
+        latestOpen = task;
+        break;
+      }
+    }
+    final latest = latestOpen ?? sorted.first;
+    return latest.title;
+  }
+
+  Widget _buildGoalChildRow(BuildContext context, AppStrings s, TaskItem task) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final normalizedStatus = normalizeTaskStatus(task.status);
+    final statusColor = _statusColor(normalizedStatus, isDark);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 3),
+      child: Row(
+        children: [
+          Container(
+            width: 7,
+            height: 7,
+            decoration: BoxDecoration(
+              color: statusColor,
+              shape: BoxShape.circle,
+            ),
+          ),
+          const SizedBox(width: 7),
+          Expanded(
+            child: Text(
+              task.title,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+                color: cs.onSurface.withValues(alpha: isDark ? 0.9 : 0.86),
+              ),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Text(
+            _statusLabel(s, normalizedStatus),
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: 10.5,
+              fontWeight: FontWeight.w700,
+              color: statusColor,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGoalRoomExpansion(
+    BuildContext context,
+    AppStrings s,
+    ChatRoomInfo room,
+    List<TaskItem> children,
+  ) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final unloadedCount = room.childTaskIds.length > children.length
+        ? room.childTaskIds.length - children.length
+        : 0;
+    final mutedColor = cs.onSurface.withValues(alpha: isDark ? 0.76 : 0.72);
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(34, 0, 12, 10),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (children.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 5),
+              child: Text(
+                s.t('아직 불러온 하위 업무가 없습니다.', 'No child tasks are loaded yet.'),
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(fontSize: 12, color: mutedColor),
+              ),
+            )
+          else
+            ...children.map(
+              (task) => KeyedSubtree(
+                key: ValueKey('goal-room-child-${room.id}-${task.id}'),
+                child: _buildGoalChildRow(context, s, task),
+              ),
+            ),
+          if (unloadedCount > 0)
+            Padding(
+              padding: const EdgeInsets.only(top: 4),
+              child: Text(
+                s.t('+$unloadedCount개 더', '+$unloadedCount more'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 11,
+                  fontWeight: FontWeight.w700,
+                  color: mutedColor,
+                  fontFeatures: const [FontFeature.tabularFigures()],
+                ),
+              ),
+            ),
+          const SizedBox(height: 8),
+          SizedBox(
+            width: double.infinity,
+            child: OutlinedButton.icon(
+              key: ValueKey('goal-room-open-chat-${room.id}'),
+              style: OutlinedButton.styleFrom(
+                minimumSize: const Size(48, 48),
+                visualDensity: VisualDensity.standard,
+                tapTargetSize: MaterialTapTargetSize.padded,
+              ),
+              onPressed: () {
+                Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => ChatRoomScreen(
+                      controller: widget.controller,
+                      roomId: room.id,
+                    ),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.chat_bubble_outline_rounded, size: 18),
+              label: Text(
+                s.t('대화방 열기', 'Open chat'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildGoalsView(BuildContext context, AppStrings s) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final cs = Theme.of(context).colorScheme;
+    final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
+    final mutedColor = cs.onSurface.withValues(alpha: isDark ? 0.76 : 0.72);
+    final rooms = _goalRooms();
+
+    if (rooms.isEmpty) {
+      return ListView(
+        padding: const EdgeInsets.fromLTRB(14, 6, 14, 24),
+        children: [
+          const SizedBox(height: 72),
+          Container(
+            key: const ValueKey('goals-empty-state'),
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 22),
+            child: Column(
+              children: [
+                Icon(Icons.flag_outlined, size: 34, color: accentFg),
+                const SizedBox(height: 10),
+                Text(
+                  s.t('아직 목표방이 없습니다', 'No goal rooms yet'),
+                  textAlign: TextAlign.center,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w800,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  s.t(
+                    '주제방에 하위 업무가 생기면 여기에 목표 진행 상황이 표시됩니다.',
+                    'When a topic room has child tasks, its goal progress appears here.',
+                  ),
+                  textAlign: TextAlign.center,
+                  maxLines: 3,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 12.5, color: mutedColor),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+
+    return ListView.builder(
+      padding: const EdgeInsets.fromLTRB(14, 6, 14, 24),
+      itemCount: rooms.length,
+      itemBuilder: (context, index) {
+        final room = rooms[index];
+        final children = _goalChildrenFor(room);
+        final counts = _goalCountsFor(room, children);
+        final latestSummary = _goalLatestSummaryFor(room, children);
+        final expanded = _expandedGoalRoomIds.contains(room.id);
+        final summaryText = latestSummary.isEmpty
+            ? s.t('하위 업무 진행 상황이 아직 없습니다.', 'No child progress yet.')
+            : latestSummary;
+
+        Widget countText(String text, Color color) => Text(
+          text,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          textAlign: TextAlign.right,
+          style: TextStyle(
+            fontSize: 10.5,
+            height: 1.25,
+            fontWeight: FontWeight.w800,
+            fontFeatures: const [FontFeature.tabularFigures()],
+            color: color,
+          ),
+        );
+
+        return Column(
+          children: [
+            Semantics(
+              button: true,
+              expanded: expanded,
+              label: s.t(
+                '${room.name} 목표방, 완료 ${counts.done}/${counts.total}, ${expanded ? '펼쳐짐' : '접힘'}',
+                '${room.name} goal room, done ${counts.done}/${counts.total}, ${expanded ? 'expanded' : 'collapsed'}',
+              ),
+              child: Material(
+                type: MaterialType.transparency,
+                child: InkWell(
+                  key: ValueKey('goal-room-row-${room.id}'),
+                  onTap: () {
+                    setState(() {
+                      if (expanded) {
+                        _expandedGoalRoomIds.remove(room.id);
+                      } else {
+                        _expandedGoalRoomIds.add(room.id);
+                      }
+                    });
+                  },
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(minHeight: 48),
+                    child: Padding(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 8,
+                      ),
+                      child: Row(
+                        crossAxisAlignment: CrossAxisAlignment.center,
+                        children: [
+                          Icon(
+                            expanded
+                                ? Icons.expand_more_rounded
+                                : Icons.chevron_right_rounded,
+                            size: 20,
+                            color: accentFg,
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  room.name,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 13.5,
+                                    fontWeight: FontWeight.w800,
+                                    color: cs.onSurface,
+                                  ),
+                                ),
+                                const SizedBox(height: 2),
+                                Text(
+                                  summaryText,
+                                  maxLines: 2,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 11.5,
+                                    height: 1.25,
+                                    color: mutedColor,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          SizedBox(
+                            width: 94,
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.end,
+                              children: [
+                                countText(
+                                  s.t(
+                                    '완료 ${counts.done}/${counts.total}',
+                                    'Done ${counts.done}/${counts.total}',
+                                  ),
+                                  _statusColor('done', isDark),
+                                ),
+                                countText(
+                                  s.t(
+                                    '진행 ${counts.active}',
+                                    'Active ${counts.active}',
+                                  ),
+                                  _statusColor('in_progress', isDark),
+                                ),
+                                countText(
+                                  s.t(
+                                    '검토 ${counts.review}',
+                                    'Review ${counts.review}',
+                                  ),
+                                  _statusColor('review', isDark),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            if (expanded) _buildGoalRoomExpansion(context, s, room, children),
+            Container(
+              margin: const EdgeInsets.only(left: 36),
+              height: 1,
+              color: isDark
+                  ? AppColors.darkBorderSubtle
+                  : AppColors.lightBorder,
+            ),
+          ],
+        );
+      },
     );
   }
 

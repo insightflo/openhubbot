@@ -1063,6 +1063,46 @@ ParsedMessageChoices extractMessageChoices(String rawText) {
   );
 }
 
+class GoalSummary {
+  const GoalSummary({
+    this.total = 0,
+    this.done = 0,
+    this.active = 0,
+    this.review = 0,
+    this.latestSummary = '',
+  });
+
+  final int total;
+  final int done;
+  final int active;
+  final int review;
+  final String latestSummary;
+
+  factory GoalSummary.fromJson(Map<String, dynamic> json) {
+    int count(dynamic value) {
+      if (value is num) return value.toInt();
+      if (value is String) return int.tryParse(value.trim()) ?? 0;
+      return 0;
+    }
+
+    return GoalSummary(
+      total: count(json['total']),
+      done: count(json['done']),
+      active: count(json['active']),
+      review: count(json['review']),
+      latestSummary: (json['latest_summary'] ?? '').toString().trim(),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+    'total': total,
+    'done': done,
+    'active': active,
+    'review': review,
+    'latest_summary': latestSummary,
+  };
+}
+
 class ChatRoomInfo {
   const ChatRoomInfo({
     required this.id,
@@ -1070,6 +1110,8 @@ class ChatRoomInfo {
     required this.members,
     this.updatedAt,
     this.botRelay = false,
+    this.childTaskIds = const [],
+    this.goalSummary,
   });
 
   final String id;
@@ -1077,6 +1119,8 @@ class ChatRoomInfo {
   final List<String> members;
   final String? updatedAt;
   final bool botRelay;
+  final List<int> childTaskIds;
+  final GoalSummary? goalSummary;
 
   ChatRoomInfo copyWith({
     String? id,
@@ -1084,12 +1128,16 @@ class ChatRoomInfo {
     List<String>? members,
     String? updatedAt,
     bool? botRelay,
+    List<int>? childTaskIds,
+    GoalSummary? goalSummary,
   }) => ChatRoomInfo(
     id: id ?? this.id,
     name: name ?? this.name,
     members: members ?? this.members,
     updatedAt: updatedAt ?? this.updatedAt,
     botRelay: botRelay ?? this.botRelay,
+    childTaskIds: childTaskIds ?? this.childTaskIds,
+    goalSummary: goalSummary ?? this.goalSummary,
   );
 
   Map<String, dynamic> toJson() => {
@@ -1098,6 +1146,8 @@ class ChatRoomInfo {
     'members': members,
     if (updatedAt != null) 'updated_at': updatedAt,
     'bot_relay': botRelay,
+    if (childTaskIds.isNotEmpty) 'child_task_ids': childTaskIds,
+    if (goalSummary != null) 'goal_summary': goalSummary!.toJson(),
   };
 
   factory ChatRoomInfo.fromJson(Map<String, dynamic> json) {
@@ -1105,12 +1155,28 @@ class ChatRoomInfo {
     final members = rawMembers is List
         ? rawMembers.map((e) => e.toString()).toList()
         : <String>[];
+    final rawChildTaskIds = json['child_task_ids'];
+    final childTaskIds = rawChildTaskIds is List
+        ? rawChildTaskIds
+              .map((e) {
+                if (e is num) return e.toInt();
+                if (e is String) return int.tryParse(e.trim());
+                return null;
+              })
+              .whereType<int>()
+              .toList()
+        : <int>[];
+    final rawGoalSummary = json['goal_summary'];
     return ChatRoomInfo(
       id: (json['id'] ?? '').toString(),
       name: (json['name'] ?? '').toString(),
       members: members,
       updatedAt: json['updated_at']?.toString(),
       botRelay: json['bot_relay'] == true || json['bot_relay'] == 1,
+      childTaskIds: childTaskIds,
+      goalSummary: rawGoalSummary is Map<String, dynamic>
+          ? GoalSummary.fromJson(rawGoalSummary)
+          : null,
     );
   }
 }
@@ -1162,6 +1228,7 @@ class TaskItem {
     this.responded = const [],
     this.updates = const [],
     this.roomId,
+    this.parentRoomId,
     this.sourceMessageId,
     this.latestMessageId,
     this.latestUpdate = '',
@@ -1179,6 +1246,7 @@ class TaskItem {
   final List<String> responded;
   final List<TaskUpdateEntry> updates;
   final String? roomId;
+  final String? parentRoomId;
   final int? sourceMessageId;
   final int? latestMessageId;
   final String latestUpdate;
@@ -1196,6 +1264,7 @@ class TaskItem {
     List<String>? responded,
     List<TaskUpdateEntry>? updates,
     String? roomId,
+    String? parentRoomId,
     int? sourceMessageId,
     int? latestMessageId,
     String? latestUpdate,
@@ -1212,6 +1281,7 @@ class TaskItem {
     responded: responded ?? this.responded,
     updates: updates ?? this.updates,
     roomId: roomId ?? this.roomId,
+    parentRoomId: parentRoomId ?? this.parentRoomId,
     sourceMessageId: sourceMessageId ?? this.sourceMessageId,
     latestMessageId: latestMessageId ?? this.latestMessageId,
     latestUpdate: latestUpdate ?? this.latestUpdate,
@@ -1225,6 +1295,7 @@ class TaskItem {
         v is List ? v.map((e) => e.toString()).toList() : const [];
     int? optInt(dynamic v) =>
         v is num ? v.toInt() : (v is String ? int.tryParse(v.trim()) : null);
+    final rawParentRoomId = json['parent_room_id']?.toString().trim();
     final rawUpdates = json['updates'];
     final updates = <TaskUpdateEntry>[];
     if (rawUpdates is List) {
@@ -1244,6 +1315,9 @@ class TaskItem {
       responded: strList(json['responded']),
       updates: updates,
       roomId: json['room_id']?.toString(),
+      parentRoomId: rawParentRoomId == null || rawParentRoomId.isEmpty
+          ? null
+          : rawParentRoomId,
       sourceMessageId: optInt(json['source_message_id']),
       latestMessageId: optInt(json['latest_message_id']),
       latestUpdate: (json['latest_update'] ?? '').toString(),
