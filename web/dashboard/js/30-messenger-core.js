@@ -1771,7 +1771,8 @@ function syncRoomDraftOnSwitch(nextRoomId) {
 }
 function selectMessengerRoom(nextRoomId, opts = {}) {
  if (!nextRoomId) return;
- if (activeRoomId && activeRoomId !== nextRoomId) {
+ const dlg = $('messengerDialog');
+ if (dlg && dlg.open && activeRoomId && activeRoomId !== nextRoomId && activeRoomId !== 'all') {
   markActiveRoomReadOnLeave(activeRoomId);
  }
  activeRoomId = nextRoomId;

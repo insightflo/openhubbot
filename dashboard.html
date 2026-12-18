@@ -20077,7 +20077,8 @@ function syncRoomDraftOnSwitch(nextRoomId) {
 }
 function selectMessengerRoom(nextRoomId, opts = {}) {
  if (!nextRoomId) return;
- if (activeRoomId && activeRoomId !== nextRoomId) {
+ const dlg = $('messengerDialog');
+ if (dlg && dlg.open && activeRoomId && activeRoomId !== nextRoomId && activeRoomId !== 'all') {
   markActiveRoomReadOnLeave(activeRoomId);
  }
  activeRoomId = nextRoomId;
@@ -22437,7 +22438,7 @@ function openMessengerRoom(roomId, opts = {}) {
  closePairPopover(false);
  closeHostPopover(false);
  const nextRoom = roomId || activeRoomId;
- if (activeRoomId && nextRoom && activeRoomId !== nextRoom) {
+ if (dlg.open && activeRoomId && nextRoom && activeRoomId !== nextRoom && activeRoomId !== 'all') {
   markActiveRoomReadOnLeave(activeRoomId);
  }
  if (nextRoom) activeRoomId = nextRoom;
