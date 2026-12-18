@@ -52,6 +52,28 @@ hermes gateway restart
 
 The default API address is `http://127.0.0.1:8642`.
 
+### Smart approval guardian timeout (recommended)
+
+`peers connect --hermes` creates `local` sessions (`platform=cli`). Hermes does not currently include `local` in `_UNATTENDED_APPROVAL_PLATFORMS`, and pending approval cards from those sessions are not forwarded to the hub chat room because the Hermes API server does not expose `/api/approvals`.
+
+If provider latency makes Hermes's default smart-approval guardian call exceed its `30s` timeout, Hermes escalates the request to an unanswered user approval. The turn then waits for the full approval timeout (about 6.5 minutes) before failing with `BLOCKED`.
+
+Keep the safety gate enabled while avoiding false guardian timeouts by setting `auxiliary.approval.timeout: 90` in `~/.hermes/config.yaml`:
+
+```yaml
+auxiliary:
+  approval:
+    timeout: 90
+```
+
+Restart the Hermes gateway after changing the file:
+
+```bash
+hermes gateway restart
+```
+
+Relaying Hermes pending approvals to the hub `/api/approvals` endpoint (Option C) is tracked as a future enhancement.
+
 ### Multi-profile key rule
 
 Each named profile has its own environment file:

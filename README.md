@@ -661,6 +661,8 @@ hermes gateway restart
 peers connect --hermes --name Hermes
 ```
 
+Tip: `peers connect --hermes` uses local CLI sessions. To avoid false smart-approval guardian timeouts, set `auxiliary.approval.timeout: 90` in `~/.hermes/config.yaml` and restart the Hermes gateway. See [docs/hermes-bot.md](./docs/hermes-bot.md#smart-approval-guardian-timeout-recommended).
+
 For named multi-bot profiles, use `hermes profile create <name> --clone`; cloning copies the required per-profile `API_SERVER_KEY` automatically. See **[docs/hermes-bot.md](./docs/hermes-bot.md)** for single-profile mode, remote `--hermes-url` / `--profiles` mode, CLI flags, environment variables, `systemd --user` units, and troubleshooting.
 
 <details>
