@@ -295,6 +295,40 @@ class HybridBotUiStaticTests(unittest.TestCase):
         self.assertLess(apply_pos, pop_pos)
         self.assertLess(pop_pos, render_pos)
 
+    def test_gear_icons_use_notched_lucide_cogwheel(self) -> None:
+        start = self.html.index('id="ktmHubBotSettingsBtn"')
+        end = self.html.index("</button>", start)
+        button = self.html[start:end]
+        self.assertIn('d="M12.22 2h-.44', button)
+        self.assertIn('<circle cx="12" cy="12" r="3"/>', button)
+        self.assertNotIn('M12 3v2.4M12 18.6V21', button)
+        self.assertNotIn('M5.6 5.6l1.7 1.7', button)
+
+        gear_line = next(line for line in self.html.splitlines() if line.strip().startswith('gear: {'))
+        self.assertIn('M12.22 2h-.44', gear_line)
+        self.assertIn("['circle', { cx: 12, cy: 12, r: 3 }]", gear_line)
+        self.assertNotIn('M12 3v2.4', gear_line)
+
+    def test_toolbar_edit_list_clones_toolbar_button_svg(self) -> None:
+        render_fn = _extract_function(self.html, "renderKtmToolbarEditList")
+        self.assertIn("const srcSvg = btn.querySelector('svg.ktm-ico:not([hidden])') || btn.querySelector('svg.ktm-ico');", render_fn)
+        self.assertIn("const ico = srcSvg ? srcSvg.cloneNode(true) : createKubaiIcon(it.icon, { size: 'sm' });", render_fn)
+        self.assertIn("row.append(cb, ico, name, nameEn);", render_fn)
+
+    def test_toolbar_edit_popover_title_matches_button_icon(self) -> None:
+        btn_start = self.html.index('id="ktmToolbarEditBtn"')
+        svg_start = self.html.index('<svg class="ktm-ico"', btn_start)
+        svg_end = self.html.index('</svg>', svg_start) + len('</svg>')
+        btn_svg = self.html[svg_start:svg_end]
+
+        title_start = self.html.index('id="ktmToolbarEditPopTitle"')
+        title_end = self.html.index('<span class="ktm-toolbar-edit-head-acts">', title_start)
+        title_block = self.html[title_start:title_end]
+        self.assertIn(btn_svg, title_block)
+        self.assertNotIn('data-kub-ico="gear"', title_block)
+        self.assertIn('.ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }', self.hybrid_css)
+        self.assertIn('#ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }', self.hybrid_css)
+
     def test_toolbar_editor_behavior_filters_room_hidden_and_reenables_user_hidden(self) -> None:
         start = self.html.index("const KTM_TOOLBAR_ITEMS = [")
         end = self.html.index("function closeKtmToolbarEditPopover", start)
@@ -317,6 +351,23 @@ class FakeNode {
  }
  append(...nodes) { this.children.push(...nodes); }
  replaceChildren(...nodes) { this.children = [...nodes]; }
+ cloneNode(deep) {
+  const copy = new FakeNode(this.tagName);
+  copy.attributes = { ...this.attributes };
+  copy.hidden = this.hidden;
+  copy.checked = this.checked;
+  copy.textContent = this.textContent;
+  copy.className = this.className;
+  copy.type = this.type;
+  copy.children = deep ? this.children.map(child => typeof child.cloneNode === 'function' ? child.cloneNode(true) : child) : [];
+  return copy;
+ }
+ querySelector(selector) {
+  const isKtmIcon = node => node && node.tagName === 'SVG' && String(node.className || '').split(/\s+/).includes('ktm-ico');
+  if (selector === 'svg.ktm-ico:not([hidden])') return this.children.find(node => isKtmIcon(node) && !node.hidden) || null;
+  if (selector === 'svg.ktm-ico') return this.children.find(node => isKtmIcon(node)) || null;
+  return null;
+ }
  setAttribute(name, value) { this.attributes[name] = String(value); }
  removeAttribute(name) { delete this.attributes[name]; }
  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
@@ -340,7 +391,21 @@ const context = {
 };
 vm.runInNewContext(source + `
 for (const it of KTM_TOOLBAR_ITEMS) {
- if (it.id !== 'ktmCallBtn') nodes.set(it.id, new FakeNode('button'));
+ if (it.id !== 'ktmCallBtn') {
+  const btn = new FakeNode('button');
+  if (it.id === 'ktmMuteBtn') {
+   const hiddenStateIcon = new FakeNode('svg');
+   hiddenStateIcon.className = 'ktm-ico ktm-ico-on';
+   hiddenStateIcon.hidden = true;
+   hiddenStateIcon.setAttribute('data-toolbar-icon', it.id + ':hidden');
+   btn.append(hiddenStateIcon);
+  }
+  const icon = new FakeNode('svg');
+  icon.className = 'ktm-ico';
+  icon.setAttribute('data-toolbar-icon', it.id);
+  btn.append(icon);
+  nodes.set(it.id, btn);
+ }
 }
 nodes.get('ktmNotifyBtn').hidden = true;
 const availabilityBefore = {};
@@ -356,6 +421,7 @@ const idByEnglishLabel = Object.fromEntries(KTM_TOOLBAR_ITEMS.map(it => [it.labe
 const rowIds = list.children.map(row => idByEnglishLabel[row.children[3].textContent]);
 const muteRow = list.children[rowIds.indexOf('ktmMuteBtn')];
 const muteCheckbox = muteRow.children[0];
+const muteIcon = muteRow.children[1];
 muteCheckbox.checked = true;
 muteCheckbox.listeners.change();
 console.log(JSON.stringify({
@@ -363,6 +429,9 @@ console.log(JSON.stringify({
  muteDataHiddenBefore,
  muteDataHiddenAfter: nodes.get('ktmMuteBtn').getAttribute('data-tool-hidden'),
  muteHiddenAfter: nodes.get('ktmMuteBtn').hidden,
+ muteIconIsClone: muteIcon !== nodes.get('ktmMuteBtn').children[1],
+ muteIconSource: muteIcon.getAttribute('data-toolbar-icon'),
+ muteIconTag: muteIcon.tagName,
  notifyHiddenAfter: nodes.get('ktmNotifyBtn').hidden,
  rowIds,
  scrolls: nodes.get('ktmMuteBtn').scrolls,
@@ -379,6 +448,9 @@ console.log(JSON.stringify({
         self.assertEqual(result["muteDataHiddenBefore"], "true")
         self.assertIsNone(result["muteDataHiddenAfter"])
         self.assertFalse(result["muteHiddenAfter"])
+        self.assertTrue(result["muteIconIsClone"])
+        self.assertEqual(result["muteIconSource"], "ktmMuteBtn")
+        self.assertEqual(result["muteIconTag"], "SVG")
         self.assertTrue(result["notifyHiddenAfter"])
         self.assertTrue(result["visibleMute"])
         self.assertEqual(

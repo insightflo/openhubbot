@@ -149,7 +149,6 @@
 @media (hover: hover){
  .ktm-title-row .ktm-hubbot-settings-btn:hover{background:var(--kt-head-btn-hover);border-color:transparent;color:var(--kt-head-text)}
 }
-
 /* --- Composer target bar: inline quick-input tools + representative recipient popover --- */
 /* The quick-input strip rides the same single row as 받는 대상; the overflow pill
    opens a compact elevated recipient list upward without adding a second row. */
@@ -178,3 +177,5 @@
 @media (max-width:760px){
  .ktm-target-bar{display:none}
 }
+.ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
+#ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
