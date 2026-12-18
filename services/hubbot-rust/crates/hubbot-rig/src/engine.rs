@@ -573,8 +573,6 @@ const LEGACY_VOICE_TIMEOUT_MS: u64 = 30_000;
 /// background: the turn keeps running and its sanitized final answer is
 /// posted when it completes.
 const VOICE_DETACHED_GUIDANCE: &str = "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요. 끊지 않고 계속 확인 중이니 끝나면 바로 말씀드릴게요.";
-/// Interim guidance for a text turn that soft-detached into the background.
-const TEXT_DETACHED_GUIDANCE: &str = "확인·처리할 항목이 많아 별도 작업 세션(#{job_id})으로 옮겨 끊지 않고 계속 진행 중입니다. 완료되는 대로 바로 결과를 보고드릴게요 — 그동안 여기서 다른 말씀 편하게 이어가세요.";
 /// Natural spoken Korean apology for a genuine (non-timeout) voice turn
 /// error. Raw English diagnostics and ⚠️ markdown must never be read aloud.
 const VOICE_ERROR_GUIDANCE: &str =
@@ -5895,7 +5893,6 @@ impl HubBotEngine {
                     // turn. Adopt it into the durable pool so it runs to
                     // completion and its final (voice-sanitized) answer is
                     // posted automatically when it finishes.
-                    let progress_notified = turn_progress_notified.load(Ordering::Relaxed);
                     let handle = lock_mutex(&handle_slot).take();
                     let job_id = handle.and_then(|handle| {
                         let title =
@@ -5941,16 +5938,8 @@ impl HubBotEngine {
                     }
                     let text = if request.voice_call {
                         sanitize_voice_reply(VOICE_DETACHED_GUIDANCE)
-                    } else if progress_notified {
-                        String::new()
                     } else {
-                        TEXT_DETACHED_GUIDANCE.replace(
-                            "{job_id}",
-                            job_id
-                                .map(|id| id.to_string())
-                                .as_deref()
-                                .unwrap_or("진행 중"),
-                        )
+                        String::new()
                     };
                     HubBotTurnResponse {
                         ok: true,
