@@ -721,10 +721,10 @@
  }
  
 :root{
- --sched-accent:#91b6ff;
- --sched-accent-strong:#6aa0ff;
- --sched-accent-text:#132c46;
- --sched-focus:#91b6ff;
+ --sched-accent:#2dd4bf;
+ --sched-accent-strong:#14b8a6;
+ --sched-accent-text:#062320;
+ --sched-focus:#2dd4bf;
  --sched-bg:#101722;
  --sched-panel:#172132;
  --sched-surface:#101722;
@@ -772,10 +772,10 @@
  --sched-status-deferred-active-ink:#0b1524;
 }
 :root[data-theme="light"]{
- --sched-accent:#245fc2;
- --sched-accent-strong:#1d4ea8;
+ --sched-accent:#0f766e;
+ --sched-accent-strong:#0d5f59;
  --sched-accent-text:#ffffff;
- --sched-focus:#245fc2;
+ --sched-focus:#0f766e;
  --sched-bg:#fbfcfe;
  --sched-panel:#ffffff;
  --sched-surface:#fbfcfe;

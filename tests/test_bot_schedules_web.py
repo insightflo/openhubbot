@@ -383,9 +383,9 @@ class BotScheduleDashboardStaticTests(unittest.TestCase):
         sched_css = self.html[css_start : self.html.index("</style>", css_start)]
         sched_dark = _parse_root_vars(re.search(r":root\{([^}]+)\}", sched_css).group(1))
         sched_light = _parse_root_vars(re.search(r':root\[data-theme="light"\]\{([^}]+)\}', sched_css).group(1))
-        self.assertEqual(sched_dark["--sched-accent"], "#91b6ff")
-        self.assertEqual(sched_dark["--sched-accent-text"], "#132c46")
-        self.assertEqual(sched_light["--sched-accent"], "#245fc2")
+        self.assertEqual(sched_dark["--sched-accent"], "#2dd4bf")
+        self.assertEqual(sched_dark["--sched-accent-text"], "#062320")
+        self.assertEqual(sched_light["--sched-accent"], "#0f766e")
         self.assertEqual(sched_light["--sched-accent-text"], "#ffffff")
         for theme, smap, rmap in (("dark", sched_dark, dark), ("light", sched_light, light)):
             self.assertGreaterEqual(
