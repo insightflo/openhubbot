@@ -3684,7 +3684,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ktm-toolbar-edit-name{font-size:12.5px;font-weight:600;color:var(--text);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .ktm-toolbar-edit-name-en{margin-left:auto;font-size:11px;color:var(--soft);flex-shrink:0}
 @media (hover: hover){
- .ktm-toolbar-edit-row:hover{background:var(--kt-head-btn-bg);border-color:var(--border-subtle)}
+ .ktm-toolbar-edit-row:hover{background:var(--kub-pop-item-hover);border-color:var(--border-subtle)}
 }
 
 /* --- Inline participant chips in .ktm-title-row: 1 representative + members popover --- */
@@ -3707,7 +3707,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ktm-members-popover .ktm-member-status{margin-left:auto;font-size:11px;color:var(--soft);flex-shrink:0}
 .ktm-members-popover .ktm-member-row:focus-visible{outline:2px solid var(--teal);outline-offset:-2px}
 @media (hover: hover){
- .ktm-members-popover .ktm-member-row:hover{background:var(--kt-head-btn-bg);border-color:var(--border-subtle)}
+ .ktm-members-popover .ktm-member-row:hover{background:var(--kub-pop-item-hover);border-color:var(--border-subtle)}
 }
 /* HubBot Concept A portrait: the character artwork fills the avatar circle
    completely — zero inner padding, circular crop via object-fit. */
@@ -3747,11 +3747,13 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ktm-target-popover .ktm-target-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;font-weight:600;color:var(--text)}
 .ktm-target-popover .ktm-target-status{margin-left:auto;flex-shrink:0;font-size:10.5px;color:var(--soft)}
 @media (max-width:760px){
- .ktm-target-bar{display:none}
+ .ktm-target-bar{display:flex;gap:6px}
+ .ktm-target-bar #ktmSenderTag{display:none}
+ .ktm-target-bar #ktmTargetSummary{max-width:46%}
 }
 .ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
 #ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
-.kt-act-btn.kt-pin-done{color:var(--teal);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}
+.kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}
 </style>
 </head>
 <body>
