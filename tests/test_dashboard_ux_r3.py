@@ -213,6 +213,38 @@ class DashboardUxR3StaticA11yContrastTests(unittest.TestCase):
         self.assertIn('id="boardAnalyticsBar" class="ba-stacked-bar" role="img"', self.html)
         self.assertIn("boardAssigneeFilter = isSelected ? '' : w.peerId;", self.html)
 
+        # 1top-style instrument regression: inline legend + 16-segment per-bot gauges
+        self.assertIn('id="boardAnalyticsLegend" class="ba-legend"', self.html)
+        bar_idx = self.html.index('id="boardAnalyticsBar"')
+        legend_idx = self.html.index('id="boardAnalyticsLegend"')
+        workload_idx = self.html.index('id="boardAnalyticsWorkload"')
+        self.assertLess(bar_idx, legend_idx)
+        self.assertLess(legend_idx, workload_idx)
+        self.assertRegex(
+            self.html,
+            r"\.ba-stacked-bar\{[^}]*height:10px[^}]*gap:2px[^}]*border-radius:999px[^}]*overflow:hidden",
+        )
+        self.assertIn("grid-template-columns:repeat(auto-fill,minmax(176px,1fr));gap:8px", self.html)
+        self.assertIn(".ba-legend{", self.html)
+        self.assertIn(".ba-legend-item{", self.html)
+        self.assertIn(".ba-legend-dot{", self.html)
+        self.assertIn(".ba-wl-track.ba-wl-segs{", self.html)
+        self.assertIn(".ba-wl-seg.is-on{", self.html)
+        self.assertIn("legendItem.className = 'ba-legend-item';", self.html)
+        self.assertIn("legendDot.className = 'ba-legend-dot s-' + seg.status;", self.html)
+        self.assertIn("legendCount.textContent =", self.html)
+        self.assertIn("track.className = 'ba-wl-track ba-wl-segs';", self.html)
+        self.assertIn("Math.round(w.ratio * 100) + '%'", self.html)
+        self.assertIn("for (let tickIdx = 0; tickIdx < 16; tickIdx += 1)", self.html)
+        self.assertIn("tick.classList.add('is-on')", self.html)
+
+        analytics_css_start = self.html.index("/* W2: PMS Board Analytics & Workload Summary Strip */")
+        analytics_css_end = self.html.index("/* W3: Task Board Export Popover */", analytics_css_start)
+        analytics_css = self.html[analytics_css_start:analytics_css_end]
+        for tr_match in re.finditer(r"transition\s*:\s*([^;}]+)", analytics_css):
+            for ms_match in re.finditer(r"(\d+)ms", tr_match.group(1)):
+                self.assertLessEqual(int(ms_match.group(1)), 150, "board analytics transitions must stay <= 150ms")
+
     def test_w3_board_export_menu_and_exporters(self) -> None:
         for req_id in (
             "boardExportWrap",

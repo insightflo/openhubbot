@@ -232,7 +232,8 @@ class DashboardUxR4StaticA11yContrastTests(unittest.TestCase):
         # Escape closes gallery drawer BEFORE #messengerDialog (both keydown & dialog cancel)
         self.assertIn("if ($('ktmGalleryDrawer') && !$('ktmGalleryDrawer').hidden && $('messengerDialog') && $('messengerDialog').open)", self.html)
         cancel_start = self.html.index("$('messengerDialog').addEventListener('cancel'")
-        cancel_block = self.html[cancel_start : cancel_start + 500]
+        cancel_end = self.html.index("$('messengerDialog').addEventListener('close'", cancel_start)
+        cancel_block = self.html[cancel_start:cancel_end]
         self.assertIn("ktmGalleryDrawer", cancel_block)
         self.assertIn("closeGalleryDrawer(true)", cancel_block)
 
