@@ -31,6 +31,11 @@ import (
 const (
 	// DefaultACPTimeout is the default per-turn timeout for ACP prompt execution.
 	DefaultACPTimeout = 5 * time.Minute
+	// DefaultACPApprovalTimeout is the default human approval wait for relayed
+	// ACP permission requests.
+	DefaultACPApprovalTimeout = 5 * time.Minute
+
+	acpDefaultApprovalPollInterval = 2 * time.Second
 
 	acpProtocolVersion      = 1
 	acpMethodNotFoundCode   = -32601
@@ -55,9 +60,13 @@ type ACPClientConfig struct {
 	Cwd         string
 	Env         []string
 	AutoApprove bool
-	State       *StateStore
-	StateKey    string
-	Logger      func(string)
+	// PermissionRelay optionally resolves session/request_permission through an
+	// external approval surface. It is invoked asynchronously and must return an
+	// ACP permission outcome; any error is failed closed as cancelled.
+	PermissionRelay func(ctx context.Context, sessionID, roomKey string, title, summary string, options []acpPermissionOption) (map[string]any, error)
+	State           *StateStore
+	StateKey        string
+	Logger          func(string)
 }
 
 type acpRPCError struct {
@@ -90,6 +99,8 @@ type acpIncomingMessage struct {
 type acpTurnSink struct {
 	mu         sync.Mutex
 	text       strings.Builder
+	ctx        context.Context
+	roomKey    string
 	onProgress func(stage, detail string)
 }
 
@@ -522,8 +533,74 @@ func (o acpPermissionOption) effectiveID() string {
 }
 
 type acpPermissionParams struct {
-	SessionID string                `json:"sessionId"`
-	Options   []acpPermissionOption `json:"options"`
+	SessionID   string                `json:"sessionId"`
+	Title       string                `json:"title"`
+	Description string                `json:"description"`
+	ToolCall    map[string]any        `json:"toolCall"`
+	Subject     map[string]any        `json:"subject"`
+	Options     []acpPermissionOption `json:"options"`
+}
+
+func acpPermissionToolCall(params acpPermissionParams) map[string]any {
+	if len(params.ToolCall) > 0 {
+		return params.ToolCall
+	}
+	if len(params.Subject) == 0 {
+		return nil
+	}
+	if toolCall, ok := params.Subject["toolCall"].(map[string]any); ok {
+		return toolCall
+	}
+	if toolCall, ok := params.Subject["tool_call"].(map[string]any); ok {
+		return toolCall
+	}
+	return nil
+}
+
+func formatACPPermissionToolSummary(toolCall map[string]any) string {
+	if len(toolCall) == 0 {
+		return ""
+	}
+	lines := make([]string, 0, 4)
+	title := extractStringField(toolCall, "title", "name", "toolName", "tool_name", "toolCallId", "tool_call_id")
+	if title != "" {
+		lines = append(lines, "Tool: "+title)
+	}
+	if kind := extractStringField(toolCall, "kind"); kind != "" {
+		lines = append(lines, "Kind: "+kind)
+	}
+	if rawInput, ok := toolCall["rawInput"]; ok && rawInput != nil {
+		if encoded, err := json.Marshal(rawInput); err == nil && !bytes.Equal(bytes.TrimSpace(encoded), []byte("null")) {
+			lines = append(lines, "Input: "+truncate(string(encoded), 1200))
+		}
+	}
+	if locations, ok := toolCall["locations"].([]any); ok && len(locations) > 0 {
+		paths := make([]string, 0, len(locations))
+		for _, location := range locations {
+			if obj, ok := location.(map[string]any); ok {
+				if path := extractStringField(obj, "path", "uri", "url"); path != "" {
+					paths = append(paths, path)
+				}
+			}
+		}
+		if len(paths) > 0 {
+			lines = append(lines, "Locations: "+strings.Join(paths, ", "))
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+func acpPermissionTitleSummary(params acpPermissionParams) (string, string) {
+	title := strings.TrimSpace(params.Title)
+	summary := strings.TrimSpace(params.Description)
+	toolCall := acpPermissionToolCall(params)
+	if title == "" {
+		title = extractStringField(toolCall, "title", "name", "toolName", "tool_name", "toolCallId", "tool_call_id")
+	}
+	if summary == "" {
+		summary = formatACPPermissionToolSummary(toolCall)
+	}
+	return title, summary
 }
 
 func selectACPPermissionOutcome(options []acpPermissionOption, autoApprove bool) map[string]any {
@@ -573,11 +650,96 @@ func selectACPPermissionOutcome(options []acpPermissionOption, autoApprove bool)
 	return map[string]any{"outcome": "cancelled"}
 }
 
+func cancelledACPPermissionOutcome() map[string]any {
+	return map[string]any{"outcome": "cancelled"}
+}
+
+func validACPPermissionOutcome(outcome map[string]any) bool {
+	if outcome == nil {
+		return false
+	}
+	switch outcome["outcome"] {
+	case "cancelled":
+		return true
+	case "selected":
+		optionID, ok := outcome["optionId"].(string)
+		return ok && strings.TrimSpace(optionID) != ""
+	default:
+		return false
+	}
+}
+
+func acpContextWithProcessDone(parent context.Context, p *acpProcess) (context.Context, context.CancelFunc) {
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithCancel(parent)
+	if p != nil {
+		go func() {
+			select {
+			case <-p.done:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+	}
+	return ctx, cancel
+}
+
+func (c *ACPClient) relayPermissionAsync(p *acpProcess, requestID json.RawMessage, params acpPermissionParams) {
+	relay := c.cfg.PermissionRelay
+	if relay == nil {
+		return
+	}
+	sessionID := strings.TrimSpace(params.SessionID)
+	roomKey := c.roomForSession(sessionID)
+	parent := context.Background()
+	if sink := c.lookupSink(sessionID); sink != nil {
+		if sink.ctx != nil {
+			parent = sink.ctx
+		}
+		if strings.TrimSpace(sink.roomKey) != "" {
+			roomKey = sink.roomKey
+		}
+	}
+	title, summary := acpPermissionTitleSummary(params)
+	options := append([]acpPermissionOption(nil), params.Options...)
+
+	go func() {
+		ctx, cancel := acpContextWithProcessDone(parent, p)
+		defer cancel()
+
+		outcome, err := relay(ctx, sessionID, roomKey, title, summary, options)
+		if err != nil {
+			c.log(fmt.Sprintf("[acp] permission relay failed closed: %v", err))
+			outcome = cancelledACPPermissionOutcome()
+		}
+		if !validACPPermissionOutcome(outcome) {
+			outcome = cancelledACPPermissionOutcome()
+		}
+
+		reply := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      requestID,
+			"result": map[string]any{
+				"outcome": outcome,
+			},
+		}
+		if err := p.writeJSON(reply); err != nil {
+			c.log(fmt.Sprintf("[acp] failed to relay session/request_permission reply: %v", err))
+		}
+	}()
+}
+
 func (c *ACPClient) handleServerRequest(p *acpProcess, msg acpIncomingMessage) {
 	if msg.Method == "session/request_permission" {
 		var params acpPermissionParams
 		if len(msg.Params) > 0 {
 			_ = json.Unmarshal(msg.Params, &params)
+		}
+		if !c.cfg.AutoApprove && c.cfg.PermissionRelay != nil {
+			c.relayPermissionAsync(p, append(json.RawMessage(nil), msg.ID...), params)
+			return
 		}
 		outcome := selectACPPermissionOutcome(params.Options, c.cfg.AutoApprove)
 		reply := map[string]any{
@@ -654,6 +816,21 @@ func (c *ACPClient) handleServerNotification(msg acpIncomingMessage) {
 			sink.onProgress("agent_thought_chunk", detail)
 		}
 	}
+}
+
+func (c *ACPClient) roomForSession(sessionID string) string {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" {
+		return ""
+	}
+	c.sessionsMu.RLock()
+	defer c.sessionsMu.RUnlock()
+	for room, sid := range c.sessions {
+		if sid == sessionID {
+			return room
+		}
+	}
+	return ""
 }
 
 func (c *ACPClient) lookupSink(sessionID string) *acpTurnSink {
@@ -992,11 +1169,11 @@ func (c *ACPClient) Prompt(ctx context.Context, sessionID, text string, onProgre
 	if err != nil {
 		return "", err
 	}
-	reply, _, err := c.promptOnProcess(ctx, p, sessionID, text, onProgress)
+	reply, _, err := c.promptOnProcess(ctx, p, sessionID, c.roomForSession(sessionID), text, onProgress)
 	return reply, err
 }
 
-func (c *ACPClient) promptOnProcess(ctx context.Context, p *acpProcess, sessionID, text string, onProgress func(stage, detail string)) (string, bool, error) {
+func (c *ACPClient) promptOnProcess(ctx context.Context, p *acpProcess, sessionID, roomKey, text string, onProgress func(stage, detail string)) (string, bool, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1005,7 +1182,7 @@ func (c *ACPClient) promptOnProcess(ctx context.Context, p *acpProcess, sessionI
 		return "", false, errors.New("acp sessionID is required")
 	}
 
-	sink := &acpTurnSink{onProgress: onProgress}
+	sink := &acpTurnSink{ctx: ctx, roomKey: normalizeACPRoomKey(roomKey), onProgress: onProgress}
 	c.setSink(sessionID, sink)
 	defer c.removeSink(sessionID, sink)
 
@@ -1077,7 +1254,7 @@ func (c *ACPClient) RunRoomPrompt(ctx context.Context, roomKey, text string, onS
 		if onSession != nil {
 			onSession(sessionID)
 		}
-		reply, receivedText, err := c.promptOnProcess(ctx, p, sessionID, text, onProgress)
+		reply, receivedText, err := c.promptOnProcess(ctx, p, sessionID, room, text, onProgress)
 		if err != nil && attempt == 0 && reused && !receivedText && errors.Is(err, errACPProcessExited) && ctx.Err() == nil {
 			c.onProcessExit(p)
 			continue
@@ -1131,17 +1308,21 @@ type acpActiveTurn struct {
 
 // ACPAgent implements connect.Handler for any ACP-compatible stdio agent CLI.
 type ACPAgent struct {
-	Hub         *hub.Client
-	Command     string
-	Args        []string
-	Cwd         string
-	Env         []string
-	Alias       string
-	AutoApprove bool
-	Timeout     time.Duration
-	State       *StateStore
-	Activity    *ActivityStreamer
-	Logger      func(string)
+	Hub             *hub.Client
+	Command         string
+	Args            []string
+	Cwd             string
+	Env             []string
+	Alias           string
+	AutoApprove     bool
+	ApprovalRelay   bool
+	ApprovalTimeout time.Duration
+	Timeout         time.Duration
+	State           *StateStore
+	Activity        *ActivityStreamer
+	Logger          func(string)
+
+	approvalPollInterval time.Duration
 
 	clientMu sync.Mutex
 	client   *ACPClient
@@ -1157,7 +1338,7 @@ func (a *ACPAgent) ensureClient() *ACPClient {
 	a.clientMu.Lock()
 	defer a.clientMu.Unlock()
 	if a.client == nil {
-		a.client = NewACPClient(ACPClientConfig{
+		cfg := ACPClientConfig{
 			Command:     a.Command,
 			Args:        append([]string(nil), a.Args...),
 			Cwd:         a.Cwd,
@@ -1166,7 +1347,11 @@ func (a *ACPAgent) ensureClient() *ACPClient {
 			State:       a.State,
 			StateKey:    slug(first(a.Alias, filepath.Base(strings.TrimSpace(a.Command))), acpDefaultStateAgentKey),
 			Logger:      a.Logger,
-		})
+		}
+		if a.ApprovalRelay && !a.AutoApprove {
+			cfg.PermissionRelay = a.relayACPPermission
+		}
+		a.client = NewACPClient(cfg)
 	}
 	return a.client
 }
@@ -1251,6 +1436,189 @@ func (a *ACPAgent) Close() error {
 		return client.Close()
 	}
 	return nil
+}
+
+func acpApprovalObject(payload map[string]any) map[string]any {
+	if payload == nil {
+		return nil
+	}
+	if nested, ok := payload["approval"].(map[string]any); ok && nested != nil {
+		return nested
+	}
+	return payload
+}
+
+func acpInt64Value(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		if n >= 0 && n <= float64(^uint64(0)>>1) && n == float64(int64(n)) {
+			return int64(n), true
+		}
+	case float32:
+		return acpInt64Value(float64(n))
+	case int:
+		return int64(n), true
+	case int64:
+		return n, true
+	case int32:
+		return int64(n), true
+	case json.Number:
+		if parsed, err := n.Int64(); err == nil {
+			return parsed, true
+		}
+	case string:
+		if parsed, err := strconv.ParseInt(strings.TrimSpace(n), 10, 64); err == nil {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
+func acpApprovalID(payload map[string]any) (int64, bool) {
+	approval := acpApprovalObject(payload)
+	if approval == nil {
+		return 0, false
+	}
+	id, ok := acpInt64Value(approval["id"])
+	return id, ok && id > 0
+}
+
+func acpApprovalStatus(payload map[string]any) string {
+	return strings.ToLower(strings.TrimSpace(extractStringField(acpApprovalObject(payload), "status")))
+}
+
+func acpPermissionOptionLabel(opt acpPermissionOption) string {
+	if label := strings.TrimSpace(opt.Name); label != "" {
+		return label
+	}
+	return opt.effectiveID()
+}
+
+func selectACPRelayApprovedOutcome(options []acpPermissionOption, selectedOption string) map[string]any {
+	selectedOption = strings.TrimSpace(selectedOption)
+	if selectedOption != "" {
+		for _, opt := range options {
+			id := opt.effectiveID()
+			if id == "" {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(opt.Name), selectedOption) || strings.EqualFold(id, selectedOption) {
+				return map[string]any{"outcome": "selected", "optionId": id}
+			}
+		}
+	}
+	for _, wantKind := range []string{"allow_once", "allow_always"} {
+		for _, opt := range options {
+			if strings.EqualFold(strings.TrimSpace(opt.Kind), wantKind) || strings.EqualFold(opt.effectiveID(), wantKind) {
+				if id := opt.effectiveID(); id != "" {
+					return map[string]any{"outcome": "selected", "optionId": id}
+				}
+			}
+		}
+	}
+	for _, opt := range options {
+		haystack := strings.ToLower(opt.Kind + " " + opt.effectiveID() + " " + opt.Name)
+		if strings.Contains(haystack, "allow") || strings.Contains(haystack, "approve") {
+			if id := opt.effectiveID(); id != "" {
+				return map[string]any{"outcome": "selected", "optionId": id}
+			}
+		}
+	}
+	return cancelledACPPermissionOutcome()
+}
+
+func acpOutcomeForApproval(approval map[string]any, options []acpPermissionOption) map[string]any {
+	switch acpApprovalStatus(approval) {
+	case "approved":
+		selectedOption := extractStringField(acpApprovalObject(approval), "selected_option")
+		return selectACPRelayApprovedOutcome(options, selectedOption)
+	case "rejected":
+		return selectACPPermissionOutcome(options, false)
+	default:
+		return cancelledACPPermissionOutcome()
+	}
+}
+
+func (a *ACPAgent) cancelApprovalBestEffort(id int64) {
+	if a == nil || a.Hub == nil || id <= 0 {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := a.Hub.CancelApproval(ctx, id); err != nil && a.Logger != nil {
+		a.Logger(fmt.Sprintf("[acp] failed to cancel hub approval %d: %v", id, err))
+	}
+}
+
+func (a *ACPAgent) relayACPPermission(ctx context.Context, sessionID, roomKey string, title, summary string, options []acpPermissionOption) (map[string]any, error) {
+	if a == nil || a.Hub == nil {
+		return nil, errors.New("acp approval relay requires hub client")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	timeout := a.ApprovalTimeout
+	if timeout <= 0 {
+		timeout = DefaultACPApprovalTimeout
+	}
+	pollInterval := a.approvalPollInterval
+	if pollInterval <= 0 {
+		pollInterval = acpDefaultApprovalPollInterval
+	}
+	relayCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	title = strings.TrimSpace(title)
+	if title == "" {
+		title = "ACP permission request"
+	}
+	summary = strings.TrimSpace(summary)
+	optionNames := make([]string, 0, len(options))
+	for _, opt := range options {
+		if label := acpPermissionOptionLabel(opt); label != "" {
+			optionNames = append(optionNames, label)
+		}
+	}
+	// Hub multi-choice cards accept exactly 2..6 explicit choices. For edge-case
+	// ACP option sets outside that cardinality, keep the classic approve/reject
+	// card rather than failing approval creation before a human can decide.
+	requestOptions := optionNames
+	if len(requestOptions) < 2 || len(requestOptions) > 6 {
+		requestOptions = nil
+	}
+
+	created, err := a.Hub.RequestApproval(relayCtx, title, summary, roomKey, strings.TrimSpace(a.Hub.PeerID()), requestOptions...)
+	if err != nil {
+		return nil, fmt.Errorf("create hub approval: %w", err)
+	}
+	approvalID, ok := acpApprovalID(created)
+	if !ok {
+		return nil, errors.New("create hub approval: response missing approval id")
+	}
+
+	current := acpApprovalObject(created)
+	for {
+		status := acpApprovalStatus(current)
+		if status != "" && status != "pending" {
+			return acpOutcomeForApproval(current, options), nil
+		}
+
+		timer := time.NewTimer(pollInterval)
+		select {
+		case <-relayCtx.Done():
+			timer.Stop()
+			a.cancelApprovalBestEffort(approvalID)
+			return nil, relayCtx.Err()
+		case <-timer.C:
+		}
+
+		payload, err := a.Hub.GetApproval(relayCtx, approvalID)
+		if err != nil {
+			a.cancelApprovalBestEffort(approvalID)
+			return nil, fmt.Errorf("poll hub approval %d: %w", approvalID, err)
+		}
+		current = acpApprovalObject(payload)
+	}
 }
 
 func formatACPPrompt(m hub.Message, localFiles []string, downloadErr string) string {
