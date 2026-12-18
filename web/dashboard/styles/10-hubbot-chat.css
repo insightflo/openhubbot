@@ -151,8 +151,8 @@
 .hubbot-jobs-empty-body{margin:0 0 8px;text-wrap:pretty}
 
 /* --- Chat document cards: full-width bot documents, structured HubBot report cards, 1-line alert strip & clean working bar --- */
-:root{--msg-doc-bg:#111a26;--msg-doc-card:#16202e;--msg-doc-ink:#e8eef8;--msg-doc-muted:#9fb0c8;--msg-doc-quote:#4c9bff;--msg-doc-hairline:#25344a;--msg-user-bg:#1b3a5c;--msg-user-ink:#eaf3ff;--hrc-amber-bg:#2a2113;--hrc-amber-border:#6b5225;--hrc-amber-ink:#f6c87c;--hrc-primary-bg:#1B73E8;--hrc-primary-ink:#ffffff;--kt-right-bg:#1b3a5c;--kt-right-text:#eaf3ff}
-:root[data-theme="light"]{--msg-doc-bg:#F7F9FC;--msg-doc-card:#ffffff;--msg-doc-ink:#0f172a;--msg-doc-muted:#5b6b82;--msg-doc-quote:#1B73E8;--msg-doc-hairline:#e2e8f2;--msg-user-bg:#DCEBFF;--msg-user-ink:#0f172a;--hrc-amber-bg:#FFF7E6;--hrc-amber-border:#F0C97A;--hrc-amber-ink:#8a5a0b;--hrc-primary-bg:#1B73E8;--hrc-primary-ink:#ffffff;--kt-right-bg:#DCEBFF;--kt-right-text:#0f172a}
+:root{--msg-doc-bg:#111a26;--msg-doc-card:#16202e;--msg-doc-ink:#e8eef8;--msg-doc-muted:#9fb0c8;--msg-doc-quote:#4c9bff;--msg-doc-hairline:#25344a;--msg-user-bg:#134e4a;--msg-user-ink:#ecfeff;--hrc-amber-bg:#2a2113;--hrc-amber-border:#6b5225;--hrc-amber-ink:#f6c87c;--hrc-primary-bg:#0F766E;--hrc-primary-ink:#ffffff;--kt-right-bg:#134e4a;--kt-right-text:#ecfeff}
+:root[data-theme="light"]{--msg-doc-bg:#F7F9FC;--msg-doc-card:#ffffff;--msg-doc-ink:#0f172a;--msg-doc-muted:#5b6b82;--msg-doc-quote:#1B73E8;--msg-doc-hairline:#e2e8f2;--msg-user-bg:#CCFBF1;--msg-user-ink:#0f172a;--hrc-amber-bg:#FFF7E6;--hrc-amber-border:#F0C97A;--hrc-amber-ink:#8a5a0b;--hrc-primary-bg:#0F766E;--hrc-primary-ink:#ffffff;--kt-right-bg:#CCFBF1;--kt-right-text:#0f172a}
 .hubbot-needs-bar{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;padding:5px 12px;border-bottom:1px solid var(--warn-border);background:var(--notice-bg);color:var(--notice-text);font-size:11.5px}
 .hubbot-needs-head{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;min-width:0;flex:1 1 auto}
 .hubbot-needs-summary{flex:1 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;line-height:1.3;color:inherit}
