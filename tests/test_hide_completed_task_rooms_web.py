@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import subprocess
@@ -11,6 +12,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 DASHBOARD_PATH = ROOT / "dashboard.html"
+ROOMS_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "32-messenger-room-controls.js"
+CORE_MODULE_PATH = ROOT / "web" / "dashboard" / "js" / "30-messenger-core.js"
+BASE_CSS_PATH = ROOT / "web" / "dashboard" / "styles" / "00-tokens-base.css"
 
 FORBIDDEN_HTML_WRITERS = ("innerHTML", "outerHTML", "insertAdjacentHTML")
 
@@ -25,10 +29,43 @@ def _extract_between(text: str, start_marker: str, end_marker: str) -> str:
     return text[start:end]
 
 
+def _extract_top_level_function(text: str, name: str) -> str:
+    start = text.index(f"function {name}(")
+    try:
+        end = text.index("\nfunction ", start + 1)
+    except ValueError:
+        end = len(text)
+    return text[start:end]
+
+
+def _extract_auto_hide_click_body(rooms_js: str) -> str:
+    start_marker = "autoHideBtn.addEventListener('click', () => {"
+    end_marker = "\n  });\n  taskSecActs.append(autoHideBtn);"
+    start = rooms_js.index(start_marker) + len(start_marker)
+    end = rooms_js.index(end_marker, start)
+    return rooms_js[start:end]
+
+
+def _run_bun_json(js_body: str) -> dict:
+    bun = shutil.which("bun")
+    if bun is None:
+        raise unittest.SkipTest("bun is required for hide-completed behavior tests")
+    with tempfile.NamedTemporaryFile("w", suffix=".mjs", encoding="utf-8", delete=True) as fh:
+        fh.write(js_body)
+        fh.flush()
+        proc = subprocess.run([bun, fh.name], capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise AssertionError(f"Bun execution failed (rc={proc.returncode}):\n{proc.stderr}")
+    return json.loads(proc.stdout)
+
+
 class HideCompletedTaskRoomsWebTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         cls.html = DASHBOARD_PATH.read_text(encoding="utf-8")
+        cls.rooms_js = ROOMS_MODULE_PATH.read_text(encoding="utf-8")
+        cls.core_js = CORE_MODULE_PATH.read_text(encoding="utf-8")
+        cls.base_css = BASE_CSS_PATH.read_text(encoding="utf-8")
 
     def test_zero_forbidden_html_writers(self) -> None:
         for forbidden in FORBIDDEN_HTML_WRITERS:
@@ -70,18 +107,53 @@ class HideCompletedTaskRoomsWebTests(unittest.TestCase):
                 self.assertIn(status, self.html)
         self.assertIn("isHiddenTaskRoomsApiUnsupported", self.html)
 
-    def test_bulk_and_individual_controls_present(self) -> None:
+    def test_single_auto_hide_and_individual_controls_present(self) -> None:
         for control_id in (
-            "ktmBulkHideCompletedBtn",
             "ktmAutoHideCompletedBtn",
-            "ktmToggleHiddenCompletedBtn",
-            "ktmRestoreAllCompletedBtn",
             "ktmHideTaskRoomBtn",
         ):
             with self.subTest(control_id=control_id):
                 self.assertIn(control_id, self.html)
+        for removed_control_id in (
+            "ktmBulkHideCompletedBtn",
+            "ktmToggleHiddenCompletedBtn",
+            "ktmRestoreAllCompletedBtn",
+            "ktmHiddenCompletedTaskRooms",
+        ):
+            with self.subTest(removed_control_id=removed_control_id):
+                self.assertNotIn(removed_control_id, self.html)
         self.assertIn("hide-task-room", self.html)
         self.assertIn("restore-task-room", self.html)
+
+    def test_single_toggle_count_label_and_pressed_state_contract(self) -> None:
+        rooms_js = self.rooms_js
+        self.assertIn(
+            "const totalCompletedTaskRooms = visibleCompletedTaskRooms.length + hiddenCompletedTaskRooms.length;",
+            rooms_js,
+        )
+        self.assertIn(
+            "totalCompletedTaskRooms > 0 ? t('완료 자동숨김 (' + totalCompletedTaskRooms + ')', 'Auto-hide done (' + totalCompletedTaskRooms + ')') : t('완료 자동숨김', 'Auto-hide done')",
+            rooms_js,
+        )
+        self.assertIn(
+            "autoHideBtn.setAttribute('aria-pressed', String(hiddenTaskRoomPrefs.auto_hide_completed));",
+            rooms_js,
+        )
+        controls = _extract_between(
+            rooms_js,
+            "const taskSecActs = el('div','ktm-task-room-sec-acts');",
+            "if (taskSecActs.childNodes.length) taskSec.append(taskSecActs);",
+        )
+        self.assertEqual(controls.count("taskSecActs.append("), 1)
+        self.assertIn("taskSecActs.append(autoHideBtn);", controls)
+
+    def test_pressed_state_css_is_visually_distinct(self) -> None:
+        match = re.search(r"\.ktm-task-room-chip\[aria-pressed=\"true\"\][^}]*}", self.base_css)
+        self.assertIsNotNone(match)
+        rule = match.group(0)
+        for declaration in ("border-color", "background", "color"):
+            with self.subTest(declaration=declaration):
+                self.assertIn(declaration, rule)
 
     def test_task_section_header_survives_all_hidden(self) -> None:
         self.assertIn("if (taskItems.length || hiddenCompletedTaskRooms.length) {", self.html)
@@ -93,7 +165,6 @@ class HideCompletedTaskRoomsWebTests(unittest.TestCase):
             "hiddenTaskRoomPrefs.hidden_room_ids.length",
             "hiddenTaskRoomPrefs.hidden_room_ids.join(',')",
             "hiddenTaskRoomPrefs.auto_hide_completed",
-            "showHiddenCompletedTaskRooms",
         ):
             with self.subTest(token=token):
                 self.assertIn(token, signature)
@@ -104,6 +175,127 @@ class HideCompletedTaskRoomsWebTests(unittest.TestCase):
         self.assertIn("hidden_room_ids", restore)
         self.assertIn("id !== roomId", restore)
         self.assertIn("isCompletedTaskRoom(id)", restore)
+
+    def test_auto_hide_toggle_off_clears_only_completed_room_ids(self) -> None:
+        click_body = _extract_auto_hide_click_body(self.rooms_js)
+        script = f"""
+const t = (ko, en) => ko;
+const showToast = () => {{}};
+const taskItemsAll = [
+  {{ cfg: {{ id: 'task:done-a', task: {{ status: 'done' }} }} }},
+  {{ cfg: {{ id: 'task:done-b', task: {{ status: 'completed' }} }} }},
+  {{ cfg: {{ id: 'task:active', task: {{ status: 'in_progress' }} }} }},
+];
+let hiddenTaskRoomPrefs = {{
+  auto_hide_completed: true,
+  hidden_room_ids: ['task:done-a', 'task:active', 'task:done-b', 'task:manual-other'],
+}};
+const isTaskRoomHiddenCandidate = (id, task) => Boolean(task && (task.status === 'done' || task.status === 'completed'));
+const saved = [];
+const saveHiddenTaskRoomPrefs = next => {{
+  saved.push(JSON.parse(JSON.stringify(next)));
+  hiddenTaskRoomPrefs = {{ ...hiddenTaskRoomPrefs, ...next }};
+}};
+const renderCalls = [];
+const renderMessengerRooms = opts => renderCalls.push(opts || null);
+{{
+{click_body}
+}}
+console.log(JSON.stringify({{ saved, hiddenTaskRoomPrefs, renderCalls }}));
+"""
+        result = _run_bun_json(script)
+        self.assertEqual(
+            result["saved"],
+            [
+                {
+                    "auto_hide_completed": False,
+                    "hidden_room_ids": ["task:active", "task:manual-other"],
+                }
+            ],
+        )
+        self.assertEqual(result["hiddenTaskRoomPrefs"]["hidden_room_ids"], ["task:active", "task:manual-other"])
+        self.assertFalse(result["hiddenTaskRoomPrefs"]["auto_hide_completed"])
+        self.assertEqual(result["renderCalls"], [{"force": True}])
+
+    def test_auto_hide_toggle_on_saves_auto_hide_and_forces_render(self) -> None:
+        click_body = _extract_auto_hide_click_body(self.rooms_js)
+        script = f"""
+const t = (ko, en) => ko;
+const showToast = () => {{}};
+const taskItemsAll = [
+  {{ cfg: {{ id: 'task:done-a', task: {{ status: 'done' }} }} }},
+];
+let hiddenTaskRoomPrefs = {{ auto_hide_completed: false, hidden_room_ids: [] }};
+const isTaskRoomHiddenCandidate = (id, task) => Boolean(task && task.status === 'done');
+const saved = [];
+const saveHiddenTaskRoomPrefs = next => {{
+  saved.push(JSON.parse(JSON.stringify(next)));
+  hiddenTaskRoomPrefs = {{ ...hiddenTaskRoomPrefs, ...next }};
+}};
+const renderCalls = [];
+const renderMessengerRooms = opts => renderCalls.push(opts || null);
+{{
+{click_body}
+}}
+console.log(JSON.stringify({{ saved, hiddenTaskRoomPrefs, renderCalls }}));
+"""
+        result = _run_bun_json(script)
+        self.assertEqual(result["saved"], [{"auto_hide_completed": True}])
+        self.assertNotIn("hidden_room_ids", result["saved"][0])
+        self.assertTrue(result["hiddenTaskRoomPrefs"]["auto_hide_completed"])
+        self.assertEqual(result["renderCalls"], [{"force": True}])
+
+    def test_save_hidden_prefs_updates_synchronously_and_forces_render(self) -> None:
+        save_fn = _extract_top_level_function(self.core_js, "saveHiddenTaskRoomPrefs")
+        script = f"""
+let hiddenTaskRoomPrefs = {{ hidden_room_ids: ['task:done-a'], auto_hide_completed: true }};
+let hiddenTaskRoomPrefsRevision = 0;
+const writes = [];
+const normalizeHiddenTaskRoomPrefs = raw => ({{
+  hidden_room_ids: Array.isArray(raw.hidden_room_ids) ? [...new Set(raw.hidden_room_ids)] : [],
+  auto_hide_completed: raw.auto_hide_completed === true,
+}});
+const saveHiddenTaskRoomPrefsToStorage = () => writes.push(JSON.parse(JSON.stringify(hiddenTaskRoomPrefs)));
+const renderCalls = [];
+const renderMessengerRooms = opts => renderCalls.push(opts || null);
+const syncTaskRoomHideHeaderBtn = () => {{}};
+{save_fn}
+saveHiddenTaskRoomPrefs(
+  {{ auto_hide_completed: false, hidden_room_ids: ['task:active', 'task:manual-other'] }},
+  {{ sync: false }},
+);
+console.log(JSON.stringify({{
+  prefs: hiddenTaskRoomPrefs,
+  revision: hiddenTaskRoomPrefsRevision,
+  writes,
+  renderCalls,
+}}));
+"""
+        result = _run_bun_json(script)
+        self.assertEqual(
+            result["prefs"],
+            {"hidden_room_ids": ["task:active", "task:manual-other"], "auto_hide_completed": False},
+        )
+        self.assertEqual(result["writes"], [result["prefs"]])
+        self.assertEqual(result["revision"], 1)
+        self.assertEqual(result["renderCalls"], [{"force": True}])
+
+    def test_uncompleted_task_rooms_render_directly_without_side_chat_nesting(self) -> None:
+        rooms_js = self.rooms_js
+        self.assertIn(
+            "const sideChatNestedTaskRoomIds = new Set();\n"
+            " const sideChatNestedTaskEntries = [];\n"
+            " const standaloneTaskItems = taskItems;",
+            rooms_js,
+        )
+        self.assertNotIn("sideChatNestedTaskRoomIds.add(", rooms_js)
+        self.assertNotIn("sideChatNestedTaskEntries.push(", rooms_js)
+        self.assertIn("for (const e of standaloneTaskItems) renderRoomRow(e);", rooms_js)
+        self.assertIn(
+            "if (!isMobileViewport() && sideChatNestedTaskEntries.length && e.bot && e.cfg.type === 'direct') {",
+            rooms_js,
+        )
+        self.assertIn("sideChatOwningBotId", rooms_js)
 
     def test_archive_group_storage_key_and_api_contract_present(self) -> None:
         for token in (
@@ -244,7 +436,7 @@ class HideCompletedTaskRoomsWebTests(unittest.TestCase):
         self.assertIn("payload.hidden_group_room_ids", sync_payload)
         self.assertIn(": []", sync_payload)
 
-    def test_task_room_restore_all_does_not_write_group_archive_ids(self) -> None:
+    def test_task_room_hidden_payload_does_not_write_group_archive_ids(self) -> None:
         save_hidden = _extract_between(
             self.html,
             "function saveHiddenTaskRoomPrefs(next, options = {}) {",
