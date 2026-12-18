@@ -1510,20 +1510,7 @@ class _ChatsTabState extends State<ChatsTab> {
                             final next = idx + 1 < entries.length
                                 ? entries[idx + 1]
                                 : null;
-                            if (cur is _OutboxBannerEntry ||
-                                cur is _ApprovalBannerEntry ||
-                                cur is _HubBotEntry ||
-                                cur is _SectionHeaderEntry ||
-                                cur is _BotPairHeaderEntry ||
-                                next is _HubBotEntry ||
-                                next is _SectionHeaderEntry ||
-                                next is _BotPairHeaderEntry ||
-                                (cur is _RoomEntry && next is _RoomEntry)) {
-                              // Room rows are elevated cards with their own
-                              // margins — no divider between adjacent cards.
-                              return const SizedBox.shrink();
-                            }
-                            return Divider(
+                            final hairline = Divider(
                               height: 0.6,
                               thickness: 0.6,
                               indent: 79,
@@ -1532,6 +1519,20 @@ class _ChatsTabState extends State<ChatsTab> {
                                   ? AppColors.darkBorderSubtle
                                   : const Color(0xFFE9EEF3),
                             );
+                            if (cur is _RoomEntry && next is _RoomEntry) {
+                              return hairline;
+                            }
+                            if (cur is _OutboxBannerEntry ||
+                                cur is _ApprovalBannerEntry ||
+                                cur is _HubBotEntry ||
+                                cur is _SectionHeaderEntry ||
+                                cur is _BotPairHeaderEntry ||
+                                next is _HubBotEntry ||
+                                next is _SectionHeaderEntry ||
+                                next is _BotPairHeaderEntry) {
+                              return const SizedBox.shrink();
+                            }
+                            return hairline;
                           },
                           itemBuilder: (context, index) {
                             final entry = entries[index];
@@ -2976,7 +2977,6 @@ class _ChatsTabState extends State<ChatsTab> {
         key: isTaskTopic
             ? ValueKey('task-topic-row-$roomId')
             : ValueKey('chat-room-row-$roomId'),
-        borderRadius: BorderRadius.circular(AppRadius.card),
         onTap: () {
           Navigator.of(context).push(
             MaterialPageRoute(
@@ -2988,42 +2988,24 @@ class _ChatsTabState extends State<ChatsTab> {
         onLongPress: (isAll || isHistory)
             ? null
             : () => _showRoomQuickActionsSheet(context, roomId),
-        child: Padding(
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
-          child: Ink(
-            // Crisp rounded card (Concept 1/2): white on warm ivory in light
-            // mode, #152038 on #0B1120 in dark mode, hairline border + soft
-            // shadow. Unread rows keep the teal-mint tint and start accent.
-            decoration: BoxDecoration(
-              color: unread > 0
-                  ? unreadAccent.withValues(alpha: isDark ? 0.09 : 0.055)
-                  : (isDark ? AppColors.darkCard : Colors.white),
-              border: unread > 0
-                  ? BorderDirectional(
-                      start: BorderSide(
-                        color: unreadAccent.withValues(alpha: 0.72),
-                        width: 3,
-                      ),
-                    )
-                  : Border.all(
-                      color: isDark
-                          ? AppColors.darkBorder
-                          : AppColors.lightBorder,
-                      width: 1,
-                    ),
-              borderRadius: BorderRadius.circular(AppRadius.card),
-              boxShadow: [
-                BoxShadow(
-                  color: Colors.black.withValues(
-                    alpha: isDark ? 0.20 : 0.05,
+        child: Ink(
+          // Borderless high-density messenger row. Unread rows keep the
+          // teal-mint tint and start accent stripe without card chrome.
+          decoration: unread > 0
+              ? BoxDecoration(
+                  color: unreadAccent.withValues(
+                    alpha: isDark ? 0.09 : 0.055,
                   ),
-                  blurRadius: 8,
-                  offset: const Offset(0, 2),
-                ),
-              ],
-            ),
-            child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 11),
+                  border: BorderDirectional(
+                    start: BorderSide(
+                      color: unreadAccent.withValues(alpha: 0.72),
+                      width: 3,
+                    ),
+                  ),
+                )
+              : null,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
             child: Row(
               children: [
                 Opacity(
@@ -3425,7 +3407,6 @@ class _ChatsTabState extends State<ChatsTab> {
               ],
             ),
           ),
-        ),
         ),
       ),
     );

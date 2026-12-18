@@ -699,6 +699,183 @@ void main() {
       await tester.pumpAndSettle();
       expect(controller.quietStartHour, 23);
     });
+
+    testWidgets(
+      'grouped settings cards preserve keys, internal dividers, 48dp rows, and zero overflow at 360x640 @ 1.3x',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+
+        for (final mode in [ThemeMode.light, ThemeMode.dark]) {
+          final harness = _R6ShellHarness();
+          final controller = await harness.createController();
+          addTearDown(controller.dispose);
+
+          await tester.pumpWidget(
+            ListenableBuilder(
+              listenable: controller,
+              builder: (_, _) => MaterialApp(
+                key: ValueKey(mode),
+                theme: buildLightTheme(),
+                darkTheme: buildDarkTheme(),
+                themeMode: mode,
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    textScaler: const TextScaler.linear(1.3),
+                  ),
+                  child: child!,
+                ),
+                home: Scaffold(body: HubsTab(controller: controller)),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'HubsTab initial $mode');
+
+          final scrollable = find
+              .descendant(
+                of: find.byType(HubsTab),
+                matching: find.byType(Scrollable),
+              )
+              .first;
+
+          Future<void> reveal(Finder finder) async {
+            for (var i = 0; i < 80 && finder.evaluate().isEmpty; i++) {
+              await tester.drag(scrollable, const Offset(0, -240));
+              await tester.pumpAndSettle();
+            }
+            expect(finder, findsOneWidget);
+            await tester.ensureVisible(finder);
+            await tester.pumpAndSettle();
+          }
+
+          void expectRoundedCard(Finder finder) {
+            final card = tester.widget<Card>(finder);
+            final context = tester.element(finder);
+            final shape =
+                card.shape ?? Theme.of(context).cardTheme.shape;
+            expect(shape, isA<RoundedRectangleBorder>());
+            final rounded = shape! as RoundedRectangleBorder;
+            expect(
+              rounded.borderRadius,
+              BorderRadius.circular(AppRadius.card),
+            );
+          }
+
+          void expectInternalDivider(Finder finder) {
+            expect(
+              find.descendant(
+                of: finder,
+                matching: find.byType(Divider),
+              ),
+              findsWidgets,
+            );
+          }
+
+          final notificationsCard = find.byKey(
+            const ValueKey('hubs-notifications-section-card'),
+          );
+          await reveal(notificationsCard);
+          expect(notificationsCard, findsOneWidget);
+          expectRoundedCard(notificationsCard);
+          expectInternalDivider(notificationsCard);
+          final botAlertsY = tester
+              .getTopLeft(find.text('Bot Reply & Task Alerts'))
+              .dy;
+          final backgroundPushY = tester
+              .getTopLeft(find.text('Background Push Service (Android)'))
+              .dy;
+          expect(botAlertsY, lessThan(backgroundPushY));
+
+          final workspaceCard = find.byKey(
+            const ValueKey('hubs-workspace-prefs-card'),
+          );
+          await reveal(workspaceCard);
+          expect(workspaceCard, findsOneWidget);
+          expectRoundedCard(workspaceCard);
+          expectInternalDivider(workspaceCard);
+          expect(
+            find.descendant(
+              of: workspaceCard,
+              matching: find.byKey(const ValueKey('hubs-haptics-switch')),
+            ),
+            findsOneWidget,
+          );
+
+          final backupCard = find.byKey(
+            const ValueKey('hubs-prefs-backup-card'),
+          );
+          await reveal(backupCard);
+          expect(backupCard, findsOneWidget);
+          expectRoundedCard(backupCard);
+          expectInternalDivider(backupCard);
+          expect(
+            find.descendant(
+              of: backupCard,
+              matching: find.byKey(const ValueKey('hubs-prefs-export-btn')),
+            ),
+            findsOneWidget,
+          );
+          final privacyTile = find.descendant(
+            of: backupCard,
+            matching: find.byKey(const ValueKey('hubs-privacy-policy-tile')),
+          );
+          expect(privacyTile, findsOneWidget);
+          expect(tester.getSize(privacyTile).height, greaterThanOrEqualTo(48));
+
+          final appearanceCard = find.byKey(
+            const ValueKey('hubs-appearance-language-card'),
+          );
+          await reveal(appearanceCard);
+          expect(appearanceCard, findsOneWidget);
+          expectRoundedCard(appearanceCard);
+          expectInternalDivider(appearanceCard);
+          expect(
+            find.descendant(
+              of: appearanceCard,
+              matching: find.byKey(const ValueKey('hubs-language-selector')),
+            ),
+            findsOneWidget,
+          );
+
+          final voiceHubBotCard = find.byKey(
+            const ValueKey('hubs-voice-hubbot-card'),
+          );
+          await reveal(voiceHubBotCard);
+          expect(voiceHubBotCard, findsOneWidget);
+          expectRoundedCard(voiceHubBotCard);
+          expectInternalDivider(voiceHubBotCard);
+          expect(
+            find.descendant(
+              of: voiceHubBotCard,
+              matching: find.byKey(const ValueKey('hubs-voice-settings-btn')),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(
+              of: voiceHubBotCard,
+              matching: find.byKey(const ValueKey('hubs-hubbot-settings-btn')),
+            ),
+            findsOneWidget,
+          );
+          expect(
+            tester
+                .getSize(find.byKey(const ValueKey('hubs-voice-settings-btn')))
+                .height,
+            greaterThanOrEqualTo(48),
+          );
+          expect(
+            tester
+                .getSize(find.byKey(const ValueKey('hubs-hubbot-settings-btn')))
+                .height,
+            greaterThanOrEqualTo(48),
+          );
+          expect(tester.takeException(), isNull, reason: 'HubsTab grouped cards $mode');
+        }
+      },
+    );
   });
 
   group('R8 #84 — ChatsTab Custom Room Folders / Tags', () {
