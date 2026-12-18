@@ -3650,11 +3650,10 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .kt-tts-quick.tts-playing,.kt-act-btn.kt-speak-btn.tts-playing,
 .kt-tts-quick.is-playing,.kt-act-btn.kt-speak-btn.is-playing{box-shadow:0 0 0 2px color-mix(in srgb,var(--teal) 22%,transparent)}
 
-/* --- Hide the default un-reacted quick-reaction emoji row (CEO: 의미 없는 버튼 제거) --- */
-/* Bubbles stay clean by default; the row only appears once a reaction is active
-   (`.has-active-reactions` is toggled in 32-messenger-room-controls.js). The
-   chips stay in the DOM so reaction store / CDP counts keep working. */
-.kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:none}
+/* --- Hide the quick-reaction emoji row permanently (CEO: 의미 없는 버튼 제거) --- */
+/* The row stays hidden at rest, on hover, and even when legacy reactions exist.
+   The chips stay in the DOM so reaction store / CDP counts keep working. */
+.kt-react-row{display:none!important}
 
 /* --- Chat toolbar: scrollbar-free .ktm-head-acts + 도구 편집 customizer --- */
 /* Hidden horizontal scrollbar keeps the tab strip visually clean while it stays
@@ -3746,9 +3745,6 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .ktm-toolbar-edit-row .ktm-ico, #ktmToolbarEditPopTitle .ktm-ico { width: 15px; height: 15px; flex-shrink: 0; }
 #ktmToolbarEditPopTitle { display: inline-flex; align-items: center; gap: 6px; }
 .kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}
-@media (hover: hover){
- .kt-row:hover .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)), .kt-row:focus-within .kt-react-row:not(.has-active-reactions):not(:has(.kt-react-chip.is-active)){display:flex}
-}
 </style>
 </head>
 <body>
