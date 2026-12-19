@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"github.com/insightflo/peers-bridge/internal/textutil"
@@ -123,6 +124,38 @@ func (c *Client) ListRooms(ctx context.Context) ([]ChatRoomSummary, error) {
 		return nil, err
 	}
 	return obj.Rooms, nil
+}
+
+// RoomMessagesPage is the paged payload of GET /api/rooms/{room_id}/messages.
+// The broker returns messages newest-first.
+type RoomMessagesPage struct {
+	Messages     []Message `json:"messages"`
+	HasMore      bool      `json:"has_more"`
+	NextBeforeID int64     `json:"next_before_id"`
+}
+
+// RecentRoomMessages fetches the newest page of a chat room's messages via
+// GET /api/rooms/{room_id}/messages (room ids may be plain rooms, `direct:<id>`
+// or `peer:<a>:<b>` threads). limit is clamped to the small window fallback
+// guards need (1..50) so the call stays cheap; wire a context deadline for a
+// strict latency budget.
+func (c *Client) RecentRoomMessages(ctx context.Context, roomID string, limit int) ([]Message, error) {
+	roomID = strings.TrimSpace(roomID)
+	if roomID == "" {
+		return nil, errors.New("room id is required")
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 50 {
+		limit = 50
+	}
+	path := fmt.Sprintf("/api/rooms/%s/messages?limit=%d", url.PathEscape(roomID), limit)
+	var page RoomMessagesPage
+	if err := c.JSON(ctx, "GET", path, nil, &page); err != nil {
+		return nil, err
+	}
+	return page.Messages, nil
 }
 
 // SetChildActivities reports host and child peer activities in a single POST /activity

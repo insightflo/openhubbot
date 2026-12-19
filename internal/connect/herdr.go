@@ -54,6 +54,14 @@ const (
 	// poll cycles in postWaitMode before settling empty.
 	herdrMinPostWaitTranscriptPolls = 4
 
+	// herdrDirectReplyCheckLimit is the small room-message page the
+	// "agent already replied directly" fallback guard reads (limit=10 keeps
+	// the check fast).
+	herdrDirectReplyCheckLimit = 10
+	// herdrDirectReplyCheckTimeout bounds the whole fallback-guard room lookup
+	// so a slow or remote hub can never add meaningful turn latency.
+	herdrDirectReplyCheckTimeout = 200 * time.Millisecond
+
 	herdrMaxAgentFieldLength = 128
 	herdrMaxHostAgentSpecs   = 200
 )
@@ -2219,11 +2227,128 @@ func (a *HerdrAgent) waitForLiveReply(ctx context.Context, terminal, before, pro
 	}), nil
 }
 
+// herdrOperationalStatusShapeRe matches the bridge's own bracketed status
+// lines (⏳/⚠️/⚠/🚫/✅/📨 [alias] …) so they never count as direct replies.
+var herdrOperationalStatusShapeRe = regexp.MustCompile(`^(?:⏳|⚠️|⚠|🚫|✅|📨)\s*\[[^\]\n]+\]`)
+
+// isHerdrOperationalStatusText reports whether every non-empty paragraph of
+// text is one of this bridge's own operational status lines (fallback
+// warnings, progress ticks, async dispatcher "접수했습니다" acks, or their
+// coalesced combinations). Such messages are automated bookkeeping, never a
+// direct agent reply, so they must not suppress the no-response warning.
+func isHerdrOperationalStatusText(text string) bool {
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	trimmed := strings.TrimSpace(normalized)
+	if trimmed == "" {
+		return true
+	}
+	nonEmpty := 0
+	for _, paragraph := range strings.Split(trimmed, "\n\n") {
+		para := strings.TrimSpace(paragraph)
+		if para == "" {
+			continue
+		}
+		nonEmpty++
+		if herdrOperationalStatusShapeRe.MatchString(para) ||
+			strings.HasPrefix(para, "⏳ 접수했습니다") ||
+			isHerdrAutomatedBounceReply(para) {
+			continue
+		}
+		return false
+	}
+	return nonEmpty > 0
+}
+
+// herdrMessageAfterIncoming reports whether a room message landed after the
+// incoming message: message ids are monotonic, so `id > incoming id` is the
+// primary signal; ISO-8601 `sent_at` is the fallback when no id is known.
+func herdrMessageAfterIncoming(msg, incoming hub.Message) bool {
+	if incoming.ID > 0 {
+		return msg.ID > incoming.ID
+	}
+	sentAt := strings.TrimSpace(msg.SentAt)
+	incomingAt := strings.TrimSpace(incoming.SentAt)
+	if sentAt != "" && incomingAt != "" {
+		return sentAt >= incomingAt
+	}
+	return false
+}
+
+// isOwnDirectReply reports whether msg was posted by this bridge's own peer
+// as a substantive chat reply: from us (peer id or alias), non-empty text, not
+// a system row, and not one of our own operational status lines.
+func (a *HerdrAgent) isOwnDirectReply(msg hub.Message, peerID string) bool {
+	if strings.EqualFold(strings.TrimSpace(msg.FromKind), "system") {
+		return false
+	}
+	if strings.TrimSpace(msg.Text) == "" {
+		return false
+	}
+	from := strings.TrimSpace(msg.FromID)
+	fromAlias := strings.TrimSpace(msg.FromAlias)
+	alias := strings.TrimSpace(a.effectiveAlias())
+	own := (peerID != "" && from == peerID) ||
+		(alias != "" && (from == alias || strings.EqualFold(fromAlias, alias)))
+	if !own {
+		return false
+	}
+	return !isHerdrOperationalStatusText(msg.Text)
+}
+
+// directReplyAlreadySent reports whether this bridge's own peer already posted
+// a substantive (non-status) message to the reply room AFTER the incoming
+// message arrived — e.g. the agent inside the terminal answered directly via
+// `peers send` / POST /api/messages while the connector was still waiting on
+// the terminal transcript. In that case every empty-response fallback warning
+// would be false noise posted after the real reply, so callers suppress it.
+// The check is tiny (limit=10, 200ms budget) and fail-safe: any transport or
+// decode error keeps the legacy warning behavior.
+func (a *HerdrAgent) directReplyAlreadySent(ctx context.Context, senderMsg hub.Message) bool {
+	if a.Hub == nil {
+		return false
+	}
+	roomID := strings.TrimSpace(AsyncReplyRoom(ctx, senderMsg.RoomID))
+	if roomID == "" {
+		return false
+	}
+	peerID := ""
+	if pid := strings.TrimSpace(a.Hub.PeerID()); pid != "" {
+		peerID = pid
+	} else if alias := strings.TrimSpace(a.effectiveAlias()); alias != "" {
+		peerID = alias
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, herdrDirectReplyCheckTimeout)
+	defer cancel()
+	recent, err := a.Hub.RecentRoomMessages(checkCtx, roomID, herdrDirectReplyCheckLimit)
+	if err != nil {
+		a.log(fmt.Sprintf("[herdr:%s] direct-reply check failed; keeping no-response warning: %v", a.effectiveAlias(), err))
+		return false
+	}
+	for _, msg := range recent {
+		if !herdrMessageAfterIncoming(msg, senderMsg) {
+			continue
+		}
+		if a.isOwnDirectReply(msg, peerID) {
+			a.log(fmt.Sprintf("[herdr:%s] suppressed no-response warning: direct reply already sent (room=%s, msg=%d after %d)", a.effectiveAlias(), roomID, msg.ID, senderMsg.ID))
+			return true
+		}
+	}
+	return false
+}
+
 func (a *HerdrAgent) formatOutcomeFallbackForSender(ctx context.Context, terminal string, out herdrWaitOutcome, senderMsg hub.Message) string {
 	if isHerdrBotPeerMessage(senderMsg) && out.waitErr == nil && !out.timedOut && !out.stillWorking {
 		return ""
 	}
-	return a.formatOutcomeFallback(ctx, terminal, out)
+	fb := a.formatOutcomeFallback(ctx, terminal, out)
+	if fb == "" {
+		return ""
+	}
+	if a.directReplyAlreadySent(ctx, senderMsg) {
+		return ""
+	}
+	return fb
 }
 
 func (a *HerdrAgent) formatOutcomeFallback(ctx context.Context, terminal string, out herdrWaitOutcome) string {
@@ -3041,6 +3166,9 @@ func (a *HerdrAgent) dispatchClosedAgy(ctx context.Context, m hub.Message, promp
 		isFallback = true
 	} else if reply == "" {
 		if isHerdrBotPeerMessage(m) {
+			return nil
+		}
+		if a.directReplyAlreadySent(ctx, m) {
 			return nil
 		}
 		reply = fmt.Sprintf("⚠️ [%s] 자동 재개 응답이 비어 있습니다.", a.effectiveAlias())
