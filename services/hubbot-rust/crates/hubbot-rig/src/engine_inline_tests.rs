@@ -1092,12 +1092,19 @@ async fn multi_round_tool_loop_without_llm_text_stays_silent() {
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
 
     let response = engine
-        .handle_turn(turn_request("상황 전체 확인해줘", test_config(&llm.base_url)))
+        .handle_turn(turn_request(
+            "상황 전체 확인해줘",
+            test_config(&llm.base_url),
+        ))
         .await;
 
     assert!(response.ok, "unexpected response: {response:?}");
     assert!(!response.detached);
-    assert!(response.text.contains("다단계 조회를 마친 최종 결과입니다."));
+    assert!(
+        response
+            .text
+            .contains("다단계 조회를 마친 최종 결과입니다.")
+    );
 
     let posts = broker
         .requests()
@@ -1233,7 +1240,10 @@ async fn background_multi_round_job_posts_llm_intermediate_text_before_completio
         .expect("spawn job");
     let record = wait_for_terminal_job(&engine, job.id).await;
     assert_eq!(record.status, HubBotJobStatus::Completed);
-    assert_eq!(record.result_summary.as_deref(), Some("백그라운드 다단계 결과입니다."));
+    assert_eq!(
+        record.result_summary.as_deref(),
+        Some("백그라운드 다단계 결과입니다.")
+    );
     // The completion report is posted asynchronously once the job settles.
     timeout(Duration::from_secs(3), async {
         loop {
@@ -1272,7 +1282,9 @@ async fn background_multi_round_job_posts_llm_intermediate_text_before_completio
         "the LLM's intermediate sentence must be posted before the completion report: {posts:?}"
     );
     assert!(
-        posts.iter().all(|request| !request.body.contains("여러 단계로 이어져")),
+        posts
+            .iter()
+            .all(|request| !request.body.contains("여러 단계로 이어져")),
         "no runtime-authored progress template may ever be posted: {posts:?}"
     );
 }
@@ -1357,7 +1369,9 @@ async fn text_soft_detach_without_llm_progress_returns_empty_text() {
         "여러 단계로 이어져",
     ] {
         assert!(
-            posts.iter().all(|request| !request.body.contains(forbidden)),
+            posts
+                .iter()
+                .all(|request| !request.body.contains(forbidden)),
             "canned text template must never be posted ({forbidden}): {posts:?}"
         );
     }
@@ -1400,7 +1414,11 @@ async fn foreground_tool_round_posts_llm_intermediate_text_to_scope_room() {
 
     assert!(response.ok, "unexpected response: {response:?}");
     assert!(!response.detached);
-    assert!(response.text.contains("확인한 조건을 반영해 수정을 마쳤습니다."));
+    assert!(
+        response
+            .text
+            .contains("확인한 조건을 반영해 수정을 마쳤습니다.")
+    );
 
     let posts = broker
         .requests()
@@ -1454,7 +1472,10 @@ async fn llm_intermediate_text_never_double_posts_with_notify_user_progress() {
     let (engine, _dir) = test_engine(broker.base_url.clone()).await;
 
     let response = engine
-        .handle_turn(turn_request("세 건 제외하고 수정해줘", test_config(&llm.base_url)))
+        .handle_turn(turn_request(
+            "세 건 제외하고 수정해줘",
+            test_config(&llm.base_url),
+        ))
         .await;
 
     assert!(response.ok, "unexpected response: {response:?}");
@@ -1538,9 +1559,7 @@ fn llm_intermediate_text_sanitizer_skips_internal_artifacts() {
     // The markers are assembled from chars so this file never spells the
     // literal tag.
     let think_open: String = ['<', 't', 'h', 'i', 'n', 'k', '>'].iter().collect();
-    let think_close: String = ['<', '/', 't', 'h', 'i', 'n', 'k', '>']
-        .iter()
-        .collect();
+    let think_close: String = ['<', '/', 't', 'h', 'i', 'n', 'k', '>'].iter().collect();
     assert_eq!(
         sanitize_llm_intermediate_text(&format!(
             "{think_open}숨겨진 내부 추론{think_close}보이는 한 줄입니다."
@@ -4583,7 +4602,9 @@ async fn background_tool_round_narration_never_leaks_when_rounds_exhausted() {
             let body: Value = serde_json::from_str(&request.body).expect("llm request json");
             if call < 16 {
                 assert!(
-                    body["tools"].as_array().is_some_and(|tools| !tools.is_empty()),
+                    body["tools"]
+                        .as_array()
+                        .is_some_and(|tools| !tools.is_empty()),
                     "background tool rounds must keep tool definitions: {body}"
                 );
                 let args = json!({
@@ -4595,7 +4616,10 @@ async fn background_tool_round_narration_never_leaks_when_rounds_exhausted() {
                     "duration_min": 30
                 });
                 let text = if call == 15 { ROUND_NARRATION } else { "" };
-                (200, openai_response_tool_with_text(text, &[("upsert_bot_schedule", args)]))
+                (
+                    200,
+                    openai_response_tool_with_text(text, &[("upsert_bot_schedule", args)]),
+                )
             } else {
                 assert!(
                     body.get("tools").is_none()
@@ -4633,7 +4657,10 @@ async fn background_tool_round_narration_never_leaks_when_rounds_exhausted() {
                 }),
             )
         } else if request.method == "POST" && request.path == "/api/schedules" {
-            (200, json!({"ok": true, "schedule": {"id": 382, "title": "오대표 일정 점검"}}))
+            (
+                200,
+                json!({"ok": true, "schedule": {"id": 382, "title": "오대표 일정 점검"}}),
+            )
         } else {
             (200, json!({"ok": true}))
         }
@@ -6038,7 +6065,10 @@ async fn work_session_offload_returns_instant_ack_and_spawns_job() {
 fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
     // 1. A topic-room scope flows through turn_scope(), history filtering,
     //    and the detached-turn reply room unchanged.
-    let mut request = turn_request("백그라운드로 전체 봇 상태 점검해줘", test_config("http://127.0.0.1:9/v1"));
+    let mut request = turn_request(
+        "백그라운드로 전체 봇 상태 점검해줘",
+        test_config("http://127.0.0.1:9/v1"),
+    );
     request.scope_room_id = Some("grp:topic-1".to_owned());
     assert_eq!(
         request.turn_scope(),
@@ -6088,8 +6118,7 @@ fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
     assert_eq!(default_request.reply_room_id(), HUBBOT_ROOM_ID);
 
     // Blank scopes normalize to the operations room too, never an empty id.
-    let mut blank_request =
-        turn_request("간단히 요약해줘", test_config("http://127.0.0.1:9/v1"));
+    let mut blank_request = turn_request("간단히 요약해줘", test_config("http://127.0.0.1:9/v1"));
     blank_request.scope_room_id = Some("   ".to_owned());
     assert_eq!(blank_request.reply_room_id(), HUBBOT_ROOM_ID);
 
@@ -6112,13 +6141,7 @@ fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
 
 #[tokio::test]
 async fn scoped_topic_room_offload_replies_landing_in_scope_room() {
-    let llm = MockHttpServer::start(|_| {
-        (
-            200,
-            openai_response_text("토픽방 최종 결과 요약"),
-        )
-    })
-    .await;
+    let llm = MockHttpServer::start(|_| (200, openai_response_text("토픽방 최종 결과 요약"))).await;
     let llm_url = llm.url("/v1");
     let broker = MockHttpServer::start(move |request| {
         if request.path == "/api/hubbot/internal/context" {
@@ -6193,7 +6216,11 @@ async fn scoped_topic_room_offload_replies_landing_in_scope_room() {
         .into_iter()
         .map(|request| request.body)
         .collect();
-    assert_eq!(llm_bodies.len(), 1, "detached turn runs exactly one LLM call");
+    assert_eq!(
+        llm_bodies.len(),
+        1,
+        "detached turn runs exactly one LLM call"
+    );
     assert!(llm_bodies[0].contains("토픽 맥락 발언"));
     assert!(!llm_bodies[0].contains("운영방 전용 발언"));
 
@@ -6215,9 +6242,7 @@ async fn scoped_topic_room_offload_replies_landing_in_scope_room() {
     let scoped_posts: Vec<Value> = broker
         .requests()
         .into_iter()
-        .filter(|request| {
-            request.method == "POST" && request.path == "/api/hubbot/internal/post"
-        })
+        .filter(|request| request.method == "POST" && request.path == "/api/hubbot/internal/post")
         .map(|request| serde_json::from_str(&request.body).expect("post json"))
         .collect();
     assert_eq!(scoped_posts.len(), 1, "exactly one scoped reply post");
@@ -10729,15 +10754,18 @@ fn clip_reply_preserving_visuals_keeps_5000_char_svg_reply_fully_intact() {
     let shortfall = 5_000usize.saturating_sub(reply.chars().count());
     reply.push_str(&"다".repeat(shortfall));
     assert_eq!(reply.chars().count(), 5_000);
-    assert!(reply.matches("<g ").count() >= 20, "fixture must be a multi-group SVG");
+    assert!(
+        reply.matches("<g ").count() >= 20,
+        "fixture must be a multi-group SVG"
+    );
     assert!(reply.contains("</svg>\n```"));
 
-    let clipped = clip_reply_preserving_visuals(
-        &reply,
-        PROSE_REPLY_MAX_CHARS,
-        VISUAL_REPLY_MAX_CHARS,
+    let clipped =
+        clip_reply_preserving_visuals(&reply, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
+    assert_eq!(
+        clipped, reply,
+        "5k-char visual reply must be preserved 100% intact"
     );
-    assert_eq!(clipped, reply, "5k-char visual reply must be preserved 100% intact");
     assert!(!clipped.contains('…'));
 }
 
@@ -10753,11 +10781,8 @@ fn clip_reply_preserving_visuals_keeps_short_reply_untouched() {
 #[test]
 fn clip_reply_preserving_visuals_keeps_plain_prose_clipping() {
     let prose = "나".repeat(PROSE_REPLY_MAX_CHARS + 200);
-    let clipped = clip_reply_preserving_visuals(
-        &prose,
-        PROSE_REPLY_MAX_CHARS,
-        VISUAL_REPLY_MAX_CHARS,
-    );
+    let clipped =
+        clip_reply_preserving_visuals(&prose, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
     assert_eq!(clipped.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
     assert!(clipped.starts_with(&"나".repeat(PROSE_REPLY_MAX_CHARS)));
     assert!(clipped.ends_with('…'));
@@ -10769,16 +10794,15 @@ fn clip_reply_preserving_visuals_recognizes_every_visual_fence_language() {
         let block = if language == "chart" {
             "```chart\n{\"type\":\"bar\",\"items\":[{\"label\":\"A\",\"value\":1}]}\n```".to_owned()
         } else {
-            format!("```{language}\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"a\"/><g id=\"b\"/></svg>\n```")
+            format!(
+                "```{language}\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"a\"/><g id=\"b\"/></svg>\n```"
+            )
         };
         let mut reply = format!("시각 블록 보고입니다.\n\n{block}\n\n후속 설명");
         reply.push_str(&"다".repeat(3_200));
         assert!(reply.chars().count() > PROSE_REPLY_MAX_CHARS);
-        let clipped = clip_reply_preserving_visuals(
-            &reply,
-            PROSE_REPLY_MAX_CHARS,
-            VISUAL_REPLY_MAX_CHARS,
-        );
+        let clipped =
+            clip_reply_preserving_visuals(&reply, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
         assert_eq!(clipped, reply, "```{language} reply must stay intact");
     }
 
@@ -10786,11 +10810,8 @@ fn clip_reply_preserving_visuals_recognizes_every_visual_fence_language() {
     let mut raw = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"a\"/><g id=\"b\"/></svg>".to_owned();
     raw.push_str(&"\n후속 설명 ");
     raw.push_str(&"다".repeat(3_200));
-    let clipped = clip_reply_preserving_visuals(
-        &raw,
-        PROSE_REPLY_MAX_CHARS,
-        VISUAL_REPLY_MAX_CHARS,
-    );
+    let clipped =
+        clip_reply_preserving_visuals(&raw, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
     assert_eq!(clipped, raw, "raw <svg reply must stay intact");
 }
 
@@ -10801,16 +10822,16 @@ fn clip_reply_preserving_visuals_closes_incomplete_visual_fence_cleanly() {
     // own trailing line — a half-truncated `<svg` tag never ships.
     let giant = visual_svg_reply_fixture(220);
     assert!(giant.chars().count() > VISUAL_REPLY_MAX_CHARS);
-    let clipped = clip_reply_preserving_visuals(
-        &giant,
-        PROSE_REPLY_MAX_CHARS,
-        VISUAL_REPLY_MAX_CHARS,
-    );
+    let clipped =
+        clip_reply_preserving_visuals(&giant, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
     assert!(clipped.chars().count() <= VISUAL_REPLY_MAX_CHARS + 96);
     assert_ellipsis_only_on_notice_lines(&clipped);
     assert!(clipped.ends_with(VISUAL_TRUNCATION_NOTICE.trim_start()));
     if clipped.contains("<svg") {
-        assert!(clipped.contains("</svg>"), "open element must be closed: {clipped}");
+        assert!(
+            clipped.contains("</svg>"),
+            "open element must be closed: {clipped}"
+        );
     }
     let fence_lines = clipped
         .lines()
@@ -10823,11 +10844,8 @@ fn clip_reply_preserving_visuals_closes_incomplete_visual_fence_cleanly() {
     // fence before appending the notice.
     let bare = visual_svg_block(220);
     assert!(bare.chars().count() > VISUAL_REPLY_MAX_CHARS);
-    let clipped_bare = clip_reply_preserving_visuals(
-        &bare,
-        PROSE_REPLY_MAX_CHARS,
-        VISUAL_REPLY_MAX_CHARS,
-    );
+    let clipped_bare =
+        clip_reply_preserving_visuals(&bare, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
     assert!(clipped_bare.contains("</svg>"));
     assert!(clipped_bare.contains("\n```"));
     assert!(clipped_bare.ends_with(VISUAL_TRUNCATION_NOTICE.trim_start()));
@@ -10836,7 +10854,11 @@ fn clip_reply_preserving_visuals_closes_incomplete_visual_fence_cleanly() {
         .lines()
         .filter(|line| line.trim_start().starts_with("```"))
         .count();
-    assert_eq!(bare_fence_lines % 2, 0, "fallback must close the open fence");
+    assert_eq!(
+        bare_fence_lines % 2,
+        0,
+        "fallback must close the open fence"
+    );
 }
 
 #[test]
@@ -10866,7 +10888,9 @@ fn detached_turn_job_outcome_preserves_visual_reply_text() {
         trace: None,
     };
     let prose_outcome = detached_turn_job_outcome(&Ok(prose_output), None, None);
-    let prose_result = prose_outcome.result.expect("prose detached turn must complete");
+    let prose_result = prose_outcome
+        .result
+        .expect("prose detached turn must complete");
     assert_eq!(prose_result.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
     assert!(prose_result.ends_with('…'));
 }

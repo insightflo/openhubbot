@@ -1,6 +1,4 @@
-use crate::engine::{
-    PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS, clip_reply_preserving_visuals,
-};
+use crate::engine::{PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS, clip_reply_preserving_visuals};
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
 use chrono::{DateTime, Utc};
@@ -3497,7 +3495,10 @@ mod tests {
         let shortfall = 5_000usize.saturating_sub(reply.chars().count());
         reply.push_str(&"다".repeat(shortfall));
         assert_eq!(reply.chars().count(), 5_000);
-        assert!(reply.matches("<g ").count() >= 20, "fixture must be multi-group");
+        assert!(
+            reply.matches("<g ").count() >= 20,
+            "fixture must be multi-group"
+        );
 
         let job = visual_report_job(HubBotJobKind::DetachedTurn, reply.clone());
         let text = format_single_job_report(&job);

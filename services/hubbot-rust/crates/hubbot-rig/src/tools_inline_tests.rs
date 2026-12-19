@@ -4360,7 +4360,11 @@ async fn intermediate_assistant_text_posts_once_and_dedupes_with_notify() {
     assert_eq!(result.data["reason"], json!("dedup"));
 
     // Empty text never posts at all.
-    assert!(!progress.post_intermediate_assistant_text("   ", &client).await);
+    assert!(
+        !progress
+            .post_intermediate_assistant_text("   ", &client)
+            .await
+    );
 
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
