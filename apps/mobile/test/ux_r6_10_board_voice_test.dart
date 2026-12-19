@@ -530,18 +530,18 @@ void main() {
 
         final swipeFinder = find.byKey(const ValueKey('task-swipe-601'));
         expect(swipeFinder, findsOneWidget);
-        expect(find.byKey(const ValueKey('task-card-601')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-601')), findsOneWidget);
         expect(
           tester.widget<Dismissible>(swipeFinder).direction,
           DismissDirection.startToEnd,
         );
 
         // Swipe right (startToEnd) on queued task #601 -> advances to in_progress.
-        await tester.drag(swipeFinder, const Offset(300, 0));
+        await tester.drag(swipeFinder, Offset(tester.getSize(swipeFinder).width * 0.6, 0));
         await tester.pumpAndSettle();
 
         // Card stays mounted (non-destructive confirmDismiss returns false).
-        expect(find.byKey(const ValueKey('task-card-601')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-601')), findsOneWidget);
         expect(harness.updatedTaskCalls, isNotEmpty);
         expect(harness.updatedTaskCalls.last.$1, 601);
         expect(harness.updatedTaskCalls.last.$2['status'], 'in_progress');
@@ -779,8 +779,8 @@ void main() {
         await tester.pumpAndSettle();
 
         // Only #601 is visible on board; badge shows 2 active facets with WCAG AA >= 4.5:1.
-        expect(find.byKey(const ValueKey('task-card-601')), findsOneWidget);
-        expect(find.byKey(const ValueKey('task-card-602')), findsNothing);
+        expect(find.byKey(const ValueKey('task-compact-row-601')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-602')), findsNothing);
 
         final badgeFinder = find.byKey(const ValueKey('board-multifacet-badge'));
         expect(badgeFinder, findsOneWidget);

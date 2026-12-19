@@ -436,7 +436,7 @@ Summary line
         final boardScroll = find.byType(Scrollable).last;
         expect(highHeader, findsOneWidget);
         expect(tester.getSize(highHeader).height, greaterThanOrEqualTo(48));
-        expect(find.byKey(const ValueKey('task-card-401')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-401')), findsOneWidget);
 
         await tester.scrollUntilVisible(
           normalHeader,
@@ -447,12 +447,12 @@ Summary line
         expect(normalHeader, findsOneWidget);
 
         await tester.scrollUntilVisible(
-          find.byKey(const ValueKey('task-card-402')),
+          find.byKey(const ValueKey('task-compact-row-402')),
           120,
           scrollable: boardScroll,
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('task-card-402')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-402')), findsOneWidget);
 
         // Scroll back to High swimlane -> collapse hides #401, expand restores #401.
         await tester.scrollUntilVisible(
@@ -463,10 +463,10 @@ Summary line
         await tester.pumpAndSettle();
         await tester.tap(highHeader);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('task-card-401')), findsNothing);
+        expect(find.byKey(const ValueKey('task-compact-row-401')), findsNothing);
         await tester.tap(highHeader);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('task-card-401')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-401')), findsOneWidget);
 
         // 1-tap status cycle still works inside swimlane.
         await tester.tap(find.byKey(const ValueKey('task-cycle-status-btn-401')));

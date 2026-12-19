@@ -1021,9 +1021,8 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('board-mode-schedule-btn')));
         await tester.pumpAndSettle();
 
-        // Scroll controls bar to reveal Add button if needed, then tap
-        final addBtn = find.byKey(const ValueKey('schedule-add-btn'));
-        await tester.ensureVisible(addBtn);
+        final addBtn = find.byKey(const ValueKey('board-new-task-btn'));
+        expect(addBtn, findsOneWidget);
         await tester.tap(addBtn);
         await tester.pumpAndSettle();
 
@@ -1303,12 +1302,15 @@ void main() {
           greaterThanOrEqualTo(40.0),
         );
 
-        // C3: Compact 48x48 FAB with unique heroTag 'schedule-add-fab'
-        final addFinder = find.byKey(const ValueKey('schedule-add-btn'));
+        // C3: the unified header action is the only create control.
+        expect(find.byType(Scaffold), findsOneWidget);
+        expect(find.byType(FloatingActionButton), findsNothing);
+        expect(find.byKey(const ValueKey('schedule-add-btn')), findsNothing);
+        final addFinder = find.byKey(const ValueKey('board-new-task-btn'));
         expect(addFinder, findsOneWidget);
-        expect(tester.getSize(addFinder), const Size(48.0, 48.0));
-        final fab = tester.widget<FloatingActionButton>(addFinder);
-        expect(fab.heroTag, 'schedule-add-fab');
+        final addSize = tester.getSize(addFinder);
+        expect(addSize.width, greaterThanOrEqualTo(48.0));
+        expect(addSize.height, greaterThanOrEqualTo(48.0));
 
         // 2) Wide 900x700: mode switch still renders exactly once
         await tester.pumpWidget(const SizedBox.shrink());

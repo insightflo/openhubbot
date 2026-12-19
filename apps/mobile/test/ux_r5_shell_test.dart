@@ -42,13 +42,11 @@ double _contrastRatio(Color fg, Color bg) {
 }
 
 class _R5ShellHarness {
-  _R5ShellHarness({
-    bool includeApprovals = true,
-    bool includeUnread = true,
-  }) {
+  _R5ShellHarness({bool includeApprovals = true, bool includeUnread = true}) {
     final nowLocal = DateTime.now();
     final startOfToday = DateTime(nowLocal.year, nowLocal.month, nowLocal.day);
-    final todayLocal = nowLocal.difference(startOfToday) >= const Duration(minutes: 25)
+    final todayLocal =
+        nowLocal.difference(startOfToday) >= const Duration(minutes: 25)
         ? nowLocal.subtract(const Duration(minutes: 25))
         : startOfToday;
     final todayIso = todayLocal.toUtc().toIso8601String();
@@ -326,47 +324,125 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Issue #50 — BoardTab Timeline View & Task Templates Picker', () {
-    test('classifyTaskTimelineBucket and formatTaskRelativeAge cover all buckets', () {
-      final now = DateTime(2026, 12, 9, 14, 0);
-      expect(classifyTaskTimelineBucket(DateTime(2026, 12, 9, 10, 0), now: now), 'today');
-      expect(classifyTaskTimelineBucket(DateTime(2026, 12, 8, 22, 0), now: now), 'yesterday');
-      expect(classifyTaskTimelineBucket(DateTime(2026, 12, 5, 12, 0), now: now), 'this_week');
-      expect(classifyTaskTimelineBucket(DateTime(2026, 11, 20, 12, 0), now: now), 'older');
-      expect(classifyTaskTimelineBucket(null, now: now), 'older');
+    test(
+      'classifyTaskTimelineBucket and formatTaskRelativeAge cover all buckets',
+      () {
+        final now = DateTime(2026, 12, 9, 14, 0);
+        expect(
+          classifyTaskTimelineBucket(DateTime(2026, 12, 9, 10, 0), now: now),
+          'today',
+        );
+        expect(
+          classifyTaskTimelineBucket(DateTime(2026, 12, 8, 22, 0), now: now),
+          'yesterday',
+        );
+        expect(
+          classifyTaskTimelineBucket(DateTime(2026, 12, 5, 12, 0), now: now),
+          'this_week',
+        );
+        expect(
+          classifyTaskTimelineBucket(DateTime(2026, 11, 20, 12, 0), now: now),
+          'older',
+        );
+        expect(classifyTaskTimelineBucket(null, now: now), 'older');
 
-      expect(formatTaskRelativeAge(null, now: now, isEnglish: true), 'No date');
-      expect(formatTaskRelativeAge(now.subtract(const Duration(seconds: 20)), now: now, isEnglish: true), 'Just now');
-      expect(formatTaskRelativeAge(now.subtract(const Duration(minutes: 15)), now: now, isEnglish: true), '15m ago');
-      expect(formatTaskRelativeAge(now.subtract(const Duration(hours: 3)), now: now, isEnglish: true), '3h ago');
-      expect(formatTaskRelativeAge(now.subtract(const Duration(days: 2)), now: now, isEnglish: true), '2d ago');
-      expect(formatTaskRelativeAge(now.subtract(const Duration(days: 14)), now: now, isEnglish: true), '2w ago');
-      expect(formatTaskRelativeAge(now.subtract(const Duration(days: 65)), now: now, isEnglish: true), '2mo ago');
-    });
+        expect(
+          formatTaskRelativeAge(null, now: now, isEnglish: true),
+          'No date',
+        );
+        expect(
+          formatTaskRelativeAge(
+            now.subtract(const Duration(seconds: 20)),
+            now: now,
+            isEnglish: true,
+          ),
+          'Just now',
+        );
+        expect(
+          formatTaskRelativeAge(
+            now.subtract(const Duration(minutes: 15)),
+            now: now,
+            isEnglish: true,
+          ),
+          '15m ago',
+        );
+        expect(
+          formatTaskRelativeAge(
+            now.subtract(const Duration(hours: 3)),
+            now: now,
+            isEnglish: true,
+          ),
+          '3h ago',
+        );
+        expect(
+          formatTaskRelativeAge(
+            now.subtract(const Duration(days: 2)),
+            now: now,
+            isEnglish: true,
+          ),
+          '2d ago',
+        );
+        expect(
+          formatTaskRelativeAge(
+            now.subtract(const Duration(days: 14)),
+            now: now,
+            isEnglish: true,
+          ),
+          '2w ago',
+        );
+        expect(
+          formatTaskRelativeAge(
+            now.subtract(const Duration(days: 65)),
+            now: now,
+            isEnglish: true,
+          ),
+          '2mo ago',
+        );
+      },
+    );
 
-    test('midnight-anchored fixtures stay in their buckets at 00:10 and 00:53 (regression)', () {
-      for (final minute in [10, 53]) {
-        final now = DateTime(2026, 12, 9, 0, minute);
-        final startOfToday = DateTime(now.year, now.month, now.day);
-        final todayLocal = now.difference(startOfToday) >= const Duration(minutes: 25)
-            ? now.subtract(const Duration(minutes: 25))
-            : startOfToday;
-        final today = todayLocal;
-        final yesterday = startOfToday.subtract(const Duration(hours: 12));
-        final thisWeek = startOfToday.subtract(const Duration(days: 3, hours: 12));
-        final older = startOfToday.subtract(const Duration(days: 20));
-        expect(classifyTaskTimelineBucket(today, now: now), 'today',
-            reason: 'today fixture escaped bucket at 00:$minute');
-        expect(classifyTaskTimelineBucket(yesterday, now: now), 'yesterday',
-            reason: 'yesterday fixture escaped bucket at 00:$minute');
-        expect(classifyTaskTimelineBucket(thisWeek, now: now), 'this_week',
-            reason: 'this_week fixture escaped bucket at 00:$minute');
-        expect(classifyTaskTimelineBucket(older, now: now), 'older',
-            reason: 'older fixture escaped bucket at 00:$minute');
-      }
-    });
+    test(
+      'midnight-anchored fixtures stay in their buckets at 00:10 and 00:53 (regression)',
+      () {
+        for (final minute in [10, 53]) {
+          final now = DateTime(2026, 12, 9, 0, minute);
+          final startOfToday = DateTime(now.year, now.month, now.day);
+          final todayLocal =
+              now.difference(startOfToday) >= const Duration(minutes: 25)
+              ? now.subtract(const Duration(minutes: 25))
+              : startOfToday;
+          final today = todayLocal;
+          final yesterday = startOfToday.subtract(const Duration(hours: 12));
+          final thisWeek = startOfToday.subtract(
+            const Duration(days: 3, hours: 12),
+          );
+          final older = startOfToday.subtract(const Duration(days: 20));
+          expect(
+            classifyTaskTimelineBucket(today, now: now),
+            'today',
+            reason: 'today fixture escaped bucket at 00:$minute',
+          );
+          expect(
+            classifyTaskTimelineBucket(yesterday, now: now),
+            'yesterday',
+            reason: 'yesterday fixture escaped bucket at 00:$minute',
+          );
+          expect(
+            classifyTaskTimelineBucket(thisWeek, now: now),
+            'this_week',
+            reason: 'this_week fixture escaped bucket at 00:$minute',
+          );
+          expect(
+            classifyTaskTimelineBucket(older, now: now),
+            'older',
+            reason: 'older fixture escaped bucket at 00:$minute',
+          );
+        }
+      },
+    );
 
     testWidgets(
-      'cycles board -> list -> timeline, groups into Today/Yesterday/This Week/Older with WCAG AA age chips, and persists',
+      'cycles default list -> timeline -> board -> list, groups timeline buckets with WCAG AA age chips, and persists',
       (tester) async {
         final harness = _R5ShellHarness();
         final controller = await harness.createController();
@@ -385,7 +461,10 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('board-grouped-view')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('board-compact-list')),
+          findsOneWidget,
+        );
 
         Future<void> toggleViewModeViaSheet() async {
           await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
@@ -395,24 +474,29 @@ void main() {
           expect(tester.getSize(viewToggle).height, greaterThanOrEqualTo(48));
           await tester.tap(viewToggle);
           await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
+          await tester.tap(
+            find.byKey(const ValueKey('board-multifacet-close-btn')),
+          );
           await tester.pumpAndSettle();
         }
 
-        // 1st tap -> compact list
+        // 1st tap from the default compact list -> timeline view.
         await toggleViewModeViaSheet();
-        expect(find.byKey(const ValueKey('board-compact-list')), findsOneWidget);
-
-        // 2nd tap -> timeline view
-        await toggleViewModeViaSheet();
-        expect(find.byKey(const ValueKey('board-view-timeline')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('board-view-timeline')),
+          findsOneWidget,
+        );
 
         final prefs = await SharedPreferences.getInstance();
         expect(prefs.getString('peers_bridge.boardView'), 'timeline');
 
         // Verify bucket headers (>= 48dp) and relative age chip contrast >= 4.5:1.
-        final timelineScroll = find.byKey(const ValueKey('board-view-timeline'));
-        final todayHeader = find.byKey(const ValueKey('board-timeline-header-today'));
+        final timelineScroll = find.byKey(
+          const ValueKey('board-view-timeline'),
+        );
+        final todayHeader = find.byKey(
+          const ValueKey('board-timeline-header-today'),
+        );
         expect(todayHeader, findsOneWidget);
         expect(tester.getSize(todayHeader).height, greaterThanOrEqualTo(48));
 
@@ -423,17 +507,22 @@ void main() {
         final ageText = tester.widget<Text>(
           find.descendant(of: ageChip, matching: find.byType(Text)),
         );
-        expect(_contrastRatio(ageText.style!.color!, ageBg), greaterThanOrEqualTo(4.5));
+        expect(
+          _contrastRatio(ageText.style!.color!, ageBg),
+          greaterThanOrEqualTo(4.5),
+        );
 
         for (final bucket in const ['yesterday', 'this_week', 'older']) {
           final hdr = find.byKey(ValueKey('board-timeline-header-$bucket'));
           await tester.scrollUntilVisible(
             hdr,
             160,
-            scrollable: find.descendant(
-              of: timelineScroll,
-              matching: find.byType(Scrollable),
-            ).first,
+            scrollable: find
+                .descendant(
+                  of: timelineScroll,
+                  matching: find.byType(Scrollable),
+                )
+                .first,
           );
           await tester.pumpAndSettle();
           expect(hdr, findsOneWidget);
@@ -444,23 +533,39 @@ void main() {
         await tester.scrollUntilVisible(
           todayHeader,
           -200,
-          scrollable: find.descendant(
-            of: timelineScroll,
-            matching: find.byType(Scrollable),
-          ).first,
+          scrollable: find
+              .descendant(of: timelineScroll, matching: find.byType(Scrollable))
+              .first,
         );
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('board-timeline-item-501')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('board-timeline-item-501')),
+          findsOneWidget,
+        );
         await tester.tap(todayHeader);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('board-timeline-item-501')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('board-timeline-item-501')),
+          findsNothing,
+        );
         await tester.tap(todayHeader);
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('board-timeline-item-501')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('board-timeline-item-501')),
+          findsOneWidget,
+        );
 
-        // 3rd tap cycles back to board view.
+        // 2nd tap -> board view, then the 3rd tap cycles back to compact list.
         await toggleViewModeViaSheet();
-        expect(find.byKey(const ValueKey('board-grouped-view')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('board-grouped-view')),
+          findsOneWidget,
+        );
+        await toggleViewModeViaSheet();
+        expect(
+          find.byKey(const ValueKey('board-compact-list')),
+          findsOneWidget,
+        );
       },
     );
 
@@ -484,8 +589,8 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        // Open Create Task sheet via FAB.
-        await tester.tap(find.byType(FloatingActionButton));
+        // Open Create Task sheet via the unified header action.
+        await tester.tap(find.byKey(const ValueKey('board-new-task-btn')));
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('task-create-sheet')), findsOneWidget);
 
@@ -503,7 +608,9 @@ void main() {
         }
 
         // Apply Bug Fix template -> pre-fills title, high priority, and checklist description.
-        await tester.tap(find.byKey(const ValueKey('task-template-chip-builtin_bug_fix')));
+        await tester.tap(
+          find.byKey(const ValueKey('task-template-chip-builtin_bug_fix')),
+        );
         await tester.pumpAndSettle();
         final titleField = tester.widget<TextField>(
           find.byKey(const Key('task-create-title-field')),
@@ -534,7 +641,9 @@ void main() {
           find.byKey(const Key('task-template-name-field')),
           'Sec Audit',
         );
-        await tester.tap(find.byKey(const Key('task-template-confirm-save-btn')));
+        await tester.tap(
+          find.byKey(const Key('task-template-confirm-save-btn')),
+        );
         await tester.pumpAndSettle();
 
         final prefs = await SharedPreferences.getInstance();
@@ -601,9 +710,14 @@ void main() {
         }
 
         // Filter to Approvals -> tapping approval #701 opens direct:bot2.
-        await tester.tap(find.byKey(const ValueKey('activity-filter-approvals')));
+        await tester.tap(
+          find.byKey(const ValueKey('activity-filter-approvals')),
+        );
         await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('activity-approval-701')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('activity-approval-701')),
+          findsOneWidget,
+        );
         expect(find.byKey(const ValueKey('activity-task-501')), findsNothing);
         await tester.tap(find.byKey(const ValueKey('activity-approval-701')));
         await tester.pumpAndSettle();
@@ -626,7 +740,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('activity-task-501')));
         await tester.pumpAndSettle();
         expect(
-          tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+          tester
+              .widget<NavigationBar>(find.byType(NavigationBar))
+              .selectedIndex,
           1,
         );
 
@@ -652,113 +768,132 @@ void main() {
     );
   });
 
-  group('Issue #52 — ChatsTab Next Unread Jump Pill & Mark All Read Confirmation', () {
-    testWidgets(
-      'displays >=48dp action strip, jumps to highest-priority unread/approval room, and guards Mark All Read with AlertDialog',
-      (tester) async {
-        final harness = _R5ShellHarness(
-          includeApprovals: true,
-          includeUnread: true,
-        );
-        final controller = await harness.createController();
-        addTearDown(controller.dispose);
+  group(
+    'Issue #52 — ChatsTab Next Unread Jump Pill & Mark All Read Confirmation',
+    () {
+      testWidgets(
+        'displays >=48dp action strip, jumps to highest-priority unread/approval room, and guards Mark All Read with AlertDialog',
+        (tester) async {
+          final harness = _R5ShellHarness(
+            includeApprovals: true,
+            includeUnread: true,
+          );
+          final controller = await harness.createController();
+          addTearDown(controller.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: buildLightTheme(),
-            darkTheme: buildDarkTheme(),
-            themeMode: ThemeMode.dark,
-            home: AnimatedBuilder(
-              animation: controller,
-              builder: (_, _) => ChatsTab(controller: controller),
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              darkTheme: buildDarkTheme(),
+              themeMode: ThemeMode.dark,
+              home: AnimatedBuilder(
+                animation: controller,
+                builder: (_, _) => ChatsTab(controller: controller),
+              ),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
+          );
+          await tester.pumpAndSettle();
 
-        final nextBtn = find.byKey(const Key('chats-next-unread-btn'));
-        final markAllBtn = find.byKey(const Key('chats-mark-all-read-btn'));
-        expect(nextBtn, findsOneWidget);
-        expect(markAllBtn, findsOneWidget);
-        expect(tester.getSize(nextBtn).height, greaterThanOrEqualTo(48));
-        expect(tester.getSize(markAllBtn).height, greaterThanOrEqualTo(48));
+          final nextBtn = find.byKey(const Key('chats-next-unread-btn'));
+          final markAllBtn = find.byKey(const Key('chats-mark-all-read-btn'));
+          expect(nextBtn, findsOneWidget);
+          expect(markAllBtn, findsOneWidget);
+          expect(tester.getSize(nextBtn).height, greaterThanOrEqualTo(48));
+          expect(tester.getSize(markAllBtn).height, greaterThanOrEqualTo(48));
 
-        // Tapping Next Unread opens direct:bot2 (highest priority due to pending approval #701).
-        await tester.tap(nextBtn);
-        await tester.pumpAndSettle();
-        expect(find.byType(ChatRoomScreen), findsOneWidget);
-        expect(
-          tester.widget<ChatRoomScreen>(find.byType(ChatRoomScreen)).roomId,
-          'direct:bot2',
-        );
-        Navigator.of(tester.element(find.byType(ChatRoomScreen))).pop();
-        await tester.pumpAndSettle();
+          // Tapping Next Unread opens direct:bot2 (highest priority due to pending approval #701).
+          await tester.tap(nextBtn);
+          await tester.pumpAndSettle();
+          expect(find.byType(ChatRoomScreen), findsOneWidget);
+          expect(
+            tester.widget<ChatRoomScreen>(find.byType(ChatRoomScreen)).roomId,
+            'direct:bot2',
+          );
+          Navigator.of(tester.element(find.byType(ChatRoomScreen))).pop();
+          await tester.pumpAndSettle();
 
-        // Tapping Mark All Read opens AlertDialog; Cancel preserves remaining unread.
-        expect(controller.totalUnreadCount, greaterThan(0));
-        await tester.tap(markAllBtn);
-        await tester.pumpAndSettle();
-        expect(find.byKey(const Key('chats-mark-all-read-dialog')), findsOneWidget);
-        await tester.tap(find.byKey(const Key('chats-mark-all-read-cancel-btn')));
-        await tester.pumpAndSettle();
-        expect(controller.totalUnreadCount, greaterThan(0));
+          // Tapping Mark All Read opens AlertDialog; Cancel preserves remaining unread.
+          expect(controller.totalUnreadCount, greaterThan(0));
+          await tester.tap(markAllBtn);
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const Key('chats-mark-all-read-dialog')),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const Key('chats-mark-all-read-cancel-btn')),
+          );
+          await tester.pumpAndSettle();
+          expect(controller.totalUnreadCount, greaterThan(0));
 
-        // Confirm marks all rooms read -> totalUnreadCount becomes 0.
-        await tester.tap(markAllBtn);
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('chats-mark-all-read-confirm-btn')));
-        await tester.pumpAndSettle();
-        expect(controller.totalUnreadCount, 0);
-      },
-    );
-
-    testWidgets('hides action strip when no unread messages and no pending approvals', (tester) async {
-      final harness = _R5ShellHarness(
-        includeApprovals: false,
-        includeUnread: false,
+          // Confirm marks all rooms read -> totalUnreadCount becomes 0.
+          await tester.tap(markAllBtn);
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const Key('chats-mark-all-read-confirm-btn')),
+          );
+          await tester.pumpAndSettle();
+          expect(controller.totalUnreadCount, 0);
+        },
       );
-      final controller = await harness.createController();
-      addTearDown(controller.dispose);
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildLightTheme(),
-          home: ChatsTab(controller: controller),
-        ),
+      testWidgets(
+        'hides action strip when no unread messages and no pending approvals',
+        (tester) async {
+          final harness = _R5ShellHarness(
+            includeApprovals: false,
+            includeUnread: false,
+          );
+          final controller = await harness.createController();
+          addTearDown(controller.dispose);
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              home: ChatsTab(controller: controller),
+            ),
+          );
+          await tester.pumpAndSettle();
+
+          expect(
+            find.byKey(const Key('chats-unread-action-strip')),
+            findsNothing,
+          );
+          expect(find.byKey(const Key('chats-next-unread-btn')), findsNothing);
+        },
       );
-      await tester.pumpAndSettle();
-
-      expect(find.byKey(const Key('chats-unread-action-strip')), findsNothing);
-      expect(find.byKey(const Key('chats-next-unread-btn')), findsNothing);
-    });
-  });
+    },
+  );
 
   group('Issue #54 — PeersTab Bot Capability & Health Diagnostics Sheet', () {
-    test('buildPeerDiagnosticsSummary formats peer metadata cleanly without machine field', () {
-      const peer = PeerInfo(
-        id: 'bot1',
-        alias: 'AlphaBot',
-        hostId: 'host-mac',
-        hostAlias: 'MacStudio-Host',
-        status: 'online',
-        activity: 'working',
-        lastSeen: '2026-12-09T05:00:00Z',
-        summary: 'Backend worker',
-        undeliveredCount: 2,
-      );
-      final text = buildPeerDiagnosticsSummary(
-        peer: peer,
-        roomCount: 3,
-        totalTasks: 4,
-        activeTasks: 3,
-        doneTasks: 1,
-      );
-      expect(text, contains('Peer ID: bot1'));
-      expect(text, contains('Host: MacStudio-Host / host-mac'));
-      expect(text, contains('Rooms: 3'));
-      expect(text, contains('Tasks: 4 (active: 3, done: 1)'));
-      expect(text, contains('Summary: Backend worker'));
-    });
+    test(
+      'buildPeerDiagnosticsSummary formats peer metadata cleanly without machine field',
+      () {
+        const peer = PeerInfo(
+          id: 'bot1',
+          alias: 'AlphaBot',
+          hostId: 'host-mac',
+          hostAlias: 'MacStudio-Host',
+          status: 'online',
+          activity: 'working',
+          lastSeen: '2026-12-09T05:00:00Z',
+          summary: 'Backend worker',
+          undeliveredCount: 2,
+        );
+        final text = buildPeerDiagnosticsSummary(
+          peer: peer,
+          roomCount: 3,
+          totalTasks: 4,
+          activeTasks: 3,
+          doneTasks: 1,
+        );
+        expect(text, contains('Peer ID: bot1'));
+        expect(text, contains('Host: MacStudio-Host / host-mac'));
+        expect(text, contains('Rooms: 3'));
+        expect(text, contains('Tasks: 4 (active: 3, done: 1)'));
+        expect(text, contains('Summary: Backend worker'));
+      },
+    );
 
     testWidgets(
       'quick-action Diagnostics opens _PeerDiagnosticsSheet with counts, WCAG AA status pill, and 1-tap Clipboard copy',
@@ -770,13 +905,13 @@ void main() {
         String? copiedText;
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
             .setMockMethodCallHandler(SystemChannels.platform, (call) async {
-          if (call.method == 'Clipboard.setData') {
-            final args = call.arguments as Map<dynamic, dynamic>;
-            copiedText = args['text']?.toString();
-            return null;
-          }
-          return null;
-        });
+              if (call.method == 'Clipboard.setData') {
+                final args = call.arguments as Map<dynamic, dynamic>;
+                copiedText = args['text']?.toString();
+                return null;
+              }
+              return null;
+            });
         addTearDown(() {
           TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
               .setMockMethodCallHandler(SystemChannels.platform, null);
@@ -807,22 +942,31 @@ void main() {
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('peer-diagnostics-sheet')), findsOneWidget);
         expect(
-          tester.widget<Text>(find.byKey(const Key('peer-diagnostics-id'))).data,
+          tester
+              .widget<Text>(find.byKey(const Key('peer-diagnostics-id')))
+              .data,
           'bot1',
         );
         expect(
-          tester.widget<Text>(find.byKey(const Key('peer-diagnostics-host'))).data,
+          tester
+              .widget<Text>(find.byKey(const Key('peer-diagnostics-host')))
+              .data,
           contains('MacStudio-Host'),
         );
 
         // Verify WCAG AA contrast >= 4.5:1 on status pill.
-        final pillFinder = find.byKey(const Key('peer-diagnostics-status-pill'));
+        final pillFinder = find.byKey(
+          const Key('peer-diagnostics-status-pill'),
+        );
         final pillBox = tester.widget<Container>(pillFinder);
         final pillBg = (pillBox.decoration! as BoxDecoration).color!;
         final pillText = tester.widget<Text>(
           find.descendant(of: pillFinder, matching: find.byType(Text)),
         );
-        expect(_contrastRatio(pillText.style!.color!, pillBg), greaterThanOrEqualTo(4.5));
+        expect(
+          _contrastRatio(pillText.style!.color!, pillBg),
+          greaterThanOrEqualTo(4.5),
+        );
 
         // Room count (direct:bot1 + room-ops = 2) and task count (#501, #502, #504 = 3).
         expect(
@@ -857,104 +1001,153 @@ void main() {
     );
   });
 
-  group('Physical 360x640 @ TextScaler.linear(1.3) Zero-Overflow Matrix (Light & Dark)', () {
-    for (final mode in [ThemeMode.dark, ThemeMode.light]) {
-      testWidgets(
-        'all R5 views & sheets render with ZERO overflow at 360x640 @ 1.3x in $mode',
-        (tester) async {
-          tester.view.physicalSize = const Size(360, 640);
-          tester.view.devicePixelRatio = 1.0;
-          addTearDown(tester.view.reset);
+  group(
+    'Physical 360x640 @ TextScaler.linear(1.3) Zero-Overflow Matrix (Light & Dark)',
+    () {
+      for (final mode in [ThemeMode.dark, ThemeMode.light]) {
+        testWidgets(
+          'all R5 views & sheets render with ZERO overflow at 360x640 @ 1.3x in $mode',
+          (tester) async {
+            tester.view.physicalSize = const Size(360, 640);
+            tester.view.devicePixelRatio = 1.0;
+            addTearDown(tester.view.reset);
 
-          final harness = _R5ShellHarness();
-          final controller = await harness.createController(
-            initialPrefs: {'peers_bridge.boardView': 'timeline'},
-          );
-          addTearDown(controller.dispose);
+            final harness = _R5ShellHarness();
+            final controller = await harness.createController(
+              initialPrefs: {'peers_bridge.boardView': 'timeline'},
+            );
+            addTearDown(controller.dispose);
 
-          await tester.pumpWidget(
-            ListenableBuilder(
-              listenable: controller,
-              builder: (_, _) => MaterialApp(
-                theme: buildLightTheme(),
-                darkTheme: buildDarkTheme(),
-                themeMode: mode,
-                builder: (context, child) => MediaQuery(
-                  data: MediaQuery.of(context).copyWith(
-                    textScaler: const TextScaler.linear(1.3),
+            await tester.pumpWidget(
+              ListenableBuilder(
+                listenable: controller,
+                builder: (_, _) => MaterialApp(
+                  theme: buildLightTheme(),
+                  darkTheme: buildDarkTheme(),
+                  themeMode: mode,
+                  builder: (context, child) => MediaQuery(
+                    data: MediaQuery.of(
+                      context,
+                    ).copyWith(textScaler: const TextScaler.linear(1.3)),
+                    child: child!,
                   ),
-                  child: child!,
+                  home: HomeShell(controller: controller),
                 ),
-                home: HomeShell(controller: controller),
               ),
-            ),
-          );
-          await tester.pumpAndSettle();
-          expect(tester.takeException(), isNull, reason: 'HomeShell + ChatsTab unread strip in $mode');
+            );
+            await tester.pumpAndSettle();
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: 'HomeShell + ChatsTab unread strip in $mode',
+            );
 
-          // 1) ChatsTab Next Unread & Mark All Read dialog at 360x640 @ 1.3x.
-          expect(find.byKey(const Key('chats-next-unread-btn')), findsOneWidget);
-          await tester.tap(find.byKey(const Key('chats-mark-all-read-btn')));
-          await tester.pumpAndSettle();
-          expect(tester.takeException(), isNull, reason: 'Mark All Read dialog in $mode');
-          await tester.tap(find.byKey(const Key('chats-mark-all-read-cancel-btn')));
-          await tester.pumpAndSettle();
+            // 1) ChatsTab Next Unread & Mark All Read dialog at 360x640 @ 1.3x.
+            expect(
+              find.byKey(const Key('chats-next-unread-btn')),
+              findsOneWidget,
+            );
+            await tester.tap(find.byKey(const Key('chats-mark-all-read-btn')));
+            await tester.pumpAndSettle();
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: 'Mark All Read dialog in $mode',
+            );
+            await tester.tap(
+              find.byKey(const Key('chats-mark-all-read-cancel-btn')),
+            );
+            await tester.pumpAndSettle();
 
-          // 2) HomeShell Activity Center sheet (via More menu) at 360x640 @ 1.3x.
-          await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
-          await tester.pumpAndSettle();
-          await tester.tap(find.byKey(const Key('home-activity-btn')));
-          await tester.pumpAndSettle();
-          expect(find.byKey(const Key('activity-center-sheet')), findsOneWidget);
-          expect(tester.takeException(), isNull, reason: 'Activity Center sheet in $mode');
-          await tester.tap(find.byKey(const Key('activity-center-close-btn')));
-          await tester.pumpAndSettle();
+            // 2) HomeShell Activity Center sheet (via More menu) at 360x640 @ 1.3x.
+            await tester.tap(find.byKey(const ValueKey('home-more-menu-btn')));
+            await tester.pumpAndSettle();
+            await tester.tap(find.byKey(const Key('home-activity-btn')));
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const Key('activity-center-sheet')),
+              findsOneWidget,
+            );
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: 'Activity Center sheet in $mode',
+            );
+            await tester.tap(
+              find.byKey(const Key('activity-center-close-btn')),
+            );
+            await tester.pumpAndSettle();
 
-          // 3) BoardTab Timeline view + Create Task Templates sheet at 360x640 @ 1.3x.
-          await tester.tap(find.byIcon(Icons.view_kanban_outlined));
-          await tester.pumpAndSettle();
-          expect(find.byKey(const ValueKey('board-view-timeline')), findsOneWidget);
-          expect(tester.takeException(), isNull, reason: 'BoardTab timeline in $mode');
+            // 3) BoardTab Timeline view + Create Task Templates sheet at 360x640 @ 1.3x.
+            await tester.tap(find.byIcon(Icons.view_kanban_outlined));
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('board-view-timeline')),
+              findsOneWidget,
+            );
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: 'BoardTab timeline in $mode',
+            );
 
-          await tester.tap(find.byType(FloatingActionButton));
-          await tester.pumpAndSettle();
-          expect(find.byKey(const Key('task-templates-row')), findsOneWidget);
-          expect(tester.takeException(), isNull, reason: 'Create Task Templates sheet in $mode');
-          Navigator.of(
-            tester.element(find.byKey(const Key('task-create-sheet'))),
-          ).pop();
-          await tester.pumpAndSettle();
+            await tester.tap(find.byKey(const ValueKey('board-new-task-btn')));
+            await tester.pumpAndSettle();
+            expect(find.byKey(const Key('task-templates-row')), findsOneWidget);
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: 'Create Task Templates sheet in $mode',
+            );
+            Navigator.of(
+              tester.element(find.byKey(const Key('task-create-sheet'))),
+            ).pop();
+            await tester.pumpAndSettle();
 
-          // 4) PeersTab Diagnostics sheet at 360x640 @ 1.3x.
-          await tester.tap(find.byIcon(Icons.smart_toy_outlined));
-          await tester.pumpAndSettle();
-          final botCard = find.byKey(const ValueKey('peer-card-bot1'));
-          await tester.scrollUntilVisible(
-            botCard,
-            160,
-            scrollable: find.descendant(
-              of: find.byType(PeersTab),
-              matching: find.byType(Scrollable),
-            ).first,
-          );
-          await tester.pumpAndSettle();
-          await tester.tap(botCard);
-          await tester.pumpAndSettle();
-          final diagBtn = find.byKey(const ValueKey('peer-diagnostics-btn-bot1'));
-          await tester.scrollUntilVisible(
-            diagBtn,
-            160,
-            scrollable: find.byType(Scrollable).last,
-          );
-          await tester.pumpAndSettle();
-          await tester.tap(diagBtn);
-          await tester.pumpAndSettle();
-          expect(find.byKey(const Key('peer-diagnostics-sheet')), findsOneWidget);
-          expect(tester.takeException(), isNull, reason: 'Peer Diagnostics sheet in $mode');
-          await tester.tap(find.byKey(const Key('peer-diagnostics-close-btn')));
-          await tester.pumpAndSettle();
-        },
-      );
-    }
-  });
+            // 4) PeersTab Diagnostics sheet at 360x640 @ 1.3x.
+            await tester.tap(find.byIcon(Icons.smart_toy_outlined));
+            await tester.pumpAndSettle();
+            final botCard = find.byKey(const ValueKey('peer-card-bot1'));
+            await tester.scrollUntilVisible(
+              botCard,
+              160,
+              scrollable: find
+                  .descendant(
+                    of: find.byType(PeersTab),
+                    matching: find.byType(Scrollable),
+                  )
+                  .first,
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(botCard);
+            await tester.pumpAndSettle();
+            final diagBtn = find.byKey(
+              const ValueKey('peer-diagnostics-btn-bot1'),
+            );
+            await tester.scrollUntilVisible(
+              diagBtn,
+              160,
+              scrollable: find.byType(Scrollable).last,
+            );
+            await tester.pumpAndSettle();
+            await tester.tap(diagBtn);
+            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const Key('peer-diagnostics-sheet')),
+              findsOneWidget,
+            );
+            expect(
+              tester.takeException(),
+              isNull,
+              reason: 'Peer Diagnostics sheet in $mode',
+            );
+            await tester.tap(
+              find.byKey(const Key('peer-diagnostics-close-btn')),
+            );
+            await tester.pumpAndSettle();
+          },
+        );
+      }
+    },
+  );
 }

@@ -43,11 +43,13 @@ class _GoalHarness {
     required this.rooms,
     required this.tasks,
     this.language = AppLanguage.en,
+    this.schedules = const <Map<String, dynamic>>[],
   });
 
   final List<Map<String, dynamic>> rooms;
   final List<Map<String, dynamic>> tasks;
   final AppLanguage language;
+  final List<Map<String, dynamic>> schedules;
 
   Map<String, int> _counts() {
     final counts = <String, int>{
@@ -94,6 +96,26 @@ class _GoalHarness {
             'recent_messages': <Map<String, dynamic>>[],
             'tasks': tasks,
             'task_counts': _counts(),
+          }),
+          200,
+          headers: <String, String>{'content-type': 'application/json'},
+        );
+      }
+      if (req.method == 'GET' && path.endsWith('/api/schedules')) {
+        return http.Response(
+          jsonEncode(<String, dynamic>{
+            'ok': true,
+            'timezone': 'UTC',
+            'schedules': schedules,
+            'bots': <Map<String, dynamic>>[],
+            'counts': <String, dynamic>{
+              'total': schedules.length,
+              'pending': schedules.length,
+              'done': 0,
+              'hold': 0,
+              'deferred': 0,
+            },
+            'themes': <String>[],
           }),
           200,
           headers: <String, String>{'content-type': 'application/json'},
@@ -175,6 +197,31 @@ Map<String, dynamic> _task({
     'latest_update': latestUpdate,
     'created_at': '2026-12-18T08:00:00Z',
     'updated_at': updatedAt,
+  };
+}
+
+Map<String, dynamic> _schedule({
+  required int id,
+  required int taskId,
+  required DateTime scheduledAt,
+}) {
+  return <String, dynamic>{
+    'id': id,
+    'bot_id': 'bot1',
+    'bot_name': 'AlphaBot',
+    'bot_status': 'online',
+    'bot_activity': 'idle',
+    'theme': 'goal',
+    'title': 'Scheduled goal work',
+    'why': 'Keep the goal moving',
+    'details': '',
+    'scheduled_at': scheduledAt.toUtc().toIso8601String(),
+    'duration_min': 60,
+    'status': 'pending',
+    'task_id': taskId,
+    'source': 'hubbot',
+    'created_by': 'hubbot',
+    'updated_by': 'hubbot',
   };
 }
 
@@ -334,11 +381,7 @@ void main() {
           rooms: _serverBackedRooms(),
           tasks: _serverBackedTasks(),
         );
-        final controller = await harness.createController(
-          initialPrefs: const <String, Object>{
-            'peers_bridge.boardView': 'list',
-          },
-        );
+        final controller = await harness.createController();
         addTearDown(controller.dispose);
 
         await _pumpBoard(tester, controller, theme: buildLightTheme());
@@ -449,11 +492,7 @@ void main() {
             _task(id: 302, title: 'Unparented task'),
           ],
         );
-        final controller = await harness.createController(
-          initialPrefs: const <String, Object>{
-            'peers_bridge.boardView': 'list',
-          },
-        );
+        final controller = await harness.createController();
         addTearDown(controller.dispose);
 
         await _pumpBoard(tester, controller, theme: buildLightTheme());
@@ -481,6 +520,37 @@ void main() {
         );
       },
     );
+
+    testWidgets('default compact list preloads linked next-schedule chips', (
+      tester,
+    ) async {
+      final harness = _GoalHarness(
+        rooms: _serverBackedRooms(),
+        tasks: _serverBackedTasks(),
+        schedules: <Map<String, dynamic>>[
+          _schedule(
+            id: 901,
+            taskId: 102,
+            scheduledAt: DateTime.now().add(const Duration(hours: 3)),
+          ),
+        ],
+      );
+      final controller = await harness.createController();
+      addTearDown(controller.dispose);
+
+      await _pumpBoard(tester, controller, theme: buildLightTheme());
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const ValueKey('board-compact-list')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('task-schedule-chip-102')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('task-schedule-chip-101')),
+        findsNothing,
+      );
+    });
 
     testWidgets(
       '360x640 @ 1.3x KO/EN light/dark render grouped list with zero overflow',

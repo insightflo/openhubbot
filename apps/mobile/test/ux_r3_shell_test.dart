@@ -538,10 +538,10 @@ void main() {
         await tester.pumpAndSettle();
 
         // bot2 is assigned to #202 and #203; #201 and #204 should be filtered out.
-        expect(find.byKey(const ValueKey('task-card-202')), findsOneWidget);
-        expect(find.byKey(const ValueKey('task-card-203')), findsOneWidget);
-        expect(find.byKey(const ValueKey('task-card-201')), findsNothing);
-        expect(find.byKey(const ValueKey('task-card-204')), findsNothing);
+        expect(find.byKey(const ValueKey('task-compact-row-202')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-203')), findsOneWidget);
+        expect(find.byKey(const ValueKey('task-compact-row-201')), findsNothing);
+        expect(find.byKey(const ValueKey('task-compact-row-204')), findsNothing);
 
         // Export Markdown item inside overflow menu copies only currently filtered tasks.
         await tester.tap(overflowBtn);

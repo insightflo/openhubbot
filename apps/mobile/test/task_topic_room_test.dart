@@ -166,7 +166,9 @@ class _TaskTopicFakeHub {
           'priority': decoded['priority'] ?? 'normal',
           'assignees': decoded['assignees'] ?? [],
           'responded': [],
-          'room_id': (decoded['assignees'] is List && (decoded['assignees'] as List).isNotEmpty)
+          'room_id':
+              (decoded['assignees'] is List &&
+                  (decoded['assignees'] as List).isNotEmpty)
               ? 'task:$nextId'
               : null,
           'latest_update': '',
@@ -234,7 +236,7 @@ Future<HubController> _connectController(
   _TaskTopicFakeHub hub, {
   AppLanguage language = AppLanguage.ko,
 }) async {
-  SharedPreferences.setMockInitialValues({});
+  SharedPreferences.setMockInitialValues({'peers_bridge.boardView': 'board'});
   final controller = HubController(
     clientFactory: hub.buildClient,
     enableNotifications: false,
@@ -398,7 +400,10 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('task-topic-row-task:42')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('task-topic-row-task:42')),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const ValueKey('task-topic-badge-task:42')),
         findsOneWidget,
@@ -549,7 +554,9 @@ void main() {
       // Confirmation dialog is shown; nothing deleted yet.
       expect(find.byType(AlertDialog), findsOneWidget);
       expect(
-        hub.requests.where((r) => r.method == 'DELETE' && r.path == '/api/tasks/42'),
+        hub.requests.where(
+          (r) => r.method == 'DELETE' && r.path == '/api/tasks/42',
+        ),
         isEmpty,
       );
 
@@ -591,13 +598,16 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Open New Task bottom sheet
-      await tester.tap(find.byType(FloatingActionButton));
+      // Open New Task bottom sheet from the unified header action.
+      await tester.tap(find.byKey(const ValueKey('board-new-task-btn')));
       await tester.pumpAndSettle();
 
       // Uses single-select ChoiceChip (never FilterChip)
       expect(find.byType(FilterChip), findsNothing);
-      expect(find.byKey(const ValueKey('task-lead-unassigned')), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('task-lead-unassigned')),
+        findsOneWidget,
+      );
       expect(find.byKey(const ValueKey('task-lead-scout')), findsOneWidget);
       expect(find.byKey(const ValueKey('task-lead-builder')), findsOneWidget);
 
