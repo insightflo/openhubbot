@@ -1217,8 +1217,25 @@ Summary line
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull, reason: 'BoardTab assignee swimlanes in $mode');
 
-          // 2) PeersTab with collapsible Host-Tree + Offline Check menu item.
-          await tester.tap(find.byIcon(Icons.smart_toy_outlined));
+          // 2) PeersTab (standalone; the Manage tab now renders HubsTab
+          //    directly) with collapsible Host-Tree + Offline Check menu item.
+          await tester.pumpWidget(
+            ListenableBuilder(
+              listenable: controller,
+              builder: (_, _) => MaterialApp(
+                theme: buildLightTheme(),
+                darkTheme: buildDarkTheme(),
+                themeMode: mode,
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    textScaler: const TextScaler.linear(1.3),
+                  ),
+                  child: child!,
+                ),
+                home: Scaffold(body: PeersTab(controller: controller)),
+              ),
+            ),
+          );
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull, reason: 'PeersTab before display menu in $mode');
           await tester.tap(find.byKey(const Key('peers-sort-btn')));
@@ -1279,9 +1296,29 @@ Summary line
             reason: 'PeersTab inline CLI 1-tap chips in $mode',
           );
 
-          // 3) HubsTab scrolled through Workspace Preferences card via ManageTab segment.
-          await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
+          // 3) HubsTab (Manage tab renders it directly) scrolled through Workspace Preferences card.
+          await tester.pumpWidget(
+            ListenableBuilder(
+              listenable: controller,
+              builder: (_, _) => MaterialApp(
+                theme: buildLightTheme(),
+                darkTheme: buildDarkTheme(),
+                themeMode: mode,
+                builder: (context, child) => MediaQuery(
+                  data: MediaQuery.of(context).copyWith(
+                    textScaler: const TextScaler.linear(1.3),
+                  ),
+                  child: child!,
+                ),
+                home: HomeShell(controller: controller),
+              ),
+            ),
+          );
           await tester.pumpAndSettle();
+          await tester.tap(find.byIcon(Icons.smart_toy_outlined));
+          await tester.pumpAndSettle();
+          expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
+          expect(find.byType(HubsTab), findsOneWidget);
           final hapticsSwitch = find.byKey(const ValueKey('hubs-haptics-switch'));
           await tester.scrollUntilVisible(
             hapticsSwitch,

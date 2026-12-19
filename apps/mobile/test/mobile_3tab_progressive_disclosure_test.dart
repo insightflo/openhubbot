@@ -306,9 +306,9 @@ void main() {
     );
   });
 
-  group('3-tab NavigationBar, ManageTab segments & >= 48dp targets', () {
+  group('3-tab NavigationBar, unified ManageTab & >= 48dp targets', () {
     testWidgets(
-      'NavigationBar has 3 destinations, ManageTab switches Bots/Hubs with >= 48dp buttons and zero overflow at 360x640@1.3x',
+      'NavigationBar has 3 destinations, ManageTab renders HubsTab directly with no segment switcher, >= 48dp bot strip targets, offline grayscale and zero overflow at 360x640@1.3x',
       (tester) async {
         tester.view.physicalSize = const Size(360, 640);
         tester.view.devicePixelRatio = 1.0;
@@ -353,41 +353,56 @@ void main() {
               );
             }
 
-            // Both ManageTab segment buttons strictly >= 48x48dp.
-            final botsBtn = find.byKey(const Key('manage-segment-bots-btn'));
-            final hubsBtn = find.byKey(const Key('manage-segment-hubs-btn'));
-            expect(botsBtn, findsOneWidget);
-            expect(hubsBtn, findsOneWidget);
-            expect(tester.getSize(botsBtn).width, greaterThanOrEqualTo(48));
-            expect(tester.getSize(botsBtn).height, greaterThanOrEqualTo(48));
-            expect(tester.getSize(hubsBtn).width, greaterThanOrEqualTo(48));
-            expect(tester.getSize(hubsBtn).height, greaterThanOrEqualTo(48));
-
-            // Default segment 0 = PeersTab visible, HubsTab offstage.
-            expect(find.byType(PeersTab), findsOneWidget);
-            expect(find.byType(HubsTab), findsNothing);
+            // Retired top segment switcher is gone; Manage renders HubsTab
+            // directly and never mounts PeersTab in the shell.
+            expect(find.byKey(const Key('manage-segment-bar')), findsNothing);
             expect(
-              tester.takeException(),
-              isNull,
-              reason: 'ManageTab Bots segment ($lang, $mode)',
+              find.byKey(const Key('manage-segment-bots-btn')),
+              findsNothing,
             );
-
-            // Switch to segment 1 = HubsTab visible, PeersTab offstage.
-            await tester.tap(hubsBtn);
-            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const Key('manage-segment-hubs-btn')),
+              findsNothing,
+            );
             expect(find.byType(HubsTab), findsOneWidget);
             expect(find.byType(PeersTab), findsNothing);
+
+            // Unified bot strip entry points are strictly >= 48x48dp.
+            final addBotBtn = find.byKey(const Key('hubs-add-bot-btn'));
+            expect(addBotBtn, findsOneWidget);
+            expect(
+              tester.getSize(addBotBtn).width,
+              greaterThanOrEqualTo(48),
+            );
+            expect(
+              tester.getSize(addBotBtn).height,
+              greaterThanOrEqualTo(48),
+            );
+            for (final key in const <Key>[
+              ValueKey('hubs-connected-avatar-bot1'),
+              ValueKey('hubs-connected-avatar-bot2'),
+            ]) {
+              final avatar = find.byKey(key);
+              expect(avatar, findsOneWidget);
+              expect(tester.getSize(avatar).width, greaterThanOrEqualTo(48));
+              expect(tester.getSize(avatar).height, greaterThanOrEqualTo(48));
+            }
+
+            // Offline bot avatar renders in grayscale; online bot stays full color.
+            expect(
+              find.byKey(const ValueKey('hubs-connected-avatar-grayscale-bot2')),
+              findsOneWidget,
+            );
+            expect(
+              find.byKey(const ValueKey('hubs-connected-avatar-grayscale-bot1')),
+              findsNothing,
+            );
+
             expect(
               tester.takeException(),
               isNull,
-              reason: 'ManageTab Hubs segment ($lang, $mode)',
+              reason: 'ManageTab renders HubsTab directly ($lang, $mode)',
             );
-
-            // Switch back to segment 0 = PeersTab visible.
-            await tester.tap(botsBtn);
-            await tester.pumpAndSettle();
-            expect(find.byType(PeersTab), findsOneWidget);
-            expect(find.byType(HubsTab), findsNothing);
 
             await tester.pumpWidget(const SizedBox.shrink());
             await tester.pumpAndSettle();
@@ -438,9 +453,9 @@ void main() {
     );
   });
 
-  group('Deep-links route to ManageTab(segment: 1 / HubsTab)', () {
+  group('Deep-links route to ManageTab / HubsTab', () {
     testWidgets(
-      'hub-switcher-manage-btn opens tab 2 with ManageTab segment 1 (HubsTab)',
+      'hub-switcher-manage-btn opens tab 2 rendering HubsTab directly',
       (tester) async {
         final harness = _ProgressiveHarness();
         final controller = await harness.createController();
@@ -469,7 +484,7 @@ void main() {
     );
 
     testWidgets(
-      '_UpdateBanner.onOpenHubTab opens tab 2 with ManageTab segment 1 (HubsTab)',
+      '_UpdateBanner.onOpenHubTab opens tab 2 rendering HubsTab directly',
       (tester) async {
         final harness = _ProgressiveHarness(outdatedApp: true);
         final controller = await harness.createController();
@@ -492,7 +507,7 @@ void main() {
     );
 
     testWidgets(
-      '_ConnectionErrorBanner.onOpenHubSettings opens tab 2 with ManageTab segment 1 (HubsTab)',
+      '_ConnectionErrorBanner.onOpenHubSettings opens tab 2 rendering HubsTab directly',
       (tester) async {
         final harness = _ProgressiveHarness(snapshotError: true);
         final controller = await harness.createController();

@@ -23,6 +23,7 @@ import '../widgets/voice_settings_sheet.dart';
 import 'home_shell.dart';
 import 'hubbot_settings_sheet.dart';
 import 'onboarding_screen.dart';
+import 'peers_tab.dart';
 
 const String kOnboardingDismissedPrefKey = 'peers_bridge.onboardingDismissed';
 
@@ -675,11 +676,29 @@ class _HubsTabState extends State<HubsTab> {
             animate: false,
           );
 
+    final avatarId = isHubBot ? 'hubbot' : (peer?.id ?? label);
+    // Offline bots render in grayscale so the strip reads online vs offline
+    // at a glance while online bots keep full color.
+    Widget visual = avatar;
+    if (!online) {
+      visual = ColorFiltered(
+        key: ValueKey('hubs-connected-avatar-grayscale-$avatarId'),
+        colorFilter: const ColorFilter.matrix(<double>[
+          0.2126, 0.7152, 0.0722, 0, 0, //
+          0.2126, 0.7152, 0.0722, 0, 0, //
+          0.2126, 0.7152, 0.0722, 0, 0, //
+          0, 0, 0, 1, 0,
+        ]),
+        child: Opacity(opacity: 0.82, child: visual),
+      );
+    }
+
     return Tooltip(
       message: label,
       child: Semantics(
         image: true,
         label: label,
+        button: true,
         child: SizedBox(
           width: 56,
           child: Column(
@@ -688,52 +707,81 @@ class _HubsTabState extends State<HubsTab> {
               SizedBox(
                 width: 48,
                 height: 48,
-                child: Center(
-                  child: SizedBox(
-                    width: 44,
-                    height: 44,
-                    child: Stack(
-                      clipBehavior: Clip.none,
-                      children: [
-                        Container(
-                          width: 44,
-                          height: 44,
-                          decoration: BoxDecoration(
-                            color: isDark
-                                ? AppColors.darkBg
-                                : const Color(0xFFF4F1EC),
-                            borderRadius: BorderRadius.circular(14),
-                            border: Border.all(
-                              color: accent.withValues(
-                                alpha: isDark ? 0.16 : 0.10,
-                              ),
-                              width: 0.8,
-                            ),
+                child: Material(
+                  type: MaterialType.transparency,
+                  child: InkWell(
+                    key: ValueKey('hubs-connected-avatar-$avatarId'),
+                    customBorder: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(14),
+                    ),
+                    onTap: () {
+                      if (isHubBot) {
+                        unawaited(
+                          showHubBotSettingsSheet(context, controller),
+                        );
+                      } else if (peer != null) {
+                        unawaited(
+                          showPeerQuickActionSheetForHubs(
+                            context,
+                            controller,
+                            peer,
                           ),
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(14),
-                            child: Center(child: avatar),
-                          ),
-                        ),
-                        Positioned(
-                          right: -1,
-                          bottom: -1,
-                          child: Container(
-                            width: 11,
-                            height: 11,
-                            decoration: BoxDecoration(
-                              color: dotColor,
-                              shape: BoxShape.circle,
-                              border: Border.all(
+                        );
+                      }
+                    },
+                    child: Center(
+                      child: SizedBox(
+                        width: 44,
+                        height: 44,
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            Container(
+                              width: 44,
+                              height: 44,
+                              decoration: BoxDecoration(
                                 color: isDark
-                                    ? AppColors.darkCard
-                                    : AppColors.lightCard,
-                                width: 2,
+                                    ? AppColors.darkBg
+                                    : const Color(0xFFF4F1EC),
+                                borderRadius: BorderRadius.circular(14),
+                                border: Border.all(
+                                  color: online
+                                      ? accent.withValues(
+                                          alpha: isDark ? 0.16 : 0.10,
+                                        )
+                                      : (isDark
+                                            ? AppColors.darkMuted
+                                            : const Color(0xFFB8B2A8))
+                                            .withValues(alpha: 0.5),
+                                  width: 0.8,
+                                ),
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(14),
+                                child: Center(child: visual),
                               ),
                             ),
-                          ),
+                            Positioned(
+                              right: -1,
+                              bottom: -1,
+                              child: Container(
+                                width: 11,
+                                height: 11,
+                                decoration: BoxDecoration(
+                                  color: dotColor,
+                                  shape: BoxShape.circle,
+                                  border: Border.all(
+                                    color: isDark
+                                        ? AppColors.darkCard
+                                        : AppColors.lightCard,
+                                    width: 2,
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
-                      ],
+                      ),
                     ),
                   ),
                 ),
@@ -872,6 +920,23 @@ class _HubsTabState extends State<HubsTab> {
                   ),
                 ),
               ),
+              const SizedBox(width: 6),
+              SizedBox(
+                width: 48,
+                height: 48,
+                child: IconButton(
+                  key: const ValueKey('hubs-add-bot-btn'),
+                  tooltip: s.t('새 봇 등록', 'Register Bot'),
+                  style: IconButton.styleFrom(
+                    minimumSize: const Size(48, 48),
+                    visualDensity: VisualDensity.standard,
+                    tapTargetSize: MaterialTapTargetSize.padded,
+                  ),
+                  icon: Icon(Icons.add_rounded, size: 20, color: accent),
+                  onPressed: () =>
+                      unawaited(showAddBotSheetForHubs(context, controller)),
+                ),
+              ),
             ],
           ),
           const SizedBox(height: 8),
@@ -906,13 +971,14 @@ class _HubsTabState extends State<HubsTab> {
                       ),
                   Semantics(
                     button: true,
-                    label: s.t('봇 · 서비스 연결 추가', 'Add bot or service'),
+                    label: s.t('새 봇 등록', 'Register Bot'),
                     child: Material(
                       key: const ValueKey('hubs-connected-add-btn'),
                       type: MaterialType.transparency,
                       child: InkWell(
                         customBorder: const CircleBorder(),
-                        onTap: () => unawaited(_openPairingImportDialog(s)),
+                        onTap: () =>
+                            unawaited(showAddBotSheetForHubs(context, controller)),
                         child: SizedBox(
                           width: 48,
                           height: 52,

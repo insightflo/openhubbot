@@ -1104,25 +1104,26 @@ void main() {
             ).pop();
             await tester.pumpAndSettle();
 
-            // 4) PeersTab Diagnostics sheet at 360x640 @ 1.3x.
+            // 4) Per-bot Diagnostics sheet at 360x640 @ 1.3x via the HubsTab
+            //    connected-bots strip avatar (unified per-bot entry point).
             await tester.tap(find.byIcon(Icons.smart_toy_outlined));
             await tester.pumpAndSettle();
-            await tester.tap(find.byKey(const Key('manage-segment-bots-btn')));
-            await tester.pumpAndSettle();
-            final botCard = find.byKey(const ValueKey('peer-card-bot1'));
-            await tester.scrollUntilVisible(
-              botCard,
-              160,
-              scrollable: find
-                  .descendant(
-                    of: find.byType(PeersTab),
-                    matching: find.byType(Scrollable),
-                  )
-                  .first,
+            expect(find.byKey(const Key('manage-segment-bots-btn')), findsNothing);
+            // The Hubs list keeps its scroll offset from step 2, so scroll
+            // back up to reveal the connected-bots strip.
+            await revealHubsWorkspaceKey(
+              tester,
+              const ValueKey('hubs-connected-avatar-bot1'),
             );
+            final botAvatar = find.byKey(
+              const ValueKey('hubs-connected-avatar-bot1'),
+            );
+            await tester.tap(botAvatar);
             await tester.pumpAndSettle();
-            await tester.tap(botCard);
-            await tester.pumpAndSettle();
+            expect(
+              find.byKey(const ValueKey('peer-quick-action-sheet-bot1')),
+              findsOneWidget,
+            );
             final diagBtn = find.byKey(
               const ValueKey('peer-diagnostics-btn-bot1'),
             );

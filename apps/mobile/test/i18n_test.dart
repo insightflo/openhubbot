@@ -11,6 +11,7 @@ import 'package:peers_bridge_mobile/l10n/app_strings.dart';
 import 'package:peers_bridge_mobile/main.dart';
 import 'package:peers_bridge_mobile/models/hub_models.dart';
 import 'package:peers_bridge_mobile/screens/home_shell.dart';
+import 'package:peers_bridge_mobile/screens/hubs_tab.dart';
 import 'package:peers_bridge_mobile/screens/peers_tab.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
@@ -350,11 +351,11 @@ void main() {
       expect(find.text('대화방'), findsOneWidget);
       expect(find.text('봇·설정'), findsOneWidget);
 
-      // Navigate to Manage tab -> Hubs & Settings segment
+      // Navigate to Manage tab (renders HubsTab directly)
       await tester.tap(find.text('봇·설정'));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
-      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
+      expect(find.byType(HubsTab), findsOneWidget);
 
       await revealHubsWorkspaceKey(
         tester,
@@ -388,7 +389,6 @@ void main() {
         ),
         findsOneWidget,
       );
-      expect(find.text('Hubs & Settings'), findsOneWidget);
       expect(find.text('Language / 언어'), findsOneWidget);
 
       // Switch to System with en_US test dispatcher locale -> remains English

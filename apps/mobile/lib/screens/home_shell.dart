@@ -46,7 +46,6 @@ class HomeShell extends StatefulWidget {
 
 class _HomeShellState extends State<HomeShell> {
   int _tabIndex = 0;
-  int _manageSegment = 0;
   bool _hasExplicitTabOverride = false;
   bool _appliedPersistedDefaultTab = false;
   StreamSubscription<String>? _localNotifSub;
@@ -100,7 +99,6 @@ class _HomeShellState extends State<HomeShell> {
   void _selectTab(
     int index, {
     bool explicitOverride = true,
-    int? manageSegment,
   }) {
     final next = index.clamp(0, 2);
     if (next != _tabIndex) _pendingApprovalObjectId = null;
@@ -111,9 +109,6 @@ class _HomeShellState extends State<HomeShell> {
     if (!mounted) return;
     setState(() {
       _tabIndex = next;
-      if (manageSegment != null) {
-        _manageSegment = manageSegment.clamp(0, 1);
-      }
     });
   }
 
@@ -445,7 +440,7 @@ class _HomeShellState extends State<HomeShell> {
         if (reconnected != true &&
             lastTestResult != null &&
             !lastTestResult!.ok) {
-          _selectTab(2, manageSegment: 1);
+          _selectTab(2);
         }
         return;
       }
@@ -791,7 +786,7 @@ class _HomeShellState extends State<HomeShell> {
                     }
                   }
                 : null,
-            onOpenHubTab: () => _selectTab(2, manageSegment: 1),
+            onOpenHubTab: () => _selectTab(2),
             onDismiss: c.dismissUpdateBanner,
           ),
         if (!showAnyUpdateBanner &&
@@ -840,7 +835,7 @@ class _HomeShellState extends State<HomeShell> {
                   }
                 : null,
             onRetry: c.connectActiveHub,
-            onOpenHubSettings: () => _selectTab(2, manageSegment: 1),
+            onOpenHubSettings: () => _selectTab(2),
           ),
         if (c.notificationsEnabled &&
             c.permissionStatus != null &&
@@ -992,13 +987,6 @@ class _HomeShellState extends State<HomeShell> {
               BoardTab(controller: c, navigationIntent: _boardNavigationIntent),
               ManageTab(
                 controller: c,
-                segmentIndex: _manageSegment,
-                onSegmentChanged: (seg) {
-                  final next = seg.clamp(0, 1);
-                  if (_manageSegment != next) {
-                    setState(() => _manageSegment = next);
-                  }
-                },
                 launcher: widget.launcher,
                 isPlayStoreBuild: isPlayStore,
                 onOpenTab: (i) => _selectTab(i),
@@ -1398,9 +1386,9 @@ Future<void> _runHomeSheetAction(
               ChatRoomScreen(controller: controller, roomId: roomId),
         ),
       );
-    case _OpenTabSheetAction(:final tabIndex, :final manageSegment):
+    case _OpenTabSheetAction(:final tabIndex):
       shell?._pendingApprovalObjectId = null;
-      shell?._selectTab(tabIndex, manageSegment: manageSegment);
+      shell?._selectTab(tabIndex);
     case _OpenBoardIntentSheetAction(:final taskId, :final openScheduleMode):
       shell?._pendingApprovalObjectId = null;
       if (shell != null) {
@@ -2084,10 +2072,9 @@ class _OpenRoomSheetAction extends _HomeSheetAction {
 }
 
 class _OpenTabSheetAction extends _HomeSheetAction {
-  const _OpenTabSheetAction(this.tabIndex, {this.manageSegment});
+  const _OpenTabSheetAction(this.tabIndex);
 
   final int tabIndex;
-  final int? manageSegment;
 }
 
 class _OpenBoardIntentSheetAction extends _HomeSheetAction {
@@ -3957,7 +3944,7 @@ class _HubSwitcherSheet extends StatelessWidget {
                     ),
                     onPressed: () => Navigator.of(
                       context,
-                    ).pop(const _OpenTabSheetAction(2, manageSegment: 1)),
+                    ).pop(const _OpenTabSheetAction(2)),
                     icon: const KubaiDuoIcon(KubaiIconName.tune, size: 18),
                     label: Text(s.t('허브 관리 열기', 'Manage Hubs')),
                   ),
