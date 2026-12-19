@@ -1926,11 +1926,11 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     );
   }
 
-  /// Compact collapsible trace strip rendered above bot-message bubbles
-  /// when the message carries `trace`. Two pill buttons — `N단계 · X초 ⌄`
-  /// (toggle) and `트레이스` (waterfall sheet) — both >=48dp tap targets; the
-  /// `Wrap` layout keeps the strip overflow-free at 360px @1.3x and the
-  /// bubble below keeps its full Flexible width (>=150dp).
+  /// Quiet one-line trace strip rendered above bot-message bubbles when the
+  /// message carries `trace`. The two controls are compact inline chips — a
+  /// `N단계 · X초 ⌄` toggle and a `트레이스` waterfall shortcut — never
+  /// full-width buttons. The shrink-wrapped row keeps the strip to one line
+  /// while expanded steps can still wrap within the chat column below it.
   Widget _buildMessageTraceStrip(
     BuildContext context, {
     required ChatMessage m,
@@ -1942,16 +1942,14 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     final steps = _traceStepList(trace);
     final durationMs = _traceNum(trace, ['duration_ms', 'duration']);
     final expanded = _expandedTraceMsgIds.contains(m.id);
-    final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
-    final traceFg = isDark ? AppColors.docBlue : const Color(0xFF1D4ED8);
-    final pillBg = isDark ? AppColors.darkCard : AppColors.lightCard;
-    final pillBorder = isDark ? AppColors.darkBorder : AppColors.lightBorder;
+    final accent = isDark ? AppColors.teal : AppColors.lightTeal;
+    final chipBg = accent.withValues(alpha: isDark ? 0.14 : 0.09);
+    final chipBorder = accent.withValues(alpha: isDark ? 0.30 : 0.22);
     final stepFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
 
-    Widget pillButton({
+    Widget traceChip({
       required String keyId,
       required String label,
-      required Color fg,
       required VoidCallback onTap,
     }) {
       return Material(
@@ -1961,24 +1959,25 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
           onTap: onTap,
           borderRadius: BorderRadius.circular(999),
           child: Container(
-            constraints: const BoxConstraints(minHeight: 48),
+            height: 30,
             alignment: Alignment.center,
-            padding: const EdgeInsets.symmetric(horizontal: 12),
+            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
             decoration: BoxDecoration(
-              color: pillBg,
+              color: chipBg,
               borderRadius: BorderRadius.circular(999),
-              border: Border.all(color: pillBorder, width: 0.9),
+              border: Border.all(color: chipBorder, width: 0.8),
             ),
             child: Text(
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
-                fontSize: 11.5,
+                fontSize: 11,
                 fontWeight: FontWeight.w700,
                 letterSpacing: -0.1,
+                height: 1.1,
                 fontFeatures: const [FontFeature.tabularFigures()],
-                color: fg,
+                color: accent,
               ),
             ),
           ),
@@ -1994,26 +1993,25 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
             ? CrossAxisAlignment.end
             : CrossAxisAlignment.start,
         children: [
-          Wrap(
-            crossAxisAlignment: WrapCrossAlignment.center,
-            spacing: 6,
-            runSpacing: 4,
+          Row(
+            key: ValueKey('msg-trace-row-${m.id}'),
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: [
-              pillButton(
+              traceChip(
                 keyId: 'msg-trace-toggle-${m.id}',
                 label:
                     '${steps.length}${s.t('단계', ' steps')} · ${_traceDurationLabel(durationMs, s)} ${expanded ? '⌃' : '⌄'}',
-                fg: accent,
                 onTap: () => _mutate(() {
                   if (!_expandedTraceMsgIds.remove(m.id)) {
                     _expandedTraceMsgIds.add(m.id);
                   }
                 }),
               ),
-              pillButton(
+              const SizedBox(width: 6),
+              traceChip(
                 keyId: 'msg-trace-open-${m.id}',
                 label: s.t('트레이스', 'Trace'),
-                fg: traceFg,
                 onTap: () => unawaited(_openTraceWaterfallSheet(trace)),
               ),
             ],
@@ -2040,8 +2038,7 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                     const SizedBox(width: 5),
                     Flexible(
                       child: Text(
-                        (steps[i]['name'] ?? steps[i]['title'] ?? '')
-                            .toString(),
+                        _traceStepDisplayLabel(steps[i], s),
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
                         style: TextStyle(

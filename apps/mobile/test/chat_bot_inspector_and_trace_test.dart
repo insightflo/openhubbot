@@ -52,36 +52,40 @@ class _InspectorTraceFakeHub {
     ],
     'spans': <Map<String, dynamic>>[
       {
-        'id': 'span-plan',
-        'name': '계획 수립',
+        'id': 's1',
+        'kind': 'tool',
+        'name': 'list_tasks',
         'start_ms': 0,
         'duration_ms': 600,
         'detail': '작업 범위와 선행 조건을 정리했습니다.',
       },
       {
-        'id': 'span-context',
-        'name': '자료 수집',
+        'id': 's2',
+        'kind': 'tool',
+        'label': '일정 확인',
         'start_ms': 600,
         'duration_ms': 2000,
         'detail': '대화 맥락과 파일 3건을 읽었습니다.',
       },
       {
-        'id': 'span-llm',
-        'name': 'LLM 추론',
+        'id': 's3',
+        'kind': 'llm',
         'start_ms': 2600,
         'duration_ms': 5000,
         'detail': '3회 호출 · 7.7k 입력 / 1.1k 출력 토큰',
       },
       {
-        'id': 'span-tools',
-        'name': '도구 실행',
+        'id': 's4',
+        'kind': 'tool',
+        'title': '봇 메시지 전송',
         'start_ms': 7600,
         'duration_ms': 1000,
         'detail': '5건 실행 · 전부 성공',
       },
       {
-        'id': 'span-report',
-        'name': '결과 정리',
+        'id': 's5',
+        'kind': 'wait',
+        'summary': '결과 정리',
         'start_ms': 8600,
         'duration_ms': 400,
         'detail': '요약 메시지를 작성해 전송했습니다.',
@@ -916,20 +920,52 @@ void main() {
           reason: '트레이스 button must sit next to the toggle',
         );
 
-        // Compact KO summary: 4단계 · 9초 ⌄ (9000ms payload).
+        // Compact KO summary: 4단계 · 9초 ⌄ (9000ms payload) in one quiet
+        // shrink-wrapped inline row. The chips are intentionally 28-32dp
+        // visual chips, not the obsolete full-width 48dp stacked pills.
+        final rowFinder = find.byKey(const ValueKey('msg-trace-row-3'));
+        expect(
+          rowFinder,
+          findsOneWidget,
+          reason: 'compact trace row must exist',
+        );
+        final traceRow = tester.widget<Row>(rowFinder);
+        expect(traceRow.mainAxisSize, MainAxisSize.min);
+        final rowSize = tester.getSize(rowFinder);
+        expect(
+          rowSize.width,
+          lessThan(260.0),
+          reason:
+              'trace row must stay a compact inline cluster, never full-width',
+        );
+        expect(rowSize.height, lessThanOrEqualTo(32.0));
+        final toggleFinder = find.byKey(const ValueKey('msg-trace-toggle-3'));
+        final openFinder = find.byKey(const ValueKey('msg-trace-open-3'));
+        final toggleSize = tester.getSize(toggleFinder);
+        final openSize = tester.getSize(openFinder);
+        for (final size in [toggleSize, openSize]) {
+          expect(size.height, greaterThanOrEqualTo(28.0));
+          expect(size.height, lessThanOrEqualTo(32.0));
+          expect(size.width, lessThan(180.0));
+        }
+        expect(
+          (tester.getTopLeft(toggleFinder).dy -
+                  tester.getTopLeft(openFinder).dy)
+              .abs(),
+          lessThan(1.0),
+          reason: 'toggle and 트레이스 chips must stay on the same inline row',
+        );
+
         final toggleText = tester.widget<Text>(
-          find.descendant(
-            of: find.byKey(const ValueKey('msg-trace-toggle-3')),
-            matching: find.byType(Text),
-          ).first,
+          find.descendant(of: toggleFinder, matching: find.byType(Text)).first,
+        );
+        final openText = tester.widget<Text>(
+          find.descendant(of: openFinder, matching: find.byType(Text)).first,
         );
         expect(toggleText.data, contains('4단계'));
         expect(toggleText.data, contains('9초'));
-        expect(
-          tester.getSize(find.byKey(const ValueKey('msg-trace-toggle-3'))).height,
-          greaterThanOrEqualTo(48.0),
-          reason: 'trace strip pills must be >=48dp tap targets',
-        );
+        expect(toggleText.style?.color, const Color(0xFF0F766E));
+        expect(openText.style?.color, const Color(0xFF0F766E));
         expect(trap.errors, isEmpty);
 
         // 1) Collapse → expand: the vertical step checklist appears.
@@ -964,7 +1000,59 @@ void main() {
         }
         expect(find.text('12,840'), findsOneWidget, reason: 'token KPI total');
 
+        // Humanized web-parity span labels: machine/span IDs never surface.
+        for (final label in const [
+          '업무 목록 확인',
+          '일정 확인',
+          'LLM 추론',
+          '봇 메시지 전송',
+          '결과 정리',
+        ]) {
+          expect(
+            find.text(label),
+            findsOneWidget,
+            reason: 'humanized label $label',
+          );
+        }
+        for (final rawId in const [
+          's1',
+          's2',
+          's3',
+          's4',
+          's5',
+          'list_tasks',
+        ]) {
+          expect(
+            find.text(rawId),
+            findsNothing,
+            reason:
+                'raw trace ID/tool name $rawId must never be a visible label',
+          );
+        }
+
         // 3) Span waterfall: 5 rows, slowest badge pinned to the LLM span.
+        final span0 = find.byKey(const ValueKey('chat-trace-span-0'));
+        expect(span0, findsOneWidget);
+        final span0Containers = tester.widgetList<Container>(
+          find.descendant(of: span0, matching: find.byType(Container)),
+        );
+        expect(
+          span0Containers.any(
+            (container) => container.color == const Color(0xFF0F766E),
+          ),
+          isTrue,
+          reason:
+              'non-slowest waterfall bars must use brand teal in light mode',
+        );
+        expect(
+          span0Containers.any(
+            (container) =>
+                container.color == const Color(0xFF1D4ED8) ||
+                container.color == const Color(0xFF1B73E8),
+          ),
+          isFalse,
+          reason: 'legacy doc blue is forbidden on trace waterfall bars',
+        );
         final span2 = find.byKey(const ValueKey('chat-trace-span-2'));
         expect(span2, findsOneWidget);
         expect(
@@ -1018,6 +1106,7 @@ void main() {
         );
         expect(toggleText.data, contains('4 steps'));
         expect(toggleText.data, contains('9s'));
+        expect(toggleText.style?.color, const Color(0xFF2DD4BF));
 
         final openText = tester.widget<Text>(
           find.descendant(
@@ -1026,6 +1115,7 @@ void main() {
           ).first,
         );
         expect(openText.data, 'Trace');
+        expect(openText.style?.color, const Color(0xFF2DD4BF));
 
         await tester.tap(find.byKey(const ValueKey('msg-trace-open-3')));
         await tester.pumpAndSettle();
@@ -1034,6 +1124,22 @@ void main() {
         expect(find.text('Duration'), findsOneWidget);
         expect(find.text('Slowest'), findsOneWidget);
         expect(find.text('5s'), findsOneWidget);
+        expect(find.text('List tasks'), findsOneWidget);
+        expect(find.text('LLM inference'), findsOneWidget);
+        for (final rawId in const ['s1', 's2', 's3', 's4', 's5', 'list_tasks']) {
+          expect(find.text(rawId), findsNothing);
+        }
+        final span0 = find.byKey(const ValueKey('chat-trace-span-0'));
+        final span0Containers = tester.widgetList<Container>(
+          find.descendant(of: span0, matching: find.byType(Container)),
+        );
+        expect(
+          span0Containers.any(
+            (container) => container.color == const Color(0xFF2DD4BF),
+          ),
+          isTrue,
+          reason: 'non-slowest waterfall bars must use brand teal in dark mode',
+        );
         expect(find.textContaining('No spans'), findsNothing);
 
         await tester.tap(find.byKey(const ValueKey('chat-trace-close-btn')));

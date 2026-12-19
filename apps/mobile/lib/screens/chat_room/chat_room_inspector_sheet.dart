@@ -75,6 +75,182 @@ String _traceDurationLabel(int milliseconds, AppStrings s) {
       : s.t('$minutes분', '${minutes}m');
 }
 
+/// Safe text coercion for loosely typed trace payloads.
+String _traceText(dynamic value) =>
+    value == null ? '' : value.toString().trim();
+
+/// Small single-line clip helper matching the web trace waterfall labels.
+String _traceClipText(String value, int maxChars) {
+  final clean = value.trim();
+  if (clean.length <= maxChars) return clean;
+  if (maxChars <= 1) return clean.substring(0, maxChars);
+  return '${clean.substring(0, maxChars - 1).trimRight()}…';
+}
+
+/// Normalizes trace span kind aliases to the same small vocabulary as the
+/// web dashboard (`llm`, `tool`, `wait`, `handoff`, `error`). Unknown but
+/// non-empty kinds are rendered as tool spans, mirroring the web normalizer.
+String _normalizeTraceKind(dynamic rawKind) {
+  final kind = _traceText(rawKind).toLowerCase();
+  if (kind == 'llm' ||
+      kind == 'model' ||
+      kind == 'ai' ||
+      kind == 'llm_call' ||
+      kind == 'model_call') {
+    return 'llm';
+  }
+  if (kind == 'tool' ||
+      kind == 'function' ||
+      kind == 'tool_call' ||
+      kind == 'action') {
+    return 'tool';
+  }
+  if (kind == 'wait' ||
+      kind == 'waiting' ||
+      kind == 'sleep' ||
+      kind == 'delay') {
+    return 'wait';
+  }
+  if (kind == 'handoff' ||
+      kind == 'transfer' ||
+      kind == 'delegate' ||
+      kind == 'hand_over') {
+    return 'handoff';
+  }
+  if (kind == 'error' ||
+      kind == 'fail' ||
+      kind == 'failed' ||
+      kind == 'retry') {
+    return 'error';
+  }
+  return kind.isNotEmpty ? 'tool' : '';
+}
+
+String _traceKindLabel(String kind, AppStrings s) => switch (kind) {
+  'llm' => s.t('LLM 추론', 'LLM inference'),
+  'tool' => s.t('도구 실행', 'Tool run'),
+  'wait' => s.t('대기', 'Wait'),
+  'handoff' => s.t('인계', 'Handoff'),
+  'error' => s.t('실패', 'Failed'),
+  _ => s.t('단계', 'Step'),
+};
+
+const Map<String, List<String>> _traceToolPurposeLabels = {
+  'list_peers': ['봇·사용자 목록 확인', 'Check peers'],
+  'list_rooms': ['대화방 목록 확인', 'List rooms'],
+  'read_room_messages': ['대화 기록 읽기', 'Read room messages'],
+  'search_messages': ['메시지 검색', 'Search messages'],
+  'todo_write': ['작업 계획 정리', 'Organize work plan'],
+  'read_spill': ['이전 맥락 복원', 'Restore saved context'],
+  'fleet_health_audit': ['플릿 상태 점검', 'Check fleet health'],
+  'list_tasks': ['업무 목록 확인', 'List tasks'],
+  'list_bot_schedules': ['봇 예약 확인', 'List bot schedules'],
+  'upsert_bot_schedule': ['봇 예약 저장', 'Save bot schedule'],
+  'update_bot_schedule_status': ['예약 상태 갱신', 'Update schedule status'],
+  'delete_bot_schedule': ['봇 예약 삭제', 'Delete bot schedule'],
+  'list_shared_states': ['공유 진척 확인', 'List shared states'],
+  'record_shared_state': ['공유 진척 기록', 'Record shared state'],
+  'list_routines': ['루틴 목록 확인', 'List routines'],
+  'list_memories': ['기억·규칙 확인', 'List memories'],
+  'list_pending_approvals': ['승인 요청 확인', 'List pending approvals'],
+  'list_background_jobs': ['백그라운드 작업 확인', 'List background jobs'],
+  'start_background_job': ['백그라운드 작업 시작', 'Start background job'],
+  'message_background_job': ['백그라운드 작업에 지시', 'Message background job'],
+  'cancel_background_job': ['백그라운드 작업 중단', 'Cancel background job'],
+  'create_decision_card': ['결정 카드 작성', 'Create decision card'],
+  'ask_bot_status': ['봇 상태 질문', 'Ask bot status'],
+  'send_message_to_bot': ['봇에게 메시지 전달', 'Send message to bot'],
+  'broadcast_message': ['여러 봇에게 메시지 전달', 'Broadcast message'],
+  'create_and_assign_task': ['하위 업무 생성·배정', 'Create and assign task'],
+  'update_task': ['업무 내용 갱신', 'Update task'],
+  'reassign_task': ['업무 담당 재배정', 'Reassign task'],
+  'hide_task_room': ['업무방 숨기기', 'Hide task room'],
+  'hide_done_task_rooms': ['완료 업무방 정리', 'Hide completed task rooms'],
+  'update_peer': ['피어 정보 갱신', 'Update peer'],
+  'interrupt_peer': ['피어 작업 중단', 'Interrupt peer'],
+  'reconnect_bot': ['봇 재연결', 'Reconnect bot'],
+  'create_room': ['대화방 생성', 'Create room'],
+  'create_routine': ['루틴 생성', 'Create routine'],
+  'update_routine': ['루틴 수정', 'Update routine'],
+  'delete_routine': ['루틴 삭제', 'Delete routine'],
+  'run_routine_now': ['루틴 즉시 실행', 'Run routine now'],
+  'cancel_mission': ['미션 취소', 'Cancel mission'],
+  'list_missions': ['미션 목록 확인', 'List missions'],
+  'diagnose_stuck_task': ['막힌 업무 진단', 'Diagnose stuck task'],
+  'plan_mission': ['미션 계획 수립', 'Plan mission'],
+  'launch_mission': ['미션 실행 시작', 'Launch mission'],
+  'save_shared_memory': ['공유 기억 저장', 'Save shared memory'],
+  'ops_self_audit': ['운영 상태 자가 점검', 'Run operations self-audit'],
+  'upsert_dossier': ['봇 dossier 저장', 'Save dossier'],
+  'suppress_false_positive': ['오탐 억제', 'Suppress false positive'],
+  'update_hub_settings': ['허브 설정 변경', 'Update hub settings'],
+  'list_host_capabilities': ['호스트 기능 확인', 'List host capabilities'],
+  'register_host_agent': ['호스트 에이전트 등록', 'Register host agent'],
+  'add_host_cli_bot': ['CLI 봇 연결', 'Add CLI bot'],
+  'update_room': ['대화방 설정 수정', 'Update room'],
+  'delete_room': ['대화방 삭제', 'Delete room'],
+  'decide_approval': ['승인 요청 처리', 'Decide approval'],
+};
+
+bool _isRawTraceSpanId(String value) {
+  final clean = value.trim().toLowerCase();
+  return RegExp(r'^(?:s|span)[-_]?\d+$').hasMatch(clean);
+}
+
+/// Humanizes broker tool names using the web dashboard parity map. Machine
+/// IDs such as `s1` are deliberately never echoed back as user-facing labels.
+String _humanizeTraceToolPurpose(String name, String summary, AppStrings s) {
+  final rawName = name.trim();
+  final key = rawName
+      .toLowerCase()
+      .replaceAll(RegExp(r'[^a-z0-9]+'), '_')
+      .replaceAll(RegExp(r'^_+|_+$'), '');
+  final known = _traceToolPurposeLabels[key];
+  if (known != null) return s.t(known[0], known[1]);
+  final words = key.split('_').where((part) => part.isNotEmpty).join(' ');
+  if (words.isNotEmpty && !_isRawTraceSpanId(rawName)) {
+    return s.t('도구 실행: ', 'Run tool: ') + words;
+  }
+  if (rawName.isNotEmpty && key.isEmpty && !_isRawTraceSpanId(rawName)) {
+    return rawName;
+  }
+  final hint = _traceClipText(summary, 44);
+  return hint.isNotEmpty ? hint : _traceKindLabel('tool', s);
+}
+
+String _traceFirstText(Map<String, dynamic> step, List<String> keys) {
+  for (final key in keys) {
+    final value = _traceText(step[key]);
+    if (value.isNotEmpty) return value;
+  }
+  return '';
+}
+
+/// Resolves the user-facing trace step/span headline with web parity:
+/// purpose/subtask first, then `label`/`name`/`title`, then summary, and
+/// finally the kind label. Span IDs (`s1`, `span-2`, …) are never labels.
+String _traceStepDisplayLabel(Map<String, dynamic> step, AppStrings s) {
+  final purpose = _traceText(step['purpose']);
+  final subtask = _traceText(step['subtask_title'] ?? step['subtaskTitle']);
+  if (purpose.isNotEmpty && subtask.isNotEmpty && purpose != subtask) {
+    return purpose.contains(subtask) ? purpose : '$purpose · $subtask';
+  }
+  if (purpose.isNotEmpty) return purpose;
+  if (subtask.isNotEmpty) return subtask;
+
+  final kind = _normalizeTraceKind(step['kind'] ?? step['type']);
+  final resolvedName = _traceFirstText(step, const ['label', 'name', 'title']);
+  final summary = _traceText(step['summary']);
+  if (kind == 'tool') {
+    return _humanizeTraceToolPurpose(resolvedName, summary, s);
+  }
+  if (resolvedName.isNotEmpty && !_isRawTraceSpanId(resolvedName)) {
+    return resolvedName;
+  }
+  if (summary.isNotEmpty) return _traceClipText(summary, 52);
+  return _traceKindLabel(kind, s);
+}
+
 /// Short clock label (`14:05` today, `12.24` otherwise) for step/work rows.
 String _inspectorClockLabel(String iso) {
   final parsed = DateTime.tryParse(iso)?.toLocal();
@@ -855,7 +1031,7 @@ class _BotInspectorSheetState extends State<_BotInspectorSheet> {
                   Icon(
                     Icons.timeline_rounded,
                     size: 12,
-                    color: isDark ? AppColors.docBlue : const Color(0xFF1D4ED8),
+                    color: isDark ? AppColors.teal : AppColors.lightTeal,
                   ),
                 ],
               ],
@@ -1616,7 +1792,7 @@ class _TraceWaterfallSheetState extends State<_TraceWaterfallSheet> {
                   Icon(
                     Icons.timeline_rounded,
                     size: 19,
-                    color: isDark ? AppColors.docBlue : const Color(0xFF1D4ED8),
+                    color: isDark ? AppColors.teal : AppColors.lightTeal,
                   ),
                   const SizedBox(width: 8),
                   Expanded(
@@ -1788,7 +1964,7 @@ class _TraceWaterfallSheetState extends State<_TraceWaterfallSheet> {
     int maxSpanMs,
     bool isSlowest,
   ) {
-    final name = (span['name'] ?? span['id'] ?? '').toString();
+    final name = _traceStepDisplayLabel(span, s);
     final durationMs = _traceNum(span, ['duration_ms', 'duration']);
     final startMs = _traceNum(span, ['start_ms', 'start']);
     final detail = (span['detail'] ?? span['summary'] ?? '')
@@ -1797,7 +1973,7 @@ class _TraceWaterfallSheetState extends State<_TraceWaterfallSheet> {
     final expanded = _expandedSpans.contains(index);
     final barColor = isSlowest
         ? (isDark ? AppColors.amber : AppColors.amberLightText)
-        : (isDark ? AppColors.docBlue : const Color(0xFF1D4ED8));
+        : (isDark ? AppColors.teal : AppColors.lightTeal);
     final fraction = maxSpanMs > 0
         ? (durationMs / maxSpanMs).clamp(0.02, 1.0)
         : 0.0;
