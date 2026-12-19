@@ -1681,12 +1681,12 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "update_task",
-            "통합 업무 원장의 업무 제목·상태·우선순위·마감·최신 진행 내용·담당자를 수정합니다. 봇 완료 보고는 review로 두고 대표님 확인 후 done으로 확정합니다.",
+            "통합 업무 원장의 업무 제목·상태·우선순위·마감·최신 진행 내용·담당자를 수정합니다. 완료(done) 확정은 업무 생성 주체에 따라 2단계로 적용합니다. 자동 생성 업무·주제방(auto_created=true)은 담당 봇이 원장 대조로 완료를 보고하면 곧바로 done으로 확정할 수 있고, 사용자가 직접 만든 업무·주제방(auto_created=false)은 봇 완료 보고를 review로 두고 대표님 확인 후 done으로 확정합니다.",
             schema_object(
                 json!({
                     "task_id": int_schema("업무 ID"),
                     "title": opt_str_schema("새 업무 제목"),
-                    "status": opt_str_schema("queued, in_progress, review(완료 보고·확인 대기), done(대표님 확인 후 최종 완료), cancelled 중 하나"),
+                    "status": opt_str_schema("queued, in_progress, review(사용자 생성 업무의 완료 보고·확인 대기), done(자동 생성 업무는 원장 대조 완료 즉시 확정, 사용자 생성 업무는 대표님 확인 후 최종 완료), cancelled 중 하나"),
                     "priority": opt_str_schema("low, normal, high, urgent 중 하나"),
                     "due_at": opt_str_schema("새 마감 시각. 빈 문자열은 마감 해제"),
                     "latest_update": opt_str_schema("최신 진행 메모"),

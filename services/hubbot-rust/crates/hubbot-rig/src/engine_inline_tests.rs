@@ -3663,8 +3663,34 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
         "{}",
         job_input.prompt
     );
+    // Issue #212 two-tier completion policy: auto-created tasks/topic rooms
+    // may be finalized `done` directly once the ledger verifies completion,
+    // while user-created ones must wait in `review` for CEO confirmation.
     assert!(
-        job_input.prompt.contains("곧바로 done으로 확정하지 마세요"),
+        job_input
+            .prompt
+            .contains("업무의 생성 주체(auto_created)에 따라 완료 확정을 2단계로 적용"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        job_input
+            .prompt
+            .contains("자동 생성 업무·주제방(auto_created=true)은 원장(tasks SSOT)·타임라인과 대조해 완료가 사실로 확인되면"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        job_input
+            .prompt
+            .contains("update_task(task_id, status=\"done\", latest_update=...)"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        job_input.prompt.contains(
+            "사용자가 직접 만든 업무·주제방(auto_created=false)은 곧바로 done으로 확정하지 마세요"
+        ),
         "{}",
         job_input.prompt
     );
@@ -3672,6 +3698,13 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
         job_input
             .prompt
             .contains("update_task(task_id, status=\"review\", latest_update=...)"),
+        "{}",
+        job_input.prompt
+    );
+    assert!(
+        job_input.prompt.contains(
+            "사용자 생성 업무는 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만"
+        ),
         "{}",
         job_input.prompt
     );
@@ -10767,6 +10800,230 @@ async fn recent_outreach_dedup_suppresses_alias_and_complaint_and_never_blocks_c
             .count(),
         3
     );
+}
+
+/// Number of live outreach-dedup entries one sender currently holds.
+fn outreach_dedup_entries_for(engine: &HubBotEngine, sender_id: &str) -> usize {
+    lock_mutex(&engine.recent_executed_outreach)
+        .get(sender_id.trim())
+        .map(|entries| entries.len())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn bot_reply_clears_outreach_dedup_allowing_followup_without_explicit_send_keyword() {
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let llm_calls = Arc::clone(&llm_calls);
+        MockHttpServer::start(move |_| {
+            let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                // Turn 1: status inquiry to the bot (addressed via alias 봇1).
+                0 => (
+                    200,
+                    openai_response_tool(&[(
+                        "ask_bot_status",
+                        json!({"bot_id": "봇1", "topic": "릴리스", "question": "현재 진행 상황을 알려주세요"}),
+                    )]),
+                ),
+                1 => (200, openai_response_text("상태 확인 요청을 보냈습니다.")),
+                // Turn 2: CEO picks "대안1" — no 보내/전해 keyword — and the
+                // LLM drafts a brand-new SendMessageToBot directive.
+                2 => (
+                    200,
+                    openai_response_tool(&[(
+                        "send_message_to_bot",
+                        json!({"bot_id": "봇1", "text": "대안1로 진행해주세요. 완료 후 알려주세요."}),
+                    )]),
+                ),
+                _ => (200, openai_response_text("대안1 지시를 전달했습니다.")),
+            }
+        })
+        .await
+    };
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {"confirm_before_action": true},
+                    "peers": [
+                        {"id": "human", "role": "human", "status": "online"},
+                        {"id": "bot-1", "alias": "봇1", "kind": "agent", "status": "online"}
+                    ],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.path == "/api/messages" {
+            (200, json!({"ok": true, "message_id": 901}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    // Keep the bot-report coalescing window far away so no digestion job can
+    // add LLM calls during the observation window.
+    let engine = engine.with_report_coalesce_ms(60_000);
+    let mut cfg = test_config(&llm.url("/v1"));
+    cfg.confirm_before_action = true;
+    let message_posts = |broker: &MockHttpServer| {
+        broker
+            .requests()
+            .iter()
+            .filter(|req| req.path == "/api/messages")
+            .count()
+    };
+
+    // Turn 1: the status inquiry executes and arms the dedup window for the
+    // canonical target (alias 봇1 -> bot-1).
+    let first = engine
+        .handle_turn(turn_request("봇1 상태 확인해줘", cfg.clone()))
+        .await;
+    assert!(first.ok && !first.staged, "{first:?}");
+    assert_eq!(message_posts(&broker), 1);
+    assert_eq!(outreach_dedup_entries_for(&engine, "human"), 1);
+
+    // The bot replies via handle_bot_report: the outreach loop is closed, so
+    // the dedup entry for the canonical target must be cleared (Issue #212).
+    engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "bot-1".to_owned(),
+            bot_name: "봇1".to_owned(),
+            text: "대안 검토 중입니다. 현재 60% 완료했습니다.".to_owned(),
+            report_message_id: Some(901),
+            room_id: Some("direct:bot-1".to_owned()),
+            origin_room_id: None,
+            config: None,
+        })
+        .await;
+    assert_eq!(
+        outreach_dedup_entries_for(&engine, "human"),
+        0,
+        "a bot reply must clear the outreach dedup window for that canonical target"
+    );
+
+    // Turn 2: the CEO sends "대안1" with no explicit 보내/전해 keyword. The
+    // brand-new SendMessageToBot directive must NOT be suppressed — it stages.
+    let followup = engine.handle_turn(turn_request("대안1", cfg.clone())).await;
+    assert!(
+        followup.staged,
+        "a new follow-up after the bot replied must never be suppressed as already sent: {followup:?}"
+    );
+
+    // Turn 3: confirm and actually deliver the follow-up directive.
+    let confirmed = engine.handle_turn(turn_request("확인", cfg.clone())).await;
+    assert!(confirmed.ok && !confirmed.staged, "{confirmed:?}");
+    assert_eq!(message_posts(&broker), 2);
+}
+
+#[tokio::test]
+async fn prior_status_inquiry_does_not_block_different_send_message_to_bot() {
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let llm_calls = Arc::clone(&llm_calls);
+        MockHttpServer::start(move |_| {
+            let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                // Turn 1: status inquiry executes and arms the dedup window.
+                0 => (
+                    200,
+                    openai_response_tool(&[(
+                        "ask_bot_status",
+                        json!({"bot_id": "bot-1", "topic": "릴리스", "question": "현재 진행 상황을 알려주세요"}),
+                    )]),
+                ),
+                1 => (200, openai_response_text("상태 확인 요청을 보냈습니다.")),
+                // Turn 2 (still no reply): repeat ask_bot_status -> suppressed.
+                2 => (
+                    200,
+                    openai_response_tool(&[(
+                        "ask_bot_status",
+                        json!({"bot_id": "bot-1", "topic": "릴리스", "question": "업데이트된 진행 상황을 알려주세요"}),
+                    )]),
+                ),
+                3 => (200, openai_response_text("방금 보낸 요청의 회신을 기다리는 중입니다.")),
+                // Turn 3: a SendMessageToBot with DIFFERENT content must not
+                // be blocked by the prior unreplied ask_bot_status.
+                4 => (
+                    200,
+                    openai_response_tool(&[(
+                        "send_message_to_bot",
+                        json!({"bot_id": "bot-1", "text": "CEO 지시입니다. 대안1로 진행하세요."}),
+                    )]),
+                ),
+                _ => (200, openai_response_text("대안1 지시를 전달했습니다.")),
+            }
+        })
+        .await
+    };
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {"confirm_before_action": true},
+                    "peers": [
+                        {"id": "human", "role": "human", "status": "online"},
+                        {"id": "bot-1", "alias": "봇1", "kind": "agent", "status": "online"}
+                    ],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.path == "/api/messages" {
+            (200, json!({"ok": true, "message_id": 910}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let mut cfg = test_config(&llm.url("/v1"));
+    cfg.confirm_before_action = true;
+    let message_posts = |broker: &MockHttpServer| {
+        broker
+            .requests()
+            .iter()
+            .filter(|req| req.path == "/api/messages")
+            .count()
+    };
+
+    // Turn 1: the status inquiry executes.
+    let first = engine
+        .handle_turn(turn_request("봇1 상태 확인해줘", cfg.clone()))
+        .await;
+    assert!(first.ok && !first.staged, "{first:?}");
+    assert_eq!(message_posts(&broker), 1);
+
+    // Turn 2 — even before any reply: a repeat ask_bot_status is still
+    // suppressed within the cooldown.
+    let repeat = engine
+        .handle_turn(turn_request("봇1 상태 추가로 확인해줘", cfg.clone()))
+        .await;
+    assert!(repeat.ok && !repeat.staged, "{repeat:?}");
+    assert_eq!(
+        message_posts(&broker),
+        1,
+        "repeat ask_bot_status within cooldown must stay suppressed"
+    );
+    assert!(
+        llm.requests()
+            .iter()
+            .any(|request| request.body.contains("already_sent_recently")
+                && request.body.contains("previous_preview")),
+        "the model must receive already_sent_recently feedback echoing the previous preview for the repeat status inquiry"
+    );
+
+    // Turn 3: a SendMessageToBot with different content is NOT blocked by the
+    // prior ask_bot_status — it stages for confirmation.
+    let directive = engine.handle_turn(turn_request("대안1", cfg.clone())).await;
+    assert!(
+        directive.staged,
+        "a prior ask_bot_status must never block a different SendMessageToBot: {directive:?}"
+    );
+    let confirmed = engine.handle_turn(turn_request("확인", cfg.clone())).await;
+    assert!(confirmed.ok && !confirmed.staged, "{confirmed:?}");
+    assert_eq!(message_posts(&broker), 2);
 }
 
 #[tokio::test]
