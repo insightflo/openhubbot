@@ -60,7 +60,7 @@ const (
 	herdrDirectReplyCheckLimit = 10
 	// herdrDirectReplyCheckTimeout bounds the whole fallback-guard room lookup
 	// so a slow or remote hub can never add meaningful turn latency.
-	herdrDirectReplyCheckTimeout = 200 * time.Millisecond
+	herdrDirectReplyCheckTimeout = 3 * time.Second
 
 	herdrMaxAgentFieldLength = 128
 	herdrMaxHostAgentSpecs   = 200
