@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -24,11 +25,21 @@ import 'package:peers_bridge_mobile/theme/app_theme.dart';
 /// ledger snapshot; setting [inspectorStatus] to 404 simulates an older hub
 /// so the fail-soft cached path is exercised too.
 class _InspectorTraceFakeHub {
-  _InspectorTraceFakeHub({this.inspectorStatus = 200});
+  _InspectorTraceFakeHub({
+    this.inspectorStatus = 200,
+    this.legacyLedger = false,
+  });
 
   /// HTTP status the fake answers for `/api/peers/muse/inspector`.
   /// 404 simulates an older hub without the inspector endpoint.
   final int inspectorStatus;
+
+  /// When true, `shared_states` use the legacy demo schema (`key`, `value`,
+  /// `room_id`, `updated_by`, `updated_at`). Defaults to the live broker
+  /// schema (`topic_key`, `topic`, `status`, `summary`, `next_action`,
+  /// `needs_ceo_decision`, `bot_alias`, `schedule_id`, `task_id`,
+  /// `created_at`, `updated_at`) so both ledger formats stay covered.
+  final bool legacyLedger;
 
   final List<StreamController<List<int>>> _sse = [];
   final List<String> inspectorRequestPaths = [];
@@ -235,24 +246,73 @@ class _InspectorTraceFakeHub {
         'summary': '전체 공개로 발행할지 승인이 필요합니다.',
         'status': 'pending',
         'options': const ['전체 공개', '팀 공개'],
+        'created_at': '2026-12-24T00:45:00Z',
       },
     ],
-    'shared_states': <Map<String, dynamic>>[
-      {
-        'key': 'release_mode',
-        'value': '카나리 (10%)',
-        'room_id': 'grp:launch',
-        'updated_by': 'muse',
-        'updated_at': '2026-12-24T00:40:00Z',
-      },
-      {
-        'key': 'pending_decision',
-        'value': '스토어 스크린샷 = 다크 테마',
-        'room_id': 'direct:muse',
-        'updated_by': 'me1',
-        'updated_at': '2026-12-24T00:50:00Z',
-      },
-    ],
+    'shared_states': legacyLedger
+        ? <Map<String, dynamic>>[
+            {
+              'key': 'release_mode',
+              'value': '카나리 (10%)',
+              'room_id': 'grp:launch',
+              'updated_by': 'muse',
+              'updated_at': '2026-12-24T00:40:00Z',
+            },
+            {
+              'key': 'pending_decision',
+              'value': '스토어 스크린샷 = 다크 테마',
+              'room_id': 'direct:muse',
+              'updated_by': 'me1',
+              'updated_at': '2026-12-24T00:50:00Z',
+            },
+          ]
+        : <Map<String, dynamic>>[
+            {
+              'id': 11,
+              'topic_key': 'release_mode',
+              'topic': '릴리스 공개 모드',
+              'bot_id': 'muse',
+              'bot_alias': 'Muse',
+              'status': 'in_progress',
+              'summary': '카나리 10% 트래픽으로 v0.9.4 배포가 진행 중입니다.',
+              'next_action': '2시간 뒤 지표를 확인해 50%로 확대합니다.',
+              'needs_ceo_decision': false,
+              'schedule_id': null,
+              'task_id': 301,
+              'created_at': '2026-12-24T00:30:00Z',
+              'updated_at': '2026-12-24T00:40:00Z',
+            },
+            {
+              'id': 12,
+              'topic_key': 'store_screenshots',
+              'topic': '스토어 스크린샷 테마',
+              'bot_id': 'muse',
+              'bot_alias': 'Muse',
+              'status': 'needs_decision',
+              'summary': '다크 테마 기준 스크린샷 5장을 준비했습니다.',
+              'next_action': '라이트 테마 세트 추가 촬영 여부를 결정해야 합니다.',
+              'needs_ceo_decision': true,
+              'schedule_id': null,
+              'task_id': null,
+              'created_at': '2026-12-24T00:50:00Z',
+              'updated_at': '2026-12-24T00:55:00Z',
+            },
+            {
+              'id': 13,
+              'topic_key': 'weekly_report_draft',
+              'topic': '주간 보고 초안',
+              'bot_id': 'muse',
+              'bot_alias': 'Muse',
+              'status': 'done',
+              'summary': '12월 4주차 주간 보고 초안을 완성했습니다.',
+              'next_action': '',
+              'needs_ceo_decision': 0,
+              'schedule_id': 22,
+              'task_id': null,
+              'created_at': '2026-12-23T09:00:00Z',
+              'updated_at': '2026-12-23T18:00:00Z',
+            },
+          ],
   };
 
   http.StreamedResponse _jsonResp(Object data, [int status = 200]) {
@@ -471,6 +531,30 @@ Future<void> _scrollSheetUntilVisible(
     maxScrolls: 30,
   );
   await tester.pumpAndSettle();
+}
+
+/// In-memory clipboard backing for widget tests: flutter_test has no real
+/// platform clipboard, so `Clipboard.setData`/`getData` round-trip through
+/// a mock `flutter/platform` method-call handler.
+String? _mockClipboardText;
+
+void _installMockClipboard(WidgetTester tester) {
+  _mockClipboardText = null;
+  tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+    SystemChannels.platform,
+    (MethodCall call) async {
+      switch (call.method) {
+        case 'Clipboard.setData':
+          _mockClipboardText = (call.arguments as Map?)?['text'] as String?;
+          return null;
+        case 'Clipboard.getData':
+          return _mockClipboardText == null
+              ? null
+              : <String, String>{'text': _mockClipboardText!};
+      }
+      return null;
+    },
+  );
 }
 
 void main() {
@@ -693,13 +777,13 @@ void main() {
     );
 
     testWidgets(
-      '승인 tab lists pending approvals and 원장 tab lists shared states (KO)',
+      '승인 tab lists pending approvals and 원장 tab lists legacy-demo shared states (KO)',
       (tester) async {
         tester.view.physicalSize = const Size(412, 915);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        final fake = _InspectorTraceFakeHub();
+        final fake = _InspectorTraceFakeHub(legacyLedger: true);
         final controller = await _createController(fake);
         addTearDown(controller.dispose);
         addTearDown(fake.dispose);
@@ -717,19 +801,372 @@ void main() {
           find.byKey(const ValueKey('chat-inspector-approval-901')),
           findsOneWidget,
         );
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('chat-inspector-approval-901')))
+              .height,
+          greaterThanOrEqualTo(48.0),
+          reason: 'approval cards must stay >=48dp tap targets',
+        );
         expect(find.text('릴리스 노트 공개 범위'), findsOneWidget);
+        expect(find.text('승인 대기'), findsOneWidget,
+            reason: 'raw pending status must render humanized');
+        expect(find.textContaining('Muse'), findsWidgets,
+            reason: 'requester line must render');
         expect(find.textContaining('승인 요청'), findsNothing,
             reason: 'non-empty approvals tab must not render the empty state');
 
-        // Ledger tab (shared states).
+        // Ledger tab (legacy demo schema: key/value/updated_by/updated_at).
         await tester.tap(find.byKey(const ValueKey('chat-inspector-tab-ledger')));
         await tester.pumpAndSettle();
         expect(find.byKey(const ValueKey('chat-inspector-state-0')), findsOneWidget);
         expect(find.byKey(const ValueKey('chat-inspector-state-1')), findsOneWidget);
         expect(find.text('release_mode'), findsOneWidget);
+        expect(find.text('pending_decision'), findsOneWidget);
         expect(find.text('카나리 (10%)'), findsOneWidget);
+        expect(find.text('스토어 스크린샷 = 다크 테마'), findsOneWidget);
+        expect(find.textContaining('갱신:'), findsWidgets);
+        // Legacy rows carry no status flag: no status/CEO pills render.
+        expect(
+          find.byKey(const ValueKey('chat-inspector-state-status-0')),
+          findsNothing,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-inspector-state-ceo-0')),
+          findsNothing,
+        );
+        expect(find.textContaining('공유 상태가 없습니다'), findsNothing,
+            reason: 'legacy rows must render populated cards, never blank');
+
+        await tester.tap(find.byKey(const ValueKey('chat-inspector-close-btn')));
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      '원장 tab renders the LIVE hub shared_states schema (topic/status/summary/next_action, never blank) at 360dp',
+      (tester) async {
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        final trap = _OverflowTrap()..install();
+        addTearDown(trap.restore);
+
+        final fake = _InspectorTraceFakeHub();
+        final controller = await _createController(fake);
+        addTearDown(controller.dispose);
+        addTearDown(fake.dispose);
+
+        await _pumpRoom(tester, controller: controller, theme: buildLightTheme());
+        await tester.tap(
+          find.byKey(const ValueKey('chat-appbar-bot-inspector-trigger')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('chat-inspector-tab-ledger')));
+        await tester.pumpAndSettle();
+
+        // Live-schema cards: title=topic, topic_key chip subtitle, status
+        // pill, summary body and next_action line all render (never blank).
+        expect(find.byKey(const ValueKey('chat-inspector-state-0')), findsOneWidget);
+        expect(find.text('릴리스 공개 모드'), findsOneWidget,
+            reason: 'topic must be the card title');
+        expect(find.text('release_mode'), findsOneWidget,
+            reason: 'topic_key must render as a subtle chip subtitle');
+        expect(
+          find.byKey(const ValueKey('chat-inspector-state-status-0')),
+          findsOneWidget,
+        );
+        expect(find.text('진행 중'), findsOneWidget,
+            reason: 'status badge must render for in_progress');
+        expect(find.textContaining('카나리 10% 트래픽'), findsOneWidget,
+            reason: 'summary must render as the card body');
+        expect(
+          find.textContaining('다음: 2시간 뒤 지표를 확인해 50%로 확대'),
+          findsOneWidget,
+          reason: 'next_action must render as a 다음: line',
+        );
         expect(find.textContaining('갱신:'), findsWidgets);
 
+        // needs_ceo_decision row: status pill + 확인 필요 CEO badge.
+        expect(find.byKey(const ValueKey('chat-inspector-state-1')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chat-inspector-state-status-1')),
+          findsOneWidget,
+        );
+        expect(find.text('결정 필요'), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chat-inspector-state-ceo-1')),
+          findsOneWidget,
+        );
+        expect(find.text('확인 필요'), findsOneWidget);
+
+        // Empty state must never render when rows exist; tap target >=48dp.
+        expect(find.textContaining('공유 상태가 없습니다'), findsNothing);
+        expect(
+          tester
+              .getSize(find.byKey(const ValueKey('chat-inspector-state-0')))
+              .height,
+          greaterThanOrEqualTo(48.0),
+        );
+
+        // The done row (schedule-linked) scrolls into view at 360dp with
+        // zero overflow noise.
+        final sheet = find.byKey(const ValueKey('chat-bot-inspector-sheet'));
+        await _scrollSheetUntilVisible(
+          tester,
+          sheet,
+          find.byKey(const ValueKey('chat-inspector-state-2')),
+        );
+        expect(find.byKey(const ValueKey('chat-inspector-state-2')), findsOneWidget);
+        expect(find.text('완료'), findsOneWidget);
+        expect(find.text('주간 보고 초안'), findsOneWidget);
+        expect(trap.errors, isEmpty);
+
+        await tester.tap(find.byKey(const ValueKey('chat-inspector-close-btn')));
+        await tester.pumpAndSettle();
+      },
+    );
+
+    testWidgets(
+      'tapping a 승인 card opens the full untruncated detail sheet with copy',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        final trap = _OverflowTrap()..install();
+        addTearDown(trap.restore);
+        _installMockClipboard(tester);
+
+        final fake = _InspectorTraceFakeHub();
+        final controller = await _createController(fake);
+        addTearDown(controller.dispose);
+        addTearDown(fake.dispose);
+
+        await _pumpRoom(tester, controller: controller, theme: buildLightTheme());
+        await tester.tap(
+          find.byKey(const ValueKey('chat-appbar-bot-inspector-trigger')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('chat-inspector-tab-approvals')));
+        await tester.pumpAndSettle();
+        final card = find.byKey(const ValueKey('chat-inspector-approval-901'));
+        expect(card, findsOneWidget);
+        await tester.tap(card);
+        await tester.pumpAndSettle();
+
+        final detail = find.byKey(const ValueKey('chat-record-detail-sheet'));
+        expect(detail, findsOneWidget);
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.byKey(const ValueKey('chat-record-detail-title')),
+          ),
+          findsOneWidget,
+        );
+        // Full untruncated title + status pill + requester + body.
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.text('릴리스 노트 공개 범위'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.byKey(const ValueKey('chat-record-detail-pill-0')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: detail, matching: find.text('승인 대기')),
+          findsOneWidget,
+        );
+        // Fields: 0=요청자, 1=내용(full summary), 2=요청 시각.
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.byKey(const ValueKey('chat-record-detail-field-0')),
+          ),
+          findsOneWidget,
+        );
+        final summaryField = find.descendant(
+          of: find.byKey(const ValueKey('chat-record-detail-field-1')),
+          matching: find.text('전체 공개로 발행할지 승인이 필요합니다.'),
+        );
+        expect(
+          summaryField,
+          findsOneWidget,
+          reason: 'full summary must render untruncated as SelectableText',
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('chat-record-detail-field-2')),
+            matching: find.textContaining('2026-12-24T00:45:00Z'),
+          ),
+          findsOneWidget,
+          reason: 'created_at must render as a full timestamp',
+        );
+        expect(trap.errors, isEmpty);
+
+        // 전체 복사 copies the full record (title + every field).
+        await tester.tap(find.byKey(const ValueKey('chat-record-detail-copy-btn')));
+        await tester.pump();
+        expect(find.text('복사됨'), findsOneWidget);
+        final clip = await Clipboard.getData(Clipboard.kTextPlain);
+        expect(clip?.text, isNotNull);
+        expect(clip!.text!, contains('릴리스 노트 공개 범위'));
+        expect(clip.text!, contains('전체 공개로 발행할지 승인이 필요합니다.'));
+        expect(clip.text!, contains('Muse (muse)'));
+
+        await tester.tap(find.byKey(const ValueKey('chat-record-detail-close-btn')));
+        await tester.pumpAndSettle();
+        expect(detail, findsNothing);
+        expect(trap.errors, isEmpty);
+      },
+    );
+
+    testWidgets(
+      'tapping a 원장 card opens the full untruncated detail sheet with copy',
+      (tester) async {
+        tester.view.physicalSize = const Size(412, 915);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.reset);
+        final trap = _OverflowTrap()..install();
+        addTearDown(trap.restore);
+        _installMockClipboard(tester);
+
+        final fake = _InspectorTraceFakeHub();
+        final controller = await _createController(fake);
+        addTearDown(controller.dispose);
+        addTearDown(fake.dispose);
+
+        await _pumpRoom(tester, controller: controller, theme: buildLightTheme());
+        await tester.tap(
+          find.byKey(const ValueKey('chat-appbar-bot-inspector-trigger')),
+        );
+        await tester.pumpAndSettle();
+
+        await tester.tap(find.byKey(const ValueKey('chat-inspector-tab-ledger')));
+        await tester.pumpAndSettle();
+        final card = find.byKey(const ValueKey('chat-inspector-state-0'));
+        expect(card, findsOneWidget);
+        await tester.tap(card);
+        await tester.pumpAndSettle();
+
+        final detail = find.byKey(const ValueKey('chat-record-detail-sheet'));
+        expect(detail, findsOneWidget);
+        // Full untruncated topic title + topic_key subtitle + status pill.
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.text('릴리스 공개 모드'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.text('release_mode'),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: detail,
+            matching: find.byKey(const ValueKey('chat-record-detail-pill-0')),
+          ),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(of: detail, matching: find.text('진행 중')),
+          findsOneWidget,
+        );
+
+        // Fields: 0=요약, 1=다음 조치, 2=담당 봇, 3=연결 업무, 4=생성 시각,
+        // 5=갱신 시각 (topic_key lives in the header subtitle). Full text,
+        // never truncated.
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('chat-record-detail-field-0')),
+            matching: find.text('카나리 10% 트래픽으로 v0.9.4 배포가 진행 중입니다.'),
+          ),
+          findsOneWidget,
+          reason: 'full summary must render untruncated',
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('chat-record-detail-field-1')),
+            matching: find.text('2시간 뒤 지표를 확인해 50%로 확대합니다.'),
+          ),
+          findsOneWidget,
+          reason: 'full next_action must render untruncated',
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('chat-record-detail-field-2')),
+            matching: find.text('Muse'),
+          ),
+          findsOneWidget,
+          reason: 'bot_alias must render',
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('chat-record-detail-field-3')),
+            matching: find.text('301'),
+          ),
+          findsOneWidget,
+          reason: 'task_id must render',
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('chat-record-detail-field-5')),
+            matching: find.textContaining('2026-12-24T00:40:00Z'),
+          ),
+          findsOneWidget,
+          reason: 'updated_at must render as a full timestamp',
+        );
+        expect(trap.errors, isEmpty);
+
+        // 전체 복사 copies the full record including summary + next_action.
+        await tester.tap(find.byKey(const ValueKey('chat-record-detail-copy-btn')));
+        await tester.pump();
+        expect(find.text('복사됨'), findsOneWidget);
+        final clip = await Clipboard.getData(Clipboard.kTextPlain);
+        expect(clip?.text, isNotNull);
+        expect(clip!.text!, contains('릴리스 공개 모드'));
+        expect(clip.text!, contains('카나리 10% 트래픽으로 v0.9.4 배포가 진행 중입니다.'));
+        expect(clip.text!, contains('2시간 뒤 지표를 확인해 50%로 확대합니다.'));
+
+        await tester.tap(find.byKey(const ValueKey('chat-record-detail-close-btn')));
+        await tester.pumpAndSettle();
+        expect(detail, findsNothing);
+
+        // needs_ceo_decision row: detail shows both pills (결정 필요 + 확인 필요).
+        await tester.tap(find.byKey(const ValueKey('chat-inspector-state-1')));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const ValueKey('chat-record-detail-sheet')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chat-record-detail-pill-0')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-record-detail-pill-1')),
+          findsOneWidget,
+        );
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('chat-record-detail-sheet')),
+            matching: find.text('확인 필요'),
+          ),
+          findsOneWidget,
+        );
+        expect(trap.errors, isEmpty);
+
+        await tester.tap(find.byKey(const ValueKey('chat-record-detail-close-btn')));
+        await tester.pumpAndSettle();
         await tester.tap(find.byKey(const ValueKey('chat-inspector-close-btn')));
         await tester.pumpAndSettle();
       },
