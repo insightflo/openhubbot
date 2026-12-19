@@ -158,6 +158,19 @@ class FingerprintTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             auto_issue.fingerprint("bad kind!", "x")
 
+    def test_redacts_secrets_inside_marker_slug(self):
+        marker = auto_issue.fingerprint("runtime-error", "hubbot-defect",
+                                        "leak api_key=hunter2secret and sk-abcdefghijklmnop123456")
+        for secret in ("hunter2secret", "sk-abcdefghijklmnop123456"):
+            self.assertNotIn(secret, marker)
+        self.assertIn("redacted", marker)
+        self.assertRegex(marker, FINGERPRINT_FORMAT_RE)
+        # redaction happens before slugging, so the redacted marker is stable
+        self.assertEqual(
+            marker,
+            auto_issue.fingerprint("runtime-error", "hubbot-defect",
+                                   "leak api_key=hunter2secret and sk-abcdefghijklmnop123456"))
+
 
 # ---------------------------------------------------------------------------
 # CI failure filing: dedup + creation
@@ -317,6 +330,130 @@ class RuntimeErrorFilingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             auto_issue.file_runtime_error(repo="not a repo", source="s", summary="x",
                                           runner=gh)
+
+    def test_hubbot_defect_source_adds_hubbot_defect_label(self):
+        gh = FakeGh(issues=[])
+        result = auto_issue.file_runtime_error(
+            repo="acme/peers", source="hubbot-defect", summary="ledger row 12 failed",
+            detail="api_key=hunter2secret", runner=gh)
+        self.assertEqual(result["action"], "created")
+        labels = set(labels_of_call(gh.args_of("issue", "create")[0]))
+        self.assertEqual(labels, {"bug", "auto-reported", "runtime-error", "hubbot-defect"})
+        # the dedicated label is ensured to exist before creation
+        label_creates = gh.args_of("label", "create")
+        self.assertTrue(any("hubbot-defect" in args for args in label_creates))
+        body = gh.stdin_of("issue", "create")[0]
+        self.assertNotIn("hunter2secret", body)
+        self.assertIn("api_key=***REDACTED***", body)
+
+    def test_hubbot_defect_label_only_for_hubbot_defect_source(self):
+        gh = FakeGh(issues=[])
+        auto_issue.file_runtime_error(repo="acme/peers", source="broker",
+                                     summary="turn loop died", runner=gh)
+        labels = set(labels_of_call(gh.args_of("issue", "create")[0]))
+        self.assertNotIn("hubbot-defect", labels)
+        # case-insensitive match still tags the channel
+        gh2 = FakeGh(issues=[])
+        auto_issue.file_runtime_error(repo="acme/peers", source="HubBot-Defect",
+                                     summary="turn loop died", runner=gh2)
+        self.assertIn("hubbot-defect",
+                      set(labels_of_call(gh2.args_of("issue", "create")[0])))
+
+
+# ---------------------------------------------------------------------------
+# sync-hub-defects CLI: pending hub ledger rows → GitHub issues → PATCH filed
+# ---------------------------------------------------------------------------
+
+class FakeHubTransport:
+    """In-process hub double for sync-hub-defects (records GET/PATCH calls)."""
+
+    def __init__(self, defects, list_status=200):
+        self.defects = defects
+        self.list_status = list_status
+        self.calls = []
+
+    def __call__(self, method, url, token, payload=None):
+        self.calls.append((method, url, token, payload))
+        if method == "GET":
+            if self.list_status != 200:
+                return self.list_status, {"ok": False, "error": "boom"}
+            return 200, {"ok": True, "defects": self.defects}
+        return 200, {"ok": True, "defect": {"id": 1, "status": "filed"}}
+
+
+def _hub_defect_row(defect_id, summary, **extra):
+    row = {
+        "id": defect_id,
+        "fingerprint": "hubbot-defect:hubbot-tool-error:send_message:{0:012x}".format(defect_id),
+        "source": "hubbot-tool-error",
+        "tool_name": "send_message",
+        "summary": summary,
+        "detail": "room target missing",
+        "occurrences": 2,
+        "status": "pending",
+        "github_issue_number": None,
+        "github_issue_url": None,
+        "created_at": "2026-11-24T00:00:00.000Z",
+        "updated_at": "2026-11-24T00:01:00.000Z",
+    }
+    row.update(extra)
+    return row
+
+
+class SyncHubDefectsTest(unittest.TestCase):
+    def test_parser_has_sync_subcommand_with_defaults(self):
+        parser = auto_issue.build_parser()
+        args = parser.parse_args(["sync-hub-defects", "--hub-url", "http://hub.test"])
+        self.assertEqual(args.repo, "insightflo/openhubbot")
+        self.assertEqual(args.limit, 20)
+        self.assertEqual(args.hub_token, "")
+        self.assertFalse(args.dry_run)
+
+    def test_sync_files_pending_defects_and_patches_filed(self):
+        hub = FakeHubTransport([_hub_defect_row(1, "peer id unknown")])
+        gh = FakeGh(issues=[])
+        result = auto_issue.sync_hub_defects(
+            hub_url="http://hub.test", hub_token="tok", repo="insightflo/openhubbot",
+            runner=gh, hub_request=hub)
+        self.assertEqual(result["action"], "synced")
+        self.assertEqual(result["pending"], 1)
+        entry = result["results"][0]
+        self.assertEqual(entry["action"], "created")
+        self.assertTrue(entry["patched"])
+        # filed with the hubbot-defect label set
+        labels = set(labels_of_call(gh.args_of("issue", "create")[0]))
+        self.assertIn("hubbot-defect", labels)
+        # PATCHed back to the ledger with issue number + url
+        patch = [call for call in hub.calls if call[0] == "PATCH"][0]
+        self.assertEqual(patch[1], "http://hub.test/api/hubbot/defects/1")
+        self.assertEqual(patch[2], "tok")
+        self.assertEqual(patch[3], {
+            "status": "filed",
+            "github_issue_number": 42,
+            "github_issue_url": "https://github.com/acme/peers/issues/42",
+        })
+
+    def test_sync_dry_run_never_calls_gh_or_patches_hub(self):
+        hub = FakeHubTransport([_hub_defect_row(1, "peer id unknown")])
+        gh = FakeGh(issues=[])
+        result = auto_issue.sync_hub_defects(
+            hub_url="http://hub.test", hub_token="tok", dry_run=True,
+            runner=gh, hub_request=hub)
+        self.assertEqual(result["action"], "dry-run")
+        self.assertEqual(gh.calls, [])
+        self.assertEqual([call[0] for call in hub.calls], ["GET"])
+        self.assertIn("hubbot-defect", result["results"][0]["labels"])
+
+    def test_sync_raises_on_hub_error_and_bad_args(self):
+        hub = FakeHubTransport([], list_status=500)
+        with self.assertRaises(auto_issue.GhError):
+            auto_issue.sync_hub_defects(hub_url="http://hub.test", hub_token="tok",
+                                        runner=FakeGh(), hub_request=hub)
+        for bad in ({"hub_url": ""}, {"hub_url": "ftp://nope"},
+                    {"hub_url": "http://hub.test", "repo": "no slash"},
+                    {"hub_url": "http://hub.test", "limit": -1}):
+            with self.assertRaises(ValueError):
+                auto_issue.sync_hub_defects(hub_request=hub, **bad)
 
 
 # ---------------------------------------------------------------------------
