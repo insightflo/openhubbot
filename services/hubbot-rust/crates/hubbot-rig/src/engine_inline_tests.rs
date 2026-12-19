@@ -5570,6 +5570,9 @@ async fn work_session_offload_returns_instant_ack_and_spawns_job() {
     let job = engine.pool().get_job(job_id).expect("job").expect("job");
     assert_eq!(job.status, HubBotJobStatus::Completed);
     assert_eq!(job.kind, HubBotJobKind::DetachedTurn);
+    // An unscoped turn defaults its durable reply target to the HubBot
+    // operations room: the job carries direct:hubbot as its source room.
+    assert_eq!(job.source_room_id.as_deref(), Some(HUBBOT_ROOM_ID));
     // An offloaded user turn is detached plumbing, so the report is the
     // model's final answer itself rather than an unattended background-job
     // completion card.
@@ -5597,6 +5600,205 @@ async fn work_session_offload_returns_instant_ack_and_spawns_job() {
             .iter()
             .all(|request| !request.body.contains("📋 [작업 완료")),
         "detached user turns must not use unattended work cards: {posts:?}"
+    );
+    // The unscoped detached reply keeps targeting direct:hubbot byte-for-byte
+    // exactly as before scope routing existed.
+    let post_json: Value = serde_json::from_str(&posts[0].body).expect("post json");
+    assert_eq!(post_json["room_id"].as_str(), Some(HUBBOT_ROOM_ID));
+}
+
+#[test]
+fn scoped_turn_request_routes_scope_history_and_default_reply_room() {
+    // 1. A topic-room scope flows through turn_scope(), history filtering,
+    //    and the detached-turn reply room unchanged.
+    let mut request = turn_request("백그라운드로 전체 봇 상태 점검해줘", test_config("http://127.0.0.1:9/v1"));
+    request.scope_room_id = Some("grp:topic-1".to_owned());
+    assert_eq!(
+        request.turn_scope(),
+        TurnScope::Foreground {
+            room_id: "grp:topic-1".to_owned()
+        }
+    );
+    assert_eq!(request.reply_room_id(), "grp:topic-1");
+
+    // History filtering: only grp:topic-1 rows survive for the scoped turn;
+    // operations-room and blank-room rows are never inherited.
+    let rows = vec![
+        json!({"id": 1, "room_id": "grp:topic-1", "text": "토픽 질문", "from_id": "human"}),
+        json!({"id": 2, "room_id": "grp:topic-1", "text": "토픽 답변", "from_id": crate::tools::HUBBOT_ID}),
+        json!({"id": 3, "room_id": HUBBOT_ROOM_ID, "text": "운영방 누수", "from_id": "human"}),
+        json!({"id": 4, "room_id": "task:9", "text": "다른 업무방 누수", "from_id": "human"}),
+        json!({"id": 5, "room_id": "", "text": "방 정보 없는 누수", "from_id": "human"}),
+    ];
+    let checkpoint = ScopeContextCheckpoint::new(
+        request.turn_scope(),
+        &rows,
+        Some("grp:topic-1"),
+        vec![],
+        vec![],
+        String::new(),
+    );
+    assert_eq!(checkpoint.history.len(), 2);
+    assert_eq!(checkpoint.history[0].content, "토픽 질문");
+    assert_eq!(checkpoint.history[1].content, "토픽 답변");
+    assert!(
+        checkpoint
+            .history
+            .iter()
+            .all(|message| !message.content.contains("누수")),
+        "scoped history must never inherit other-room or blank-room rows"
+    );
+
+    // 2. A missing scope keeps 100% of the legacy direct:hubbot behavior.
+    let default_request = turn_request("간단히 요약해줘", test_config("http://127.0.0.1:9/v1"));
+    assert_eq!(default_request.scope_room_id, None);
+    assert_eq!(
+        default_request.turn_scope(),
+        TurnScope::Foreground {
+            room_id: HUBBOT_ROOM_ID.to_owned()
+        }
+    );
+    assert_eq!(default_request.reply_room_id(), HUBBOT_ROOM_ID);
+
+    // Blank scopes normalize to the operations room too, never an empty id.
+    let mut blank_request =
+        turn_request("간단히 요약해줘", test_config("http://127.0.0.1:9/v1"));
+    blank_request.scope_room_id = Some("   ".to_owned());
+    assert_eq!(blank_request.reply_room_id(), HUBBOT_ROOM_ID);
+
+    // Legacy default-room history: rows without a room_id are accepted for
+    // the operations-room scope only.
+    let legacy_rows = vec![
+        json!({"id": 1, "room_id": HUBBOT_ROOM_ID, "text": "운영방 발언", "from_id": "human"}),
+        json!({"id": 2, "room_id": "", "text": "방 정보 없는 발언", "from_id": "human"}),
+    ];
+    let legacy_checkpoint = ScopeContextCheckpoint::new(
+        default_request.turn_scope(),
+        &legacy_rows,
+        Some(HUBBOT_ROOM_ID),
+        vec![],
+        vec![],
+        String::new(),
+    );
+    assert_eq!(legacy_checkpoint.history.len(), 2);
+}
+
+#[tokio::test]
+async fn scoped_topic_room_offload_replies_landing_in_scope_room() {
+    let llm = MockHttpServer::start(|_| {
+        (
+            200,
+            openai_response_text("토픽방 최종 결과 요약"),
+        )
+    })
+    .await;
+    let llm_url = llm.url("/v1");
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {
+                        "provider": "openai",
+                        "auth_type": "api_key",
+                        "model": "test-model",
+                        "base_url": llm_url,
+                        "api_key": ""
+                    },
+                    "mode": "chat",
+                    "peers": [],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 99}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+
+    // The scoped turn's model checkpoint must only see grp:topic-1 history.
+    let mut request = turn_request(
+        "백그라운드로 전체 봇 상태 점검해줘",
+        test_config(&llm.url("/v1")),
+    );
+    request.scope_room_id = Some("grp:topic-1".to_owned());
+    request.history = vec![
+        json!({"id": 1, "room_id": "grp:topic-1", "text": "토픽 맥락 발언", "from_id": "human"}),
+        json!({"id": 2, "room_id": HUBBOT_ROOM_ID, "text": "운영방 전용 발언", "from_id": "human"}),
+    ];
+    let response = engine.handle_turn(request).await;
+    assert!(response.ok, "scoped offload response: {response:?}");
+    assert!(response.detached);
+    let job_id = response.job_id.expect("scoped offloaded job id");
+
+    // The detached job is durably bound to the originating scope room.
+    let job = wait_for_terminal_job(&engine, job_id).await;
+    assert_eq!(job.status, HubBotJobStatus::Completed);
+    assert_eq!(job.kind, HubBotJobKind::DetachedTurn);
+    assert_eq!(job.source_room_id.as_deref(), Some("grp:topic-1"));
+
+    // The chat-session ledger for the ack is recorded in the scope room.
+    let chat = engine
+        .pool()
+        .get_chat_session("grp:topic-1")
+        .expect("chat session lookup")
+        .expect("scoped chat session recorded");
+    assert_eq!(chat.turn_count, 1);
+    assert!(chat.last_reply_preview.contains("별도 작업 세션"));
+    assert!(
+        engine
+            .pool()
+            .get_chat_session(HUBBOT_ROOM_ID)
+            .expect("ops chat session lookup")
+            .is_none(),
+        "scoped acks must not leak into the operations-room chat ledger"
+    );
+
+    // The scoped history (and only it) reached the model.
+    let llm_bodies: Vec<String> = llm
+        .requests()
+        .into_iter()
+        .map(|request| request.body)
+        .collect();
+    assert_eq!(llm_bodies.len(), 1, "detached turn runs exactly one LLM call");
+    assert!(llm_bodies[0].contains("토픽 맥락 발언"));
+    assert!(!llm_bodies[0].contains("운영방 전용 발언"));
+
+    // The detached final answer is posted back into grp:topic-1.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if broker.requests().iter().any(|request| {
+                request.method == "POST"
+                    && request.path == "/api/hubbot/internal/post"
+                    && request.body.contains("토픽방 최종 결과 요약")
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("scoped detached final answer posted");
+    let scoped_posts: Vec<Value> = broker
+        .requests()
+        .into_iter()
+        .filter(|request| {
+            request.method == "POST" && request.path == "/api/hubbot/internal/post"
+        })
+        .map(|request| serde_json::from_str(&request.body).expect("post json"))
+        .collect();
+    assert_eq!(scoped_posts.len(), 1, "exactly one scoped reply post");
+    assert_eq!(
+        scoped_posts[0]["room_id"].as_str(),
+        Some("grp:topic-1"),
+        "scoped detached reply must target grp:topic-1: {posts:?}",
+        posts = broker.requests()
     );
 }
 
