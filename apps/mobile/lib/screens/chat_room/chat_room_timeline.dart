@@ -81,14 +81,34 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
     final senderName = widget.controller.senderLabelFor(m);
     final senderIsHuman =
         widget.controller.peerById(m.fromId)?.isHuman ?? false;
+    // Group fan-out routes render `→ <PeerName>` only for real peer targets.
+    // When a message is addressed to the room itself (`grp:...`, `task:...`,
+    // `all`, or this room id) the label would leak the raw room id (for
+    // example `→ grp:infra`) next to the sender name, so suppress it.
+    bool isRawRoomIdTarget(String targetId) {
+      final t = targetId.trim();
+      if (t == 'all' || t.startsWith('grp:') || t.startsWith('task:')) {
+        return true;
+      }
+      if (HubController.normalizeRoomId(t) ==
+          HubController.normalizeRoomId(widget.roomId)) {
+        return true;
+      }
+      return widget.controller.peerById(t) == null && t == widget.roomId;
+    }
+
     final botToBotSuffix =
         (!isMine &&
             isGroup &&
             item.recipients.length == 1 &&
-            !widget.controller.isMySender(m.toId))
+            !widget.controller.isMySender(m.toId) &&
+            !isRawRoomIdTarget(m.toId))
         ? ' → ${widget.controller.peerLabelById(m.toId)}'
         : '';
-    final singleTargetRoute = (isMine && isGroup && item.recipients.length == 1)
+    final singleTargetRoute = (isMine &&
+        isGroup &&
+        item.recipients.length == 1 &&
+        !isRawRoomIdTarget(item.recipients.first.peerId))
         ? '→ ${widget.controller.peerLabelById(item.recipients.first.peerId)}'
         : null;
 
