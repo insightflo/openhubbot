@@ -2,20 +2,132 @@
 
 Covers the additive snapshot contract (activity, activity_detail,
 activity_updated_at), ref-counted work depth, stale TTL expiry, and the
-dream/watchdog wrappers. Everything runs against a real local broker and a
-local slow mock LLM server; no external network access is used.
+dream/watchdog wrappers. Chat turns run against a real local broker paired
+with the real `peers-hubbot` Rust sidecar (the broker runtime is rust-only)
+and a local slow mock LLM server; no external network access is used.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 import threading
 import time
 import unittest
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Callable
+from pathlib import Path
+from typing import Any
 
-from tests.test_hubbot_ops import HubBotOpsTestCase, _wait_for
+from tests.test_hubbot_ops import (
+    REPO_ROOT,
+    TOKEN,
+    HubBotOpsTestCase,
+    _free_port,
+    _wait_for,
+)
+
+
+def _executable(path: Path) -> Path | None:
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _resolve_hubbot_bin() -> Path | None:
+    """Same binary discovery contract as tests/test_hubbot_rust_e2e.py."""
+    configured = os.environ.get("PEERS_HUBBOT_BIN")
+    if configured:
+        resolved = _executable(Path(configured).expanduser())
+        if resolved is not None:
+            return resolved
+    for candidate in (
+        REPO_ROOT / "services/hubbot-rust/target/release/peers-hubbot",
+        REPO_ROOT / "services/hubbot-rust/target/debug/peers-hubbot",
+    ):
+        resolved = _executable(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+HUBBOT_BIN = _resolve_hubbot_bin()
+
+
+class HubBotRustSidecarMixin:
+    """Spawn the real `peers-hubbot` sidecar and wire the broker to it.
+
+    The broker's HubBot runtime is Rust-only since the 3A-2b cutover (the
+    in-process TS engine was removed), so chat-turn presence needs a live
+    sidecar reachable through `HUBBOT_RUST_URL` — the same spawn/cleanup
+    contract as tests/test_hubbot_rust_e2e.py.
+    """
+
+    def setUp(self) -> None:
+        if HUBBOT_BIN is None:
+            raise unittest.SkipTest("peers-hubbot binary not built")
+        self.rust_port = _free_port()
+        self.rust_base = f"http://127.0.0.1:{self.rust_port}"
+        self.rust_process: subprocess.Popen | None = None
+        # The broker resolves HUBBOT_RUST_URL from its process env at spawn
+        # time, so the sidecar URL must ride env_overrides into super().setUp().
+        self.env_overrides = {
+            **self.env_overrides,
+            "HUBBOT_RUST_URL": self.rust_base,
+            "HUBBOT_RUST_TIMEOUT_MS": "15000",
+        }
+        super().setUp()
+        # tearDown() is skipped when setUp() fails mid-way while doCleanups()
+        # always runs, so the broker is reaped through addCleanup as well.
+        self.addCleanup(self._stop_broker)
+        self._start_rust_sidecar()
+
+    def tearDown(self) -> None:
+        self._stop_rust_sidecar()
+        super().tearDown()
+
+    def _start_rust_sidecar(self) -> None:
+        rust_env = os.environ.copy()
+        for key in list(rust_env):
+            if key.startswith("HUBBOT_"):
+                rust_env.pop(key, None)
+        rust_env.update(
+            {
+                "HUBBOT_BIND_ADDR": f"127.0.0.1:{self.rust_port}",
+                "HUBBOT_BROKER_URL": self.base,
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_DB_PATH": str(self.root / "hubbot-rust.db"),
+                "HUBBOT_MAX_CONCURRENT_JOBS": "3",
+                # Background routine ticks would race the presence assertions.
+                "HUBBOT_RUST_ROUTINE_INTERVAL_MS": "0",
+            }
+        )
+        self.rust_process = subprocess.Popen(
+            [str(HUBBOT_BIN)],
+            cwd=REPO_ROOT,
+            env=rust_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(self._stop_rust_sidecar)
+        _wait_for(self._rust_health_ok, timeout=15.0, description="peers-hubbot sidecar health")
+
+    def _rust_health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.rust_base}/health", timeout=0.4) as response:
+                payload = json.loads(response.read().decode("utf-8", errors="replace"))
+                return response.status == 200 and payload.get("ok") is True
+        except Exception:
+            return False
+
+    def _stop_rust_sidecar(self) -> None:
+        process = getattr(self, "rust_process", None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
 
 
 class SlowLLMServer:
@@ -125,7 +237,7 @@ class SnapshotPresenceContractTests(HubBotPresenceTestCase):
         self.assertGreater(updated_at, 0)
 
 
-class ChatTurnPresenceTests(HubBotPresenceTestCase):
+class ChatTurnPresenceTests(HubBotRustSidecarMixin, HubBotPresenceTestCase):
     def test_send_message_transitions_working_then_idle(self) -> None:
         human = self.create_peer("Owner", "human")
         mock = self.start_slow_llm([0.6])
@@ -175,7 +287,9 @@ class ChatTurnPresenceTests(HubBotPresenceTestCase):
         self.assertEqual(stale, [])
 
 
-class StalePresenceTests(HubBotPresenceTestCase):
+class StalePresenceTests(HubBotRustSidecarMixin, HubBotPresenceTestCase):
+    """Stale-TTL presence expiry over real sidecar turns."""
+
     env_overrides = {"HUBBOT_ACTIVITY_STALE_MS": "250"}
 
     def test_stale_working_auto_resets_to_idle(self) -> None:

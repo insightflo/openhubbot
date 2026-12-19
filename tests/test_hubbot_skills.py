@@ -2,23 +2,30 @@
 
 Covers the skill registry/toggles (engineering/memory, COO, and executive
 skills), NeverStuck diagnosis, MISTOLOGY supersede + compact preflight,
-Dreaming consolidation, RRSI evolution guards, non-/api route parity and
-Stage-1 deterministic chat commands. Everything runs against a real local
-broker subprocess with no external network access.
+Dreaming consolidation, RRSI evolution guards, non-/api route parity and the
+no-credential skills surfaces. Everything runs against a real local broker
+subprocess (plus the real `peers-hubbot` Rust sidecar for chat-turn tests)
+with no external network access.
 """
 
 from __future__ import annotations
 
 import json
+import os
 import re
+import subprocess
 import time
 import unittest
+import urllib.request
+from pathlib import Path
 from typing import Any
 
 from tests.test_hubbot_ops import (
     REPO_ROOT,
+    TOKEN,
     HubBotOpsTestCase,
     MockLLMServer,
+    _free_port,
     _openai_text,
     _run_bun_script,
     _wait_for,
@@ -65,6 +72,126 @@ SKILL_PROMPT_MARKERS = {
 }
 
 SKILL_SECTION_HEADER = "[활성 운영 스킬]"
+
+# Prompt section that always follows the rendered skills block in the Rust
+# engine's system prompt (jobs context), used as the block's end boundary.
+SKILL_SECTION_NEXT_HEADER = "[background_jobs]"
+
+
+def _executable(path: Path) -> Path | None:
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _resolve_hubbot_bin() -> Path | None:
+    """Same binary discovery contract as tests/test_hubbot_rust_e2e.py."""
+    configured = os.environ.get("PEERS_HUBBOT_BIN")
+    if configured:
+        resolved = _executable(Path(configured).expanduser())
+        if resolved is not None:
+            return resolved
+    for candidate in (
+        REPO_ROOT / "services/hubbot-rust/target/release/peers-hubbot",
+        REPO_ROOT / "services/hubbot-rust/target/debug/peers-hubbot",
+    ):
+        resolved = _executable(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+HUBBOT_BIN = _resolve_hubbot_bin()
+
+
+class HubBotRustSidecarMixin:
+    """Spawn the real `peers-hubbot` sidecar and wire the broker to it.
+
+    The broker's HubBot runtime is Rust-only since the 3A-2b cutover (the
+    in-process TS engine was removed), so chat-turn tests need a live
+    sidecar reachable through `HUBBOT_RUST_URL` — the same spawn/cleanup
+    contract as tests/test_hubbot_rust_e2e.py.
+    """
+
+    def setUp(self) -> None:
+        if HUBBOT_BIN is None:
+            raise unittest.SkipTest("peers-hubbot binary not built")
+        self.rust_port = _free_port()
+        self.rust_base = f"http://127.0.0.1:{self.rust_port}"
+        self.rust_process: subprocess.Popen | None = None
+        # The broker resolves HUBBOT_RUST_URL from its process env at spawn
+        # time, so the sidecar URL must ride env_overrides into super().setUp().
+        self.env_overrides = {
+            **self.env_overrides,
+            "HUBBOT_RUST_URL": self.rust_base,
+            "HUBBOT_RUST_TIMEOUT_MS": "15000",
+        }
+        super().setUp()
+        # tearDown() is skipped when setUp() fails mid-way while doCleanups()
+        # always runs, so the broker is reaped through addCleanup as well.
+        self.addCleanup(self._stop_broker)
+        self._start_rust_sidecar()
+
+    def tearDown(self) -> None:
+        self._stop_rust_sidecar()
+        super().tearDown()
+
+    def _start_rust_sidecar(self) -> None:
+        rust_env = os.environ.copy()
+        for key in list(rust_env):
+            if key.startswith("HUBBOT_"):
+                rust_env.pop(key, None)
+        rust_env.update(
+            {
+                "HUBBOT_BIND_ADDR": f"127.0.0.1:{self.rust_port}",
+                "HUBBOT_BROKER_URL": self.base,
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_DB_PATH": str(self.root / "hubbot-rust.db"),
+                "HUBBOT_MAX_CONCURRENT_JOBS": "3",
+                # Background routine ticks would race the chat assertions.
+                "HUBBOT_RUST_ROUTINE_INTERVAL_MS": "0",
+            }
+        )
+        self.rust_process = subprocess.Popen(
+            [str(HUBBOT_BIN)],
+            cwd=REPO_ROOT,
+            env=rust_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(self._stop_rust_sidecar)
+        _wait_for(self._rust_health_ok, timeout=15.0, description="peers-hubbot sidecar health")
+
+    def _rust_health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.rust_base}/health", timeout=0.4) as response:
+                payload = json.loads(response.read().decode("utf-8", errors="replace"))
+                return response.status == 200 and payload.get("ok") is True
+        except Exception:
+            return False
+
+    def _stop_rust_sidecar(self) -> None:
+        process = getattr(self, "rust_process", None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+
+
+def _system_prompt_text(mock_request: dict[str, Any]) -> str:
+    """First (system) message content as text — the Rust engine sends parts."""
+    body = mock_request.get("body", mock_request)
+    message = body["messages"][0]
+    content = message.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            str(part.get("text") or "") for part in content if isinstance(part, dict)
+        )
+    return str(content or "")
+
 
 PROMPT_SECTION_SCRIPT = """
 import {{ Database }} from "bun:sqlite";
@@ -341,10 +468,29 @@ class MistologyTests(HubBotOpsTestCase):
         for index in range(9):
             self.create_memory(f"일반 규칙 {index}", f"일반 운영 규칙 내용 {index}", tags=["general"])
 
-        human = self.create_peer("Owner", "human")
+        # The rust-only runtime has no Stage-1 chat engine anymore, so a
+        # HubBot-assigned task carrying the preflight block is dispatched
+        # through the mission API — the one task path that injects memories
+        # into the dispatched description (hubbot_ops.createMissionTask).
         bot = self.create_peer("IdleBot")
-        self.put_config({"confirm_before_action": False})
-        self.ask_hubbot(human, "deploy release 규칙으로 유휴 봇에 업무 배분", timeout=15.0)
+        status, payload = self.request(
+            "POST",
+            "/api/hubbot/missions",
+            {
+                "goal": "deploy release 점검 후 업무 배분",
+                "steps": [
+                    {
+                        "title": "릴리스 점검 업무",
+                        "instruction": "deploy release 규칙을 적용해 점검 후 업무를 처리한다",
+                        "assignee_id": bot,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        mission_id = payload["mission"]["id"]
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission_id}/launch", {})
+        self.assertEqual(status, 200, payload)
         tasks = [task for task in self.snapshot()["tasks"] if bot in (task.get("assignees") or [])]
         self.assertTrue(tasks, "expected a task for the idle bot")
         description = tasks[0]["description"]
@@ -379,10 +525,28 @@ class MistologyTests(HubBotOpsTestCase):
         self.assertEqual(status, 201, superseded)
         genuine = self.create_memory("Genuine user rule", "Keep the deploy leak token out of production", kind="rule")
 
-        human = self.create_peer("Owner", "human")
+        # Same mission dispatch path as the compact-preflight test above: the
+        # dispatched task description is the only HubBot surface that carries
+        # the mistology preflight block in the rust-only runtime.
         bot = self.create_peer("Preflight Filter Bot")
-        self.put_config({"confirm_before_action": False})
-        self.ask_hubbot(human, "deploy leak token 규칙으로 유휴 봇에 업무 배분", timeout=15.0)
+        status, payload = self.request(
+            "POST",
+            "/api/hubbot/missions",
+            {
+                "goal": "deploy leak token 규칙 확인 후 업무 배분",
+                "steps": [
+                    {
+                        "title": "규칙 확인 업무",
+                        "instruction": "deploy leak token 규칙을 적용해 업무를 처리한다",
+                        "assignee_id": bot,
+                    }
+                ],
+            },
+        )
+        self.assertEqual(status, 201, payload)
+        mission_id = payload["mission"]["id"]
+        status, payload = self.request("POST", f"/api/hubbot/missions/{mission_id}/launch", {})
+        self.assertEqual(status, 200, payload)
         tasks = [task for task in self.snapshot()["tasks"] if bot in (task.get("assignees") or [])]
         self.assertTrue(tasks, "expected a task for the idle bot")
         description = tasks[0]["description"]
@@ -545,32 +709,72 @@ class RrsiTests(HubBotOpsTestCase):
         self.assertEqual(snap["pending_evolutions_count"], 0)
 
 
-class Stage1SkillCommandTests(HubBotOpsTestCase):
+class Stage1SkillCommandTests(HubBotRustSidecarMixin, HubBotOpsTestCase):
+    """No-credential skills surfaces + graceful Stage-1 chat fallback.
+
+    The rust-only runtime removed the Stage-1 deterministic chat engine, so
+    the skills surfaces are exercised through the broker's HTTP API (no API
+    key required) and an unconfigured chat turn must degrade to the clean
+    Korean error reply instead of crashing the hub.
+    """
+
     def test_skill_commands_work_without_api_key(self) -> None:
         human = self.create_peer("Owner", "human")
 
+        # The four skills surfaces work with zero LLM credentials configured.
+        status, payload = self.request("GET", "/api/hubbot/skills")
+        self.assertEqual(status, 200, payload)
+        skills = {skill["id"]: skill for skill in payload["skills"]}
+        self.assertIn("pstack", skills)
+        self.assertIn("rrsi", skills)
+        self.assertTrue(any("RRSI" in skill["name"] for skill in payload["skills"]))
+        self.assertTrue(all(skill["enabled"] for skill in payload["skills"]))
+        self.assertEqual(self.snapshot()["hubbot"]["mode"], "builtin_stage1")
+
+        status, payload = self.request("POST", "/api/hubbot/dream", {"dry_run": True})
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["dream"]["dry_run"])
+
+        status, payload = self.request(
+            "POST",
+            "/api/hubbot/neverstuck/diagnose",
+            {"query": "같은 단계에서 반복 실패", "attempts": 3},
+        )
+        self.assertEqual(status, 200, payload)
+        self.assertTrue(payload["diagnosis"]["diagnosis"])
+
+        status, payload = self.request("GET", "/api/hubbot/evolutions")
+        self.assertEqual(status, 200, payload)
+        self.assertEqual(payload["evolutions"], [])
+
+        # No LLM is configured: the rust-only runtime cleanly declines the
+        # turn (Stage-1 fallback) without taking the hub down.
         reply = self.ask_hubbot(human, "스킬 목록")
-        self.assertIn("내장 운영 스킬", reply["text"])
-        self.assertIn("pstack", reply["text"])
-        self.assertIn("RRSI", reply["text"])
-
-        reply = self.ask_hubbot(human, "드림 정리")
-        self.assertIn("드림", reply["text"])
-
-        reply = self.ask_hubbot(human, "막힌 작업 진단")
-        self.assertIn("NeverStuck", reply["text"])
-
-        reply = self.ask_hubbot(human, "자기개선 이력")
-        self.assertIn("자기개선", reply["text"])
+        self.assertIn("오류가 발생했습니다", reply["text"])
+        self.assertEqual(self.request("GET", "/health", token=None)[0], 200)
 
     def test_skill_prompt_section_is_bounded(self) -> None:
-        # Turning a single skill off must not break Stage-1 chat or snapshot.
+        # Turning a single skill off must not break autonomous chat or snapshot.
         status, payload = self.request("PUT", "/api/hubbot/skills", {"enabled_skills": []})
         self.assertEqual(status, 200, payload)
         self.assertEqual(payload["enabled_skills"], [])
+
         human = self.create_peer("Owner", "human")
+        mock = MockLLMServer(responses=[_openai_text("봇 현황을 확인했습니다.")])
+        self.mock_servers.append(mock)
+        status, payload = self.put_config(
+            {
+                "provider": "openai",
+                "api_key": "sk-test-hubbot-skill-off-123456",
+                "base_url": mock.base_url,
+                "model": "gpt-test",
+                "confirm_before_action": False,
+            }
+        )
+        self.assertEqual(status, 200, payload)
         reply = self.ask_hubbot(human, "봇 현황 보여줘")
-        self.assertTrue(reply["text"])
+        self.assertIn("봇 현황을 확인했습니다", reply["text"])
+        self.assertEqual(self.snapshot()["hubbot"]["enabled_skills"], [])
 
 
 class PromptSectionBudgetTests(unittest.TestCase):
@@ -615,8 +819,8 @@ class PromptSectionBudgetTests(unittest.TestCase):
         self.assertLess(len(out["section"]), out["max"] * 0.85, out["length"])
 
 
-class SkillPromptInjectionTests(HubBotOpsTestCase):
-    """The engine must ship the full 12-skill section to the model prompt."""
+class SkillPromptInjectionTests(HubBotRustSidecarMixin, HubBotOpsTestCase):
+    """The real Rust engine must ship the full 12-skill section in its prompt."""
 
     def test_engine_system_prompt_carries_all_default_skills(self) -> None:
         status, listed = self.request("GET", "/api/hubbot/skills")
@@ -641,10 +845,16 @@ class SkillPromptInjectionTests(HubBotOpsTestCase):
         reply = self.ask_hubbot(human, "지금 어떤 봇부터 챙기면 좋을지 조언해줘", timeout=20.0)
         self.assertTrue(reply["text"])
         _wait_for(lambda: mock.requests, timeout=10.0, description="HubBot LLM call")
-        system_prompt = str(mock.requests[0]["messages"][0]["content"])
+        system_prompt = _system_prompt_text(mock.requests[0])
+        self.assertEqual(mock.requests[0].get("messages", [{}])[0].get("role"), "system")
         self.assertIn(SKILL_SECTION_HEADER, system_prompt)
-        block = system_prompt[system_prompt.index(SKILL_SECTION_HEADER):].split("\n\n현재 상태:", 1)[0]
-        for skill_id in sorted(DEFAULT_SKILLS):
+        rest = system_prompt[system_prompt.index(SKILL_SECTION_HEADER):]
+        boundary = rest.find(f"\n{SKILL_SECTION_NEXT_HEADER}")
+        block = rest if boundary < 0 else rest[:boundary]
+        # Every default skill's distinctive marker must survive into the
+        # engine-rendered section (the Rust prompt is the wire truth).
+        for skill_id, marker in SKILL_PROMPT_MARKERS.items():
             with self.subTest(skill_id=skill_id):
-                self.assertIn(prompts[skill_id], block)
+                self.assertIn(marker, block)
+        self.assertEqual(block.count("\n- "), len(DEFAULT_SKILLS), block)
         self.assertLessEqual(len(block), 2400, block)
