@@ -5058,7 +5058,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
       <select id="hubbotDecisionProvider" name="decision_provider" aria-describedby="hubbotDecisionProviderHint">
        <option value="jev-typesafe">TypeSafe Jev (Direct · System One)</option>
        <option value="jev-openrouter">TypeSafe Jev (typesafe/jev-1.14)</option>
-       <option value="google-decision">Google Gemini Decision 1 (gemini-decision-1)</option>
+       <option value="google-decision">Google Gemini Decision 2 (gemini-decision-2)</option>
        <option value="google-flash-lite">Google Gemini Flash-Lite</option>
        <option value="openai-nano">OpenAI GPT-5 nano (gpt-5-nano)</option>
        <option value="anthropic-haiku">Anthropic Claude Haiku</option>
@@ -38001,12 +38001,12 @@ const HUBBOT_DECISION_DEFAULT_THRESHOLD = 0.7;
 const HUBBOT_DECISION_PROVIDER_FALLBACK = Object.freeze([
  { id: 'jev-typesafe', label: 'TypeSafe Jev (Direct · System One)', baseUrl: 'https://api.typesafe.ai/v1/systemone', model: 'jev-1.13.0', needsKey: true, descKo: '출력 토큰 0 · 네이티브 디시전', descEn: 'Zero output tokens · native decision' },
  { id: 'jev-openrouter', label: 'TypeSafe Jev (typesafe/jev-1.14)', baseUrl: 'https://openrouter.ai/api/alpha/decisions', model: 'typesafe/jev-1.14', needsKey: true, descKo: '출력 토큰 0 · 네이티브 디시전', descEn: 'Zero output tokens · native decision' },
- { id: 'google-decision', label: 'Google Gemini Decision 1', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/decisions', model: 'gemini-decision-1', needsKey: true, descKo: '출력 토큰 0 · 네이티브 디시전', descEn: 'Zero output tokens · native decision' },
+ { id: 'google-decision', label: 'Google Gemini Decision 2', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/decisions', model: 'gemini-decision-2', needsKey: true, descKo: '출력 토큰 0 · 네이티브 디시전', descEn: 'Zero output tokens · native decision' },
  { id: 'google-flash-lite', label: 'Google Gemini Flash-Lite', baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai', model: 'gemini-2.5-flash-lite', needsKey: true, descKo: '초경량 분류', descEn: 'Ultra-light classifier' },
  { id: 'openai-nano', label: 'OpenAI GPT-5 nano', baseUrl: 'https://api.openai.com/v1', model: 'gpt-5-nano', needsKey: true, descKo: '초경량 분류', descEn: 'Ultra-light classifier' },
  { id: 'anthropic-haiku', label: 'Anthropic Claude Haiku', baseUrl: 'https://api.anthropic.com', model: 'claude-haiku-4-5', needsKey: true, descKo: '초경량 분류', descEn: 'Ultra-light classifier' },
  { id: 'zai-flash', label: 'Z.AI GLM Flash', baseUrl: 'https://api.z.ai/api/coding/paas/v4', model: 'glm-5.3-flash', needsKey: true, descKo: '초경량 분류', descEn: 'Ultra-light classifier' },
- { id: 'ocx-proxy', label: 'OpenCodex 게이트웨이 (ocx)', baseUrl: 'http://127.0.0.1:8080/v1', model: 'google/gemini-decision-1', needsKey: false, descKo: '출력 토큰 0 · 로컬 게이트웨이', descEn: 'Zero output tokens · local gateway' },
+ { id: 'ocx-proxy', label: 'OpenCodex 게이트웨이 (ocx)', baseUrl: 'http://127.0.0.1:8080/v1', model: 'google/gemini-decision-2', needsKey: false, descKo: '출력 토큰 0 · 로컬 게이트웨이', descEn: 'Zero output tokens · local gateway' },
  { id: 'local-ollaya', label: '로컬 Ollaya (System-1)', baseUrl: 'http://127.0.0.1:11435/v1/systemone', model: 'laya:multilingual', needsKey: false, descKo: '출력 토큰 0 · 로컬 System-1 (Laya/Decima/Largha)', descEn: 'Zero output tokens · local System-1 (Ollaya)' },
  { id: 'local-ollama', label: '로컬 Ollama (/v1/systemone)', baseUrl: 'http://127.0.0.1:11434/v1/systemone', model: 'tev1:0.8b', needsKey: false, descKo: '출력 토큰 0 · 로컬 Ollama /v1/systemone', descEn: 'Zero output tokens · local Ollama /v1/systemone' },
  { id: 'custom-openai', label: '직접 입력 (OpenAI 호환)', baseUrl: '', model: '', needsKey: false, descKo: '직접 설정', descEn: 'Custom setup' },

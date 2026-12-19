@@ -687,14 +687,14 @@ console.log(JSON.stringify(out));
         self.assertEqual(result["jevTypesafeBaseUrl"], "https://api.typesafe.ai/v1/systemone")
         self.assertEqual(result["jevOpenrouterBaseUrl"], "https://openrouter.ai/api/alpha/decisions")
         self.assertEqual(result["jevModel"], "typesafe/jev-1.14")
-        self.assertEqual(result["googleModel"], "gemini-decision-1")
+        self.assertEqual(result["googleModel"], "gemini-decision-2")
         self.assertEqual(
             result["googleBaseUrl"],
             "https://generativelanguage.googleapis.com/v1beta/decisions",
         )
         self.assertEqual(result["nanoModel"], "gpt-5-nano")
         self.assertEqual(result["zaiModel"], "glm-5.3-flash")
-        self.assertEqual(result["ocxModel"], "google/gemini-decision-1")
+        self.assertEqual(result["ocxModel"], "google/gemini-decision-2")
         self.assertEqual(result["localModel"], "tev1:0.8b")
         self.assertEqual(result["localBaseUrl"], "http://127.0.0.1:11434/v1/systemone")
         self.assertFalse(result["localNeedsKey"])

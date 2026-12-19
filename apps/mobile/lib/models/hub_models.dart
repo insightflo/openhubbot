@@ -2895,12 +2895,12 @@ const List<HubBotDecisionProviderInfo> kFallbackHubBotDecisionProviders =
       ),
       HubBotDecisionProviderInfo(
         id: 'google-decision',
-        label: 'Google Gemini Decision 1',
+        label: 'Google Gemini Decision 2',
         category: 'native_decision',
         apiStyle: 'decisions_google',
         defaultBaseUrl:
             'https://generativelanguage.googleapis.com/v1beta/decisions',
-        defaultModel: 'gemini-decision-1',
+        defaultModel: 'gemini-decision-2',
         requiresApiKey: true,
         zeroOutputTokens: true,
         description: '출력 토큰 0 · 네이티브 디시전',
@@ -2963,7 +2963,7 @@ const List<HubBotDecisionProviderInfo> kFallbackHubBotDecisionProviders =
         category: 'local_gateway',
         apiStyle: 'openai_json',
         defaultBaseUrl: 'http://127.0.0.1:8080/v1',
-        defaultModel: 'google/gemini-decision-1',
+        defaultModel: 'google/gemini-decision-2',
         allowPrivateHttp: true,
         description: '로컬 실행 · 키 불필요',
       ),

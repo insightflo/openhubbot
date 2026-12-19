@@ -117,11 +117,11 @@ Map<String, dynamic> _decisionConfigPayload() => <String, dynamic>{
     },
     {
       'id': 'google-decision',
-      'label': 'Google Gemini Decision 1',
+      'label': 'Google Gemini Decision 2',
       'category': 'native_decision',
       'api_style': 'decisions_google',
       'default_base_url': 'https://generativelanguage.googleapis.com/v1beta',
-      'default_model': 'gemini-decision-1',
+      'default_model': 'gemini-decision-2',
       'requires_api_key': true,
       'zero_output_tokens': true,
     },
@@ -1117,7 +1117,7 @@ void main() {
       await client.testHubBotDecision(
         override: {
           'decision_provider': 'google-decision',
-          'decision_model': 'gemini-decision-1',
+          'decision_model': 'gemini-decision-2',
           'decision_base_url': 'https://generativelanguage.googleapis.com/v1beta',
           'decision_api_key': 'sk-decision-override',
           'decision_confidence_threshold': 0.8,
@@ -1126,7 +1126,7 @@ void main() {
 
       final body = jsonDecode(requests.single.body) as Map<String, dynamic>;
       expect(body['decision_provider'], 'google-decision');
-      expect(body['decision_model'], 'gemini-decision-1');
+      expect(body['decision_model'], 'gemini-decision-2');
       expect(body['decision_api_key'], 'sk-decision-override');
       expect(body['decision_confidence_threshold'], 0.8);
     });
@@ -2028,7 +2028,7 @@ void main() {
       await tester.tap(dropdown);
       await tester.pumpAndSettle();
       expect(find.text('TypeSafe Jev'), findsWidgets);
-      expect(find.text('Google Gemini Decision 1'), findsWidgets);
+      expect(find.text('Google Gemini Decision 2'), findsWidgets);
 
       await tester.tap(find.text('TypeSafe Jev').last);
       await tester.pumpAndSettle();
@@ -2048,7 +2048,7 @@ void main() {
       expect(put['decision_model'], 'typesafe/jev-1.14');
       expect(put['decision_confidence_threshold'], isA<num>());
 
-      // 2) 적용(on) + Google Gemini Decision 1.
+      // 2) 적용(on) + Google Gemini Decision 2.
       final onChip = find.byKey(const ValueKey('hubbot-decision-mode-on'));
       await tester.ensureVisible(onChip);
       await tester.pump();
@@ -2060,7 +2060,7 @@ void main() {
       await tester.pump();
       await tester.tap(dropdown);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Google Gemini Decision 1').last);
+      await tester.tap(find.text('Google Gemini Decision 2').last);
       await tester.pumpAndSettle();
 
       saveBtn = find.byKey(const ValueKey('hubbot-save-btn'));
@@ -2075,7 +2075,7 @@ void main() {
       expect(put['decision_mode'], 'on');
       expect(put['decision_enabled'], isTrue);
       expect(put['decision_provider'], 'google-decision');
-      expect(put['decision_model'], 'gemini-decision-1');
+      expect(put['decision_model'], 'gemini-decision-2');
       expect(tester.takeException(), isNull);
     });
 
