@@ -2503,7 +2503,7 @@ class _HubsTabState extends State<HubsTab> {
                 ),
                 title: Text(
                   s.t(
-                    '🎙️ 음성 · TTS · 통화 설정',
+                    '음성 · TTS · 통화 설정',
                     '🎙️ Voice · TTS · Call Settings',
                   ),
                   style: const TextStyle(
@@ -2541,7 +2541,7 @@ class _HubsTabState extends State<HubsTab> {
                       : null,
                 ),
                 title: Text(
-                  s.t('📞 전화·문자(010) 연동', '📞 Phone · SMS (010) Bridge'),
+                  s.t('전화·문자(010) 연동', 'Phone · SMS (010) Bridge'),
                   style: const TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w600,
@@ -2579,7 +2579,7 @@ class _HubsTabState extends State<HubsTab> {
                       : null,
                 ),
                 title: Text(
-                  s.t('🤖 허브봇 AI 두뇌 설정', '🤖 HubBot AI Brain'),
+                  s.t('허브봇 AI 두뇌 설정', 'HubBot AI Brain'),
                   style: const TextStyle(
                     fontSize: 13.5,
                     fontWeight: FontWeight.w600,
