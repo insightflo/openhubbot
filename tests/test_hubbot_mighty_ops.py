@@ -911,9 +911,10 @@ class InternalContextDietTests(MightyOpsTestCase):
 
         # Gate-1 #4: peers drop managed/is_host_container, keep numeric counters,
         # omit null/empty optional string fields, clip summary <= 80, and fit
-        # the dedicated 4000-byte section budget.
+        # the dedicated 12000-byte section budget (large enough that 30+
+        # Korean-named peers never trigger destructive compaction).
         self.assertEqual(len(context["peers"]), 28)
-        self.assertLessEqual(_json_utf8_bytes(context["peers"]), 4_000)
+        self.assertLessEqual(_json_utf8_bytes(context["peers"]), 12_000)
         for peer in context["peers"]:
             self.assertNotIn("managed", peer)
             self.assertNotIn("is_host_container", peer)
@@ -1162,7 +1163,7 @@ class InternalContextDietTests(MightyOpsTestCase):
             "recent_messages": 7_000,
             "memories": 6_000,
             "dossiers": 4_000,
-            "peers": 4_000,
+            "peers": 12_000,
             "routines": 3_000,
             "schedules": 2_000,
             "shared_states": 4_000,

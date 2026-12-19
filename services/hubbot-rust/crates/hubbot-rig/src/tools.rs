@@ -61,6 +61,11 @@ pub struct PeerInfo {
     pub active_tasks: i64,
     pub unanswered_count: i64,
     pub agents: Vec<Value>,
+    /// Previous aliases (broker `alias_history`, newest last) so renamed bots
+    /// stay resolvable by their former names. Accepts a JSON array of strings
+    /// as well as the broker's JSON-encoded TEXT form.
+    #[serde(default, deserialize_with = "deserialize_alias_history")]
+    pub alias_history: Vec<String>,
     #[serde(default)]
     pub host_capabilities: Option<Value>,
     #[serde(default)]
@@ -74,8 +79,13 @@ impl PeerInfo {
         serde_json::from_value(value.clone()).unwrap_or_default()
     }
 
+    /// Every identity string this peer can be addressed by: `id`, `alias`,
+    /// `display_name`, `agent_name`, `name`, every `alias_history` entry, and
+    /// (for non-host rows) nested `agents` names/aliases. Host rows skip
+    /// nested agent identities so a host can never shadow its child bots in
+    /// exact target resolution.
     fn identity_values(&self) -> Vec<&str> {
-        [
+        let mut values: Vec<&str> = [
             Some(self.id.as_str()),
             self.alias.as_deref(),
             self.display_name.as_deref(),
@@ -85,10 +95,29 @@ impl PeerInfo {
         .into_iter()
         .flatten()
         .filter(|value| !value.trim().is_empty())
-        .collect()
+        .collect();
+        values.extend(
+            self.alias_history
+                .iter()
+                .map(String::as_str)
+                .filter(|value| !value.trim().is_empty()),
+        );
+        if classify_peer_info(self) != TARGET_HOST {
+            for agent in &self.agents {
+                for key in ["id", "alias", "display_name", "name"] {
+                    if let Some(text) = agent.get(key).and_then(Value::as_str)
+                        && !text.trim().is_empty()
+                    {
+                        values.push(text);
+                    }
+                }
+            }
+        }
+        values
     }
 
-    /// Whether this row exactly matches an id, alias, display name, or agent name.
+    /// Whether this row exactly matches an id, alias, display name, agent
+    /// name, or previous alias (both sides trimmed, ASCII case-insensitive).
     pub fn matches_target(&self, target: &str) -> bool {
         let needle = target.trim();
         if needle.is_empty() {
@@ -96,7 +125,7 @@ impl PeerInfo {
         }
         self.identity_values()
             .into_iter()
-            .any(|value| value.eq_ignore_ascii_case(needle))
+            .any(|value| value.trim().eq_ignore_ascii_case(needle))
     }
 
     /// Whether broker metadata explicitly marks this peer as outside the
@@ -155,6 +184,49 @@ pub fn parse_peer_infos(rows: &[Value]) -> Vec<PeerInfo> {
     rows.iter().map(PeerInfo::from_json).collect()
 }
 
+/// Deserializes `alias_history` from either a JSON array of strings or the
+/// broker's JSON-encoded TEXT string form (plus a graceful bare-alias
+/// fallback), normalized via [`alias_history_from_value`].
+fn deserialize_alias_history<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = Option::<Value>::deserialize(deserializer)?;
+    Ok(alias_history_from_value(raw.as_ref()))
+}
+
+/// Normalizes broker `alias_history` payloads: a JSON array of strings, a
+/// JSON-encoded TEXT string, or a bare alias string all become a trimmed,
+/// case-insensitively de-duplicated list of previous aliases.
+fn alias_history_from_value(value: Option<&Value>) -> Vec<String> {
+    let Some(value) = value else {
+        return Vec::new();
+    };
+    let entries: Vec<Value> = match value {
+        Value::Array(items) => items.clone(),
+        Value::String(raw) => match serde_json::from_str::<Vec<Value>>(raw.trim()) {
+            Ok(items) => items,
+            Err(_) => vec![Value::String(raw.clone())],
+        },
+        _ => return Vec::new(),
+    };
+    let mut history: Vec<String> = Vec::new();
+    for entry in entries {
+        let Some(text) = entry.as_str() else { continue };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !history
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            history.push(trimmed.to_owned());
+        }
+    }
+    history
+}
+
 fn looks_like_internal_peer_code(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
     lower.contains("-agent-")
@@ -209,8 +281,9 @@ fn classify_peer_info(peer: &PeerInfo) -> u8 {
 
 /// Classify a user/model supplied peer target using the exact policy constants.
 ///
-/// Matching is deliberately exact across id, alias, display name, and agent
-/// name. Unknown or empty targets never fall through to an assignable class.
+/// Matching is deliberately exact across id, alias, display name, agent name,
+/// and previous aliases (`alias_history`). Unknown or empty targets never fall
+/// through to an assignable class.
 pub fn classify_target_peer(target: &str, peers: &[PeerInfo]) -> u8 {
     let needle = target.trim();
     if needle.is_empty() {

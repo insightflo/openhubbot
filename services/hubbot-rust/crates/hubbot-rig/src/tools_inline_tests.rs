@@ -285,6 +285,128 @@ fn target_classification_covers_all_classes_and_identity_fields() {
 }
 
 #[test]
+fn target_classification_resolves_display_names_alias_history_and_padded_targets() {
+    let rows = vec![
+        json!({
+            "id": "bot-instabox",
+            "alias": "OpenBot-Instabox-Rep",
+            "display_name": "인대표",
+            "agent_name": "인대표",
+            "kind": "openbot",
+            "role": "bot",
+            "peer_category": "agent_bot",
+            "status": "online",
+        }),
+        json!({
+            "id": "bot-hunter",
+            "alias": "헌터",
+            "display_name": "헌터",
+            "kind": "openbot",
+            "role": "bot",
+            "peer_category": "agent_bot",
+            "status": "online",
+            "alias_history": ["OpenBot-Mac-agent-e7d1e4c4", "hunter-legacy"],
+        }),
+        json!({
+            "id": "bot-encoded",
+            "alias": "오대표",
+            "display_name": "오대표",
+            "kind": "openbot",
+            "role": "bot",
+            "peer_category": "agent_bot",
+            "status": "online",
+            "alias_history": "[\"OpenBot-Win-agent-0000aaaa\"]",
+        }),
+        json!({
+            "id": "host-roster",
+            "alias": "OpenBot-Mac",
+            "display_name": "맥대표",
+            "kind": "openbot-host",
+            "role": "host",
+            "peer_category": "host",
+            "status": "online",
+            "agents": [
+                {"id": "agent-e7d1e4c4", "name": "헌터", "alias": "Hunter"},
+            ],
+        }),
+    ];
+    let peers = parse_peer_infos(&rows);
+
+    // Korean display names resolve even when the alias is an internal slug.
+    assert_eq!(classify_target_peer("인대표", &peers), TARGET_AGENT_BOT);
+    assert_eq!(
+        classify_target_peer("OpenBot-Instabox-Rep", &peers),
+        TARGET_AGENT_BOT
+    );
+    assert_eq!(classify_target_peer("오대표", &peers), TARGET_AGENT_BOT);
+    assert_eq!(classify_target_peer("헌터", &peers), TARGET_AGENT_BOT);
+
+    // Former aliases still resolve after a rename (array + JSON-encoded TEXT).
+    assert_eq!(
+        classify_target_peer("OpenBot-Mac-agent-e7d1e4c4", &peers),
+        TARGET_AGENT_BOT
+    );
+    assert_eq!(
+        classify_target_peer("hunter-legacy", &peers),
+        TARGET_AGENT_BOT
+    );
+    assert_eq!(
+        classify_target_peer("OpenBot-Win-agent-0000aaaa", &peers),
+        TARGET_AGENT_BOT
+    );
+
+    // Whitespace-padded targets resolve after trimming both sides.
+    assert_eq!(classify_target_peer("  인대표  ", &peers), TARGET_AGENT_BOT);
+    assert_eq!(classify_target_peer("\t헌터\n", &peers), TARGET_AGENT_BOT);
+    assert_eq!(
+        classify_target_peer("  OpenBot-Mac-agent-e7d1e4c4 ", &peers),
+        TARGET_AGENT_BOT
+    );
+
+    // A host never shadows its child bots: its nested agent roster must not
+    // make host-classified rows resolvable by child agent names.
+    let host = peers
+        .iter()
+        .find(|peer| peer.id == "host-roster")
+        .expect("host roster peer");
+    assert!(!host.matches_target("Hunter"));
+    assert_eq!(classify_target_peer("Hunter", &peers), TARGET_UNKNOWN);
+    assert_eq!(classify_target_peer("OpenBot-Mac", &peers), TARGET_HOST);
+
+    // Unknown or blank targets still fail closed.
+    assert_eq!(classify_target_peer("없는봇", &peers), TARGET_UNKNOWN);
+    assert_eq!(classify_target_peer("   ", &peers), TARGET_UNKNOWN);
+
+    // Parsed history is normalized (trimmed, ordered, JSON string form parsed).
+    let hunter = peers
+        .iter()
+        .find(|peer| peer.id == "bot-hunter")
+        .expect("hunter peer");
+    assert_eq!(
+        hunter.alias_history,
+        vec![
+            "OpenBot-Mac-agent-e7d1e4c4".to_owned(),
+            "hunter-legacy".to_owned()
+        ]
+    );
+    let encoded = peers
+        .iter()
+        .find(|peer| peer.id == "bot-encoded")
+        .expect("encoded-history peer");
+    assert_eq!(
+        encoded.alias_history,
+        vec!["OpenBot-Win-agent-0000aaaa".to_owned()]
+    );
+    // Malformed/absent history degrades to an empty list, never a parse failure.
+    let bare = PeerInfo::from_json(&json!({"id": "bot-bare", "alias_history": "헌터"}));
+    assert_eq!(bare.alias_history, vec!["헌터".to_owned()]);
+    let null_history = PeerInfo::from_json(&json!({"id": "bot-null", "alias_history": null}));
+    assert!(null_history.alias_history.is_empty());
+    let no_history = PeerInfo::from_json(&json!({"id": "bot-none"}));
+    assert!(no_history.alias_history.is_empty());
+}
+
+#[test]
 fn outreach_and_task_assignment_are_denied_on_hosts_but_gated_on_agents() {
     let peers = peers();
     for action in [
