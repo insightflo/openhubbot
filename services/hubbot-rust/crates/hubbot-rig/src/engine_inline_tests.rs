@@ -3532,6 +3532,7 @@ fn bot_report_digestion_job_input_includes_contradiction_supersession_rule() {
         text: "플랫폼 제약으로 기존 자동 전송 규칙은 실행 불가입니다.".to_owned(),
         room_id: Some("direct:bot-alpha".to_owned()),
         report_message_id: Some(777),
+        origin_room_id: None,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -3553,6 +3554,7 @@ fn bot_report_digestion_job_input_with_schedules_renders_active_rows_and_closed_
         text: "기존 일정 작업은 이미 완료했고 중복 일정이 2건 더 남아 있습니다.".to_owned(),
         room_id: Some("direct:bot-alpha".to_owned()),
         report_message_id: Some(888),
+        origin_room_id: None,
         config: None,
     }];
     let long_theme = "가".repeat(40);
@@ -3740,6 +3742,7 @@ fn bot_report_digestion_prompt_enforces_natural_progress_sharing_without_interna
         text: "초안 검토를 마치고 발행 완료했습니다.".to_owned(),
         room_id: Some("direct:bot-alpha".to_owned()),
         report_message_id: Some(901),
+        origin_room_id: None,
         config: None,
     }];
     let job_input = bot_report_digestion_job_input("bot-alpha", &reports);
@@ -3842,6 +3845,7 @@ async fn cold_start_handle_bot_report_caches_config_strips_buffer_and_runs_diges
             text: "폐루프 점검 작업 완료했습니다.".to_owned(),
             report_message_id: Some(501),
             room_id: Some("direct:bot-alpha".to_owned()),
+            origin_room_id: None,
             config: Some(test_config(&llm_url)),
         })
         .await;
@@ -3958,6 +3962,7 @@ async fn handle_bot_report_with_redacted_config_preserves_cached_credentials() {
                 text: format!("진행 보고 #{idx}"),
                 report_message_id: Some(600 + idx as i64),
                 room_id: Some("direct:bot-beta".to_owned()),
+                origin_room_id: None,
                 config: Some(cfg),
             })
             .await;
@@ -5451,6 +5456,7 @@ async fn bot_report_digest_exact_silent_length_makes_one_llm_request_and_zero_po
             text: "잡음성 진행 보고".to_owned(),
             report_message_id: Some(910),
             room_id: Some("direct:bot-alpha".to_owned()),
+            origin_room_id: None,
             config: Some(test_config(&llm_url)),
         })
         .await;
@@ -8477,6 +8483,7 @@ fn scope_checkpoint_routine_drops_all_history_and_reports() {
         text: "보고 본문".to_owned(),
         report_message_id: Some(9),
         room_id: None,
+        origin_room_id: None,
         config: None,
     }];
     let checkpoint = ScopeContextCheckpoint::new(
@@ -8750,6 +8757,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
         text: "체크포인트 시점 보고".to_owned(),
         report_message_id: Some(1),
         room_id: None,
+        origin_room_id: None,
         config: None,
     });
     let context = BrokerContext::default();
@@ -8776,6 +8784,7 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
         text: "live-mutation-report-마커".to_owned(),
         report_message_id: Some(2),
         room_id: None,
+        origin_room_id: None,
         config: None,
     });
     let _late_job = engine
@@ -9183,6 +9192,7 @@ async fn background_job_bot_reports_match_exact_job_id_boundary() {
             text: text.to_owned(),
             report_message_id: None,
             room_id: None,
+            origin_room_id: None,
             config: None,
         });
     }
@@ -9223,6 +9233,7 @@ async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhauste
             text: format!("report-{index}-marker {}", "r".repeat(280)),
             report_message_id: Some(index as i64 + 1),
             room_id: None,
+            origin_room_id: None,
             config: None,
         })
         .collect::<Vec<_>>();
@@ -9320,6 +9331,7 @@ async fn checkpoint_mandatory_overflow_preserves_mandatory_content_intact() {
         text: "optional-report-overflow-marker".to_owned(),
         report_message_id: Some(1),
         room_id: None,
+        origin_room_id: None,
         config: None,
     }];
     let checkpoint = ScopeContextCheckpoint::new(
@@ -11289,7 +11301,7 @@ async fn outreach_followup_auto_wakes_on_timeout_and_posts_llm_status_and_follow
     let followup_prompt = llm
         .requests()
         .into_iter()
-        .find(|req| req.body.contains("외부 봇 회신 확인"))
+        .find(|req| req.body.contains("[외부 봇 회신 확인"))
         .expect("outreach follow-up prompt must reach the LLM");
     for expected in [
         "Hunter",
@@ -11398,6 +11410,7 @@ async fn outreach_followup_cancelled_when_bot_replies_in_time() {
             text: "배포 완료했습니다.".to_owned(),
             report_message_id: Some(502),
             room_id: Some("direct:Hunter".to_owned()),
+            origin_room_id: None,
             config: None,
         })
         .await;
@@ -11602,6 +11615,691 @@ async fn outreach_followup_never_loops_recursively_and_respects_zero_disable() {
             "no second wakeup job may run after the follow-up job's own re-inquiry"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Issue #209: bot-report reply routing, confirmation outreach wakeup, and
+// SQLite persistence of pending outreach follow-ups.
+// ---------------------------------------------------------------------------
+
+/// Broker mock for #209 routing tests: `/api/messages` always succeeds with
+/// a positive message id and a resolved `to_id`, and `/api/hubbot/internal/post`
+/// records the posted room for routing assertions. The context carries
+/// usable credentials so freshly (re)started engines with an empty in-memory
+/// cache can still resolve a digestion/wakeup config from the broker.
+fn issue209_broker_context_json(peers: Value, llm_base_url: &str) -> Value {
+    json!({
+        "config": {
+            "provider": "openai",
+            "auth_type": "api_key",
+            "model": "test-model",
+            "base_url": llm_base_url,
+            "api_key": "broker-context-secret"
+        },
+        "mode": "chat",
+        "peers": peers,
+        "rooms": [],
+        "recent_messages": []
+    })
+}
+
+fn issue209_outreach_peers() -> Value {
+    json!([
+        {"id": "human", "role": "human", "status": "online"},
+        {"id": "bot-1", "role": "bot", "status": "online"}
+    ])
+}
+
+#[tokio::test]
+async fn bot_report_digestion_routes_to_origin_room_and_never_bot_dm() {
+    // (c) Pure routing rules: shared topic rooms are preserved, and an
+    // origin room pointing at another bot's DM can never win over them.
+    {
+        let topic_report = |room_id: &str| BotReportInput {
+            bot_id: "bot-1".to_owned(),
+            bot_name: "알파".to_owned(),
+            text: "배포 후속 작업 보고".to_owned(),
+            report_message_id: Some(801),
+            room_id: Some(room_id.to_owned()),
+            origin_room_id: None,
+            config: None,
+        };
+        let task_reports = vec![topic_report("task:42")];
+        assert_eq!(
+            bot_report_digestion_job_input("bot-1", &task_reports)
+                .source_room_id
+                .as_deref(),
+            Some("task:42"),
+            "a report arriving in a task room must be answered in that room"
+        );
+        let group_reports = vec![topic_report("grp:alpha")];
+        assert_eq!(
+            bot_report_digestion_job_input("bot-1", &group_reports)
+                .source_room_id
+                .as_deref(),
+            Some("grp:alpha"),
+            "a report arriving in a group room must be answered in that room"
+        );
+        // A bot-DM origin is never trusted as the CEO-facing destination:
+        // routing falls back to the shared topic room hint.
+        let mut bot_dm_origin = topic_report("task:42");
+        bot_dm_origin.origin_room_id = Some("direct:bot-2".to_owned());
+        let bot_dm_reports = vec![bot_dm_origin];
+        assert_eq!(
+            bot_report_digestion_job_input("bot-1", &bot_dm_reports)
+                .source_room_id
+                .as_deref(),
+            Some("task:42"),
+            "another bot's DM can never become the report destination"
+        );
+        // Without any shared room, the HubBot operations room wins.
+        let mut bot_dm_only = topic_report("direct:bot-1");
+        bot_dm_only.origin_room_id = Some("direct:bot-2".to_owned());
+        let bot_dm_only_reports = vec![bot_dm_only];
+        assert_eq!(
+            bot_report_digestion_job_input("bot-1", &bot_dm_only_reports)
+                .source_room_id
+                .as_deref(),
+            Some(HUBBOT_ROOM_ID),
+            "an unusable origin and a bot-DM hint must route to the operations room"
+        );
+    }
+
+    // (a) Integration: a proactive report from a bot's own DM (no matching
+    // outreach) posts the CEO summary to `direct:hubbot`, never the bot DM.
+    {
+        let llm = MockHttpServer::start(move |_| {
+            (
+                200,
+                openai_response_text(
+                    "알파봇이 자체 점검을 마쳤다고 보고했어요. 완료 확인이 필요해요.",
+                ),
+            )
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    issue209_broker_context_json(issue209_outreach_peers(), &broker_llm_url),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+                (200, json!({"schedules": []}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 99}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+            .expect("engine")
+            .with_report_coalesce_ms(0);
+
+        let ack = engine
+            .handle_bot_report(BotReportInput {
+                bot_id: "bot-1".to_owned(),
+                bot_name: "알파".to_owned(),
+                text: "자체 점검을 마쳤습니다.".to_owned(),
+                report_message_id: Some(701),
+                room_id: Some("direct:bot-1".to_owned()),
+                origin_room_id: None,
+                config: Some(test_config(&llm_url)),
+            })
+            .await;
+        assert!(ack.accepted && ack.digested, "unexpected ack: {ack:?}");
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if broker.requests().iter().any(|req| {
+                    req.method == "POST"
+                        && req.path == "/api/hubbot/internal/post"
+                        && req.body.contains("자체 점검")
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("proactive bot-report digestion posts the CEO summary");
+        let posted = broker
+            .requests()
+            .into_iter()
+            .find(|req| {
+                req.method == "POST"
+                    && req.path == "/api/hubbot/internal/post"
+                    && req.body.contains("자체 점검")
+            })
+            .expect("posted CEO summary");
+        let body: Value = serde_json::from_str(&posted.body).expect("post body json");
+        assert_eq!(
+            body["room_id"],
+            json!("direct:hubbot"),
+            "a proactive bot-DM report must be answered in the HubBot operations room, got: {}",
+            posted.body
+        );
+        // The raw incoming room hint still reaches the LLM prompt context.
+        let digestion_req = llm
+            .requests()
+            .into_iter()
+            .find(|req| req.body.contains("[봇 보고 통합 분석"))
+            .expect("digestion prompt must reach the LLM");
+        assert!(
+            digestion_req.body.contains("관련 방: direct:bot-1"),
+            "the raw bot-DM room hint must stay inside the prompt context: {}",
+            digestion_req.body
+        );
+    }
+
+    // (b) Integration: outreach initiated in `task:42`, bot replies via its
+    // own DM — HubBot resolves the origin room from the pending outreach and
+    // delivers the interpreted answer back to `task:42`.
+    {
+        // User-turn phase state: the first LLM round of each outreach turn
+        // requests the send tool; the follow-up round answers with text.
+        let turn_phase = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let llm = MockHttpServer::start(move |request| {
+            if request.body.contains("[외부 봇 회신 확인") {
+                return (
+                    200,
+                    openai_response_text(
+                        "알파가 아직 답을 못 줘서 원장을 확인했는데 변동이 없어요.",
+                    ),
+                );
+            }
+            if request.body.contains("[봇 보고 통합 분석") {
+                return (
+                    200,
+                    openai_response_text(
+                        "알파가 배포를 완료했다고 답해왔어요. 완료 확인이 필요해요.",
+                    ),
+                );
+            }
+            if turn_phase.swap(false, Ordering::SeqCst) {
+                (
+                    200,
+                    openai_response_tool(&[(
+                        "send_message_to_bot",
+                        json!({"bot_id": "bot-1", "text": "배포 진행 상황 확인 부탁해"}),
+                    )]),
+                )
+            } else {
+                turn_phase.store(true, Ordering::SeqCst);
+                (
+                    200,
+                    openai_response_text("알파에게 배포 상황을 물어봤어요."),
+                )
+            }
+        })
+        .await;
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    issue209_broker_context_json(issue209_outreach_peers(), &broker_llm_url),
+                )
+            } else if request.method == "POST" && request.path == "/api/messages" {
+                (
+                    200,
+                    json!({"ok": true, "message_id": 601, "to_id": "bot-1"}),
+                )
+            } else if request.method == "GET" && request.path.starts_with("/api/schedules") {
+                (200, json!({"schedules": []}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 99}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+            .expect("engine")
+            .with_report_coalesce_ms(0)
+            .with_outreach_followup_ms(60_000);
+
+        let mut config = test_config(&llm.url("/v1"));
+        config.confirm_before_action = false;
+        let mut request = turn_request("알파한테 배포 진행 상황 물어봐 줘", config);
+        request.scope_room_id = Some("task:42".to_owned());
+        let response = engine.handle_turn(request).await;
+        assert!(response.ok, "unexpected turn response: {response:?}");
+        assert!(
+            !response.staged,
+            "outreach must execute directly: {response:?}"
+        );
+        assert_eq!(
+            engine.pending_outreach_followup_len(),
+            1,
+            "the executed outreach arms exactly one pending follow-up"
+        );
+
+        // The bot replies in its own DM: the wakeup is cancelled and the
+        // origin room (task:42) is resolved from the pending outreach.
+        let ack = engine
+            .handle_bot_report(BotReportInput {
+                bot_id: "bot-1".to_owned(),
+                bot_name: "알파".to_owned(),
+                text: "배포 완료했습니다.".to_owned(),
+                report_message_id: Some(602),
+                room_id: Some("direct:bot-1".to_owned()),
+                origin_room_id: None,
+                config: None,
+            })
+            .await;
+        assert!(ack.accepted, "unexpected ack: {ack:?}");
+        assert_eq!(
+            engine.pending_outreach_followup_len(),
+            0,
+            "the bot reply must cancel the pending outreach wakeup"
+        );
+
+        timeout(Duration::from_secs(3), async {
+            loop {
+                if broker.requests().iter().any(|req| {
+                    req.method == "POST"
+                        && req.path == "/api/hubbot/internal/post"
+                        && req.body.contains("배포를 완료했다고")
+                }) {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("outreach answer must be delivered after the bot reply");
+        let posted = broker
+            .requests()
+            .into_iter()
+            .find(|req| {
+                req.method == "POST"
+                    && req.path == "/api/hubbot/internal/post"
+                    && req.body.contains("배포를 완료했다고")
+            })
+            .expect("posted outreach answer");
+        let body: Value = serde_json::from_str(&posted.body).expect("post body json");
+        assert_eq!(
+            body["room_id"],
+            json!("task:42"),
+            "the interpreted answer must return to the origin room that asked, got: {}",
+            posted.body
+        );
+        // The LLM still sees where the bot actually replied plus the
+        // resolved CEO-facing destination room.
+        let digestion_req = llm
+            .requests()
+            .into_iter()
+            .find(|req| req.body.contains("[봇 보고 통합 분석"))
+            .expect("digestion prompt must reach the LLM");
+        assert!(
+            digestion_req.body.contains("관련 방: direct:bot-1"),
+            "the raw bot-DM room hint must stay inside the prompt context: {}",
+            digestion_req.body
+        );
+        assert!(
+            digestion_req
+                .body
+                .contains("이 답변이 전달될 대표님 방: task:42"),
+            "the digestion prompt must name the resolved origin room: {}",
+            digestion_req.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn confirmation_batch_send_message_registers_outreach_followup_and_wakes() {
+    // Staged turns stop after the single tool-call round, so the phase flag
+    // is only consumed once before the confirmation executes for real.
+    let turn_phase = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let llm = MockHttpServer::start(move |request| {
+        if request.body.contains("[외부 봇 회신 확인") {
+            return (
+                200,
+                openai_response_text(
+                    "헌터가 아직 답을 못 줘서 원장을 확인했는데 상황 변동은 없어요.",
+                ),
+            );
+        }
+        if turn_phase.swap(false, Ordering::SeqCst) {
+            return (
+                200,
+                openai_response_tool(&[(
+                    "send_message_to_bot",
+                    json!({"bot_id": "Hunter", "text": "배포 진행 상황 확인 부탁해"}),
+                )]),
+            );
+        }
+        turn_phase.store(true, Ordering::SeqCst);
+        (
+            200,
+            openai_response_text("헌터에게 확인 요청을 보내려고 합니다."),
+        )
+    })
+    .await;
+    let llm_url = llm.url("/v1");
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                issue209_broker_context_json(outreach_followup_test_peers(), &broker_llm_url),
+            )
+        } else if request.method == "POST" && request.path == "/api/messages" {
+            (
+                200,
+                json!({"ok": true, "message_id": 601, "to_id": "Hunter"}),
+            )
+        } else if request.method == "GET" && request.path.starts_with("/api/rooms/") {
+            (200, json!({"messages": [], "has_more": false}))
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 99}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+        .expect("engine")
+        .with_outreach_followup_ms(80);
+
+    // Default `confirm_before_action` stages the outreach instead of sending.
+    let config = test_config(&llm.url("/v1"));
+    let mut request = turn_request("헌터한테 배포 진행 상황 물어봐 줘", config.clone());
+    request.scope_room_id = Some("task:9".to_owned());
+    let staged = engine.handle_turn(request).await;
+    assert!(staged.ok, "unexpected staged response: {staged:?}");
+    assert!(
+        staged.staged,
+        "the outreach must stage under confirmation: {staged:?}"
+    );
+    assert_eq!(
+        engine.pending_outreach_followup_len(),
+        0,
+        "a staged outreach must not arm a wakeup before confirmation"
+    );
+    assert!(
+        broker
+            .requests()
+            .iter()
+            .all(|req| !(req.method == "POST" && req.path == "/api/messages")),
+        "staged outreach must wait for the CEO's confirmation"
+    );
+
+    // The CEO confirms from the same topic room: the batch executes and the
+    // outreach arms its auto-wakeup exactly like a foreground turn.
+    let mut confirm_request = turn_request("✅ 확인 · 바로 실행", config);
+    confirm_request.scope_room_id = Some("task:9".to_owned());
+    let confirmed = engine.handle_turn(confirm_request).await;
+    assert!(confirmed.ok, "unexpected confirm response: {confirmed:?}");
+    assert!(
+        confirmed.text.contains("실행했"),
+        "batch must execute: {}",
+        confirmed.text
+    );
+    assert!(
+        broker.requests().iter().any(|req| req.method == "POST"
+            && req.path == "/api/messages"
+            && req.body.contains("배포 진행 상황 확인 부탁해")),
+        "the confirmed outreach must actually be sent"
+    );
+    assert_eq!(
+        engine.pending_outreach_followup_len(),
+        1,
+        "a confirmed send_message must register exactly one outreach follow-up wakeup"
+    );
+
+    // No bot reply arrives: the registered wakeup fires on its 80ms timeout,
+    // verifies reality, and posts the LLM-authored status to the CEO's room.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let posted = broker.requests().iter().any(|req| {
+                req.method == "POST"
+                    && req.path == "/api/hubbot/internal/post"
+                    && req.body.contains("상황 변동은 없어요")
+            });
+            let woke = llm
+                .requests()
+                .iter()
+                .any(|req| req.body.contains("[외부 봇 회신 확인"));
+            if posted && woke {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("confirmation-registered outreach wakeup must fire and post");
+    let posted = broker
+        .requests()
+        .into_iter()
+        .find(|req| {
+            req.method == "POST"
+                && req.path == "/api/hubbot/internal/post"
+                && req.body.contains("상황 변동은 없어요")
+        })
+        .expect("posted wakeup status");
+    let body: Value = serde_json::from_str(&posted.body).expect("post body json");
+    assert_eq!(
+        body["room_id"],
+        json!("task:9"),
+        "the wakeup report must reach the confirming CEO's scope room, got: {}",
+        posted.body
+    );
+    assert_eq!(
+        engine.pending_outreach_followup_len(),
+        0,
+        "the wakeup consumes its pending entry"
+    );
+}
+
+#[tokio::test]
+async fn pending_outreach_persists_across_engine_restart_and_cancels_on_reply() {
+    // User-turn phase state: each foreground outreach turn makes exactly one
+    // tool-call round followed by one text round.
+    let turn_phase = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let llm = MockHttpServer::start(move |request| {
+        if request.body.contains("[외부 봇 회신 확인") {
+            return (
+                200,
+                openai_response_text(
+                    "재시작한 뒤에도 헌터 답변을 기다리는 중이에요. 원장에는 변동이 없어요.",
+                ),
+            );
+        }
+        if turn_phase.swap(false, Ordering::SeqCst) {
+            return (
+                200,
+                openai_response_tool(&[(
+                    "send_message_to_bot",
+                    json!({"bot_id": "Hunter", "text": "배포 진행 상황 확인 부탁해"}),
+                )]),
+            );
+        }
+        turn_phase.store(true, Ordering::SeqCst);
+        (200, openai_response_text("헌터에게 물어봤어요."))
+    })
+    .await;
+    let llm_url = llm.url("/v1");
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                issue209_broker_context_json(outreach_followup_test_peers(), &broker_llm_url),
+            )
+        } else if request.method == "POST" && request.path == "/api/messages" {
+            (
+                200,
+                json!({"ok": true, "message_id": 601, "to_id": "Hunter"}),
+            )
+        } else if request.method == "GET" && request.path.starts_with("/api/rooms/") {
+            (200, json!({"messages": [], "has_more": false}))
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 99}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+
+    let dir = TestTempDir::new();
+    let db_path = dir.path.join("jobs.db");
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+
+    // Register an outreach whose original 60s timer never fires in-test, so
+    // dropping the engine simulates a crash with the wakeup still pending.
+    let engine = HubBotEngine::open(Arc::clone(&broker_client), db_path.clone(), 2)
+        .expect("engine")
+        .with_outreach_followup_ms(60_000);
+    let mut config = test_config(&llm.url("/v1"));
+    config.confirm_before_action = false;
+    let mut request = turn_request("헌터한테 배포 진행 상황 물어봐 줘", config);
+    request.scope_room_id = Some("task:21".to_owned());
+    let response = engine.handle_turn(request).await;
+    assert!(response.ok, "unexpected turn response: {response:?}");
+    assert_eq!(engine.pending_outreach_followup_len(), 1);
+    drop(engine);
+
+    // Simulate the wait outliving the process: rewind the persisted
+    // deadline so the row is already overdue at restart.
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("reopen jobs db");
+        conn.busy_timeout(std::time::Duration::from_millis(2_000))
+            .expect("busy timeout");
+        let updated = conn
+            .execute(
+                "UPDATE hubbot_pending_outreach SET fire_at_ms = fire_at_ms - 120_000",
+                [],
+            )
+            .expect("rewind persisted fire_at");
+        assert_eq!(updated, 1, "exactly one persisted outreach row must exist");
+    }
+
+    // Reopen on the same SQLite DB: the outreach rehydrates and, being
+    // overdue, fires promptly after restart.
+    let restarted =
+        HubBotEngine::open(Arc::clone(&broker_client), db_path.clone(), 2).expect("engine reopen");
+    assert_eq!(
+        restarted.pending_outreach_followup_len(),
+        1,
+        "the persisted outreach must rehydrate into the in-memory pending map"
+    );
+    timeout(Duration::from_secs(3), async {
+        loop {
+            if broker.requests().iter().any(|req| {
+                req.method == "POST"
+                    && req.path == "/api/hubbot/internal/post"
+                    && req.body.contains("원장에는 변동이 없어요")
+            }) {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the rehydrated outreach follow-up must fire after restart");
+    let posted = broker
+        .requests()
+        .into_iter()
+        .find(|req| {
+            req.method == "POST"
+                && req.path == "/api/hubbot/internal/post"
+                && req.body.contains("원장에는 변동이 없어요")
+        })
+        .expect("posted rehydrated wakeup");
+    let body: Value = serde_json::from_str(&posted.body).expect("post body json");
+    assert_eq!(
+        body["room_id"],
+        json!("task:21"),
+        "the rehydrated wakeup must keep the original scope room, got: {}",
+        posted.body
+    );
+    assert_eq!(
+        restarted.pending_outreach_followup_len(),
+        0,
+        "the fired wakeup consumes its rehydrated entry"
+    );
+    drop(restarted);
+
+    // A bot reply must remove the durable row: register outreach again on a
+    // fresh engine, let Hunter answer, and verify the SQLite row is gone so
+    // a subsequent restart re-arms nothing and never re-fires.
+    let engine2 = HubBotEngine::open(Arc::clone(&broker_client), db_path.clone(), 2)
+        .expect("engine two")
+        .with_outreach_followup_ms(60_000)
+        .with_report_coalesce_ms(60_000);
+    let mut config2 = test_config(&llm.url("/v1"));
+    config2.confirm_before_action = false;
+    let mut request2 = turn_request("헌터한테 다시 배포 상황 확인해 줘", config2);
+    request2.scope_room_id = Some("task:21".to_owned());
+    let response2 = engine2.handle_turn(request2).await;
+    assert!(response2.ok, "unexpected turn response: {response2:?}");
+    assert_eq!(engine2.pending_outreach_followup_len(), 1);
+    let llm_calls_before_reply = llm.requests().len();
+
+    let ack = engine2
+        .handle_bot_report(BotReportInput {
+            bot_id: "Hunter".to_owned(),
+            bot_name: "헌터".to_owned(),
+            text: "배포 완료했습니다.".to_owned(),
+            report_message_id: Some(602),
+            room_id: Some("direct:Hunter".to_owned()),
+            origin_room_id: None,
+            config: None,
+        })
+        .await;
+    assert!(ack.accepted, "unexpected ack: {ack:?}");
+    assert_eq!(
+        engine2.pending_outreach_followup_len(),
+        0,
+        "the bot reply must cancel the in-memory wakeup"
+    );
+    drop(engine2);
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("reopen jobs db");
+        conn.busy_timeout(std::time::Duration::from_millis(2_000))
+            .expect("busy timeout");
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM hubbot_pending_outreach", [], |row| {
+                row.get(0)
+            })
+            .expect("count persisted outreach rows");
+        assert_eq!(
+            count, 0,
+            "the bot reply must delete the persisted outreach row so a restart cannot re-fire it"
+        );
+    }
+
+    let engine3 = HubBotEngine::open(Arc::clone(&broker_client), db_path.clone(), 2)
+        .expect("engine reopen two");
+    assert_eq!(
+        engine3.pending_outreach_followup_len(),
+        0,
+        "no wakeup may be re-armed after the reply removed the durable row"
+    );
+    // Quiet window: nothing re-fires and no extra LLM call happens.
+    sleep(Duration::from_millis(400)).await;
+    assert_eq!(
+        llm.requests().len(),
+        llm_calls_before_reply,
+        "no follow-up wakeup may reach the LLM after the reply removed the row"
+    );
 }
 
 // ---------------------------------------------------------------------------

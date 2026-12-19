@@ -343,6 +343,45 @@ pub struct ToolSpillRead {
     pub next_offset: usize,
 }
 
+/// Durable row of `hubbot_pending_outreach`: one unanswered outreach
+/// auto-wakeup that survives engine restarts. Rehydrated timers rebuild the
+/// exact same LLM follow-up job from these fields, so every column the
+/// in-memory `PendingOutreachFollowup` needs is persisted here.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingOutreachRow {
+    /// Stable persistence key: the outreach broker message id as text.
+    pub outreach_key: String,
+    /// Canonical resolved target bot id (used for reply matching).
+    pub target_peer_id: String,
+    /// Human-facing display name of the target bot.
+    pub target_label: String,
+    /// Room the waiting user gets the follow-up report in (origin room).
+    pub scope_room_id: String,
+    /// Broker message id of the outreach message HubBot sent.
+    pub message_id: i64,
+    /// Summary of the message HubBot actually sent (bounded).
+    pub summary: String,
+    /// The original user directive that triggered the outreach (bounded).
+    pub original_request: String,
+    /// Wall-clock ms when the wakeup was first registered.
+    pub created_at_ms: i64,
+    /// Wall-clock ms when the wakeup timer should fire.
+    pub fire_at_ms: i64,
+}
+
+impl PendingOutreachRow {
+    /// Validate the durable invariants before a write: a positive message
+    /// id (the persistence key) plus non-empty target and scope rooms. The
+    /// engine never persists rows that could not rehydrate into a real
+    /// follow-up job.
+    fn is_persistable(&self) -> bool {
+        self.message_id > 0
+            && !self.outreach_key.trim().is_empty()
+            && !self.target_peer_id.trim().is_empty()
+            && !self.scope_room_id.trim().is_empty()
+    }
+}
+
 /// Input for one durable token-compaction audit row.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HubBotCompactionInput {
@@ -2319,6 +2358,117 @@ impl WorkSessionPool {
         tx.commit()?;
         Ok(true)
     }
+
+    /// Upsert one pending outreach follow-up row (idempotent by outreach
+    /// key). The in-memory wakeup map and the durable ledger stay in sync:
+    /// a row is written when a timer is armed and removed when the entry is
+    /// cancelled or consumed, so a restart re-arms exactly the wakeups that
+    /// were still pending.
+    pub fn upsert_pending_outreach(&self, row: &PendingOutreachRow) -> Result<(), JobsError> {
+        if !row.is_persistable() {
+            return Err(JobsError::Validation(
+                "pending outreach row must carry a positive message id, target, and scope room"
+                    .to_owned(),
+            ));
+        }
+        let conn = self.inner.lock_db();
+        conn.execute(
+            "INSERT INTO hubbot_pending_outreach (
+                outreach_key, target_peer_id, target_label, scope_room_id,
+                message_id, summary, original_request, created_at_ms, fire_at_ms
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(outreach_key) DO UPDATE SET
+                target_peer_id = excluded.target_peer_id,
+                target_label = excluded.target_label,
+                scope_room_id = excluded.scope_room_id,
+                message_id = excluded.message_id,
+                summary = excluded.summary,
+                original_request = excluded.original_request,
+                created_at_ms = excluded.created_at_ms,
+                fire_at_ms = excluded.fire_at_ms",
+            params![
+                row.outreach_key.trim(),
+                row.target_peer_id.trim(),
+                row.target_label.trim(),
+                row.scope_room_id.trim(),
+                row.message_id,
+                row.summary,
+                row.original_request,
+                row.created_at_ms,
+                row.fire_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// Load every persisted pending outreach row, oldest first. The table is
+    /// bounded by the in-memory wakeup cap, so a full scan is cheap.
+    pub fn load_pending_outreach(&self) -> Result<Vec<PendingOutreachRow>, JobsError> {
+        let conn = self.inner.lock_db();
+        let mut statement = conn.prepare(
+            "SELECT outreach_key, target_peer_id, target_label, scope_room_id,
+                    message_id, summary, original_request, created_at_ms, fire_at_ms
+             FROM hubbot_pending_outreach
+             ORDER BY created_at_ms ASC, message_id ASC",
+        )?;
+        let rows = statement
+            .query_map([], pending_outreach_row_from_sql)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Delete rows by exact outreach keys and return how many were removed.
+    pub fn delete_pending_outreach(&self, keys: &[&str]) -> Result<usize, JobsError> {
+        let keys: Vec<&str> = keys
+            .iter()
+            .map(|key| key.trim())
+            .filter(|key| !key.is_empty())
+            .collect();
+        if keys.is_empty() {
+            return Ok(0);
+        }
+        let conn = self.inner.lock_db();
+        let mut removed = 0;
+        for key in keys {
+            removed += conn.execute(
+                "DELETE FROM hubbot_pending_outreach WHERE outreach_key = ?",
+                params![key],
+            )?;
+        }
+        Ok(removed)
+    }
+
+    /// Remove and return every durable pending outreach row that this bot
+    /// report answers: rows whose outreach message the report replies to, or
+    /// rows targeting the reporting bot itself (ASCII case-insensitive, the
+    /// same predicate the in-memory cancel uses). The removed rows are
+    /// returned so the caller can resolve the originating conversation room.
+    pub fn take_pending_outreach_for_reply(
+        &self,
+        reply_to_message_id: Option<i64>,
+        target_peer_id: &str,
+    ) -> Result<Vec<PendingOutreachRow>, JobsError> {
+        let reply_id = reply_to_message_id.filter(|id| *id > 0);
+        let target_peer_id = target_peer_id.trim();
+        if reply_id.is_none() && target_peer_id.is_empty() {
+            return Ok(Vec::new());
+        }
+        let matched: Vec<PendingOutreachRow> = self
+            .load_pending_outreach()?
+            .into_iter()
+            .filter(|row| {
+                reply_id.is_some_and(|id| id == row.message_id)
+                    || (!target_peer_id.is_empty()
+                        && row.target_peer_id.eq_ignore_ascii_case(target_peer_id))
+            })
+            .collect();
+        if matched.is_empty() {
+            return Ok(matched);
+        }
+        let keys: Vec<String> = matched.iter().map(|row| row.outreach_key.clone()).collect();
+        self.delete_pending_outreach(&keys.iter().map(String::as_str).collect::<Vec<_>>())?;
+        Ok(matched)
+    }
 }
 
 fn query_working_plan(
@@ -2376,6 +2526,20 @@ fn tool_spill_from_row(row: &Row<'_>) -> rusqlite::Result<ToolSpill> {
         content: row.get("content")?,
         char_len: row.get("char_len")?,
         created_at: row.get("created_at")?,
+    })
+}
+
+fn pending_outreach_row_from_sql(row: &Row<'_>) -> rusqlite::Result<PendingOutreachRow> {
+    Ok(PendingOutreachRow {
+        outreach_key: row.get("outreach_key")?,
+        target_peer_id: row.get("target_peer_id")?,
+        target_label: row.get("target_label")?,
+        scope_room_id: row.get("scope_room_id")?,
+        message_id: row.get("message_id")?,
+        summary: row.get("summary")?,
+        original_request: row.get("original_request")?,
+        created_at_ms: row.get("created_at_ms")?,
+        fire_at_ms: row.get("fire_at_ms")?,
     })
 }
 
@@ -2601,6 +2765,19 @@ fn initialize_schema(conn: &Connection) -> Result<(), rusqlite::Error> {
             bot_id TEXT PRIMARY KEY,
             min_retained_report_id INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS hubbot_pending_outreach (
+            outreach_key TEXT PRIMARY KEY,
+            target_peer_id TEXT NOT NULL,
+            target_label TEXT NOT NULL,
+            scope_room_id TEXT NOT NULL,
+            message_id INTEGER NOT NULL,
+            summary TEXT NOT NULL,
+            original_request TEXT NOT NULL,
+            created_at_ms INTEGER NOT NULL,
+            fire_at_ms INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_hubbot_pending_outreach_target
+            ON hubbot_pending_outreach(target_peer_id);
         CREATE TABLE IF NOT EXISTS hubbot_compactions (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             scope_key TEXT NOT NULL,
