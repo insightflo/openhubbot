@@ -1721,6 +1721,10 @@ fn coalesce_parsed_calls(
 
 const OUTREACH_DEDUP_TTL_MS: u64 = 300_000;
 const OUTREACH_DEDUP_MAX_PER_SENDER: usize = 64;
+/// Character bound for the previously-sent outreach preview echoed back in
+/// suppression feedback (Issue #212). Bounded so the dedup memory stays tiny
+/// while still showing the LLM what actually went out.
+const OUTREACH_PREVIEW_MAX_CHARS: usize = 80;
 const FOREGROUND_SILENT_REPLY_FALLBACK: &str =
     "현재 추가로 보고할 변동 사항이 없으며, 앞서 보낸 요청의 회신을 대기 중입니다.";
 
@@ -1900,6 +1904,10 @@ impl DefectReportSink {
 struct ExecutedOutreachEntry {
     timestamp_ms: u64,
     normalized_text: String,
+    /// Bounded preview of the actually-sent outbound text (Issue #212):
+    /// suppression feedback echoes it back so the LLM can see exactly what
+    /// went out earlier and never misread a brand-new directive as sent.
+    text_preview: String,
     was_status_inquiry: bool,
 }
 
@@ -1907,6 +1915,8 @@ struct ExecutedOutreachEntry {
 struct OutreachSuppression {
     canonical_target_id: String,
     elapsed_secs: u64,
+    /// Bounded preview of the previously executed outreach text.
+    previous_preview: String,
     previous_was_status_inquiry: bool,
 }
 
@@ -5312,6 +5322,7 @@ impl HubBotEngine {
             ExecutedOutreachEntry {
                 timestamp_ms: now,
                 normalized_text: normalize_outreach_text(outbound_text),
+                text_preview: clip_chars(outbound_text, OUTREACH_PREVIEW_MAX_CHARS),
                 was_status_inquiry,
             },
         );
@@ -5334,7 +5345,7 @@ impl HubBotEngine {
         bot_id: &str,
         outbound_text: &str,
         peers: &[PeerInfo],
-        was_status_inquiry: bool,
+        new_is_status_inquiry: bool,
     ) -> Option<OutreachSuppression> {
         if user_requests_outreach_resend(user_message) {
             return None;
@@ -5353,15 +5364,57 @@ impl HubBotEngine {
         });
         let entry = guard.get(sender_key)?.get(&target_key)?;
         let same_text = normalize_outreach_text(outbound_text) == entry.normalized_text;
+        // Issue #212: a prior `ask_bot_status` must never block a different
+        // `SendMessageToBot` directive. The status-inquiry cooldown fires only
+        // when BOTH the prior entry and the new candidate action are status
+        // inquiries (or the outbound text is identical), so a brand-new
+        // directive with different content always goes through.
+        let status_inquiry_cooldown = entry.was_status_inquiry && new_is_status_inquiry;
+        // A prior non-status `SendMessageToBot` that is still unreplied keeps
+        // suppressing vague complaint/re-check turns that carry no explicit
+        // new-send directive, so the CEO is never double-charged a duplicate
+        // popup while waiting for the bot's answer.
+        let prior_unreplied_directive = !entry.was_status_inquiry;
         let no_explicit_new_send = !user_explicitly_directs_new_message(user_message);
-        if same_text || was_status_inquiry || no_explicit_new_send {
+        if same_text
+            || status_inquiry_cooldown
+            || (no_explicit_new_send && prior_unreplied_directive)
+        {
             return Some(OutreachSuppression {
                 canonical_target_id: target_key,
                 elapsed_secs: now.saturating_sub(entry.timestamp_ms) / 1_000,
+                previous_preview: entry.text_preview.clone(),
                 previous_was_status_inquiry: entry.was_status_inquiry,
             });
         }
         None
+    }
+
+    /// Issue #212: the target bot has actually replied, so the prior outreach
+    /// to this canonical target is closed. Drop every sender's dedup entry
+    /// for the target so a brand-new follow-up directive to the same bot is
+    /// never falsely blocked as "already sent" — a reply closes the outreach
+    /// loop, it does not extend the cooldown.
+    fn clear_recent_outreach_for_target(&self, target_peer_id: &str) {
+        let target_key = target_peer_id.trim().to_ascii_lowercase();
+        if target_key.is_empty() {
+            return;
+        }
+        let mut guard = lock_mutex(&self.recent_executed_outreach);
+        let mut cleared = 0_usize;
+        for entries in guard.values_mut() {
+            if entries.remove(&target_key).is_some() {
+                cleared = cleared.saturating_add(1);
+            }
+        }
+        guard.retain(|_, entries| !entries.is_empty());
+        if cleared > 0 {
+            tracing::debug!(
+                count = cleared,
+                target = %target_key,
+                "cleared outreach dedup window after bot reply"
+            );
+        }
     }
 
     /// The durable background work-session pool.
@@ -5620,6 +5673,12 @@ impl HubBotEngine {
         {
             input.origin_room_id = Some(origin_room_id);
         }
+        // Issue #212: the reporting bot just answered, so the prior outreach
+        // to this canonical target is closed. Clear the dedup window so a
+        // brand-new follow-up directive to the same bot is never falsely
+        // suppressed as "already sent" — the reply closes the outreach loop,
+        // it does not extend the cooldown.
+        self.clear_recent_outreach_for_target(&canonical_outreach_target_id(&input.bot_id, &[]));
 
         {
             let mut reports = lock_mutex(&self.bot_reports);
@@ -7789,9 +7848,16 @@ impl HubBotEngine {
                         was_status_inquiry,
                     )
                 {
+                    let prior_kind = if suppression.previous_was_status_inquiry {
+                        "상태 확인 요청"
+                    } else {
+                        "지시 메시지"
+                    };
                     let message = format!(
-                        "방금 {}초 전에 동일 대상에게 이미 발송 완료했습니다. 중복 확인 팝업을 띄우지 말고 현재 회신 대기·진행 상태만 안내하세요.",
-                        suppression.elapsed_secs
+                        "방금 {}초 전에 동일 대상에게 이미 발송 완료했습니다. 이전 발송 내용({}): \"{}\". 중복 확인 팝업을 띄우지 말고 현재 회신 대기·진행 상태만 안내하세요. 이전 발송 내용을 근거로 사용자 요청과 실제 발송 내용이 다른지 정확히 구분해 답변하고, 이전 발송과 다른 새 지시를 이미 보낸 것처럼 착각하지 마세요.",
+                        suppression.elapsed_secs,
+                        prior_kind,
+                        suppression.previous_preview.trim()
                     );
                     let suppressed = crate::tools::ActionExecutionResult {
                         ok: true,
@@ -7800,6 +7866,7 @@ impl HubBotEngine {
                             "already_sent_recently": true,
                             "elapsed_seconds": suppression.elapsed_secs,
                             "target_id": suppression.canonical_target_id,
+                            "previous_preview": suppression.previous_preview,
                             "previous_was_status_inquiry": suppression.previous_was_status_inquiry,
                         }),
                     };
@@ -9256,7 +9323,7 @@ fn bot_report_digestion_job_input_with_schedules(
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n이 답변이 전달될 대표님 방: {reply_room_id}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고해도 곧바로 done으로 확정하지 마세요. 연결된 task_id가 있으면 update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 대표님께 완료 확인이 필요함을 알리세요. 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 새 예정 작업·마일스톤은 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료 보고·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~를 마쳤다고 해서 완료 확인이 필요합니다.\"). upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 완료 확인처럼 대표님의 명시적 결정이 꼭 필요한 경우에만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.\n8. 이 보고가 대표님의 이전 지시나 진행 중 업무·작업 계획에 대한 회신·중간 보고로 보이면 수동 요약에서 멈추지 말고 맥락을 이어가세요. 관련 방(봇이 실제로 답한 방)과 답변이 전달될 대표님 방이 다르면 대표님이 계신 방 기준으로 판단하세요. 원래 지시·활성 타임라인·작업 계획과 이번 보고를 대조해 아직 남은 후속 단계가 있으면 안전한 범위에서 스스로 계속 진행하고, 대표님의 확인이나 결정이 꼭 필요한 일만 답변이 전달될 방의 대표님께 명확히 요청하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n이 답변이 전달될 대표님 방: {reply_room_id}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고하면 업무의 생성 주체(auto_created)에 따라 완료 확정을 2단계로 적용하세요. 자동 생성 업무·주제방(auto_created=true)은 원장(tasks SSOT)·타임라인과 대조해 완료가 사실로 확인되면 담당 봇/허브봇이 update_task(task_id, status=\"done\", latest_update=...)로 곧바로 확정할 수 있습니다. 사용자가 직접 만든 업무·주제방(auto_created=false)은 곧바로 done으로 확정하지 마세요. update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 대표님께 완료 확인이 필요함을 알리세요. 사용자 생성 업무는 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 새 예정 작업·마일스톤은 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료 보고·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~를 마쳤다고 해서 완료 확인이 필요합니다.\"). upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 완료 확인처럼 대표님의 명시적 결정이 꼭 필요한 경우에만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.\n8. 이 보고가 대표님의 이전 지시나 진행 중 업무·작업 계획에 대한 회신·중간 보고로 보이면 수동 요약에서 멈추지 말고 맥락을 이어가세요. 관련 방(봇이 실제로 답한 방)과 답변이 전달될 대표님 방이 다르면 대표님이 계신 방 기준으로 판단하세요. 원래 지시·활성 타임라인·작업 계획과 이번 보고를 대조해 아직 남은 후속 단계가 있으면 안전한 범위에서 스스로 계속 진행하고, 대표님의 확인이나 결정이 꼭 필요한 일만 답변이 전달될 방의 대표님께 명확히 요청하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)

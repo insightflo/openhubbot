@@ -1449,6 +1449,49 @@ fn create_and_assign_task_schema_makes_bot_id_optional_and_documents_schedule_li
 }
 
 #[test]
+fn update_task_description_documents_two_tier_completion_policy_by_creator_origin() {
+    let definition = hubbot_tool_definitions()
+        .into_iter()
+        .find(|definition| definition.name == "update_task")
+        .expect("update_task definition");
+    assert_eq!(definition.parameters["required"], json!(["task_id"]));
+    // Issue #212 two-tier completion rule by creator origin.
+    assert!(
+        definition
+            .description
+            .contains("업무 생성 주체에 따라 2단계로 적용"),
+        "update_task description must state the two-tier rule: {}",
+        definition.description
+    );
+    assert!(
+        definition
+            .description
+            .contains("자동 생성 업무·주제방(auto_created=true)은 담당 봇이 원장 대조로 완료를 보고하면 곧바로 done으로 확정할 수 있"),
+        "auto-created tasks must allow direct done: {}",
+        definition.description
+    );
+    assert!(
+        definition
+            .description
+            .contains("사용자가 직접 만든 업무·주제방(auto_created=false)은 봇 완료 보고를 review로 두고 대표님 확인 후 done으로 확정"),
+        "user-created tasks must stay review until CEO confirmation: {}",
+        definition.description
+    );
+    let status_schema = definition.parameters["properties"]["status"]
+        .get("description")
+        .and_then(Value::as_str)
+        .expect("update_task status schema description");
+    assert!(
+        status_schema.contains("자동 생성 업무는 원장 대조 완료 즉시 확정"),
+        "status schema must document the auto-created fast path: {status_schema}"
+    );
+    assert!(
+        status_schema.contains("사용자 생성 업무는 대표님 확인 후 최종 완료"),
+        "status schema must document the user-created CEO gate: {status_schema}"
+    );
+}
+
+#[test]
 fn tool_definitions_expose_new_mighty_ops_tools_and_search_filters() {
     let definitions = hubbot_tool_definitions();
     let names = definitions
