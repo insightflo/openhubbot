@@ -663,13 +663,19 @@ Summary line
 
         // Scroll back to top to test collapse, refresh, offline check, and toggle persistence.
         await tester.scrollUntilVisible(
-          find.byKey(const Key('peers-group-host-btn')),
+          find.byKey(const ValueKey('peers-visible-count-label')),
           -300,
           scrollable: find.byType(Scrollable).first,
         );
         await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
 
-        // Top-level "Refresh All · Offline Check" button visible & >= 48dp when offline bots exist.
+        // Open the display overflow menu before using its menu items.
+        await tester.tap(find.byKey(const Key('peers-sort-btn')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
+
+        // "Refresh All · Offline Check" menu item visible & >= 48dp when offline bots exist.
         final offlineRefreshBtn = find.byKey(const Key('peers-refresh-offline-btn'));
         expect(offlineRefreshBtn, findsOneWidget);
         expect(tester.getSize(offlineRefreshBtn).height, greaterThanOrEqualTo(48));
@@ -678,6 +684,7 @@ Summary line
         await tester.tap(offlineRefreshBtn);
         await tester.pumpAndSettle();
         expect(harness.snapshotFetchCount, greaterThan(beforeFetches));
+        expect(tester.takeException(), isNull);
 
         // Per-host 1-tap refresh >= 48x48dp calls controller.refresh().
         final hostRefreshBtn = find.byKey(const ValueKey('peers-host-refresh-host-mac'));
@@ -701,10 +708,15 @@ Summary line
         expect(find.byKey(const ValueKey('peer-card-bot1')), findsOneWidget);
 
         // Toggle Host-Tree OFF -> flat list & persists peers_bridge.peersGroupByHost = false.
+        await tester.tap(find.byKey(const Key('peers-sort-btn')));
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
         final groupToggle = find.byKey(const Key('peers-group-host-btn'));
+        expect(groupToggle, findsOneWidget);
         expect(tester.getSize(groupToggle).height, greaterThanOrEqualTo(48));
         await tester.tap(groupToggle);
         await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull);
         expect(find.byKey(const ValueKey('peers-host-header-host-mac')), findsNothing);
         expect(find.byKey(const ValueKey('peer-card-bot1')), findsOneWidget);
 
@@ -713,7 +725,7 @@ Summary line
       },
     );
 
-    testWidgets('hides offline check button when all bots are online', (tester) async {
+    testWidgets('disables offline check menu item when all bots are online', (tester) async {
       final harness = _R4ShellHarness(allOnline: true);
       final controller = await harness.createController();
       addTearDown(controller.dispose);
@@ -726,7 +738,17 @@ Summary line
       );
       await tester.pumpAndSettle();
 
-      expect(find.byKey(const Key('peers-refresh-offline-btn')), findsNothing);
+      await tester.tap(find.byKey(const Key('peers-sort-btn')));
+      await tester.pumpAndSettle();
+      final offlineRefreshBtn = find.byKey(const Key('peers-refresh-offline-btn'));
+      expect(offlineRefreshBtn, findsOneWidget);
+      expect(
+        tester.widget<PopupMenuItem<Object>>(offlineRefreshBtn).enabled,
+        isFalse,
+      );
+      Navigator.of(tester.element(find.byType(PeersTab))).pop();
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
     });
   });
 
@@ -1194,11 +1216,18 @@ Summary line
           await tester.pumpAndSettle();
           expect(tester.takeException(), isNull, reason: 'BoardTab assignee swimlanes in $mode');
 
-          // 2) PeersTab with collapsible Host-Tree + Offline Check button.
+          // 2) PeersTab with collapsible Host-Tree + Offline Check menu item.
           await tester.tap(find.byIcon(Icons.smart_toy_outlined));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'PeersTab before display menu in $mode');
+          await tester.tap(find.byKey(const Key('peers-sort-btn')));
           await tester.pumpAndSettle();
           expect(find.byKey(const Key('peers-group-host-btn')), findsOneWidget);
           expect(find.byKey(const Key('peers-refresh-offline-btn')), findsOneWidget);
+          expect(tester.takeException(), isNull, reason: 'PeersTab display menu in $mode');
+          Navigator.of(tester.element(find.byType(PeersTab))).pop();
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull, reason: 'PeersTab after display menu in $mode');
           await tester.scrollUntilVisible(
             find.byKey(const ValueKey('peers-host-header-host-mac')),
             160,
