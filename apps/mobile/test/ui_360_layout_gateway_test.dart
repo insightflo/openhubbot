@@ -19,7 +19,8 @@ const double _kViewportHeight = 640;
 const double _kImeInset = 260;
 const double _kImeTop = _kViewportHeight - _kImeInset;
 
-const String _cjkRun = '모바일레이아웃게이트웨이장문한국어텍스트공백없음육십자이상확인용문자열입니다추가글자를더붙여서육십자를넘기는검증용한글문장';
+const String _cjkRun =
+    '모바일레이아웃게이트웨이장문한국어텍스트공백없음육십자이상확인용문자열입니다추가글자를더붙여서육십자를넘기는검증용한글문장';
 const String _longToken =
     'gateway0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-extra-long-token-without-spaces';
 const String _multiLineCopy =
@@ -180,6 +181,7 @@ Future<_GatewayFixture> _createFixture(AppLanguage language) async {
   final korean = language == AppLanguage.ko;
   SharedPreferences.setMockInitialValues(<String, Object>{
     'peers_bridge.language.v1': korean ? 'ko' : 'en',
+    'peers_bridge.boardView': 'board',
   });
   final client = _GatewayDemoClient(korean: korean);
 
@@ -450,7 +452,11 @@ Future<void> _scrollHostUntilVisible(
     of: host,
     matching: find.byType(Scrollable),
   );
-  expect(scrollable, findsOneWidget, reason: 'Scrollable child missing in $host');
+  expect(
+    scrollable,
+    findsOneWidget,
+    reason: 'Scrollable child missing in $host',
+  );
   await tester.scrollUntilVisible(
     target,
     delta,
@@ -767,8 +773,12 @@ Future<void> _runBoardGateway(
     _expectClean(tester, trap, 'board quick-add IME');
     await _resetIme(tester);
 
-    expect(find.byType(FloatingActionButton), findsOneWidget);
-    await tester.tap(find.byType(FloatingActionButton));
+    expect(find.byType(FloatingActionButton), findsNothing);
+    final boardNewTask = find.byKey(
+      const ValueKey<String>('board-new-task-btn'),
+    );
+    _expectStrictTarget(tester, boardNewTask, 'board-new-task-btn');
+    await tester.tap(boardNewTask);
     await tester.pumpAndSettle();
     expect(find.byKey(const Key('task-create-sheet')), findsOneWidget);
     final createTitle = find.byKey(const Key('task-create-title-field'));
@@ -859,13 +869,16 @@ Future<void> _runScheduleGateway(
 
     _expectStrictTarget(
       tester,
-      find.byKey(const ValueKey<String>('schedule-add-btn')),
-      'schedule-add-btn',
+      find.byKey(const ValueKey<String>('board-new-task-btn')),
+      'board-new-task-btn',
     );
-    _expectStrictTarget(
-      tester,
+    expect(
+      find.byKey(const ValueKey<String>('schedule-add-btn')),
+      findsNothing,
+    );
+    expect(
       find.byKey(const ValueKey<String>('schedule-overflow-menu')),
-      'schedule-overflow-menu',
+      findsNothing,
     );
     // Initial today view hides duplicate schedule-date-today-btn.
     expect(
@@ -948,7 +961,7 @@ Future<void> _runScheduleGateway(
     await _closeSheetByKey(tester, 'schedule-filter-sheet');
     _expectClean(tester, trap, 'schedule filter closed');
 
-    await tester.tap(find.byKey(const ValueKey<String>('schedule-add-btn')));
+    await tester.tap(find.byKey(const ValueKey<String>('board-new-task-btn')));
     await tester.pumpAndSettle();
     expect(
       find.byKey(const ValueKey<String>('schedule-form-sheet')),
@@ -969,10 +982,18 @@ Future<void> _runScheduleGateway(
       const ValueKey<String>('schedule-form-details-field'),
     );
     await _focusWithIme(tester, title);
-    _expectClean(tester, trap, 'schedule form title IME (fl360-f2-schedule-form-ime)');
+    _expectClean(
+      tester,
+      trap,
+      'schedule form title IME (fl360-f2-schedule-form-ime)',
+    );
     await _resetIme(tester);
     await _focusWithIme(tester, details);
-    _expectClean(tester, trap, 'schedule form details IME (fl360-f2-schedule-form-ime)');
+    _expectClean(
+      tester,
+      trap,
+      'schedule form details IME (fl360-f2-schedule-form-ime)',
+    );
     await tester.ensureVisible(
       find.byKey(const ValueKey<String>('schedule-form-save-btn')),
     );

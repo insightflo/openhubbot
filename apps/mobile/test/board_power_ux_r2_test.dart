@@ -142,9 +142,24 @@ class _BoardR2Harness {
         return http.Response(
           jsonEncode({
             'peers': [
-              {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
-              {'id': 'bot1', 'alias': 'AlphaBot', 'role': 'openbot', 'status': 'online'},
-              {'id': 'bot2', 'alias': 'BetaBot', 'role': 'openbot', 'status': 'online'},
+              {
+                'id': 'me1',
+                'alias': 'CEO',
+                'role': 'human',
+                'status': 'online',
+              },
+              {
+                'id': 'bot1',
+                'alias': 'AlphaBot',
+                'role': 'openbot',
+                'status': 'online',
+              },
+              {
+                'id': 'bot2',
+                'alias': 'BetaBot',
+                'role': 'openbot',
+                'status': 'online',
+              },
               {
                 'id': 'bot_muted',
                 'alias': 'PausedBot',
@@ -199,7 +214,9 @@ class _BoardR2Harness {
           headers: {'content-type': 'application/json'},
         );
       }
-      final followupMatch = RegExp(r'/api/tasks/(\d+)/followup$').firstMatch(path);
+      final followupMatch = RegExp(
+        r'/api/tasks/(\d+)/followup$',
+      ).firstMatch(path);
       if (req.method == 'POST' && followupMatch != null) {
         final id = int.parse(followupMatch.group(1)!);
         final body = jsonDecode(req.body) as Map<String, dynamic>;
@@ -226,7 +243,13 @@ class _BoardR2Harness {
         final body = jsonDecode(req.body) as Map<String, dynamic>;
         patchedPayloads.add({'task_id': id, ...body});
         final t = tasks.firstWhere((e) => e['id'] == id);
-        for (final key in ['title', 'description', 'status', 'priority', 'assignees']) {
+        for (final key in [
+          'title',
+          'description',
+          'status',
+          'priority',
+          'assignees',
+        ]) {
           if (body.containsKey(key)) {
             t[key] = body[key];
           }
@@ -244,7 +267,11 @@ class _BoardR2Harness {
           headers: {'content-type': 'application/json'},
         );
       }
-      return http.Response('{}', 200, headers: {'content-type': 'application/json'});
+      return http.Response(
+        '{}',
+        200,
+        headers: {'content-type': 'application/json'},
+      );
     });
 
     final controller = HubController(
@@ -270,98 +297,115 @@ void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
   group('Issue #20 — TaskItem, API/Demo parity & jump handoff', () {
-    test('TaskItem parses source_message_id/latest_message_id and copyWith works', () {
-      final item = TaskItem.fromJson({
-        'id': 7,
-        'title': 'Audit API',
-        'status': 'queued',
-        'priority': 'high',
-        'assignees': ['bot1'],
-        'room_id': 'direct:bot1',
-        'source_message_id': 123,
-        'latest_message_id': 456,
-      });
-      expect(item.sourceMessageId, 123);
-      expect(item.latestMessageId, 456);
+    test(
+      'TaskItem parses source_message_id/latest_message_id and copyWith works',
+      () {
+        final item = TaskItem.fromJson({
+          'id': 7,
+          'title': 'Audit API',
+          'status': 'queued',
+          'priority': 'high',
+          'assignees': ['bot1'],
+          'room_id': 'direct:bot1',
+          'source_message_id': 123,
+          'latest_message_id': 456,
+        });
+        expect(item.sourceMessageId, 123);
+        expect(item.latestMessageId, 456);
 
-      final updated = item.copyWith(
-        title: 'Audit API v2',
-        assignees: const ['bot1', 'bot2'],
-        latestMessageId: 789,
-      );
-      expect(updated.title, 'Audit API v2');
-      expect(updated.assignees, ['bot1', 'bot2']);
-      expect(updated.sourceMessageId, 123);
-      expect(updated.latestMessageId, 789);
-    });
+        final updated = item.copyWith(
+          title: 'Audit API v2',
+          assignees: const ['bot1', 'bot2'],
+          latestMessageId: 789,
+        );
+        expect(updated.title, 'Audit API v2');
+        expect(updated.assignees, ['bot1', 'bot2']);
+        expect(updated.sourceMessageId, 123);
+        expect(updated.latestMessageId, 789);
+      },
+    );
 
-    test('HubApiClient & DemoHubApiClient support assignees update and metadata parity', () async {
-      final harness = _BoardR2Harness();
-      final controller = await harness.createController();
-      addTearDown(controller.dispose);
+    test(
+      'HubApiClient & DemoHubApiClient support assignees update and metadata parity',
+      () async {
+        final harness = _BoardR2Harness();
+        final controller = await harness.createController();
+        addTearDown(controller.dispose);
 
-      await controller.updateTask(
-        10,
-        title: 'Alpha Updated',
-        assignees: const ['bot1', 'bot2'],
-      );
-      expect(harness.patchedPayloads.single['assignees'], ['bot1', 'bot2']);
-      expect(harness.patchedPayloads.single['title'], 'Alpha Updated');
+        await controller.updateTask(
+          10,
+          title: 'Alpha Updated',
+          assignees: const ['bot1', 'bot2'],
+        );
+        expect(harness.patchedPayloads.single['assignees'], ['bot1', 'bot2']);
+        expect(harness.patchedPayloads.single['title'], 'Alpha Updated');
 
-      // Omitting assignees does not send assignees key
-      await controller.updateTask(10, status: 'in_progress');
-      expect(harness.patchedPayloads.last.containsKey('assignees'), isFalse);
+        // Omitting assignees does not send assignees key
+        await controller.updateTask(10, status: 'in_progress');
+        expect(harness.patchedPayloads.last.containsKey('assignees'), isFalse);
 
-      // DemoHubApiClient parity for sourceMessageId, assignees & followup 400 guard
-      final demo = DemoHubApiClient(replyDelay: Duration.zero);
-      addTearDown(demo.close);
-      final created = await demo.createTask(
-        title: 'Demo source linked',
-        roomId: 'direct:scout',
-        sourceMessageId: 44,
-        assignees: const [],
-      );
-      expect(created.sourceMessageId, 44);
-      expect(created.latestMessageId, 44);
+        // DemoHubApiClient parity for sourceMessageId, assignees & followup 400 guard
+        final demo = DemoHubApiClient(replyDelay: Duration.zero);
+        addTearDown(demo.close);
+        final created = await demo.createTask(
+          title: 'Demo source linked',
+          roomId: 'direct:scout',
+          sourceMessageId: 44,
+          assignees: const [],
+        );
+        expect(created.sourceMessageId, 44);
+        expect(created.latestMessageId, 44);
 
-      // Unassigned task rejects followup with 400 (broker parity)
-      await expectLater(
-        () => demo.followupTask(created.id, text: 'Ping'),
-        throwsA(isA<HubApiException>().having((e) => e.statusCode, 'statusCode', 400)),
-      );
+        // Unassigned task rejects followup with 400 (broker parity)
+        await expectLater(
+          () => demo.followupTask(created.id, text: 'Ping'),
+          throwsA(
+            isA<HubApiException>().having(
+              (e) => e.statusCode,
+              'statusCode',
+              400,
+            ),
+          ),
+        );
 
-      final assigned = await demo.updateTask(
-        created.id,
-        assignees: const ['scout', 'builder'],
-      );
-      expect(assigned.assignees, ['scout', 'builder']);
-      expect(assigned.sourceMessageId, 44);
+        final assigned = await demo.updateTask(
+          created.id,
+          assignees: const ['scout', 'builder'],
+        );
+        expect(assigned.assignees, ['scout', 'builder']);
+        expect(assigned.sourceMessageId, 44);
 
-      await demo.followupTask(created.id, text: 'Proceed now');
-      final snap = await demo.fetchSnapshot();
-      final fromSnap = snap.tasks.firstWhere((t) => t.id == created.id);
-      expect(fromSnap.assignees, ['scout', 'builder']);
-      expect(fromSnap.sourceMessageId, 44);
-    });
+        await demo.followupTask(created.id, text: 'Proceed now');
+        final snap = await demo.fetchSnapshot();
+        final fromSnap = snap.tasks.firstWhere((t) => t.id == created.id);
+        expect(fromSnap.assignees, ['scout', 'builder']);
+        expect(fromSnap.sourceMessageId, 44);
+      },
+    );
 
-    test('HubController setPendingJumpMessage and takePendingJumpMessageId consume once', () async {
-      SharedPreferences.setMockInitialValues({});
-      final controller = HubController(enableNotifications: false);
-      addTearDown(controller.dispose);
+    test(
+      'HubController setPendingJumpMessage and takePendingJumpMessageId consume once',
+      () async {
+        SharedPreferences.setMockInitialValues({});
+        final controller = HubController(enableNotifications: false);
+        addTearDown(controller.dispose);
 
-      expect(controller.takePendingJumpMessageId('direct:bot1'), isNull);
-      controller.setPendingJumpMessage('direct:bot1', 501);
-      expect(controller.takePendingJumpMessageId('direct:bot1'), 501);
-      expect(controller.takePendingJumpMessageId('direct:bot1'), isNull);
+        expect(controller.takePendingJumpMessageId('direct:bot1'), isNull);
+        controller.setPendingJumpMessage('direct:bot1', 501);
+        expect(controller.takePendingJumpMessageId('direct:bot1'), 501);
+        expect(controller.takePendingJumpMessageId('direct:bot1'), isNull);
 
-      // Peer room ID normalization parity
-      controller.setPendingJumpMessage('peer:b:a', 77);
-      expect(controller.takePendingJumpMessageId('peer:a:b'), 77);
-    });
+        // Peer room ID normalization parity
+        controller.setPendingJumpMessage('peer:b:a', 77);
+        expect(controller.takePendingJumpMessageId('peer:a:b'), 77);
+      },
+    );
   });
 
   group('Issue #20 — BoardTab Power-UX widgets', () {
-    testWidgets('Quick Inline Add creates queued non-dispatched task', (tester) async {
+    testWidgets('Quick Inline Add creates queued non-dispatched task', (
+      tester,
+    ) async {
       final harness = _BoardR2Harness();
       final controller = await harness.createController();
       addTearDown(controller.dispose);
@@ -398,323 +442,18 @@ void main() {
       expect(find.text('Ship mobile telemetry'), findsOneWidget);
     });
 
-    testWidgets('Board <-> Compact List toggle persists in SharedPreferences and Sort reorders list', (tester) async {
-      final harness = _BoardR2Harness();
-      final controller = await harness.createController();
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildLightTheme(),
-          home: AnimatedBuilder(
-            animation: controller,
-            builder: (_, _) => BoardTab(controller: controller),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Default is grouped board view
-      expect(find.byKey(const ValueKey('board-grouped-view')), findsOneWidget);
-
-      // Toggle to compact list view via Filter & Display sheet
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('board-view-toggle')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('board-compact-list')), findsOneWidget);
-
-      final prefs = await SharedPreferences.getInstance();
-      expect(prefs.getString('peers_bridge.boardView'), 'list');
-
-      // Sort by Priority -> Beta High Review (#11) must appear above Alpha Low Old (#10)
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-sort-option-priority')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
-      await tester.pumpAndSettle();
-
-      final highY = tester.getTopLeft(find.byKey(const ValueKey('task-compact-row-11'))).dy;
-      final lowY = tester.getTopLeft(find.byKey(const ValueKey('task-compact-row-10'))).dy;
-      expect(highY, lessThan(lowY));
-
-      // Sort by Status -> Queued (#10) appears above Review (#11)
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-sort-option-status')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
-      await tester.pumpAndSettle();
-
-      final queuedY = tester.getTopLeft(find.byKey(const ValueKey('task-compact-row-10'))).dy;
-      final reviewY = tester.getTopLeft(find.byKey(const ValueKey('task-compact-row-11'))).dy;
-      expect(queuedY, lessThan(reviewY));
-
-      // Remount verifies persisted compact list view
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildDarkTheme(),
-          home: AnimatedBuilder(
-            animation: controller,
-            builder: (_, _) => BoardTab(controller: controller),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('board-compact-list')), findsOneWidget);
-    });
-
-    testWidgets('Saved Filter Presets (built-in Urgent/Review + custom Save/Apply/Delete) persist cleanly', (tester) async {
-      final harness = _BoardR2Harness();
-      final controller = await harness.createController(
-        initialPrefs: {'peers_bridge.boardView': 'list'},
-      );
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildLightTheme(),
-          home: AnimatedBuilder(
-            animation: controller,
-            builder: (_, _) => BoardTab(controller: controller),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // Open Filter & Display sheet to access saved presets
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
-      await tester.pumpAndSettle();
-
-      // Built-in Urgent preset shows only high-priority #11
-      final urgentPreset = find.byKey(const ValueKey('board-preset-builtin-urgent'));
-      await tester.ensureVisible(urgentPreset);
-      await tester.pumpAndSettle();
-      await tester.tap(urgentPreset);
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('task-compact-row-11')), findsOneWidget);
-      expect(find.byKey(const ValueKey('task-compact-row-10')), findsNothing);
-
-      // Save custom preset via StatefulWidget dialog
-      final savePresetBtn = find.byKey(const ValueKey('board-save-preset-btn'));
-      await tester.ensureVisible(savePresetBtn);
-      await tester.pumpAndSettle();
-      await tester.tap(savePresetBtn);
-      await tester.pumpAndSettle();
-      await tester.enterText(
-        find.byKey(const Key('board-save-preset-name-field')),
-        'Urgent Watch',
-      );
-      await tester.tap(find.byKey(const Key('board-save-preset-confirm-btn')));
-      await tester.pumpAndSettle();
-
-      expect(
-        find.descendant(
-          of: find.byKey(const ValueKey('board-multifacet-sheet')),
-          matching: find.text('Urgent Watch'),
-        ),
-        findsOneWidget,
-      );
-      final prefs = await SharedPreferences.getInstance();
-      final savedRaw = prefs.getString('peers_bridge.boardSavedViews');
-      expect(savedRaw, isNotNull);
-      expect(savedRaw, contains('Urgent Watch'));
-
-      // Switch to Review built-in preset, then tap custom preset to re-apply
-      final reviewPreset = find.byKey(const ValueKey('board-preset-builtin-review'));
-      await tester.ensureVisible(reviewPreset);
-      await tester.pumpAndSettle();
-      await tester.tap(reviewPreset);
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('task-compact-row-11')), findsOneWidget);
-
-      final customChipFinder = find.descendant(
-        of: find.byKey(const ValueKey('board-multifacet-sheet')),
-        matching: find.text('Urgent Watch'),
-      );
-      await tester.ensureVisible(customChipFinder);
-      await tester.pumpAndSettle();
-      await tester.tap(customChipFinder);
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('task-compact-row-11')), findsOneWidget);
-
-      // Delete custom preset
-      final chip = tester.widget<InputChip>(
-        find.ancestor(of: customChipFinder, matching: find.byType(InputChip)),
-      );
-      chip.onDeleted!();
-      await tester.pumpAndSettle();
-      expect(customChipFinder, findsNothing);
-    });
-
-    testWidgets('Task Detail Sheet edits fields/assignees, enforces follow-up guard, and jumps to source room', (tester) async {
-      final harness = _BoardR2Harness();
-      final controller = await harness.createController(
-        initialPrefs: {'peers_bridge.boardView': 'list'},
-      );
-      addTearDown(controller.dispose);
-
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildLightTheme(),
-          home: AnimatedBuilder(
-            animation: controller,
-            builder: (_, _) => BoardTab(controller: controller),
-          ),
-        ),
-      );
-      await tester.pumpAndSettle();
-
-      // 1) Open unassigned task #12 -> follow-up must be disabled with inline hint
-      await tester.tap(find.byKey(const ValueKey('task-compact-tap-12')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('task-detail-sheet-12')), findsOneWidget);
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('task-detail-followup-disabled-hint')),
-        200,
-        scrollable: find
-            .descendant(
-              of: find.byKey(const ValueKey('task-detail-sheet-12')),
-              matching: find.byType(Scrollable),
-            )
-            .first,
-      );
-      expect(find.byKey(const Key('task-detail-followup-disabled-hint')), findsOneWidget);
-      final disabledBtn = tester.widget<FilledButton>(
-        find.byKey(const Key('task-detail-followup-btn')),
-      );
-      expect(disabledBtn.onPressed, isNull);
-      Navigator.of(tester.element(find.byKey(const ValueKey('task-detail-sheet-12')))).pop();
-      await tester.pumpAndSettle();
-
-      // 2) Open muted-only task #13 -> follow-up also disabled
-      await tester.tap(find.byKey(const ValueKey('task-compact-tap-13')));
-      await tester.pumpAndSettle();
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('task-detail-followup-disabled-hint')),
-        200,
-        scrollable: find
-            .descendant(
-              of: find.byKey(const ValueKey('task-detail-sheet-13')),
-              matching: find.byType(Scrollable),
-            )
-            .first,
-      );
-      expect(
-        tester.widget<FilledButton>(find.byKey(const Key('task-detail-followup-btn'))).onPressed,
-        isNull,
-      );
-      Navigator.of(tester.element(find.byKey(const ValueKey('task-detail-sheet-13')))).pop();
-      await tester.pumpAndSettle();
-
-      // 3) Open task #10 -> edit title/description/status/priority/assignees, send follow-up, jump to source room
-      await tester.tap(find.byKey(const ValueKey('task-compact-tap-10')));
-      await tester.pumpAndSettle();
-      expect(find.byKey(const ValueKey('task-detail-sheet-10')), findsOneWidget);
-
-      await tester.enterText(
-        find.byKey(const Key('task-detail-title-field')),
-        'Alpha Refined',
-      );
-      await tester.enterText(
-        find.byKey(const Key('task-detail-desc-field')),
-        'Refined details',
-      );
-      await tester.tap(find.byKey(const ValueKey('task-detail-status-in_progress')));
-      await tester.tap(find.byKey(const ValueKey('task-detail-priority-high')));
-      await tester.tap(find.byKey(const ValueKey('task-detail-assignee-bot2')));
-      await tester.pumpAndSettle();
-
-      await tester.ensureVisible(find.byKey(const Key('task-detail-save-btn')));
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('task-detail-save-btn')));
-      await tester.pumpAndSettle();
-
-      expect(harness.patchedPayloads.last['title'], 'Alpha Refined');
-      expect(harness.patchedPayloads.last['description'], 'Refined details');
-      expect(harness.patchedPayloads.last['status'], 'in_progress');
-      expect(harness.patchedPayloads.last['priority'], 'high');
-      expect(
-        Set<String>.from(harness.patchedPayloads.last['assignees'] as List),
-        {'bot1', 'bot2'},
-      );
-
-      // Timeline + inline follow-up
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('task-detail-followup-btn')),
-        200,
-        scrollable: find
-            .descendant(
-              of: find.byKey(const ValueKey('task-detail-sheet-10')),
-              matching: find.byType(Scrollable),
-            )
-            .first,
-      );
-      expect(find.text('Initial task spec'), findsOneWidget);
-      await tester.enterText(
-        find.byKey(const Key('task-detail-followup-field')),
-        'Please double-check latency',
-      );
-      await tester.tap(find.byKey(const Key('task-detail-followup-btn')));
-      await tester.pumpAndSettle();
-      expect(harness.followupPayloads.single['text'], 'Please double-check latency');
-
-      // Jump to source room records pending jump message ID and pushes ChatRoomScreen
-      await tester.scrollUntilVisible(
-        find.byKey(const Key('task-detail-jump-source-btn')),
-        -200,
-        scrollable: find
-            .descendant(
-              of: find.byKey(const ValueKey('task-detail-sheet-10')),
-              matching: find.byType(Scrollable),
-            )
-            .first,
-      );
-      await tester.tap(find.byKey(const Key('task-detail-jump-source-btn')));
-      await tester.pumpAndSettle();
-
-      expect(find.byType(ChatRoomScreen), findsOneWidget);
-      // ChatRoomScreen consumes the pending jump target and highlights source message #501.
-      expect(controller.takePendingJumpMessageId('direct:bot1'), isNull);
-      final sourceBubble = find.byKey(const ValueKey('msg-bubble-501'));
-      expect(sourceBubble, findsOneWidget);
-      final sourceDeco =
-          tester.widget<AnimatedContainer>(sourceBubble).decoration!
-              as BoxDecoration;
-      expect(
-        sourceDeco.border,
-        Border.all(color: AppColors.lightTeal, width: 1.8),
-      );
-      await tester.pump(const Duration(milliseconds: 1300));
-    });
-
-    testWidgets('BoardTab R2 controls have >= 48x48 targets, WCAG AA contrast, and ZERO overflow at 360x640 @ 1.3x in light & dark', (tester) async {
-      // WCAG AA contrast checks for R2 accent tokens
-      expect(_contrastRatio(AppColors.chatUnreadLight, AppColors.lightCard), greaterThanOrEqualTo(4.5));
-      expect(_contrastRatio(AppColors.amberLightText, AppColors.lightCard), greaterThanOrEqualTo(4.5));
-      expect(_contrastRatio(AppColors.teal, AppColors.darkBg), greaterThanOrEqualTo(4.5));
-
-      tester.view.physicalSize = const Size(360, 640);
-      tester.view.devicePixelRatio = 1.0;
-      addTearDown(tester.view.resetPhysicalSize);
-      addTearDown(tester.view.resetDevicePixelRatio);
-
-      for (final theme in [buildLightTheme(), buildDarkTheme()]) {
+    testWidgets(
+      'Board <-> Compact List toggle persists in SharedPreferences and Sort reorders list',
+      (tester) async {
         final harness = _BoardR2Harness();
-        final controller = await harness.createController();
+        final controller = await harness.createController(
+          initialPrefs: {'peers_bridge.boardView': 'board'},
+        );
+        addTearDown(controller.dispose);
 
         await tester.pumpWidget(
           MaterialApp(
-            theme: theme,
-            builder: (ctx, w) => MediaQuery(
-              data: MediaQuery.of(ctx).copyWith(
-                textScaler: const TextScaler.linear(1.3),
-              ),
-              child: w!,
-            ),
+            theme: buildLightTheme(),
             home: AnimatedBuilder(
               animation: controller,
               builder: (_, _) => BoardTab(controller: controller),
@@ -722,120 +461,546 @@ void main() {
           ),
         );
         await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
 
-        for (final key in const [
-          ValueKey('board-multifacet-btn'),
-          Key('board-overflow-menu'),
-        ]) {
-          final size = tester.getSize(find.byKey(key));
-          expect(size.width, greaterThanOrEqualTo(48.0));
-          expect(size.height, greaterThanOrEqualTo(48.0));
-        }
-
-        // Toggle quick-add via overflow menu and verify >=48dp touch target
-        await tester.tap(find.byKey(const Key('board-overflow-menu')));
-        await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const Key('board-toggle-quick-add-item')));
-        await tester.pumpAndSettle();
-        final quickAddSize = tester.getSize(
-          find.byKey(const Key('board-quick-add-btn')),
+        // Default is grouped board view
+        expect(
+          find.byKey(const ValueKey('board-grouped-view')),
+          findsOneWidget,
         );
-        expect(quickAddSize.width, greaterThanOrEqualTo(48.0));
-        expect(quickAddSize.height, greaterThanOrEqualTo(48.0));
 
-        // Open Filter & Display sheet, verify >=48dp controls and switch to compact list
+        // Toggle to compact list view via Filter & Display sheet
         await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
         await tester.pumpAndSettle();
-        for (final key in const [
-          Key('board-view-toggle'),
-          Key('board-sort-btn'),
-        ]) {
-          final size = tester.getSize(find.byKey(key));
-          expect(size.width, greaterThanOrEqualTo(48.0));
-          expect(size.height, greaterThanOrEqualTo(48.0));
-        }
         await tester.tap(find.byKey(const Key('board-view-toggle')));
         await tester.pumpAndSettle();
-        await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
+        await tester.tap(
+          find.byKey(const ValueKey('board-multifacet-close-btn')),
+        );
         await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+        expect(
+          find.byKey(const ValueKey('board-compact-list')),
+          findsOneWidget,
+        );
 
-        // Open task detail sheet at 360x640 @ 1.3x
+        final prefs = await SharedPreferences.getInstance();
+        expect(prefs.getString('peers_bridge.boardView'), 'list');
+
+        // Sort by Priority -> Beta High Review (#11) must appear above Alpha Low Old (#10)
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('board-sort-option-priority')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('board-multifacet-close-btn')),
+        );
+        await tester.pumpAndSettle();
+
+        final highY = tester
+            .getTopLeft(find.byKey(const ValueKey('task-compact-row-11')))
+            .dy;
+        final lowY = tester
+            .getTopLeft(find.byKey(const ValueKey('task-compact-row-10')))
+            .dy;
+        expect(highY, lessThan(lowY));
+
+        // Sort by Status -> Queued (#10) appears above Review (#11)
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('board-sort-option-status')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('board-multifacet-close-btn')),
+        );
+        await tester.pumpAndSettle();
+
+        final queuedY = tester
+            .getTopLeft(find.byKey(const ValueKey('task-compact-row-10')))
+            .dy;
+        final reviewY = tester
+            .getTopLeft(find.byKey(const ValueKey('task-compact-row-11')))
+            .dy;
+        expect(queuedY, lessThan(reviewY));
+
+        // Remount verifies persisted compact list view
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildDarkTheme(),
+            home: AnimatedBuilder(
+              animation: controller,
+              builder: (_, _) => BoardTab(controller: controller),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('board-compact-list')),
+          findsOneWidget,
+        );
+      },
+    );
+
+    testWidgets(
+      'Saved Filter Presets (built-in Urgent/Review + custom Save/Apply/Delete) persist cleanly',
+      (tester) async {
+        final harness = _BoardR2Harness();
+        final controller = await harness.createController(
+          initialPrefs: {'peers_bridge.boardView': 'list'},
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: AnimatedBuilder(
+              animation: controller,
+              builder: (_, _) => BoardTab(controller: controller),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Open Filter & Display sheet to access saved presets
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
+
+        // Built-in Urgent preset shows only high-priority #11
+        final urgentPreset = find.byKey(
+          const ValueKey('board-preset-builtin-urgent'),
+        );
+        await tester.ensureVisible(urgentPreset);
+        await tester.pumpAndSettle();
+        await tester.tap(urgentPreset);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('task-compact-row-11')),
+          findsOneWidget,
+        );
+        expect(find.byKey(const ValueKey('task-compact-row-10')), findsNothing);
+
+        // Save custom preset via StatefulWidget dialog
+        final savePresetBtn = find.byKey(
+          const ValueKey('board-save-preset-btn'),
+        );
+        await tester.ensureVisible(savePresetBtn);
+        await tester.pumpAndSettle();
+        await tester.tap(savePresetBtn);
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.byKey(const Key('board-save-preset-name-field')),
+          'Urgent Watch',
+        );
+        await tester.tap(
+          find.byKey(const Key('board-save-preset-confirm-btn')),
+        );
+        await tester.pumpAndSettle();
+
+        expect(
+          find.descendant(
+            of: find.byKey(const ValueKey('board-multifacet-sheet')),
+            matching: find.text('Urgent Watch'),
+          ),
+          findsOneWidget,
+        );
+        final prefs = await SharedPreferences.getInstance();
+        final savedRaw = prefs.getString('peers_bridge.boardSavedViews');
+        expect(savedRaw, isNotNull);
+        expect(savedRaw, contains('Urgent Watch'));
+
+        // Switch to Review built-in preset, then tap custom preset to re-apply
+        final reviewPreset = find.byKey(
+          const ValueKey('board-preset-builtin-review'),
+        );
+        await tester.ensureVisible(reviewPreset);
+        await tester.pumpAndSettle();
+        await tester.tap(reviewPreset);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('task-compact-row-11')),
+          findsOneWidget,
+        );
+
+        final customChipFinder = find.descendant(
+          of: find.byKey(const ValueKey('board-multifacet-sheet')),
+          matching: find.text('Urgent Watch'),
+        );
+        await tester.ensureVisible(customChipFinder);
+        await tester.pumpAndSettle();
+        await tester.tap(customChipFinder);
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('task-compact-row-11')),
+          findsOneWidget,
+        );
+
+        // Delete custom preset
+        final chip = tester.widget<InputChip>(
+          find.ancestor(of: customChipFinder, matching: find.byType(InputChip)),
+        );
+        chip.onDeleted!();
+        await tester.pumpAndSettle();
+        expect(customChipFinder, findsNothing);
+      },
+    );
+
+    testWidgets(
+      'Task Detail Sheet edits fields/assignees, enforces follow-up guard, and jumps to source room',
+      (tester) async {
+        final harness = _BoardR2Harness();
+        final controller = await harness.createController(
+          initialPrefs: {'peers_bridge.boardView': 'list'},
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: AnimatedBuilder(
+              animation: controller,
+              builder: (_, _) => BoardTab(controller: controller),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // 1) Open unassigned task #12 -> follow-up must be disabled with inline hint
+        await tester.tap(find.byKey(const ValueKey('task-compact-tap-12')));
+        await tester.pumpAndSettle();
+        expect(
+          find.byKey(const ValueKey('task-detail-sheet-12')),
+          findsOneWidget,
+        );
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('task-detail-followup-disabled-hint')),
+          200,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('task-detail-sheet-12')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        expect(
+          find.byKey(const Key('task-detail-followup-disabled-hint')),
+          findsOneWidget,
+        );
+        final disabledBtn = tester.widget<FilledButton>(
+          find.byKey(const Key('task-detail-followup-btn')),
+        );
+        expect(disabledBtn.onPressed, isNull);
+        Navigator.of(
+          tester.element(find.byKey(const ValueKey('task-detail-sheet-12'))),
+        ).pop();
+        await tester.pumpAndSettle();
+
+        // 2) Open muted-only task #13 -> follow-up also disabled
+        await tester.tap(find.byKey(const ValueKey('task-compact-tap-13')));
+        await tester.pumpAndSettle();
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('task-detail-followup-disabled-hint')),
+          200,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('task-detail-sheet-13')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        expect(
+          tester
+              .widget<FilledButton>(
+                find.byKey(const Key('task-detail-followup-btn')),
+              )
+              .onPressed,
+          isNull,
+        );
+        Navigator.of(
+          tester.element(find.byKey(const ValueKey('task-detail-sheet-13'))),
+        ).pop();
+        await tester.pumpAndSettle();
+
+        // 3) Open task #10 -> edit title/description/status/priority/assignees, send follow-up, jump to source room
         await tester.tap(find.byKey(const ValueKey('task-compact-tap-10')));
         await tester.pumpAndSettle();
-        expect(tester.takeException(), isNull);
+        expect(
+          find.byKey(const ValueKey('task-detail-sheet-10')),
+          findsOneWidget,
+        );
 
-        await tester.pumpWidget(const SizedBox.shrink());
-        await tester.pump();
-        controller.dispose();
-      }
-    });
+        await tester.enterText(
+          find.byKey(const Key('task-detail-title-field')),
+          'Alpha Refined',
+        );
+        await tester.enterText(
+          find.byKey(const Key('task-detail-desc-field')),
+          'Refined details',
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('task-detail-status-in_progress')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('task-detail-priority-high')),
+        );
+        await tester.tap(
+          find.byKey(const ValueKey('task-detail-assignee-bot2')),
+        );
+        await tester.pumpAndSettle();
 
-    testWidgets('BoardTab hides fixed search field and ignores legacy saved preset query', (tester) async {
-      final harness = _BoardR2Harness();
-      final controller = await harness.createController(
-        initialPrefs: {
-          'peers_bridge.boardView': 'list',
-          'peers_bridge.boardSavedViews': jsonEncode([
-            {
-              'id': 'legacy_q',
-              'name': 'Legacy Query Preset',
-              'status': 'all',
-              'highOnly': false,
-              'assignee': null,
-              'query': 'nomatch',
-              'sort': 'newest',
-            },
-          ]),
-        },
-      );
-      addTearDown(controller.dispose);
+        await tester.ensureVisible(
+          find.byKey(const Key('task-detail-save-btn')),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const Key('task-detail-save-btn')));
+        await tester.pumpAndSettle();
 
-      await tester.pumpWidget(
-        MaterialApp(
-          theme: buildLightTheme(),
-          home: AnimatedBuilder(
-            animation: controller,
-            builder: (_, _) => BoardTab(controller: controller),
+        expect(harness.patchedPayloads.last['title'], 'Alpha Refined');
+        expect(harness.patchedPayloads.last['description'], 'Refined details');
+        expect(harness.patchedPayloads.last['status'], 'in_progress');
+        expect(harness.patchedPayloads.last['priority'], 'high');
+        expect(
+          Set<String>.from(harness.patchedPayloads.last['assignees'] as List),
+          {'bot1', 'bot2'},
+        );
+
+        // Timeline + inline follow-up
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('task-detail-followup-btn')),
+          200,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('task-detail-sheet-10')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        expect(find.text('Initial task spec'), findsOneWidget);
+        await tester.enterText(
+          find.byKey(const Key('task-detail-followup-field')),
+          'Please double-check latency',
+        );
+        await tester.tap(find.byKey(const Key('task-detail-followup-btn')));
+        await tester.pumpAndSettle();
+        expect(
+          harness.followupPayloads.single['text'],
+          'Please double-check latency',
+        );
+
+        // Jump to source room records pending jump message ID and pushes ChatRoomScreen
+        await tester.scrollUntilVisible(
+          find.byKey(const Key('task-detail-jump-source-btn')),
+          -200,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('task-detail-sheet-10')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.tap(find.byKey(const Key('task-detail-jump-source-btn')));
+        await tester.pumpAndSettle();
+
+        expect(find.byType(ChatRoomScreen), findsOneWidget);
+        // ChatRoomScreen consumes the pending jump target and highlights source message #501.
+        expect(controller.takePendingJumpMessageId('direct:bot1'), isNull);
+        final sourceBubble = find.byKey(const ValueKey('msg-bubble-501'));
+        expect(sourceBubble, findsOneWidget);
+        final sourceDeco =
+            tester.widget<AnimatedContainer>(sourceBubble).decoration!
+                as BoxDecoration;
+        expect(
+          sourceDeco.border,
+          Border.all(color: AppColors.lightTeal, width: 1.8),
+        );
+        await tester.pump(const Duration(milliseconds: 1300));
+      },
+    );
+
+    testWidgets(
+      'BoardTab R2 controls have >= 48x48 targets, WCAG AA contrast, and ZERO overflow at 360x640 @ 1.3x in light & dark',
+      (tester) async {
+        // WCAG AA contrast checks for R2 accent tokens
+        expect(
+          _contrastRatio(AppColors.chatUnreadLight, AppColors.lightCard),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.amberLightText, AppColors.lightCard),
+          greaterThanOrEqualTo(4.5),
+        );
+        expect(
+          _contrastRatio(AppColors.teal, AppColors.darkBg),
+          greaterThanOrEqualTo(4.5),
+        );
+
+        tester.view.physicalSize = const Size(360, 640);
+        tester.view.devicePixelRatio = 1.0;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+
+        for (final theme in [buildLightTheme(), buildDarkTheme()]) {
+          final harness = _BoardR2Harness();
+          final controller = await harness.createController();
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: theme,
+              builder: (ctx, w) => MediaQuery(
+                data: MediaQuery.of(
+                  ctx,
+                ).copyWith(textScaler: const TextScaler.linear(1.3)),
+                child: w!,
+              ),
+              home: AnimatedBuilder(
+                animation: controller,
+                builder: (_, _) => BoardTab(controller: controller),
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          for (final key in const [
+            ValueKey('board-multifacet-btn'),
+            Key('board-overflow-menu'),
+          ]) {
+            final size = tester.getSize(find.byKey(key));
+            expect(size.width, greaterThanOrEqualTo(48.0));
+            expect(size.height, greaterThanOrEqualTo(48.0));
+          }
+
+          // Toggle quick-add via overflow menu and verify >=48dp touch target
+          await tester.tap(find.byKey(const Key('board-overflow-menu')));
+          await tester.pumpAndSettle();
+          await tester.tap(
+            find.byKey(const Key('board-toggle-quick-add-item')),
+          );
+          await tester.pumpAndSettle();
+          final quickAddSize = tester.getSize(
+            find.byKey(const Key('board-quick-add-btn')),
+          );
+          expect(quickAddSize.width, greaterThanOrEqualTo(48.0));
+          expect(quickAddSize.height, greaterThanOrEqualTo(48.0));
+
+          // Open Filter & Display sheet and verify >=48dp controls; compact list is already the default.
+          await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+          await tester.pumpAndSettle();
+          for (final key in const [
+            Key('board-view-toggle'),
+            Key('board-sort-btn'),
+          ]) {
+            final size = tester.getSize(find.byKey(key));
+            expect(size.width, greaterThanOrEqualTo(48.0));
+            expect(size.height, greaterThanOrEqualTo(48.0));
+          }
+          await tester.tap(
+            find.byKey(const ValueKey('board-multifacet-close-btn')),
+          );
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          // Open task detail sheet at 360x640 @ 1.3x
+          await tester.tap(find.byKey(const ValueKey('task-compact-tap-10')));
+          await tester.pumpAndSettle();
+          expect(tester.takeException(), isNull);
+
+          await tester.pumpWidget(const SizedBox.shrink());
+          await tester.pump();
+          controller.dispose();
+        }
+      },
+    );
+
+    testWidgets(
+      'BoardTab hides fixed search field and ignores legacy saved preset query',
+      (tester) async {
+        final harness = _BoardR2Harness();
+        final controller = await harness.createController(
+          initialPrefs: {
+            'peers_bridge.boardView': 'list',
+            'peers_bridge.boardSavedViews': jsonEncode([
+              {
+                'id': 'legacy_q',
+                'name': 'Legacy Query Preset',
+                'status': 'all',
+                'highOnly': false,
+                'assignee': null,
+                'query': 'nomatch',
+                'sort': 'newest',
+              },
+            ]),
+          },
+        );
+        addTearDown(controller.dispose);
+
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: AnimatedBuilder(
+              animation: controller,
+              builder: (_, _) => BoardTab(controller: controller),
+            ),
           ),
-        ),
-      );
-      await tester.pumpAndSettle();
+        );
+        await tester.pumpAndSettle();
 
-      // Fixed search input is removed; compact task summary label is visible.
-      expect(find.byKey(const Key('board-search-field')), findsNothing);
-      expect(find.byKey(const Key('board-task-summary-label')), findsOneWidget);
-      expect(find.text('4 tasks'), findsOneWidget);
+        // Fixed search input is removed; the mode label stays stable regardless of counts.
+        expect(find.byKey(const Key('board-search-field')), findsNothing);
+        final summaryLabel = find.byKey(const Key('board-task-summary-label'));
+        expect(summaryLabel, findsOneWidget);
+        expect(tester.widget<Text>(summaryLabel).data, 'List');
 
-      // Applying legacy preset with non-empty 'query' must NOT hide tasks.
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
-      await tester.pumpAndSettle();
-      final presetChip = find.byKey(const ValueKey('board-preset-custom-legacy_q'));
-      await tester.ensureVisible(presetChip);
-      await tester.pumpAndSettle();
-      expect(presetChip, findsOneWidget);
-      await tester.tap(presetChip);
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
-      await tester.pumpAndSettle();
+        // Applying legacy preset with non-empty 'query' must NOT hide tasks.
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
+        final presetChip = find.byKey(
+          const ValueKey('board-preset-custom-legacy_q'),
+        );
+        await tester.ensureVisible(presetChip);
+        await tester.pumpAndSettle();
+        expect(presetChip, findsOneWidget);
+        await tester.tap(presetChip);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('board-multifacet-close-btn')),
+        );
+        await tester.pumpAndSettle();
 
-      expect(find.byKey(const ValueKey('task-compact-row-10')), findsOneWidget);
-      expect(find.byKey(const ValueKey('task-compact-row-11')), findsOneWidget);
-      expect(find.byKey(const ValueKey('task-compact-row-12')), findsOneWidget);
-      expect(find.byKey(const ValueKey('task-compact-row-13')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('task-compact-row-10')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('task-compact-row-11')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('task-compact-row-12')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('task-compact-row-13')),
+          findsOneWidget,
+        );
 
-      // Filtering updates summary label to filtered/total format.
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
-      await tester.pumpAndSettle();
-      final urgentChip = find.byKey(const ValueKey('board-preset-builtin-urgent'));
-      await tester.ensureVisible(urgentChip);
-      await tester.pumpAndSettle();
-      await tester.tap(urgentChip);
-      await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const ValueKey('board-multifacet-close-btn')));
-      await tester.pumpAndSettle();
-      expect(find.text('1/4 tasks'), findsOneWidget);
-    });
+        // Filtering must not mutate the fixed mode label.
+        await tester.tap(find.byKey(const ValueKey('board-multifacet-btn')));
+        await tester.pumpAndSettle();
+        final urgentChip = find.byKey(
+          const ValueKey('board-preset-builtin-urgent'),
+        );
+        await tester.ensureVisible(urgentChip);
+        await tester.pumpAndSettle();
+        await tester.tap(urgentChip);
+        await tester.pumpAndSettle();
+        await tester.tap(
+          find.byKey(const ValueKey('board-multifacet-close-btn')),
+        );
+        await tester.pumpAndSettle();
+        expect(tester.widget<Text>(summaryLabel).data, 'List');
+      },
+    );
   });
 }

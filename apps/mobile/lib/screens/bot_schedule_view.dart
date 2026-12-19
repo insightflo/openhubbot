@@ -9,6 +9,7 @@ import '../models/hub_models.dart';
 import '../models/workspace_route.dart';
 import '../services/hub_api_client.dart';
 import '../state/hub_controller.dart';
+import '../theme/app_theme.dart';
 
 /// Pure lane-packing result for a single bot's timeline row.
 class PackedScheduleSlot {
@@ -188,14 +189,14 @@ class _KlicPalette {
 
   static const _KlicPalette light = _KlicPalette(
     isDark: false,
-    ground: Color(0xFFFBFCFE),
-    panel: Color(0xFFFFFFFF),
-    soft: Color(0xFFF5F7FB),
-    selected: Color(0xFFEAF0FB),
-    ink: Color(0xFF132C46),
-    muted: Color(0xFF52657B),
-    border: Color(0xFFDFE5EE),
-    accent: Color(0xFF245FC2),
+    ground: AppColors.lightBg,
+    panel: AppColors.lightCard,
+    soft: AppColors.chatBgLight,
+    selected: AppColors.myBubbleLight,
+    ink: AppColors.lightText,
+    muted: AppColors.lightMuted,
+    border: AppColors.lightBorder,
+    accent: AppColors.lightTeal,
     accentInk: Color(0xFFFFFFFF),
     selectedChipInk: Color(0xFFFFFFFF),
     danger: Color(0xFFBE123C),
@@ -203,16 +204,16 @@ class _KlicPalette {
 
   static const _KlicPalette dark = _KlicPalette(
     isDark: true,
-    ground: Color(0xFF101722),
-    panel: Color(0xFF172132),
-    soft: Color(0xFF1D2B40),
-    selected: Color(0xFF20365C),
-    ink: Color(0xFFE8EEF8),
-    muted: Color(0xFFA8B6CC),
-    border: Color(0xFF31425C),
-    accent: Color(0xFF91B6FF),
-    accentInk: Color(0xFF132C46),
-    selectedChipInk: Color(0xFF0B1524),
+    ground: AppColors.darkBg,
+    panel: AppColors.darkPanel,
+    soft: AppColors.darkChrome,
+    selected: AppColors.primaryBg,
+    ink: AppColors.darkText,
+    muted: AppColors.darkMuted,
+    border: AppColors.darkBorder,
+    accent: AppColors.teal,
+    accentInk: AppColors.darkOnTeal,
+    selectedChipInk: AppColors.darkOnTeal,
     danger: Color(0xFFFB7185),
   );
 
@@ -224,12 +225,12 @@ class _KlicPalette {
     if (isDark) {
       return switch (status) {
         'pending' => const _KlicStatusToken(
-          accent: Color(0xFF60A5FA),
-          fg: Color(0xFF93C5FD),
-          bg: Color(0xFF162844),
-          border: Color(0xFF2B4B7A),
-          solidFill: Color(0xFF60A5FA),
-          solidInk: Color(0xFF0B1524),
+          accent: AppColors.teal,
+          fg: AppColors.chatUnreadDark,
+          bg: AppColors.primaryBg,
+          border: AppColors.primaryBorder,
+          solidFill: AppColors.teal,
+          solidInk: AppColors.darkOnTeal,
         ),
         'done' => const _KlicStatusToken(
           accent: Color(0xFF34D399),
@@ -267,11 +268,11 @@ class _KlicPalette {
     }
     return switch (status) {
       'pending' => const _KlicStatusToken(
-        accent: Color(0xFF245FC2),
-        fg: Color(0xFF1D4ED8),
-        bg: Color(0xFFEFF6FF),
-        border: Color(0xFFBFDBFE),
-        solidFill: Color(0xFF245FC2),
+        accent: AppColors.lightTeal,
+        fg: AppColors.lightTeal,
+        bg: AppColors.myBubbleLight,
+        border: Color(0xFF99F6E4),
+        solidFill: AppColors.lightTeal,
         solidInk: Color(0xFFFFFFFF),
       ),
       'done' => const _KlicStatusToken(
@@ -511,7 +512,6 @@ class BotScheduleView extends StatefulWidget {
     super.key,
     required this.controller,
     this.enableLiveNowTimer = true,
-    this.leadingModeSwitch,
     this.routeDate,
     this.routeStatus,
     this.routeBotId,
@@ -526,10 +526,6 @@ class BotScheduleView extends StatefulWidget {
   /// When false (e.g. in widget tests), skips starting the 1-minute live `Now`
   /// indicator periodic timer so `pumpAndSettle` never encounters stray timers.
   final bool enableLiveNowTimer;
-
-  /// Optional mode switcher (e.g. `[업무 | 일정]`) rendered inline in the
-  /// compact top header bar so phone layouts avoid stacking an extra chrome row.
-  final Widget? leadingModeSwitch;
 
   /// Optional one-shot workspace-route state. [routeVersion] changes even when
   /// the same link is opened repeatedly, forcing [didUpdateWidget] to reapply
@@ -955,6 +951,15 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                                 ),
                               ),
                             IconButton(
+                              key: const ValueKey('schedule-copy-link-item'),
+                              tooltip: s.t('링크 복사', 'Copy link'),
+                              onPressed: () {
+                                Navigator.of(sheetCtx).pop();
+                                unawaited(_copyScheduleLink(s));
+                              },
+                              icon: Icon(Icons.link_rounded, color: p.accent),
+                            ),
+                            IconButton(
                               tooltip: s.t('닫기', 'Close'),
                               onPressed: () => Navigator.of(sheetCtx).pop(),
                               icon: Icon(Icons.close_rounded, color: p.muted),
@@ -1354,13 +1359,9 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     required VoidCallback onTap,
     required Widget child,
   }) {
-    final fillColor = p.panel; // #FFFFFF Light / #172132 Dark
-    final strokeColor = p.isDark
-        ? const Color(0xFF31425C)
-        : const Color(0xFFCBD5E1);
-    final baseCorner = p.isDark
-        ? const Color(0xFF475569)
-        : const Color(0xFFCBD5E1);
+    final fillColor = p.panel;
+    final strokeColor = p.border;
+    final baseCorner = p.isDark ? AppColors.darkBorder : AppColors.lightBorder;
     final cornerColor = Color.lerp(
       baseCorner,
       token.accent,
@@ -1523,40 +1524,18 @@ class _BotScheduleViewState extends State<BotScheduleView> {
             final hourWidth = isWide ? 180.0 : 140.0;
             final botColWidth = isWide ? 164.0 : 112.0;
 
-            return Scaffold(
+            return Container(
               key: const ValueKey('bot-schedule-view'),
-              backgroundColor: p.ground,
-              floatingActionButton: SizedBox(
-                width: 48,
-                height: 48,
-                child: FloatingActionButton(
-                  heroTag: 'schedule-add-fab',
-                  key: const ValueKey('schedule-add-btn'),
-                  tooltip: s.t('일정 추가', 'Add schedule'),
-                  backgroundColor: p.accent,
-                  foregroundColor: p.accentInk,
-                  elevation: 3,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(14),
-                  ),
-                  onPressed: () => _openCreateEditSheet(),
-                  child: const Icon(Icons.add_rounded, size: 22),
-                ),
-              ),
-              body: Column(
+              color: p.ground,
+              child: Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  _buildTopRow(
+                  _buildDateStripBar(
                     p: p,
                     s: s,
                     isWide: isWide,
                     isTimeline: isTimeline,
                     themes: widget.controller.botScheduleThemes,
-                  ),
-                  _buildDateStripBar(
-                    p: p,
-                    s: s,
-                    isTimeline: isTimeline,
                     timelineStart: timelineStart,
                     hourWidth: hourWidth,
                   ),
@@ -1586,7 +1565,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     );
   }
 
-  Widget _buildTopRow({
+  Widget _buildScheduleActions({
     required _KlicPalette p,
     required AppStrings s,
     required bool isWide,
@@ -1780,58 +1759,18 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       ),
     );
 
-    return Container(
-      color: p.panel,
-      padding: const EdgeInsets.fromLTRB(10, 4, 10, 2),
-      child: Row(
-        children: [
-          if (widget.leadingModeSwitch != null) ...[
-            if (isWide) ...[
-              SizedBox(width: 220, child: widget.leadingModeSwitch!),
-              const Spacer(),
-            ] else ...[
-              Expanded(child: widget.leadingModeSwitch!),
-              const SizedBox(width: 6),
-            ],
-          ] else
-            const Spacer(),
-          viewToggle,
-          const SizedBox(width: 6),
-          filterBtn,
-          const SizedBox(width: 4),
-          PopupMenuButton<String>(
-            key: const ValueKey('schedule-overflow-menu'),
-            tooltip: s.t('일정 더보기', 'Schedule options'),
-            onSelected: (value) {
-              if (value == 'copy-link') unawaited(_copyScheduleLink(s));
-            },
-            itemBuilder: (_) => [
-              PopupMenuItem<String>(
-                key: const ValueKey('schedule-copy-link-item'),
-                value: 'copy-link',
-                child: Row(
-                  children: [
-                    Icon(Icons.link_rounded, size: 18, color: p.accent),
-                    const SizedBox(width: 10),
-                    Expanded(child: Text(s.t('링크 복사', 'Copy link'))),
-                  ],
-                ),
-              ),
-            ],
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
-              child: Icon(Icons.more_vert_rounded, size: 20, color: p.ink),
-            ),
-          ),
-        ],
-      ),
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [viewToggle, const SizedBox(width: 4), filterBtn],
     );
   }
 
   Widget _buildDateStripBar({
     required _KlicPalette p,
     required AppStrings s,
+    required bool isWide,
     required bool isTimeline,
+    required List<String> themes,
     required DateTime timelineStart,
     required double hourWidth,
   }) {
@@ -1857,7 +1796,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       color: p.panel,
       padding: const EdgeInsets.fromLTRB(4, 2, 4, 4),
       child: SizedBox(
-        height: 32,
+        height: 44,
         child: Row(
           children: [
             Semantics(
@@ -2019,6 +1958,14 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                 icon: Icon(Icons.chevron_right_rounded, color: p.ink, size: 19),
               ),
             ),
+            const SizedBox(width: 4),
+            _buildScheduleActions(
+              p: p,
+              s: s,
+              isWide: isWide,
+              isTimeline: isTimeline,
+              themes: themes,
+            ),
           ],
         ),
       ),
@@ -2040,10 +1987,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
       alignment: Alignment.centerLeft,
       child: Semantics(
         button: true,
-        label: s.t(
-          '$label $count 필터 해제',
-          'Clear $label $count status filter',
-        ),
+        label: s.t('$label $count 필터 해제', 'Clear $label $count status filter'),
         child: InkWell(
           key: const ValueKey('schedule-active-status-pill'),
           borderRadius: BorderRadius.circular(999),

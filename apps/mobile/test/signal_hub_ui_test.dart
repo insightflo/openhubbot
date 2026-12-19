@@ -62,220 +62,218 @@ void main() {
   });
 
   testWidgets(
-      'Unnamed group room resolves member Korean names and ChatRoomScreen uses Signal Hub palette',
-      (tester) async {
-    SharedPreferences.setMockInitialValues({});
-    final mockClient = MockClient((req) async {
-      final path = req.url.path;
-      if (path.endsWith('/api/snapshot')) {
-        return http.Response(
-          jsonEncode({
-            'peers': [
-              {
-                'id': 'me1',
-                'alias': 'CEO',
-                'role': 'human',
-                'status': 'online',
-              },
-              {
-                'id': 'host-mac',
-                'alias': 'OpenBot-Mac',
-                'role': 'peer',
-                'kind': 'openbot-host',
-                'status': 'online',
-                'agents': [
-                  {'id': 'main', 'name': '운영봇'},
-                  {'id': 'a2', 'name': '리서처'},
-                ],
-              },
-              {
-                'id': 'host-win',
-                'alias': 'OpenBot-Windows',
-                'role': 'openbot',
-                'kind': 'openbot-host',
-                'status': 'online',
-                'agents': [
-                  {'id': 'main', 'name': '윈도우봇'},
-                ],
-              },
-              {
-                'id': 'host-a1',
-                'alias': 'OpenBot-Cloud',
-                'role': 'openbot',
-                'kind': 'openbot-host',
-                'status': 'online',
-                'agents': [
-                  {'id': 'main', 'name': '클라우드봇'},
-                ],
-              },
-              {
-                'id': 'host-in',
-                'alias': 'OpenBot-Linux',
-                'role': 'openbot',
-                'kind': 'openbot-host',
-                'status': 'online',
-                'agents': [
-                  {'id': 'main', 'name': '리눅스봇'},
-                ],
-              },
-              {
-                'id': 'p-mac',
-                'alias': 'OpenBot-Mac-Rep',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-                'host_id': 'host-mac',
-                'agent_id': 'main',
-              },
-              {
-                'id': 'p-win',
-                'alias': 'OpenBot-Windows-Rep',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-                'host_id': 'host-win',
-                'agent_id': 'main',
-              },
-              {
-                'id': 'p-a1',
-                'alias': 'OpenBot-Cloud-Rep',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-                'host_id': 'host-a1',
-                'agent_id': 'main',
-              },
-              {
-                'id': 'p-in',
-                'alias': 'OpenBot-Linux-Rep',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-                'host_id': 'host-in',
-                'agent_id': 'main',
-              },
-              {
-                'id': 'p-researcher',
-                'alias': 'OpenBot-Mac-agent-a2',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-                'host_id': 'host-mac',
-                'agent_id': 'a2',
-              },
-            ],
-            'rooms': [
-              {
-                'id': 'grp:mx90x5nz',
-                'name': '',
-                'members': [
-                  'p-win',
-                  'p-a1',
-                  'p-in',
-                  'p-mac',
-                  'p-researcher',
-                  'stale-removed-id',
-                ],
-              },
-            ],
-            'recent_messages': [
-              {
-                'id': 10,
-                'from_id': 'p-mac',
-                'to_id': 'me1',
-                'from_alias': 'OpenBot-Mac-Rep',
-                'text': '신규 배포 준비 완료했습니다.',
-                'sent_at': '2026-12-05T13:00:00Z',
-                'room_id': 'grp:mx90x5nz',
-              },
-              {
-                'id': 11,
-                'from_id': 'me1',
-                'to_id': 'p-mac',
-                'from_alias': 'CEO',
-                'text': '좋아 진행해줘',
-                'sent_at': '2026-12-05T13:01:00Z',
-                'room_id': 'grp:mx90x5nz',
-              },
-            ],
-            'tasks': [],
-            'task_counts': {},
-          }),
-          200,
-          headers: {'content-type': 'application/json'},
-        );
-      }
-      if (path.endsWith('/api/messages')) {
-        return http.Response(
-          jsonEncode({'messages': [], 'has_more': false}),
-          200,
-          headers: {'content-type': 'application/json'},
-        );
-      }
-      return http.Response('{}', 200);
-    });
+    'Unnamed group room resolves member Korean names and ChatRoomScreen uses Signal Hub palette',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final mockClient = MockClient((req) async {
+        final path = req.url.path;
+        if (path.endsWith('/api/snapshot')) {
+          return http.Response(
+            jsonEncode({
+              'peers': [
+                {
+                  'id': 'me1',
+                  'alias': 'CEO',
+                  'role': 'human',
+                  'status': 'online',
+                },
+                {
+                  'id': 'host-mac',
+                  'alias': 'OpenBot-Mac',
+                  'role': 'peer',
+                  'kind': 'openbot-host',
+                  'status': 'online',
+                  'agents': [
+                    {'id': 'main', 'name': '운영봇'},
+                    {'id': 'a2', 'name': '리서처'},
+                  ],
+                },
+                {
+                  'id': 'host-win',
+                  'alias': 'OpenBot-Windows',
+                  'role': 'openbot',
+                  'kind': 'openbot-host',
+                  'status': 'online',
+                  'agents': [
+                    {'id': 'main', 'name': '윈도우봇'},
+                  ],
+                },
+                {
+                  'id': 'host-a1',
+                  'alias': 'OpenBot-Cloud',
+                  'role': 'openbot',
+                  'kind': 'openbot-host',
+                  'status': 'online',
+                  'agents': [
+                    {'id': 'main', 'name': '클라우드봇'},
+                  ],
+                },
+                {
+                  'id': 'host-in',
+                  'alias': 'OpenBot-Linux',
+                  'role': 'openbot',
+                  'kind': 'openbot-host',
+                  'status': 'online',
+                  'agents': [
+                    {'id': 'main', 'name': '리눅스봇'},
+                  ],
+                },
+                {
+                  'id': 'p-mac',
+                  'alias': 'OpenBot-Mac-Rep',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                  'host_id': 'host-mac',
+                  'agent_id': 'main',
+                },
+                {
+                  'id': 'p-win',
+                  'alias': 'OpenBot-Windows-Rep',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                  'host_id': 'host-win',
+                  'agent_id': 'main',
+                },
+                {
+                  'id': 'p-a1',
+                  'alias': 'OpenBot-Cloud-Rep',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                  'host_id': 'host-a1',
+                  'agent_id': 'main',
+                },
+                {
+                  'id': 'p-in',
+                  'alias': 'OpenBot-Linux-Rep',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                  'host_id': 'host-in',
+                  'agent_id': 'main',
+                },
+                {
+                  'id': 'p-researcher',
+                  'alias': 'OpenBot-Mac-agent-a2',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                  'host_id': 'host-mac',
+                  'agent_id': 'a2',
+                },
+              ],
+              'rooms': [
+                {
+                  'id': 'grp:mx90x5nz',
+                  'name': '',
+                  'members': [
+                    'p-win',
+                    'p-a1',
+                    'p-in',
+                    'p-mac',
+                    'p-researcher',
+                    'stale-removed-id',
+                  ],
+                },
+              ],
+              'recent_messages': [
+                {
+                  'id': 10,
+                  'from_id': 'p-mac',
+                  'to_id': 'me1',
+                  'from_alias': 'OpenBot-Mac-Rep',
+                  'text': '신규 배포 준비 완료했습니다.',
+                  'sent_at': '2026-12-05T13:00:00Z',
+                  'room_id': 'grp:mx90x5nz',
+                },
+                {
+                  'id': 11,
+                  'from_id': 'me1',
+                  'to_id': 'p-mac',
+                  'from_alias': 'CEO',
+                  'text': '좋아 진행해줘',
+                  'sent_at': '2026-12-05T13:01:00Z',
+                  'room_id': 'grp:mx90x5nz',
+                },
+              ],
+              'tasks': [],
+              'task_counts': {},
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path.endsWith('/api/messages')) {
+          return http.Response(
+            jsonEncode({'messages': [], 'has_more': false}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('{}', 200);
+      });
 
-    final controller = HubController(
-      enableNotifications: false,
-      clientFactory: (profile) => HubApiClient(
-        baseUrl: profile.url,
-        token: profile.token,
-        httpClient: mockClient,
-      ),
-    );
-    await controller.init();
-    await controller.addAndActivateHub(
-      url: 'https://hub.example.com',
-      token: 'secret',
-      name: 'Signal Hub',
-    );
-
-    // Unnamed group room uses resolved Korean member names and ignores stale IDs.
-    expect(controller.roomTitle('grp:mx90x5nz'), '윈도우봇, 클라우드봇, 리눅스봇 외 2명');
-    expect(controller.roomMemberCount('grp:mx90x5nz'), 5);
-    expect(controller.roomTitle('direct:p-mac'), '운영봇');
-    expect(controller.roomTitle('direct:p-researcher'), '리서처');
-
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildDarkTheme(),
-        home: ChatRoomScreen(
-          controller: controller,
-          roomId: 'grp:mx90x5nz',
+      final controller = HubController(
+        enableNotifications: false,
+        clientFactory: (profile) => HubApiClient(
+          baseUrl: profile.url,
+          token: profile.token,
+          httpClient: mockClient,
         ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      );
+      await controller.init();
+      await controller.addAndActivateHub(
+        url: 'https://hub.example.com',
+        token: 'secret',
+        name: 'Signal Hub',
+      );
 
-    // AppBar shows resolved Korean room title, never raw grp:mx90x5nz.
-    expect(find.text('윈도우봇, 클라우드봇, 리눅스봇 외 2명'), findsOneWidget);
-    expect(find.text('grp:mx90x5nz'), findsNothing);
-    // Peer message sender & member strip render resolved Korean name instead of OpenBot-Mac-Rep.
-    expect(find.text('운영봇'), findsAtLeastNWidgets(1));
-    expect(find.text('OpenBot-Mac-Rep'), findsNothing);
-    // Both peer and self messages render cleanly.
-    expect(find.text('신규 배포 준비 완료했습니다.'), findsOneWidget);
-    expect(find.text('좋아 진행해줘'), findsOneWidget);
+      // Unnamed group room uses resolved Korean member names and ignores stale IDs.
+      expect(controller.roomTitle('grp:mx90x5nz'), '윈도우봇, 클라우드봇, 리눅스봇 외 2명');
+      expect(controller.roomMemberCount('grp:mx90x5nz'), 5);
+      expect(controller.roomTitle('direct:p-mac'), '운영봇');
+      expect(controller.roomTitle('direct:p-researcher'), '리서처');
 
-    // Verify self bubble uses Signal Hub teal instead of Kakao yellow.
-    final myBubbleContainer = tester.widget<Container>(
-      find.ancestor(
-        of: find.text('좋아 진행해줘'),
-        matching: find.byWidgetPredicate(
-          (w) =>
-              w is Container &&
-              w.decoration is BoxDecoration &&
-              (w.decoration as BoxDecoration).color == AppColors.myBubbleDark,
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: ChatRoomScreen(controller: controller, roomId: 'grp:mx90x5nz'),
         ),
-      ),
-    );
-    expect(
-      (myBubbleContainer.decoration as BoxDecoration).color,
-      AppColors.myBubbleDark,
-    );
+      );
+      await tester.pumpAndSettle();
 
-    controller.dispose();
-  });
+      // AppBar shows resolved Korean room title, never raw grp:mx90x5nz.
+      expect(find.text('윈도우봇, 클라우드봇, 리눅스봇 외 2명'), findsOneWidget);
+      expect(find.text('grp:mx90x5nz'), findsNothing);
+      // Peer message sender & member strip render resolved Korean name instead of OpenBot-Mac-Rep.
+      expect(find.text('운영봇'), findsAtLeastNWidgets(1));
+      expect(find.text('OpenBot-Mac-Rep'), findsNothing);
+      // Both peer and self messages render cleanly.
+      expect(find.text('신규 배포 준비 완료했습니다.'), findsOneWidget);
+      expect(find.text('좋아 진행해줘'), findsOneWidget);
+
+      // Verify self bubble uses Signal Hub teal instead of Kakao yellow.
+      final myBubbleContainer = tester.widget<Container>(
+        find.ancestor(
+          of: find.text('좋아 진행해줘'),
+          matching: find.byWidgetPredicate(
+            (w) =>
+                w is Container &&
+                w.decoration is BoxDecoration &&
+                (w.decoration as BoxDecoration).color == AppColors.myBubbleDark,
+          ),
+        ),
+      );
+      expect(
+        (myBubbleContainer.decoration as BoxDecoration).color,
+        AppColors.myBubbleDark,
+      );
+
+      controller.dispose();
+    },
+  );
 
   test('extractMessageChoices parses Korean and English choice blocks', () {
     final parsed = extractMessageChoices(
@@ -289,221 +287,239 @@ void main() {
   });
 
   testWidgets(
-      'Read receipts, fan-out collapse, read-ack POST, typing indicators, and quick choices work end-to-end',
-      (tester) async {
-    SharedPreferences.setMockInitialValues({});
-    final now = DateTime.now().toUtc();
-    final tMsg = now.subtract(const Duration(seconds: 25)).toIso8601String();
-    final tFanout1 = now.subtract(const Duration(seconds: 20)).toIso8601String();
-    final tFanout2 = now.subtract(const Duration(seconds: 19)).toIso8601String();
-    final tFanout3 = now.subtract(const Duration(seconds: 18)).toIso8601String();
+    'Read receipts, fan-out collapse, read-ack POST, typing indicators, and quick choices work end-to-end',
+    (tester) async {
+      SharedPreferences.setMockInitialValues({});
+      final now = DateTime.now().toUtc();
+      final tMsg = now.subtract(const Duration(seconds: 25)).toIso8601String();
+      final tFanout1 = now
+          .subtract(const Duration(seconds: 20))
+          .toIso8601String();
+      final tFanout2 = now
+          .subtract(const Duration(seconds: 19))
+          .toIso8601String();
+      final tFanout3 = now
+          .subtract(const Duration(seconds: 18))
+          .toIso8601String();
 
-    final readAckIds = <int>[];
-    final sentPayloads = <Map<String, dynamic>>[];
+      final readAckIds = <int>[];
+      final sentPayloads = <Map<String, dynamic>>[];
 
-    final mockClient = MockClient((req) async {
-      final path = req.url.path;
-      if (path.endsWith('/api/messages/read')) {
-        final body = jsonDecode(req.body) as Map<String, dynamic>;
-        readAckIds.addAll((body['ids'] as List).cast<int>());
-        return http.Response(jsonEncode({'ok': true}), 200);
-      }
-      if (path.endsWith('/api/messages') && req.method == 'POST') {
-        sentPayloads.add(jsonDecode(req.body) as Map<String, dynamic>);
-        return http.Response(jsonEncode({'ok': true, 'id': 99}), 201);
-      }
-      if (path.endsWith('/api/snapshot')) {
-        return http.Response(
-          jsonEncode({
-            'peers': [
-              {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
-              {
-                'id': 'host-mac',
-                'alias': 'OpenBot-Mac',
-                'role': 'peer',
-                'kind': 'openbot-host',
-                'status': 'online',
-                'agents': [
-                  {
-                    'id': 'main',
-                    'name': '운영봇',
-                    'activity': 'working',
-                    'activity_detail': 'APK 빌드 로그 분석 중…',
-                    'activity_updated_at': tMsg,
-                  },
-                ],
-              },
-              {
-                'id': 'p-mac',
-                'alias': 'OpenBot-Mac-Rep',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-                'host_id': 'host-mac',
-                'agent_id': 'main',
-              },
-              {
-                'id': 'p-win',
-                'alias': '윈도우봇',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-              },
-              {
-                'id': 'p-a1',
-                'alias': '클라우드봇',
-                'role': 'openbot',
-                'kind': 'openbot',
-                'status': 'online',
-              },
-            ],
-            'rooms': [
-              {
-                'id': 'grp:team1',
-                'name': '릴리즈팀',
-                'members': ['p-mac', 'p-win', 'p-a1'],
-              },
-            ],
-            'recent_messages': [
-              // Incoming unread bot message with quick choices and server-supplied reply preview
-              {
-                'id': 50,
-                'from_id': 'p-mac',
-                'to_id': 'me1',
-                'from_alias': 'OpenBot-Mac-Rep',
-                'text': '진행할까요?\n\n[선택지]\n- 예, 진행\n- 보류',
-                'sent_at': tMsg,
-                'delivered': false,
-                'room_id': 'grp:team1',
-                'reply_to_id': 12,
-                'reply_to_from_id': 'me1',
-                'reply_to_text': '이전 지시 내용',
-              },
-              // 3 fan-out messages from "나" within 2s: 1 delivered, 2 undelivered -> unread badge "2"
-              {
-                'id': 51,
-                'from_id': 'me1',
-                'to_id': 'p-mac',
-                'text': '모두 상태 보고해줘',
-                'sent_at': tFanout1,
-                'delivered': true,
-                'room_id': 'grp:team1',
-              },
-              {
-                'id': 52,
-                'from_id': 'me1',
-                'to_id': 'p-win',
-                'text': '모두 상태 보고해줘',
-                'sent_at': tFanout2,
-                'delivered': false,
-                'room_id': 'grp:team1',
-              },
-              {
-                'id': 53,
-                'from_id': 'me1',
-                'to_id': 'p-a1',
-                'text': '모두 상태 보고해줘',
-                'sent_at': tFanout3,
-                'delivered': false,
-                'room_id': 'grp:team1',
-              },
-            ],
-            'tasks': [],
-            'task_counts': {},
-          }),
-          200,
-          headers: {'content-type': 'application/json'},
-        );
-      }
-      if (path.endsWith('/api/messages')) {
-        return http.Response(
-          jsonEncode({'messages': [], 'has_more': false}),
-          200,
-          headers: {'content-type': 'application/json'},
-        );
-      }
-      return http.Response('{}', 200);
-    });
+      final mockClient = MockClient((req) async {
+        final path = req.url.path;
+        if (path.endsWith('/api/messages/read')) {
+          final body = jsonDecode(req.body) as Map<String, dynamic>;
+          readAckIds.addAll((body['ids'] as List).cast<int>());
+          return http.Response(jsonEncode({'ok': true}), 200);
+        }
+        if (path.endsWith('/api/messages') && req.method == 'POST') {
+          sentPayloads.add(jsonDecode(req.body) as Map<String, dynamic>);
+          return http.Response(jsonEncode({'ok': true, 'id': 99}), 201);
+        }
+        if (path.endsWith('/api/snapshot')) {
+          return http.Response(
+            jsonEncode({
+              'peers': [
+                {
+                  'id': 'me1',
+                  'alias': 'CEO',
+                  'role': 'human',
+                  'status': 'online',
+                },
+                {
+                  'id': 'host-mac',
+                  'alias': 'OpenBot-Mac',
+                  'role': 'peer',
+                  'kind': 'openbot-host',
+                  'status': 'online',
+                  'agents': [
+                    {
+                      'id': 'main',
+                      'name': '운영봇',
+                      'activity': 'working',
+                      'activity_detail': 'APK 빌드 로그 분석 중…',
+                      'activity_updated_at': tMsg,
+                    },
+                  ],
+                },
+                {
+                  'id': 'p-mac',
+                  'alias': 'OpenBot-Mac-Rep',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                  'host_id': 'host-mac',
+                  'agent_id': 'main',
+                },
+                {
+                  'id': 'p-win',
+                  'alias': '윈도우봇',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                },
+                {
+                  'id': 'p-a1',
+                  'alias': '클라우드봇',
+                  'role': 'openbot',
+                  'kind': 'openbot',
+                  'status': 'online',
+                },
+              ],
+              'rooms': [
+                {
+                  'id': 'grp:team1',
+                  'name': '릴리즈팀',
+                  'members': ['p-mac', 'p-win', 'p-a1'],
+                },
+              ],
+              'recent_messages': [
+                // Incoming unread bot message with quick choices and server-supplied reply preview
+                {
+                  'id': 50,
+                  'from_id': 'p-mac',
+                  'to_id': 'me1',
+                  'from_alias': 'OpenBot-Mac-Rep',
+                  'text': '진행할까요?\n\n[선택지]\n- 예, 진행\n- 보류',
+                  'sent_at': tMsg,
+                  'delivered': false,
+                  'room_id': 'grp:team1',
+                  'reply_to_id': 12,
+                  'reply_to_from_id': 'me1',
+                  'reply_to_text': '이전 지시 내용',
+                },
+                // 3 fan-out messages from "나" within 2s: 1 delivered, 2 undelivered -> unread badge "2"
+                {
+                  'id': 51,
+                  'from_id': 'me1',
+                  'to_id': 'p-mac',
+                  'text': '모두 상태 보고해줘',
+                  'sent_at': tFanout1,
+                  'delivered': true,
+                  'room_id': 'grp:team1',
+                },
+                {
+                  'id': 52,
+                  'from_id': 'me1',
+                  'to_id': 'p-win',
+                  'text': '모두 상태 보고해줘',
+                  'sent_at': tFanout2,
+                  'delivered': false,
+                  'room_id': 'grp:team1',
+                },
+                {
+                  'id': 53,
+                  'from_id': 'me1',
+                  'to_id': 'p-a1',
+                  'text': '모두 상태 보고해줘',
+                  'sent_at': tFanout3,
+                  'delivered': false,
+                  'room_id': 'grp:team1',
+                },
+              ],
+              'tasks': [],
+              'task_counts': {},
+            }),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        if (path.endsWith('/api/messages')) {
+          return http.Response(
+            jsonEncode({'messages': [], 'has_more': false}),
+            200,
+            headers: {'content-type': 'application/json'},
+          );
+        }
+        return http.Response('{}', 200);
+      });
 
-    final controller = HubController(
-      enableNotifications: false,
-      clientFactory: (profile) => HubApiClient(
-        baseUrl: profile.url,
-        token: profile.token,
-        httpClient: mockClient,
-      ),
-    );
-    await controller.init();
-    await controller.addAndActivateHub(
-      url: 'https://hub.example.com',
-      token: 'secret',
-      name: 'Signal Hub',
-    );
+      final controller = HubController(
+        enableNotifications: false,
+        clientFactory: (profile) => HubApiClient(
+          baseUrl: profile.url,
+          token: profile.token,
+          httpClient: mockClient,
+        ),
+      );
+      await controller.init();
+      await controller.addAndActivateHub(
+        url: 'https://hub.example.com',
+        token: 'secret',
+        name: 'Signal Hub',
+      );
 
-    // 1) Host agent activity inherited by child peer p-mac.
-    expect(controller.peerById('p-mac')?.isWorking, isTrue);
-    expect(controller.peerById('p-mac')?.activityDetail, 'APK 빌드 로그 분석 중…');
+      // 1) Host agent activity inherited by child peer p-mac.
+      expect(controller.peerById('p-mac')?.isWorking, isTrue);
+      expect(controller.peerById('p-mac')?.activityDetail, 'APK 빌드 로그 분석 중…');
 
-    // 2) Fan-out messages collapse into 1 bubble with undeliveredCount == 2.
-    final timeline = controller.timelineForRoom('grp:team1');
-    expect(timeline.length, 2);
-    expect(timeline.last.recipients.length, 3);
-    expect(timeline.last.undeliveredCount, 2);
+      // 2) Fan-out messages collapse into 1 bubble with undeliveredCount == 2.
+      final timeline = controller.timelineForRoom('grp:team1');
+      expect(timeline.length, 2);
+      expect(timeline.last.recipients.length, 3);
+      expect(timeline.last.undeliveredCount, 2);
 
-    // 3) Typing peers detect working (p-mac) and queued (p-win, p-a1).
-    final typing = controller.typingPeersForRoom('grp:team1');
-    expect(typing.any((t) => t.peer.id == 'p-mac' && t.phase == 'working'), isTrue);
-    expect(typing.any((t) => t.peer.id == 'p-win' && t.phase == 'queued'), isTrue);
+      // 3) Typing peers detect working (p-mac) and queued (p-win, p-a1).
+      final typing = controller.typingPeersForRoom('grp:team1');
+      expect(
+        typing.any((t) => t.peer.id == 'p-mac' && t.phase == 'working'),
+        isTrue,
+      );
+      expect(
+        typing.any((t) => t.peer.id == 'p-win' && t.phase == 'queued'),
+        isTrue,
+      );
 
-    // 4) ChatsTab shows live typing indicator preview for the room.
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildDarkTheme(),
-        home: ChatsTab(controller: controller),
-      ),
-    );
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(find.textContaining('입력 중…'), findsWidgets);
+      // 4) ChatsTab shows live typing indicator preview for the room.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: ChatsTab(controller: controller),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(find.textContaining('입력 중…'), findsWidgets);
 
-    // 5) ChatRoomScreen renders unread count '2', typing bubble, server quote fallback, and quick choices.
-    await tester.pumpWidget(
-      MaterialApp(
-        theme: buildDarkTheme(),
-        home: ChatRoomScreen(controller: controller, roomId: 'grp:team1'),
-      ),
-    );
-    await tester.pump(const Duration(milliseconds: 200));
+      // 5) ChatRoomScreen renders unread count '2', typing bubble, server quote fallback, and quick choices.
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildDarkTheme(),
+          home: ChatRoomScreen(controller: controller, roomId: 'grp:team1'),
+        ),
+      );
+      await tester.pump(const Duration(milliseconds: 200));
 
-    // Incoming message 50 was acked to POST /api/messages/read.
-    expect(readAckIds, contains(50));
-    // Fan-out collapsed into a single bubble showing unread count '2'.
-    expect(find.text('모두 상태 보고해줘'), findsOneWidget);
-    expect(find.byKey(const ValueKey('unread-count-51')), findsOneWidget);
-    expect(
-      tester.widget<Text>(find.byKey(const ValueKey('unread-count-51'))).data,
-      '2',
-    );
-    // Live work status bar renders host-resolved live activity detail once (no duplicate typing bubble).
-    expect(find.textContaining('APK 빌드 로그 분석 중…'), findsOneWidget);
-    // Server-supplied quoted reply fallback renders (2.5px blue accent bar +
-    // author + single-line quote body) even without msg #12 loaded.
-    expect(find.byKey(const ValueKey('msg-quote-jump-50')), findsOneWidget);
-    expect(find.text('이전 지시 내용'), findsOneWidget);
-    // Quick choice button renders and sends immediately as a reply when tapped.
-    expect(find.text('예, 진행'), findsOneWidget);
-    await tester.ensureVisible(find.text('예, 진행'));
-    await tester.pump(const Duration(milliseconds: 100));
-    await tester.tap(find.text('예, 진행'));
-    await tester.pump(const Duration(milliseconds: 200));
-    expect(sentPayloads.isNotEmpty, isTrue);
-    expect(sentPayloads.last['text'], '예, 진행');
-    expect(sentPayloads.last['reply_to_id'], 50);
+      // Incoming message 50 was acked to POST /api/messages/read.
+      expect(readAckIds, contains(50));
+      // Fan-out collapsed into a single bubble showing unread count '2'.
+      expect(find.text('모두 상태 보고해줘'), findsOneWidget);
+      expect(find.byKey(const ValueKey('unread-count-51')), findsOneWidget);
+      expect(
+        tester.widget<Text>(find.byKey(const ValueKey('unread-count-51'))).data,
+        '2',
+      );
+      // Live work status bar renders host-resolved live activity detail once (no duplicate typing bubble).
+      expect(find.textContaining('APK 빌드 로그 분석 중…'), findsOneWidget);
+      // Server-supplied quoted reply fallback renders (2.5px blue accent bar +
+      // author + single-line quote body) even without msg #12 loaded.
+      expect(find.byKey(const ValueKey('msg-quote-jump-50')), findsOneWidget);
+      expect(find.text('이전 지시 내용'), findsOneWidget);
+      // Quick choice button renders and sends immediately as a reply when tapped.
+      expect(find.text('예, 진행'), findsOneWidget);
+      await tester.ensureVisible(find.text('예, 진행'));
+      await tester.pump(const Duration(milliseconds: 100));
+      await tester.tap(find.text('예, 진행'));
+      await tester.pump(const Duration(milliseconds: 200));
+      expect(sentPayloads.isNotEmpty, isTrue);
+      expect(sentPayloads.last['text'], '예, 진행');
+      expect(sentPayloads.last['reply_to_id'], 50);
 
-    // Cleanly unmount typing timers/animations before test ends.
-    await tester.pumpWidget(const SizedBox.shrink());
-    await tester.pump();
-    controller.dispose();
-  });
+      // Cleanly unmount typing timers/animations before test ends.
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      controller.dispose();
+    },
+  );
 
   testWidgets(
     'ChatRoomScreen reveals bottom-right scroll-to-latest button when scrolled up and jumps back to bottom on tap',
@@ -528,8 +544,18 @@ void main() {
           return http.Response(
             jsonEncode({
               'peers': [
-                {'id': 'me1', 'alias': 'Me', 'role': 'human', 'status': 'online'},
-                {'id': 'bot1', 'alias': '테스트봇', 'role': 'openbot', 'status': 'online'},
+                {
+                  'id': 'me1',
+                  'alias': 'Me',
+                  'role': 'human',
+                  'status': 'online',
+                },
+                {
+                  'id': 'bot1',
+                  'alias': '테스트봇',
+                  'role': 'openbot',
+                  'status': 'online',
+                },
               ],
               'rooms': [],
               'recent_messages': messages,
@@ -555,11 +581,8 @@ void main() {
 
       final controller = HubController(
         enableNotifications: false,
-        clientFactory: (p) => HubApiClient(
-          baseUrl: p.url,
-          token: p.token,
-          httpClient: mock,
-        ),
+        clientFactory: (p) =>
+            HubApiClient(baseUrl: p.url, token: p.token, httpClient: mock),
       );
       await controller.init();
       await controller.addAndActivateHub(
@@ -603,8 +626,7 @@ void main() {
     'ChatRoomScreen long-press opens partial text selection & copy sheet with SelectableText',
     (tester) async {
       SharedPreferences.setMockInitialValues({});
-      const fullMessage =
-          '첫 번째 줄: 배포 완료\n두 번째 줄: 토큰 abc-123-xyz 만 일부 복사 테스트';
+      const fullMessage = '첫 번째 줄: 배포 완료\n두 번째 줄: 토큰 abc-123-xyz 만 일부 복사 테스트';
       final messages = [
         {
           'id': 301,
@@ -623,8 +645,18 @@ void main() {
           return http.Response(
             jsonEncode({
               'peers': [
-                {'id': 'me1', 'alias': 'Me', 'role': 'human', 'status': 'online'},
-                {'id': 'bot1', 'alias': '테스트봇', 'role': 'openbot', 'status': 'online'},
+                {
+                  'id': 'me1',
+                  'alias': 'Me',
+                  'role': 'human',
+                  'status': 'online',
+                },
+                {
+                  'id': 'bot1',
+                  'alias': '테스트봇',
+                  'role': 'openbot',
+                  'status': 'online',
+                },
               ],
               'rooms': [],
               'recent_messages': messages,
@@ -647,11 +679,8 @@ void main() {
 
       final controller = HubController(
         enableNotifications: false,
-        clientFactory: (p) => HubApiClient(
-          baseUrl: p.url,
-          token: p.token,
-          httpClient: mock,
-        ),
+        clientFactory: (p) =>
+            HubApiClient(baseUrl: p.url, token: p.token, httpClient: mock),
       );
       await controller.init();
       await controller.addAndActivateHub(
@@ -689,10 +718,7 @@ void main() {
       final selectable = tester.widget<SelectableText>(selectableFinder);
       expect(selectable.data, fullMessage);
       expect(selectable.enableInteractiveSelection, isTrue);
-      expect(
-        find.text('복사할 부분을 길게 누르거나 드래그해서 선택하세요.'),
-        findsOneWidget,
-      );
+      expect(find.text('복사할 부분을 길게 누르거나 드래그해서 선택하세요.'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -705,7 +731,9 @@ void main() {
     (tester) async {
       SharedPreferences.setMockInitialValues({});
       final now = DateTime.now().toUtc();
-      final startedAt = now.subtract(const Duration(seconds: 84)).toIso8601String();
+      final startedAt = now
+          .subtract(const Duration(seconds: 84))
+          .toIso8601String();
       var isBusy = true;
 
       final mock = MockClient((req) async {
@@ -714,7 +742,12 @@ void main() {
           return http.Response(
             jsonEncode({
               'peers': [
-                {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
+                {
+                  'id': 'me1',
+                  'alias': 'CEO',
+                  'role': 'human',
+                  'status': 'online',
+                },
                 {
                   'id': 'host-mac',
                   'alias': 'OpenBot-Mac',
@@ -769,11 +802,8 @@ void main() {
 
       final controller = HubController(
         enableNotifications: false,
-        clientFactory: (p) => HubApiClient(
-          baseUrl: p.url,
-          token: p.token,
-          httpClient: mock,
-        ),
+        clientFactory: (p) =>
+            HubApiClient(baseUrl: p.url, token: p.token, httpClient: mock),
       );
       await controller.init();
       await controller.addAndActivateHub(
@@ -796,10 +826,7 @@ void main() {
       // (redesign: elevated 2-line status + timer + stop pill).
       expect(tester.getSize(barFinder).height, lessThanOrEqualTo(56));
       expect(
-        find.descendant(
-          of: barFinder,
-          matching: find.text('운영봇 작업 중'),
-        ),
+        find.descendant(of: barFinder, matching: find.text('운영봇 작업 중')),
         findsOneWidget,
       );
       expect(
@@ -920,7 +947,8 @@ void main() {
             headers: {'content-type': 'application/json'},
           );
         }
-        if (req.method == 'DELETE' && path.endsWith('/api/peers/bot-cli-host')) {
+        if (req.method == 'DELETE' &&
+            path.endsWith('/api/peers/bot-cli-host')) {
           deletedPaths.add(req.url.toString());
           botDeleted = true;
           return http.Response(jsonEncode({'ok': true}), 200);
@@ -933,11 +961,8 @@ void main() {
 
       final controller = HubController(
         enableNotifications: false,
-        clientFactory: (p) => HubApiClient(
-          baseUrl: p.url,
-          token: p.token,
-          httpClient: mock,
-        ),
+        clientFactory: (p) =>
+            HubApiClient(baseUrl: p.url, token: p.token, httpClient: mock),
       );
       await controller.init();
       await controller.addAndActivateHub(
@@ -962,9 +987,7 @@ void main() {
       expect(find.text('cli-host 런타임 리드'), findsOneWidget);
 
       Future<void> openQuickAction(String actionKey) async {
-        await tester.tap(
-          find.byKey(const ValueKey('peer-card-bot-cli-host')),
-        );
+        await tester.tap(find.byKey(const ValueKey('peer-card-bot-cli-host')));
         await tester.pumpAndSettle();
         final action = find.byKey(ValueKey('$actionKey-bot-cli-host'));
         await tester.ensureVisible(action);
@@ -1132,10 +1155,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const ValueKey('full-message-viewer')), findsOneWidget);
-      expect(
-        find.textContaining('라인 18: 아주 긴 분석 리포트'),
-        findsOneWidget,
-      );
+      expect(find.textContaining('라인 18: 아주 긴 분석 리포트'), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -1254,7 +1274,7 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byType(ChatRoomScreen), findsNothing);
-      expect(find.text('새 업무'), findsOneWidget);
+      expect(find.byKey(const ValueKey('board-new-task-btn')), findsOneWidget);
 
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
@@ -1383,7 +1403,12 @@ void main() {
           return http.Response(
             jsonEncode({
               'peers': [
-                {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
+                {
+                  'id': 'me1',
+                  'alias': 'CEO',
+                  'role': 'human',
+                  'status': 'online',
+                },
                 {
                   'id': 'p-mac',
                   'alias': 'mac-bot',
@@ -1478,11 +1503,8 @@ void main() {
 
       final controller = HubController(
         enableNotifications: false,
-        clientFactory: (p) => HubApiClient(
-          baseUrl: p.url,
-          token: p.token,
-          httpClient: mock,
-        ),
+        clientFactory: (p) =>
+            HubApiClient(baseUrl: p.url, token: p.token, httpClient: mock),
       );
       await controller.init();
       await controller.addAndActivateHub(
@@ -1508,7 +1530,10 @@ void main() {
       expect(pairRoom.peerAId, 'p-mac');
       expect(pairRoom.peerBId, 'p-pve');
       expect(
-        controller.messagesForRoom('peer:p-mac:p-pve').map((m) => m.id).toList(),
+        controller
+            .messagesForRoom('peer:p-mac:p-pve')
+            .map((m) => m.id)
+            .toList(),
         [902, 903, 904],
       );
       expect(controller.roomTitle('peer:p-mac:p-pve'), '운영봇 ↔ 서버봇');
@@ -1595,7 +1620,12 @@ void main() {
           return http.Response(
             jsonEncode({
               'peers': [
-                {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
+                {
+                  'id': 'me1',
+                  'alias': 'CEO',
+                  'role': 'human',
+                  'status': 'online',
+                },
                 {
                   'id': 'p-mac',
                   'alias': 'mac-bot',
@@ -1653,11 +1683,8 @@ void main() {
 
       final controller = HubController(
         enableNotifications: false,
-        clientFactory: (p) => HubApiClient(
-          baseUrl: p.url,
-          token: p.token,
-          httpClient: mock,
-        ),
+        clientFactory: (p) =>
+            HubApiClient(baseUrl: p.url, token: p.token, httpClient: mock),
       );
       await controller.init();
       await controller.addAndActivateHub(
