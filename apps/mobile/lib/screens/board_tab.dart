@@ -1764,7 +1764,7 @@ class _BoardTabState extends State<BoardTab> {
       body: Column(
         children: [
           Padding(
-            padding: const EdgeInsets.fromLTRB(10, 2, 4, 0),
+            padding: const EdgeInsets.fromLTRB(12, 4, 12, 2),
             child: Row(
               children: [
                 Expanded(child: buildModeSwitch(inline: true)),

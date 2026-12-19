@@ -2331,7 +2331,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
               const SizedBox(width: 8),
             ],
-            if (directPeer != null && !directPeer.isHuman) ...[
+            if (!isHubBot && directPeer != null && !directPeer.isHuman) ...[
               BotAvatarWidget(
                 key: ValueKey('chat-appbar-bot-avatar-${directPeer.id}'),
                 peer: directPeer,

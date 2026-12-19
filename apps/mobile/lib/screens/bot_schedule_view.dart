@@ -2204,7 +2204,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
                       ),
                       onPressed: () => _openCreateEditSheet(),
                       icon: const Icon(Icons.add_rounded, size: 18),
-                      label: Text(s.t('+ 직접 일정 추가', '+ Add schedule')),
+                      label: Text(s.t('직접 일정 추가', 'Add schedule')),
                     ),
                   ],
                 ),

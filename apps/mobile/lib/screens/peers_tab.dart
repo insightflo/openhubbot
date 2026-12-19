@@ -2006,6 +2006,7 @@ class _PeersTabState extends State<PeersTab> {
                     tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                     visualDensity: VisualDensity.compact,
                     textStyle: const TextStyle(
+                      fontFamily: 'Pretendard',
                       fontSize: 12.5,
                       fontWeight: FontWeight.w700,
                     ),
