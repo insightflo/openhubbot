@@ -1,6 +1,6 @@
 <dialog id="messengerDialog" class="kt-messenger" aria-labelledby="ktmRoomTitle">
  <aside class="ktm-sidebar" aria-label="Chat rooms">
-  <header class="ktm-side-head"><strong><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대화방</span></strong><button type="button" id="ktmNewGroup">+ 그룹 초대</button><button type="button" id="ktmMobileMoreRoomsBtn" class="ktm-mobile-more-rooms-btn" aria-expanded="false" aria-controls="ktmRoomList" title="전체 대화방 목록 열기">더보기</button></header>
+  <header class="ktm-side-head"><strong><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대화방</span></strong><button type="button" id="ktmNewGroup">+ 그룹 초대</button><button type="button" id="ktmMobileMoreRoomsBtn" class="ktm-mobile-more-rooms-btn" aria-expanded="false" aria-controls="ktmRoomList" title="대화방 목록 전체 열기">더보기</button></header>
   <div id="ktmSideTools" class="ktm-side-tools">
    <div class="ktm-side-search-wrap">
     <input type="search" id="ktmSidebarSearch" class="ktm-side-search" autocomplete="off" placeholder="대화방 검색…" aria-label="대화방 검색">
@@ -30,7 +30,7 @@
    <div class="ktm-head-left">
     <div class="ktm-title-row">
      <button type="button" id="ktmRoomAvatarBtn" class="ktm-head-av-btn" hidden aria-label="봇 아바타 변경" aria-haspopup="dialog" aria-controls="botAvatarDialog" title="클릭해 봇 아바타 변경"></button>
-     <h3 id="ktmRoomTitle" class="ktm-head-title">전체 대화방</h3>
+     <h3 id="ktmRoomTitle" class="ktm-head-title">허브봇</h3>
      <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><path class="ktm-ico-duo" d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" fill-opacity="0.14"/><circle cx="12" cy="12" r="3"/></g></svg></button>
      <span id="ktmBotRelayBadge" class="ktm-bot-relay-badge" hidden>봇 단톡</span>
      <button type="button" id="ktmObjectJumpBtn" class="ktm-object-pill-btn" hidden aria-label="객체로 돌아가기" title="객체로 돌아가기"><span class="ktm-btn-lbl">객체</span></button>
@@ -282,7 +282,7 @@
     </span>
    </div>
   </form>
-  <div id="ktmHistoryFoot" class="ktm-history-foot" hidden><span id="ktmHistoryFootText" data-i18n="chat.history.footer"></span><button type="button" id="ktmGoAll" class="chat-launch" style="padding:5px 11px;font-size:11px" data-i18n="chat.history.open_all_room"></button></div>
+  <div id="ktmHistoryFoot" class="ktm-history-foot" hidden><span id="ktmHistoryFootText" data-i18n="chat.history.footer"></span><button type="button" id="ktmGoAll" class="chat-launch" style="padding:5px 11px;font-size:11px" data-i18n="chat.history.open_hubbot"></button></div>
  </section>
  <aside id="ktmSplitPane" class="ktm-split-pane" aria-label="분할 보조 패널" hidden>
   <header class="ktm-split-head">

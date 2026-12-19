@@ -497,25 +497,7 @@ function renderMessengerSidebar(opts) {
   return hasWorking ? 'working' : '';
  };
 
- // 1) All-bot broadcast room (전체 대화방)
- const allCfg = roomConfig('all'), allRaw = roomRawMessages(allCfg,roomIdx), allTimeline = groupRoomTimeline(allRaw,allCfg,roomIdx.map);
- const allLast = allTimeline[allTimeline.length - 1];
- const allUnread = unreadForMe(allRaw).length;
- const allTyping = roomTypingPeers(allCfg, allRaw);
- const onlineBotsCount = bots.filter(online).length;
- const allSub = allLast ? clipText(allLast.text,26) : t('전체 봇 동시 지시 · 온라인 ' + onlineBotsCount + '/' + bots.length, 'Broadcast to bots · ' + onlineBotsCount + '/' + bots.length + ' online');
- pushEntry({
-  id: allCfg.id, section: 'pinned', cfg: allCfg, avKind: 'all-av', avLabel: '📢', avColor: '',
-  isOnline: null, filterOnline: onlineBotsCount > 0, unreadCnt: allUnread, subtitle: allSub,
-  lastTime: allLast ? (localHourMinute(allLast.sent_at) || relative(allLast.sent_at)) : '',
-  lastTs: allLast ? (Date.parse(allLast.sent_at) || 0) : 0,
-  activityState: '', typingList: allTyping, notifyMuted: false, bot: null,
-  pendingApprovals: pendingApprovalsByRoom.get('all') || 0, unansweredCount: 0,
-  hasDraft: draftStore.has('all'),
-  haystack: (allCfg.name + ' all broadcast 전체 ' + allSub).toLowerCase(),
- });
-
- // 2) Complete conversation log (전체 대화기록)
+ // 1) Complete conversation log (전체 대화기록)
  const histCfg = roomConfig('history'), histRaw = roomRawMessages(histCfg,roomIdx), histTimeline = groupRoomTimeline(histRaw,histCfg,roomIdx.map);
  const histLast = histTimeline[histTimeline.length - 1];
  const histSub = histLast ? clipText(histLast.text,26) : t('모든 방 통합 기록 (' + histRaw.length + '건)', 'Full archive (' + histRaw.length + ' msgs)');
@@ -529,7 +511,7 @@ function renderMessengerSidebar(opts) {
   haystack: (histCfg.name + ' history archive 기록 ' + histSub).toLowerCase(),
  });
 
- // 3a) Dedicated Task Topic Rooms (task:<id>)
+ // 2a) Dedicated Task Topic Rooms (task:<id>)
  for (const tr of taskRoomSorted) {
   ensureRoomHistory(tr.id, {previewOnly: true});
   const cfg = roomConfig(tr.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
@@ -557,7 +539,7 @@ function renderMessengerSidebar(opts) {
   });
  }
 
- // 3b) Custom invited group rooms
+ // 2b) Custom invited group rooms
  for (const grp of invitedGroupRooms) {
   ensureRoomHistory(grp.id, {previewOnly: true});
   const cfg = roomConfig(grp.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
@@ -577,7 +559,7 @@ function renderMessengerSidebar(opts) {
   });
  }
 
- // 4) Direct 1:1 bot rooms
+ // 3) Direct 1:1 bot rooms
  const sortedBots = sortedDirectBots(bots, roomIdx);
  for (const bot of sortedBots) {
   const cfg = roomConfig('direct:' + bot.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
@@ -1151,7 +1133,7 @@ function renderKtmMembersPopover() {
    closeKtmMembersPopover(false);
    const peer = peers().find(p => p.id === m.id);
    if (!peer || isHuman(peer)) return;
-   if (isHost(peer)) { const repChild = hostChildren(peer.id)[0]; openMessengerRoom(repChild ? 'direct:' + repChild.id : 'all'); return; }
+   if (isHost(peer)) { const repChild = hostChildren(peer.id)[0]; openMessengerRoom(repChild ? 'direct:' + repChild.id : HUBBOT_ROOM_ID); return; }
    openMessengerRoom('direct:' + m.id);
   });
   body.append(row);
@@ -1391,10 +1373,10 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   emptyBox.append(el('p','empty',emptyText));
   const emptyActs = el('div', 'empty-state-acts');
   if (isHistory) {
-   const goAllBtn = el('button', 'empty-state-cta primary', t('📢 전체 대화방 열기', '📢 Open All Room'));
-   goAllBtn.type = 'button';
-   goAllBtn.addEventListener('click', () => selectMessengerRoom('all'));
-   emptyActs.append(goAllBtn);
+   const goHubBtn = el('button', 'empty-state-cta primary', t('🤖 허브봇 대화 열기', '🤖 Open HubBot Chat'));
+   goHubBtn.type = 'button';
+   goHubBtn.addEventListener('click', () => selectMessengerRoom(HUBBOT_ROOM_ID));
+   emptyActs.append(goHubBtn);
   } else {
    const starterText = t('현재 진행 상황 요약해줘', 'Give me a quick status update');
    const starterBtn = el('button', 'empty-state-cta primary', t('✨ "' + starterText + '" 입력', '✨ Fill "' + starterText + '"'));
@@ -2181,17 +2163,20 @@ function renderKtmFiles() {
   chip.append(rm); bar.append(chip);
  });
 }
-$('openMessenger').addEventListener('click',() => openMessengerRoom(firstUnreadRoomId() || activeRoomId));
+$('openMessenger').addEventListener('click',() => {
+ const preferredRoom = firstUnreadRoomId() || (activeRoomId !== 'all' ? activeRoomId : '');
+ openMessengerRoom(preferredRoom && preferredRoom !== 'all' ? preferredRoom : HUBBOT_ROOM_ID);
+});
 $('openDirectChat').addEventListener('click',() => {
  const peer = peers().find(p => p.id === selected); if (!peer) return;
- if (isHuman(peer)) openMessengerRoom('all');
- else if (isHost(peer)) { const rep = hostChildren(peer.id)[0]; openMessengerRoom(rep ? 'direct:' + rep.id : 'all'); }
+ if (isHuman(peer)) openMessengerRoom(HUBBOT_ROOM_ID);
+ else if (isHost(peer)) { const rep = hostChildren(peer.id)[0]; openMessengerRoom(rep ? 'direct:' + rep.id : HUBBOT_ROOM_ID); }
  else openMessengerRoom('direct:' + peer.id);
 });
 $('ktmClose').addEventListener('click',() => { cancelInlineRename(); $('messengerDialog').close(); });
 $('ktmStopBtn').addEventListener('click',() => { void interruptWorkingBotsInActiveRoom(); });
 $('ktmWorkToggle').addEventListener('click',() => { ktmWorkExpanded = !ktmWorkExpanded; renderMessengerWorkBar(roomConfig(activeRoomId)); });
-$('ktmGoAll').addEventListener('click',() => selectMessengerRoom('all'));
+$('ktmGoAll').addEventListener('click',() => selectMessengerRoom(HUBBOT_ROOM_ID));
 $('ktmRenameBtn').addEventListener('click',openInlineRename);
 $('ktmRoomTitle').addEventListener('click',() => { if (roomConfig(activeRoomId).type === 'group') openInlineRename(); });
 $('ktmRenameForm').addEventListener('submit',event => { event.preventDefault(); commitInlineRename(); });

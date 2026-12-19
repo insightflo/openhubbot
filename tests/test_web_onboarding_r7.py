@@ -235,7 +235,7 @@ class WebOnboardingR7StaticAndSecurityTests(unittest.TestCase):
         )
         # Preserve existing chat.history.* keys
         self.assertIn("chat.history.footer", entries)
-        self.assertIn("chat.history.open_all_room", entries)
+        self.assertIn("chat.history.open_hubbot", entries)
 
         # Verify onboarding.* keys exist with non-empty KO and EN copy
         onboarding_keys = [k for k in entries if k.startswith("onboarding.")]

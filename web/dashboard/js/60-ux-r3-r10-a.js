@@ -98,11 +98,6 @@ function collectSearchableRooms() {
    subtitle: (seed && seed.subtitle) || '',
   });
  };
- pushRoom('all', {
-  name: t('전체 대화방', 'All Room'),
-  kind: 'all',
-  subtitle: t('전체 봇 브로드캐스트 대화방', 'Broadcast room for all bots'),
- });
  const serverRooms = displayed && Array.isArray(displayed.rooms) ? displayed.rooms : [];
  for (const r of [...customRooms, ...serverRooms]) {
   if (!r || !r.id) continue;
@@ -125,7 +120,7 @@ function collectSearchableRooms() {
   });
  }
  for (const rid of roomHistoryCache.keys()) {
-  if (rid && rid !== 'history') pushRoom(rid, null);
+  if (rid && rid !== 'history' && rid !== 'all') pushRoom(rid, null);
  }
  return out;
 }
@@ -164,12 +159,12 @@ function jumpToGlobalSearchHit(hit) {
  if (!hit) return;
  closeGlobalSearch(false);
  if (typeof navigateToWorkspaceTarget === 'function') {
-  if (hit.type === 'room') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'all' }); return; }
-  if (hit.type === 'messages') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'all', msgId: hit.msgId }); return; }
+  if (hit.type === 'room') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'direct:hubbot' }); return; }
+  if (hit.type === 'messages') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'direct:hubbot', msgId: hit.msgId }); return; }
   if (hit.type === 'tasks') { navigateToWorkspaceTarget({ type: 'task', taskId: hit.taskId }); return; }
   if (hit.type === 'bots') {
    const peer = peers().find(p => p.id === hit.peerId);
-   const targetRoom = (peer && isHuman(peer)) ? 'all' : ((peer && isHost(peer)) ? ((hostChildren(peer.id)[0] && ('direct:' + hostChildren(peer.id)[0].id)) || 'all') : (hit.peerId ? ('direct:' + hit.peerId) : 'all'));
+   const targetRoom = (peer && isHuman(peer)) ? 'direct:hubbot' : ((peer && isHost(peer)) ? ((hostChildren(peer.id)[0] && ('direct:' + hostChildren(peer.id)[0].id)) || 'direct:hubbot') : (hit.peerId ? ('direct:' + hit.peerId) : 'direct:hubbot'));
    navigateToWorkspaceTarget({ type: 'room', roomId: targetRoom });
    return;
   }
@@ -177,7 +172,7 @@ function jumpToGlobalSearchHit(hit) {
  if (hit.type === 'room') {
   if (hit.roomId) openMessengerRoom(hit.roomId);
  } else if (hit.type === 'messages') {
-  const targetRoom = hit.roomId || 'all';
+  const targetRoom = hit.roomId || 'direct:hubbot';
   openMessengerRoom(targetRoom, { explicitJump: hit.msgId != null });
   if (hit.msgId != null) {
    requestAnimationFrame(() => jumpToMessageBubble(hit.msgId));
@@ -189,10 +184,10 @@ function jumpToGlobalSearchHit(hit) {
   requestAnimationFrame(() => openTaskInspector(hit.taskId));
  } else if (hit.type === 'bots') {
   const peer = peers().find(p => p.id === hit.peerId);
-  if (peer && isHuman(peer)) openMessengerRoom('all');
+  if (peer && isHuman(peer)) openMessengerRoom('direct:hubbot');
   else if (peer && isHost(peer)) {
    const rep = hostChildren(peer.id)[0];
-   openMessengerRoom(rep ? ('direct:' + rep.id) : 'all');
+   openMessengerRoom(rep ? ('direct:' + rep.id) : 'direct:hubbot');
   } else if (hit.peerId) {
    openMessengerRoom('direct:' + hit.peerId);
   }
@@ -1089,10 +1084,10 @@ function renderSplitRoomView() {
  const sel = $('ktmSplitRoomSelect');
  const msgBox = $('ktmSplitRoomMessages');
  if (!sel || !msgBox) return;
- const rooms = typeof collectSearchableRooms === 'function' ? collectSearchableRooms() : [{ id: 'all', name: t('전체 대화방', 'All Room') }];
+ const rooms = typeof collectSearchableRooms === 'function' ? collectSearchableRooms() : [{ id: 'direct:hubbot', name: t('허브봇', 'HubBot') }];
  if (!messengerSplitRoomId || !rooms.some(r => r.id === messengerSplitRoomId)) {
   const alt = rooms.find(r => r.id !== activeRoomId) || rooms[0];
-  messengerSplitRoomId = alt ? alt.id : 'all';
+  messengerSplitRoomId = alt ? alt.id : 'direct:hubbot';
  }
  sel.replaceChildren();
  for (const r of rooms) {
@@ -1187,7 +1182,7 @@ if ($('ktmSplitQuickAddForm')) {
 }
 if ($('ktmSplitRoomSelect')) {
  $('ktmSplitRoomSelect').addEventListener('change', () => {
-  messengerSplitRoomId = $('ktmSplitRoomSelect').value || 'all';
+  messengerSplitRoomId = $('ktmSplitRoomSelect').value || 'direct:hubbot';
   try { localStorage.setItem(MESSENGER_SPLIT_ROOM_KEY, messengerSplitRoomId); } catch {}
   renderSplitRoomView();
  });
@@ -1923,7 +1918,7 @@ function jumpFromActivityFeed(item) {
    setTimeout(() => jumpToMessageBubble(target.msgId), 360);
   }
  } else if (target.type === 'room') {
-  openMessengerRoom(target.roomId || 'all', { explicitJump: target.msgId != null });
+  openMessengerRoom(target.roomId || 'direct:hubbot', { explicitJump: target.msgId != null });
   if (target.msgId != null && typeof jumpToMessageBubble === 'function') {
    requestAnimationFrame(() => jumpToMessageBubble(target.msgId));
    setTimeout(() => jumpToMessageBubble(target.msgId), 260);
@@ -2257,7 +2252,7 @@ async function runBoardBulkOp(opKind, payload) {
     selectedTaskIds.setSelected(id, false);
     if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
     if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
-    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'all';
+    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'direct:hubbot';
    }
   });
   await refresh();
