@@ -28,6 +28,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 TOKEN = "test-hubbot-rust-e2e-token"
 E2E_API_KEY = "sk-test-e2e-secret"
+# Rust-only runtime guard: the legacy Bun TS fallback engine is gone, so this
+# marker must never appear in broker stderr.
 FALLBACK_MARKER = "[hubbot-rust] fallback to bun"
 
 MOCK_CLI_STATUS_JSON = json.dumps(
@@ -303,8 +305,6 @@ class ContentRoutedMockOpenAILLM:
             reply = ""
         elif "백그라운드 전수 점검" in text:
             reply = "백그라운드 전수 점검 완료: 이상 없음"
-        elif "폴백 상태 확인" in text:
-            reply = "bun fallback alive"
         elif "도구 실행 결과" in text:
             reply = "도구 실행 결과를 확인했습니다."
         else:
@@ -738,7 +738,10 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertIn("백그라운드 전수 점검 완료", report["text"])
         self.assert_no_rust_fallback()
 
-    def test_graceful_fallback_to_bun_when_rust_sidecar_stops(self) -> None:
+    def test_graceful_error_reply_when_rust_sidecar_stops(self) -> None:
+        # Rust-only runtime: the legacy Bun TS fallback engine is gone, so a
+        # stopped sidecar must surface as a clean redacted error reply while the
+        # broker itself stays alive — never a crash, never a fallback.
         human = self.create_human()
         self._stop_rust()
         self.assertIsNotNone(self.rust_process.poll(), "rust sidecar did not exit")
@@ -753,17 +756,21 @@ class HubBotRustE2ETestCase(unittest.TestCase):
         self.assertEqual(runtime["runtime"], "rust")
         self.assertIs(runtime["rust_healthy"], False)
 
-        message_id = self.send_to_hubbot(human, "폴백 상태 확인")
+        message_id = self.send_to_hubbot(human, "상태 확인 부탁해")
         reply = self.wait_hub_reply(message_id, timeout=20.0)
-        self.assertIn("bun fallback alive", reply["text"])
-        self.assertTrue(self.llm.saw_text("폴백 상태 확인"))
-        self.assertTrue(self.llm.saw_authorized_request("폴백 상태 확인", E2E_API_KEY))
-        _wait_for(
-            lambda: FALLBACK_MARKER in self.broker_stderr_text(),
-            timeout=5.0,
-            description="Bun fallback marker in broker stderr",
-        )
-        self.assertIn(FALLBACK_MARKER, self.broker_stderr_text())
+        text = reply["text"]
+        self.assertIn("⚠️ 요청 처리 중 오류가 발생했습니다", text)
+        self.assertIn("rust sidecar turn failed", text)
+        # Secrets are redacted from the surfaced failure reason.
+        self.assertNotIn(E2E_API_KEY, text)
+        # No TS engine fallback ran: the turn failed before any LLM call.
+        self.assertFalse(self.llm.saw_text("상태 확인 부탁해"))
+
+        # The broker process itself survives the failed turn.
+        status, _health = self.broker_request("GET", "/health", token=None)
+        self.assertEqual(status, 200)
+        self.assertIsNone(self.broker.poll())
+        self.assert_no_rust_fallback()
 
 
 if __name__ == "__main__":

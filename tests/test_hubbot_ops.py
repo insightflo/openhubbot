@@ -2,8 +2,16 @@
 
 Covers the needs-you briefing, deterministic stall watchdog, shared decision
 memory CRUD + auto-injection, conductor missions and the additive snapshot
-contract. Everything runs against a real local broker subprocess; no external
-network access is used and the background watchdog timer is disabled.
+contract. Everything runs against a real local broker subprocess plus the real
+``peers-hubbot`` Rust sidecar (Rust-only HubBot runtime); no external network
+access is used and the background watchdog timer is disabled.
+
+The sidecar binary is resolved from ``PEERS_HUBBOT_BIN`` or
+``services/hubbot-rust/target/{release,debug}/peers-hubbot``. When it is
+missing the real-sidecar harness skips gracefully unless
+``PEERS_RSI_REQUIRE_BIN=1`` (CI safety) is set, in which case it fails loudly.
+Test classes that drive their own sidecar endpoint via ``HUBBOT_RUST_URL`` in
+``env_overrides`` (mock sidecars) are exempt from both.
 """
 
 from __future__ import annotations
@@ -43,6 +51,31 @@ MOCK_CLI_STATUS_JSON = json.dumps(
         "grok": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
     }
 )
+
+
+def _executable(path: Path) -> Path | None:
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _resolve_hubbot_bin() -> Path | None:
+    """Resolve the real peers-hubbot sidecar binary (env override first)."""
+    configured = os.environ.get("PEERS_HUBBOT_BIN")
+    if configured:
+        resolved = _executable(Path(configured).expanduser())
+        if resolved is not None:
+            return resolved
+    for candidate in (
+        REPO_ROOT / "services/hubbot-rust/target/release/peers-hubbot",
+        REPO_ROOT / "services/hubbot-rust/target/debug/peers-hubbot",
+    ):
+        resolved = _executable(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+HUBBOT_BIN = _resolve_hubbot_bin()
+PEERS_RSI_REQUIRE_BIN = os.environ.get("PEERS_RSI_REQUIRE_BIN") == "1"
 
 SNAPSHOT_HUBBOT_KEYS = {
     "id",
@@ -209,6 +242,12 @@ class HubBotOpsTestCase(unittest.TestCase):
     env_overrides: dict[str, str] = {}
 
     def setUp(self) -> None:
+        # Rust-only HubBot runtime: turns need the real peers-hubbot sidecar.
+        # Skip (or fail loudly with PEERS_RSI_REQUIRE_BIN=1) BEFORE allocating
+        # any resources, because tearDown never runs after a setUp skip. Test
+        # classes that point HUBBOT_RUST_URL at their own sidecar (mock) are
+        # exempt and keep running without the binary.
+        self._skip_if_hubbot_bin_missing()
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
         self.db_path = self.root / "peers.db"
@@ -226,7 +265,19 @@ class HubBotOpsTestCase(unittest.TestCase):
                 "HUBBOT_WATCHDOG_INTERVAL_MS": "0",
             }
         )
-        for key in ("HUBBOT_PROVIDER", "HUBBOT_AUTH_TYPE", "HUBBOT_MODEL", "HUBBOT_BASE_URL", "HUBBOT_API_KEY", "HUBBOT_TIMEZONE"):
+        for key in (
+            "HUBBOT_PROVIDER",
+            "HUBBOT_AUTH_TYPE",
+            "HUBBOT_MODEL",
+            "HUBBOT_BASE_URL",
+            "HUBBOT_API_KEY",
+            "HUBBOT_TIMEZONE",
+            "HUBBOT_RUNTIME",
+            "HUBBOT_RUST_URL",
+            "HUBBOT_RUST_TIMEOUT_MS",
+            "HUBBOT_RUST_SCHEDULER",
+            "HUBBOT_RUST_ROUTINE_TIMEOUT_MS",
+        ):
             self.env.pop(key, None)
         self.env.update(self.env_overrides)
         # Deterministic single-turn behavior for every legacy test: no rapid
@@ -238,11 +289,36 @@ class HubBotOpsTestCase(unittest.TestCase):
         else:
             self.env["HUBBOT_INPUT_COALESCE_MS"] = str(coalesce_env)
         self.mock_servers: list[MockLLMServer] = []
+        self.rust_sidecar: subprocess.Popen | None = None
+        self.rust_port: int | None = None
+        if HUBBOT_BIN is not None and not self.env.get("HUBBOT_RUST_URL"):
+            # Spawn the real Rust sidecar for the Rust-only runtime. Classes
+            # that set HUBBOT_RUST_URL themselves (mock sidecars) keep theirs.
+            self.rust_port = _free_port()
+            self.env["HUBBOT_RUST_URL"] = f"http://127.0.0.1:{self.rust_port}"
+            self.env.setdefault("HUBBOT_RUST_TIMEOUT_MS", "30000")
         try:
             self._start_broker()
+            self._start_rust_sidecar()
         except Exception:
+            self._stop_rust_sidecar()
             self._stop_broker()
             raise
+
+    def _skip_if_hubbot_bin_missing(self) -> None:
+        if self.env_overrides.get("HUBBOT_RUST_URL"):
+            return  # this class drives its own (mock) sidecar endpoint
+        if HUBBOT_BIN is not None:
+            return
+        if PEERS_RSI_REQUIRE_BIN:
+            self.fail(
+                "PEERS_RSI_REQUIRE_BIN=1 but the peers-hubbot binary is missing: "
+                "build services/hubbot-rust or set PEERS_HUBBOT_BIN"
+            )
+        self.skipTest(
+            "peers-hubbot binary not built: set PEERS_HUBBOT_BIN or build "
+            "services/hubbot-rust (Rust-only HubBot runtime)"
+        )
 
     def _start_broker(self) -> None:
         self.broker = subprocess.Popen(
@@ -254,8 +330,48 @@ class HubBotOpsTestCase(unittest.TestCase):
         )
         _wait_for(self._health_ok, timeout=10.0, description="broker health")
 
+    def _start_rust_sidecar(self) -> None:
+        if self.rust_port is None or HUBBOT_BIN is None:
+            return
+        rust_env = os.environ.copy()
+        for key in list(rust_env):
+            if key.startswith("HUBBOT_"):
+                rust_env.pop(key, None)
+        rust_env.update(
+            {
+                "HUBBOT_BIND_ADDR": f"127.0.0.1:{self.rust_port}",
+                "HUBBOT_BROKER_URL": self.base,
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_DB_PATH": str(self.root / "hubbot-rust.db"),
+                "HUBBOT_MAX_CONCURRENT_JOBS": "3",
+            }
+        )
+        self.rust_sidecar = subprocess.Popen(
+            [str(HUBBOT_BIN)],
+            cwd=REPO_ROOT,
+            env=rust_env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        _wait_for(self._rust_sidecar_healthy, timeout=15.0, description="peers-hubbot sidecar health")
+
+    def _rust_sidecar_healthy(self) -> bool:
+        if self.rust_sidecar is None or self.rust_sidecar.poll() is not None:
+            return False
+        try:
+            with urllib.request.urlopen(
+                f"http://127.0.0.1:{self.rust_port}/health", timeout=0.5
+            ) as resp:
+                if resp.status != 200:
+                    return False
+                payload = json.loads(resp.read().decode("utf-8") or "{}")
+                return payload.get("ok") is True
+        except Exception:
+            return False
+
     def tearDown(self) -> None:
         self._stop_broker()
+        self._stop_rust_sidecar()
         for server in self.mock_servers:
             server.close()
         self.tmp.cleanup()
@@ -268,6 +384,17 @@ class HubBotOpsTestCase(unittest.TestCase):
             except subprocess.TimeoutExpired:
                 self.broker.kill()
                 self.broker.wait(timeout=2)
+
+    def _stop_rust_sidecar(self) -> None:
+        process = getattr(self, "rust_sidecar", None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+        self.rust_sidecar = None
 
     def _health_ok(self) -> bool:
         try:
@@ -3642,11 +3769,26 @@ class BotToHubBotReportTests(HubBotOpsTestCase):
         self.assertIsNone(stored[2])
 
         # Relayed to CEO in direct:hubbot without replying back to the bot.
+        # The relay is posted asynchronously after the Rust sidecar digestion
+        # round-trip (digested: false in non-autonomous mode), so wait for it
+        # instead of racing the immediate message list read.
+        relay = _wait_for(
+            lambda: next(
+                (
+                    message
+                    for message in self.messages("direct:hubbot")
+                    if message.get("from_id") == "hubbot" and "보고 도착" in str(message.get("text"))
+                ),
+                None,
+            ),
+            timeout=10.0,
+            description="bot report relay to CEO",
+        )
         ceo_messages = self.messages("direct:hubbot")
         relays = [m for m in ceo_messages if m.get("from_id") == "hubbot" and "보고 도착" in str(m.get("text"))]
         self.assertEqual(len(relays), 1, ceo_messages)
-        self.assertIn("Hunter", relays[0]["text"])
-        self.assertIn("배포 헬스체크 실패 감지", relays[0]["text"])
+        self.assertIn("Hunter", relay["text"])
+        self.assertIn("배포 헬스체크 실패 감지", relay["text"])
         to_bot = self.sqlite_one(
             "SELECT COUNT(*) FROM messages WHERE from_id = 'hubbot' AND to_id = ?",
             (bot,),
@@ -3780,11 +3922,26 @@ class BotToHubBotReportTests(HubBotOpsTestCase):
         # Outreach is marked answered and the CEO gets a concise relay.
         replied = self.sqlite_one("SELECT replied_at FROM messages WHERE id = ?", (outreach_id,))
         self.assertIsNotNone(replied[0])
+        # The relay is posted asynchronously after the Rust sidecar digestion
+        # round-trip (digested: false in non-autonomous mode), so wait for it
+        # instead of racing the immediate message list read.
+        relay = _wait_for(
+            lambda: next(
+                (
+                    message
+                    for message in self.messages("direct:hubbot")
+                    if message.get("from_id") == "hubbot" and "보고 도착" in str(message.get("text"))
+                ),
+                None,
+            ),
+            timeout=10.0,
+            description="bot report relay to CEO",
+        )
         ceo_messages = self.messages("direct:hubbot")
-        relay = [m for m in ceo_messages if m.get("from_id") == "hubbot" and "보고 도착" in str(m.get("text"))]
-        self.assertEqual(len(relay), 1, ceo_messages)
-        self.assertIn("Hunter", relay[0]["text"])
-        self.assertIn("80% 진행 중", relay[0]["text"])
+        relays = [m for m in ceo_messages if m.get("from_id") == "hubbot" and "보고 도착" in str(m.get("text"))]
+        self.assertEqual(len(relays), 1, ceo_messages)
+        self.assertIn("Hunter", relay["text"])
+        self.assertIn("80% 진행 중", relay["text"])
 
         # A second reply is still within the cap, a third without new outreach is not.
         for attempt in ("추가 보고 1", "추가 보고 2"):
