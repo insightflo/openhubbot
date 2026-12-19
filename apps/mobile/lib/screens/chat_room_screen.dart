@@ -396,6 +396,13 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
   bool _showScrollToBottom = false;
   bool _initialScrollDone = false;
   int _pendingNewCount = 0;
+  // SSE snap-back guard: true while the user's finger (or its ballistic
+  // fling) is actively driving the message list, so `_scrollToBottom` never
+  // yanks the viewport out from under an in-progress drag.
+  bool _isUserDragging = false;
+  // In-flight guard for the top-edge auto load-older so repeated scroll
+  // notifications cannot fire duplicate `loadOlderRoomMessages` calls.
+  bool _autoLoadingOlder = false;
   int _lastSeenLatestMsgId = 0;
   bool _allIncludeOffline = false;
   int _mentionStart = -1;
@@ -1938,8 +1945,12 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     if (latestId > _lastSeenLatestMsgId) {
       if (_lastSeenLatestMsgId > 0) {
         final newMsgs = msgs.where((m) => m.id > _lastSeenLatestMsgId).toList();
-        if (_showScrollToBottom) {
+        if (_showScrollToBottom || _isUserDragging) {
+          // User is reading older messages (or actively dragging): keep the
+          // new messages pending on the scroll-to-bottom badge instead of
+          // snapping the viewport back down on every SSE tick.
           _pendingNewCount += newMsgs.isNotEmpty ? newMsgs.length : 1;
+          _showScrollToBottom = true;
         } else if (_pendingJumpMessageId == null) {
           _scrollToBottom();
         }
@@ -1959,17 +1970,46 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     setState(() {});
   }
 
+  /// Notification listener for the message list: tracks whether the user is
+  /// actively dragging (or flinging) the list so SSE-driven
+  /// [_scrollToBottom] calls never interrupt the gesture.
+  ///
+  /// Only depth-0 notifications (the message list itself, not scrollables
+  /// nested inside message bubbles) are considered.
+  bool _handleChatListScrollNotification(ScrollNotification notification) {
+    if (notification.depth != 0) return false;
+    if (notification is ScrollStartNotification) {
+      if (notification.dragDetails != null) _isUserDragging = true;
+    } else if (notification is UserScrollNotification) {
+      _isUserDragging = notification.direction != ScrollDirection.idle;
+    } else if (notification is ScrollEndNotification) {
+      _isUserDragging = false;
+    }
+    return false;
+  }
+
   void _onScroll() {
     if (!_scrollCtrl.hasClients) return;
     final pos = _scrollCtrl.position;
-    if (_initialScrollDone && pos.pixels <= 80) {
+    if (_initialScrollDone && !_autoLoadingOlder && pos.pixels <= 80) {
       final totalLoaded = widget.controller.timelineForRoom(widget.roomId).length;
       if (totalLoaded <= _chatWindowLimit) {
-        widget.controller.loadOlderRoomMessages(widget.roomId);
+        unawaited(
+          _autoLoadOlderFromTop(
+            prevMaxExtent: pos.maxScrollExtent,
+            prevPixels: pos.pixels,
+          ),
+        );
       }
     }
     final distFromBottom = pos.maxScrollExtent - pos.pixels;
-    final shouldShow = distFromBottom > 140;
+    // Extent-aware threshold: short lists (maxScrollExtent below 140) would
+    // never trip the old fixed 140px gate, so the scroll-to-bottom affordance
+    // stayed hidden while SSE ticks kept snapping the viewport back down.
+    final awayThreshold = pos.maxScrollExtent > 200
+        ? 140.0
+        : math.max(24.0, pos.maxScrollExtent * 0.25);
+    final shouldShow = distFromBottom > awayThreshold;
     if (shouldShow != _showScrollToBottom) {
       setState(() {
         _showScrollToBottom = shouldShow;
@@ -1980,11 +2020,53 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     }
   }
 
+  /// Auto load-older from the top edge with an in-flight guard and scroll
+  /// anchoring: after prepended messages rebuild the list, the offset is
+  /// shifted by the exact extent growth so the message the user was reading
+  /// stays on screen instead of jumping to older content.
+  Future<void> _autoLoadOlderFromTop({
+    required double prevMaxExtent,
+    required double prevPixels,
+  }) async {
+    if (_autoLoadingOlder) return;
+    _autoLoadingOlder = true;
+    try {
+      final prevCount = widget.controller.timelineForRoom(widget.roomId).length;
+      await widget.controller.loadOlderRoomMessages(widget.roomId);
+      if (!mounted) return;
+      final added =
+          widget.controller.timelineForRoom(widget.roomId).length - prevCount;
+      if (added <= 0) return;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (!mounted || !_scrollCtrl.hasClients) return;
+        final pos = _scrollCtrl.position;
+        final delta = pos.maxScrollExtent - prevMaxExtent;
+        if (delta > 0) {
+          final anchored = (prevPixels + delta).clamp(
+            0.0,
+            pos.maxScrollExtent,
+          );
+          if ((anchored - pos.pixels).abs() > 0.5) {
+            _scrollCtrl.jumpTo(anchored);
+          }
+        }
+      });
+    } finally {
+      _autoLoadingOlder = false;
+    }
+  }
+
   void _scrollToBottom({
     bool animate = true,
     int settlePasses = 1,
     bool markInitialDone = false,
   }) {
+    if (_isUserDragging) {
+      // The user is actively driving the list: never interrupt the drag with
+      // a jump or animation. New messages stay pending on the badge instead.
+      if (markInitialDone) _initialScrollDone = true;
+      return;
+    }
     if (_showScrollToBottom || _pendingNewCount > 0) {
       setState(() {
         _showScrollToBottom = false;
@@ -1999,11 +2081,29 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
         }
         final target = _scrollCtrl.position.maxScrollExtent;
         if (animate && remaining <= 1) {
-          _scrollCtrl.animateTo(
-            target,
-            duration: const Duration(milliseconds: 220),
-            curve: Curves.easeOutCubic,
-          );
+          _scrollCtrl
+              .animateTo(
+                target,
+                duration: const Duration(milliseconds: 220),
+                curve: Curves.easeOutCubic,
+              )
+              .then<void>((_) {
+                // A lazy ListView only grows maxScrollExtent as trailing
+                // items are laid out, so the animation above can land short
+                // of the true bottom when the extent estimate was stale
+                // (messages queued behind the badge sit beyond the trailing
+                // cache until the viewport approaches them). Correct the
+                // residue once. A user grab cancels the animation and
+                // completes this future first, so never yank a list that is
+                // being driven again.
+                if (!mounted || !_scrollCtrl.hasClients) return;
+                final pos = _scrollCtrl.position;
+                final busy =
+                    _isUserDragging || pos.isScrollingNotifier.value;
+                if (!busy && pos.maxScrollExtent - pos.pixels > 1.0) {
+                  _scrollCtrl.jumpTo(pos.maxScrollExtent);
+                }
+              });
           if (markInitialDone) _initialScrollDone = true;
           return;
         }
@@ -3726,172 +3826,176 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                         ))
                 : Stack(
                     children: [
-                      ListView.builder(
-                        controller: _scrollCtrl,
-                        keyboardDismissBehavior:
-                            ScrollViewKeyboardDismissBehavior.onDrag,
-                        padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
-                        itemCount: totalListItems,
-                        itemBuilder: (context, idx) {
-                          var cursor = idx;
-                          if (loading) {
-                            if (cursor == 0) {
-                              return const Padding(
-                                padding: EdgeInsets.symmetric(vertical: 10),
-                                child: Center(
-                                  child: SizedBox(
-                                    width: 18,
-                                    height: 18,
-                                    child: CircularProgressIndicator(
-                                      strokeWidth: 2,
+                      NotificationListener<ScrollNotification>(
+                        onNotification: _handleChatListScrollNotification,
+                        child: ListView.builder(
+                          controller: _scrollCtrl,
+                          physics: const AlwaysScrollableScrollPhysics(),
+                          keyboardDismissBehavior:
+                              ScrollViewKeyboardDismissBehavior.onDrag,
+                          padding: const EdgeInsets.fromLTRB(12, 10, 12, 16),
+                          itemCount: totalListItems,
+                          itemBuilder: (context, idx) {
+                            var cursor = idx;
+                            if (loading) {
+                              if (cursor == 0) {
+                                return const Padding(
+                                  padding: EdgeInsets.symmetric(vertical: 10),
+                                  child: Center(
+                                    child: SizedBox(
+                                      width: 18,
+                                      height: 18,
+                                      child: CircularProgressIndicator(
+                                        strokeWidth: 2,
+                                      ),
                                     ),
                                   ),
-                                ),
-                              );
+                                );
+                              }
+                              cursor -= 1;
                             }
-                            cursor -= 1;
-                          }
-                          if (showLoadOlderBtn) {
-                            if (cursor == 0) {
-                              final loadLabel = hiddenOlderCount > 0
-                                  ? s.t(
-                                      '이전 메시지 더 보기 ($hiddenOlderCount개 숨김)',
-                                      'Load older messages ($hiddenOlderCount hidden)',
-                                    )
-                                  : s.t('이전 메시지 불러오기', 'Load older messages');
-                              final btnBg = isDark
-                                  ? AppColors.darkCard
-                                  : AppColors.lightCard;
-                              final btnFg = isDark
-                                  ? AppColors.teal
-                                  : const Color(0xFF0A534D);
-                              final btnBorder = isDark
-                                  ? AppColors.darkBorder
-                                  : AppColors.lightBorder;
-                              return Padding(
-                                padding: const EdgeInsets.only(bottom: 10),
-                                child: Center(
-                                  child: Semantics(
-                                    button: true,
-                                    label: loadLabel,
-                                    child: Tooltip(
-                                      message: loadLabel,
-                                      child: OutlinedButton.icon(
-                                        key: const ValueKey(
-                                          'chat-load-older-btn',
-                                        ),
-                                        style: OutlinedButton.styleFrom(
-                                          backgroundColor: btnBg,
-                                          foregroundColor: btnFg,
-                                          side: BorderSide(color: btnBorder),
-                                          minimumSize: const Size(48, 48),
-                                          visualDensity: VisualDensity.standard,
-                                          tapTargetSize:
-                                              MaterialTapTargetSize.padded,
-                                          padding: const EdgeInsets.symmetric(
-                                            horizontal: 14,
-                                            vertical: 10,
+                            if (showLoadOlderBtn) {
+                              if (cursor == 0) {
+                                final loadLabel = hiddenOlderCount > 0
+                                    ? s.t(
+                                        '이전 메시지 더 보기 ($hiddenOlderCount개 숨김)',
+                                        'Load older messages ($hiddenOlderCount hidden)',
+                                      )
+                                    : s.t('이전 메시지 불러오기', 'Load older messages');
+                                final btnBg = isDark
+                                    ? AppColors.darkCard
+                                    : AppColors.lightCard;
+                                final btnFg = isDark
+                                    ? AppColors.teal
+                                    : const Color(0xFF0A534D);
+                                final btnBorder = isDark
+                                    ? AppColors.darkBorder
+                                    : AppColors.lightBorder;
+                                return Padding(
+                                  padding: const EdgeInsets.only(bottom: 10),
+                                  child: Center(
+                                    child: Semantics(
+                                      button: true,
+                                      label: loadLabel,
+                                      child: Tooltip(
+                                        message: loadLabel,
+                                        child: OutlinedButton.icon(
+                                          key: const ValueKey(
+                                            'chat-load-older-btn',
                                           ),
-                                        ),
-                                        onPressed: () => unawaited(
-                                          _expandChatWindowOrLoadOlder(
-                                            hiddenOlderCount: hiddenOlderCount,
-                                            hasServerMore: hasServerMore,
+                                          style: OutlinedButton.styleFrom(
+                                            backgroundColor: btnBg,
+                                            foregroundColor: btnFg,
+                                            side: BorderSide(color: btnBorder),
+                                            minimumSize: const Size(48, 48),
+                                            visualDensity: VisualDensity.standard,
+                                            tapTargetSize:
+                                                MaterialTapTargetSize.padded,
+                                            padding: const EdgeInsets.symmetric(
+                                              horizontal: 14,
+                                              vertical: 10,
+                                            ),
                                           ),
-                                        ),
-                                        icon: Icon(
-                                          Icons.history_rounded,
-                                          size: 17,
-                                          color: btnFg,
-                                        ),
-                                        label: Text(
-                                          loadLabel,
-                                          maxLines: 1,
-                                          overflow: TextOverflow.ellipsis,
-                                          style: TextStyle(
-                                            fontSize: 12.5,
-                                            fontWeight: FontWeight.w700,
+                                          onPressed: () => unawaited(
+                                            _expandChatWindowOrLoadOlder(
+                                              hiddenOlderCount: hiddenOlderCount,
+                                              hasServerMore: hasServerMore,
+                                            ),
+                                          ),
+                                          icon: Icon(
+                                            Icons.history_rounded,
+                                            size: 17,
                                             color: btnFg,
+                                          ),
+                                          label: Text(
+                                            loadLabel,
+                                            maxLines: 1,
+                                            overflow: TextOverflow.ellipsis,
+                                            style: TextStyle(
+                                              fontSize: 12.5,
+                                              fontWeight: FontWeight.w700,
+                                              color: btnFg,
+                                            ),
                                           ),
                                         ),
                                       ),
                                     ),
                                   ),
-                                ),
+                                );
+                              }
+                              cursor -= 1;
+                            }
+
+                            if (cursor < timeline.length) {
+                              return _buildTimelineItem(
+                                context,
+                                s: s,
+                                timeline: timeline,
+                                index: cursor,
+                                msgById: msgById,
+                                repliesByParentId: repliesByParentId,
+                                isDark: isDark,
+                                isGroup: isGroup || isTaskTopic,
+                                leadingOffset: leadingOffset,
+                                totalListItems: totalListItems,
+                                activeSearchMsgId: activeSearchMsgId,
                               );
                             }
-                            cursor -= 1;
-                          }
+                            cursor -= timeline.length;
 
-                          if (cursor < timeline.length) {
-                            return _buildTimelineItem(
-                              context,
-                              s: s,
-                              timeline: timeline,
-                              index: cursor,
-                              msgById: msgById,
-                              repliesByParentId: repliesByParentId,
-                              isDark: isDark,
-                              isGroup: isGroup || isTaskTopic,
-                              leadingOffset: leadingOffset,
-                              totalListItems: totalListItems,
-                              activeSearchMsgId: activeSearchMsgId,
-                            );
-                          }
-                          cursor -= timeline.length;
+                            if (cursor < _optimisticMessages.length) {
+                              return _buildOptimisticBubble(
+                                context,
+                                s: s,
+                                opt: _optimisticMessages[cursor],
+                                isDark: isDark,
+                              );
+                            }
+                            cursor -= _optimisticMessages.length;
 
-                          if (cursor < _optimisticMessages.length) {
-                            return _buildOptimisticBubble(
-                              context,
-                              s: s,
-                              opt: _optimisticMessages[cursor],
-                              isDark: isDark,
-                            );
-                          }
-                          cursor -= _optimisticMessages.length;
-
-                          if (cursor < visibleTyping.length) {
-                            return _TypingIndicatorRow(
-                              key: ValueKey(
-                                'typing-${visibleTyping[cursor].peer.id}',
-                              ),
-                              s: s,
-                              status: visibleTyping[cursor],
-                              monogram: _monogram(visibleTyping[cursor].name),
-                            );
-                          }
-
-                          return Center(
-                            child: Container(
-                              margin: const EdgeInsets.only(top: 8),
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 11,
-                                vertical: 4,
-                              ),
-                              decoration: BoxDecoration(
-                                color: isDark
-                                    ? AppColors.darkCard
-                                    : Colors.black.withValues(alpha: 0.06),
-                                borderRadius: BorderRadius.circular(999),
-                                border: isDark
-                                    ? Border.all(color: AppColors.darkBorder)
-                                    : null,
-                              ),
-                              child: Text(
-                                s.t(
-                                  '외 $extraTypingCount명 답변 준비 중…',
-                                  '+$extraTypingCount more preparing replies…',
+                            if (cursor < visibleTyping.length) {
+                              return _TypingIndicatorRow(
+                                key: ValueKey(
+                                  'typing-${visibleTyping[cursor].peer.id}',
                                 ),
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  color: cs.onSurface.withValues(
-                                    alpha: isDark ? 0.80 : 0.78,
+                                s: s,
+                                status: visibleTyping[cursor],
+                                monogram: _monogram(visibleTyping[cursor].name),
+                              );
+                            }
+
+                            return Center(
+                              child: Container(
+                                margin: const EdgeInsets.only(top: 8),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 11,
+                                  vertical: 4,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isDark
+                                      ? AppColors.darkCard
+                                      : Colors.black.withValues(alpha: 0.06),
+                                  borderRadius: BorderRadius.circular(999),
+                                  border: isDark
+                                      ? Border.all(color: AppColors.darkBorder)
+                                      : null,
+                                ),
+                                child: Text(
+                                  s.t(
+                                    '외 $extraTypingCount명 답변 준비 중…',
+                                    '+$extraTypingCount more preparing replies…',
+                                  ),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    color: cs.onSurface.withValues(
+                                      alpha: isDark ? 0.80 : 0.78,
+                                    ),
                                   ),
                                 ),
                               ),
-                            ),
-                          );
-                        },
+                            );
+                          },
+                        ),
                       ),
                       Positioned(
                         right: 14,
