@@ -47,7 +47,7 @@ function getCommandPaletteRegistry(ctx) {
  for (const ap of pendingApprovals) {
   const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '');
   const reqName = reqId ? displayName(reqId, ap.requester_alias) : text(ap.requester_alias || ap.requester_name || '');
-  const targetRoom = text(ap.source_room_id).trim() || (reqId ? ('direct:' + reqId) : 'all');
+  const targetRoom = text(ap.source_room_id).trim() || (reqId ? ('direct:' + reqId) : 'direct:hubbot');
   items.push({
    id: 'approval:' + text(ap.id),
    group: t('승인 대기', 'Pending Approvals'),
@@ -60,17 +60,6 @@ function getCommandPaletteRegistry(ctx) {
   });
  }
  // 2) Rooms & Direct Bots
- const allUnread = unreadForMe(roomRawMessages(roomConfig('all'), roomIdx)).length;
- items.push({
-  id: 'room:all',
-  group: t('대화방 · 봇', 'Rooms & Bots'),
-  kubIcon: 'broadcast',
-  title: t('전체 대화방', 'All Room'),
-  subtitle: t('전체 봇 브로드캐스트 대화방', 'Broadcast room for all bots'),
-  meta: allUnread > 0 ? t(allUnread + ' 안읽음', allUnread + ' unread') : t('대화방', 'Room'),
-  keywords: 'all broadcast room 전체 대화방',
-  run: () => { openMessengerRoom('all'); },
- });
  for (const grp of customRooms) {
   const cfg = roomConfig(grp.id);
   const unreadCnt = unreadForMe(roomRawMessages(cfg, roomIdx)).length;

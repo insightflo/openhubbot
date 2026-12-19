@@ -188,7 +188,7 @@ class ChatHeaderPortraitStaticContractTests(unittest.TestCase):
         self.assertNotIn('id="ktmHubBotSettingsBtn"', acts_block)
         self.assertRegex(
             title_block,
-            r'<h3 id="ktmRoomTitle" class="ktm-head-title">전체 대화방</h3>\s*<button type="button" id="ktmHubBotSettingsBtn"',
+            r'<h3 id="ktmRoomTitle" class="ktm-head-title">허브봇</h3>\s*<button type="button" id="ktmHubBotSettingsBtn"',
         )
 
         btn_start = title_block.index('<button type="button" id="ktmHubBotSettingsBtn"')

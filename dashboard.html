@@ -5360,7 +5360,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 </dialog>
 <dialog id="messengerDialog" class="kt-messenger" aria-labelledby="ktmRoomTitle">
  <aside class="ktm-sidebar" aria-label="Chat rooms">
-  <header class="ktm-side-head"><strong><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대화방</span></strong><button type="button" id="ktmNewGroup">+ 그룹 초대</button><button type="button" id="ktmMobileMoreRoomsBtn" class="ktm-mobile-more-rooms-btn" aria-expanded="false" aria-controls="ktmRoomList" title="전체 대화방 목록 열기">더보기</button></header>
+  <header class="ktm-side-head"><strong><span class="kub-ico-slot" data-kub-ico="chat" data-kub-size="sm" aria-hidden="true"></span><span class="kub-lbl">대화방</span></strong><button type="button" id="ktmNewGroup">+ 그룹 초대</button><button type="button" id="ktmMobileMoreRoomsBtn" class="ktm-mobile-more-rooms-btn" aria-expanded="false" aria-controls="ktmRoomList" title="대화방 목록 전체 열기">더보기</button></header>
   <div id="ktmSideTools" class="ktm-side-tools">
    <div class="ktm-side-search-wrap">
     <input type="search" id="ktmSidebarSearch" class="ktm-side-search" autocomplete="off" placeholder="대화방 검색…" aria-label="대화방 검색">
@@ -5390,7 +5390,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <div class="ktm-head-left">
     <div class="ktm-title-row">
      <button type="button" id="ktmRoomAvatarBtn" class="ktm-head-av-btn" hidden aria-label="봇 아바타 변경" aria-haspopup="dialog" aria-controls="botAvatarDialog" title="클릭해 봇 아바타 변경"></button>
-     <h3 id="ktmRoomTitle" class="ktm-head-title">전체 대화방</h3>
+     <h3 id="ktmRoomTitle" class="ktm-head-title">허브봇</h3>
      <button type="button" id="ktmHubBotSettingsBtn" class="ktm-hubbot-settings-btn" hidden aria-label="허브봇 AI 두뇌 설정" aria-haspopup="dialog" aria-controls="hubbotSettingsDialog" title="AI 두뇌 · 구독 인증 · API 키 설정"><svg class="ktm-ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><g class="ktm-ico-gear"><path class="ktm-ico-duo" d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z" fill="currentColor" fill-opacity="0.14"/><circle cx="12" cy="12" r="3"/></g></svg></button>
      <span id="ktmBotRelayBadge" class="ktm-bot-relay-badge" hidden>봇 단톡</span>
      <button type="button" id="ktmObjectJumpBtn" class="ktm-object-pill-btn" hidden aria-label="객체로 돌아가기" title="객체로 돌아가기"><span class="ktm-btn-lbl">객체</span></button>
@@ -5642,7 +5642,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     </span>
    </div>
   </form>
-  <div id="ktmHistoryFoot" class="ktm-history-foot" hidden><span id="ktmHistoryFootText" data-i18n="chat.history.footer"></span><button type="button" id="ktmGoAll" class="chat-launch" style="padding:5px 11px;font-size:11px" data-i18n="chat.history.open_all_room"></button></div>
+  <div id="ktmHistoryFoot" class="ktm-history-foot" hidden><span id="ktmHistoryFootText" data-i18n="chat.history.footer"></span><button type="button" id="ktmGoAll" class="chat-launch" style="padding:5px 11px;font-size:11px" data-i18n="chat.history.open_hubbot"></button></div>
  </section>
  <aside id="ktmSplitPane" class="ktm-split-pane" aria-label="분할 보조 패널" hidden>
   <header class="ktm-split-head">
@@ -6266,12 +6266,12 @@ const I18N = Object.freeze({
   en: 'Clear wake history and re-arm',
  },
  'chat.history.footer': {
-  ko: '전체 대화기록 (읽기 전용) · 새 지시는 전체 대화방이나 개별 봇 방에서 보내세요.',
-  en: 'All History (read-only) · Send new commands from All Room, a group, or a 1:1 bot chat.',
+  ko: '전체 대화기록 (읽기 전용) · 새 지시는 허브봇이나 그룹, 개별 봇 방에서 보내세요.',
+  en: 'All History (read-only) · Send new commands from HubBot, a group, or a 1:1 bot chat.',
  },
- 'chat.history.open_all_room': {
-  ko: '전체 대화방으로',
-  en: 'Open All Room',
+ 'chat.history.open_hubbot': {
+  ko: '허브봇 대화 열기',
+  en: 'Open HubBot Chat',
  },
  'onboarding.dialog.title': {
   ko: 'OpenHubBot 빠른 시작',
@@ -17427,7 +17427,7 @@ function getCommandPaletteRegistry(ctx) {
  for (const ap of pendingApprovals) {
   const reqId = text(ap.requester_id || ap.requester_peer_id || ap.from_id || '');
   const reqName = reqId ? displayName(reqId, ap.requester_alias) : text(ap.requester_alias || ap.requester_name || '');
-  const targetRoom = text(ap.source_room_id).trim() || (reqId ? ('direct:' + reqId) : 'all');
+  const targetRoom = text(ap.source_room_id).trim() || (reqId ? ('direct:' + reqId) : 'direct:hubbot');
   items.push({
    id: 'approval:' + text(ap.id),
    group: t('승인 대기', 'Pending Approvals'),
@@ -17440,17 +17440,6 @@ function getCommandPaletteRegistry(ctx) {
   });
  }
  // 2) Rooms & Direct Bots
- const allUnread = unreadForMe(roomRawMessages(roomConfig('all'), roomIdx)).length;
- items.push({
-  id: 'room:all',
-  group: t('대화방 · 봇', 'Rooms & Bots'),
-  kubIcon: 'broadcast',
-  title: t('전체 대화방', 'All Room'),
-  subtitle: t('전체 봇 브로드캐스트 대화방', 'Broadcast room for all bots'),
-  meta: allUnread > 0 ? t(allUnread + ' 안읽음', allUnread + ' unread') : t('대화방', 'Room'),
-  keywords: 'all broadcast room 전체 대화방',
-  run: () => { openMessengerRoom('all'); },
- });
  for (const grp of customRooms) {
   const cfg = roomConfig(grp.id);
   const unreadCnt = unreadForMe(roomRawMessages(cfg, roomIdx)).length;
@@ -21092,25 +21081,7 @@ function renderMessengerSidebar(opts) {
   return hasWorking ? 'working' : '';
  };
 
- // 1) All-bot broadcast room (전체 대화방)
- const allCfg = roomConfig('all'), allRaw = roomRawMessages(allCfg,roomIdx), allTimeline = groupRoomTimeline(allRaw,allCfg,roomIdx.map);
- const allLast = allTimeline[allTimeline.length - 1];
- const allUnread = unreadForMe(allRaw).length;
- const allTyping = roomTypingPeers(allCfg, allRaw);
- const onlineBotsCount = bots.filter(online).length;
- const allSub = allLast ? clipText(allLast.text,26) : t('전체 봇 동시 지시 · 온라인 ' + onlineBotsCount + '/' + bots.length, 'Broadcast to bots · ' + onlineBotsCount + '/' + bots.length + ' online');
- pushEntry({
-  id: allCfg.id, section: 'pinned', cfg: allCfg, avKind: 'all-av', avLabel: '📢', avColor: '',
-  isOnline: null, filterOnline: onlineBotsCount > 0, unreadCnt: allUnread, subtitle: allSub,
-  lastTime: allLast ? (localHourMinute(allLast.sent_at) || relative(allLast.sent_at)) : '',
-  lastTs: allLast ? (Date.parse(allLast.sent_at) || 0) : 0,
-  activityState: '', typingList: allTyping, notifyMuted: false, bot: null,
-  pendingApprovals: pendingApprovalsByRoom.get('all') || 0, unansweredCount: 0,
-  hasDraft: draftStore.has('all'),
-  haystack: (allCfg.name + ' all broadcast 전체 ' + allSub).toLowerCase(),
- });
-
- // 2) Complete conversation log (전체 대화기록)
+ // 1) Complete conversation log (전체 대화기록)
  const histCfg = roomConfig('history'), histRaw = roomRawMessages(histCfg,roomIdx), histTimeline = groupRoomTimeline(histRaw,histCfg,roomIdx.map);
  const histLast = histTimeline[histTimeline.length - 1];
  const histSub = histLast ? clipText(histLast.text,26) : t('모든 방 통합 기록 (' + histRaw.length + '건)', 'Full archive (' + histRaw.length + ' msgs)');
@@ -21124,7 +21095,7 @@ function renderMessengerSidebar(opts) {
   haystack: (histCfg.name + ' history archive 기록 ' + histSub).toLowerCase(),
  });
 
- // 3a) Dedicated Task Topic Rooms (task:<id>)
+ // 2a) Dedicated Task Topic Rooms (task:<id>)
  for (const tr of taskRoomSorted) {
   ensureRoomHistory(tr.id, {previewOnly: true});
   const cfg = roomConfig(tr.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
@@ -21152,7 +21123,7 @@ function renderMessengerSidebar(opts) {
   });
  }
 
- // 3b) Custom invited group rooms
+ // 2b) Custom invited group rooms
  for (const grp of invitedGroupRooms) {
   ensureRoomHistory(grp.id, {previewOnly: true});
   const cfg = roomConfig(grp.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
@@ -21172,7 +21143,7 @@ function renderMessengerSidebar(opts) {
   });
  }
 
- // 4) Direct 1:1 bot rooms
+ // 3) Direct 1:1 bot rooms
  const sortedBots = sortedDirectBots(bots, roomIdx);
  for (const bot of sortedBots) {
   const cfg = roomConfig('direct:' + bot.id), raw = roomRawMessages(cfg,roomIdx), tl = groupRoomTimeline(raw,cfg,roomIdx.map), last = tl[tl.length - 1];
@@ -21746,7 +21717,7 @@ function renderKtmMembersPopover() {
    closeKtmMembersPopover(false);
    const peer = peers().find(p => p.id === m.id);
    if (!peer || isHuman(peer)) return;
-   if (isHost(peer)) { const repChild = hostChildren(peer.id)[0]; openMessengerRoom(repChild ? 'direct:' + repChild.id : 'all'); return; }
+   if (isHost(peer)) { const repChild = hostChildren(peer.id)[0]; openMessengerRoom(repChild ? 'direct:' + repChild.id : HUBBOT_ROOM_ID); return; }
    openMessengerRoom('direct:' + m.id);
   });
   body.append(row);
@@ -21986,10 +21957,10 @@ function renderMessengerMain(scrollToBottom = false, preserveScroll = false) {
   emptyBox.append(el('p','empty',emptyText));
   const emptyActs = el('div', 'empty-state-acts');
   if (isHistory) {
-   const goAllBtn = el('button', 'empty-state-cta primary', t('📢 전체 대화방 열기', '📢 Open All Room'));
-   goAllBtn.type = 'button';
-   goAllBtn.addEventListener('click', () => selectMessengerRoom('all'));
-   emptyActs.append(goAllBtn);
+   const goHubBtn = el('button', 'empty-state-cta primary', t('🤖 허브봇 대화 열기', '🤖 Open HubBot Chat'));
+   goHubBtn.type = 'button';
+   goHubBtn.addEventListener('click', () => selectMessengerRoom(HUBBOT_ROOM_ID));
+   emptyActs.append(goHubBtn);
   } else {
    const starterText = t('현재 진행 상황 요약해줘', 'Give me a quick status update');
    const starterBtn = el('button', 'empty-state-cta primary', t('✨ "' + starterText + '" 입력', '✨ Fill "' + starterText + '"'));
@@ -22776,17 +22747,20 @@ function renderKtmFiles() {
   chip.append(rm); bar.append(chip);
  });
 }
-$('openMessenger').addEventListener('click',() => openMessengerRoom(firstUnreadRoomId() || activeRoomId));
+$('openMessenger').addEventListener('click',() => {
+ const preferredRoom = firstUnreadRoomId() || (activeRoomId !== 'all' ? activeRoomId : '');
+ openMessengerRoom(preferredRoom && preferredRoom !== 'all' ? preferredRoom : HUBBOT_ROOM_ID);
+});
 $('openDirectChat').addEventListener('click',() => {
  const peer = peers().find(p => p.id === selected); if (!peer) return;
- if (isHuman(peer)) openMessengerRoom('all');
- else if (isHost(peer)) { const rep = hostChildren(peer.id)[0]; openMessengerRoom(rep ? 'direct:' + rep.id : 'all'); }
+ if (isHuman(peer)) openMessengerRoom(HUBBOT_ROOM_ID);
+ else if (isHost(peer)) { const rep = hostChildren(peer.id)[0]; openMessengerRoom(rep ? 'direct:' + rep.id : HUBBOT_ROOM_ID); }
  else openMessengerRoom('direct:' + peer.id);
 });
 $('ktmClose').addEventListener('click',() => { cancelInlineRename(); $('messengerDialog').close(); });
 $('ktmStopBtn').addEventListener('click',() => { void interruptWorkingBotsInActiveRoom(); });
 $('ktmWorkToggle').addEventListener('click',() => { ktmWorkExpanded = !ktmWorkExpanded; renderMessengerWorkBar(roomConfig(activeRoomId)); });
-$('ktmGoAll').addEventListener('click',() => selectMessengerRoom('all'));
+$('ktmGoAll').addEventListener('click',() => selectMessengerRoom(HUBBOT_ROOM_ID));
 $('ktmRenameBtn').addEventListener('click',openInlineRename);
 $('ktmRoomTitle').addEventListener('click',() => { if (roomConfig(activeRoomId).type === 'group') openInlineRename(); });
 $('ktmRenameForm').addEventListener('submit',event => { event.preventDefault(); commitInlineRename(); });
@@ -33511,11 +33485,6 @@ function collectSearchableRooms() {
    subtitle: (seed && seed.subtitle) || '',
   });
  };
- pushRoom('all', {
-  name: t('전체 대화방', 'All Room'),
-  kind: 'all',
-  subtitle: t('전체 봇 브로드캐스트 대화방', 'Broadcast room for all bots'),
- });
  const serverRooms = displayed && Array.isArray(displayed.rooms) ? displayed.rooms : [];
  for (const r of [...customRooms, ...serverRooms]) {
   if (!r || !r.id) continue;
@@ -33538,7 +33507,7 @@ function collectSearchableRooms() {
   });
  }
  for (const rid of roomHistoryCache.keys()) {
-  if (rid && rid !== 'history') pushRoom(rid, null);
+  if (rid && rid !== 'history' && rid !== 'all') pushRoom(rid, null);
  }
  return out;
 }
@@ -33577,12 +33546,12 @@ function jumpToGlobalSearchHit(hit) {
  if (!hit) return;
  closeGlobalSearch(false);
  if (typeof navigateToWorkspaceTarget === 'function') {
-  if (hit.type === 'room') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'all' }); return; }
-  if (hit.type === 'messages') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'all', msgId: hit.msgId }); return; }
+  if (hit.type === 'room') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'direct:hubbot' }); return; }
+  if (hit.type === 'messages') { navigateToWorkspaceTarget({ type: 'room', roomId: hit.roomId || 'direct:hubbot', msgId: hit.msgId }); return; }
   if (hit.type === 'tasks') { navigateToWorkspaceTarget({ type: 'task', taskId: hit.taskId }); return; }
   if (hit.type === 'bots') {
    const peer = peers().find(p => p.id === hit.peerId);
-   const targetRoom = (peer && isHuman(peer)) ? 'all' : ((peer && isHost(peer)) ? ((hostChildren(peer.id)[0] && ('direct:' + hostChildren(peer.id)[0].id)) || 'all') : (hit.peerId ? ('direct:' + hit.peerId) : 'all'));
+   const targetRoom = (peer && isHuman(peer)) ? 'direct:hubbot' : ((peer && isHost(peer)) ? ((hostChildren(peer.id)[0] && ('direct:' + hostChildren(peer.id)[0].id)) || 'direct:hubbot') : (hit.peerId ? ('direct:' + hit.peerId) : 'direct:hubbot'));
    navigateToWorkspaceTarget({ type: 'room', roomId: targetRoom });
    return;
   }
@@ -33590,7 +33559,7 @@ function jumpToGlobalSearchHit(hit) {
  if (hit.type === 'room') {
   if (hit.roomId) openMessengerRoom(hit.roomId);
  } else if (hit.type === 'messages') {
-  const targetRoom = hit.roomId || 'all';
+  const targetRoom = hit.roomId || 'direct:hubbot';
   openMessengerRoom(targetRoom, { explicitJump: hit.msgId != null });
   if (hit.msgId != null) {
    requestAnimationFrame(() => jumpToMessageBubble(hit.msgId));
@@ -33602,10 +33571,10 @@ function jumpToGlobalSearchHit(hit) {
   requestAnimationFrame(() => openTaskInspector(hit.taskId));
  } else if (hit.type === 'bots') {
   const peer = peers().find(p => p.id === hit.peerId);
-  if (peer && isHuman(peer)) openMessengerRoom('all');
+  if (peer && isHuman(peer)) openMessengerRoom('direct:hubbot');
   else if (peer && isHost(peer)) {
    const rep = hostChildren(peer.id)[0];
-   openMessengerRoom(rep ? ('direct:' + rep.id) : 'all');
+   openMessengerRoom(rep ? ('direct:' + rep.id) : 'direct:hubbot');
   } else if (hit.peerId) {
    openMessengerRoom('direct:' + hit.peerId);
   }
@@ -34502,10 +34471,10 @@ function renderSplitRoomView() {
  const sel = $('ktmSplitRoomSelect');
  const msgBox = $('ktmSplitRoomMessages');
  if (!sel || !msgBox) return;
- const rooms = typeof collectSearchableRooms === 'function' ? collectSearchableRooms() : [{ id: 'all', name: t('전체 대화방', 'All Room') }];
+ const rooms = typeof collectSearchableRooms === 'function' ? collectSearchableRooms() : [{ id: 'direct:hubbot', name: t('허브봇', 'HubBot') }];
  if (!messengerSplitRoomId || !rooms.some(r => r.id === messengerSplitRoomId)) {
   const alt = rooms.find(r => r.id !== activeRoomId) || rooms[0];
-  messengerSplitRoomId = alt ? alt.id : 'all';
+  messengerSplitRoomId = alt ? alt.id : 'direct:hubbot';
  }
  sel.replaceChildren();
  for (const r of rooms) {
@@ -34600,7 +34569,7 @@ if ($('ktmSplitQuickAddForm')) {
 }
 if ($('ktmSplitRoomSelect')) {
  $('ktmSplitRoomSelect').addEventListener('change', () => {
-  messengerSplitRoomId = $('ktmSplitRoomSelect').value || 'all';
+  messengerSplitRoomId = $('ktmSplitRoomSelect').value || 'direct:hubbot';
   try { localStorage.setItem(MESSENGER_SPLIT_ROOM_KEY, messengerSplitRoomId); } catch {}
   renderSplitRoomView();
  });
@@ -35336,7 +35305,7 @@ function jumpFromActivityFeed(item) {
    setTimeout(() => jumpToMessageBubble(target.msgId), 360);
   }
  } else if (target.type === 'room') {
-  openMessengerRoom(target.roomId || 'all', { explicitJump: target.msgId != null });
+  openMessengerRoom(target.roomId || 'direct:hubbot', { explicitJump: target.msgId != null });
   if (target.msgId != null && typeof jumpToMessageBubble === 'function') {
    requestAnimationFrame(() => jumpToMessageBubble(target.msgId));
    setTimeout(() => jumpToMessageBubble(target.msgId), 260);
@@ -35670,7 +35639,7 @@ async function runBoardBulkOp(opKind, payload) {
     selectedTaskIds.setSelected(id, false);
     if (opKind === 'delete' && ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === id) ceoInboxPinnedTask = null;
     if (opKind === 'delete' && inspectorTaskId === id) closeTaskInspector(false);
-    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'all';
+    if (opKind === 'delete' && activeRoomId === 'task:' + id) activeRoomId = 'direct:hubbot';
    }
   });
   await refresh();

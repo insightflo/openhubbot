@@ -565,7 +565,7 @@ console.log(JSON.stringify({
         self.assertIn('class="ktm-mobile-more-rooms-btn"', btn.group(0))
         self.assertIn('aria-expanded="false"', btn.group(0))
         self.assertIn('aria-controls="ktmRoomList"', btn.group(0))
-        self.assertIn('title="\uc804\uccb4 \ub300\ud654\ubc29 \ubaa9\ub85d \uc5f4\uae30"', btn.group(0))
+        self.assertIn('title="\ub300\ud654\ubc29 \ubaa9\ub85d \uc804\uccb4 \uc5f4\uae30"', btn.group(0))
         head_start = self.html.index('<header class="ktm-side-head">')
         head_end = self.html.index('</header>', head_start)
         head_block = self.html[head_start:head_end]
@@ -2180,7 +2180,7 @@ class UnreadBadgeSidebarSyncTests(unittest.TestCase):
 
     def test_hubbot_sidebar_entry_computes_real_unread_and_pending_counts(self) -> None:
         hub_start = self.js32.index("// 0) Pinned built-in HubBot room")
-        hub_end = self.js32.index("// 1) All-bot broadcast room", hub_start)
+        hub_end = self.js32.index("// 1) Complete conversation log", hub_start)
         hub_block = self.js32[hub_start:hub_end]
         self.assertIn("unreadCnt: unreadForMe(roomRawMessages(hbCfg, roomIdx)).length", hub_block)
         self.assertIn(

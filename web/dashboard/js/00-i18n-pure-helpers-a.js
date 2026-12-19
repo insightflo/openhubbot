@@ -13,12 +13,12 @@ const I18N = Object.freeze({
   en: 'Clear wake history and re-arm',
  },
  'chat.history.footer': {
-  ko: '전체 대화기록 (읽기 전용) · 새 지시는 전체 대화방이나 개별 봇 방에서 보내세요.',
-  en: 'All History (read-only) · Send new commands from All Room, a group, or a 1:1 bot chat.',
+  ko: '전체 대화기록 (읽기 전용) · 새 지시는 허브봇이나 그룹, 개별 봇 방에서 보내세요.',
+  en: 'All History (read-only) · Send new commands from HubBot, a group, or a 1:1 bot chat.',
  },
- 'chat.history.open_all_room': {
-  ko: '전체 대화방으로',
-  en: 'Open All Room',
+ 'chat.history.open_hubbot': {
+  ko: '허브봇 대화 열기',
+  en: 'Open HubBot Chat',
  },
  'onboarding.dialog.title': {
   ko: 'OpenHubBot 빠른 시작',

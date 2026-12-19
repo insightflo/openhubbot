@@ -15,14 +15,14 @@ class DashboardHistoryFooterI18nTest(unittest.TestCase):
         self.assertIsNotNone(footer)
         markup = footer.group(0)
         self.assertIn('data-i18n="chat.history.footer"', markup)
-        self.assertIn('data-i18n="chat.history.open_all_room"', markup)
+        self.assertIn('data-i18n="chat.history.open_hubbot"', markup)
         self.assertNotIn('전체 대화기록 (읽기 전용)', markup)
         self.assertNotIn('📢 전체 대화방으로', markup)
 
     def test_footer_keys_have_korean_and_english_copy(self) -> None:
         expected = {
             "chat.history.footer": ("전체 대화기록", "All History (read-only)"),
-            "chat.history.open_all_room": ("전체 대화방으로", "Open All Room"),
+            "chat.history.open_hubbot": ("허브봇 대화 열기", "Open HubBot Chat"),
         }
         for key, (ko_fragment, en_fragment) in expected.items():
             with self.subTest(key=key):
