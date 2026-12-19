@@ -21,3 +21,8 @@
 
 - **UI Gate (`docs/gates/ui-gate.md`)**: 웹·모바일 UI 변경은 Gate 1(계획)·Gate 3(머지 전)에서 반드시 `docs/gates/ui-gate.md` 체크리스트(단일 브랜드 강조색 `--teal`·`.chat-launch` 노랑 예외, 보드/리스트/일정 좌측 헤더 앵커 일치, 불필요 `<select>` 지양, SSE 포커스 보호, WCAG AA 대비, 2,500줄 캡, `bun`/`node --check`)를 대조한다.
 - **Architecture Gate (`docs/gates/architecture-gate.md`)**: API·DB·허브봇·구조 변경은 Gate 1(계획)에서 반드시 `docs/gates/architecture-gate.md` 체크리스트(2단계 도메인 SSOT `주제방=목표 그룹 → 업무=일정`·미배정 없음·기본 `hubbot`, 멀티테넌트 `hub_id` 준비, 클라이언트 중립 HTTP+SSE 경계, 허브봇 LLM-네이티브 원칙, 트랜잭션 원자성·배치 조인)를 대조한다.
+
+## 자동 GitHub 이슈 등록 · 검토 · 수정 계약 (Auto-Issue & HubBot Defect Loop — 필수)
+
+- **모든 결함의 자동 이슈화**: CI/런타임 오류뿐 아니라 **대표님이 대화로 제보하는 기능·UX 결함**(스크롤 불가, SVG 미표시, 봇 이름 변경 미대응 등)과 **특히 허브봇이 일을 제대로 못하는 결함**(대상 미해결, 사실 확인 누락, 원장↔일정 불일치, `[구조 수정 요청]` 에스컬레이션)이 발생하면 `scripts/github_auto_issue.py runtime-error --repo insightflo/openhubbot --source <hubbot-defect|mobile|web|broker> --summary "..." --detail "..."`로 시크릿 마스킹·핑거프린트 중복제거 GitHub 이슈를 먼저 등록한다.
+- **자동 트리아지 및 회귀 잠금**: 등록된 이슈는 `.github/workflows/issue-auto-triage.yml` (`scripts/github_issue_triage.py`)가 영역 라벨·재현 커맨드·체크리스트를 자동 부착하며, 에이전트는 `scripts/github_issue_triage.py queue` / `claim`으로 픽업해 수정 커밋에 `Fixes #<이슈번호>`와 회귀 테스트(허브봇 결함은 Rust unit test 또는 `hubbot_rsi_suite`)를 반드시 포함한다.

@@ -134,11 +134,10 @@ type RoomMessagesPage struct {
 	NextBeforeID int64     `json:"next_before_id"`
 }
 
-// RecentRoomMessages fetches the newest page of a chat room's messages via
-// GET /api/rooms/{room_id}/messages (room ids may be plain rooms, `direct:<id>`
-// or `peer:<a>:<b>` threads). limit is clamped to the small window fallback
-// guards need (1..50) so the call stays cheap; wire a context deadline for a
-// strict latency budget.
+// RecentRoomMessages fetches the newest page of a chat room's messages.
+// It prefers the peer-RPC route POST /list-room-messages (which bypasses
+// browser SSO gates like Cloudflare Access on /api/*) and falls back to
+// GET /api/rooms/{room_id}/messages only on 404/405 for older hubs.
 func (c *Client) RecentRoomMessages(ctx context.Context, roomID string, limit int) ([]Message, error) {
 	roomID = strings.TrimSpace(roomID)
 	if roomID == "" {
@@ -150,8 +149,16 @@ func (c *Client) RecentRoomMessages(ctx context.Context, roomID string, limit in
 	if limit > 50 {
 		limit = 50
 	}
-	path := fmt.Sprintf("/api/rooms/%s/messages?limit=%d", url.PathEscape(roomID), limit)
 	var page RoomMessagesPage
+	rpcPayload := map[string]any{"room_id": roomID, "limit": limit}
+	err := c.JSON(ctx, "POST", "/list-room-messages", rpcPayload, &page)
+	if err == nil {
+		return page.Messages, nil
+	}
+	if !IsHTTPStatus(err, http.StatusNotFound) && !IsHTTPStatus(err, http.StatusMethodNotAllowed) {
+		return nil, err
+	}
+	path := fmt.Sprintf("/api/rooms/%s/messages?limit=%d", url.PathEscape(roomID), limit)
 	if err := c.JSON(ctx, "GET", path, nil, &page); err != nil {
 		return nil, err
 	}

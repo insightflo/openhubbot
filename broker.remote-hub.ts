@@ -20774,6 +20774,17 @@ async function route(req: Request, url: URL): Promise<Response> {
           const q = typeof body.q === "string" ? body.q : undefined;
           return Response.json({ rooms: filterChatRooms(listChatRooms(), kind, q) });
         }
+        case "/list-room-messages": {
+          const rawRoom = typeof body.room_id === "string" ? body.room_id : "";
+          const decodedRoom = normalizeRoomId(rawRoom);
+          if (!decodedRoom) throw new RequestValidationError("room_id is required");
+          const requested = typeof body.limit === "number" ? body.limit : Number(body.limit ?? 50);
+          const limit = Number.isInteger(requested) && requested > 0 ? Math.min(requested, 1000) : 50;
+          const rawBefore = body.before_id;
+          const parsedBefore = rawBefore !== null && rawBefore !== undefined && String(rawBefore).trim() !== "" ? Number(rawBefore) : null;
+          const beforeId = parsedBefore !== null && Number.isInteger(parsedBefore) && parsedBefore > 0 ? parsedBefore : null;
+          return queryRoomMessagesResponse(decodedRoom, limit, beforeId);
+        }
         case "/create-room":
           return Response.json(createOrUpsertChatRoom(body), { status: 201 });
         case "/update-room": {
