@@ -1,3 +1,6 @@
+use crate::engine::{
+    PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS, clip_reply_preserving_visuals,
+};
 use crate::llm::{TurnTrace, UsageReceipt, normalize_usage_receipt};
 use crate::redact::SecretRedactor;
 use chrono::{DateTime, Utc};
@@ -2881,7 +2884,11 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
             .unwrap_or("");
         return match job.status {
             HubBotJobStatus::Completed => {
-                let text = clip(detail, 3000);
+                let text = clip_reply_preserving_visuals(
+                    detail,
+                    PROSE_REPLY_MAX_CHARS,
+                    VISUAL_REPLY_MAX_CHARS,
+                );
                 if text.trim().is_empty() {
                     "요청을 마무리했지만 결과 텍스트가 비어 있습니다.".to_owned()
                 } else {
@@ -2889,7 +2896,11 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
                 }
             }
             HubBotJobStatus::Failed => {
-                let text = clip(detail, 3000);
+                let text = clip_reply_preserving_visuals(
+                    detail,
+                    PROSE_REPLY_MAX_CHARS,
+                    VISUAL_REPLY_MAX_CHARS,
+                );
                 if text.trim().is_empty() {
                     "요청을 확인하는 중 문제가 발생해 마무리하지 못했습니다. 잠시 후 다시 요청해 주세요."
                         .to_owned()
@@ -2918,7 +2929,7 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
         return if detail.is_empty() {
             "세부 결과 없음".to_owned()
         } else {
-            clip(detail, 3000)
+            clip_reply_preserving_visuals(detail, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS)
         };
     }
     let heading = match job.status {
@@ -2934,7 +2945,10 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
         .as_deref()
         .or(job.error.as_deref())
         .unwrap_or("세부 결과 없음");
-    format!("{heading}\n{}", clip(detail, 3000))
+    format!(
+        "{heading}\n{}",
+        clip_reply_preserving_visuals(detail, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS)
+    )
 }
 
 /// User-facing consolidated report for every settled job in one batch.
@@ -3430,6 +3444,113 @@ mod tests {
         assert!(failed_card.contains("⚠️ [작업 중단 · 이어서 확인: 질문]"));
         assert!(failed_card.contains("일시적 오류"));
         assert!(!failed_card.contains("⚠️ 백그라운드 작업 #"));
+    }
+
+    fn visual_svg_reply_summary(group_count: usize) -> String {
+        let groups: String = (0..group_count)
+            .map(|index| {
+                format!(
+                    "  <g id=\"group-{index}\">\n    <rect x=\"{x}\" y=\"{y}\" width=\"120\" height=\"56\" rx=\"8\" fill=\"#1e293b\" />\n    <text x=\"{x}\" y=\"{text_y}\" font-size=\"12\">그룹 {index} · 담당 봇 {index}번 · 진행률 {index}0% · 상태 정상</text>\n  </g>\n",
+                    x = index * 24,
+                    y = (index % 8) * 64,
+                    text_y = (index % 8) * 64 + 34,
+                )
+            })
+            .collect();
+        format!(
+            "주간 허브 현황을 도식으로 정리해 드립니다.\n\n```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 512\" width=\"960\" height=\"512\" role=\"img\">\n<title>주간 진행 현황</title>\n{groups}</svg>\n```\n\n위 도식처럼 각 그룹의 진행 상태를 시각적으로 확인하실 수 있습니다."
+        )
+    }
+
+    fn visual_report_job(kind: HubBotJobKind, summary: String) -> HubBotJobRecord {
+        let now = Utc::now();
+        HubBotJobRecord {
+            id: 30,
+            batch_id: None,
+            title: "이어서 확인: 주간 현황 도식".to_owned(),
+            prompt: "prompt".to_owned(),
+            kind,
+            source_room_id: None,
+            requested_by: None,
+            allow_safe_outreach: false,
+            status: HubBotJobStatus::Completed,
+            progress_detail: None,
+            steering_notes_json: json!([]).to_string(),
+            result_summary: Some(summary),
+            error: None,
+            reply_message_id: None,
+            created_at: now,
+            started_at: Some(now),
+            finished_at: Some(now),
+            receipt: None,
+            trace: None,
+        }
+    }
+
+    #[test]
+    fn single_job_report_preserves_5000_char_svg_reply_intact() {
+        // Regression for live incident #7929: a detached-turn reply carrying
+        // a multi-group fenced SVG block was clipped at 3,001 chars ending
+        // mid-tag (`fill=\"#1e29…`). It must now ship 100% intact — `</svg>`
+        // and the closing fence included, zero `…` truncation.
+        let mut reply = visual_svg_reply_summary(24);
+        let shortfall = 5_000usize.saturating_sub(reply.chars().count());
+        reply.push_str(&"다".repeat(shortfall));
+        assert_eq!(reply.chars().count(), 5_000);
+        assert!(reply.matches("<g ").count() >= 20, "fixture must be multi-group");
+
+        let job = visual_report_job(HubBotJobKind::DetachedTurn, reply.clone());
+        let text = format_single_job_report(&job);
+        assert_eq!(text, reply, "5k-char visual reply must ship 100% intact");
+        assert!(text.contains("</svg>\n```"));
+        assert!(!text.contains('…'));
+
+        // Regular background job cards keep the same visual budget.
+        let background_job = visual_report_job(HubBotJobKind::Background, reply.clone());
+        let card = format_single_job_report(&background_job);
+        assert!(card.contains("📋 [작업 완료 · 이어서 확인: 주간 현황 도식]"));
+        assert!(card.contains("</svg>\n```"));
+        assert!(!card.contains('…'));
+    }
+
+    #[test]
+    fn single_job_report_keeps_plain_prose_clipping() {
+        let job = visual_report_job(
+            HubBotJobKind::DetachedTurn,
+            "나".repeat(PROSE_REPLY_MAX_CHARS + 120),
+        );
+        let text = format_single_job_report(&job);
+        assert_eq!(text.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
+        assert!(text.starts_with(&"나".repeat(PROSE_REPLY_MAX_CHARS)));
+        assert!(text.ends_with('…'));
+    }
+
+    #[test]
+    fn single_job_report_clips_over_limit_visual_reply_at_clean_boundary() {
+        let reply = visual_svg_reply_summary(220);
+        assert!(reply.chars().count() > VISUAL_REPLY_MAX_CHARS);
+        let job = visual_report_job(HubBotJobKind::DetachedTurn, reply);
+        let text = format_single_job_report(&job);
+        assert!(text.chars().count() <= VISUAL_REPLY_MAX_CHARS + 96);
+        // The `…` marker never sits inside an `<svg` tag or an open fence; it
+        // only ever starts its own trailing notice line.
+        for (offset, ch) in text.char_indices() {
+            if ch == '…' {
+                assert!(
+                    offset == 0 || text[..offset].ends_with('\n'),
+                    "ellipsis must only start a notice line: {text:?}"
+                );
+            }
+        }
+        if text.contains("<svg") {
+            assert!(text.contains("</svg>"), "open element must be closed");
+        }
+        let fence_lines = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("```"))
+            .count();
+        assert_eq!(fence_lines % 2, 0, "code fences must be closed in pairs");
+        assert!(text.contains("…(응답이 길어"));
     }
 
     #[test]

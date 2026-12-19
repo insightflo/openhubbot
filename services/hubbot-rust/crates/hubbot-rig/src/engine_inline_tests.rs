@@ -10055,3 +10055,189 @@ include!("engine_handoff_tests.rs");
 include!("engine_status_tool_tests.rs");
 include!("engine_routine_deadline_tests.rs");
 include!("engine_watchdog_triage_tests.rs");
+
+fn visual_svg_block(group_count: usize) -> String {
+    let groups: String = (0..group_count)
+        .map(|index| {
+            format!(
+                "  <g id=\"group-{index}\">\n    <rect x=\"{x}\" y=\"{y}\" width=\"120\" height=\"56\" rx=\"8\" fill=\"#1e293b\" />\n    <text x=\"{x}\" y=\"{text_y}\" font-size=\"12\">그룹 {index} · 담당 봇 {index}번 · 진행률 {index}0% · 상태 정상</text>\n  </g>\n",
+                x = index * 24,
+                y = (index % 8) * 64,
+                text_y = (index % 8) * 64 + 34,
+            )
+        })
+        .collect();
+    format!(
+        "```svg\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 960 512\" width=\"960\" height=\"512\" role=\"img\">\n<title>주간 진행 현황</title>\n{groups}</svg>\n```"
+    )
+}
+
+fn visual_svg_reply_fixture(group_count: usize) -> String {
+    format!(
+        "주간 허브 현황을 도식으로 정리해 드립니다.\n\n{}\n\n위 도식처럼 각 그룹의 진행 상태를 시각적으로 확인하실 수 있습니다.",
+        visual_svg_block(group_count)
+    )
+}
+
+fn assert_ellipsis_only_on_notice_lines(text: &str) {
+    for (offset, ch) in text.char_indices() {
+        if ch == '…' {
+            assert!(
+                offset == 0 || text[..offset].ends_with('\n'),
+                "ellipsis must only start a trailing notice line, never sit inside a tag or fence: {text:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn clip_reply_preserving_visuals_keeps_5000_char_svg_reply_fully_intact() {
+    // Live incident #7929: a multi-group fenced SVG reply was clipped at
+    // 3,001 chars ending mid-tag (`fill="#1e29…`). A 5,000-char visual reply
+    // must now ship 100% intact — `</svg>` and closing fence included, zero
+    // `…` truncation.
+    let mut reply = visual_svg_reply_fixture(24);
+    let shortfall = 5_000usize.saturating_sub(reply.chars().count());
+    reply.push_str(&"다".repeat(shortfall));
+    assert_eq!(reply.chars().count(), 5_000);
+    assert!(reply.matches("<g ").count() >= 20, "fixture must be a multi-group SVG");
+    assert!(reply.contains("</svg>\n```"));
+
+    let clipped = clip_reply_preserving_visuals(
+        &reply,
+        PROSE_REPLY_MAX_CHARS,
+        VISUAL_REPLY_MAX_CHARS,
+    );
+    assert_eq!(clipped, reply, "5k-char visual reply must be preserved 100% intact");
+    assert!(!clipped.contains('…'));
+}
+
+#[test]
+fn clip_reply_preserving_visuals_keeps_short_reply_untouched() {
+    let reply = "간단한 답변입니다.";
+    assert_eq!(
+        clip_reply_preserving_visuals(reply, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS),
+        reply
+    );
+}
+
+#[test]
+fn clip_reply_preserving_visuals_keeps_plain_prose_clipping() {
+    let prose = "나".repeat(PROSE_REPLY_MAX_CHARS + 200);
+    let clipped = clip_reply_preserving_visuals(
+        &prose,
+        PROSE_REPLY_MAX_CHARS,
+        VISUAL_REPLY_MAX_CHARS,
+    );
+    assert_eq!(clipped.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
+    assert!(clipped.starts_with(&"나".repeat(PROSE_REPLY_MAX_CHARS)));
+    assert!(clipped.ends_with('…'));
+}
+
+#[test]
+fn clip_reply_preserving_visuals_recognizes_every_visual_fence_language() {
+    for language in ["svg", "chart", "hubbot-chart", "mermaid", "diagram"] {
+        let block = if language == "chart" {
+            "```chart\n{\"type\":\"bar\",\"items\":[{\"label\":\"A\",\"value\":1}]}\n```".to_owned()
+        } else {
+            format!("```{language}\n<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"a\"/><g id=\"b\"/></svg>\n```")
+        };
+        let mut reply = format!("시각 블록 보고입니다.\n\n{block}\n\n후속 설명");
+        reply.push_str(&"다".repeat(3_200));
+        assert!(reply.chars().count() > PROSE_REPLY_MAX_CHARS);
+        let clipped = clip_reply_preserving_visuals(
+            &reply,
+            PROSE_REPLY_MAX_CHARS,
+            VISUAL_REPLY_MAX_CHARS,
+        );
+        assert_eq!(clipped, reply, "```{language} reply must stay intact");
+    }
+
+    // Raw (unfenced) <svg tags get the same visual budget.
+    let mut raw = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"a\"/><g id=\"b\"/></svg>".to_owned();
+    raw.push_str(&"\n후속 설명 ");
+    raw.push_str(&"다".repeat(3_200));
+    let clipped = clip_reply_preserving_visuals(
+        &raw,
+        PROSE_REPLY_MAX_CHARS,
+        VISUAL_REPLY_MAX_CHARS,
+    );
+    assert_eq!(clipped, raw, "raw <svg reply must stay intact");
+}
+
+#[test]
+fn clip_reply_preserving_visuals_closes_incomplete_visual_fence_cleanly() {
+    // A visual reply beyond visual_max clips at a clean line boundary; any
+    // open element/fence is closed and the `…` notice only ever starts its
+    // own trailing line — a half-truncated `<svg` tag never ships.
+    let giant = visual_svg_reply_fixture(220);
+    assert!(giant.chars().count() > VISUAL_REPLY_MAX_CHARS);
+    let clipped = clip_reply_preserving_visuals(
+        &giant,
+        PROSE_REPLY_MAX_CHARS,
+        VISUAL_REPLY_MAX_CHARS,
+    );
+    assert!(clipped.chars().count() <= VISUAL_REPLY_MAX_CHARS + 96);
+    assert_ellipsis_only_on_notice_lines(&clipped);
+    assert!(clipped.ends_with(VISUAL_TRUNCATION_NOTICE.trim_start()));
+    if clipped.contains("<svg") {
+        assert!(clipped.contains("</svg>"), "open element must be closed: {clipped}");
+    }
+    let fence_lines = clipped
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    assert_eq!(fence_lines % 2, 0, "code fences must be closed in pairs");
+
+    // A reply that is one huge bare fence from the first character has no
+    // clean outside-fence boundary: the fallback closes the element and the
+    // fence before appending the notice.
+    let bare = visual_svg_block(220);
+    assert!(bare.chars().count() > VISUAL_REPLY_MAX_CHARS);
+    let clipped_bare = clip_reply_preserving_visuals(
+        &bare,
+        PROSE_REPLY_MAX_CHARS,
+        VISUAL_REPLY_MAX_CHARS,
+    );
+    assert!(clipped_bare.contains("</svg>"));
+    assert!(clipped_bare.contains("\n```"));
+    assert!(clipped_bare.ends_with(VISUAL_TRUNCATION_NOTICE.trim_start()));
+    assert_ellipsis_only_on_notice_lines(&clipped_bare);
+    let bare_fence_lines = clipped_bare
+        .lines()
+        .filter(|line| line.trim_start().starts_with("```"))
+        .count();
+    assert_eq!(bare_fence_lines % 2, 0, "fallback must close the open fence");
+}
+
+#[test]
+fn detached_turn_job_outcome_preserves_visual_reply_text() {
+    let mut reply = visual_svg_reply_fixture(24);
+    let shortfall = 5_000usize.saturating_sub(reply.chars().count());
+    reply.push_str(&"다".repeat(shortfall));
+    assert_eq!(reply.chars().count(), 5_000);
+    let output = TurnExecutionOutput {
+        text: reply.clone(),
+        staged: false,
+        action_id: None,
+        job_id: None,
+        trace: None,
+    };
+    let outcome = detached_turn_job_outcome(&Ok(output), None, None);
+    let result = outcome.result.expect("visual detached turn must complete");
+    assert_eq!(result, reply);
+    assert!(!result.contains('…'));
+
+    // Plain prose detached replies keep the historic compact clip.
+    let prose_output = TurnExecutionOutput {
+        text: "나".repeat(PROSE_REPLY_MAX_CHARS + 50),
+        staged: false,
+        action_id: None,
+        job_id: None,
+        trace: None,
+    };
+    let prose_outcome = detached_turn_job_outcome(&Ok(prose_output), None, None);
+    let prose_result = prose_outcome.result.expect("prose detached turn must complete");
+    assert_eq!(prose_result.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
+    assert!(prose_result.ends_with('…'));
+}
