@@ -220,6 +220,12 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                         activity: hubbot?.activity,
                         isBusy: hubbot?.isWorking ?? false,
                       ),
+                      // Static message-row avatar: only actively working
+                      // HubBot drives the continuous slime ticker.
+                      animate: isBotActivelyEngaged(
+                        activity: hubbot?.activity,
+                        status: hubbot?.status,
+                      ),
                       fallbackMonogram: _monogram(senderName),
                       semanticLabel: s.t('허브봇 아바타', 'HubBot avatar'),
                     )
@@ -233,6 +239,12 @@ extension _ChatRoomTimeline on _ChatRoomScreenState {
                         status: senderPeer.status,
                         activity: senderPeer.activity,
                         isBusy: senderPeer.isWorking,
+                      ),
+                      // Static message-row avatar: only actively working
+                      // bots drive the continuous slime ticker.
+                      animate: isBotActivelyEngaged(
+                        activity: senderPeer.activity,
+                        status: senderPeer.status,
                       ),
                       fallbackMonogram: _monogram(senderName),
                     )

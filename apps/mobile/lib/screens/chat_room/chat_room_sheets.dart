@@ -595,13 +595,16 @@ class _LiveWorkDetailSheet extends StatefulWidget {
 class _LiveWorkDetailSheetState extends State<_LiveWorkDetailSheet> {
   Timer? _tick;
 
+  List<_LiveWorkItem> get _liveItems => _collectLiveWorkItems(
+    widget.controller,
+    widget.controller.roomMembers(widget.roomId),
+  );
+
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_onChanged);
-    _tick = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted) setState(() {});
-    });
+    _syncTick();
   }
 
   @override
@@ -612,7 +615,23 @@ class _LiveWorkDetailSheetState extends State<_LiveWorkDetailSheet> {
   }
 
   void _onChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    _syncTick();
+    setState(() {});
+  }
+
+  /// Battery gate: the 1-second refresh timer only runs while at least one
+  /// active/running live work item is in the sheet; it cancels as soon as
+  /// the sheet empties and restarts when new work arrives.
+  void _syncTick() {
+    if (_liveItems.isNotEmpty) {
+      _tick ??= Timer.periodic(const Duration(seconds: 1), (_) {
+        if (mounted) setState(() {});
+      });
+    } else {
+      _tick?.cancel();
+      _tick = null;
+    }
   }
 
   @override
@@ -620,8 +639,7 @@ class _LiveWorkDetailSheetState extends State<_LiveWorkDetailSheet> {
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
     final s = AppStrings.of(context, widget.controller);
-    final members = widget.controller.roomMembers(widget.roomId);
-    final items = _collectLiveWorkItems(widget.controller, members);
+    final items = _liveItems;
 
     return SafeArea(
       child: Container(

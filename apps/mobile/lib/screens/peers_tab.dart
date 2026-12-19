@@ -3854,6 +3854,12 @@ class _PeersTabState extends State<PeersTab> {
               activity: peer.activity,
               isBusy: peer.isWorking,
             ),
+            // Static list-card avatar: only actively working bots drive
+            // the continuous slime ticker.
+            animate: isBotActivelyEngaged(
+              activity: peer.activity,
+              status: peer.status,
+            ),
             fallbackMonogram: _peerMonogram(peer.label),
           );
 
@@ -4344,6 +4350,12 @@ class _PeerQuickActionSheet extends StatelessWidget {
                         status: peer.status,
                         activity: peer.activity,
                         isBusy: peer.isWorking,
+                      ),
+                      // Static sheet avatar: only actively working bots
+                      // drive the continuous slime ticker.
+                      animate: isBotActivelyEngaged(
+                        activity: peer.activity,
+                        status: peer.status,
                       ),
                     ),
                     const SizedBox(width: 12),

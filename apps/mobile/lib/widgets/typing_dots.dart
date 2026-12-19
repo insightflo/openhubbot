@@ -15,22 +15,78 @@ class TypingDots extends StatefulWidget {
 }
 
 class _TypingDotsState extends State<TypingDots>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _ctrl;
+  bool _tickerRunning = false;
+  bool _tickerModeEnabled = true;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _ctrl = AnimationController(
       vsync: this,
       duration: const Duration(milliseconds: 1100),
-    )..repeat();
+    );
+  }
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _tickerModeEnabled = TickerMode.of(context);
+    _syncTicker();
+  }
+
+  @override
+  void didUpdateWidget(covariant TypingDots oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    _syncTicker();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _syncTicker();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _ctrl.dispose();
     super.dispose();
+  }
+
+  /// True while the app is visible: paused, hidden, and detached states stop
+  /// the ticker; `resumed` restarts it while still mounted.
+  bool get _lifecycleAllowsTicker {
+    switch (WidgetsBinding.instance.lifecycleState) {
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        return false;
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.resumed:
+      case null:
+        return true;
+    }
+  }
+
+  /// Battery gate: the bouncing dots only need frames while actually visible
+  /// (TickerMode, e.g. covered routes) and while the app is in the
+  /// foreground. Both gates stop the 60fps repeat cleanly and restart it
+  /// when visibility returns.
+  void _syncTicker() {
+    if (!mounted) return;
+    final shouldRun = _tickerModeEnabled && _lifecycleAllowsTicker;
+    if (shouldRun) {
+      if (!_tickerRunning) {
+        _tickerRunning = true;
+        _ctrl.repeat();
+      }
+    } else if (_tickerRunning || _ctrl.isAnimating) {
+      _tickerRunning = false;
+      _ctrl.stop();
+      _ctrl.value = 0.0;
+    }
   }
 
   @override
