@@ -459,7 +459,7 @@ void main() {
       await tester.pumpAndSettle();
 
       // English PeersTab header & resolved names
-      expect(find.text('Registered Bots (2)'), findsOneWidget);
+      expect(find.text('Visible Bots (2)'), findsOneWidget);
       expect(find.text('운영봇'), findsOneWidget);
       expect(find.text('My Custom Bot'), findsOneWidget);
 

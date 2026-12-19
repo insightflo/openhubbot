@@ -2715,7 +2715,7 @@ class _PeersTabState extends State<PeersTab> {
                         ),
                         decoration: BoxDecoration(
                           color: isDark
-                              ? const Color(0xFF1E293B)
+                              ? AppColors.darkBorderSubtle
                               : const Color(0xFFF1F5F9),
                           borderRadius: BorderRadius.circular(AppRadius.pill),
                         ),
@@ -2798,7 +2798,7 @@ class _PeersTabState extends State<PeersTab> {
               padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
               decoration: BoxDecoration(
                 color: isDark
-                    ? const Color(0xFF1E293B)
+                    ? AppColors.darkBorderSubtle
                     : const Color(0xFFF1F5F9),
                 borderRadius: BorderRadius.circular(AppRadius.pill),
               ),
@@ -3062,7 +3062,7 @@ class _PeersTabState extends State<PeersTab> {
                                     ),
                                     decoration: BoxDecoration(
                                       color: isDark
-                                          ? const Color(0xFF1E293B)
+                                          ? AppColors.darkBorderSubtle
                                           : const Color(0xFFF1F5F9),
                                       borderRadius: BorderRadius.circular(
                                         AppRadius.pill,
@@ -3116,7 +3116,7 @@ class _PeersTabState extends State<PeersTab> {
                                               ? AppColors.darkSoft
                                               : AppColors.slateLightText),
                                     bg: isDark
-                                        ? const Color(0xFF1E293B)
+                                        ? AppColors.darkBorderSubtle
                                         : const Color(0xFFF1F5F9),
                                     border: borderSubtle,
                                   ),
@@ -3847,13 +3847,8 @@ class _PeersTabState extends State<PeersTab> {
             fallbackMonogram: _peerMonogram(peer.label),
           );
 
-    return Card(
-      margin: const EdgeInsets.only(bottom: 6),
-      color: isOffline
-          ? (isDark ? AppColors.darkCard : AppColors.lightCard).withValues(
-              alpha: 0.52,
-            )
-          : null,
+    return Material(
+      color: Colors.transparent,
       child: InkWell(
         key: ValueKey('peer-card-${peer.id}'),
         borderRadius: BorderRadius.circular(AppRadius.card),
@@ -4644,7 +4639,7 @@ class _PeerDiagnosticsSheet extends StatelessWidget {
           )
         : (
             isDark ? const Color(0xFFCBD5E1) : AppColors.slateLightText,
-            isDark ? const Color(0xFF1E293B) : const Color(0xFFF1F5F9),
+            isDark ? AppColors.darkBorderSubtle : const Color(0xFFF1F5F9),
             s.t('오프라인', 'OFFLINE'),
           );
 
@@ -6562,7 +6557,9 @@ class _ConnectPcCommandSectionState extends State<_ConnectPcCommandSection> {
     final isDark = theme.brightness == Brightness.dark;
     final monoAccent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final subtleFg = isDark ? AppColors.darkSoft : AppColors.slateLightText;
-    final remaskBg = isDark ? const Color(0xFF1A2436) : const Color(0xFFF1F5F9);
+    final remaskBg = isDark
+        ? AppColors.darkBorderSubtle
+        : const Color(0xFFF1F5F9);
     final remaskBorder = isDark ? AppColors.darkBorder : AppColors.lightBorder;
     final timerActive = _includeHubToken && (_remaskTimer?.isActive ?? false);
 
