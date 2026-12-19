@@ -17,12 +17,12 @@ try {
  const savedViewMode = localStorage.getItem('peers_bridge.boardViewMode') || localStorage.getItem('peers_bridge.boardView');
  boardViewMode = normalizeBoardViewMode(savedViewMode);
 } catch {}
-let boardListSort = { key: 'updated', dir: 'desc' };
+let boardListSort = { key: 'scheduled', dir: 'asc' };
 try {
  const rawSort = JSON.parse(localStorage.getItem('peers_bridge.boardListSort') || 'null');
  if (rawSort && typeof rawSort === 'object') {
   boardListSort = {
-   key: ['title', 'status', 'priority', 'updated'].includes(rawSort.key) ? rawSort.key : 'updated',
+   key: ['title', 'status', 'priority', 'updated', 'scheduled'].includes(rawSort.key) ? rawSort.key : 'scheduled',
    dir: rawSort.dir === 'asc' ? 'asc' : 'desc',
   };
  }
@@ -140,7 +140,7 @@ function parseWorkspaceRouteHash(hashValue) {
      if (!['board', 'list', 'timeline'].includes(value)) return workspaceRouteInvalid('viewMode');
      values.viewMode = value;
     } else if (key === 'sort') {
-     const sm = /^(title|status|priority|updated)\.(asc|desc)$/.exec(value);
+     const sm = /^(title|status|priority|updated|scheduled)\.(asc|desc)$/.exec(value);
      if (!sm) return workspaceRouteInvalid('sort');
      values.sort = sm[1] + '.' + sm[2];
     } else if (key === 'groupBy') {
@@ -202,7 +202,7 @@ function canonicalWorkspaceBoardHash(model) {
  if (src.unassigned === '1') parts.push('unassigned=1');
  if (src.hideDone === '1') parts.push('hideDone=1');
  if (['list', 'timeline'].includes(src.viewMode)) parts.push('viewMode=' + src.viewMode);
- if (src.sort && src.sort !== 'updated.desc') parts.push('sort=' + src.sort);
+ if (src.sort && src.sort !== 'scheduled.asc') parts.push('sort=' + src.sort);
  if (src.groupBy && src.groupBy !== 'status') parts.push('groupBy=' + src.groupBy);
  if (src.density === 'compact') parts.push('density=compact');
  return '#board' + (parts.length ? '?' + parts.join('&') : '');
@@ -277,11 +277,11 @@ function applyWorkspaceBoardRoute(route) {
   boardHideDone = values.hideDone === '1';
   boardAssigneeFilter = boardUnassignedOnly ? '' : String(values.assignee || '');
   boardStatusFilter = String(values.status || '');
-  const sortParts = String(values.sort || 'updated.desc').split('.');
+  const sortParts = String(values.sort || 'scheduled.asc').split('.');
   const layout = {
    viewMode: values.viewMode || 'board',
-   sortKey: sortParts[0] || 'updated',
-   sortDir: sortParts[1] || 'desc',
+   sortKey: sortParts[0] || 'scheduled',
+   sortDir: sortParts[1] || 'asc',
    groupBy: values.groupBy || 'status',
    density: values.density || 'comfortable',
   };
@@ -561,7 +561,7 @@ function computeBoardContentSig(allTasks) {
   boardSearchQuery, boardHighOnly ? '1' : '0', boardUnassignedOnly ? '1' : '0', boardHideDone ? '1' : '0',
   boardStatusFilter, boardAssigneeFilter, multi, lanes, boardMobileStatus, boardMobilePicked ? '1' : '0',
   String(selectedTaskIds.size) + ':' + selectedTaskIds.ids().sort((a, b) => a - b).join(','),
-  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots
+  [...expandedTaskLogs].sort((a, b) => a - b).join(','), boardSigText(openFollowupTaskId), typeof lang !== 'undefined' ? lang : '', bots, typeof boardScheduleIndexSig === 'function' ? boardScheduleIndexSig() : ''
  ].join('|');
 }
 function setBoardViewMode(mode) {
@@ -943,7 +943,8 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  const table = $('boardListTable');
  if (!table) return;
  table.replaceChildren();
- const sorted = sortBoardTasks(visibleTasks, boardListSort.key, boardListSort.dir);
+ const linkedById = typeof boardLinkedSchedulesByTaskId === 'function' ? boardLinkedSchedulesByTaskId() : null;
+ const sorted = sortBoardTasks(visibleTasks, boardListSort.key, boardListSort.dir, linkedById);
  const thead = document.createElement('thead');
  const hr = document.createElement('tr');
  const thCb = document.createElement('th');
@@ -971,7 +972,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   btn.type = 'button';
   btn.addEventListener('click', () => {
    if (boardListSort.key === key) boardListSort.dir = boardListSort.dir === 'asc' ? 'desc' : 'asc';
-   else boardListSort = { key, dir: key === 'title' ? 'asc' : 'desc' };
+   else boardListSort = { key, dir: (key === 'title' || key === 'scheduled') ? 'asc' : 'desc' };
    persistBoardListSort();
    if (typeof writeWorkspaceRouteHash === 'function') writeWorkspaceRouteHash('board');   renderBoard();
   });
@@ -983,7 +984,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
   makeSortTh('status', t('상태', 'Status')),
   makeSortTh('priority', t('우선순위', 'Priority')),
   el('th', '', t('담당 봇', 'Assignees')),
-  makeSortTh('updated', t('업데이트', 'Updated'))
+  makeSortTh('scheduled', t('일정', 'Schedule')), makeSortTh('updated', t('업데이트', 'Updated'))
  );
  thead.append(hr);
  table.append(thead);
@@ -992,7 +993,7 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
  if (!sorted.length) {
   const tr = document.createElement('tr');
   const td = document.createElement('td');
-  td.colSpan = 6;
+  td.colSpan = 7;
   const hasActiveFilter = Boolean(boardAssigneeFilter || boardSearchQuery.trim() || boardHighOnly || boardUnassignedOnly || boardHideDone || boardStatusFilter);
   const emptyBox = el('div', 'empty-state');
   emptyBox.append(el('p', 'empty', hasActiveFilter && allTasksLength ? t('필터 조건에 맞는 업무가 없습니다.', 'No tasks match active filters.') : t('등록된 업무가 없습니다.', 'No tasks yet.')));
@@ -1101,11 +1102,12 @@ function renderBoardListTable(visibleTasks, peerById, allTasksLength) {
    tdAssignees.append(el('span', 'board-list-time', '—'));
   }
 
+  const tdSched = el('td', 'board-list-time', typeof boardTaskChronoLabel === 'function' ? boardTaskChronoLabel(tk, linkedById, Date.now()) : '');
   const tdUpdated = document.createElement('td');
   const updatedStamp = tk.updated_at || tk.created_at;
   tdUpdated.append(el('span', 'board-list-time', typeof relative === 'function' ? relative(updatedStamp) : text(updatedStamp)));
 
-  tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdUpdated);
+  tr.append(tdCb, tdTitle, tdStatus, tdPrio, tdAssignees, tdSched, tdUpdated);
   tbody.append(tr);
  }
  table.append(tbody);

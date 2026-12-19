@@ -95,7 +95,7 @@ class WorkspaceRoute {
     'done',
   };
   static const _boardPriorities = <String>{'all', 'low', 'normal', 'high'};
-  static const _boardSorts = <String>{'newest', 'priority', 'status'};
+  static const _boardSorts = <String>{'scheduled', 'newest', 'priority', 'status'};
   static const _boardViews = <String>{'board', 'list', 'timeline'};
   static const _scheduleStatuses = <String>{
     'all',

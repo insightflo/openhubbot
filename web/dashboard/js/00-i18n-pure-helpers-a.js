@@ -950,7 +950,7 @@ function sanitizeBoardLayout(raw) {
  if (raw == null || typeof raw !== 'object') return null;
  return {
   viewMode: normalizeBoardViewMode(raw.viewMode),
-  sortKey: ['title', 'status', 'priority', 'updated'].includes(raw.sortKey) ? raw.sortKey : 'updated',
+  sortKey: ['title', 'status', 'priority', 'updated', 'scheduled'].includes(raw.sortKey) ? raw.sortKey : 'updated',
   sortDir: raw.sortDir === 'asc' ? 'asc' : 'desc',
   groupBy: ['status', 'priority', 'assignee'].includes(raw.groupBy) ? raw.groupBy : 'status',
   density: normalizeBoardDensity(raw.density),
@@ -963,10 +963,81 @@ function adjacentBoardStatus(currentStatus, delta) {
  if (nextIdx < 0 || nextIdx >= BOARD_STATUS_ORDER.length) return null;
  return BOARD_STATUS_ORDER[nextIdx];
 }
-function sortBoardTasks(tasks, sortKey = 'updated', sortDir = 'desc') {
+// Earliest upcoming start (>= now - 1min) among the task's non-done linked
+// bot schedules, mirroring the mobile _nextScheduleForTask contract.
+function boardTaskLinkedScheduleStartMs(task, linkedSchedules, nowMs) {
+ const taskId = Number(task && task.id);
+ const rows = Array.isArray(linkedSchedules) ? linkedSchedules : [];
+ const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+ let best = null;
+ for (const item of rows) {
+  if (!item || typeof item !== 'object') continue;
+  if (Number(item.task_id) !== taskId) continue;
+  if (String(item.status || 'pending').trim().toLowerCase() === 'done') continue;
+  const startMs = Date.parse(String(item.scheduled_at || ''));
+  if (!Number.isFinite(startMs)) continue;
+  if (startMs < now - 60000) continue;
+  if (best === null || startMs < best) best = startMs;
+ }
+ return best;
+}
+function boardTaskDueMs(task) {
+ const ms = Date.parse(String((task && task.due_at) || ''));
+ return Number.isFinite(ms) ? ms : null;
+}
+function boardTaskFallbackMs(task) {
+ const ms = Date.parse(String((task && (task.updated_at || task.created_at)) || ''));
+ return Number.isFinite(ms) ? ms : null;
+}
+// Chronological List-view sort key: bucket 0 = scheduled date/time (linked
+// schedule start, else the task's own due_at), bucket 1 = fallback timestamp
+// (updated_at/created_at), null = no parseable time (stays last).
+function boardTaskChronoKey(task, linkedSchedules, nowMs) {
+ const sched = boardTaskLinkedScheduleStartMs(task, linkedSchedules, nowMs);
+ if (sched !== null) return { bucket: 0, ms: sched };
+ const due = boardTaskDueMs(task);
+ if (due !== null) return { bucket: 0, ms: due };
+ const fallback = boardTaskFallbackMs(task);
+ if (fallback !== null) return { bucket: 1, ms: fallback };
+ return null;
+}
+// Compact MM/DD HH:MM label for the chronological sort key (empty when the
+// task has no parseable date/time).
+function boardTaskChronoLabel(task, linkedSchedulesByTaskId, nowMs) {
+ const linked = linkedSchedulesByTaskId instanceof Map ? linkedSchedulesByTaskId.get(Number(task && task.id)) : null;
+ const key = boardTaskChronoKey(task, linked, nowMs);
+ if (!key) return '';
+ const date = new Date(key.ms);
+ const pad = n => String(n).padStart(2, '0');
+ return pad(date.getMonth() + 1) + '/' + pad(date.getDate()) + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+}
+// Map of taskId -> linked schedule rows from the schedule index (null while
+// the index is unavailable), used by the List view chronological sort.
+function boardLinkedSchedulesByTaskId() {
+ if (typeof getTaskScheduleIndexState !== 'function') return null;
+ try {
+  const idx = getTaskScheduleIndexState();
+  return idx && idx.byTaskId instanceof Map ? idx.byTaskId : null;
+ } catch { return null; }
+}
+// Signature of the schedule index state so the List view re-sorts once the
+// linked schedule index finishes loading.
+function boardScheduleIndexSig() {
+ if (typeof getTaskScheduleIndexState !== 'function') return '';
+ try {
+  const idx = getTaskScheduleIndexState();
+  if (!idx) return '';
+  return String(idx.status) + ':' + String(idx.key || '');
+ } catch { return ''; }
+}
+function sortBoardTasks(tasks, sortKey = 'updated', sortDir = 'desc', linkedSchedulesByTaskId = null, nowMs) {
  const list = Array.isArray(tasks) ? tasks.slice() : [];
- const key = ['title', 'status', 'priority', 'updated'].includes(sortKey) ? sortKey : 'updated';
+ const key = ['title', 'status', 'priority', 'updated', 'scheduled'].includes(sortKey) ? sortKey : 'updated';
  const dir = sortDir === 'asc' ? 1 : -1;
+ const chrono = tk => {
+  const linked = linkedSchedulesByTaskId instanceof Map ? linkedSchedulesByTaskId.get(Number(tk && tk.id)) : null;
+  return boardTaskChronoKey(tk, linked, nowMs);
+ };
  const prioRank = p => {
   const v = String(p || 'normal').toLowerCase();
   if (v === 'high') return 3;
@@ -985,6 +1056,12 @@ function sortBoardTasks(tasks, sortKey = 'updated', sortDir = 'desc') {
    cmp = statusRank(a && a.status) - statusRank(b && b.status);
   } else if (key === 'priority') {
    cmp = prioRank(a && a.priority) - prioRank(b && b.priority);
+  } else if (key === 'scheduled') {
+   const ka = chrono(a), kb = chrono(b);
+   const bucketA = ka ? ka.bucket : 2;
+   const bucketB = kb ? kb.bucket : 2;
+   cmp = bucketA - bucketB;
+   if (cmp === 0 && ka && kb) cmp = ka.ms - kb.ms;
   } else {
    const ta = Date.parse((a && (a.updated_at || a.created_at)) || '') || 0;
    const tb = Date.parse((b && (b.updated_at || b.created_at)) || '') || 0;
