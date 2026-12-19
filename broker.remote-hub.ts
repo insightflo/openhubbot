@@ -1253,11 +1253,27 @@ function getHubBotSnapshot(precomputedPeers?: HubBotPeerView[]): Record<string, 
   });
 }
 
-function isHubBotTargetAddress(toId: unknown, roomId?: string | null): boolean {
+function isHubBotTargetId(toId: unknown): boolean {
   const raw = typeof toId === "string" ? toId.trim().toLowerCase() : "";
-  const normalizedRoom = normalizeRoomId(roomId);
   return raw === HUBBOT_ID || raw === HUBBOT_NAME.toLowerCase() || raw === HUBBOT_ROOM_ID
-    || raw === "hub_bot" || normalizedRoom === HUBBOT_ROOM_ID;
+    || raw === "hub_bot";
+}
+
+function isHubBotTargetAddress(toId: unknown, roomId?: string | null): boolean {
+  return isHubBotTargetId(toId) || normalizeRoomId(roomId) === HUBBOT_ROOM_ID;
+}
+
+/**
+ * Topic/group rooms (`grp:*` / `task:*`) that scope a HubBot call: the human's
+ * message stays in the room, the turn runs with `scope_room_id` and room-scoped
+ * history, and the reply is posted back into the same room. Every other room
+ * (null, `direct:hubbot`, `all`, object threads) keeps the legacy direct:hubbot
+ * DM behavior untouched.
+ */
+function hubBotTopicScopeRoomId(roomId: string | null | undefined): string | null {
+  const normalized = normalizeRoomId(roomId);
+  if (!normalized) return null;
+  return normalized.startsWith("grp:") || normalized.startsWith("task:") ? normalized : null;
 }
 
 const HUBBOT_INPUT_COALESCE_MS = (() => {
@@ -1282,6 +1298,8 @@ const HUBBOT_INSTANT_REPLY_TEXTS = new Set([
 
 interface HubBotCoalesceBuffer {
   senderId: string;
+  /** Room the burst is scoped to (`grp:`/`task:`) or `direct:hubbot` for DM bursts. */
+  scopeRoomId: string;
   parts: string[];
   latestMessageId: number;
   timer: ReturnType<typeof setTimeout> | null;
@@ -1305,6 +1323,7 @@ function dispatchHubBotCoalescedTurn(senderId: string): void {
     text: buffer.parts.join("\n"),
     userMessageId: buffer.latestMessageId,
     voiceCall: false,
+    scopeRoomId: buffer.scopeRoomId,
   });
 }
 
@@ -1363,6 +1382,11 @@ function handleHubBotSendMessage(input: {
   if (!human) {
     return handleHubBotBotReport(input, text);
   }
+  // Topic/group rooms scope the whole call: the human's message stays in the
+  // original room, the HubBot turn runs with that scope, and the reply lands
+  // back in the same room. Any other room keeps the exact legacy direct:hubbot
+  // DM behavior (message, turn, and reply all in the DM room).
+  const scopeRoomId = hubBotTopicScopeRoomId(sourceRoomId) ?? HUBBOT_ROOM_ID;
   const id = insertMessageRow(
     input.from_id,
     HUBBOT_ID,
@@ -1370,7 +1394,7 @@ function handleHubBotSendMessage(input: {
     input.from_alias,
     input.from_id === "dashboard" ? "system" : "peer",
     input.attachments,
-    HUBBOT_ROOM_ID,
+    scopeRoomId,
     input.reply_to_id,
     null,
     { source_room_id: sourceRoomId },
@@ -1390,14 +1414,20 @@ function handleHubBotSendMessage(input: {
     // turn order still follows arrival order.
     flushOtherHubBotCoalesceSenders(senderId);
     cancelHubBotCoalesceBuffer(senderId);
-    void processHubBotTurn({ senderId, text, userMessageId: id, voiceCall });
-    return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: HUBBOT_ROOM_ID };
+    void processHubBotTurn({ senderId, text, userMessageId: id, voiceCall, scopeRoomId });
+    return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
   }
   const buffer = hubBotCoalesceBuffers.get(senderId);
-  if (buffer) {
-    buffer.parts.push(text);
-    buffer.latestMessageId = id;
-    if (buffer.parts.length >= HUBBOT_MAX_COALESCE_MSGS) {
+  if (buffer && buffer.scopeRoomId !== scopeRoomId) {
+    // A room switch ends the previous burst: dispatch it in its own room so a
+    // per-sender buffer never merges messages across different rooms.
+    dispatchHubBotCoalescedTurn(senderId);
+  }
+  const existing = hubBotCoalesceBuffers.get(senderId);
+  if (existing) {
+    existing.parts.push(text);
+    existing.latestMessageId = id;
+    if (existing.parts.length >= HUBBOT_MAX_COALESCE_MSGS) {
       dispatchHubBotCoalescedTurn(senderId);
     } else {
       scheduleHubBotCoalesceFlush(senderId);
@@ -1405,13 +1435,14 @@ function handleHubBotSendMessage(input: {
   } else {
     hubBotCoalesceBuffers.set(senderId, {
       senderId,
+      scopeRoomId,
       parts: [text],
       latestMessageId: id,
       timer: null,
     });
     scheduleHubBotCoalesceFlush(senderId);
   }
-  return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: HUBBOT_ROOM_ID };
+  return { ok: true, message_id: id, to_id: HUBBOT_ID, to_alias: HUBBOT_NAME, room_id: scopeRoomId };
 }
 
 const HUBBOT_BOT_REPLY_WINDOW_MS = 60 * 60_000;
@@ -1749,16 +1780,17 @@ function isHubBotHistoryNoise(fromId: string, text: string): boolean {
   return HUBBOT_HISTORY_NOISE_CONTAINS.some((needle) => trimmed.includes(needle));
 }
 
-function recentHubBotHistory(limit = 24): Array<{ id: number; role: "assistant" | "user"; content: string; sent_at: string }> {
+function recentHubBotHistory(limit = 24, roomId: string = HUBBOT_ROOM_ID): Array<{ id: number; role: "assistant" | "user"; content: string; sent_at: string }> {
   const safeLimit = Math.max(1, Math.min(64, Math.floor(limit)));
   // Wider raw window straight from `messages` (loadHistory itself stays
   // unchanged); automated work-session reports and transient detach/progress
   // fillers are filtered out so the chat session history only carries
   // human-relevant conversation.
+  const scopeRoom = normalizeRoomId(roomId) ?? HUBBOT_ROOM_ID;
   const rawLimit = Math.max(safeLimit * 4, 96);
   const rawRows = db.query(
     "SELECT id, from_id, text, sent_at FROM messages WHERE room_id = ? ORDER BY id DESC LIMIT ?",
-  ).all(HUBBOT_ROOM_ID, rawLimit) as Array<{ id: number; from_id: string; text: string; sent_at: string }>;
+  ).all(scopeRoom, rawLimit) as Array<{ id: number; from_id: string; text: string; sent_at: string }>;
   const clean = rawRows
     .filter((row) => {
       const text = row.text ?? "";
@@ -2697,13 +2729,18 @@ async function processHubBotBotReport(input: {
   } catch { /* a relay failure must never break the bot's message path */ }
 }
 
-async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; trace?: Record<string, unknown> | null }): Promise<void> {
+async function processHubBotTurn(input: { senderId: string; text: string; userMessageId: number; voiceCall?: boolean; scopeRoomId?: string | null; trace?: Record<string, unknown> | null }): Promise<void> {
   // Only an explicit voice_call: true activates voice mode. Omitted (e.g. plain
   // text POST /api/messages from Web/Mobile) or false is ALWAYS normal text chat —
   // never the sticky 30-min hubBotVoiceCallUntil TTL, which previously
   // misclassified plain text as voice for 30 minutes after a token mint.
   const voiceCall = input.voiceCall === true;
-  const turn = beginHubBotTurn(HUBBOT_ROOM_ID);
+  // Topic/group rooms scope the whole turn: per-room single-flight tracking,
+  // the Rust `/internal/turn` payload's `scope_room_id`, the history window,
+  // and the reply insertion room all follow the caller's room. Anything else
+  // stays the legacy direct:hubbot DM turn.
+  const roomId = hubBotTopicScopeRoomId(input.scopeRoomId) ?? HUBBOT_ROOM_ID;
+  const turn = beginHubBotTurn(roomId);
   const done = beginHubBotWork("요청을 분석하고 있어요…");
   try {
     const config = loadHubBotConfig(hubBotSettingStore);
@@ -2716,7 +2753,8 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         voice_call: voiceCall,
         config,
         mode,
-        history: recentHubBotHistory(24),
+        history: recentHubBotHistory(24, roomId),
+        scope_room_id: roomId,
       }, { timeoutMs: hubBotRustTimeoutMs(90_000), signal: turn.signal });
       if (turn.superseded()) return;
       let failureReason = "";
@@ -2741,7 +2779,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
             HUBBOT_NAME,
             "peer",
             [],
-            HUBBOT_ROOM_ID,
+            roomId,
             input.userMessageId,
             null,
             null,
@@ -2780,7 +2818,7 @@ async function processHubBotTurn(input: { senderId: string; text: string; userMe
         HUBBOT_NAME,
         "peer",
         [],
-        HUBBOT_ROOM_ID,
+        roomId,
         input.userMessageId,
       );
       markMessageDelivered(replyId);
@@ -20059,7 +20097,7 @@ async function route(req: Request, url: URL): Promise<Response> {
                 from_alias: fromAlias,
                 to_id: HUBBOT_ID,
                 to_alias: HUBBOT_NAME,
-                room_id: HUBBOT_ROOM_ID,
+                room_id: hubBotResult.room_id ?? HUBBOT_ROOM_ID,
                 reply_to_id: replyToId,
                 ...(hubBotResult.accepted_as ? { accepted_as: hubBotResult.accepted_as } : {}),
               }, { status: 201 });
@@ -20076,9 +20114,41 @@ async function route(req: Request, url: URL): Promise<Response> {
             const targets: PeerWithAlias[] = [];
             const seen = new Set<string>();
             let skippedMuted = 0;
+            let hubBotSent: { id: number; to_id: string; to_alias: string | null; room_id?: string | null; reply_to_id?: number | null } | null = null;
             for (const rawTarget of body.to_ids) {
               if (typeof rawTarget !== "string" || !rawTarget.trim()) {
                 throw new RequestValidationError("each entry in to_ids must be a non-empty string");
+              }
+              if (isHubBotTargetId(rawTarget)) {
+                // HubBot is a virtual peer (never a peers-table row): route it
+                // through the HubBot send path instead of resolveRecipient so a
+                // multi-recipient call (e.g. @허브봇 @봇A 확인해줘) never trips
+                // PeerNotFoundError. In grp:/task: rooms the message stays in the
+                // room and the HubBot turn is scoped to that room.
+                if (seen.has(HUBBOT_ID)) continue;
+                seen.add(HUBBOT_ID);
+                const hubBotResult = handleHubBotSendMessage({
+                  from_id: fromId,
+                  from_alias: fromAlias,
+                  from_role: fromId === "dashboard" ? "human" : (getPeer(fromId)?.role ?? null),
+                  text: typeof body.text === "string" ? body.text : "",
+                  attachments,
+                  reply_to_id: replyToId,
+                  source_room_id: requestedRoomId,
+                  voice_call: typeof body.voice_call === "boolean" ? body.voice_call : undefined,
+                });
+                if (!hubBotResult.ok) {
+                  const status = (hubBotResult.error ?? "").startsWith("hubbot_bot_report_rate_limited") ? 429 : 400;
+                  return Response.json({ error: hubBotResult.error }, { status });
+                }
+                hubBotSent = {
+                  id: hubBotResult.message_id,
+                  to_id: HUBBOT_ID,
+                  to_alias: HUBBOT_NAME,
+                  room_id: hubBotResult.room_id ?? HUBBOT_ROOM_ID,
+                  reply_to_id: replyToId,
+                };
+                continue;
               }
               const target = resolveRecipient(rawTarget);
               if (!target) throw new PeerNotFoundError(`Peer ${rawTarget} not found`);
@@ -20090,7 +20160,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               seen.add(target.id);
               targets.push(target);
             }
-            if (!targets.length) {
+            if (!targets.length && !hubBotSent) {
               if (skippedMuted > 0) {
                 return Response.json(
                   { error: "peer_muted", message: "All selected target peers are paused (muted)." },
@@ -20102,6 +20172,11 @@ async function route(req: Request, url: URL): Promise<Response> {
             const sent: { id: number; to_id: string; to_alias: string | null; room_id?: string | null; reply_to_id?: number | null }[] = [];
             const effectiveRooms = new Set<string | null>();
             const effectiveReplies = new Set<number | null>();
+            if (hubBotSent) {
+              sent.push(hubBotSent);
+              effectiveRooms.add(hubBotSent.room_id ?? null);
+              effectiveReplies.add(hubBotSent.reply_to_id ?? null);
+            }
             for (const target of targets) {
               const guarded = canonicalizeBotToBotDirectRoom({
                 fromId,
@@ -20133,14 +20208,15 @@ async function route(req: Request, url: URL): Promise<Response> {
             const responseRoomId = effectiveRooms.size === 1 ? [...effectiveRooms][0] : null;
             const responseReplyToId = effectiveReplies.size === 1 ? [...effectiveReplies][0] : null;
             const senderPeer = fromKind === "peer" ? getPeer(fromId) : null;
-            if ((fromKind === "system" || (senderPeer?.role ?? "").toLowerCase() === "human") && sent.length > 0 && body.auto_task !== false) {
+            const firstPeerEntry = sent.find((entry) => entry.to_id !== HUBBOT_ID);
+            if ((fromKind === "system" || (senderPeer?.role ?? "").toLowerCase() === "human") && targets.length > 0 && body.auto_task !== false) {
               recordAutoTaskForHumanMessage({
                 fromId,
                 targets,
                 text: body.text,
                 roomId,
                 replyToId,
-                firstMessageId: sent[0].id,
+                firstMessageId: (firstPeerEntry ?? sent[0]).id,
                 explicitTrigger: body.create_task === true,
               });
             }
@@ -20240,7 +20316,7 @@ async function route(req: Request, url: URL): Promise<Response> {
               from_alias: fromAlias,
               to_id: HUBBOT_ID,
               to_alias: HUBBOT_NAME,
-              room_id: HUBBOT_ROOM_ID,
+              room_id: hubBotResult.room_id ?? HUBBOT_ROOM_ID,
               reply_to_id: replyToId,
               ...(hubBotResult.accepted_as ? { accepted_as: hubBotResult.accepted_as } : {}),
             }, { status: 201 });

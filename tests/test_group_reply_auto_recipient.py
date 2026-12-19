@@ -567,6 +567,7 @@ class DashboardGroupReplyAutoRecipientTests(unittest.TestCase):
         js = f"""
 let __peers = [];
 let ktmReplyTo = null;
+const hubBotMentionPeerForRoom = () => null;
 const text = v => (v == null ? '' : String(v));
 const isMeSender = id => id === 'human-1' || id === 'dashboard';
 const isHost = p => Boolean(p && p.kind === 'openbot-host');
