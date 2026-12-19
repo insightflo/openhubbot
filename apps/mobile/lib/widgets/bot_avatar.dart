@@ -30,6 +30,20 @@ BotSlimeState resolveBotSlimeState({
   return BotSlimeState.online;
 }
 
+/// True when a bot's raw [activity]/[status] pair represents live engagement
+/// (`busy`, `working`, `thinking`, `listening`, or `speaking`) that warrants a
+/// continuous slime ticker. Idle and offline bots never drive tickers, so
+/// static list and timeline message rows stay battery-neutral.
+bool isBotActivelyEngaged({String? activity, String? status}) {
+  final cleanStatus = (status ?? '').trim().toLowerCase();
+  if (cleanStatus == 'offline') return false;
+  if (cleanStatus == 'busy') return true;
+  return switch ((activity ?? '').trim().toLowerCase()) {
+    'busy' || 'working' || 'thinking' || 'listening' || 'speaking' => true,
+    _ => false,
+  };
+}
+
 String? hubbotCharacterOverride(String? avatarId) {
   final clean = (avatarId ?? '').trim();
   if (clean.isEmpty) return null;
@@ -1484,9 +1498,10 @@ class BotAvatarWidget extends StatefulWidget {
 }
 
 class _BotAvatarWidgetState extends State<BotAvatarWidget>
-    with SingleTickerProviderStateMixin {
+    with SingleTickerProviderStateMixin, WidgetsBindingObserver {
   late final AnimationController _controller;
   bool _tickerRunning = false;
+  bool _disableAnimations = false;
 
   static Duration _durationFor(BotSlimeState state) {
     switch (state) {
@@ -1552,9 +1567,53 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     return (_fnv1aHash(seed) % 1000) / 1000.0;
   }
 
-  bool _shouldRunContinuousTicker(BuildContext context) {
+  /// True when the bot this avatar represents is actively engaged (busy,
+  /// working, thinking, listening, or speaking) rather than sitting idle or
+  /// offline. Idle online bots keep their slime fully static so list and
+  /// timeline rows never drive a continuous 60fps ticker.
+  bool get _botIsActivelyEngaged {
+    if (widget.isOffline) return false;
+    final state = _effectiveSlimeState;
+    if (state == BotSlimeState.offline) return false;
+    if (state == BotSlimeState.busy) return true;
+    final peer = widget.peer;
+    if (peer != null) {
+      return isBotActivelyEngaged(
+        activity: peer.activity,
+        status: peer.status,
+      );
+    }
+    // Identity-only avatars (no peer payload, e.g. HubBot or picker
+    // previews) keep the gentle online cycle when asked to animate.
+    return true;
+  }
+
+  /// True while the app is invisible: paused, hidden, or detached never
+  /// drive tickers. `inactive` is transient and keeps animating.
+  static bool _lifecycleBlocksTicker(AppLifecycleState? state) {
+    switch (state) {
+      case AppLifecycleState.paused:
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.detached:
+        return true;
+      case AppLifecycleState.inactive:
+      case AppLifecycleState.resumed:
+      case null:
+        return false;
+    }
+  }
+
+  bool _shouldRunContinuousTicker() {
     if (!widget.animate) return false;
-    if (MediaQuery.disableAnimationsOf(context)) return false;
+    if (_disableAnimations) return false;
+    // Battery gate: idle and offline bots never run a continuous ticker;
+    // only actively engaged bots (busy/working/thinking/listening/speaking)
+    // animate. `forceAnimateInTest` only bypasses the test-binding guard
+    // below, never this gate.
+    if (!_botIsActivelyEngaged) return false;
+    if (_lifecycleBlocksTicker(WidgetsBinding.instance.lifecycleState)) {
+      return false;
+    }
     if (!widget.forceAnimateInTest &&
         WidgetsBinding.instance.runtimeType.toString().contains(
           'TestWidgetsFlutterBinding',
@@ -1567,6 +1626,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _controller = AnimationController(
       vsync: this,
       duration: _durationFor(_effectiveSlimeState),
@@ -1576,6 +1636,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
+    _disableAnimations = MediaQuery.disableAnimationsOf(context);
     _syncTicker();
   }
 
@@ -1585,6 +1646,17 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     _syncTicker();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (!mounted) return;
+    final wasRunning = _tickerRunning;
+    _syncTicker();
+    if (_tickerRunning != wasRunning) {
+      // Rebuild so the painter drops (or re-adopts) the animation listenable.
+      setState(() {});
+    }
+  }
+
   void _syncTicker() {
     final desiredDuration = _durationFor(_effectiveSlimeState);
     final durationChanged = _controller.duration != desiredDuration;
@@ -1592,7 +1664,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
       _controller.duration = desiredDuration;
     }
 
-    final shouldRun = _shouldRunContinuousTicker(context);
+    final shouldRun = _shouldRunContinuousTicker();
     if (shouldRun) {
       if (!_tickerRunning || durationChanged) {
         _tickerRunning = true;
@@ -1607,6 +1679,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _controller.dispose();
     super.dispose();
   }
@@ -1669,7 +1742,7 @@ class _BotAvatarWidgetState extends State<BotAvatarWidget>
     final slimeState = _effectiveSlimeState;
     final effectiveOffline =
         widget.isOffline || slimeState == BotSlimeState.offline;
-    final shouldAnimate = _shouldRunContinuousTicker(context);
+    final shouldAnimate = _shouldRunContinuousTicker();
     final phaseOffset = _phaseOffsetFor(character);
 
     Widget visual = _prefersHubBotConceptAImage

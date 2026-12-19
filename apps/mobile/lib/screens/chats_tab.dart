@@ -3120,6 +3120,12 @@ class _ChatsTabState extends State<ChatsTab> {
                             activity: peer.activity,
                             isBusy: peer.isWorking,
                           ),
+                          // Static list-row avatar: only actively working
+                          // bots drive the continuous slime ticker.
+                          animate: isBotActivelyEngaged(
+                            activity: peer.activity,
+                            status: peer.status,
+                          ),
                           fallbackMonogram: _avatarMonogram(title),
                         )
                       else
