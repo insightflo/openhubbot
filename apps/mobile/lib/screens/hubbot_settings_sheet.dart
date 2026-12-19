@@ -171,6 +171,18 @@ const _kFallbackApiProviders = <HubBotProviderSpec>[
 const _kOcxProxyDefaultBaseUrl = 'http://127.0.0.1:8080/v1';
 const _kOcxProxyDefaultModel = 'glm-zcode/glm-5.3';
 
+/// Timezone preset chips under the user timezone field. `자동` maps to an
+/// empty (auto) value; every other entry is used verbatim as the IANA name.
+const List<String> _kTimezonePresets = <String>[
+  '자동',
+  'Asia/Seoul',
+  'Asia/Tokyo',
+  'America/New_York',
+  'America/Los_Angeles',
+  'Europe/London',
+  'UTC',
+];
+
 String _normalizeProviderId(String id) {
   final trimmed = id.trim();
   return trimmed == 'openai-compat' ? 'ollama' : trimmed;
@@ -253,6 +265,24 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
 
   bool get _busy =>
       _saving || _testing || _resetting || _startingAuth || _polling;
+
+  /// Timezone preset chip that matches the current field value (trimmed).
+  ///
+  /// An empty field matches `자동`; any other exact IANA match highlights that
+  /// chip. Free-form values (e.g. `Europe/Paris`) highlight nothing, and
+  /// [_kTimezonePresets] stays the single source of truth for both the getter
+  /// and the chip row.
+  String get _selectedTimezonePreset {
+    final value = _userTimezoneCtrl.text.trim();
+    for (final preset in _kTimezonePresets) {
+      if (preset == '자동') {
+        if (value.isEmpty) return preset;
+        continue;
+      }
+      if (value == preset) return preset;
+    }
+    return '';
+  }
 
   @override
   void initState() {
@@ -2066,12 +2096,15 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
             isDense: true,
           ),
         ),
+        // 16px breathing room so the stall-threshold helperText can never
+        // collide with this field's floating label at 360dp / 1.3x text scale.
+        const SizedBox(height: 16),
         TextField(
           key: const Key('hubbot-user-timezone-field'),
           controller: _userTimezoneCtrl,
           enabled: !_busy,
           scrollPadding: const EdgeInsets.only(bottom: 72),
-          onChanged: (_) => _userEditedFields = true,
+          onChanged: (_) => setState(() => _userEditedFields = true),
           decoration: InputDecoration(
             labelText: s.t('사용자 시간대 (IANA Timezone)', 'User timezone (IANA)'),
             hintText: s.t(
@@ -2090,22 +2123,16 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           spacing: 6,
           runSpacing: 6,
           children: [
-            for (final preset in const <String>[
-              '자동',
-              'Asia/Seoul',
-              'Asia/Tokyo',
-              'America/New_York',
-              'America/Los_Angeles',
-              'Europe/London',
-              'UTC',
-            ])
-              ActionChip(
+            for (final preset in _kTimezonePresets)
+              ChoiceChip(
+                key: ValueKey('hubbot-tz-preset-$preset'),
                 label: Text(preset, style: const TextStyle(fontSize: 11.5)),
-                visualDensity: VisualDensity.compact,
+                selected: _selectedTimezonePreset == preset,
+                visualDensity: VisualDensity.standard,
                 materialTapTargetSize: MaterialTapTargetSize.padded,
-                onPressed: _busy
+                onSelected: _busy
                     ? null
-                    : () {
+                    : (_) {
                         setState(() {
                           _userTimezoneCtrl.text = preset == '자동' ? '' : preset;
                           _userEditedFields = true;
