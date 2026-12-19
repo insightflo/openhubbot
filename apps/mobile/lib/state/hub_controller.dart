@@ -1042,6 +1042,18 @@ class HubController extends ChangeNotifier {
     return result;
   }
 
+  /// Virtual HubBot [PeerInfo] for mention/target surfaces in topic rooms.
+  ///
+  /// HubBot never joins `_peers`/`botPeers` (Peers/Hubs tab contracts stay
+  /// intact); `grp:`/`task:` rooms surface it through this helper so users can
+  /// pick or type `@허브봇` / `@hubbot`. The `hubbot` alias makes the raw id
+  /// mentionable alongside the localized display label.
+  PeerInfo? virtualHubBotPeer() {
+    final hb = _hubbot;
+    if (hb == null) return null;
+    return hb.toVirtualPeerInfo().copyWith(alias: 'hubbot');
+  }
+
   List<PeerInfo> roomMembers(String roomId) {
     final normalized = normalizeRoomId(roomId);
     if (normalized == 'all') return botPeers;
@@ -5146,6 +5158,18 @@ class HubController extends ChangeNotifier {
         normalized.startsWith('task:');
   }
 
+  /// Topic/group rooms (`grp:*`, `task:*`) where the virtual HubBot can be
+  /// called via `@허브봇` / `@hubbot` mentions. The `all` broadcast room keeps
+  /// HubBot out (it is not a room member there).
+  static bool _isTopicGroupRoom(String roomId) {
+    final normalized = normalizeRoomId(roomId);
+    return normalized.startsWith('grp:') || normalized.startsWith('task:');
+  }
+
+  /// The virtual HubBot peer when [roomId] is a topic/group room, else `null`.
+  PeerInfo? _topicGroupHubBotPeer(String roomId) =>
+      _isTopicGroupRoom(roomId) ? virtualHubBotPeer() : null;
+
   static bool _hasAllMention(String text) =>
       _allMentionPattern.hasMatch(text.toLowerCase());
 
@@ -5203,11 +5227,15 @@ class HubController extends ChangeNotifier {
     if (mentionPeerIds.any((id) => id.trim().isNotEmpty)) return null;
     if (_hasAllMention(text)) return null;
 
+    final hubBotPeer = _topicGroupHubBotPeer(normalizedRoom);
     final mentionCandidates = <PeerInfo>[
       ...pool,
       if (normalizedRoom == 'all')
         for (final bot in botPeers)
           if (!pool.any((p) => p.id == bot.id)) bot,
+      // Topic/group rooms treat the virtual HubBot as a mentionable peer so a
+      // typed `@허브봇` / `@hubbot` suppresses auto-reply and resolves normally.
+      ?hubBotPeer,
     ];
     if (_matchExplicitBotMentions(text, mentionCandidates).isNotEmpty) {
       return null;
@@ -5232,6 +5260,12 @@ class HubController extends ChangeNotifier {
     }
     final knownSender = peerById(parentFromId);
     if (knownSender != null && knownSender.isHuman) return null;
+
+    // Replying to a HubBot message in a topic/group room routes back to
+    // HubBot: it is virtual (never in the caller pool), so match it here.
+    if (hubBotPeer != null && parentFromId == hubBotPeer.id) {
+      return hubBotPeer.id;
+    }
 
     PeerInfo? hostInPool;
     for (final peer in pool) {
@@ -5260,6 +5294,11 @@ class HubController extends ChangeNotifier {
 
   /// Resolves target bot IDs for group/all room messages, honoring `@all` / `@전체`,
   /// explicit chip selections, and typed `@BotName` mentions in [text].
+  ///
+  /// In `grp:`/`task:` rooms the virtual HubBot joins the typed-mention
+  /// candidates (`@허브봇` / `@hubbot`) and explicit chip selections resolve to
+  /// `hubbot` with the room id intact; plain broadcast (`@all` or no mention)
+  /// still targets only the real room members.
   List<String> resolveMentionTargets({
     required String roomId,
     required String text,
@@ -5287,7 +5326,11 @@ class HubController extends ChangeNotifier {
     }
 
     // Parse typed @Name mentions against all bots in room (longest name first).
-    final candidates = roomId == 'all' ? botPeers : roomMembers(roomId);
+    final hubBotPeer = _topicGroupHubBotPeer(roomId);
+    final candidates = <PeerInfo>[
+      if (roomId == 'all') ...botPeers else ...roomMembers(roomId),
+      ?hubBotPeer,
+    ];
     for (final id in _matchExplicitBotMentions(text, candidates)) {
       addId(id);
     }

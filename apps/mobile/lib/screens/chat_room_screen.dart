@@ -2199,7 +2199,17 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
     final directPeer = isDirect
         ? widget.controller.peerById(widget.roomId.substring(7))
         : null;
-    final mentionCandidates = _buildMentionCandidates(s, members);
+    // Topic/group rooms surface the virtual HubBot as an extra mentionable
+    // member (`@허브봇` / `@hubbot`) without adding it to the raw peer list,
+    // so member counts and summarize targets keep using [members].
+    final topicHubBot = (isGroup || isTaskTopic)
+        ? widget.controller.virtualHubBotPeer()
+        : null;
+    final mentionMembers = <PeerInfo>[
+      ...members,
+      ?topicHubBot,
+    ];
+    final mentionCandidates = _buildMentionCandidates(s, mentionMembers);
     final showSlashPopup =
         !isHistory &&
         mentionCandidates.isEmpty &&
@@ -3636,7 +3646,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
               ),
             ),
           // Group / All-room live member status strip (tap chip to @mention)
-          if (isMulti && members.isNotEmpty)
+          if (isMulti && mentionMembers.isNotEmpty)
             Container(
               height: (34 * MediaQuery.textScalerOf(context).scale(1.0)).clamp(
                 34.0,
@@ -3661,7 +3671,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                   horizontal: 12,
                   vertical: 4,
                 ),
-                itemCount: members.length + (isAll ? 1 : 0),
+                itemCount: mentionMembers.length + (isAll ? 1 : 0),
                 separatorBuilder: (_, _) => const SizedBox(width: 6),
                 itemBuilder: (context, rawIdx) {
                   if (isAll && rawIdx == 0) {
@@ -3709,7 +3719,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                     );
                   }
                   final idx = isAll ? rawIdx - 1 : rawIdx;
-                  final bot = members[idx];
+                  final bot = mentionMembers[idx];
                   final selected = _mentionIds.contains(bot.id);
                   final dotColor = bot.muted
                       ? AppColors.rose
