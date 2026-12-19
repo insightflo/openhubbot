@@ -6719,6 +6719,20 @@ function peerOrHubBotById(id) {
  }
  return null;
 }
+// Assignable pool for topic-split, group-member, and task-assignee pickers:
+// the built-in HubBot pinned first (when available), then `botPeers()` (which
+// never contains HubBot), deduped by id. `botPeers()` itself stays untouched
+// so counters, the peer list editor, and message-target selects are unaffected.
+function assignableBotsWithHubBot() {
+ const list = [];
+ const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+ const hubBotVirtualPeer = hb && typeof hubBotPeer === 'function' ? hubBotPeer(hb) : null;
+ if (hubBotVirtualPeer && !list.some(p => p.id === hubBotVirtualPeer.id)) list.push(hubBotVirtualPeer);
+ for (const bot of botPeers()) {
+  if (!list.some(p => p.id === bot.id)) list.push(bot);
+ }
+ return list;
+}
 function hermesLegacyPluginUpdateCommand() {
  const origin = text(typeof location !== 'undefined' && location.origin ? location.origin : 'http://127.0.0.1:7899');
  const rawBase = 'https://raw.githubusercontent.com/insightflo/peers-bridge/main';
@@ -22686,7 +22700,7 @@ function showGroupEditor(roomIdToEdit = null, prechecked = []) {
  $('ktmGroupSave').textContent = (existing || isTaskEdit) ? t('저장','Save') : t('대화방 열기','Open Room');
  const picked = new Set(existing ? existing.members : prechecked);
  const box = $('ktmMemberPicks'); box.replaceChildren();
- for (const bot of botPeers()) {
+ for (const bot of assignableBotsWithHubBot()) {
   const isLive = online(bot);
   const row = el('label','ktm-member-pick' + (isLive ? '' : ' offline')), cb = document.createElement('input');
   cb.type = 'checkbox'; cb.value = bot.id; cb.checked = picked.has(bot.id);
@@ -24573,7 +24587,7 @@ if ($('ktmRoomSearchClose')) $('ktmRoomSearchClose').addEventListener('click', (
 $('ktmNewGroup').addEventListener('click',() => showGroupEditor(null,[]));
 $('ktmGroupCancel').addEventListener('click',hideGroupEditor);
 $('ktmPickOnline').addEventListener('click',() => {
- const onlineSet = new Set(botPeers().filter(online).map(p => p.id));
+ const onlineSet = new Set(assignableBotsWithHubBot().filter(online).map(p => p.id));
  for (const cb of $('ktmMemberPicks').querySelectorAll('input[type=checkbox]')) cb.checked = onlineSet.has(cb.value);
 });
 $('ktmGroupSave').addEventListener('click',async () => {
@@ -28951,7 +28965,7 @@ function renderTaskInspectorIfOpen() {
  if (assigneesBox && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
   assigneesBox.replaceChildren();
   const currentSet = new Set((draft && draft.assigneesDirty) ? draft.assignees : (Array.isArray(tk.assignees) ? tk.assignees : []));
-  const bots = botPeers();
+  const bots = assignableBotsWithHubBot();
   if (!bots.length) {
    assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
   } else {
@@ -29882,7 +29896,7 @@ function openTaskDialog(existing = null) {
   return btn;
  };
  picks.append(makeLeadOption({ id: '', label: t('미지정', 'Unassigned'), isOnline: true, isNone: true }));
- const allBots = botPeers();
+ const allBots = assignableBotsWithHubBot();
  for (const bot of allBots) {
   picks.append(makeLeadOption({ id: bot.id, label: peerLabel(bot), isOnline: online(bot), isNone: false }));
  }
@@ -30309,7 +30323,7 @@ function renderSplitTopicAssignees() {
  const box = $('splitTopicAssignees');
  if (!box) return;
  box.replaceChildren();
- const bots = botPeers();
+ const bots = assignableBotsWithHubBot();
  for (const bot of bots) {
   const isLive = online(bot);
   const checked = splitTopicState.selectedAssignees.has(bot.id);
@@ -30415,7 +30429,7 @@ function openSplitTopicDialog(opts = {}) {
  }
  const titleInput = $('splitTopicTitleInput');
  if (titleInput) titleInput.value = defaultTitle;
- const bots = botPeers();
+ const bots = assignableBotsWithHubBot();
  const prechecked = resolveDefaultSplitAssignees(cfg, bots.map(b => b.id));
  splitTopicState.selectedAssignees = new Set(prechecked);
  if ($('splitTopicNotifyBots')) $('splitTopicNotifyBots').checked = true;

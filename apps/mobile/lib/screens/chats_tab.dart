@@ -4364,6 +4364,18 @@ class _ApprovalBatchTriageSheetState extends State<_ApprovalBatchTriageSheet> {
   }
 }
 
+/// Picker pool for the new-group-room member sheet: the virtual HubBot (when
+/// available) pinned first, then `botPeers` (which never contains HubBot),
+/// deduped by id. `controller.botPeers` itself stays untouched so the
+/// PeersTab/HubsTab contracts keep holding.
+List<PeerInfo> _assignableBotsWithHubBot(HubController controller) {
+  final bots = controller.botPeers;
+  final hubBot = controller.virtualHubBotPeer();
+  if (hubBot == null) return bots;
+  if (bots.any((b) => b.id == hubBot.id)) return bots;
+  return [hubBot, ...bots];
+}
+
 class _CreateGroupRoomSheet extends StatefulWidget {
   const _CreateGroupRoomSheet({required this.controller});
 
@@ -4387,7 +4399,7 @@ class _CreateGroupRoomSheetState extends State<_CreateGroupRoomSheet> {
   @override
   Widget build(BuildContext context) {
     final s = AppStrings.of(context, widget.controller);
-    final bots = widget.controller.botPeers;
+    final bots = _assignableBotsWithHubBot(widget.controller);
     return AppSheetSafeArea(
       padding: const EdgeInsets.all(20),
       child: SingleChildScrollView(

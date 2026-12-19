@@ -1131,6 +1131,18 @@ class _ReviseApprovalDialogState extends State<_ReviseApprovalDialog> {
   }
 }
 
+/// Picker pool for the message task / split-to-topic sheets: the virtual
+/// HubBot (when available) pinned first, then `botPeers` (which never
+/// contains HubBot), deduped by id. `controller.botPeers` itself stays
+/// untouched so the PeersTab/HubsTab contracts keep holding.
+List<PeerInfo> _assignableBotsWithHubBot(HubController controller) {
+  final bots = controller.botPeers;
+  final hubBot = controller.virtualHubBotPeer();
+  if (hubBot == null) return bots;
+  if (bots.any((b) => b.id == hubBot.id)) return bots;
+  return [hubBot, ...bots];
+}
+
 class _CreateTaskFromMessageSheet extends StatefulWidget {
   const _CreateTaskFromMessageSheet({
     required this.controller,
@@ -1218,7 +1230,7 @@ class _CreateTaskFromMessageSheetState
     final s = AppStrings.of(context, widget.controller);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final bots = widget.controller.botPeers;
+    final bots = _assignableBotsWithHubBot(widget.controller);
     final labelColor = cs.onSurface.withValues(alpha: isDark ? 0.80 : 0.78);
 
     return AppSheetSafeArea(
@@ -1507,7 +1519,7 @@ class _SplitTopicRoomSheetState extends State<_SplitTopicRoomSheet> {
     final s = AppStrings.of(context, widget.controller);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final cs = Theme.of(context).colorScheme;
-    final bots = widget.controller.botPeers;
+    final bots = _assignableBotsWithHubBot(widget.controller);
     final preview = _previewMessages();
 
     final headingColor = isDark ? AppColors.darkText : AppColors.lightText;

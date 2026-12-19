@@ -95,7 +95,7 @@ if ($('ktmRoomSearchClose')) $('ktmRoomSearchClose').addEventListener('click', (
 $('ktmNewGroup').addEventListener('click',() => showGroupEditor(null,[]));
 $('ktmGroupCancel').addEventListener('click',hideGroupEditor);
 $('ktmPickOnline').addEventListener('click',() => {
- const onlineSet = new Set(botPeers().filter(online).map(p => p.id));
+ const onlineSet = new Set(assignableBotsWithHubBot().filter(online).map(p => p.id));
  for (const cb of $('ktmMemberPicks').querySelectorAll('input[type=checkbox]')) cb.checked = onlineSet.has(cb.value);
 });
 $('ktmGroupSave').addEventListener('click',async () => {

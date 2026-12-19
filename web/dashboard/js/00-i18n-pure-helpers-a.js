@@ -466,6 +466,20 @@ function peerOrHubBotById(id) {
  }
  return null;
 }
+// Assignable pool for topic-split, group-member, and task-assignee pickers:
+// the built-in HubBot pinned first (when available), then `botPeers()` (which
+// never contains HubBot), deduped by id. `botPeers()` itself stays untouched
+// so counters, the peer list editor, and message-target selects are unaffected.
+function assignableBotsWithHubBot() {
+ const list = [];
+ const hb = typeof hubBotSnapshot === 'function' ? hubBotSnapshot() : null;
+ const hubBotVirtualPeer = hb && typeof hubBotPeer === 'function' ? hubBotPeer(hb) : null;
+ if (hubBotVirtualPeer && !list.some(p => p.id === hubBotVirtualPeer.id)) list.push(hubBotVirtualPeer);
+ for (const bot of botPeers()) {
+  if (!list.some(p => p.id === bot.id)) list.push(bot);
+ }
+ return list;
+}
 function hermesLegacyPluginUpdateCommand() {
  const origin = text(typeof location !== 'undefined' && location.origin ? location.origin : 'http://127.0.0.1:7899');
  const rawBase = 'https://raw.githubusercontent.com/insightflo/peers-bridge/main';

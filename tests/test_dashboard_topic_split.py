@@ -582,6 +582,14 @@ console.log(JSON.stringify({
         title_helper_end = self.html.index("function filterBoardTasks(", title_helper_start)
         title_helper_src = self.html[title_helper_start:title_helper_end]
 
+        # The split pickers draw their bot pool from the shared
+        # assignableBotsWithHubBot() helper; with hubBotSnapshot() stubbed to
+        # null it degrades to plain botPeers(), so the modal-flow expectations
+        # below stay byte-identical to the pre-helper behavior.
+        pool_start = self.html.index("function assignableBotsWithHubBot(")
+        pool_end = self.html.index("\nfunction ", pool_start + 10)
+        pool_helper_src = self.html[pool_start : pool_end + 1]
+
         split_start = self.html.index("// --- Topic Split Pure Helpers ---")
         split_end = self.html.index("$('taskForm').addEventListener('submit'", split_start)
         split_src = self.html[split_start:split_end]
@@ -718,7 +726,11 @@ let openedRooms = [];
 const openMessengerRoom = (rid, opts) => { openedRooms.push({ rid, opts }); };
 let toasts = [];
 const showToast = (msg, kind) => { toasts.push({ msg, kind }); };
+const hubBotSnapshot = () => null;
+const hubBotPeer = hb => null;
 """
+            + "\n"
+            + pool_helper_src
             + "\n"
             + title_helper_src
             + "\n"
