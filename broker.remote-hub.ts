@@ -19596,7 +19596,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && (path === "/bundle/manifest" || /^\/bundle\/[^/]+$/.test(path))) ||
     ((method === "GET" || method === "POST") && path === "/approvals") ||
     (method === "GET" && path === "/inbox") ||
-    (method === "GET" && path === "/guide") ||
+    (method === "GET" && (path === "/guide" || path === "/guide/issue-manager")) ||
     ((method === "GET" || method === "POST") && path === "/shared-states") ||
     ((method === "PATCH" || method === "DELETE") && /^\/shared-states\/\d+$/.test(path)) ||
     (method === "POST" && /^\/approvals\/\d+\/cancel$/.test(path)) ||
@@ -19660,8 +19660,8 @@ async function route(req: Request, url: URL): Promise<Response> {
   if (clientDirectAlias) {
     if (path === "/bundle/manifest" || path.startsWith("/bundle/")) {
       path = `/api/bundle/${path.slice("/bundle/".length)}`;
-    } else if (path === "/guide") {
-      path = "/api/guide";
+    } else if (path === "/guide" || path === "/guide/issue-manager") {
+      path = `/api${path}`;
     } else if (path === "/shared-states" || path.startsWith("/shared-states/")) {
       path = `/api${path}`;
     } else if (path === "/inbox") {
@@ -19776,6 +19776,37 @@ async function route(req: Request, url: URL): Promise<Response> {
       const markdown = url.searchParams.get("format") === "md" || quality("text/markdown") > quality("application/json");
       if (markdown) return new Response(String(guide.markdown), { headers: { "Content-Type": "text/markdown; charset=utf-8", "Cache-Control": "no-store" } });
       return Response.json(guide, { headers: { "Cache-Control": "no-store" } });
+    }
+    if (method === "GET" && path === "/api/guide/issue-manager") {
+      const playbookPath = join(import.meta.dir, "docs", "issue-manager-playbook.md");
+      if (!existsSync(playbookPath)) {
+        return Response.json({ ok: false, error: "playbook_not_found" }, { status: 404 });
+      }
+      const markdown = readFileSync(playbookPath, "utf-8");
+      const sha256 = createHash("sha256").update(markdown).digest("hex");
+      const etag = `"sha256-${sha256}"`;
+      const stat = statSync(playbookPath);
+      const updatedAt = stat.mtime.toISOString();
+      const baseHeaders: Record<string, string> = {
+        "ETag": etag,
+        "X-Hub-Version": HUB_VERSION,
+        "X-Playbook-Sha256": sha256,
+        "Cache-Control": "no-cache",
+      };
+      const ifNoneMatch = (req.headers.get("If-None-Match") ?? "").trim();
+      if (ifNoneMatch && (ifNoneMatch === etag || ifNoneMatch === `W/${etag}` || ifNoneMatch === "*")) {
+        return new Response(null, { status: 304, headers: baseHeaders });
+      }
+      const wantJson = url.searchParams.get("format") === "json";
+      if (wantJson) {
+        return Response.json(
+          { ok: true, version: HUB_VERSION, sha256, etag, updated_at: updatedAt, repo: "insightflo/openhubbot", markdown },
+          { headers: baseHeaders },
+        );
+      }
+      return new Response(markdown, {
+        headers: { ...baseHeaders, "Content-Type": "text/markdown; charset=utf-8" },
+      });
     }
     if (method === "GET" && path === "/api/shared-states") return Response.json(listSharedStates(Object.fromEntries(url.searchParams.entries())));
     const sharedStateRoute = /^\/api\/shared-states\/(\d+)$/.exec(path);

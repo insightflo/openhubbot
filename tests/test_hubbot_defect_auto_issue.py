@@ -759,5 +759,45 @@ class SyncHubDefectsUnitTest(unittest.TestCase):
         self.assertIn("hubbot-defect", text)
 
 
+class GuideIssueManagerEndpointTest(BrokerProcessTestCase):
+    def test_guide_issue_manager_endpoint_serves_playbook_with_etag_and_json(self) -> None:
+        req = urllib.request.Request(
+            f"{self.base}/guide/issue-manager",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        with urllib.request.urlopen(req, timeout=5.0) as resp:
+            self.assertEqual(resp.status, 200)
+            etag = resp.headers.get("ETag", "")
+            sha = resp.headers.get("X-Playbook-Sha256", "")
+            version = resp.headers.get("X-Hub-Version", "")
+            body = resp.read().decode("utf-8")
+        self.assertTrue(etag.startswith('"sha256-'), etag)
+        self.assertEqual(len(sha), 64, sha)
+        self.assertTrue(version, "X-Hub-Version header required")
+        self.assertIn("OpenHubBot Issue Manager Playbook", body)
+
+        # Conditional GET returns 304 Not Modified when ETag matches.
+        req_304 = urllib.request.Request(
+            f"{self.base}/guide/issue-manager",
+            headers={"Authorization": f"Bearer {TOKEN}", "If-None-Match": etag},
+        )
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(req_304, timeout=5.0)
+        self.assertEqual(ctx.exception.code, 304)
+
+        # ?format=json returns structured metadata + markdown.
+        req_json = urllib.request.Request(
+            f"{self.base}/api/guide/issue-manager?format=json",
+            headers={"Authorization": f"Bearer {TOKEN}"},
+        )
+        with urllib.request.urlopen(req_json, timeout=5.0) as resp:
+            self.assertEqual(resp.status, 200)
+            payload = json.loads(resp.read().decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["sha256"], sha)
+        self.assertEqual(payload["version"], version)
+        self.assertIn("OpenHubBot Issue Manager Playbook", payload["markdown"])
+
+
 if __name__ == "__main__":
     unittest.main()

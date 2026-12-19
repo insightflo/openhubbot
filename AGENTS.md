@@ -26,3 +26,4 @@
 
 - **모든 결함의 자동 이슈화**: CI/런타임 오류뿐 아니라 **대표님이 대화로 제보하는 기능·UX 결함**(스크롤 불가, SVG 미표시, 봇 이름 변경 미대응 등)과 **특히 허브봇이 일을 제대로 못하는 결함**(대상 미해결, 사실 확인 누락, 원장↔일정 불일치, `[구조 수정 요청]` 에스컬레이션)이 발생하면 `scripts/github_auto_issue.py runtime-error --repo insightflo/openhubbot --source <hubbot-defect|mobile|web|broker> --summary "..." --detail "..."`로 시크릿 마스킹·핑거프린트 중복제거 GitHub 이슈를 먼저 등록한다.
 - **자동 트리아지 및 회귀 잠금**: 등록된 이슈는 `.github/workflows/issue-auto-triage.yml` (`scripts/github_issue_triage.py`)가 영역 라벨·재현 커맨드·체크리스트를 자동 부착하며, 에이전트는 `scripts/github_issue_triage.py queue` / `claim`으로 픽업해 수정 커밋에 `Fixes #<이슈번호>`와 회귀 테스트(허브봇 결함은 Rust unit test 또는 `hubbot_rsi_suite`)를 반드시 포함한다.
+- **이슈 담당자 지식팩 동기화**: 아키텍처·API·품질 게이트 변경 시 `docs/issue-manager-playbook.md`를 함께 갱신하고 A1 `/opt/claude-peers/docs/issue-manager-playbook.md`에 동기화해 `GET /guide/issue-manager` (`ETag`/`X-Playbook-Sha256`)가 항상 최신본을 제공하도록 유지한다.
