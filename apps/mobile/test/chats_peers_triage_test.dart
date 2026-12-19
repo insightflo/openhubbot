@@ -25,12 +25,7 @@ Future<HubController> _createTriageController({
       return http.Response(
         jsonEncode({
           'peers': [
-            {
-              'id': 'me1',
-              'alias': 'CEO',
-              'role': 'human',
-              'status': 'online',
-            },
+            {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
             {
               'id': 'host1',
               'alias': 'MacStudio',
@@ -139,8 +134,17 @@ Future<HubController> _createTriageController({
               'delivered': true,
             },
           ],
-          'tasks': [],
-          'task_counts': {},
+          'tasks': [
+            {
+              'id': 77,
+              'title': 'Fix CI Pipeline',
+              'status': 'review',
+              'priority': 'high',
+              'assignees': ['bot_waiting'],
+              'room_id': 'task:77',
+            },
+          ],
+          'task_counts': {'review': 1},
           'approvals': [
             {
               'id': 42,
@@ -182,7 +186,11 @@ Future<HubController> _createTriageController({
         headers: {'content-type': 'application/json'},
       );
     }
-    return http.Response('{}', 200, headers: {'content-type': 'application/json'});
+    return http.Response(
+      '{}',
+      200,
+      headers: {'content-type': 'application/json'},
+    );
   });
 
   final controller = HubController(
@@ -207,7 +215,7 @@ void main() {
 
   group('Issue #10 — ChatsTab triage, search & filter chips', () {
     testWidgets(
-      'Needs-You section sorts Pending Approval > Waiting/Unanswered > Unread above quiet rooms',
+      'Needs-You rows sort Pending Approval > Review Task > Waiting/Unanswered > Unread above quiet rooms',
       (tester) async {
         final controller = await _createTriageController();
         addTearDown(controller.dispose);
@@ -221,29 +229,64 @@ void main() {
         await tester.pump();
         await tester.pump(const Duration(milliseconds: 50));
 
-        expect(find.byKey(const ValueKey('chats-needs-you-header')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chats-needs-you-header')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chats-quick-approval-card')),
+          findsNothing,
+          reason:
+              'the bulky top quick-attention card is replaced by row badges',
+        );
+
+        final approvalRow = find.byKey(
+          const ValueKey('chat-room-row-direct:bot_approval'),
+        );
+        final reviewRow = find.byKey(const ValueKey('task-topic-row-task:77'));
+        final waitingRow = find.byKey(
+          const ValueKey('chat-room-row-direct:bot_waiting'),
+        );
+        final unreadRow = find.byKey(
+          const ValueKey('chat-room-row-direct:bot_unread'),
+        );
+
+        for (final row in [approvalRow, reviewRow, waitingRow]) {
+          expect(row, findsOneWidget);
+        }
+        for (final roomId in const [
+          'direct:bot_approval',
+          'task:77',
+          'direct:bot_waiting',
+        ]) {
+          expect(
+            find.byKey(ValueKey('chat-needs-you-badge-$roomId')),
+            findsOneWidget,
+            reason: '$roomId should carry its own 확인 필요 pill',
+          );
+        }
 
         // Verify deterministic vertical ordering below pinned 'all'/'history':
-        // DeployBot (approval) < ReviewBot/AnalystBot < ArchiveBot (quiet with msg id 900)
-        final approvalY = tester
-            .getTopLeft(find.byKey(const ValueKey('chat-room-row-direct:bot_approval')))
-            .dy;
-        final waitingY = tester
-            .getTopLeft(find.byKey(const ValueKey('chat-room-row-direct:bot_waiting')))
-            .dy;
-        final unreadY = tester
-            .getTopLeft(find.byKey(const ValueKey('chat-room-row-direct:bot_unread')))
-            .dy;
+        // approval -> review -> waiting -> unread, all above ArchiveBot (quiet
+        // even though it has the newest message id 900).
+        final approvalY = tester.getTopLeft(approvalRow).dy;
+        final reviewY = tester.getTopLeft(reviewRow).dy;
+        final waitingY = tester.getTopLeft(waitingRow).dy;
+        final unreadY = tester.getTopLeft(unreadRow).dy;
 
-        expect(approvalY, lessThan(waitingY));
-        expect(approvalY, lessThan(unreadY));
+        expect(approvalY, lessThan(reviewY));
+        expect(reviewY, lessThan(waitingY));
+        expect(waitingY, lessThan(unreadY));
 
         // Scroll to confirm ArchiveBot (quiet room) is positioned strictly below Needs-You rooms.
         final listView = find.byType(ListView).last;
         await tester.scrollUntilVisible(
           find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')),
           120,
-          scrollable: find.descendant(of: listView, matching: find.byType(Scrollable)),
+          scrollable: find.descendant(
+            of: listView,
+            matching: find.byType(Scrollable),
+          ),
         );
         expect(
           find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')),
@@ -253,7 +296,7 @@ void main() {
     );
 
     testWidgets(
-      'Needs You and Unread headers separate approval, waiting, unread, and quiet rows in order',
+      'Needs You and Unread headers separate approval, review, waiting, unread, and quiet rows in order',
       (tester) async {
         tester.view.physicalSize = const Size(420, 1200);
         tester.view.devicePixelRatio = 1.0;
@@ -285,6 +328,9 @@ void main() {
               find.byKey(const ValueKey('chat-room-row-direct:bot_approval')),
             )
             .dy;
+        final reviewY = tester
+            .getTopLeft(find.byKey(const ValueKey('task-topic-row-task:77')))
+            .dy;
         final waitingY = tester
             .getTopLeft(
               find.byKey(const ValueKey('chat-room-row-direct:bot_waiting')),
@@ -302,7 +348,8 @@ void main() {
             )
             .dy;
 
-        expect(approvalY, lessThan(waitingY));
+        expect(approvalY, lessThan(reviewY));
+        expect(reviewY, lessThan(waitingY));
         expect(waitingY, lessThan(unreadHeaderY));
         expect(unreadHeaderY, lessThan(unreadY));
         expect(unreadY, lessThan(quietY));
@@ -332,7 +379,10 @@ void main() {
         final rowFinder = find.byKey(
           const ValueKey('chat-room-row-direct:bot_unread'),
         );
-        expect(find.byKey(const ValueKey('chats-pinned-header')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chats-pinned-header')),
+          findsOneWidget,
+        );
         expect(rowFinder, findsOneWidget);
         expect(
           find.byKey(const ValueKey('chat-pinned-badge-direct:bot_unread')),
@@ -383,9 +433,9 @@ void main() {
               key: ValueKey(theme.brightness),
               theme: theme,
               builder: (context, child) => MediaQuery(
-                data: MediaQuery.of(context).copyWith(
-                  textScaler: const TextScaler.linear(1.3),
-                ),
+                data: MediaQuery.of(
+                  context,
+                ).copyWith(textScaler: const TextScaler.linear(1.3)),
                 child: child!,
               ),
               home: ChatsTab(controller: controller),
@@ -397,6 +447,9 @@ void main() {
 
           final approvalRow = find.byKey(
             const ValueKey('chat-room-row-direct:bot_approval'),
+          );
+          final reviewRow = find.byKey(
+            const ValueKey('task-topic-row-task:77'),
           );
           final waitingRow = find.byKey(
             const ValueKey('chat-room-row-direct:bot_waiting'),
@@ -412,19 +465,19 @@ void main() {
           );
           await tester.pump();
           expect(approvalRow, findsOneWidget);
+          expect(reviewRow, findsOneWidget);
           expect(waitingRow, findsOneWidget);
           expect(tester.getSize(approvalRow).height, greaterThanOrEqualTo(48));
+          expect(tester.getSize(reviewRow).height, greaterThanOrEqualTo(48));
           expect(tester.getSize(waitingRow).height, greaterThanOrEqualTo(48));
 
           final approvalInk = tester.widget<Ink>(
-            find
-                .descendant(of: approvalRow, matching: find.byType(Ink))
-                .first,
+            find.descendant(of: approvalRow, matching: find.byType(Ink)).first,
           );
           expect(approvalInk.decoration, isNull);
 
           final approvalRect = tester.getRect(approvalRow);
-          final waitingRect = tester.getRect(waitingRow);
+          final reviewRect = tester.getRect(reviewRow);
           var hasIndentedHairlineBetweenRows = false;
           for (final element in find.byType(Divider).evaluate()) {
             final divider = element.widget as Divider;
@@ -440,7 +493,7 @@ void main() {
             }
             final rect = render.localToGlobal(Offset.zero) & render.size;
             if ((rect.top - approvalRect.bottom).abs() <= 1.0 &&
-                (waitingRect.top - rect.bottom).abs() <= 1.0) {
+                (reviewRect.top - rect.bottom).abs() <= 1.0) {
               hasIndentedHairlineBetweenRows = true;
               break;
             }
@@ -471,20 +524,38 @@ void main() {
         // Filter chip: Groups
         await tester.tap(find.byKey(const ValueKey('chats-filter-groups')));
         await tester.pump();
-        expect(find.byKey(const ValueKey('chat-room-row-grp:release')), findsOneWidget);
-        expect(find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('chat-room-row-grp:release')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')),
+          findsNothing,
+        );
 
         // Filter chip: Tasks
         await tester.tap(find.byKey(const ValueKey('chats-filter-tasks')));
         await tester.pump();
-        expect(find.byKey(const ValueKey('task-topic-row-task:77')), findsOneWidget);
-        expect(find.byKey(const ValueKey('chat-room-row-grp:release')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('task-topic-row-task:77')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-room-row-grp:release')),
+          findsNothing,
+        );
 
         // Filter chip: Needs You
         await tester.tap(find.byKey(const ValueKey('chats-filter-needs_you')));
         await tester.pump();
-        expect(find.byKey(const ValueKey('chat-room-row-direct:bot_approval')), findsOneWidget);
-        expect(find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('chat-room-row-direct:bot_approval')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-room-row-direct:bot_quiet')),
+          findsNothing,
+        );
 
         // Filter-only empty state -> Reset filters restores all rooms.
         final emptyTasksController = await _createTriageController(
@@ -515,160 +586,178 @@ void main() {
     );
   });
 
-  group('Issue #10 — PeersTab tappable metric filters & Global Search host match', () {
-    testWidgets(
-      'PeersTab hides duplicate fixed search field, toggles metric filters, and resets filter-only empty state',
-      (tester) async {
-        final controller = await _createTriageController();
-        addTearDown(controller.dispose);
+  group(
+    'Issue #10 — PeersTab tappable metric filters & Global Search host match',
+    () {
+      testWidgets(
+        'PeersTab hides duplicate fixed search field, toggles metric filters, and resets filter-only empty state',
+        (tester) async {
+          final controller = await _createTriageController();
+          addTearDown(controller.dispose);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: buildLightTheme(),
-            home: PeersTab(controller: controller),
-          ),
-        );
-        await tester.pumpAndSettle();
-
-        // Duplicate fixed search field is removed.
-        expect(find.byKey(const Key('peers-search-field')), findsNothing);
-
-        // Tap OFF metric -> only offline ArchiveBot visible
-        await tester.tap(find.byKey(const ValueKey('peers-metric-offline')));
-        await tester.pumpAndSettle();
-        expect(find.text('ArchiveBot'), findsOneWidget);
-        expect(find.text('DeployBot'), findsNothing);
-
-        // Tapping active OFF metric again resets to TOTAL
-        await tester.tap(find.byKey(const ValueKey('peers-metric-offline')));
-        await tester.pumpAndSettle();
-        expect(find.text('DeployBot'), findsOneWidget);
-
-        // Tap QUEUED metric -> only ReviewBot (undelivered_count = 2)
-        await tester.tap(find.byKey(const ValueKey('peers-metric-queued')));
-        await tester.pumpAndSettle();
-        expect(find.text('ReviewBot'), findsOneWidget);
-        expect(find.text('DeployBot'), findsNothing);
-
-        // Tap WORK metric -> ReviewBot (activity=waiting)
-        await tester.tap(find.byKey(const ValueKey('peers-metric-working')));
-        await tester.pumpAndSettle();
-        expect(find.text('ReviewBot'), findsOneWidget);
-        expect(find.text('AnalystBot'), findsNothing);
-
-        // Tap TOTAL metric -> resets
-        await tester.tap(find.byKey(const ValueKey('peers-metric-total')));
-        await tester.pumpAndSettle();
-        expect(find.text('DeployBot'), findsOneWidget);
-
-        // Filter-only empty state on PeersTab (no offline bots -> tap OFF -> Reset filters).
-        final noOfflineController = await _createTriageController(
-          includeOfflineBot: false,
-        );
-        addTearDown(noOfflineController.dispose);
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: buildLightTheme(),
-            home: PeersTab(
-              key: const ValueKey('peers-no-offline'),
-              controller: noOfflineController,
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              home: PeersTab(controller: controller),
             ),
-          ),
-        );
-        await tester.pumpAndSettle();
+          );
+          await tester.pumpAndSettle();
 
-        await tester.tap(find.byKey(const ValueKey('peers-metric-offline')));
-        await tester.pumpAndSettle();
-        expect(find.byKey(const ValueKey('peers-reset-filters-btn')), findsOneWidget);
-        await tester.tap(find.byKey(const ValueKey('peers-reset-filters-btn')));
-        await tester.pumpAndSettle();
-        expect(find.text('ReviewBot'), findsOneWidget);
-      },
-    );
+          // Duplicate fixed search field is removed.
+          expect(find.byKey(const Key('peers-search-field')), findsNothing);
 
-    testWidgets(
-      'PeersTab queued metric counts waiting bots instead of queued messages',
-      (tester) async {
-        final controller = await _createTriageController();
-        addTearDown(controller.dispose);
+          // Tap OFF metric -> only offline ArchiveBot visible
+          await tester.tap(find.byKey(const ValueKey('peers-metric-offline')));
+          await tester.pumpAndSettle();
+          expect(find.text('ArchiveBot'), findsOneWidget);
+          expect(find.text('DeployBot'), findsNothing);
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: buildLightTheme(),
-            home: PeersTab(controller: controller),
-          ),
-        );
-        await tester.pumpAndSettle();
+          // Tapping active OFF metric again resets to TOTAL
+          await tester.tap(find.byKey(const ValueKey('peers-metric-offline')));
+          await tester.pumpAndSettle();
+          expect(find.text('DeployBot'), findsOneWidget);
 
-        final queuedMetric = find.byKey(const ValueKey('peers-metric-queued'));
-        expect(
-          find.descendant(of: queuedMetric, matching: find.text('1')),
-          findsOneWidget,
-        );
-        expect(
-          find.descendant(of: queuedMetric, matching: find.text('2')),
-          findsNothing,
-        );
+          // Tap QUEUED metric -> only ReviewBot (undelivered_count = 2)
+          await tester.tap(find.byKey(const ValueKey('peers-metric-queued')));
+          await tester.pumpAndSettle();
+          expect(find.text('ReviewBot'), findsOneWidget);
+          expect(find.text('DeployBot'), findsNothing);
 
-        await tester.tap(queuedMetric);
-        await tester.pumpAndSettle();
+          // Tap WORK metric -> ReviewBot (activity=waiting)
+          await tester.tap(find.byKey(const ValueKey('peers-metric-working')));
+          await tester.pumpAndSettle();
+          expect(find.text('ReviewBot'), findsOneWidget);
+          expect(find.text('AnalystBot'), findsNothing);
 
-        final visiblePeerRowCount = tester
-            .widgetList(
-              find.byWidgetPredicate((widget) {
-                final key = widget.key;
-                return key is ValueKey<String> &&
-                    key.value.startsWith('peer-card-') &&
-                    !key.value.startsWith('peer-card-avatar-');
-              }),
-            )
-            .length;
-        expect(visiblePeerRowCount, 1);
-        expect(
-          find.descendant(
-            of: queuedMetric,
-            matching: find.text('$visiblePeerRowCount'),
-          ),
-          findsOneWidget,
-        );
-        expect(find.text('ReviewBot'), findsOneWidget);
-        expect(find.text('DeployBot'), findsNothing);
-      },
-    );
+          // Tap TOTAL metric -> resets
+          await tester.tap(find.byKey(const ValueKey('peers-metric-total')));
+          await tester.pumpAndSettle();
+          expect(find.text('DeployBot'), findsOneWidget);
 
-    testWidgets(
-      'HomeShell Global Search matches bots by host label and hostId',
-      (tester) async {
-        final controller = await _createTriageController();
-        addTearDown(controller.dispose);
+          // Filter-only empty state on PeersTab (no offline bots -> tap OFF -> Reset filters).
+          final noOfflineController = await _createTriageController(
+            includeOfflineBot: false,
+          );
+          addTearDown(noOfflineController.dispose);
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              home: PeersTab(
+                key: const ValueKey('peers-no-offline'),
+                controller: noOfflineController,
+              ),
+            ),
+          );
+          await tester.pumpAndSettle();
 
-        await tester.pumpWidget(
-          MaterialApp(
-            theme: buildLightTheme(),
-            home: HomeShell(controller: controller),
-          ),
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 250));
+          await tester.tap(find.byKey(const ValueKey('peers-metric-offline')));
+          await tester.pumpAndSettle();
+          expect(
+            find.byKey(const ValueKey('peers-reset-filters-btn')),
+            findsOneWidget,
+          );
+          await tester.tap(
+            find.byKey(const ValueKey('peers-reset-filters-btn')),
+          );
+          await tester.pumpAndSettle();
+          expect(find.text('ReviewBot'), findsOneWidget);
+        },
+      );
 
-        await tester.tap(find.byKey(const Key('home-global-search-btn')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 350));
-        expect(find.byKey(const Key('global-search-sheet')), findsOneWidget);
+      testWidgets(
+        'PeersTab queued metric counts waiting bots instead of queued messages',
+        (tester) async {
+          final controller = await _createTriageController();
+          addTearDown(controller.dispose);
 
-        await tester.enterText(
-          find.byKey(const Key('global-search-input')),
-          'MacStudio',
-        );
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
-        await tester.tap(find.byKey(const ValueKey('global-search-filter-bots')));
-        await tester.pump();
-        await tester.pump(const Duration(milliseconds: 100));
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              home: PeersTab(controller: controller),
+            ),
+          );
+          await tester.pumpAndSettle();
 
-        expect(find.byKey(const ValueKey('global-search-bot-bot_approval')), findsOneWidget);
-        expect(find.byKey(const ValueKey('global-search-bot-bot_waiting')), findsNothing);
-      },
-    );
-  });
+          final queuedMetric = find.byKey(
+            const ValueKey('peers-metric-queued'),
+          );
+          expect(
+            find.descendant(of: queuedMetric, matching: find.text('1')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: queuedMetric, matching: find.text('2')),
+            findsNothing,
+          );
+
+          await tester.tap(queuedMetric);
+          await tester.pumpAndSettle();
+
+          final visiblePeerRowCount = tester
+              .widgetList(
+                find.byWidgetPredicate((widget) {
+                  final key = widget.key;
+                  return key is ValueKey<String> &&
+                      key.value.startsWith('peer-card-') &&
+                      !key.value.startsWith('peer-card-avatar-');
+                }),
+              )
+              .length;
+          expect(visiblePeerRowCount, 1);
+          expect(
+            find.descendant(
+              of: queuedMetric,
+              matching: find.text('$visiblePeerRowCount'),
+            ),
+            findsOneWidget,
+          );
+          expect(find.text('ReviewBot'), findsOneWidget);
+          expect(find.text('DeployBot'), findsNothing);
+        },
+      );
+
+      testWidgets(
+        'HomeShell Global Search matches bots by host label and hostId',
+        (tester) async {
+          final controller = await _createTriageController();
+          addTearDown(controller.dispose);
+
+          await tester.pumpWidget(
+            MaterialApp(
+              theme: buildLightTheme(),
+              home: HomeShell(controller: controller),
+            ),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 250));
+
+          await tester.tap(find.byKey(const Key('home-global-search-btn')));
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 350));
+          expect(find.byKey(const Key('global-search-sheet')), findsOneWidget);
+
+          await tester.enterText(
+            find.byKey(const Key('global-search-input')),
+            'MacStudio',
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+          await tester.tap(
+            find.byKey(const ValueKey('global-search-filter-bots')),
+          );
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 100));
+
+          expect(
+            find.byKey(const ValueKey('global-search-bot-bot_approval')),
+            findsOneWidget,
+          );
+          expect(
+            find.byKey(const ValueKey('global-search-bot-bot_waiting')),
+            findsNothing,
+          );
+        },
+      );
+    },
+  );
 }

@@ -468,6 +468,14 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('확인 대기'), findsOneWidget);
+      expect(
+        find.byKey(const ValueKey('chat-needs-you-badge-task:5')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: _taskRow(5), matching: find.text('확인 필요')),
+        findsOneWidget,
+      );
 
       // Turn auto-hide ON from the manage sheet, then close it.
       await _openManageSheet(tester);

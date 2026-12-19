@@ -31,24 +31,35 @@ double _contrastRatio(Color fg, Color bg) {
   return (lighter + 0.05) / (darker + 0.05);
 }
 
-Map<String, dynamic> _hubbotPayload() => <String, dynamic>{
-  'id': 'hubbot',
-  'name': 'hubbot',
-  'display_name': '허브봇',
-  'kind': 'hubbot',
-  'is_builtin': true,
-  'status': 'online',
-  'online': true,
-  'room_id': 'direct:hubbot',
-  'activity': 'idle',
-  'summary': '내 봇·업무·설정을 안내하는 기본 내장 AI',
-  'mode': 'autonomous',
-  'configured': true,
-  'avatar_id': 'spark',
-  'avatar_color': 'teal',
-};
+Map<String, dynamic> _hubbotPayload({int needsYouCount = 0}) =>
+    <String, dynamic>{
+      'id': 'hubbot',
+      'name': 'hubbot',
+      'display_name': '허브봇',
+      'kind': 'hubbot',
+      'is_builtin': true,
+      'status': 'online',
+      'online': true,
+      'room_id': 'direct:hubbot',
+      'activity': 'idle',
+      'summary': '내 봇·업무·설정을 안내하는 기본 내장 AI',
+      'mode': 'autonomous',
+      'configured': true,
+      'avatar_id': 'spark',
+      'avatar_color': 'teal',
+      'needs_you_count': needsYouCount,
+    };
 
 class _FakeHub {
+  _FakeHub({
+    this.includeHubBotPeer = false,
+    this.hubbotUnread = false,
+    this.hubbotNeedsYouCount = 0,
+  });
+
+  final bool includeHubBotPeer;
+  final bool hubbotUnread;
+  final int hubbotNeedsYouCount;
   final List<StreamController<List<int>>> _sse = [];
 
   http.StreamedResponse _json(Object data, [int status = 200]) {
@@ -76,6 +87,14 @@ class _FakeHub {
         return _json({
           'peers': [
             {'id': 'me1', 'alias': 'CEO', 'role': 'human', 'status': 'online'},
+            if (includeHubBotPeer)
+              {
+                'id': 'hubbot',
+                'alias': '허브봇',
+                'kind': 'hubbot',
+                'role': 'assistant',
+                'status': 'online',
+              },
           ],
           'recent_messages': [
             {
@@ -86,13 +105,13 @@ class _FakeHub {
               'room_id': 'direct:hubbot',
               'text': '무엇을 도와드릴까요?',
               'sent_at': '2026-12-08T01:00:00Z',
-              'delivered': 1,
+              'delivered': hubbotUnread ? 0 : 1,
             },
           ],
           'rooms': const [],
           'tasks': const [],
           'task_counts': const {},
-          'hubbot': _hubbotPayload(),
+          'hubbot': _hubbotPayload(needsYouCount: hubbotNeedsYouCount),
         });
       }
       if (p == '/api/messages' && req.method == 'GET') {
@@ -354,8 +373,11 @@ void main() {
   });
 
   group('Mobile Visual Reskin — HubBot featured card', () {
-    Future<HubController> setup(WidgetTester tester) async {
-      final fake = _FakeHub();
+    Future<HubController> setup(
+      WidgetTester tester, {
+      _FakeHub? fakeOverride,
+    }) async {
+      final fake = fakeOverride ?? _FakeHub();
       final controller = await _createController(fake);
       addTearDown(() async {
         controller.dispose();
@@ -363,6 +385,50 @@ void main() {
       });
       return controller;
     }
+
+    testWidgets(
+      'pinned HubBot card dedupes the direct row and carries unread/needs-you badges',
+      (tester) async {
+        final controller = await setup(
+          tester,
+          fakeOverride: _FakeHub(
+            includeHubBotPeer: true,
+            hubbotUnread: true,
+            hubbotNeedsYouCount: 2,
+          ),
+        );
+        await tester.pumpWidget(
+          MaterialApp(
+            theme: buildLightTheme(),
+            home: ChatsTab(controller: controller),
+          ),
+        );
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 120));
+
+        expect(find.byKey(const ValueKey('chats-hubbot-card')), findsOneWidget);
+        expect(
+          find.byKey(const ValueKey('chat-room-row-direct:hubbot')),
+          findsNothing,
+          reason: 'HubBot should appear once as the pinned featured card',
+        );
+        expect(
+          find.byKey(const ValueKey('chats-hubbot-unread-badge')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chats-hubbot-needs-you-pill')),
+          findsOneWidget,
+        );
+        expect(find.text('전체 (3)'), findsOneWidget);
+
+        await tester.tap(find.byKey(const ValueKey('chats-hubbot-card')));
+        await tester.pumpAndSettle();
+        final room = find.byType(ChatRoomScreen);
+        expect(room, findsOneWidget);
+        expect(tester.widget<ChatRoomScreen>(room).roomId, 'direct:hubbot');
+      },
+    );
 
     testWidgets('light HubBot row is a rounded featured card', (tester) async {
       final controller = await setup(tester);

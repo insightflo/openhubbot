@@ -191,9 +191,9 @@ void main() {
     );
   });
 
-  group('Hybrid bot-first — compact 확인 필요 quick approval card', () {
+  group('Hybrid bot-first — KakaoTalk-style per-room 확인 필요 badges', () {
     testWidgets(
-      'shows when approvals/review items are pending and opens the approval room directly',
+      'removes the bulky quick card and badges the mapped approval/review room',
       (tester) async {
         final controller = await _demoController(korean: true);
         _setViewport(tester);
@@ -204,29 +204,47 @@ void main() {
           );
           await tester.pumpAndSettle();
 
-          final card = find.byKey(const ValueKey('chats-quick-approval-card'));
-          expect(card, findsOneWidget);
-          final cardSize = tester.getSize(card);
-          expect(cardSize.height, greaterThanOrEqualTo(48));
-          expect(cardSize.width, greaterThanOrEqualTo(48));
-
-          // The 1-tap quick action button is a >=48dp target.
-          final actionBtn = find.byKey(
-            const ValueKey('chats-quick-approval-action-btn'),
+          expect(
+            find.byKey(const ValueKey('chats-quick-approval-card')),
+            findsNothing,
+            reason: 'the top yellow quick-attention card should be removed',
           );
-          expect(actionBtn, findsOneWidget);
-          final btnSize = tester.getSize(actionBtn);
-          expect(btnSize.width, greaterThanOrEqualTo(48));
-          expect(btnSize.height, greaterThanOrEqualTo(48));
-          trap.expectClean('chats quick approval card initial');
+          expect(
+            find.byKey(const ValueKey('chats-quick-approval-action-btn')),
+            findsNothing,
+          );
 
-          // Quick action deep-links into the first pending approval's room.
-          await tester.tap(actionBtn);
+          final launchRow = find.byKey(
+            const ValueKey('chat-room-row-grp:launch'),
+          );
+          final scoutRow = find.byKey(
+            const ValueKey('chat-room-row-direct:scout'),
+          );
+          expect(launchRow, findsOneWidget);
+          expect(scoutRow, findsOneWidget);
+          expect(
+            find.byKey(const ValueKey('chat-needs-you-badge-grp:launch')),
+            findsOneWidget,
+          );
+          expect(
+            find.descendant(of: launchRow, matching: find.text('확인 필요')),
+            findsOneWidget,
+          );
+
+          // The demo approval's source room and review task both map to
+          // grp:launch, so that room outranks direct:scout's unread-only row.
+          expect(
+            tester.getTopLeft(launchRow).dy,
+            lessThan(tester.getTopLeft(scoutRow).dy),
+          );
+          trap.expectClean('chats per-room attention badges initial');
+
+          await tester.tap(launchRow);
           await tester.pumpAndSettle();
           final room = find.byType(ChatRoomScreen);
           expect(room, findsOneWidget);
           expect(tester.widget<ChatRoomScreen>(room).roomId, 'grp:launch');
-          trap.expectClean('chats quick approval card tap-through');
+          trap.expectClean('chats per-room attention badge tap-through');
           expect(tester.takeException(), isNull);
         } finally {
           trap.restore();
@@ -295,6 +313,10 @@ void main() {
             );
             expect(
               find.byKey(const ValueKey('chats-quick-approval-card')),
+              findsNothing,
+            );
+            expect(
+              find.byKey(const ValueKey('chat-needs-you-badge-grp:launch')),
               findsOneWidget,
             );
             trap.expectClean(
