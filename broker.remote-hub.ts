@@ -19694,7 +19694,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "GET" && (path === "/bundle/manifest" || /^\/bundle\/[^/]+$/.test(path))) ||
     ((method === "GET" || method === "POST") && path === "/approvals") ||
     (method === "GET" && path === "/inbox") ||
-    (method === "GET" && (path === "/guide" || path === "/guide/issue-manager")) ||
+    (method === "GET" && path === "/guide") ||
     ((method === "GET" || method === "POST") && path === "/shared-states") ||
     ((method === "PATCH" || method === "DELETE") && /^\/shared-states\/\d+$/.test(path)) ||
     (method === "POST" && /^\/approvals\/\d+\/cancel$/.test(path)) ||
@@ -19758,8 +19758,8 @@ async function route(req: Request, url: URL): Promise<Response> {
   if (clientDirectAlias) {
     if (path === "/bundle/manifest" || path.startsWith("/bundle/")) {
       path = `/api/bundle/${path.slice("/bundle/".length)}`;
-    } else if (path === "/guide" || path === "/guide/issue-manager") {
-      path = `/api${path}`;
+    } else if (path === "/guide") {
+      path = "/api/guide";
     } else if (path === "/shared-states" || path.startsWith("/shared-states/")) {
       path = `/api${path}`;
     } else if (path === "/inbox") {
@@ -19876,14 +19876,23 @@ async function route(req: Request, url: URL): Promise<Response> {
       return Response.json(guide, { headers: { "Cache-Control": "no-store" } });
     }
     if (method === "GET" && path === "/api/guide/issue-manager") {
-      const playbookPath = join(import.meta.dir, "docs", "issue-manager-playbook.md");
+      // Operator-private playbook: env override first, then the default private
+      // path on the hub host. Never read from the public repo checkout.
+      const configuredPlaybookPath = (process.env.CLAUDE_PEERS_ISSUE_MANAGER_PLAYBOOK_PATH ?? "").trim();
+      const playbookPath = configuredPlaybookPath || "/var/lib/claude-peers/private/issue-manager-playbook.md";
       if (!existsSync(playbookPath)) {
         return Response.json({ ok: false, error: "playbook_not_found" }, { status: 404 });
       }
-      const markdown = readFileSync(playbookPath, "utf-8");
+      let markdown: string;
+      let stat: { mtime: Date };
+      try {
+        markdown = readFileSync(playbookPath, "utf-8");
+        stat = statSync(playbookPath);
+      } catch {
+        return Response.json({ ok: false, error: "playbook_not_found" }, { status: 404 });
+      }
       const sha256 = createHash("sha256").update(markdown).digest("hex");
       const etag = `"sha256-${sha256}"`;
-      const stat = statSync(playbookPath);
       const updatedAt = stat.mtime.toISOString();
       const baseHeaders: Record<string, string> = {
         "ETag": etag,
