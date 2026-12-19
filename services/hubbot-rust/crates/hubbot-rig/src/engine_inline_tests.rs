@@ -985,7 +985,7 @@ async fn slow_voice_turn_soft_detaches_without_aborting_and_posts_sanitized_answ
 }
 
 #[tokio::test]
-async fn soft_detach_suppresses_text_guidance_after_natural_progress_post() {
+async fn soft_detached_text_turn_returns_empty_text_and_posts_llm_progress_and_final_answer() {
     let progress_text = "헌터의 회신을 기다리는 동안 다른 근거를 확인하고 있어요.";
     let llm = SequencedSystemOneServer::start(
         Duration::from_millis(600),
@@ -1019,7 +1019,7 @@ async fn soft_detach_suppresses_text_guidance_after_natural_progress_post() {
     assert!(response.job_id.is_some());
     assert!(
         response.text.is_empty(),
-        "natural progress must suppress the duplicate canned detach banner: {:?}",
+        "text soft-detach is fully LLM-native: no canned detach banner, the detached turn posts the real progress itself: {:?}",
         response.text
     );
     let job_id = response.job_id.expect("detached job id");
@@ -1059,11 +1059,12 @@ async fn soft_detach_suppresses_text_guidance_after_natural_progress_post() {
 }
 
 #[tokio::test]
-async fn multi_round_tool_loop_posts_automatic_progress_without_llm_progress() {
+async fn multi_round_tool_loop_without_llm_text_stays_silent() {
     // Three distinct read-only tool rounds, then a final text answer. The
-    // LLM never calls notify_user_progress, so the runtime itself must
-    // summarize progress once (after the second tool round) instead of
-    // leaving the user silent until the final answer.
+    // LLM never writes assistant text alongside its tool calls, so nothing
+    // is posted mid-turn: the runtime must never invent its own progress
+    // template (100% LLM-native), and the final answer rides the turn
+    // response itself.
     let llm = SequencedSystemOneServer::start(
         Duration::ZERO,
         vec![
@@ -1105,33 +1106,16 @@ async fn multi_round_tool_loop_posts_automatic_progress_without_llm_progress() {
         .collect::<Vec<_>>();
     assert_eq!(
         posts.len(),
-        1,
-        "exactly one automatic runtime progress update for a multi-round loop: {posts:?}"
+        0,
+        "a silent multi-round loop must stay silent: no runtime-authored progress templates: {posts:?}"
     );
-    let posted = &posts[0];
-    assert!(
-        posted.body.contains("여러 단계로 이어져") && posted.body.contains("알려드릴게"),
-        "automatic progress must be the natural Korean runtime summary: {}",
-        posted.body
-    );
-    assert!(
-        posted.body.contains("2단계") && posted.body.contains("조회"),
-        "automatic progress must summarize how many rounds ran: {}",
-        posted.body
-    );
-    for internal_jargon in ["list_tasks", "list_memories", "notify_user_progress"] {
-        assert!(
-            !posted.body.contains(internal_jargon),
-            "automatic progress must never leak internal tool jargon: {}",
-            posted.body
-        );
-    }
 }
 
 #[tokio::test]
-async fn automatic_progress_is_suppressed_when_llm_calls_notify_user_progress() {
-    // The LLM shares progress naturally in round 1, so the runtime must not
-    // duplicate it with its own canned line during the following rounds.
+async fn llm_notify_user_progress_is_the_only_progress_post() {
+    // The LLM shares progress naturally in round 1 via notify_user_progress;
+    // that line must be the only progress post — the engine never appends
+    // its own template on top of it.
     let progress_text = "지금 작업 목록을 확인하고 있어요.";
     let llm = SequencedSystemOneServer::start(
         Duration::ZERO,
@@ -1188,14 +1172,19 @@ async fn automatic_progress_is_suppressed_when_llm_calls_notify_user_progress() 
 }
 
 #[tokio::test]
-async fn background_multi_round_job_posts_automatic_progress_before_completion() {
-    // A long multi-round background job must not be silent between its
-    // start and its completion report: the runtime summarizes progress once
-    // the tool loop crosses the second round.
+async fn background_multi_round_job_posts_llm_intermediate_text_before_completion() {
+    // A background job whose model writes its own sentence alongside the
+    // first tool call must share that exact LLM-authored text with the job
+    // room immediately — before the tools run — and then still post its
+    // completion report. No runtime-authored template is involved.
+    let intermediate_text = "먼저 등록된 루틴 조건부터 확인하고 있어요.";
     let llm = SequencedSystemOneServer::start(
         Duration::ZERO,
         vec![
-            openai_response_tool(&[progressive_read_only_tool_call(0)]),
+            openai_response_tool_with_text(
+                intermediate_text,
+                &[progressive_read_only_tool_call(0)],
+            ),
             openai_response_tool(&[progressive_read_only_tool_call(1)]),
             openai_response_tool(&[progressive_read_only_tool_call(2)]),
             openai_response_text("백그라운드 다단계 결과입니다."),
@@ -1268,32 +1257,28 @@ async fn background_multi_round_job_posts_automatic_progress_before_completion()
         .collect::<Vec<_>>();
     assert!(
         posts.len() >= 2,
-        "expected one automatic progress post plus the completion report: {posts:?}"
+        "expected the LLM intermediate post plus the completion report: {posts:?}"
     );
-    assert!(
-        posts
-            .iter()
-            .any(|request| request.body.contains("여러 단계로 이어져")),
-        "the background loop must share automatic runtime progress: {posts:?}"
-    );
-    let progress_posts = posts
+    let intermediate_position = posts
         .iter()
-        .filter(|request| request.body.contains("여러 단계로 이어져"))
-        .count();
-    assert_eq!(
-        progress_posts, 1,
-        "automatic progress is cadence-bounded, never spam: {posts:?}"
+        .position(|request| request.body.contains(intermediate_text))
+        .expect("the LLM's own intermediate sentence must reach the job room");
+    let completion_position = posts
+        .iter()
+        .position(|request| request.body.contains("백그라운드 다단계 결과입니다."))
+        .expect("the job completion report must still be posted");
+    assert!(
+        intermediate_position < completion_position,
+        "the LLM's intermediate sentence must be posted before the completion report: {posts:?}"
     );
     assert!(
-        posts
-            .iter()
-            .any(|request| request.body.contains("백그라운드 다단계 결과입니다.")),
-        "the job completion report must still be posted: {posts:?}"
+        posts.iter().all(|request| !request.body.contains("여러 단계로 이어져")),
+        "no runtime-authored progress template may ever be posted: {posts:?}"
     );
 }
 
 #[tokio::test]
-async fn text_soft_detach_without_natural_progress_returns_interim_guidance() {
+async fn text_soft_detach_without_llm_progress_returns_empty_text() {
     let llm = DelayedSystemOneServer::start(
         Duration::from_millis(450),
         openai_response_text("늦게 도착한 최종 결과입니다."),
@@ -1321,24 +1306,13 @@ async fn text_soft_detach_without_natural_progress_returns_interim_guidance() {
     assert!(response.ok, "unexpected response: {response:?}");
     assert!(response.detached);
     assert!(response.job_id.is_some());
-    // A text soft-detach must never be silent: without a natural LLM
-    // progress post the broker gets a concise natural Korean interim
-    // acknowledgement it can show immediately.
+    // 100% LLM-native: a text soft-detach without an LLM-authored progress
+    // post returns empty text — never a canned/hardcoded acknowledgement
+    // string. The detached turn keeps running and the room only ever sees
+    // the model's own real intermediate/final text.
     assert!(
-        !response.text.is_empty(),
-        "text soft-detach must return interim Korean guidance, not silence: {:?}",
-        response.text
-    );
-    assert!(
-        response.text.contains("확인했어요")
-            && response.text.contains("백그라운드")
-            && response.text.contains("알려드릴게요"),
-        "interim guidance must be the natural Korean detach acknowledgement: {}",
-        response.text
-    );
-    assert!(
-        !response.text.contains("작업 세션(#") && !response.text.contains("#{"),
-        "interim guidance must not leak robotic job-id plumbing: {}",
+        response.text.is_empty(),
+        "text soft-detach must return empty text, never a canned boilerplate string: {:?}",
         response.text
     );
 
@@ -1367,7 +1341,7 @@ async fn text_soft_detach_without_natural_progress_returns_interim_guidance() {
     assert_eq!(
         posts.len(),
         1,
-        "the interim guidance rides the turn response, so only the real completion answer is engine-posted: {posts:?}"
+        "only the real completion answer is engine-posted: {posts:?}"
     );
     assert!(
         posts
@@ -1375,31 +1349,217 @@ async fn text_soft_detach_without_natural_progress_returns_interim_guidance() {
             .any(|request| request.body.contains("늦게 도착한 최종 결과입니다.")),
         "the detached turn must still post its final answer: {posts:?}"
     );
+    // No canned detach boilerplate may ever reach the room, in any form.
+    for forbidden in [
+        "확인했어요. 작업이 조금 걸려서",
+        "백그라운드로 이어서 진행",
+        "확인·처리할 항목이 많아 별도 작업 세션",
+        "여러 단계로 이어져",
+    ] {
+        assert!(
+            posts.iter().all(|request| !request.body.contains(forbidden)),
+            "canned text template must never be posted ({forbidden}): {posts:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn foreground_tool_round_posts_llm_intermediate_text_to_scope_room() {
+    // The CEO corrects the hub bot mid-flight; the model answers with its
+    // own real sentence alongside its first tool call. That exact LLM text
+    // must land in the turn's scope room immediately — before the tools
+    // run — with no runtime-authored template involved.
+    let intermediate_text =
+        "죄송합니다, 방금 제외하신 3건 루틴 조건 먼저 확인하고 바로 수정하겠습니다.";
+    let llm = SequencedSystemOneServer::start(
+        Duration::ZERO,
+        vec![
+            openai_response_tool_with_text(intermediate_text, &[("list_routines", json!({}))]),
+            openai_response_text("확인한 조건을 반영해 수정을 마쳤습니다."),
+        ],
+    )
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else if request.path.starts_with("/api/hubbot/routines") {
+            (200, json!({"routines": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 930}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let mut request = turn_request(
+        "아까 이거 세 건은 보고하지 말라고 했잖아.",
+        test_config(&llm.base_url),
+    );
+    request.scope_room_id = Some("grp:ops".to_owned());
+    let response = engine.handle_turn(request).await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(!response.detached);
+    assert!(response.text.contains("확인한 조건을 반영해 수정을 마쳤습니다."));
+
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        posts.len(),
+        1,
+        "exactly one intermediate post carrying the LLM's own sentence: {posts:?}"
+    );
+    let posted = &posts[0];
     assert!(
-        posts.iter().all(|request| {
-            !request
-                .body
-                .contains("확인·처리할 항목이 많아 별도 작업 세션")
-        }),
-        "robotic text detach guidance must not be posted: {posts:?}"
+        posted.body.contains(intermediate_text),
+        "the exact LLM-generated intermediate text must be posted immediately: {}",
+        posted.body
+    );
+    assert!(
+        posted.body.contains("grp:ops"),
+        "the intermediate post must target the turn's scope room: {}",
+        posted.body
     );
 }
 
-#[test]
-fn text_soft_detach_guidance_is_concise_natural_korean() {
-    assert!(!TEXT_DETACHED_GUIDANCE.trim().is_empty());
-    assert!(TEXT_DETACHED_GUIDANCE.contains("확인했어요"));
-    assert!(TEXT_DETACHED_GUIDANCE.contains("백그라운드"));
-    // No internal plumbing jargon: job ids, markdown, warnings.
-    for forbidden in ["작업 세션(#", "#{", "⚠", "```", "[선택지]"] {
+#[tokio::test]
+async fn llm_intermediate_text_never_double_posts_with_notify_user_progress() {
+    // The model writes its own progress sentence AND calls
+    // notify_user_progress with the same message in the same round. The
+    // engine posts the sentence immediately and the tool call deduplicates
+    // against it, so the room sees that exact sentence only once.
+    let progress_text = "세 건 제외 조건을 반영해 바로 수정하겠습니다.";
+    let llm = SequencedSystemOneServer::start(
+        Duration::ZERO,
+        vec![
+            openai_response_tool_with_text(
+                progress_text,
+                &[("notify_user_progress", json!({"message": progress_text}))],
+            ),
+            openai_response_text("수정을 마쳤습니다."),
+        ],
+    )
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 931}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = engine
+        .handle_turn(turn_request("세 건 제외하고 수정해줘", test_config(&llm.base_url)))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(!response.detached);
+    assert!(response.text.contains("수정을 마쳤습니다."));
+
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        posts.len(),
+        1,
+        "the same sentence from both channels must be posted exactly once: {posts:?}"
+    );
+    assert!(
+        posts[0].body.contains(progress_text),
+        "the single post must carry the LLM's progress sentence: {}",
+        posts[0].body
+    );
+}
+
+#[tokio::test]
+async fn silent_or_empty_intermediate_text_alongside_tool_calls_posts_nothing() {
+    // [SILENT], whitespace-only, and raw-JSON assistant text alongside tool
+    // calls are internal plumbing: nothing is posted and no canned fallback
+    // ever substitutes for the missing text.
+    for silent_content in ["[SILENT]", "[silent]", "   ", "{\"message\":\"내부 덤프\"}"] {
+        let llm = SequencedSystemOneServer::start(
+            Duration::ZERO,
+            vec![
+                openai_response_tool_with_text(silent_content, &[("list_tasks", json!({}))]),
+                openai_response_text("조사를 마쳤습니다."),
+            ],
+        )
+        .await;
+        let broker = MockHttpServer::start(|request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (200, json!({"config": {}, "peers": []}))
+            } else if request.path.starts_with("/api/tasks") {
+                (200, json!({"tasks": [], "counts": {}}))
+            } else {
+                (200, json!({"ok": true, "message_id": 932}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+        let response = engine
+            .handle_turn(turn_request("상황 확인해줘", test_config(&llm.base_url)))
+            .await;
+
+        assert!(response.ok, "unexpected response: {response:?}");
         assert!(
-            !TEXT_DETACHED_GUIDANCE.contains(forbidden),
-            "detach guidance must stay natural: {TEXT_DETACHED_GUIDANCE}"
+            response.text.contains("조사를 마쳤습니다."),
+            "final answer must be unaffected: {}",
+            response.text
+        );
+        let posts = broker
+            .requests()
+            .into_iter()
+            .filter(|request| request.path == "/api/hubbot/internal/post")
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posts.len(),
+            0,
+            "silent/empty/JSON intermediate text must post nothing (content {silent_content:?}): {posts:?}"
         );
     }
-    assert!(
-        TEXT_DETACHED_GUIDANCE.chars().count() <= 120,
-        "detach guidance must stay concise: {TEXT_DETACHED_GUIDANCE}"
+}
+
+#[test]
+fn llm_intermediate_text_sanitizer_skips_internal_artifacts() {
+    assert_eq!(sanitize_llm_intermediate_text("   "), "");
+    assert_eq!(sanitize_llm_intermediate_text("[SILENT]"), "");
+    assert_eq!(sanitize_llm_intermediate_text(" [silent] "), "");
+    assert_eq!(sanitize_llm_intermediate_text("{\"message\":\"내부\"}"), "");
+    assert_eq!(sanitize_llm_intermediate_text("[1,2,3]"), "");
+    // Hidden reasoning blocks are dropped; the visible sentence survives.
+    // The markers are assembled from chars so this file never spells the
+    // literal tag.
+    let think_open: String = ['<', 't', 'h', 'i', 'n', 'k', '>'].iter().collect();
+    let think_close: String = ['<', '/', 't', 'h', 'i', 'n', 'k', '>']
+        .iter()
+        .collect();
+    assert_eq!(
+        sanitize_llm_intermediate_text(&format!(
+            "{think_open}숨겨진 내부 추론{think_close}보이는 한 줄입니다."
+        )),
+        "보이는 한 줄입니다."
+    );
+    // An unterminated reasoning block is all internal scratch: post nothing.
+    assert_eq!(
+        sanitize_llm_intermediate_text(&format!("{think_open}끝나지 않은 추론")),
+        ""
+    );
+    // Trailing choice menus are stripped, the real sentence survives.
+    assert_eq!(
+        sanitize_llm_intermediate_text("진행 중입니다.\n[선택지]\n✅ 확인 · ❌ 취소"),
+        "진행 중입니다."
+    );
+    assert_eq!(
+        sanitize_llm_intermediate_text("  자연스러운 중간 보고입니다.  "),
+        "자연스러운 중간 보고입니다."
     );
 }
 

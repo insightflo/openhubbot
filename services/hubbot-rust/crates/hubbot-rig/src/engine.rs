@@ -584,24 +584,10 @@ const DETACHED_JOB_PREFIX: &str = "이어서 확인";
 const LEGACY_VOICE_TIMEOUT_MS: u64 = 30_000;
 /// Interim spoken guidance for a voice turn that soft-detached into the
 /// background: the turn keeps running and its sanitized final answer is
-/// posted when it completes.
+/// posted when it completes. Text turns have no canned counterpart: they
+/// stay fully LLM-native, so a detached text turn posts the model's own
+/// intermediate and final text instead of a runtime-authored banner.
 const VOICE_DETACHED_GUIDANCE: &str = "관련 내용을 확인하는 데 시간이 조금 더 걸리고 있어요. 끊지 않고 계속 확인 중이니 끝나면 바로 말씀드릴게요.";
-/// Interim guidance for a text turn that soft-detached into the background:
-/// concise natural Korean so the user immediately gets an acknowledgement
-/// instead of silent waiting, and knows intermediate/final results will be
-/// reported. Suppressed when the LLM already shared a natural
-/// `notify_user_progress` update with the room.
-const TEXT_DETACHED_GUIDANCE: &str = "확인했어요. 작업이 조금 걸려서 백그라운드로 이어서 진행하고, 중간·완료 결과를 바로 알려드릴게요.";
-/// Engine-level automatic progress posting: minimum completed tool-call
-/// rounds in one segment before the runtime itself starts summarizing
-/// progress for the user. Below this the turn is expected to be quick and
-/// the runtime stays quiet.
-const AUTO_PROGRESS_MIN_TOOL_ROUNDS: usize = 2;
-/// Engine-level automatic progress posting cadence: at most one short
-/// runtime update per interval once a multi-round tool loop keeps running.
-/// This is deliberately longer than the 5s `notify_user_progress` cooldown
-/// so runtime lines never crowd out LLM-authored progress notes.
-const AUTO_PROGRESS_INTERVAL: Duration = Duration::from_secs(12);
 /// Natural spoken Korean apology for a genuine (non-timeout) voice turn
 /// error. Raw English diagnostics and ⚠️ markdown must never be read aloud.
 const VOICE_ERROR_GUIDANCE: &str =
@@ -4433,143 +4419,56 @@ fn format_tool_summary_fallback(summaries: &[String]) -> String {
     )
 }
 
-/// Engine-side state for automatic progress posting across one multi-round
-/// tool loop. Pure runtime observability: it only tracks when the runtime
-/// last shared a progress line so the loop can summarize what already ran at
-/// a bounded cadence, sharing the per-turn natural-notification flag with
-/// `notify_user_progress` so the engine never duplicates an update the LLM
-/// just posted itself.
-#[derive(Default)]
-struct AutoProgressState {
-    last_posted_at: Option<Instant>,
-    last_message: Option<String>,
-}
-
-/// Distinct tool names from one round's `executed_tool_summaries` entries
-/// (formatted as `[tool_name]\n<result>`). Guidance-only entries without the
-/// bracket header are skipped.
-fn automatic_progress_tool_names(round_summaries: &[String]) -> Vec<String> {
-    round_summaries
-        .iter()
-        .filter_map(|summary| {
-            let header = summary.lines().next()?.trim();
-            let name = header
-                .strip_prefix('[')
-                .and_then(|rest| rest.strip_suffix(']'))?
-                .trim();
-            (!name.is_empty()).then(|| name.to_owned())
-        })
-        .collect()
-}
-
-/// Natural Korean label describing the kind of step a tool name represents,
-/// so runtime progress updates never leak internal tool jargon into a
-/// user-facing message.
-fn automatic_progress_step_label(tool_name: &str) -> &'static str {
-    if matches!(
-        tool_name,
-        "ask_bot_status" | "send_message_to_bot" | "broadcast_message"
-    ) {
-        "봇 확인·요청"
-    } else if is_read_only_inspection_tool(tool_name) {
-        "조회"
-    } else {
-        "처리"
+/// Sanitize the LLM's own intermediate assistant text — the sentence the
+/// model wrote alongside its tool calls — into a clean user-facing progress
+/// line. Internal-only artifacts never reach the room: the hidden bot
+/// digestion marker `[SILENT]`, inline reasoning blocks, raw JSON tool
+/// dumps, and trailing choice menus. An empty result means the turn posts
+/// nothing; the runtime never substitutes a template of its own.
+fn sanitize_llm_intermediate_text(raw: &str) -> String {
+    let without_reasoning = strip_inline_reasoning_blocks(raw);
+    let stripped = strip_trailing_choice_blocks(&without_reasoning);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case(BOT_DIGEST_SILENT_MARKER)
+        || looks_like_raw_json_dump(trimmed)
+    {
+        return String::new();
     }
+    trimmed.to_owned()
 }
 
-/// Compose the concise Korean runtime progress update for a multi-round tool
-/// loop: how many tool rounds completed so far and what kinds of steps just
-/// ran. Derived purely from executed-tool facts, never from task templates.
-fn format_automatic_progress_message(
-    completed_tool_rounds: usize,
-    tool_names: &[String],
-) -> String {
-    let mut labels: Vec<&str> = Vec::new();
-    for name in tool_names {
-        let label = automatic_progress_step_label(name);
-        if !labels.contains(&label) {
-            labels.push(label);
+/// Remove inline reasoning blocks some models emit inside assistant
+/// content. Reasoning is internal scratch space, never user-facing text,
+/// so the blocks are dropped entirely.
+fn strip_inline_reasoning_blocks(raw: &str) -> String {
+    const OPEN: &str = "<think>";
+    const CLOSE: &str = "</think>";
+    if !raw.contains(OPEN) {
+        return raw.to_owned();
+    }
+    let mut cleaned = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find(OPEN) {
+        cleaned.push_str(&rest[..start]);
+        let after_open = &rest[start + OPEN.len()..];
+        match after_open.find(CLOSE) {
+            Some(end) => rest = &after_open[end + CLOSE.len()..],
+            // Unterminated reasoning block: the remainder is all internal
+            // reasoning, so drop it entirely.
+            None => return cleaned,
         }
     }
-    if labels.is_empty() {
-        format!(
-            "작업이 여러 단계로 이어져 시간이 조금 더 걸리고 있어요. \
-             지금까지 {completed_tool_rounds}단계를 마쳤고 다음 확인을 진행 중이에요. \
-             결과가 나오는 대로 바로 알려드릴게요."
-        )
-    } else {
-        format!(
-            "작업이 여러 단계로 이어져 시간이 조금 더 걸리고 있어요. \
-             지금까지 {completed_tool_rounds}단계({})를 마쳤고 다음 확인을 진행 중이에요. \
-             결과가 나오는 대로 바로 알려드릴게요.",
-            labels.join("·")
-        )
-    }
+    cleaned.push_str(rest);
+    cleaned
 }
 
-/// Maybe post one automatic runtime progress update at the end of a tool
-/// round. This is pure observability plumbing: the loop itself is never
-/// altered or cancelled, and no user request is parsed. It stays quiet while
-/// the LLM itself shared progress via `notify_user_progress` in the current
-/// window, keeps at least [`AUTO_PROGRESS_INTERVAL`] between runtime
-/// updates, and deduplicates identical consecutive messages, so it never
-/// spams the room.
-async fn maybe_emit_automatic_progress(
-    broker: &BrokerClient,
-    pool: Option<&WorkSessionPool>,
-    progress: &ProgressNotificationContext,
-    state: &mut AutoProgressState,
-    completed_tool_rounds: usize,
-    round_summaries: &[String],
-) {
-    if completed_tool_rounds < AUTO_PROGRESS_MIN_TOOL_ROUNDS {
-        return;
-    }
-    if progress
-        .turn_progress_notified()
-        .swap(false, Ordering::Relaxed)
-    {
-        // The LLM already shared a natural progress update inside this
-        // window: skip the runtime line and restart the quiet window so a
-        // long silent stretch still gets summarized later.
-        state.last_posted_at = Some(Instant::now());
-        return;
-    }
-    if state
-        .last_posted_at
-        .is_some_and(|posted_at| posted_at.elapsed() < AUTO_PROGRESS_INTERVAL)
-    {
-        return;
-    }
-    let tool_names = automatic_progress_tool_names(round_summaries);
-    let message = format_automatic_progress_message(completed_tool_rounds, &tool_names);
-    if state.last_message.as_deref() == Some(message.as_str()) {
-        return;
-    }
-    if let (Some(pool), Some(job_id)) = (pool, progress.job_id())
-        && let Err(error) = pool.set_progress_detail(job_id, Some(&message))
-    {
-        tracing::debug!(error = %error, "automatic progress detail update failed");
-    }
-    match broker
-        .post_hubbot_message(&message, Some(progress.room_id()), None, None, None)
-        .await
-    {
-        Ok(response) if response.ok => {
-            tracing::info!(
-                room_id = progress.room_id(),
-                completed_tool_rounds,
-                "runtime posted automatic tool-loop progress update"
-            );
-            state.last_message = Some(message);
-            state.last_posted_at = Some(Instant::now());
-        }
-        Ok(_) => tracing::debug!("automatic progress post rejected by broker"),
-        Err(error) => {
-            tracing::debug!(error = %error, "automatic progress post failed");
-        }
-    }
+/// Raw JSON tool dumps — a model echoing tool arguments or payloads as
+/// assistant content — are internal plumbing, never a progress sentence.
+fn looks_like_raw_json_dump(trimmed: &str) -> bool {
+    (trimmed.starts_with('{') && trimmed.ends_with('}')
+        || trimmed.starts_with('[') && trimmed.ends_with(']'))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
 }
 
 fn extract_job_id(data: &Value) -> Option<i64> {
@@ -6341,21 +6240,17 @@ impl HubBotEngine {
                     if let Some(guard) = foreground_guard.take() {
                         guard.exit_foreground_turn();
                     }
-                    // A text soft-detach must not go silent: the broker
-                    // immediately posts this concise natural acknowledgement
-                    // to the originating scope room while the turn keeps
-                    // running in the background. When the LLM already shared
-                    // a natural `notify_user_progress` update, the canned
-                    // banner would only duplicate it, so it stays empty.
+                    // A voice soft-detach keeps its spoken interim line:
+                    // the caller is blocked on speech and needs an immediate
+                    // audible response. A text soft-detach stays fully
+                    // LLM-native: no canned banner. The detached turn itself
+                    // posts the LLM's own intermediate text (alongside tool
+                    // calls) and its final answer, so the immediate response
+                    // text is empty rather than a boilerplate string.
                     let text = if request.voice_call {
                         sanitize_voice_reply(VOICE_DETACHED_GUIDANCE)
-                    } else if progress_context
-                        .turn_progress_notified()
-                        .load(Ordering::Relaxed)
-                    {
-                        String::new()
                     } else {
-                        TEXT_DETACHED_GUIDANCE.to_owned()
+                        String::new()
                     };
                     HubBotTurnResponse {
                         ok: true,
@@ -6819,7 +6714,6 @@ impl HubBotEngine {
             .saturating_add(usize::try_from(max_auto_handoff_depth).unwrap_or(0));
         let mut segment_round = 0_usize;
         let mut runtime_meter_line: Option<String> = None;
-        let mut auto_progress = AutoProgressState::default();
 
         for _total_round in 0..max_total_rounds {
             if segment_round >= FOREGROUND_MAX_TOOL_ROUNDS {
@@ -7130,6 +7024,23 @@ impl HubBotEngine {
             {
                 last_text = response.text.clone();
             }
+            // LLM-native intermediate progress: when the model writes a real
+            // sentence alongside its tool calls, that exact sentence is the
+            // user-facing progress update. Post it to the turn's scope room
+            // immediately — before the tools run — so the user sees the
+            // assistant understood their exact point while the work happens.
+            // A response with no assistant text (or a truncated fragment)
+            // posts nothing: the runtime never substitutes a template here.
+            if !stripped_text.trim().is_empty()
+                && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
+            {
+                let intermediate = sanitize_llm_intermediate_text(&stripped_text);
+                if !intermediate.is_empty() {
+                    progress_context
+                        .post_intermediate_assistant_text(&intermediate, &self.broker)
+                        .await;
+                }
+            }
 
             let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
             let mut results_by_index: Vec<Option<LlmToolResult>> = vec![None; round_calls.len()];
@@ -7216,7 +7127,6 @@ impl HubBotEngine {
                 source_room_id: Some(request.reply_room_id().to_owned()),
                 requested_by: Some(request.sender_id.clone()),
             };
-            let round_summary_start = executed_tool_summaries.len();
 
             let mut duplicate_read_count = 0_usize;
             let mut non_duplicate_non_confirm_count = parse_error_count;
@@ -7855,19 +7765,6 @@ impl HubBotEngine {
                         .to_owned(),
                 ));
             }
-            // The round fully completed and the loop continues: share one
-            // bounded runtime progress line so a multi-round tool loop (in
-            // the foreground or after a soft-detach) is never silent between
-            // the initial ack and the final answer.
-            maybe_emit_automatic_progress(
-                &self.broker,
-                Some(&self.pool),
-                &progress_context,
-                &mut auto_progress,
-                round + 1,
-                &executed_tool_summaries[round_summary_start..],
-            )
-            .await;
         }
 
         if !pending_confirmation.is_empty() {
@@ -8925,10 +8822,6 @@ async fn run_background_job_inner(
         .saturating_mul(usize::try_from(max_auto_handoff_depth).unwrap_or(0) + 1)
         .saturating_add(usize::try_from(max_auto_handoff_depth).unwrap_or(0));
     let mut segment_round = 0_usize;
-    // Automatic progress posting is disabled for bot-report digestion jobs:
-    // those are quiet bookkeeping runs whose final summary may even be the
-    // [SILENT] marker, so runtime progress lines would violate that contract.
-    let mut auto_progress = report_context.is_none().then(AutoProgressState::default);
 
     for _total_round in 0..max_total_rounds {
         if segment_round >= BACKGROUND_JOB_MAX_TOOL_ROUNDS {
@@ -9208,6 +9101,23 @@ async fn run_background_job_inner(
             break;
         }
         final_text.clear();
+        // LLM-native intermediate progress, identical to the foreground
+        // loop: the model's own sentence written alongside its tool calls is
+        // posted to the job's room immediately, before the tools run.
+        // Bot-report digestion is excluded: those quiet bookkeeping runs may
+        // legitimately answer with the [SILENT] marker, so intermediate
+        // chatter would violate that contract.
+        if report_context.is_none()
+            && !stripped_text.trim().is_empty()
+            && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
+        {
+            let intermediate = sanitize_llm_intermediate_text(&stripped_text);
+            if !intermediate.is_empty() {
+                progress_context
+                    .post_intermediate_assistant_text(&intermediate, &runtime.broker)
+                    .await;
+            }
+        }
 
         let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
         let mut results_by_index: Vec<Option<LlmToolResult>> = vec![None; round_calls.len()];
@@ -9234,7 +9144,6 @@ async fn run_background_job_inner(
             source_room_id: job.source_room_id.clone(),
             requested_by: job.requested_by.clone(),
         };
-        let round_summary_start = executed_tool_summaries.len();
 
         let mut duplicate_read_count = 0_usize;
         let mut non_duplicate_count = parse_error_count;
@@ -9493,20 +9402,6 @@ async fn run_background_job_inner(
             round_calls,
         ));
         messages.push(LlmMessage::tool_results(tool_results));
-        // The round fully completed and the job loop continues: share one
-        // bounded runtime progress line so a long multi-round background
-        // job is never silent before its completion report.
-        if let Some(auto_progress) = auto_progress.as_mut() {
-            maybe_emit_automatic_progress(
-                &runtime.broker,
-                Some(&runtime.pool),
-                &progress_context,
-                auto_progress,
-                round + 1,
-                &executed_tool_summaries[round_summary_start..],
-            )
-            .await;
-        }
     }
 
     let mut final_text = strip_trailing_choice_blocks(&final_text);
