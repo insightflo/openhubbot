@@ -1112,7 +1112,7 @@ void main() {
       expect(tzField, findsOneWidget);
       expect(find.text('사용자 시간대 (IANA Timezone)'), findsOneWidget);
 
-      final nyChip = find.widgetWithText(ActionChip, 'America/New_York');
+      final nyChip = find.widgetWithText(ChoiceChip, 'America/New_York');
       await tester.ensureVisible(nyChip);
       await tester.pump();
       await tester.tap(nyChip);
@@ -1168,7 +1168,7 @@ void main() {
         await tester.pump(const Duration(milliseconds: 80));
 
         final tzField = find.byKey(const Key('hubbot-user-timezone-field'));
-        final utcChip = find.widgetWithText(ActionChip, 'UTC');
+        final utcChip = find.widgetWithText(ChoiceChip, 'UTC');
         await tester.ensureVisible(tzField);
         await tester.pump();
         await tester.ensureVisible(utcChip);
