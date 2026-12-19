@@ -116,6 +116,27 @@ class PeersTab extends StatefulWidget {
   State<PeersTab> createState() => _PeersTabState();
 }
 
+/// Opens the full per-bot quick-action sheet (chat, mute, voice, avatar, MCP,
+/// pause/wake, edit, delete, diagnostics, CLI daemons) from surfaces outside
+/// [PeersTab], such as the HubsTab `연결된 봇 · 서비스` strip avatar.
+Future<void> showPeerQuickActionSheetForHubs(
+  BuildContext context,
+  HubController controller,
+  PeerInfo peer,
+) {
+  return _PeersTabState._showPeerQuickActionSheet(context, controller, peer);
+}
+
+/// Opens the 새 봇 등록 sheet (and the follow-up MCP config sheet for the
+/// created bot) from surfaces outside [PeersTab], such as the HubsTab bots
+/// strip `+` button.
+Future<void> showAddBotSheetForHubs(
+  BuildContext context,
+  HubController controller,
+) {
+  return _PeersTabState._showAddBotSheet(context, controller);
+}
+
 class _PeersTabState extends State<PeersTab> {
   String _metricFilter = 'total';
   _PeerSort _sortBy = _PeerSort.status;
@@ -252,8 +273,12 @@ class _PeersTabState extends State<PeersTab> {
     _PeerSort.activity => s.t('활동순', 'Activity'),
   };
 
-  Future<void> _showPeerQuickActionSheet(
+  /// Opens the full per-bot quick-action sheet for any surface. Shared by
+  /// PeersTab bot cards and (via [showPeerQuickActionSheetForHubs]) the
+  /// HubsTab `연결된 봇 · 서비스` strip avatars.
+  static Future<void> _showPeerQuickActionSheet(
     BuildContext context,
+    HubController controller,
     PeerInfo peer,
   ) async {
     final s = AppStrings.of(context, controller);
@@ -320,12 +345,12 @@ class _PeersTabState extends State<PeersTab> {
         onOpenMcp: () {
           Navigator.of(sheetCtx).pop();
           if (!parentContext.mounted) return;
-          _showMcpConfigSheet(parentContext, peer);
+          _showMcpConfigSheet(parentContext, controller, peer);
         },
         onDelete: () {
           Navigator.of(sheetCtx).pop();
           if (!parentContext.mounted) return;
-          _confirmDeletePeer(parentContext, peer);
+          _confirmDeletePeer(parentContext, controller, peer);
         },
         onTogglePause: () async {
           Navigator.of(sheetCtx).pop();
@@ -349,26 +374,27 @@ class _PeersTabState extends State<PeersTab> {
         onEdit: () {
           Navigator.of(sheetCtx).pop();
           if (!parentContext.mounted) return;
-          _showEditPeerSheet(parentContext, peer);
+          _showEditPeerSheet(parentContext, controller, peer);
         },
         onDiagnostics: () {
           Navigator.of(sheetCtx).pop();
           if (!parentContext.mounted) return;
-          _showPeerDiagnosticsSheet(parentContext, peer);
+          _showPeerDiagnosticsSheet(parentContext, controller, peer);
         },
         onManageCliDaemons: peer.isHost
             ? () {
                 Navigator.of(sheetCtx).pop();
                 if (!parentContext.mounted) return;
-                _showHostCliDaemonSheet(parentContext, peer);
+                _showHostCliDaemonSheet(parentContext, controller, peer);
               }
             : null,
       ),
     );
   }
 
-  Future<void> _showHostCliDaemonSheet(
+  static Future<void> _showHostCliDaemonSheet(
     BuildContext context,
+    HubController controller,
     PeerInfo host,
   ) async {
     final s = AppStrings.of(context, controller);
@@ -381,8 +407,9 @@ class _PeersTabState extends State<PeersTab> {
     );
   }
 
-  Future<void> _showPeerDiagnosticsSheet(
+  static Future<void> _showPeerDiagnosticsSheet(
     BuildContext context,
+    HubController controller,
     PeerInfo peer,
   ) async {
     final s = AppStrings.of(context, controller);
@@ -403,7 +430,12 @@ class _PeersTabState extends State<PeersTab> {
     _ => true,
   };
 
-  Future<void> _showAddBotSheet(BuildContext context) async {
+  /// Opens the 새 봇 등록 sheet. Shared by the PeersTab header button and
+  /// (via [showAddBotSheetForHubs]) the HubsTab bots strip.
+  static Future<void> _showAddBotSheet(
+    BuildContext context,
+    HubController controller,
+  ) async {
     final s = AppStrings.of(context, controller);
     final created = await showModalBottomSheet<PeerInfo>(
       context: context,
@@ -412,10 +444,14 @@ class _PeersTabState extends State<PeersTab> {
       builder: (_) => _AddBotSheet(s: s, controller: controller),
     );
     if (created == null || !context.mounted) return;
-    _showMcpConfigSheet(context, created);
+    _showMcpConfigSheet(context, controller, created);
   }
 
-  void _showMcpConfigSheet(BuildContext context, PeerInfo peer) {
+  static void _showMcpConfigSheet(
+    BuildContext context,
+    HubController controller,
+    PeerInfo peer,
+  ) {
     final s = AppStrings.of(context, controller);
     final mcpUrl = controller.buildMcpUrl(peer.id);
     final httpPrompt = controller.buildHttpPrompt(peer);
@@ -1628,7 +1664,11 @@ class _PeersTabState extends State<PeersTab> {
     );
   }
 
-  Future<void> _showEditPeerSheet(BuildContext context, PeerInfo peer) async {
+  static Future<void> _showEditPeerSheet(
+    BuildContext context,
+    HubController controller,
+    PeerInfo peer,
+  ) async {
     final s = AppStrings.of(context, controller);
     await showModalBottomSheet<void>(
       context: context,
@@ -1662,7 +1702,11 @@ class _PeersTabState extends State<PeersTab> {
     );
   }
 
-  Future<void> _confirmDeletePeer(BuildContext context, PeerInfo peer) async {
+  static Future<void> _confirmDeletePeer(
+    BuildContext context,
+    HubController controller,
+    PeerInfo peer,
+  ) async {
     final s = AppStrings.of(context, controller);
     final confirmed = await showDialog<bool>(
       context: context,
@@ -2023,7 +2067,7 @@ class _PeersTabState extends State<PeersTab> {
                       borderRadius: BorderRadius.circular(AppRadius.pill),
                     ),
                   ),
-                  onPressed: () => _showAddBotSheet(context),
+                  onPressed: () => _showAddBotSheet(context, controller),
                   icon: const Icon(Icons.add_rounded, size: 17),
                   label: Text(
                     s.t('새 봇 등록', 'Register Bot'),
@@ -3182,7 +3226,7 @@ class _PeersTabState extends State<PeersTab> {
                   size: 17,
                   color: isDark ? AppColors.teal : AppColors.chatUnreadLight,
                 ),
-                onPressed: () => _showHostCliDaemonSheet(context, host),
+                onPressed: () => _showHostCliDaemonSheet(context, controller, host),
               ),
             ),
             IconButton(
@@ -3199,7 +3243,7 @@ class _PeersTabState extends State<PeersTab> {
                 size: 16,
                 color: isHostOffline ? offlineMuted : null,
               ),
-              onPressed: () => _showEditPeerSheet(context, host),
+              onPressed: () => _showEditPeerSheet(context, controller, host),
             ),
             IconButton(
               key: ValueKey('peer-delete-${host.id}'),
@@ -3215,7 +3259,7 @@ class _PeersTabState extends State<PeersTab> {
                 size: 16,
                 color: isDark ? AppColors.rose : AppColors.roseLightText,
               ),
-              onPressed: () => _confirmDeletePeer(context, host),
+              onPressed: () => _confirmDeletePeer(context, controller, host),
             ),
           ],
         ],
@@ -3868,7 +3912,7 @@ class _PeersTabState extends State<PeersTab> {
       child: InkWell(
         key: ValueKey('peer-card-${peer.id}'),
         borderRadius: BorderRadius.circular(AppRadius.card),
-        onTap: () => _showPeerQuickActionSheet(context, peer),
+        onTap: () => _showPeerQuickActionSheet(context, controller, peer),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
           child: Column(
@@ -4064,7 +4108,11 @@ class _PeersTabState extends State<PeersTab> {
                       context: context,
                       tooltip: s.t('빠른 작업', 'Quick actions'),
                       icon: Icons.more_vert_rounded,
-                      onTap: () => _showPeerQuickActionSheet(context, peer),
+                      onTap: () => _showPeerQuickActionSheet(
+                        context,
+                        controller,
+                        peer,
+                      ),
                     ),
                   ],
                 ),

@@ -1241,9 +1241,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('command-palette-close-btn')));
         await tester.pumpAndSettle();
 
-        // ManageTab -> HubsTab: pairing, onboarding, workspace prefs + quiet hours + backup card
-        await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
-        await tester.pumpAndSettle();
+        // ManageTab -> HubsTab (rendered directly): pairing, onboarding, workspace prefs + quiet hours + backup card
+        await openManageHubsTab(tester);
+        expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
         final hubsScroll = find.descendant(
           of: find.byType(HubsTab),
           matching: find.byType(Scrollable),
@@ -1310,9 +1310,9 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('today-brief-close-btn')));
         await tester.pumpAndSettle();
 
-        // Switch to ManageTab -> HubsTab via NavigationRail.
-        await tester.tap(find.byKey(const Key('manage-segment-hubs-btn')));
-        await tester.pumpAndSettle();
+        // Switch to ManageTab -> HubsTab (rendered directly) via NavigationRail.
+        await openManageHubsTab(tester);
+        expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
         expect(tester.takeException(), isNull, reason: 'Tablet HubsTab in $mode');
       });
     }

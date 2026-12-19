@@ -13,6 +13,7 @@ import 'package:peers_bridge_mobile/models/hub_models.dart';
 import 'package:peers_bridge_mobile/screens/chat_room_screen.dart';
 import 'package:peers_bridge_mobile/screens/chats_tab.dart';
 import 'package:peers_bridge_mobile/screens/home_shell.dart';
+import 'package:peers_bridge_mobile/screens/hubs_tab.dart';
 import 'package:peers_bridge_mobile/services/demo_hub_client.dart';
 import 'package:peers_bridge_mobile/services/hub_api_client.dart';
 import 'package:peers_bridge_mobile/state/hub_controller.dart';
@@ -359,23 +360,16 @@ void main() {
                 'HomeShell chats ${korean ? 'ko' : 'en'} ${themeMode.name}',
               );
 
-              // Manage tab: pill segment bar + character-forward bot cards.
+              // Manage tab renders HubsTab directly (no segment switcher).
               await tester.tap(find.byIcon(Icons.smart_toy_outlined));
               await tester.pumpAndSettle();
               expect(
                 find.byKey(const Key('manage-segment-bar')),
-                findsOneWidget,
+                findsNothing,
               );
+              expect(find.byType(HubsTab), findsOneWidget);
               trap.expectClean(
                 'HomeShell manage ${korean ? 'ko' : 'en'} ${themeMode.name}',
-              );
-
-              await tester.tap(
-                find.byKey(const Key('manage-segment-hubs-btn')),
-              );
-              await tester.pumpAndSettle();
-              trap.expectClean(
-                'HomeShell hubs ${korean ? 'ko' : 'en'} ${themeMode.name}',
               );
 
               // Hubs workspace: soft rounded sheet-action tiles keep >=48dp targets.
