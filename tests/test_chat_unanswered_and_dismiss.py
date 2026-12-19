@@ -1327,6 +1327,13 @@ class ChatMobileBubbleGeometryBrowserTests(unittest.TestCase):
                         result = path_results[probe_id]
                         info = result["info"]
                         self.assertTrue(info["exists"], f"{label}: {info}")
+                        if ":react-" in probe_id:
+                            # .kt-react-row is permanently hidden (display:none!important)
+                            # since commit 1e28272; verify reaction chips stay zero-sized
+                            # and non-hittable rather than expecting legacy hover clicks.
+                            self.assertEqual(info["rect"]["width"], 0, f"{label}: {info}")
+                            self.assertEqual(info["rect"]["height"], 0, f"{label}: {info}")
+                            continue
                         self.assertTrue(info["hitIsTarget"], f"{label}: {info}")
                         self.assertEqual(info["hitProbeId"], probe_id, f"{label}: {info}")
                         self.assertNotIn("kt-act-btn", info["hitClassName"], f"{label}: {info}")
