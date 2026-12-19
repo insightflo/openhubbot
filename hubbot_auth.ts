@@ -425,6 +425,8 @@ export interface HubBotPublicConfig {
   decision_model: string;
   decision_base_url: string;
   has_decision_api_key: boolean;
+  /** Additive boolean mirror of `has_decision_api_key` (client `저장됨` wording). */
+  decision_api_key_configured: boolean;
   decision_api_key_hint: string;
   decision_confidence_threshold: number;
 }
@@ -950,6 +952,7 @@ export function publicHubBotConfig(host: HubBotSettingStore): HubBotPublicConfig
     decision_model: config.decision_model,
     decision_base_url: config.decision_base_url,
     has_decision_api_key: Boolean(config.decision_api_key),
+    decision_api_key_configured: Boolean(config.decision_api_key),
     decision_api_key_hint: maskSecret(config.decision_api_key),
     decision_confidence_threshold: config.decision_confidence_threshold,
   };
@@ -1964,4 +1967,410 @@ export async function testHubBotConnection(
       ? `연결 성공 (${result.latency_ms || Date.now() - started}ms)`
       : `연결 실패: ${result.error ?? "unknown error"}`,
   };
+}
+
+// ---------------------------------------------------------------------------
+// Decision-model (2-tier router) provider catalog & connectivity probe
+// ---------------------------------------------------------------------------
+
+export type HubBotDecisionApiStyle = "openai" | "anthropic" | "gemini";
+
+export interface HubBotDecisionProviderSpec {
+  id: string;
+  label: string;
+  /** Probe wire style for the lightweight connectivity check. */
+  api_style: HubBotDecisionApiStyle;
+  default_base_url: string;
+  default_model: string;
+  needs_key: boolean;
+  allow_private_http: boolean;
+  description: string;
+  description_en: string;
+}
+
+/**
+ * Hub-owned decision provider catalog. Web and mobile carry the same table as
+ * a display fallback; the hub stays the SSOT so `POST /hubbot/decision/test`
+ * never depends on client-side provider spelling.
+ */
+export const HUBBOT_DECISION_PROVIDERS: readonly HubBotDecisionProviderSpec[] = [
+  {
+    id: "jev-typesafe",
+    label: "TypeSafe Jev (Direct · System One)",
+    api_style: "openai",
+    default_base_url: "https://api.typesafe.ai/v1/systemone",
+    default_model: "jev-1.13.0",
+    needs_key: true,
+    allow_private_http: false,
+    description: "출력 토큰 0 · 네이티브 디시전",
+    description_en: "Zero output tokens · native decision",
+  },
+  {
+    id: "jev-openrouter",
+    label: "TypeSafe Jev (typesafe/jev-1.14)",
+    api_style: "openai",
+    default_base_url: "https://openrouter.ai/api/alpha/decisions",
+    default_model: "typesafe/jev-1.14",
+    needs_key: true,
+    allow_private_http: false,
+    description: "출력 토큰 0 · 네이티브 디시전",
+    description_en: "Zero output tokens · native decision",
+  },
+  {
+    id: "google-decision",
+    label: "Google Gemini Decision 2",
+    api_style: "gemini",
+    default_base_url: "https://generativelanguage.googleapis.com/v1beta/decisions",
+    default_model: "gemini-decision-2",
+    needs_key: true,
+    allow_private_http: false,
+    description: "출력 토큰 0 · 네이티브 디시전",
+    description_en: "Zero output tokens · native decision",
+  },
+  {
+    id: "google-flash-lite",
+    label: "Google Gemini Flash-Lite",
+    api_style: "openai",
+    default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+    default_model: "gemini-2.5-flash-lite",
+    needs_key: true,
+    allow_private_http: false,
+    description: "초경량 분류",
+    description_en: "Ultra-light classifier",
+  },
+  {
+    id: "gemini",
+    label: "Google Gemini",
+    api_style: "gemini",
+    default_base_url: "https://generativelanguage.googleapis.com/v1beta",
+    default_model: "gemini-2.5-flash-lite",
+    needs_key: true,
+    allow_private_http: false,
+    description: "초경량 분류",
+    description_en: "Ultra-light classifier",
+  },
+  {
+    id: "openai-nano",
+    label: "OpenAI GPT-5 nano",
+    api_style: "openai",
+    default_base_url: "https://api.openai.com/v1",
+    default_model: "gpt-5-nano",
+    needs_key: true,
+    allow_private_http: false,
+    description: "초경량 분류",
+    description_en: "Ultra-light classifier",
+  },
+  {
+    id: "openai-compat",
+    label: "OpenAI 호환 (클라우드)",
+    api_style: "openai",
+    default_base_url: "",
+    default_model: "",
+    needs_key: true,
+    allow_private_http: false,
+    description: "OpenAI 호환 클라우드 게이트웨이",
+    description_en: "OpenAI-compatible cloud gateway",
+  },
+  {
+    id: "anthropic-haiku",
+    label: "Anthropic Claude Haiku",
+    api_style: "anthropic",
+    default_base_url: "https://api.anthropic.com",
+    default_model: "claude-haiku-4-5",
+    needs_key: true,
+    allow_private_http: false,
+    description: "초경량 분류",
+    description_en: "Ultra-light classifier",
+  },
+  {
+    id: "zai-flash",
+    label: "Z.AI GLM Flash",
+    api_style: "openai",
+    default_base_url: "https://api.z.ai/api/coding/paas/v4",
+    default_model: "glm-5.3-flash",
+    needs_key: true,
+    allow_private_http: false,
+    description: "초경량 분류",
+    description_en: "Ultra-light classifier",
+  },
+  {
+    id: "ocx-proxy",
+    label: "OpenCodex 게이트웨이 (ocx)",
+    api_style: "openai",
+    default_base_url: "http://127.0.0.1:8080/v1",
+    default_model: "google/gemini-decision-2",
+    needs_key: false,
+    allow_private_http: true,
+    description: "출력 토큰 0 · 로컬 게이트웨이",
+    description_en: "Zero output tokens · local gateway",
+  },
+  {
+    id: "local-ollaya",
+    label: "로컬 Ollaya (System-1)",
+    api_style: "openai",
+    default_base_url: "http://127.0.0.1:11435/v1/systemone",
+    default_model: "laya:multilingual",
+    needs_key: false,
+    allow_private_http: true,
+    description: "출력 토큰 0 · 로컬 System-1 (Laya/Decima/Largha)",
+    description_en: "Zero output tokens · local System-1 (Ollaya)",
+  },
+  {
+    id: "local-ollama",
+    label: "로컬 Ollama (/v1/systemone)",
+    api_style: "openai",
+    default_base_url: "http://127.0.0.1:11434/v1/systemone",
+    default_model: "tev1:0.8b",
+    needs_key: false,
+    allow_private_http: true,
+    description: "출력 토큰 0 · 로컬 Ollama /v1/systemone",
+    description_en: "Zero output tokens · local Ollama /v1/systemone",
+  },
+  {
+    id: "ollama",
+    label: "Ollama / Custom OpenAI 호환",
+    api_style: "openai",
+    default_base_url: "http://127.0.0.1:11434/v1",
+    default_model: "llama3.1",
+    needs_key: false,
+    allow_private_http: true,
+    description: "직접 설정",
+    description_en: "Custom setup",
+  },
+  {
+    id: "custom-openai",
+    label: "직접 입력 (OpenAI 호환)",
+    api_style: "openai",
+    default_base_url: "",
+    default_model: "",
+    needs_key: false,
+    allow_private_http: true,
+    description: "직접 설정",
+    description_en: "Custom setup",
+  },
+];
+
+const HUBBOT_DECISION_PROVIDER_ALIASES: Readonly<Record<string, string>> = Object.freeze({
+  openai: "openai-nano",
+  anthropic: "anthropic-haiku",
+  custom: "custom-openai",
+  "custom-openai-compat": "custom-openai",
+  vllm: "custom-openai",
+  litellm: "custom-openai",
+});
+
+const DECISION_PROVIDER_BY_ID = new Map(HUBBOT_DECISION_PROVIDERS.map((p) => [p.id, p]));
+
+/** Never throws: unknown ids yield `null` (callers apply a generic custom spec). */
+export function getHubBotDecisionProvider(id: string): HubBotDecisionProviderSpec | null {
+  const raw = (id ?? "").trim().toLowerCase();
+  if (!raw) return null;
+  return DECISION_PROVIDER_BY_ID.get(HUBBOT_DECISION_PROVIDER_ALIASES[raw] ?? raw) ?? null;
+}
+
+/** Unknown decision provider ids degrade to a keyless OpenAI-compatible probe. */
+function genericHubBotDecisionSpec(provider: string): HubBotDecisionProviderSpec {
+  return {
+    id: provider,
+    label: provider,
+    api_style: "openai",
+    default_base_url: "",
+    default_model: "",
+    needs_key: false,
+    allow_private_http: true,
+    description: "직접 설정",
+    description_en: "Custom setup",
+  };
+}
+
+/** Strips Gemini API path suffixes down to the API root. */
+function geminiApiRoot(baseUrl: string): string {
+  let stripped = (baseUrl ?? "").trim().replace(/\/+$/, "");
+  for (const suffix of ["/v1beta/decisions", "/v1beta/openai", "/v1beta/models", "/v1beta", "/decisions"]) {
+    if (stripped.endsWith(suffix)) {
+      stripped = stripped.slice(0, -suffix.length);
+      break;
+    }
+  }
+  return stripped.replace(/\/+$/, "");
+}
+
+export interface HubBotDecisionTestOverride {
+  provider?: string;
+  model?: string;
+  base_url?: string;
+  api_key?: string;
+}
+
+export interface HubBotDecisionTestResult {
+  ok: boolean;
+  provider: string;
+  model: string;
+  /** HTTP status of the decisive probe attempt (null = network error/timeout). */
+  status: number | null;
+  latency_ms: number;
+  message: string;
+  key_configured: boolean;
+  verdict: string;
+  confidence: number;
+  local_prob: number;
+  intent: string;
+  error?: string;
+}
+
+/** Short connectivity-probe budget (mobile clients abort at 20s). */
+export const HUBBOT_DECISION_TEST_TIMEOUT_MS = 8_000;
+
+/**
+ * One-shot decision-model connectivity probe (`POST /hubbot/decision/test`).
+ *
+ * Never throws and never returns a raw 404: every failure — missing key,
+ * rejected base_url, endpoint 404, timeout — is a structured HTTP 200 result.
+ * Raw API keys are never echoed into messages (redacted like LLM errors).
+ */
+export async function testHubBotDecisionConnection(
+  host: HubBotSettingStore,
+  opts: { override?: HubBotDecisionTestOverride; timeoutMs?: number } = {},
+): Promise<HubBotDecisionTestResult> {
+  const started = Date.now();
+  const loaded = loadHubBotConfig(host);
+  const override = opts.override ?? {};
+  const timeoutMs = Math.max(1_000, Math.round(opts.timeoutMs ?? HUBBOT_DECISION_TEST_TIMEOUT_MS));
+  const overrideProviderGiven = typeof override.provider === "string" && override.provider.trim() !== "";
+  const provider = normalizeDecisionProviderSlug(overrideProviderGiven ? override.provider! : loaded.decision_provider);
+  const spec = getHubBotDecisionProvider(provider) ?? genericHubBotDecisionSpec(provider);
+  const model = (typeof override.model === "string" && override.model.trim()
+    ? override.model.trim()
+    : (loaded.decision_model || spec.default_model)
+  ).slice(0, 120);
+  const baseUrl = normalizeHubBotBaseUrl(
+    typeof override.base_url === "string" && override.base_url.trim()
+      ? override.base_url
+      : (loaded.decision_base_url || spec.default_base_url),
+  );
+  const overrideKey = typeof override.api_key === "string" ? override.api_key.trim() : "";
+  // The stored key belongs to the stored provider: never forward it to a
+  // different endpoint just because the caller overrode `provider`.
+  const storedKeyApplies = !overrideProviderGiven || provider === loaded.decision_provider;
+  const googleDecisionTier = provider === "google-decision" ||
+    (provider === "gemini" && model.toLowerCase().startsWith("gemini-decision-"));
+  const envKey = googleDecisionTier ? (process.env.GEMINI_DECISION_API_KEY ?? "").trim() : "";
+  const apiKey = overrideKey || (storedKeyApplies ? loaded.decision_api_key : "") || envKey;
+
+  const finish = (
+    ok: boolean,
+    message: string,
+    extra: { status?: number | null; latencyMs?: number; error?: string } = {},
+  ): HubBotDecisionTestResult => ({
+    ok,
+    provider,
+    model,
+    status: extra.status ?? null,
+    latency_ms: extra.latencyMs ?? Date.now() - started,
+    message,
+    key_configured: Boolean(apiKey),
+    verdict: ok ? "성공" : "실패",
+    confidence: ok ? 1 : 0,
+    local_prob: ok ? 1 : 0,
+    intent: "connectivity_probe",
+    ...(extra.error !== undefined ? { error: extra.error } : {}),
+  });
+
+  if (!provider || provider === "none") {
+    const message = "디시전 모델 제공자가 설정되지 않았습니다.";
+    return finish(false, message, { error: message, latencyMs: 0 });
+  }
+  if (spec.needs_key && !apiKey) {
+    const message = "API 키가 설정되지 않았습니다.";
+    return finish(false, message, { error: message, latencyMs: 0 });
+  }
+  const validation = validateHubBotUrl(baseUrl, { allow_private_http: spec.allow_private_http });
+  if (!validation.ok) {
+    const message = `base_url 확인 실패: ${validation.error ?? "invalid base_url"}`;
+    return finish(false, message, { error: message, latencyMs: 0 });
+  }
+  const probeBase = validation.url!;
+
+  type ProbeAttempt = { url: string; init: RequestInit };
+  const attempts: ProbeAttempt[] = [];
+  if (spec.api_style === "gemini") {
+    const headers: Record<string, string> = apiKey ? { "x-goog-api-key": apiKey } : {};
+    const root = geminiApiRoot(probeBase);
+    attempts.push({ url: probeBase, init: { method: "GET", headers } });
+    attempts.push({ url: `${root}/v1beta/models`, init: { method: "GET", headers } });
+    if (model) {
+      attempts.push({
+        url: `${root}/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        init: {
+          method: "POST",
+          headers: { ...headers, "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [{ parts: [{ text: "ping" }] }] }),
+        },
+      });
+    }
+  } else if (spec.api_style === "anthropic") {
+    const headers: Record<string, string> = { "anthropic-version": "2023-06-01" };
+    if (apiKey) headers["x-api-key"] = apiKey;
+    const messagesUrl = anthropicMessagesEndpoint(probeBase);
+    const modelsUrl = messagesUrl.replace(/\/messages$/, "/models");
+    attempts.push({ url: modelsUrl, init: { method: "GET", headers } });
+    attempts.push({
+      url: messagesUrl,
+      init: {
+        method: "POST",
+        headers: { ...headers, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: model || spec.default_model,
+          max_tokens: 1,
+          messages: [{ role: "user", content: "ping" }],
+        }),
+      },
+    });
+  } else {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    attempts.push({
+      url: joinUrl(probeBase, "models"),
+      init: { method: "GET", headers: apiKey ? { Authorization: `Bearer ${apiKey}` } : {} },
+    });
+    attempts.push({
+      url: joinUrl(probeBase, "chat/completions"),
+      init: {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: model || spec.default_model,
+          messages: [{ role: "user", content: "ping" }],
+          max_tokens: 1,
+        }),
+      },
+    });
+  }
+
+  const secrets = [apiKey].filter(Boolean);
+  let status: number | null = null;
+  let lastError: string | null = null;
+  for (const attempt of attempts) {
+    let response: Response;
+    try {
+      response = await fetchWithTimeout(attempt.url, attempt.init, timeoutMs, fetch);
+    } catch (error) {
+      const raw = error instanceof Error ? error.message : String(error);
+      lastError = /timed out/i.test(raw)
+        ? `응답 시간 초과 (${Math.round(timeoutMs / 1000)}초)`
+        : redactSecrets(raw, secrets);
+      status = null;
+      break; // Network-level failure: cascading to other endpoints cannot help.
+    }
+    status = response.status;
+    if (response.ok) {
+      return finish(true, `연결 성공 (${Date.now() - started}ms)`, { status });
+    }
+    const detail = await response.text().catch(() => "");
+    lastError = redactSecrets(`HTTP ${response.status}${detail ? `: ${detail.slice(0, 200)}` : ""}`, secrets);
+    // 404/405 only means the endpoint shape differs — try the next probe URL.
+    if (response.status !== 404 && response.status !== 405) break;
+  }
+  const message = `연결 실패: ${lastError ?? "unknown error"}`;
+  return finish(false, message, { status, error: message });
 }

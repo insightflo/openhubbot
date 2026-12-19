@@ -41,6 +41,7 @@ import {
   buildHubBotCurrentTimeContext,
   deleteHubBotConfig,
   deriveHubBotMode,
+  getHubBotDecisionProvider,
   getHubBotProvider,
   loadHubBotConfig,
   normalizeHubBotBaseUrl,
@@ -52,8 +53,10 @@ import {
   resolveHubBotUserTimeZone,
   saveHubBotConfig,
   testHubBotConnection,
+  testHubBotDecisionConnection,
   validateHubBotUrl,
   type HubBotConfig,
+  type HubBotDecisionTestOverride,
   type HubBotSettingStore,
 } from "./hubbot_auth";
 import {
@@ -3088,8 +3091,28 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     if (typeof rawTz === "string" && rawTz.trim() !== "" && !normalizeOptionalIanaTimeZone(rawTz)) {
       return Response.json({ ok: false, error: "invalid_timezone" }, { status: 400 });
     }
-    // Legacy `decision_*` keys sent by older dashboard/mobile clients are
-    // intentionally tolerated and silently ignored (no HTTP 400).
+    // 2-tier decision-model fields: `decision_mode` is canonical, while a bare
+    // `decision_enabled` boolean (older clients / mobile settings sheet) still
+    // maps onto on/off. Unknown `decision_provider` ids stay allowed (custom
+    // OpenAI-compatible gateways) — `POST /api/hubbot/decision/test` reports
+    // them instead of the config route rejecting the save.
+    const rawDecisionMode = typeof patch.decision_mode === "string" ? patch.decision_mode.trim().toLowerCase() : "";
+    const decisionMode = rawDecisionMode === "off" || rawDecisionMode === "shadow" || rawDecisionMode === "on"
+      ? rawDecisionMode
+      : (patch.decision_enabled === true ? "on" : (patch.decision_enabled === false ? "off" : ""));
+    const decisionBaseUrl = typeof patch.decision_base_url === "string" ? patch.decision_base_url.trim() : "";
+    if (decisionBaseUrl) {
+      const decisionSpec = getHubBotDecisionProvider(
+        typeof patch.decision_provider === "string" ? patch.decision_provider : "",
+      );
+      const decisionValidation = validateHubBotUrl(decisionBaseUrl, {
+        optional: true,
+        allow_private_http: decisionSpec?.allow_private_http,
+      });
+      if (!decisionValidation.ok) {
+        throw new RequestValidationError(`base_url rejected: ${decisionValidation.error}`);
+      }
+    }
     saveHubBotConfig(hubBotSettingStore, {
       ...(provider ? { provider } : {}),
       ...(typeof patch.model === "string" ? { model: patch.model } : {}),
@@ -3104,6 +3127,19 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
       ...(typeof patch.stall_threshold_minutes === "number" ? { stall_threshold_minutes: patch.stall_threshold_minutes } : {}),
       ...(typeof patch.system_prompt_extra === "string" ? { system_prompt_extra: patch.system_prompt_extra } : {}),
       ...(typeof rawTz === "string" ? { user_timezone: normalizeOptionalIanaTimeZone(rawTz) } : {}),
+      ...(decisionMode ? { decision_mode: decisionMode } : {}),
+      ...(typeof patch.decision_provider === "string" && patch.decision_provider.trim()
+        ? { decision_provider: patch.decision_provider }
+        : {}),
+      ...(typeof patch.decision_model === "string" ? { decision_model: patch.decision_model } : {}),
+      ...(typeof patch.decision_base_url === "string" ? { decision_base_url: decisionBaseUrl } : {}),
+      ...(typeof patch.decision_confidence_threshold === "number"
+        ? { decision_confidence_threshold: patch.decision_confidence_threshold }
+        : {}),
+      ...(typeof patch.decision_api_key === "string" && patch.decision_api_key.trim()
+        ? { decision_api_key: patch.decision_api_key.trim() }
+        : {}),
+      ...(patch.clear_decision_api_key === true ? { clear_decision_api_key: true } : {}),
       ...(patch.clear_api_key === true ? { clear_api_key: true } : {}),
       ...(patch.clear_oauth_token === true ? { clear_oauth_token: true } : {}),
     });
@@ -3137,6 +3173,40 @@ async function handleHubBotRouteInner(req: Request, url: URL, path: string, meth
     return Response.json(await testHubBotConnection(hubBotSettingStore, {
       overrideConfig: Object.keys(override).length ? override : undefined,
     }));
+  }
+  if (method === "POST" && sub === "/decision/test") {
+    // Optional-body route: the dashboard and mobile always send a JSON object
+    // (`{}` when probing the stored config), while older hubs behind tunnels
+    // may deliver a bodyless POST. Both spellings (`provider` and the
+    // `decision_provider` form used by the settings sheets) are accepted and
+    // fall back to the persisted `decision_*` config fields.
+    const body = await readOptionalJsonObject(req);
+    const override: HubBotDecisionTestOverride = {};
+    const rawProvider = typeof body.provider === "string" && body.provider.trim()
+      ? body.provider
+      : (typeof body.decision_provider === "string" ? body.decision_provider : "");
+    if (rawProvider.trim()) override.provider = rawProvider.trim();
+    const rawModel = typeof body.model === "string" && body.model.trim()
+      ? body.model
+      : (typeof body.decision_model === "string" ? body.decision_model : "");
+    if (rawModel.trim()) override.model = rawModel.trim();
+    const rawBaseUrl = typeof body.base_url === "string" && body.base_url.trim()
+      ? body.base_url
+      : (typeof body.decision_base_url === "string" ? body.decision_base_url : "");
+    if (rawBaseUrl.trim()) override.base_url = rawBaseUrl.trim();
+    const rawApiKey = typeof body.api_key === "string" && body.api_key.trim()
+      ? body.api_key
+      : (typeof body.decision_api_key === "string" ? body.decision_api_key : "");
+    if (rawApiKey.trim()) override.api_key = rawApiKey.trim();
+    // Never 404 and never a raw error string: the probe itself maps missing
+    // keys, rejected base URLs, endpoint 404s and timeouts onto structured
+    // HTTP 200 results (`{ok:false, error, provider, model, ...}`).
+    return Response.json(
+      await testHubBotDecisionConnection(hubBotSettingStore, {
+        override: Object.keys(override).length ? override : undefined,
+      }),
+      { headers: { "Cache-Control": "no-store" } },
+    );
   }
   if (method === "POST" && sub === "/auth/start") {
     const body = await readOptionalJsonObject(req);
@@ -18987,6 +19057,7 @@ async function route(req: Request, url: URL): Promise<Response> {
     (method === "POST" && /^\/hubbot\/memories\/\d+\/supersede$/.test(path)) ||
     (method === "POST" && (
       path === "/hubbot/test" ||
+      path === "/hubbot/decision/test" ||
       path === "/hubbot/welcome" ||
       path === "/hubbot/auth/start" ||
       path === "/hubbot/auth/submit-code" ||
@@ -19083,7 +19154,7 @@ async function route(req: Request, url: URL): Promise<Response> {
   const isTelephonyOptionalBodyPost = method === "POST" &&
     (path === "/api/telephony/config/reveal" || path === "/api/telephony/test");
   const isHubBotOptionalBodyPost = method === "POST" &&
-    /^\/api\/hubbot\/(?:welcome|test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
+    /^\/api\/hubbot\/(?:welcome|test|decision\/test|auth\/start|auth\/submit-code|auth\/cancel|auth\/signout|watchdog\/scan|memories|memories\/seed-defaults|internal\/settings|missions(?:\/\d+\/(?:launch|cancel|retry))?|routines|routines\/\d+\/run|dream|neverstuck\/diagnose|evolutions|evolutions\/\d+\/decide|memories\/\d+\/supersede|jobs|jobs\/[^/]+\/(?:message|cancel))$/.test(path);
   const isHiddenTaskRoomsOptionalBodyPost = method === "POST" && path === "/api/rooms/hide-completed";
   const isScheduleWakeupSweepOptionalBodyPost = method === "POST" && path === "/api/schedules/wakeup-sweep";
   const isSharedStatesListRpc = method === "POST" && path === "/list-shared-states";
