@@ -1,5 +1,6 @@
 use hubbot_policy_core::clamp_concurrent_jobs;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -43,6 +44,11 @@ pub const MIN_SOFT_DETACH_MS: u64 = 50;
 
 /// Upper bound for any configured soft-detach threshold.
 pub const MAX_SOFT_DETACH_MS: u64 = 60_000;
+
+/// Default confidence gate for the decision-model fact prefetch: only
+/// classifier results at or above this confidence inject the pre-turn fact
+/// snapshot.
+pub const DEFAULT_DECISION_CONFIDENCE_THRESHOLD: f64 = 0.65;
 
 /// Default model context window used by token-budget compaction.
 pub const DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 128_000;
@@ -318,7 +324,11 @@ pub fn clamp_report_coalesce_ms(value: u64) -> u64 {
 /// Rust/Bun handoff documents deserialize without loss; every field has a
 /// serde default so missing and future payloads remain forward/backward
 /// compatible.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+///
+/// The manual `Debug` implementation redacts every credential field
+/// (`api_key`, OAuth tokens, `decision_api_key`) so a config logged through
+/// `{:?}`/tracing never leaks secrets.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct HubBotConfig {
     #[serde(default = "default_provider")]
     pub provider: String,
@@ -362,6 +372,95 @@ pub struct HubBotConfig {
     pub handoff_compact_saturation_count: u32,
     #[serde(default = "default_voice_call_timeout_ms")]
     pub voice_call_timeout_ms: u64,
+    /// Decision-model pre-turn fact-lookup classifier mode: `"off"` |
+    /// `"shadow"` (observe only, never inject) | `"on"` (inject the
+    /// verified fact snapshot). Empty falls back to the legacy
+    /// `decision_enabled` boolean, then to `"off"`.
+    #[serde(default)]
+    pub decision_mode: String,
+    /// Legacy boolean spelling of `decision_mode`: `Some(true)` resolves an
+    /// empty `decision_mode` to `"on"`. Older settings sheets and broker
+    /// payloads still send this shape.
+    #[serde(default)]
+    pub decision_enabled: Option<bool>,
+    /// Decision-model provider id (any OpenAI-compatible id; the Bun catalog
+    /// includes `google-flash-lite`, `google-decision`, `openai-nano`, and
+    /// local `ollama`-style gateways). Empty or `"none"` disables the
+    /// classifier.
+    #[serde(default)]
+    pub decision_provider: String,
+    /// Decision-model id (e.g. `gemini-2.5-flash-lite`).
+    #[serde(default)]
+    pub decision_model: String,
+    /// OpenAI-compatible decision endpoint base URL.
+    #[serde(default)]
+    pub decision_base_url: String,
+    /// Decision-model API key. Redacted by the `Debug` implementation and
+    /// preserved by the credential merges exactly like `api_key`.
+    #[serde(default)]
+    pub decision_api_key: String,
+    /// Confidence gate (`0.0..=1.0`) for injecting the fact snapshot;
+    /// defaults to 0.65 when unset.
+    #[serde(default)]
+    pub decision_confidence_threshold: Option<f64>,
+}
+
+fn redacted_secret_field(value: &str) -> &str {
+    if value.trim().is_empty() {
+        ""
+    } else {
+        "\u{2039}redacted\u{203a}"
+    }
+}
+
+impl fmt::Debug for HubBotConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HubBotConfig")
+            .field("provider", &self.provider)
+            .field("auth_type", &self.auth_type)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_secret_field(&self.api_key))
+            .field("oauth_token", &redacted_secret_field(&self.oauth_token))
+            .field(
+                "oauth_refresh_token",
+                &redacted_secret_field(&self.oauth_refresh_token),
+            )
+            .field("oauth_refresh_url", &self.oauth_refresh_url)
+            .field("confirm_before_action", &self.confirm_before_action)
+            .field("auto_welcome", &self.auto_welcome)
+            .field("proactive_watchdog", &self.proactive_watchdog)
+            .field("watchdog_enabled", &self.watchdog_enabled)
+            .field("stall_threshold_minutes", &self.stall_threshold_minutes)
+            .field("system_prompt_extra", &self.system_prompt_extra)
+            .field("context_window_tokens", &self.context_window_tokens)
+            .field("compact_reserve_tokens", &self.compact_reserve_tokens)
+            .field(
+                "compact_keep_recent_tokens",
+                &self.compact_keep_recent_tokens,
+            )
+            .field("compact_llm_summary", &self.compact_llm_summary)
+            .field("max_auto_handoff_depth", &self.max_auto_handoff_depth)
+            .field(
+                "handoff_compact_saturation_count",
+                &self.handoff_compact_saturation_count,
+            )
+            .field("voice_call_timeout_ms", &self.voice_call_timeout_ms)
+            .field("decision_mode", &self.decision_mode)
+            .field("decision_enabled", &self.decision_enabled)
+            .field("decision_provider", &self.decision_provider)
+            .field("decision_model", &self.decision_model)
+            .field("decision_base_url", &self.decision_base_url)
+            .field(
+                "decision_api_key",
+                &redacted_secret_field(&self.decision_api_key),
+            )
+            .field(
+                "decision_confidence_threshold",
+                &self.decision_confidence_threshold,
+            )
+            .finish()
+    }
 }
 
 impl Default for HubBotConfig {
@@ -443,6 +542,86 @@ impl HubBotConfig {
         clamp_handoff_compact_saturation_count(value)
     }
 
+    /// Normalized decision-model classifier mode: `"off"` | `"shadow"` |
+    /// `"on"`. An empty `decision_mode` falls back to the legacy
+    /// `decision_enabled == Some(true)` spelling; unknown values fail open
+    /// to `"off"`.
+    pub fn decision_mode_normalized(&self) -> &'static str {
+        match self.decision_mode.trim().to_ascii_lowercase().as_str() {
+            "on" => "on",
+            "shadow" => "shadow",
+            "" if self.decision_enabled == Some(true) => "on",
+            _ => "off",
+        }
+    }
+
+    /// Effective decision-model confidence gate clamped into `0.0..=1.0`,
+    /// defaulting to 0.65 when unset.
+    pub fn decision_confidence_threshold_or_default(&self) -> f64 {
+        self.decision_confidence_threshold
+            .unwrap_or(DEFAULT_DECISION_CONFIDENCE_THRESHOLD)
+            .clamp(0.0, 1.0)
+    }
+
+    /// Whether the fail-open pre-turn decision classifier may run at all:
+    /// mode enabled, provider and model configured, and either an API key or
+    /// a local (loopback / ollama-style) decision endpoint. Remote providers
+    /// without a key stay off so the key is never required to be present in
+    /// redacted broker overlays.
+    pub fn decision_runtime_ready(&self) -> bool {
+        if self.decision_mode_normalized() == "off" {
+            return false;
+        }
+        let provider = self.decision_provider.trim().to_ascii_lowercase();
+        if provider.is_empty() || provider == "none" {
+            return false;
+        }
+        if self.decision_model.trim().is_empty() {
+            return false;
+        }
+        let base_url = self.decision_base_url.trim().to_ascii_lowercase();
+        let local_endpoint = provider.contains("ollama")
+            || provider.starts_with("local")
+            || base_url.contains("127.0.0.1")
+            || base_url.contains("localhost")
+            || base_url.contains("::1");
+        !self.decision_api_key.trim().is_empty() || local_endpoint
+    }
+
+    /// Copy non-empty decision-model fields from `source` onto blank fields
+    /// of `self`. Shared by [`HubBotConfig::merge_authenticated`] and
+    /// [`HubBotConfig::overlay_cached_credentials`] so decision settings and
+    /// the decision API key survive broker redaction. Blank-only backfill
+    /// never resurrects cleared values, and the decision API key additionally
+    /// never crosses decision providers.
+    fn backfill_decision_fields(&mut self, source: &HubBotConfig) {
+        fn backfill_str(target: &mut String, source: &str) {
+            if target.trim().is_empty() && !source.trim().is_empty() {
+                *target = source.to_owned();
+            }
+        }
+        backfill_str(&mut self.decision_mode, &source.decision_mode);
+        backfill_str(&mut self.decision_provider, &source.decision_provider);
+        backfill_str(&mut self.decision_model, &source.decision_model);
+        backfill_str(&mut self.decision_base_url, &source.decision_base_url);
+        if self.decision_enabled.is_none() {
+            self.decision_enabled = source.decision_enabled;
+        }
+        if self.decision_confidence_threshold.is_none() {
+            self.decision_confidence_threshold = source.decision_confidence_threshold;
+        }
+        let same_decision_provider = self
+            .decision_provider
+            .trim()
+            .eq_ignore_ascii_case(source.decision_provider.trim());
+        if same_decision_provider
+            && self.decision_api_key.trim().is_empty()
+            && !source.decision_api_key.trim().is_empty()
+        {
+            self.decision_api_key = source.decision_api_key.clone();
+        }
+    }
+
     /// Merge an authenticated turn configuration onto this (potentially
     /// broker-redacted) configuration with strict clear and provider-match
     /// semantics so stale credentials are never resurrected or mixed across
@@ -450,7 +629,12 @@ impl HubBotConfig {
     pub fn merge_authenticated(&self, auth: &HubBotConfig) -> HubBotConfig {
         let auth_provider = auth.canonical_provider();
         if auth_provider == "none" {
-            return self.clone();
+            // The broker context still owns its decision-model settings; only
+            // blank decision fields fall back to the authenticated payload so
+            // the fail-open classifier keeps its configuration.
+            let mut merged = self.clone();
+            merged.backfill_decision_fields(auth);
+            return merged;
         }
         let self_provider = self.canonical_provider();
         if self_provider == "none" || self_provider != auth_provider {
@@ -469,6 +653,10 @@ impl HubBotConfig {
         {
             merged.system_prompt_extra = self.system_prompt_extra.clone();
         }
+        // Decision-model fields (including the API key when the provider
+        // matches) survive the broker overlay instead of being dropped with
+        // the redacted main credentials.
+        merged.backfill_decision_fields(self);
         merged
     }
 
@@ -493,6 +681,9 @@ impl HubBotConfig {
         {
             merged.oauth_refresh_token = cached.oauth_refresh_token.clone();
         }
+        // Decision-model credentials (same blank-only, same-provider rules)
+        // survive the fresh broker fetch exactly like the main credentials.
+        merged.backfill_decision_fields(cached);
         merged
     }
 }
@@ -763,6 +954,241 @@ mod tests {
         assert_eq!(config.canonical_provider(), "zai");
         assert!(!config.confirm_before_action);
         assert!(!config.effective_watchdog_enabled());
+        assert_eq!(config.decision_mode_normalized(), "shadow");
+        assert_eq!(config.decision_provider, "local-ollaya");
+        assert_eq!(config.decision_model, "laya:multilingual");
+        assert_eq!(config.decision_base_url, "http://127.0.0.1:11435");
+        assert_eq!(config.decision_confidence_threshold, Some(0.81));
+        assert!(
+            config.decision_runtime_ready(),
+            "local decision endpoint needs no key"
+        );
+    }
+
+    #[test]
+    fn decision_fields_default_off_and_normalize_modes() {
+        let config: HubBotConfig = serde_json::from_str("{}").expect("parse");
+        assert_eq!(config.decision_mode, "");
+        assert_eq!(config.decision_enabled, None);
+        assert_eq!(config.decision_mode_normalized(), "off");
+        assert!(!config.decision_runtime_ready());
+        assert_eq!(
+            config.decision_confidence_threshold_or_default(),
+            DEFAULT_DECISION_CONFIDENCE_THRESHOLD
+        );
+
+        for (raw, expected) in [("on", "on"), (" shadow ", "shadow"), ("OFF", "off")] {
+            let config: HubBotConfig =
+                serde_json::from_value(serde_json::json!({"decision_mode": raw})).expect("parse");
+            assert_eq!(config.decision_mode_normalized(), expected, "raw={raw}");
+        }
+        // Unknown mode spellings fail open to "off".
+        let config: HubBotConfig =
+            serde_json::from_value(serde_json::json!({"decision_mode": "maybe"})).expect("parse");
+        assert_eq!(config.decision_mode_normalized(), "off");
+    }
+
+    #[test]
+    fn decision_enabled_legacy_bool_enables_when_mode_empty() {
+        let config: HubBotConfig =
+            serde_json::from_value(serde_json::json!({"decision_enabled": true})).expect("parse");
+        assert_eq!(config.decision_mode_normalized(), "on");
+
+        let config: HubBotConfig =
+            serde_json::from_value(serde_json::json!({"decision_enabled": false})).expect("parse");
+        assert_eq!(config.decision_mode_normalized(), "off");
+
+        // An explicit mode always wins over the legacy boolean.
+        let config: HubBotConfig = serde_json::from_value(
+            serde_json::json!({"decision_mode": "off", "decision_enabled": true}),
+        )
+        .expect("parse");
+        assert_eq!(config.decision_mode_normalized(), "off");
+    }
+
+    #[test]
+    fn decision_confidence_threshold_clamps_into_unit_range() {
+        let config: HubBotConfig =
+            serde_json::from_value(serde_json::json!({"decision_confidence_threshold": 7.5}))
+                .expect("parse");
+        assert_eq!(config.decision_confidence_threshold_or_default(), 1.0);
+        let config: HubBotConfig =
+            serde_json::from_value(serde_json::json!({"decision_confidence_threshold": -3.0}))
+                .expect("parse");
+        assert_eq!(config.decision_confidence_threshold_or_default(), 0.0);
+        let config: HubBotConfig =
+            serde_json::from_value(serde_json::json!({"decision_confidence_threshold": 0.5}))
+                .expect("parse");
+        assert_eq!(config.decision_confidence_threshold_or_default(), 0.5);
+    }
+
+    #[test]
+    fn decision_runtime_ready_requires_provider_model_and_key_or_local_endpoint() {
+        let remote = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_provider: "google-flash-lite".to_owned(),
+            decision_model: "gemini-2.5-flash-lite".to_owned(),
+            decision_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert!(
+            !remote.decision_runtime_ready(),
+            "remote provider needs a key"
+        );
+
+        let with_key = HubBotConfig {
+            decision_api_key: "decision-secret".to_owned(),
+            ..remote.clone()
+        };
+        assert!(with_key.decision_runtime_ready());
+
+        let local = HubBotConfig {
+            decision_mode: "on".to_owned(),
+            decision_provider: "ollama".to_owned(),
+            decision_model: "tev1:0.8b".to_owned(),
+            decision_base_url: "http://127.0.0.1:11434".to_owned(),
+            ..HubBotConfig::default()
+        };
+        assert!(
+            local.decision_runtime_ready(),
+            "local endpoint needs no key"
+        );
+
+        for broken in [
+            HubBotConfig {
+                decision_mode: "off".to_owned(),
+                ..local.clone()
+            },
+            HubBotConfig {
+                decision_provider: String::new(),
+                ..local.clone()
+            },
+            HubBotConfig {
+                decision_provider: "none".to_owned(),
+                ..local.clone()
+            },
+            HubBotConfig {
+                decision_model: "  ".to_owned(),
+                ..local
+            },
+        ] {
+            assert!(!broken.decision_runtime_ready());
+        }
+    }
+
+    #[test]
+    fn config_debug_never_leaks_credentials() {
+        let config = HubBotConfig {
+            api_key: "main-secret".to_owned(),
+            oauth_token: "oauth-secret".to_owned(),
+            oauth_refresh_token: "refresh-secret".to_owned(),
+            decision_api_key: "decision-secret".to_owned(),
+            decision_mode: "on".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let rendered = format!("{config:?}");
+        assert!(rendered.contains("decision_mode: \"on\""));
+        for secret in [
+            "main-secret",
+            "oauth-secret",
+            "refresh-secret",
+            "decision-secret",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "Debug leaked {secret}: {rendered}"
+            );
+        }
+        assert!(rendered.contains("decision_api_key: \"\u{2039}redacted\u{203a}\""));
+    }
+
+    #[test]
+    fn merge_authenticated_preserves_decision_credentials() {
+        let broker = HubBotConfig {
+            provider: "zai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            model: "glm-5.3".to_owned(),
+            base_url: "https://api.z.ai/api/coding/paas/v4".to_owned(),
+            decision_mode: "on".to_owned(),
+            decision_provider: "google-flash-lite".to_owned(),
+            decision_model: "gemini-2.5-flash-lite".to_owned(),
+            decision_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_owned(),
+            decision_confidence_threshold: Some(0.7),
+            // The broker overlay strips the decision key like the main key.
+            decision_api_key: String::new(),
+            ..HubBotConfig::default()
+        };
+        let request = HubBotConfig {
+            provider: "z.ai".to_owned(),
+            auth_type: "api_key".to_owned(),
+            api_key: "zai-real-key".to_owned(),
+            decision_provider: "google-flash-lite".to_owned(),
+            decision_api_key: "decision-real-key".to_owned(),
+            ..HubBotConfig::default()
+        };
+
+        let merged = broker.merge_authenticated(&request);
+        assert_eq!(merged.decision_mode, "on");
+        assert_eq!(merged.decision_provider, "google-flash-lite");
+        assert_eq!(merged.decision_model, "gemini-2.5-flash-lite");
+        assert_eq!(
+            merged.decision_base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(merged.decision_confidence_threshold, Some(0.7));
+        assert_eq!(merged.decision_api_key, "decision-real-key");
+        assert_eq!(merged.api_key, "zai-real-key");
+
+        // A cleared decision key on the authenticated side is never
+        // resurrected from the (redacted) broker overlay.
+        let cleared_request = HubBotConfig {
+            decision_provider: "google-flash-lite".to_owned(),
+            decision_api_key: String::new(),
+            ..request.clone()
+        };
+        let merged = broker.merge_authenticated(&cleared_request);
+        assert!(merged.decision_api_key.is_empty());
+
+        // The decision key never crosses decision providers, even when the
+        // broker overlay would otherwise backfill it.
+        let other_provider = HubBotConfig {
+            provider: "z.ai".to_owned(),
+            decision_provider: "openai-nano".to_owned(),
+            decision_api_key: String::new(),
+            ..request
+        };
+        let merged = broker.merge_authenticated(&other_provider);
+        assert!(merged.decision_api_key.is_empty());
+    }
+
+    #[test]
+    fn overlay_cached_credentials_restores_decision_key_for_same_provider() {
+        let cached = HubBotConfig {
+            provider: "zai".to_owned(),
+            decision_provider: "google-flash-lite".to_owned(),
+            decision_api_key: "cached-decision-secret".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let fresh = HubBotConfig {
+            provider: "z.ai".to_owned(),
+            decision_mode: "on".to_owned(),
+            decision_provider: "google-flash-lite".to_owned(),
+            decision_model: "gemini-2.5-flash-lite".to_owned(),
+            decision_base_url: "https://generativelanguage.googleapis.com/v1beta/openai".to_owned(),
+            ..HubBotConfig::default()
+        };
+        let overlaid = fresh.overlay_cached_credentials(&cached);
+        assert_eq!(overlaid.decision_api_key, "cached-decision-secret");
+        assert_eq!(overlaid.decision_mode, "on");
+
+        // Cross-provider cached decision keys are never forwarded.
+        let switched = HubBotConfig {
+            provider: "z.ai".to_owned(),
+            decision_provider: "openai-nano".to_owned(),
+            ..fresh
+        };
+        let overlaid = switched.overlay_cached_credentials(&cached);
+        assert!(overlaid.decision_api_key.is_empty());
     }
 
     #[test]

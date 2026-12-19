@@ -18,6 +18,7 @@ use crate::config::{
     text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
 };
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
+use crate::decision::{self, DecisionFactPlan};
 use crate::guidelines::{SystemPromptInput, build_system_prompt, sanitize_voice_reply};
 use crate::handoff::{
     AutoHandoffState, AutoHandoffTriggerInput, HANDOFF_TRIGGER_SOFT_DETACH, build_handoff_packet,
@@ -1962,12 +1963,85 @@ fn secret_redactor_for_config(config: &HubBotConfig) -> SecretRedactor {
             config.api_key.as_str(),
             config.oauth_token.as_str(),
             config.oauth_refresh_token.as_str(),
+            config.decision_api_key.as_str(),
             hub_token.as_str(),
         ]
         .into_iter()
         .filter(|secret| !secret.trim().is_empty())
         .map(str::to_owned),
     )
+}
+
+/// Resolve the pre-turn decision-model fact snapshot for one foreground turn.
+///
+/// * `"on"` mode injects the verified live ledger block only when the
+///   classifier is confident (`needs_facts` and confidence at or above the
+///   configured threshold) — Round 1 then already sees real counts and ids.
+/// * `"shadow"` mode runs the classifier but never injects: it only records
+///   the diagnostic trace span (and a debug log) for observability.
+/// * `"off"` mode, a `None` (fail-open) plan, or a below-threshold plan
+///   inject nothing and the turn behaves exactly as before.
+fn resolve_decision_fact_snapshot(
+    plan: Option<&DecisionFactPlan>,
+    context: &BrokerContext,
+    trace: &SharedTraceRecorder,
+) -> Option<String> {
+    let plan = plan?;
+    let mode = context.config.decision_mode_normalized();
+    let threshold = context.config.decision_confidence_threshold_or_default();
+    let domains = plan.domains.join(",");
+    match mode {
+        "on" => {
+            let inject = plan.needs_facts && plan.confidence >= threshold;
+            let snapshot = inject
+                .then(|| decision::build_decision_fact_snapshot(plan, context))
+                .flatten();
+            lock_trace_recorder(trace).record_span(
+                "decision",
+                "decision-fact-prefetch",
+                0,
+                plan.latency_ms,
+                if snapshot.is_some() { "ok" } else { "skip" },
+                &format!(
+                    "mode=on needs_facts={} confidence={:.2} threshold={:.2} domains=[{}] injected={}",
+                    plan.needs_facts,
+                    plan.confidence,
+                    threshold,
+                    domains,
+                    snapshot.is_some()
+                ),
+                None,
+            );
+            snapshot
+        }
+        "shadow" => {
+            // Shadow observes only: the classifier verdict never reaches the
+            // prompt, just diagnostics.
+            tracing::debug!(
+                mode = "shadow",
+                needs_facts = plan.needs_facts,
+                confidence = plan.confidence,
+                domains = %domains,
+                focus = %plan.focus,
+                latency_ms = plan.latency_ms,
+                "decision fact classifier observed (shadow); no prompt injection"
+            );
+            lock_trace_recorder(trace).record_span(
+                "decision",
+                "decision-fact-prefetch",
+                0,
+                plan.latency_ms,
+                "ok",
+                &format!(
+                    "mode=shadow needs_facts={} confidence={:.2} domains=[{}]",
+                    plan.needs_facts, plan.confidence, domains
+                ),
+                None,
+            );
+            None
+        }
+        _ => None,
+    }
 }
 
 fn sanitize_capability_text(raw: &str, redactor: &SecretRedactor) -> String {
@@ -4601,6 +4675,9 @@ fn text_mentions_job_id(text: &str, job_id: i64) -> bool {
 #[derive(Clone)]
 pub struct HubBotEngine {
     broker: Arc<BrokerClient>,
+    /// Shared HTTP client for engine-internal calls (currently the fail-open
+    /// decision-model fact classifier; per-request timeouts keep it bounded).
+    http: reqwest::Client,
     pool: WorkSessionPool,
     foreground: Arc<Mutex<HashMap<String, ForegroundSlot>>>,
     pending_batches: Arc<Mutex<HashMap<String, PendingBatch>>>,
@@ -4681,6 +4758,7 @@ impl HubBotEngine {
     pub fn new(broker: Arc<BrokerClient>, pool: WorkSessionPool) -> Self {
         Self {
             broker,
+            http: reqwest::Client::new(),
             pool,
             foreground: Arc::new(Mutex::new(HashMap::new())),
             pending_batches: Arc::new(Mutex::new(HashMap::new())),
@@ -6490,7 +6568,22 @@ impl HubBotEngine {
             return Ok(output);
         }
 
-        let mut context = self.load_context(&request).await;
+        // The decision-model fact classifier races the broker context load so
+        // the pre-turn fact prefetch never adds serial latency; both settle
+        // before the turn's prompt is assembled. The classifier is strictly
+        // fail-open (unconfigured / errored / timed-out all yield `None`).
+        let (context, decision_plan) = tokio::join!(
+            self.load_context(&request),
+            decision::classify_fact_prefetch(
+                &self.http,
+                &request.config,
+                &request.text,
+                request.scope_room_id.as_deref(),
+            ),
+        );
+        let mut context = context;
+        let decision_snapshot =
+            resolve_decision_fact_snapshot(decision_plan.as_ref(), &context, &trace);
         let scope = request.turn_scope();
         let history_scope_room = match &scope {
             TurnScope::Foreground { room_id } => Some(room_id.clone()),
@@ -6506,6 +6599,7 @@ impl HubBotEngine {
             cancellation,
             entered_work_phase,
             false,
+            decision_snapshot,
             usage,
             trace,
             progress_context,
@@ -6651,6 +6745,7 @@ impl HubBotEngine {
         cancellation: CancellationToken,
         entered_work_phase: Arc<AtomicBool>,
         is_unattended_routine: bool,
+        decision_snapshot: Option<String>,
         usage: SharedUsageAccumulator,
         trace: SharedTraceRecorder,
         progress_context: ProgressNotificationContext,
@@ -6667,6 +6762,7 @@ impl HubBotEngine {
             &request.text,
             &request.text,
             checkpoint,
+            decision_snapshot.as_deref(),
         );
         if prompt_assembly.mandatory_overflow {
             tracing::warn!(
@@ -6883,6 +6979,7 @@ impl HubBotEngine {
                     &request.text,
                     &packet_markdown,
                     &active_checkpoint,
+                    decision_snapshot.as_deref(),
                 );
                 base_messages = prompt_assembly.messages;
                 base_messages_len = base_messages.len();
@@ -7935,6 +8032,7 @@ impl HubBotEngine {
     /// memories, skills, and schedules are optional detail blocks that the
     /// checkpoint assembler can drop progressively.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn build_prompt_with_checkpoint(
         &self,
         context: &BrokerContext,
@@ -7945,6 +8043,7 @@ impl HubBotEngine {
         report_limit: usize,
         include_checkpoint_details: bool,
         include_long_context_details: bool,
+        decision_context: Option<&str>,
     ) -> String {
         let jobs = if include_checkpoint_details {
             checkpoint
@@ -8072,7 +8171,7 @@ impl HubBotEngine {
                 agent_bots: agent_lines,
                 hosts: host_lines,
             }),
-            decision_context: None,
+            decision_context: decision_context.map(str::to_owned),
             active_memories: if include_long_context_details {
                 render_memories_for_query(&context.memories, &context.dossiers, query, now_ms())
             } else {
@@ -8131,6 +8230,7 @@ impl HubBotEngine {
     /// detail blocks. Mandatory system core, pending approvals, and the current
     /// user request are never truncated or dropped; if they alone exceed the
     /// ceiling they remain intact and `mandatory_overflow` is set.
+    #[allow(clippy::too_many_arguments)]
     fn assemble_checkpoint_prompt(
         &self,
         context: &BrokerContext,
@@ -8139,6 +8239,7 @@ impl HubBotEngine {
         query: &str,
         user_content: &str,
         checkpoint: &ScopeContextCheckpoint,
+        decision_context: Option<&str>,
     ) -> CheckpointPromptAssembly {
         let budget = checkpoint.scope.prompt_budget_chars();
         let build_system = |report_limit: usize,
@@ -8153,6 +8254,7 @@ impl HubBotEngine {
                 report_limit,
                 include_checkpoint_details,
                 include_long_context_details,
+                decision_context,
             )
         };
         let finish = |system: String, history: &[LlmMessage]| {
@@ -8777,6 +8879,7 @@ async fn run_background_job_inner(
         &job.prompt,
         &job_user_message,
         &checkpoint,
+        None,
     );
     if prompt_assembly.mandatory_overflow {
         tracing::warn!(
@@ -9007,6 +9110,7 @@ async fn run_background_job_inner(
                 &job.prompt,
                 &handoff_user_message,
                 &active_checkpoint,
+                None,
             );
             base_messages = prompt_assembly.messages;
             base_messages_len = base_messages.len();

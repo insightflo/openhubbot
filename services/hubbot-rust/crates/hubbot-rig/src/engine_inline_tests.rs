@@ -156,6 +156,7 @@ fn hub_capabilities_injected_in_chat_and_routine_only_when_long_context_enabled(
         0,
         true,
         true,
+        None,
     );
     let caps_pos = chat_full
         .find("[허브 현재 버전 · 지원 기능 (자동 동기화)]\n")
@@ -174,6 +175,7 @@ fn hub_capabilities_injected_in_chat_and_routine_only_when_long_context_enabled(
         0,
         false,
         false,
+        None,
     );
     assert!(!chat_compact.contains("[허브 현재 버전 · 지원 기능 (자동 동기화)]"));
 
@@ -601,6 +603,231 @@ async fn runtime_meter_is_injected_per_round_and_never_persisted() {
     assert!(!session.last_reply_preview.contains("[runtime meter:"));
 }
 
+/// Turn config with the decision-model classifier pointed at `decision_url`.
+fn decision_turn_config(llm_url: &str, decision_url: &str, mode: &str) -> HubBotConfig {
+    HubBotConfig {
+        decision_mode: mode.to_owned(),
+        decision_provider: "local-mock".to_owned(),
+        decision_model: "test-decision-model".to_owned(),
+        decision_base_url: decision_url.to_owned(),
+        decision_api_key: "decision-test-secret".to_owned(),
+        ..test_config(llm_url)
+    }
+}
+
+/// OpenAI-style classifier response carrying the given verdict JSON content.
+fn decision_classifier_response(needs_facts: bool, domains: &[&str], confidence: f64) -> Value {
+    let content = serde_json::json!({
+        "needs_facts": needs_facts,
+        "domains": domains,
+        "focus": "업무·일정 현황",
+        "confidence": confidence,
+    })
+    .to_string();
+    json!({
+        "id": "chatcmpl-decision",
+        "model": "test-decision-model",
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    })
+}
+
+/// Broker context carrying a small verified task/schedule ledger so the
+/// decision fact snapshot has real counts and ids to render.
+fn decision_broker_context(config: Value) -> Value {
+    json!({
+        "config": config,
+        "mode": "chat",
+        "peers": [
+            {"id": "muse", "alias": "뮤즈", "status": "online", "active_tasks": 1}
+        ],
+        "tasks": [
+            {"id": 12, "title": "보고서 초안 작성", "status": "in_progress", "assignees": ["muse"], "due_at": "2026-12-20T09:00:00Z"},
+            {"id": 13, "title": "회의록 정리", "status": "done"}
+        ],
+        "schedules": [
+            {"id": 7, "bot_id": "muse", "bot_name": "뮤즈", "status": "pending", "task_id": 12, "scheduled_at": "2026-12-18T02:00:00Z", "wakeup_count": 2}
+        ],
+        "rooms": [],
+        "memories": [],
+        "skills": [],
+        "routines": [],
+        "recent_messages": []
+    })
+}
+
+async fn decision_turn_with(
+    mode: &str,
+    confidence: f64,
+) -> (
+    Vec<crate::test_support::RecordedRequest>,
+    Vec<crate::test_support::RecordedRequest>,
+    HubBotTurnResponse,
+) {
+    let llm =
+        MockHttpServer::start(move |_| (200, openai_response_text("업무 상황을 확인했습니다.")))
+            .await;
+    let decision = MockHttpServer::start(move |request| {
+        assert_eq!(request.method, "POST");
+        assert!(request.path.ends_with("/chat/completions"));
+        (
+            200,
+            decision_classifier_response(true, &["tasks", "schedules"], confidence),
+        )
+    })
+    .await;
+    let llm_url = llm.url("/v1");
+    let decision_url = decision.url("/v1");
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, decision_broker_context(json!({})))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let response = timeout(
+        Duration::from_secs(5),
+        engine.handle_turn(turn_request(
+            "지금 업무랑 일정 상황 알려줘",
+            decision_turn_config(&llm_url, &decision_url, mode),
+        )),
+    )
+    .await
+    .expect("foreground turn completes");
+    (llm.requests(), decision.requests(), response)
+}
+
+#[tokio::test]
+async fn decision_fact_snapshot_injects_verified_facts_before_round_one() {
+    let (llm_requests, decision_requests, response) = decision_turn_with("on", 0.92).await;
+    assert!(response.ok, "turn failed: {}", response.text);
+    assert_eq!(decision_requests.len(), 1, "classifier called exactly once");
+    assert_eq!(llm_requests.len(), 1, "single final-answer round");
+    let body = &llm_requests[0].body;
+    assert!(
+        body.contains("[decision-fact-snapshot"),
+        "Round 1 must see the prefetched fact snapshot: {body}"
+    );
+    assert!(
+        body.contains("[디시전 모델 컨텍스트 — 아래 사실만 근거로 사용]"),
+        "snapshot rides the decision-context prompt section: {body}"
+    );
+    // Verified live counts and ids from the broker ledger, not the classifier.
+    assert!(body.contains("[업무(tasks) · 실측] 총 2건 · done 1 · in_progress 1"));
+    assert!(body.contains("#12 [in_progress] 보고서 초안 작성"));
+    assert!(body.contains("[일정(schedules) · 실측] 총 1건 · pending 1"));
+    assert!(body.contains("#7 [pending] bot:뮤즈 업무#12"));
+    // The classifier's own metadata stays internal; only facts are injected.
+    assert!(!body.contains("decision-test-secret"));
+    assert!(!response.text.contains("[decision-fact-snapshot"));
+}
+
+#[tokio::test]
+async fn decision_fact_shadow_mode_observes_without_injecting() {
+    let (llm_requests, decision_requests, response) = decision_turn_with("shadow", 0.92).await;
+    assert!(response.ok, "turn failed: {}", response.text);
+    assert_eq!(
+        decision_requests.len(),
+        1,
+        "shadow mode still calls the classifier"
+    );
+    assert_eq!(llm_requests.len(), 1);
+    let body = &llm_requests[0].body;
+    assert!(
+        !body.contains("[decision-fact-snapshot"),
+        "shadow mode must never inject the snapshot: {body}"
+    );
+    assert!(!body.contains("[디시전 모델 컨텍스트"));
+    assert!(!response.text.contains("[decision-fact-snapshot"));
+}
+
+#[tokio::test]
+async fn decision_fact_off_mode_skips_classifier_completely() {
+    let (llm_requests, decision_requests, response) = decision_turn_with("off", 0.92).await;
+    assert!(response.ok, "turn failed: {}", response.text);
+    assert_eq!(
+        decision_requests.len(),
+        0,
+        "off mode must never touch the decision endpoint"
+    );
+    assert_eq!(llm_requests.len(), 1);
+    let body = &llm_requests[0].body;
+    assert!(!body.contains("[decision-fact-snapshot"));
+    assert!(!body.contains("[디시전 모델 컨텍스트"));
+}
+
+#[tokio::test]
+async fn decision_fact_low_confidence_skips_injection_but_calls_classifier() {
+    let (llm_requests, decision_requests, response) = decision_turn_with("on", 0.30).await;
+    assert!(response.ok, "turn failed: {}", response.text);
+    assert_eq!(decision_requests.len(), 1);
+    assert_eq!(llm_requests.len(), 1);
+    let body = &llm_requests[0].body;
+    assert!(
+        !body.contains("[decision-fact-snapshot"),
+        "below-threshold confidence must not inject: {body}"
+    );
+    assert!(!body.contains("[디시전 모델 컨텍스트"));
+}
+
+#[tokio::test]
+async fn decision_fact_broker_threshold_overlay_raises_injection_gate() {
+    // The classifier verdict comes from the turn request config; the
+    // injection gate reads the MERGED context config, so a broker overlay
+    // threshold of 0.95 blocks an otherwise-confident 0.92 plan.
+    let llm = MockHttpServer::start(move |_| (200, openai_response_text("확인했습니다."))).await;
+    let decision = MockHttpServer::start(move |request| {
+        assert_eq!(request.method, "POST");
+        (200, decision_classifier_response(true, &["tasks"], 0.92))
+    })
+    .await;
+    let llm_url = llm.url("/v1");
+    let decision_url = decision.url("/v1");
+    let broker_config = json!({
+        "provider": "openai",
+        "auth_type": "api_key",
+        "model": "test-model",
+        "base_url": llm_url,
+        "api_key": "",
+        "decision_confidence_threshold": 0.95
+    });
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, decision_broker_context(broker_config.clone()))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    // The turn request config carries the decision classifier and no
+    // threshold; only the broker overlay raises the gate to 0.95.
+    let mut config = decision_turn_config(&llm_url, &decision_url, "on");
+    config.decision_confidence_threshold = None;
+    let response = timeout(
+        Duration::from_secs(5),
+        engine.handle_turn(turn_request("업무 상황 알려줘", config)),
+    )
+    .await
+    .expect("foreground turn completes");
+    assert!(response.ok, "turn failed: {}", response.text);
+    assert_eq!(
+        decision.requests().len(),
+        1,
+        "classifier still runs from the turn request config"
+    );
+    let body = &llm.requests()[0].body;
+    assert!(
+        !body.contains("[decision-fact-snapshot"),
+        "merged broker threshold 0.95 must block the 0.92 plan: {body}"
+    );
+}
 #[test]
 fn confirm_and_cancel_text_matching() {
     for text in [
@@ -8413,8 +8640,15 @@ async fn checkpoint_budget_trims_oldest_history_first_preserving_mandatory() {
     // initial checkpoint is guaranteed to exceed the 48k Unicode budget.
     let user_content = format!("현재 요청 필수 마커 {}", "나".repeat(30_000));
     let context = BrokerContext::default();
-    let assembly =
-        engine.assemble_checkpoint_prompt(&context, &[], false, "점검", &user_content, &checkpoint);
+    let assembly = engine.assemble_checkpoint_prompt(
+        &context,
+        &[],
+        false,
+        "점검",
+        &user_content,
+        &checkpoint,
+        None,
+    );
     assert!(
         !assembly.mandatory_overflow,
         "mandatory text must fit the budget in this scenario"
@@ -8483,6 +8717,7 @@ async fn checkpoint_prompt_retains_48_recent_messages_within_budget() {
         "최근 조건을 이어서 정리해줘",
         "최근 조건을 이어서 정리해줘",
         &checkpoint,
+        None,
     );
     assert!(
         !assembly.mandatory_overflow,
@@ -8524,8 +8759,15 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
         Some(HUBBOT_ROOM_ID),
         None,
     );
-    let first =
-        engine.assemble_checkpoint_prompt(&context, &[], false, "q", "사용자 요청", &checkpoint);
+    let first = engine.assemble_checkpoint_prompt(
+        &context,
+        &[],
+        false,
+        "q",
+        "사용자 요청",
+        &checkpoint,
+        None,
+    );
 
     // Live mutations after the checkpoint must be invisible to this turn.
     lock_mutex(&engine.bot_reports).push_back(BotReportInput {
@@ -8539,8 +8781,15 @@ async fn checkpoint_prompt_immutable_under_live_mutation() {
     let _late_job = engine
         .pool()
         .begin_sync_routine_job(HubBotJobInput::background("늦은 작업", "늦게 추가된 작업"));
-    let second =
-        engine.assemble_checkpoint_prompt(&context, &[], false, "q", "사용자 요청", &checkpoint);
+    let second = engine.assemble_checkpoint_prompt(
+        &context,
+        &[],
+        false,
+        "q",
+        "사용자 요청",
+        &checkpoint,
+        None,
+    );
 
     assert_eq!(
         first, second,
@@ -8998,6 +9247,7 @@ async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhauste
         0,
         true,
         true,
+        None,
     );
     let system_with_one_report = engine.build_prompt_with_checkpoint(
         &context,
@@ -9008,6 +9258,7 @@ async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhauste
         1,
         true,
         true,
+        None,
     );
     let one_report_chars = system_with_one_report.chars().count();
     assert!(
@@ -9019,8 +9270,15 @@ async fn checkpoint_report_trim_stage_drops_older_reports_after_history_exhauste
     let filler_chars = target_user_chars - prefix.chars().count();
     let user_content = format!("{prefix}{}", "x".repeat(filler_chars));
 
-    let assembly =
-        engine.assemble_checkpoint_prompt(&context, &[], false, "q", &user_content, &checkpoint);
+    let assembly = engine.assemble_checkpoint_prompt(
+        &context,
+        &[],
+        false,
+        "q",
+        &user_content,
+        &checkpoint,
+        None,
+    );
     assert!(
         !assembly.mandatory_overflow,
         "the one-report checkpoint is sized to fit exactly"
@@ -9081,6 +9339,7 @@ async fn checkpoint_mandatory_overflow_preserves_mandatory_content_intact() {
         "q",
         &user_content,
         &checkpoint,
+        None,
     );
 
     assert!(
