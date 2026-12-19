@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import subprocess
 import importlib.util
@@ -9,6 +10,7 @@ import contextlib
 from unittest.mock import patch
 import sys
 import tempfile
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -488,3 +490,76 @@ class SharedStatesAndGuideTests(HubBotRustProxyTestCase):
             capture_output=True, text=True, timeout=15, env=env,
         )
         self.assertEqual(missing_identity.returncode, 2, missing_identity.stderr)
+
+
+class IssueManagerPlaybookPrivateTests(HubBotRustProxyTestCase):
+    """Issue-manager playbook is private: only the authenticated /api route serves it."""
+
+    use_rust_mock = False
+    playbook_markdown = "# OpenHubBot Issue Manager Playbook (private)\n\nAuthenticated operators only.\n"
+
+    def setUp(self) -> None:
+        self.playbook_tmp = tempfile.TemporaryDirectory()
+        self.playbook_path = Path(self.playbook_tmp.name) / "issue-manager-playbook.md"
+        self.playbook_path.write_text(self.playbook_markdown, encoding="utf-8")
+        self.env_overrides = {"CLAUDE_PEERS_ISSUE_MANAGER_PLAYBOOK_PATH": str(self.playbook_path)}
+        super().setUp()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        self.playbook_tmp.cleanup()
+
+    def _raw_get(self, path: str, headers: dict[str, str] | None = None) -> tuple[int, dict[str, str], str]:
+        request = urllib.request.Request(f"{self.base}{path}", headers=headers or {})
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, dict(response.headers), response.read().decode("utf-8")
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", errors="replace")
+            status = exc.code
+            headers = dict(exc.headers or {})
+            exc.close()
+            return status, headers, body
+
+    def test_public_guide_issue_manager_path_is_rejected(self) -> None:
+        status, _, _ = self._raw_get("/guide/issue-manager")
+        self.assertIn(status, (401, 403, 404))
+        status, payload = self.request("GET", "/api/guide/issue-manager", token=None)
+        self.assertEqual(status, 401, payload)
+
+    def test_authenticated_api_serves_private_playbook_with_etag_and_json(self) -> None:
+        auth = {"Authorization": f"Bearer {TOKEN}"}
+        status, headers, body = self._raw_get("/api/guide/issue-manager", auth)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body, self.playbook_markdown)
+        etag = headers.get("ETag", "")
+        sha = headers.get("X-Playbook-Sha256", "")
+        self.assertTrue(etag.startswith('"sha256-'), etag)
+        self.assertEqual(sha, hashlib.sha256(self.playbook_markdown.encode("utf-8")).hexdigest())
+        self.assertTrue(headers.get("X-Hub-Version"), "X-Hub-Version header required")
+
+        status_304, _, _ = self._raw_get("/api/guide/issue-manager", {**auth, "If-None-Match": etag})
+        self.assertEqual(status_304, 304)
+
+        status_json, _, body_json = self._raw_get("/api/guide/issue-manager?format=json", auth)
+        self.assertEqual(status_json, 200, body_json)
+        payload = json.loads(body_json)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["sha256"], sha)
+        self.assertEqual(payload["etag"], etag)
+        self.assertEqual(payload["markdown"], self.playbook_markdown)
+
+
+class IssueManagerPlaybookMissingTests(HubBotRustProxyTestCase):
+    """Missing playbook file resolves to a clean 404 on the authenticated route."""
+
+    use_rust_mock = False
+
+    def setUp(self) -> None:
+        self.env_overrides = {"CLAUDE_PEERS_ISSUE_MANAGER_PLAYBOOK_PATH": "/nonexistent/issue-manager-playbook.md"}
+        super().setUp()
+
+    def test_missing_playbook_returns_404(self) -> None:
+        status, payload = self.request("GET", "/api/guide/issue-manager")
+        self.assertEqual(status, 404, payload)
+        self.assertEqual(payload.get("error"), "playbook_not_found")

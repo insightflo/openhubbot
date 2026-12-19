@@ -760,9 +760,29 @@ class SyncHubDefectsUnitTest(unittest.TestCase):
 
 
 class GuideIssueManagerEndpointTest(BrokerProcessTestCase):
+    playbook_markdown = "# OpenHubBot Issue Manager Playbook\n\nPrivate ops playbook served via the authenticated API route only.\n"
+
+    def setUp(self) -> None:
+        self.playbook_tmp = tempfile.TemporaryDirectory()
+        self.playbook_path = Path(self.playbook_tmp.name) / "issue-manager-playbook.md"
+        self.playbook_path.write_text(self.playbook_markdown, encoding="utf-8")
+        self.extra_env = {"CLAUDE_PEERS_ISSUE_MANAGER_PLAYBOOK_PATH": str(self.playbook_path)}
+        super().setUp()
+
+    def tearDown(self) -> None:
+        super().tearDown()
+        self.playbook_tmp.cleanup()
+
     def test_guide_issue_manager_endpoint_serves_playbook_with_etag_and_json(self) -> None:
+        # The old public alias /guide/issue-manager is gone: unauthenticated
+        # requests must be rejected and never serve the playbook.
+        unauth = urllib.request.Request(f"{self.base}/guide/issue-manager")
+        with self.assertRaises(urllib.error.HTTPError) as rejected:
+            urllib.request.urlopen(unauth, timeout=5.0)
+        self.assertIn(rejected.exception.code, (401, 403, 404))
+
         req = urllib.request.Request(
-            f"{self.base}/guide/issue-manager",
+            f"{self.base}/api/guide/issue-manager",
             headers={"Authorization": f"Bearer {TOKEN}"},
         )
         with urllib.request.urlopen(req, timeout=5.0) as resp:
@@ -778,7 +798,7 @@ class GuideIssueManagerEndpointTest(BrokerProcessTestCase):
 
         # Conditional GET returns 304 Not Modified when ETag matches.
         req_304 = urllib.request.Request(
-            f"{self.base}/guide/issue-manager",
+            f"{self.base}/api/guide/issue-manager",
             headers={"Authorization": f"Bearer {TOKEN}", "If-None-Match": etag},
         )
         with self.assertRaises(urllib.error.HTTPError) as ctx:
