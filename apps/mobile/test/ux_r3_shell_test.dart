@@ -656,6 +656,14 @@ void main() {
 
           // Verify unread pill in ChatsTab has WCAG AA contrast >= 4.5:1.
           final badgeFinder = find.byKey(const ValueKey('chat-unread-badge-direct:bot1'));
+          await tester.scrollUntilVisible(
+            badgeFinder,
+            120,
+            scrollable: find.descendant(
+              of: find.byType(ListView),
+              matching: find.byType(Scrollable),
+            ),
+          );
           expect(badgeFinder, findsOneWidget);
           final badgeContainer = tester.widget<Container>(badgeFinder);
           final badgeBg = (badgeContainer.decoration! as BoxDecoration).color!;
