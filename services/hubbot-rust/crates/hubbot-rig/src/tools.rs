@@ -1484,7 +1484,7 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "duration_min": int_schema("예상 소요 시간(분)"),
                     "status": opt_str_schema("pending, done, hold, deferred 중 하나(기본 pending)"),
                     "details": opt_str_schema("추가 세부 사항"),
-                    "task_id": int_schema("연결된 통합 업무 원장 task_id(타임라인 슬롯의 업무 연결)"),
+                    "task_id": int_schema("기존 업무의 통합 원장 task_id. 신규 일정 생성 시에는 이 필드를 생략해야 브로커가 매칭되는 업무를 자동 생성·연결합니다. 절대 임의로 만들거나 추측한 숫자 task_id를 넣지 마세요."),
                     "room_id": opt_str_schema("연결된 방 ID"),
                     "deferred_from": opt_str_schema("이연된 원래 시각"),
                     "defer_reason": opt_str_schema("이연 사유"),
@@ -4822,6 +4822,31 @@ pub fn denial_message(action: &HubBotAction, peers: &[PeerInfo]) -> String {
     "⛔ 이 작업은 현재 운영 정책상 허용되지 않습니다.".to_owned()
 }
 
+/// The action's primary target string when it resolves to no known peer —
+/// the `TARGET_UNKNOWN` policy class. Returns `None` for actions without a
+/// primary target or for targets that do resolve. Used strictly for internal
+/// defect telemetry: a model addressing a bot that does not exist in the
+/// broker roster is a genuine HubBot capability gap, not user error.
+pub fn unknown_peer_target<'a>(action: &'a HubBotAction, peers: &[PeerInfo]) -> Option<&'a str> {
+    action
+        .primary_target()
+        .filter(|target| classify_target_peer(target, peers) == TARGET_UNKNOWN)
+}
+
+/// Whether the action's primary target resolves to no known peer.
+pub fn action_targets_unknown_peer(action: &HubBotAction, peers: &[PeerInfo]) -> bool {
+    unknown_peer_target(action, peers).is_some()
+}
+
+/// Whether one failed tool result was produced by a genuine broker-side
+/// error (transport, HTTP 4xx/5xx, validation/schema rejection) rather than
+/// a soft policy or preflight refusal. Used strictly for internal defect
+/// telemetry; never changes what the model or the user sees.
+pub fn is_broker_error_result(result: &ActionExecutionResult) -> bool {
+    !result.ok
+        && result.data.get("error").and_then(Value::as_str) == Some(BROKER_ERROR_RESULT_MARKER)
+}
+
 /// Structured result returned by every broker/job execution.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ActionExecutionResult {
@@ -4873,8 +4898,18 @@ pub trait JobActionHandler: Send + Sync {
     fn cancel_background_job(&self, job_id: i64, reason: Option<&str>) -> Result<Value, String>;
 }
 
+/// Machine-readable marker written into [`ActionExecutionResult::data`] by
+/// [`broker_error`] so internal telemetry can distinguish genuine
+/// broker-side failures (transport, HTTP 4xx/5xx status, validation/schema
+/// rejections) from soft policy or preflight refusals that are expected
+/// model-guidance outcomes rather than system defects.
+pub const BROKER_ERROR_RESULT_MARKER: &str = "broker_error";
+
 fn broker_error(action: &str, error: BrokerError) -> ActionExecutionResult {
-    ActionExecutionResult::failure(format!("{action} 실행 실패: {error}"))
+    ActionExecutionResult::failure_with_data(
+        format!("{action} 실행 실패: {error}"),
+        json!({"error": BROKER_ERROR_RESULT_MARKER}),
+    )
 }
 
 fn unavailable(action: &str) -> ActionExecutionResult {
@@ -5705,6 +5740,16 @@ fn resolve_schedule_bot_id(target: &str, peers: &[PeerInfo]) -> Result<String, S
                 target.trim()
             )
         })
+}
+
+/// Whether the task ledger snapshot contains one numeric task id. Backs the
+/// `upsert_bot_schedule` hallucination guard: an id the broker never issued
+/// cannot be linked, so a new-schedule upsert drops it in favor of broker
+/// auto-creation instead of failing the whole call.
+fn task_id_exists_in_context_tasks(tasks: &[Value], task_id: i64) -> bool {
+    tasks
+        .iter()
+        .any(|task| task.get("id").and_then(Value::as_i64) == Some(task_id))
 }
 
 fn create_room_preflight_error(members: &[String], peers: &[PeerInfo]) -> Option<String> {
@@ -6660,6 +6705,29 @@ pub async fn execute_broker_action_with_jobs(
                 Ok(resolved) => resolved,
                 Err(error) => return ActionExecutionResult::failure(error),
             };
+            // Hallucinated task_id guard: when creating a brand-new schedule
+            // (no schedule `id`) with a task_id that is absent from the task
+            // ledger snapshot, drop it so the broker cleanly auto-creates and
+            // links a matching task instead of rejecting the whole upsert.
+            // The guard only fires on a populated non-empty `ctx.tasks`
+            // snapshot: a bare or degraded context stays authority-unknown
+            // and passes the caller's task_id through untouched.
+            let mut dropped_task_id = None;
+            let task_id = match (id.is_none(), *task_id) {
+                (true, Some(task_id))
+                    if !ctx.tasks.is_empty()
+                        && !task_id_exists_in_context_tasks(&ctx.tasks, task_id) =>
+                {
+                    tracing::debug!(
+                        task_id,
+                        bot_id = %resolved_bot,
+                        "dropping hallucinated upsert_bot_schedule task_id; broker will auto-create the linked task"
+                    );
+                    dropped_task_id = Some(task_id);
+                    None
+                }
+                (_, task_id) => task_id,
+            };
             let mut payload = Map::new();
             if let Some(id) = id {
                 payload.insert("id".to_owned(), json!(id));
@@ -6685,9 +6753,14 @@ pub async fn execute_broker_action_with_jobs(
             match broker.upsert_schedule(&Value::Object(payload)).await {
                 Ok(value) => ActionExecutionResult::success(
                     format!(
-                        "{}의 일정 '{}'을(를) 일정표에 저장했습니다.",
+                        "{}의 일정 '{}'을(를) 일정표에 저장했습니다.{}",
                         peer_label_for(bot_id, &peers),
-                        clip_chars(title, 60)
+                        clip_chars(title, 60),
+                        dropped_task_id
+                            .map(|task_id| format!(
+                                " (지정된 task_id #{task_id}은(는) 업무 원장에 없어 무시했습니다. 신규 일정 생성 시 task_id를 생략하면 브로커가 연결 업무를 자동 생성·연결합니다.)"
+                            ))
+                            .unwrap_or_default(),
                     ),
                     value,
                 ),

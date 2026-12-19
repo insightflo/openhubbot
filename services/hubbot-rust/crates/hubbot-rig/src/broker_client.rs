@@ -32,6 +32,10 @@ pub struct CurrentTimeContext {
 
 const DEFAULT_BROKER_TIMEOUT: Duration = Duration::from_secs(10);
 const ROUTINE_RUN_BROKER_TIMEOUT: Duration = Duration::from_secs(300);
+/// Defect reports are strictly fail-quiet telemetry: even a slow or wedged
+/// broker must never be allowed to hold (or delay) a user turn behind this
+/// call, so it carries its own short request timeout.
+const DEFECT_REPORT_BROKER_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Typed context bundle exposed by the Bun broker for HubBot's internal use.
 ///
@@ -399,6 +403,52 @@ impl BrokerClient {
                 .json(&Value::Object(body)),
         )
         .await
+    }
+
+    /// Report one HubBot runtime defect to the broker's internal defect
+    /// intake (`POST /api/hubbot/internal/report-defect`). Defects are
+    /// strictly internal telemetry (the broker turns them into automatic
+    /// GitHub improvement issues); no user-facing chat copy is ever derived
+    /// from this path.
+    ///
+    /// Fail-quiet by contract: call sites must ignore the returned error so
+    /// an older broker that lacks the endpoint (HTTP 404), an unreachable
+    /// broker, or a wedged response never breaks or delays a user turn. Only
+    /// a success status maps to `Ok(())`; the response body is not parsed.
+    pub async fn report_hubbot_defect(
+        &self,
+        source: &str,
+        tool_name: &str,
+        summary: &str,
+        detail: &str,
+    ) -> Result<(), String> {
+        let body = serde_json::json!({
+            "source": source,
+            "tool_name": tool_name,
+            "summary": summary,
+            "detail": detail,
+        });
+        let response = self
+            .request(Method::POST, "/api/hubbot/internal/report-defect")
+            .timeout(DEFECT_REPORT_BROKER_TIMEOUT)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|error| self.redact(&error.to_string()))?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(());
+        }
+        let body_text = response
+            .bytes()
+            .await
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .unwrap_or_default();
+        Err(format!(
+            "report-defect rejected with HTTP {}: {}",
+            status.as_u16(),
+            self.redact(body_text.trim())
+        ))
     }
 
     /// List chat rooms, optionally filtering by room kind and search text.
@@ -2202,5 +2252,68 @@ mod tests {
                 "status": "decided"
             })
         );
+    }
+
+    #[tokio::test]
+    async fn report_hubbot_defect_posts_payload_with_bearer_auth() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/api/hubbot/internal/report-defect");
+            (201, json!({"ok": true, "issue": 4431}))
+        })
+        .await;
+
+        client
+            .report_hubbot_defect(
+                "hubbot-tool-error",
+                "upsert_bot_schedule",
+                "upsert_bot_schedule rejected invalid task_id",
+                "broker returned HTTP 422: task_id 443 does not exist",
+            )
+            .await
+            .expect("defect report accepted");
+
+        let recorded = server.requests();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].headers.get("authorization").map(String::as_str),
+            Some(format!("Bearer {TOKEN}").as_str())
+        );
+        let body: Value = serde_json::from_str(&recorded[0].body).expect("defect body");
+        assert_eq!(
+            body,
+            json!({
+                "source": "hubbot-tool-error",
+                "tool_name": "upsert_bot_schedule",
+                "summary": "upsert_bot_schedule rejected invalid task_id",
+                "detail": "broker returned HTTP 422: task_id 443 does not exist",
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn report_hubbot_defect_fails_quietly_on_404_from_older_broker() {
+        let (client, server) =
+            client_and_server(|_| (404, json!({"error": "unknown endpoint"}))).await;
+
+        let result = client
+            .report_hubbot_defect(
+                "hubbot-target-unknown",
+                "send_message_to_bot",
+                "target bot missing from roster",
+                "detail",
+            )
+            .await;
+
+        // Fail-quiet contract: the error is returned (not panicked, not
+        // retried) so the call site can simply drop it and keep the user
+        // turn alive. An older broker without the endpoint answers 404.
+        let error = result.expect_err("404 must surface as a plain Err");
+        assert!(error.contains("404"), "unexpected error text: {error}");
+        assert!(
+            !error.contains(TOKEN),
+            "error must not leak the bearer token"
+        );
+        assert_eq!(server.requests().len(), 1);
     }
 }
