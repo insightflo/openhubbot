@@ -1721,7 +1721,6 @@ class _PeersTabState extends State<PeersTab> {
     final offlineCount = bots.length - onlineCount;
     final totalQueuedMessages = controller.queuedMessageCount;
     final queuedBotCount = bots.where((bot) => bot.undeliveredCount > 0).length;
-    final hasActiveFilter = _metricFilter != 'total';
 
     final filteredBots = bots.where(_matchesMetric).toList()
       ..sort(_comparePeers);
@@ -1841,68 +1840,100 @@ class _PeersTabState extends State<PeersTab> {
     final showSkeleton = isEmptyData && isLoading;
     final showErrorCard = isEmptyData && !isLoading && hasError;
 
+    final peerCollectionEntries = <Widget>[
+      if (!effectiveGroupByHost)
+        for (final bot in filteredBots) _buildPeerCard(context, s, bot)
+      else
+        for (final group in hostGroups) ...[
+          _buildHostGroupHeader(
+            context,
+            s,
+            group,
+            isCollapsed: _collapsedHostKeys.contains(group.key),
+            onToggle: () => setState(() {
+              if (!_collapsedHostKeys.remove(group.key)) {
+                _collapsedHostKeys.add(group.key);
+              }
+            }),
+          ),
+          if (!_collapsedHostKeys.contains(group.key)) ...[
+            for (final child in group.bots)
+              Padding(
+                padding: EdgeInsets.only(
+                  left: group.isStandalone ? 0.0 : 8.0,
+                ),
+                child: _buildPeerCard(context, s, child),
+              ),
+            if (group.hasInlineSection)
+              Padding(
+                padding: EdgeInsets.only(
+                  left: group.isStandalone ? 0.0 : 8.0,
+                ),
+                child: _buildHostGroupInlineSection(context, s, group),
+              ),
+          ],
+        ],
+    ];
+
     return Scaffold(
       body: RefreshIndicator(
         onRefresh: controller.refresh,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(14, 8, 14, 24),
           children: [
-            Card(
-              margin: EdgeInsets.zero,
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 6, horizontal: 4),
-                child: IntrinsicHeight(
-                  child: Row(
-                    children: [
-                      _metricCell(
-                        context: context,
-                        filterKey: 'online',
-                        label: s.t('온라인', 'ONLINE'),
-                        value: '$onlineCount',
-                        color: isDark
-                            ? AppColors.emerald
-                            : AppColors.emeraldLightText,
+            SizedBox(
+              key: const ValueKey('peers-metric-strip'),
+              height: 48,
+              child: SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                physics: const BouncingScrollPhysics(),
+                child: Row(
+                  children: [
+                    _metricPill(
+                      context: context,
+                      filterKey: 'total',
+                      label: s.t('전체', 'All'),
+                      value: '${bots.length}',
+                      color: isDark ? AppColors.teal : AppColors.lightTeal,
+                    ),
+                    _metricPill(
+                      context: context,
+                      filterKey: 'online',
+                      label: s.t('온라인', 'Online'),
+                      value: '$onlineCount',
+                      color: isDark
+                          ? AppColors.emerald
+                          : AppColors.emeraldLightText,
+                    ),
+                    _metricPill(
+                      context: context,
+                      filterKey: 'offline',
+                      label: s.t('오프', 'Off'),
+                      value: '$offlineCount',
+                      color: isDark
+                          ? AppColors.darkSoft
+                          : AppColors.slateLightText,
+                    ),
+                    _metricPill(
+                      context: context,
+                      filterKey: 'queued',
+                      label: s.t('대기', 'Queued'),
+                      value: '$queuedBotCount',
+                      color: AppColors.amberTextFor(
+                        Theme.of(context).brightness,
                       ),
-                      _metricDivider(context),
-                      _metricCell(
+                    ),
+                    if (workingCount > 0)
+                      _metricPill(
                         context: context,
                         filterKey: 'working',
-                        label: s.t('작업', 'WORK'),
+                        label: s.t('작업', 'Work'),
                         value: '$workingCount',
                         color: isDark
                             ? AppColors.cyan
                             : AppColors.cyanLightText,
                       ),
-                      _metricDivider(context),
-                      _metricCell(
-                        context: context,
-                        filterKey: 'offline',
-                        label: s.t('오프', 'OFF'),
-                        value: '$offlineCount',
-                        color: isDark
-                            ? AppColors.darkSoft
-                            : AppColors.slateLightText,
-                      ),
-                      _metricDivider(context),
-                      _metricCell(
-                        context: context,
-                        filterKey: 'total',
-                        label: s.t('전체', 'TOTAL'),
-                        value: '${bots.length}',
-                        color: isDark ? AppColors.teal : AppColors.lightTeal,
-                      ),
-                      _metricDivider(context),
-                      _metricCell(
-                        context: context,
-                        filterKey: 'queued',
-                        label: s.t('대기', 'QUEUED'),
-                        value: '$queuedBotCount',
-                        color: AppColors.amberTextFor(
-                          Theme.of(context).brightness,
-                        ),
-                      ),
-                    ],
-                  ),
+                  ],
                 ),
               ),
             ),
@@ -1931,253 +1962,64 @@ class _PeersTabState extends State<PeersTab> {
               _buildHubBotCard(context, s),
               const SizedBox(height: 8),
             ],
-            Wrap(
-              alignment: WrapAlignment.spaceBetween,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              spacing: 8,
-              runSpacing: 8,
+            Row(
               children: [
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Container(
-                      width: 26,
-                      height: 26,
-                      decoration: BoxDecoration(
-                        color:
-                            (isDark
-                                    ? AppColors.teal
-                                    : AppColors.chatUnreadLight)
-                                .withValues(alpha: isDark ? 0.15 : 0.11),
-                        borderRadius: BorderRadius.circular(9),
-                        border: Border.all(
-                          color:
-                              (isDark
-                                      ? AppColors.teal
-                                      : AppColors.chatUnreadLight)
-                                  .withValues(alpha: isDark ? 0.30 : 0.22),
-                          width: 0.8,
-                        ),
-                      ),
-                      child: Center(
-                        child: KubaiDuoIcon(
-                          KubaiIconName.bot,
-                          size: 15,
-                          color: isDark
-                              ? AppColors.teal
-                              : AppColors.chatUnreadLight,
-                        ),
+                Expanded(
+                  child: Text(
+                    s.t(
+                      '표시된 봇 (${filteredBots.length})',
+                      'Visible Bots (${filteredBots.length})',
+                    ),
+                    key: const ValueKey('peers-visible-count-label'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      fontSize: 13.5,
+                      fontWeight: FontWeight.w700,
+                      fontFeatures: const [FontFeature.tabularFigures()],
+                      color: cs.onSurface.withValues(
+                        alpha: isDark ? 0.94 : 0.90,
                       ),
                     ),
-                    const SizedBox(width: 8),
-                    ConstrainedBox(
-                      constraints: const BoxConstraints(maxWidth: 190),
-                      child: Text(
-                        hasActiveFilter
-                            ? s.t(
-                                '표시된 봇 (${filteredBots.length}/${bots.length})',
-                                'Matching Bots (${filteredBots.length}/${bots.length})',
-                              )
-                            : s.t(
-                                '등록된 봇 (${bots.length})',
-                                'Registered Bots (${bots.length})',
-                              ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w700,
-                          fontFeatures: [FontFeature.tabularFigures()],
-                        ),
-                      ),
-                    ),
-                  ],
+                  ),
                 ),
-                Row(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    Semantics(
-                      button: true,
-                      toggled: effectiveGroupByHost,
-                      label: effectiveGroupByHost
-                          ? s.t('호스트 트리 보기 켜짐', 'Host tree view enabled')
-                          : s.t('호스트 트리 보기 꺼짐', 'Host tree view disabled'),
-                      child: IconButton(
-                        key: const Key('peers-group-host-btn'),
-                        tooltip: effectiveGroupByHost
-                            ? s.t('호스트 트리 보기 (켜짐)', 'Host Tree View (On)')
-                            : s.t('호스트 트리 보기 (꺼짐)', 'Host Tree View (Off)'),
-                        style: IconButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          padding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.standard,
-                          tapTargetSize: MaterialTapTargetSize.padded,
-                          backgroundColor: effectiveGroupByHost
-                              ? accentFg.withValues(alpha: isDark ? 0.16 : 0.12)
-                              : null,
-                        ),
-                        icon: Icon(
-                          effectiveGroupByHost
-                              ? Icons.account_tree_rounded
-                              : Icons.view_list_rounded,
-                          size: 20,
-                          color: effectiveGroupByHost ? accentFg : null,
-                        ),
-                        onPressed: () => _setGroupByHost(!effectiveGroupByHost),
-                      ),
-                    ),
-                    if (offlineCount > 0)
-                      Semantics(
-                        button: true,
-                        label: s.t(
-                          '전체 새로고침 · 오프라인 확인 ($offlineCount)',
-                          'Refresh All · Offline Check ($offlineCount)',
-                        ),
-                        child: IconButton(
-                          key: const Key('peers-refresh-offline-btn'),
-                          tooltip: s.t(
-                            '전체 새로고침 · 오프라인 확인 ($offlineCount)',
-                            'Refresh All · Offline Check ($offlineCount)',
-                          ),
-                          style: IconButton.styleFrom(
-                            minimumSize: const Size(48, 48),
-                            padding: EdgeInsets.zero,
-                            visualDensity: VisualDensity.standard,
-                            tapTargetSize: MaterialTapTargetSize.padded,
-                          ),
-                          onPressed: _refreshingPeers
-                              ? null
-                              : () => _refreshPeers(s),
-                          icon: _refreshingPeers
-                              ? const SizedBox(
-                                  width: 16,
-                                  height: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : Badge(
-                                  backgroundColor: isDark
-                                      ? AppColors.unreadBadgeDarkBg
-                                      : AppColors.roseLightText,
-                                  textColor: Colors.white,
-                                  label: Text(
-                                    '$offlineCount',
-                                    style: const TextStyle(
-                                      fontSize: 10,
-                                      fontWeight: FontWeight.w700,
-                                      fontFeatures: [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                  child: Icon(
-                                    Icons.refresh_rounded,
-                                    size: 20,
-                                    color: accentFg,
-                                  ),
-                                ),
-                        ),
-                      ),
-                    Semantics(
-                      button: true,
-                      label: s.t(
-                        '봇 정렬: ${_peerSortLabel(s, _sortBy)}',
-                        'Sort bots: ${_peerSortLabel(s, _sortBy)}',
-                      ),
-                      child: PopupMenuButton<_PeerSort>(
-                        key: const Key('peers-sort-btn'),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(AppRadius.md),
-                          side: BorderSide(
-                            color: isDark
-                                ? AppColors.darkBorder
-                                : AppColors.lightBorder,
-                            width: 0.9,
-                          ),
-                        ),
-                        elevation: 6,
-                        tooltip: s.t(
-                          '정렬 (${_peerSortLabel(s, _sortBy)})',
-                          'Sort (${_peerSortLabel(s, _sortBy)})',
-                        ),
-                        onSelected: (value) => setState(() => _sortBy = value),
-                        itemBuilder: (_) => [
-                          for (final opt in _PeerSort.values)
-                            PopupMenuItem<_PeerSort>(
-                              key: ValueKey('peers-sort-option-${opt.name}'),
-                              value: opt,
-                              child: KubaiPopupMenuRow(
-                                icon: _sortBy == opt
-                                    ? KubaiIconName.check
-                                    : KubaiIconName.tune,
-                                active: _sortBy == opt,
-                                color: _sortBy == opt ? accentFg : null,
-                                label: _peerSortLabel(s, opt),
-                              ),
-                            ),
-                        ],
-                        child: ConstrainedBox(
-                          constraints: const BoxConstraints(
-                            minWidth: 48,
-                            minHeight: 48,
-                          ),
-                          child: Center(
-                            child: KubaiDuoIcon(
-                              KubaiIconName.tune,
-                              size: 20,
-                              color: accentFg,
-                              active: _sortBy != _PeerSort.status,
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    Semantics(
-                      button: true,
-                      label: s.t('삭제된 봇 복구', 'Restore deleted bots'),
-                      child: IconButton(
-                        tooltip: s.t('복구', 'Restore'),
-                        style: IconButton.styleFrom(
-                          minimumSize: const Size(48, 48),
-                          padding: EdgeInsets.zero,
-                          visualDensity: VisualDensity.standard,
-                          tapTargetSize: MaterialTapTargetSize.padded,
-                        ),
-                        onPressed: () => _showDeletedPeersSheet(context),
-                        icon: const KubaiDuoIcon(KubaiIconName.trash, size: 19),
-                      ),
-                    ),
-                  ],
+                const SizedBox(width: 6),
+                _buildPeerDisplayMenu(
+                  context,
+                  s,
+                  effectiveGroupByHost: effectiveGroupByHost,
+                  offlineCount: offlineCount,
+                  accentFg: accentFg,
                 ),
+                const SizedBox(width: 6),
                 FilledButton.icon(
                   key: const ValueKey('peers-new-bot-btn'),
                   style: FilledButton.styleFrom(
                     backgroundColor: isDark
-                        ? AppColors.primaryBg
+                        ? AppColors.teal
                         : AppColors.chatUnreadLight,
                     foregroundColor: isDark
-                        ? AppColors.primaryText
+                        ? AppColors.darkOnTeal
                         : Colors.white,
-                    minimumSize: const Size(48, 48),
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
+                    minimumSize: const Size(40, 40),
+                    padding: const EdgeInsets.symmetric(horizontal: 11),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    visualDensity: VisualDensity.compact,
                     textStyle: const TextStyle(
                       fontSize: 12.5,
                       fontWeight: FontWeight.w700,
                     ),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(AppRadius.pill),
-                      side: BorderSide(
-                        color: isDark
-                            ? AppColors.primaryBorder
-                            : AppColors.chatUnreadLight,
-                        width: 0.8,
-                      ),
                     ),
                   ),
                   onPressed: () => _showAddBotSheet(context),
                   icon: const Icon(Icons.add_rounded, size: 17),
-                  label: Text(s.t('새 봇 등록', 'Register Bot')),
+                  label: Text(
+                    s.t('새 봇 등록', 'Register Bot'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
                 ),
               ],
             ),
@@ -2264,46 +2106,8 @@ class _PeersTabState extends State<PeersTab> {
                                 ],
                               ),
                             )
-                          else if (!effectiveGroupByHost) ...[
-                            for (final bot in filteredBots)
-                              _buildPeerCard(context, s, bot),
-                          ] else ...[
-                            for (final group in hostGroups) ...[
-                              _buildHostGroupHeader(
-                                context,
-                                s,
-                                group,
-                                isCollapsed: _collapsedHostKeys.contains(
-                                  group.key,
-                                ),
-                                onToggle: () => setState(() {
-                                  if (!_collapsedHostKeys.remove(group.key)) {
-                                    _collapsedHostKeys.add(group.key);
-                                  }
-                                }),
-                              ),
-                              if (!_collapsedHostKeys.contains(group.key)) ...[
-                                for (final child in group.bots)
-                                  Padding(
-                                    padding: EdgeInsets.only(
-                                      left: group.isStandalone ? 0 : 10,
-                                    ),
-                                    child: _buildPeerCard(context, s, child),
-                                  ),
-                                if (group.hasInlineSection)
-                                  Padding(
-                                    padding: EdgeInsets.only(
-                                      left: group.isStandalone ? 0 : 10,
-                                    ),
-                                    child: _buildHostGroupInlineSection(
-                                      context,
-                                      s,
-                                      group,
-                                    ),
-                                  ),
-                              ],
-                            ],
-                          ],
+                          else
+                            _buildPeerCollectionCard(peerCollectionEntries),
                         ],
                       ),
                     ),
@@ -3409,7 +3213,7 @@ class _PeersTabState extends State<PeersTab> {
     );
   }
 
-  Widget _metricCell({
+  Widget _metricPill({
     required BuildContext context,
     required String filterKey,
     required String label,
@@ -3420,8 +3224,9 @@ class _PeersTabState extends State<PeersTab> {
     final isSelected = _metricFilter == filterKey;
     final labelColor = isSelected
         ? color
-        : (isDark ? AppColors.darkSoft : AppColors.slateLightText);
-    return Expanded(
+        : (isDark ? AppColors.darkMuted : AppColors.slateLightText);
+    return Padding(
+      padding: const EdgeInsets.only(right: 6),
       child: Semantics(
         button: true,
         selected: isSelected,
@@ -3430,7 +3235,7 @@ class _PeersTabState extends State<PeersTab> {
           color: Colors.transparent,
           child: InkWell(
             key: ValueKey('peers-metric-$filterKey'),
-            borderRadius: BorderRadius.circular(AppRadius.sm),
+            borderRadius: BorderRadius.circular(AppRadius.pill),
             onTap: () {
               setState(() {
                 _metricFilter = (_metricFilter == filterKey)
@@ -3438,54 +3243,52 @@ class _PeersTabState extends State<PeersTab> {
                     : filterKey;
               });
             },
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(minHeight: 48),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(vertical: 6),
               child: Container(
-                margin: const EdgeInsets.symmetric(horizontal: 2, vertical: 2),
-                padding: const EdgeInsets.symmetric(horizontal: 3, vertical: 5),
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 11,
+                  vertical: 5,
+                ),
                 decoration: BoxDecoration(
                   color: isSelected
-                      ? color.withValues(alpha: isDark ? 0.16 : 0.12)
-                      : Colors.transparent,
-                  borderRadius: BorderRadius.circular(AppRadius.sm),
+                      ? color.withValues(alpha: isDark ? 0.17 : 0.11)
+                      : (isDark ? AppColors.darkPanel : AppColors.lightCard),
+                  borderRadius: BorderRadius.circular(AppRadius.pill),
                   border: Border.all(
                     color: isSelected
-                        ? color.withValues(alpha: 0.65)
-                        : Colors.transparent,
-                    width: 1.2,
+                        ? color.withValues(alpha: 0.62)
+                        : (isDark
+                              ? AppColors.darkBorderSubtle
+                              : AppColors.lightBorder),
+                    width: 0.9,
                   ),
                 ),
-                child: Column(
+                child: Row(
                   mainAxisSize: MainAxisSize.min,
-                  mainAxisAlignment: MainAxisAlignment.center,
                   children: [
-                    FittedBox(
-                      fit: BoxFit.scaleDown,
-                      child: Text(
-                        value,
-                        maxLines: 1,
-                        style: TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -0.3,
-                          fontFeatures: const [FontFeature.tabularFigures()],
-                          color: color,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 2),
                     Text(
                       label,
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
-                      textAlign: TextAlign.center,
                       style: TextStyle(
-                        fontSize: 10,
+                        fontSize: 11.5,
                         fontWeight: isSelected
                             ? FontWeight.w700
                             : FontWeight.w600,
-                        letterSpacing: 0.2,
                         color: labelColor,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Text(
+                      value,
+                      maxLines: 1,
+                      style: TextStyle(
+                        fontSize: 12.5,
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: -0.1,
+                        fontFeatures: const [FontFeature.tabularFigures()],
+                        color: color,
                       ),
                     ),
                   ],
@@ -3498,12 +3301,176 @@ class _PeersTabState extends State<PeersTab> {
     );
   }
 
-  Widget _metricDivider(BuildContext context) {
+  Widget _buildPeerCollectionCard(List<Widget> children) {
+    if (children.isEmpty) return const SizedBox.shrink();
     final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
-      width: 0.7,
-      margin: const EdgeInsets.symmetric(vertical: 4),
-      color: isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder,
+      margin: const EdgeInsets.only(top: 6),
+      decoration: BoxDecoration(
+        color: isDark ? AppColors.darkCard : AppColors.lightCard,
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: isDark ? AppColors.darkBorderSubtle : AppColors.lightBorder,
+          width: 0.8,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.28 : 0.055),
+            blurRadius: isDark ? 22 : 18,
+            offset: const Offset(0, 8),
+            spreadRadius: -10,
+          ),
+        ],
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (var i = 0; i < children.length; i++) ...[
+            children[i],
+            if (i < children.length - 1)
+              Divider(
+                height: 1,
+                thickness: 0.7,
+                indent: 64,
+                endIndent: 12,
+                color: isDark
+                    ? AppColors.darkBorderSubtle
+                    : AppColors.lightBorder,
+              ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _buildPeerDisplayMenu(
+    BuildContext context,
+    AppStrings s, {
+    required bool effectiveGroupByHost,
+    required int offlineCount,
+    required Color accentFg,
+  }) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final isCustomized =
+        effectiveGroupByHost || _sortBy != _PeerSort.status;
+    final muted = isDark ? AppColors.darkSoft : AppColors.slateLightText;
+    return Semantics(
+      button: true,
+      label: s.t('정렬 및 보기 옵션', 'Sort and view options'),
+      child: PopupMenuButton<Object>(
+        key: const Key('peers-sort-btn'),
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(AppRadius.md),
+          side: BorderSide(
+            color: isDark ? AppColors.darkBorder : AppColors.lightBorder,
+            width: 0.9,
+          ),
+        ),
+        elevation: 6,
+        tooltip: s.t(
+          '정렬·보기 (${_peerSortLabel(s, _sortBy)})',
+          'Sort & view (${_peerSortLabel(s, _sortBy)})',
+        ),
+        onSelected: (value) {
+          if (value is _PeerSort) {
+            setState(() => _sortBy = value);
+            return;
+          }
+          switch (value) {
+            case 'toggle-group':
+              _setGroupByHost(!effectiveGroupByHost);
+            case 'refresh':
+              if (!_refreshingPeers) unawaited(_refreshPeers(s));
+            case 'restore':
+              unawaited(_showDeletedPeersSheet(context));
+          }
+        },
+        itemBuilder: (_) => [
+          for (final opt in _PeerSort.values)
+            PopupMenuItem<Object>(
+              key: ValueKey('peers-sort-option-${opt.name}'),
+              value: opt,
+              child: KubaiPopupMenuRow(
+                icon: _sortBy == opt
+                    ? KubaiIconName.check
+                    : KubaiIconName.tune,
+                active: _sortBy == opt,
+                color: _sortBy == opt ? accentFg : null,
+                label: _peerSortLabel(s, opt),
+              ),
+            ),
+          const PopupMenuDivider(),
+          PopupMenuItem<Object>(
+            key: const Key('peers-group-host-btn'),
+            value: 'toggle-group',
+            child: KubaiPopupMenuRow(
+              icon: effectiveGroupByHost
+                  ? KubaiIconName.people
+                  : KubaiIconName.list,
+              active: effectiveGroupByHost,
+              color: effectiveGroupByHost ? accentFg : null,
+              label: effectiveGroupByHost
+                  ? s.t('호스트 트리 보기 (켜짐)', 'Host Tree View (On)')
+                  : s.t('호스트 트리 보기 (꺼짐)', 'Host Tree View (Off)'),
+            ),
+          ),
+          PopupMenuItem<Object>(
+            key: const Key('peers-refresh-offline-btn'),
+            value: 'refresh',
+            enabled: offlineCount > 0 && !_refreshingPeers,
+            child: KubaiPopupMenuRow(
+              icon: KubaiIconName.refresh,
+              active: _refreshingPeers,
+              color: accentFg,
+              label: s.t(
+                '전체 새로고침 · 오프라인 확인 ($offlineCount)',
+                'Refresh All · Offline Check ($offlineCount)',
+              ),
+            ),
+          ),
+          PopupMenuItem<Object>(
+            key: const Key('peers-restore-deleted-btn'),
+            value: 'restore',
+            child: KubaiPopupMenuRow(
+              icon: KubaiIconName.trash,
+              label: s.t('삭제된 봇 복구', 'Restore deleted bots'),
+            ),
+          ),
+        ],
+        child: SizedBox(
+          width: 48,
+          height: 48,
+          child: Center(
+            child: Container(
+              width: 34,
+              height: 34,
+              decoration: BoxDecoration(
+                color: isCustomized
+                    ? accentFg.withValues(alpha: isDark ? 0.16 : 0.11)
+                    : (isDark ? AppColors.darkPanel : AppColors.lightCard),
+                shape: BoxShape.circle,
+                border: Border.all(
+                  color: isCustomized
+                      ? accentFg.withValues(alpha: 0.42)
+                      : (isDark
+                            ? AppColors.darkBorderSubtle
+                            : AppColors.lightBorder),
+                  width: 0.9,
+                ),
+              ),
+              child: Center(
+                child: KubaiDuoIcon(
+                  KubaiIconName.tune,
+                  size: 18,
+                  color: isCustomized ? accentFg : muted,
+                  active: isCustomized,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
     );
   }
 
@@ -3599,140 +3566,189 @@ class _PeersTabState extends State<PeersTab> {
                   '내 봇·업무·설정을 안내하는 기본 내장 AI',
                   'Built-in AI guide for bots, tasks & settings',
                 ));
-    return Card(
-      margin: EdgeInsets.zero,
-      color: isDark
-          ? AppColors.teal.withValues(alpha: 0.10)
-          : AppColors.teal.withValues(alpha: 0.06),
-      child: InkWell(
-        key: const ValueKey('peers-hubbot-card'),
-        borderRadius: BorderRadius.circular(AppRadius.card),
-        onTap: () {
-          Navigator.of(context).push(
-            MaterialPageRoute(
-              builder: (_) => ChatRoomScreen(
-                controller: controller,
-                roomId: hubbot.roomId.trim().isNotEmpty
-                    ? hubbot.roomId.trim()
-                    : 'direct:hubbot',
-              ),
-            ),
-          );
-        },
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            children: [
-              BotAvatarWidget(
-                key: const ValueKey('peers-hubbot-avatar'),
-                peerId: 'hubbot',
-                characterOverride: hubbotCharacterOverride(hubbot.avatarId),
-                colorOverride: hubbotColorOverride(hubbot.avatarColor),
-                size: 42,
-                isOffline: !hubbot.online,
-                slimeState: resolveBotSlimeState(
-                  status: hubbot.online ? hubbot.status : 'offline',
-                  activity: hubbot.activity,
-                  isBusy: isWorking,
+    final gradientColors = isDark
+        ? [
+            Color.lerp(AppColors.darkPanel, AppColors.teal, 0.12)!,
+            Color.lerp(AppColors.darkPanel, AppColors.teal, 0.045)!,
+          ]
+        : [
+            Color.lerp(AppColors.lightCard, AppColors.teal, 0.075)!,
+            AppColors.lightCard,
+          ];
+    return Container(
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: gradientColors,
+        ),
+        borderRadius: BorderRadius.circular(22),
+        border: Border.all(
+          color: (isDark ? AppColors.teal : AppColors.chatUnreadLight)
+              .withValues(alpha: isDark ? 0.22 : 0.14),
+          width: 0.8,
+        ),
+        boxShadow: [
+          BoxShadow(
+            color: Colors.black.withValues(alpha: isDark ? 0.26 : 0.05),
+            blurRadius: isDark ? 22 : 18,
+            offset: const Offset(0, 8),
+            spreadRadius: -10,
+          ),
+        ],
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          key: const ValueKey('peers-hubbot-card'),
+          borderRadius: BorderRadius.circular(22),
+          onTap: () {
+            Navigator.of(context).push(
+              MaterialPageRoute(
+                builder: (_) => ChatRoomScreen(
+                  controller: controller,
+                  roomId: hubbot.roomId.trim().isNotEmpty
+                      ? hubbot.roomId.trim()
+                      : 'direct:hubbot',
                 ),
-                animate: false,
-                semanticLabel: s.t('허브봇 아바타', 'HubBot avatar'),
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 2,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(
-                          s.t('허브봇', 'HubBot'),
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                            fontSize: 14.5,
-                            fontWeight: FontWeight.w700,
-                            letterSpacing: -0.2,
-                          ),
-                        ),
-                        Container(
-                          key: const ValueKey('peers-hubbot-mode-badge'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: AppColors.teal.withValues(alpha: 0.14),
-                            borderRadius: BorderRadius.circular(AppRadius.pill),
-                          ),
-                          child: Text(
-                            modeLabel,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: isDark
-                                  ? AppColors.teal
-                                  : AppColors.chatUnreadLight,
-                            ),
-                          ),
-                        ),
-                        Container(
-                          key: const ValueKey('peers-hubbot-status-badge'),
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 6,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: statusColor.withValues(alpha: 0.16),
-                            borderRadius: BorderRadius.circular(AppRadius.pill),
-                          ),
-                          child: Text(
-                            isWorking
-                                ? s.t('작업 중', 'Working')
-                                : s.t('대기 중', 'Idle'),
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 10.5,
-                              fontWeight: FontWeight.w700,
-                              color: statusColor,
-                            ),
-                          ),
-                        ),
-                      ],
+            );
+          },
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              children: [
+                Container(
+                  width: 42,
+                  height: 42,
+                  decoration: BoxDecoration(
+                    color: isDark ? AppColors.darkBg : AppColors.lightCard,
+                    borderRadius: BorderRadius.circular(14),
+                    border: Border.all(
+                      color: isDark
+                          ? AppColors.darkBorderSubtle
+                          : AppColors.lightBorder,
+                      width: 0.8,
                     ),
-                    const SizedBox(height: 4),
-                    Text(
-                      isWorking
-                          ? '${s.t('입력 중…', 'Typing…')}${detail.isNotEmpty ? ' · $detail' : ''}'
-                          : summary,
-                      key: const ValueKey('peers-hubbot-summary'),
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        height: 1.35,
-                        fontWeight: isWorking ? FontWeight.w600 : null,
-                        color: isWorking
-                            ? statusColor
-                            : cs.onSurface.withValues(alpha: 0.78),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: BotAvatarWidget(
+                    key: const ValueKey('peers-hubbot-avatar'),
+                    peerId: 'hubbot',
+                    characterOverride: hubbotCharacterOverride(hubbot.avatarId),
+                    colorOverride: hubbotColorOverride(hubbot.avatarColor),
+                    size: 42,
+                    isOffline: !hubbot.online,
+                    slimeState: resolveBotSlimeState(
+                      status: hubbot.online ? hubbot.status : 'offline',
+                      activity: hubbot.activity,
+                      isBusy: isWorking,
+                    ),
+                    animate: false,
+                    semanticLabel: s.t('허브봇 아바타', 'HubBot avatar'),
+                  ),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Wrap(
+                        spacing: 6,
+                        runSpacing: 2,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Text(
+                            s.t('허브봇', 'HubBot'),
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              fontSize: 14.5,
+                              fontWeight: FontWeight.w700,
+                              letterSpacing: -0.2,
+                            ),
+                          ),
+                          Container(
+                            key: const ValueKey('peers-hubbot-mode-badge'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: AppColors.teal.withValues(alpha: 0.14),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
+                            ),
+                            child: Text(
+                              modeLabel,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: isDark
+                                    ? AppColors.teal
+                                    : AppColors.chatUnreadLight,
+                              ),
+                            ),
+                          ),
+                          Container(
+                            key: const ValueKey('peers-hubbot-status-badge'),
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 6,
+                              vertical: 2,
+                            ),
+                            decoration: BoxDecoration(
+                              color: statusColor.withValues(alpha: 0.16),
+                              borderRadius: BorderRadius.circular(
+                                AppRadius.pill,
+                              ),
+                            ),
+                            child: Text(
+                              isWorking
+                                  ? s.t('작업 중', 'Working')
+                                  : s.t('대기 중', 'Idle'),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 10.5,
+                                fontWeight: FontWeight.w700,
+                                color: statusColor,
+                              ),
+                            ),
+                          ),
+                        ],
                       ),
-                    ),
-                  ],
+                      const SizedBox(height: 4),
+                      Text(
+                        isWorking
+                            ? '${s.t('입력 중…', 'Typing…')}${detail.isNotEmpty ? ' · $detail' : ''}'
+                            : summary,
+                        key: const ValueKey('peers-hubbot-summary'),
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          height: 1.35,
+                          fontWeight: isWorking ? FontWeight.w600 : null,
+                          color: isWorking
+                              ? statusColor
+                              : cs.onSurface.withValues(alpha: 0.78),
+                        ),
+                      ),
+                    ],
+                  ),
                 ),
-              ),
-              const SizedBox(width: 6),
-              Icon(
-                Icons.chevron_right_rounded,
-                size: 20,
-                color: cs.onSurface.withValues(alpha: 0.55),
-              ),
-            ],
+                const SizedBox(width: 6),
+                Icon(
+                  Icons.chevron_right_rounded,
+                  size: 20,
+                  color: cs.onSurface.withValues(alpha: 0.55),
+                ),
+              ],
+            ),
           ),
         ),
       ),
