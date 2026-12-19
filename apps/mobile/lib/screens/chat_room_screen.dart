@@ -2283,6 +2283,17 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
             ? (isDark ? AppColors.teal : const Color(0xFF0F766E))
             : cs.onSurface.withValues(alpha: mutedTextAlpha);
       }
+    } else if (isDirect && directPeer == null) {
+      // Issue #208: proactive notices from senders that never registered a
+      // peers row (external system threads, e.g. `teamd-hub`) open
+      // `direct:<id>` rooms from the CEO inbox. Render those as read-only
+      // notice threads instead of falling through to the group branch's
+      // `온라인 0 / 0명` counter, which can never be non-zero.
+      subtitleText = s.t(
+        '외부 알림 · 미등록 발신자 (답장 불가)',
+        'External notice · unregistered sender (no reply)',
+      );
+      subtitleColor = isDark ? AppColors.amber : const Color(0xFF92400E);
     } else if (directPeer != null) {
       if (directPeer.muted) {
         subtitleText = s.t('⏸ 일시정지됨', '⏸ Paused');
@@ -2659,6 +2670,7 @@ class _ChatRoomScreenState extends State<ChatRoomScreen> {
                   else
                     Text(
                       subtitleText,
+                      key: const ValueKey('chat-appbar-room-subtitle'),
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                       style: TextStyle(

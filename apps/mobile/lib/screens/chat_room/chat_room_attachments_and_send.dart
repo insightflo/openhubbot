@@ -464,6 +464,37 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
         : List<PendingAttachment>.unmodifiable(_pendingAttachments);
     if (text.isEmpty && attachments.isEmpty) return;
 
+    // Issue #208: a `direct:<id>` room whose peer never registered (an external
+    // system notice thread, e.g. `teamd-hub` opened from the CEO inbox) can
+    // never accept a reply. Fail fast with the explicit Korean reason once the
+    // peer roster is loaded; before that the hub's structured 404 still shows
+    // the same message through [_handleSendError].
+    if (widget.roomId.startsWith('direct:')) {
+      final directTargetId = widget.roomId.substring(7);
+      final directTargetRegistered =
+          directTargetId == 'hubbot' ||
+          directTargetId == 'dashboard' ||
+          widget.controller.peerById(directTargetId) != null;
+      if (!directTargetRegistered &&
+          widget.controller.peers.isNotEmpty) {
+        if (!mounted) return;
+        final s = AppStrings.of(context, widget.controller);
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 4),
+            persist: false,
+            content: Text(
+              s.t(
+                '등록되지 않은 발신자라 직접 답장할 수 없습니다',
+                'Cannot reply directly: the sender is not registered',
+              ),
+            ),
+          ),
+        );
+        return;
+      }
+    }
+
     final effectiveReplyToId = overrideReplyToId ?? _replyTo?.id;
     final effectiveReplyToSenderId = overrideReplyToId != null
         ? overrideReplyToSenderId
@@ -596,6 +627,19 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
     });
   }
 
+  /// Issue #208: the hub rejects replies aimed at a `direct:` room whose
+  /// sender never registered with a structured 404 (`reason:
+  /// "unregistered_sender"`, legacy `peer_not_found` / "Peer not found"
+  /// bodies). `HubApiException` only carries the human-readable message, so the
+  /// Korean reason text and the legacy markers are matched on the message.
+  bool _isUnregisteredDirectSenderError(Object e) {
+    if (e is! HubApiException || e.statusCode != 404) return false;
+    return e.message.contains('등록되지 않은 발신자') ||
+        e.message.contains('unregistered_sender') ||
+        e.message.contains('peer_not_found') ||
+        e.message.contains('Peer not found');
+  }
+
   bool _handleSendError(Object e, {required bool showGenericSnackBar}) {
     final s = AppStrings.of(context, widget.controller);
     final isAuthErr =
@@ -605,6 +649,25 @@ extension _ChatRoomAttachmentsAndSend on _ChatRoomScreenState {
             e.statusCode == 403);
     if (isAuthErr) {
       widget.controller.recordApiAuthFailure(e);
+    }
+    // Issue #208: surface the explicit Korean reason as a snackbar even on the
+    // optimistic send path (which otherwise stays quiet and only marks the
+    // bubble failed) so the CEO never sees the opaque `전송 실패: ...` fallback
+    // when replying to an unregistered external sender (e.g. `teamd-hub`).
+    if (!isAuthErr && _isUnregisteredDirectSenderError(e)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          duration: const Duration(seconds: 4),
+          persist: false,
+          content: Text(
+            s.t(
+              '등록되지 않은 발신자라 직접 답장할 수 없습니다',
+              'Cannot reply directly: the sender is not registered',
+            ),
+          ),
+        ),
+      );
+      return false;
     }
     if (!isAuthErr && !showGenericSnackBar) return false;
     final activeHub = widget.controller.activeHub;
