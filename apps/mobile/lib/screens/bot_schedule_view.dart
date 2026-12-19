@@ -2231,10 +2231,223 @@ class _BotScheduleViewState extends State<BotScheduleView> {
         key: const ValueKey('schedule-card-list'),
         padding: const EdgeInsets.fromLTRB(12, 10, 12, 76),
         itemCount: visibleItems.length,
-        separatorBuilder: (_, _) => const SizedBox(height: 10),
+        separatorBuilder: (_, _) => const SizedBox(height: 7),
         itemBuilder: (context, index) {
           return _buildAgendaCard(p: p, s: s, item: visibleItems[index]);
         },
+      ),
+    );
+  }
+
+  Widget _buildScheduleBotPill({
+    required _KlicPalette p,
+    required BotScheduleItem item,
+    required bool compact,
+  }) {
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 4 : 6,
+        vertical: compact ? 1 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: p.soft,
+        borderRadius: BorderRadius.circular(compact ? 5 : 6),
+        border: Border.all(color: p.border),
+      ),
+      child: Text(
+        item.botName,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: compact ? 9 : 10.5,
+          fontWeight: FontWeight.w600,
+          height: 1.05,
+          color: p.ink,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildScheduleStatusPill({
+    required AppStrings s,
+    required _KlicStatusToken token,
+    required BotScheduleItem item,
+    required bool compact,
+  }) {
+    return Container(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 4 : 7,
+        vertical: compact ? 1 : 2,
+      ),
+      decoration: BoxDecoration(
+        color: token.bg,
+        borderRadius: BorderRadius.circular(999),
+        border: Border.all(color: token.border),
+      ),
+      child: Text(
+        '${item.isDeferred ? '↪ ' : ''}${_statusLabel(s, item.status)}',
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontSize: compact ? 9 : 10.5,
+          fontWeight: FontWeight.w700,
+          height: 1.05,
+          color: token.fg,
+        ),
+      ),
+    );
+  }
+
+  Widget _buildDenseScheduleMetaRow({
+    required _KlicPalette p,
+    required AppStrings s,
+    required BotScheduleItem item,
+    required _KlicStatusToken token,
+    required bool isActive,
+    required bool compact,
+  }) {
+    final startLocal = item.scheduledAtLocal;
+    final today = _startOfDay(_now);
+    final showDateTag =
+        startLocal != null && !_isSameCalendarDay(startLocal, today);
+    final timeLabel = showDateTag
+        ? '${_formatDateShort(s, startLocal)} ${_formatTimeRange(item)}'
+        : _formatTimeRange(item);
+    final metaSize = compact ? 9.5 : 11.5;
+
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.center,
+      children: [
+        Expanded(
+          flex: compact ? 5 : 6,
+          child: Row(
+            children: [
+              _buildStatusRadarDot(token.accent, isActive: isActive),
+              SizedBox(width: compact ? 4 : 5),
+              Flexible(
+                flex: 5,
+                child: Text(
+                  timeLabel,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: metaSize,
+                    fontWeight: FontWeight.w700,
+                    height: 1.05,
+                    color: p.ink,
+                    fontFeatures: const [FontFeature.tabularFigures()],
+                  ),
+                ),
+              ),
+              Text(
+                ' · ',
+                maxLines: 1,
+                style: TextStyle(
+                  fontSize: metaSize,
+                  fontWeight: FontWeight.w600,
+                  height: 1.05,
+                  color: p.muted,
+                ),
+              ),
+              Flexible(
+                flex: 7,
+                child: Text(
+                  item.theme,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: metaSize,
+                    fontWeight: FontWeight.w600,
+                    height: 1.05,
+                    color: p.muted,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+        SizedBox(width: compact ? 3 : 6),
+        Flexible(
+          flex: compact ? 3 : 2,
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: _buildScheduleBotPill(p: p, item: item, compact: compact),
+          ),
+        ),
+        SizedBox(width: compact ? 2 : 4),
+        Flexible(
+          flex: compact ? 2 : 1,
+          child: Align(
+            alignment: Alignment.centerRight,
+            child: _buildScheduleStatusPill(
+              s: s,
+              token: token,
+              item: item,
+              compact: compact,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _buildDenseScheduleCardContent({
+    required _KlicPalette p,
+    required AppStrings s,
+    required BotScheduleItem item,
+    required _KlicStatusToken token,
+    required bool isActive,
+    required bool compact,
+  }) {
+    return Padding(
+      padding: EdgeInsets.fromLTRB(
+        compact ? 6 : 12,
+        compact ? 3 : 9,
+        compact ? 6 : 12,
+        compact ? 3 : 9,
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisAlignment: compact
+            ? MainAxisAlignment.center
+            : MainAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          _buildDenseScheduleMetaRow(
+            p: p,
+            s: s,
+            item: item,
+            token: token,
+            isActive: isActive,
+            compact: compact,
+          ),
+          SizedBox(height: compact ? 1.5 : 4),
+          Text(
+            item.title,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              fontSize: compact ? 11 : 14.5,
+              fontWeight: compact ? FontWeight.w700 : FontWeight.w800,
+              height: compact ? 1.05 : 1.18,
+              color: p.ink,
+            ),
+          ),
+          if (item.why.trim().isNotEmpty) ...[
+            SizedBox(height: compact ? 1 : 3),
+            Text(
+              item.why,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compact ? 9.5 : 11.5,
+                fontWeight: FontWeight.w500,
+                height: compact ? 1.05 : 1.2,
+                color: p.muted,
+              ),
+            ),
+          ],
+        ],
       ),
     );
   }
@@ -2246,10 +2459,6 @@ class _BotScheduleViewState extends State<BotScheduleView> {
   }) {
     final token = p.statusToken(item.status);
     final isActive = _isScheduleActive(item);
-    final startLocal = item.scheduledAtLocal;
-    final today = _startOfDay(_now);
-    final showDateTag =
-        startLocal != null && !_isSameCalendarDay(startLocal, today);
 
     return _buildChamferSurface(
       chamferKey: ValueKey('schedule-card-chamfer-${item.id}'),
@@ -2264,187 +2473,13 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           children: [
             Container(width: 3.5, color: token.accent),
             Expanded(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(12, 11, 12, 11),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(right: 12),
-                      child: Row(
-                        children: [
-                          _buildStatusRadarDot(
-                            token.accent,
-                            isActive: isActive,
-                          ),
-                          const SizedBox(width: 6),
-                          Expanded(
-                            child: Row(
-                              children: [
-                                Flexible(
-                                  child: Text(
-                                    _formatTimeRange(item),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      fontWeight: FontWeight.w700,
-                                      color: p.ink,
-                                      fontFeatures: const [
-                                        FontFeature.tabularFigures(),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                if (showDateTag) ...[
-                                  const SizedBox(width: 6),
-                                  Flexible(
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(
-                                        horizontal: 6,
-                                        vertical: 2,
-                                      ),
-                                      decoration: BoxDecoration(
-                                        color: p.soft,
-                                        borderRadius: BorderRadius.circular(6),
-                                        border: Border.all(color: p.border),
-                                      ),
-                                      child: Text(
-                                        _formatDateShort(s, startLocal),
-                                        maxLines: 1,
-                                        overflow: TextOverflow.ellipsis,
-                                        style: TextStyle(
-                                          fontSize: 10.5,
-                                          fontWeight: FontWeight.w600,
-                                          color: p.muted,
-                                          fontFeatures: const [
-                                            FontFeature.tabularFigures(),
-                                          ],
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ],
-                              ],
-                            ),
-                          ),
-                          const SizedBox(width: 6),
-                          Container(
-                            padding: const EdgeInsets.symmetric(
-                              horizontal: 8,
-                              vertical: 2,
-                            ),
-                            decoration: BoxDecoration(
-                              color: token.bg,
-                              borderRadius: BorderRadius.circular(999),
-                              border: Border.all(color: token.border),
-                            ),
-                            child: Text(
-                              '${item.isDeferred ? '↪ ' : ''}${_statusLabel(s, item.status)}',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 10.5,
-                                fontWeight: FontWeight.w700,
-                                color: token.fg,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 6),
-                    Row(
-                      children: [
-                        Expanded(
-                          child: Text(
-                            item.theme,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: TextStyle(
-                              fontSize: 11.5,
-                              fontWeight: FontWeight.w600,
-                              color: p.muted,
-                            ),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 2,
-                          ),
-                          decoration: BoxDecoration(
-                            color: p.soft,
-                            borderRadius: BorderRadius.circular(6),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Container(
-                                width: 6,
-                                height: 6,
-                                decoration: BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  color: item.botStatus == 'online'
-                                      ? const Color(0xFF10B981)
-                                      : p.muted.withValues(alpha: 0.5),
-                                ),
-                              ),
-                              const SizedBox(width: 4),
-                              Text(
-                                item.botName,
-                                style: TextStyle(
-                                  fontSize: 11,
-                                  fontWeight: FontWeight.w600,
-                                  color: p.ink,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      item.title,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                      style: TextStyle(
-                        fontSize: 14.5,
-                        fontWeight: FontWeight.w800,
-                        color: p.ink,
-                        height: 1.25,
-                      ),
-                    ),
-                    if (item.why.trim().isNotEmpty) ...[
-                      const SizedBox(height: 6),
-                      Row(
-                        crossAxisAlignment: CrossAxisAlignment.center,
-                        children: [
-                          Icon(
-                            Icons.lightbulb_outline_rounded,
-                            size: 13.5,
-                            color: p.accent,
-                          ),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              item.why,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 12,
-                                color: p.muted,
-                                height: 1.3,
-                              ),
-                            ),
-                          ),
-                        ],
-                      ),
-                    ],
-                  ],
-                ),
+              child: _buildDenseScheduleCardContent(
+                p: p,
+                s: s,
+                item: item,
+                token: token,
+                isActive: isActive,
+                compact: false,
               ),
             ),
           ],
@@ -2471,8 +2506,8 @@ class _BotScheduleViewState extends State<BotScheduleView> {
     final totalTimelineWidth = totalHours * hourWidth;
     const double headerHeight = 34;
     const double cardHeight = 64;
-    const double laneGap = 6;
-    const double rowVertPad = 6;
+    const double laneGap = 4;
+    const double rowVertPad = 4;
 
     _scheduleTimelineAutoScroll(
       timelineStart: timelineStart,
@@ -2503,7 +2538,7 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           rowVertPad * 2 +
           packed.laneCount * cardHeight +
           (packed.laneCount - 1) * laneGap;
-      rowHeights[bot.id] = math.max(76.0, computed);
+      rowHeights[bot.id] = math.max(72.0, computed);
     }
 
     final nowMs = _now.toUtc().millisecondsSinceEpoch;
@@ -2876,63 +2911,13 @@ class _BotScheduleViewState extends State<BotScheduleView> {
           children: [
             Container(width: 3, color: token.accent),
             Expanded(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(7, 4, 7, 4),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.only(right: 5),
-                      child: Row(
-                        children: [
-                          _buildStatusRadarDot(
-                            token.accent,
-                            isActive: isActive,
-                          ),
-                          const SizedBox(width: 4),
-                          Expanded(
-                            child: Text(
-                              item.theme,
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: TextStyle(
-                                fontSize: 9.5,
-                                fontWeight: FontWeight.w600,
-                                height: 1.1,
-                                color: p.muted,
-                              ),
-                            ),
-                          ),
-                          if (item.isDeferred)
-                            Text(
-                              '↪',
-                              style: TextStyle(
-                                fontSize: 10,
-                                fontWeight: FontWeight.w800,
-                                height: 1.1,
-                                color: token.fg,
-                              ),
-                            ),
-                        ],
-                      ),
-                    ),
-                    const SizedBox(height: 1.5),
-                    Flexible(
-                      child: Text(
-                        item.title,
-                        maxLines: 2,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 11,
-                          fontWeight: FontWeight.w700,
-                          color: p.ink,
-                          height: 1.12,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+              child: _buildDenseScheduleCardContent(
+                p: p,
+                s: s,
+                item: item,
+                token: token,
+                isActive: isActive,
+                compact: true,
               ),
             ),
           ],
