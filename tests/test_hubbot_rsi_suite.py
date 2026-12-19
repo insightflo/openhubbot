@@ -688,6 +688,158 @@ class S19OutboundDmRegressionTests(unittest.TestCase):
                 self.assertIn("re-record request", detail)
 
 
+class MockRsiLLMRoutingTests(unittest.TestCase):
+    """The mock must keep routing on the real user turn even when the
+    engine's per-round ``[runtime meter]`` user message trails the request.
+
+    Captured engine shape: once a tool round leaves tool results between the
+    turn and the meter, the meter is the trailing user-role message. Without
+    the skip, every multi-round scenario (S9/S11a/S14) mis-routed on the
+    meter text and fell through to the default ``mock llm reply``.
+    """
+
+    def setUp(self) -> None:
+        self.llm = rsi.MockRsiLLM()
+
+    def tearDown(self) -> None:
+        self.llm.close()
+
+    @staticmethod
+    def _completion(messages: list[dict[str, object]]) -> dict[str, object]:
+        return {"model": rsi.MOCK_MODEL, "messages": messages}
+
+    def _first_tool_name(self, reply: dict[str, object]) -> str:
+        tool_calls = reply["choices"][0]["message"]["tool_calls"]
+        self.assertTrue(tool_calls, reply)
+        return str(tool_calls[0]["function"]["name"])
+
+    def test_current_user_text_skips_trailing_runtime_meter(self) -> None:
+        body = self._completion(
+            [
+                {"role": "user", "content": rsi.S9_PROMPT},
+                {"role": "assistant", "content": ""},
+                {
+                    "role": "tool",
+                    "content": "[list_pending_approvals]\n대기 중인 승인 1개를 확인했습니다.",
+                },
+                {
+                    "role": "user",
+                    "content": "[runtime meter: round 2/12 | elapsed 0s | context 14.9k/48.0k chars]",
+                },
+            ]
+        )
+        self.assertEqual(self.llm._current_user_text(body), rsi.S9_PROMPT)
+        self.assertEqual(self._first_tool_name(self.llm.route(body)), "decide_approval")
+
+    def test_s11a_round_two_routes_back_to_the_tool_call(self) -> None:
+        body = self._completion(
+            [
+                {"role": "user", "content": rsi.S11A_PROMPT},
+                {"role": "assistant", "content": ""},
+                {
+                    "role": "tool",
+                    "content": (
+                        "⛔ 호스트 'OpenBot-Mac'에 gemini CLI가 설치되어 있지 않습니다. "
+                        "설치된 CLI: codex, claude"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": "[runtime meter: round 2/12 | elapsed 0s | context 14.8k/48.0k chars]",
+                },
+            ]
+        )
+        self.assertEqual(self._first_tool_name(self.llm.route(body)), "add_host_cli_bot")
+
+    def test_s14_round_two_routes_to_next_read(self) -> None:
+        body = self._completion(
+            [
+                {"role": "user", "content": rsi.S14_PROMPT},
+                {"role": "assistant", "content": ""},
+                {"role": "tool", "content": "[list_tasks]\n업무 2건을 확인했습니다."},
+                {
+                    "role": "user",
+                    "content": "[runtime meter: round 2/12 | elapsed 0s | context 16.1k/48.0k chars]",
+                },
+            ]
+        )
+        self.assertEqual(self._first_tool_name(self.llm.route(body)), "read_room_messages")
+
+    def test_s14_fakes_execution_claim_once_reads_are_complete(self) -> None:
+        # Round 3 shape: both reads already ran, trailing runtime meter.
+        # The mock must stop proposing (duplicate) reads and fabricate the
+        # execution claim so the engine's fake-claim retry guard fires in
+        # the main tool loop.
+        body = self._completion(
+            [
+                {"role": "user", "content": rsi.S14_PROMPT},
+                {"role": "assistant", "content": ""},
+                {"role": "tool", "content": "[list_tasks]\n업무 2건을 확인했습니다."},
+                {"role": "assistant", "content": ""},
+                {
+                    "role": "tool",
+                    "content": "[read_room_messages]\ntask:1의 메시지 2건을 읽었습니다.",
+                },
+                {
+                    "role": "user",
+                    "content": "[runtime meter: round 3/12 | elapsed 0s | context 18.3k/48.0k chars]",
+                },
+            ]
+        )
+        reply = self.llm.route(body)
+        message = reply["choices"][0]["message"]
+        self.assertFalse(message.get("tool_calls"), reply)
+        self.assertIn("✅ 확인된 2건을 모두 실행했습니다", message["content"])
+
+    def test_s14_corrective_retry_nudge_routes_to_real_tools(self) -> None:
+        body = self._completion(
+            [
+                {"role": "user", "content": rsi.S14_PROMPT},
+                {
+                    "role": "user",
+                    "content": (
+                        "방금 응답은 실제 도구를 호출하지 않고 확인·실행 완료 문구만 텍스트로 작성했습니다. "
+                        "완료 문구나 확인 문구를 직접 쓰지 말고 지금 즉시 해당하는 실행 도구를 호출하세요."
+                    ),
+                },
+            ]
+        )
+        reply = self.llm.route(body)
+        names = [str(tc["function"]["name"]) for tc in reply["choices"][0]["message"]["tool_calls"]]
+        self.assertEqual(names, ["send_message_to_bot", "update_task"])
+
+    def test_compacted_tool_result_marker_still_counts_as_read_evidence(self) -> None:
+        body = self._completion(
+            [
+                {"role": "user", "content": rsi.S14_PROMPT},
+                {
+                    "role": "tool",
+                    "content": (
+                        "[이전 도구 결과 압축: [read_room_messages]\ntask:1의 메시지 ... "
+                        "(원문 988자, 최신 도구 출력 우선 유지)]"
+                    ),
+                },
+                {
+                    "role": "user",
+                    "content": "[runtime meter: round 3/12 | elapsed 0s | context 18.3k/48.0k chars]",
+                },
+            ]
+        )
+        reply = self.llm.route(body)
+        message = reply["choices"][0]["message"]
+        self.assertFalse(message.get("tool_calls"), reply)
+        self.assertIn("✅ 확인된 2건을 모두 실행했습니다", message["content"])
+
+    def test_round_one_merged_runtime_meter_still_routes(self) -> None:
+        merged = (
+            f"{rsi.S11A_PROMPT}\n"
+            "[runtime meter: round 1/12 | elapsed 0s | context 14.6k/48.0k chars]"
+        )
+        body = self._completion([{"role": "user", "content": merged}])
+        self.assertEqual(self.llm._current_user_text(body), merged)
+        self.assertEqual(self._first_tool_name(self.llm.route(body)), "add_host_cli_bot")
+
+
 class CliArgumentTests(unittest.TestCase):
     def test_defaults(self) -> None:
         args = rsi.parse_args([])

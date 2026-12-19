@@ -92,8 +92,7 @@ fn is_within_url(text: &str, byte_idx: usize) -> bool {
     };
     let before_slash = &prefix[..slash_idx];
     let host_part = before_slash.split('/').next().unwrap_or_default();
-    let host_part =
-        host_part.trim_start_matches(|c| matches!(c, '(' | '[' | '{' | '<' | '"' | '\''));
+    let host_part = host_part.trim_start_matches(['(', '[', '{', '<', '"', '\'']);
     let host = host_part
         .split_once(':')
         .map_or(host_part, |(host, _)| host);
