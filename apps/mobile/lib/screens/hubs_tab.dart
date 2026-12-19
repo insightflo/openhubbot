@@ -56,6 +56,11 @@ const Set<String> kBackupAllowlistedPrefKeys = <String>{
 
 const double _kWarmSoftCardRadius = 22;
 
+bool _isHubBotPeer(PeerInfo peer) {
+  return peer.id.trim().toLowerCase() == 'hubbot' ||
+      (peer.role ?? '').trim().toLowerCase() == 'hubbot';
+}
+
 BoxDecoration _hubsWarmCardDecoration(bool isDark) {
   return BoxDecoration(
     color: isDark ? AppColors.darkCard : AppColors.lightCard,
@@ -676,54 +681,80 @@ class _HubsTabState extends State<HubsTab> {
         image: true,
         label: label,
         child: SizedBox(
-          width: 48,
-          height: 52,
-          child: Center(
-            child: SizedBox(
-              width: 44,
-              height: 44,
-              child: Stack(
-                clipBehavior: Clip.none,
-                children: [
-                  Container(
+          width: 56,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              SizedBox(
+                width: 48,
+                height: 48,
+                child: Center(
+                  child: SizedBox(
                     width: 44,
                     height: 44,
-                    decoration: BoxDecoration(
-                      color: isDark
-                          ? AppColors.darkBg
-                          : const Color(0xFFF4F1EC),
-                      borderRadius: BorderRadius.circular(14),
-                      border: Border.all(
-                        color: accent.withValues(alpha: isDark ? 0.16 : 0.10),
-                        width: 0.8,
-                      ),
-                    ),
-                    child: ClipRRect(
-                      borderRadius: BorderRadius.circular(14),
-                      child: Center(child: avatar),
-                    ),
-                  ),
-                  Positioned(
-                    right: -1,
-                    bottom: -1,
-                    child: Container(
-                      width: 11,
-                      height: 11,
-                      decoration: BoxDecoration(
-                        color: dotColor,
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: isDark
-                              ? AppColors.darkCard
-                              : AppColors.lightCard,
-                          width: 2,
+                    child: Stack(
+                      clipBehavior: Clip.none,
+                      children: [
+                        Container(
+                          width: 44,
+                          height: 44,
+                          decoration: BoxDecoration(
+                            color: isDark
+                                ? AppColors.darkBg
+                                : const Color(0xFFF4F1EC),
+                            borderRadius: BorderRadius.circular(14),
+                            border: Border.all(
+                              color: accent.withValues(
+                                alpha: isDark ? 0.16 : 0.10,
+                              ),
+                              width: 0.8,
+                            ),
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(14),
+                            child: Center(child: avatar),
+                          ),
                         ),
-                      ),
+                        Positioned(
+                          right: -1,
+                          bottom: -1,
+                          child: Container(
+                            width: 11,
+                            height: 11,
+                            decoration: BoxDecoration(
+                              color: dotColor,
+                              shape: BoxShape.circle,
+                              border: Border.all(
+                                color: isDark
+                                    ? AppColors.darkCard
+                                    : AppColors.lightCard,
+                                width: 2,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ],
                     ),
                   ),
-                ],
+                ),
               ),
-            ),
+              const SizedBox(height: 2),
+              SizedBox(
+                width: 56,
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                    fontSize: 10.5,
+                    fontWeight: FontWeight.w600,
+                    height: 1.1,
+                    color: isDark ? AppColors.darkMuted : AppColors.lightMuted,
+                  ),
+                ),
+              ),
+            ],
           ),
         ),
       ),
@@ -739,8 +770,15 @@ class _HubsTabState extends State<HubsTab> {
   ) {
     final accent = isDark ? AppColors.teal : AppColors.chatUnreadLight;
     final hubbot = controller.hubbot;
+    PeerInfo? hubbotPeer;
+    for (final peer in controller.botPeers) {
+      if (_isHubBotPeer(peer)) {
+        hubbotPeer = peer;
+        break;
+      }
+    }
     final bots =
-        controller.botPeers.where((peer) => peer.id != 'hubbot').toList()
+        controller.botPeers.where((peer) => !_isHubBotPeer(peer)).toList()
           ..sort((a, b) {
             final onlineDelta = (b.isOnline ? 1 : 0) - (a.isOnline ? 1 : 0);
             if (onlineDelta != 0) return onlineDelta;
@@ -748,18 +786,26 @@ class _HubsTabState extends State<HubsTab> {
                 .peerLabelById(a.id)
                 .compareTo(controller.peerLabelById(b.id));
           });
-    final hubbotCount = hubbot == null ? 0 : 1;
-    final botTotal = bots.length + hubbotCount;
+    final hasHubBotEntry = hubbot != null || hubbotPeer != null;
+    final hubbotOnline = hubbot?.online ?? hubbotPeer?.isOnline ?? false;
+    final botTotal = bots.length + (hasHubBotEntry ? 1 : 0);
     final onlineTotal =
-        bots.where((peer) => peer.isOnline).length +
-        ((hubbot?.online ?? false) ? 1 : 0);
+        bots.where((peer) => peer.isOnline).length + (hubbotOnline ? 1 : 0);
 
     final avatarWidgets = <Widget>[
       if (hubbot != null)
         _buildConnectedAvatar(
           isDark: isDark,
-          label: s.t('허브봇', 'HubBot'),
+          label: controller.peerLabelById('hubbot'),
           online: hubbot.online,
+          isHubBot: true,
+        )
+      else if (hubbotPeer != null)
+        _buildConnectedAvatar(
+          isDark: isDark,
+          label: controller.peerLabelById(hubbotPeer.id),
+          online: hubbotPeer.isOnline,
+          peer: hubbotPeer,
           isHubBot: true,
         ),
       for (final peer in bots)
@@ -828,9 +874,9 @@ class _HubsTabState extends State<HubsTab> {
               ),
             ],
           ),
-          const SizedBox(height: 10),
+          const SizedBox(height: 8),
           SizedBox(
-            height: 54,
+            height: 72,
             child: SingleChildScrollView(
               scrollDirection: Axis.horizontal,
               physics: const BouncingScrollPhysics(),
@@ -855,7 +901,7 @@ class _HubsTabState extends State<HubsTab> {
                   else
                     for (var i = 0; i < avatarWidgets.length; i++)
                       Padding(
-                        padding: EdgeInsets.only(right: i == 0 ? 6 : 6),
+                        padding: const EdgeInsets.only(right: 6),
                         child: avatarWidgets[i],
                       ),
                   Semantics(

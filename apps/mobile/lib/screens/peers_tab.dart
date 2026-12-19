@@ -22,6 +22,11 @@ const String _kPeersGroupByHostPrefKey = 'peers_bridge.peersGroupByHost';
 
 enum _PeerSort { status, name, queued, activity }
 
+bool _isHubBotPeer(PeerInfo peer) {
+  return peer.id.trim().toLowerCase() == 'hubbot' ||
+      (peer.role ?? '').trim().toLowerCase() == 'hubbot';
+}
+
 enum _PeersErrorCategory { auth401, cloudflare403, networkTimeout, generic }
 
 _PeersErrorCategory _classifyPeersError(
@@ -198,6 +203,10 @@ class _PeersTabState extends State<PeersTab> {
   }
 
   int _comparePeers(PeerInfo a, PeerInfo b) {
+    final aIsHubBot = _isHubBotPeer(a);
+    final bIsHubBot = _isHubBotPeer(b);
+    if (aIsHubBot != bIsHubBot) return aIsHubBot ? -1 : 1;
+
     int cmpName() {
       final byLabel = a.label.toLowerCase().compareTo(b.label.toLowerCase());
       if (byLabel != 0) return byLabel;
