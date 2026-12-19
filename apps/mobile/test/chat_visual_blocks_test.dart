@@ -78,6 +78,24 @@ const String _svgSrc = '''
 </svg>
 ''';
 
+/// Regression source for the invalid `\z` fence terminator: Dart's RegExp has
+/// no `\z` anchor, so it matched the literal `z` in `font-size` and truncated
+/// the block mid-attribute, leaking `e="18" ...` as raw XML prose below the
+/// rendered card.
+const String _svgFenceZMessage = '''
+아래 카드를 확인하세요.
+```svg
+<svg viewBox="0 0 320 120">
+  <rect x="0" y="0" width="320" height="120" rx="10" fill="#0f172a"/>
+  <text x="16" y="64" font-size="18" font-family="sans-serif">통합 업무 원장 분류</text>
+</svg>
+```
+''';
+
+/// Un-fenced raw `<svg>` block embedded in prose (web-client parity).
+const String _rawSvgMessage =
+    '요약 카드:\n<svg viewBox="0 0 100 40"><rect x="0" y="0" width="100" height="40" fill="#0f172a"/><text x="10" y="24" font-size="14">OK</text></svg>\n끝 문장.';
+
 Widget _wrap(Widget child, {ThemeData? theme}) => MaterialApp(
       theme: theme ?? ThemeData.light(),
       home: Scaffold(
@@ -161,6 +179,76 @@ void main() {}
         1,
       );
     });
+
+    test('captures full multi-line svg body containing literal z (\\z anchor regression)', () {
+      final segments = parseChatVisualSegments(_svgFenceZMessage);
+      expect(
+        segments.where((s) => s.kind == ChatVisualSegmentKind.svg).length,
+        1,
+      );
+      final svg = segments.firstWhere((s) => s.kind == ChatVisualSegmentKind.svg);
+      expect(svg.text, startsWith('<svg'));
+      expect(svg.text, contains('fill="#0f172a"'));
+      expect(svg.text, contains('font-size="18"'));
+      expect(svg.text, contains('통합 업무 원장 분류'));
+      expect(svg.text.trim(), endsWith('</svg>'));
+      final prose = segments
+          .where((s) => s.kind == ChatVisualSegmentKind.prose)
+          .map((s) => s.text)
+          .join();
+      expect(prose, contains('아래 카드를 확인하세요'));
+      // Zero XML leakage into prose segments.
+      expect(prose, isNot(contains('e="18"')));
+      expect(prose, isNot(contains('font-size')));
+      expect(prose, isNot(contains('</text>')));
+      expect(prose, isNot(contains('</svg>')));
+    });
+
+    test('unterminated visual fence consumes body to end of input', () {
+      const text =
+          '설명입니다.\n```svg\n<svg viewBox="0 0 100 50"><rect x="0" y="0" width="20" height="20" fill="teal"/>';
+      final segments = parseChatVisualSegments(text);
+      expect(segments.length, 2);
+      expect(segments[0].kind, ChatVisualSegmentKind.prose);
+      expect(segments[0].text, contains('설명입니다'));
+      expect(segments[1].kind, ChatVisualSegmentKind.svg);
+      expect(segments[1].text, startsWith('<svg'));
+      expect(segments[1].text, contains('width="20"'));
+    });
+
+    test('detects and parses un-fenced raw svg blocks in prose', () {
+      expect(hasChatVisualBlocks(_rawSvgMessage), isTrue);
+      final segments = parseChatVisualSegments(_rawSvgMessage);
+      expect(segments.length, 3);
+      expect(segments[0].kind, ChatVisualSegmentKind.prose);
+      expect(segments[0].text, contains('요약 카드:'));
+      expect(segments[1].kind, ChatVisualSegmentKind.svg);
+      expect(segments[1].fenceTag, 'svg');
+      expect(segments[1].text, startsWith('<svg'));
+      expect(segments[1].text, contains('font-size="14"'));
+      expect(segments[1].text, endsWith('</svg>'));
+      expect(segments[2].kind, ChatVisualSegmentKind.prose);
+      expect(segments[2].text, contains('끝 문장'));
+      final prose = segments
+          .where((s) => s.kind == ChatVisualSegmentKind.prose)
+          .map((s) => s.text)
+          .join();
+      expect(prose, isNot(contains('<svg')));
+      expect(prose, isNot(contains('viewBox')));
+      expect(prose, isNot(contains('</svg>')));
+    });
+
+    test('raw svg nested inside a fenced svg body is not double-parsed', () {
+      const text =
+          '```svg\n<svg viewBox="0 0 10 10"><rect width="10" height="10"/></svg>\n```\n끝.';
+      final segments = parseChatVisualSegments(text);
+      expect(
+        segments.where((s) => s.kind == ChatVisualSegmentKind.svg).length,
+        1,
+      );
+      expect(segments.last.kind, ChatVisualSegmentKind.prose);
+      expect(segments.last.text, contains('끝'));
+    });
   });
 
   group('stripVisualBlocksForTts', () {
@@ -177,6 +265,15 @@ void main() {}
       const text = '```hubbot-card\n{"title":"요약"}\n```\n본문';
       final stripped = stripVisualBlocksForTts(text);
       expect(stripped, contains('hubbot-card'));
+    });
+
+    test('strips un-fenced raw svg blocks for TTS', () {
+      final stripped = stripVisualBlocksForTts(_rawSvgMessage);
+      expect(stripped, contains('요약 카드:'));
+      expect(stripped, contains('끝 문장'));
+      expect(stripped, isNot(contains('<svg')));
+      expect(stripped, isNot(contains('viewBox')));
+      expect(stripped, isNot(contains('OK')));
     });
   });
 
@@ -484,7 +581,53 @@ flowchart TD
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.byKey(ValueKey('chat-visual-card-svg')), findsOneWidget);
-      expect(find.text('한글 제목'), findsNothing); // painted, not Text widget
+      // SVG text runs are real Text widgets (accessible + widget-tree testable).
+      expect(find.text('한글 제목'), findsOneWidget);
+    });
+
+    testWidgets('renders \\z regression message: no XML leak, text in tree', (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          ChatVisualSegmentsView(
+            text: _svgFenceZMessage,
+            isDark: false,
+            proseBuilder: (prose) => Text(prose.trim()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('chat-visual-card-svg')), findsOneWidget);
+      expect(find.text('아래 카드를 확인하세요.'), findsOneWidget);
+      // The SVG text renders inside the widget tree.
+      expect(find.text('통합 업무 원장 분류'), findsOneWidget);
+      // Zero leaked raw XML prose below the card.
+      expect(find.textContaining('e="18"'), findsNothing);
+      expect(find.textContaining('font-size'), findsNothing);
+      expect(find.textContaining('</text>'), findsNothing);
+      expect(find.textContaining('</svg>'), findsNothing);
+      expect(find.textContaining('sans-serif'), findsNothing);
+    });
+
+    testWidgets('renders un-fenced raw svg as a visual card', (tester) async {
+      await tester.pumpWidget(
+        _wrap(
+          ChatVisualSegmentsView(
+            text: _rawSvgMessage,
+            isDark: false,
+            proseBuilder: (prose) => Text(prose.trim()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('chat-visual-card-svg')), findsOneWidget);
+      expect(find.text('요약 카드:'), findsOneWidget);
+      expect(find.text('끝 문장.'), findsOneWidget);
+      // Raw svg text is rendered, never leaked as XML.
+      expect(find.text('OK'), findsOneWidget);
+      expect(find.textContaining('<svg'), findsNothing);
+      expect(find.textContaining('viewBox'), findsNothing);
     });
   });
 
@@ -595,6 +738,47 @@ flowchart TD
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
       expect(find.byKey(const ValueKey('chat-visual-code-fallback')), findsOneWidget);
+    });
+
+    testWidgets('svg without closing </svg> root falls back to code view', (tester) async {
+      const text =
+          '```svg\n<svg viewBox="0 0 100 50"><rect x="0" y="0" width="20" height="20" fill="teal"/>\n```';
+      await tester.pumpWidget(
+        _wrap(
+          ChatVisualSegmentsView(
+            text: text,
+            isDark: false,
+            proseBuilder: (prose) => Text(prose.trim()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('chat-visual-card-svg')), findsOneWidget);
+      // Truncated root: clean code fallback, no half-rendered dark box.
+      expect(find.byKey(const ValueKey('chat-visual-code-fallback')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-svg-canvas')), findsNothing);
+      // Full source stays visible in the fallback (nothing swallowed).
+      expect(find.textContaining('viewBox="0 0 100 50"'), findsOneWidget);
+    });
+
+    testWidgets('svg with zero valid elements falls back to code view', (tester) async {
+      const segment = ChatVisualSegment(
+        kind: ChatVisualSegmentKind.svg,
+        text: '<svg viewBox="0 0 100 50"><title>메타데이터만</title></svg>',
+      );
+      await tester.pumpWidget(
+        _wrap(
+          Builder(
+            builder: (context) =>
+                buildChatVisualBlockCard(context, segment, isDark: false),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.byKey(const ValueKey('chat-visual-code-fallback')), findsOneWidget);
+      expect(find.byKey(const ValueKey('chat-svg-canvas')), findsNothing);
     });
   });
 

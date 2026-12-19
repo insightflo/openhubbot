@@ -30,18 +30,49 @@ class ChatVisualSegment {
   final String? fenceTag;
 }
 
+/// Matches fenced visual blocks. The terminator `(?:\r?\n```|```|$)` is
+/// anchored on the closing fence (or end-of-input for unterminated blocks):
+/// Dart's `RegExp` has no `\z` anchor (ECMAScript semantics turn `\z` into a
+/// literal `z`/`Z` match), which used to truncate bodies at the first `z`
+/// (e.g. inside `font-size`) and leak the tail as raw XML prose.
 final RegExp _visualFenceRegex = RegExp(
-  r'''```[ \t]*(svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n([\s\S]*?)(?:```|\z)''',
+  r'''```[ \t]*(svg|chart|hubbot-chart|mermaid|diagram)[ \t]*\r?\n([\s\S]*?)(?:\r?\n```|```|$)''',
+  caseSensitive: false,
+);
+
+/// Matches an un-fenced raw `<svg ...>...</svg>` block embedded in prose,
+/// mirroring the web messenger's raw-SVG detection.
+final RegExp _rawSvgRegex = RegExp(
+  r'<svg[\s>][\s\S]*?</svg>',
   caseSensitive: false,
 );
 
 /// Splits [text] into ordered [ChatVisualSegment]s. Visual fences
-/// (svg/chart/hubbot-chart/mermaid/diagram) become dedicated segments; every
+/// (svg/chart/hubbot-chart/mermaid/diagram) become dedicated segments; for
+/// parity with the web client, un-fenced raw `<svg>` blocks in prose are
+/// parsed as `svg` segments too so raw XML never leaks as chat text. Every
 /// other content (including ```hubbot-card and plain code blocks) stays prose.
 List<ChatVisualSegment> parseChatVisualSegments(String text) {
+  final fenceMatches = _visualFenceRegex.allMatches(text).toList();
+  // Raw <svg> blocks living inside a visual fence body are already consumed
+  // by the fence match; skip them so they are not double-parsed.
+  final rawSvgMatches = _rawSvgRegex
+      .allMatches(text)
+      .where(
+        (m) => !fenceMatches.any(
+          (f) => m.start >= f.start && m.end <= f.end,
+        ),
+      )
+      .toList();
+  final matches = <RegExpMatch>[...fenceMatches, ...rawSvgMatches]
+    ..sort((a, b) => a.start.compareTo(b.start));
+
   final segments = <ChatVisualSegment>[];
   var cursor = 0;
-  for (final match in _visualFenceRegex.allMatches(text)) {
+  for (final match in matches) {
+    // Guard against overlapping matches (e.g. a fence opener inside a raw
+    // svg block): never rewind the cursor.
+    if (match.start < cursor) continue;
     if (match.start > cursor) {
       segments.add(
         ChatVisualSegment(
@@ -50,8 +81,11 @@ List<ChatVisualSegment> parseChatVisualSegments(String text) {
         ),
       );
     }
-    final tag = (match.group(1) ?? '').toLowerCase();
-    final body = match.group(2) ?? '';
+    final isRawSvg = !fenceMatches.contains(match);
+    final tag = isRawSvg ? 'svg' : (match.group(1) ?? '').toLowerCase();
+    final body = isRawSvg
+        ? match.group(0) ?? ''
+        : match.group(2) ?? '';
     segments.add(
       ChatVisualSegment(
         kind: _kindForFenceTag(tag),
@@ -86,13 +120,19 @@ ChatVisualSegmentKind _kindForFenceTag(String tag) {
   }
 }
 
-/// True when [text] contains at least one visual fence block.
-bool hasChatVisualBlocks(String text) =>
-    _visualFenceRegex.hasMatch(text.trim());
+/// True when [text] contains at least one visual fence block or an un-fenced
+/// raw `<svg>` block.
+bool hasChatVisualBlocks(String text) {
+  final t = text.trim();
+  if (_visualFenceRegex.hasMatch(t)) return true;
+  return _rawSvgRegex.hasMatch(t);
+}
 
-/// Removes visual fence blocks so TTS never reads JSON/SVG/Mermaid aloud.
-String stripVisualBlocksForTts(String text) =>
-    text.replaceAllMapped(_visualFenceRegex, (_) => ' ');
+/// Removes visual fence blocks and raw `<svg>` blocks so TTS never reads
+/// JSON/SVG/Mermaid aloud.
+String stripVisualBlocksForTts(String text) => text
+    .replaceAllMapped(_visualFenceRegex, (_) => ' ')
+    .replaceAllMapped(_rawSvgRegex, (_) => ' ');
 
 // ---------------------------------------------------------------------------
 // Chart model + parser
@@ -1955,12 +1995,72 @@ class ChatSvgCanvas extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return CustomPaint(
-      key: ValueKey('chat-svg-canvas'),
-      size: Size(document.width, document.height),
-      painter: ChatSvgPainter(
-        document: document,
-        colorScheme: Theme.of(context).colorScheme,
+    final cs = Theme.of(context).colorScheme;
+    // The canvas is laid out at document coordinates (callers wrap it in a
+    // FittedBox / InteractiveViewer for scaling), so text runs can be real
+    // Text widgets: they stay in sync with the painted shapes, land in the
+    // widget tree for tests, and become accessible to screen readers.
+    return SizedBox(
+      key: const ValueKey('chat-svg-canvas'),
+      width: document.width,
+      height: document.height,
+      child: MediaQuery.withNoTextScaling(
+        child: Stack(
+          alignment: Alignment.topLeft,
+          clipBehavior: Clip.none,
+          children: [
+            Positioned.fill(
+              child: CustomPaint(
+                painter: ChatSvgPainter(
+                  document: document,
+                  colorScheme: cs,
+                ),
+              ),
+            ),
+            for (final run in document.texts)
+              _SvgTextRunView(run: run, colorScheme: cs),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+/// Renders one sanitized SVG `<text>` run as a positioned [Text] widget at
+/// document coordinates, matching the painter's anchor/centering math.
+class _SvgTextRunView extends StatelessWidget {
+  const _SvgTextRunView({required this.run, required this.colorScheme});
+
+  final SvgTextRun run;
+  final ColorScheme colorScheme;
+
+  @override
+  Widget build(BuildContext context) {
+    final color =
+        parseSvgColor(run.fill, fallback: colorScheme.onSurface) ??
+            colorScheme.onSurface;
+    final style = TextStyle(
+      fontSize: run.fontSize,
+      fontWeight: run.fontWeight,
+      color: color.withValues(alpha: run.opacity),
+    );
+    final tp = _layoutText(run.text, style);
+    final dx = switch (run.anchor) {
+      'middle' => run.x - tp.width / 2,
+      'end' => run.x - tp.width,
+      _ => run.x,
+    };
+    return Transform.translate(
+      offset: Offset(dx, run.y - tp.height / 2),
+      child: SizedBox(
+        width: math.max(tp.width, 1),
+        child: Text(
+          run.text,
+          maxLines: 1,
+          softWrap: false,
+          overflow: TextOverflow.visible,
+          style: style,
+        ),
       ),
     );
   }
@@ -1980,9 +2080,8 @@ class ChatSvgPainter extends CustomPainter {
     for (final shape in document.shapes) {
       _paintShape(canvas, shape);
     }
-    for (final text in document.texts) {
-      _paintText(canvas, text);
-    }
+    // Text runs are rendered as real Text widgets by [ChatSvgCanvas]; the
+    // painter only draws the shape layer.
     canvas.restore();
   }
 
@@ -2200,30 +2299,6 @@ class ChatSvgPainter extends CustomPainter {
       }
     }
     return path;
-  }
-
-  void _paintText(Canvas canvas, SvgTextRun run) {
-    final color = parseSvgColor(run.fill, fallback: colorScheme.onSurface) ??
-        colorScheme.onSurface;
-    final tp = _layoutText(
-      run.text,
-      TextStyle(
-        fontSize: run.fontSize,
-        fontWeight: run.fontWeight,
-        color: color.withValues(alpha: run.opacity),
-      ),
-    );
-    double dx;
-    switch (run.anchor) {
-      case 'middle':
-        dx = run.x - tp.width / 2;
-      case 'end':
-        dx = run.x - tp.width;
-      case 'start':
-      default:
-        dx = run.x;
-    }
-    tp.paint(canvas, Offset(dx, run.y - tp.height / 2));
   }
 
   @override
@@ -2465,6 +2540,12 @@ Widget _fittedCanvas(Widget canvas, {double height = 230}) => SizedBox(
       ),
     );
 
+/// True when the SVG source explicitly closes its root element. A missing
+/// `</svg>` means the block was truncated (e.g. an unterminated fence), so the
+/// card should fall back to the code view instead of a half-parsed visual.
+bool _hasClosedSvgRoot(String source) =>
+    RegExp(r'</svg\s*>', caseSensitive: false).hasMatch(source);
+
 /// Builds the visual card for one parsed segment; falls back to a monospace
 /// code card when the source is malformed.
 Widget buildChatVisualBlockCard(
@@ -2512,7 +2593,9 @@ Widget buildChatVisualBlockCard(
       );
     case ChatVisualSegmentKind.svg:
       final doc = parseSvgDocument(source);
-      if (doc == null || (doc.shapes.isEmpty && doc.texts.isEmpty)) {
+      if (doc == null ||
+          !_hasClosedSvgRoot(source) ||
+          (doc.shapes.isEmpty && doc.texts.isEmpty)) {
         return ChatVisualBlockCard(
           kind: 'svg',
           source: source,
