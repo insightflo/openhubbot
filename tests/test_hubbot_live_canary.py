@@ -34,6 +34,49 @@ def check_by_id(results, check_id):
     return next(r for r in results if r["id"] == check_id)
 
 
+def mock_json_bytes(payload):
+    """Byte size exactly as MockState serializes responses."""
+    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+
+
+def heavy_context_payload(target_bytes):
+    """Heavy-shaped internal-context payload padded to an exact byte boundary."""
+    payload = {
+        "recent_messages": [
+            {"id": i, "room_id": "direct:hubbot", "text": "메시지 {}".format(i)}
+            for i in range(24)
+        ],
+        "tasks": [
+            {"id": i, "status": "in_progress", "title": "open-task-{}".format(i), "updates": []}
+            for i in range(65)
+        ],
+        "rooms": [
+            {"id": "task:{}".format(i), "name": "open-task-{}".format(i), "members": ["hubbot"]}
+            for i in range(65)
+        ],
+        "briefing": {
+            "pending_approvals": [{"id": i, "title": "approval-{}".format(i)} for i in range(20)],
+            "stalled_tasks": [{"id": i, "title": "open-task-{}".format(i)} for i in range(65)],
+            "degraded_bots": [{"id": "bot-{}".format(i)} for i in range(8)],
+            "unanswered_rooms": [{"peer_id": "bot-{}".format(i)} for i in range(8)],
+            "idle_bots": [{"id": "bot-{}".format(i)} for i in range(8)],
+            "due_soon_tasks": [{"id": i, "title": "open-task-{}".format(i)} for i in range(65)],
+        },
+        "memories": [{"id": "m{}".format(i), "rule": "rule-{}".format(i)} for i in range(20)],
+        "dossiers": [{"id": "d{}".format(i), "rule": "dossier-{}".format(i)} for i in range(20)],
+        "pending_approvals": [{"id": i, "summary": "approval-{}".format(i)} for i in range(20)],
+        "padding": "",
+    }
+    current = mock_json_bytes(payload)
+    missing = target_bytes - current
+    if missing < 0:
+        raise ValueError("heavy context template already exceeds target")
+    payload["padding"] = "x" * missing
+    if mock_json_bytes(payload) != target_bytes:
+        raise AssertionError("padding arithmetic missed target")
+    return payload
+
+
 class CanaryTestCase(unittest.TestCase):
     def setUp(self):
         self.state = canary.MockState()
@@ -107,6 +150,24 @@ class TestCheck1Failures(CanaryTestCase):
         self.assertFalse(r["ok"])
         self.assertIn("context payload", r["detail"])
         self.assertIn("limit", r["detail"])
+
+    def test_heavy_shaped_context_at_56000_bytes_passes_explicit_limit(self):
+        self.state.broker["/api/hubbot/internal/context"] = heavy_context_payload(56_000)
+        r = check_by_id(
+            canary.run_all_checks(self.config(max_context_bytes=56_000)),
+            "runtime_and_context_diet",
+        )
+        self.assertTrue(r["ok"], msg=r["detail"])
+
+    def test_heavy_shaped_context_56001_bytes_fails_explicit_56000_limit(self):
+        self.state.broker["/api/hubbot/internal/context"] = heavy_context_payload(56_001)
+        r = check_by_id(
+            canary.run_all_checks(self.config(max_context_bytes=56_000)),
+            "runtime_and_context_diet",
+        )
+        self.assertFalse(r["ok"])
+        self.assertIn("56001 bytes > limit 56000", r["detail"])
+        self.assertLess(56_001, canary.DEFAULT_MAX_CONTEXT_BYTES)
 
     def test_empty_recent_messages_passes(self):
         self.state.broker["/api/hubbot/internal/context"] = {"recent_messages": []}

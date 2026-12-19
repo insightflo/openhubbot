@@ -4145,6 +4145,106 @@ async fn background_unexecuted_english_narration_retries_once_with_tools_then_co
 }
 
 #[tokio::test]
+async fn background_tool_round_narration_never_leaks_when_rounds_exhausted() {
+    const ROUND_NARRATION: &str = "I will update the schedule for \"오대표\" now.";
+    const SYNTHESIS_TEXT: &str = "오대표님 요청 일정을 모두 점검하고 정리했습니다.";
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let llm_calls = Arc::clone(&llm_calls);
+        MockHttpServer::start(move |request| {
+            let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+            let body: Value = serde_json::from_str(&request.body).expect("llm request json");
+            if call < 16 {
+                assert!(
+                    body["tools"].as_array().is_some_and(|tools| !tools.is_empty()),
+                    "background tool rounds must keep tool definitions: {body}"
+                );
+                let args = json!({
+                    "bot_id": "bot-1",
+                    "theme": "오대표 일정",
+                    "title": format!("오대표 일정 점검 {}", call + 1),
+                    "why": "job #382 regression schedule write",
+                    "scheduled_at": "2026-12-20T09:00:00+09:00",
+                    "duration_min": 30
+                });
+                let text = if call == 15 { ROUND_NARRATION } else { "" };
+                (200, openai_response_tool_with_text(text, &[("upsert_bot_schedule", args)]))
+            } else {
+                assert!(
+                    body.get("tools").is_none()
+                        || body["tools"].as_array().is_some_and(Vec::is_empty),
+                    "round-exhausted background synthesis must be tool-free: {body}"
+                );
+                assert!(
+                    request.body.contains("[도구 실행 결과]"),
+                    "synthesis must receive executed tool evidence: {}",
+                    request.body
+                );
+                (200, openai_response_text(SYNTHESIS_TEXT))
+            }
+        })
+        .await
+    };
+    let llm_url = llm.url("/v1");
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {
+                        "provider": "openai",
+                        "auth_type": "api_key",
+                        "model": "test-model",
+                        "base_url": broker_llm_url,
+                        "api_key": ""
+                    },
+                    "peers": [
+                        {"id": "bot-1", "name": "ScheduleBot", "kind": "agent", "status": "online"}
+                    ],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.method == "POST" && request.path == "/api/schedules" {
+            (200, json!({"ok": true, "schedule": {"id": 382, "title": "오대표 일정 점검"}}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    let job = engine
+        .spawn_background_job_with_config(
+            HubBotJobInput::background("오대표 일정 점검", "오대표 일정을 확인하고 정리해줘"),
+            test_config(&llm_url),
+        )
+        .expect("spawn job");
+    let record = wait_for_terminal_job(&engine, job.id).await;
+
+    assert_eq!(record.status, HubBotJobStatus::Completed);
+    assert_eq!(record.result_summary.as_deref(), Some(SYNTHESIS_TEXT));
+    assert!(
+        !record
+            .result_summary
+            .as_deref()
+            .is_some_and(|summary| summary.contains("I will update the schedule")),
+        "intermediate tool-round narration must never become result_summary: {record:?}"
+    );
+    let requests = llm.requests();
+    assert_eq!(
+        requests.len(),
+        17,
+        "16 exhausted tool rounds plus exactly one background-synthesis call"
+    );
+    let schedule_posts = broker
+        .requests()
+        .iter()
+        .filter(|req| req.method == "POST" && req.path == "/api/schedules")
+        .count();
+    assert_eq!(schedule_posts, 16);
+}
+
+#[tokio::test]
 async fn background_repeated_unexecuted_english_narration_fails_without_english_leak() {
     let llm =
         MockHttpServer::start(|_| (200, openai_response_text("Let me check the memory..."))).await;
@@ -4365,7 +4465,7 @@ async fn background_denied_only_tool_call_with_english_narration_fails_without_s
 }
 
 #[tokio::test]
-async fn background_denied_empty_assistant_whitespace_synthesis_fails_without_completion() {
+async fn background_denied_empty_assistant_narration_exhaustion_skips_synthesis() {
     let llm_calls = Arc::new(AtomicUsize::new(0));
     let llm = {
         let llm_calls = Arc::clone(&llm_calls);
@@ -4428,16 +4528,16 @@ async fn background_denied_empty_assistant_whitespace_synthesis_fails_without_co
             .error
             .as_deref()
             .is_some_and(|error| error.contains(ENGLISH_NARRATION_BACKGROUND_ERROR)),
-        "empty denied-only synthesis must fail with the narration error: {record:?}"
+        "empty denied-only narration must fail with the narration error: {record:?}"
     );
     assert!(
         record.result_summary.is_none(),
-        "empty denied-only synthesis must not retain a success summary: {record:?}"
+        "empty denied-only narration must not retain a success summary: {record:?}"
     );
     assert_eq!(
         llm.requests().len(),
-        4,
-        "denied tool round, two narration rounds, then one whitespace-only synthesis"
+        3,
+        "denied tool round plus exactly two exhausted narration rounds; no zero-tool synthesis call"
     );
     sleep(Duration::from_millis(100)).await;
     let posts = broker
@@ -4449,7 +4549,7 @@ async fn background_denied_empty_assistant_whitespace_synthesis_fails_without_co
         posts
             .iter()
             .all(|request| !request.body.contains("📋 [작업 완료")),
-        "empty denied-only synthesis must never produce a completion post: {posts:?}"
+        "empty denied-only narration must never produce a completion post: {posts:?}"
     );
 }
 

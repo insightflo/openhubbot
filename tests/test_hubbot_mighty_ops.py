@@ -90,6 +90,10 @@ def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
 
+def _json_utf8_bytes(value: Any) -> int:
+    return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+
+
 class MockRustSidecar:
     """Loopback mock of the Rust HubBot sidecar's bot-report + health surface."""
 
@@ -516,9 +520,10 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertEqual(len([t for t in tasks if t["status"] != "done"]), 4)
         self.assertEqual(len([t for t in tasks if t["status"] == "done"]), 5)
         for task in tasks:
-            self.assertLessEqual(len(str(task.get("description") or "")), 280, task)
+            self.assertLessEqual(len(str(task.get("description") or "")), 120, task)
         in_progress = next(t for t in tasks if t["status"] == "in_progress")
-        self.assertGreaterEqual(len(in_progress["description"]), 275)
+        self.assertGreaterEqual(len(in_progress["description"]), 115)
+        self.assertLessEqual(len(in_progress["description"]), 120)
         self.assertTrue(in_progress["description"].endswith("…"))
         # The 5 kept done tasks are the newest by id.
         kept_done_ids = [t["id"] for t in tasks if t["status"] == "done"]
@@ -666,20 +671,19 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertEqual(status, 200, context)
 
         trimmed = next(t for t in context["tasks"] if t["id"] == task["id"])
-        # updates stays an array, capped at the LAST 2 entries.
+        # updates stays an array, capped at the LAST entry.
         self.assertIsInstance(trimmed["updates"], list)
-        self.assertLessEqual(len(trimmed["updates"]), 2)
-        self.assertEqual(len(trimmed["updates"]), 2)
+        self.assertEqual(len(trimmed["updates"]), 1)
         kept_texts = [entry["text"] for entry in trimmed["updates"]]
         for text in kept_texts:
-            self.assertLessEqual(len(text), 200, text)
+            self.assertLessEqual(len(text), 100, text)
             self.assertTrue(text.endswith("…"), text)
-        # The newest two updates survive (indexes 13 and 14).
-        self.assertTrue(kept_texts[0].startswith("진행 메모 13"), kept_texts[0])
-        self.assertTrue(kept_texts[1].startswith("진행 메모 14"), kept_texts[1])
+        # Only the newest update survives (index 14).
+        self.assertTrue(kept_texts[0].startswith("진행 메모 14"), kept_texts[0])
+        self.assertNotIn("진행 메모 13", "\n".join(kept_texts))
         self.assertNotIn("진행 메모 0", "\n".join(kept_texts))
-        # latest_update string clipped to <= 280 chars.
-        self.assertLessEqual(len(str(trimmed["latest_update"])), 280, trimmed["latest_update"])
+        # latest_update string clipped to <= 100 chars.
+        self.assertLessEqual(len(str(trimmed["latest_update"])), 100, trimmed["latest_update"])
         self.assertTrue(str(trimmed["latest_update"]).endswith("…"), trimmed["latest_update"])
 
         # Deactivated memories are excluded from the live context payload …
@@ -737,10 +741,10 @@ class InternalContextDietTests(MightyOpsTestCase):
             self.assertTrue(dossier["active"])
 
     def test_context_diet_loaded_hub_stays_well_under_50kb(self) -> None:
-        """A realistic loaded hub (28 peers, 14 dossiers, 15 active memories,
-        9 tasks, 24 direct messages, 3 routines, 15 schedules) must stay well
-        under 50KB on /api/hubbot/internal/context while preserving every
-        essential field and leaving all public endpoints untouched.
+        """A realistic loaded hub (28 peers, dossiers, active memories,
+        9 tasks, 24 direct messages, 3 routines, 15 schedules) must satisfy
+        the direct <=56KB hard contract on /api/hubbot/internal/context while
+        preserving essential fields and leaving public endpoints untouched.
         """
         human = self.create_peer("OwnerLoaded", "human")
         bots: list[str] = []
@@ -873,6 +877,7 @@ class InternalContextDietTests(MightyOpsTestCase):
                 "/api/schedules",
                 {
                     "bot_id": bots[i % len(bots)],
+                    "task_id": task_ids[i % len(task_ids)],
                     "theme": f"테마 {i:02d} 프로젝트 운영 점검",
                     "title": f"일정 작업 {i:02d} 배포 파이프라인 최종 검증 및 보고",
                     "why": "릴리스 일정 준수를 위해 사전 점검과 결과 공유가 필수적으로 필요합니다.",
@@ -886,10 +891,10 @@ class InternalContextDietTests(MightyOpsTestCase):
         status, context = self.request("GET", "/api/hubbot/internal/context")
         self.assertEqual(status, 200, context)
 
-        payload_bytes = len(json.dumps(context, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        payload_bytes = _json_utf8_bytes(context)
         print(f"loaded-hub internal/context payload_bytes={payload_bytes}")
-        self.assertLess(payload_bytes, 50_000, f"internal/context bloated: {payload_bytes}B")
-        self.assertLess(payload_bytes, 65_536)
+        self.assertLessEqual(payload_bytes, 56_000, f"internal/context over hard budget: {payload_bytes}B")
+        self.assertLess(payload_bytes, 50_000, f"ordinary loaded hub regressed past 50KB: {payload_bytes}B")
 
         # Gate-1 #1: empty top-level arrays remain present; direct_rooms is
         # intentionally populated here so the byte budget includes capped rows.
@@ -905,8 +910,10 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertIn("운영봇 03", {room["name"] for room in direct_rooms})
 
         # Gate-1 #4: peers drop managed/is_host_container, keep numeric counters,
-        # omit null/empty optional string fields, and clip summary <= 80.
+        # omit null/empty optional string fields, clip summary <= 80, and fit
+        # the dedicated 4000-byte section budget.
         self.assertEqual(len(context["peers"]), 28)
+        self.assertLessEqual(_json_utf8_bytes(context["peers"]), 4_000)
         for peer in context["peers"]:
             self.assertNotIn("managed", peer)
             self.assertNotIn("is_host_container", peer)
@@ -932,9 +939,15 @@ class InternalContextDietTests(MightyOpsTestCase):
             if "summary" in peer:
                 self.assertLessEqual(len(peer["summary"]), 80, peer["summary"])
 
-        # Gate-1 #5: dossiers & memories keep exact Rust/test fields, drop bloat, clip rule <= 200.
-        self.assertEqual(len(context["dossiers"]), 14)
-        self.assertEqual(len(context["memories"]), 15)
+        # Gate-1 #5: dossiers & memories keep exact Rust/test fields, drop bloat,
+        # clip rule <= 200, and obey their per-section byte budgets. The byte
+        # budgets may shed the oldest tail rows, so counts are upper bounds.
+        self.assertLessEqual(len(context["dossiers"]), 14)
+        self.assertLessEqual(len(context["memories"]), 15)
+        self.assertGreater(len(context["dossiers"]), 0)
+        self.assertGreater(len(context["memories"]), 0)
+        self.assertLessEqual(_json_utf8_bytes(context["dossiers"]), 4_000)
+        self.assertLessEqual(_json_utf8_bytes(context["memories"]), 6_000)
         bloat_keys = {"tags", "evidence", "source_bot", "coupled_tags", "hit_count", "last_used_at"}
         for bucket in (context["dossiers"], context["memories"]):
             for row in bucket:
@@ -947,24 +960,27 @@ class InternalContextDietTests(MightyOpsTestCase):
                         self.assertNotEqual(row[opt_key], None, (opt_key, row))
                         self.assertNotEqual(row[opt_key], "", (opt_key, row))
 
-        # Gate-1 #3: in-progress task description stays >= 275 & <= 280 for oversized task,
-        # updates <= 160, nulls omitted.
+        # Gate-1 #3: open task descriptions are clipped to 120 chars, only the
+        # latest update entry survives at <=100 chars, and nulls are omitted.
         self.assertEqual(len(context["tasks"]), 9)
+        self.assertLessEqual(_json_utf8_bytes(context["tasks"]), 14_000)
         open_tasks = [t for t in context["tasks"] if t["status"] == "in_progress"]
         self.assertEqual(len(open_tasks), 5)
         oversized_open = next(t for t in open_tasks if t["id"] == task_ids[0])
-        self.assertGreaterEqual(len(oversized_open["description"]), 275)
-        self.assertLessEqual(len(oversized_open["description"]), 280)
+        self.assertLessEqual(len(oversized_open["description"]), 120)
+        self.assertTrue(oversized_open["description"].endswith("…"), oversized_open["description"])
         for task in open_tasks:
-            self.assertLessEqual(len(task["description"]), 280)
+            self.assertLessEqual(len(task["description"]), 120)
             self.assertNotIn("completed_at", task)
             self.assertNotIn("due_at", task)
-            self.assertLessEqual(len(task["updates"]), 2)
+            self.assertLessEqual(len(task["updates"]), 1)
             for entry in task["updates"]:
-                self.assertLessEqual(len(entry["text"]), 160, entry["text"])
+                self.assertLessEqual(len(entry["text"]), 100, entry["text"])
 
-        # Gate-1 #2 & #6: routines keep recent_runs=[], omit empty optionals, clip prompt/last_summary.
+        # Gate-1 #2 & #6: routines keep recent_runs=[], omit empty optionals, clip prompt/last_summary,
+        # and stay inside the 3000-byte routines budget.
         self.assertEqual(len(context["routines"]), 3)
+        self.assertLessEqual(_json_utf8_bytes(context["routines"]), 3_000)
         for routine in context["routines"]:
             self.assertEqual(routine["recent_runs"], [])
             self.assertLessEqual(len(routine["prompt"]), 300)
@@ -974,8 +990,10 @@ class InternalContextDietTests(MightyOpsTestCase):
             self.assertNotIn("quiet_hours_start", routine)
             self.assertNotIn("quiet_hours_end", routine)
 
-        # Gate-1 #6: recent_messages omit null/empty from_alias & reply_to_id, clip text <= 320.
+        # Gate-1 #6: recent_messages omit null/empty from_alias & reply_to_id,
+        # clip text <= 320, and stay inside the 7000-byte section budget.
         self.assertEqual(len(context["recent_messages"]), 24)
+        self.assertLessEqual(_json_utf8_bytes(context["recent_messages"]), 7_000)
         for message in context["recent_messages"]:
             self.assertLessEqual(len(message["text"]), 320)
             if "from_alias" in message:
@@ -1001,6 +1019,159 @@ class InternalContextDietTests(MightyOpsTestCase):
         self.assertEqual(status, 200, routines_pub)
         sample_routine = next(r for r in routines_pub["routines"] if r["id"] == routine_ids[0])
         self.assertGreater(len(sample_routine["prompt"]), 300)
+
+    def test_context_hard_budget_56kb_under_heavy_load(self) -> None:
+        """60+ open tasks plus bloated rooms, briefing, memories, dossiers,
+        approvals, routines, and direct messages still serialize <=56000 bytes.
+        """
+        human = self.create_peer("HeavyOwner", "human")
+        bots = [self.create_peer(f"HeavyBot{i:02d}") for i in range(24)]
+        long_text = "56KB 하드 상한 검증용 긴 운영 설명과 진행 메모입니다. " * 30
+        task_ids: list[int] = []
+        for i in range(65):
+            task = self.create_task(
+                f"Heavy Ops Task {i:02d} " + "room-name-padding-" * 4,
+                [bots[i % len(bots)]],
+                status="in_progress",
+                description=f"업무#{i:02d} {long_text}",
+                dispatch=False,
+                due_at="2020-01-01T00:00:00.000Z",
+            )
+            updates = [
+                {
+                    "at": f"2020-01-{min(j + 1, 28):02d}T00:00:00.000Z",
+                    "by": bots[i % len(bots)],
+                    "kind": "note",
+                    "text": f"업무#{i:02d} 진행#{j} {long_text}",
+                }
+                for j in range(3)
+            ]
+            self.sqlite_exec(
+                "UPDATE tasks SET updates_json = ?, latest_update = ?, updated_at = ? WHERE id = ?",
+                (json.dumps(updates, ensure_ascii=False), f"최신#{i:02d} {long_text}", "2020-02-01T00:00:00.000Z", task["id"]),
+            )
+            task_ids.append(task["id"])
+        for i in range(20):
+            self.create_task(
+                f"Heavy Done Task {i:02d} " + "done-room-padding-" * 4,
+                [bots[i % len(bots)]],
+                status="done",
+                description=f"완료#{i:02d} {long_text}",
+                dispatch=False,
+            )
+
+        for i in range(30):
+            self.insert_message(
+                human if i % 2 == 0 else "hubbot",
+                "hubbot" if i % 2 == 0 else human,
+                f" heavy direct message {i:02d} " + long_text,
+                "direct:hubbot",
+                from_alias="HeavyOwner" if i % 2 == 0 else None,
+            )
+        for i, bot_id in enumerate(bots):
+            self.insert_message(
+                human,
+                bot_id,
+                f"heavy cross-room message {i:02d} " + long_text,
+                f"direct:{bot_id}",
+                sent_at=f"2020-03-01T00:00:{i:02d}.000Z",
+            )
+
+        for i in range(25):
+            status, approval = self.request(
+                "POST",
+                "/api/approvals",
+                {
+                    "requester_id": bots[i % len(bots)],
+                    "title": f"장기 승인 요청 {i:02d} " + "approval-title-padding-" * 3,
+                    "summary": f"승인#{i:02d} {long_text}"[:1900],
+                },
+            )
+            self.assertEqual(status, 201, approval)
+
+        self.sqlite_exec("DELETE FROM hubbot_memories WHERE source_bot = 'hubbot-default'")
+        for i in range(20):
+            self.create_memory(
+                f"Heavy dossier {i:02d}",
+                f"도시에#{i:02d} {long_text}"[:950],
+                kind="dossier" if i % 2 == 0 else "fact",
+                scope=f"bot:heavy-{i:02d}",
+            )
+            self.create_memory(
+                f"Heavy memory {i:02d}",
+                f"메모리#{i:02d} {long_text}"[:950],
+                kind="rule",
+            )
+        for i in range(8):
+            status, routine = self.request(
+                "POST",
+                "/api/hubbot/routines",
+                {
+                    "title": f"Heavy routine {i:02d}",
+                    "prompt": f"루틴#{i:02d} {long_text}",
+                    "schedule_kind": "interval",
+                    "interval_minutes": 30,
+                },
+            )
+            self.assertEqual(status, 201, routine)
+        for i in range(12):
+            status, state = self.request(
+                "POST",
+                "/api/shared-states",
+                {
+                    "bot_id": bots[i % len(bots)],
+                    "topic": f"heavy-ledger-{i:02d}",
+                    "summary": f"원장#{i:02d} {long_text}"[:590],
+                    "next_action": f"다음 조치 {i:02d} " + "next-" * 40,
+                    "status": "in_progress",
+                },
+            )
+            self.assertEqual(status, 201, state)
+
+        status, context = self.request("GET", "/api/hubbot/internal/context")
+        self.assertEqual(status, 200, context)
+        payload_bytes = _json_utf8_bytes(context)
+        print(f"heavy-load internal/context payload_bytes={payload_bytes}")
+        self.assertLessEqual(payload_bytes, 56_000, f"internal/context over hard budget: {payload_bytes}B")
+        self.assertTrue(context.get("context_truncated"), "heavy-load context must report deterministic truncation")
+
+        for key in (
+            "hub_version",
+            "hub_capabilities",
+            "config",
+            "current_time",
+            "mode",
+            "hub_settings",
+            "peers",
+            "tasks",
+            "rooms",
+            "direct_rooms",
+            "memories",
+            "skills",
+            "routines",
+            "schedules",
+            "briefing",
+            "recent_messages",
+            "pending_approvals",
+            "dossiers",
+            "shared_states",
+        ):
+            self.assertIn(key, context)
+        section_budgets = {
+            "tasks": 14_000,
+            "recent_messages": 7_000,
+            "memories": 6_000,
+            "dossiers": 4_000,
+            "peers": 4_000,
+            "routines": 3_000,
+            "schedules": 2_000,
+            "shared_states": 4_000,
+        }
+        for key, budget in section_budgets.items():
+            self.assertLessEqual(_json_utf8_bytes(context[key]), budget, key)
+        self.assertLessEqual(len(context["pending_approvals"]), 20)
+        self.assertLessEqual(len(context["direct_rooms"]), 20)
+        self.assertIsInstance(context["briefing"], dict)
 
     def test_recent_direct_messages_excludes_transient_fillers_before_slicing_24(self) -> None:
         human = self.create_peer("OwnerFiller", "human")

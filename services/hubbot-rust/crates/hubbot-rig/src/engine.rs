@@ -8829,11 +8829,7 @@ async fn run_background_job_inner(
             }
             break;
         }
-        if !response.text.trim().is_empty()
-            && !is_suspicious_truncated_fragment(&stripped_text, response.truncated)
-        {
-            final_text = response.text.clone();
-        }
+        final_text.clear();
 
         let round_calls = normalize_round_tool_calls(&response.tool_calls, round);
         let mut results_by_index: Vec<Option<LlmToolResult>> = vec![None; round_calls.len()];
@@ -9151,7 +9147,10 @@ async fn run_background_job_inner(
         if final_text.trim().is_empty() {
             return Err("empty model reply".to_owned());
         }
-    } else if final_text.trim().is_empty() && !executed_tool_summaries.is_empty() {
+    } else if final_text.trim().is_empty()
+        && !executed_tool_summaries.is_empty()
+        && !(english_narration_seen && actual_tool_executions == 0)
+    {
         if cancellation.is_cancelled() {
             return Err("cancelled".to_owned());
         }

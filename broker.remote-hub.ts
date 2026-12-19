@@ -1876,20 +1876,258 @@ async function handleHubBotJobsRoute(req: Request, url: URL, sub: string, method
 }
 
 /** Context diet: only the last N `direct:hubbot` messages, each clipped. */
+const HUBBOT_INTERNAL_CONTEXT_TOTAL_MAX_BYTES = 56_000;
+const HUBBOT_INTERNAL_CONTEXT_TASKS_MAX_BYTES = 14_000;
+const HUBBOT_INTERNAL_CONTEXT_RECENT_MESSAGES_MAX_BYTES = 7_000;
+const HUBBOT_INTERNAL_CONTEXT_MEMORIES_MAX_BYTES = 6_000;
+const HUBBOT_INTERNAL_CONTEXT_DOSSIERS_MAX_BYTES = 4_000;
+const HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES = 4_000;
+const HUBBOT_INTERNAL_CONTEXT_ROUTINES_MAX_BYTES = 3_000;
+const HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_LIMIT = 20;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS = 120;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_SUMMARY_MAX_CHARS = 240;
+const HUBBOT_INTERNAL_CONTEXT_APPROVAL_OPTION_MAX_CHARS = 80;
 const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES = 24;
 const HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGE_MAX_CHARS = 320;
 const HUBBOT_INTERNAL_CONTEXT_DONE_TASKS = 5;
-const HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS = 280;
+const HUBBOT_INTERNAL_CONTEXT_TASK_DESCRIPTION_MAX_CHARS = 120;
 const HUBBOT_INTERNAL_CONTEXT_DONE_TASK_DESCRIPTION_MAX_CHARS = 120;
 /** Context diet: cap on `task.updates` history shipped to Rust HubBot. */
-const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATES_KEEP = 2;
-const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS = 160;
-const HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS = 160;
+const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATES_KEEP = 1;
+const HUBBOT_INTERNAL_CONTEXT_TASK_UPDATE_MAX_CHARS = 100;
+const HUBBOT_INTERNAL_CONTEXT_LATEST_UPDATE_MAX_CHARS = 100;
 const HUBBOT_INTERNAL_CONTEXT_DONE_LATEST_UPDATE_MAX_CHARS = 120;
 const HUBBOT_INTERNAL_CONTEXT_PEER_SUMMARY_MAX_CHARS = 80;
 const HUBBOT_INTERNAL_CONTEXT_MEMORY_RULE_MAX_CHARS = 200;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINE_PROMPT_MAX_CHARS = 300;
 const HUBBOT_INTERNAL_CONTEXT_ROUTINE_SUMMARY_MAX_CHARS = 180;
+const HUBBOT_INTERNAL_CONTEXT_EMERGENCY_TASK_DESCRIPTION_MAX_CHARS = 80;
+
+function internalContextJsonBytes(value: unknown): number {
+  return Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+}
+
+function capInternalContextArrayByBytes<T>(items: T[], maxBytes: number): T[] {
+  const capped: T[] = [];
+  let bytes = 2;
+  for (const item of items) {
+    const nextBytes = bytes + internalContextJsonBytes(item) + (capped.length ? 1 : 0);
+    if (nextBytes > maxBytes) break;
+    capped.push(item);
+    bytes = nextBytes;
+  }
+  return capped;
+}
+
+function compactInternalContextPeerForBudget(peer: Record<string, unknown>): Record<string, unknown> {
+  const compact = { ...peer };
+  for (const key of [
+    "summary",
+    "activity",
+    "activity_detail",
+    "backend_error",
+    "last_seen",
+    "activity_updated_at",
+    "host_name",
+    "role",
+    "peer_category",
+    "display_name",
+    "agent_name",
+  ]) {
+    delete compact[key];
+  }
+  return compact;
+}
+
+function coreInternalContextPeer(peer: Record<string, unknown>): Record<string, unknown> {
+  const core: Record<string, unknown> = { id: peer.id };
+  const alias = ["alias", "display_name", "agent_name", "name"]
+    .map((key) => peer[key])
+    .find((value): value is string => typeof value === "string" && Boolean(value.trim()));
+  if (alias) core.alias = alias;
+  core.status = peer.status;
+  if (typeof peer.backend_status === "string" && peer.backend_status.trim()) {
+    core.backend_status = peer.backend_status;
+  }
+  return core;
+}
+
+function capInternalContextPeersByBytes(
+  peers: Array<Record<string, unknown>>,
+  maxBytes = HUBBOT_INTERNAL_CONTEXT_PEERS_MAX_BYTES,
+): Array<Record<string, unknown>> {
+  if (internalContextJsonBytes(peers) <= maxBytes) return peers;
+  const compacted = peers.map(compactInternalContextPeerForBudget);
+  if (internalContextJsonBytes(compacted) <= maxBytes) return compacted;
+  return capInternalContextArrayByBytes(peers.map(coreInternalContextPeer), maxBytes);
+}
+
+function slimInternalContextApproval(approval: HumanApprovalPublic): Record<string, unknown> {
+  const slim: Record<string, unknown> = {
+    id: approval.id,
+    requester_id: approval.requester_id,
+    requester_alias: approval.requester_alias,
+    target_human_id: approval.target_human_id,
+    title: clipTaskSnippet(approval.title ?? "", HUBBOT_INTERNAL_CONTEXT_APPROVAL_TITLE_MAX_CHARS),
+    summary: clipTaskSnippet(approval.summary ?? "", HUBBOT_INTERNAL_CONTEXT_APPROVAL_SUMMARY_MAX_CHARS),
+    options: (approval.options ?? [])
+      .slice(0, 4)
+      .map((option) => clipTaskSnippet(option, HUBBOT_INTERNAL_CONTEXT_APPROVAL_OPTION_MAX_CHARS)),
+    status: approval.status,
+    created_at: approval.created_at,
+    revision: approval.revision,
+  };
+  for (const key of [
+    "source_room_id",
+    "source_room_label",
+    "source_message_id",
+    "relay_message_id",
+    "selected_option",
+    "decision_note",
+    "decided_by",
+    "decided_at",
+  ] as const) {
+    const value = approval[key];
+    if (value !== null && value !== undefined && value !== "") slim[key] = value;
+  }
+  return slim;
+}
+
+function enforceHubBotInternalContextByteBudget(
+  payload: Record<string, unknown>,
+  maxBytes = HUBBOT_INTERNAL_CONTEXT_TOTAL_MAX_BYTES,
+): Record<string, unknown> {
+  let mutated = false;
+  const overBudget = () => internalContextJsonBytes(payload) > maxBytes;
+  const arrayAt = (key: string): unknown[] | null =>
+    Array.isArray(payload[key]) ? (payload[key] as unknown[]) : null;
+  const popTailWhileOver = (key: string, minLength: number) => {
+    const items = arrayAt(key);
+    if (!items) return;
+    while (items.length > minLength && overBudget()) {
+      items.pop();
+      mutated = true;
+    }
+  };
+  if (!overBudget()) return payload;
+  payload.context_truncated = true;
+  mutated = true;
+
+  const tasks = arrayAt("tasks");
+  if (tasks) {
+    for (let index = tasks.length - 1; index >= 0 && overBudget(); index -= 1) {
+      const task = tasks[index];
+      if (!task || typeof task !== "object" || Array.isArray(task)) continue;
+      const status = (task as Record<string, unknown>).status;
+      if (typeof status === "string" && status.toLowerCase() === "done") {
+        tasks.splice(index, 1);
+        mutated = true;
+      }
+    }
+  }
+
+  popTailWhileOver("recent_messages", 6);
+  popTailWhileOver("pending_approvals", 0);
+  popTailWhileOver("routines", 0);
+  popTailWhileOver("dossiers", 0);
+  popTailWhileOver("memories", 0);
+
+  if (tasks && overBudget()) {
+    for (const item of tasks) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+      const task = item as Record<string, unknown>;
+      const status = typeof task.status === "string" ? task.status.toLowerCase() : "";
+      if (status === "done") continue;
+      if (Array.isArray(task.updates) && task.updates.length) {
+        task.updates = [];
+        mutated = true;
+      }
+      if (
+        typeof task.description === "string"
+        && task.description.length > HUBBOT_INTERNAL_CONTEXT_EMERGENCY_TASK_DESCRIPTION_MAX_CHARS
+      ) {
+        task.description = clipTaskSnippet(
+          task.description,
+          HUBBOT_INTERNAL_CONTEXT_EMERGENCY_TASK_DESCRIPTION_MAX_CHARS,
+        );
+        mutated = true;
+      }
+    }
+    while (overBudget()) {
+      let removed = false;
+      for (let index = tasks.length - 1; index >= 0; index -= 1) {
+        const item = tasks[index];
+        if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+        const status = (item as Record<string, unknown>).status;
+        if (typeof status === "string" && status.toLowerCase() === "done") continue;
+        tasks.splice(index, 1);
+        mutated = true;
+        removed = true;
+        break;
+      }
+      if (!removed) break;
+    }
+  }
+
+  popTailWhileOver("direct_rooms", 0);
+
+  if (overBudget() && payload.briefing && typeof payload.briefing === "object" && !Array.isArray(payload.briefing)) {
+    const briefing = payload.briefing as Record<string, unknown>;
+    for (const key of Object.keys(briefing)) {
+      if (Array.isArray(briefing[key]) && (briefing[key] as unknown[]).length) {
+        briefing[key] = [];
+        mutated = true;
+      }
+    }
+    if (overBudget()) {
+      payload.briefing = {};
+      mutated = true;
+    }
+  }
+
+  popTailWhileOver("rooms", 0);
+
+  const peers = arrayAt("peers");
+  if (peers && overBudget()) {
+    const trimmed = peers.map((peer) =>
+      peer && typeof peer === "object" && !Array.isArray(peer)
+        ? coreInternalContextPeer(peer as Record<string, unknown>)
+        : { id: undefined, status: undefined },
+    );
+    const changed = JSON.stringify(trimmed) !== JSON.stringify(peers);
+    payload.peers = trimmed;
+    if (changed) mutated = true;
+    while (trimmed.length && overBudget()) {
+      trimmed.pop();
+      mutated = true;
+    }
+  }
+
+  if (overBudget()) {
+    for (const key of ["schedules", "shared_states", "skills"]) {
+      const items = arrayAt(key);
+      if (items?.length) {
+        items.length = 0;
+        mutated = true;
+      }
+    }
+    const recentMessages = arrayAt("recent_messages");
+    if (recentMessages) {
+      while (recentMessages.length > 1 && overBudget()) {
+        recentMessages.pop();
+        mutated = true;
+      }
+      if (recentMessages.length && overBudget()) {
+        recentMessages.length = 0;
+        mutated = true;
+      }
+    }
+    mutated = true;
+  }
+
+  if (mutated) payload.context_truncated = true;
+  return payload;
+}
 
 /**
  * Last {@link HUBBOT_INTERNAL_CONTEXT_DIRECT_MESSAGES} `direct:hubbot`
@@ -2077,9 +2315,12 @@ function clipContextTaskUpdateEntry(entry: TaskUpdateEntry): Record<string, unkn
 /** Context diet: every non-done task + the newest N done tasks, clipped & null-trimmed. */
 function slimInternalContextTasks(): Array<Record<string, unknown>> {
   const all = listTasks(500);
-  // `listTasks` orders done tasks last, newest-first inside the group.
-  const open = all.filter((task) => task.status !== "done");
-  const done = all.filter((task) => task.status === "done").slice(0, HUBBOT_INTERNAL_CONTEXT_DONE_TASKS);
+  const newestUpdatedFirst = (left: TaskPublic, right: TaskPublic): number => {
+    const byUpdated = String(right.updated_at ?? "").localeCompare(String(left.updated_at ?? ""));
+    return byUpdated || right.id - left.id;
+  };
+  const open = all.filter((task) => task.status !== "done").sort(newestUpdatedFirst);
+  const done = all.filter((task) => task.status === "done").sort(newestUpdatedFirst).slice(0, HUBBOT_INTERNAL_CONTEXT_DONE_TASKS);
   const clipTask = (task: TaskPublic): Record<string, unknown> => {
     const isDone = task.status === "done";
     const descMax = isDone
@@ -2183,14 +2424,23 @@ function buildHubBotInternalContext(): Record<string, unknown> {
   // in both would be double-fed to the model.
   const rawDossiers = hubBotOps.listDossierMemories();
   const dossierIds = new Set(rawDossiers.map((d) => d.id));
-  const dossiers = rawDossiers.map(slimInternalContextMemory);
-  const memories = hubBotOps
-    .listMemories(true)
-    .filter((m) => !dossierIds.has(m.id))
-    .map(slimInternalContextMemory);
-  const routines = hubBotRoutines
-    .listRoutines({ includeRuns: false })
-    .map(slimInternalContextRoutine);
+  const dossiers = capInternalContextArrayByBytes(
+    rawDossiers.map(slimInternalContextMemory),
+    HUBBOT_INTERNAL_CONTEXT_DOSSIERS_MAX_BYTES,
+  );
+  const memories = capInternalContextArrayByBytes(
+    hubBotOps
+      .listMemories(true)
+      .filter((m) => !dossierIds.has(m.id))
+      .map(slimInternalContextMemory),
+    HUBBOT_INTERNAL_CONTEXT_MEMORIES_MAX_BYTES,
+  );
+  const routines = capInternalContextArrayByBytes(
+    hubBotRoutines
+      .listRoutines({ includeRuns: false })
+      .map(slimInternalContextRoutine),
+    HUBBOT_INTERNAL_CONTEXT_ROUTINES_MAX_BYTES,
+  );
   const directRooms = listDirectRooms(undefined, 20).map((room) => ({
     id: room.id,
     peer_id: room.members[0] ?? room.id.slice("direct:".length),
@@ -2198,7 +2448,7 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     updated_at: room.updated_at,
   }));
   const publicConfig = publicHubBotConfig(hubBotSettingStore);
-  return {
+  const payload: Record<string, unknown> = {
     hub_version: HUB_VERSION,
     hub_capabilities: buildHubCapabilities(),
     config: {
@@ -2208,8 +2458,8 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     },
     current_time: buildHubBotCurrentTimeContext(resolveHubBotUserTimeZone(config.user_timezone)),
     mode: deriveHubBotMode(config),
-    peers: slimInternalContextPeers(),
-    tasks: slimInternalContextTasks(),
+    peers: capInternalContextPeersByBytes(slimInternalContextPeers()),
+    tasks: capInternalContextArrayByBytes(slimInternalContextTasks(), HUBBOT_INTERNAL_CONTEXT_TASKS_MAX_BYTES),
     rooms: listInternalContextRooms(),
     direct_rooms: directRooms,
     memories,
@@ -2217,13 +2467,18 @@ function buildHubBotInternalContext(): Record<string, unknown> {
     routines,
     schedules: compactInternalBotSchedules(HUBBOT_INTERNAL_CONTEXT_SCHEDULES_LIMIT),
     briefing: hubBotOps.computeBriefing(),
-    recent_messages: recentDirectHubBotMessages(),
+    recent_messages: capInternalContextArrayByBytes(
+      recentDirectHubBotMessages(),
+      HUBBOT_INTERNAL_CONTEXT_RECENT_MESSAGES_MAX_BYTES,
+    ),
     // Additive mighty-ops context keys (strictly optional for older clients).
-    pending_approvals: listHumanApprovals(50, "pending"),
+    pending_approvals: listHumanApprovals(HUBBOT_INTERNAL_CONTEXT_PENDING_APPROVALS_LIMIT, "pending")
+      .map(slimInternalContextApproval),
     hub_settings: hubBotInternalHubSettings(),
     dossiers,
     shared_states: compactInternalSharedStates(),
   };
+  return enforceHubBotInternalContextByteBudget(payload, HUBBOT_INTERNAL_CONTEXT_TOTAL_MAX_BYTES);
 }
 
 function postHubBotInternalMessage(body: Record<string, unknown>): { ok: true; message_id: number } {
