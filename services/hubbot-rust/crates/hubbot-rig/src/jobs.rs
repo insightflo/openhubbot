@@ -101,6 +101,12 @@ pub struct HubBotJobInput {
     pub requested_by: Option<String>,
     #[serde(default)]
     pub allow_safe_outreach: bool,
+    /// Strict anti-loop marker: this job is itself an outreach follow-up
+    /// wakeup, so it must never schedule another recursive follow-up timer.
+    /// Deliberately in-memory only (never written into the durable prompt or
+    /// job row), exactly like `report_context`.
+    #[serde(default)]
+    pub is_outreach_followup: bool,
     #[serde(default, skip_serializing)]
     pub report_context: Option<BotReportTurnContext>,
 }
@@ -116,6 +122,7 @@ impl HubBotJobInput {
             source_room_id: None,
             requested_by: None,
             allow_safe_outreach: false,
+            is_outreach_followup: false,
             report_context: None,
         }
     }
@@ -144,6 +151,15 @@ impl HubBotJobInput {
     /// Permit policy-safe outreach from an unattended session.
     pub fn allowing_safe_outreach(mut self, allow: bool) -> Self {
         self.allow_safe_outreach = allow;
+        self
+    }
+
+    /// Mark this job as an outreach follow-up wakeup. The background
+    /// execution loop refuses to schedule another pending follow-up timer
+    /// from inside a job carrying this marker, so a wakeup can never chain
+    /// into itself (max one auto-wakeup per outreach).
+    pub fn marked_outreach_followup(mut self) -> Self {
+        self.is_outreach_followup = true;
         self
     }
 
@@ -2869,8 +2885,9 @@ pub fn format_job_start_ack(job: &HubBotJobRecord) -> String {
 /// just the model's final answer (no `✅ 백그라운드 작업 #N` chrome, no
 /// `제목:` header) so a soft-detached reply reads like a normal HubBot
 /// answer. Completed bot-report digestion jobs (`봇 보고 통합 분석` /
-/// `봇 보고 분석`) also return their trimmed natural-language summary prose
-/// directly without a mechanical `📋 [작업 완료 · ...]` banner. Regular
+/// `봇 보고 분석`) and outreach follow-up wakeup jobs (`외부 봇 회신 확인`)
+/// also return their trimmed natural-language summary prose directly
+/// without a mechanical `📋 [작업 완료 · ...]` banner. Regular
 /// background jobs and non-completed states keep the clean work-session
 /// report card (`📋 [작업 완료 · 제목]` / `⚠️ [작업 중단 · 제목]`).
 pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
@@ -2916,7 +2933,9 @@ pub fn format_single_job_report(job: &HubBotJobRecord) -> String {
     }
     if job.kind == HubBotJobKind::Background
         && job.status == HubBotJobStatus::Completed
-        && (job.title.starts_with("봇 보고 통합 분석") || job.title.starts_with("봇 보고 분석"))
+        && (job.title.starts_with("봇 보고 통합 분석")
+            || job.title.starts_with("봇 보고 분석")
+            || job.title.starts_with("외부 봇 회신 확인"))
     {
         let detail = job
             .result_summary

@@ -292,6 +292,44 @@ pub const DEFAULT_REPORT_COALESCE_MS: u64 = 4_000;
 /// Upper bound for any configured bot-report coalescing window.
 pub const MAX_REPORT_COALESCE_MS: u64 = 600_000;
 
+/// Default bounded wait before HubBot auto-wakes to re-verify an unanswered
+/// outreach (`send_message` / `ask_bot_status`) instead of waiting silently
+/// forever (2 minutes).
+pub const DEFAULT_OUTREACH_FOLLOWUP_MS: u64 = 120_000;
+
+/// Upper bound for any configured outreach follow-up wait.
+pub const MAX_OUTREACH_FOLLOWUP_MS: u64 = 600_000;
+
+/// Lower bound for any non-zero outreach follow-up wait so unit tests can
+/// run the wakeup loop in tens of milliseconds.
+pub const MIN_OUTREACH_FOLLOWUP_MS: u64 = 50;
+
+/// Clamp a requested outreach follow-up wait into the supported range.
+/// `0` is valid and disables the automatic wakeup timers; any non-zero
+/// value is clamped into `50..=600_000` ms.
+pub fn clamp_outreach_followup_ms(value: u64) -> u64 {
+    if value == 0 {
+        0
+    } else {
+        value.clamp(MIN_OUTREACH_FOLLOWUP_MS, MAX_OUTREACH_FOLLOWUP_MS)
+    }
+}
+
+/// Read the bounded outreach follow-up wait (`HUBBOT_OUTREACH_FOLLOWUP_MS`)
+/// from a lookup function. Keeping this pure makes the parsing and clamping
+/// rules testable without mutating the process-wide environment.
+pub fn outreach_followup_ms_from_lookup(get: impl Fn(&str) -> Option<String>) -> u64 {
+    get("HUBBOT_OUTREACH_FOLLOWUP_MS")
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map(clamp_outreach_followup_ms)
+        .unwrap_or(DEFAULT_OUTREACH_FOLLOWUP_MS)
+}
+
+/// Read the bounded outreach follow-up wait from the process environment.
+pub fn outreach_followup_ms_from_env() -> u64 {
+    outreach_followup_ms_from_lookup(|name| std::env::var(name).ok())
+}
+
 /// Read the bot-report coalescing window (`HUBBOT_REPORT_COALESCE_MS`) from
 /// the process environment.
 ///
@@ -880,6 +918,49 @@ mod tests {
                 "{falsy} must disable the chat/work split"
             );
         }
+    }
+
+    #[test]
+    fn outreach_followup_ms_defaults_clamps_and_allows_zero() {
+        assert_eq!(
+            outreach_followup_ms_from_lookup(|_| None),
+            DEFAULT_OUTREACH_FOLLOWUP_MS
+        );
+        assert_eq!(DEFAULT_OUTREACH_FOLLOWUP_MS, 120_000);
+        assert_eq!(
+            outreach_followup_ms_from_lookup(|name| {
+                (name == "HUBBOT_OUTREACH_FOLLOWUP_MS").then(|| "0".to_owned())
+            }),
+            0,
+            "0 must disable the outreach follow-up timers"
+        );
+        assert_eq!(
+            outreach_followup_ms_from_lookup(|name| {
+                (name == "HUBBOT_OUTREACH_FOLLOWUP_MS").then(|| "  80 ".to_owned())
+            }),
+            80
+        );
+        assert_eq!(
+            outreach_followup_ms_from_lookup(|name| {
+                (name == "HUBBOT_OUTREACH_FOLLOWUP_MS").then(|| "1".to_owned())
+            }),
+            MIN_OUTREACH_FOLLOWUP_MS,
+            "non-zero values below the floor clamp up to 50ms"
+        );
+        assert_eq!(
+            outreach_followup_ms_from_lookup(|name| {
+                (name == "HUBBOT_OUTREACH_FOLLOWUP_MS").then(|| u64::MAX.to_string())
+            }),
+            MAX_OUTREACH_FOLLOWUP_MS
+        );
+        assert_eq!(
+            outreach_followup_ms_from_lookup(|name| {
+                (name == "HUBBOT_OUTREACH_FOLLOWUP_MS").then(|| "not-a-number".to_owned())
+            }),
+            DEFAULT_OUTREACH_FOLLOWUP_MS
+        );
+        assert_eq!(clamp_outreach_followup_ms(0), 0);
+        assert_eq!(clamp_outreach_followup_ms(90_000), 90_000);
     }
 
     #[test]

@@ -15,7 +15,7 @@ use crate::compaction::{
 use crate::config::{
     DEFAULT_TEXT_SOFT_DETACH_MS, DEFAULT_VOICE_LLM_HTTP_TIMEOUT_MS, DEFAULT_VOICE_SOFT_DETACH_MS,
     chat_work_split_from_env, clamp_soft_detach_ms, extended_tools_from_env,
-    text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
+    outreach_followup_ms_from_env, text_soft_detach_ms_from_env, voice_soft_detach_ms_from_env,
 };
 use crate::config::{HubBotConfig, report_coalesce_ms_from_env};
 use crate::decision::{self, DecisionFactPlan};
@@ -40,14 +40,15 @@ use crate::llm::{
 use crate::redact::SecretRedactor;
 use crate::skills::render_active_skills_section;
 use crate::tools::{
-    HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo, ProgressNotificationContext,
-    ToolSpec, action_live_preflight_error, action_preview_lines_with_context,
-    action_summary_with_context, action_trace_enrichment, denial_message, evaluate_action,
-    execute_broker_action_with_jobs, format_iso_in_user_tz, hubbot_chat_tool_definitions,
-    hubbot_tool_definitions, is_read_only_inspection_tool, parse_peer_infos, parse_tool_call,
-    resolve_internal_agent_peer, resolve_peer, resolve_requester_display_label,
-    resolve_room_display_label, routine_base_tool_names, routine_outreach_opt_in_tool_names,
-    routine_tool_allowed as registry_routine_tool_allowed, tool_spec,
+    HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
+    ProgressNotificationContext, ToolSpec, action_live_preflight_error,
+    action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
+    denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
+    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_read_only_inspection_tool,
+    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
+    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
+    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
+    tool_spec,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -1705,6 +1706,56 @@ const OUTREACH_DEDUP_TTL_MS: u64 = 300_000;
 const OUTREACH_DEDUP_MAX_PER_SENDER: usize = 64;
 const FOREGROUND_SILENT_REPLY_FALLBACK: &str =
     "현재 추가로 보고할 변동 사항이 없으며, 앞서 보낸 요청의 회신을 대기 중입니다.";
+
+/// Maximum number of simultaneously pending outreach follow-up wakeups.
+/// Oldest entries are evicted beyond this bound so a busy hub can never
+/// accumulate unbounded timers.
+const MAX_PENDING_OUTREACH_FOLLOWUPS: usize = 64;
+/// Char bound for the retained original user directive on a pending outreach
+/// follow-up entry (brief contract: <= 300 chars).
+const OUTREACH_FOLLOWUP_REQUEST_MAX_CHARS: usize = 300;
+/// Char bound for the retained summary of the sent outreach message
+/// (brief contract: <= 240 chars).
+const OUTREACH_FOLLOWUP_SENT_MAX_CHARS: usize = 240;
+
+/// One scheduled auto-wakeup for an unanswered outreach message
+/// (`send_message` / `ask_bot_status`).
+///
+/// When HubBot sends a message to another bot and the target never replies,
+/// the engine arms exactly one of these entries: the timer wakes once,
+/// verifies reality through read-only tools, and reports an LLM-authored
+/// status update to the waiting user instead of staying silent forever.
+#[derive(Clone, Debug)]
+struct PendingOutreachFollowup {
+    /// Broker message id of the outreach message HubBot sent.
+    outreach_message_id: i64,
+    /// Canonical resolved target bot id (used for reply matching).
+    target_bot_id: String,
+    /// Human-facing display name of the target bot.
+    target_display_name: String,
+    /// Room the waiting user gets the follow-up report in.
+    scope_room_id: String,
+    /// The original user directive that triggered the outreach (bounded).
+    original_request: String,
+    /// Summary of the message HubBot actually sent (bounded).
+    sent_summary: String,
+    /// Wall-clock ms when the wakeup timer was scheduled.
+    scheduled_at_ms: i64,
+    /// Defensive cancel flag. Entries are *removed* on cancellation, so a
+    /// timer that finds its entry gone simply no-ops; this flag additionally
+    /// short-circuits a wakeup that somehow observes a cancelled entry.
+    cancelled: bool,
+}
+
+/// Shared, clone-cheap state for the bounded outreach follow-up wakeup loop.
+/// The pending map and the credential cache are the engine's own `Arc`s, so
+/// the engine, background jobs, and timer tasks all observe one tracker.
+#[derive(Clone)]
+struct OutreachFollowupState {
+    pending: Arc<Mutex<HashMap<i64, PendingOutreachFollowup>>>,
+    cached_config: Arc<Mutex<Option<HubBotConfig>>>,
+    followup_ms: u64,
+}
 
 #[derive(Clone, Debug)]
 struct ExecutedOutreachEntry {
@@ -4559,6 +4610,12 @@ struct BackgroundRuntime {
     pool: WorkSessionPool,
     config: HubBotConfig,
     extended_tools: bool,
+    /// Shared outreach follow-up tracker (the engine's own state). Present on
+    /// every engine-spawned runtime so successful outreach executed inside a
+    /// background job also arms the bounded auto-wakeup; the
+    /// `is_outreach_followup` job marker is the strict anti-loop guard that
+    /// keeps an outreach follow-up job itself from ever arming another timer.
+    outreach_followups: OutreachFollowupState,
 }
 
 /// Synchronous adapter exposed to `tools.rs` for job actions.
@@ -4685,6 +4742,13 @@ pub struct HubBotEngine {
     bot_reports: Arc<Mutex<VecDeque<BotReportInput>>>,
     bot_report_coalesce: Arc<Mutex<HashMap<String, BotReportCoalesce>>>,
     report_coalesce_ms: u64,
+    /// Bounded auto-wakeup wait for unanswered outreach
+    /// (`HUBBOT_OUTREACH_FOLLOWUP_MS`, default 120s, `0` disables).
+    outreach_followup_ms: u64,
+    /// Pending outreach follow-up wakeups keyed by outreach message id.
+    /// Bounded to [`MAX_PENDING_OUTREACH_FOLLOWUPS`] entries; an entry is
+    /// cancelled (removed) as soon as the target bot reports back.
+    pending_outreach_followups: Arc<Mutex<HashMap<i64, PendingOutreachFollowup>>>,
     /// Env overrides (`HUBBOT_VOICE_SOFT_DETACH_MS` / `HUBBOT_TEXT_SOFT_DETACH_MS`).
     /// `Some(0)` explicitly disables soft detach; `None` falls back to config/defaults.
     voice_soft_detach_env: Option<u64>,
@@ -4766,6 +4830,8 @@ impl HubBotEngine {
             bot_reports: Arc::new(Mutex::new(VecDeque::new())),
             bot_report_coalesce: Arc::new(Mutex::new(HashMap::new())),
             report_coalesce_ms: report_coalesce_ms_from_env(),
+            outreach_followup_ms: outreach_followup_ms_from_env(),
+            pending_outreach_followups: Arc::new(Mutex::new(HashMap::new())),
             voice_soft_detach_env: voice_soft_detach_ms_from_env(),
             text_soft_detach_env: text_soft_detach_ms_from_env(),
             chat_work_split_enabled: chat_work_split_from_env(),
@@ -4784,6 +4850,20 @@ impl HubBotEngine {
     pub fn with_report_coalesce_ms(mut self, coalesce_ms: u64) -> Self {
         self.report_coalesce_ms = coalesce_ms;
         self
+    }
+
+    /// Override the bounded outreach follow-up auto-wakeup wait in
+    /// milliseconds. `0` disables the timers entirely. Mainly used by tests;
+    /// production reads `HUBBOT_OUTREACH_FOLLOWUP_MS` (default 120000ms,
+    /// clamped to `50..=600000` for non-zero values).
+    pub fn with_outreach_followup_ms(mut self, followup_ms: u64) -> Self {
+        self.outreach_followup_ms = followup_ms;
+        self
+    }
+
+    /// Number of currently pending outreach follow-up wakeups.
+    pub fn pending_outreach_followup_len(&self) -> usize {
+        lock_mutex(&self.pending_outreach_followups).len()
     }
 
     /// Override whether foreground chat and background turns expose the full
@@ -4818,6 +4898,66 @@ impl HubBotEngine {
 
     fn cached_auth_config(&self) -> Option<HubBotConfig> {
         lock_mutex(&self.last_auth_config).clone()
+    }
+
+    /// Shared tracker handle for the bounded outreach follow-up wakeup loop.
+    /// The pending map and credential cache are the engine's own `Arc`s, so
+    /// every clone (including background jobs and timer tasks) observes one
+    /// tracker.
+    fn outreach_followup_state(&self) -> OutreachFollowupState {
+        OutreachFollowupState {
+            pending: Arc::clone(&self.pending_outreach_followups),
+            cached_config: Arc::clone(&self.last_auth_config),
+            followup_ms: self.outreach_followup_ms,
+        }
+    }
+
+    /// Arm one bounded outreach follow-up wakeup after successful outreach
+    /// in a normal user turn. `outreach_followup_ms == 0` (or a missing
+    /// positive broker `message_id`) arms nothing; each outreach message arms
+    /// at most one wakeup.
+    fn register_outreach_followup_wakeup(&self, registration: OutreachFollowupRegistration<'_>) {
+        let state = self.outreach_followup_state();
+        if state.followup_ms == 0 {
+            return;
+        }
+        let Some(entry) = build_pending_outreach_followup(&registration) else {
+            return;
+        };
+        spawn_outreach_followup_timer(
+            state,
+            Arc::clone(&self.broker),
+            self.pool.clone(),
+            self.extended_tools,
+            entry,
+        );
+    }
+
+    /// Cancel and remove every pending outreach follow-up that this bot
+    /// report answers: entries whose outreach message the report replies to,
+    /// or entries targeting the reporting bot itself.
+    fn cancel_pending_outreach_followups(&self, from_id: &str, reply_to_id: Option<i64>) {
+        let from_id = from_id.trim();
+        let reply_matches = |entry: &PendingOutreachFollowup| {
+            reply_to_id.is_some_and(|id| id > 0 && id == entry.outreach_message_id)
+        };
+        let sender_matches = |entry: &PendingOutreachFollowup| {
+            !from_id.is_empty() && entry.target_bot_id.eq_ignore_ascii_case(from_id)
+        };
+        let mut pending = lock_mutex(&self.pending_outreach_followups);
+        let before = pending.len();
+        if from_id.is_empty() && reply_to_id.is_none() {
+            return;
+        }
+        pending.retain(|_, entry| !(reply_matches(entry) || sender_matches(entry)));
+        let cancelled = before.saturating_sub(pending.len());
+        if cancelled > 0 {
+            tracing::debug!(
+                count = cancelled,
+                from_id = from_id,
+                "cancelled pending outreach follow-ups after bot report"
+            );
+        }
     }
 
     fn record_executed_outreach(
@@ -5147,6 +5287,12 @@ impl HubBotEngine {
             reports.push_back(input.clone());
         }
 
+        // The reporting bot just answered: cancel every pending outreach
+        // follow-up wakeup this report satisfies (reply target or sender),
+        // so an in-flight timer wakes to a no-op instead of bothering the
+        // user about an already-answered inquiry.
+        self.cancel_pending_outreach_followups(&input.bot_id, input.report_message_id);
+
         if let Some(cfg) = incoming_config.as_ref() {
             let has_credentials =
                 !cfg.api_key.trim().is_empty() || !cfg.oauth_token.trim().is_empty();
@@ -5352,20 +5498,7 @@ impl HubBotEngine {
         if let Some(cached) = self.cached_auth_config() {
             return Some(cached);
         }
-        let context = tokio::time::timeout(
-            Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
-            self.broker.fetch_context(),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        let config = context.config;
-        if config.canonical_provider() == "none" {
-            return None;
-        }
-        let has_credentials =
-            !config.api_key.trim().is_empty() || !config.oauth_token.trim().is_empty();
-        has_credentials.then_some(config)
+        fetch_broker_digestion_config(&self.broker).await
     }
 
     /// Evaluate one background watchdog signal bundle without exposing tools
@@ -6078,6 +6211,7 @@ impl HubBotEngine {
             pool: self.pool.clone(),
             config,
             extended_tools: self.extended_tools,
+            outreach_followups: self.outreach_followup_state(),
         };
         Ok(spawn_background_job_with_runtime(&runtime, input)?)
     }
@@ -7219,6 +7353,7 @@ impl HubBotEngine {
                     pool: self.pool.clone(),
                     config: context.config.clone(),
                     extended_tools: self.extended_tools,
+                    outreach_followups: self.outreach_followup_state(),
                 },
                 batch_id,
                 source_room_id: Some(request.reply_room_id().to_owned()),
@@ -7598,6 +7733,20 @@ impl HubBotEngine {
                                     &outreach_text,
                                     &peers,
                                     was_status_inquiry,
+                                );
+                                // Bounded auto-wakeup: if the target bot never
+                                // replies, wake once and let the LLM verify
+                                // reality and tell the waiting user where
+                                // things stand instead of waiting silently.
+                                self.register_outreach_followup_wakeup(
+                                    OutreachFollowupRegistration {
+                                        bot_id,
+                                        sent_text: outreach_text.as_str(),
+                                        result_data: &result.data,
+                                        peers: &peers,
+                                        scope_room_id: request.reply_room_id(),
+                                        original_request: request.text.as_str(),
+                                    },
                                 );
                             }
                         }
@@ -8381,6 +8530,7 @@ impl HubBotEngine {
                 pool: self.pool.clone(),
                 config: context.config.clone(),
                 extended_tools: self.extended_tools,
+                outreach_followups: self.outreach_followup_state(),
             },
             batch_id: None,
             source_room_id: Some(request.reply_room_id().to_owned()),
@@ -8676,21 +8826,282 @@ fn bot_report_digestion_job_input_with_schedules(
         .requested_by(bot_id)
 }
 
+/// In-memory execution markers extracted from a [`HubBotJobInput`] before
+/// enqueue: the server-resolved bot-report reconciliation context and the
+/// strict outreach-followup anti-loop flag. Neither is persisted into the
+/// durable job row.
+#[derive(Clone, Default)]
+struct BackgroundJobExtras {
+    report_context: Option<BotReportTurnContext>,
+    is_outreach_followup: bool,
+}
+
 fn spawn_background_job_with_runtime(
     runtime: &BackgroundRuntime,
     input: HubBotJobInput,
 ) -> Result<HubBotJobRecord, JobsError> {
     let job_runtime = runtime.clone();
-    let report_context = input.report_context.clone();
+    let extras = BackgroundJobExtras {
+        report_context: input.report_context.clone(),
+        is_outreach_followup: input.is_outreach_followup,
+    };
     runtime
         .pool
         .enqueue(input, move |job, cancellation, steering| {
             let runtime = job_runtime.clone();
-            let report_context = report_context.clone();
-            async move {
-                run_background_job(runtime, job, cancellation, steering, report_context).await
-            }
+            let extras = extras.clone();
+            async move { run_background_job(runtime, job, cancellation, steering, extras).await }
         })
+}
+
+impl BackgroundRuntime {
+    /// Arm one bounded outreach follow-up wakeup after a successful outreach
+    /// executed inside a background job. The `is_outreach_followup` job
+    /// marker is checked by the caller, so a follow-up job itself can never
+    /// arm another timer (strict anti-loop bound).
+    fn register_outreach_followup(&self, registration: OutreachFollowupRegistration<'_>) {
+        let state = self.outreach_followups.clone();
+        if state.followup_ms == 0 {
+            return;
+        }
+        let Some(entry) = build_pending_outreach_followup(&registration) else {
+            return;
+        };
+        spawn_outreach_followup_timer(
+            state,
+            Arc::clone(&self.broker),
+            self.pool.clone(),
+            self.extended_tools,
+            entry,
+        );
+    }
+}
+
+/// Everything needed to arm one pending outreach follow-up wakeup, borrowed
+/// from the turn/job that executed the outreach.
+struct OutreachFollowupRegistration<'a> {
+    /// Raw target id from the executed action (`bot_id`).
+    bot_id: &'a str,
+    /// Text of the outreach that was actually sent.
+    sent_text: &'a str,
+    /// Executed action result data (carries `message_id` / `to_id`).
+    result_data: &'a Value,
+    /// Live peer table for display-name resolution.
+    peers: &'a [PeerInfo],
+    /// Room the waiting user gets the follow-up report in.
+    scope_room_id: &'a str,
+    /// The original user directive (or job prompt) that triggered the send.
+    original_request: &'a str,
+}
+
+/// Build one pending outreach follow-up entry from a successfully executed
+/// outreach action. Returns `None` when the broker returned no usable
+/// positive `message_id` (nothing to wait for) or no target id.
+fn build_pending_outreach_followup(
+    registration: &OutreachFollowupRegistration<'_>,
+) -> Option<PendingOutreachFollowup> {
+    let OutreachFollowupRegistration {
+        bot_id,
+        sent_text,
+        result_data,
+        peers,
+        scope_room_id,
+        original_request,
+    } = registration;
+    let message_id = result_data
+        .get("message_id")
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if message_id <= 0 {
+        return None;
+    }
+    let target_bot_id = result_data
+        .get("to_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            resolve_peer(bot_id, peers)
+                .map(|peer| peer.id.trim().to_owned())
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| bot_id.trim().to_owned())
+        });
+    if target_bot_id.is_empty() {
+        return None;
+    }
+    let target_display_name = resolve_peer(bot_id, peers)
+        .map(PeerInfo::display_label)
+        .filter(|label| !label.trim().is_empty())
+        .unwrap_or_else(|| target_bot_id.clone());
+    let scope_room_id = scope_room_id.trim();
+    let scope_room_id = if scope_room_id.is_empty() {
+        HUBBOT_ROOM_ID.to_owned()
+    } else {
+        scope_room_id.to_owned()
+    };
+    Some(PendingOutreachFollowup {
+        outreach_message_id: message_id,
+        target_bot_id,
+        target_display_name,
+        scope_room_id,
+        original_request: clip_chars(original_request.trim(), OUTREACH_FOLLOWUP_REQUEST_MAX_CHARS),
+        sent_summary: clip_chars(sent_text.trim(), OUTREACH_FOLLOWUP_SENT_MAX_CHARS),
+        scheduled_at_ms: now_ms() as i64,
+        cancelled: false,
+    })
+}
+
+/// Insert one pending entry (bounded, evicting the oldest when full) and arm
+/// the single auto-wakeup timer for it. Exactly one timer per outreach.
+fn spawn_outreach_followup_timer(
+    state: OutreachFollowupState,
+    broker: Arc<BrokerClient>,
+    pool: WorkSessionPool,
+    extended_tools: bool,
+    entry: PendingOutreachFollowup,
+) {
+    let outreach_message_id = entry.outreach_message_id;
+    {
+        let mut pending = lock_mutex(&state.pending);
+        if pending.len() >= MAX_PENDING_OUTREACH_FOLLOWUPS
+            && !pending.contains_key(&outreach_message_id)
+            && let Some((oldest_id, _)) = pending
+                .iter()
+                .min_by_key(|(_, entry)| entry.scheduled_at_ms)
+                .map(|(id, entry)| (*id, entry.outreach_message_id))
+        {
+            pending.remove(&oldest_id);
+        }
+        pending.insert(outreach_message_id, entry);
+    }
+    let followup_ms = state.followup_ms;
+    tokio::spawn(async move {
+        if followup_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(followup_ms)).await;
+        }
+        run_outreach_followup_wakeup(state, broker, pool, extended_tools, outreach_message_id)
+            .await;
+    });
+}
+
+/// Auto-wakeup for one unanswered outreach: remove the entry (no-op when it
+/// was already cancelled/removed), resolve credentials, and queue exactly
+/// one LLM-authored follow-up verification job. Fail-quiet: no usable
+/// configuration means no wakeup post — the runtime never substitutes a
+/// canned message of its own.
+async fn run_outreach_followup_wakeup(
+    state: OutreachFollowupState,
+    broker: Arc<BrokerClient>,
+    pool: WorkSessionPool,
+    extended_tools: bool,
+    outreach_message_id: i64,
+) {
+    let Some(entry) = lock_mutex(&state.pending).remove(&outreach_message_id) else {
+        return;
+    };
+    if entry.cancelled {
+        return;
+    }
+    let cached = lock_mutex(&state.cached_config).clone();
+    let config = match cached {
+        Some(cached) => cached,
+        None => match fetch_broker_digestion_config(&broker).await {
+            Some(config) => config,
+            None => {
+                tracing::debug!(
+                    message_id = outreach_message_id,
+                    target = %entry.target_bot_id,
+                    "outreach follow-up wakeup skipped: no usable LLM configuration"
+                );
+                return;
+            }
+        },
+    };
+    let elapsed_ms = (now_ms() as i64)
+        .saturating_sub(entry.scheduled_at_ms)
+        .max(0);
+    let input = outreach_followup_job_input(&entry, elapsed_ms);
+    let runtime = BackgroundRuntime {
+        broker,
+        pool,
+        config,
+        extended_tools,
+        outreach_followups: state,
+    };
+    match spawn_background_job_with_runtime(&runtime, input) {
+        Ok(job) => tracing::info!(
+            job_id = job.id,
+            message_id = outreach_message_id,
+            target = %entry.target_bot_id,
+            waited_ms = elapsed_ms,
+            "queued outreach follow-up wakeup job"
+        ),
+        Err(error) => tracing::warn!(
+            error = %error,
+            message_id = outreach_message_id,
+            target = %entry.target_bot_id,
+            "failed to queue outreach follow-up wakeup job"
+        ),
+    }
+}
+
+/// Fetch a usable LLM configuration from the broker for background work,
+/// bounded by the report-config fetch timeout. Returns `None` when the
+/// broker has no usable provider/credentials.
+async fn fetch_broker_digestion_config(broker: &BrokerClient) -> Option<HubBotConfig> {
+    let context = tokio::time::timeout(
+        Duration::from_millis(BOT_REPORT_CONFIG_FETCH_TIMEOUT_MS),
+        broker.fetch_context(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let config = context.config;
+    if config.canonical_provider() == "none" {
+        return None;
+    }
+    let has_credentials =
+        !config.api_key.trim().is_empty() || !config.oauth_token.trim().is_empty();
+    has_credentials.then_some(config)
+}
+
+/// Build the bounded LLM-authored outreach follow-up verification job input.
+/// The job is marked `is_outreach_followup` so it can never arm another
+/// recursive follow-up timer, and its report lands in the waiting user's
+/// scope room.
+fn outreach_followup_job_input(entry: &PendingOutreachFollowup, elapsed_ms: i64) -> HubBotJobInput {
+    let elapsed_secs = (elapsed_ms / 1_000).max(0);
+    let prompt = format!(
+        "[외부 봇 회신 확인 — 자동 후속 점검]\n\
+대상 봇: {display} ({bot_id})\n\
+원래 사용자 지시: {original}\n\
+내가 보낸 문의 메시지 ID: {message_id}\n\
+경과 대기 시간: 약 {elapsed_secs}초\n\
+사용자에게 보고할 방: {room}\n\
+보낸 문의 요지: {sent}\n\n\
+상황: 지시 이행을 위해 {display}에게 문의(메시지 ID {message_id})를 보낸 뒤 약 {elapsed_secs}초 동안 답변이 도착하지 않아 자동으로 깨어났습니다. 무한정 조용히 대기하지 않도록 실제 상황을 확인하고 사용자에게 간단히 안내해야 합니다.\n\n\
+수행 지침:\n\
+1. 먼저 읽기 전용 도구로 실제 상황을 직접 확인하세요. read_room_messages(room_id=\"direct:{bot_id}\"), read_room_messages(room_id=\"{room}\"), list_peers, list_tasks, list_schedules, list_shared_states 등으로 {display}의 최신 상태(online/busy/offline), 답변 흔적, 업무·원장 변동을 조사하세요.\n\
+2. {display}이(가) 이미 다른 경로로 답변했거나 업무·원장을 갱신했다면, 확인된 사실을 {room} 방의 사용자에게 간결하게 전달하세요.\n\
+3. 여전히 답이 없다면, 방금 수행한 추가 확인(원장·상태 점검, 대안 봇 확인, 또는 1회 한정 재문의) 내용을 담아 아직 무엇을 기다리는지와 지금 확인된 사실이 드러나는 짧고 자연스러운 한국어 메신저 말투 1~2문장 상황 안내를 {room} 방에 올리세요. 기계적·틀에 박힌 양식 문구나 내부 처리 용어(\"폐루프\", \"#메시지ID\", \"TL;DR\" 등)는 절대 쓰지 마세요.\n\
+4. 이미 해결되었거나 사용자를 번거롭게 할 필요가 없으면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n\
+5. 추가 문의가 필요하면 최대 1회만 수행하고 그 결과를 함께 보고하세요. 이후 자동 후속 타이머는 다시 예약되지 않으므로, 추가 대기가 꼭 필요하면 사용자에게 다음 확인 시점을 안내하세요.",
+        display = entry.target_display_name,
+        bot_id = entry.target_bot_id,
+        original = entry.original_request,
+        message_id = entry.outreach_message_id,
+        room = entry.scope_room_id,
+        sent = entry.sent_summary,
+    );
+    HubBotJobInput::background(
+        format!("외부 봇 회신 확인: {}", entry.target_display_name),
+        prompt,
+    )
+    .allowing_safe_outreach(true)
+    .from_room(entry.scope_room_id.clone())
+    .requested_by(HUBBOT_ID)
+    .marked_outreach_followup()
 }
 
 async fn run_background_job(
@@ -8698,7 +9109,7 @@ async fn run_background_job(
     job: HubBotJobRecord,
     cancellation: CancellationToken,
     steering: mpsc::Receiver<String>,
-    report_context: Option<BotReportTurnContext>,
+    extras: BackgroundJobExtras,
 ) -> crate::jobs::JobExecutionOutcome {
     let usage = new_shared_usage_accumulator();
     let trace = new_trace_recorder();
@@ -8715,7 +9126,7 @@ async fn run_background_job(
         job,
         cancellation,
         steering,
-        report_context,
+        extras,
         usage.clone(),
         trace.clone(),
     )
@@ -8783,13 +9194,17 @@ async fn run_background_job_inner(
     job: HubBotJobRecord,
     cancellation: CancellationToken,
     mut steering: mpsc::Receiver<String>,
-    report_context: Option<BotReportTurnContext>,
+    extras: BackgroundJobExtras,
     usage: SharedUsageAccumulator,
     trace: SharedTraceRecorder,
 ) -> crate::jobs::JobExecutionResult {
     if cancellation.is_cancelled() {
         return Err("cancelled".to_owned());
     }
+    let BackgroundJobExtras {
+        report_context,
+        is_outreach_followup,
+    } = extras;
     let mut context = match runtime.broker.fetch_context().await {
         Ok(mut context) => {
             if context.config.canonical_provider() != "none" {
@@ -9415,6 +9830,27 @@ async fn run_background_job_inner(
                 .await;
                 if result.ok {
                     actual_tool_executions = actual_tool_executions.saturating_add(1);
+                    // Bounded auto-wakeup for background outreach, with the
+                    // strict anti-loop guard: a job that is itself an
+                    // outreach follow-up wakeup can never arm another timer.
+                    if !is_outreach_followup
+                        && let Some((bot_id, outreach_text, _was_status_inquiry)) =
+                            outreach_dedup_parts(&action)
+                    {
+                        runtime.register_outreach_followup(OutreachFollowupRegistration {
+                            bot_id,
+                            sent_text: outreach_text.as_str(),
+                            result_data: &result.data,
+                            peers: &peers,
+                            scope_room_id: job
+                                .source_room_id
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|room_id| !room_id.is_empty())
+                                .unwrap_or(HUBBOT_ROOM_ID),
+                            original_request: job.prompt.as_str(),
+                        });
+                    }
                 }
                 external_tool_outcomes.push(format!(
                     "{}:{}",
