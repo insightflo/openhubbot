@@ -1023,10 +1023,10 @@ fn has_unclosed_svg_element(text: &str) -> bool {
 }
 
 fn drop_trailing_partial_tag(text: &str) -> &str {
-    if let Some(open) = text.rfind('<') {
-        if !text[open..].contains('>') {
-            return &text[..open];
-        }
+    if let Some(open) = text.rfind('<')
+        && !text[open..].contains('>')
+    {
+        return &text[..open];
     }
     text
 }
@@ -6723,12 +6723,12 @@ impl HubBotEngine {
             if cancellation.is_cancelled() {
                 return Err(TurnExecutionError::Cancelled);
             }
-            if let Some(previous_meter) = runtime_meter_line.take() {
-                if let Some(index) = messages.iter().rposition(|message| {
+            if let Some(previous_meter) = runtime_meter_line.take()
+                && let Some(index) = messages.iter().rposition(|message| {
                     message.role == LlmRole::User && message.content == previous_meter
-                }) {
-                    messages.remove(index);
-                }
+                })
+            {
+                messages.remove(index);
             }
             if round >= 1 {
                 compact_prior_tool_results(
@@ -7332,7 +7332,7 @@ impl HubBotEngine {
                         result.ok,
                         &clip_chars(&result.message, 280),
                         Some(&rendered_for_llm),
-                        Some(action_trace_enrichment(&action, &peers, Some(&context))),
+                        Some(action_trace_enrichment(&action, &peers, Some(context))),
                     );
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());
@@ -7536,7 +7536,7 @@ impl HubBotEngine {
                             result.ok,
                             &clip_chars(&result.message, 280),
                             Some(&rendered_for_llm),
-                            Some(action_trace_enrichment(&action, &peers, Some(&context))),
+                            Some(action_trace_enrichment(&action, &peers, Some(context))),
                         );
                         executed_tool_summaries.push(summary_line);
                         executed_tool_details.push(rendered_for_llm.clone());
@@ -7672,7 +7672,7 @@ impl HubBotEngine {
                         result.ok,
                         &clip_chars(&result.message, 280),
                         Some(&rendered_for_llm),
-                        Some(action_trace_enrichment(&action, &peers, Some(&context))),
+                        Some(action_trace_enrichment(&action, &peers, Some(context))),
                     );
                     executed_tool_summaries.push(summary_line);
                     executed_tool_details.push(rendered_for_llm.clone());

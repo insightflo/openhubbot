@@ -3000,7 +3000,7 @@ mod tests {
     use super::*;
     use crate::llm::TraceSpan;
     use serde_json::json;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
     static NEXT_TEST_DB: AtomicUsize = AtomicUsize::new(0);
@@ -3069,9 +3069,15 @@ mod tests {
     async fn enqueue_returns_immediately_without_waiting_for_executor() {
         let db = TestDb::new();
         let (pool, _) = pool_with_reports(&db, 1);
+        // The executor parks on `release` until this test explicitly fires it,
+        // so a caller that awaits the executor future can never return. The
+        // deterministic non-blocking proof is therefore pure ordering, with
+        // no wall-clock budget: `enqueue` must return while the executor is
+        // still parked, even under heavy parallel-test CPU contention.
         let release = Arc::new(tokio::sync::Notify::new());
         let release_executor = Arc::clone(&release);
-        let started = std::time::Instant::now();
+        let executor_finished = Arc::new(AtomicBool::new(false));
+        let finished = Arc::clone(&executor_finished);
         let record = pool
             .enqueue(
                 HubBotJobInput::background("slow", "prompt"),
@@ -3079,19 +3085,30 @@ mod tests {
                       _token: tokio_util::sync::CancellationToken,
                       _rx: tokio::sync::mpsc::Receiver<String>| {
                     let release = Arc::clone(&release_executor);
+                    let finished = Arc::clone(&finished);
                     async move {
                         release.notified().await;
+                        finished.store(true, Ordering::SeqCst);
                         Ok("done".to_owned())
                     }
                 },
             )
             .expect("enqueue");
-        assert!(started.elapsed() < Duration::from_millis(100));
         assert!(matches!(
             record.status,
             HubBotJobStatus::Queued | HubBotJobStatus::Running
         ));
+        // `enqueue` has already returned, and the executor cannot have
+        // finished: nothing has fired `release` yet.
+        assert!(!executor_finished.load(Ordering::SeqCst));
         release.notify_one();
+        let job_id = record.id;
+        wait_until(|| {
+            pool.get_job(job_id)
+                .expect("job lookup")
+                .is_some_and(|job| job.is_terminal())
+        })
+        .await;
     }
 
     #[tokio::test]

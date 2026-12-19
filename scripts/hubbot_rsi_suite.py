@@ -673,6 +673,17 @@ class MockRsiLLM:
     def _has_tool_results(body: dict[str, Any]) -> bool:
         return any(m.get("role") == "tool" for m in MockRsiLLM._messages(body))
 
+    @staticmethod
+    def _has_tool_result_for(body: dict[str, Any], tool_name: str) -> bool:
+        # The engine renders each executed tool result as a `role: "tool"`
+        # message containing the "[<tool_name>]" marker; compacted older
+        # results keep the same marker inside their compression prefix.
+        marker = f"[{tool_name}]"
+        return any(
+            message.get("role") == "tool" and marker in content_text(message.get("content"))
+            for message in MockRsiLLM._messages(body)
+        )
+
     def _scenario(self, user_texts: str) -> str | None:
         # Route ONLY on user-role message text: tool descriptions and the
         # system prompt legitimately mention CLI names like "gemini".
@@ -709,12 +720,18 @@ class MockRsiLLM:
             return "S15"
         return None
 
-    # Engine-appended corrective/synthesis nudges are also user-role
-    # messages that trail the real turn text; skip them from the end.
+    # Engine-appended corrective/synthesis nudges and per-round status
+    # lines are also user-role messages that trail the real turn text;
+    # skip them from the end. The engine pushes a FreeHand-style
+    # ``[runtime meter: ...]`` user message on every tool round; once a
+    # round has tool results between the turn and the meter, the meter is
+    # the trailing user message, so skipping it keeps routing anchored to
+    # the real user turn instead of falling through to the default reply.
     _NUDGE_PREFIXES = (
         "방금 응답은 실제 도구를 호출하지 않고",
         "충분한 조회 결과를 확보했습니다",
         "[도구 실행 결과]",
+        "[runtime meter:",
     )
 
     def _current_user_text(self, body: dict[str, Any]) -> str:
@@ -825,7 +842,18 @@ class MockRsiLLM:
         if scenario == "S14":
             # Read-then-act replay with the Round 5 fake-execution-claim
             # retry guard. The engine appends recognizable nudges, so we
-            # route on them instead of call counts.
+            # route on them instead of call counts. The engine's read-only
+            # round budget (6 rounds) is larger than this scenario's two
+            # reads, so "reads are complete" is detected from the read
+            # evidence already in the conversation instead of waiting for
+            # the engine's write-phase nudge: once list_tasks and
+            # read_room_messages results exist, the model fabricates the
+            # execution claim, the engine's fake-claim guard retries once
+            # with a corrective nudge, and that nudge then gets the real
+            # tools. Without this the model would propose a duplicate read,
+            # the engine's duplicate-read guard would end the loop before
+            # the retry path ever runs, and the synthesis fallback would
+            # ship a reply with no staged actions.
             if "완료 문구나 확인 문구를 직접 쓰지 말고" in body_str:
                 return _chat_tools(
                     [
@@ -837,6 +865,8 @@ class MockRsiLLM:
                 return _chat_text(S14_FAKE_CLAIM)
             if not self._has_tool_results(body):
                 return _chat_tools([("list_tasks", {})])
+            if self._has_tool_result_for(body, "read_room_messages"):
+                return _chat_text(S14_FAKE_CLAIM)
             return _chat_tools([("read_room_messages", {"room_id": "task:1", "limit": 20})])
         if scenario == "S15":
             return _chat_text(S15_REPLY)

@@ -10808,7 +10808,7 @@ fn clip_reply_preserving_visuals_recognizes_every_visual_fence_language() {
 
     // Raw (unfenced) <svg tags get the same visual budget.
     let mut raw = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 10 10\"><g id=\"a\"/><g id=\"b\"/></svg>".to_owned();
-    raw.push_str(&"\n후속 설명 ");
+    raw.push_str("\n후속 설명 ");
     raw.push_str(&"다".repeat(3_200));
     let clipped =
         clip_reply_preserving_visuals(&raw, PROSE_REPLY_MAX_CHARS, VISUAL_REPLY_MAX_CHARS);
