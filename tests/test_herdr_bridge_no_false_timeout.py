@@ -352,7 +352,7 @@ class HerdrBridgeNoFalseTimeoutTests(unittest.TestCase):
         self.assertIn("func (a *HerdrAgent) directReplyAlreadySent(", herdr)
         self.assertIn("suppressed no-response warning: direct reply already sent", herdr)
         self.assertIn("herdrDirectReplyCheckLimit = 10", herdr)
-        self.assertIn("herdrDirectReplyCheckTimeout = 200 * time.Millisecond", herdr)
+        self.assertIn("herdrDirectReplyCheckTimeout = 3 * time.Second", herdr)
         # Wired into both the live empty-response fallback and the closed-agy
         # auto-resume empty fallback.
         self.assertIn("a.directReplyAlreadySent(ctx, senderMsg)", herdr)

@@ -462,6 +462,7 @@ const isNotifyMuted = () => true;
 const isMuted = () => true;
 const peerLabel = p => p.alias;
 const taskStatusLabel = st => (st === 'in_progress' ? '진행 중' : '대기');
+const ktmApplyToolbarVisibility = () => {};
 """
             + "\n"
             + helpers_and_sound

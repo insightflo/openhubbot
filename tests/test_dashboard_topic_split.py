@@ -480,6 +480,8 @@ const setKtmBtnLabel = (btn, val) => { const lbl = btn && btn.querySelector('.kt
 const setKtmBtnIconSwap = () => {};
 const setKubSlotIcon = () => {};
 const syncAutoReadBtnUi = () => {};
+const ktmApplyToolbarVisibility = () => {};
+const renderKtmToolbarEditList = () => {};
 const isHuman = () => false;
 const isNotifyMuted = () => false;
 const isMuted = () => false;
@@ -1166,6 +1168,7 @@ let hiddenCalls = [];
 const hideCompletedTaskRoom = rid => { hiddenCalls.push(rid); };
 let toasts = [];
 const showToast = (msg, kind) => { toasts.push({ msg, kind }); };
+const syncKtmChipsVisibility = () => {};
 """
             + "\n"
             + helpers_src

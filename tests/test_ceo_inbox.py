@@ -1109,6 +1109,12 @@ class MiniNode {
  getAttribute(name) { return Object.prototype.hasOwnProperty.call(this.attributes, name) ? this.attributes[name] : null; }
  addEventListener(type, fn) { (this.listeners[type] ||= []).push(fn); }
  click() { const event = { target: this, preventDefault() {}, stopPropagation() {} }; return Promise.all((this.listeners.click || []).map(fn => fn(event))); }
+ contains(node) {
+  for (let cur = node && node.parentNode; cur; cur = cur.parentNode) {
+   if (cur === this) return true;
+  }
+  return false;
+ }
  focus() { this.ownerDocument.activeElement = this; }
  showModal() { this.open = true; }
  querySelectorAll() { return []; }
@@ -1158,6 +1164,7 @@ let latest = null;
 let displayed = { tasks: [] };
 let paused = false;
 let inspectorTaskId = null;
+let inspectorEditDraft = null;
 let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
 let lastKnownPendingApprovalIds = null;
@@ -1194,6 +1201,9 @@ function markOnboardingMilestone() {}
 function boardTasks() { return displayed && Array.isArray(displayed.tasks) ? displayed.tasks : []; }
 function peers() { return []; }
 function botPeers() { return []; }
+function assignableBotsWithHubBot() { return []; }
+function syncTaskInspectorSegPills() {}
+function ensureInspectorDraft() { return null; }
 function isMuted() { return false; }
 function peerLabel(peer) { return String(peer && (peer.alias || peer.name || peer.id) || ''); }
 function displayName(id) { return String(id || ''); }
@@ -1548,6 +1558,9 @@ const closeMentionMenu = () => {};
 const clearKtmReply = () => {};
 const isMobileViewport = () => false;
 const renderMessenger = () => {};
+const renderMessengerRooms = () => {};
+const renderMessengerMain = () => {};
+const markActiveRoomReadOnLeave = () => {};
 const maybeSeedHubBotWelcome = async () => {};
 const roomConfig = () => ({ type: 'direct' });
 """,

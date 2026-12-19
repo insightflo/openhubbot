@@ -34,6 +34,8 @@ const boardSavedViewsStore = createSavedViewsStore(typeof localStorage !== 'unde
 // --- A11 Workspace Route Owner: one strict parser, one canonical writer, one dispatcher ---
 var workspaceRouteState = { navGen: 0, applying: false, autoOpenTimers: [] };
 var _scheduleStateStore = null;
+// Tray override must exist before 78-hubbot-jobs boots #schedule (78 runs before 88).
+var schedUnscheduledTrayOpenOverride = null;
 function workspaceRouteEncode(value) {
  return encodeURIComponent(String(value)).replace(/[!'()*]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
 }
