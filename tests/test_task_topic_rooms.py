@@ -70,13 +70,16 @@ class TaskTopicRoomsTests(unittest.TestCase):
         body: dict | None = None,
         *,
         raw_body: bytes | None = None,
+        headers: dict[str, str] | None = None,
     ) -> tuple[int, dict]:
-        headers = {"Authorization": f"Bearer {TOKEN}"}
+        req_headers = {"Authorization": f"Bearer {TOKEN}"}
+        if headers:
+            req_headers.update(headers)
         data = raw_body
         if body is not None:
-            headers["Content-Type"] = "application/json"
+            req_headers["Content-Type"] = "application/json"
             data = json.dumps(body).encode("utf-8")
-        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=headers, method=method)
+        req = urllib.request.Request(f"{self.base}{path}", data=data, headers=req_headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=5.0) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -506,6 +509,229 @@ class TaskTopicRoomsTests(unittest.TestCase):
         provisioned = next((r for r in self._list_rooms() if r["id"] == f"task:{tid2}"), None)
         self.assertIsNotNone(provisioned)
         self.assertEqual(provisioned["members"], [lead])
+
+    def test_auto_created_task_done_by_assigned_bot_completes_topic_room(self) -> None:
+        human_id = self._create_human()
+        bot_a = self._register_bot("AutoDoneBot", pid=3201)
+        bot_b = self._register_bot("UnrelatedDoneBot", pid=3202)
+
+        # auto_task_enabled + a plain human message (no explicit /업무 trigger)
+        # creates an auto_created=1 task assigned to the bot.
+        status, _ = self._req("PATCH", "/api/settings", {"auto_task_enabled": True})
+        self.assertEqual(status, 200)
+        status, sent = self._req(
+            "POST",
+            "/api/messages",
+            {
+                "from_id": human_id,
+                "to_id": bot_a,
+                "text": "스테이징 배포 로그를 분석해서 요약해 주세요",
+            },
+        )
+        self.assertEqual(status, 201, sent)
+
+        auto_task = next(t for t in self._list_tasks() if t["assignees"] == [bot_a])
+        self.assertTrue(auto_task["auto_created"])
+        tid = auto_task["id"]
+        topic_room_id = f"task:{tid}"
+
+        # Provision the linked task:<id> topic room (auto-provisioned origin).
+        status, ensured = self._req("POST", f"/api/tasks/{tid}/room")
+        self.assertEqual(status, 200, ensured)
+        self.assertEqual(ensured["room"]["id"], topic_room_id)
+        self.assertIs(ensured["room"]["auto_created"], True)
+        self.assertEqual(ensured["room"]["created_by"], "hubbot")
+
+        # An unrelated bot may NOT finish an auto-created task.
+        status, err = self._req("PATCH", f"/api/tasks/{tid}", {"status": "done", "updated_by": bot_b})
+        self.assertEqual(status, 403, err)
+        self.assertIs(err.get("ok"), False)
+        self.assertEqual(err.get("error"), "not_assigned_bot")
+
+        # The assigned bot completes the auto-created task directly.
+        status, done = self._req("PATCH", f"/api/tasks/{tid}", {"status": "done", "updated_by": bot_a})
+        self.assertEqual(status, 200, done)
+        self.assertEqual(done["status"], "done")
+        self.assertIsNotNone(done["completed_at"])
+
+        room = next(r for r in self._list_rooms() if r["id"] == topic_room_id)
+        self.assertEqual(room["status"], "completed")
+        self.assertEqual(room["task_status"], "done")
+        self.assertIsNotNone(room["completed_at"])
+
+        # Reopen as human, then the assigned bot may finish it again via the
+        # X-Peer-Id request header (actor identity without body fields).
+        status, reopened = self._req("PATCH", f"/api/tasks/{tid}", {"status": "in_progress"})
+        self.assertEqual(status, 200, reopened)
+        room_reopened = next(r for r in self._list_rooms() if r["id"] == topic_room_id)
+        self.assertEqual(room_reopened["status"], "active")
+        self.assertIsNone(room_reopened["completed_at"])
+
+        status, done_hdr = self._req(
+            "PATCH",
+            f"/api/tasks/{tid}",
+            {"status": "done"},
+            headers={"X-Peer-Id": bot_a},
+        )
+        self.assertEqual(status, 200, done_hdr)
+        self.assertEqual(done_hdr["status"], "done")
+
+        # hubbot (the default coordinator) is always allowed on auto-created work.
+        status, reopened2 = self._req("PATCH", f"/api/tasks/{tid}", {"status": "in_progress"})
+        self.assertEqual(status, 200, reopened2)
+        status, done_hubbot = self._req("PATCH", f"/api/tasks/{tid}", {"status": "done", "updated_by": "hubbot"})
+        self.assertEqual(status, 200, done_hubbot)
+        self.assertEqual(done_hubbot["status"], "done")
+
+    def test_user_created_task_done_requires_ceo_confirmation(self) -> None:
+        bot_a = self._register_bot("UserDoneBot", pid=3203)
+
+        status, created = self._req(
+            "POST",
+            "/api/tasks",
+            {"title": "직접 생성한 완료 가드 업무", "assignees": [bot_a]},
+        )
+        self.assertEqual(status, 201, created)
+        task = created["task"]
+        tid = task["id"]
+        self.assertIs(task["auto_created"], False)
+        topic_room_id = f"task:{tid}"
+        self.assertEqual(task["room_id"], topic_room_id)
+
+        # Bot actor (explicit updated_by) is rejected: user-created work needs
+        # the human's own confirmation.
+        status, err = self._req("PATCH", f"/api/tasks/{tid}", {"status": "done", "updated_by": bot_a})
+        self.assertEqual(status, 403, err)
+        self.assertIs(err.get("ok"), False)
+        self.assertEqual(err.get("error"), "ceo_confirmation_required")
+        self.assertEqual(err.get("suggested_status"), "review")
+
+        # Nothing changed: task stays not-done and its room stays active.
+        still = next(t for t in self._list_tasks() if t["id"] == tid)
+        self.assertNotEqual(still["status"], "done")
+        room = next(r for r in self._list_rooms() if r["id"] == topic_room_id)
+        self.assertEqual(room["status"], "active")
+        self.assertIsNone(room["completed_at"])
+
+        # The X-Peer-Id header identifies the same bot actor and is gated too.
+        status, err_hdr = self._req(
+            "PATCH",
+            f"/api/tasks/{tid}",
+            {"status": "done"},
+            headers={"X-Peer-Id": bot_a},
+        )
+        self.assertEqual(status, 403, err_hdr)
+        self.assertEqual(err_hdr.get("error"), "ceo_confirmation_required")
+
+        # Explicit CEO confirmation unlocks the bot path.
+        status, confirmed = self._req(
+            "PATCH",
+            f"/api/tasks/{tid}",
+            {"status": "done", "updated_by": bot_a, "ceo_confirmed": True},
+        )
+        self.assertEqual(status, 200, confirmed)
+        self.assertEqual(confirmed["status"], "done")
+        room_done = next(r for r in self._list_rooms() if r["id"] == topic_room_id)
+        self.assertEqual(room_done["status"], "completed")
+        self.assertIsNotNone(room_done["completed_at"])
+
+        # Reopening clears the linked room's completion state.
+        status, reopened = self._req("PATCH", f"/api/tasks/{tid}", {"status": "in_progress"})
+        self.assertEqual(status, 200, reopened)
+        room_reopened = next(r for r in self._list_rooms() if r["id"] == topic_room_id)
+        self.assertEqual(room_reopened["status"], "active")
+        self.assertIsNone(room_reopened["completed_at"])
+
+        # The human/dashboard caller (no actor fields) completes freely.
+        status, human_done = self._req("PATCH", f"/api/tasks/{tid}", {"status": "done"})
+        self.assertEqual(status, 200, human_done)
+        self.assertEqual(human_done["status"], "done")
+        room_final = next(r for r in self._list_rooms() if r["id"] == topic_room_id)
+        self.assertEqual(room_final["status"], "completed")
+
+    def test_user_created_grp_room_completion_guard(self) -> None:
+        bot_a = self._register_bot("RoomGuardBot", pid=3204)
+        room_id = "grp:ceo-owned"
+        encoded = urllib.parse.quote(room_id, safe="")
+
+        status, room = self._req(
+            "POST",
+            "/api/rooms",
+            {"id": room_id, "name": "CEO Owned Room", "members": [bot_a]},
+        )
+        self.assertEqual(status, 201, room)
+        self.assertEqual(room["id"], room_id)
+        self.assertIs(room["auto_created"], False)
+        self.assertEqual(room["created_by"], "dashboard")
+        self.assertEqual(room["status"], "active")
+        self.assertIsNone(room["completed_at"])
+
+        # A bot cannot complete a user-created room.
+        status, err = self._req(
+            "PATCH",
+            f"/api/rooms/{encoded}",
+            {"status": "completed", "updated_by": bot_a},
+        )
+        self.assertEqual(status, 403, err)
+        self.assertIs(err.get("ok"), False)
+        self.assertEqual(err.get("error"), "ceo_confirmation_required")
+        self.assertIn("사용자 확인", err.get("message", ""))
+
+        still_active = next(r for r in self._list_rooms() if r["id"] == room_id)
+        self.assertEqual(still_active["status"], "active")
+        self.assertIsNone(still_active["completed_at"])
+
+        # The human/CEO caller completes it and completed_at is stamped.
+        status, completed = self._req("PATCH", f"/api/rooms/{encoded}", {"status": "completed"})
+        self.assertEqual(status, 200, completed)
+        self.assertEqual(completed["status"], "completed")
+        self.assertIsNotNone(completed["completed_at"])
+
+        listed_completed = next(r for r in self._list_rooms() if r["id"] == room_id)
+        self.assertEqual(listed_completed["status"], "completed")
+        self.assertIsNotNone(listed_completed["completed_at"])
+
+        # Reopening clears completed_at.
+        status, reopened = self._req("PATCH", f"/api/rooms/{encoded}", {"status": "active"})
+        self.assertEqual(status, 200, reopened)
+        self.assertEqual(reopened["status"], "active")
+        self.assertIsNone(reopened["completed_at"])
+
+    def test_auto_created_grp_room_can_be_completed_by_bot(self) -> None:
+        bot_a = self._register_bot("AutoRoomBot", pid=3205)
+        bot_b = self._register_bot("AutoRoomPeer", pid=3206)
+        room_id = "grp:auto-provisioned"
+        encoded = urllib.parse.quote(room_id, safe="")
+
+        # A bot posting into an unregistered grp:* room auto-provisions it with
+        # bot-side ownership (auto_created = 1).
+        status, sent = self._req(
+            "POST",
+            "/send-message",
+            {
+                "from_id": bot_a,
+                "to_id": bot_b,
+                "room_id": room_id,
+                "text": "자동 생성 방 완료 가드 테스트",
+            },
+        )
+        self.assertEqual(status, 200, sent)
+
+        room = next((r for r in self._list_rooms() if r["id"] == room_id), None)
+        self.assertIsNotNone(room)
+        self.assertIs(room["auto_created"], True)
+        self.assertEqual(room["created_by"], "hubbot")
+        self.assertEqual(room["status"], "active")
+
+        # The bot may complete the auto-provisioned room directly.
+        status, completed = self._req(
+            "PATCH",
+            f"/api/rooms/{encoded}",
+            {"status": "completed", "updated_by": bot_a},
+        )
+        self.assertEqual(status, 200, completed)
+        self.assertEqual(completed["status"], "completed")
+        self.assertIsNotNone(completed["completed_at"])
 
 
 if __name__ == "__main__":
