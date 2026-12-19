@@ -3,10 +3,13 @@
 
 Stage 1 of the auto-issue pipeline ("오류 발생건은 자동으로 깃허브 이슈 등록"):
 
-* ``ci-failure``    — invoked from ``.github/workflows/ci-failure-issue.yml`` when a
+* ``ci-failure``      — invoked from ``.github/workflows/ci-failure-issue.yml`` when a
   monitored workflow fails on ``main`` or on a scheduled (nightly) run.
-* ``runtime-error`` — invoked by ops canaries / bridge processes when a runtime error
+* ``runtime-error``   — invoked by ops canaries / bridge processes when a runtime error
   is observed (broker, peers-hubbot, canary, mobile, ...).
+* ``sync-hub-defects``— pulls pending ``hubbot_defect_reports`` rows from a peers hub
+  broker, files each as a ``hubbot-defect`` issue (deduplicated by fingerprint)
+  and PATCHes the ledger rows back to ``filed``.
 
 Guarantees:
 
@@ -25,12 +28,16 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 from datetime import datetime, timezone
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 REDACTED = "***REDACTED***"
 
@@ -50,7 +57,14 @@ OPEN_ISSUE_LIMIT = 300
 
 CI_FAILURE_LABELS = ("bug", "auto-reported", "ci-failure")
 RUNTIME_ERROR_LABELS = ("bug", "auto-reported", "runtime-error")
+HUBBOT_DEFECT_LABEL = "hubbot-defect"
 NIGHTLY_LABEL = "nightly"
+
+# `sync-hub-defects` defaults: the peers hub defect ledger and the GitHub repo
+# that HubBot improvement issues are filed against.
+DEFAULT_HUBBOT_DEFECT_REPO = "insightflo/openhubbot"
+HUB_DEFECT_LIST_DEFAULT_LIMIT = 20
+HUB_DEFECT_LIST_MAX_LIMIT = 200
 
 LABEL_SPECS = {
     "bug": ("d73a4a", "Something isn't working"),
@@ -58,6 +72,7 @@ LABEL_SPECS = {
     "ci-failure": ("b60205", "Continuous integration failure"),
     "runtime-error": ("e99695", "Runtime error report"),
     "nightly": ("006b75", "Nightly / scheduled run"),
+    "hubbot-defect": ("bfd4f2", "HubBot runtime defect (ledger-synced)"),
 }
 
 
@@ -108,11 +123,13 @@ def fingerprint(kind, *parts):
 
     The marker embeds the kind, a readable slug and a 12-hex-char digest of
     ``kind + slug`` so identical failures map to the exact same marker string.
+    Every part passes through :func:`redact_secrets` first so no secret shape
+    can survive inside the marker comment that lands in the issue body.
     """
     kind = str(kind or "").strip()
     if not KIND_RE.match(kind):
         raise ValueError("invalid fingerprint kind: {0!r}".format(kind))
-    slug = normalize_slug("-".join(str(p) for p in parts if p))
+    slug = normalize_slug("-".join(redact_secrets(str(p)) for p in parts if p))
     digest = hashlib.sha256(("{0}\n{1}".format(kind, slug)).encode("utf-8")).hexdigest()[:12]
     marker = FINGERPRINT_TEMPLATE.format(kind=kind, slug=slug, hash12=digest)
     if not FINGERPRINT_RE.match(marker):  # self-check of the marker contract
@@ -353,6 +370,10 @@ def file_runtime_error(repo, source, summary, detail="", severity="",
     marker = fingerprint("runtime-error", source, summary)
     title = build_runtime_error_title(source, summary)
     labels = list(RUNTIME_ERROR_LABELS)
+    # HubBot defect reports carry the dedicated `hubbot-defect` label so the
+    # triage queue can pick them out of generic runtime noise.
+    if is_hubbot_defect_source(source):
+        labels.append(HUBBOT_DEFECT_LABEL)
     body = build_runtime_error_body(marker, source, summary, severity, detail)
 
     if dry_run:
@@ -379,6 +400,182 @@ def _validate_repo(repo):
     if not re.match(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$", repo):
         raise ValueError("invalid --repo (expected owner/name): {0!r}".format(repo))
     return repo
+
+
+def is_hubbot_defect_source(source):
+    """True when a runtime-error source names the HubBot defect channel."""
+    return str(source or "").strip().lower() == HUBBOT_DEFECT_LABEL
+
+
+# ---------------------------------------------------------------------------
+# Hub defect ledger sync (`sync-hub-defects`)
+# ---------------------------------------------------------------------------
+
+def resolve_hub_token(token):
+    """Resolve the hub Bearer token: CLI arg, then CLAUDE_PEERS_HUB_TOKEN / CLAUDE_PEERS_BROKER_AUTH."""
+    for candidate in (token, os.environ.get("CLAUDE_PEERS_HUB_TOKEN"),
+                      os.environ.get("CLAUDE_PEERS_BROKER_AUTH")):
+        value = str(candidate or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def normalize_hub_base_url(hub_url):
+    value = str(hub_url or "").strip().rstrip("/")
+    if not value:
+        raise ValueError("--hub-url is required (or set CLAUDE_PEERS_HUB_URL)")
+    if not re.match(r"^https?://[^\s/]+", value):
+        raise ValueError("--hub-url must be an absolute http(s) URL: {0!r}".format(
+            redact_secrets(value)))
+    return value
+
+
+def hub_json_request(method, url, token, payload=None):
+    """One Bearer-authenticated JSON request against the peers hub.
+
+    Returns ``(status, parsed_json)``; HTTP error bodies are returned (not
+    raised) so callers can branch on status. Transport failures raise
+    :class:`GhError` with a redacted message.
+    """
+    data = None
+    headers = {"Accept": "application/json"}
+    if token:
+        headers["Authorization"] = "Bearer {0}".format(token)
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=30) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            status = resp.status
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            status = exc.code
+        finally:
+            exc.close()
+    except (urllib.error.URLError, OSError) as exc:
+        raise GhError("hub request failed ({0} {1}): {2}".format(
+            method, redact_secrets(url), redact_secrets(str(exc))))
+    try:
+        parsed = json.loads(raw or "{}")
+    except json.JSONDecodeError:
+        parsed = {"raw": raw}
+    return status, parsed
+
+
+def issue_number_from_url(url):
+    match = re.search(r"/issues/(\d+)/?$", str(url or "").strip())
+    return int(match.group(1)) if match else None
+
+
+def build_hub_defect_issue_detail(defect):
+    """Flatten one ledger row into the issue detail block (redacted downstream)."""
+    lines = [
+        "HubBot runtime defect (hubbot_defect_reports #{0})".format(defect.get("id")),
+        "source: {0}".format(defect.get("source") or "unknown"),
+        "tool: {0}".format(defect.get("tool_name") or "unknown"),
+        "occurrences: {0}".format(defect.get("occurrences") or 1),
+        "defect fingerprint: {0}".format(defect.get("fingerprint") or "unknown"),
+        "hub created_at: {0}".format(defect.get("created_at") or "unknown"),
+        "",
+        "---",
+        "",
+        str(defect.get("detail") or ""),
+    ]
+    return "\n".join(lines)
+
+
+def sync_hub_defects(hub_url, hub_token="", repo=DEFAULT_HUBBOT_DEFECT_REPO,
+                     limit=HUB_DEFECT_LIST_DEFAULT_LIMIT, dry_run=False,
+                     runner=None, hub_request=None):
+    """Sync pending hub ``hubbot_defect_reports`` rows to GitHub issues.
+
+    For every pending defect: file (or dedup-comment) via :func:`file_runtime_error`
+    with ``source="hubbot-defect"`` (which adds the ``hubbot-defect`` label), then
+    PATCH the ledger row to ``filed`` with the resulting issue number/url.
+    Dry-run never calls ``gh`` and never PATCHes the hub. Returns a summary dict.
+    """
+    _runner = runner or run_gh
+    _hub_request = hub_request or hub_json_request
+    repo = _validate_repo(repo)
+    base = normalize_hub_base_url(hub_url)
+    token = resolve_hub_token(hub_token)
+    try:
+        raw_limit = int(limit)
+    except (TypeError, ValueError):
+        raise ValueError("--limit must be a positive integer")
+    if raw_limit <= 0:
+        raise ValueError("--limit must be a positive integer")
+    bounded_limit = min(raw_limit, HUB_DEFECT_LIST_MAX_LIMIT)
+
+    query = urllib.parse.urlencode({"status": "pending", "limit": str(bounded_limit)})
+    list_url = "{0}/api/hubbot/defects?{1}".format(base, query)
+    status, payload = _hub_request("GET", list_url, token)
+    if status != 200 or not isinstance(payload, dict) or payload.get("ok") is not True:
+        detail = redact_secrets(json.dumps(payload, ensure_ascii=False)[:200])
+        raise GhError("could not list pending hub defects ({0} {1}): {2}".format(
+            status, "GET", detail))
+    defects = [d for d in (payload.get("defects") or []) if isinstance(d, dict)]
+
+    results = []
+    for defect in defects[:bounded_limit]:
+        defect_id = defect.get("id")
+        summary = str(defect.get("summary") or "").strip() or "(no summary)"
+        detail = build_hub_defect_issue_detail(defect)
+        filed = file_runtime_error(
+            repo=repo,
+            source=HUBBOT_DEFECT_LABEL,
+            summary=summary,
+            detail=detail,
+            severity="",
+            dry_run=dry_run,
+            runner=_runner,
+        )
+        entry = {
+            "defect_id": defect_id,
+            "fingerprint": defect.get("fingerprint") or "",
+            "action": filed.get("action"),
+            "issue": filed.get("issue"),
+            "issue_url": filed.get("issue_url"),
+            "patched": False,
+        }
+        if dry_run:
+            entry["title"] = filed.get("title")
+            entry["labels"] = filed.get("labels")
+            entry["body"] = filed.get("body")
+            results.append(entry)
+            continue
+
+        issue_number = filed.get("issue")
+        if issue_number is None:
+            issue_number = issue_number_from_url(filed.get("issue_url"))
+        issue_url = filed.get("issue_url") or (
+            "https://github.com/{0}/issues/{1}".format(repo, issue_number)
+            if issue_number is not None else None)
+        patch = {"status": "filed"}
+        if issue_number is not None:
+            patch["github_issue_number"] = int(issue_number)
+        if issue_url:
+            patch["github_issue_url"] = issue_url
+        patch_url = "{0}/api/hubbot/defects/{1}".format(base, urllib.parse.quote(str(defect_id)))
+        patch_status, patch_payload = _hub_request("PATCH", patch_url, token, patch)
+        entry["patched"] = patch_status == 200 and isinstance(patch_payload, dict) \
+            and patch_payload.get("ok") is True
+        if not entry["patched"]:
+            entry["patch_error"] = redact_secrets(
+                json.dumps(patch_payload, ensure_ascii=False)[:200])
+        results.append(entry)
+
+    return {
+        "action": "dry-run" if dry_run else "synced",
+        "repo": repo,
+        "hub_url": base,
+        "pending": len(defects),
+        "results": results,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -482,6 +679,24 @@ def build_parser():
     rt.add_argument("--severity", default="", help="severity tag (info, warn, critical, ...)")
     rt.add_argument("--dry-run", action="store_true",
                     help="print the issue that would be filed without calling gh")
+
+    sync = sub.add_parser(
+        "sync-hub-defects",
+        help="File pending hub `hubbot_defect_reports` rows as GitHub issues "
+             "(source=hubbot-defect) and PATCH them to `filed`.")
+    sync.add_argument("--hub-url", default=os.environ.get("CLAUDE_PEERS_HUB_URL", ""),
+                      help="peers hub base URL (e.g. https://hub.example.com); "
+                           "or set CLAUDE_PEERS_HUB_URL")
+    sync.add_argument("--hub-token", default="",
+                      help="hub Bearer token; defaults to CLAUDE_PEERS_HUB_TOKEN / "
+                           "CLAUDE_PEERS_BROKER_AUTH")
+    sync.add_argument("--repo", default=DEFAULT_HUBBOT_DEFECT_REPO,
+                      help="target GitHub repo (default: {0})".format(DEFAULT_HUBBOT_DEFECT_REPO))
+    sync.add_argument("--limit", type=int, default=HUB_DEFECT_LIST_DEFAULT_LIMIT,
+                      help="max pending defects to sync (default: {0})".format(
+                          HUB_DEFECT_LIST_DEFAULT_LIMIT))
+    sync.add_argument("--dry-run", action="store_true",
+                      help="list what would be filed without calling gh or PATCHing the hub")
     return parser
 
 
@@ -501,7 +716,7 @@ def main(argv=None):
                 log_excerpt=load_log_excerpt(args.log_file),
                 dry_run=args.dry_run,
             )
-        else:
+        elif args.command == "runtime-error":
             detail = args.detail if args.detail is not None else "-"
             result = file_runtime_error(
                 repo=args.repo,
@@ -511,9 +726,25 @@ def main(argv=None):
                 severity=args.severity,
                 dry_run=args.dry_run,
             )
+        else:
+            result = sync_hub_defects(
+                hub_url=args.hub_url,
+                hub_token=args.hub_token,
+                repo=args.repo,
+                limit=args.limit,
+                dry_run=args.dry_run,
+            )
     except (GhError, ValueError) as exc:
         print("error: {0}".format(exc), file=sys.stderr)
         return 1
+    if result.get("action") == "dry-run" and args.command == "sync-hub-defects":
+        print("dry-run: would sync {0} pending hub defect(s) from {1}".format(
+            result.get("pending", 0), result.get("hub_url", "")))
+        for entry in result.get("results") or []:
+            print("defect #{0}: {1}".format(entry.get("defect_id"), entry.get("title")))
+            print("labels: {0}".format(", ".join(entry.get("labels") or [])))
+            print("fingerprint: {0}".format(entry.get("fingerprint")))
+        return 0
     if result.get("action") == "dry-run":
         print("dry-run: would file issue in {0}".format(result["repo"]))
         print("title: {0}".format(result["title"]))
