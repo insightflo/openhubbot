@@ -157,6 +157,18 @@ impl HubBotTurnRequest {
     fn turn_scope(&self) -> TurnScope {
         TurnScope::foreground(self.scope_room_id.as_deref().unwrap_or(HUBBOT_ROOM_ID))
     }
+
+    /// Trusted room id this turn's replies must target. A topic/group room
+    /// (`grp:...` / `task:...`) keeps its own id so detached turns, spawned
+    /// jobs, and progress notifications land back in-room; a missing or blank
+    /// scope keeps the legacy HubBot operations room.
+    fn reply_room_id(&self) -> &str {
+        self.scope_room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|room_id| !room_id.is_empty())
+            .unwrap_or(HUBBOT_ROOM_ID)
+    }
 }
 
 /// Exact durable brain-state scope key for one trusted turn scope. Routine
@@ -886,6 +898,10 @@ struct ForegroundSlot {
     handle: Arc<Mutex<Option<JoinHandle<crate::jobs::JobExecutionOutcome>>>>,
     sender_id: String,
     text: String,
+    /// Trusted room the turn came from. An auto-detached turn's completion
+    /// report is posted back there, so topic/group rooms keep their scoped
+    /// replies in-room instead of falling back to the operations room.
+    scope_room_id: Option<String>,
 }
 
 /// Parse a wire job-status string into the durable status enum.
@@ -4573,6 +4589,23 @@ impl HubBotEngine {
                 );
                 return;
             }
+            // Route the completion report back to the room the work came
+            // from: a job spawned by a scoped topic/group turn keeps its
+            // reply in that room, while jobs without a source room keep
+            // landing in the HubBot operations room. Batch siblings share
+            // one room, so the most recent non-empty source wins.
+            let report_room_id = report
+                .jobs
+                .iter()
+                .rev()
+                .find_map(|job| {
+                    job.source_room_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|room_id| !room_id.is_empty())
+                })
+                .unwrap_or(HUBBOT_ROOM_ID)
+                .to_owned();
             let broker = Arc::clone(&report_broker);
             tokio::spawn(async move {
                 // Batch reports coalesce several jobs; carry the most recent
@@ -4580,7 +4613,7 @@ impl HubBotEngine {
                 // representative execution timeline.
                 let trace = report.jobs.iter().rev().find_map(|job| job.trace.as_ref());
                 if let Err(error) = broker
-                    .post_hubbot_message(&report.text, Some(HUBBOT_ROOM_ID), None, None, trace)
+                    .post_hubbot_message(&report.text, Some(&report_room_id), None, None, trace)
                     .await
                 {
                     tracing::warn!(error = %error, "failed to post HubBot job report");
@@ -4754,7 +4787,7 @@ impl HubBotEngine {
     /// `hubbot_chat_sessions` ledger. Best-effort: failures only log.
     fn record_chat_turn(&self, request: &HubBotTurnRequest, reply_text: &str) {
         if let Err(error) = self.pool.record_chat_turn(
-            HUBBOT_ROOM_ID,
+            request.reply_room_id(),
             &clip_chars(&request.text, 200),
             &clip_chars(reply_text, 400),
         ) {
@@ -5948,7 +5981,7 @@ impl HubBotEngine {
             && let Some(title) = should_offload_to_work_session(&request.text, request.voice_call)
         {
             let input = HubBotJobInput::background(title.clone(), request.text.clone())
-                .from_room(HUBBOT_ROOM_ID)
+                .from_room(request.reply_room_id())
                 .requested_by(request.sender_id.clone());
             let token = CancellationToken::new();
             let entered_work_phase = Arc::new(AtomicBool::new(false));
@@ -6093,6 +6126,7 @@ impl HubBotEngine {
             handle: Arc::clone(&handle_slot),
             sender_id: request.sender_id.clone(),
             text: request.text.clone(),
+            scope_room_id: request.scope_room_id.clone(),
         };
         lock_mutex(&self.foreground).insert(FOREGROUND_SLOT_KEY.to_owned(), slot);
 
@@ -6114,7 +6148,7 @@ impl HubBotEngine {
                         let title =
                             format!("{}: {}", DETACHED_JOB_PREFIX, clip_chars(&request.text, 80));
                         let input = HubBotJobInput::background(title, request.text.clone())
-                            .from_room(HUBBOT_ROOM_ID)
+                            .from_room(request.reply_room_id())
                             .requested_by(request.sender_id.clone());
                         match self.pool.register_detached(input, detach_token, handle) {
                             Ok(job) => {
@@ -6267,8 +6301,17 @@ impl HubBotEngine {
             DETACHED_JOB_PREFIX,
             clip_chars(&previous.text, 80)
         );
+        // The auto-detached turn keeps its own trusted scope room so its
+        // completion report lands back in the originating topic/group room,
+        // never in the operations room a later message happened to come from.
+        let scope_room_id = previous
+            .scope_room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|room_id| !room_id.is_empty())
+            .unwrap_or(HUBBOT_ROOM_ID);
         let input = HubBotJobInput::background(title, previous.text.clone())
-            .from_room(HUBBOT_ROOM_ID)
+            .from_room(scope_room_id)
             .requested_by(previous.sender_id.clone());
         match self
             .pool
@@ -7003,7 +7046,7 @@ impl HubBotEngine {
                     extended_tools: self.extended_tools,
                 },
                 batch_id,
-                source_room_id: Some(HUBBOT_ROOM_ID.to_owned()),
+                source_room_id: Some(request.reply_room_id().to_owned()),
                 requested_by: Some(request.sender_id.clone()),
             };
 
@@ -8160,7 +8203,7 @@ impl HubBotEngine {
                 extended_tools: self.extended_tools,
             },
             batch_id: None,
-            source_room_id: Some(HUBBOT_ROOM_ID.to_owned()),
+            source_room_id: Some(request.reply_room_id().to_owned()),
             requested_by: Some(request.sender_id.clone()),
         };
 
