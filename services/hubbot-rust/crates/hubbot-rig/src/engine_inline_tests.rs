@@ -1059,7 +1059,241 @@ async fn soft_detach_suppresses_text_guidance_after_natural_progress_post() {
 }
 
 #[tokio::test]
-async fn soft_detach_is_silent_without_natural_progress_post() {
+async fn multi_round_tool_loop_posts_automatic_progress_without_llm_progress() {
+    // Three distinct read-only tool rounds, then a final text answer. The
+    // LLM never calls notify_user_progress, so the runtime itself must
+    // summarize progress once (after the second tool round) instead of
+    // leaving the user silent until the final answer.
+    let llm = SequencedSystemOneServer::start(
+        Duration::ZERO,
+        vec![
+            openai_response_tool(&[progressive_read_only_tool_call(0)]),
+            openai_response_tool(&[progressive_read_only_tool_call(1)]),
+            openai_response_tool(&[progressive_read_only_tool_call(2)]),
+            openai_response_text("다단계 조회를 마친 최종 결과입니다."),
+        ],
+    )
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else if request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [], "counts": {}}))
+        } else if request.path.starts_with("/api/hubbot/memories") {
+            (200, json!({"memories": []}))
+        } else if request.path.starts_with("/api/hubbot/routines") {
+            (200, json!({"routines": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 921}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = engine
+        .handle_turn(turn_request("상황 전체 확인해줘", test_config(&llm.base_url)))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(!response.detached);
+    assert!(response.text.contains("다단계 조회를 마친 최종 결과입니다."));
+
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        posts.len(),
+        1,
+        "exactly one automatic runtime progress update for a multi-round loop: {posts:?}"
+    );
+    let posted = &posts[0];
+    assert!(
+        posted.body.contains("여러 단계로 이어져") && posted.body.contains("알려드릴게"),
+        "automatic progress must be the natural Korean runtime summary: {}",
+        posted.body
+    );
+    assert!(
+        posted.body.contains("2단계") && posted.body.contains("조회"),
+        "automatic progress must summarize how many rounds ran: {}",
+        posted.body
+    );
+    for internal_jargon in ["list_tasks", "list_memories", "notify_user_progress"] {
+        assert!(
+            !posted.body.contains(internal_jargon),
+            "automatic progress must never leak internal tool jargon: {}",
+            posted.body
+        );
+    }
+}
+
+#[tokio::test]
+async fn automatic_progress_is_suppressed_when_llm_calls_notify_user_progress() {
+    // The LLM shares progress naturally in round 1, so the runtime must not
+    // duplicate it with its own canned line during the following rounds.
+    let progress_text = "지금 작업 목록을 확인하고 있어요.";
+    let llm = SequencedSystemOneServer::start(
+        Duration::ZERO,
+        vec![
+            openai_response_tool(&[("notify_user_progress", json!({"message": progress_text}))]),
+            openai_response_tool(&[progressive_read_only_tool_call(0)]),
+            openai_response_tool(&[progressive_read_only_tool_call(1)]),
+            openai_response_text("자연 진행 후 최종 결과입니다."),
+        ],
+    )
+    .await;
+    let broker = MockHttpServer::start(|request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (200, json!({"config": {}, "peers": []}))
+        } else if request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [], "counts": {}}))
+        } else if request.path.starts_with("/api/hubbot/memories") {
+            (200, json!({"memories": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 922}))
+        }
+    })
+    .await;
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+
+    let response = engine
+        .handle_turn(turn_request("상황 확인해줘", test_config(&llm.base_url)))
+        .await;
+
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(!response.detached);
+    assert!(response.text.contains("자연 진행 후 최종 결과입니다."));
+
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert_eq!(
+        posts.len(),
+        1,
+        "the LLM-authored progress line must be the only progress post: {posts:?}"
+    );
+    assert!(
+        posts[0].body.contains(progress_text),
+        "the natural LLM progress update must reach the room: {}",
+        posts[0].body
+    );
+    assert!(
+        !posts[0].body.contains("여러 단계로 이어져"),
+        "the runtime must not duplicate a progress line the LLM just posted: {}",
+        posts[0].body
+    );
+}
+
+#[tokio::test]
+async fn background_multi_round_job_posts_automatic_progress_before_completion() {
+    // A long multi-round background job must not be silent between its
+    // start and its completion report: the runtime summarizes progress once
+    // the tool loop crosses the second round.
+    let llm = SequencedSystemOneServer::start(
+        Duration::ZERO,
+        vec![
+            openai_response_tool(&[progressive_read_only_tool_call(0)]),
+            openai_response_tool(&[progressive_read_only_tool_call(1)]),
+            openai_response_tool(&[progressive_read_only_tool_call(2)]),
+            openai_response_text("백그라운드 다단계 결과입니다."),
+        ],
+    )
+    .await;
+    let llm_url = llm.base_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {
+                        "provider": "openai",
+                        "auth_type": "api_key",
+                        "model": "test-model",
+                        "base_url": llm_url,
+                        "api_key": ""
+                    },
+                    "peers": [],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.path.starts_with("/api/tasks") {
+            (200, json!({"tasks": [], "counts": {}}))
+        } else if request.path.starts_with("/api/hubbot/memories") {
+            (200, json!({"memories": []}))
+        } else if request.path.starts_with("/api/hubbot/routines") {
+            (200, json!({"routines": []}))
+        } else {
+            (200, json!({"ok": true, "message_id": 923}))
+        }
+    })
+    .await;
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2)
+        .expect("engine with reporting pool");
+
+    let job = engine
+        .spawn_background_job_with_config(
+            HubBotJobInput::background("다단계 점검", "여러 단계로 확인해줘"),
+            test_config(&llm.base_url),
+        )
+        .expect("spawn job");
+    let record = wait_for_terminal_job(&engine, job.id).await;
+    assert_eq!(record.status, HubBotJobStatus::Completed);
+    assert_eq!(record.result_summary.as_deref(), Some("백그라운드 다단계 결과입니다."));
+    // The completion report is posted asynchronously once the job settles.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let posted = broker.requests().iter().any(|request| {
+                request.path == "/api/hubbot/internal/post"
+                    && request.body.contains("백그라운드 다단계 결과입니다.")
+            });
+            if posted {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("background completion report post");
+
+    let posts = broker
+        .requests()
+        .into_iter()
+        .filter(|request| request.path == "/api/hubbot/internal/post")
+        .collect::<Vec<_>>();
+    assert!(
+        posts.len() >= 2,
+        "expected one automatic progress post plus the completion report: {posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|request| request.body.contains("여러 단계로 이어져")),
+        "the background loop must share automatic runtime progress: {posts:?}"
+    );
+    let progress_posts = posts
+        .iter()
+        .filter(|request| request.body.contains("여러 단계로 이어져"))
+        .count();
+    assert_eq!(
+        progress_posts, 1,
+        "automatic progress is cadence-bounded, never spam: {posts:?}"
+    );
+    assert!(
+        posts
+            .iter()
+            .any(|request| request.body.contains("백그라운드 다단계 결과입니다.")),
+        "the job completion report must still be posted: {posts:?}"
+    );
+}
+
+#[tokio::test]
+async fn text_soft_detach_without_natural_progress_returns_interim_guidance() {
     let llm = DelayedSystemOneServer::start(
         Duration::from_millis(450),
         openai_response_text("늦게 도착한 최종 결과입니다."),
@@ -1087,9 +1321,24 @@ async fn soft_detach_is_silent_without_natural_progress_post() {
     assert!(response.ok, "unexpected response: {response:?}");
     assert!(response.detached);
     assert!(response.job_id.is_some());
+    // A text soft-detach must never be silent: without a natural LLM
+    // progress post the broker gets a concise natural Korean interim
+    // acknowledgement it can show immediately.
     assert!(
-        response.text.is_empty(),
-        "text soft-detach must stay silent because the UI already shows live progress: {:?}",
+        !response.text.is_empty(),
+        "text soft-detach must return interim Korean guidance, not silence: {:?}",
+        response.text
+    );
+    assert!(
+        response.text.contains("확인했어요")
+            && response.text.contains("백그라운드")
+            && response.text.contains("알려드릴게요"),
+        "interim guidance must be the natural Korean detach acknowledgement: {}",
+        response.text
+    );
+    assert!(
+        !response.text.contains("작업 세션(#") && !response.text.contains("#{"),
+        "interim guidance must not leak robotic job-id plumbing: {}",
         response.text
     );
 
@@ -1118,7 +1367,7 @@ async fn soft_detach_is_silent_without_natural_progress_post() {
     assert_eq!(
         posts.len(),
         1,
-        "only the real completion answer may be posted for a silent text soft-detach: {posts:?}"
+        "the interim guidance rides the turn response, so only the real completion answer is engine-posted: {posts:?}"
     );
     assert!(
         posts
@@ -1133,6 +1382,24 @@ async fn soft_detach_is_silent_without_natural_progress_post() {
                 .contains("확인·처리할 항목이 많아 별도 작업 세션")
         }),
         "robotic text detach guidance must not be posted: {posts:?}"
+    );
+}
+
+#[test]
+fn text_soft_detach_guidance_is_concise_natural_korean() {
+    assert!(!TEXT_DETACHED_GUIDANCE.trim().is_empty());
+    assert!(TEXT_DETACHED_GUIDANCE.contains("확인했어요"));
+    assert!(TEXT_DETACHED_GUIDANCE.contains("백그라운드"));
+    // No internal plumbing jargon: job ids, markdown, warnings.
+    for forbidden in ["작업 세션(#", "#{", "⚠", "```", "[선택지]"] {
+        assert!(
+            !TEXT_DETACHED_GUIDANCE.contains(forbidden),
+            "detach guidance must stay natural: {TEXT_DETACHED_GUIDANCE}"
+        );
+    }
+    assert!(
+        TEXT_DETACHED_GUIDANCE.chars().count() <= 120,
+        "detach guidance must stay concise: {TEXT_DETACHED_GUIDANCE}"
     );
 }
 
