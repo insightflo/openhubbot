@@ -2047,6 +2047,141 @@ async fn executes_list_bot_schedules_with_filters() {
     }
 }
 
+/// Issue #207 fixtures: the ledger stores the canonical peer id while the
+/// LLM addresses the bot by its Korean display name, its OpenBot-UUID alias,
+/// or a former alias after a rename. Every identity form must resolve to the
+/// canonical id before the query reaches the broker.
+fn issue_207_context() -> BrokerContext {
+    BrokerContext {
+        peers: vec![
+            json!({
+                "id": "host-1",
+                "alias": "OpenBot-Host",
+                "display_name": "맥 호스트",
+                "kind": "openbot-host",
+                "role": "host",
+                "status": "online",
+            }),
+            json!({
+                "id": "mgjqq5rv",
+                "alias": "OpenBot-Mac-agent-e7d1e4c4",
+                "display_name": "헌터",
+                "agent_name": "헌터",
+                "kind": "openbot",
+                "role": "bot",
+                "peer_category": "agent_bot",
+                "status": "online",
+                "host_id": "host-1",
+                "alias_history": ["헌터-구버전"],
+            }),
+            json!({
+                "id": "human",
+                "alias": "CEO",
+                "display_name": "대표",
+                "role": "human",
+                "peer_category": "human",
+                "status": "online",
+            }),
+        ],
+        briefing: json!({"hub_version": "2.0.0"}),
+        ..BrokerContext::default()
+    }
+}
+
+#[tokio::test]
+async fn executes_list_bot_schedules_resolves_display_alias_and_history_to_peer_id() {
+    let (client, server) = client_and_server(|_| (200, json!({"schedules": [], "count": 0}))).await;
+    let ctx = issue_207_context();
+    for target in [
+        "헌터",
+        "OpenBot-Mac-agent-e7d1e4c4",
+        "헌터-구버전",
+        "  mgjqq5rv  ",
+    ] {
+        let action = HubBotAction::ListBotSchedules {
+            bot_id: Some(target.to_owned()),
+            status: None,
+            theme: None,
+            from: None,
+            to: None,
+        };
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 4);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert!(
+            request.path.contains("bot_id=mgjqq5rv"),
+            "bot_id must canonicalize to mgjqq5rv, got: {}",
+            request.path
+        );
+    }
+}
+
+#[tokio::test]
+async fn executes_list_tasks_resolves_display_alias_and_history_assignee_to_peer_id() {
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({"tasks": [], "counts": {"queued": 0, "in_progress": 0, "review": 0, "done": 0}, "auto_task_enabled": true}),
+        )
+    })
+    .await;
+    let ctx = issue_207_context();
+    for target in ["헌터", "OpenBot-Mac-agent-e7d1e4c4", "헌터-구버전"] {
+        let action = HubBotAction::ListTasks {
+            bot_id: Some(target.to_owned()),
+            status: None,
+            limit: None,
+        };
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert!(request.path.starts_with("/api/tasks?"));
+        assert!(
+            request.path.contains("assignee=mgjqq5rv"),
+            "assignee must canonicalize to mgjqq5rv, got: {}",
+            request.path
+        );
+    }
+}
+
+#[tokio::test]
+async fn executes_list_shared_states_resolves_display_alias_and_history_to_peer_id() {
+    let (client, server) = client_and_server(|_| (200, json!({"states": [], "count": 0}))).await;
+    let ctx = issue_207_context();
+    for target in ["헌터", "OpenBot-Mac-agent-e7d1e4c4", "헌터-구버전"] {
+        let action = HubBotAction::ListSharedStates {
+            active_only: None,
+            bot_id: Some(target.to_owned()),
+            status: None,
+            topic: None,
+            needs_ceo_decision: None,
+            q: None,
+            limit: None,
+        };
+        let result = execute_broker_action(&action, &client, &ctx, "human").await;
+        assert!(result.ok, "{}", result.message);
+    }
+    let requests = server.requests();
+    assert_eq!(requests.len(), 3);
+    for request in &requests {
+        assert_eq!(request.method, "GET");
+        assert!(request.path.starts_with("/api/shared-states?"));
+        assert!(
+            request.path.contains("bot_id=mgjqq5rv"),
+            "bot_id must canonicalize to mgjqq5rv, got: {}",
+            request.path
+        );
+    }
+}
+
 #[tokio::test]
 async fn executes_upsert_bot_schedule_resolving_display_name() {
     let (client, server) =

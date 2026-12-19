@@ -4610,7 +4610,7 @@ function listSharedStates(filters: Record<string, unknown> = {}): { states: Shar
   const clauses: string[] = [];
   const params: (string | number)[] = [];
   const rawBot = typeof filters.bot_id === "string" ? filters.bot_id.trim() : "";
-  if (rawBot) { clauses.push("bot_id = ?"); params.push(sharedStateBotId(rawBot, rawBot)); }
+  if (rawBot) { clauses.push("bot_id = ?"); params.push(resolvePeerIdForQueryFilter(rawBot)); }
   const topic = typeof filters.topic === "string" ? filters.topic.trim().toLowerCase() : "";
   if (topic) { clauses.push("(lower(topic) LIKE ? OR lower(topic_key) LIKE ?)"); params.push(`%${topic}%`, `%${topic}%`); }
   const status = typeof filters.status === "string" ? filters.status.trim().toLowerCase() : "";
@@ -6357,8 +6357,7 @@ function listTasks(limit = 150, statusFilter = "", assigneeFilter = ""): TaskPub
   ).all(...params, safeLimit) as TaskRow[];
   let out = rows.map(toTaskPublic);
   if (assigneeFilter) {
-    const resolved = resolveRecipient(assigneeFilter) ?? resolvePeer(assigneeFilter);
-    const wantId = resolved ? resolved.id : assigneeFilter;
+    const wantId = resolvePeerIdForQueryFilter(assigneeFilter);
     out = out.filter((t) => t.assignees.includes(wantId));
   }
   return attachNextSchedulesToTasks(out);
@@ -9535,7 +9534,11 @@ function queryBotSchedules(input: {
   }
   let botId = "";
   if (typeof input.bot_id === "string" && input.bot_id.trim()) {
-    botId = resolveBotScheduleBot(input.bot_id).id;
+    // Read-only query filters resolve display names, aliases, and
+    // alias_history to the canonical peer id instead of requiring an
+    // assignable bot (issue #207); unknown values keep the raw filter so the
+    // query stays a plain equality match.
+    botId = resolvePeerIdForQueryFilter(input.bot_id);
   } else if (input.bot_id !== undefined && input.bot_id !== null && input.bot_id !== "") {
     throw new RequestValidationError("bot_id must be a string");
   }
@@ -12965,6 +12968,71 @@ function resolveRecipient(address: string): PeerWithAlias | null {
     throw new PeerNotFoundError(`Multiple agents named "${trimmed}" found; specify peer ID instead: ${choices}`);
   }
   return null;
+}
+
+// Canonicalize a peer filter value (`bot_id` / `assignee`) for READ-ONLY ledger
+// list queries (bot_schedules / tasks / shared_states). Callers address bots by
+// display name (`host_agents.name`, e.g. "헌터"), by a former alias after a
+// rename (`peers.alias_history`), or by the dashboard's computed display label,
+// while the ledger rows themselves always store the canonical peer id. Without
+// this resolution a query like `GET /api/schedules?bot_id=헌터` filters on the
+// literal display name and silently returns 0 rows (GitHub issue #207).
+// Unlike `resolveRecipient`, this resolver never throws: ambiguous or unknown
+// values fall back to the trimmed input so the equality filter keeps its plain
+// "no match -> no rows" semantics instead of failing the whole query.
+function resolvePeerIdForQueryFilter(raw: string): string {
+  const trimmed = raw.trim().normalize("NFKC");
+  if (!trimmed) return raw.trim();
+  let direct: PeerWithAlias | null = null;
+  try { direct = resolveRecipient(trimmed) ?? resolvePeer(trimmed); } catch { /* Ambiguous identities stay unresolved. */ }
+  if (direct) return direct.id;
+  // host_agents.name exact (case-insensitive, trimmed) match -> managed peer
+  // (host_id, agent_id), so display names resolve even when peers.alias is an
+  // OpenBot-UUID slug like "OpenBot-Mac-agent-e7d1e4c4".
+  const byAgentName = uniqueQueryFilterId(
+    (db.query(
+      `SELECT DISTINCT p.id FROM peers p
+       JOIN host_agents ha ON ha.host_id = p.host_id AND ha.agent_id = p.agent_id
+       WHERE LOWER(TRIM(ha.name)) = LOWER(?)
+       ORDER BY p.id`,
+    ).all(trimmed) as Array<{ id?: unknown }>)
+      .map((row) => (typeof row.id === "string" ? row.id : ""))
+      .filter(Boolean),
+  );
+  if (byAgentName) return byAgentName;
+  // Renamed bots stay addressable by their former aliases (unique match only).
+  const wantedKey = aliasKey(trimmed);
+  if (wantedKey) {
+    const historyRows = db.query(
+      "SELECT id, alias_history FROM peers WHERE alias_history IS NOT NULL AND alias_history <> '[]'",
+    ).all() as Array<{ id?: unknown; alias_history?: unknown }>;
+    const byHistory = uniqueQueryFilterId(
+      historyRows
+        .filter((row) => typeof row.id === "string" && row.id
+          && parseAliasHistory(row.alias_history).includes(wantedKey))
+        .map((row) => String(row.id)),
+    );
+    if (byHistory) return byHistory;
+  }
+  // dashboardPeers() computed display_name / agent_name, unique match only.
+  const viewNeedle = trimmed.toLowerCase();
+  const byView = uniqueQueryFilterId(
+    (dashboardPeers() as Array<{ id?: unknown; display_name?: unknown; agent_name?: unknown }>)
+      .filter((peer) => typeof peer.id === "string" && peer.id
+        && [peer.display_name, peer.agent_name].some(
+          (value) => typeof value === "string" && value.trim().toLowerCase() === viewNeedle,
+        ))
+      .map((peer) => String(peer.id)),
+  );
+  if (byView) return byView;
+  return raw.trim();
+}
+
+// A single distinct (lowercased) peer id from candidate rows, or null when the
+// candidates are absent or ambiguous so query filters never guess.
+function uniqueQueryFilterId(ids: string[]): string | null {
+  const distinct = new Set(ids.map((id) => id.trim().toLowerCase()).filter(Boolean));
+  return distinct.size === 1 ? [...distinct][0]! : null;
 }
 
 // When a caller replies (`reply_to_id`) without specifying an explicit peer
