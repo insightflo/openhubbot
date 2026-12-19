@@ -4669,11 +4669,32 @@ function recordSharedState(input: Record<string, unknown>): { state: SharedState
   return { state: result.state, superseded_count: result.superseded_count, ...(result.scheduleRow ? { synced_schedule: botScheduleToPublic(result.scheduleRow) } : {}) };
 }
 
+// Parse a comma-separated `ids` query value (e.g. `ids=46,47,48,86`, also
+// accepting a JSON array from RPC bodies) into a deduplicated list of positive
+// integers capped at 100 entries. Invalid tokens (blank, non-numeric, zero,
+// negative, fractional) are ignored; an empty result means "no id filter" so
+// callers skip the `id IN (...)` clause entirely.
+function parseLedgerIdList(raw: unknown): number[] {
+  const tokens: unknown[] = Array.isArray(raw) ? raw : typeof raw === "string" ? raw.split(",") : [];
+  const seen = new Set<number>();
+  const out: number[] = [];
+  for (const token of tokens) {
+    const numeric = Number(String(token ?? "").trim());
+    if (!Number.isInteger(numeric) || numeric <= 0 || seen.has(numeric)) continue;
+    seen.add(numeric);
+    out.push(numeric);
+    if (out.length >= 100) break;
+  }
+  return out;
+}
+
 function listSharedStates(filters: Record<string, unknown> = {}): { states: SharedState[]; count: number } {
   const clauses: string[] = [];
   const params: (string | number)[] = [];
   const rawBot = typeof filters.bot_id === "string" ? filters.bot_id.trim() : "";
   if (rawBot) { clauses.push("bot_id = ?"); params.push(resolvePeerIdForQueryFilter(rawBot)); }
+  const ids = parseLedgerIdList(filters.ids);
+  if (ids.length) { clauses.push(`id IN (${ids.map(() => "?").join(", ")})`); params.push(...ids); }
   const topic = typeof filters.topic === "string" ? filters.topic.trim().toLowerCase() : "";
   if (topic) { clauses.push("(lower(topic) LIKE ? OR lower(topic_key) LIKE ?)"); params.push(`%${topic}%`, `%${topic}%`); }
   const status = typeof filters.status === "string" ? filters.status.trim().toLowerCase() : "";
@@ -6833,13 +6854,26 @@ function getTaskById(id: number): TaskRow | null {
   return db.query("SELECT * FROM tasks WHERE id = ?").get(id) as TaskRow | null;
 }
 
-function listTasks(limit = 150, statusFilter = "", assigneeFilter = ""): TaskPublic[] {
+function listTasks(limit = 150, statusFilter = "", assigneeFilter = "", search: { q?: string; ids?: number[] } = {}): TaskPublic[] {
   const safeLimit = Number.isInteger(limit) && limit > 0 ? Math.min(limit, 500) : 150;
   const clauses: string[] = [];
   const params: unknown[] = [];
   if (statusFilter && VALID_TASK_STATUSES.has(statusFilter as TaskStatus)) {
     clauses.push("status = ?");
     params.push(statusFilter);
+  }
+  // Additive `GET /api/tasks` ledger-search filters: case-insensitive keyword
+  // match across title/description/room_id (the tasks table has no `topic`
+  // column) and exact `id IN (...)` lookup, both parameterized.
+  const searchNeedle = typeof search.q === "string" ? search.q.trim().toLowerCase() : "";
+  if (searchNeedle) {
+    clauses.push("(lower(title) LIKE ? OR lower(description) LIKE ? OR lower(COALESCE(room_id, '')) LIKE ?)");
+    for (let i = 0; i < 3; i++) params.push(`%${searchNeedle}%`);
+  }
+  const searchIds = Array.isArray(search.ids) ? search.ids.filter((id) => Number.isInteger(id) && id > 0) : [];
+  if (searchIds.length) {
+    clauses.push(`id IN (${searchIds.map(() => "?").join(", ")})`);
+    params.push(...searchIds);
   }
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const rows = db.query(
@@ -10051,6 +10085,7 @@ function queryBotSchedules(input: {
   status?: unknown;
   theme?: unknown;
   q?: unknown;
+  ids?: unknown;
   limit?: unknown;
   paginate?: unknown;
   include_series?: unknown;
@@ -10117,6 +10152,9 @@ function queryBotSchedules(input: {
   const status = !rawStatus || rawStatus === "all" ? "all" : normalizeBotScheduleStatus(rawStatus);
   const themeNeedle = typeof input.theme === "string" ? input.theme.trim().toLowerCase() : "";
   const queryNeedle = typeof input.q === "string" ? input.q.trim().toLowerCase() : "";
+  // Exact ledger row lookup (`ids=46,47`) combines with the q/bot_id/status/
+  // theme/range filters above; invalid tokens are ignored by the parser.
+  const idFilter = parseLedgerIdList(input.ids);
   let limit = 200;
   if (input.limit !== undefined && input.limit !== null && input.limit !== "") {
     const numeric = typeof input.limit === "number" ? input.limit : Number(input.limit);
@@ -10126,6 +10164,7 @@ function queryBotSchedules(input: {
 
   const rows = db.query("SELECT * FROM bot_schedules ORDER BY scheduled_at ASC, id ASC").all() as BotScheduleRow[];
   const baseRows = rows.filter((row) => {
+    if (idFilter.length && !idFilter.includes(row.id)) return false;
     if (botId && row.bot_id !== botId) return false;
     if (themeNeedle && !row.theme.toLowerCase().includes(themeNeedle)) return false;
     if (queryNeedle) {
@@ -10180,6 +10219,194 @@ function queryBotSchedules(input: {
     });
   }
   return payload;
+}
+
+// ---------------------------------------------------------------------------
+// Unified ledger search: GET /api/ledger/search
+// ---------------------------------------------------------------------------
+
+// HubBot (and any authenticated client) can search and fetch exact ledger rows
+// (bot_schedules / tasks / shared_states) server-side without dumping whole
+// tables and spilling into chunks. `compact=true` (the default) projects
+// concise fields with 160/120-char previews so a response stays well below
+// HubBot's ~4,000-character spill threshold; `compact=false` returns the full
+// public row shapes used by the per-table endpoints. Every filter below is a
+// parameterized SQL predicate — no string interpolation of user input.
+
+const LEDGER_SEARCH_SCOPES = new Set(["all", "schedules", "tasks", "shared_states"]);
+
+function ledgerPreview(value: string | null | undefined, maxChars: number): string {
+  const text = typeof value === "string" ? value : "";
+  return text.length > maxChars ? text.slice(0, maxChars) : text;
+}
+
+function ledgerCompactSchedule(row: BotScheduleRow, labels: Map<string, string>): Record<string, unknown> {
+  return {
+    id: row.id,
+    bot_id: row.bot_id,
+    bot_alias: labels.get(row.bot_id) ?? "",
+    theme: row.theme,
+    title: row.title,
+    status: row.status,
+    scheduled_at: row.scheduled_at,
+    task_id: row.task_id,
+    details_preview: ledgerPreview(row.details, 160),
+  };
+}
+
+function ledgerCompactTask(row: TaskRow): Record<string, unknown> {
+  return {
+    id: row.id,
+    title: row.title,
+    status: VALID_TASK_STATUSES.has(row.status as TaskStatus) ? row.status : "queued",
+    assignee_ids: assigneesWithDefaultTaskOwner(parseRoomMembersJson(row.assignees_json)),
+    auto_created: row.auto_created === 1,
+    room_id: row.room_id,
+    updated_at: row.updated_at,
+    description_preview: ledgerPreview(row.description, 160),
+  };
+}
+
+function ledgerCompactSharedState(row: SharedState, labels: Map<string, string>): Record<string, unknown> {
+  return {
+    id: row.id,
+    bot_id: row.bot_id,
+    bot_alias: labels.get(row.bot_id) ?? row.bot_alias ?? "",
+    topic: row.topic,
+    status: row.status,
+    needs_ceo_decision: Boolean(row.needs_ceo_decision),
+    updated_at: row.updated_at,
+    summary_preview: ledgerPreview(row.summary, 160),
+    next_action_preview: ledgerPreview(row.next_action, 120),
+  };
+}
+
+// Query parameter contract (all optional):
+//   scope              all (default) | schedules | tasks | shared_states
+//   ids                comma-separated positive integers (deduped, max 100),
+//                      applied per table against its own `id` column
+//   q                  case-insensitive substring keyword
+//   bot_id             alias/display name resolved via resolvePeerIdForQueryFilter;
+//                      schedules/shared_states by owner, tasks by assignee
+//   status             exact per-table status equality; "all" disables it
+//   theme              schedules-only case-insensitive substring match
+//   active_only        shared_states superseded filter, default true
+//   needs_ceo_decision shared_states-only flag filter when "1"/"true"
+//   limit              default 20, clamped 1..100, applied per table
+//   compact            default true; compact=false returns full public rows
+// Returns { ok, scope, compact, counts, schedules, tasks, shared_states }.
+function ledgerSearch(params: URLSearchParams): Record<string, unknown> {
+  const rawScope = (params.get("scope") ?? "").trim().toLowerCase() || "all";
+  if (!LEDGER_SEARCH_SCOPES.has(rawScope)) {
+    throw new RequestValidationError("scope must be one of: all, schedules, tasks, shared_states");
+  }
+  const scope = rawScope;
+  const ids = parseLedgerIdList(params.get("ids"));
+  const idClause = ids.length ? `id IN (${ids.map(() => "?").join(", ")})` : "";
+  const queryNeedle = (params.get("q") ?? "").trim().toLowerCase();
+  const rawBot = (params.get("bot_id") ?? "").trim();
+  const botId = rawBot ? resolvePeerIdForQueryFilter(rawBot) : "";
+  const statusNeedle = (params.get("status") ?? "").trim().toLowerCase();
+  const statusMatch = statusNeedle && statusNeedle !== "all" ? statusNeedle : "";
+  const themeNeedle = (params.get("theme") ?? "").trim().toLowerCase();
+  const activeOnly = !["false", "0"].includes((params.get("active_only") ?? "").trim().toLowerCase());
+  const needsCeoDecision = ["1", "true"].includes((params.get("needs_ceo_decision") ?? "").trim().toLowerCase());
+  const rawLimit = (params.get("limit") ?? "").trim();
+  let limit = 20;
+  if (rawLimit !== "") {
+    const numeric = Number(rawLimit);
+    if (!Number.isFinite(numeric)) {
+      throw new RequestValidationError("limit must be a positive integer between 1 and 100");
+    }
+    limit = Math.min(100, Math.max(1, Math.floor(numeric)));
+  }
+  const compact = !["false", "0"].includes((params.get("compact") ?? "").trim().toLowerCase());
+
+  let scheduleRows: BotScheduleRow[] = [];
+  if (scope === "all" || scope === "schedules") {
+    const clauses: string[] = [];
+    const sqlParams: (string | number)[] = [];
+    if (idClause) { clauses.push(idClause); sqlParams.push(...ids); }
+    if (botId) { clauses.push("bot_id = ?"); sqlParams.push(botId); }
+    if (statusMatch) { clauses.push("status = ?"); sqlParams.push(statusMatch); }
+    if (themeNeedle) { clauses.push("lower(theme) LIKE ?"); sqlParams.push(`%${themeNeedle}%`); }
+    if (queryNeedle) {
+      clauses.push("(lower(theme) LIKE ? OR lower(title) LIKE ? OR lower(why) LIKE ? OR lower(details) LIKE ?)");
+      for (let i = 0; i < 4; i++) sqlParams.push(`%${queryNeedle}%`);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    scheduleRows = db.query(
+      `SELECT * FROM bot_schedules ${where} ORDER BY scheduled_at ASC, id ASC LIMIT ?`,
+    ).all(...sqlParams, limit) as BotScheduleRow[];
+  }
+
+  let taskRows: TaskRow[] = [];
+  if (scope === "all" || scope === "tasks") {
+    const clauses: string[] = [];
+    const sqlParams: (string | number)[] = [];
+    if (idClause) { clauses.push(idClause); sqlParams.push(...ids); }
+    if (statusMatch) { clauses.push("status = ?"); sqlParams.push(statusMatch); }
+    if (queryNeedle) {
+      clauses.push("(lower(title) LIKE ? OR lower(description) LIKE ? OR lower(COALESCE(room_id, '')) LIKE ?)");
+      for (let i = 0; i < 3; i++) sqlParams.push(`%${queryNeedle}%`);
+    }
+    if (botId) {
+      // Exact assignee membership stays inside the parameterized SQL query.
+      // The default owner (hubbot) also owns tasks whose assignees list is
+      // empty, honoring the no-unassigned-tasks domain rule.
+      const memberClause = "EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(assignees_json) THEN assignees_json ELSE '[]' END) WHERE value = ?)";
+      clauses.push(botId === DEFAULT_TASK_OWNER_ID ? `(${memberClause} OR assignees_json = '[]')` : memberClause);
+      sqlParams.push(botId);
+    }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    taskRows = db.query(
+      `SELECT * FROM tasks ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+    ).all(...sqlParams, limit) as TaskRow[];
+  }
+
+  let sharedRows: SharedState[] = [];
+  if (scope === "all" || scope === "shared_states") {
+    const clauses: string[] = [];
+    const sqlParams: (string | number)[] = [];
+    if (idClause) { clauses.push(idClause); sqlParams.push(...ids); }
+    if (botId) { clauses.push("bot_id = ?"); sqlParams.push(botId); }
+    if (statusMatch) { clauses.push("status = ?"); sqlParams.push(statusMatch); }
+    if (queryNeedle) {
+      clauses.push("(lower(topic) LIKE ? OR lower(summary) LIKE ? OR lower(next_action) LIKE ? OR lower(bot_alias) LIKE ?)");
+      for (let i = 0; i < 4; i++) sqlParams.push(`%${queryNeedle}%`);
+    }
+    if (needsCeoDecision) { clauses.push("needs_ceo_decision = 1"); }
+    if (activeOnly) { clauses.push("superseded_by IS NULL"); }
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    sharedRows = db.query(
+      `SELECT * FROM shared_states ${where} ORDER BY updated_at DESC, id DESC LIMIT ?`,
+    ).all(...sqlParams, limit) as SharedState[];
+  }
+
+  const labels = resolveDirectPeerLabels([
+    ...new Set([...scheduleRows.map((row) => row.bot_id), ...sharedRows.map((row) => row.bot_id)]),
+  ]);
+  const schedulePeers = !compact && scheduleRows.length ? botSchedulePeerViews() : undefined;
+  return {
+    ok: true,
+    scope,
+    compact,
+    counts: {
+      schedules: scheduleRows.length,
+      tasks: taskRows.length,
+      shared_states: sharedRows.length,
+      total: scheduleRows.length + taskRows.length + sharedRows.length,
+    },
+    schedules: compact
+      ? scheduleRows.map((row) => ledgerCompactSchedule(row, labels))
+      : scheduleRows.map((row) => botScheduleToPublic(row, schedulePeers)),
+    tasks: compact
+      ? taskRows.map((row) => ledgerCompactTask(row))
+      : attachNextSchedulesToTasks(taskRows.map((row) => toTaskPublic(row))),
+    shared_states: compact
+      ? sharedRows.map((row) => ledgerCompactSharedState(row, labels))
+      : sharedRows.map((row) => ({ ...row, bot_alias: labels.get(row.bot_id) ?? row.bot_alias ?? "" })),
+  };
 }
 
 function botSchedulesSummary(): Record<string, unknown> {
@@ -20480,8 +20707,11 @@ async function route(req: Request, url: URL): Promise<Response> {
           const requested = Number(url.searchParams.get("limit") ?? "200");
           const statusFilter = (url.searchParams.get("status") ?? "").trim().toLowerCase();
           const assigneeFilter = (url.searchParams.get("assignee") ?? "").trim();
+          // Additive ledger-search filters: keyword match + exact id lookup.
+          const searchNeedle = (url.searchParams.get("q") ?? "").trim();
+          const searchIds = parseLedgerIdList(url.searchParams.get("ids"));
           return Response.json({
-            tasks: listTasks(requested, statusFilter, assigneeFilter),
+            tasks: listTasks(requested, statusFilter, assigneeFilter, { q: searchNeedle, ids: searchIds }),
             counts: taskCounts(),
             auto_task_enabled: isAutoTaskEnabled(),
             auto_split_task_enabled: isAutoSplitTaskEnabled(),
@@ -20495,6 +20725,7 @@ async function route(req: Request, url: URL): Promise<Response> {
             status: url.searchParams.get("status"),
             theme: url.searchParams.get("theme"),
             q: url.searchParams.get("q"),
+            ids: url.searchParams.get("ids"),
             limit: url.searchParams.get("limit"),
             paginate: url.searchParams.get("paginate"),
             include_series: url.searchParams.get("include_series"),
@@ -20503,6 +20734,11 @@ async function route(req: Request, url: URL): Promise<Response> {
             after_scheduled_at_present: url.searchParams.has("after_scheduled_at"),
             after_id_present: url.searchParams.has("after_id"),
           }), { headers: { "Cache-Control": "no-store" } });
+        // Unified server-side ledger search (behind the bearer-token gate like
+        // every other /api route) so clients fetch exact rows without dumping
+        // whole tables into chunked spills.
+        case "/api/ledger/search":
+          return Response.json(ledgerSearch(url.searchParams), { headers: { "Cache-Control": "no-store" } });
         case "/api/voice/transcripts":
           return voice.handleListVoiceTranscripts(url);
         case "/api/schedule-series": {
