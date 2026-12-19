@@ -26,9 +26,9 @@ use crate::handoff::{
 };
 use crate::jobs::{
     BotReportTurnContext, HubBotCompactionInput, HubBotHandoffInput, HubBotJobInput, HubBotJobKind,
-    HubBotJobRecord, HubBotJobStatus, JobsError, TurnDigestInput, WorkSessionPool,
-    WorkingPlanWrite, format_job_start_ack, format_jobs_context_block, render_working_plan_block,
-    validate_scope_key,
+    HubBotJobRecord, HubBotJobStatus, JobsError, PendingOutreachRow, TurnDigestInput,
+    WorkSessionPool, WorkingPlanWrite, format_job_start_ack, format_jobs_context_block,
+    render_working_plan_block, validate_scope_key,
 };
 use crate::llm::{
     HubBotLlmClient, LlmError, LlmMessage, LlmRole, LlmToolCall, LlmToolDef, LlmToolResult,
@@ -739,6 +739,15 @@ pub struct BotReportInput {
     pub report_message_id: Option<i64>,
     #[serde(default)]
     pub room_id: Option<String>,
+    /// Engine-resolved origin room (Issue #209): when this report answers a
+    /// pending outreach, `handle_bot_report` records the room where the CEO
+    /// directive that triggered the outreach was issued (`task:42`,
+    /// `grp:alpha`, or `direct:hubbot`) so the digested answer is delivered
+    /// back to the conversation that asked for it. The broker never sets
+    /// this field; it is attached internally after the pending-outreach
+    /// cancellation resolves the origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_room_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config: Option<HubBotConfig>,
 }
@@ -1725,6 +1734,16 @@ const OUTREACH_FOLLOWUP_REQUEST_MAX_CHARS: usize = 300;
 /// Char bound for the retained summary of the sent outreach message
 /// (brief contract: <= 240 chars).
 const OUTREACH_FOLLOWUP_SENT_MAX_CHARS: usize = 240;
+/// Persisted pending outreach rows older than 24 hours are dropped on boot
+/// instead of being re-armed (brief contract: `now - created_at > 86_400_000`).
+const PENDING_OUTREACH_STALE_MS: i64 = 86_400_000;
+/// Grace floor added to still-due rehydrated wakeups so rapid restart loops
+/// cannot machine-gun follow-up jobs (brief contract: `max(1_000ms, ...)`).
+const PENDING_OUTREACH_RESTART_GRACE_MS: u64 = 1_000;
+/// Delay used for already-overdue rehydrated wakeups so an outreach that
+/// became due while the engine was down fires promptly after restart
+/// (brief contract: ~50ms in tests and production alike).
+const PENDING_OUTREACH_OVERDUE_FIRE_MS: u64 = 50;
 
 /// One scheduled auto-wakeup for an unanswered outreach message
 /// (`send_message` / `ask_bot_status`).
@@ -4928,6 +4947,22 @@ impl HubBotEngine {
                 })
                 .unwrap_or(HUBBOT_ROOM_ID)
                 .to_owned();
+            // Defense-in-depth (Issue #209): a CEO-facing background job
+            // summary must never leak into another bot's DM room. Any
+            // `direct:<bot>` source room other than the HubBot operations
+            // room is overridden to the operations room — the digestion
+            // input already applies the same rule, so this only guards a
+            // stale job row or a future caller that forgets it.
+            let report_room_id =
+                if report_room_id.starts_with("direct:") && report_room_id != HUBBOT_ROOM_ID {
+                    tracing::debug!(
+                        room = %report_room_id,
+                        "overriding bot-DM report room to the HubBot operations room"
+                    );
+                    HUBBOT_ROOM_ID.to_owned()
+                } else {
+                    report_room_id
+                };
             let broker = Arc::clone(&report_broker);
             tokio::spawn(async move {
                 // Batch reports coalesce several jobs; carry the most recent
@@ -4942,7 +4977,11 @@ impl HubBotEngine {
                 }
             });
         })?;
-        Ok(Self::new(broker, pool))
+        let engine = Self::new(broker, pool);
+        // Rehydrate the durable pending-outreach wakeups so a restart never
+        // silently abandons an unanswered outreach (Issue #209).
+        engine.rehydrate_pending_outreach_followups();
+        Ok(engine)
     }
 
     /// Build an engine around an already configured work pool.
@@ -5062,7 +5101,8 @@ impl HubBotEngine {
     /// Arm one bounded outreach follow-up wakeup after successful outreach
     /// in a normal user turn. `outreach_followup_ms == 0` (or a missing
     /// positive broker `message_id`) arms nothing; each outreach message arms
-    /// at most one wakeup.
+    /// at most one wakeup. The armed entry is also upserted into the durable
+    /// `hubbot_pending_outreach` ledger so it survives engine restarts.
     fn register_outreach_followup_wakeup(&self, registration: OutreachFollowupRegistration<'_>) {
         let state = self.outreach_followup_state();
         if state.followup_ms == 0 {
@@ -5071,6 +5111,7 @@ impl HubBotEngine {
         let Some(entry) = build_pending_outreach_followup(&registration) else {
             return;
         };
+        let delay = Duration::from_millis(state.followup_ms);
         spawn_outreach_followup_timer(
             state,
             Arc::clone(&self.broker),
@@ -5078,32 +5119,169 @@ impl HubBotEngine {
             self.extended_tools,
             self.defect_sink.clone(),
             entry,
+            OutreachFollowupTimerPlan {
+                delay,
+                persist: true,
+            },
         );
     }
 
     /// Cancel and remove every pending outreach follow-up that this bot
     /// report answers: entries whose outreach message the report replies to,
-    /// or entries targeting the reporting bot itself.
-    fn cancel_pending_outreach_followups(&self, from_id: &str, reply_to_id: Option<i64>) {
+    /// or entries targeting the reporting bot itself. The same predicate is
+    /// applied to the in-memory map and the durable SQLite ledger, and the
+    /// most recently registered matched `scope_room_id` is returned as the
+    /// origin room where the CEO directive was issued, so the digested
+    /// answer can be delivered back to the conversation that asked for it.
+    fn cancel_pending_outreach_followups(
+        &self,
+        from_id: &str,
+        reply_to_id: Option<i64>,
+    ) -> Option<String> {
         let from_id = from_id.trim();
+        let reply_to_id = reply_to_id.filter(|id| *id > 0);
+        if from_id.is_empty() && reply_to_id.is_none() {
+            return None;
+        }
         let reply_matches = |entry: &PendingOutreachFollowup| {
-            reply_to_id.is_some_and(|id| id > 0 && id == entry.outreach_message_id)
+            reply_to_id.is_some_and(|id| id == entry.outreach_message_id)
         };
         let sender_matches = |entry: &PendingOutreachFollowup| {
             !from_id.is_empty() && entry.target_bot_id.eq_ignore_ascii_case(from_id)
         };
-        let mut pending = lock_mutex(&self.pending_outreach_followups);
-        let before = pending.len();
-        if from_id.is_empty() && reply_to_id.is_none() {
-            return;
+        let mut latest_origin: Option<(i64, String)> = None;
+        let mut cancelled_memory = 0_usize;
+        {
+            let mut pending = lock_mutex(&self.pending_outreach_followups);
+            pending.retain(|_, entry| {
+                if reply_matches(entry) || sender_matches(entry) {
+                    cancelled_memory = cancelled_memory.saturating_add(1);
+                    keep_latest_origin(
+                        &mut latest_origin,
+                        entry.scheduled_at_ms,
+                        &entry.scope_room_id,
+                    );
+                    false
+                } else {
+                    true
+                }
+            });
         }
-        pending.retain(|_, entry| !(reply_matches(entry) || sender_matches(entry)));
-        let cancelled = before.saturating_sub(pending.len());
+        // Durable cancel: the reply must also clear rows that outlived the
+        // in-memory map (orphaned by a crash, or armed before a restart), so
+        // a later restart can never re-fire an already-answered outreach.
+        let durable_rows = self
+            .pool
+            .take_pending_outreach_for_reply(reply_to_id, from_id)
+            .unwrap_or_else(|error| {
+                tracing::warn!(
+                    error = %error,
+                    "failed to cancel durable pending outreach follow-ups"
+                );
+                Vec::new()
+            });
+        for row in &durable_rows {
+            keep_latest_origin(&mut latest_origin, row.created_at_ms, &row.scope_room_id);
+        }
+        let cancelled = cancelled_memory.saturating_add(durable_rows.len());
         if cancelled > 0 {
             tracing::debug!(
                 count = cancelled,
                 from_id = from_id,
                 "cancelled pending outreach follow-ups after bot report"
+            );
+        }
+        latest_origin.map(|(_, room_id)| room_id)
+    }
+
+    /// Rehydrate the durable pending-outreach wakeups on boot (Issue #209):
+    /// load every persisted `hubbot_pending_outreach` row, drop rows older
+    /// than 24 hours, and re-arm each surviving wakeup so a restart never
+    /// silently abandons an unanswered outreach. When
+    /// `outreach_followup_ms == 0` the timers stay disabled and only the
+    /// stale-row cleanup runs. Already-overdue outreach fires promptly
+    /// (~50ms) after restart; still-due outreach keeps its original deadline
+    /// with a small post-restart grace floor so rapid restart loops cannot
+    /// machine-gun wakeups.
+    fn rehydrate_pending_outreach_followups(&self) {
+        let now = now_ms() as i64;
+        let rows = match self.pool.load_pending_outreach() {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to load persisted pending outreach follow-ups"
+                );
+                return;
+            }
+        };
+        let stale_keys: Vec<String> = rows
+            .iter()
+            .filter(|row| now.saturating_sub(row.created_at_ms) > PENDING_OUTREACH_STALE_MS)
+            .map(|row| row.outreach_key.clone())
+            .collect();
+        if !stale_keys.is_empty() {
+            let key_refs: Vec<&str> = stale_keys.iter().map(String::as_str).collect();
+            match self.pool.delete_pending_outreach(&key_refs) {
+                Ok(count) => tracing::info!(
+                    count,
+                    "dropped stale persisted outreach follow-ups (older than 24h)"
+                ),
+                Err(error) => tracing::warn!(
+                    error = %error,
+                    "failed to drop stale persisted outreach rows"
+                ),
+            }
+        }
+        if self.outreach_followup_ms == 0 {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            tracing::debug!(
+                "no tokio runtime at engine open; skipping pending outreach rehydration timers"
+            );
+            return;
+        }
+        let mut armed = 0_usize;
+        for row in rows {
+            if stale_keys.contains(&row.outreach_key) {
+                continue;
+            }
+            let Some(entry) = pending_outreach_entry_from_row(&row) else {
+                // Skip corrupt rows but still drop them so they cannot loop.
+                let key = row.outreach_key.as_str();
+                if let Err(error) = self.pool.delete_pending_outreach(&[key]) {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to drop unusable persisted outreach row"
+                    );
+                }
+                continue;
+            };
+            let remaining_ms = row.fire_at_ms.saturating_sub(now);
+            let delay_ms = if remaining_ms > 0 {
+                (remaining_ms as u64).max(PENDING_OUTREACH_RESTART_GRACE_MS)
+            } else {
+                PENDING_OUTREACH_OVERDUE_FIRE_MS
+            };
+            spawn_outreach_followup_timer(
+                self.outreach_followup_state(),
+                Arc::clone(&self.broker),
+                self.pool.clone(),
+                self.extended_tools,
+                self.defect_sink.clone(),
+                entry,
+                OutreachFollowupTimerPlan {
+                    delay: Duration::from_millis(delay_ms),
+                    persist: false,
+                },
+            );
+            armed = armed.saturating_add(1);
+        }
+        if armed > 0 {
+            tracing::info!(
+                count = armed,
+                "rehydrated pending outreach follow-up wakeups from SQLite"
             );
         }
     }
@@ -5427,6 +5605,22 @@ impl HubBotEngine {
             };
         }
 
+        // The reporting bot just answered: cancel every pending outreach
+        // follow-up wakeup this report satisfies (reply target or sender) in
+        // memory and in SQLite, so an in-flight timer wakes to a no-op instead
+        // of bothering the user about an already-answered inquiry. When the
+        // report answers a pending outreach, the cancellation also resolves
+        // the origin room where the CEO directive was issued (Issue #209):
+        // even if HubBot asked the bot via the bot's own DM, the digested
+        // answer must return to the conversation that asked for it.
+        let origin_room_id =
+            self.cancel_pending_outreach_followups(&input.bot_id, input.report_message_id);
+        if let Some(origin_room_id) = origin_room_id
+            && input.origin_room_id.is_none()
+        {
+            input.origin_room_id = Some(origin_room_id);
+        }
+
         {
             let mut reports = lock_mutex(&self.bot_reports);
             if reports.len() >= MAX_BOT_REPORTS {
@@ -5434,12 +5628,6 @@ impl HubBotEngine {
             }
             reports.push_back(input.clone());
         }
-
-        // The reporting bot just answered: cancel every pending outreach
-        // follow-up wakeup this report satisfies (reply target or sender),
-        // so an in-flight timer wakes to a no-op instead of bothering the
-        // user about an already-answered inquiry.
-        self.cancel_pending_outreach_followups(&input.bot_id, input.report_message_id);
 
         if let Some(cfg) = incoming_config.as_ref() {
             let has_credentials =
@@ -8785,6 +8973,20 @@ impl HubBotEngine {
                             &peers,
                             was_status_inquiry,
                         );
+                        // Confirmed outreach arms the same bounded auto-wakeup
+                        // as a foreground turn (Issue #209): if the target bot
+                        // never replies, wake once and let the LLM verify and
+                        // tell the waiting CEO where things stand instead of
+                        // waiting silently. The registration itself honors
+                        // `outreach_followup_ms == 0` and missing message ids.
+                        self.register_outreach_followup_wakeup(OutreachFollowupRegistration {
+                            bot_id,
+                            sent_text: outreach_text.as_str(),
+                            result_data: &result.data,
+                            peers: &peers,
+                            scope_room_id: request.reply_room_id(),
+                            original_request: request.text.as_str(),
+                        });
                     }
                     confirmation_outcomes.push(format!(
                         "{}:{}",
@@ -8942,6 +9144,46 @@ fn format_bot_active_schedules_block(raw: &Value) -> String {
     )
 }
 
+/// Whether a room id is another bot's DM room (`direct:<bot>` other than
+/// the HubBot operations room). CEO-facing summaries must never be routed
+/// into such rooms: the CEO reaches HubBot through the operations room or
+/// shared group/topic/task rooms, never through another bot's DM.
+fn is_other_bot_dm_room(room_id: &str) -> bool {
+    room_id.starts_with("direct:") && room_id != HUBBOT_ROOM_ID
+}
+
+/// Whether a room id is a shared group/topic/task room whose members expect
+/// in-room bot-report answers.
+fn is_shared_topic_room(room_id: &str) -> bool {
+    room_id.starts_with("grp:") || room_id.starts_with("task:")
+}
+
+/// Resolve the room a bot-report digestion job must answer in (Issue #209):
+/// (a) the engine-resolved outreach origin room — where the CEO directive
+///     that triggered the matched outreach was issued — whenever it is a
+///     CEO-facing room and not another bot's DM;
+/// (b) else the raw incoming report room hint when it is a shared
+///     group/topic/task room (`grp:` / `task:`);
+/// (c) else the HubBot operations room (`direct:hubbot`).
+/// The raw room hint always stays inside the prompt context (`관련 방`) so
+/// the LLM still sees where the bot actually replied.
+fn resolve_bot_report_reply_room(ordered: &[&BotReportInput], room_hint: &str) -> String {
+    if let Some(origin_room) = ordered.iter().rev().find_map(|report| {
+        report
+            .origin_room_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+    }) && !is_other_bot_dm_room(origin_room)
+    {
+        return origin_room.to_owned();
+    }
+    if is_shared_topic_room(room_hint) {
+        return room_hint.to_owned();
+    }
+    HUBBOT_ROOM_ID.to_owned()
+}
+
 /// Build the single background-job input digesting one bot's coalesced reports.
 ///
 /// Reports are ordered chronologically (by `report_message_id`) so a later
@@ -8988,6 +9230,11 @@ fn bot_report_digestion_job_input_with_schedules(
                 .map(str::to_owned)
         })
         .unwrap_or_else(|| HUBBOT_ROOM_ID.to_owned());
+    // Where the digested answer must be delivered: the origin room of the
+    // matched outreach (Issue #209), the shared topic room the report
+    // arrived in, or the HubBot operations room — never the reporting bot's
+    // own DM. The raw `room_hint` above still feeds the prompt context.
+    let reply_room_id = resolve_bot_report_reply_room(&ordered, &room_hint);
 
     let mut merged = String::from("[병합된 봇 보고 원문 — 시간순]");
     for report in &ordered {
@@ -9009,12 +9256,12 @@ fn bot_report_digestion_job_input_with_schedules(
         .map(|id| format!("\n최근 보고 메시지 ID(도시에 source_message_id로 사용): #{id}"))
         .unwrap_or_default();
     let prompt = format!(
-        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고해도 곧바로 done으로 확정하지 마세요. 연결된 task_id가 있으면 update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 대표님께 완료 확인이 필요함을 알리세요. 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 새 예정 작업·마일스톤은 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료 보고·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~를 마쳤다고 해서 완료 확인이 필요합니다.\"). upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 완료 확인처럼 대표님의 명시적 결정이 꼭 필요한 경우에만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.",
+        "[봇 보고 통합 분석 — Mighty Ops]\n보고 봇: {bot_name} ({bot_id})\n관련 방: {room_hint}\n이 답변이 전달될 대표님 방: {reply_room_id}\n최근 보고 {}건을 시간순으로 병합해 분석합니다. 나중 보고가 앞선 보고를 수정·정정했다면 최신 내용을 우선 반영하세요.\n{provenance_line}\n\n{merged}{schedules_section}\n\n수행 지침:\n1. upsert_dossier 도구로 이 봇/프로젝트의 최신 상태 브리프를 갱신하세요. scope는 \"{bot_id}\"로 지정하고 source_message_id는 가장 최근 보고의 메시지 ID로 남기세요.\n2. 위 활성 타임라인 슬롯 목록과 보고 내용을 통합 업무 원장(tasks SSOT) 기준으로 대조해 폐루프(closed-loop)로 최신화하세요. 모든 슬롯은 task_id에 연결된 같은 업무의 시간 배치이며 별도 일정 원장이 아닙니다(메인 주제(theme)·짧은 할 일(title)·왜 하는지(why)는 필수):\n   - 봇이 완료·이미 처리됨을 보고해도 곧바로 done으로 확정하지 마세요. 연결된 task_id가 있으면 update_task(task_id, status=\"review\", latest_update=...)로 사람 확인 대기에 두고 대표님께 완료 확인이 필요함을 알리세요. 대표님의 명시적 완료 확인 또는 사전 승인된 정례 점검일 때만 update_bot_schedule_status(id, status=\"done\", details=...)로 확정하세요. done 확정 또는 pending 재가동(re-arm) 후 업무↔타임라인 상태는 브로커가 자동 양방향 동기화하므로 수동 이중 기록을 하지 마세요.\n   - 진행 불가·사람 대기·보류·연기 사유를 보고하면 즉시 update_bot_schedule_status(id, status=\"hold\" 또는 \"deferred\", scheduled_at=..., defer_reason=...)로 상태·시각을 조정하세요.\n   - 봇이 중복 슬롯이라고 알리거나 같은 task_id·같은 주제/작업의 pending 타임라인 슬롯이 여러 건 겹치면 완료 처리로 지우지 마세요. 대표 1건에 최신 내용을 통합하고(숫자 id를 지정해 upsert_bot_schedule로 갱신), 나머지 정리는 대표님 확인이 필요한 타임라인 정리 대상으로 보고하세요.\n   - 새 예정 작업·마일스톤은 create_and_assign_task에 scheduled_at을 넣어 통합 업무 원장에 등록하고, 기존 타임라인 슬롯을 갱신할 때는 반드시 숫자 id와 연결된 task_id를 유지해 중복 행 생성을 방지하세요. task_id 연결이 없거나 깨진 슬롯은 별도 일정으로 취급하지 말고 통합 원장 연결 복구가 필요한 예외로 보고하세요.\n3. 보고 전체가 순수 잡음·중복 에코·이미 보고된 단순 핑이면 최종 답변을 정확히 [SILENT]라고만 출력하고 다른 내용을 덧붙이지 마세요.\n4. 의미 있는 진척·완료 보고·인수인계·막힘이 있으면 대표님께 바로 건네는 자연스러운 한국어 메신저 말투 1~2문장으로 핵심만 공유하세요(예: \"{bot_name}이(가) ~라고 전해와서 지금 ~를 확인해 둘게요.\", \"{bot_name}이(가) ~를 마쳤다고 해서 완료 확인이 필요합니다.\"). upsert_dossier·타임라인/업무 상태 갱신은 도구로 조용히 처리하고, 사용자 답변에 \"도시에\", \"브리프만 갱신했습니다\", \"폐루프\", \"#메시지ID\" 같은 내부 처리 용어나 짧은 1~2줄 공유에 불필요한 \"TL;DR\"·기계적 보고서 헤더는 쓰지 마세요.\n5. 대표님의 결정이 꼭 필요할 때만 [선택지] 블록을 포함하세요. 봇 보고 통합 분석 보고서 끝에는 '제가 바로 진행할까요?', '확인할까요?' 같은 불필요한 되묻기를 붙이지 마세요. 완료 확인처럼 대표님의 명시적 결정이 꼭 필요한 경우에만 구체적 선택지를 제시하세요.\n6. 안전한 후속 조치가 필요하면 필요한 도구를 함께 사용하세요.\n7. 보고가 기존 공유 기억·규칙과 정면으로 모순되거나 실행 불가임이 드러나면, upsert_dossier 브리프에 무효화된 구 규칙(ID·제목)과 대체 사실을 명시하고 대표님 보고에 구 규칙 정리를 함께 안내하세요.\n8. 이 보고가 대표님의 이전 지시나 진행 중 업무·작업 계획에 대한 회신·중간 보고로 보이면 수동 요약에서 멈추지 말고 맥락을 이어가세요. 관련 방(봇이 실제로 답한 방)과 답변이 전달될 대표님 방이 다르면 대표님이 계신 방 기준으로 판단하세요. 원래 지시·활성 타임라인·작업 계획과 이번 보고를 대조해 아직 남은 후속 단계가 있으면 안전한 범위에서 스스로 계속 진행하고, 대표님의 확인이나 결정이 꼭 필요한 일만 답변이 전달될 방의 대표님께 명확히 요청하세요.",
         ordered.len()
     );
     HubBotJobInput::background(format!("봇 보고 통합 분석: {bot_name}"), prompt)
         .allowing_safe_outreach(true)
-        .from_room(room_hint)
+        .from_room(reply_room_id)
         .requested_by(bot_id)
 }
 
@@ -9050,7 +9297,9 @@ impl BackgroundRuntime {
     /// Arm one bounded outreach follow-up wakeup after a successful outreach
     /// executed inside a background job. The `is_outreach_followup` job
     /// marker is checked by the caller, so a follow-up job itself can never
-    /// arm another timer (strict anti-loop bound).
+    /// arm another timer (strict anti-loop bound). The armed entry is also
+    /// upserted into the durable `hubbot_pending_outreach` ledger so it
+    /// survives engine restarts.
     fn register_outreach_followup(&self, registration: OutreachFollowupRegistration<'_>) {
         let state = self.outreach_followups.clone();
         if state.followup_ms == 0 {
@@ -9059,6 +9308,7 @@ impl BackgroundRuntime {
         let Some(entry) = build_pending_outreach_followup(&registration) else {
             return;
         };
+        let delay = Duration::from_millis(self.outreach_followups.followup_ms);
         spawn_outreach_followup_timer(
             state,
             Arc::clone(&self.broker),
@@ -9066,6 +9316,10 @@ impl BackgroundRuntime {
             self.extended_tools,
             self.defect_sink.clone(),
             entry,
+            OutreachFollowupTimerPlan {
+                delay,
+                persist: true,
+            },
         );
     }
 }
@@ -9145,6 +9399,80 @@ fn build_pending_outreach_followup(
     })
 }
 
+/// Mirror one armed in-memory wakeup into its durable `hubbot_pending_outreach`
+/// row. `fire_at_ms` records when the timer is expected to fire so a restart
+/// can re-arm the wakeup with the same deadline instead of restarting the
+/// whole wait from zero.
+fn pending_outreach_row_from_entry(
+    entry: &PendingOutreachFollowup,
+    delay: Duration,
+) -> PendingOutreachRow {
+    PendingOutreachRow {
+        outreach_key: entry.outreach_message_id.to_string(),
+        target_peer_id: entry.target_bot_id.clone(),
+        target_label: entry.target_display_name.clone(),
+        scope_room_id: entry.scope_room_id.clone(),
+        message_id: entry.outreach_message_id,
+        summary: entry.sent_summary.clone(),
+        original_request: entry.original_request.clone(),
+        created_at_ms: entry.scheduled_at_ms,
+        fire_at_ms: entry
+            .scheduled_at_ms
+            .saturating_add(delay.as_millis().min(i64::MAX as u128) as i64),
+    }
+}
+
+/// Rebuild the in-memory pending outreach entry from a durable row so a
+/// rehydrated timer constructs the exact same LLM follow-up job the original
+/// registration would have armed. Returns `None` when the row cannot map
+/// back onto a usable entry (corrupt target/room fields).
+fn pending_outreach_entry_from_row(row: &PendingOutreachRow) -> Option<PendingOutreachFollowup> {
+    if row.message_id <= 0
+        || row.target_peer_id.trim().is_empty()
+        || row.scope_room_id.trim().is_empty()
+    {
+        return None;
+    }
+    Some(PendingOutreachFollowup {
+        outreach_message_id: row.message_id,
+        target_bot_id: row.target_peer_id.trim().to_owned(),
+        target_display_name: if row.target_label.trim().is_empty() {
+            row.target_peer_id.trim().to_owned()
+        } else {
+            row.target_label.trim().to_owned()
+        },
+        scope_room_id: row.scope_room_id.trim().to_owned(),
+        original_request: row.original_request.clone(),
+        sent_summary: row.summary.clone(),
+        scheduled_at_ms: row.created_at_ms,
+        cancelled: false,
+    })
+}
+
+/// Track the most recently registered origin room among cancelled outreach
+/// entries so the digested answer returns to the conversation that issued
+/// the latest matched directive. Both stamps are wall-clock registration
+/// times (in-memory `scheduled_at_ms`, durable `created_at_ms`), so the
+/// latest one wins regardless of which side it came from.
+fn keep_latest_origin(latest: &mut Option<(i64, String)>, stamp_ms: i64, room_id: &str) {
+    let room_id = room_id.trim();
+    if room_id.is_empty() {
+        return;
+    }
+    if latest.as_ref().is_none_or(|(stamp, _)| *stamp <= stamp_ms) {
+        *latest = Some((stamp_ms, room_id.to_owned()));
+    }
+}
+
+/// How one pending outreach wakeup timer is armed: the wait before it
+/// fires and whether the registration is mirrored into the durable SQLite
+/// ledger (fresh registrations persist; rehydrated timers reuse their
+/// existing row as-is).
+struct OutreachFollowupTimerPlan {
+    delay: Duration,
+    persist: bool,
+}
+
 /// Insert one pending entry (bounded, evicting the oldest when full) and arm
 /// the single auto-wakeup timer for it. Exactly one timer per outreach.
 fn spawn_outreach_followup_timer(
@@ -9154,25 +9482,44 @@ fn spawn_outreach_followup_timer(
     extended_tools: bool,
     defect_sink: DefectReportSink,
     entry: PendingOutreachFollowup,
+    plan: OutreachFollowupTimerPlan,
 ) {
     let outreach_message_id = entry.outreach_message_id;
+    if plan.persist {
+        let row = pending_outreach_row_from_entry(&entry, plan.delay);
+        if let Err(error) = pool.upsert_pending_outreach(&row) {
+            tracing::warn!(
+                error = %error,
+                message_id = outreach_message_id,
+                "failed to persist pending outreach follow-up to SQLite"
+            );
+        }
+    }
     {
         let mut pending = lock_mutex(&state.pending);
         if pending.len() >= MAX_PENDING_OUTREACH_FOLLOWUPS
             && !pending.contains_key(&outreach_message_id)
-            && let Some((oldest_id, _)) = pending
+            && let Some((oldest_id, oldest_message_id)) = pending
                 .iter()
                 .min_by_key(|(_, entry)| entry.scheduled_at_ms)
                 .map(|(id, entry)| (*id, entry.outreach_message_id))
         {
             pending.remove(&oldest_id);
+            // Keep the durable ledger in sync with the eviction so a
+            // capacity-evicted wakeup cannot be re-armed on restart.
+            if let Err(error) = pool.delete_pending_outreach(&[&oldest_message_id.to_string()]) {
+                tracing::warn!(
+                    error = %error,
+                    message_id = oldest_message_id,
+                    "failed to drop evicted pending outreach row from SQLite"
+                );
+            }
         }
         pending.insert(outreach_message_id, entry);
     }
-    let followup_ms = state.followup_ms;
     tokio::spawn(async move {
-        if followup_ms > 0 {
-            tokio::time::sleep(Duration::from_millis(followup_ms)).await;
+        if !plan.delay.is_zero() {
+            tokio::time::sleep(plan.delay).await;
         }
         run_outreach_followup_wakeup(
             state,
@@ -9202,6 +9549,16 @@ async fn run_outreach_followup_wakeup(
     let Some(entry) = lock_mutex(&state.pending).remove(&outreach_message_id) else {
         return;
     };
+    // Consume the durable row BEFORE enqueueing the follow-up job so a crash
+    // between fire and delete can never re-arm a duplicate follow-up on the
+    // next restart. Cancelling a wakeup must never resurrect it either.
+    if let Err(error) = pool.delete_pending_outreach(&[&outreach_message_id.to_string()]) {
+        tracing::warn!(
+            error = %error,
+            message_id = outreach_message_id,
+            "failed to consume persisted pending outreach row from SQLite"
+        );
+    }
     if entry.cancelled {
         return;
     }
