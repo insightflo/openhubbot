@@ -312,14 +312,17 @@ class _SavedBoardPreset {
       orElse: () => _BoardSort.newest,
     );
     final assigneeRaw = raw['assignee']?.toString().trim();
+    final assignee = (assigneeRaw != null && assigneeRaw.isNotEmpty)
+        ? assigneeRaw
+        : null;
     return _SavedBoardPreset(
       id: id,
       name: name,
       status: (raw['status'] ?? 'all').toString(),
       highOnly: raw['highOnly'] == true,
-      assignee: (assigneeRaw != null && assigneeRaw.isNotEmpty)
-          ? assigneeRaw
-          : null,
+      // No-unassigned contract: legacy presets saved with the old
+      // unassigned filter sentinel degrade to the all-assignees filter.
+      assignee: assignee == _kLegacyUnassignedPresetValue ? null : assignee,
       query: (raw['query'] ?? '').toString(),
       sort: sort,
     );
@@ -789,12 +792,35 @@ class _BoardTabState extends State<BoardTab> {
         _ => 3,
       };
 
+  /// Task = Schedule SSOT: bucketing and recency use the task's scheduled
+  /// time first (linked bot schedule start, then its own due timestamp) so a
+  /// scheduled task lands on its actual scheduled day/time slot instead of
+  /// its last update timestamp.
   DateTime? _parseTaskTime(TaskItem t) {
+    final scheduledStart =
+        _nextScheduleForTask(t.id)?.scheduledAtLocal ?? _taskDueAtLocal(t);
+    if (scheduledStart != null) return scheduledStart;
     final raw = t.updatedAt.trim().isNotEmpty
         ? t.updatedAt.trim()
         : t.createdAt.trim();
     if (raw.isEmpty) return null;
     return DateTime.tryParse(raw);
+  }
+
+  /// Parses the task's own due timestamp (local time) when present.
+  DateTime? _taskDueAtLocal(TaskItem task) {
+    final raw = task.dueAt?.trim() ?? '';
+    if (raw.isEmpty) return null;
+    return DateTime.tryParse(raw)?.toLocal();
+  }
+
+  /// Unified Task = Schedule display time: the upcoming linked bot schedule
+  /// start wins, otherwise the task's own due timestamp (which may be
+  /// overdue) is surfaced so every task view shows its schedule slot.
+  DateTime? _taskScheduleDisplayTime(TaskItem task) {
+    final start = _nextScheduleForTask(task.id)?.scheduledAtLocal;
+    if (start != null) return start;
+    return _taskDueAtLocal(task);
   }
 
   String? _nextAdvanceStatus(String rawStatus) =>
@@ -832,11 +858,7 @@ class _BoardTabState extends State<BoardTab> {
       if (normalizedPriority != priority) return false;
     }
     if (assignee != null) {
-      if (assignee == _kUnassignedFilterValue) {
-        if (t.assignees.isNotEmpty) return false;
-      } else if (!t.assignees.contains(assignee)) {
-        return false;
-      }
+      if (!t.assignees.contains(assignee)) return false;
     }
     if (hasSubtasks == 'yes') {
       if (parseTaskChecklist(t.description).isEmpty) return false;
@@ -1518,9 +1540,7 @@ class _BoardTabState extends State<BoardTab> {
         if (!assigneeIds.contains(aid)) assigneeIds.add(aid);
       }
     }
-    if (_assigneeFilter != null &&
-        _assigneeFilter != _kUnassignedFilterValue &&
-        !assigneeIds.contains(_assigneeFilter)) {
+    if (_assigneeFilter != null && !assigneeIds.contains(_assigneeFilter)) {
       _assigneeFilter = null;
     }
 
@@ -1740,11 +1760,7 @@ class _BoardTabState extends State<BoardTab> {
           parts.add(_priorityLaneLabel(s, _priorityFilter));
         }
         if (_assigneeFilter != null) {
-          parts.add(
-            _assigneeFilter == _kUnassignedFilterValue
-                ? s.t('미지정', 'Unassigned')
-                : '@${widget.controller.peerLabelById(_assigneeFilter!)}',
-          );
+          parts.add('@${widget.controller.peerLabelById(_assigneeFilter!)}');
         }
         if (_hasSubtasksFilter != 'all') {
           parts.add(
@@ -3104,33 +3120,31 @@ class _BoardTabState extends State<BoardTab> {
         ));
       }
     } else {
-      // Group by primary assignee so each task card appears once with a unique key.
+      // Group by primary assignee so each task card appears once with a unique
+      // key. Architecture Gate (2-Level SSOT): every task has an owner bot, so
+      // legacy tasks that arrive without an assignee route into the default
+      // hubbot lane instead of an unassigned lane.
       final buckets = <String, List<TaskItem>>{};
       for (final t in sortedTasks) {
         final primaryAssignee = t.assignees.isNotEmpty
             ? t.assignees.first.trim()
             : '';
-        final key = primaryAssignee.isNotEmpty ? primaryAssignee : 'unassigned';
+        final key = primaryAssignee.isNotEmpty
+            ? primaryAssignee
+            : _kDefaultOwnerBotId;
         buckets.putIfAbsent(key, () => <TaskItem>[]).add(t);
       }
       final sortedKeys = buckets.keys.toList()
-        ..sort((a, b) {
-          if (a == 'unassigned') return 1;
-          if (b == 'unassigned') return -1;
-          return widget.controller
+        ..sort(
+          (a, b) => widget.controller
               .peerLabelById(a)
               .toLowerCase()
-              .compareTo(widget.controller.peerLabelById(b).toLowerCase());
-        });
+              .compareTo(widget.controller.peerLabelById(b).toLowerCase()),
+        );
       for (final key in sortedKeys) {
         final items = buckets[key]!;
-        final title = key == 'unassigned'
-            ? s.t('미지정', 'Unassigned')
-            : '@${widget.controller.peerLabelById(key)}';
-        final color = key == 'unassigned'
-            ? (isDark ? AppColors.darkSoft : AppColors.slateLightText)
-            : accentFg;
-        lanes.add((key: key, title: title, color: color, items: items));
+        final title = '@${widget.controller.peerLabelById(key)}';
+        lanes.add((key: key, title: title, color: accentFg, items: items));
       }
     }
 
@@ -3446,6 +3460,7 @@ class _BoardTabState extends State<BoardTab> {
                               ),
                             ),
                           _buildChecklistBadge(context, s, task),
+                          _buildScheduleTimeChip(context, s, task),
                         ],
                       ),
                       const SizedBox(height: 5),
@@ -3672,26 +3687,34 @@ class _BoardTabState extends State<BoardTab> {
     AppStrings s,
     TaskItem task,
   ) {
-    final schedule = _nextScheduleForTask(task.id);
-    final start = schedule?.scheduledAtLocal;
-    if (schedule == null || start == null) return const SizedBox.shrink();
+    final start = _taskScheduleDisplayTime(task);
+    if (start == null) return const SizedBox.shrink();
 
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final fg = isDark ? AppColors.teal : AppColors.lightTeal;
-    final bg = isDark ? AppColors.primaryBg : AppColors.myBubbleLight;
     final now = DateTime.now();
+    final overdue = start.isBefore(now);
+    final fg = overdue
+        ? (isDark ? AppColors.rose : AppColors.roseLightText)
+        : (isDark ? AppColors.teal : AppColors.lightTeal);
+    final bg = overdue
+        ? fg.withValues(alpha: isDark ? 0.16 : 0.12)
+        : (isDark ? AppColors.primaryBg : AppColors.myBubbleLight);
     final today = DateTime(now.year, now.month, now.day);
     final startDay = DateTime(start.year, start.month, start.day);
     final dayDiff = startDay.difference(today).inDays;
     final hm = '${_pad2(start.hour)}:${_pad2(start.minute)}';
-    final label = switch (dayDiff) {
-      0 => hm,
-      1 => s.t('내일 $hm', 'Tmrw $hm'),
-      _ => '${_pad2(start.month)}/${_pad2(start.day)} $hm',
-    };
+    final label = overdue
+        ? s.t('기한 지남', 'Overdue')
+        : switch (dayDiff) {
+            0 => s.t('오늘 $hm', 'Today $hm'),
+            1 => s.t('내일 $hm', 'Tmrw $hm'),
+            _ => '${_pad2(start.month)}/${_pad2(start.day)} $hm',
+          };
 
     return Semantics(
-      label: s.t('예약된 일정 $label', 'Scheduled at $label'),
+      label: overdue
+          ? s.t('기한이 지난 일정', 'Overdue schedule')
+          : s.t('예약된 일정 $label', 'Scheduled at $label'),
       child: Container(
         key: ValueKey('task-schedule-chip-${task.id}'),
         padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
@@ -3703,7 +3726,11 @@ class _BoardTabState extends State<BoardTab> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            Icon(Icons.schedule_rounded, size: 12, color: fg),
+            Icon(
+              overdue ? Icons.alarm_rounded : Icons.schedule_rounded,
+              size: 12,
+              color: fg,
+            ),
             const SizedBox(width: 3),
             Text(
               label,
@@ -3933,6 +3960,7 @@ class _BoardTabState extends State<BoardTab> {
                               ),
                             ),
                           _buildChecklistBadge(context, s, task),
+                          _buildScheduleTimeChip(context, s, task),
                         ],
                       ),
                     ),
@@ -5629,7 +5657,14 @@ class _CreateTaskSheetState extends State<_CreateTaskSheet> {
   }
 }
 
-const String _kUnassignedFilterValue = '__unassigned__';
+/// Architecture Gate (2-Level SSOT): every task has an owner bot, defaulting
+/// to hubbot when none is specified. Legacy tasks that arrive without an
+/// assignee are routed into this default owner lane.
+const String _kDefaultOwnerBotId = 'hubbot';
+
+/// Legacy persisted-preset sentinel from before the no-unassigned contract.
+/// Presets saved with it degrade to the all-assignees filter on load.
+const String _kLegacyUnassignedPresetValue = '__unassigned__';
 
 class _BoardMultiFilterSelection {
   const _BoardMultiFilterSelection({
@@ -6261,20 +6296,6 @@ class _BoardMultiFilterSheetState extends State<_BoardMultiFilterSheet> {
                               _activePresetId = null;
                             }),
                           ),
-                        _facetChip(
-                          chipKey: const ValueKey(
-                            'multifacet-assignee-unassigned',
-                          ),
-                          label: s.t('미지정', 'Unassigned'),
-                          selected: _assignee == _kUnassignedFilterValue,
-                          accent: accent,
-                          onTap: () => setState(() {
-                            _assignee = _assignee == _kUnassignedFilterValue
-                                ? null
-                                : _kUnassignedFilterValue;
-                            _activePresetId = null;
-                          }),
-                        ),
                       ],
                     ),
                     _facetHeader(s.t('하위 체크리스트', 'Has Subtasks')),
