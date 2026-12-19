@@ -20,6 +20,25 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 
+/**
+ * Pure reconnect policy for the background SSE loop so a dead or unauthorized
+ * hub cannot keep waking the radio all night. Kept free of Android types so it
+ * can be unit tested directly (see HubAlertRetryPolicyTest).
+ */
+object HubAlertRetryPolicy {
+    val reconnectBackoffMs: LongArray =
+        longArrayOf(10_000L, 30_000L, 60_000L, 180_000L, 600_000L)
+    const val MAX_CONSECUTIVE_FAILURES: Int = 12
+
+    fun backoffDelayMs(consecutiveFailures: Int): Long =
+        reconnectBackoffMs[consecutiveFailures.coerceIn(0, reconnectBackoffMs.lastIndex)]
+
+    fun shouldStopOnFailure(httpCode: Int): Boolean = httpCode == 401 || httpCode == 403
+
+    fun shouldStopOnConsecutiveFailures(consecutiveFailures: Int): Boolean =
+        consecutiveFailures >= MAX_CONSECUTIVE_FAILURES
+}
+
 class HubAlertService : Service() {
     companion object {
         private const val TAG = "HubAlertService"
@@ -326,8 +345,7 @@ class HubAlertService : Service() {
     ) {
         val initialEndpoint = "$hubUrl/api/stream?mode=alerts"
         val initialHost = runCatching { URL(initialEndpoint).host.lowercase() }.getOrDefault("")
-        val backoffMs = longArrayOf(5_000L, 15_000L, 30_000L, 60_000L, 120_000L)
-        var failureCount = 0
+        var consecutiveFailures = 0
 
         while (isCurrentWorker(workerGeneration)) {
             synchronized(foregroundLock) {
@@ -344,6 +362,7 @@ class HubAlertService : Service() {
 
             var connection: HttpURLConnection? = null
             var input: InputStream? = null
+            var authFailureStatus = 0
             try {
                 var currentUrl = initialEndpoint
                 var status = 0
@@ -366,8 +385,8 @@ class HubAlertService : Service() {
                     }
                     created.requestMethod = "GET"
                     created.instanceFollowRedirects = false
-                    created.connectTimeout = 10_000
-                    created.readTimeout = 90_000
+                    created.connectTimeout = 15_000
+                    created.readTimeout = 120_000
                     created.doInput = true
                     created.setRequestProperty("Accept", "text/event-stream")
                     created.setRequestProperty("Cache-Control", "no-cache")
@@ -414,11 +433,21 @@ class HubAlertService : Service() {
                 val active = connection
                 if (active == null || MainActivity.isForeground) {
                     // Parked for foreground; skip error logging and backoff below.
+                } else if (HubAlertRetryPolicy.shouldStopOnFailure(status)) {
+                    authFailureStatus = status
+                    if (isCurrentWorker(workerGeneration)) {
+                        Log.w(
+                            TAG,
+                            "SSE auth rejected with HTTP $status (token invalid or revoked); stopping background alerts",
+                        )
+                    }
                 } else if (status !in 200..299) {
                     if (isCurrentWorker(workerGeneration)) {
                         Log.w(TAG, "SSE connection rejected with HTTP $status")
                     }
                 } else {
+                    // A successful response means the stream connected; reset the failure streak.
+                    consecutiveFailures = 0
                     val stream = active.inputStream
                     input = stream
                     val shouldParse = synchronized(foregroundLock) {
@@ -430,7 +459,6 @@ class HubAlertService : Service() {
                         }
                     }
                     if (shouldParse) {
-                        failureCount = 0
                         parseSseStream(workerGeneration, stream)
                     }
                 }
@@ -451,14 +479,38 @@ class HubAlertService : Service() {
             }
 
             if (!isCurrentWorker(workerGeneration)) break
+            if (authFailureStatus != 0) {
+                stopBackgroundAlerts("auth failure (HTTP $authFailureStatus)")
+                break
+            }
             if (MainActivity.isForeground) {
-                failureCount = 0
+                consecutiveFailures = 0
                 continue
             }
-            val delayIndex = failureCount.coerceAtMost(backoffMs.lastIndex)
-            sleepInterruptibly(backoffMs[delayIndex], workerGeneration)
-            failureCount = (failureCount + 1).coerceAtMost(backoffMs.lastIndex)
+            sleepInterruptibly(
+                HubAlertRetryPolicy.backoffDelayMs(consecutiveFailures),
+                workerGeneration,
+            )
+            consecutiveFailures += 1
+            if (HubAlertRetryPolicy.shouldStopOnConsecutiveFailures(consecutiveFailures)) {
+                if (isCurrentWorker(workerGeneration)) {
+                    Log.w(
+                        TAG,
+                        "SSE reconnect failed $consecutiveFailures times in a row; stopping background alerts to save battery",
+                    )
+                }
+                stopBackgroundAlerts("$consecutiveFailures consecutive reconnect failures")
+                break
+            }
         }
+    }
+
+    private fun stopBackgroundAlerts(reason: String) {
+        Log.i(TAG, "Stopping background alert service cleanly ($reason)")
+        stopWorker()
+        isRunning = false
+        removeForegroundNotification()
+        stopSelf()
     }
 
     private fun sleepInterruptibly(delayMs: Long, workerGeneration: Int) {
