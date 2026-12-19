@@ -40,15 +40,15 @@ use crate::llm::{
 use crate::redact::SecretRedactor;
 use crate::skills::render_active_skills_section;
 use crate::tools::{
-    HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
+    ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
     ProgressNotificationContext, ToolSpec, action_live_preflight_error,
     action_preview_lines_with_context, action_summary_with_context, action_trace_enrichment,
     denial_message, evaluate_action, execute_broker_action_with_jobs, format_iso_in_user_tz,
-    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_read_only_inspection_tool,
-    parse_peer_infos, parse_tool_call, resolve_internal_agent_peer, resolve_peer,
-    resolve_requester_display_label, resolve_room_display_label, routine_base_tool_names,
-    routine_outreach_opt_in_tool_names, routine_tool_allowed as registry_routine_tool_allowed,
-    tool_spec,
+    hubbot_chat_tool_definitions, hubbot_tool_definitions, is_broker_error_result,
+    is_read_only_inspection_tool, parse_peer_infos, parse_tool_call, resolve_internal_agent_peer,
+    resolve_peer, resolve_requester_display_label, resolve_room_display_label,
+    routine_base_tool_names, routine_outreach_opt_in_tool_names,
+    routine_tool_allowed as registry_routine_tool_allowed, tool_spec, unknown_peer_target,
 };
 use chrono::{DateTime, Utc};
 use hubbot_policy_core::{
@@ -81,6 +81,14 @@ const ROUTINE_CONTEXT_FETCH_MAX_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTINE_READONLY_CACHE_HINT: &str = "[캐시 재사용] 이번 루틴에서 이미 동일 조건으로 조회한 결과입니다. 중복 조회 대신 수집된 근거로 최종 요약을 작성하세요.\n";
 const ROUTINE_DEADLINE_WRAP_UP_INSTRUCTION: &str = "실행 마감 시각이 임박했습니다. 추가 도구 호출 없이 지금까지 수집한 근거만으로 즉시 최종 보고를 작성하세요.";
 const ROUTINE_ROUNDS_EXHAUSTED_WRAP_UP_INSTRUCTION: &str = "도구 조회와 조치가 완료되었습니다. 위 실행 결과를 바탕으로 추가 도구 호출 없이 간결한 최종 보고를 작성하세요. 변경 사항이 없으면 [SILENT]만 출력하세요.";
+/// Fire-and-forget defect reports deduplicate in-memory within this window
+/// so repeated retries inside one turn (or re-occurring identical defects)
+/// never spam the broker's automatic issue intake.
+const DEFECT_REPORT_DEDUP_WINDOW: Duration = Duration::from_secs(600);
+/// Length bounds for defect-report fields: the broker's issue intake treats
+/// them as title/body hints, never full transcripts.
+const DEFECT_SUMMARY_MAX_CHARS: usize = 200;
+const DEFECT_DETAIL_MAX_CHARS: usize = 2_000;
 /// Phase 2 unattended routine allowlists are derived from the single
 /// policy-coupled `TOOL_REGISTRY` in `tools.rs`. The base list is the fifteen
 /// inspections minus `list_background_jobs` and `list_host_capabilities`, plus
@@ -1755,6 +1763,118 @@ struct OutreachFollowupState {
     pending: Arc<Mutex<HashMap<i64, PendingOutreachFollowup>>>,
     cached_config: Arc<Mutex<Option<HubBotConfig>>>,
     followup_ms: u64,
+}
+
+/// Shared fire-and-forget HubBot defect telemetry sink.
+///
+/// Defect reports are strictly internal telemetry (the broker turns them
+/// into automatic GitHub improvement issues): every emission is redacted,
+/// length-bounded, deduplicated within [`DEFECT_REPORT_DEDUP_WINDOW`], and
+/// dispatched on a detached task whose failures are only logged. An older
+/// broker without the endpoint (HTTP 404), an unreachable broker, or a
+/// missing tokio runtime can never break or delay a user turn, and no
+/// canned user-facing chat copy is ever derived from this path.
+#[derive(Clone)]
+struct DefectReportSink {
+    broker: Arc<BrokerClient>,
+    cached_config: Arc<Mutex<Option<HubBotConfig>>>,
+    dedup: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Number of reports that passed dedup and were handed to the runtime.
+    /// Shared so every clone (foreground/routine/confirmation/background)
+    /// observes one counter; mainly used by tests.
+    emitted: Arc<AtomicU64>,
+}
+
+impl DefectReportSink {
+    /// Redact secrets, bound lengths, deduplicate, and fire-and-forget one
+    /// defect report. Never blocks and never panics: the HTTP call runs on a
+    /// detached task guarded by the broker-side 3-second fail-quiet timeout.
+    fn emit(&self, source: &str, tool_name: &str, summary: &str, detail: &str) {
+        let redactor = lock_mutex(&self.cached_config)
+            .as_ref()
+            .map(secret_redactor_for_config)
+            .unwrap_or_default();
+        let summary = clip_chars(&redactor.redact(summary.trim()), DEFECT_SUMMARY_MAX_CHARS);
+        let detail = clip_chars(&redactor.redact(detail.trim()), DEFECT_DETAIL_MAX_CHARS);
+        if summary.is_empty() {
+            return;
+        }
+        let dedup_key = format!("{source}\u{1}{tool_name}\u{1}{summary}");
+        {
+            let mut dedup = lock_mutex(&self.dedup);
+            let now = Instant::now();
+            dedup.retain(|_, seen| now.duration_since(*seen) < DEFECT_REPORT_DEDUP_WINDOW);
+            if dedup.contains_key(&dedup_key) {
+                return;
+            }
+            dedup.insert(dedup_key, now);
+        }
+        self.emitted.fetch_add(1, Ordering::Relaxed);
+        // `Handle::try_current` keeps this helper panic-free outside a
+        // tokio runtime (e.g. plain synchronous unit tests): the report is
+        // dropped fail-quiet instead of aborting the caller.
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::debug!(
+                source = %source,
+                tool = tool_name,
+                "no tokio runtime; dropping hubbot defect report (fail-quiet)"
+            );
+            return;
+        };
+        let broker = Arc::clone(&self.broker);
+        let source = source.to_owned();
+        let tool_name = tool_name.to_owned();
+        handle.spawn(async move {
+            if let Err(error) = broker
+                .report_hubbot_defect(&source, &tool_name, &summary, &detail)
+                .await
+            {
+                tracing::debug!(
+                    error = %error,
+                    source = %source,
+                    tool = %tool_name,
+                    "hubbot defect report failed (fail-quiet)"
+                );
+            }
+        });
+    }
+
+    /// Emit for one tool execution failure that was a genuine broker-side
+    /// error (non-user-cancelled HTTP 4xx/5xx, transport, or
+    /// validation/schema rejection). Soft policy and preflight refusals are
+    /// expected model-guidance outcomes and are never reported.
+    fn report_broker_tool_failure(&self, action: &HubBotAction, result: &ActionExecutionResult) {
+        if !is_broker_error_result(result) {
+            return;
+        }
+        self.emit(
+            "hubbot-tool-error",
+            action.tool_name(),
+            &result.message,
+            &result.message,
+        );
+    }
+
+    /// Emit for a policy `TARGET_UNKNOWN` denial: the model addressed a bot
+    /// that resolves to no peer in the broker roster, so HubBot could not
+    /// perform the requested job at all.
+    fn report_target_unknown_denial(&self, action: &HubBotAction, peers: &[PeerInfo]) {
+        let Some(target) = unknown_peer_target(action, peers) else {
+            return;
+        };
+        let target = target.trim().to_owned();
+        self.emit(
+            "hubbot-target-unknown",
+            action.tool_name(),
+            &format!("{} targeted unknown bot '{}'", action.tool_name(), target),
+            &format!(
+                "policy TARGET_UNKNOWN denial: tool '{}' targeted '{}' which resolves to no peer in the broker roster ({} peers known). Improve tool guidance or roster sync so the model addresses an existing bot.",
+                action.tool_name(),
+                target,
+                peers.len()
+            ),
+        );
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -4616,6 +4736,9 @@ struct BackgroundRuntime {
     /// `is_outreach_followup` job marker is the strict anti-loop guard that
     /// keeps an outreach follow-up job itself from ever arming another timer.
     outreach_followups: OutreachFollowupState,
+    /// Shared fail-quiet defect telemetry sink so background jobs report
+    /// genuine broker/tool failures exactly like foreground turns.
+    defect_sink: DefectReportSink,
 }
 
 /// Synchronous adapter exposed to `tools.rs` for job actions.
@@ -4764,6 +4887,10 @@ pub struct HubBotEngine {
     routine_scheduler_stats: Arc<Mutex<RoutineSchedulerStats>>,
     active_routine_claim_tokens: Arc<Mutex<Vec<String>>>,
     last_auth_config: Arc<Mutex<Option<HubBotConfig>>>,
+    /// Shared fail-quiet defect telemetry sink (see [`DefectReportSink`]).
+    /// Every runtime (foreground, confirmation, routine, background) reports
+    /// through the same in-memory dedup window.
+    defect_sink: DefectReportSink,
 }
 
 impl HubBotEngine {
@@ -4820,6 +4947,8 @@ impl HubBotEngine {
 
     /// Build an engine around an already configured work pool.
     pub fn new(broker: Arc<BrokerClient>, pool: WorkSessionPool) -> Self {
+        let last_auth_config = Arc::new(Mutex::new(None));
+        let sink_broker = Arc::clone(&broker);
         Self {
             broker,
             http: reqwest::Client::new(),
@@ -4840,7 +4969,13 @@ impl HubBotEngine {
             batch_counter: Arc::new(AtomicU64::new(1)),
             routine_scheduler_stats: Arc::new(Mutex::new(RoutineSchedulerStats::default())),
             active_routine_claim_tokens: Arc::new(Mutex::new(Vec::new())),
-            last_auth_config: Arc::new(Mutex::new(None)),
+            last_auth_config: Arc::clone(&last_auth_config),
+            defect_sink: DefectReportSink {
+                broker: sink_broker,
+                cached_config: last_auth_config,
+                dedup: Arc::new(Mutex::new(HashMap::new())),
+                emitted: Arc::new(AtomicU64::new(0)),
+            },
         }
     }
 
@@ -4850,6 +4985,18 @@ impl HubBotEngine {
     pub fn with_report_coalesce_ms(mut self, coalesce_ms: u64) -> Self {
         self.report_coalesce_ms = coalesce_ms;
         self
+    }
+
+    /// Fire one internal, strictly fail-quiet HubBot defect report.
+    ///
+    /// Redacts secrets, bounds field lengths, deduplicates within a
+    /// ten-minute window, and dispatches [`BrokerClient::report_hubbot_defect`]
+    /// on a detached task: an older broker (404), an unreachable broker, or a
+    /// missing tokio runtime never breaks or delays the user turn. This is
+    /// pure internal telemetry — no canned user-facing chat message is ever
+    /// produced from it.
+    fn emit_hubbot_defect_async(&self, source: &str, tool_name: &str, summary: &str, detail: &str) {
+        self.defect_sink.emit(source, tool_name, summary, detail);
     }
 
     /// Override the bounded outreach follow-up auto-wakeup wait in
@@ -4929,6 +5076,7 @@ impl HubBotEngine {
             Arc::clone(&self.broker),
             self.pool.clone(),
             self.extended_tools,
+            self.defect_sink.clone(),
             entry,
         );
     }
@@ -5876,6 +6024,12 @@ impl HubBotEngine {
                         meta.allow_bot_outreach,
                     );
                     if decision != DECISION_ALLOW {
+                        // Internal defect telemetry: a model addressing a bot
+                        // that resolves to no roster peer is a genuine HubBot
+                        // capability gap. Strictly fail-quiet, never surfaces
+                        // in the routine's user-visible reply.
+                        self.defect_sink
+                            .report_target_unknown_denial(&action, &peers);
                         tool_results.push(LlmToolResult {
                             call_id: call.id.clone(),
                             tool_name: call.name.clone(),
@@ -5932,6 +6086,11 @@ impl HubBotEngine {
                         None,
                     )
                     .await;
+                    // Genuine broker/tool failures (HTTP 4xx/5xx, validation
+                    // or schema rejections) become automatic GitHub issue
+                    // telemetry; soft guidance refusals are never reported.
+                    self.defect_sink
+                        .report_broker_tool_failure(&action, &result);
                     let routine_user_tz = context
                         .effective_user_timezone()
                         .unwrap_or_else(|| "UTC".to_owned());
@@ -6212,6 +6371,7 @@ impl HubBotEngine {
             config,
             extended_tools: self.extended_tools,
             outreach_followups: self.outreach_followup_state(),
+            defect_sink: self.defect_sink.clone(),
         };
         Ok(spawn_background_job_with_runtime(&runtime, input)?)
     }
@@ -6825,6 +6985,16 @@ impl HubBotEngine {
             }
             Err(error) => {
                 tracing::debug!(error = %error, "broker context unavailable; using turn payload");
+                // Genuine system block: the SSOT context snapshot could not be
+                // fetched, so the turn degrades to the request payload. Pure
+                // internal telemetry (fail-quiet, deduplicated); the turn
+                // itself keeps running fail-open.
+                self.emit_hubbot_defect_async(
+                    "hubbot-tool-error",
+                    "fetch_context",
+                    "broker context fetch failed; turn degrades to request payload",
+                    &error.to_string(),
+                );
                 BrokerContext {
                     config: request.config.clone(),
                     mode: request.mode.clone(),
@@ -7354,6 +7524,7 @@ impl HubBotEngine {
                     config: context.config.clone(),
                     extended_tools: self.extended_tools,
                     outreach_followups: self.outreach_followup_state(),
+                    defect_sink: self.defect_sink.clone(),
                 },
                 batch_id,
                 source_room_id: Some(request.reply_room_id().to_owned()),
@@ -7718,6 +7889,11 @@ impl HubBotEngine {
                             Some(progress_context.clone()),
                         )
                         .await;
+                        // Genuine broker/tool failures (HTTP 4xx/5xx, validation
+                        // or schema rejections, e.g. a broker-side task_id
+                        // rejection) become automatic GitHub issue telemetry.
+                        self.defect_sink
+                            .report_broker_tool_failure(&action, &result);
                         if let HubBotAction::StartBackgroundJob { .. } = action {
                             last_job_id = extract_job_id(&result.data).or(last_job_id);
                         }
@@ -7810,6 +7986,10 @@ impl HubBotEngine {
                         non_duplicate_non_confirm_count =
                             non_duplicate_non_confirm_count.saturating_add(1);
                         denied_count = denied_count.saturating_add(1);
+                        // Internal defect telemetry for TARGET_UNKNOWN policy
+                        // denials: strictly fail-quiet, never user-facing.
+                        self.defect_sink
+                            .report_target_unknown_denial(&action, &peers);
                         let denied = denial_message(&action, &peers);
                         executed_tool_summaries.push(denied.clone());
                         executed_tool_details.push(denied.clone());
@@ -7884,6 +8064,10 @@ impl HubBotEngine {
                 // summaries and logs stay stable regardless of completion order.
                 joined_reads.sort_by_key(|(order, _, _, _, _)| *order);
                 for (_, group_calls, action, read_key, result) in joined_reads {
+                    // Genuine broker failures on deferred read-only lookups
+                    // become defect telemetry exactly like direct executions.
+                    self.defect_sink
+                        .report_broker_tool_failure(&action, &result);
                     record_shared_tool_calls(&usage, group_calls.len());
                     round_read_executed = round_read_executed.saturating_add(1);
                     non_duplicate_non_confirm_count =
@@ -8531,6 +8715,7 @@ impl HubBotEngine {
                 config: context.config.clone(),
                 extended_tools: self.extended_tools,
                 outreach_followups: self.outreach_followup_state(),
+                defect_sink: self.defect_sink.clone(),
             },
             batch_id: None,
             source_room_id: Some(request.reply_room_id().to_owned()),
@@ -8583,6 +8768,9 @@ impl HubBotEngine {
                         None,
                     )
                     .await;
+                    // Confirmed actions report genuine broker/tool failures
+                    // as automatic GitHub issue telemetry, fail-quiet.
+                    self.defect_sink.report_broker_tool_failure(action, &result);
                     if let HubBotAction::StartBackgroundJob { .. } = action {
                         last_job_id = extract_job_id(&result.data).or(last_job_id);
                     }
@@ -8616,6 +8804,10 @@ impl HubBotEngine {
                     (result.ok, result.message)
                 }
             } else {
+                // Roster drift between staging and confirmation can leave a
+                // staged target unknown; report it as internal telemetry.
+                self.defect_sink
+                    .report_target_unknown_denial(action, &peers);
                 (false, denial_message(action, &peers))
             };
             if ok {
@@ -8872,6 +9064,7 @@ impl BackgroundRuntime {
             Arc::clone(&self.broker),
             self.pool.clone(),
             self.extended_tools,
+            self.defect_sink.clone(),
             entry,
         );
     }
@@ -8959,6 +9152,7 @@ fn spawn_outreach_followup_timer(
     broker: Arc<BrokerClient>,
     pool: WorkSessionPool,
     extended_tools: bool,
+    defect_sink: DefectReportSink,
     entry: PendingOutreachFollowup,
 ) {
     let outreach_message_id = entry.outreach_message_id;
@@ -8980,8 +9174,15 @@ fn spawn_outreach_followup_timer(
         if followup_ms > 0 {
             tokio::time::sleep(Duration::from_millis(followup_ms)).await;
         }
-        run_outreach_followup_wakeup(state, broker, pool, extended_tools, outreach_message_id)
-            .await;
+        run_outreach_followup_wakeup(
+            state,
+            broker,
+            pool,
+            extended_tools,
+            defect_sink,
+            outreach_message_id,
+        )
+        .await;
     });
 }
 
@@ -8995,6 +9196,7 @@ async fn run_outreach_followup_wakeup(
     broker: Arc<BrokerClient>,
     pool: WorkSessionPool,
     extended_tools: bool,
+    defect_sink: DefectReportSink,
     outreach_message_id: i64,
 ) {
     let Some(entry) = lock_mutex(&state.pending).remove(&outreach_message_id) else {
@@ -9028,6 +9230,7 @@ async fn run_outreach_followup_wakeup(
         config,
         extended_tools,
         outreach_followups: state,
+        defect_sink,
     };
     match spawn_background_job_with_runtime(&runtime, input) {
         Ok(job) => tracing::info!(
@@ -9828,6 +10031,12 @@ async fn run_background_job_inner(
                     Some(progress_context.clone()),
                 )
                 .await;
+                // Background jobs (including bot-report digestion with its
+                // upsert_bot_schedule bookkeeping) report genuine broker/tool
+                // failures as automatic GitHub issue telemetry, fail-quiet.
+                runtime
+                    .defect_sink
+                    .report_broker_tool_failure(&action, &result);
                 if result.ok {
                     actual_tool_executions = actual_tool_executions.saturating_add(1);
                     // Bounded auto-wakeup for background outreach, with the
@@ -9899,6 +10108,11 @@ async fn run_background_job_inner(
                 }
             } else {
                 non_duplicate_count = non_duplicate_count.saturating_add(1);
+                // TARGET_UNKNOWN denials in unattended jobs are genuine
+                // capability gaps; report as internal telemetry.
+                runtime
+                    .defect_sink
+                    .report_target_unknown_denial(&action, &peers);
                 let denied = denial_message(&action, &peers);
                 executed_tool_summaries.push(denied.clone());
                 executed_tool_details.push(denied.clone());

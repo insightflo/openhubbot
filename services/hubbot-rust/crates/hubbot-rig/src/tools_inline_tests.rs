@@ -5,8 +5,8 @@ use super::{
     action_preflight_error, action_preview_lines, action_preview_lines_with_context,
     action_summary, action_summary_with_context, approval_preflight_error, classify_target_peer,
     coalesce_actions, denial_message, evaluate_action, execute_broker_action,
-    execute_broker_action_with_jobs, parse_peer_infos, parse_tool_call, routine_tool_allowed,
-    tool_spec,
+    execute_broker_action_with_jobs, is_broker_error_result, parse_peer_infos, parse_tool_call,
+    routine_tool_allowed, tool_spec,
 };
 use super::{
     TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
@@ -2223,6 +2223,155 @@ async fn executes_upsert_bot_schedule_resolving_display_name() {
     assert_eq!(body["details"], "브리핑 포함");
     assert_eq!(body["task_id"], 7);
     assert_eq!(body["room_id"], "room-1");
+}
+
+fn context_with_tasks(tasks: Vec<Value>) -> BrokerContext {
+    BrokerContext {
+        peers: peer_rows(),
+        tasks,
+        briefing: json!({"hub_version": "2.0.0"}),
+        ..BrokerContext::default()
+    }
+}
+
+fn new_schedule_action(id: Option<i64>, task_id: Option<i64>) -> HubBotAction {
+    HubBotAction::UpsertBotSchedule {
+        id,
+        bot_id: "헌터".to_owned(),
+        theme: "관제".to_owned(),
+        title: "정시 상태 점검".to_owned(),
+        why: "보고 누락 방지".to_owned(),
+        scheduled_at: "2026-03-01T10:00:00Z".to_owned(),
+        duration_min: None,
+        status: None,
+        details: None,
+        task_id,
+        room_id: None,
+        deferred_from: None,
+        defer_reason: None,
+    }
+}
+
+#[tokio::test]
+async fn upsert_bot_schedule_drops_hallucinated_task_id_on_new_schedule() {
+    // CEO friction case: the model invented task_id 443 that does not exist
+    // in the task ledger. The guard must drop it so the broker auto-creates
+    // and links a matching task instead of rejecting the whole upsert.
+    let (client, server) = client_and_server(|_| {
+        (
+            201,
+            json!({"ok": true, "schedule": {"id": 21, "task_id": 88}}),
+        )
+    })
+    .await;
+    let ctx = context_with_tasks(vec![
+        json!({"id": 7, "title": "기존 업무", "status": "in_progress"}),
+        json!({"id": 12, "title": "다른 업무", "status": "queued"}),
+    ]);
+    let action = new_schedule_action(None, Some(443));
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(
+        result.ok,
+        "guard must keep the upsert succeeding: {}",
+        result.message
+    );
+    assert!(
+        result.message.contains("task_id #443"),
+        "note must tell the model the invented id was ignored: {}",
+        result.message
+    );
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("upsert body");
+    assert!(
+        body.get("task_id").is_none(),
+        "hallucinated task_id must be omitted so the broker auto-creates the linked task: {body}"
+    );
+}
+
+#[tokio::test]
+async fn upsert_bot_schedule_keeps_task_id_that_exists_in_ledger() {
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "schedule": {"id": 22}}))).await;
+    let ctx = context_with_tasks(vec![json!({"id": 7}), json!({"id": 12})]);
+    let action = new_schedule_action(None, Some(7));
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(
+        !result.message.contains("무시"),
+        "no drop note for a real task_id"
+    );
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("upsert body");
+    assert_eq!(body["task_id"], 7);
+}
+
+#[tokio::test]
+async fn upsert_bot_schedule_guard_skips_existing_schedule_update() {
+    // Updating an existing slot (schedule id present) keeps an unknown
+    // task_id: the broker owns link validation on updates and stripping it
+    // could silently relink a slot to a different auto-created task.
+    let (client, server) =
+        client_and_server(|_| (200, json!({"ok": true, "schedule": {"id": 21}}))).await;
+    let ctx = context_with_tasks(vec![json!({"id": 7})]);
+    let action = new_schedule_action(Some(21), Some(443));
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("upsert body");
+    assert_eq!(body["id"], 21);
+    assert_eq!(body["task_id"], 443);
+}
+
+#[tokio::test]
+async fn upsert_bot_schedule_guard_skips_without_task_snapshot() {
+    // An empty task snapshot is authority-unknown (bare test contexts, degraded
+    // fetch): the caller's task_id passes through untouched.
+    let (client, server) =
+        client_and_server(|_| (201, json!({"ok": true, "schedule": {"id": 23}}))).await;
+    let action = new_schedule_action(None, Some(443));
+
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let body: Value = serde_json::from_str(&server.requests()[0].body).expect("upsert body");
+    assert_eq!(body["task_id"], 443);
+}
+
+#[tokio::test]
+async fn broker_error_results_carry_machine_readable_marker() {
+    // A broker-side HTTP failure (e.g. the broker rejecting an invalid
+    // task_id with 422) must be distinguishable from soft refusals so
+    // engine defect telemetry only reports genuine system errors.
+    let (client, _server) =
+        client_and_server(|_| (422, json!({"error": "task_id 443 does not exist"}))).await;
+    let ctx = context_with_tasks(vec![json!({"id": 7})]);
+    // Known task_id + 422 to isolate the marker from the drop guard.
+    let action = new_schedule_action(Some(21), Some(7));
+
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(!result.ok);
+    assert!(result.message.contains("실행 실패"));
+    assert!(
+        is_broker_error_result(&result),
+        "marker missing: {}",
+        result.data
+    );
+    // Soft refusals (host target refused before HTTP) are not marked.
+    let soft = execute_broker_action(
+        &schedule_upsert_action("openbot-host"),
+        &client,
+        &ctx,
+        "human",
+    )
+    .await;
+    assert!(!soft.ok);
+    assert!(!is_broker_error_result(&soft));
 }
 
 #[tokio::test]

@@ -58,10 +58,10 @@ pub use skills::{
 };
 pub use tools::{
     ActionExecutionResult, HUBBOT_ID, HUBBOT_ROOM_ID, HubBotAction, JobActionHandler, PeerInfo,
-    action_preview_lines, action_summary, approval_preflight_error, classify_target_peer,
-    coalesce_actions, denial_message, evaluate_action, execute_broker_action,
-    execute_broker_action_with_jobs, hubbot_tool_definitions, parse_peer_infos, parse_tool_call,
-    resolve_peer,
+    action_preview_lines, action_summary, action_targets_unknown_peer, approval_preflight_error,
+    classify_target_peer, coalesce_actions, denial_message, evaluate_action, execute_broker_action,
+    execute_broker_action_with_jobs, hubbot_tool_definitions, is_broker_error_result,
+    parse_peer_infos, parse_tool_call, resolve_peer, unknown_peer_target,
 };
 
 #[cfg(test)]

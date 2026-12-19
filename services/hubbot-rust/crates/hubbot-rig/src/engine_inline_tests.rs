@@ -11603,3 +11603,220 @@ async fn outreach_followup_never_loops_recursively_and_respects_zero_disable() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Automatic fail-quiet defect reporting (hubbot-runtime-auto-github-issue)
+// ---------------------------------------------------------------------------
+
+/// A plain synchronous engine for emit-path tests: the loopback broker is
+/// unreachable (port 9) and no tokio runtime exists, so every emission is
+/// counted and then dropped fail-quiet exactly like a wedged broker.
+fn sync_engine_for_defect_tests() -> (HubBotEngine, TestTempDir) {
+    let dir = TestTempDir::new();
+    let broker = Arc::new(BrokerClient::new("http://127.0.0.1:9", "hub-token").expect("broker"));
+    let pool = WorkSessionPool::new(dir.path.join("jobs.db"), 2, |_| {}).expect("pool");
+    (HubBotEngine::new(broker, pool), dir)
+}
+
+fn defect_emissions(engine: &HubBotEngine) -> u64 {
+    engine.defect_sink.emitted.load(Ordering::Relaxed)
+}
+
+#[test]
+fn emit_hubbot_defect_async_dedups_repeated_reports_within_window() {
+    let (engine, _dir) = sync_engine_for_defect_tests();
+
+    // Identical source+tool+summary collapses to one emission regardless of
+    // detail text: repeated retries inside one turn never spam the broker.
+    engine.emit_hubbot_defect_async(
+        "hubbot-tool-error",
+        "upsert_bot_schedule",
+        "봇 일정 저장 실행 실패: HTTP 422",
+        "첫 번째 시도",
+    );
+    engine.emit_hubbot_defect_async(
+        "hubbot-tool-error",
+        "upsert_bot_schedule",
+        "봇 일정 저장 실행 실패: HTTP 422",
+        "같은 턴에서의 재시도",
+    );
+    assert_eq!(defect_emissions(&engine), 1);
+
+    // A different summary is a distinct defect.
+    engine.emit_hubbot_defect_async(
+        "hubbot-tool-error",
+        "upsert_bot_schedule",
+        "다른 결함 요약",
+        "detail",
+    );
+    assert_eq!(defect_emissions(&engine), 2);
+
+    // A different source is a distinct defect class.
+    engine.emit_hubbot_defect_async(
+        "hubbot-target-unknown",
+        "upsert_bot_schedule",
+        "다른 결함 요약",
+        "detail",
+    );
+    assert_eq!(defect_emissions(&engine), 3);
+
+    // An empty summary is dropped entirely (nothing to file an issue from).
+    engine.emit_hubbot_defect_async("hubbot-tool-error", "tool", "   ", "detail");
+    assert_eq!(defect_emissions(&engine), 3);
+}
+
+#[test]
+fn defect_sink_reports_broker_tool_errors_but_not_soft_failures() {
+    let (engine, _dir) = sync_engine_for_defect_tests();
+    let action = HubBotAction::SendMessageToBot {
+        bot_id: "bot-1".to_owned(),
+        text: "상황 보고해줘".to_owned(),
+    };
+
+    let broker_failure = ActionExecutionResult {
+        ok: false,
+        message: "메시지 전송 실행 실패: broker returned HTTP 422: task_id 443 does not exist"
+            .to_owned(),
+        data: json!({"error": "broker_error"}),
+    };
+    engine
+        .defect_sink
+        .report_broker_tool_failure(&action, &broker_failure);
+    assert_eq!(defect_emissions(&engine), 1);
+
+    // Soft refusals (policy guidance, preflight, validation) stay unreported.
+    let soft = ActionExecutionResult {
+        ok: false,
+        message: "⛔ 사람 계정이라 자동 제어 대상이 아닙니다.".to_owned(),
+        data: Value::Null,
+    };
+    engine
+        .defect_sink
+        .report_broker_tool_failure(&action, &soft);
+    assert_eq!(defect_emissions(&engine), 1);
+
+    // Successful results never report.
+    engine.defect_sink.report_broker_tool_failure(
+        &action,
+        &ActionExecutionResult {
+            ok: true,
+            message: "전송했습니다.".to_owned(),
+            data: Value::Null,
+        },
+    );
+    assert_eq!(defect_emissions(&engine), 1);
+}
+
+#[test]
+fn defect_sink_reports_target_unknown_denials_only_for_unresolved_peers() {
+    let (engine, _dir) = sync_engine_for_defect_tests();
+    let peers = parse_peer_infos(&[json!({
+        "id": "bot-1",
+        "alias": "Hunter",
+        "display_name": "헌터",
+        "kind": "openbot",
+        "role": "bot",
+        "peer_category": "agent_bot",
+        "status": "online"
+    })]);
+
+    let unknown_action = HubBotAction::SendMessageToBot {
+        bot_id: "ghost-bot".to_owned(),
+        text: "보고해줘".to_owned(),
+    };
+    engine
+        .defect_sink
+        .report_target_unknown_denial(&unknown_action, &peers);
+    assert_eq!(defect_emissions(&engine), 1);
+
+    // A resolving target is normal policy traffic, not a defect.
+    let known_action = HubBotAction::SendMessageToBot {
+        bot_id: "bot-1".to_owned(),
+        text: "보고해줘".to_owned(),
+    };
+    engine
+        .defect_sink
+        .report_target_unknown_denial(&known_action, &peers);
+    assert_eq!(defect_emissions(&engine), 1);
+}
+
+#[tokio::test]
+async fn defect_reports_post_redacted_bounded_payloads_and_fail_quiet_on_404() {
+    // Older brokers answer 404 on the report endpoint: the emission must be
+    // counted, delivered once (dedup), and neither panic nor re-send.
+    let secret = "sk-hubbotdefectsecret99";
+    let server = MockHttpServer::start(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hubbot/internal/report-defect");
+        (404, json!({"error": "unknown endpoint"}))
+    })
+    .await;
+    let (engine, _dir) = test_engine(server.base_url.clone()).await;
+
+    engine.emit_hubbot_defect_async(
+        "hubbot-tool-error",
+        "upsert_bot_schedule",
+        &format!("봇 일정 저장 실행 실패 token {secret}"),
+        &format!("broker returned HTTP 422: {secret}"),
+    );
+    // Identical retry inside the same turn: deduplicated before any HTTP.
+    engine.emit_hubbot_defect_async(
+        "hubbot-tool-error",
+        "upsert_bot_schedule",
+        &format!("봇 일정 저장 실행 실패 token {secret}"),
+        "retry detail",
+    );
+    assert_eq!(defect_emissions(&engine), 1);
+
+    let long_detail = "디테일".repeat(900);
+    engine.emit_hubbot_defect_async(
+        "hubbot-target-unknown",
+        "send_message_to_bot",
+        &format!("결함 {secret}").repeat(60),
+        &long_detail,
+    );
+
+    timeout(Duration::from_secs(3), async {
+        while server.requests().len() < 2 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both defect reports get delivered to the broker");
+
+    let requests = server.requests();
+    assert_eq!(
+        requests.len(),
+        2,
+        "dedup must keep identical retries to one POST"
+    );
+    let first: Value = serde_json::from_str(&requests[0].body).expect("first defect body");
+    assert_eq!(first["source"], "hubbot-tool-error");
+    assert_eq!(first["tool_name"], "upsert_bot_schedule");
+    let summary = first["summary"].as_str().expect("summary");
+    let detail = first["detail"].as_str().expect("detail");
+    assert!(
+        !summary.contains(secret),
+        "summary leaked a secret: {summary}"
+    );
+    assert!(!detail.contains(secret), "detail leaked a secret: {detail}");
+    assert!(
+        summary.contains("‹SECRET_"),
+        "secret must be masked in place: {summary}"
+    );
+
+    // Length bounds: the 404 responses above must not have re-raised
+    // anything; the second (over-long) report stays clipped.
+    let second: Value = serde_json::from_str(&requests[1].body).expect("second defect body");
+    let clipped_summary = second["summary"].as_str().expect("clipped summary");
+    let clipped_detail = second["detail"].as_str().expect("clipped detail");
+    assert!(
+        clipped_summary.chars().count() <= 201,
+        "summary must be bounded"
+    );
+    assert!(
+        clipped_detail.chars().count() <= 2_001,
+        "detail must be bounded"
+    );
+    assert_eq!(defect_emissions(&engine), 2);
+}
