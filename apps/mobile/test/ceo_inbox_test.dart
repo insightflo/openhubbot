@@ -375,7 +375,15 @@ Future<void> _pumpHomeShell(
 }
 
 Future<void> _openCeoInbox(WidgetTester tester) async {
-  await tester.tap(find.byKey(const Key('home-ceo-inbox-btn')));
+  // The AppBar inbox shortcut was retired (CEO polish); the sheet itself is
+  // intact and opens through the same public helper every remaining entry
+  // point (Hubs workspace row, nested sheet actions) uses. The helper's
+  // future resolves when the sheet closes, so it is kicked off un-awaited.
+  final shellFinder = find.byType(HomeShell);
+  final shell = tester.widget<HomeShell>(shellFinder);
+  unawaited(
+    openHomeCeoInboxSheet(tester.element(shellFinder), shell.controller),
+  );
   await tester.pumpAndSettle();
   expect(find.byKey(const Key('ceo-inbox-sheet')), findsOneWidget);
 }
@@ -1154,15 +1162,15 @@ void main() {
     );
 
     testWidgets(
-      '360x640 1.3x AppBar keeps inbox and error-only Reconnect visible without overflow',
+      '360x640 1.3x AppBar keeps search and error-only Reconnect visible without overflow',
       (tester) async {
         tester.view.physicalSize = const Size(360, 640);
         tester.view.devicePixelRatio = 1.0;
         addTearDown(tester.view.reset);
 
-        final inboxInAppBar = find.descendant(
+        final searchInAppBar = find.descendant(
           of: find.byType(AppBar),
-          matching: find.byKey(const Key('home-ceo-inbox-btn')),
+          matching: find.byKey(const Key('home-global-search-btn')),
         );
         final reconnectInAppBar = find.descendant(
           of: find.byType(AppBar),
@@ -1186,7 +1194,15 @@ void main() {
               isNull,
               reason: 'normal AppBar overflow in $mode',
             );
-            expect(inboxInAppBar, findsOneWidget);
+            // The retired inbox shortcut stays gone; search remains.
+            expect(
+              find.descendant(
+                of: find.byType(AppBar),
+                matching: find.byKey(const Key('home-ceo-inbox-btn')),
+              ),
+              findsNothing,
+            );
+            expect(searchInAppBar, findsOneWidget);
             expect(reconnectInAppBar, findsNothing);
 
             if (errorState) {
@@ -1201,7 +1217,7 @@ void main() {
                 fixture.controller.connectionState,
                 HubConnectionState.error,
               );
-              expect(inboxInAppBar, findsOneWidget);
+              expect(searchInAppBar, findsOneWidget);
               expect(reconnectInAppBar, findsOneWidget);
               expect(
                 tester.widget<IconButton>(reconnectInAppBar).onPressed,

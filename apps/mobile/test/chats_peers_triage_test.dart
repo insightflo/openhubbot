@@ -581,7 +581,17 @@ void main() {
 
         await tester.tap(resetBtn);
         await tester.pump();
-        expect(find.byKey(const ValueKey('chat-room-row-all')), findsOneWidget);
+        // Reset restores every real room; the retired 'all' broadcast room
+        // stays out of the mobile list while the pinned history row returns.
+        expect(find.byKey(const ValueKey('chat-room-row-all')), findsNothing);
+        expect(
+          find.byKey(const ValueKey('chat-room-row-history')),
+          findsOneWidget,
+        );
+        expect(
+          find.byKey(const ValueKey('chat-room-row-grp:release')),
+          findsOneWidget,
+        );
       },
     );
   });

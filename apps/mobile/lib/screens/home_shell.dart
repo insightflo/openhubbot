@@ -26,6 +26,10 @@ import 'manage_tab.dart';
 const String kCommandRecentPrefKey = 'peers_bridge.cmdRecent';
 const double kTabletRailBreakpoint = 840.0;
 
+/// Compact icon-only bottom navigation height. Keeps every destination a
+/// >= 48dp touch target while trimming the bar's vertical footprint.
+const double kCompactBottomNavHeight = 52;
+
 class HomeShell extends StatefulWidget {
   const HomeShell({
     super.key,
@@ -623,9 +627,6 @@ class _HomeShellState extends State<HomeShell> {
   Future<void> _openGlobalSearchSheet() =>
       openHomeGlobalSearchSheet(context, widget.controller);
 
-  Future<void> _openCeoInboxSheet() =>
-      openHomeCeoInboxSheet(context, widget.controller);
-
   Future<void> _openHubSwitcherSheet() =>
       openHomeHubSwitcherSheet(context, widget.controller);
 
@@ -1063,8 +1064,6 @@ class _HomeShellState extends State<HomeShell> {
         active: true,
       ),
     );
-    final showInboxInAppBar = c.inboxActionCount > 0 || c.isAdvancedMode;
-
     final isLive = c.connectionState == HubConnectionState.live;
     final showReconnectBtn =
         c.connectionState == HubConnectionState.error ||
@@ -1201,30 +1200,6 @@ class _HomeShellState extends State<HomeShell> {
               ),
             ),
             actions: [
-              if (showInboxInAppBar)
-                Semantics(
-                  button: true,
-                  label: s.t('CEO 결정 인박스', 'CEO decision inbox'),
-                  child: IconButton(
-                    key: const Key('home-ceo-inbox-btn'),
-                    style: IconButton.styleFrom(
-                      minimumSize: const Size(48, 48),
-                      visualDensity: VisualDensity.standard,
-                      tapTargetSize: MaterialTapTargetSize.padded,
-                    ),
-                    tooltip: s.t('CEO 인박스', 'CEO Inbox'),
-                    icon: Badge(
-                      isLabelVisible: c.inboxActionCount > 0,
-                      backgroundColor: isDark
-                          ? AppColors.unreadBadgeDarkBg
-                          : AppColors.roseLightText,
-                      textColor: AppColors.unreadBadgeDarkFg,
-                      label: Text('${c.inboxActionCount}'),
-                      child: const Icon(Icons.inbox_rounded, size: 21),
-                    ),
-                    onPressed: _openCeoInboxSheet,
-                  ),
-                ),
               Semantics(
                 button: true,
                 label: s.t('전체 검색', 'Global search'),
@@ -1327,15 +1302,22 @@ class _HomeShellState extends State<HomeShell> {
                     ),
                   ),
                   child: NavigationBar(
+                    key: const ValueKey('home-bottom-navigation-bar'),
+                    height: kCompactBottomNavHeight,
                     backgroundColor: isDark
                         ? AppColors.darkBg
                         : AppColors.lightBg,
                     surfaceTintColor: Colors.transparent,
                     shadowColor: Colors.transparent,
                     elevation: 0,
-                    // Crisp teal active icon/label come from the theme; the
+                    // Crisp teal active icon comes from the theme; the
                     // bulky pill indicator is removed for a minimal flat look.
                     indicatorColor: Colors.transparent,
+                    // Icon-only nav (CEO polish): labels stay on tooltips and
+                    // semantics so screen readers keep working while the bar
+                    // stays compact.
+                    labelBehavior:
+                        NavigationDestinationLabelBehavior.alwaysHide,
                     selectedIndex: _tabIndex,
                     onDestinationSelected: _selectTab,
                     destinations: [
@@ -1343,16 +1325,19 @@ class _HomeShellState extends State<HomeShell> {
                         icon: chatsBadgeIcon,
                         selectedIcon: chatsSelectedBadgeIcon,
                         label: s.t('대화방', 'Chats'),
+                        tooltip: s.t('대화방', 'Chats'),
                       ),
                       NavigationDestination(
                         icon: boardBadgeIcon,
                         selectedIcon: boardSelectedBadgeIcon,
                         label: s.t('현황판', 'Board'),
+                        tooltip: s.t('현황판', 'Board'),
                       ),
                       NavigationDestination(
                         icon: manageBadgeIcon,
                         selectedIcon: manageSelectedBadgeIcon,
                         label: s.t('봇·설정', 'Manage'),
+                        tooltip: s.t('봇·설정', 'Manage'),
                       ),
                     ],
                   ),

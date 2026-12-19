@@ -190,13 +190,14 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('테스트 허브'), findsOneWidget);
-    expect(find.text('대화방'), findsOneWidget);
-    expect(find.text('현황판'), findsOneWidget);
+    // Icon-only bottom nav keeps labels on tooltips/semantics only.
+    expect(find.byTooltip('대화방'), findsOneWidget);
+    expect(find.byTooltip('현황판'), findsOneWidget);
     expect(find.text('배포 점검팀'), findsOneWidget);
     expect(find.text('리서처'), findsAtLeastNWidgets(1));
 
     // Switch to Task Board tab and verify task card
-    await tester.tap(find.text('현황판'));
+    await tester.tap(find.byTooltip('현황판'));
     await tester.pumpAndSettle();
     expect(find.text('APK 빌드 검증'), findsOneWidget);
 

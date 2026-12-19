@@ -532,7 +532,7 @@ void main() {
 
   group('Contextual Zero-State CEO Inbox & uiMode toggles', () {
     testWidgets(
-      'simple mode hides home-ceo-inbox-btn at inboxActionCount==0, keeps it 1-tap in Hubs workspace, and reveals it when toggled to advanced',
+      'AppBar inbox shortcut is retired while the Hubs workspace CEO inbox row stays 1-tap in both ui modes',
       (tester) async {
         final harness = _ProgressiveHarness(inboxTotalAction: 0);
         final controller = await harness.createController();
@@ -544,7 +544,7 @@ void main() {
         expect(controller.uiMode, HubUiMode.simple);
         expect(controller.inboxActionCount, 0);
 
-        // AppBar omits home-ceo-inbox-btn and the retired overflow menu, leaving search.
+        // AppBar omits the retired inbox shortcut and overflow menu, leaving search.
         expect(find.byKey(const Key('home-ceo-inbox-btn')), findsNothing);
         expect(find.byKey(const Key('home-global-search-btn')), findsOneWidget);
         expect(
@@ -568,7 +568,8 @@ void main() {
         await tester.tap(find.byKey(const Key('ceo-inbox-close-btn')));
         await tester.pumpAndSettle();
 
-        // Toggle Advanced Tools ON from Hubs workspace -> home-ceo-inbox-btn appears in AppBar.
+        // Toggle Advanced Tools ON from Hubs workspace: the mode flips but the
+        // retired AppBar inbox shortcut must NOT come back.
         final hubsToggle = find.byKey(const Key('hubs-ui-mode-toggle'));
         await revealHubsWorkspaceKey(
           tester,
@@ -579,7 +580,8 @@ void main() {
         await tester.tap(hubsToggle);
         await tester.pumpAndSettle();
         expect(controller.isAdvancedMode, isTrue);
-        expect(find.byKey(const Key('home-ceo-inbox-btn')), findsOneWidget);
+        expect(find.byKey(const Key('home-ceo-inbox-btn')), findsNothing);
+        expect(find.byKey(const Key('home-global-search-btn')), findsOneWidget);
 
         // Toggle Advanced Tools OFF from the same Hubs workspace control.
         await revealHubsWorkspaceKey(
@@ -595,7 +597,7 @@ void main() {
     );
 
     testWidgets(
-      'simple mode shows home-ceo-inbox-btn in AppBar when inboxActionCount > 0',
+      'AppBar stays free of the inbox shortcut even when inboxActionCount > 0',
       (tester) async {
         final harness = _ProgressiveHarness(inboxTotalAction: 3);
         final controller = await harness.createController();
@@ -606,7 +608,9 @@ void main() {
 
         expect(controller.uiMode, HubUiMode.simple);
         expect(controller.inboxActionCount, 3);
-        expect(find.byKey(const Key('home-ceo-inbox-btn')), findsOneWidget);
+        // The top-right inbox button is removed for good; search remains.
+        expect(find.byKey(const Key('home-ceo-inbox-btn')), findsNothing);
+        expect(find.byKey(const Key('home-global-search-btn')), findsOneWidget);
       },
     );
   });
