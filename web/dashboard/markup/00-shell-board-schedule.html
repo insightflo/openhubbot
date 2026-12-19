@@ -339,9 +339,26 @@
     <input type="hidden" id="taskInspectorId" value="">
     <label><span id="taskInspectorTitleLbl">제목</span><input type="text" id="taskInspectorTitle" maxlength="140" required></label>
     <label><span id="taskInspectorDescLbl">상세 내용</span><textarea id="taskInspectorDesc" rows="3" maxlength="4000"></textarea></label>
-    <div class="group">
-     <label><span id="taskInspectorStatusLbl">상태</span><select id="taskInspectorStatus"><option value="queued">대기</option><option value="in_progress">진행 중</option><option value="review">확인 필요</option><option value="done">완료</option></select></label>
-     <label><span id="taskInspectorPrioLbl">우선순위</span><select id="taskInspectorPriority"><option value="normal">보통</option><option value="high">높음</option><option value="low">낮음</option></select></label>
+    <div class="group ti-fields-group">
+     <div class="ti-seg-field">
+      <span id="taskInspectorStatusLbl" class="field-label">상태</span>
+      <div id="taskInspectorStatusPills" class="ti-seg" role="group" aria-labelledby="taskInspectorStatusLbl">
+       <button type="button" class="ti-seg-btn" data-value="queued" aria-pressed="false">대기</button>
+       <button type="button" class="ti-seg-btn" data-value="in_progress" aria-pressed="false">진행 중</button>
+       <button type="button" class="ti-seg-btn" data-value="review" aria-pressed="false">확인 필요</button>
+       <button type="button" class="ti-seg-btn" data-value="done" aria-pressed="false">완료</button>
+      </div>
+      <input type="hidden" id="taskInspectorStatus" value="queued">
+     </div>
+     <div class="ti-seg-field">
+      <span id="taskInspectorPrioLbl" class="field-label">우선순위</span>
+      <div id="taskInspectorPriorityPills" class="ti-seg" role="group" aria-labelledby="taskInspectorPrioLbl">
+       <button type="button" class="ti-seg-btn" data-value="low" aria-pressed="false">낮음</button>
+       <button type="button" class="ti-seg-btn" data-value="normal" aria-pressed="false">보통</button>
+       <button type="button" class="ti-seg-btn" data-value="high" aria-pressed="false">높음</button>
+      </div>
+      <input type="hidden" id="taskInspectorPriority" value="normal">
+     </div>
     </div>
     <div>
      <div class="field-label" style="margin-bottom:5px"><span id="taskInspectorAssigneesLbl">담당 봇</span></div>
@@ -432,6 +449,7 @@
    <div class="sched-unscheduled-head">
     <h2 id="schedUnscheduledTitle">미배정 업무 타임블록</h2>
     <p id="schedUnscheduledHint">업무를 끌어다 놓거나 선택한 뒤 시간 칸을 눌러 일정을 만드세요.</p>
+    <button type="button" id="schedUnscheduledToggleBtn" class="sched-unscheduled-toggle" aria-expanded="true" aria-controls="schedUnscheduledList"><span id="schedUnscheduledToggleLbl">미배정 업무</span> <span id="schedUnscheduledToggleChev" aria-hidden="true">▾</span></button>
    </div>
    <div id="schedUnscheduledList" class="sched-unscheduled-list" role="list" aria-label="일정 없는 업무 목록"></div>
   </div>

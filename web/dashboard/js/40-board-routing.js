@@ -471,6 +471,7 @@ let lastDragEndAt = 0;
 let inspectorTaskId = null;
 let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
+let inspectorEditDraft = null; // unsaved pill edits {task,status,priority,assignees,statusDirty,prioDirty,assigneesDirty}
 const expandedTaskLogs = new Set();
 let openFollowupTaskId = null;
 let boardRenderDeferred = false;
@@ -762,9 +763,7 @@ function renderBoardSavedViewsBar() {
   const form = el('form', 'board-save-view-form');
   form.id = 'boardSaveViewForm';
   const inp = document.createElement('input');
-  inp.type = 'text';
-  inp.maxLength = 40;
-  inp.required = true;
+  inp.type = 'text'; inp.maxLength = 40; inp.required = true;
   inp.placeholder = t('뷰 이름…', 'View name…');
   inp.setAttribute('aria-label', t('저장할 뷰 이름', 'Saved view name'));
   inp.value = boardSaveViewDraftName;
@@ -781,18 +780,13 @@ function renderBoardSavedViewsBar() {
   const cancelBtn = el('button', '', t('취소', 'Cancel'));
   cancelBtn.type = 'button';
   cancelBtn.addEventListener('click', () => {
-   boardSaveViewOpen = false;
-   boardSaveViewDraftName = '';
-   boardSaveViewIncludeLayout = true;
+   boardSaveViewOpen = false; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
    renderBoardSavedViewsBar();
   });
   form.addEventListener('keydown', ev => {
    if (ev.key === 'Escape') {
-    ev.preventDefault();
-    ev.stopPropagation();
-    boardSaveViewOpen = false;
-    boardSaveViewDraftName = '';
-    boardSaveViewIncludeLayout = true;
+    ev.preventDefault(); ev.stopPropagation();
+    boardSaveViewOpen = false; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
     renderBoardSavedViewsBar();
    }
   });
@@ -801,9 +795,7 @@ function renderBoardSavedViewsBar() {
    const layout = includeCb.checked ? currentBoardLayoutSnapshot() : null;
    const saved = boardSavedViewsStore.save(inp.value, currentBoardFilterSnapshot(), layout);
    if (!saved) { inp.focus(); return; }
-   boardSaveViewOpen = false;
-   boardSaveViewDraftName = '';
-   boardSaveViewIncludeLayout = true;
+   boardSaveViewOpen = false; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
    renderBoardSavedViewsBar();
    showToast(t('뷰 "' + saved.name + '" 저장됨', 'Saved view "' + saved.name + '"'), 'success');
   });
@@ -815,9 +807,7 @@ function renderBoardSavedViewsBar() {
   addBtn.type = 'button';
   addBtn.id = 'boardSaveViewBtn';
   addBtn.addEventListener('click', () => {
-   boardSaveViewOpen = true;
-   boardSaveViewDraftName = '';
-   boardSaveViewIncludeLayout = true;
+   boardSaveViewOpen = true; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
    renderBoardSavedViewsBar();
   });
   bar.append(addBtn);
@@ -829,13 +819,23 @@ function closeTaskInspector(restoreFocus = true) {
  inspectorTaskId = null;
  ceoInboxPinnedTask = null;
  inspectorReturnFocus = null;
- if (drawer) {
-  drawer.classList.remove('open');
-  drawer.hidden = true;
- }
+ inspectorEditDraft = null;
+ if (drawer) { drawer.classList.remove('open'); drawer.hidden = true; }
  if (restoreFocus && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
   requestAnimationFrame(() => { try { prevFocus.focus(); } catch {} });
  }
+}
+function syncTaskInspectorSegPills() {
+ for (const id of ['taskInspectorStatus', 'taskInspectorPriority']) {
+  const wrap = $(id + 'Pills'), input = $(id);
+  if (wrap && input) for (const btn of wrap.querySelectorAll('button[data-value]')) btn.setAttribute('aria-pressed', String(btn.dataset.value === input.value));
+ }
+}
+function ensureInspectorDraft(serverAssignees) {
+ if (!inspectorEditDraft || Number(inspectorEditDraft.task) !== Number(inspectorTaskId)) {
+  inspectorEditDraft = { task: Number(inspectorTaskId), status: $('taskInspectorStatus') ? $('taskInspectorStatus').value : '', priority: $('taskInspectorPriority') ? $('taskInspectorPriority').value : '', assignees: new Set(Array.isArray(serverAssignees) ? serverAssignees : []), statusDirty: false, prioDirty: false, assigneesDirty: false };
+ }
+ return inspectorEditDraft;
 }
 function renderTaskInspectorIfOpen() {
  const drawer = $('taskInspectorDrawer');
@@ -850,32 +850,40 @@ function renderTaskInspectorIfOpen() {
  if ($('taskInspectorId')) $('taskInspectorId').value = String(tk.id);
  if ($('taskInspectorTitle') && document.activeElement !== $('taskInspectorTitle')) $('taskInspectorTitle').value = text(tk.title);
  if ($('taskInspectorDesc') && document.activeElement !== $('taskInspectorDesc')) $('taskInspectorDesc').value = text(tk.description);
- if ($('taskInspectorStatus') && document.activeElement !== $('taskInspectorStatus')) $('taskInspectorStatus').value = tk.status || 'queued';
- if ($('taskInspectorPriority') && document.activeElement !== $('taskInspectorPriority')) $('taskInspectorPriority').value = tk.priority || 'normal';
+ if (inspectorEditDraft && Number(inspectorEditDraft.task) !== Number(inspectorTaskId)) inspectorEditDraft = null;
+ const draft = inspectorEditDraft;
+ if (draft && !draft.assigneesDirty) draft.assignees = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
+ if ($('taskInspectorStatus')) $('taskInspectorStatus').value = (draft && draft.statusDirty) ? draft.status : (tk.status || 'queued');
+ if ($('taskInspectorPriority')) $('taskInspectorPriority').value = (draft && draft.prioDirty) ? draft.priority : (tk.priority || 'normal');
+ syncTaskInspectorSegPills();
 
  const jumpBtn = $('taskInspectorJumpSource');
- if (jumpBtn) {
-  const hasSource = Boolean(tk.source_message_id || tk.room_id);
-  jumpBtn.hidden = !hasSource;
- }
+ if (jumpBtn) jumpBtn.hidden = !Boolean(tk.source_message_id || tk.room_id);
 
  const assigneesBox = $('taskInspectorAssignees');
- if (assigneesBox) {
+ if (assigneesBox && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
   assigneesBox.replaceChildren();
-  const currentSet = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
+  const currentSet = new Set((draft && draft.assigneesDirty) ? draft.assignees : (Array.isArray(tk.assignees) ? tk.assignees : []));
   const bots = botPeers();
   if (!bots.length) {
    assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
   } else {
    for (const bot of bots) {
-    const lbl = el('label', 'task-inspector-assignee-opt');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.value = bot.id;
-    cb.checked = currentSet.has(bot.id);
+    const pill = el('button', 'ti-assignee-pill');
+    pill.type = 'button';
+    pill.dataset.botId = String(bot.id);
+    pill.setAttribute('aria-pressed', String(currentSet.has(bot.id)));
     const mutedTag = isMuted(bot) ? t(' (일시정지)', ' (paused)') : '';
-    lbl.append(cb, document.createTextNode(peerLabel(bot) + mutedTag));
-    assigneesBox.append(lbl);
+    pill.textContent = peerLabel(bot) + mutedTag;
+    pill.addEventListener('click', () => {
+     const on = pill.getAttribute('aria-pressed') === 'true';
+     pill.setAttribute('aria-pressed', String(!on));
+     const draft = ensureInspectorDraft(tk.assignees);
+     if (!draft.assigneesDirty) draft.assignees = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
+     if (!on) draft.assignees.add(bot.id); else draft.assignees.delete(bot.id);
+     draft.assigneesDirty = true;
+    });
+    assigneesBox.append(pill);
    }
   }
  }
@@ -895,7 +903,6 @@ function renderTaskInspectorIfOpen() {
     : t('모든 담당 봇이 일시정지 상태입니다. 일시정지를 해제한 뒤 후속 지시를 보내 주세요.', 'All assigned bots are paused (muted). Resume a bot before sending a follow-up.');
   }
  }
-
  const updatesBox = $('taskInspectorUpdates');
  if (updatesBox) {
   updatesBox.replaceChildren();
@@ -923,6 +930,7 @@ function openTaskInspector(taskId, triggerEl = null) {
  const drawer = $('taskInspectorDrawer');
  if (!tk || !drawer) return;
  inspectorTaskId = tid;
+ inspectorEditDraft = null;
  inspectorReturnFocus = triggerEl || document.activeElement;
  drawer.hidden = false;
  renderTaskInspectorIfOpen();
@@ -1878,28 +1886,33 @@ if ($('boardDensityBtn')) $('boardDensityBtn').addEventListener('click', () => s
 syncBoardDensityUi();
 if ($('boardColumns')) {
  for (const col of $('boardColumns').querySelectorAll('.board-col[data-status]')) {
-  col.addEventListener('dragover', ev => {
-   ev.preventDefault();
-   if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-   col.classList.add('drop-active');
-  });
-  col.addEventListener('dragleave', ev => {
-   if (!ev.relatedTarget || !col.contains(ev.relatedTarget)) col.classList.remove('drop-active');
-  });
+  col.addEventListener('dragover', ev => { ev.preventDefault(); if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'; col.classList.add('drop-active'); });
+  col.addEventListener('dragleave', ev => { if (!ev.relatedTarget || !col.contains(ev.relatedTarget)) col.classList.remove('drop-active'); });
   col.addEventListener('drop', ev => {
    ev.preventDefault();
    col.classList.remove('drop-active');
-   const rawId = (ev.dataTransfer && ev.dataTransfer.getData('text/plain')) || draggedTaskId;
-   const tid = Number(rawId);
-   const nextStatus = col.dataset.status;
+   const tid = Number((ev.dataTransfer && ev.dataTransfer.getData('text/plain')) || draggedTaskId);
    lastDragEndAt = Date.now();
-   if (Number.isInteger(tid) && tid > 0 && nextStatus) {
-    void moveTaskStatus(tid, nextStatus);
-   }
+   if (Number.isInteger(tid) && tid > 0 && col.dataset.status) void moveTaskStatus(tid, col.dataset.status);
   });
  }
 }
 if ($('taskInspectorClose')) $('taskInspectorClose').addEventListener('click', () => closeTaskInspector(true));
+for (const segWrap of [$('taskInspectorStatusPills'), $('taskInspectorPriorityPills')]) {
+ if (!segWrap) continue;
+ segWrap.addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-value]');
+  if (!btn) return;
+  const isStatus = segWrap.id === 'taskInspectorStatusPills';
+  const input = $(isStatus ? 'taskInspectorStatus' : 'taskInspectorPriority');
+  if (!input) return;
+  input.value = btn.dataset.value;
+  const draft = ensureInspectorDraft(boardTasks().find(x => Number(x.id) === Number(inspectorTaskId))?.assignees);
+  if (isStatus) { draft.status = input.value; draft.statusDirty = true; }
+  else { draft.priority = input.value; draft.prioDirty = true; }
+  syncTaskInspectorSegPills();
+ });
+}
 if ($('taskInspectorJumpSource')) {
  $('taskInspectorJumpSource').addEventListener('click', () => {
   const tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
@@ -1918,7 +1931,7 @@ if ($('taskInspectorForm')) {
   const saveBtn = $('taskInspectorSaveBtn');
   if (saveBtn) saveBtn.disabled = true;
   try {
-   const assignees = [...$('taskInspectorAssignees').querySelectorAll('input[type="checkbox"]:checked')].map(cb => cb.value).filter(Boolean);
+   const assignees = [...$('taskInspectorAssignees').querySelectorAll('button[aria-pressed="true"]')].map(pill => pill.dataset.botId).filter(Boolean);
    const payload = {
     title: $('taskInspectorTitle').value.trim(),
     description: $('taskInspectorDesc').value.trim(),
@@ -1928,6 +1941,7 @@ if ($('taskInspectorForm')) {
    };
    if (!payload.title) { $('taskInspectorTitle').focus(); return; }
    await api('/api/tasks/' + tid, { method: 'PATCH', body: JSON.stringify(payload) });
+   inspectorEditDraft = null;
    showToast(t('업무 #' + tid + ' 저장됨', 'Task #' + tid + ' saved'), 'success');
    await refresh();
    renderTaskInspectorIfOpen();
@@ -1943,10 +1957,7 @@ if ($('taskInspectorDeleteBtn')) {
   const tid = Number($('taskInspectorId').value);
   const tk = boardTasks().find(x => Number(x.id) === tid) || (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid ? ceoInboxPinnedTask : null);
   if (!tk) return;
-  const confirmed = window.confirm(t(
-   '업무 #' + tid + ' "' + text(tk.title) + '"을(를) 삭제할까요?',
-   'Delete task #' + tid + ' "' + text(tk.title) + '"?'
-  ));
+  const confirmed = window.confirm(t('업무 #' + tid + ' "' + text(tk.title) + '"을(를) 삭제할까요?', 'Delete task #' + tid + ' "' + text(tk.title) + '"?'));
   if (!confirmed) return;
   const delBtn = $('taskInspectorDeleteBtn');
   if (delBtn) delBtn.disabled = true;
