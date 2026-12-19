@@ -2102,7 +2102,7 @@ function showGroupEditor(roomIdToEdit = null, prechecked = []) {
  $('ktmGroupSave').textContent = (existing || isTaskEdit) ? t('저장','Save') : t('대화방 열기','Open Room');
  const picked = new Set(existing ? existing.members : prechecked);
  const box = $('ktmMemberPicks'); box.replaceChildren();
- for (const bot of botPeers()) {
+ for (const bot of assignableBotsWithHubBot()) {
   const isLive = online(bot);
   const row = el('label','ktm-member-pick' + (isLive ? '' : ' offline')), cb = document.createElement('input');
   cb.type = 'checkbox'; cb.value = bot.id; cb.checked = picked.has(bot.id);

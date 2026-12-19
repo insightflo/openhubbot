@@ -4359,6 +4359,18 @@ class _TaskFollowupDialogState extends State<_TaskFollowupDialog> {
   }
 }
 
+/// Picker pool for the task detail / create sheets: the virtual HubBot (when
+/// available) pinned first, then `botPeers` (which never contains HubBot),
+/// deduped by id. `controller.botPeers` itself stays untouched so the
+/// PeersTab/HubsTab contracts keep holding.
+List<PeerInfo> _assignableBotsWithHubBot(HubController controller) {
+  final bots = controller.botPeers;
+  final hubBot = controller.virtualHubBotPeer();
+  if (hubBot == null) return bots;
+  if (bots.any((b) => b.id == hubBot.id)) return bots;
+  return [hubBot, ...bots];
+}
+
 class _TaskDetailSheet extends StatefulWidget {
   const _TaskDetailSheet({required this.controller, required this.initialTask});
 
@@ -4596,7 +4608,7 @@ class _TaskDetailSheetState extends State<_TaskDetailSheet> {
       animation: widget.controller,
       builder: (context, _) {
         final liveTask = _resolveLiveTask();
-        final bots = widget.controller.botPeers;
+        final bots = _assignableBotsWithHubBot(widget.controller);
         final savedAssignees = liveTask.assignees;
         final activeSavedAssignees = savedAssignees.where((id) {
           final p = widget.controller.peerById(id);
@@ -5367,7 +5379,7 @@ class _CreateTaskSheetState extends State<_CreateTaskSheet> {
     final s = AppStrings.of(context, widget.controller);
     final isDark = Theme.of(context).brightness == Brightness.dark;
     final accentFg = isDark ? AppColors.teal : AppColors.chatUnreadLight;
-    final bots = widget.controller.botPeers;
+    final bots = _assignableBotsWithHubBot(widget.controller);
     final builtIns = _builtInTemplates(s);
     return AppSheetSafeArea(
       padding: const EdgeInsets.all(20),

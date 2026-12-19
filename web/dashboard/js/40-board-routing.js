@@ -864,7 +864,7 @@ function renderTaskInspectorIfOpen() {
  if (assigneesBox && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
   assigneesBox.replaceChildren();
   const currentSet = new Set((draft && draft.assigneesDirty) ? draft.assignees : (Array.isArray(tk.assignees) ? tk.assignees : []));
-  const bots = botPeers();
+  const bots = assignableBotsWithHubBot();
   if (!bots.length) {
    assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
   } else {
@@ -1795,7 +1795,7 @@ function openTaskDialog(existing = null) {
   return btn;
  };
  picks.append(makeLeadOption({ id: '', label: t('미지정', 'Unassigned'), isOnline: true, isNone: true }));
- const allBots = botPeers();
+ const allBots = assignableBotsWithHubBot();
  for (const bot of allBots) {
   picks.append(makeLeadOption({ id: bot.id, label: peerLabel(bot), isOnline: online(bot), isNone: false }));
  }
@@ -2222,7 +2222,7 @@ function renderSplitTopicAssignees() {
  const box = $('splitTopicAssignees');
  if (!box) return;
  box.replaceChildren();
- const bots = botPeers();
+ const bots = assignableBotsWithHubBot();
  for (const bot of bots) {
   const isLive = online(bot);
   const checked = splitTopicState.selectedAssignees.has(bot.id);
@@ -2328,7 +2328,7 @@ function openSplitTopicDialog(opts = {}) {
  }
  const titleInput = $('splitTopicTitleInput');
  if (titleInput) titleInput.value = defaultTitle;
- const bots = botPeers();
+ const bots = assignableBotsWithHubBot();
  const prechecked = resolveDefaultSplitAssignees(cfg, bots.map(b => b.id));
  splitTopicState.selectedAssignees = new Set(prechecked);
  if ($('splitTopicNotifyBots')) $('splitTopicNotifyBots').checked = true;
