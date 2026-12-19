@@ -4313,6 +4313,66 @@ async fn notify_user_progress_posts_to_room_updates_job_and_sets_flag() {
 }
 
 #[tokio::test]
+async fn intermediate_assistant_text_posts_once_and_dedupes_with_notify() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/hubbot/internal/post");
+        (200, json!({"ok": true, "message_id": 903}))
+    })
+    .await;
+    let flag = Arc::new(AtomicBool::new(false));
+    let progress = ProgressNotificationContext::new("grp:ops", None, None, Arc::clone(&flag));
+
+    // The engine posts the LLM's own sentence written alongside its tool
+    // calls; surrounding whitespace is trimmed away.
+    let posted = progress
+        .post_intermediate_assistant_text(
+            "  세 건 제외 조건을 반영해 바로 수정하겠습니다.  ",
+            &client,
+        )
+        .await;
+    assert!(posted);
+    assert!(flag.load(Ordering::Relaxed));
+
+    // An identical follow-up is never double-posted through the engine
+    // channel...
+    let duplicated = progress
+        .post_intermediate_assistant_text("세 건 제외 조건을 반영해 바로 수정하겠습니다.", &client)
+        .await;
+    assert!(!duplicated);
+
+    // ...and not through notify_user_progress either: both channels share
+    // one dedup window, so the same sentence reaches the room exactly once.
+    let action = HubBotAction::NotifyUserProgress {
+        message: "세 건 제외 조건을 반영해 바로 수정하겠습니다.".to_owned(),
+    };
+    let result = execute_broker_action_with_jobs(
+        &action,
+        &client,
+        &context(),
+        "human",
+        None,
+        Some(progress.clone()),
+    )
+    .await;
+    assert!(result.ok, "{}", result.message);
+    assert_eq!(result.data["posted"], json!(false));
+    assert_eq!(result.data["reason"], json!("dedup"));
+
+    // Empty text never posts at all.
+    assert!(!progress.post_intermediate_assistant_text("   ", &client).await);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let body: Value = serde_json::from_str(&requests[0].body).expect("post body");
+    assert_eq!(body["room_id"], json!("grp:ops"));
+    assert_eq!(
+        body["text"],
+        json!("세 건 제외 조건을 반영해 바로 수정하겠습니다.")
+    );
+}
+
+#[tokio::test]
 async fn notify_user_progress_caps_length_dedupes_repeats_and_cools_down() {
     let (client, server) =
         client_and_server(|_| (200, json!({"ok": true, "message_id": 902}))).await;

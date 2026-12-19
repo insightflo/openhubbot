@@ -6086,6 +6086,62 @@ impl ProgressNotificationContext {
     pub fn turn_progress_notified(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.turn_progress_notified)
     }
+
+    /// Post one LLM-authored intermediate assistant line — the sentence the
+    /// model itself wrote alongside its tool calls — to the turn's room.
+    ///
+    /// This is the engine-side twin of `notify_user_progress`: both channels
+    /// share one dedup window, so the identical sentence is never posted
+    /// twice no matter which channel emitted it first. The clip budget also
+    /// matches `notify_user_progress`, keeping both progress channels on one
+    /// bounded length contract. Returns `true` when the text reached the
+    /// room, `false` when it was empty, a duplicate, or rejected.
+    pub async fn post_intermediate_assistant_text(
+        &self,
+        message: &str,
+        broker: &BrokerClient,
+    ) -> bool {
+        let trimmed = message.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let message = truncate_chars_exact(trimmed, NOTIFY_USER_PROGRESS_MAX_CHARS);
+        let job_id = self.job_id();
+        let mut dedup = self.dedup.lock().await;
+        if dedup.last_message.as_deref() == Some(message.as_str()) {
+            // The LLM (or the engine moments earlier) already shared this
+            // exact sentence: never double-post it.
+            return false;
+        }
+        if let (Some(pool), Some(job_id)) = (self.pool.as_ref(), job_id)
+            && let Err(error) = pool.set_progress_detail(job_id, Some(&message))
+        {
+            tracing::debug!(error = %error, "intermediate progress detail update failed");
+        }
+        match broker
+            .post_hubbot_message(&message, Some(self.room_id()), None, None, None)
+            .await
+        {
+            Ok(response) if response.ok => {
+                dedup.last_message = Some(message);
+                dedup.last_posted_at = Some(Instant::now());
+                self.turn_progress_notified.store(true, Ordering::Relaxed);
+                tracing::info!(
+                    room_id = self.room_id(),
+                    "posted LLM-authored intermediate assistant text"
+                );
+                true
+            }
+            Ok(_) => {
+                tracing::debug!("intermediate assistant text post rejected by broker");
+                false
+            }
+            Err(error) => {
+                tracing::debug!(error = %error, "intermediate assistant text post failed");
+                false
+            }
+        }
+    }
 }
 
 async fn execute_notify_user_progress(
