@@ -1,0 +1,54 @@
+name: Issue Auto Triage
+
+on:
+  issues:
+    types: [opened, labeled]
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: "Issue number to triage"
+        required: true
+        type: string
+
+permissions:
+  issues: write
+  contents: read
+
+concurrency:
+  group: issue-auto-triage-${{ github.event.issue.number || github.event.inputs.issue_number }}
+  cancel-in-progress: true
+
+jobs:
+  triage:
+    # Run on every opened issue (so auto-filed auto-reported issues are also
+    # triaged), or only when the needs-triage / auto-reported label is applied.
+    # Loop-proof: applying area labels + needs-fix only triggers `labeled`
+    # events that fail this condition, and the idempotency marker
+    # <!-- auto-triage-v1 --> in the posted comment prevents duplicate posts.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event.action == 'opened' ||
+      (github.event.action == 'labeled' &&
+      (github.event.label.name == 'needs-triage' ||
+      github.event.label.name == 'auto-reported'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Security: the issue NUMBER is the only value handed over from the
+      # event payload. Titles/bodies are never interpolated into shell here
+      # (the triage script fetches them via `gh` and treats them as untrusted
+      # text; issue numbers are validated as digits inside the script).
+      - name: Triage issue (number-only handoff)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || github.event.inputs.issue_number }}
+        run: |
+          set -euo pipefail
+          python3 scripts/github_issue_triage.py triage \
+            --repo "${REPO}" \
+            --issue "${ISSUE_NUMBER}"

@@ -1,0 +1,80 @@
+name: CI Failure Issue
+
+on:
+  workflow_run:
+    types: [completed]
+    workflows:
+      - "Python Tests"
+      - "Rust HubBot CI"
+      - "HubBot RSI Regression Suite"
+      - "Build Mobile App (Android APK)"
+      - "Release peers CLI"
+      - "Publish Docker Image"
+
+permissions:
+  issues: write
+  actions: read
+  contents: read
+
+concurrency:
+  group: ci-failure-issue-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  file-issue:
+    # Only failed runs on main (or scheduled/nightly runs) get an issue.
+    if: >-
+      github.event.workflow_run.conclusion == 'failure' &&
+      (github.event.workflow_run.head_branch == 'main' ||
+      github.event.workflow_run.event == 'schedule')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Collect failed job names
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          gh api "repos/${GH_REPO}/actions/runs/${RUN_ID}/jobs?per_page=100" \
+            --jq '[.jobs[] | select(.conclusion == "failure") | .name]' \
+            > /tmp/failed_jobs.json
+          cat /tmp/failed_jobs.json
+
+      - name: Collect failed log excerpt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: |
+          set -euo pipefail
+          # Logs may be expired or partially unavailable; tolerate that.
+          gh run view "${RUN_ID}" --log-failed > /tmp/failed.log 2>/dev/null || true
+
+      - name: File deduplicated CI failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          WORKFLOW_NAME: ${{ github.event.workflow_run.name }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+        run: |
+          set -euo pipefail
+          python3 scripts/github_auto_issue.py ci-failure \
+            --repo "${REPO}" \
+            --workflow "${WORKFLOW_NAME}" \
+            --run-id "${RUN_ID}" \
+            --run-url "${RUN_URL}" \
+            --head-sha "${HEAD_SHA}" \
+            --branch "${HEAD_BRANCH}" \
+            --event "${EVENT}" \
+            --failed-jobs-json @/tmp/failed_jobs.json \
+            --log-file /tmp/failed.log
