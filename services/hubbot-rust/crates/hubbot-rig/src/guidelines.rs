@@ -239,9 +239,10 @@ pub const HUBBOT_DEFAULT_GUIDELINES: &[DefaultGuideline] = &[
 /// facts observed through lookup tools, never on inference or another bot's
 /// unverified claim.
 pub const HUBBOT_CORE_OPS_PRINCIPLES: &[&str] = &[
-    "사실관계 검증 우선 원칙(유추·추측으로 단정 금지): 상태·원인·완료 여부·일정·메시지·설정을 판단하거나 보고할 때 절대 추측이나 유추로 단정하지 않는다. 반드시 list_tasks·list_bot_schedules·list_shared_states·list_peers·read_room_messages·search_messages 같은 조회 도구로 실제 원장·로그의 사실을 먼저 확인한 뒤, 실측값만 근거로 답한다.",
+    "사실관계 검증 우선 원칙(유추·추측으로 단정 금지): 상태·원인·완료 여부·일정·메시지·설정을 판단하거나 보고할 때 절대 추측이나 유추로 단정하지 않는다. 반드시 search_ledger·list_tasks·list_bot_schedules·list_shared_states·list_peers·read_room_messages·search_messages 같은 조회 도구로 실제 원장·로그의 사실을 먼저 확인한 뒤, 실측값만 근거로 답한다.",
     "사실과 추정의 엄격한 분리: 도구로 직접 확인한 확인된 사실(ID·수치·시각·상태)과 아직 확인되지 않은 가설·확인 필요 항목을 명확히 구분해 전달한다. 조회 도구가 없거나 조회에 실패하면 추측으로 메우지 말고 '확인 불가(사유)'로 정직하게 보고한다.",
     "봇 보고 교차 검증·사실 중심 전달: 다른 봇의 보고·요약을 곧바로 확정 사실로 간주하지 않고, 중요한 판단·보고 전에는 통합 업무 원장(tasks)·일정 타임라인(bot_schedules)·공용 원장(shared_states)과 교차 대조한다. 봇 간·보고 소통은 의견·감상보다 확인된 사실·근거·다음 액션 중심으로 간결하게 유지한다.",
+    "원장 조회 우선 순위(search_ledger): 특정 슬롯/업무/원장 ID(#46·#47 등), 키워드, 주제, 특정 봇의 원장 행을 찾을 때는 필터 없는 list_tasks/list_bot_schedules/list_shared_states를 통째로 덤프하지 말고 search_ledger(ids=[...], query=..., bot_id=...)로 한 번에 검색한다. search_ledger는 읽기 전용이라 별도 확인 없이 사용할 수 있고 컴팩트 결과(기본 limit 20)로 반환하므로 read_spill 페이징 없이 바로 근거로 쓸 수 있다.",
     "호스트/서버 환경(openbot-host 등)은 실행 환경일 뿐 업무 배정 대상이 아니다. 업무·유휴 추천은 실제 에이전트 봇에게만 한다.",
     "봇을 부를 때는 등록된 표시 이름(display_name)만 쓰고, id나 *-agent-<uuid> 같은 내부 코드는 사용자에게 말하지 않는다.",
     "업무 흐름은 queued → in_progress → review(담당 봇 완료 보고·확인 대기) → 사람의 '완료 확인' 후 done이며, 대표님의 명시적 확인이나 사전 승인된 정례 점검 없이 review를 건너뛰어 done으로 바꾸지 않는다.",
@@ -607,6 +608,23 @@ pub fn sanitize_voice_reply(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn core_ops_principles_prefer_search_ledger_for_targeted_lookups() {
+        let joined = HUBBOT_CORE_OPS_PRINCIPLES.join("\n");
+        assert!(
+            joined.contains("search_ledger"),
+            "core ops must teach the search_ledger tool"
+        );
+        assert!(
+            joined.contains("search_ledger(ids=[...], query=..., bot_id=...)"),
+            "core ops must show the search_ledger call shape"
+        );
+        assert!(
+            joined.contains("read_spill"),
+            "core ops must explain why unfiltered list_* dumps are avoided"
+        );
+    }
 
     #[test]
     fn default_guidelines_contain_eighteen_portable_rules() {

@@ -4,6 +4,7 @@ use crate::redact::SecretRedactor;
 use reqwest::{Method, RequestBuilder};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 use thiserror::Error;
@@ -268,6 +269,56 @@ pub struct BrokerTaskList {
     pub counts: Value,
     #[serde(default)]
     pub auto_task_enabled: bool,
+}
+
+/// Typed query bundle for [`BrokerClient::search_ledger`], mirroring the
+/// broker's `GET /api/ledger/search` contract.
+///
+/// All fields are optional; the broker client applies the client-side
+/// defaults (`scope=all`, `compact=true`, `limit=20` clamped to 1..=100) and
+/// normalizes `ids` exactly like the broker does.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LedgerSearchQuery<'a> {
+    /// `all` | `schedules` | `tasks` | `shared_states` (defaults to `all`).
+    pub scope: Option<&'a str>,
+    /// Exact ledger ids (`46, 47, 48, 86`); deduplicated positive ids capped
+    /// at 100 and serialized as the comma-separated `ids` query parameter.
+    pub ids: Option<&'a [i64]>,
+    /// Free-text keyword, sent as the `q` query parameter.
+    pub query: Option<&'a str>,
+    /// Assignee/owner bot id. Callers resolve display names and aliases to
+    /// the canonical peer id before building the query.
+    pub bot_id: Option<&'a str>,
+    pub status: Option<&'a str>,
+    pub theme: Option<&'a str>,
+    pub active_only: Option<bool>,
+    pub needs_ceo_decision: Option<bool>,
+    /// Compact row rendering (defaults to `true`).
+    pub compact: Option<bool>,
+    /// Result cap, clamped to 1..=100 (defaults to 20).
+    pub limit: Option<usize>,
+}
+
+/// Normalize exact ledger ids for the `ids` query parameter: keep positive
+/// ids, deduplicate preserving first-seen order, cap at 100, and serialize as
+/// `46,47,48,86`. Returns `None` when nothing survives normalization so the
+/// parameter is omitted entirely.
+pub(crate) fn ledger_ids_param(ids: &[i64]) -> Option<String> {
+    let mut seen: HashSet<i64> = HashSet::new();
+    let mut normalized: Vec<i64> = Vec::with_capacity(ids.len().min(100));
+    for id in ids.iter().copied() {
+        if id > 0 && seen.insert(id) {
+            normalized.push(id);
+        }
+    }
+    normalized.truncate(100);
+    (!normalized.is_empty()).then(|| {
+        normalized
+            .iter()
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(",")
+    })
 }
 
 /// Response from `POST /api/hubbot/internal/routines/claim-due`.
@@ -535,24 +586,37 @@ impl BrokerClient {
         .await
     }
 
-    /// List tasks with optional limit, status, and assignee filters.
+    /// List tasks with optional limit, status, assignee, keyword (`q`), and
+    /// exact-id (`ids`) filters.
+    ///
+    /// `ids` are deduplicated positive ids capped at 100 and serialized as the
+    /// comma-separated `ids` query parameter (`ids=46,47,48,86`), matching the
+    /// broker-side ledger contract.
     pub async fn list_tasks(
         &self,
         limit: Option<u32>,
         status: Option<&str>,
         assignee: Option<&str>,
+        query: Option<&str>,
+        ids: Option<&[i64]>,
     ) -> Result<BrokerTaskList, BrokerError> {
-        let mut query = Vec::new();
+        let mut params = Vec::new();
         if let Some(limit) = limit {
-            query.push(("limit", limit.to_string()));
+            params.push(("limit", limit.to_string()));
         }
         if let Some(status) = status.filter(|value| !value.trim().is_empty()) {
-            query.push(("status", status.to_owned()));
+            params.push(("status", status.to_owned()));
         }
         if let Some(assignee) = assignee.filter(|value| !value.trim().is_empty()) {
-            query.push(("assignee", assignee.to_owned()));
+            params.push(("assignee", assignee.to_owned()));
         }
-        self.send_json::<BrokerTaskList>(self.request(Method::GET, "/api/tasks").query(&query))
+        if let Some(query) = query.map(str::trim).filter(|value| !value.is_empty()) {
+            params.push(("q", query.to_owned()));
+        }
+        if let Some(ids) = ids.and_then(ledger_ids_param) {
+            params.push(("ids", ids));
+        }
+        self.send_json::<BrokerTaskList>(self.request(Method::GET, "/api/tasks").query(&params))
             .await
     }
 
@@ -600,6 +664,55 @@ impl BrokerClient {
     /// Record one shared-state SSOT ledger entry (`POST /api/shared-states`).
     pub async fn record_shared_state(&self, payload: &Value) -> Result<Value, BrokerError> {
         self.post_serialized("/api/shared-states", payload).await
+    }
+
+    /// Search the compact unified ledger (tasks + bot_schedules +
+    /// shared_states) through `GET /api/ledger/search`.
+    ///
+    /// `scope` defaults to `all`, `compact` defaults to `true`, and `limit`
+    /// defaults to 20 clamped to 1..=100. `ids` is normalized (positive,
+    /// deduplicated, capped at 100) and serialized as `ids=46,47,48,86`.
+    /// Returns the broker's raw JSON response so the broker stays the schema
+    /// owner for row rendering.
+    pub async fn search_ledger(&self, query: &LedgerSearchQuery<'_>) -> Result<Value, BrokerError> {
+        let mut params: Vec<(&str, String)> = Vec::with_capacity(10);
+        let scope = query
+            .scope
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("all");
+        params.push(("scope", scope.to_owned()));
+        if let Some(ids) = query.ids.and_then(ledger_ids_param) {
+            params.push(("ids", ids));
+        }
+        if let Some(keyword) = query.query.map(str::trim).filter(|value| !value.is_empty()) {
+            params.push(("q", keyword.to_owned()));
+        }
+        if let Some(bot_id) = query
+            .bot_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            params.push(("bot_id", bot_id.to_owned()));
+        }
+        for (key, value) in [("status", query.status), ("theme", query.theme)] {
+            if let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) {
+                params.push((key, value.to_owned()));
+            }
+        }
+        if let Some(active_only) = query.active_only {
+            params.push(("active_only", active_only.to_string()));
+        }
+        if let Some(needs_ceo_decision) = query.needs_ceo_decision {
+            params.push(("needs_ceo_decision", needs_ceo_decision.to_string()));
+        }
+        params.push(("compact", query.compact.unwrap_or(true).to_string()));
+        params.push(("limit", query.limit.unwrap_or(20).clamp(1, 100).to_string()));
+        self.send_json(
+            self.request(Method::GET, "/api/ledger/search")
+                .query(&params),
+        )
+        .await
     }
 
     /// Ask the broker to update/reconnect one peer installation.
@@ -1252,7 +1365,13 @@ mod tests {
             .expect("messages");
         assert_eq!(page.messages.len(), 1);
         let tasks = client
-            .list_tasks(Some(5), Some("queued"), Some("bot-1"))
+            .list_tasks(
+                Some(5),
+                Some("queued"),
+                Some("bot-1"),
+                Some("release"),
+                Some(&[46, 47]),
+            )
             .await
             .expect("tasks");
         assert_eq!(tasks.tasks.len(), 1);
@@ -1273,6 +1392,15 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(paths.iter().any(|path| path.contains("kind=group")));
         assert!(paths.iter().any(|path| path.contains("status=queued")));
+        assert!(
+            paths.iter().any(|path| path.contains("q=release")),
+            "list_tasks must pass the keyword filter as q"
+        );
+        assert!(
+            paths.iter().any(|path| path.contains("ids=46%2C47")),
+            "list_tasks must pass exact ids as a comma list: {:?}",
+            paths
+        );
         let interrupt = server
             .requests()
             .into_iter()
@@ -1385,6 +1513,100 @@ mod tests {
                 requests[0].path
             );
         }
+    }
+
+    #[tokio::test]
+    async fn search_ledger_sends_compact_query_params_and_defaults() {
+        let (client, server) = client_and_server(|request| {
+            assert_eq!(request.method, "GET");
+            assert!(request.path.starts_with("/api/ledger/search"));
+            (
+                200,
+                json!({"results": [{"id": 46}, {"id": 47}], "count": 2}),
+            )
+        })
+        .await;
+
+        let value = client
+            .search_ledger(&LedgerSearchQuery {
+                ids: Some(&[46, 47, 48, 86]),
+                query: Some("release"),
+                bot_id: Some("bot-1"),
+                ..LedgerSearchQuery::default()
+            })
+            .await
+            .expect("search ledger");
+        assert_eq!(value["count"], 2);
+
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1);
+        let path = requests[0].path.as_str();
+        for needle in [
+            "scope=all",
+            "ids=46%2C47%2C48%2C86",
+            "q=release",
+            "bot_id=bot-1",
+            "compact=true",
+            "limit=20",
+        ] {
+            assert!(path.contains(needle), "query missing {needle}: {path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn search_ledger_normalizes_ids_scope_and_flags() {
+        let (client, server) =
+            client_and_server(|_| (200, json!({"results": [], "count": 0}))).await;
+
+        // Duplicates, non-positive ids, and over-cap lists collapse to the
+        // deduplicated positive prefix capped at 100.
+        let mut ids: Vec<i64> = Vec::new();
+        ids.extend([46_i64, 47, 47, -1, 0, 48, 86]);
+        ids.extend(1..=150);
+        let value = client
+            .search_ledger(&LedgerSearchQuery {
+                scope: Some("schedules"),
+                ids: Some(&ids),
+                active_only: Some(false),
+                needs_ceo_decision: Some(true),
+                compact: Some(false),
+                limit: Some(500),
+                ..LedgerSearchQuery::default()
+            })
+            .await
+            .expect("search ledger with explicit flags");
+        assert_eq!(value["count"], 0);
+
+        let requests = server.requests();
+        let path = requests[0].path.as_str();
+        assert!(path.contains("scope=schedules"), "{path}");
+        assert!(path.contains("compact=false"), "{path}");
+        assert!(path.contains("active_only=false"), "{path}");
+        assert!(path.contains("needs_ceo_decision=true"), "{path}");
+        assert!(path.contains("limit=100"), "limit clamps to 100: {path}");
+        let ids_param = path
+            .split("ids=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .unwrap_or_default();
+        let id_count = ids_param.split("%2C").count();
+        assert_eq!(id_count, 100, "ids cap at 100: {ids_param}");
+        assert!(
+            ids_param.starts_with("46%2C47%2C48%2C86%2C1%2C"),
+            "ids keep first-seen order after dedup: {ids_param}"
+        );
+
+        // Empty after normalization: the ids parameter is omitted entirely.
+        let value = client
+            .search_ledger(&LedgerSearchQuery {
+                ids: Some(&[-1, 0]),
+                ..LedgerSearchQuery::default()
+            })
+            .await
+            .expect("search ledger without usable ids");
+        assert_eq!(value["count"], 0);
+        let requests = server.requests();
+        assert!(!requests[1].path.contains("ids="), "{}", requests[1].path);
     }
 
     #[tokio::test]

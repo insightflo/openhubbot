@@ -5,8 +5,8 @@ use super::{
     action_preflight_error, action_preview_lines, action_preview_lines_with_context,
     action_summary, action_summary_with_context, approval_preflight_error, classify_target_peer,
     coalesce_actions, denial_message, evaluate_action, execute_broker_action,
-    execute_broker_action_with_jobs, is_broker_error_result, parse_peer_infos, parse_tool_call,
-    routine_tool_allowed, tool_spec,
+    execute_broker_action_with_jobs, is_broker_error_result, is_read_only_inspection_tool,
+    parse_peer_infos, parse_tool_call, routine_tool_allowed, tool_spec,
 };
 use super::{
     TOOL_REGISTRY, ToolSurface, minimal_valid_tool_args, routine_base_tool_names,
@@ -1779,6 +1779,7 @@ fn schedule_tools_parse_round_trip_and_definitions_are_exposed() {
             theme,
             from,
             to,
+            ..
         } => {
             assert_eq!(bot_id.as_deref(), Some("헌터"));
             assert_eq!(status.as_deref(), Some("pending"));
@@ -1864,6 +1865,9 @@ fn schedule_tools_parse_round_trip_and_definitions_are_exposed() {
             bot_id: None,
             status: None,
             theme: None,
+            query: None,
+            ids: None,
+            limit: None,
             from: None,
             to: None,
         },
@@ -2029,6 +2033,9 @@ fn schedule_actions_follow_safe_autoexec_and_delete_confirmation_policy() {
                 bot_id: None,
                 status: None,
                 theme: None,
+                query: None,
+                ids: None,
+                limit: None,
                 from: None,
                 to: None,
             },
@@ -2064,6 +2071,9 @@ async fn executes_list_bot_schedules_with_filters() {
         bot_id: Some("bot-1".to_owned()),
         status: Some("pending".to_owned()),
         theme: Some("관제".to_owned()),
+        query: None,
+        ids: None,
+        limit: None,
         from: Some("2026-03-01T00:00:00Z".to_owned()),
         to: Some("2026-03-02T00:00:00Z".to_owned()),
     };
@@ -2145,6 +2155,9 @@ async fn executes_list_bot_schedules_resolves_display_alias_and_history_to_peer_
             bot_id: Some(target.to_owned()),
             status: None,
             theme: None,
+            query: None,
+            ids: None,
+            limit: None,
             from: None,
             to: None,
         };
@@ -2177,6 +2190,8 @@ async fn executes_list_tasks_resolves_display_alias_and_history_assignee_to_peer
         let action = HubBotAction::ListTasks {
             bot_id: Some(target.to_owned()),
             status: None,
+            query: None,
+            ids: None,
             limit: None,
         };
         let result = execute_broker_action(&action, &client, &ctx, "human").await;
@@ -2205,6 +2220,7 @@ async fn executes_list_shared_states_resolves_display_alias_and_history_to_peer_
             bot_id: Some(target.to_owned()),
             status: None,
             topic: None,
+            ids: None,
             needs_ceo_decision: None,
             q: None,
             limit: None,
@@ -4934,11 +4950,11 @@ async fn notify_user_progress_rejects_empty_messages_without_posting() {
 }
 
 #[test]
-fn tool_registry_covers_exactly_55_unique_tools_matching_definitions() {
+fn tool_registry_covers_exactly_56_unique_tools_matching_definitions() {
     assert_eq!(
         TOOL_REGISTRY.len(),
-        55,
-        "TOOL_REGISTRY must cover exactly 55 tools"
+        56,
+        "TOOL_REGISTRY must cover exactly 56 tools"
     );
     let mut seen = StdHashSet::new();
     for spec in TOOL_REGISTRY {
@@ -4952,8 +4968,8 @@ fn tool_registry_covers_exactly_55_unique_tools_matching_definitions() {
     let definitions = hubbot_tool_definitions();
     assert_eq!(
         definitions.len(),
-        55,
-        "tool definitions must expose 55 tools"
+        56,
+        "tool definitions must expose 56 tools"
     );
     let def_names: StdHashSet<&str> = definitions.iter().map(|def| def.name.as_str()).collect();
     let registry_names: StdHashSet<&str> = TOOL_REGISTRY.iter().map(|spec| spec.name).collect();
@@ -4992,7 +5008,7 @@ fn tool_registry_exact_policy_class_counts() {
             .filter(|s| s.action_kind == kind)
             .count()
     };
-    assert_eq!(count(ACTION_READ), 30, "ACTION_READ must cover exactly 30");
+    assert_eq!(count(ACTION_READ), 31, "ACTION_READ must cover exactly 31");
     assert_eq!(count(ACTION_SAFE_OUTREACH), 3);
     assert_eq!(count(ACTION_TASK_MUTATION), 5);
     assert_eq!(count(ACTION_PEER_INFRA), 5);
@@ -5007,7 +5023,7 @@ fn tool_registry_exact_policy_class_counts() {
         .iter()
         .filter(|spec| spec.is_read_only_inspection)
         .count();
-    assert_eq!(inspections, 16, "exactly 16 read-only inspections");
+    assert_eq!(inspections, 17, "exactly 17 read-only inspections");
 }
 
 #[test]
@@ -5018,6 +5034,7 @@ fn tool_registry_routine_allowlists_are_exact() {
         "list_rooms",
         "read_room_messages",
         "search_messages",
+        "search_ledger",
         "fleet_health_audit",
         "list_tasks",
         "list_bot_schedules",
@@ -5035,7 +5052,7 @@ fn tool_registry_routine_allowlists_are_exact() {
     .collect();
     assert_eq!(
         base, expected_base,
-        "routine base allowlist must be exact 16"
+        "routine base allowlist must be exact 17"
     );
     assert!(!base.contains("list_background_jobs"));
     assert!(!base.contains("list_host_capabilities"));
@@ -5205,6 +5222,7 @@ fn shared_state_tools_parse_validate_policy_and_preflight() {
             bot_id: None,
             status: Some("decided".to_owned()),
             topic: None,
+            ids: None,
             needs_ceo_decision: None,
             q: None,
             limit: Some(50),
@@ -5235,6 +5253,7 @@ fn shared_state_tools_parse_validate_policy_and_preflight() {
         bot_id: None,
         status: Some("invalid".to_owned()),
         topic: None,
+        ids: None,
         needs_ceo_decision: None,
         q: None,
         limit: None,
@@ -5370,6 +5389,7 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
             bot_id: Some("헌터".to_owned()),
             status: Some("decided".to_owned()),
             topic: Some("배포".to_owned()),
+            ids: None,
             needs_ceo_decision: Some(true),
             q: Some("v0.9".to_owned()),
             limit: Some(120),
@@ -5450,12 +5470,12 @@ async fn executes_list_and_record_shared_states_with_default_status_and_bot_reso
 }
 
 #[test]
-fn core_and_chat_tool_definitions_expose_exact_28_core_and_55_extended_surfaces() {
+fn core_and_chat_tool_definitions_expose_exact_29_core_and_56_extended_surfaces() {
     let core_defs = hubbot_core_tool_definitions();
     assert_eq!(
         core_defs.len(),
-        28,
-        "hubbot_core_tool_definitions must expose exactly 28 Core tools"
+        29,
+        "hubbot_core_tool_definitions must expose exactly 29 Core tools"
     );
     let core_names: Vec<&str> = core_defs.iter().map(|def| def.name.as_str()).collect();
     let expected_registry_core_order: Vec<&str> = TOOL_REGISTRY
@@ -5470,11 +5490,12 @@ fn core_and_chat_tool_definitions_expose_exact_28_core_and_55_extended_surfaces(
 
     let core_set: StdHashSet<&str> = core_names.iter().copied().collect();
     let expected_core_set: StdHashSet<&str> = [
-        // Inspection/Read & Local Brain (15)
+        // Inspection/Read & Local Brain (16)
         "list_peers",
         "list_rooms",
         "read_room_messages",
         "search_messages",
+        "search_ledger",
         "list_tasks",
         "list_bot_schedules",
         "list_shared_states",
@@ -5508,7 +5529,7 @@ fn core_and_chat_tool_definitions_expose_exact_28_core_and_55_extended_surfaces(
     assert!(core_set.contains("todo_write"));
 
     let chat_default = hubbot_chat_tool_definitions(false);
-    assert_eq!(chat_default.len(), 28);
+    assert_eq!(chat_default.len(), 29);
     let chat_default_set: StdHashSet<&str> =
         chat_default.iter().map(|def| def.name.as_str()).collect();
     for excluded in [
@@ -5525,7 +5546,7 @@ fn core_and_chat_tool_definitions_expose_exact_28_core_and_55_extended_surfaces(
     }
 
     let chat_extended = hubbot_chat_tool_definitions(true);
-    assert_eq!(chat_extended.len(), 55);
+    assert_eq!(chat_extended.len(), 56);
     let chat_extended_set: StdHashSet<&str> =
         chat_extended.iter().map(|def| def.name.as_str()).collect();
     for extended in [
@@ -5540,4 +5561,244 @@ fn core_and_chat_tool_definitions_expose_exact_28_core_and_55_extended_surfaces(
             "Extended tool `{extended}` must be exposed when extended_tools=true"
         );
     }
+}
+
+#[test]
+fn search_ledger_definition_is_read_only_and_parse_accepts_query_and_q() {
+    let defs = hubbot_tool_definitions();
+    let def = defs
+        .iter()
+        .find(|def| def.name == "search_ledger")
+        .expect("search_ledger def");
+    assert_eq!(def.parameters["required"], json!([]));
+    for param in [
+        "scope",
+        "ids",
+        "query",
+        "bot_id",
+        "status",
+        "theme",
+        "active_only",
+        "needs_ceo_decision",
+        "compact",
+        "limit",
+    ] {
+        assert!(
+            def.parameters["properties"].get(param).is_some(),
+            "search_ledger must document {param}"
+        );
+    }
+    // Read-only inspection: safe without confirmation, routine-allowed, and
+    // mirrored by the engine's read-only action set.
+    assert!(is_read_only_inspection_tool("search_ledger"));
+    assert!(routine_tool_allowed("search_ledger", false));
+    let spec = tool_spec("search_ledger").expect("search_ledger registry spec");
+    assert!(spec.is_read_only_inspection);
+    assert_eq!(spec.surface, ToolSurface::Core);
+
+    // The LLM may pass the keyword as `query` or the `q` alias.
+    let via_query = parse_tool_call(
+        "search_ledger",
+        &json!({"scope": "SCHEDULES", "query": "해커톤", "ids": [46, 47], "limit": 500}),
+    )
+    .expect("parse search_ledger via query");
+    match via_query {
+        HubBotAction::SearchLedger {
+            scope,
+            ids,
+            query,
+            limit,
+            ..
+        } => {
+            assert_eq!(scope.as_deref(), Some("schedules"));
+            assert_eq!(query.as_deref(), Some("해커톤"));
+            assert_eq!(ids, Some(vec![46, 47]));
+            assert_eq!(limit, Some(100));
+        }
+        other => panic!("unexpected action: {}", other.tool_name()),
+    }
+    let via_q =
+        parse_tool_call("search_ledger", &json!({"q": "배포"})).expect("parse search_ledger via q");
+    match via_q {
+        HubBotAction::SearchLedger { query, .. } => {
+            assert_eq!(query.as_deref(), Some("배포"));
+        }
+        other => panic!("unexpected action: {}", other.tool_name()),
+    }
+
+    // Direct serde deserialization honors the `q` alias too (job payloads
+    // and round-trips serialize with the tagged `type` field).
+    let from_serde: HubBotAction =
+        serde_json::from_value(json!({"type": "search_ledger", "q": "배포"}))
+            .expect("serde q alias");
+    match from_serde {
+        HubBotAction::SearchLedger { query, .. } => {
+            assert_eq!(query.as_deref(), Some("배포"));
+        }
+        other => panic!("unexpected action: {}", other.tool_name()),
+    }
+
+    // Invalid scope fails closed at the policy gate instead of hitting the
+    // broker with an unknown scope.
+    let bad_scope =
+        parse_tool_call("search_ledger", &json!({"scope": "everything"})).expect("parse scope");
+    let peers = peers();
+    assert_eq!(
+        evaluate_action(&bad_scope, &peers, false, false, false, false),
+        DECISION_DENY
+    );
+}
+
+#[tokio::test]
+async fn executes_search_ledger_with_compact_defaults_and_resolved_bot_id() {
+    let (client, server) = client_and_server(|request| {
+        assert_eq!(request.method, "GET");
+        assert!(request.path.starts_with("/api/ledger/search"));
+        (
+            200,
+            json!({"results": [{"id": 46, "kind": "schedule"}], "count": 1}),
+        )
+    })
+    .await;
+    // The LLM addresses the bot by its Korean display name; the exec layer
+    // must canonicalize it to the peer id before the broker call (issue #207).
+    let action = parse_tool_call(
+        "search_ledger",
+        &json!({"ids": [46, 47, 47, 48, 86], "query": "release", "bot_id": "헌터"}),
+    )
+    .expect("parse search_ledger");
+    let ctx = issue_207_context();
+    let result = execute_broker_action(&action, &client, &ctx, "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    assert!(result.message.contains("1건"));
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    let path = requests[0].path.as_str();
+    for needle in [
+        "scope=all",
+        "ids=46%2C47%2C48%2C86",
+        "q=release",
+        "bot_id=mgjqq5rv",
+        "compact=true",
+        "limit=20",
+    ] {
+        assert!(path.contains(needle), "query missing {needle}: {path}");
+    }
+}
+
+#[tokio::test]
+async fn executes_list_bot_schedules_with_query_ids_and_limit() {
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({"schedules": [{"id": 46, "title": "릴리즈 점검"}], "count": 1}),
+        )
+    })
+    .await;
+    let action = parse_tool_call(
+        "list_bot_schedules",
+        &json!({"query": "릴리즈", "ids": [46, 47], "limit": 30}),
+    )
+    .expect("parse list_bot_schedules with filters");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.starts_with("/api/schedules?"));
+    for needle in ["q=%EB%A6%B4%EB%A6%AC%EC%A6%88", "ids=46%2C47", "limit=30"] {
+        assert!(
+            requests[0].path.contains(needle),
+            "query missing {needle}: {}",
+            requests[0].path
+        );
+    }
+}
+
+#[tokio::test]
+async fn executes_list_tasks_with_query_and_ids_filters() {
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({"tasks": [{"id": 46, "title": "릴리즈"}], "counts": {"queued": 1}, "auto_task_enabled": true}),
+        )
+    })
+    .await;
+    let action = parse_tool_call(
+        "list_tasks",
+        &json!({"q": "릴리즈", "ids": [46, 47], "limit": 10}),
+    )
+    .expect("parse list_tasks with filters");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.starts_with("/api/tasks?"));
+    for needle in ["q=", "ids=46%2C47", "limit=10"] {
+        assert!(
+            requests[0].path.contains(needle),
+            "query missing {needle}: {}",
+            requests[0].path
+        );
+    }
+}
+
+#[tokio::test]
+async fn executes_list_shared_states_with_ids_filter() {
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({"states": [{"id": 46, "topic": "배포"}], "count": 1}),
+        )
+    })
+    .await;
+    let action = parse_tool_call("list_shared_states", &json!({"ids": [46, 47, -1, 47]}))
+        .expect("parse list_shared_states with ids");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+
+    assert!(result.ok, "{}", result.message);
+    let requests = server.requests();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].path.starts_with("/api/shared-states?"));
+    assert!(
+        requests[0].path.contains("ids=46%2C47"),
+        "query missing ids: {}",
+        requests[0].path
+    );
+}
+
+#[tokio::test]
+async fn executes_list_tasks_with_default_limit_50_and_explicit_limit_up_to_500() {
+    // Unspecified limit lowers the default dump from 200 to 50 rows while an
+    // explicit limit still reaches up to 500.
+    let (client, server) = client_and_server(|_| {
+        (
+            200,
+            json!({"tasks": [], "counts": {}, "auto_task_enabled": true}),
+        )
+    })
+    .await;
+    let action = parse_tool_call("list_tasks", &json!({})).expect("parse list_tasks");
+    let result = execute_broker_action(&action, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+
+    let explicit = parse_tool_call("list_tasks", &json!({"limit": 500}))
+        .expect("parse list_tasks with explicit limit");
+    let result = execute_broker_action(&explicit, &client, &context(), "human").await;
+    assert!(result.ok, "{}", result.message);
+
+    let requests = server.requests();
+    assert_eq!(requests.len(), 2);
+    assert!(
+        requests[0].path.contains("limit=50"),
+        "default limit must drop to 50: {}",
+        requests[0].path
+    );
+    assert!(
+        requests[1].path.contains("limit=500"),
+        "explicit limit must reach 500: {}",
+        requests[1].path
+    );
 }
