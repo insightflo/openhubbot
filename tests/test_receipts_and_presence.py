@@ -521,17 +521,31 @@ class UsageReceiptManualRunRustTests(HubBotRoutinesTestCase):
     """Manual sync + async runs through the Rust proxy outcome projection."""
 
     def setUp(self) -> None:
-        self.rust = MockRustHubBotServer()
-        self.env_overrides = {
-            "HUBBOT_RUNTIME": "rust",
-            "HUBBOT_RUST_URL": self.rust.base_url,
-            "HUBBOT_RUST_TIMEOUT_MS": "3000",
-        }
-        super().setUp()
+        # Create the sidecar mock first: its ephemeral base_url must land in
+        # env_overrides BEFORE the parent spawns the broker. The parent setUp
+        # then resets self.rust to None (use_rust_mock stays False for this
+        # class — we drive our own MockRustHubBotServer), so re-attach the mock
+        # afterwards; the broker env keeps pointing at it.
+        rust = MockRustHubBotServer()
+        try:
+            self.env_overrides = {
+                "HUBBOT_RUNTIME": "rust",
+                "HUBBOT_RUST_URL": rust.base_url,
+                "HUBBOT_RUST_TIMEOUT_MS": "3000",
+            }
+            super().setUp()
+        except BaseException:
+            rust.close()
+            raise
+        self.rust = rust
 
     def tearDown(self) -> None:
         super().tearDown()
-        self.rust.close()
+        # Null-safe: the parent tearDown already closed self.rust when set, and
+        # setUp failures can leave it missing or never attached.
+        rust = getattr(self, "rust", None)
+        if rust is not None:
+            rust.close()
 
     NONZERO_RECEIPT = {
         "input_tokens": 4096,
@@ -604,16 +618,18 @@ class UsageReceiptManualRunRustTests(HubBotRoutinesTestCase):
         finished = _wait_for(completed, timeout=10.0, description="async run with receipt")
         self._assert_nonzero_receipt(finished["recent_runs"][0])
 
-    def test_bun_fallback_valid_execution_has_null_receipt_without_failure(self) -> None:
-        # Non-autonomous mode → Bun executes the routine itself. That is a valid
-        # legacy execution: the run succeeds and receipt columns simply stay null.
-        routine = self.create_routine({"title": "번 폴백", "prompt": "점검"})
+    def test_non_autonomous_run_skips_cleanly_with_null_receipt(self) -> None:
+        # Rust-only runtime: the removed TS engine used to execute non-autonomous
+        # (Stage-1) routine turns in Bun. Now the broker records a clean silent
+        # skip — never a failure — and the receipt columns simply stay null.
+        routine = self.create_routine({"title": "비자율 실행", "prompt": "점검"})
         status, body = self.run_routine(routine["id"])
         self.assertEqual(status, 200, body)
         self.assertTrue(body["ok"])
-        self.assertIn(body["run"]["status"], ("ok", "silent"))
+        self.assertEqual(body["run"]["status"], "silent")
+        self.assertIn("rust_only_non_autonomous_skip", body["run"]["actions"])
         for column in RECEIPT_FIELDS:
-            self.assertIsNone(body["run"][column], f"Bun fallback must keep null {column}")
+            self.assertIsNone(body["run"][column], f"non-autonomous skip must keep null {column}")
 
 
 class PresenceEndToEndTests(HubBotRoutinesTestCase):
