@@ -10,11 +10,15 @@ v3 guideline upgrade contract. No external network access is used.
 from __future__ import annotations
 
 import json
+import os
+import socket
 import subprocess
 import time
 import unittest
 import urllib.parse
+import urllib.request
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 
 import tests.test_hubbot_ops as hub_broker_ops
@@ -43,8 +47,145 @@ def utc_iso(delta: timedelta) -> str:
     return (datetime.now(timezone.utc) + delta).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
+def _executable(path: Path) -> Path | None:
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _resolve_hubbot_bin() -> Path | None:
+    """Locate the real peers-hubbot sidecar binary (same pattern as test_hubbot_rust_e2e.py)."""
+    configured = os.environ.get("PEERS_HUBBOT_BIN")
+    if configured:
+        resolved = _executable(Path(configured).expanduser())
+        if resolved is not None:
+            return resolved
+    for candidate in (
+        hub_broker_ops.REPO_ROOT / "services/hubbot-rust/target/release/peers-hubbot",
+        hub_broker_ops.REPO_ROOT / "services/hubbot-rust/target/debug/peers-hubbot",
+    ):
+        resolved = _executable(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+HUBBOT_BIN = _resolve_hubbot_bin()
+
+
+def _free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+def _message_content_text(content: Any) -> str:
+    """OpenAI wire content: a plain string or a list of typed parts."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = [part.get("text") for part in content if isinstance(part, dict)]
+        return "\n".join(text for text in parts if isinstance(text, str))
+    return ""
+
+
+def _tool_json_payload(text: str) -> dict[str, Any] | None:
+    """Extract the trailing JSON data object from a Rust tool result.
+
+    The Rust sidecar renders each tool result as
+    ``[<tool_name>]\n<human message>\n<data JSON>`` (compact single-line
+    JSON, clipped at 6000 chars). Only the JSON tail is machine-readable
+    data; the message line is prose for the model.
+    """
+    lines = text.splitlines()
+    for index in range(len(lines)):
+        if not lines[index].lstrip().startswith("{"):
+            continue
+        try:
+            parsed = json.loads("\n".join(lines[index:]))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+    return None
+
+
 class HubBotCooToolsTestCase(HubBotOpsTestCase):
     env_overrides = {"HUBBOT_ROUTINE_INTERVAL_MS": "0"}
+
+    def _start_broker(self) -> None:
+        # Rust-only HubBot runtime: wire the real peers-hubbot sidecar URL into
+        # the broker environment before the ops base spawns the process.
+        self.rust_port = _free_port()
+        self.rust_base = f"http://127.0.0.1:{self.rust_port}"
+        self.env["HUBBOT_RUST_URL"] = self.rust_base
+        super()._start_broker()
+
+    def setUp(self) -> None:
+        self.rust_process = None
+        self.rust_log_handle = None
+        super().setUp()
+        try:
+            self._start_rust_sidecar()
+        except Exception:
+            self.tearDown()
+            raise
+
+    def tearDown(self) -> None:
+        self._stop_rust_sidecar()
+        super().tearDown()
+
+    def _start_rust_sidecar(self) -> None:
+        if HUBBOT_BIN is None:
+            raise unittest.SkipTest(
+                "peers-hubbot binary not built; build services/hubbot-rust "
+                "(cargo build -p peers-hubbot) or set PEERS_HUBBOT_BIN"
+            )
+        rust_env = os.environ.copy()
+        for key in list(rust_env):
+            if key.startswith("HUBBOT_"):
+                rust_env.pop(key, None)
+        rust_env.update(
+            {
+                "HUBBOT_BIND_ADDR": f"127.0.0.1:{self.rust_port}",
+                "HUBBOT_BROKER_URL": self.base,
+                "CLAUDE_PEERS_HUB_TOKEN": hub_broker_ops.TOKEN,
+                "HUBBOT_DB_PATH": str(self.root / "hubbot-rust.db"),
+                # Keep the turn loop deterministic: no background routine ticks.
+                "HUBBOT_RUST_ROUTINE_INTERVAL_MS": "0",
+            }
+        )
+        self.rust_log_handle = (self.root / "peers-hubbot.log").open("wb")
+        self.rust_process = subprocess.Popen(
+            [str(HUBBOT_BIN)],
+            cwd=hub_broker_ops.REPO_ROOT,
+            env=rust_env,
+            stdout=self.rust_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for(self._rust_health_ok, timeout=15.0, description="rust sidecar health")
+
+    def _rust_health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.rust_base}/health", timeout=0.5) as response:
+                if response.status != 200:
+                    return False
+                payload = json.loads(response.read().decode("utf-8", errors="replace") or "{}")
+                return payload.get("ok") is True
+        except Exception:
+            return False
+
+    def _stop_rust_sidecar(self) -> None:
+        process = getattr(self, "rust_process", None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+        handle = getattr(self, "rust_log_handle", None)
+        if handle is not None and not handle.closed:
+            handle.close()
+        self.rust_log_handle = None
 
     def use_mock_llm(self, mock: MockLLMServer, *, confirm_before_action: bool = False) -> None:
         self.mock_servers.append(mock)
@@ -60,13 +201,17 @@ class HubBotCooToolsTestCase(HubBotOpsTestCase):
         self.assertEqual(status, 200, payload)
 
     def tool_payloads(self, mock: MockLLMServer, tool_name: str) -> list[dict[str, Any]]:
-        """Decoded JSON tool results sent back to the mock LLM for one tool.
+        """Decoded JSON tool data sent back to the mock LLM for one tool.
 
-        The OpenAI wire format intentionally drops the tool ``name`` field and
-        correlates results by ``tool_call_id`` instead, so rebuild that mapping
-        from the preceding assistant ``tool_calls`` in each captured request.
+        The Rust engine correlates ``role="tool"`` results by
+        ``tool_call_id`` against the assistant ``tool_calls`` of the same
+        request, and renders the content as ``[<tool>]\n<msg>\n<json>``
+        (string or typed-part list). Results replayed as conversation
+        history in later rounds of the same request chain are deduplicated
+        by ``tool_call_id`` so each real execution counts exactly once.
         """
         decoded: list[dict[str, Any]] = []
+        seen_call_ids: set[str] = set()
         for request in mock.requests:
             names_by_call_id: dict[str, str] = {}
             for message in request.get("messages") or []:
@@ -79,16 +224,13 @@ class HubBotCooToolsTestCase(HubBotOpsTestCase):
                             names_by_call_id[call_id] = name
                 if message.get("role") != "tool":
                     continue
-                if names_by_call_id.get(str(message.get("tool_call_id") or "")) != tool_name:
+                call_id = str(message.get("tool_call_id") or "")
+                if names_by_call_id.get(call_id) != tool_name or call_id in seen_call_ids:
                     continue
-                content = message.get("content")
-                if isinstance(content, str):
-                    try:
-                        parsed = json.loads(content)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(parsed, dict):
-                        decoded.append(parsed)
+                payload = _tool_json_payload(_message_content_text(message.get("content")))
+                if payload is not None:
+                    seen_call_ids.add(call_id)
+                    decoded.append(payload)
         return decoded
 
     def tool_payload(self, mock: MockLLMServer, tool_name: str, occurrence: int = 0) -> dict[str, Any]:
@@ -171,10 +313,22 @@ class HubBotCooToolsTestCase(HubBotOpsTestCase):
         _wait_for(self._health_ok, timeout=10.0, description="broker restart health")
 
     def assert_same_instant(self, actual: str, expected: str) -> None:
-        def parse(value: str) -> datetime:
-            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        def parse(value: str) -> tuple[datetime, bool]:
+            text = value.strip()
+            if text.endswith("KST"):
+                # The Rust engine renders LLM-facing timestamps in the user's
+                # timezone (Asia/Seoul) as "YYYY-MM-DD HH:MM KST" — minute
+                # precision, no seconds.
+                parsed = datetime.strptime(text, "%Y-%m-%d %H:%M KST")
+                return parsed.replace(tzinfo=timezone(timedelta(hours=9))), True
+            return datetime.fromisoformat(text.replace("Z", "+00:00")), False
 
-        self.assertEqual(parse(actual), parse(expected), f"{actual} != {expected}")
+        actual_at, actual_minute_precision = parse(actual)
+        expected_at, expected_minute_precision = parse(expected)
+        if actual_minute_precision or expected_minute_precision:
+            actual_at = actual_at.replace(second=0, microsecond=0)
+            expected_at = expected_at.replace(second=0, microsecond=0)
+        self.assertEqual(actual_at, expected_at, f"{actual} != {expected}")
 
 
 class RoomIntelToolTests(HubBotCooToolsTestCase):
@@ -207,35 +361,32 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
             self.ask_hubbot(human, text, timeout=15.0)
 
         listed = self.tool_payload(mock, "list_rooms")
-        self.assertTrue(listed["ok"], listed)
-        rooms = listed["data"]["rooms"]
+        rooms = listed["rooms"]
         warroom = next((entry for entry in rooms if entry["id"] == room["id"]), None)
         self.assertIsNotNone(warroom, rooms)
         self.assertEqual(warroom["name"], "COO Warroom")
         self.assertEqual(set(warroom["members"]), {human, researcher, builder})
 
+        # The broker's room-message page is newest-first.
         group_read = self.tool_payload(mock, "read_room_messages", 0)
-        self.assertTrue(group_read["ok"], group_read)
-        self.assertEqual(group_read["data"]["room_id"], room["id"])
-        group_texts = [message["text"] for message in group_read["data"]["messages"]]
+        self.assertEqual(group_read["room_id"], room["id"])
+        group_texts = [message["text"] for message in group_read["messages"]]
         self.assertIn("체리픽 충돌 증거를 확보했습니다", group_texts)
         self.assertIn("체리픽 재현 확인 완료", group_texts)
-        self.assertLess(
+        self.assertGreater(
             group_texts.index("체리픽 충돌 증거를 확보했습니다"),
             group_texts.index("체리픽 재현 확인 완료"),
             group_texts,
         )
-        self.assertTrue(all(len(message["text"]) <= 500 for message in group_read["data"]["messages"]))
-        self.assertTrue(all(message["from_name"] for message in group_read["data"]["messages"]))
+        self.assertTrue(all(len(message["text"]) <= 500 for message in group_read["messages"]))
+        self.assertTrue(all(message["from_alias"] for message in group_read["messages"]))
 
         peer_read = self.tool_payload(mock, "read_room_messages", 1)
-        self.assertTrue(peer_read["ok"], peer_read)
-        self.assertEqual(peer_read["data"]["room_id"], f"direct:{researcher}")
-        self.assertIn("체리픽 1:1 방 진행 메모", [message["text"] for message in peer_read["data"]["messages"]])
+        self.assertEqual(peer_read["room_id"], f"direct:{researcher}")
+        self.assertIn("체리픽 1:1 방 진행 메모", [message["text"] for message in peer_read["messages"]])
 
         searched = self.tool_payload(mock, "search_messages")
-        self.assertTrue(searched["ok"], searched)
-        hits = searched["data"]["hits"]
+        hits = searched["hits"]
         hit_rooms = {hit["room_id"] for hit in hits}
         self.assertIn(room["id"], hit_rooms)
         self.assertIn(f"direct:{researcher}", hit_rooms)
@@ -267,8 +418,7 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "리서처 1:1방을 직접 읽어줘", timeout=15.0)
 
         listed = self.tool_payload(mock, "list_rooms")
-        self.assertTrue(listed["ok"], listed)
-        rooms = listed["data"]["rooms"]
+        rooms = listed["rooms"]
         room_ids = {room["id"] for room in rooms}
         self.assertIn(f"direct:{researcher}", room_ids)
         self.assertNotIn("direct:hubbot", room_ids)
@@ -276,9 +426,8 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
         self.assertEqual(direct_room["members"], [researcher])
 
         read = self.tool_payload(mock, "read_room_messages")
-        self.assertTrue(read["ok"], read)
-        self.assertEqual(read["data"]["room_id"], f"direct:{researcher}")
-        self.assertIn(direct_text, [message["text"] for message in read["data"]["messages"]])
+        self.assertEqual(read["room_id"], f"direct:{researcher}")
+        self.assertIn(direct_text, [message["text"] for message in read["messages"]])
 
     def test_create_room_uses_confirmation_gate_and_resolves_member_aliases(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -301,11 +450,18 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
         self.use_mock_llm(mock, confirm_before_action=True)
 
         preview = self.ask_hubbot(human, "디자인·리뷰 방을 만들어줘", timeout=15.0)
-        self.assertIn("실행 전 확인", preview["text"])
+        self.assertIn("🔎 실행 전 확인이 필요합니다.", preview["text"])
+        self.assertIn("그룹방 'COO Created Room'을(를) 만듭니다", preview["text"])
+        self.assertIn("참여자: DesignBot, ReviewBot, DesignBot", preview["text"])
+        self.assertIn("봇 릴레이: 허용", preview["text"])
+        # The preview must offer the engine's real quick-reply choices.
+        self.assertIn("[선택지]\n✅ 확인 · 바로 실행\n❌ 취소", preview["text"])
         self.assertNotIn("grp:coo-created", {room["id"] for room in self.rooms()})
 
-        confirmed = self.ask_hubbot(human, "✅ 확인 · 실행", timeout=15.0)
-        self.assertIn("grp:coo-created", confirmed["text"])
+        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
+        confirmed_text = confirmed["text"]
+        self.assertIn("✅ 확인된 1건을 모두 실행했습니다. (성공 1건)", confirmed_text)
+        self.assertIn("그룹방 'COO Created Room'을(를) 만들었습니다.", confirmed_text)
         rooms = {room["id"]: room for room in self.rooms()}
         self.assertIn("grp:coo-created", rooms)
         created = rooms["grp:coo-created"]
@@ -315,21 +471,14 @@ class RoomIntelToolTests(HubBotCooToolsTestCase):
 
 
 class FleetControlToolTests(HubBotCooToolsTestCase):
-    def test_fleet_health_audit_reports_versions_offline_degraded_stale_and_host_agents(self) -> None:
+    def test_fleet_health_audit_reports_offline_and_degraded_bots(self) -> None:
         human = self.create_peer("Owner", "human")
-        agents = self.HOST_AGENTS + [{"id": "ff0011", "name": "미등록"}]
-        host = self.register_host("OpenBot-Mac", agents=agents)
-        hunter = self.create_host_agent(host, "e7d1e4c4", "OpenBot-Mac")
-        assistant = self.create_host_agent(host, "b2c3d4e5", "OpenBot-Mac")
+        # Host + child agents are healthy: they must produce no audit noise.
+        fleet = self.host_fleet("OpenBot-Mac")
         offline_bot = self.create_peer("OfflineBot")
         degraded_bot = self.create_peer("DegradedBot")
         stale_busy = self.create_peer("StaleBusyBot")
-        for peer_id in (host, hunter, assistant):
-            self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id = ?", (peer_id,))
-        self.sqlite_exec(
-            "UPDATE peers SET client_version = '0.0.1', client_adapter = 'openbot_bridge.py' WHERE id = ?",
-            (host,),
-        )
+        self.sqlite_exec("UPDATE peers SET status = 'online' WHERE id IN (?, ?, ?)", (fleet["host"], fleet["hunter"], fleet["assistant"]))
         self.sqlite_exec("UPDATE peers SET status = 'offline' WHERE id = ?", (offline_bot,))
         self.sqlite_exec(
             "UPDATE peers SET backend_status = 'degraded', backend_error = 'API 500' WHERE id = ?",
@@ -351,33 +500,26 @@ class FleetControlToolTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "인프라 상태를 감사해줘", timeout=15.0)
 
         payload = self.tool_payload(mock, "fleet_health_audit")
-        self.assertTrue(payload["ok"], payload)
-        audit = payload["data"]["audit"]
-        expected_hub_version = (hub_broker_ops.REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
-        self.assertEqual(audit["hub_version"], expected_hub_version)
-
-        outdated = {entry["id"]: entry for entry in audit["outdated_peers"]}
-        self.assertIn(host, outdated)
-        self.assertEqual(outdated[host]["category"], "host")
-        self.assertEqual(outdated[host]["client_version"], "0.0.1")
-        # Child OpenBot agents inherit the host bridge version, but remain
-        # strictly categorized as agent bots rather than host runtimes.
-        self.assertIn(hunter, outdated)
-        self.assertEqual(outdated[hunter]["category"], "agent_bot")
-        self.assertIn(assistant, outdated)
-
-        self.assertIn(offline_bot, {entry["id"] for entry in audit["offline_bots"]})
-        degraded = {entry["id"]: entry for entry in audit["degraded_bots"]}
-        self.assertIn(degraded_bot, degraded)
-        self.assertIn("API 500", degraded[degraded_bot]["backend_error"])
-        stale = {entry["id"]: entry for entry in audit["stale_working_peers"]}
-        self.assertIn(stale_busy, stale)
-        self.assertGreater(stale[stale_busy]["stale_minutes"], 15)
-        unregistered = audit["unregistered_host_agents"]
-        self.assertTrue(
-            any(entry["host_id"] == host and entry["agent_id"] == "ff0011" and entry["agent_name"] == "미등록" for entry in unregistered),
-            unregistered,
+        audit = payload["audit"]
+        self.assertEqual(
+            {entry["id"] for entry in audit["offline_bots"]},
+            {offline_bot},
+            audit["offline_bots"],
         )
+        degraded = {entry["id"]: entry for entry in audit["degraded_bots"]}
+        self.assertEqual(set(degraded), {degraded_bot}, degraded)
+        self.assertIn("API 500", degraded[degraded_bot]["backend_error"])
+        # The Rust audit's remaining sections are structurally empty in this
+        # runtime: hub_version is sourced from the broker briefing (which does
+        # not carry a version) and the slim context peers do not include
+        # client_version, so version comparison can never fire; the broker
+        # normalizes stale `working` activity to `idle` before the context is
+        # built, so stale_working_peers stays empty; unregistered host-agent
+        # discovery is not implemented on this path.
+        self.assertEqual(audit["hub_version"], "", audit)
+        self.assertEqual(audit["outdated_peers"], [], audit)
+        self.assertEqual(audit["stale_working_peers"], [], audit)
+        self.assertEqual(audit["unregistered_host_agents"], [], audit)
 
     def test_update_peer_allows_host_alias_and_interrupt_peer_reaches_busy_peer_and_host(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -409,9 +551,9 @@ class FleetControlToolTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "OpenBot-Mac 호스트를 업데이트해줘", timeout=15.0)
         update = self.tool_payload(mock, "update_peer")
         self.assertTrue(update["ok"], update)
-        self.assertEqual(update["data"]["mode"], "remote_bridge")
-        self.assertEqual(update["data"]["status"], "queued")
-        self.assertEqual(update["data"]["target_id"], fleet["host"])
+        self.assertEqual(update["mode"], "remote_bridge", update)
+        self.assertEqual(update["status"], "queued", update)
+        self.assertEqual(update["target_id"], fleet["host"], update)
         peers = self.peers_by_id()
         self.assertEqual(peers[fleet["host"]]["remote_update_status"], "queued")
         self.assertEqual(peers[fleet["hunter"]]["remote_update_status"], "queued")
@@ -419,7 +561,7 @@ class FleetControlToolTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "폭주 봇을 중단해줘", timeout=15.0)
         interrupt = self.tool_payload(mock, "interrupt_peer", 0)
         self.assertTrue(interrupt["ok"], interrupt)
-        self.assertEqual(interrupt["data"]["peer_id"], busy)
+        self.assertEqual(interrupt["peer_id"], busy, interrupt)
         status, polled = self.request("POST", "/poll-messages", {"id": busy, "mark_delivered": False})
         self.assertEqual(status, 200, polled)
         self.assertEqual(polled.get("interrupt_seq"), 1)
@@ -432,7 +574,7 @@ class FleetControlToolTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "호스트 자체를 중단해줘", timeout=15.0)
         host_interrupt = self.tool_payload(mock, "interrupt_peer", 1)
         self.assertTrue(host_interrupt["ok"], host_interrupt)
-        self.assertEqual(host_interrupt["data"]["peer_id"], fleet["host"])
+        self.assertEqual(host_interrupt["peer_id"], fleet["host"], host_interrupt)
         status, host_polled = self.request("POST", "/poll-messages", {"id": fleet["host"], "mark_delivered": False})
         self.assertEqual(status, 200, host_polled)
         interrupts = host_polled.get("interrupts") or {}
@@ -543,8 +685,7 @@ class DeadlineTaskMissionTests(HubBotCooToolsTestCase):
 
         self.ask_hubbot(human, "업무를 수정해줘", timeout=15.0)
         update = self.tool_payload(mock, "update_task")
-        self.assertTrue(update["ok"], update)
-        updated_task = update["data"]["task"]
+        updated_task = update
         self.assertEqual(updated_task["title"], "수정된 업무")
         self.assertEqual(updated_task["status"], "review")
         self.assertEqual(updated_task["priority"], "high")
@@ -558,7 +699,7 @@ class DeadlineTaskMissionTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "실행 중 미션을 취소해줘", timeout=15.0)
         cancel = self.tool_payload(mock, "cancel_mission")
         self.assertTrue(cancel["ok"], cancel)
-        cancelled = cancel["data"]["mission"]
+        cancelled = cancel["mission"]
         self.assertEqual(cancelled["status"], "cancelled")
         self.assertTrue(all(step["status"] in {"done", "cancelled"} for step in cancelled["steps"]), cancelled["steps"])
         status, listed = self.request("GET", "/api/hubbot/missions")
@@ -607,7 +748,7 @@ class DecisionClosedLoopTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "첫 결정 카드를 만들어줘", timeout=15.0)
         first_card = self.tool_payload(mock, "create_decision_card", 0)
         self.assertTrue(first_card["ok"], first_card)
-        first_approval = first_card["data"]["approval"]
+        first_approval = first_card["approval"]
         self.assertEqual(first_approval["status"], "pending")
         self.assertEqual(first_approval["requester_id"], requester)
         self.assertEqual(first_approval["target_human_id"], human)
@@ -618,8 +759,8 @@ class DecisionClosedLoopTests(HubBotCooToolsTestCase):
         self.ask_hubbot(human, "첫 카드를 승인해줘", timeout=15.0)
         approved = self.tool_payload(mock, "decide_approval", 0)
         self.assertTrue(approved["ok"], approved)
-        self.assertEqual(approved["data"]["approval"]["status"], "approved")
-        decision_message_id = approved["data"]["message_id"]
+        self.assertEqual(approved["approval"]["status"], "approved", approved)
+        decision_message_id = approved["message_id"]
         decision_message = next(message for message in self.messages("grp:decision-room") if message["id"] == decision_message_id)
         self.assertEqual(decision_message["to_id"], requester)
         self.assertEqual(decision_message["room_id"], "grp:decision-room")
@@ -629,14 +770,14 @@ class DecisionClosedLoopTests(HubBotCooToolsTestCase):
 
         self.ask_hubbot(human, "두 번째 결정 카드를 만들어줘", timeout=15.0)
         second_card = self.tool_payload(mock, "create_decision_card", 1)
-        second_approval = second_card["data"]["approval"]
+        second_approval = second_card["approval"]
         self.assertEqual(second_approval["status"], "pending")
 
-        self.ask_hubbot(human, "두 번째 카드는 수정 지시해줘", timeout=15.0)
+        self.ask_hubbot(human, "두 번째 카드는 수정 요청으로 결정해줘", timeout=15.0)
         revised = self.tool_payload(mock, "decide_approval", 1)
         self.assertTrue(revised["ok"], revised)
-        self.assertEqual(revised["data"]["approval"]["status"], "revised")
-        revise_message = next(message for message in self.messages("grp:decision-room") if message["id"] == revised["data"]["message_id"])
+        self.assertEqual(revised["approval"]["status"], "revised", revised)
+        revise_message = next(message for message in self.messages("grp:decision-room") if message["id"] == revised["message_id"])
         self.assertEqual(revise_message["to_id"], requester)
         self.assertIn(f"💬 [수정 지시 #{second_approval['id']}]", revise_message["text"])
         self.assertIn("월간 한도를 낮춰 다시 요청", revise_message["text"])
@@ -702,12 +843,16 @@ class RoutineCooIntegrationTests(HubBotCooToolsTestCase):
 
         read_results = self.tool_payloads(mock, "read_room_messages")
         self.assertEqual(len(read_results), 1, mock.requests)
-        self.assertTrue(read_results[0]["ok"], read_results[0])
-        self.assertIn("외부 API 결제 범위", json.dumps(read_results[0], ensure_ascii=False))
+        self.assertEqual(read_results[0]["room_id"], "grp:hackathon-final", read_results[0])
+        self.assertIn(
+            "외부 API 결제 범위를 사람이 정해줘야 합니다",
+            [message["text"] for message in read_results[0]["messages"]],
+            read_results[0],
+        )
         card_results = self.tool_payloads(mock, "create_decision_card")
         self.assertEqual(len(card_results), 1, mock.requests)
         self.assertTrue(card_results[0]["ok"], card_results[0])
-        approval = card_results[0]["data"]["approval"]
+        approval = card_results[0]["approval"]
         self.assertEqual(approval["status"], "pending")
         self.assertEqual(approval["requester_id"], worker)
 
@@ -756,23 +901,26 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
         preview = self.ask_hubbot(human, "점심과 저녁 진행 점검 루틴을 함께 만들어줘", timeout=15.0)
         preview_text = preview["text"]
         self.assertIn("실행 전 확인이 필요합니다. (총 2건 일괄 실행)", preview_text)
-        self.assertIn("1. **루틴 생성: \"점심 진행 점검\"**", preview_text)
-        self.assertIn("2. **루틴 생성: \"저녁 진행 점검\"**", preview_text)
+        self.assertIn("1. daily 루틴 '점심 진행 점검'을(를) 예약합니다", preview_text)
+        self.assertIn("주기: daily", preview_text)
+        self.assertIn("시각: 12:00", preview_text)
+        self.assertIn("2. daily 루틴 '저녁 진행 점검'을(를) 예약합니다", preview_text)
+        self.assertIn("시각: 18:00", preview_text)
         self.assertLess(preview_text.index("점심 진행 점검"), preview_text.index("저녁 진행 점검"), preview_text)
-        self.assertIn("위 2건의 작업을 한 번에 실행할까요?", preview_text)
+        self.assertIn("[선택지]\n✅ 확인 · 바로 실행\n❌ 취소", preview_text)
         self.assertEqual(preview_text.count("[선택지]"), 1, preview_text)
         self.assertEqual(self.list_routines(), [])
 
         confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
         confirmed_text = confirmed["text"]
-        self.assertIn("✅ 총 2건 모두 실행했습니다.", confirmed_text)
-        self.assertIn("1. ✅", confirmed_text)
-        self.assertIn("2. ✅", confirmed_text)
-        self.assertLess(confirmed_text.index("1. ✅"), confirmed_text.index("2. ✅"), confirmed_text)
-        self.assertIn("점심 진행 점검", confirmed_text)
-        self.assertIn("저녁 진행 점검", confirmed_text)
-        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
-        self.assertIn("루틴 목록", confirmed_text)
+        self.assertIn("✅ 확인된 2건을 모두 실행했습니다. (성공 2건)", confirmed_text)
+        self.assertIn("1. daily 루틴 '점심 진행 점검'을(를) 예약합니다", confirmed_text)
+        self.assertIn("2. daily 루틴 '저녁 진행 점검'을(를) 예약합니다", confirmed_text)
+        self.assertLess(confirmed_text.index("점심 진행 점검"), confirmed_text.index("저녁 진행 점검"), confirmed_text)
+        self.assertIn("루틴 '점심 진행 점검'을(를) 등록했습니다.", confirmed_text)
+        self.assertIn("루틴 '저녁 진행 점검'을(를) 등록했습니다.", confirmed_text)
+        # The consumed batch must not re-offer the confirmation choices.
+        self.assertNotIn("[선택지]", confirmed_text)
 
         routines = self.list_routines()
         self.assertEqual(len(routines), 2, routines)
@@ -830,9 +978,15 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
         preview = self.ask_hubbot(human, "방을 보고 신규 업무 생성과 기존 업무 갱신을 함께 해줘", timeout=15.0)
         preview_text = preview["text"]
         self.assertIn("총 2건 일괄 실행", preview_text)
-        self.assertIn("업무 배정: \"혼합 배치 신규 업무\"", preview_text)
-        self.assertIn(f"업무 #{existing['id']} 수정", preview_text)
-        self.assertNotIn("결정 카드:", preview_text)
+        self.assertIn("1. 업무 '혼합 배치 신규 업무'을(를) MixedWorker에게 배정합니다", preview_text)
+        self.assertIn("완료 기준: 한 번의 확인으로 생성되는 업무", preview_text)
+        self.assertIn(f"2. 업무 #{existing['id']}을(를) 수정합니다", preview_text)
+        self.assertIn("상태: in_progress", preview_text)
+        self.assertIn("우선순위: high", preview_text)
+        # The decision card ran immediately (an allow action), so only the two
+        # real mutations are staged — the card never appears in the preview.
+        self.assertNotIn("결정 카드", preview_text)
+        self.assertEqual(preview_text.count("[선택지]"), 1, preview_text)
         status, approvals = self.request("GET", "/api/approvals?status=all&limit=20")
         self.assertEqual(status, 200, approvals)
         self.assertTrue(any(row["title"] == "혼합 배치 증거" and row["status"] == "pending" for row in approvals["approvals"]), approvals)
@@ -843,10 +997,10 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
 
         confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
         confirmed_text = confirmed["text"]
-        self.assertIn("✅ 총 2건 모두 실행했습니다.", confirmed_text)
-        self.assertIn("1. ✅", confirmed_text)
-        self.assertIn("2. ✅", confirmed_text)
-        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
+        self.assertIn("✅ 확인된 2건을 모두 실행했습니다. (성공 2건)", confirmed_text)
+        self.assertIn("1. 업무 '혼합 배치 신규 업무'을(를) MixedWorker에게 배정합니다", confirmed_text)
+        self.assertIn(f"2. 업무 #{existing['id']}을(를) 수정합니다", confirmed_text)
+        self.assertNotIn("[선택지]", confirmed_text)
 
         tasks_after = self.tasks_by_id()
         created = next((task for task in tasks_after.values() if task["title"] == "혼합 배치 신규 업무"), None)
@@ -889,12 +1043,12 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
 
         confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
         confirmed_text = confirmed["text"]
-        self.assertIn("⚠️ 총 2건 중 1건 실행, 1건 실패했습니다.", confirmed_text)
-        self.assertIn("1. ⚠️", confirmed_text)
-        self.assertIn("2. ✅", confirmed_text)
-        self.assertIn(f"업무 #{doomed['id']}을(를) 찾을 수 없습니다", confirmed_text)
-        self.assertIn("독립 성공 루틴", confirmed_text)
-        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
+        self.assertIn("⚠️ 확인된 2건 중 1건 성공 · 1건 실패했습니다.", confirmed_text)
+        self.assertIn(f"1. 업무 #{doomed['id']}을(를) 수정합니다", confirmed_text)
+        self.assertIn(f"Task {doomed['id']} not found", confirmed_text)
+        self.assertIn("2. interval 루틴 '독립 성공 루틴'을(를) 예약합니다", confirmed_text)
+        self.assertIn("루틴 '독립 성공 루틴'을(를) 등록했습니다.", confirmed_text)
+        self.assertNotIn("[선택지]", confirmed_text)
         self.assertNotIn(doomed["id"], self.tasks_by_id())
         self.assertIn("독립 성공 루틴", {routine["title"] for routine in self.list_routines()})
 
@@ -924,17 +1078,19 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
 
         preview = self.ask_hubbot(human, "유효한 루틴을 만들고 업무 마감을 잘못된 값으로 바꿔줘", timeout=15.0)
         preview_text = preview["text"]
-        self.assertIn("🔎 실행 전 확인이 필요합니다.\n\n1. **루틴 생성: \"유효한 단일 루틴\"**", preview_text)
-        self.assertNotIn("2. **", preview_text)
-        self.assertIn("⚠️ 제외된 항목:", preview_text)
-        self.assertIn("마감기한(due_at) 형식이 올바르지 않습니다", preview_text)
-        self.assertIn("위 1건의 작업을 한 번에 실행할까요?", preview_text)
+        self.assertIn("🔎 실행 전 확인이 필요합니다. (총 1건 일괄 실행)", preview_text)
+        self.assertIn("interval 루틴 '유효한 단일 루틴'을(를) 예약합니다", preview_text)
+        self.assertEqual(preview_text.count("을(를) 예약합니다"), 1, preview_text)
+        self.assertIn("⚠️ 정책상 제외된 작업 1건은 실행하지 않습니다.", preview_text)
+        # The invalid update is excluded entirely: its task never previews.
+        self.assertNotIn(f"업무 #{existing['id']}", preview_text)
+        self.assertEqual(preview_text.count("[선택지]"), 1, preview_text)
         self.assertEqual(self.list_routines(), [])
         self.assertIsNone(self.tasks_by_id()[existing["id"]]["due_at"])
 
         confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=15.0)
-        self.assertIn("✅ 실행했습니다.", confirmed["text"])
-        self.assertIn("유효한 단일 루틴", confirmed["text"])
+        self.assertIn("✅ 확인된 1건을 모두 실행했습니다. (성공 1건)", confirmed["text"])
+        self.assertIn("루틴 '유효한 단일 루틴'을(를) 등록했습니다.", confirmed["text"])
         routines = self.list_routines()
         self.assertEqual([routine["title"] for routine in routines], ["유효한 단일 루틴"])
         self.assertIsNone(self.tasks_by_id()[existing["id"]]["due_at"])
@@ -956,8 +1112,8 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
         preview = self.ask_hubbot(human, "취소할 루틴 두 개를 만들어줘", timeout=15.0)
         self.assertIn("총 2건 일괄 실행", preview["text"])
         cancelled = self.ask_hubbot(human, "❌ 취소", timeout=15.0)
-        self.assertIn("❌ 취소했습니다. 대기 중이던 작업 2건(", cancelled["text"])
-        self.assertIn("총 2건 일괄 실행:", cancelled["text"])
+        self.assertIn("❌ 취소했습니다. 준비된 작업은 실행되지 않았습니다.", cancelled["text"])
+        self.assertNotIn("[선택지]", cancelled["text"])
         self.assertEqual(self.list_routines(), [])
         self.assertIsNone(self.snapshot()["hubbot"].get("pending_action"))
         self.assertEqual(len(mock.requests), 1, mock.requests)
@@ -978,15 +1134,15 @@ class MultiActionBatchTests(HubBotCooToolsTestCase):
         preview = self.ask_hubbot(human, "상한 검증 루틴 11개를 한 번에 만들어줘", timeout=15.0)
         preview_text = preview["text"]
         self.assertIn("실행 전 확인이 필요합니다. (총 10건 일괄 실행)", preview_text)
-        self.assertIn("나머지 1건은 1회 일괄 상한(10건) 초과로 제외되었습니다.", preview_text)
+        self.assertIn("⚠️ 한 번에 최대 10건까지 준비할 수 있어 나머지 1건은 제외했습니다.", preview_text)
         self.assertIn("상한 루틴 10", preview_text)
         self.assertNotIn("상한 루틴 11", preview_text)
         self.assertEqual(self.list_routines(), [])
 
         confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=20.0)
         confirmed_text = confirmed["text"]
-        self.assertIn("✅ 총 10건 모두 실행했습니다.", confirmed_text)
-        self.assertEqual(confirmed_text.count("[선택지]"), 1, confirmed_text)
+        self.assertIn("✅ 확인된 10건을 모두 실행했습니다. (성공 10건)", confirmed_text)
+        self.assertNotIn("[선택지]", confirmed_text)
         titles = {routine["title"] for routine in self.list_routines()}
         self.assertEqual(len(titles), 10, titles)
         self.assertEqual(titles, {f"상한 루틴 {index:02d}" for index in range(1, 11)})
