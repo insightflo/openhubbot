@@ -24,7 +24,7 @@
 <script>try{if(localStorage.getItem('peers_bridge.theme')==='light'){document.documentElement.dataset.theme='light';var _tc=document.getElementById('themeColorMeta');if(_tc)_tc.setAttribute('content','#ffffff');}if(localStorage.getItem('peers_bridge.reducedMotion')==='1'){document.documentElement.classList.add('reduced-motion');}var _l=localStorage.getItem('peers_bridge.lang');if(_l==='ko'||_l==='en')document.documentElement.lang=_l;else document.documentElement.lang=((navigator.language||'').toLowerCase().startsWith('ko')?'ko':'en');var _um=localStorage.getItem('peers_bridge.uiMode');document.documentElement.dataset.uiMode=(_um==='advanced'?'advanced':'simple');}catch{try{document.documentElement.dataset.uiMode='simple';}catch{}}</script>
 <style>
 :root{color-scheme:dark;--font-sans:"Inter","Pretendard","Noto Sans KR",-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;--accent:#91b6ff;--bg:#101722;--chrome-bg:#141e2e;--panel:#172132;--panel-2:#1d2b40;--inspector-bg:#141e2e;--card:#172132;--card-grad:linear-gradient(150deg,#192538,#141d2c);--card-border:#31425c;--card-selected-bg:#20365c;--card-selected-border:#5884d6;--panel-card-bg:#172132;--panel-card-head:#172132;--border:#31425c;--border-subtle:#253650;--text:#e8eef8;--soft:#c2d0e4;--muted:#a8b6cc;--klic-soft:#1d2b40;--klic-selected:#20365c;--klic-grid:#30435f;--klic-primary-ink:#132c46;--klic-shadow:0 8px 36px #0000001a;--klic-shadow-sm:0 3px 14px #00000014;--teal:#2dd4bf;--cyan:#38bdf8;--amber:#f59e0b;--rose:#fb7185;--btn-bg:#1d2b40;--btn-active-bg:#133a36;--btn-active-border:#2dd4bf;--btn-active-text:#e8eef8;--primary-bg:#10332f;--primary-hover:#15423d;--primary-border:#28635a;--primary-text:#9bf5e5;--send-btn-bg:#14b8a6;--send-btn-border:#2dd4bf;--send-btn-text:#042f2e;--send-btn-hover:#2dd4bf;--danger-border:#713746;--pills-bg:#101722;--pills-active-bg:#20365c;--pills-active-border:#5b8ae8;--pills-active-text:#e8eef8;--pills-active-shadow:none;--input-bg:#101722;--tab-active-bg:#20365c;--tab-active-border:#5b8ae8;--dot-glow:#2dd4bf66;--dot-warn-glow:#f59e0b44;--ok-border:#28554d;--online-border:#234b47;--warn-border:#664b24;--host-border:#31586d;--openbot-text:#c4b5fd;--openbot-border:#4c3f6b;--canvas-glow:#102c3433;--canvas-dot:#a1b3cc20;--node-shell-bg:#152235;--node-shell-stroke:#3b5870;--node-offline-bg:#101827;--node-offline-stroke:#36465d;--node-sub:#a9b8cf;--node-shadow:drop-shadow(0 4px 12px rgba(0,0,0,.5));--live-dot:#10b981;--live-pill-bg:#0d2e26;--live-pill-stroke:#10b98188;--live-pill-text:#34d399;--dead-dot:#64748b;--dead-pill-bg:#2c161e;--dead-pill-stroke:#fb718566;--dead-pill-text:#fb7185;--work-bg:#0c2d3d;--work-stroke:#38bdf888;--work-text:#38bdf8;--wait-bg:#38260e;--wait-stroke:#f59e0b88;--wait-text:#fbbf24;--status-offline-stroke:#687790;--hub-shell-bg:#0f2431;--hub-shell-stroke:#2dd4bf;--hub-inner-stroke:#2d5d6b;--hub-shadow:drop-shadow(0 0 18px rgba(45,212,191,.2));--signal-glow:#2dd4bf;--svg-halo:#101722;--anchor-stroke:#141e2e;--packet-dot:#b2fff0;--bubble-bg:#0d1b1a;--bubble-text:#d7e5e0;--orbit-ring:#2d465e;--host-shell-bg:#131f31;--host-shell-opacity:.52;--queue-pill-bg:#382810;--queue-pill-stroke:#806025;--queue-pill-text:#f59e0b;--live-flows-bg:#0d1722cc;--live-flows-border:#233e48;--live-flow-label:#c8fff4;--flow-route-label:#dffff7;--flow-item-bg:#101b27;--flow-item-accent:#2a5b54;--send-hint-bg:#172132;--install-opt-bg:#0d1b1a;--install-opt-border:#28554d;--install-rec-ring:#2dd4bf22;--notice-bg:#261e10;--notice-text:#f6c87c;--error-bg:#2a1720;--error-text:#ffacba;--success-bg:#102922;--success-text:#91ead7;--dialog-bg:#172132;--dialog-border:#31425c;--dialog-shadow:0 20px 100px #0009;--dialog-backdrop:#03070dc9;--img-outline:oklch(1 0 0 / .1);--kt-shadow:0 20px 56px rgba(0,0,0,.62),0 2px 10px rgba(0,0,0,.35);--kt-border:#31425c;--kt-bg:#1b2029;--kt-head-bg:#141923;--kt-head-border:#263248;--kt-head-text:#edf2fa;--kt-head-sub:#8b9cb5;--kt-head-btn-bg:rgba(255,255,255,.06);--kt-head-btn-hover:rgba(255,255,255,.14);--kt-foot-bg:#141923;--kt-foot-border:#263248;--kt-date-bg:rgba(255,255,255,.09);--kt-date-text:#c4d1e5;--kt-left-bg:#2b3342;--kt-left-text:#eef3fb;--kt-left-shadow:0 1px 2px rgba(0,0,0,.3);--kt-right-bg:#fee500;--kt-right-text:#191919;--kt-right-shadow:0 1px 2px rgba(0,0,0,.34);--kt-sender-text:#b8c7dc;--kt-time-text:#8596af;--kt-unread:#fee500;--kt-unread-shadow:none;--kt-left-attach-bg:rgba(255,255,255,.06);--kt-left-attach-border:rgba(255,255,255,.14);--kt-left-attach-text:#7dd3fc;--kt-right-attach-bg:rgba(0,0,0,.08);--kt-right-attach-border:rgba(0,0,0,.18);--kt-right-attach-text:#191919;--kt-goal-bg:#111c2d;--ktm-tab-border:#31425c;--ktm-tab-hover-bg:rgba(255,255,255,.08);--ktm-tab-text:#cbd5e1;--ktm-tab-active-text:#f8fafc;--ktm-tab-accent-teal:#5eead4;--ktm-tab-accent-amber:#fbbf24;--ktm-tab-accent-green:#34d399;--ktm-tab-accent-rose:#fda4af;--ktm-compose-box-bg:#101722;--ktm-compose-box-border:#31425c;--ktm-compose-ico:#c2d0e4;--ktm-tools-bg:#141b29;--ktm-tools-border:#31425c;--ktm-tools-shadow:0 8px 36px #0000001a,0 14px 36px rgba(0,0,0,.38);--ktm-tools-muted:#a8b6cc;--ktm-switch-off-bg:#5e728e;--ktm-switch-off-border:#6f84a1;--ktm-switch-off-thumb:#f8fafc;--ktm-switch-on-bg:#0d9488;--ktm-switch-on-thumb:#ffffff;--kub-pop-bg:#172132;--kub-pop-border:#31425c;--kub-pop-shadow:0 8px 36px #0000001a,0 14px 36px rgba(0,0,0,.38);--kub-pop-item-bg:#1d2b40;--kub-pop-item-hover:#20365c;--kub-tab-strip-bg:#101722;--kub-tab-active-bg:#20365c;--kub-tab-active-border:#91b6ff;--kub-tab-active-fg:#e8eef8;--kub-tab-fg:#c2d0e4;--kub-ico-fg:#c2d0e4;--z-sticky:20;--z-drawer:40;--z-popover:60;--z-toast:9998;--r-xs: 8px;--r-sm: 12px;--r-md: 14px;--r-card: 18px;--r-lg: 20px;--r-dialog: 24px;--r-sheet: 26px;--r-pill: 999px;--shadow-surface-ring: 0 0 0 1px oklch(1 0 0 / 0.08);--shadow-surface-hover: 0 0 0 1px oklch(1 0 0 / 0.13);--image-outline: oklch(1 0 0 / 0.1)}
-:root[data-theme="light"]{color-scheme:light;--accent:#245fc2;--bg:#fbfcfe;--chrome-bg:#ffffff;--panel:#ffffff;--panel-2:#f5f7fb;--inspector-bg:#ffffff;--card:#ffffff;--card-grad:linear-gradient(150deg,#ffffff,#f5f7fb);--card-border:#dfe5ee;--card-selected-bg:#eaf0fb;--card-selected-border:#245fc2;--panel-card-bg:#ffffff;--panel-card-head:#f5f7fb;--border:#dfe5ee;--border-subtle:#e7ecf4;--text:#132c46;--soft:#334d68;--muted:#52657b;--klic-soft:#f5f7fb;--klic-selected:#eaf0fb;--klic-grid:#dce4f0;--klic-primary-ink:#ffffff;--klic-shadow:0 8px 36px #132c460a;--klic-shadow-sm:0 3px 14px #132c4606;--teal:#0d9488;--cyan:#0284c7;--amber:#d97706;--rose:#e11d48;--btn-bg:#ffffff;--btn-active-bg:#e6f7f5;--btn-active-border:#0d9488;--btn-active-text:#245fc2;--primary-bg:#0f766e;--primary-hover:#0d9488;--primary-border:#0d9488;--primary-text:#ffffff;--send-btn-bg:#0f766e;--send-btn-border:#115e59;--send-btn-text:#ffffff;--send-btn-hover:#115e59;--danger-border:#fda4af;--pills-bg:#f5f7fb;--pills-active-bg:#ffffff;--pills-active-border:#b7cef6;--pills-active-text:#245fc2;--pills-active-shadow:0 3px 14px #132c4606;--input-bg:#ffffff;--tab-active-bg:#eaf0fb;--tab-active-border:#b7cef6;--dot-glow:#0d948844;--dot-warn-glow:#d9770644;--ok-border:#99e2d8;--online-border:#99e2d8;--warn-border:#fcd34d;--host-border:#7dd3fc;--openbot-text:#6d28d9;--openbot-border:#c4b5fd;--canvas-glow:#245fc20f;--canvas-dot:#52657b1c;--orbit-ring:#b6c5d8;--host-shell-bg:#dfe9f6;--host-shell-opacity:.58;--node-shell-bg:#ffffff;--node-shell-stroke:#94a3b8;--node-offline-bg:#f5f7fb;--node-offline-stroke:#94a3b8;--node-sub:#52657b;--node-shadow:drop-shadow(0 3px 10px rgba(19,44,70,.10));--live-dot:#059669;--live-pill-bg:#d1fae5;--live-pill-stroke:#10b98188;--live-pill-text:#047857;--dead-dot:#94a3b8;--dead-pill-bg:#ffe4e6;--dead-pill-stroke:#f43f5e66;--dead-pill-text:#be123c;--work-bg:#eaf0fb;--work-stroke:#245fc288;--work-text:#245fc2;--wait-bg:#fef3c7;--wait-stroke:#d9770688;--wait-text:#b45309;--status-offline-stroke:#94a3b8;--hub-shell-bg:#ffffff;--hub-shell-stroke:#0d9488;--hub-inner-stroke:#99e2d8;--hub-shadow:drop-shadow(0 6px 18px rgba(19,44,70,.12));--signal-glow:#0d948888;--svg-halo:#fbfcfe;--anchor-stroke:#ffffff;--packet-dot:#0d9488;--bubble-bg:#ffffff;--bubble-text:#132c46;--queue-pill-bg:#fef3c7;--queue-pill-stroke:#f59e0b;--queue-pill-text:#b45309;--live-flows-bg:#ffffffee;--live-flows-border:#dfe5ee;--live-flow-label:#132c46;--flow-route-label:#132c46;--flow-item-bg:#f5f7fb;--flow-item-accent:#245fc2;--send-hint-bg:#f5f7fb;--install-opt-bg:#f0fdfa;--install-opt-border:#99e2d8;--install-rec-ring:#0d948822;--notice-bg:#fffbeb;--notice-text:#92400e;--error-bg:#fff1f2;--error-text:#be123c;--success-bg:#ecfdf5;--success-text:#065f46;--dialog-bg:#ffffff;--dialog-border:#dfe5ee;--dialog-shadow:0 20px 60px rgba(19,44,70,.16);--dialog-backdrop:#132c465c;--img-outline:oklch(0 0 0 / .1);--kt-shadow:0 18px 48px rgba(15,23,42,.22),0 2px 8px rgba(15,23,42,.08);--kt-border:rgba(15,23,42,.12);--kt-bg:#b2c7d9;--kt-head-bg:#a9bfd2;--kt-head-border:rgba(25,35,50,.1);--kt-head-text:#191919;--kt-head-sub:#3c4f61;--kt-head-btn-bg:rgba(255,255,255,.35);--kt-head-btn-hover:rgba(255,255,255,.62);--kt-foot-bg:#ffffff;--kt-foot-border:#dfe5ee;--kt-date-bg:rgba(0,0,0,.16);--kt-date-text:#ffffff;--kt-left-bg:#ffffff;--kt-left-text:#191919;--kt-left-shadow:0 1px 1.5px rgba(15,23,42,.1);--kt-right-bg:#fee500;--kt-right-text:#191919;--kt-right-shadow:0 1px 1.5px rgba(15,23,42,.12);--kt-sender-text:#263544;--kt-time-text:#44576a;--kt-unread:#ffeb33;--kt-unread-shadow:0 .5px 2px rgba(15,25,40,.6);--kt-left-attach-bg:#f5f7fb;--kt-left-attach-border:#dfe5ee;--kt-left-attach-text:#245fc2;--kt-right-attach-bg:rgba(0,0,0,.07);--kt-right-attach-border:rgba(0,0,0,.16);--kt-right-attach-text:#191919;--kt-goal-bg:#eef2ff;--ktm-tab-border:#95a9bc;--ktm-tab-hover-bg:rgba(255,255,255,.32);--ktm-tab-text:#192332;--ktm-tab-active-text:#0f172a;--ktm-tab-accent-teal:#064e3b;--ktm-tab-accent-amber:#78350f;--ktm-tab-accent-green:#064e3b;--ktm-tab-accent-rose:#881337;--ktm-compose-box-bg:#ffffff;--ktm-compose-box-border:#dfe5ee;--ktm-compose-ico:#334d68;--ktm-tools-bg:#ffffff;--ktm-tools-border:#dfe5ee;--ktm-tools-shadow:0 8px 36px #132c460a,0 12px 28px rgba(19,44,70,.09);--ktm-tools-muted:#52657b;--ktm-switch-off-bg:#788597;--ktm-switch-off-border:#64748b;--ktm-switch-off-thumb:#ffffff;--ktm-switch-on-bg:#0f766e;--ktm-switch-on-thumb:#ffffff;--kub-pop-bg:#ffffff;--kub-pop-border:#dfe5ee;--kub-pop-shadow:0 8px 36px #132c460a,0 12px 28px rgba(19,44,70,.09);--kub-pop-item-bg:#f5f7fb;--kub-pop-item-hover:#eaf0fb;--kub-tab-strip-bg:#f5f7fb;--kub-tab-active-bg:#ffffff;--kub-tab-active-border:#245fc2;--kub-tab-active-fg:#132c46;--kub-tab-fg:#334d68;--kub-ico-fg:#334d68;--shadow-surface-ring: 0px 0px 0px 1px oklch(0 0 0 / 0.06), 0px 1px 2px -1px oklch(0 0 0 / 0.06), 0px 2px 4px 0px oklch(0 0 0 / 0.04);--shadow-surface-hover: 0px 0px 0px 1px oklch(0 0 0 / 0.08), 0px 1px 2px -1px oklch(0 0 0 / 0.08), 0px 2px 4px 0px oklch(0 0 0 / 0.06);--image-outline: oklch(0 0 0 / 0.1)}
+:root[data-theme="light"]{color-scheme:light;--accent:#245fc2;--bg:#fbfcfe;--chrome-bg:#ffffff;--panel:#ffffff;--panel-2:#f5f7fb;--inspector-bg:#ffffff;--card:#ffffff;--card-grad:linear-gradient(150deg,#ffffff,#f5f7fb);--card-border:#dfe5ee;--card-selected-bg:#eaf0fb;--card-selected-border:#245fc2;--panel-card-bg:#ffffff;--panel-card-head:#f5f7fb;--border:#dfe5ee;--border-subtle:#e7ecf4;--text:#132c46;--soft:#334d68;--muted:#52657b;--klic-soft:#f5f7fb;--klic-selected:#eaf0fb;--klic-grid:#dce4f0;--klic-primary-ink:#ffffff;--klic-shadow:0 8px 36px #132c460a;--klic-shadow-sm:0 3px 14px #132c4606;--teal:#0d9488;--cyan:#0284c7;--amber:#d97706;--rose:#e11d48;--btn-bg:#ffffff;--btn-active-bg:#e6f7f5;--btn-active-border:#0d9488;--btn-active-text:#0f766e;--primary-bg:#0f766e;--primary-hover:#0d9488;--primary-border:#0d9488;--primary-text:#ffffff;--send-btn-bg:#0f766e;--send-btn-border:#115e59;--send-btn-text:#ffffff;--send-btn-hover:#115e59;--danger-border:#fda4af;--pills-bg:#f5f7fb;--pills-active-bg:#ffffff;--pills-active-border:#b7cef6;--pills-active-text:#245fc2;--pills-active-shadow:0 3px 14px #132c4606;--input-bg:#ffffff;--tab-active-bg:#eaf0fb;--tab-active-border:#b7cef6;--dot-glow:#0d948844;--dot-warn-glow:#d9770644;--ok-border:#99e2d8;--online-border:#99e2d8;--warn-border:#fcd34d;--host-border:#7dd3fc;--openbot-text:#6d28d9;--openbot-border:#c4b5fd;--canvas-glow:#245fc20f;--canvas-dot:#52657b1c;--orbit-ring:#b6c5d8;--host-shell-bg:#dfe9f6;--host-shell-opacity:.58;--node-shell-bg:#ffffff;--node-shell-stroke:#94a3b8;--node-offline-bg:#f5f7fb;--node-offline-stroke:#94a3b8;--node-sub:#52657b;--node-shadow:drop-shadow(0 3px 10px rgba(19,44,70,.10));--live-dot:#059669;--live-pill-bg:#d1fae5;--live-pill-stroke:#10b98188;--live-pill-text:#047857;--dead-dot:#94a3b8;--dead-pill-bg:#ffe4e6;--dead-pill-stroke:#f43f5e66;--dead-pill-text:#be123c;--work-bg:#eaf0fb;--work-stroke:#245fc288;--work-text:#245fc2;--wait-bg:#fef3c7;--wait-stroke:#d9770688;--wait-text:#b45309;--status-offline-stroke:#94a3b8;--hub-shell-bg:#ffffff;--hub-shell-stroke:#0d9488;--hub-inner-stroke:#99e2d8;--hub-shadow:drop-shadow(0 6px 18px rgba(19,44,70,.12));--signal-glow:#0d948888;--svg-halo:#fbfcfe;--anchor-stroke:#ffffff;--packet-dot:#0d9488;--bubble-bg:#ffffff;--bubble-text:#132c46;--queue-pill-bg:#fef3c7;--queue-pill-stroke:#f59e0b;--queue-pill-text:#b45309;--live-flows-bg:#ffffffee;--live-flows-border:#dfe5ee;--live-flow-label:#132c46;--flow-route-label:#132c46;--flow-item-bg:#f5f7fb;--flow-item-accent:#245fc2;--send-hint-bg:#f5f7fb;--install-opt-bg:#f0fdfa;--install-opt-border:#99e2d8;--install-rec-ring:#0d948822;--notice-bg:#fffbeb;--notice-text:#92400e;--error-bg:#fff1f2;--error-text:#be123c;--success-bg:#ecfdf5;--success-text:#065f46;--dialog-bg:#ffffff;--dialog-border:#dfe5ee;--dialog-shadow:0 20px 60px rgba(19,44,70,.16);--dialog-backdrop:#132c465c;--img-outline:oklch(0 0 0 / .1);--kt-shadow:0 18px 48px rgba(15,23,42,.22),0 2px 8px rgba(15,23,42,.08);--kt-border:rgba(15,23,42,.12);--kt-bg:#b2c7d9;--kt-head-bg:#a9bfd2;--kt-head-border:rgba(25,35,50,.1);--kt-head-text:#191919;--kt-head-sub:#3c4f61;--kt-head-btn-bg:rgba(255,255,255,.35);--kt-head-btn-hover:rgba(255,255,255,.62);--kt-foot-bg:#ffffff;--kt-foot-border:#dfe5ee;--kt-date-bg:rgba(0,0,0,.16);--kt-date-text:#ffffff;--kt-left-bg:#ffffff;--kt-left-text:#191919;--kt-left-shadow:0 1px 1.5px rgba(15,23,42,.1);--kt-right-bg:#fee500;--kt-right-text:#191919;--kt-right-shadow:0 1px 1.5px rgba(15,23,42,.12);--kt-sender-text:#263544;--kt-time-text:#44576a;--kt-unread:#ffeb33;--kt-unread-shadow:0 .5px 2px rgba(15,25,40,.6);--kt-left-attach-bg:#f5f7fb;--kt-left-attach-border:#dfe5ee;--kt-left-attach-text:#245fc2;--kt-right-attach-bg:rgba(0,0,0,.07);--kt-right-attach-border:rgba(0,0,0,.16);--kt-right-attach-text:#191919;--kt-goal-bg:#eef2ff;--ktm-tab-border:#95a9bc;--ktm-tab-hover-bg:rgba(255,255,255,.32);--ktm-tab-text:#192332;--ktm-tab-active-text:#0f172a;--ktm-tab-accent-teal:#064e3b;--ktm-tab-accent-amber:#78350f;--ktm-tab-accent-green:#064e3b;--ktm-tab-accent-rose:#881337;--ktm-compose-box-bg:#ffffff;--ktm-compose-box-border:#dfe5ee;--ktm-compose-ico:#334d68;--ktm-tools-bg:#ffffff;--ktm-tools-border:#dfe5ee;--ktm-tools-shadow:0 8px 36px #132c460a,0 12px 28px rgba(19,44,70,.09);--ktm-tools-muted:#52657b;--ktm-switch-off-bg:#788597;--ktm-switch-off-border:#64748b;--ktm-switch-off-thumb:#ffffff;--ktm-switch-on-bg:#0f766e;--ktm-switch-on-thumb:#ffffff;--kub-pop-bg:#ffffff;--kub-pop-border:#dfe5ee;--kub-pop-shadow:0 8px 36px #132c460a,0 12px 28px rgba(19,44,70,.09);--kub-pop-item-bg:#f5f7fb;--kub-pop-item-hover:#eaf0fb;--kub-tab-strip-bg:#f5f7fb;--kub-tab-active-bg:#ffffff;--kub-tab-active-border:#245fc2;--kub-tab-active-fg:#132c46;--kub-tab-fg:#334d68;--kub-ico-fg:#334d68;--shadow-surface-ring: 0px 0px 0px 1px oklch(0 0 0 / 0.06), 0px 1px 2px -1px oklch(0 0 0 / 0.06), 0px 2px 4px 0px oklch(0 0 0 / 0.04);--shadow-surface-hover: 0px 0px 0px 1px oklch(0 0 0 / 0.08), 0px 1px 2px -1px oklch(0 0 0 / 0.08), 0px 2px 4px 0px oklch(0 0 0 / 0.06);--image-outline: oklch(0 0 0 / 0.1)}
 ::view-transition-group(root){animation:none;width:100%;height:100%}
 ::view-transition-old(root),::view-transition-new(root){animation:none;mix-blend-mode:normal;width:100%;height:100%;object-fit:cover}
 .theme-switching,.theme-switching *{transition:none!important}
@@ -797,7 +797,7 @@ dialog.pwa-file-dialog[open]{display:flex}
 }
 .mob-only{display:none!important}.top-actions .mob-primary{display:inline-flex;align-items:center;gap:5px}.btn-ico{display:inline-flex;align-items:center;justify-content:center;line-height:1}.mob-tip{position:fixed;z-index:9999;pointer-events:none;padding:6px 11px;border-radius:999px;background:var(--chrome-bg);color:var(--text);border:1px solid var(--cyan);box-shadow:0 8px 24px rgba(0,0,0,.45);font-size:12px;font-weight:600;white-space:nowrap;transform:translateX(-50%);transition:opacity .15s}.mob-sheet{width:min(440px,100%);max-width:100%;margin:auto auto 0 auto;border-radius:18px 18px 0 0;padding:14px 16px calc(16px + env(safe-area-inset-bottom,0px));max-height:82dvh;overflow-y:auto}.mob-sheet-handle{width:38px;height:4px;border-radius:999px;background:var(--border);margin:0 auto 12px}.mob-sheet-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px}.mob-sheet-head h2{margin:0;font-size:15px}.mob-sheet-grid{display:grid;grid-template-columns:1fr;gap:6px}.mob-sheet-item{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:11px 12px;border-radius:10px;background:var(--panel-card-head);border:1px solid var(--border);color:var(--text);text-align:left;font-size:13px;font-weight:600}.mob-sheet-item:hover{border-color:var(--cyan)}.mob-sheet-left{display:flex;align-items:center;gap:10px;min-width:0}.mob-sheet-ico{width:24px;text-align:center;font-size:16px;flex-shrink:0}.mob-sheet-meta{font-size:11px;font-weight:500;color:var(--muted);white-space:nowrap}
 .board-launch{display:inline-flex;align-items:center;gap:6px}
-.board-launch[aria-pressed=true]{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}
+.board-launch[aria-pressed=true],.schedule-launch[aria-pressed=true]{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}
 body.board-mode #workspace,body.board-mode #instrumentsBar,body.board-mode #viewFilters,body.board-mode #toggleInstruments,body.board-mode #toggleInspector{display:none!important}
 body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-mode #viewFilters,body.schedule-mode #toggleInstruments,body.schedule-mode #boardSpace{display:none!important}
 .board-space{min-height:0;display:flex;flex-direction:column;overflow:hidden;background:radial-gradient(ellipse at 50% 0%,var(--canvas-glow),transparent 62%),var(--bg)}
@@ -1493,9 +1493,22 @@ body.schedule-mode #workspace,body.schedule-mode #instrumentsBar,body.schedule-m
 .task-inspector-body{flex:1;min-height:0;overflow-y:auto;overscroll-behavior:contain;padding:14px 16px 20px;display:flex;flex-direction:column;gap:14px}
 .task-inspector-jump{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;padding:8px 12px;font-size:12px;font-weight:700;border-radius:9px;border:1px solid var(--primary-border);background:var(--primary-bg);color:var(--primary-text)}
 :root[data-theme="light"] .task-inspector-jump{background:#0f766e;border-color:#0f766e;color:#ffffff}
-.task-inspector-assignees{display:flex;flex-wrap:wrap;gap:6px;padding:8px;border:1px solid var(--border);border-radius:8px;background:var(--input-bg);max-height:132px;overflow-y:auto}
-.task-inspector-assignee-opt{display:inline-flex;align-items:center;gap:5px;padding:4px 9px;border-radius:999px;border:1px solid var(--border);background:var(--panel-card-bg);font-size:11.5px;color:var(--text);cursor:pointer}
-.task-inspector-assignee-opt input{width:auto;margin:0;accent-color:var(--teal)}
+.task-inspector-assignees{display:flex;flex-wrap:wrap;gap:6px;min-width:0}
+.ti-assignee-pill{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--pills-bg);color:var(--soft);font-size:11.5px;font-weight:600;line-height:1.2;cursor:pointer;white-space:nowrap;transition:border-color 120ms ease-out,background-color 120ms ease-out,color 120ms ease-out}
+.ti-assignee-pill[aria-pressed="true"]{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}
+:root[data-theme="light"] .ti-assignee-pill[aria-pressed="true"]{background:#0f766e;border-color:#0f766e;color:#ffffff}
+.ti-fields-group{flex-wrap:wrap}
+.ti-fields-group .ti-seg-field{flex:1 1 100%}
+.ti-seg-field{display:grid;gap:5px;min-width:0}
+.ti-seg{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.ti-seg-btn{display:inline-flex;align-items:center;justify-content:center;padding:4px 10px;border-radius:999px;border:1px solid var(--border);background:var(--pills-bg);color:var(--soft);font-size:11.5px;font-weight:600;line-height:1.2;cursor:pointer;white-space:nowrap;transition:border-color 120ms ease-out,background-color 120ms ease-out,color 120ms ease-out}
+.ti-seg-btn[aria-pressed="true"]{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}
+:root[data-theme="light"] .ti-seg-btn[aria-pressed="true"]{background:#0f766e;border-color:#0f766e;color:#ffffff}
+.ti-seg-btn:focus-visible,.ti-assignee-pill:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+@media(hover:hover){
+ .ti-seg-btn:hover,.ti-assignee-pill:hover{border-color:color-mix(in srgb,var(--teal) 45%,var(--border));color:var(--teal)}
+ :root[data-theme="light"] .ti-seg-btn:hover,:root[data-theme="light"] .ti-assignee-pill:hover{color:#0f766e}
+}
 .task-inspector-section{border-top:1px solid var(--border-subtle);padding-top:12px;display:grid;gap:8px}
 .task-inspector-section h3{margin:0;font-size:12px;font-weight:700;color:var(--soft)}
 :root[data-theme="light"] .task-inspector-section h3{color:#475569}
@@ -1765,7 +1778,7 @@ dialog.global-search-dialog[open]{display:flex;flex-direction:column}
 :root[data-theme="light"] .board-group-lbl{color:#475569}
 .board-group-switch{display:inline-flex;align-items:center;gap:3px;padding:3px;border-radius:9px;border:1px solid var(--border);background:var(--pills-bg)}
 .board-group-switch button{padding:4px 10px;border-radius:7px;font-size:11.5px;font-weight:600;border:1px solid transparent;background:#141e2d;color:#cbd5e1;transition:background-color 140ms ease-out,color 140ms ease-out,border-color 140ms ease-out}
-.board-group-switch button[aria-pressed="true"]{background:#122737;color:#bae6fd;border-color:#38bdf8}
+.board-group-switch button[aria-pressed="true"]{background:var(--primary-bg);border-color:var(--primary-border);color:var(--primary-text)}
 :root[data-theme="light"] .board-group-switch button{background:#f1f5f9;color:#334155;border-color:transparent}
 :root[data-theme="light"] .board-group-switch button[aria-pressed="true"]{background:#0f766e;color:#ffffff;border-color:#0f766e}
 .board-group-switch[hidden],.board-group-lbl[hidden]{display:none!important}
@@ -2190,6 +2203,36 @@ dialog.code-artifact-dialog[open]{display:flex;flex-direction:column}
  :root[data-theme="light"] .cmd-hl{background:#fef08a;color:#1e293b}
  .cmd-recent-badge{font-size:10px;font-weight:700;padding:1px 6px;border-radius:999px;background:#182233;color:#cbd5e1}
  :root[data-theme="light"] .cmd-recent-badge{background:#e2e8f0;color:#334155}
+/* --- Mobile (<= 760px) compact board chrome: cards above the fold on 390x700 --- */
+@media(max-width:760px){
+ .board-head{padding:7px 10px;gap:5px}
+ .board-head-left{gap:7px}
+ .board-head-left h1{font-size:14px}
+ .board-summary{display:none}
+ .board-head-right{gap:5px}
+ .board-auto-toggle{display:none}
+ .board-search{width:auto;order:0;flex:1 1 130px;min-width:0;padding:5px 8px;font-size:11.5px}
+ .bmf-btn,.board-export-btn,#boardNewBtn{padding:5px 8px;font-size:11.5px}
+ #boardNewBtn{padding:5px 10px}
+ #boardViewSwitcher button{padding:4px 7px;font-size:11px}
+ #boardViewSwitcher .kub-ico-slot{display:none}
+ #boardBackBtn{padding:5px 8px;font-size:11.5px}
+ .board-filters{padding:5px 8px;gap:5px}
+ .board-chip{padding:3px 8px;font-size:10.5px}
+ .board-group-bar{padding:4px 8px;gap:6px}
+ .board-group-lbl{display:none}
+ .board-group-wrap{gap:5px}
+ .board-group-switch button{padding:4px 8px;font-size:11px}
+ .board-density-btn{padding:4px 8px;font-size:11px}
+ .board-quick-add{padding:6px 10px;gap:5px}
+ .board-quick-add-input{padding:6px 9px;font-size:12px}
+ .board-quick-add .primary{padding:6px 10px;font-size:11.5px}
+ .board-quick-prio{padding:4px 8px;font-size:11px}
+ .board-analytics-strip{margin:6px 8px 0;padding:6px 8px;gap:6px}
+ .ba-head{flex-wrap:nowrap;gap:8px;min-width:0}
+ .ba-toggle{padding:4px 8px;font-size:11px;border-radius:999px;flex-shrink:0}
+ .ba-head-meta{flex:1;min-width:0;text-align:right;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+}
  /* --- Post-v0.8.0 UX: Hippo AI 3-Part Onboarding (#getStartedDialog) & CLI Daemon Manager (#hostCliManagerDialog) --- */
  .get-started-btn{background:#0b3324;color:#86efac;border-color:#15803d;font-weight:600}
  :root[data-theme="light"] .get-started-btn{background:#dcfce7;color:#14532d;border-color:#86efac}
@@ -3063,7 +3106,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-ledger-head,.sched-ledger-title-row,.sched-ledger-tools,.sched-ledger-actions{display:flex;align-items:center;gap:7px;min-width:0}
 .sched-ledger-head{justify-content:space-between;flex-wrap:wrap}.sched-ledger-title-row h2{margin:0;font-size:13px;font-weight:750}.sched-ledger-count,.sched-ledger-ceo-badge{font-size:10px;font-weight:750;font-variant-numeric:tabular-nums;border:1px solid var(--border);border-radius:999px;padding:2px 7px}.sched-ledger-ceo-badge{color:var(--sched-status-hold-ink)}
 .sched-ledger-tools{flex:1 1 auto;justify-content:flex-end;flex-wrap:wrap}.sched-ledger-filters{display:flex;flex-wrap:wrap;gap:4px;min-width:0}.sched-ledger-filters button,.sched-ledger-actions button,.sched-ledger-card button,.sched-ledger-form button{border:1px solid var(--border);border-radius:999px;background:var(--bg);color:var(--text);font:inherit;font-size:10px;padding:4px 8px;cursor:pointer}.sched-ledger-filters button,.sched-ledger-actions button{min-height:24px}.sched-ledger-filters button[aria-pressed="true"]{border-color:var(--sched-accent);color:var(--sched-accent);font-weight:750}.sched-ledger-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,250px),1fr));gap:6px;margin-top:6px;max-height:180px;overflow-y:auto;min-width:0}.sched-ledger-card{min-width:0;padding:7px 9px;border:1px solid var(--border);border-radius:9px;background:var(--bg);font-size:11px;overflow-wrap:anywhere}.sched-ledger-card-top,.sched-ledger-card-meta{display:flex;align-items:center;flex-wrap:wrap;gap:5px;color:var(--muted);font-size:10px}.sched-ledger-card h3{margin:3px 0;font-size:12px;overflow-wrap:anywhere}.sched-ledger-card p{margin:2px 0;line-height:1.35;overflow-wrap:anywhere}.sched-ledger-card .summary{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}.sched-ledger-card time{font-variant-numeric:tabular-nums}.sched-ledger-form{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;margin-top:6px;padding:8px;border:1px solid var(--border);border-radius:9px}.sched-ledger-form label{display:flex;flex-direction:column;gap:3px;min-width:0;font-size:10px;color:var(--muted)}.sched-ledger-form input,.sched-ledger-form select,.sched-ledger-form textarea{box-sizing:border-box;max-width:100%;width:100%;min-width:0;padding:5px;border:1px solid var(--border);border-radius:6px;background:var(--bg);color:var(--text);font:inherit}.sched-ledger-form .wide{grid-column:span 2}.sched-ledger-form textarea{min-height:48px;resize:vertical}.sched-ledger-form .sched-ledger-check{flex-direction:row;align-items:center}.sched-ledger-form .sched-ledger-error{grid-column:1/-1;margin:0;color:var(--sched-status-hold-ink)}
-@media(max-width:760px){.sched-ledger-strip{padding:5px 8px}.sched-ledger-list{max-height:132px}.sched-ledger-form{grid-template-columns:repeat(2,minmax(0,1fr))}.sched-ledger-form .wide{grid-column:1/-1}.sched-ledger-tools{justify-content:flex-start}.schedule-body{min-height:180px}}
+@media(max-width:760px){.sched-ledger-strip{padding:4px 8px}.sched-ledger-title-row{flex:1 1 auto;min-width:0}.sched-ledger-title-row h2{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.sched-ledger-strip.is-collapsed .sched-ledger-filters{display:none}.sched-ledger-list{max-height:132px}.sched-ledger-form{grid-template-columns:repeat(2,minmax(0,1fr))}.sched-ledger-form .wide{grid-column:1/-1}.sched-ledger-tools{justify-content:flex-start}.schedule-body{min-height:180px}}
 .schedule-body{position:relative;flex:1;min-height:180px;display:flex;overflow:hidden;background:var(--sched-surface)}
 .sched-timeline-scroll{position:relative;flex:1;min-height:0;overflow:auto;overscroll-behavior:contain;touch-action:pan-x pan-y;cursor:grab}
 .sched-timeline-scroll.is-panning{cursor:grabbing;user-select:none;-webkit-user-select:none}
@@ -3244,6 +3287,8 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-unscheduled-head{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap;margin-bottom:7px}
 .sched-unscheduled-head h2{margin:0;font-size:13px;font-weight:800;color:var(--sched-text)}
 .sched-unscheduled-head p{margin:0;font-size:11.5px;color:var(--sched-muted)}
+.sched-unscheduled-toggle{display:none}
+.sched-unscheduled-toggle:focus-visible{outline:2px solid var(--sched-focus);outline-offset:2px}
 .sched-unscheduled-list{display:flex;gap:6px;overflow-x:auto;padding-bottom:2px;scrollbar-width:thin}
 .sched-unscheduled-empty{font-size:12px;color:var(--sched-muted);padding:4px 0}
 .sched-task-pill{flex:0 0 auto;display:inline-flex;align-items:center;gap:6px;max-width:270px;padding:6px 9px;border:1px solid var(--sched-card-stroke);border-radius:999px;background:var(--sched-card-bg);color:var(--sched-text);font:inherit;font-size:12px;text-align:left;cursor:grab}
@@ -3259,9 +3304,12 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 .sched-card.is-gesture-preview{pointer-events:none;opacity:.88;transition:none;z-index:8!important}
 .sched-card-op-overlay{position:absolute;z-index:20;display:flex;align-items:center;gap:6px;padding:4px 8px;border-radius:999px;background:rgba(15,23,42,.86);color:#fff;font-size:11px;pointer-events:none;white-space:nowrap}
 @media(max-width:760px){
- .sched-unscheduled-tray{margin:0 8px 6px;padding:7px}
- .sched-unscheduled-head{display:block}
- .sched-unscheduled-head p{margin-top:2px}
+ .sched-unscheduled-tray{margin:0 8px 4px;padding:4px 6px}
+ .sched-unscheduled-head{display:flex;align-items:center;gap:6px;flex-wrap:nowrap;margin-bottom:0}
+ .sched-unscheduled-head h2{display:none}
+ .sched-unscheduled-head p{display:none}
+ .sched-unscheduled-toggle{display:flex;flex:1 1 auto;align-items:center;justify-content:space-between;gap:6px;min-height:34px;padding:5px 10px;border:1px solid var(--sched-grid-line);border-radius:9px;background:var(--sched-surface-soft);color:var(--sched-text);font:inherit;font-size:12px;font-weight:650;cursor:pointer}
+ .sched-unscheduled-toggle[aria-expanded="true"]{border-color:var(--sched-accent);color:var(--sched-accent)}
  .board-schedule-drop-strip{margin:6px 8px 0;align-items:flex-start;flex-direction:column}
  .board-schedule-drop-strip select{width:100%;max-width:none}
 }
@@ -3299,23 +3347,33 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
 @media (max-width: 760px){
  .schedule-space{--sched-bot-col:124px}
  .schedule-head{padding:8px 10px;gap:6px}
- .schedule-topline{align-items:center;justify-content:space-between;gap:6px}
+ .schedule-topline{align-items:center;justify-content:space-between;gap:4px}
  .schedule-title-copy{order:1;min-width:0}
  .schedule-title-copy h1{font-size:15px}
  .schedule-title-copy p{display:none}
- .schedule-actions{order:2;width:auto;gap:5px;justify-content:flex-end}
+ .schedule-actions{order:5;width:auto;gap:4px;justify-content:flex-end;flex:0 0 auto}
  #schedMobileFilterBtn{display:inline-flex;align-items:center;gap:5px}
  .schedule-space:not(.mobile-filters-open) #schedAskHubbotBtn{display:none}
- .schedule-date-nav{order:3;width:100%;gap:5px}
- .schedule-view-toggle{order:4;width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px}
- .sched-range-label{flex:1;min-width:0;display:flex;align-items:center;justify-content:center}
+ .schedule-date-nav{order:3;width:100%;gap:4px;flex-wrap:nowrap}
+ .schedule-view-toggle{order:4;width:auto;flex:1 1 auto;min-width:0;display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px}
+ .sched-range-label{flex:1;min-width:0;display:flex;align-items:center;justify-content:center;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
  .sched-nav-btn,.sched-view-btn,.sched-action-btn,.sched-primary-btn,.sched-range-label{min-height:36px;padding:5px 8px;font-size:12px}
  .sched-empty-btn,.sched-status-btn,.sched-mini-btn,.sched-dialog-btn{min-height:44px;padding:10px 12px;font-size:13px}
  .sched-insp-close{width:44px;height:44px}
- .schedule-filter-row{align-items:stretch;gap:6px;padding-top:0}
+ .schedule-filter-row{align-items:stretch;gap:4px;padding-top:0}
  .sched-status-filters{width:100%;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;-webkit-overflow-scrolling:touch;padding-bottom:2px}
  .sched-status-filters::-webkit-scrollbar{display:none}
  .sched-filter-chip{flex:0 0 auto;white-space:nowrap;min-height:32px;padding:5px 10px;font-size:12px}
+ /* v2 compact layer (higher-specificity overrides): the v1 diet strings above stay pinned by tests, this layer tightens further for the 360px schedule-head height contract */
+ .schedule-space .schedule-head{padding:5px 8px;gap:4px}
+ .schedule-space .schedule-head-left{gap:4px}
+ .schedule-space .schedule-title-copy h1{font-size:14px}
+ .schedule-space .sched-back-btn{padding:4px 7px;font-size:11.5px}
+ #schedBoardViewSwitcher .kub-ico-slot{display:none}
+ #scheduleSpace #schedBoardViewSwitcher button{min-height:28px;padding:4px 7px;font-size:11px}
+ #schedCopyLinkBtn{display:none}
+ .schedule-space .sched-nav-btn,.schedule-space .sched-view-btn,.schedule-space .sched-action-btn,.schedule-space .sched-primary-btn,.schedule-space .sched-range-label{min-height:30px;padding:4px 8px;font-size:11.5px}
+ .schedule-space .sched-filter-chip{min-height:28px;padding:4px 9px;font-size:11.5px}
  .sched-active-toggle{flex:0 0 auto;white-space:nowrap;min-height:36px;padding:5px 10px;font-size:12px}
  .schedule-filter-tools{width:100%;gap:6px}
  .schedule-space:not(.mobile-filters-open) .schedule-filter-tools{display:none}
@@ -3823,6 +3881,14 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
  .schedule-view-toggle{grid-template-columns:repeat(2,minmax(0,1fr))}
 }
 .kt-act-btn.kt-pin-done{color:var(--success-text);border-color:color-mix(in srgb, var(--teal) 45%, var(--border));background:var(--success-bg);font-weight:600}
+
+/* --- Stalled task rows: scheduled-time pill (tasks + schedules unified) --- */
+/* Each 멈춘 업무 row in the hubbot popover carries its linked schedule time:
+   a compact tabular-nums pill, teal while the time is still ahead, amber once
+   the scheduled time has already passed. Text tokens stay AA (>= 4.5:1)
+   in both dark and light themes. */
+.hubbot-stalled-row .hubbot-stalled-time{display:inline-flex;align-items:center;flex:0 0 auto;margin-left:auto;padding:1px 8px;border:1px solid color-mix(in srgb,var(--teal) 40%,var(--border));border-radius:999px;background:color-mix(in srgb,var(--teal) 12%,transparent);color:var(--ktm-tab-accent-teal);font:700 10px/1.5 ui-monospace,SFMono-Regular,monospace;font-variant-numeric:tabular-nums;white-space:nowrap}
+.hubbot-stalled-row .hubbot-stalled-time.is-overdue{border-color:color-mix(in srgb,var(--amber) 45%,var(--border));background:color-mix(in srgb,var(--amber) 12%,transparent);color:var(--ktm-tab-accent-amber)}
 </style>
 </head>
 <body>
@@ -4167,9 +4233,26 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
     <input type="hidden" id="taskInspectorId" value="">
     <label><span id="taskInspectorTitleLbl">제목</span><input type="text" id="taskInspectorTitle" maxlength="140" required></label>
     <label><span id="taskInspectorDescLbl">상세 내용</span><textarea id="taskInspectorDesc" rows="3" maxlength="4000"></textarea></label>
-    <div class="group">
-     <label><span id="taskInspectorStatusLbl">상태</span><select id="taskInspectorStatus"><option value="queued">대기</option><option value="in_progress">진행 중</option><option value="review">확인 필요</option><option value="done">완료</option></select></label>
-     <label><span id="taskInspectorPrioLbl">우선순위</span><select id="taskInspectorPriority"><option value="normal">보통</option><option value="high">높음</option><option value="low">낮음</option></select></label>
+    <div class="group ti-fields-group">
+     <div class="ti-seg-field">
+      <span id="taskInspectorStatusLbl" class="field-label">상태</span>
+      <div id="taskInspectorStatusPills" class="ti-seg" role="group" aria-labelledby="taskInspectorStatusLbl">
+       <button type="button" class="ti-seg-btn" data-value="queued" aria-pressed="false">대기</button>
+       <button type="button" class="ti-seg-btn" data-value="in_progress" aria-pressed="false">진행 중</button>
+       <button type="button" class="ti-seg-btn" data-value="review" aria-pressed="false">확인 필요</button>
+       <button type="button" class="ti-seg-btn" data-value="done" aria-pressed="false">완료</button>
+      </div>
+      <input type="hidden" id="taskInspectorStatus" value="queued">
+     </div>
+     <div class="ti-seg-field">
+      <span id="taskInspectorPrioLbl" class="field-label">우선순위</span>
+      <div id="taskInspectorPriorityPills" class="ti-seg" role="group" aria-labelledby="taskInspectorPrioLbl">
+       <button type="button" class="ti-seg-btn" data-value="low" aria-pressed="false">낮음</button>
+       <button type="button" class="ti-seg-btn" data-value="normal" aria-pressed="false">보통</button>
+       <button type="button" class="ti-seg-btn" data-value="high" aria-pressed="false">높음</button>
+      </div>
+      <input type="hidden" id="taskInspectorPriority" value="normal">
+     </div>
     </div>
     <div>
      <div class="field-label" style="margin-bottom:5px"><span id="taskInspectorAssigneesLbl">담당 봇</span></div>
@@ -4260,6 +4343,7 @@ body.schedule-mode .schedule-space:not(.hidden){display:flex}
    <div class="sched-unscheduled-head">
     <h2 id="schedUnscheduledTitle">미배정 업무 타임블록</h2>
     <p id="schedUnscheduledHint">업무를 끌어다 놓거나 선택한 뒤 시간 칸을 눌러 일정을 만드세요.</p>
+    <button type="button" id="schedUnscheduledToggleBtn" class="sched-unscheduled-toggle" aria-expanded="true" aria-controls="schedUnscheduledList"><span id="schedUnscheduledToggleLbl">미배정 업무</span> <span id="schedUnscheduledToggleChev" aria-hidden="true">▾</span></button>
    </div>
    <div id="schedUnscheduledList" class="sched-unscheduled-list" role="list" aria-label="일정 없는 업무 목록"></div>
   </div>
@@ -7905,6 +7989,11 @@ function resolveBoardAnalyticsOpen(storedVal, taskCount) {
  if (storedVal === '1' || storedVal === 'true' || storedVal === true) return true;
  if (storedVal === '0' || storedVal === 'false' || storedVal === false) return false;
  return Number(taskCount || 0) > 0;
+}
+function resolveBoardAnalyticsOpenMobile(storedVal) {
+ // Mobile keeps its own explicit preference; default (unset) is collapsed,
+ // regardless of the desktop peers_bridge.boardAnalyticsOpen value.
+ return storedVal === '1' || storedVal === 'true' || storedVal === true;
 }
 function formatTasksAsMarkdown(tasks, opts = {}) {
  const list = Array.isArray(tasks) ? tasks : [];
@@ -28463,6 +28552,7 @@ let lastDragEndAt = 0;
 let inspectorTaskId = null;
 let ceoInboxPinnedTask = null;
 let inspectorReturnFocus = null;
+let inspectorEditDraft = null; // unsaved pill edits {task,status,priority,assignees,statusDirty,prioDirty,assigneesDirty}
 const expandedTaskLogs = new Set();
 let openFollowupTaskId = null;
 let boardRenderDeferred = false;
@@ -28754,9 +28844,7 @@ function renderBoardSavedViewsBar() {
   const form = el('form', 'board-save-view-form');
   form.id = 'boardSaveViewForm';
   const inp = document.createElement('input');
-  inp.type = 'text';
-  inp.maxLength = 40;
-  inp.required = true;
+  inp.type = 'text'; inp.maxLength = 40; inp.required = true;
   inp.placeholder = t('뷰 이름…', 'View name…');
   inp.setAttribute('aria-label', t('저장할 뷰 이름', 'Saved view name'));
   inp.value = boardSaveViewDraftName;
@@ -28773,18 +28861,13 @@ function renderBoardSavedViewsBar() {
   const cancelBtn = el('button', '', t('취소', 'Cancel'));
   cancelBtn.type = 'button';
   cancelBtn.addEventListener('click', () => {
-   boardSaveViewOpen = false;
-   boardSaveViewDraftName = '';
-   boardSaveViewIncludeLayout = true;
+   boardSaveViewOpen = false; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
    renderBoardSavedViewsBar();
   });
   form.addEventListener('keydown', ev => {
    if (ev.key === 'Escape') {
-    ev.preventDefault();
-    ev.stopPropagation();
-    boardSaveViewOpen = false;
-    boardSaveViewDraftName = '';
-    boardSaveViewIncludeLayout = true;
+    ev.preventDefault(); ev.stopPropagation();
+    boardSaveViewOpen = false; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
     renderBoardSavedViewsBar();
    }
   });
@@ -28793,9 +28876,7 @@ function renderBoardSavedViewsBar() {
    const layout = includeCb.checked ? currentBoardLayoutSnapshot() : null;
    const saved = boardSavedViewsStore.save(inp.value, currentBoardFilterSnapshot(), layout);
    if (!saved) { inp.focus(); return; }
-   boardSaveViewOpen = false;
-   boardSaveViewDraftName = '';
-   boardSaveViewIncludeLayout = true;
+   boardSaveViewOpen = false; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
    renderBoardSavedViewsBar();
    showToast(t('뷰 "' + saved.name + '" 저장됨', 'Saved view "' + saved.name + '"'), 'success');
   });
@@ -28807,9 +28888,7 @@ function renderBoardSavedViewsBar() {
   addBtn.type = 'button';
   addBtn.id = 'boardSaveViewBtn';
   addBtn.addEventListener('click', () => {
-   boardSaveViewOpen = true;
-   boardSaveViewDraftName = '';
-   boardSaveViewIncludeLayout = true;
+   boardSaveViewOpen = true; boardSaveViewDraftName = ''; boardSaveViewIncludeLayout = true;
    renderBoardSavedViewsBar();
   });
   bar.append(addBtn);
@@ -28821,13 +28900,23 @@ function closeTaskInspector(restoreFocus = true) {
  inspectorTaskId = null;
  ceoInboxPinnedTask = null;
  inspectorReturnFocus = null;
- if (drawer) {
-  drawer.classList.remove('open');
-  drawer.hidden = true;
- }
+ inspectorEditDraft = null;
+ if (drawer) { drawer.classList.remove('open'); drawer.hidden = true; }
  if (restoreFocus && prevFocus && prevFocus.isConnected && typeof prevFocus.focus === 'function') {
   requestAnimationFrame(() => { try { prevFocus.focus(); } catch {} });
  }
+}
+function syncTaskInspectorSegPills() {
+ for (const id of ['taskInspectorStatus', 'taskInspectorPriority']) {
+  const wrap = $(id + 'Pills'), input = $(id);
+  if (wrap && input) for (const btn of wrap.querySelectorAll('button[data-value]')) btn.setAttribute('aria-pressed', String(btn.dataset.value === input.value));
+ }
+}
+function ensureInspectorDraft(serverAssignees) {
+ if (!inspectorEditDraft || Number(inspectorEditDraft.task) !== Number(inspectorTaskId)) {
+  inspectorEditDraft = { task: Number(inspectorTaskId), status: $('taskInspectorStatus') ? $('taskInspectorStatus').value : '', priority: $('taskInspectorPriority') ? $('taskInspectorPriority').value : '', assignees: new Set(Array.isArray(serverAssignees) ? serverAssignees : []), statusDirty: false, prioDirty: false, assigneesDirty: false };
+ }
+ return inspectorEditDraft;
 }
 function renderTaskInspectorIfOpen() {
  const drawer = $('taskInspectorDrawer');
@@ -28842,32 +28931,40 @@ function renderTaskInspectorIfOpen() {
  if ($('taskInspectorId')) $('taskInspectorId').value = String(tk.id);
  if ($('taskInspectorTitle') && document.activeElement !== $('taskInspectorTitle')) $('taskInspectorTitle').value = text(tk.title);
  if ($('taskInspectorDesc') && document.activeElement !== $('taskInspectorDesc')) $('taskInspectorDesc').value = text(tk.description);
- if ($('taskInspectorStatus') && document.activeElement !== $('taskInspectorStatus')) $('taskInspectorStatus').value = tk.status || 'queued';
- if ($('taskInspectorPriority') && document.activeElement !== $('taskInspectorPriority')) $('taskInspectorPriority').value = tk.priority || 'normal';
+ if (inspectorEditDraft && Number(inspectorEditDraft.task) !== Number(inspectorTaskId)) inspectorEditDraft = null;
+ const draft = inspectorEditDraft;
+ if (draft && !draft.assigneesDirty) draft.assignees = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
+ if ($('taskInspectorStatus')) $('taskInspectorStatus').value = (draft && draft.statusDirty) ? draft.status : (tk.status || 'queued');
+ if ($('taskInspectorPriority')) $('taskInspectorPriority').value = (draft && draft.prioDirty) ? draft.priority : (tk.priority || 'normal');
+ syncTaskInspectorSegPills();
 
  const jumpBtn = $('taskInspectorJumpSource');
- if (jumpBtn) {
-  const hasSource = Boolean(tk.source_message_id || tk.room_id);
-  jumpBtn.hidden = !hasSource;
- }
+ if (jumpBtn) jumpBtn.hidden = !Boolean(tk.source_message_id || tk.room_id);
 
  const assigneesBox = $('taskInspectorAssignees');
- if (assigneesBox) {
+ if (assigneesBox && !(document.activeElement && assigneesBox.contains(document.activeElement))) {
   assigneesBox.replaceChildren();
-  const currentSet = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
+  const currentSet = new Set((draft && draft.assigneesDirty) ? draft.assignees : (Array.isArray(tk.assignees) ? tk.assignees : []));
   const bots = botPeers();
   if (!bots.length) {
    assigneesBox.append(el('span', 'form-note', t('등록된 봇이 없습니다.', 'No bots registered.')));
   } else {
    for (const bot of bots) {
-    const lbl = el('label', 'task-inspector-assignee-opt');
-    const cb = document.createElement('input');
-    cb.type = 'checkbox';
-    cb.value = bot.id;
-    cb.checked = currentSet.has(bot.id);
+    const pill = el('button', 'ti-assignee-pill');
+    pill.type = 'button';
+    pill.dataset.botId = String(bot.id);
+    pill.setAttribute('aria-pressed', String(currentSet.has(bot.id)));
     const mutedTag = isMuted(bot) ? t(' (일시정지)', ' (paused)') : '';
-    lbl.append(cb, document.createTextNode(peerLabel(bot) + mutedTag));
-    assigneesBox.append(lbl);
+    pill.textContent = peerLabel(bot) + mutedTag;
+    pill.addEventListener('click', () => {
+     const on = pill.getAttribute('aria-pressed') === 'true';
+     pill.setAttribute('aria-pressed', String(!on));
+     const draft = ensureInspectorDraft(tk.assignees);
+     if (!draft.assigneesDirty) draft.assignees = new Set(Array.isArray(tk.assignees) ? tk.assignees : []);
+     if (!on) draft.assignees.add(bot.id); else draft.assignees.delete(bot.id);
+     draft.assigneesDirty = true;
+    });
+    assigneesBox.append(pill);
    }
   }
  }
@@ -28887,7 +28984,6 @@ function renderTaskInspectorIfOpen() {
     : t('모든 담당 봇이 일시정지 상태입니다. 일시정지를 해제한 뒤 후속 지시를 보내 주세요.', 'All assigned bots are paused (muted). Resume a bot before sending a follow-up.');
   }
  }
-
  const updatesBox = $('taskInspectorUpdates');
  if (updatesBox) {
   updatesBox.replaceChildren();
@@ -28915,6 +29011,7 @@ function openTaskInspector(taskId, triggerEl = null) {
  const drawer = $('taskInspectorDrawer');
  if (!tk || !drawer) return;
  inspectorTaskId = tid;
+ inspectorEditDraft = null;
  inspectorReturnFocus = triggerEl || document.activeElement;
  drawer.hidden = false;
  renderTaskInspectorIfOpen();
@@ -29870,28 +29967,33 @@ if ($('boardDensityBtn')) $('boardDensityBtn').addEventListener('click', () => s
 syncBoardDensityUi();
 if ($('boardColumns')) {
  for (const col of $('boardColumns').querySelectorAll('.board-col[data-status]')) {
-  col.addEventListener('dragover', ev => {
-   ev.preventDefault();
-   if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move';
-   col.classList.add('drop-active');
-  });
-  col.addEventListener('dragleave', ev => {
-   if (!ev.relatedTarget || !col.contains(ev.relatedTarget)) col.classList.remove('drop-active');
-  });
+  col.addEventListener('dragover', ev => { ev.preventDefault(); if (ev.dataTransfer) ev.dataTransfer.dropEffect = 'move'; col.classList.add('drop-active'); });
+  col.addEventListener('dragleave', ev => { if (!ev.relatedTarget || !col.contains(ev.relatedTarget)) col.classList.remove('drop-active'); });
   col.addEventListener('drop', ev => {
    ev.preventDefault();
    col.classList.remove('drop-active');
-   const rawId = (ev.dataTransfer && ev.dataTransfer.getData('text/plain')) || draggedTaskId;
-   const tid = Number(rawId);
-   const nextStatus = col.dataset.status;
+   const tid = Number((ev.dataTransfer && ev.dataTransfer.getData('text/plain')) || draggedTaskId);
    lastDragEndAt = Date.now();
-   if (Number.isInteger(tid) && tid > 0 && nextStatus) {
-    void moveTaskStatus(tid, nextStatus);
-   }
+   if (Number.isInteger(tid) && tid > 0 && col.dataset.status) void moveTaskStatus(tid, col.dataset.status);
   });
  }
 }
 if ($('taskInspectorClose')) $('taskInspectorClose').addEventListener('click', () => closeTaskInspector(true));
+for (const segWrap of [$('taskInspectorStatusPills'), $('taskInspectorPriorityPills')]) {
+ if (!segWrap) continue;
+ segWrap.addEventListener('click', ev => {
+  const btn = ev.target.closest('button[data-value]');
+  if (!btn) return;
+  const isStatus = segWrap.id === 'taskInspectorStatusPills';
+  const input = $(isStatus ? 'taskInspectorStatus' : 'taskInspectorPriority');
+  if (!input) return;
+  input.value = btn.dataset.value;
+  const draft = ensureInspectorDraft(boardTasks().find(x => Number(x.id) === Number(inspectorTaskId))?.assignees);
+  if (isStatus) { draft.status = input.value; draft.statusDirty = true; }
+  else { draft.priority = input.value; draft.prioDirty = true; }
+  syncTaskInspectorSegPills();
+ });
+}
 if ($('taskInspectorJumpSource')) {
  $('taskInspectorJumpSource').addEventListener('click', () => {
   const tk = boardTasks().find(x => Number(x.id) === Number(inspectorTaskId));
@@ -29910,7 +30012,7 @@ if ($('taskInspectorForm')) {
   const saveBtn = $('taskInspectorSaveBtn');
   if (saveBtn) saveBtn.disabled = true;
   try {
-   const assignees = [...$('taskInspectorAssignees').querySelectorAll('input[type="checkbox"]:checked')].map(cb => cb.value).filter(Boolean);
+   const assignees = [...$('taskInspectorAssignees').querySelectorAll('button[aria-pressed="true"]')].map(pill => pill.dataset.botId).filter(Boolean);
    const payload = {
     title: $('taskInspectorTitle').value.trim(),
     description: $('taskInspectorDesc').value.trim(),
@@ -29920,6 +30022,7 @@ if ($('taskInspectorForm')) {
    };
    if (!payload.title) { $('taskInspectorTitle').focus(); return; }
    await api('/api/tasks/' + tid, { method: 'PATCH', body: JSON.stringify(payload) });
+   inspectorEditDraft = null;
    showToast(t('업무 #' + tid + ' 저장됨', 'Task #' + tid + ' saved'), 'success');
    await refresh();
    renderTaskInspectorIfOpen();
@@ -29935,10 +30038,7 @@ if ($('taskInspectorDeleteBtn')) {
   const tid = Number($('taskInspectorId').value);
   const tk = boardTasks().find(x => Number(x.id) === tid) || (ceoInboxPinnedTask && Number(ceoInboxPinnedTask.id) === tid ? ceoInboxPinnedTask : null);
   if (!tk) return;
-  const confirmed = window.confirm(t(
-   '업무 #' + tid + ' "' + text(tk.title) + '"을(를) 삭제할까요?',
-   'Delete task #' + tid + ' "' + text(tk.title) + '"?'
-  ));
+  const confirmed = window.confirm(t('업무 #' + tid + ' "' + text(tk.title) + '"을(를) 삭제할까요?', 'Delete task #' + tid + ' "' + text(tk.title) + '"?'));
   if (!confirmed) return;
   const delBtn = $('taskInspectorDeleteBtn');
   if (delBtn) delBtn.disabled = true;
@@ -33645,14 +33745,25 @@ if ($('globalSearchDialog')) {
 
 // W2: PMS Board Analytics & Workload Summary Strip
 const BOARD_ANALYTICS_STORAGE_KEY = 'peers_bridge.boardAnalyticsOpen';
+const BOARD_ANALYTICS_MOBILE_STORAGE_KEY = 'peers_bridge.boardAnalyticsOpenMobile';
 function readBoardAnalyticsPref() {
  try { return localStorage.getItem(BOARD_ANALYTICS_STORAGE_KEY); } catch { return null; }
+}
+function boardAnalyticsMobileViewport() {
+ return typeof window !== 'undefined' && window.innerWidth <= 760;
+}
+function readBoardAnalyticsMobilePref() {
+ try { return localStorage.getItem(BOARD_ANALYTICS_MOBILE_STORAGE_KEY); } catch { return null; }
+}
+function resolveBoardAnalyticsOpenNow(taskCount) {
+ return boardAnalyticsMobileViewport() ? resolveBoardAnalyticsOpenMobile(readBoardAnalyticsMobilePref()) : resolveBoardAnalyticsOpen(readBoardAnalyticsPref(), taskCount);
 }
 function renderBoardAnalyticsStrip(allTasks) {
  const strip = $('boardAnalyticsStrip');
  if (!strip) return;
  const stats = computeBoardAnalytics(allTasks, displayName);
- const isOpen = resolveBoardAnalyticsOpen(readBoardAnalyticsPref(), stats.total);
+ const mobileViewport = boardAnalyticsMobileViewport();
+ const isOpen = resolveBoardAnalyticsOpenNow(stats.total);
  const toggleBtn = $('boardAnalyticsToggle');
  const chev = $('boardAnalyticsChev');
  const body = $('boardAnalyticsBody');
@@ -33661,10 +33772,9 @@ function renderBoardAnalyticsStrip(allTasks) {
  if (chev) chev.textContent = isOpen ? '▴' : '▾';
  if (body) body.hidden = !isOpen;
  if (meta) {
-  meta.textContent = t(
-   '완료율 ' + stats.completionRate + '% · 전체 ' + stats.total + '건',
-   stats.completionRate + '% done · ' + stats.total + ' total'
-  );
+  meta.textContent = mobileViewport
+   ? t('완료율 ' + stats.completionRate + '% · 진행 ' + stats.in_progress, stats.completionRate + '% done · Active ' + stats.in_progress)
+   : t('완료율 ' + stats.completionRate + '% · 전체 ' + stats.total + '건', stats.completionRate + '% done · ' + stats.total + ' total');
  }
  if (!isOpen) return;
  const kpisEl = $('boardAnalyticsKpis');
@@ -33775,8 +33885,9 @@ function renderBoardAnalyticsStrip(allTasks) {
 if ($('boardAnalyticsToggle')) {
  $('boardAnalyticsToggle').addEventListener('click', () => {
   const allTasks = boardTasks();
-  const curOpen = resolveBoardAnalyticsOpen(readBoardAnalyticsPref(), allTasks.length);
-  try { localStorage.setItem(BOARD_ANALYTICS_STORAGE_KEY, curOpen ? '0' : '1'); } catch {}
+  const mobileViewport = boardAnalyticsMobileViewport();
+  const curOpen = resolveBoardAnalyticsOpenNow(allTasks.length);
+  try { localStorage.setItem(mobileViewport ? BOARD_ANALYTICS_MOBILE_STORAGE_KEY : BOARD_ANALYTICS_STORAGE_KEY, curOpen ? '0' : '1'); } catch {}
   renderBoardAnalyticsStrip(allTasks);
  });
 }
@@ -34469,6 +34580,7 @@ if ($('ktmSplitSwitchRoomBtn')) {
 }
 window.addEventListener('resize', () => {
  if ($('messengerDialog') && $('messengerDialog').open) renderSplitPaneIfOpen();
+ renderBoardAnalyticsStrip(boardTasks());
 });
 
 // #38: In-Room Media, Files & Links Gallery Drawer inside #messengerDialog
@@ -38359,6 +38471,9 @@ function normalizeHubBotBriefing(raw) {
    room_id: text(obj.room_id || obj.source_room_id).trim(),
    assignee_names: assigneeNames,
    idle_minutes: hubBotCount(obj.idle_minutes != null ? obj.idle_minutes : obj.stalled_minutes),
+   scheduled_at: text(obj.scheduled_at).trim(),
+   next_schedule: hubBotPlainObject(obj.next_schedule) ? { scheduled_at: text(obj.next_schedule.scheduled_at).trim() } : null,
+   due_at: text(obj.due_at).trim(),
   };
  });
  return {
@@ -39359,6 +39474,48 @@ function closeHubBotStalledPopover(restoreFocus = false) {
   if (restoreFocus && typeof btn.focus === 'function') btn.focus();
  }
 }
+function hubBotStalledScheduleSource(item) {
+ // Unified task+schedule SSOT: a stalled item carries its schedule directly
+ // (scheduled_at / next_schedule.scheduled_at / due_at) or via the matching
+ // task row in state.tasks, resolved by id.
+ const obj = hubBotPlainObject(item) || {};
+ const next = hubBotPlainObject(obj.next_schedule) || {};
+ const direct = text(obj.scheduled_at).trim() || text(next.scheduled_at).trim() || text(obj.due_at).trim();
+ if (direct) return direct;
+ const idVal = obj.id != null ? String(obj.id).trim() : '';
+ if (!idVal) return '';
+ const taskList = typeof state !== 'undefined' && state && Array.isArray(state.tasks) ? state.tasks : [];
+ for (const task of taskList) {
+  if (!task || typeof task !== 'object') continue;
+  if (String(task.id == null ? '' : task.id).trim() !== idVal) continue;
+  const taskNext = hubBotPlainObject(task.next_schedule) || {};
+  const fromTask = text(task.scheduled_at).trim() || text(taskNext.scheduled_at).trim() || text(task.due_at).trim();
+  if (fromTask) return fromTask;
+ }
+ return '';
+}
+function hubBotStalledScheduleInfo(value, nowMs) {
+ // Compact human label for the stalled-row time pill: 오늘/내일 HH:MM within
+ // the next two days, MM/DD HH:MM otherwise; past times are flagged overdue.
+ const raw = text(value).trim();
+ if (!raw) return null;
+ const ms = Date.parse(raw);
+ if (!Number.isFinite(ms)) return { label: raw, overdue: false };
+ const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+ const date = new Date(ms);
+ const pad = n => String(n).padStart(2, '0');
+ const hm = pad(date.getHours()) + ':' + pad(date.getMinutes());
+ const nowDate = new Date(now);
+ const startDay = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+ const nowDay = Date.UTC(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+ const dayDelta = Math.round((startDay - nowDay) / 86400000);
+ const _t = typeof t === 'function' ? t : (ko) => ko;
+ let label;
+ if (dayDelta === 0) label = _t('오늘 ', 'Today ') + hm;
+ else if (dayDelta === 1) label = _t('내일 ', 'Tomorrow ') + hm;
+ else label = pad(date.getMonth() + 1) + '/' + pad(date.getDate()) + ' ' + hm;
+ return { label, overdue: ms < now };
+}
 function renderHubBotStalledPopover(popoverEl, items, callbacks) {
  if (!popoverEl) return 0;
  const doc = popoverEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
@@ -39387,6 +39544,14 @@ function renderHubBotStalledPopover(popoverEl, items, callbacks) {
   nameSpan.className = 'hubbot-stalled-name';
   nameSpan.textContent = String(item.title || '').trim() || _t('제목 없는 업무', 'Untitled task');
   titleLine.appendChild(nameSpan);
+  const scheduleInfo = hubBotStalledScheduleInfo(hubBotStalledScheduleSource(item));
+  if (scheduleInfo && scheduleInfo.label) {
+   const timePill = doc.createElement('span');
+   timePill.className = 'hubbot-stalled-time' + (scheduleInfo.overdue ? ' is-overdue' : '');
+   timePill.textContent = scheduleInfo.label;
+   timePill.title = (scheduleInfo.overdue ? _t('기한 지남', 'Overdue') : _t('예정 시각', 'Scheduled time')) + ' · ' + scheduleInfo.label;
+   titleLine.appendChild(timePill);
+  }
   main.appendChild(titleLine);
   const metaParts = [];
   const assignees = Array.isArray(item.assignee_names) ? item.assignee_names.filter(Boolean) : [];
@@ -44991,6 +45156,14 @@ function unscheduledTimeblockTasks() {
   return scheduleRowsForTask(task.id).length === 0;
  });
 }
+let schedUnscheduledTrayOpenOverride = null;
+function schedUnscheduledTrayMobileViewport() {
+ return typeof window !== 'undefined' && window.innerWidth <= 760;
+}
+function schedUnscheduledTrayExpanded() {
+ if (schedUnscheduledTrayOpenOverride !== null) return schedUnscheduledTrayOpenOverride;
+ return !schedUnscheduledTrayMobileViewport();
+}
 function renderUnscheduledTimeblockTray() {
  const list = $('schedUnscheduledList');
  if (!list) return;
@@ -45001,6 +45174,18 @@ function renderUnscheduledTimeblockTray() {
  }
  list.replaceChildren();
  const items = unscheduledTimeblockTasks();
+ const expanded = schedUnscheduledTrayExpanded();
+ const tray = $('schedUnscheduledTray');
+ if (tray) tray.hidden = Boolean(schedUnscheduledTrayMobileViewport() && idx.status !== 'loading' && items.length === 0);
+ list.hidden = !expanded;
+ const toggleBtn = $('schedUnscheduledToggleBtn');
+ if (toggleBtn) {
+  toggleBtn.setAttribute('aria-expanded', String(expanded));
+  const toggleLbl = $('schedUnscheduledToggleLbl');
+  if (toggleLbl) toggleLbl.textContent = t('미배정 업무 ' + items.length + '건', 'Unscheduled: ' + items.length);
+  const toggleChev = $('schedUnscheduledToggleChev');
+  if (toggleChev) toggleChev.textContent = expanded ? '▾' : '▸';
+ }
  if (!items.length) {
   const empty = document.createElement('span');
   empty.className = 'sched-unscheduled-empty';
@@ -46275,6 +46460,7 @@ function schedLedgerExpanded() {
  const state = getSchedLedgerState();
  if (state.expanded !== null) return state.expanded;
  try { const saved = localStorage.getItem('schedLedgerExpanded'); if (saved !== null) return saved === '1'; } catch {}
+ if (typeof window !== 'undefined' && window.innerWidth <= 760) return false;
  return typeof getUiMode === 'function' ? getUiMode() === 'advanced' : false;
 }
 function renderSchedLedgerStrip() {
@@ -46316,6 +46502,8 @@ function renderSchedLedgerStrip() {
  if (ceoBadge) { ceoBadge.hidden = ceoCount < 1; ceoBadge.textContent = t('CEO 결정 ' + ceoCount, 'CEO decision ' + ceoCount); }
  const expanded = schedLedgerExpanded();
  list.hidden = !expanded;
+ const strip = $('schedLedgerStrip');
+ if (strip) strip.classList.toggle('is-collapsed', !expanded);
  const form = $('schedLedgerForm');
  if (!expanded && form) form.hidden = true;
  if (toggle) { toggle.setAttribute('aria-expanded', String(expanded)); toggle.textContent = expanded ? t('접기','Collapse') : t('펼치기','Expand'); }
@@ -46388,7 +46576,16 @@ function wireSchedLedgerStrip() {
   catch (error) { if (errorNode) errorNode.textContent = t('기록을 저장하지 못했습니다.','Could not save record.'); }
  });
 }
+function wireSchedUnscheduledTrayToggle() {
+ const btn = $('schedUnscheduledToggleBtn');
+ if (!btn) return;
+ btn.addEventListener('click', () => {
+  schedUnscheduledTrayOpenOverride = !schedUnscheduledTrayExpanded();
+  renderUnscheduledTimeblockTray();
+ });
+}
 wireSchedLedgerStrip();
+wireSchedUnscheduledTrayToggle();
 applyStaticLang();
 // --- Bot Schedule Timeline Dashboard (end) ---
 })();
