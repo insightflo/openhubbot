@@ -1737,6 +1737,11 @@ function resolveBoardAnalyticsOpen(storedVal, taskCount) {
  if (storedVal === '0' || storedVal === 'false' || storedVal === false) return false;
  return Number(taskCount || 0) > 0;
 }
+function resolveBoardAnalyticsOpenMobile(storedVal) {
+ // Mobile keeps its own explicit preference; default (unset) is collapsed,
+ // regardless of the desktop peers_bridge.boardAnalyticsOpen value.
+ return storedVal === '1' || storedVal === 'true' || storedVal === true;
+}
 function formatTasksAsMarkdown(tasks, opts = {}) {
  const list = Array.isArray(tasks) ? tasks : [];
  const nameOf = typeof opts.resolveName === 'function' ? opts.resolveName : (id => String(id || ''));

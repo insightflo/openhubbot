@@ -364,14 +364,25 @@ if ($('globalSearchDialog')) {
 
 // W2: PMS Board Analytics & Workload Summary Strip
 const BOARD_ANALYTICS_STORAGE_KEY = 'peers_bridge.boardAnalyticsOpen';
+const BOARD_ANALYTICS_MOBILE_STORAGE_KEY = 'peers_bridge.boardAnalyticsOpenMobile';
 function readBoardAnalyticsPref() {
  try { return localStorage.getItem(BOARD_ANALYTICS_STORAGE_KEY); } catch { return null; }
+}
+function boardAnalyticsMobileViewport() {
+ return typeof window !== 'undefined' && window.innerWidth <= 760;
+}
+function readBoardAnalyticsMobilePref() {
+ try { return localStorage.getItem(BOARD_ANALYTICS_MOBILE_STORAGE_KEY); } catch { return null; }
+}
+function resolveBoardAnalyticsOpenNow(taskCount) {
+ return boardAnalyticsMobileViewport() ? resolveBoardAnalyticsOpenMobile(readBoardAnalyticsMobilePref()) : resolveBoardAnalyticsOpen(readBoardAnalyticsPref(), taskCount);
 }
 function renderBoardAnalyticsStrip(allTasks) {
  const strip = $('boardAnalyticsStrip');
  if (!strip) return;
  const stats = computeBoardAnalytics(allTasks, displayName);
- const isOpen = resolveBoardAnalyticsOpen(readBoardAnalyticsPref(), stats.total);
+ const mobileViewport = boardAnalyticsMobileViewport();
+ const isOpen = resolveBoardAnalyticsOpenNow(stats.total);
  const toggleBtn = $('boardAnalyticsToggle');
  const chev = $('boardAnalyticsChev');
  const body = $('boardAnalyticsBody');
@@ -380,10 +391,9 @@ function renderBoardAnalyticsStrip(allTasks) {
  if (chev) chev.textContent = isOpen ? '▴' : '▾';
  if (body) body.hidden = !isOpen;
  if (meta) {
-  meta.textContent = t(
-   '완료율 ' + stats.completionRate + '% · 전체 ' + stats.total + '건',
-   stats.completionRate + '% done · ' + stats.total + ' total'
-  );
+  meta.textContent = mobileViewport
+   ? t('완료율 ' + stats.completionRate + '% · 진행 ' + stats.in_progress, stats.completionRate + '% done · Active ' + stats.in_progress)
+   : t('완료율 ' + stats.completionRate + '% · 전체 ' + stats.total + '건', stats.completionRate + '% done · ' + stats.total + ' total');
  }
  if (!isOpen) return;
  const kpisEl = $('boardAnalyticsKpis');
@@ -494,8 +504,9 @@ function renderBoardAnalyticsStrip(allTasks) {
 if ($('boardAnalyticsToggle')) {
  $('boardAnalyticsToggle').addEventListener('click', () => {
   const allTasks = boardTasks();
-  const curOpen = resolveBoardAnalyticsOpen(readBoardAnalyticsPref(), allTasks.length);
-  try { localStorage.setItem(BOARD_ANALYTICS_STORAGE_KEY, curOpen ? '0' : '1'); } catch {}
+  const mobileViewport = boardAnalyticsMobileViewport();
+  const curOpen = resolveBoardAnalyticsOpenNow(allTasks.length);
+  try { localStorage.setItem(mobileViewport ? BOARD_ANALYTICS_MOBILE_STORAGE_KEY : BOARD_ANALYTICS_STORAGE_KEY, curOpen ? '0' : '1'); } catch {}
   renderBoardAnalyticsStrip(allTasks);
  });
 }
@@ -1188,6 +1199,7 @@ if ($('ktmSplitSwitchRoomBtn')) {
 }
 window.addEventListener('resize', () => {
  if ($('messengerDialog') && $('messengerDialog').open) renderSplitPaneIfOpen();
+ renderBoardAnalyticsStrip(boardTasks());
 });
 
 // #38: In-Room Media, Files & Links Gallery Drawer inside #messengerDialog

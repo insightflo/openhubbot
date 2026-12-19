@@ -13,6 +13,14 @@ function unscheduledTimeblockTasks() {
   return scheduleRowsForTask(task.id).length === 0;
  });
 }
+let schedUnscheduledTrayOpenOverride = null;
+function schedUnscheduledTrayMobileViewport() {
+ return typeof window !== 'undefined' && window.innerWidth <= 760;
+}
+function schedUnscheduledTrayExpanded() {
+ if (schedUnscheduledTrayOpenOverride !== null) return schedUnscheduledTrayOpenOverride;
+ return !schedUnscheduledTrayMobileViewport();
+}
 function renderUnscheduledTimeblockTray() {
  const list = $('schedUnscheduledList');
  if (!list) return;
@@ -23,6 +31,18 @@ function renderUnscheduledTimeblockTray() {
  }
  list.replaceChildren();
  const items = unscheduledTimeblockTasks();
+ const expanded = schedUnscheduledTrayExpanded();
+ const tray = $('schedUnscheduledTray');
+ if (tray) tray.hidden = Boolean(schedUnscheduledTrayMobileViewport() && idx.status !== 'loading' && items.length === 0);
+ list.hidden = !expanded;
+ const toggleBtn = $('schedUnscheduledToggleBtn');
+ if (toggleBtn) {
+  toggleBtn.setAttribute('aria-expanded', String(expanded));
+  const toggleLbl = $('schedUnscheduledToggleLbl');
+  if (toggleLbl) toggleLbl.textContent = t('미배정 업무 ' + items.length + '건', 'Unscheduled: ' + items.length);
+  const toggleChev = $('schedUnscheduledToggleChev');
+  if (toggleChev) toggleChev.textContent = expanded ? '▾' : '▸';
+ }
  if (!items.length) {
   const empty = document.createElement('span');
   empty.className = 'sched-unscheduled-empty';
@@ -1297,6 +1317,7 @@ function schedLedgerExpanded() {
  const state = getSchedLedgerState();
  if (state.expanded !== null) return state.expanded;
  try { const saved = localStorage.getItem('schedLedgerExpanded'); if (saved !== null) return saved === '1'; } catch {}
+ if (typeof window !== 'undefined' && window.innerWidth <= 760) return false;
  return typeof getUiMode === 'function' ? getUiMode() === 'advanced' : false;
 }
 function renderSchedLedgerStrip() {
@@ -1338,6 +1359,8 @@ function renderSchedLedgerStrip() {
  if (ceoBadge) { ceoBadge.hidden = ceoCount < 1; ceoBadge.textContent = t('CEO 결정 ' + ceoCount, 'CEO decision ' + ceoCount); }
  const expanded = schedLedgerExpanded();
  list.hidden = !expanded;
+ const strip = $('schedLedgerStrip');
+ if (strip) strip.classList.toggle('is-collapsed', !expanded);
  const form = $('schedLedgerForm');
  if (!expanded && form) form.hidden = true;
  if (toggle) { toggle.setAttribute('aria-expanded', String(expanded)); toggle.textContent = expanded ? t('접기','Collapse') : t('펼치기','Expand'); }
@@ -1410,6 +1433,15 @@ function wireSchedLedgerStrip() {
   catch (error) { if (errorNode) errorNode.textContent = t('기록을 저장하지 못했습니다.','Could not save record.'); }
  });
 }
+function wireSchedUnscheduledTrayToggle() {
+ const btn = $('schedUnscheduledToggleBtn');
+ if (!btn) return;
+ btn.addEventListener('click', () => {
+  schedUnscheduledTrayOpenOverride = !schedUnscheduledTrayExpanded();
+  renderUnscheduledTimeblockTray();
+ });
+}
 wireSchedLedgerStrip();
+wireSchedUnscheduledTrayToggle();
 applyStaticLang();
 // --- Bot Schedule Timeline Dashboard (end) ---
