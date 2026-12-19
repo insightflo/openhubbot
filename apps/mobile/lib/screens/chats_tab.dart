@@ -463,6 +463,7 @@ class _ChatsTabState extends State<ChatsTab> {
         onHideAll: _hideAllCompletedTaskRooms,
         onRestoreAll: _restoreAllHiddenCompletedTaskRooms,
         onToggleHidden: _toggleHiddenTaskRoom,
+        onOpenRoom: _openRoomFromCompletedSheet,
         labelForRoom: _completedTaskRoomLabel,
         // ChatsTab itself does not listen to the controller (the shell drives
         // rebuilds), so sheet-driven mutations refresh the list explicitly.
@@ -472,6 +473,18 @@ class _ChatsTabState extends State<ChatsTab> {
       ),
     );
     if (mounted) setState(() {});
+  }
+
+  /// Pops the completed-rooms sheet and opens [roomId] so the user can read
+  /// the conversation before deciding whether to tap `복원`.
+  void _openRoomFromCompletedSheet(String roomId) {
+    Navigator.of(context).pop();
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            ChatRoomScreen(controller: controller, roomId: roomId),
+      ),
+    );
   }
 
   Future<void> _restoreAllHiddenCompletedTaskRooms() async {
@@ -1202,9 +1215,14 @@ class _ChatsTabState extends State<ChatsTab> {
     final amberFg = AppColors.amberTextFor(Theme.of(context).brightness);
     final mutedAlpha = isDark ? 0.72 : 0.68;
 
-    final baseRoomIds = List<String>.from(controller.allRoomIds);
-    if (baseRoomIds.isNotEmpty && !baseRoomIds.contains('history')) {
-      baseRoomIds.insert(1, 'history');
+    final rawRoomIds = controller.allRoomIds;
+    final baseRoomIds = List<String>.from(rawRoomIds)
+      // The built-in 'all' broadcast room is retired from the mobile list:
+      // only real rooms, 'history', direct chats, and the HubBot row render.
+      // 'history' (전체 대화기록) and direct:hubbot (허브봇) stay intact.
+      ..removeWhere((id) => id == 'all');
+    if (rawRoomIds.isNotEmpty && !baseRoomIds.contains('history')) {
+      baseRoomIds.insert(0, 'history');
     }
 
     final completedTaskRoomIds = <String>{
@@ -1230,7 +1248,9 @@ class _ChatsTabState extends State<ChatsTab> {
             HubController.normalizeRoomId(id) != hubBotRoomId,
       );
       if (!baseRoomIds.contains(hubBotRoomId)) {
-        final insertAt = baseRoomIds.length > 1 ? 2 : baseRoomIds.length;
+        // Keep the HubBot room right below the pinned system rows (the
+        // retired 'all' row used to sit at index 0).
+        final insertAt = baseRoomIds.length > 1 ? 1 : baseRoomIds.length;
         baseRoomIds.insert(insertAt, hubBotRoomId);
       }
     }
@@ -3650,6 +3670,7 @@ class _CompletedTaskRoomsSheet extends StatefulWidget {
     required this.onHideAll,
     required this.onRestoreAll,
     required this.onToggleHidden,
+    required this.onOpenRoom,
     required this.labelForRoom,
     required this.onListRefresh,
   });
@@ -3658,6 +3679,7 @@ class _CompletedTaskRoomsSheet extends StatefulWidget {
   final Future<void> Function() onHideAll;
   final Future<void> Function() onRestoreAll;
   final Future<void> Function(String roomId) onToggleHidden;
+  final void Function(String roomId) onOpenRoom;
   final String Function(String roomId) labelForRoom;
   final VoidCallback onListRefresh;
 
@@ -3735,26 +3757,30 @@ class _CompletedTaskRoomsSheetState extends State<_CompletedTaskRoomsSheet> {
                           .then((_) => widget.onListRefresh()),
                     ),
                   ),
-                  KubaiMenuRow(
-                    key: const ValueKey('chats-bulk-hide-completed-btn'),
-                    icon: KubaiIconName.trash,
-                    accentColor: accent,
-                    semanticLabel: s.t(
-                      '완료 숨기기 ($visibleCount)',
-                      'Hide completed ($visibleCount)',
+                  // Nothing left to hide: the bulk-hide row disappears instead
+                  // of showing a dead `완료 숨기기 (0)` action.
+                  if (visibleCount > 0)
+                    KubaiMenuRow(
+                      key: const ValueKey('chats-bulk-hide-completed-btn'),
+                      leading: _SheetMenuIcon(
+                        icon: Icons.visibility_off_outlined,
+                        color: accent,
+                      ),
+                      accentColor: accent,
+                      semanticLabel: s.t(
+                        '지금 $visibleCount개 일괄 숨기기',
+                        'Hide $visibleCount done now',
+                      ),
+                      label: s.t(
+                        '지금 $visibleCount개 일괄 숨기기',
+                        'Hide $visibleCount done now',
+                      ),
+                      subtitle: s.t(
+                        '완료된 업무방을 목록에서 숨깁니다',
+                        'Hide completed task rooms from the list',
+                      ),
+                      onTap: () => unawaited(widget.onHideAll()),
                     ),
-                    label: s.t(
-                      '완료 숨기기 ($visibleCount)',
-                      'Hide completed ($visibleCount)',
-                    ),
-                    subtitle: s.t(
-                      '완료된 업무방을 목록에서 숨깁니다',
-                      'Hide completed task rooms from the list',
-                    ),
-                    onTap: visibleCount > 0
-                        ? () => unawaited(widget.onHideAll())
-                        : null,
-                  ),
                   if (hiddenRooms.isNotEmpty)
                     KubaiMenuRow(
                       key: const ValueKey('chats-hidden-completed-toggle'),
@@ -3841,13 +3867,67 @@ class _CompletedTaskRoomsSheetState extends State<_CompletedTaskRoomsSheet> {
                                   ),
                                   const SizedBox(width: 7),
                                   Expanded(
-                                    child: Text(
-                                      widget.labelForRoom(roomId),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: const TextStyle(
-                                        fontSize: 12.5,
-                                        fontWeight: FontWeight.w600,
+                                    child: Semantics(
+                                      button: true,
+                                      label: s.t(
+                                        '${widget.labelForRoom(roomId)} 대화방 열기',
+                                        'Open ${widget.labelForRoom(roomId)}',
+                                      ),
+                                      child: Material(
+                                        type: MaterialType.transparency,
+                                        child: InkWell(
+                                          key: ValueKey(
+                                            'hidden-task-room-open-$roomId',
+                                          ),
+                                          borderRadius: BorderRadius.circular(
+                                            AppRadius.sm,
+                                          ),
+                                          onTap: () =>
+                                              widget.onOpenRoom(roomId),
+                                          child: ConstrainedBox(
+                                            constraints:
+                                                const BoxConstraints(
+                                                  minHeight: 48,
+                                                ),
+                                            child: Padding(
+                                              padding:
+                                                  const EdgeInsets.symmetric(
+                                                horizontal: 6,
+                                                vertical: 8,
+                                              ),
+                                              child: Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      widget.labelForRoom(
+                                                        roomId,
+                                                      ),
+                                                      maxLines: 1,
+                                                      overflow:
+                                                          TextOverflow
+                                                              .ellipsis,
+                                                      style: const TextStyle(
+                                                        fontSize: 12.5,
+                                                        fontWeight:
+                                                            FontWeight.w600,
+                                                      ),
+                                                    ),
+                                                  ),
+                                                  const SizedBox(width: 4),
+                                                  Icon(
+                                                    Icons
+                                                        .chevron_right_rounded,
+                                                    size: 17,
+                                                    color: cs.onSurface
+                                                        .withValues(
+                                                          alpha: 0.45,
+                                                        ),
+                                                  ),
+                                                ],
+                                              ),
+                                            ),
+                                          ),
+                                        ),
                                       ),
                                     ),
                                   ),
@@ -3880,6 +3960,29 @@ class _CompletedTaskRoomsSheetState extends State<_CompletedTaskRoomsSheet> {
           ),
         );
       },
+    );
+  }
+}
+
+/// Icon chip matching [KubaiMenuRow]'s built-in 32x32 icon container so raw
+/// Material icons (e.g. the non-destructive visibility-off batch hide) can
+/// lead a menu row with identical visuals.
+class _SheetMenuIcon extends StatelessWidget {
+  const _SheetMenuIcon({required this.icon, required this.color});
+
+  final IconData icon;
+  final Color color;
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      width: 32,
+      height: 32,
+      decoration: BoxDecoration(
+        color: color.withValues(alpha: 0.11),
+        borderRadius: BorderRadius.circular(AppRadius.sm),
+      ),
+      child: Center(child: Icon(icon, size: 18, color: color)),
     );
   }
 }

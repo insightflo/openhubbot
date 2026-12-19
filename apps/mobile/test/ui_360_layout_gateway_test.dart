@@ -1,3 +1,4 @@
+import 'dart:async' as async;
 import 'dart:convert';
 import 'dart:math' as math;
 
@@ -1021,10 +1022,19 @@ Future<void> _runInboxGateway(
     await _pumpGatewayApp(tester, controller, themeMode: themeMode);
     await tester.pumpAndSettle();
     _expectNavigationLanguageMarker(tester, language);
-    final openButton = find.byKey(const Key('home-ceo-inbox-btn'));
-    _expectStrictTarget(tester, openButton, 'home-ceo-inbox-btn');
-    await tester.tap(openButton);
+    // The AppBar inbox shortcut was retired; the CEO inbox opens through the
+    // shared public helper exactly like the remaining entry points do. Its
+    // future resolves on sheet close, so kick it off un-awaited.
+    final shellFinder = find.byType(HomeShell);
+    async.unawaited(
+      openHomeCeoInboxSheet(
+        tester.element(shellFinder),
+        tester.widget<HomeShell>(shellFinder).controller,
+      ),
+    );
     await tester.pumpAndSettle();
+    expect(find.byKey(const Key('home-ceo-inbox-btn')), findsNothing);
+    expect(find.byKey(const Key('home-global-search-btn')), findsOneWidget);
     expect(find.byKey(const Key('ceo-inbox-sheet')), findsOneWidget);
     expect(
       find.text(

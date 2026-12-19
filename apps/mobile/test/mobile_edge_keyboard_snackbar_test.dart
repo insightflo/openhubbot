@@ -619,8 +619,9 @@ void main() {
         expect(hasFocusBefore, isTrue);
         expect(FocusManager.instance.primaryFocus, isNotNull);
 
-        // Switch to Chats tab via bottom NavigationBar.
-        await tester.tap(find.text('대화방').last);
+        // Switch to Chats tab via bottom NavigationBar (icon-only nav: tap
+        // the tooltip target instead of a visible label).
+        await tester.tap(find.byTooltip('대화방'));
         await tester.pumpAndSettle();
 
         // Focused TextField must no longer hold primary focus.

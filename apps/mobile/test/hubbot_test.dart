@@ -1283,10 +1283,12 @@ void main() {
       final hubbotY = tester
           .getTopLeft(find.byKey(const ValueKey('chats-hubbot-row')))
           .dy;
-      final allY = tester
-          .getTopLeft(find.byKey(const ValueKey('chat-room-row-all')))
+      // The 'all' broadcast row is retired; the pinned history row is the
+      // first list row below the featured HubBot card.
+      final historyY = tester
+          .getTopLeft(find.byKey(const ValueKey('chat-room-row-history')))
           .dy;
-      expect(hubbotY, lessThan(allY));
+      expect(hubbotY, lessThan(historyY));
     });
 
     testWidgets('older hub without hubbot hides the pinned row gracefully', (

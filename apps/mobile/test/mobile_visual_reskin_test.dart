@@ -420,7 +420,8 @@ void main() {
           find.byKey(const ValueKey('chats-hubbot-needs-you-pill')),
           findsOneWidget,
         );
-        expect(find.text('전체 (3)'), findsOneWidget);
+        // 'all' is retired from the mobile list: history + direct:hubbot.
+        expect(find.text('전체 (2)'), findsOneWidget);
 
         await tester.tap(find.byKey(const ValueKey('chats-hubbot-card')));
         await tester.pumpAndSettle();

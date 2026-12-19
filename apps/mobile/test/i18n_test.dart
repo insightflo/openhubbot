@@ -348,11 +348,12 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('대화방'), findsOneWidget);
-      expect(find.text('봇·설정'), findsOneWidget);
+      // Icon-only bottom nav: labels live on tooltips/semantics, not text.
+      expect(find.byTooltip('대화방'), findsOneWidget);
+      expect(find.byTooltip('봇·설정'), findsOneWidget);
 
       // Navigate to Manage tab (renders HubsTab directly)
-      await tester.tap(find.text('봇·설정'));
+      await tester.tap(find.byTooltip('봇·설정'));
       await tester.pumpAndSettle();
       expect(find.byKey(const Key('manage-segment-hubs-btn')), findsNothing);
       expect(find.byType(HubsTab), findsOneWidget);
@@ -371,21 +372,21 @@ void main() {
       expect(
         find.descendant(
           of: find.byType(NavigationBar),
-          matching: find.text('Chats'),
+          matching: find.byTooltip('Chats'),
         ),
         findsOneWidget,
       );
       expect(
         find.descendant(
           of: find.byType(NavigationBar),
-          matching: find.text('Board'),
+          matching: find.byTooltip('Board'),
         ),
         findsOneWidget,
       );
       expect(
         find.descendant(
           of: find.byType(NavigationBar),
-          matching: find.text('Manage'),
+          matching: find.byTooltip('Manage'),
         ),
         findsOneWidget,
       );
@@ -406,7 +407,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byType(NavigationBar),
-          matching: find.text('Chats'),
+          matching: find.byTooltip('Chats'),
         ),
         findsOneWidget,
       );
@@ -418,7 +419,7 @@ void main() {
       expect(
         find.descendant(
           of: find.byType(NavigationBar),
-          matching: find.text('대화방'),
+          matching: find.byTooltip('대화방'),
         ),
         findsOneWidget,
       );
