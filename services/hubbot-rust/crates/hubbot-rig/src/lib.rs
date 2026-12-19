@@ -8,6 +8,7 @@ pub mod approval_policy;
 pub mod broker_client;
 pub mod compaction;
 pub mod config;
+pub mod decision;
 pub mod engine;
 pub mod guidelines;
 pub mod handoff;
@@ -26,6 +27,7 @@ pub use compaction::{
     try_llm_compaction_summary,
 };
 pub use config::{HubBotConfig, HubBotRuntimeEnv};
+pub use decision::{DecisionFactPlan, build_decision_fact_snapshot, classify_fact_prefetch};
 pub use engine::{
     BotReportInput, EngineError, HubBotEngine, HubBotTurnRequest, HubBotTurnResponse, PendingBatch,
     ScopeCompactionStats, WatchdogTriageRequest, WatchdogTriageResponse, is_cancel_text,
