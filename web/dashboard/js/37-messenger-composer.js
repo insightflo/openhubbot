@@ -750,6 +750,15 @@ $('ktmInput').addEventListener('paste',event => {
  }
  if (pasted.length) { event.preventDefault(); addKtmFiles(pasted); }
 });
+// Topic/group rooms (grp:/task:) may call the built-in HubBot: the virtual peer
+// never lives in peers() or the room member list, so both the @-mention picker
+// and the target resolver surface it here (deduped against member entries).
+function hubBotMentionPeerForRoom(cfg) {
+ if (!cfg || cfg.type !== 'group') return null;
+ const id = text(cfg.id);
+ if (!id.startsWith('grp:') && !id.startsWith('task:') && cfg.isTaskRoom !== true) return null;
+ return typeof peerOrHubBotById === 'function' ? peerOrHubBotById('hubbot') : null;
+}
 function mentionCandidatesForRoom(cfg, query = '') {
  if (!cfg || (cfg.type !== 'all' && cfg.type !== 'group' && cfg.type !== 'peer_pair')) return [];
  const q = text(query).trim().toLowerCase();
@@ -758,10 +767,13 @@ function mentionCandidatesForRoom(cfg, query = '') {
   list.push({id:'__all__',label:t('전체','all'),sub:t('방 전체 멤버','Everyone in room'),color:'',isAll:true,isOnline:true});
  }
  const members = cfg.members.map(id => peers().find(p => p.id === id)).filter(Boolean);
- members.sort((a,b) => (online(a) ? 0 : 1) - (online(b) ? 0 : 1) || peerLabel(a).localeCompare(peerLabel(b)));
- for (const peer of members) {
+ const hubBotPeer = hubBotMentionPeerForRoom(cfg);
+ const candidates = hubBotPeer && !members.some(p => p.id === 'hubbot') ? [...members, hubBotPeer] : members;
+ candidates.sort((a,b) => (online(a) ? 0 : 1) - (online(b) ? 0 : 1) || peerLabel(a).localeCompare(peerLabel(b)));
+ for (const peer of candidates) {
   const label = peerLabel(peer), alias = text(peer.alias || peer.id);
-  if (q && !label.toLowerCase().includes(q) && !alias.toLowerCase().includes(q)) continue;
+  const hubBotKey = peer.id === 'hubbot' ? 'hubbot' : '';
+  if (q && !label.toLowerCase().includes(q) && !alias.toLowerCase().includes(q) && !(hubBotKey && hubBotKey.includes(q))) continue;
   list.push({id:peer.id,label,sub:alias !== label ? alias : '',color:colorForEndpoint(peer.id),isAll:false,isOnline:online(peer)});
  }
  return list;
@@ -796,12 +808,15 @@ function resolveEffectiveTargets(textVal, cfg, replyObj = ktmReplyTo) {
   return {targets:cfg.sendTargets,mentioned:false,replyScoped:false};
  }
  const members = cfg.members.map(id => peers().find(p => p.id === id)).filter(Boolean);
+ const hubBotPeer = hubBotMentionPeerForRoom(cfg);
+ const mentionPeers = hubBotPeer && !members.some(p => p.id === 'hubbot') ? [...members, hubBotPeer] : members;
  // Build sorted name tokens (longest first so "@OpenBot-Mac-Rep" matches before shorter names).
  const tokens = [];
- for (const peer of members) {
+ for (const peer of mentionPeers) {
   const label = peerLabel(peer).trim(), alias = text(peer.alias || '').trim();
   if (label) tokens.push({key:label.toLowerCase(),id:peer.id});
   if (alias && alias.toLowerCase() !== label.toLowerCase()) tokens.push({key:alias.toLowerCase(),id:peer.id});
+  if (peer.id === 'hubbot') tokens.push({key:'hubbot',id:peer.id});
  }
  tokens.sort((a,b) => b.key.length - a.key.length);
  const picked = [];
