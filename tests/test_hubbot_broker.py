@@ -29,6 +29,30 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 BROKER_PATH = REPO_ROOT / "broker.remote-hub.ts"
 TOKEN = "test-hubbot-broker-token"
 
+
+def _executable(path: Path) -> Path | None:
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def _resolve_hubbot_bin() -> Path | None:
+    """Locate the real peers-hubbot sidecar binary (same pattern as test_hubbot_rust_e2e.py)."""
+    configured = os.environ.get("PEERS_HUBBOT_BIN")
+    if configured:
+        resolved = _executable(Path(configured).expanduser())
+        if resolved is not None:
+            return resolved
+    for candidate in (
+        REPO_ROOT / "services/hubbot-rust/target/release/peers-hubbot",
+        REPO_ROOT / "services/hubbot-rust/target/debug/peers-hubbot",
+    ):
+        resolved = _executable(candidate)
+        if resolved is not None:
+            return resolved
+    return None
+
+
+HUBBOT_BIN = _resolve_hubbot_bin()
+
 MOCK_CLI_STATUS_JSON = json.dumps(
     {
         "codex": {"installed": False, "logged_in": False, "detail": "CLI 미설치"},
@@ -111,7 +135,9 @@ class MockLLMServer:
 
     def _default_response(self) -> dict[str, Any]:
         if self.style == "anthropic":
-            return {"content": [{"type": "text", "text": "확인했습니다. 처리 완료했습니다."}]}
+            # The rig Anthropic wire decoder needs the full Messages envelope
+            # (`type: message` + terminal `stop_reason`) to fold a reply.
+            return _anthropic_text("확인했습니다. 처리 완료했습니다.")
         return {"choices": [{"message": {"role": "assistant", "content": "확인했습니다. 처리 완료했습니다."}}]}
 
     def close(self) -> None:
@@ -144,15 +170,96 @@ def _openai_text(text: str) -> dict[str, Any]:
     return {"choices": [{"message": {"role": "assistant", "content": text}}]}
 
 
+def _anthropic_message(blocks: list[dict[str, Any]], stop_reason: str) -> dict[str, Any]:
+    """A well-formed Anthropic Messages reply envelope."""
+    return {
+        "type": "message",
+        "role": "assistant",
+        "content": blocks,
+        "stop_reason": stop_reason,
+        "usage": {"input_tokens": 10, "output_tokens": 5},
+    }
+
+
+def _anthropic_tool_use(call_id: str, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    return _anthropic_message(
+        [{"type": "tool_use", "id": call_id, "name": name, "input": arguments}],
+        "tool_use",
+    )
+
+
+def _anthropic_text(text: str) -> dict[str, Any]:
+    return _anthropic_message([{"type": "text", "text": text}], "end_turn")
+
+
+def _content_text(content: Any) -> str:
+    """Flatten one LLM message content (string or content-part list)."""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict):
+                value = item.get("text")
+                if isinstance(value, str):
+                    parts.append(value)
+        return "\n".join(parts)
+    return ""
+
+
+def _system_prompt_text(request: dict[str, Any]) -> str:
+    """The system prompt of one recorded LLM request, flattened to text.
+
+    The rig OpenAI client sends it as the first `system` message with
+    content parts; the Anthropic client sends it as the `system` body field.
+    """
+    body = request["body"]
+    messages = body.get("messages")
+    if isinstance(messages, list):
+        for message in messages:
+            if isinstance(message, dict) and str(message.get("role") or "") == "system":
+                return _content_text(message.get("content"))
+    system = body.get("system")
+    if isinstance(system, list):
+        return "\n".join(_content_text([part]) for part in system if isinstance(part, dict))
+    return system if isinstance(system, str) else ""
+
+
+def _tool_result_texts(request: dict[str, Any]) -> list[str]:
+    """Tool result message contents of one recorded LLM request."""
+    texts: list[str] = []
+    messages = request["body"].get("messages")
+    if not isinstance(messages, list):
+        return texts
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "tool":
+            texts.append(_content_text(message.get("content")))
+    return texts
+
+
+def _mock_saw_text(mock: MockLLMServer, text: str) -> bool:
+    """Whether any recorded request body carried `text` to the provider."""
+    return any(
+        text in json.dumps(request["body"], ensure_ascii=False)
+        for request in mock.requests
+    )
+
+
 class HubBotBrokerTestCase(unittest.TestCase):
     env_overrides: dict[str, str] = {}
 
     def setUp(self) -> None:
+        self.rust_process = None
+        self.rust_log_handle = None
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name).resolve()
         self.db_path = self.root / "peers.db"
         self.port = _free_port()
         self.base = f"http://127.0.0.1:{self.port}"
+        self.rust_port = _free_port()
+        self.rust_base = f"http://127.0.0.1:{self.rust_port}"
         self.env = os.environ.copy()
         self.env.update(
             {
@@ -162,6 +269,9 @@ class HubBotBrokerTestCase(unittest.TestCase):
                 "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
                 "PEERS_UNANSWERED_THRESHOLD_MS": "1",
                 "HUBBOT_CLI_PROBE_MOCK": MOCK_CLI_STATUS_JSON,
+                # Rust-only HubBot runtime: every turn is served by the real
+                # peers-hubbot sidecar spawned below on this ephemeral port.
+                "HUBBOT_RUST_URL": self.rust_base,
             }
         )
         # Start from a clean environment for every test: never leak a real key.
@@ -181,15 +291,72 @@ class HubBotBrokerTestCase(unittest.TestCase):
         self.mock_servers: list[MockLLMServer] = []
         try:
             _wait_for(self._health_ok, timeout=10.0, description="broker health")
+            self._start_rust_sidecar()
         except Exception:
             self._stop_broker()
+            self._stop_rust_sidecar()
             raise
 
     def tearDown(self) -> None:
         self._stop_broker()
+        self._stop_rust_sidecar()
         for server in self.mock_servers:
             server.close()
         self.tmp.cleanup()
+
+    def _start_rust_sidecar(self) -> None:
+        if HUBBOT_BIN is None:
+            raise unittest.SkipTest(
+                "peers-hubbot binary not built; build services/hubbot-rust "
+                "(cargo build -p peers-hubbot) or set PEERS_HUBBOT_BIN"
+            )
+        rust_env = os.environ.copy()
+        for key in list(rust_env):
+            if key.startswith("HUBBOT_"):
+                rust_env.pop(key, None)
+        rust_env.update(
+            {
+                "HUBBOT_BIND_ADDR": f"127.0.0.1:{self.rust_port}",
+                "HUBBOT_BROKER_URL": self.base,
+                "CLAUDE_PEERS_HUB_TOKEN": TOKEN,
+                "HUBBOT_DB_PATH": str(self.root / "hubbot-rust.db"),
+                # Keep the turn loop deterministic: no background routine ticks.
+                "HUBBOT_RUST_ROUTINE_INTERVAL_MS": "0",
+            }
+        )
+        self.rust_log_handle = (self.root / "peers-hubbot.log").open("wb")
+        self.rust_process = subprocess.Popen(
+            [str(HUBBOT_BIN)],
+            cwd=REPO_ROOT,
+            env=rust_env,
+            stdout=self.rust_log_handle,
+            stderr=subprocess.STDOUT,
+        )
+        _wait_for(self._rust_health_ok, timeout=15.0, description="rust sidecar health")
+
+    def _rust_health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(f"{self.rust_base}/health", timeout=0.5) as resp:
+                if resp.status != 200:
+                    return False
+                payload = json.loads(resp.read().decode("utf-8", errors="replace") or "{}")
+                return payload.get("ok") is True
+        except Exception:
+            return False
+
+    def _stop_rust_sidecar(self) -> None:
+        process = getattr(self, "rust_process", None)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=2)
+        handle = getattr(self, "rust_log_handle", None)
+        if handle is not None and not handle.closed:
+            handle.close()
+        self.rust_log_handle = None
 
     def _stop_broker(self) -> None:
         if getattr(self, "broker", None) is not None and self.broker.poll() is None:
@@ -447,6 +614,15 @@ class SnapshotAndWelcomeTests(HubBotBrokerTestCase):
 
 
 class Stage1DeterministicTests(HubBotBrokerTestCase):
+    """The no-external-API UX flows, executed by the Rust-only engine.
+
+    The in-process TS stage-1 keyword engine was removed in the 3A-2b
+    cutover: every HubBot turn now runs on the real peers-hubbot sidecar.
+    Each flow below wires a loopback mock LLM that scripts the intent, then
+    asserts the deterministic machinery around it — broker-side cards,
+    confirmation staging, cancel, and real broker side effects.
+    """
+
     def _fleet_fixture(self) -> dict[str, str]:
         human = self.create_peer("Owner", "human")
         idle = self.create_peer("IdleBot")
@@ -468,69 +644,117 @@ class Stage1DeterministicTests(HubBotBrokerTestCase):
 
     def test_onboarding_flow_lists_four_bot_types_and_choices(self) -> None:
         human = self.create_peer("Owner", "human")
-        reply = self.ask_hubbot(human, "온보딩 시작")
-        text = reply["text"]
+        # The deterministic onboarding card is broker-side: /api/hubbot/welcome
+        # seeds the four connection tracks and the choice menu without an LLM.
+        status, payload = self.request("POST", "/api/hubbot/welcome", {})
+        self.assertEqual(status, 200, payload)
+        text = payload["message"]["text"]
         for keyword in ("앱봇", "클라우드 봇", "내 PC·서버 봇", "AI 데스크톱 앱"):
             self.assertIn(keyword, text)
         self.assertIn("[선택지]", text)
-        detail = self.ask_hubbot(human, "앱봇(피클·부이) 안내")
+        self.assertIn("온보딩 시작", text)
+        # Follow-up questions run through the Rust engine: the question must
+        # reach the provider and its answer must come back to the room.
+        mock = self.start_mock(
+            "openai",
+            responses=[_openai_text("앱봇은 피클·부이 앱에서 연결할 수 있습니다.")],
+        )
+        self.use_mock_llm(mock)
+        detail = self.ask_hubbot(human, "앱봇(피클·부이) 안내", timeout=25.0)
         self.assertIn("피클", detail["text"])
         self.assertIn("연결", detail["text"])
+        self.assertTrue(_mock_saw_text(mock, "앱봇(피클·부이) 안내"))
 
     def test_fleet_status_categories_and_workload(self) -> None:
         fixture = self._fleet_fixture()
-        reply = self.ask_hubbot(fixture["human"], "봇 현황 보여줘")
-        text = reply["text"]
-        self.assertIn("작업 중", text)
-        self.assertIn("유휴 · 바로 투입 가능", text)
-        self.assertIn("API 끊김", text)
-        self.assertIn("오프라인", text)
-        self.assertIn("WorkingBot", text)
-        self.assertIn("IdleBot", text)
-        self.assertIn("DegradedBot", text)
-        self.assertIn("OfflineBot", text)
-        self.assertIn("upstream 503 from mock", text)
-        self.assertIn("업무 1개", text)
-        self.assertIn("[선택지]", text)
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call("call_audit", "fleet_health_audit", {}),
+                _openai_tool_call("call_peers", "list_peers", {}),
+                _openai_tool_call("call_tasks", "list_tasks", {}),
+                _openai_text("현황 요약을 전달했습니다."),
+            ],
+        )
+        self.use_mock_llm(mock, confirm_before_action=False)
+        reply = self.ask_hubbot(fixture["human"], "봇 현황 보여줘", timeout=25.0)
+        self.assertIn("현황 요약을 전달했습니다", reply["text"])
+        self.assertEqual(len(mock.requests), 4)
+        tool_text = "\n".join(
+            "\n".join(_tool_result_texts(mock.requests[index]))
+            for index in (1, 2, 3)
+        )
+        # The categorized fleet facts reach the model through real tool
+        # results: degraded (with cause), offline, workload and the roster.
+        self.assertIn("DegradedBot", tool_text)
+        self.assertIn("upstream 503 from mock", tool_text)
+        self.assertIn("OfflineBot", tool_text)
+        self.assertIn("IdleBot", tool_text)
+        self.assertIn("WorkingBot", tool_text)
+        self.assertIn("WorkingBot 진행 업무", tool_text)
 
     def test_idle_recommendation_dry_run_confirm_executes_real_task_and_room(self) -> None:
         human = self.create_peer("Owner", "human")
         idle = self.create_peer("IdleBot")
-        reply = self.ask_hubbot(human, "유휴 봇에 업무 배분해줘")
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call(
+                    "call_task",
+                    "create_and_assign_task",
+                    {"title": "유휴 봇 배정 업무", "bot_id": idle},
+                ),
+            ],
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+        reply = self.ask_hubbot(human, "유휴 봇에 업무 배분해줘", timeout=25.0)
         self.assertIn("실행 전 확인이 필요합니다", reply["text"])
+        self.assertIn("유휴 봇 배정 업무", reply["text"])
         self.assertIn("IdleBot", reply["text"])
         self.assertIn("✅ 확인 · 바로 실행", reply["text"])
-        pending = self.wait_pending(True)
-        self.assertIn("업무 배정", pending["summary"])
-        # Nothing has been created yet.
+        # The staged batch lives inside the sidecar (the snapshot contract
+        # pins pending_action as null); nothing is created until confirmed.
         status, tasks = self.request("GET", "/api/tasks")
         self.assertEqual(status, 200, tasks)
-        self.assertEqual(len(tasks["tasks"]), 0)
-        confirm = self.ask_hubbot(human, "확인")
-        self.assertIn("✅ 실행했습니다", confirm["text"])
+        self.assertEqual(tasks["tasks"], [])
+        confirm = self.ask_hubbot(human, "확인", timeout=25.0)
+        self.assertIn("모두 실행했습니다", confirm["text"])
         status, tasks = self.request("GET", "/api/tasks")
         self.assertEqual(status, 200, tasks)
         self.assertEqual(len(tasks["tasks"]), 1)
         task = tasks["tasks"][0]
         self.assertEqual(task["assignees"], [idle])
         self.assertEqual(task["room_id"], f"task:{task['id']}")
-        self.assertIn(f"task:{task['id']}", confirm["text"])
         status, rooms = self.request("GET", "/api/rooms")
         self.assertEqual(status, 200, rooms)
         self.assertIn(f"task:{task['id']}", [room["id"] for room in rooms["rooms"]])
-        self.wait_pending(False)
+        # Confirming the staged batch never calls the LLM again.
+        self.assertEqual(len(mock.requests), 1)
 
     def test_cancel_clears_staged_action_without_side_effects(self) -> None:
         human = self.create_peer("Owner", "human")
-        self.create_peer("IdleBot")
-        self.ask_hubbot(human, "유휴 봇에 업무 배분")
-        self.wait_pending(True)
-        cancelled = self.ask_hubbot(human, "취소")
+        idle = self.create_peer("IdleBot")
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call(
+                    "call_task",
+                    "create_and_assign_task",
+                    {"title": "취소될 업무", "bot_id": idle},
+                ),
+            ],
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+        staged = self.ask_hubbot(human, "유휴 봇에 업무 배분", timeout=25.0)
+        self.assertIn("✅ 확인 · 바로 실행", staged["text"])
+        cancelled = self.ask_hubbot(human, "취소", timeout=25.0)
         self.assertIn("취소했습니다", cancelled["text"])
-        self.wait_pending(False)
+        self.assertIn("실행되지 않았습니다", cancelled["text"])
         status, tasks = self.request("GET", "/api/tasks")
         self.assertEqual(status, 200, tasks)
         self.assertEqual(tasks["tasks"], [])
+        # Cancelling the staged batch never reaches the LLM.
+        self.assertEqual(len(mock.requests), 1)
 
     def test_degraded_bot_diagnosis_and_real_reconnect(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -539,19 +763,44 @@ class Stage1DeterministicTests(HubBotBrokerTestCase):
             "UPDATE peers SET backend_status = 'degraded', backend_error = ? WHERE id = ?",
             ("oauth token expired", degraded),
         )
-        reply = self.ask_hubbot(human, "끊긴 봇 재연결해줘")
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call("call_audit", "fleet_health_audit", {}),
+                _openai_tool_call("call_reconnect", "update_peer", {"peer_id": degraded}),
+            ],
+        )
+        self.use_mock_llm(mock, confirm_before_action=True)
+        reply = self.ask_hubbot(human, "끊긴 봇 재연결해줘", timeout=25.0)
+        self.assertIn("실행 전 확인이 필요합니다", reply["text"])
         self.assertIn("DegradedBot", reply["text"])
-        self.assertIn("oauth token expired", reply["text"])
         self.assertIn("✅ 확인 · 바로 실행", reply["text"])
-        self.wait_pending(True)
-        result = self.ask_hubbot(human, "실행")
-        self.assertIn("재연결 요청을 보냈습니다", result["text"])
-        # The real reconnect helper records a heartbeat fallback when no SSE client is attached.
-        self.assertIn("heartbeat_fallback", result["text"])
-        self.wait_pending(False)
-        self.assertIsNotNone(degraded)
+        # The diagnosis the model worked from is the real audit result: the
+        # degraded bot and its cause both come from the broker ledger.
+        audit_text = "\n".join(_tool_result_texts(mock.requests[1]))
+        self.assertIn("DegradedBot", audit_text)
+        self.assertIn("oauth token expired", audit_text)
+        result = self.ask_hubbot(human, "실행", timeout=25.0)
+        self.assertIn("모두 실행했습니다", result["text"])
+        self.assertIn("원격 업데이트를 요청했습니다", result["text"])
+        # The real recovery side effect: the update/reconnect request lands
+        # in the degraded bot's direct room even with no SSE client attached.
+        status, room_messages = self.request(
+            "GET",
+            f"/api/messages?room_id={urllib.parse.quote(f'direct:{degraded}')}&limit=20",
+        )
+        self.assertEqual(status, 200, room_messages)
+        self.assertTrue(
+            any(
+                "[peers-bridge 업데이트 요청]" in str(message.get("text") or "")
+                for message in room_messages.get("messages", [])
+            ),
+            room_messages.get("messages"),
+        )
+        # Confirming the staged recovery never calls the LLM again.
+        self.assertEqual(len(mock.requests), 2)
 
-    def test_approvals_and_unanswered_digest_and_cleanup(self) -> None:
+    def test_approvals_and_unanswered_digest_reach_the_model(self) -> None:
         human = self.create_peer("Owner", "human")
         bot = self.create_peer("BusyBot")
         status, approval = self.request(
@@ -573,17 +822,28 @@ class Stage1DeterministicTests(HubBotBrokerTestCase):
             timeout=5.0,
             description="unanswered message count",
         )
-        reply = self.ask_hubbot(human, "승인·미응답 확인")
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call("call_approvals", "list_pending_approvals", {}),
+                _openai_tool_call("call_peers", "list_peers", {}),
+                _openai_text("배포 승인 필요 카드 1건과 미응답 1건을 확인했습니다."),
+            ],
+        )
+        self.use_mock_llm(mock, confirm_before_action=False)
+        reply = self.ask_hubbot(human, "승인·미응답 확인", timeout=25.0)
         self.assertIn("배포 승인 필요", reply["text"])
         self.assertIn("미응답", reply["text"])
-        self.assertIn("미응답 모두 정리", reply["text"])
-        staged = self.ask_hubbot(human, "미응답 모두 정리")
-        self.assertIn("실행 전 확인이 필요합니다", staged["text"])
-        self.wait_pending(True)
-        done = self.ask_hubbot(human, "확인")
-        self.assertIn("정리했습니다", done["text"])
-        peers = self.snapshot()["peers"]
-        self.assertEqual(next(p.get("unanswered_count") for p in peers if p["id"] == bot), 0)
+        # Round 0 already carries the pending approval card in the system
+        # prompt, so a status question never needs a lookup to see it...
+        self.assertIn("배포 승인 필요", _system_prompt_text(mock.requests[0]))
+        # ...and the digest answers rest on real tool results.
+        approvals_text = "\n".join(_tool_result_texts(mock.requests[1]))
+        self.assertIn("배포 승인 필요", approvals_text)
+        self.assertIn("release window", approvals_text)
+        peers_text = "\n".join(_tool_result_texts(mock.requests[2]))
+        self.assertIn("BusyBot", peers_text)
+        self.assertIn("unanswered_count", peers_text)
 
 
 class AutonomousLLMTests(HubBotBrokerTestCase):
@@ -640,18 +900,21 @@ class AutonomousLLMTests(HubBotBrokerTestCase):
             }
         )
         self.assertEqual(status, 200, payload)
-        reply = self.ask_hubbot(human, "새 업무를 배정해줘", timeout=15.0)
+        reply = self.ask_hubbot(human, "새 업무를 배정해줘", timeout=25.0)
         self.assertIn("실행 전 확인이 필요합니다", reply["text"])
+        self.assertIn("확인 후 배정", reply["text"])
+        self.assertIn("✅ 확인 · 바로 실행", reply["text"])
         self.assertEqual(len(mock.requests), 1)
-        pending = self.wait_pending(True)
-        self.assertIn("확인 후 배정", pending["summary"])
+        # The staged batch lives inside the sidecar (the snapshot contract pins
+        # pending_action as null); the exact action is not executed yet.
         status, tasks = self.request("GET", "/api/tasks")
         self.assertEqual(tasks["tasks"], [])
-        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행")
-        self.assertIn("✅ 실행했습니다", confirmed["text"])
+        confirmed = self.ask_hubbot(human, "✅ 확인 · 바로 실행", timeout=25.0)
+        self.assertIn("모두 실행했습니다", confirmed["text"])
         status, tasks = self.request("GET", "/api/tasks")
         self.assertEqual(len(tasks["tasks"]), 1)
         self.assertEqual(tasks["tasks"][0]["title"], "확인 후 배정")
+        self.assertEqual(tasks["tasks"][0]["assignees"], [idle])
         # Confirming the staged action never calls the LLM again.
         self.assertEqual(len(mock.requests), 1)
 
@@ -669,10 +932,18 @@ class AutonomousLLMTests(HubBotBrokerTestCase):
             }
         )
         self.assertEqual(status, 200, payload)
-        reply = self.ask_hubbot(human, "봇 현황 보여줘", timeout=15.0)
-        self.assertIn("1단계 기본 모드로 응답합니다", reply["text"])
-        self.assertIn("유휴 · 바로 투입 가능", reply["text"])
+        reply = self.ask_hubbot(human, "봇 현황 보여줘", timeout=25.0)
+        # The Rust engine surfaces provider failures as a graceful
+        # user-facing error reply: the turn still gets an answer, the hub and
+        # sidecar stay healthy, and the configured credential never leaks.
+        self.assertIn("요청 처리 중 오류가 발생했습니다", reply["text"])
+        self.assertIn("429", reply["text"])
         self.assertNotIn("sk-local-test-key-123456", reply["text"])
+        self.assertNotIn("sk-local", reply["text"])
+        status, runtime = self.request("GET", "/hubbot/runtime")
+        self.assertEqual(status, 200, runtime)
+        self.assertTrue(runtime["ok"], runtime)
+        self.assertTrue(runtime["rust_healthy"], runtime)
 
     def test_anthropic_messages_tool_roundtrip(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -680,8 +951,8 @@ class AutonomousLLMTests(HubBotBrokerTestCase):
         mock = self.start_mock(
             "anthropic",
             responses=[
-                {"content": [{"type": "tool_use", "id": "tool_1", "name": "get_fleet_status", "input": {}}]},
-                {"content": [{"type": "text", "text": "현재 유휴 봇 1대를 확인했습니다."}]},
+                _anthropic_tool_use("tool_1", "list_peers", {}),
+                _anthropic_text("현재 유휴 봇 1대를 확인했습니다."),
             ],
         )
         status, payload = self.put_config(
@@ -694,7 +965,7 @@ class AutonomousLLMTests(HubBotBrokerTestCase):
             }
         )
         self.assertEqual(status, 200, payload)
-        reply = self.ask_hubbot(human, "현재 상태를 확인해줘", timeout=15.0)
+        reply = self.ask_hubbot(human, "현재 상태를 확인해줘", timeout=25.0)
         self.assertIn("유휴 봇 1대", reply["text"])
         self.assertEqual(len(mock.requests), 2)
         first = mock.requests[0]
@@ -705,6 +976,24 @@ class AutonomousLLMTests(HubBotBrokerTestCase):
         roles = [message.get("role") for message in second.get("messages", [])]
         self.assertIn("assistant", roles)
         self.assertIn("user", roles)
+        # The tool_use block roundtrips as an assistant message and its
+        # result comes back as a user tool_result content block.
+        assistant_blocks = [
+            part
+            for message in second.get("messages", [])
+            if message.get("role") == "assistant"
+            for part in (message.get("content") or [])
+            if isinstance(part, dict)
+        ]
+        self.assertTrue(any(part.get("type") == "tool_use" for part in assistant_blocks), assistant_blocks)
+        user_blocks = [
+            part
+            for message in second.get("messages", [])
+            if message.get("role") == "user"
+            for part in (message.get("content") or [])
+            if isinstance(part, dict)
+        ]
+        self.assertTrue(any(part.get("type") == "tool_result" for part in user_blocks), user_blocks)
 
     def test_anthropic_base_url_resolution_matches_rig_core(self) -> None:
         mock = self.start_mock("anthropic")
@@ -741,36 +1030,62 @@ class AutonomousLLMTests(HubBotBrokerTestCase):
 
 
 class HostEnvironmentSeparationTests(HubBotBrokerTestCase):
-    """Stage-1 + prompt must separate server·host runtimes from agent bots."""
+    """Engine context, tool data and policy denials must separate server·host
+    runtimes from agent bots."""
 
     def test_fleet_status_separates_agent_bots_from_server_hosts(self) -> None:
         human = self.create_peer("Owner", "human")
-        fleet = self.host_fleet()
-        reply = self.ask_hubbot(human, "봇 현황 보여줘")
-        text = reply["text"]
-        # Two clearly separated sections.
-        self.assertIn("🤖 **에이전트 봇**", text)
-        self.assertIn("🖥️ **서버·호스트 환경 (업무 배정 제외)**", text)
-        self.assertIn("업무 배정 불가", text)
-        self.assertIn("하위 에이전트 2대", text)
-        # Real bot names, never raw internal aliases.
-        self.assertIn("헌터", text)
-        self.assertIn("비서", text)
-        self.assertNotIn("OpenBot-Mac-agent-e7d1e4c4", text)
-        self.assertNotIn("OpenBot-Mac-agent-b2c3d4e5", text)
-        self.assertNotIn(fleet["hunter"], text)
-        # Only the two child agent bots are idle/assignable candidates.
-        self.assertIn("유휴 · 바로 투입 가능 (2)", text)
-        self.assertIn("[선택지]", text)
+        self.host_fleet()
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call("call_peers", "list_peers", {}),
+                _openai_text("에이전트 봇 2대와 호스트 1대를 구분해 보고했습니다."),
+            ],
+        )
+        self.use_mock_llm(mock)
+        reply = self.ask_hubbot(human, "봇 현황 보여줘", timeout=25.0)
+        tool_text = "\n".join(_tool_result_texts(mock.requests[1]))
+        # Child agents and the host runtime stay categorically separated in
+        # the fleet data the model reports from: real bot display names, never
+        # raw internal aliases.
+        self.assertIn("헌터", tool_text)
+        self.assertIn("비서", tool_text)
+        self.assertIn('"peer_category":"agent_bot"', tool_text)
+        self.assertIn('"peer_category":"host"', tool_text)
+        self.assertIn('"display_name":"헌터"', tool_text)
+        self.assertIn('"kind":"openbot-host"', tool_text)
+        # Only the two child agent bots are assignable candidates; the host
+        # runtime is categorized separately and never counted among them.
+        self.assertEqual(tool_text.count('"peer_category":"agent_bot"'), 2)
+        self.assertEqual(tool_text.count('"peer_category":"host"'), 1)
+        self.assertNotIn("OpenBot-Mac-agent-e7d1e4c4", reply["text"])
+        self.assertNotIn("OpenBot-Mac-agent-b2c3d4e5", reply["text"])
 
     def test_host_only_hub_never_recommends_the_host(self) -> None:
         human = self.create_peer("Owner", "human")
-        self.register_host("OpenBot-Mac", agents=[])
-        reply = self.ask_hubbot(human, "유휴 봇 추천해줘")
-        text = reply["text"]
-        self.assertIn("유휴 봇이 없습니다", text)
-        self.assertIn("OpenBot-Mac", text)
-        self.assertNotIn("새 업무를 배정하세요", text)
+        host_id = self.register_host("OpenBot-Mac", agents=[])
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call("call_task", "create_and_assign_task", {"title": "호스트에 배정", "bot_id": host_id}),
+                _openai_text("지금 배정 가능한 에이전트 봇이 없습니다."),
+            ],
+        )
+        self.use_mock_llm(mock)
+        reply = self.ask_hubbot(human, "유휴 봇 추천해줘", timeout=25.0)
+        # The host runtime is never an assignment target: the tool result
+        # handed back to the LLM denies the host outright.
+        tool_text = "\n".join(_tool_result_texts(mock.requests[1]))
+        self.assertIn("OpenBot-Mac", tool_text)
+        self.assertIn("서버·실행 환경 호스트", tool_text)
+        self.assertIn("업무 배정·대화 대상이 아닙니다", tool_text)
+        # A host-only hub has no assignable child bot to recommend instead.
+        self.assertNotIn("사용하세요", tool_text)
+        self.assertEqual(len(mock.requests), 2)
+        status, tasks = self.request("GET", "/api/tasks")
+        self.assertEqual(status, 200, tasks)
+        self.assertEqual(tasks["tasks"], [])
 
     def test_snapshot_propagates_display_names_and_categories(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -783,10 +1098,24 @@ class HostEnvironmentSeparationTests(HubBotBrokerTestCase):
         self.assertEqual(child.get("host_id"), host["id"])
         self.assertEqual(child["display_name"], "헌터")
         self.assertEqual(child["agent_name"], "헌터")
-        reply = self.ask_hubbot(human, "봇 상태 알려줘")
-        # Human-facing text never leaks the raw `*-agent-<uuid>` alias.
+        mock = self.start_mock(
+            "openai",
+            responses=[
+                _openai_tool_call("call_peers", "list_peers", {}),
+                _openai_text("헌터와 비서를 확인했습니다."),
+            ],
+        )
+        self.use_mock_llm(mock)
+        reply = self.ask_hubbot(human, "봇 상태 알려줘", timeout=25.0)
+        # Human-facing text never leaks the raw `*-agent-<uuid>` alias...
         self.assertNotIn(child["alias"], reply["text"])
         self.assertIn("헌터", reply["text"])
+        # ...while the engine itself addresses the child bot by its
+        # propagated display name in both tool data and prompt context.
+        tool_text = "\n".join(_tool_result_texts(mock.requests[1]))
+        self.assertIn('"display_name":"헌터"', tool_text)
+        self.assertIn('"agent_name":"헌터"', tool_text)
+        self.assertIn("헌터 (OpenBot-Mac)", _system_prompt_text(mock.requests[0]))
 
     def test_assign_task_to_host_is_rejected_with_child_bot_names(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -799,9 +1128,10 @@ class HostEnvironmentSeparationTests(HubBotBrokerTestCase):
             ],
         )
         self.use_mock_llm(mock)
-        reply = self.ask_hubbot(human, "OpenBot-Mac에 업무를 배정해줘", timeout=15.0)
+        reply = self.ask_hubbot(human, "OpenBot-Mac에 업무를 배정해줘", timeout=25.0)
         self.assertIn("호스트 환경", reply["text"])
-        # The tool result handed back to the LLM explains why and names the real bots.
+        # The tool result handed back to the LLM explains why and names the
+        # real child agent bots that can take the work instead.
         self.assertEqual(len(mock.requests), 2)
         tool_messages = [
             message for message in mock.requests[1]["body"]["messages"]
@@ -809,8 +1139,7 @@ class HostEnvironmentSeparationTests(HubBotBrokerTestCase):
         ]
         self.assertTrue(tool_messages, mock.requests[1]["body"]["messages"])
         tool_text = " ".join(str(message.get("content") or "") for message in tool_messages)
-        self.assertIn('"ok":false', tool_text)
-        self.assertIn("서버·호스트", tool_text)
+        self.assertIn("서버·실행 환경 호스트", tool_text)
         self.assertIn("헌터", tool_text)
         self.assertIn("비서", tool_text)
         # No real task was created for the host runtime.
@@ -823,21 +1152,26 @@ class HostEnvironmentSeparationTests(HubBotBrokerTestCase):
         fleet = self.host_fleet()
         mock = self.start_mock("openai", responses=[_openai_text("확인했습니다.")] * 2)
         self.use_mock_llm(mock)
-        self.ask_hubbot(human, "봇 현황 보여줘", timeout=15.0)
-        system_prompt = mock.requests[0]["body"]["messages"][0]["content"]
-        self.assertIn("[실제 에이전트 봇 목록 (업무 배정·대화 가능)]", system_prompt)
-        self.assertIn("[서버·호스트 환경 목록 (모니터링·복구 전용 — 업무 배정 절대 금지)]", system_prompt)
+        self.ask_hubbot(human, "봇 현황 보여줘", timeout=25.0)
+        system_prompt = _system_prompt_text(mock.requests[0])
+        # Agent bots and server hosts are split into dedicated sections.
+        self.assertIn("[에이전트 봇]", system_prompt)
+        self.assertIn("[실행 환경 호스트]", system_prompt)
         self.assertIn("헌터", system_prompt)
         self.assertIn("OpenBot-Mac", system_prompt)
-        self.assertIn("업무 배정 불가", system_prompt)
-        self.assertIn("display_name", system_prompt)
+        self.assertIn("현재 상태: 피어 전체", system_prompt)
+        # Display names only: raw aliases and internal peer ids never appear.
         self.assertNotIn("OpenBot-Mac-agent-e7d1e4c4", system_prompt)
-        # Built-in public ops knowledge is ALWAYS embedded.
+        self.assertNotIn(fleet["host"], system_prompt)
+        self.assertNotIn(fleet["hunter"], system_prompt)
+        # Built-in public ops knowledge is ALWAYS embedded...
         self.assertIn("[peers-bridge 운영 핵심 지식", system_prompt)
         self.assertIn("[허브 기본 운영 원칙]", system_prompt)
-        # Internal ids are present ONLY for tool calls, alongside a rule that forbids saying them.
-        self.assertIn(f"id: {fleet['host']}", system_prompt)
-        self.assertIn("내부 코드를 절대 말하지 마세요", system_prompt)
+        # ...including the host-separation rule and the display-name rule that
+        # forbids speaking internal codes to the user.
+        self.assertIn("업무 배정 대상이 아니다", system_prompt)
+        self.assertIn("표시 이름(display_name)", system_prompt)
+        self.assertIn("-agent-<uuid>", system_prompt)
 
     def test_ops_guidance_survives_deleted_memories(self) -> None:
         human = self.create_peer("Owner", "human")
@@ -849,8 +1183,8 @@ class HostEnvironmentSeparationTests(HubBotBrokerTestCase):
         self.assertEqual(self.request("GET", "/api/hubbot/memories")[1]["memories"], [])
         mock = self.start_mock("openai", responses=[_openai_text("확인했습니다.")] * 2)
         self.use_mock_llm(mock)
-        self.ask_hubbot(human, "봇 현황 보여줘", timeout=15.0)
-        system_prompt = mock.requests[0]["body"]["messages"][0]["content"]
+        self.ask_hubbot(human, "봇 현황 보여줘", timeout=25.0)
+        system_prompt = _system_prompt_text(mock.requests[0])
         self.assertIn("[peers-bridge 운영 핵심 지식", system_prompt)
         self.assertIn("[허브 기본 운영 원칙]", system_prompt)
         self.assertIn("호스트/서버 환경", system_prompt)
