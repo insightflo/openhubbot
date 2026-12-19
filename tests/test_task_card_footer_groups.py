@@ -631,6 +631,11 @@ def _build_browser_test_html() -> str:
     kub_aliases_js = _extract_balanced_js(main_js, "const KUB_ICON_ALIASES = {")
     create_icon_js = _extract_balanced_js(main_js, "function createKubaiIcon(name, opts = {}) {")
     create_card_js = _extract_balanced_js(main_js, "const createBoardCard = tk => {")
+    # createBoardCard renders assignee pills through boardAssigneeLabel(); load the real
+    # helpers (boardSigText is its only non-global dependency) so the standalone harness
+    # matches production instead of throwing ReferenceError.
+    board_sig_text_js = _extract_balanced_js(main_js, "function boardSigText(value) {")
+    board_assignee_label_js = _extract_balanced_js(main_js, "function boardAssigneeLabel(aid) {")
 
     runner_js = f"""
 const text = v => (v == null ? '' : String(v));
@@ -660,6 +665,8 @@ const peerById = new Map([['bot-1', {{ id: 'bot-1', name: 'OpenBot' }}]]);
 const peerActivity = () => ({{ state: 'idle' }});
 const colorForEndpoint = () => '#2dd4bf';
 const displayName = id => (id === 'bot-1' ? 'OpenBot' : id);
+{board_sig_text_js}
+{board_assignee_label_js}
 const relative = () => '1m';
 const localHourMinute = () => '12:00';
 const parseMarkdownChecklist = () => ({{ total: 0, done: 0 }});

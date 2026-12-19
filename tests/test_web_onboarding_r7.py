@@ -348,14 +348,19 @@ class WebOnboardingR7StaticAndSecurityTests(unittest.TestCase):
         )
         self.assertIn("openToken(false)", install_copy_block)
 
-        # #174: Completion .empty-state in renderOnboardingChecklistCard + aria-pressed on #gsTemplateGrid
+        # #174: Checklist card hides on dismissal/completion + aria-pressed on #gsTemplateGrid
         card_fn = _extract_block(
             self.html,
             "function renderOnboardingChecklistCard()",
             "function markOnboardingMilestone(",
         )
-        self.assertIn("empty-state ob-complete-state", card_fn)
-        self.assertIn("onboardingCompleteDismissBtn", card_fn)
+        # Since 9815783 the card hides itself when every step is done
+        # (card.hidden = dismissed || checklistComplete) instead of rendering
+        # a .empty-state.ob-complete-state block with a completion dismiss button.
+        self.assertIn("card.hidden = dismissed || checklistComplete", card_fn)
+        self.assertIn("if (dismissed || checklistComplete) {", card_fn)
+        self.assertNotIn("empty-state ob-complete-state", card_fn)
+        self.assertNotIn("onboardingCompleteDismissBtn", card_fn)
 
         gs_grid_block = _extract_block(
             self.html,
