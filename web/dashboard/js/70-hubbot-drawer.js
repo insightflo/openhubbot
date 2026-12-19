@@ -653,6 +653,9 @@ function normalizeHubBotBriefing(raw) {
    room_id: text(obj.room_id || obj.source_room_id).trim(),
    assignee_names: assigneeNames,
    idle_minutes: hubBotCount(obj.idle_minutes != null ? obj.idle_minutes : obj.stalled_minutes),
+   scheduled_at: text(obj.scheduled_at).trim(),
+   next_schedule: hubBotPlainObject(obj.next_schedule) ? { scheduled_at: text(obj.next_schedule.scheduled_at).trim() } : null,
+   due_at: text(obj.due_at).trim(),
   };
  });
  return {
@@ -1653,6 +1656,48 @@ function closeHubBotStalledPopover(restoreFocus = false) {
   if (restoreFocus && typeof btn.focus === 'function') btn.focus();
  }
 }
+function hubBotStalledScheduleSource(item) {
+ // Unified task+schedule SSOT: a stalled item carries its schedule directly
+ // (scheduled_at / next_schedule.scheduled_at / due_at) or via the matching
+ // task row in state.tasks, resolved by id.
+ const obj = hubBotPlainObject(item) || {};
+ const next = hubBotPlainObject(obj.next_schedule) || {};
+ const direct = text(obj.scheduled_at).trim() || text(next.scheduled_at).trim() || text(obj.due_at).trim();
+ if (direct) return direct;
+ const idVal = obj.id != null ? String(obj.id).trim() : '';
+ if (!idVal) return '';
+ const taskList = typeof state !== 'undefined' && state && Array.isArray(state.tasks) ? state.tasks : [];
+ for (const task of taskList) {
+  if (!task || typeof task !== 'object') continue;
+  if (String(task.id == null ? '' : task.id).trim() !== idVal) continue;
+  const taskNext = hubBotPlainObject(task.next_schedule) || {};
+  const fromTask = text(task.scheduled_at).trim() || text(taskNext.scheduled_at).trim() || text(task.due_at).trim();
+  if (fromTask) return fromTask;
+ }
+ return '';
+}
+function hubBotStalledScheduleInfo(value, nowMs) {
+ // Compact human label for the stalled-row time pill: 오늘/내일 HH:MM within
+ // the next two days, MM/DD HH:MM otherwise; past times are flagged overdue.
+ const raw = text(value).trim();
+ if (!raw) return null;
+ const ms = Date.parse(raw);
+ if (!Number.isFinite(ms)) return { label: raw, overdue: false };
+ const now = Number.isFinite(Number(nowMs)) ? Number(nowMs) : Date.now();
+ const date = new Date(ms);
+ const pad = n => String(n).padStart(2, '0');
+ const hm = pad(date.getHours()) + ':' + pad(date.getMinutes());
+ const nowDate = new Date(now);
+ const startDay = Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
+ const nowDay = Date.UTC(nowDate.getFullYear(), nowDate.getMonth(), nowDate.getDate());
+ const dayDelta = Math.round((startDay - nowDay) / 86400000);
+ const _t = typeof t === 'function' ? t : (ko) => ko;
+ let label;
+ if (dayDelta === 0) label = _t('오늘 ', 'Today ') + hm;
+ else if (dayDelta === 1) label = _t('내일 ', 'Tomorrow ') + hm;
+ else label = pad(date.getMonth() + 1) + '/' + pad(date.getDate()) + ' ' + hm;
+ return { label, overdue: ms < now };
+}
 function renderHubBotStalledPopover(popoverEl, items, callbacks) {
  if (!popoverEl) return 0;
  const doc = popoverEl.ownerDocument || (typeof document !== 'undefined' ? document : null);
@@ -1681,6 +1726,14 @@ function renderHubBotStalledPopover(popoverEl, items, callbacks) {
   nameSpan.className = 'hubbot-stalled-name';
   nameSpan.textContent = String(item.title || '').trim() || _t('제목 없는 업무', 'Untitled task');
   titleLine.appendChild(nameSpan);
+  const scheduleInfo = hubBotStalledScheduleInfo(hubBotStalledScheduleSource(item));
+  if (scheduleInfo && scheduleInfo.label) {
+   const timePill = doc.createElement('span');
+   timePill.className = 'hubbot-stalled-time' + (scheduleInfo.overdue ? ' is-overdue' : '');
+   timePill.textContent = scheduleInfo.label;
+   timePill.title = (scheduleInfo.overdue ? _t('기한 지남', 'Overdue') : _t('예정 시각', 'Scheduled time')) + ' · ' + scheduleInfo.label;
+   titleLine.appendChild(timePill);
+  }
   main.appendChild(titleLine);
   const metaParts = [];
   const assignees = Array.isArray(item.assignee_names) ? item.assignee_names.filter(Boolean) : [];
