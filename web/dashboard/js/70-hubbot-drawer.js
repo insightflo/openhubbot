@@ -419,6 +419,41 @@ function hubBotDecisionProviderDefaultsFor(config, providerId) {
 function hubBotDecisionProviderNeedsKey(config, providerId) {
  return hubBotDecisionProviderDefaultsFor(config, providerId).needsKey !== false;
 }
+// API key status clarity: a saved key is replace-only, an unsaved key must ask
+// for a new one. "Leave blank to keep" may only appear when a key is stored.
+function hubBotKeySavedFlag(value) {
+ return value === true || value === 'true';
+}
+function hubBotMainKeySaved(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ return hubBotKeySavedFlag(src.has_api_key) || Boolean(text(src.api_key_hint).trim());
+}
+function hubBotDecisionKeySaved(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ return hubBotKeySavedFlag(src.has_decision_api_key) || Boolean(text(src.decision_api_key_hint).trim());
+}
+function hubBotKeyStatusText(hasSavedKey, savedHint) {
+ const hint = text(savedHint).trim();
+ if (hasSavedKey === true || hint) {
+  const shown = hint || '••••';
+  return t('키 저장됨: ' + shown + ' (새 키 입력 시 교체)', 'Key saved: ' + shown + ' (enter a new key to replace)');
+ }
+ return t('키 미저장 · 새 API 키를 입력해 주세요.', 'Key not saved · enter an API key.');
+}
+function hubBotMainKeyStatusText(cfg) {
+ const src = hubBotPlainObject(cfg) || {};
+ return hubBotKeyStatusText(hubBotMainKeySaved(src), src.api_key_hint);
+}
+function hubBotDecisionKeyStatusText(cfg, needsKey) {
+ if (needsKey === false) return t('이 제공자는 API 키가 필요 없습니다.', 'This provider does not need an API key.');
+ const src = hubBotPlainObject(cfg) || {};
+ return hubBotKeyStatusText(hubBotDecisionKeySaved(src), src.decision_api_key_hint);
+}
+function hubBotKeyPlaceholder(hasSavedKey) {
+ return hasSavedKey === true
+  ? t('저장된 키를 유지하려면 비워두세요', 'Leave blank to keep the saved key')
+  : t('새 API 키 입력', 'Enter a new API key');
+}
 function hubBotDecisionProviderDescription(config, providerId) {
  const def = hubBotDecisionProviderDefaultsFor(config, providerId);
  return t(def.descKo, def.descEn);
@@ -1027,10 +1062,9 @@ function syncHubBotDialog() {
  if ($('hubbotSystemPromptExtra')) $('hubbotSystemPromptExtra').value = text(cfg.system_prompt_extra);
  if ($('hubbotUserTimezone')) $('hubbotUserTimezone').value = text(cfg.user_timezone);
  const keyHint = $('hubbotApiKeyHint');
- if (keyHint) {
-  const hint = text(cfg.api_key_hint).trim();
-  keyHint.textContent = hint ? t('저장된 키: ', 'Saved key: ') + hint : t('저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.');
- }
+ if (keyHint) keyHint.textContent = hubBotMainKeyStatusText(cfg);
+ const keyInput = $('hubbotApiKey');
+ if (keyInput) keyInput.placeholder = hubBotKeyPlaceholder(hubBotMainKeySaved(cfg));
  const oauthState = $('hubbotOauthState');
  if (oauthState) oauthState.textContent = text(cfg.oauth_connected) === 'true' || cfg.oauth_connected === true ? t('연결됨', 'Connected') : t('선택 사항', 'Optional');
  renderHubBotSubCards();
@@ -1454,15 +1488,12 @@ function applyHubBotDecisionProviderDefaults() {
  if (keyInput) {
   keyInput.disabled = !needsKey;
   if (!needsKey) keyInput.value = '';
+  keyInput.placeholder = needsKey ? hubBotKeyPlaceholder(hubBotDecisionKeySaved(hubBotConfigCache)) : '';
  }
  const badge = $('hubbotDecisionProviderBadge');
  if (badge) badge.textContent = hubBotDecisionProviderDescription(hubBotConfigCache, provider);
  const hint = $('hubbotDecisionApiKeyHint');
- if (hint) {
-  hint.textContent = needsKey
-   ? t('저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.')
-   : t('이 제공자는 API 키가 필요 없습니다.', 'This provider does not need an API key.');
- }
+ if (hint) hint.textContent = hubBotDecisionKeyStatusText(hubBotConfigCache, needsKey);
  if (isHubBotLocalDecisionProvider(provider)) void loadHubBotDecisionLocalStatus(provider, false);
  syncHubBotDecisionModeUi();
 }
@@ -1486,12 +1517,9 @@ function renderHubBotDecisionSection() {
  const badge = $('hubbotDecisionProviderBadge');
  if (badge) badge.textContent = hubBotDecisionProviderDescription(cfg, provider);
  const hint = $('hubbotDecisionApiKeyHint');
- const savedHint = text(cfg.decision_api_key_hint).trim();
- if (hint) {
-  if (!needsKey) hint.textContent = t('이 제공자는 API 키가 필요 없습니다.', 'This provider does not need an API key.');
-  else if (savedHint) hint.textContent = t('저장된 키: ', 'Saved key: ') + savedHint;
-  else hint.textContent = t('저장된 키는 다시 표시하지 않습니다. 비워두면 기존 키를 그대로 유지합니다.', 'Saved keys are never shown again. Leave blank to keep the existing key.');
- }
+ if (hint) hint.textContent = hubBotDecisionKeyStatusText(cfg, needsKey);
+ const decisionKeyInput = $('hubbotDecisionApiKey');
+ if (decisionKeyInput) decisionKeyInput.placeholder = needsKey ? hubBotKeyPlaceholder(hubBotDecisionKeySaved(cfg)) : '';
  renderHubBotDecisionStats();
  syncHubBotDecisionModeUi();
  if (isHubBotLocalDecisionProvider(provider) && (!hubBotDecisionLocalStatusCache || hubBotDecisionLocalStatusCache.provider !== hubBotDecisionLocalProviderId(provider))) void loadHubBotDecisionLocalStatus(provider, false);

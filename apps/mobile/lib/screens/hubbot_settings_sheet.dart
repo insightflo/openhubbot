@@ -1798,6 +1798,9 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
   Widget _buildApiKeyTab(AppStrings s, ColorScheme cs, bool isDark) {
     final providerSpecs = _apiProviderOptions;
     final selectedProvider = _safeApiProvider(providerSpecs);
+    final apiKeyHint = _controller.hubBotConfig.apiKeyHint.trim();
+    final hasApiKey =
+        _controller.hubBotConfig.apiKeySet || apiKeyHint.isNotEmpty;
     return Column(
       key: const ValueKey('hubbot-pane-api-key'),
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1885,25 +1888,22 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
           onChanged: (_) => _userEditedFields = true,
           decoration: InputDecoration(
             labelText: s.t('API 키', 'API key'),
-            hintText: _controller.hubBotConfig.apiKeyHint.trim().isNotEmpty
-                ? s.t(
-                    '저장됨: ${_controller.hubBotConfig.apiKeyHint}',
-                    'Saved: ${_controller.hubBotConfig.apiKeyHint}',
-                  )
-                : s.t('sk-...', 'sk-...'),
+            // "비우면 기존 키 유지" is only truthful when a key is actually saved.
+            hintText: hasApiKey
+                ? (apiKeyHint.isNotEmpty
+                      ? s.t('저장됨: $apiKeyHint', 'Saved: $apiKeyHint')
+                      : s.t('비우면 기존 키 유지', 'Leave empty to keep the key'))
+                : s.t('새 API 키 입력', 'Enter a new API key'),
             isDense: true,
           ),
         ),
         const SizedBox(height: 6),
-        Text(
-          s.t(
-            '키를 비워 저장하면 기존 키를 유지합니다.',
-            'Leave the key empty to keep the existing key.',
-          ),
-          style: TextStyle(
-            fontSize: 11,
-            color: cs.onSurface.withValues(alpha: 0.62),
-          ),
+        _buildKeyStatusRow(
+          key: const ValueKey('hubbot-api-key-status'),
+          s: s,
+          isDark: isDark,
+          saved: hasApiKey,
+          hint: apiKeyHint,
         ),
       ],
     );
@@ -2167,6 +2167,10 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
     final providerId = _safeDecisionProvider(options);
     final spec = _decisionProviderSpec(providerId);
     final decisionKeyHint = _controller.hubBotConfig.decisionApiKeyHint.trim();
+    final hasDecisionKey =
+        _controller.hubBotConfig.hasDecisionApiKey ||
+        decisionKeyHint.isNotEmpty;
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     final modeHint = switch (_decisionMode) {
       'shadow' => s.t(
         '관찰: 응답 변경 없이 속도·절감만 측정',
@@ -2327,14 +2331,25 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
                 onChanged: (_) => _userEditedFields = true,
                 decoration: InputDecoration(
                   labelText: s.t('디시전 API 키', 'Decision API key'),
-                  hintText: decisionKeyHint.isNotEmpty
-                      ? s.t(
-                          '저장됨: $decisionKeyHint',
-                          'Saved: $decisionKeyHint',
-                        )
-                      : s.t('비우면 기존 키 유지', 'Leave empty to keep the key'),
+                  // "비우면 기존 키 유지" is only truthful when a key is saved.
+                  hintText: hasDecisionKey
+                      ? (decisionKeyHint.isNotEmpty
+                            ? s.t(
+                                '저장됨: $decisionKeyHint',
+                                'Saved: $decisionKeyHint',
+                              )
+                            : s.t('비우면 기존 키 유지', 'Leave empty to keep the key'))
+                      : s.t('새 API 키 입력', 'Enter a new API key'),
                   isDense: true,
                 ),
+              ),
+              const SizedBox(height: 6),
+              _buildKeyStatusRow(
+                key: const ValueKey('hubbot-decision-api-key-status'),
+                s: s,
+                isDark: isDark,
+                saved: hasDecisionKey,
+                hint: decisionKeyHint,
               ),
             ],
             const SizedBox(height: 8),
@@ -2683,6 +2698,39 @@ class _HubBotSettingsSheetState extends State<HubBotSettingsSheet> {
         fontWeight: FontWeight.w700,
         letterSpacing: -0.1,
         color: cs.onSurface.withValues(alpha: 0.78),
+      ),
+    );
+  }
+
+  /// Crisp saved/unsaved status row shown under an API key field so users
+  /// always know whether a key is stored on the hub. "저장됨" is emerald,
+  /// "미저장" is amber (AA in both themes via the AppColors text variants).
+  Widget _buildKeyStatusRow({
+    required Key key,
+    required AppStrings s,
+    required bool isDark,
+    required bool saved,
+    required String hint,
+  }) {
+    final color = saved
+        ? (isDark ? AppColors.emerald : AppColors.emeraldLightText)
+        : AppColors.amberTextFor(isDark ? Brightness.dark : Brightness.light);
+    final label = saved
+        ? (hint.trim().isEmpty
+              ? s.t('키 저장됨 · 새 키 입력 시 교체', 'Key saved · enter a new key to replace')
+              : s.t(
+                  '키 저장됨 (${hint.trim()}) · 새 키 입력 시 교체',
+                  'Key saved (${hint.trim()}) · enter a new key to replace',
+                ))
+        : s.t('키 미저장 · API 키를 입력하세요', 'Key not saved · enter an API key');
+    return Text(
+      key: key,
+      label,
+      style: TextStyle(
+        fontSize: 11,
+        fontWeight: FontWeight.w600,
+        height: 1.35,
+        color: color,
       ),
     );
   }

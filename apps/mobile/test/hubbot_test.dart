@@ -2290,4 +2290,176 @@ void main() {
       expect(find.text('설치됨'), findsWidgets);
     });
   });
+
+  group('HubBotSettingsSheet API key saved status', () {
+    Future<void> pumpSheet(
+      WidgetTester tester,
+      HubController controller, {
+      Size size = const Size(360, 640),
+    }) async {
+      tester.view.physicalSize = size;
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: buildLightTheme(),
+          home: MediaQuery(
+            data: MediaQueryData(
+              size: size,
+              textScaler: const TextScaler.linear(1.3),
+            ),
+            child: Scaffold(body: HubBotSettingsSheet(controller: controller)),
+          ),
+        ),
+      );
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+    }
+
+    Text statusTextOf(WidgetTester tester, String key) =>
+        tester.widget<Text>(find.byKey(ValueKey(key)));
+
+    testWidgets('main key: unsaved hub shows 미저장 and never promises '
+        'keep-on-empty', (tester) async {
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await pumpSheet(tester, controller);
+      await tester.tap(find.byKey(const ValueKey('hubbot-tab-api-key')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      expect(
+        find.byKey(const ValueKey('hubbot-pane-api-key')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-api-key-field')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-api-key-status')),
+        findsOneWidget,
+      );
+      final status = statusTextOf(tester, 'hubbot-api-key-status');
+      expect(status.data, contains('키 미저장'));
+      expect(status.data, contains('API 키를 입력하세요'));
+      // NEVER say "leave empty to keep the key" when no key is stored.
+      expect(status.data, isNot(contains('기존 키')));
+      expect(find.textContaining('비우면 기존 키 유지'), findsNothing);
+      expect(find.textContaining('기존 키를 유지'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('main key: saved hub shows 키 저장됨 with the masked hint',
+        (tester) async {
+      final fake = _FakeHub(
+        configPayload: {
+          ..._configPayload(),
+          'api_key_set': true,
+          'api_key_hint': '••••7c31',
+        },
+      );
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await pumpSheet(tester, controller);
+      await tester.tap(find.byKey(const ValueKey('hubbot-tab-api-key')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      expect(
+        find.byKey(const ValueKey('hubbot-api-key-status')),
+        findsOneWidget,
+      );
+      final status = statusTextOf(tester, 'hubbot-api-key-status');
+      expect(status.data, contains('키 저장됨'));
+      expect(status.data, contains('••••7c31'));
+      expect(status.data, contains('새 키 입력 시 교체'));
+      expect(status.data, isNot(contains('미저장')));
+      // Replace-only semantics: the keep-on-empty hint stays truthful here.
+      expect(find.textContaining('저장됨: ••••7c31'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('decision key: saved hub shows 키 저장됨 (hint) in the card',
+        (tester) async {
+      final fake = _FakeHub(configPayload: _decisionConfigPayload());
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await pumpSheet(tester, controller);
+      await tester.tap(find.byKey(const ValueKey('hubbot-tab-options')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      // decision_mode == shadow reveals the provider form immediately.
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-api-key-field')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-api-key-status')),
+        findsOneWidget,
+      );
+      final status = statusTextOf(tester, 'hubbot-decision-api-key-status');
+      expect(status.data, contains('키 저장됨'));
+      expect(status.data, contains('••••9f2a'));
+      expect(status.data, isNot(contains('미저장')));
+      expect(find.textContaining('비우면 기존 키 유지'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('decision key: unsaved hub shows 미저장 once the form is '
+        'revealed', (tester) async {
+      final fake = _FakeHub();
+      final controller = await _createController(fake);
+      addTearDown(() async {
+        controller.dispose();
+        await fake.dispose();
+      });
+
+      await pumpSheet(tester, controller);
+      await tester.tap(find.byKey(const ValueKey('hubbot-tab-options')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      // Older hubs default to off; reveal the provider form first.
+      final shadowChip = find.byKey(
+        const ValueKey('hubbot-decision-mode-shadow'),
+      );
+      await tester.ensureVisible(shadowChip);
+      await tester.pump();
+      await tester.tap(shadowChip);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 60));
+
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-api-key-field')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const ValueKey('hubbot-decision-api-key-status')),
+        findsOneWidget,
+      );
+      final status = statusTextOf(tester, 'hubbot-decision-api-key-status');
+      expect(status.data, contains('키 미저장'));
+      expect(status.data, contains('API 키를 입력하세요'));
+      // The keep-on-empty hint must never appear without a stored key.
+      expect(find.textContaining('비우면 기존 키 유지'), findsNothing);
+      expect(find.textContaining('기존 키를 유지'), findsNothing);
+      expect(tester.takeException(), isNull);
+    });
+  });
 }

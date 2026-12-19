@@ -1009,6 +1009,72 @@ console.log(JSON.stringify({
         # HubBot chat header helpers must stay untouched by the decision section.
         self.assertIn("function renderMessengerMain(", self.html)
 
+    def test_api_key_status_distinguishes_saved_vs_unsaved(self) -> None:
+        result = self._run_helpers(
+            """
+const out = {};
+out.savedWithHint = hubBotDecisionKeyStatusText({ has_decision_api_key: true, decision_api_key_hint: 'sk-...9f2a' }, true);
+out.savedFlagOnly = hubBotDecisionKeyStatusText({ has_decision_api_key: true, decision_api_key_hint: '' }, true);
+out.savedHintOnly = hubBotDecisionKeyStatusText({ decision_api_key_hint: '••••1a2b' }, true);
+out.unsaved = hubBotDecisionKeyStatusText({ has_decision_api_key: false, decision_api_key_hint: '' }, true);
+out.unsavedOldHub = hubBotDecisionKeyStatusText({}, true);
+out.unsavedNullCfg = hubBotDecisionKeyStatusText(null, true);
+out.keylessProvider = hubBotDecisionKeyStatusText({ has_decision_api_key: true }, false);
+out.mainSaved = hubBotMainKeyStatusText({ has_api_key: true, api_key_hint: '••••7c31' });
+out.mainSavedFlagOnly = hubBotMainKeyStatusText({ has_api_key: true });
+out.mainUnsaved = hubBotMainKeyStatusText({ has_api_key: false, api_key_hint: '' });
+out.mainUnsavedOldHub = hubBotMainKeyStatusText({});
+out.savedFlags = [hubBotMainKeySaved({ has_api_key: true }), hubBotMainKeySaved({ api_key_hint: 'x' }), hubBotMainKeySaved({}), hubBotDecisionKeySaved({ has_decision_api_key: 'true' }), hubBotDecisionKeySaved({}), hubBotDecisionKeySaved({ has_decision_api_key: false })];
+out.placeholders = [hubBotKeyPlaceholder(true), hubBotKeyPlaceholder(false)];
+console.log(JSON.stringify(out));
+"""
+        )
+        # Saved: masked hint (or •••• fallback) plus explicit replace semantics.
+        self.assertEqual(result["savedWithHint"], "키 저장됨: sk-...9f2a (새 키 입력 시 교체)")
+        self.assertEqual(result["savedFlagOnly"], "키 저장됨: •••• (새 키 입력 시 교체)")
+        self.assertEqual(result["savedHintOnly"], "키 저장됨: ••••1a2b (새 키 입력 시 교체)")
+        self.assertEqual(result["mainSaved"], "키 저장됨: ••••7c31 (새 키 입력 시 교체)")
+        self.assertEqual(result["mainSavedFlagOnly"], "키 저장됨: •••• (새 키 입력 시 교체)")
+        # Unsaved (flag false, older hub without the flag, null config): the UI
+        # must ask for a new key and NEVER promise "leave blank to keep".
+        for state in ("unsaved", "unsavedOldHub", "unsavedNullCfg", "mainUnsaved", "mainUnsavedOldHub"):
+            with self.subTest(state=state):
+                self.assertIn("키 미저장", result[state])
+                self.assertIn("새 API 키를 입력", result[state])
+                self.assertNotIn("기존 키", result[state])
+                self.assertNotIn("비워두면", result[state])
+        # Keyless decision providers keep their dedicated message.
+        self.assertEqual(result["keylessProvider"], "이 제공자는 API 키가 필요 없습니다.")
+        self.assertEqual(
+            result["savedFlags"], [True, True, False, True, False, False]
+        )
+        # "Leave blank to keep" placeholder is reserved for the saved state.
+        self.assertEqual(result["placeholders"][0], "저장된 키를 유지하려면 비워두세요")
+        self.assertEqual(result["placeholders"][1], "새 API 키 입력")
+
+    def test_key_status_helpers_are_wired_into_every_hint_callsite(self) -> None:
+        for wiring in (
+            "keyHint.textContent = hubBotMainKeyStatusText(cfg);",
+            "keyInput.placeholder = hubBotKeyPlaceholder(hubBotMainKeySaved(cfg));",
+            "hint.textContent = hubBotDecisionKeyStatusText(hubBotConfigCache, needsKey);",
+            "hint.textContent = hubBotDecisionKeyStatusText(cfg, needsKey);",
+            "keyInput.placeholder = needsKey ? hubBotKeyPlaceholder(hubBotDecisionKeySaved(hubBotConfigCache)) : '';",
+            "decisionKeyInput.placeholder = needsKey ? hubBotKeyPlaceholder(hubBotDecisionKeySaved(cfg)) : '';",
+        ):
+            with self.subTest(wiring=wiring):
+                self.assertIn(wiring, self.html)
+        # The drawer's own hint branches never fall back to the misleading
+        # "leave blank to keep the existing key" copy for unsaved keys.
+        for fn_start, fn_end in (
+            ("function syncHubBotDialog()", "function renderHubBotSubCards()"),
+            ("function applyHubBotDecisionProviderDefaults()", "function renderHubBotDecisionSection()"),
+            ("function renderHubBotDecisionSection()", "async function testHubBotDecision()"),
+        ):
+            fn = _extract_between(self.html, fn_start, fn_end)
+            with self.subTest(fn=fn_start):
+                self.assertNotIn("기존 키를 그대로 유지", fn)
+                self.assertNotIn("비워두면 기존 키", fn)
+
     def test_decision_inline_scripts_pass_node_check(self) -> None:
         node = shutil.which("node")
         if node is None:
