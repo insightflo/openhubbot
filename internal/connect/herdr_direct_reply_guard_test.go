@@ -33,10 +33,22 @@ func newDirectReplyHub(t *testing.T) *directReplyHub {
 	rec := &directReplyHub{roomMsgs: map[string][]hub.Message{}}
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		if strings.HasPrefix(r.URL.Path, "/api/rooms/") && strings.HasSuffix(r.URL.Path, "/messages") {
-			room := strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/rooms/"), "/messages")
+		if r.URL.Path == "/list-room-messages" || (strings.HasPrefix(r.URL.Path, "/api/rooms/") && strings.HasSuffix(r.URL.Path, "/messages")) {
+			room := ""
+			callURI := r.URL.RequestURI()
+			if r.URL.Path == "/list-room-messages" {
+				var body struct {
+					RoomID string `json:"room_id"`
+					Limit  int    `json:"limit"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				room = body.RoomID
+				callURI = fmt.Sprintf("/list-room-messages?room_id=%s&limit=%d", room, body.Limit)
+			} else {
+				room = strings.TrimSuffix(strings.TrimPrefix(r.URL.Path, "/api/rooms/"), "/messages")
+			}
 			rec.mu.Lock()
-			rec.roomCalls = append(rec.roomCalls, r.URL.RequestURI())
+			rec.roomCalls = append(rec.roomCalls, callURI)
 			msgs := rec.roomMsgs[room]
 			fail := rec.roomErr
 			delay := rec.roomDelay
@@ -350,7 +362,7 @@ func TestHerdrDirectReplyGuardCoversDMRoomThreads(t *testing.T) {
 				t.Fatalf("expected suppressed fallback for room %s, got %+v", roomID, got)
 			}
 			uris := fx.hub.roomRequestURIs()
-			if len(uris) == 0 || !strings.Contains(uris[0], "/api/rooms/"+roomID+"/messages") {
+			if len(uris) == 0 || (!strings.Contains(uris[0], "room_id="+roomID) && !strings.Contains(uris[0], "/api/rooms/"+roomID+"/messages")) {
 				t.Fatalf("expected room API hit for %s, got %v", roomID, uris)
 			}
 		})
