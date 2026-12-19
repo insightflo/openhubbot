@@ -11153,3 +11153,453 @@ fn detached_turn_job_outcome_preserves_visual_reply_text() {
     assert_eq!(prose_result.chars().count(), PROSE_REPLY_MAX_CHARS + 1);
     assert!(prose_result.ends_with('…'));
 }
+
+fn outreach_followup_test_peers() -> Value {
+    json!([
+        {"id": "human", "role": "human", "status": "online"},
+        {"id": "Hunter", "alias": "헌터", "kind": "agent", "status": "online"}
+    ])
+}
+
+fn outreach_turn_request(text: &str, config: HubBotConfig) -> HubBotTurnRequest {
+    let mut request = turn_request(text, config);
+    request.scope_room_id = Some("room-ops".to_owned());
+    request
+}
+
+#[tokio::test]
+async fn outreach_followup_auto_wakes_on_timeout_and_posts_llm_status_and_followup() {
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let llm_calls = Arc::clone(&llm_calls);
+        MockHttpServer::start(move |_request| {
+            let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                // User turn: send the outreach, then answer the user.
+                0 => (
+                    200,
+                    openai_response_tool(&[(
+                        "send_message_to_bot",
+                        json!({"bot_id": "Hunter", "text": "배포 진행 상황 확인 부탁해"}),
+                    )]),
+                ),
+                1 => (
+                    200,
+                    openai_response_text("헌터에게 배포 상황을 물어봤어요. 답변이 오면 바로 정리해 드릴게요."),
+                ),
+                // Outreach follow-up wakeup job: verify reality first with a
+                // read-only tool, then author the status update.
+                2 => (
+                    200,
+                    openai_response_tool(&[(
+                        "read_room_messages",
+                        json!({"room_id": "direct:Hunter", "limit": 20}),
+                    )]),
+                ),
+                3 => (
+                    200,
+                    openai_response_text(
+                        "헌터가 아직 답을 안 줘서 대화방과 업무 원장을 직접 확인했는데 변동이 없어요. 조금 더 기다려 보고 5분 뒤에 다시 확인할게요.",
+                    ),
+                ),
+                _ => (200, openai_response_text("[SILENT]")),
+            }
+        })
+        .await
+    };
+    let llm_url = llm.url("/v1");
+    let broker_llm_url = llm_url.clone();
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {
+                        "provider": "openai",
+                        "auth_type": "api_key",
+                        "model": "test-model",
+                        "base_url": broker_llm_url,
+                        "api_key": ""
+                    },
+                    "mode": "chat",
+                    "peers": outreach_followup_test_peers(),
+                    "rooms": [],
+                    "recent_messages": []
+                }),
+            )
+        } else if request.method == "POST" && request.path == "/api/messages" {
+            (200, json!({"ok": true, "message_id": 501}))
+        } else if request.method == "GET" && request.path.starts_with("/api/rooms/") {
+            (200, json!({"messages": [], "has_more": false}))
+        } else if request.path == "/api/hubbot/internal/post" {
+            (200, json!({"ok": true, "message_id": 99}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+
+    let dir = TestTempDir::new();
+    let broker_client =
+        Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+    let engine = HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+    let engine = engine.with_outreach_followup_ms(80);
+
+    let mut config = test_config(&llm.url("/v1"));
+    config.confirm_before_action = false;
+    let response = engine
+        .handle_turn(outreach_turn_request(
+            "헌터한테 배포 진행 상황 물어봐 줘",
+            config,
+        ))
+        .await;
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert!(!response.staged, "outreach must execute: {response:?}");
+    assert_eq!(
+        engine.pending_outreach_followup_len(),
+        1,
+        "successful outreach with a positive message id must arm exactly one pending follow-up"
+    );
+
+    // No bot reply arrives: after the bounded wait the engine wakes itself,
+    // verifies reality with a read-only tool, and posts the LLM-authored
+    // status update to the waiting user's scope room.
+    timeout(Duration::from_millis(3_000), async {
+        loop {
+            let posted = broker.requests().iter().any(|req| {
+                req.method == "POST"
+                    && req.path == "/api/hubbot/internal/post"
+                    && req.body.contains("변동이 없어요")
+            });
+            if posted && llm.requests().len() >= 4 {
+                break;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("outreach follow-up wakeup posts the LLM-authored status");
+
+    assert_eq!(
+        engine.pending_outreach_followup_len(),
+        0,
+        "the wakeup consumes its pending entry (max one auto-wakeup per outreach)"
+    );
+    // The follow-up prompt must carry the exact outreach context.
+    let followup_prompt = llm
+        .requests()
+        .into_iter()
+        .find(|req| req.body.contains("외부 봇 회신 확인"))
+        .expect("outreach follow-up prompt must reach the LLM");
+    for expected in [
+        "Hunter",
+        "501",
+        "room-ops",
+        "헌터한테 배포 진행 상황 물어봐 줘",
+        "배포 진행 상황 확인 부탁해",
+    ] {
+        assert!(
+            followup_prompt.body.contains(expected),
+            "follow-up prompt must mention {expected}: {}",
+            followup_prompt.body
+        );
+    }
+    // A live verification tool actually ran against the broker.
+    assert!(
+        broker
+            .requests()
+            .iter()
+            .any(|req| req.method == "GET" && req.path.starts_with("/api/rooms/")),
+        "the wakeup job must run a read-only verification tool"
+    );
+    // The status update lands in the waiting user's scope room, authored by
+    // the LLM without any mechanical completion banner.
+    let posted = broker
+        .requests()
+        .into_iter()
+        .find(|req| {
+            req.method == "POST"
+                && req.path == "/api/hubbot/internal/post"
+                && req.body.contains("변동이 없어요")
+        })
+        .expect("posted follow-up update");
+    let body: Value = serde_json::from_str(&posted.body).expect("post body json");
+    assert_eq!(body["room_id"], json!("room-ops"));
+    assert!(
+        !posted.body.contains("작업 완료"),
+        "follow-up report must stay LLM-authored without a mechanical banner: {}",
+        posted.body
+    );
+}
+
+#[tokio::test]
+async fn outreach_followup_cancelled_when_bot_replies_in_time() {
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm = {
+        let llm_calls = Arc::clone(&llm_calls);
+        MockHttpServer::start(move |_| {
+            let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => (
+                    200,
+                    openai_response_tool(&[(
+                        "send_message_to_bot",
+                        json!({"bot_id": "Hunter", "text": "배포 상황 확인 부탁해"}),
+                    )]),
+                ),
+                1 => (200, openai_response_text("헌터에게 물어봤어요.")),
+                _ => (200, openai_response_text("[SILENT]")),
+            }
+        })
+        .await
+    };
+    let broker = MockHttpServer::start(move |request| {
+        if request.path == "/api/hubbot/internal/context" {
+            (
+                200,
+                json!({
+                    "config": {},
+                    "peers": outreach_followup_test_peers(),
+                    "recent_messages": []
+                }),
+            )
+        } else if request.method == "POST" && request.path == "/api/messages" {
+            (200, json!({"ok": true, "message_id": 502}))
+        } else {
+            (200, json!({"ok": true}))
+        }
+    })
+    .await;
+
+    let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+    // Keep the bot-report coalescing window far away so no digestion job can
+    // add LLM calls during the observation window.
+    let engine = engine
+        .with_outreach_followup_ms(200)
+        .with_report_coalesce_ms(60_000);
+
+    let mut config = test_config(&llm.url("/v1"));
+    config.confirm_before_action = false;
+    let response = engine
+        .handle_turn(outreach_turn_request(
+            "헌터한테 배포 상황 물어봐 줘",
+            config,
+        ))
+        .await;
+    assert!(response.ok, "unexpected response: {response:?}");
+    assert_eq!(engine.pending_outreach_followup_len(), 1);
+
+    // Hunter reports back (reply to the outreach message) before the 200ms
+    // timeout: the pending wakeup must be cancelled and removed.
+    engine
+        .handle_bot_report(BotReportInput {
+            bot_id: "Hunter".to_owned(),
+            bot_name: "헌터".to_owned(),
+            text: "배포 완료했습니다.".to_owned(),
+            report_message_id: Some(502),
+            room_id: Some("direct:Hunter".to_owned()),
+            config: None,
+        })
+        .await;
+    assert_eq!(
+        engine.pending_outreach_followup_len(),
+        0,
+        "a report from the target bot (reply_to_id match) must cancel the pending wakeup"
+    );
+
+    // Wait well past the 200ms timer window: the cancelled timer must wake
+    // nothing, so exactly the two original turn LLM calls exist.
+    sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        llm.requests().len(),
+        2,
+        "cancelled follow-up must never reach the LLM: requests={:?}",
+        llm.requests()
+            .iter()
+            .map(|req| req.body.chars().take(120).collect::<String>())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn outreach_followup_never_loops_recursively_and_respects_zero_disable() {
+    // Part 1: `outreach_followup_ms = 0` arms nothing at all.
+    {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    0 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "Hunter", "text": "확인 부탁해"}),
+                        )]),
+                    ),
+                    1 => (200, openai_response_text("헌터에게 요청을 보냈어요.")),
+                    _ => (200, openai_response_text("[SILENT]")),
+                }
+            })
+            .await
+        };
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {},
+                        "peers": outreach_followup_test_peers(),
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.method == "POST" && request.path == "/api/messages" {
+                (200, json!({"ok": true, "message_id": 503}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let (engine, _dir) = test_engine(broker.base_url.clone()).await;
+        let engine = engine.with_outreach_followup_ms(0);
+
+        let mut config = test_config(&llm.url("/v1"));
+        config.confirm_before_action = false;
+        let response = engine
+            .handle_turn(outreach_turn_request("헌터한테 확인 요청 전해 줘", config))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert_eq!(
+            engine.pending_outreach_followup_len(),
+            0,
+            "outreach_followup_ms = 0 must schedule nothing"
+        );
+        sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            llm.requests().len(),
+            2,
+            "disabled follow-up must never wake the LLM"
+        );
+        assert_eq!(engine.pending_outreach_followup_len(), 0);
+    }
+
+    // Part 2: a follow-up wakeup job itself never arms a nested follow-up
+    // timer, even when its LLM performs one bounded re-inquiry.
+    {
+        let llm_calls = Arc::new(AtomicUsize::new(0));
+        let llm = {
+            let llm_calls = Arc::clone(&llm_calls);
+            MockHttpServer::start(move |_| {
+                let call = llm_calls.fetch_add(1, Ordering::SeqCst);
+                match call {
+                    // User turn: outreach + final answer.
+                    0 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "Hunter", "text": "배포 진행 상황 확인 부탁해"}),
+                        )]),
+                    ),
+                    1 => (200, openai_response_text("헌터에게 물어봤어요.")),
+                    // Wakeup job: one bounded re-inquiry, then the report.
+                    2 => (
+                        200,
+                        openai_response_tool(&[(
+                            "send_message_to_bot",
+                            json!({"bot_id": "Hunter", "text": "1회 재확인 부탁해"}),
+                        )]),
+                    ),
+                    3 => (
+                        200,
+                        openai_response_text(
+                            "헌터가 답이 없어 재확인 요청을 한 번 더 보내고 원장도 확인했어요.",
+                        ),
+                    ),
+                    _ => (200, openai_response_text("[SILENT]")),
+                }
+            })
+            .await
+        };
+        let llm_url = llm.url("/v1");
+        let broker_llm_url = llm_url.clone();
+        let broker = MockHttpServer::start(move |request| {
+            if request.path == "/api/hubbot/internal/context" {
+                (
+                    200,
+                    json!({
+                        "config": {
+                            "provider": "openai",
+                            "auth_type": "api_key",
+                            "model": "test-model",
+                            "base_url": broker_llm_url,
+                            "api_key": ""
+                        },
+                        "mode": "chat",
+                        "peers": outreach_followup_test_peers(),
+                        "recent_messages": []
+                    }),
+                )
+            } else if request.method == "POST" && request.path == "/api/messages" {
+                (200, json!({"ok": true, "message_id": 504}))
+            } else if request.path == "/api/hubbot/internal/post" {
+                (200, json!({"ok": true, "message_id": 99}))
+            } else {
+                (200, json!({"ok": true}))
+            }
+        })
+        .await;
+        let dir = TestTempDir::new();
+        let broker_client =
+            Arc::new(BrokerClient::new(broker.base_url.clone(), "hub-token").expect("broker"));
+        let engine =
+            HubBotEngine::open(broker_client, dir.path.join("jobs.db"), 2).expect("engine");
+        let engine = engine.with_outreach_followup_ms(80);
+
+        let mut config = test_config(&llm.url("/v1"));
+        config.confirm_before_action = false;
+        let response = engine
+            .handle_turn(outreach_turn_request(
+                "헌터한테 배포 진행 상황 물어봐 줘",
+                config,
+            ))
+            .await;
+        assert!(response.ok, "unexpected response: {response:?}");
+        assert_eq!(engine.pending_outreach_followup_len(), 1);
+
+        // Wait until the wakeup job finished all four scripted LLM calls.
+        timeout(Duration::from_millis(3_000), async {
+            loop {
+                if llm.requests().len() >= 4 {
+                    break;
+                }
+                sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("outreach follow-up job runs its bounded re-inquiry and report");
+
+        // The re-inquiry executed inside the outreach follow-up job and got
+        // message id 504 from the broker; the strict anti-loop guard must
+        // keep it from arming any nested wakeup timer.
+        assert!(
+            broker.requests().iter().any(|req| {
+                req.method == "POST"
+                    && req.path == "/api/messages"
+                    && req.body.contains("1회 재확인 부탁해")
+            }),
+            "the wakeup job's single bounded re-inquiry must actually send"
+        );
+        sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            engine.pending_outreach_followup_len(),
+            0,
+            "a follow-up job must never arm a nested follow-up timer"
+        );
+        assert_eq!(
+            llm.requests().len(),
+            4,
+            "no second wakeup job may run after the follow-up job's own re-inquiry"
+        );
+    }
+}
