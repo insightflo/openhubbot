@@ -5,7 +5,9 @@
 //! only supplies typed actions, input validation, peer classification, and the
 //! broker transport needed to execute an already approved action.
 
-use crate::broker_client::{BrokerClient, BrokerContext, BrokerError};
+use crate::broker_client::{
+    BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery, ledger_ids_param,
+};
 use crate::jobs::{WorkSessionPool, WorkingPlanStep, truncate_chars_exact};
 use crate::llm::{LlmToolDef, TraceSpanEnrichment};
 use chrono::{DateTime, Utc};
@@ -346,12 +348,38 @@ pub enum HubBotAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
+    SearchLedger {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scope: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ids: Option<Vec<i64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "q")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bot_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        theme: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_only: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        needs_ceo_decision: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compact: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
+    },
     FleetHealthAudit,
     ListTasks {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bot_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "q")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ids: Option<Vec<i64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         limit: Option<u32>,
     },
@@ -362,6 +390,12 @@ pub enum HubBotAction {
         status: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         theme: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none", alias = "q")]
+        query: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ids: Option<Vec<i64>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         from: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -416,6 +450,8 @@ pub enum HubBotAction {
         status: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         topic: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        ids: Option<Vec<i64>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         needs_ceo_decision: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,6 +795,7 @@ impl HubBotAction {
             Self::ListRooms { .. } => "list_rooms",
             Self::ReadRoomMessages { .. } => "read_room_messages",
             Self::SearchMessages { .. } => "search_messages",
+            Self::SearchLedger { .. } => "search_ledger",
             Self::FleetHealthAudit => "fleet_health_audit",
             Self::ListTasks { .. } => "list_tasks",
             Self::ListBotSchedules { .. } => "list_bot_schedules",
@@ -820,6 +857,7 @@ impl HubBotAction {
             | Self::ListRooms { .. }
             | Self::ReadRoomMessages { .. }
             | Self::SearchMessages { .. }
+            | Self::SearchLedger { .. }
             | Self::FleetHealthAudit
             | Self::ListTasks { .. }
             | Self::ListBotSchedules { .. }
@@ -932,7 +970,7 @@ fn tool_def(name: &str, description: &str, parameters: Value) -> LlmToolDef {
 
 /// Exposure tier for one HubBot tool on LLM chat/background turns.
 ///
-/// `Core` tools (28) are advertised by default on foreground chat and
+/// `Core` tools (29) are advertised by default on foreground chat and
 /// background turns. `Extended` tools (27) remain fully registered for
 /// dispatch and unattended routine allowlists, and are advertised on chat
 /// turns when `HUBBOT_EXTENDED_TOOLS=1`.
@@ -1065,7 +1103,7 @@ const fn outreach_opt_in(name: &'static str, surface: ToolSurface) -> ToolSpec {
     }
 }
 
-/// The complete 55-tool HubBot surface, in the same order as
+/// The complete 56-tool HubBot surface, in the same order as
 /// [`hubbot_tool_definitions`]. Keep this table policy-exact; engine and
 /// tests derive allowlists and inspection checks from it rather than
 /// maintaining parallel hardcoded arrays.
@@ -1074,6 +1112,7 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
     inspection("list_rooms", ToolSurface::Core, true),
     inspection("read_room_messages", ToolSurface::Core, true),
     inspection("search_messages", ToolSurface::Core, true),
+    inspection("search_ledger", ToolSurface::Core, true),
     local_brain("todo_write", ToolSurface::Core, 2),
     local_brain("read_spill", ToolSurface::Core, 1),
     user_progress("notify_user_progress", ToolSurface::Core),
@@ -1329,7 +1368,7 @@ pub fn hubbot_core_tool_definitions() -> Vec<LlmToolDef> {
 }
 
 /// LLM tool definitions exposed on HubBot foreground chat and background turns:
-/// the 28-tool Core surface when `extended_tools` is `false`, or all 55 tools
+/// the 29-tool Core surface when `extended_tools` is `false`, or all 56 tools
 /// when `extended_tools` is `true`.
 pub fn hubbot_chat_tool_definitions(extended_tools: bool) -> Vec<LlmToolDef> {
     if extended_tools {
@@ -1382,6 +1421,30 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
                     "limit": int_schema("최대 결과 수(1-40, 기본 15)"),
                 }),
                 &["query"],
+            ),
+        ),
+        tool_def(
+            "search_ledger",
+            "통합 업무 원장(tasks·bot_schedules·shared_states)을 슬롯/업무 ID(#46·#47·), 키워드, 주제, 특정 봇 기준으로 한 번에 검색합니다. 특정 ID·키워드·주제·특정 봇 원장 조회는 필터 없는 list_* 전체 덤프 대신 이 도구를 사용하세요. 읽기 전용이며 기본값으로 컴팩트 결과를 반환합니다.",
+            schema_object(
+                json!({
+                    "scope": opt_str_schema("검색 범위(all, schedules, tasks, shared_states 중 하나, 기본 all)"),
+                    "ids": json!({
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "maxItems": 100,
+                        "description": "정확히 조회할 슬롯/업무/원장 ID 목록(예: [46, 47, 48, 86])"
+                    }),
+                    "query": opt_str_schema("키워드 검색어(query 또는 q로 전달)"),
+                    "bot_id": opt_str_schema("특정 봇 id/표시 이름"),
+                    "status": opt_str_schema("상태 필터"),
+                    "theme": opt_str_schema("메인 주제 필터"),
+                    "active_only": bool_schema("활성 항목만 조회 여부"),
+                    "needs_ceo_decision": bool_schema("결정 필요 항목만 필터링"),
+                    "compact": bool_schema("컴팩트 결과 반환 여부(기본 true)"),
+                    "limit": int_schema("최대 결과 수(1-100, 기본 20)"),
+                }),
+                &[],
             ),
         ),
         tool_def(
@@ -1446,24 +1509,39 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "list_tasks",
-            "업무 목록과 상태별 개수를 조회합니다.",
+            "업무 목록과 상태별 개수를 조회합니다. 특정 ID·키워드 조회는 search_ledger를 우선 사용하세요.",
             schema_object(
                 json!({
                     "bot_id": opt_str_schema("특정 담당 봇 id/표시 이름"),
                     "status": opt_str_schema("queued, in_progress, review, done, all 중 하나"),
-                    "limit": int_schema("최대 업무 수(1-500, 기본 200)"),
+                    "query": opt_str_schema("키워드 검색어(query 또는 q로 전달)"),
+                    "ids": json!({
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "maxItems": 100,
+                        "description": "정확히 조회할 업무 ID 목록(예: [46, 47])"
+                    }),
+                    "limit": int_schema("최대 업무 수(1-500, 기본 50)"),
                 }),
                 &[],
             ),
         ),
         tool_def(
             "list_bot_schedules",
-            "통합 업무 원장(tasks SSOT)의 시간 축 타임라인 뷰를 조회합니다. 모든 슬롯은 연결된 task_id를 가진 같은 업무 항목이며 봇·상태·메인 주제·기간으로 필터링할 수 있습니다.",
+            "통합 업무 원장(tasks SSOT)의 시간 축 타임라인 뷰를 조회합니다. 모든 슬롯은 연결된 task_id를 가진 같은 업무 항목이며 봇·상태·메인 주제·기간으로 필터링할 수 있습니다. 특정 ID·키워드 조회는 search_ledger를 우선 사용하세요.",
             schema_object(
                 json!({
                     "bot_id": opt_str_schema("특정 봇 id/표시 이름"),
                     "status": opt_str_schema("pending, done, hold, deferred 중 하나"),
                     "theme": opt_str_schema("메인 주제 필터"),
+                    "query": opt_str_schema("키워드 검색어(query 또는 q로 전달)"),
+                    "ids": json!({
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "maxItems": 100,
+                        "description": "정확히 조회할 타임라인 슬롯 ID 목록(예: [46, 47])"
+                    }),
+                    "limit": int_schema("최대 조회 건수(1-500)"),
                     "from": opt_str_schema("조회 시작 ISO-8601 시각"),
                     "to": opt_str_schema("조회 종료 ISO-8601 시각"),
                 }),
@@ -1520,13 +1598,19 @@ pub fn hubbot_tool_definitions() -> Vec<LlmToolDef> {
         ),
         tool_def(
             "list_shared_states",
-            "확정 결정·공유 진척 원장(shared_states SSOT)을 조회합니다. 기본값은 활성(active_only=true) 항목만 반환합니다.",
+            "확정 결정·공유 진척 원장(shared_states SSOT)을 조회합니다. 기본값은 활성(active_only=true) 항목만 반환합니다. 특정 ID·키워드 조회는 search_ledger를 우선 사용하세요.",
             schema_object(
                 json!({
                     "active_only": bool_schema("활성 항목만 조회 여부(기본 true, false면 대체된 과거 이력 포함)"),
                     "bot_id": opt_str_schema("특정 봇 id/표시 이름"),
                     "status": opt_str_schema("in_progress, decided, blocked, done, dropped 중 하나"),
                     "topic": opt_str_schema("주제(topic) 부분 검색어"),
+                    "ids": json!({
+                        "type": "array",
+                        "items": {"type": "integer"},
+                        "maxItems": 100,
+                        "description": "정확히 조회할 원장 항목 ID 목록(예: [46, 47])"
+                    }),
                     "needs_ceo_decision": bool_schema("CEO 결정 필요 항목만 필터링"),
                     "q": opt_str_schema("주제·요약·다음 행동·봇 이름 통합 검색어"),
                     "limit": int_schema("최대 조회 건수(1~50)"),
@@ -2064,6 +2148,27 @@ fn opt_u32(args: &Value, key: &str) -> Option<u32> {
     opt_i64(args, key).and_then(|value| u32::try_from(value).ok())
 }
 
+fn opt_usize(args: &Value, key: &str) -> Option<usize> {
+    opt_i64(args, key).and_then(|value| usize::try_from(value).ok())
+}
+
+/// Parse an exact-id list (`ids`) for ledger lookups. Accepts an array of
+/// numbers or numeric strings, a single number, or a comma-separated string
+/// (`"46,47"`). Normalization (positive filter, dedup, cap at 100) happens
+/// in the broker client right before the wire.
+fn opt_i64_list(args: &Value, key: &str) -> Option<Vec<i64>> {
+    let value = args.get(key)?;
+    let ids: Vec<i64> = match value {
+        Value::Array(items) => items.iter().filter_map(value_to_i64).collect(),
+        Value::String(text) => text
+            .split(',')
+            .filter_map(|part| part.trim().parse::<i64>().ok())
+            .collect(),
+        single => value_to_i64(single).into_iter().collect(),
+    };
+    (!ids.is_empty()).then_some(ids)
+}
+
 fn opt_bool(args: &Value, key: &str) -> Option<bool> {
     match args.get(key) {
         Some(Value::Bool(flag)) => Some(*flag),
@@ -2171,6 +2276,20 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             since_hours: opt_u32(args, "since_hours"),
             limit: opt_u32(args, "limit"),
         }),
+        "search_ledger" => Ok(HubBotAction::SearchLedger {
+            scope: opt_string(args, "scope")
+                .map(|value| value.to_ascii_lowercase())
+                .filter(|value| !value.is_empty()),
+            ids: opt_i64_list(args, "ids"),
+            query: opt_string_any(args, &["query", "q"]),
+            bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
+            status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
+            theme: opt_string(args, "theme"),
+            active_only: opt_bool(args, "active_only"),
+            needs_ceo_decision: opt_bool(args, "needs_ceo_decision"),
+            compact: opt_bool(args, "compact"),
+            limit: opt_usize(args, "limit").map(|value| value.clamp(1, 100)),
+        }),
         "todo_write" => {
             let steps_value = args.get("steps").cloned().unwrap_or_else(|| json!([]));
             let steps: Vec<WorkingPlanStep> = serde_json::from_value(steps_value)
@@ -2199,12 +2318,17 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
         "list_tasks" => Ok(HubBotAction::ListTasks {
             bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
             status: opt_string(args, "status"),
+            query: opt_string_any(args, &["query", "q"]),
+            ids: opt_i64_list(args, "ids"),
             limit: opt_u32(args, "limit"),
         }),
         "list_bot_schedules" => Ok(HubBotAction::ListBotSchedules {
             bot_id: opt_string_any(args, &["bot_id", "peer_id", "assignee"]),
             status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
             theme: opt_string(args, "theme"),
+            query: opt_string_any(args, &["query", "q"]),
+            ids: opt_i64_list(args, "ids"),
+            limit: opt_usize(args, "limit").map(|value| value.clamp(1, 500)),
             from: opt_string_any(args, &["from", "scheduled_from"]),
             to: opt_string_any(args, &["to", "scheduled_to"]),
         }),
@@ -2213,6 +2337,7 @@ pub fn parse_tool_call(name: &str, args: &Value) -> Result<HubBotAction, String>
             bot_id: opt_string_any(args, &["bot_id", "peer_id"]),
             status: opt_string(args, "status").map(|value| value.to_ascii_lowercase()),
             topic: opt_string(args, "topic"),
+            ids: opt_i64_list(args, "ids"),
             needs_ceo_decision: opt_bool(args, "needs_ceo_decision"),
             q: opt_string(args, "q"),
             limit: opt_u32(args, "limit").map(|value| value.clamp(1, 50)),
@@ -2506,6 +2631,10 @@ fn valid_shared_state_status(status: &str) -> bool {
     )
 }
 
+fn valid_ledger_search_scope(scope: &str) -> bool {
+    matches!(scope, "all" | "schedules" | "tasks" | "shared_states")
+}
+
 fn valid_schedule_timestamp(value: &str) -> bool {
     DateTime::parse_from_rfc3339(value.trim()).is_ok()
 }
@@ -2590,6 +2719,10 @@ fn valid_routine_shape(
 fn action_shape_valid(action: &HubBotAction) -> bool {
     match action {
         HubBotAction::SearchMessages { query, .. } => nonblank(query),
+        HubBotAction::SearchLedger { scope, limit, .. } => {
+            scope.as_deref().is_none_or(valid_ledger_search_scope)
+                && limit.is_none_or(|value| (1..=100).contains(&value))
+        }
         HubBotAction::StartBackgroundJob { title, prompt, .. } => {
             nonblank(title) && nonblank(prompt)
         }
@@ -3043,6 +3176,31 @@ pub fn coalesce_actions(actions: Vec<HubBotAction>) -> Vec<HubBotAction> {
         output.push(action);
     }
     output
+}
+
+/// Render a compact id list for preview lines (`#46, #47, #86`), clipped
+/// after the first 8 ids.
+fn format_id_list(ids: &[i64]) -> String {
+    let shown: Vec<String> = ids.iter().take(8).map(|id| format!("#{id}")).collect();
+    if ids.len() > 8 {
+        format!("{} …외 {}건", shown.join(", "), ids.len() - 8)
+    } else {
+        shown.join(", ")
+    }
+}
+
+/// Count rows in a `GET /api/ledger/search` response without assuming one
+/// fixed envelope: the broker may answer with `results`/`rows` arrays, a
+/// `count` field, or a bare array, and stays the schema owner.
+fn ledger_search_result_count(value: &Value) -> usize {
+    value
+        .get("count")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+        .or_else(|| value.get("results").and_then(Value::as_array).map(Vec::len))
+        .or_else(|| value.get("rows").and_then(Value::as_array).map(Vec::len))
+        .or_else(|| value.as_array().map(Vec::len))
+        .unwrap_or(0)
 }
 
 fn clip_chars(text: &str, max_chars: usize) -> String {
@@ -3789,6 +3947,20 @@ fn action_summary_plain(
         HubBotAction::SearchMessages { query, .. } => {
             format!("메시지에서 '{}'을(를) 검색합니다", clip_chars(query, 40))
         }
+        HubBotAction::SearchLedger { ids, query, .. } => {
+            let id_count = ids.as_ref().map_or(0, Vec::len);
+            let target = query
+                .as_deref()
+                .map(|value| clip_chars(value, 40))
+                .unwrap_or_else(|| {
+                    if id_count > 0 {
+                        format!("ID {}건", id_count)
+                    } else {
+                        "전체".to_owned()
+                    }
+                });
+            format!("통합 원장에서 '{}'을(를) 검색합니다", target)
+        }
         HubBotAction::FleetHealthAudit => "호스트·봇 인프라 건강을 감사합니다".to_owned(),
         HubBotAction::ListTasks { .. } => "업무 목록을 조회합니다".to_owned(),
         HubBotAction::ListBotSchedules { .. } => {
@@ -4311,6 +4483,36 @@ fn action_preview_lines_plain(
             lines.push(format!("확인 주제: {}", clip_chars(topic, 80)));
             lines.push(format!("확인 질문: {}", clip_chars(question, 120)));
         }
+        HubBotAction::SearchLedger {
+            scope,
+            ids,
+            query,
+            bot_id,
+            limit,
+            ..
+        } => {
+            if let Some(scope) = scope {
+                let label = match scope.as_str() {
+                    "schedules" => "타임라인 슬롯",
+                    "tasks" => "업무",
+                    "shared_states" => "확정 결정·공유 진척",
+                    _ => "전체 원장",
+                };
+                lines.push(format!("범위: {label}"));
+            }
+            if let Some(ids) = ids {
+                lines.push(format!("대상 ID: {}", format_id_list(ids)));
+            }
+            if let Some(query) = query {
+                lines.push(format!("검색어: {}", clip_chars(query, 80)));
+            }
+            if let Some(bot_id) = bot_id {
+                lines.push(format!("봇: {}", peer_label_for(bot_id, peers)));
+            }
+            if let Some(limit) = limit {
+                lines.push(format!("최대 건수: {limit}"));
+            }
+        }
         HubBotAction::SendMessageToBot { bot_id, .. } => {
             lines.push(format!("대상: {}", peer_label_for(bot_id, peers)));
         }
@@ -4501,6 +4703,9 @@ fn action_preview_lines_plain(
             bot_id,
             status,
             theme,
+            query,
+            ids,
+            limit,
             from,
             to,
         } => {
@@ -4512,6 +4717,15 @@ fn action_preview_lines_plain(
             }
             if let Some(theme) = theme {
                 lines.push(format!("주제: {}", clip_chars(theme, 80)));
+            }
+            if let Some(query) = query {
+                lines.push(format!("검색어: {}", clip_chars(query, 80)));
+            }
+            if let Some(ids) = ids {
+                lines.push(format!("대상 슬롯 ID: {}", format_id_list(ids)));
+            }
+            if let Some(limit) = limit {
+                lines.push(format!("최대 건수: {limit}"));
             }
             if let Some(from) = from {
                 lines.push(format!("시작: {from}"));
@@ -4525,6 +4739,7 @@ fn action_preview_lines_plain(
             bot_id,
             status,
             topic,
+            ids,
             needs_ceo_decision,
             q,
             limit,
@@ -4547,6 +4762,9 @@ fn action_preview_lines_plain(
             }
             if let Some(topic) = topic {
                 lines.push(format!("주제: {}", clip_chars(topic, 80)));
+            }
+            if let Some(ids) = ids {
+                lines.push(format!("대상 항목 ID: {}", format_id_list(ids)));
             }
             if let Some(needs) = needs_ceo_decision {
                 lines.push(format!(
@@ -6455,9 +6673,54 @@ pub async fn execute_broker_action_with_jobs(
                 json!({"audit": audit}),
             )
         }
+        HubBotAction::SearchLedger {
+            scope,
+            ids,
+            query,
+            bot_id,
+            status,
+            theme,
+            active_only,
+            needs_ceo_decision,
+            compact,
+            limit,
+        } => {
+            // Same canonicalization contract as the list_* tools: display
+            // names, aliases, and alias_history resolve to the canonical peer
+            // id before the query reaches the broker (issue #207).
+            let assignee = bot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(|target| resolve_peer_id(target, &peers));
+            let search = LedgerSearchQuery {
+                scope: scope.as_deref(),
+                ids: ids.as_deref(),
+                query: query.as_deref(),
+                bot_id: assignee.as_deref(),
+                status: status.as_deref(),
+                theme: theme.as_deref(),
+                active_only: *active_only,
+                needs_ceo_decision: *needs_ceo_decision,
+                compact: *compact,
+                limit: *limit,
+            };
+            match broker.search_ledger(&search).await {
+                Ok(value) => {
+                    let count = ledger_search_result_count(&value);
+                    ActionExecutionResult::success(
+                        format!("통합 원장 검색 결과 {count}건을 찾았습니다."),
+                        value,
+                    )
+                }
+                Err(error) => broker_error("통합 원장 검색", error),
+            }
+        }
         HubBotAction::ListTasks {
             bot_id,
             status,
+            query,
+            ids,
             limit,
         } => {
             // The LLM may pass the assignee as a display name ("헌터"), alias,
@@ -6471,9 +6734,11 @@ pub async fn execute_broker_action_with_jobs(
                 .map(|target| resolve_peer_id(target, &peers));
             match broker
                 .list_tasks(
-                    Some(clamp_limit(*limit, 200, 500)),
+                    Some(clamp_limit(*limit, 50, 500)),
                     status.as_deref(),
                     assignee.as_deref(),
+                    query.as_deref(),
+                    ids.as_deref(),
                 )
                 .await
             {
@@ -6492,10 +6757,13 @@ pub async fn execute_broker_action_with_jobs(
             bot_id,
             status,
             theme,
+            query,
+            ids,
+            limit,
             from,
             to,
         } => {
-            let mut query = Vec::new();
+            let mut query_pairs = Vec::new();
             if let Some(target) = bot_id
                 .as_deref()
                 .map(str::trim)
@@ -6505,7 +6773,20 @@ pub async fn execute_broker_action_with_jobs(
                 // canonical peer id before the query reaches the broker
                 // (issue #207); defense-in-depth with the broker-side filter
                 // resolver.
-                query.push(("bot_id".to_owned(), resolve_peer_id(target, &peers)));
+                query_pairs.push(("bot_id".to_owned(), resolve_peer_id(target, &peers)));
+            }
+            if let Some(keyword) = query
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                query_pairs.push(("q".to_owned(), keyword.to_owned()));
+            }
+            if let Some(ids) = ids.as_deref().and_then(ledger_ids_param) {
+                query_pairs.push(("ids".to_owned(), ids));
+            }
+            if let Some(limit) = limit {
+                query_pairs.push(("limit".to_owned(), (*limit).clamp(1, 500).to_string()));
             }
             for (key, value) in [
                 ("status", status.as_ref()),
@@ -6517,10 +6798,10 @@ pub async fn execute_broker_action_with_jobs(
                     .map(|value| value.trim())
                     .filter(|value| !value.is_empty())
                 {
-                    query.push((key.to_owned(), value.to_owned()));
+                    query_pairs.push((key.to_owned(), value.to_owned()));
                 }
             }
-            match broker.list_schedules(&query).await {
+            match broker.list_schedules(&query_pairs).await {
                 Ok(value) => {
                     let count = value
                         .get("schedules")
@@ -6541,6 +6822,7 @@ pub async fn execute_broker_action_with_jobs(
             bot_id,
             status,
             topic,
+            ids,
             needs_ceo_decision,
             q,
             limit,
@@ -6563,6 +6845,9 @@ pub async fn execute_broker_action_with_jobs(
                 // list_tasks: display names, aliases, and alias_history
                 // resolve to the canonical peer id before the query (issue #207).
                 query.push(("bot_id".to_owned(), resolve_peer_id(target, &peers)));
+            }
+            if let Some(ids) = ids.as_deref().and_then(ledger_ids_param) {
+                query.push(("ids".to_owned(), ids));
             }
             for (key, value) in [
                 ("status", status.as_ref()),
@@ -7993,7 +8278,7 @@ async fn execute_diagnose_stuck_task(
     ctx: &BrokerContext,
     peers: &[PeerInfo],
 ) -> ActionExecutionResult {
-    let task_list = match broker.list_tasks(Some(200), None, None).await {
+    let task_list = match broker.list_tasks(Some(200), None, None, None, None).await {
         Ok(list) => list,
         Err(error) => return broker_error("막힌 업무 진단", error),
     };

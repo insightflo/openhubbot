@@ -19,7 +19,7 @@ pub mod redact;
 pub mod skills;
 pub mod tools;
 
-pub use broker_client::{BrokerClient, BrokerContext, BrokerError};
+pub use broker_client::{BrokerClient, BrokerContext, BrokerError, LedgerSearchQuery};
 pub use compaction::{
     TokenCompactionConfig, TokenCompactionOutcome, TokenCompactionPlan, adjust_safe_cut_index,
     apply_token_compaction, build_pi_compaction_summary, estimate_message_tokens,

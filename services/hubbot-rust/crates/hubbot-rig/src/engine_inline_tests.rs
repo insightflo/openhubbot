@@ -4136,12 +4136,17 @@ fn read_only_tool_names_match_action_set() {
         HubBotAction::ListTasks {
             bot_id: None,
             status: None,
+            query: None,
+            ids: None,
             limit: None,
         },
         HubBotAction::ListBotSchedules {
             bot_id: None,
             status: None,
             theme: None,
+            query: None,
+            ids: None,
+            limit: None,
             from: None,
             to: None,
         },
@@ -4150,8 +4155,21 @@ fn read_only_tool_names_match_action_set() {
             bot_id: None,
             status: None,
             topic: None,
+            ids: None,
             needs_ceo_decision: None,
             q: None,
+            limit: None,
+        },
+        HubBotAction::SearchLedger {
+            scope: None,
+            ids: None,
+            query: None,
+            bot_id: None,
+            status: None,
+            theme: None,
+            active_only: None,
+            needs_ceo_decision: None,
+            compact: None,
             limit: None,
         },
         HubBotAction::ListRoutines,
@@ -8327,7 +8345,7 @@ async fn routine_scheduler_heartbeat_renews_active_claim_tokens_without_claiming
 
 #[test]
 fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
-    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 55);
+    assert_eq!(crate::tools::TOOL_REGISTRY.len(), 56);
     let mut seen = HashSet::new();
     for spec in crate::tools::TOOL_REGISTRY {
         assert!(seen.insert(spec.name), "duplicate tool {}", spec.name);
@@ -8360,10 +8378,10 @@ fn tool_registry_engine_parity_action_kind_read_only_and_routine_definitions() {
         .iter()
         .map(|spec| spec.name)
         .collect();
-    assert_eq!(def_names, registry_names, "55-tool bidirectional parity");
+    assert_eq!(def_names, registry_names, "56-tool bidirectional parity");
 
     let base: HashSet<&str> = routine_base_tool_names().into_iter().collect();
-    assert_eq!(base.len(), 16, "routine base is exactly 16 tools");
+    assert_eq!(base.len(), 17, "routine base is exactly 17 tools");
     let opt_in: HashSet<&str> = routine_outreach_opt_in_tool_names().into_iter().collect();
     assert_eq!(
         opt_in.len(),
@@ -11091,7 +11109,7 @@ async fn silent_reply_marker_suppresses_background_digest_and_rewrites_foregroun
 }
 
 #[tokio::test]
-async fn foreground_and_background_turns_advertise_28_core_by_default_and_55_when_extended() {
+async fn foreground_and_background_turns_advertise_29_core_by_default_and_56_when_extended() {
     fn extract_tool_names(body: &str) -> Vec<String> {
         let parsed: Value = serde_json::from_str(body).expect("llm request json");
         parsed["tools"]
@@ -11107,7 +11125,7 @@ async fn foreground_and_background_turns_advertise_28_core_by_default_and_55_whe
             .collect()
     }
 
-    for (extended, expected_count) in [(false, 28_usize), (true, 55_usize)] {
+    for (extended, expected_count) in [(false, 29_usize), (true, 56_usize)] {
         let llm = MockHttpServer::start(|_| (200, openai_response_text("확인했습니다."))).await;
         let llm_url = llm.url("/v1");
         let broker_llm_url = llm_url.clone();
